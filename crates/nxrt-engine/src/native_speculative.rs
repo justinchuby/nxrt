@@ -655,6 +655,38 @@ impl<'a> NativeSpeculativeDriver<'a> {
         self.execution
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn bind_block<'driver, 'step, 'callback>(
+        &'driver mut self,
+        prompt_tokens: &'step [TokenId],
+        options: &'step GenerateOptions,
+        chain: &'step ProcessorChain,
+        tokenizer: &'step Tokenizer,
+        state: DecodeLoopState,
+        pending: Vec<TokenId>,
+        stats: &'step mut SpeculativeStats,
+        control: Option<&'step crate::GenerationControl>,
+        callback: Option<&'step mut GenerateTokenCallback<'callback>>,
+        phase_profile: bool,
+    ) -> NativeSpeculativeBlockHost<'driver, 'a, 'step, 'callback> {
+        NativeSpeculativeBlockHost {
+            driver: self,
+            block: NativeSpeculativeBlock {
+                prompt_tokens,
+                options,
+                chain,
+                tokenizer,
+                phase_profile,
+                state,
+                pending,
+                stats,
+                control,
+                callback,
+            },
+            finished: None,
+        }
+    }
+
     /// Setup does not reset or prefill: the Engine's admitted participant owns
     /// physical prefix preparation, including rollback of setup failures.
     #[allow(clippy::too_many_arguments)]
@@ -675,43 +707,24 @@ impl<'a> NativeSpeculativeDriver<'a> {
         DecodeLoopState,
         Vec<TokenId>,
     )> {
-        let mut block = NativeSpeculativeBlock {
-            prompt_tokens: prompt,
+        let mut host = self.bind_block(
+            prompt,
             options,
             chain,
             tokenizer,
-            prompt_len: prompt.len(),
-            phase_profile: false,
             state,
             pending,
             stats,
-            control: Some(control),
-            callback: None,
-        };
-        let request = crate::pipeline::PipelineGenerateRequest::new(crate::GenerateRequest {
-            prompt: crate::GeneratePrompt::TokenIds(prompt.to_vec()),
-            options: options.clone(),
-        });
-        let mut host = NativeSpeculativeBlockHost {
-            driver: self,
-            block: &mut block,
-            finished: None,
-        };
-        let mut node: Option<&mut dyn crate::pipeline::WorkflowNodeHost> = Some(&mut host);
-        let cursor = crate::pipeline::WorkflowGenerationCursor::start_native_publications(
-            runtime,
-            request,
-            crate::pipeline::generation::SPECULATIVE_BLOCK_CONTRACTS,
-            &mut node,
-            publication_destination,
+            Some(control),
             None,
-        )?;
+            false,
+        );
+        let cursor = host.start(runtime, publication_destination)?;
         anyhow::ensure!(
             host.finished.is_none() && host.block.state.generated_tokens.is_empty(),
             "ngram-simple setup must not select tokens outside an admitted block; declare proposal work in the loop body"
         );
-        drop(host);
-        Ok((cursor, block.state, block.pending))
+        Ok((cursor, host.block.state, host.block.pending))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -729,33 +742,25 @@ impl<'a> NativeSpeculativeDriver<'a> {
         control: &crate::GenerationControl,
         callback: &mut GenerateTokenCallback<'_>,
     ) -> anyhow::Result<(DecodeLoopState, Vec<TokenId>, Option<FinishReason>)> {
-        let mut block = NativeSpeculativeBlock {
-            prompt_tokens: prompt,
+        let mut host = self.bind_block(
+            prompt,
             options,
             chain,
             tokenizer,
-            prompt_len: prompt.len(),
-            phase_profile: false,
             state,
             pending,
             stats,
-            control: Some(control),
-            callback: Some(callback),
-        };
-        let mut host = NativeSpeculativeBlockHost {
-            driver: self,
-            block: &mut block,
-            finished: None,
-        };
-        let mut node: Option<&mut dyn crate::pipeline::WorkflowNodeHost> = Some(&mut host);
-        let ran = cursor.advance(runtime, &mut node)?;
+            Some(control),
+            Some(callback),
+            false,
+        );
+        let ran = host.advance(runtime, cursor)?;
         let reason = host
             .finished
             .take()
             .map(|result| result.finish_reason)
             .or_else(|| (!ran).then_some(FinishReason::MaxTokens));
-        drop(host);
-        Ok((block.state, block.pending, reason))
+        Ok((host.block.state, host.block.pending, reason))
     }
 
     /// Drive greedy speculative generation, streaming committed tokens to
@@ -878,47 +883,25 @@ impl<'a> NativeSpeculativeDriver<'a> {
         // Inert (no Instant calls) unless the env var is set.
         let phase_profile = nxrt_tracer::profile::probes().speculative;
 
-        let mut block = NativeSpeculativeBlock {
+        // Only the suffix beyond the admitted prefix is pending in device KV.
+        let pending = prompt_tokens[prefix.tokens()..].to_vec();
+        let mut host = self.bind_block(
             prompt_tokens,
             options,
             chain,
             tokenizer,
-            prompt_len: prompt_tokens.len(),
-            phase_profile,
             state,
-            // Committed tokens not yet folded into the device KV cache. Mirrors
-            // `NativeLoopAdapter::pending_tokens`: the plain loop also trails the
-            // KV by one committed token.
-            pending: prompt_tokens[prefix.tokens()..].to_vec(),
+            pending,
             stats,
             control,
             callback,
-        };
-        let request = crate::pipeline::PipelineGenerateRequest::new(crate::GenerateRequest {
-            prompt: crate::GeneratePrompt::TokenIds(prompt_tokens.to_vec()),
-            options: options.clone(),
-        });
-        let mut host = NativeSpeculativeBlockHost {
-            driver: &mut self,
-            block: &mut block,
-            finished: None,
-        };
-        let mut cursor = {
-            let mut node: Option<&mut dyn crate::pipeline::WorkflowNodeHost> = Some(&mut host);
-            crate::pipeline::WorkflowGenerationCursor::start_native_publications(
-                &runtime,
-                request,
-                crate::pipeline::generation::SPECULATIVE_BLOCK_CONTRACTS,
-                &mut node,
-                publication_destination,
-                None,
-            )?
-        };
-        while {
-            let mut node: Option<&mut dyn crate::pipeline::WorkflowNodeHost> = Some(&mut host);
-            cursor.advance(&runtime, &mut node)?
-        } {}
-        let finished = host.finished.take();
+            phase_profile,
+        );
+        let mut cursor = host.start(&runtime, publication_destination)?;
+        while host.advance(&runtime, &mut cursor)? {}
+        let NativeSpeculativeBlockHost {
+            block, finished, ..
+        } = host;
         // Reported from the drive rather than from a block, because a block does
         // not know it is the last one: the declared loop may end on its own
         // bound, and a summary printed only by the token-budget branch would go
@@ -1107,10 +1090,10 @@ impl<'a> NativeSpeculativeDriver<'a> {
             options,
             chain,
             tokenizer,
-            prompt_len,
             phase_profile,
             ..
         } = *block;
+        let prompt_len = prompt_tokens.len();
         let control = block.control;
         let state = &mut block.state;
         let pending = &mut block.pending;
@@ -1293,10 +1276,10 @@ impl<'a> NativeSpeculativeDriver<'a> {
             options,
             chain,
             tokenizer,
-            prompt_len,
             phase_profile,
             ..
         } = *block;
+        let prompt_len = prompt_tokens.len();
         let control = block.control;
         if let Some(control) = control {
             control.check(crate::GenerationBoundary::BeforeWorkflowNode)?;
@@ -2124,10 +2107,10 @@ impl<'a> NativeSpeculativeDriver<'a> {
             options,
             chain,
             tokenizer,
-            prompt_len,
             phase_profile,
             ..
         } = *block;
+        let prompt_len = prompt_tokens.len();
         let control = block.control;
         let state = &mut block.state;
         let pending = &mut block.pending;
@@ -2661,10 +2644,10 @@ impl<'a> NativeSpeculativeDriver<'a> {
             options,
             chain,
             tokenizer,
-            prompt_len,
             phase_profile,
             ..
         } = *block;
+        let prompt_len = prompt_tokens.len();
         let state = &mut block.state;
         let callback = block.callback.as_deref_mut();
         let start = state.generated_tokens.len();
@@ -2822,7 +2805,6 @@ struct NativeSpeculativeBlock<'a, 'callback> {
     options: &'a GenerateOptions,
     chain: &'a ProcessorChain,
     tokenizer: &'a Tokenizer,
-    prompt_len: usize,
     phase_profile: bool,
     state: DecodeLoopState,
     pending: Vec<TokenId>,
@@ -2919,7 +2901,6 @@ fn check_compact_driver_prefix_equivalence(mut decoder: NativeDecodeSession) -> 
             options: &options,
             chain: &chain,
             tokenizer: &tokenizer,
-            prompt_len: prompt.len(),
             phase_profile: true,
             state: DecodeLoopState::new(0, None, None, chain.allocation_scope().clone()),
             pending: vec![prompt[3]],
@@ -3212,7 +3193,6 @@ fn compact_driver_checks_plugin_token_decoder_inventory() -> anyhow::Result<()> 
         options: &options,
         chain: &chain,
         tokenizer: &tokenizer,
-        prompt_len: prompt.len(),
         phase_profile: true,
         state: DecodeLoopState::new(0, None, None, chain.allocation_scope().clone()),
         pending: vec![63],
@@ -3291,7 +3271,6 @@ fn compact_driver_selects_stop_prefix_before_committing_and_delivering() -> anyh
             options: &options,
             chain: &chain,
             tokenizer: &tokenizer,
-            prompt_len: prompt.len(),
             phase_profile: false,
             state: DecodeLoopState::new(0, None, None, chain.allocation_scope().clone()),
             pending: Vec::new(),
@@ -3324,8 +3303,39 @@ fn compact_driver_selects_stop_prefix_before_committing_and_delivering() -> anyh
 /// The native propose-verify executor, as the interpreter reaches it.
 struct NativeSpeculativeBlockHost<'driver, 'session, 'a, 'callback> {
     driver: &'driver mut NativeSpeculativeDriver<'session>,
-    block: &'driver mut NativeSpeculativeBlock<'a, 'callback>,
+    block: NativeSpeculativeBlock<'a, 'callback>,
     finished: Option<GenerateResult>,
+}
+
+impl NativeSpeculativeBlockHost<'_, '_, '_, '_> {
+    fn start(
+        &mut self,
+        runtime: &crate::pipeline::WorkflowRuntime,
+        publication_destination: &crate::pipeline::WorkflowRuntime,
+    ) -> anyhow::Result<crate::pipeline::WorkflowGenerationCursor> {
+        let request = crate::pipeline::PipelineGenerateRequest::new(crate::GenerateRequest {
+            prompt: crate::GeneratePrompt::TokenIds(self.block.prompt_tokens.to_vec()),
+            options: self.block.options.clone(),
+        });
+        let mut node: Option<&mut dyn crate::pipeline::WorkflowNodeHost> = Some(self);
+        crate::pipeline::WorkflowGenerationCursor::start_native_publications(
+            runtime,
+            request,
+            crate::pipeline::generation::SPECULATIVE_BLOCK_CONTRACTS,
+            &mut node,
+            publication_destination,
+            None,
+        )
+    }
+
+    fn advance(
+        &mut self,
+        runtime: &crate::pipeline::WorkflowRuntime,
+        cursor: &mut crate::pipeline::WorkflowGenerationCursor,
+    ) -> anyhow::Result<bool> {
+        let mut node: Option<&mut dyn crate::pipeline::WorkflowNodeHost> = Some(self);
+        cursor.advance(runtime, &mut node)
+    }
 }
 
 impl crate::pipeline::WorkflowNodeHost for NativeSpeculativeBlockHost<'_, '_, '_, '_> {
@@ -3350,11 +3360,11 @@ impl crate::pipeline::WorkflowNodeHost for NativeSpeculativeBlockHost<'_, '_, '_
             return publish_block(&mut request, &[], false, 0);
         }
         let before = self.block.state.generated_tokens.len();
-        let finished = self.driver.advance_block(self.block)?;
-        let committed = self.block.state.generated_tokens[before..].to_vec();
-        let context = self.block.prompt_len + self.block.state.generated_tokens.len();
+        let finished = self.driver.advance_block(&mut self.block)?;
+        let committed = &self.block.state.generated_tokens[before..];
+        let context = self.block.prompt_tokens.len() + self.block.state.generated_tokens.len();
         self.finished = finished;
-        publish_block(&mut request, &committed, self.finished.is_none(), context)
+        publish_block(&mut request, committed, self.finished.is_none(), context)
     }
 }
 
