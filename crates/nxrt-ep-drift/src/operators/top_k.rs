@@ -881,6 +881,133 @@ MAIN_FUNCTION($0) {{
     )
 }
 
+// Stream common bitonic stages directly into the final source. The key and
+// original index travel together so ties select the smaller index in every pass.
+macro_rules! sort_initial {
+    () => {
+        r#"    for (int width = 2; width <= {slot_k}; width *= 2) {{
+      for (int stride = width / 2; stride > 0; stride /= 2) {{
+        for (int pair = local; pair < {slot_k} / 2; pair += {threads}) {{
+          int left = pair + (pair / stride) * stride;
+          int right = left + stride;
+          uint a = keys[left];
+          uint b = keys[right];
+          int ia = indices[left];
+          int ib = indices[right];
+          bool right_wins = b > a || (b == a && ib < ia);
+          bool descending = (left & width) == 0;
+          if (right_wins == descending) {{
+            keys[left] = b;
+            keys[right] = a;
+            indices[left] = ib;
+            indices[right] = ia;
+          }}
+        }}
+        ucl::SyncThreads<WorkGroup, Local>();
+      }}
+    }}"#
+    };
+}
+
+macro_rules! rank_candidates {
+    () => {
+        r#"        uint key;
+        uint order_bits = ucl::Reinterpret<float, uint>(payload[lane]);
+        {FLOAT_ORDER}
+        {invert}
+        int dst = {slot_k} + slice * 4 + lane;
+        keys[dst] = valid ? key : 0u;
+        indices[dst] = valid ? index : {channels};
+        if (valid && (key > thresh_k || (key == thresh_k && index < thresh_i))) hit = 1;
+      }}
+    }}
+    int sg_h = simd_max(hit);
+    if (sg_lane == 0) tg_hit[sg] = sg_h;
+    ucl::SyncThreads<WorkGroup, Local>();
+    if ((tg_hit[0] | tg_hit[1] | tg_hit[2] | tg_hit[3]) == 0) {{
+      ucl::SyncThreads<WorkGroup, Local>();
+      continue;
+    }}
+    for (int width = 2; width <= {slot_k}; width *= 2) {{
+      for (int stride = width / 2; stride > 0; stride /= 2) {{
+        for (int pair = local; pair < {slot_k} / 2; pair += {threads}) {{
+          int lp = pair + (pair / stride) * stride;
+          int left = {slot_k} + lp;
+          int right = left + stride;
+          uint a = keys[left];
+          uint b = keys[right];
+          int ia = indices[left];
+          int ib = indices[right];
+          bool right_wins = b > a || (b == a && ib < ia);
+          bool descending = (lp & width) != 0;
+          if (right_wins == descending) {{
+            keys[left] = b;
+            keys[right] = a;
+            indices[left] = ib;
+            indices[right] = ia;
+          }}
+        }}
+        ucl::SyncThreads<WorkGroup, Local>();
+      }}
+    }}"#
+    };
+}
+
+macro_rules! keep_winners {
+    () => {
+        r#"    for (int j = local; j < {slot_k}; j += {threads}) {{
+      uint a = keys[j];
+      uint b = keys[{slot_k} + j];
+      int ia = indices[j];
+      int ib = indices[{slot_k} + j];
+      if (b > a || (b == a && ib < ia)) {{
+        keys[j] = b;
+        indices[j] = ib;
+      }}
+    }}
+    ucl::SyncThreads<WorkGroup, Local>();"#
+    };
+}
+
+macro_rules! order_winners {
+    () => {
+        r#"    for (int stride = {slot_k} / 2; stride > 0; stride /= 2) {{
+      for (int pair = local; pair < {slot_k} / 2; pair += {threads}) {{
+        int left = pair + (pair / stride) * stride;
+        int right = left + stride;
+        uint a = keys[left];
+        uint b = keys[right];
+        int ia = indices[left];
+        int ib = indices[right];
+        if (b > a || (b == a && ib < ia)) {{
+          keys[left] = b;
+          keys[right] = a;
+          indices[left] = ib;
+          indices[right] = ia;
+        }}
+      }}
+      ucl::SyncThreads<WorkGroup, Local>();
+    }}"#
+    };
+}
+
+#[test]
+fn rolling_and_tree_preserve_index_ties_and_workgroup_barriers() {
+    for largest in [false, true] {
+        let rolling = workgroup_rolling_selection_source(largest, 65, 32769, 128, None);
+        let (first, middle, last) =
+            workgroup_tree_topk_sources(largest, 65, 32769, 128, 32, 4, 128);
+        for stage in [&rolling, &first, &middle, &last] {
+            assert!(stage.contains("b == a && ib < ia"));
+            assert!(stage.contains("for (int stride = 128 / 2;"));
+            assert!(stage.contains("ucl::SyncThreads<WorkGroup, Local>();"));
+        }
+        for stage in [rolling, first] {
+            assert_eq!(stage.contains("key = ~key;"), !largest);
+        }
+    }
+}
+
 fn workgroup_rolling_selection_source(
     largest: bool,
     k: i32,
@@ -947,7 +1074,9 @@ fn workgroup_rolling_selection_source(
             "int index = indices[rank];".to_owned(),
         )
     };
-    format!(
+    shader_template!(
+        buf_slots, threads, prefix_setup, slot_k, FLOAT_ORDER, invert, channels, k, find_tail,
+        read_index;
         r#"
 MAIN_FUNCTION($0) {{
   threadgroup uint keys[{buf_slots}];
@@ -973,27 +1102,9 @@ MAIN_FUNCTION($0) {{
   }}
   ucl::SyncThreads<WorkGroup, Local>();
   if (limit > 1) {{
-    for (int width = 2; width <= {slot_k}; width *= 2) {{
-      for (int stride = width / 2; stride > 0; stride /= 2) {{
-        for (int pair = local; pair < {slot_k} / 2; pair += {threads}) {{
-          int left = pair + (pair / stride) * stride;
-          int right = left + stride;
-          uint a = keys[left];
-          uint b = keys[right];
-          int ia = indices[left];
-          int ib = indices[right];
-          bool right_wins = b > a || (b == a && ib < ia);
-          bool descending = (left & width) == 0;
-          if (right_wins == descending) {{
-            keys[left] = b;
-            keys[right] = a;
-            indices[left] = ib;
-            indices[right] = ia;
-          }}
-        }}
-        ucl::SyncThreads<WorkGroup, Local>();
-      }}
-    }}
+"#,
+        sort_initial!(),
+        r#"
   }}
   // Stream each remaining slot_k chunk: sort ascending into [slot_k..2*slot_k],
   // then bitonic-merge top slot_k back into [0..slot_k] descending.
@@ -1011,75 +1122,17 @@ MAIN_FUNCTION($0) {{
       for (int lane = 0; lane < 4; ++lane) {{
         int index = idx0 + lane;
         bool valid = index < limit;
-        uint key;
-        uint order_bits = ucl::Reinterpret<float, uint>(payload[lane]);
-        {FLOAT_ORDER}
-        {invert}
-        int dst = {slot_k} + slice * 4 + lane;
-        keys[dst] = valid ? key : 0u;
-        indices[dst] = valid ? index : {channels};
-        if (valid && (key > thresh_k || (key == thresh_k && index < thresh_i))) hit = 1;
-      }}
-    }}
-    int sg_h = simd_max(hit);
-    if (sg_lane == 0) tg_hit[sg] = sg_h;
-    ucl::SyncThreads<WorkGroup, Local>();
-    if ((tg_hit[0] | tg_hit[1] | tg_hit[2] | tg_hit[3]) == 0) {{
-      ucl::SyncThreads<WorkGroup, Local>();
-      continue;
-    }}
-    for (int width = 2; width <= {slot_k}; width *= 2) {{
-      for (int stride = width / 2; stride > 0; stride /= 2) {{
-        for (int pair = local; pair < {slot_k} / 2; pair += {threads}) {{
-          int lp = pair + (pair / stride) * stride;
-          int left = {slot_k} + lp;
-          int right = left + stride;
-          uint a = keys[left];
-          uint b = keys[right];
-          int ia = indices[left];
-          int ib = indices[right];
-          bool right_wins = b > a || (b == a && ib < ia);
-          bool descending = (lp & width) != 0;
-          if (right_wins == descending) {{
-            keys[left] = b;
-            keys[right] = a;
-            indices[left] = ib;
-            indices[right] = ia;
-          }}
-        }}
-        ucl::SyncThreads<WorkGroup, Local>();
-      }}
-    }}
+"#,
+        rank_candidates!(),
+        r#"
     // Bitonic merge step 1 (stride = slot_k): keep winners in [0..slot_k].
-    for (int j = local; j < {slot_k}; j += {threads}) {{
-      uint a = keys[j];
-      uint b = keys[{slot_k} + j];
-      int ia = indices[j];
-      int ib = indices[{slot_k} + j];
-      if (b > a || (b == a && ib < ia)) {{
-        keys[j] = b;
-        indices[j] = ib;
-      }}
-    }}
-    ucl::SyncThreads<WorkGroup, Local>();
+"#,
+        keep_winners!(),
+        r#"
     // Bitonic merge step 2: restore [0..slot_k] to descending order.
-    for (int stride = {slot_k} / 2; stride > 0; stride /= 2) {{
-      for (int pair = local; pair < {slot_k} / 2; pair += {threads}) {{
-        int left = pair + (pair / stride) * stride;
-        int right = left + stride;
-        uint a = keys[left];
-        uint b = keys[right];
-        int ia = indices[left];
-        int ib = indices[right];
-        if (b > a || (b == a && ib < ia)) {{
-          keys[left] = b;
-          keys[right] = a;
-          indices[left] = ib;
-          indices[right] = ia;
-        }}
-      }}
-      ucl::SyncThreads<WorkGroup, Local>();
-    }}
+"#,
+        order_winners!(),
+        r#"
   }}
   {find_tail}
   for (int slice = local; slice < args.values.Slices(); slice += {threads}) {{
@@ -1121,7 +1174,9 @@ fn workgroup_split_topk_sources(
     let total_slices = (channels + 3) / 4;
     let slices_per_split = (total_slices + splits as i32 - 1) / splits as i32;
 
-    let stage1 = format!(
+    let stage1 = shader_template!(
+        buf_slots, threads, splits, slices_per_split, total_slices, channels, slot_k,
+        FLOAT_ORDER, invert, k;
         r#"
 MAIN_FUNCTION($0) {{
   threadgroup uint keys[{buf_slots}];
@@ -1159,27 +1214,9 @@ MAIN_FUNCTION($0) {{
   }}
   ucl::SyncThreads<WorkGroup, Local>();
   if (len > 1) {{
-    for (int width = 2; width <= {slot_k}; width *= 2) {{
-      for (int stride = width / 2; stride > 0; stride /= 2) {{
-        for (int pair = local; pair < {slot_k} / 2; pair += {threads}) {{
-          int left = pair + (pair / stride) * stride;
-          int right = left + stride;
-          uint a = keys[left];
-          uint b = keys[right];
-          int ia = indices[left];
-          int ib = indices[right];
-          bool right_wins = b > a || (b == a && ib < ia);
-          bool descending = (left & width) == 0;
-          if (right_wins == descending) {{
-            keys[left] = b;
-            keys[right] = a;
-            indices[left] = ib;
-            indices[right] = ia;
-          }}
-        }}
-        ucl::SyncThreads<WorkGroup, Local>();
-      }}
-    }}
+"#,
+        sort_initial!(),
+        r#"
   }}
 
   // Stream remaining slot_k chunks within [c_start..c_end).
@@ -1194,73 +1231,13 @@ MAIN_FUNCTION($0) {{
       for (int lane = 0; lane < 4; ++lane) {{
         int index = idx0 + lane;
         bool valid = index < c_end;
-        uint key;
-        uint order_bits = ucl::Reinterpret<float, uint>(payload[lane]);
-        {FLOAT_ORDER}
-        {invert}
-        int dst = {slot_k} + slice * 4 + lane;
-        keys[dst] = valid ? key : 0u;
-        indices[dst] = valid ? index : {channels};
-        if (valid && (key > thresh_k || (key == thresh_k && index < thresh_i))) hit = 1;
-      }}
-    }}
-    int sg_h = simd_max(hit);
-    if (sg_lane == 0) tg_hit[sg] = sg_h;
-    ucl::SyncThreads<WorkGroup, Local>();
-    if ((tg_hit[0] | tg_hit[1] | tg_hit[2] | tg_hit[3]) == 0) {{
-      ucl::SyncThreads<WorkGroup, Local>();
-      continue;
-    }}
-    for (int width = 2; width <= {slot_k}; width *= 2) {{
-      for (int stride = width / 2; stride > 0; stride /= 2) {{
-        for (int pair = local; pair < {slot_k} / 2; pair += {threads}) {{
-          int lp = pair + (pair / stride) * stride;
-          int left = {slot_k} + lp;
-          int right = left + stride;
-          uint a = keys[left];
-          uint b = keys[right];
-          int ia = indices[left];
-          int ib = indices[right];
-          bool right_wins = b > a || (b == a && ib < ia);
-          bool descending = (lp & width) != 0;
-          if (right_wins == descending) {{
-            keys[left] = b;
-            keys[right] = a;
-            indices[left] = ib;
-            indices[right] = ia;
-          }}
-        }}
-        ucl::SyncThreads<WorkGroup, Local>();
-      }}
-    }}
-    for (int j = local; j < {slot_k}; j += {threads}) {{
-      uint a = keys[j];
-      uint b = keys[{slot_k} + j];
-      int ia = indices[j];
-      int ib = indices[{slot_k} + j];
-      if (b > a || (b == a && ib < ia)) {{
-        keys[j] = b;
-        indices[j] = ib;
-      }}
-    }}
-    ucl::SyncThreads<WorkGroup, Local>();
-    for (int stride = {slot_k} / 2; stride > 0; stride /= 2) {{
-      for (int pair = local; pair < {slot_k} / 2; pair += {threads}) {{
-        int left = pair + (pair / stride) * stride;
-        int right = left + stride;
-        uint a = keys[left];
-        uint b = keys[right];
-        int ia = indices[left];
-        int ib = indices[right];
-        if (b > a || (b == a && ib < ia)) {{
-          keys[left] = b;
-          keys[right] = a;
-          indices[left] = ib;
-          indices[right] = ia;
-        }}
-      }}
-      ucl::SyncThreads<WorkGroup, Local>();
-    }}
+"#,
+        rank_candidates!(),
+        "\n",
+        keep_winners!(),
+        "\n",
+        order_winners!(),
+        r#"
   }}
 
   for (int slice = local; slice < {slot_k} / 4; slice += {threads}) {{
@@ -1277,7 +1254,8 @@ MAIN_FUNCTION($0) {{
 "#
     );
 
-    let stage2 = format!(
+    let stage2 = shader_template!(
+        buf_slots, threads, slot_k, splits, k, channels;
         r#"
 MAIN_FUNCTION($0) {{
   threadgroup uint keys[{buf_slots}];
@@ -1322,35 +1300,13 @@ MAIN_FUNCTION($0) {{
     }}
     ucl::SyncThreads<WorkGroup, Local>();
     // Bitonic merge step 1 (stride = slot_k): keep winners in [0..slot_k].
-    for (int j = local; j < {slot_k}; j += {threads}) {{
-      uint a = keys[j];
-      uint b = keys[{slot_k} + j];
-      int ia = indices[j];
-      int ib = indices[{slot_k} + j];
-      if (b > a || (b == a && ib < ia)) {{
-        keys[j] = b;
-        indices[j] = ib;
-      }}
-    }}
-    ucl::SyncThreads<WorkGroup, Local>();
+"#,
+        keep_winners!(),
+        r#"
     // Bitonic merge step 2: restore [0..slot_k] to descending order.
-    for (int stride = {slot_k} / 2; stride > 0; stride /= 2) {{
-      for (int pair = local; pair < {slot_k} / 2; pair += {threads}) {{
-        int left = pair + (pair / stride) * stride;
-        int right = left + stride;
-        uint a = keys[left];
-        uint b = keys[right];
-        int ia = indices[left];
-        int ib = indices[right];
-        if (b > a || (b == a && ib < ia)) {{
-          keys[left] = b;
-          keys[right] = a;
-          indices[left] = ib;
-          indices[right] = ia;
-        }}
-      }}
-      ucl::SyncThreads<WorkGroup, Local>();
-    }}
+"#,
+        order_winners!(),
+        r#"
   }}
 
   for (int slice = local; slice < args.values.Slices(); slice += {threads}) {{
@@ -1394,7 +1350,8 @@ fn workgroup_tree_topk_sources(
         workgroup_split_topk_sources(largest, k, channels, slot_k, mid_splits, threads);
     let buf_slots = slot_k * 2;
     let per_mid = splits.div_ceil(mid_splits);
-    let stage_mid = format!(
+    let stage_mid = shader_template!(
+        buf_slots, threads, mid_splits, per_mid, splits, slot_k, channels, k;
         r#"
 MAIN_FUNCTION($0) {{
   threadgroup uint keys[{buf_slots}];
@@ -1444,34 +1401,11 @@ MAIN_FUNCTION($0) {{
       }}
     }}
     ucl::SyncThreads<WorkGroup, Local>();
-    for (int j = local; j < {slot_k}; j += {threads}) {{
-      uint a = keys[j];
-      uint b = keys[{slot_k} + j];
-      int ia = indices[j];
-      int ib = indices[{slot_k} + j];
-      if (b > a || (b == a && ib < ia)) {{
-        keys[j] = b;
-        indices[j] = ib;
-      }}
-    }}
-    ucl::SyncThreads<WorkGroup, Local>();
-    for (int stride = {slot_k} / 2; stride > 0; stride /= 2) {{
-      for (int pair = local; pair < {slot_k} / 2; pair += {threads}) {{
-        int left = pair + (pair / stride) * stride;
-        int right = left + stride;
-        uint a = keys[left];
-        uint b = keys[right];
-        int ia = indices[left];
-        int ib = indices[right];
-        if (b > a || (b == a && ib < ia)) {{
-          keys[left] = b;
-          keys[right] = a;
-          indices[left] = ib;
-          indices[right] = ia;
-        }}
-      }}
-      ucl::SyncThreads<WorkGroup, Local>();
-    }}
+"#,
+        keep_winners!(),
+        "\n",
+        order_winners!(),
+        r#"
   }}
 
   for (int slice = local; slice < {slot_k} / 4; slice += {threads}) {{
