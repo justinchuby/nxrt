@@ -805,6 +805,10 @@ initialization and unprompted propagation together. The returned set does
 not choose execution providers, allocate published state, or run a frame.
 When frame selection returns no pointer slots, skip pointer packing and
 use `attention_without_pointers` with the selected spatial memories.
+The engine's `FramePropagation` runs this read-only path from a pinned
+frame-bank version through attention, mask decoding, and pointer readout.
+Pass the selection's normalized pointer offsets when the checkpoint uses
+temporal pointer positions. Apply frame policy before encoding new entries.
 For new tracks initialized from detector masks, opt in to
 `import_sam3_tracker_video_external_mask_components`. Use the prepared
 external mask as the prediction and its `pointer_mask_input` as the
