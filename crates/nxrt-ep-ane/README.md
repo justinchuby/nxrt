@@ -159,6 +159,11 @@ ignores completion errors. A timeout on `wait_timeout` leaves the request
 intact. Even after completion, the request holds its input version, private
 bank and lane until consumed.
 
+For a session-level submission, `pending.try_into_drain()` can move
+retirement to a caller-owned worker after cancellation. The drain holds
+the same leases and exposes only polling and waiting. A timeout never
+releases the banks. See [fixed bundle cancellation](../../docs/architecture/STATE_OPERATORS.md#cancelling-a-fixed-bundle-without-blocking-the-caller).
+
 `storage()` separates logical state bytes from allocated bank and staging
 bytes. The limit covers these IOSurfaces. Model, driver and caller memory
 need their own budgets. To transfer a version to a different plan, check

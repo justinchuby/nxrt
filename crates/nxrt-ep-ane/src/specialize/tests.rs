@@ -2816,6 +2816,12 @@ fn opaque_fp16_fields_share_one_publication() -> Result<()> {
     assert_eq!(y, fill(30.));
     old.get().read(&mut [out(&mut a), out(&mut b)])?;
     assert_eq!((a, b), (fill(5.), fill(12.)));
+    let cancelled = restored.reserve(&restored.version()?)?;
+    let pending = next.submit(cancelled.base().get(), &[view(&fill(9.))])?;
+    drop(cancelled);
+    let drain = pending
+        .try_into_drain()
+        .unwrap_or_else(|_| panic!("ANE refused drain transfer"));
     // A different caller can recover the published pair from the head,
     // even without the original writer's receipt or another device read.
     let standby = restored.pin()?.host_standby().unwrap();
@@ -2823,6 +2829,14 @@ fn opaque_fp16_fields_share_one_publication() -> Result<()> {
     // second bank without replacing either the child or its parent.
     let (branch, point) = standby.fork_for_promotion();
     let chosen = invocation.run(branch.reserve(&branch.version()?)?, &[(input, &x)])?;
+    // CPU execution is independent of the cancelled result, but uploading
+    // the selected cut must wait for a bank even after logical cancellation.
+    let busy = next.replicate(&chosen.state, upload).err().unwrap();
+    assert!(busy.to_string().contains("pinned"), "{busy}");
+    assert_eq!(restored.version()?.epoch(), 4);
+    std::thread::spawn(move || drain.wait().map_err(Box::new))
+        .join()
+        .unwrap()?;
     let replica = next.replicate(&chosen.state, upload)?;
     assert_eq!(replica.version(), &branch.version()?);
     assert_eq!(restored.version()?, *standby.version());

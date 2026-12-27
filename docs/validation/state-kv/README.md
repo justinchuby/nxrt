@@ -383,8 +383,10 @@ after dropping the program. Reject a 63-byte transfer limit for the
 64-byte pair. Restore the same epoch in a second compiled plan, then
 reuse that checkpoint for CPU execution. Verify CPU output 21 at epoch
 3 and ANE output 30 at epoch 4. Prepare a 64-byte Host standby before
-publishing epoch 4. Fork it on CPU and check output 41. Upload the
-child into the second ANE bank and verify (11, 39) while the parent
+publishing epoch 4. Cancel a later submission and retain its drain.
+Fork the standby on CPU and check output 41. Refuse upload while the
+drain holds the second bank, then wait on a worker. Upload the
+child into the freed ANE bank and verify (11, 39) while the parent
 remains at epoch 4. Promote to epoch 5 and verify the Host allocation
 is shared. Reject takeover by the child or the stale parent. Resume from
 the promoted standby and check CPU output 54 at epoch 6. The old pin
@@ -418,9 +420,14 @@ same version and overwrite host inputs. Collect the replacement before the
 old result. Only the replacement can publish. Exercise exhaustion, discard,
 abandonment and completion after plan destruction. Separately, delay an FP16
 request with an IOSurface shared event and verify that a timed wait leaves
-both banks pinned after the caller releases the base. The hardware-free
+both banks pinned after the caller releases the base. Repeat with a
+drain on another thread. Verify that the worker can poll before the event
+is signalled and that both bank grants survive program destruction.
+The hardware-free
 `failed_fence_refuses_candidate_and_returns_leases` test injects a completion
-error. These checks establish ownership and ordering, with no assumption
+error. The session test `movable_drain_reports_late_failure_and_local_decline_preserves_finish`
+checks asynchronous error context and a thread-affine decline. These
+checks establish ownership and ordering, with no assumption
 about concurrent device execution.
 
 The funded run uses one Host memory authority for overlapping plans.
@@ -432,7 +439,8 @@ against IOSurface allocation sizes. These numbers exclude Host copies,
 compiled programs and driver allocations. They measure buffer capacity,
 with no claim about process RSS. The shared-event test also destroys
 the plan before releasing the device. Both banks stay charged until
-completion, then only the readable successor remains.
+completion. Finishing keeps only the readable successor. Discarding on
+the worker releases both banks.
 
 #### ANE readback
 

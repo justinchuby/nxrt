@@ -1,7 +1,8 @@
 //! Adapt private IOSurface leases to the optional in-process EP profile.
 use super::*;
 use nxrt_ep_api::state_region::{
-    FeedbackSnapshot, FeedbackSubmission, FixedBundleCompiler, FixedBundleKernel, StateSupport,
+    FeedbackDrain, FeedbackSnapshot, FeedbackSubmission, FixedBundleCompiler, FixedBundleKernel,
+    StateSupport,
 };
 use nxrt_ir::state::FixedBundleFeedback;
 use std::{any::Any, time::Duration};
@@ -139,14 +140,22 @@ impl FixedBundleKernel for AneFeedback {
     }
 }
 
-impl FeedbackSubmission for PendingAneFeedback {
+impl FeedbackDrain for PendingAneFeedback {
     fn wait_timeout(&self, timeout: Duration) -> bool {
         self.wait_timeout(timeout)
     }
+    fn discard(self: Box<Self>) -> Result<()> {
+        (*self).discard()
+    }
+}
+
+impl FeedbackSubmission for PendingAneFeedback {
     fn finish(self: Box<Self>, outputs: &mut [TensorMut]) -> Result<Box<dyn FeedbackSnapshot>> {
         Ok(Box::new((*self).finish(outputs)?))
     }
-    fn discard(self: Box<Self>) -> Result<()> {
-        (*self).discard()
+    fn try_into_drain(
+        self: Box<Self>,
+    ) -> std::result::Result<Box<dyn FeedbackDrain + Send>, Box<dyn FeedbackSubmission>> {
+        Ok(self)
     }
 }

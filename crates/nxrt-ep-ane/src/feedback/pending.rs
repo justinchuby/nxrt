@@ -168,6 +168,12 @@ mod tests {
             .append(true)
             .open("/tmp/onnx-genai-hostlock-darwin.flock")?;
         lock.lock()?;
+        delayed_completion(false)?;
+        delayed_completion(true)
+    }
+
+    fn delayed_completion(drain: bool) -> std::result::Result<(), Box<dyn std::error::Error>> {
+        use nxrt_ep_api::state_region::FeedbackSubmission;
         let mut g = Graph::new();
         g.set_opset_import("", 29);
         let [x, y] =
@@ -224,10 +230,27 @@ mod tests {
         let held = plan.seed(&seed).err();
         drop(plan);
         books.check(bytes);
-        release.send(())?;
-        assert!(worker.join().unwrap());
         assert!(!early, "shared event did not delay completion");
         assert!(held.unwrap().to_string().contains("pinned"));
+        if drain {
+            let completion = Box::new(pending)
+                .try_into_drain()
+                .unwrap_or_else(|_| panic!("ANE cannot move its completion"));
+            let (ready, received) = mpsc::channel();
+            let waiter = std::thread::spawn(move || {
+                ready.send(completion.wait_timeout(Duration::ZERO)).unwrap();
+                completion.discard()
+            });
+            assert!(!received.recv_timeout(Duration::from_secs(2))?);
+            books.check(bytes);
+            release.send(())?;
+            assert!(worker.join().unwrap());
+            waiter.join().unwrap()?;
+            books.check(0);
+            return Ok(());
+        }
+        release.send(())?;
+        assert!(worker.join().unwrap());
         assert!(pending.wait_timeout(Duration::from_secs(5)));
         let state = pending.finish(&mut [])?;
         books.check(bytes / 2);

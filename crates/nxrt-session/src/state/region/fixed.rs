@@ -7,7 +7,7 @@ pub use checkpoint::{FixedBundleBinding, FixedBundleUpload};
 use nxrt_ep_api::{
     EpError, TensorMut, TensorView,
     state_region::{
-        FeedbackCapacity, FeedbackSnapshot, FeedbackStorage, FeedbackSubmission,
+        FeedbackCapacity, FeedbackDrain, FeedbackSnapshot, FeedbackStorage, FeedbackSubmission,
         FixedBundleCompiler, FixedBundleKernel,
     },
 };
@@ -235,6 +235,22 @@ pub struct PendingFixedBundle {
 }
 
 impl PendingFixedBundle {
+    /// Give up the result without waiting. Pass the drain to a caller-owned
+    /// worker, or keep polling it. A thread-affine EP returns the original
+    /// submission. Cancel the write ticket separately before handing off.
+    pub fn try_into_drain(self) -> std::result::Result<FixedBundleDrain, Self> {
+        match self.pending.try_into_drain() {
+            Ok(pending) => Ok(FixedBundleDrain {
+                origin: self.origin,
+                pending,
+            }),
+            Err(pending) => Err(Self {
+                origin: self.origin,
+                pending,
+            }),
+        }
+    }
+
     pub fn wait_timeout(&self, timeout: Duration) -> bool {
         self.pending.wait_timeout(timeout)
     }
@@ -246,6 +262,27 @@ impl PendingFixedBundle {
         Ok(self.origin.version(state))
     }
     pub fn discard(self) -> Result<()> {
+        self.pending
+            .discard()
+            .map_err(|e| self.origin.error("discard", e))
+    }
+}
+
+/// Movable completion only. No output access, successor or write authority.
+/// Drop may block. Keep it off coordinator locks and observe errors with wait.
+#[must_use = "wait for device retirement outside coordinator locks"]
+pub struct FixedBundleDrain {
+    origin: Arc<Origin>,
+    pending: Box<dyn FeedbackDrain + Send>,
+}
+
+impl FixedBundleDrain {
+    /// A timeout leaves all resources with this drain.
+    pub fn wait_timeout(&self, timeout: Duration) -> bool {
+        self.pending.wait_timeout(timeout)
+    }
+
+    pub fn wait(self) -> Result<()> {
         self.pending
             .discard()
             .map_err(|e| self.origin.error("discard", e))

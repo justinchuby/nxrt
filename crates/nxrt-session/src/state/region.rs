@@ -3,8 +3,8 @@
 mod fixed;
 use super::{Result, SessionError, rejected};
 pub use fixed::{
-    FixedBundleBinding, FixedBundleProgram, FixedBundleUpload, FixedBundleVersion,
-    PendingFixedBundle,
+    FixedBundleBinding, FixedBundleDrain, FixedBundleProgram, FixedBundleUpload,
+    FixedBundleVersion, PendingFixedBundle,
 };
 use nxrt_ep_api::{
     ExecutionProvider,
