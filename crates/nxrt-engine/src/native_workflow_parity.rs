@@ -31,14 +31,11 @@ fn authored_package(
     name: &str,
     metadata: &str,
     models: &[(&str, &str)],
-) -> anyhow::Result<PathBuf> {
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../target/test-fixtures/native-workflow-parity")
-        .join(name);
-    fs::create_dir_all(&root)?;
-    fs::write(root.join("inference_metadata.yaml"), metadata)?;
+) -> anyhow::Result<tempfile::TempDir> {
+    let root = tempfile::Builder::new().prefix(name).tempdir()?;
+    fs::write(root.path().join("inference_metadata.yaml"), metadata)?;
     for (file, model) in models {
-        fs::write(root.join(file), model)?;
+        fs::write(root.path().join(file), model)?;
     }
     Ok(root)
 }
@@ -547,7 +544,7 @@ fn single_pass_parity_and_native_used() -> anyhow::Result<()> {
         &[("sampler.onnx.textproto", GREEDY)],
     )?;
     let native = assert_parity(
-        &root,
+        root.path(),
         || {
             let mut generate = GenerateRequest::new(GeneratePrompt::TokenIds(vec![]));
             generate.options.temperature = 0.75;
@@ -607,8 +604,8 @@ fn nested_loop_branch_and_state_parity() -> anyhow::Result<()> {
     };
     // Independent session ids per engine so the session-scoped `world` cell of
     // one backend does not seed the other; each still must reach state == 3.
-    let mut ort = ort_engine(&root)?;
-    let mut native = native_engine(&root)?;
+    let mut ort = ort_engine(root.path())?;
+    let mut native = native_engine(root.path())?;
     let ort_state = ort.run_pipeline(request()?)?["state"].to_vec_i64()?;
     let native_state = native.run_pipeline(request()?)?["state"].to_vec_i64()?;
     assert_eq!(ort_state, vec![3], "ORT nested loop/branch/state");
@@ -1030,7 +1027,7 @@ fn topk_int64_workflow_parity() -> anyhow::Result<()> {
         .into_iter()
         .flat_map(i64::to_le_bytes)
         .collect::<Vec<_>>();
-    for mut engine in [ort_engine(&root)?, native_engine(&root)?] {
+    for mut engine in [ort_engine(root.path())?, native_engine(root.path())?] {
         assert_eq!(
             engine.run_pipeline(topk_request()?)?["indices"].to_raw_bytes()?,
             expected
@@ -1052,7 +1049,7 @@ fn native_unsupported_op_fails_closed() -> anyhow::Result<()> {
         &[("topk.onnx.textproto", &graph)],
     )?;
     let request = topk_request()?;
-    let error = native_engine(&root)
+    let error = native_engine(root.path())
         .and_then(|mut native| native.run_pipeline(request))
         .err()
         .expect("unsupported component must fail closed");

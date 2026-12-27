@@ -1029,13 +1029,10 @@ mod graph_port_contract_tests {
         unknown_input_shape: bool,
         test: impl FnOnce(&Path) -> anyhow::Result<T>,
     ) -> anyhow::Result<T> {
-        let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/producer_shape_tests");
-        std::fs::create_dir_all(&directory)?;
-        let path = directory.join(file_name);
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join(file_name);
         std::fs::write(&path, port_model(unknown_input_shape).encode_to_vec())?;
-        let result = test(&path);
-        std::fs::remove_file(path)?;
-        result
+        test(&path)
     }
 
     fn assert_unknown_shape_error(message: &str, path: &str) {
@@ -1200,13 +1197,11 @@ mod metadata_hint_tests {
                 }],
             }),
         };
-        let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
-        std::fs::create_dir_all(&directory)?;
-        let path = directory.join("metadata_hints_scan.onnx");
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("metadata_hints_scan.onnx");
         std::fs::write(&path, model.encode_to_vec())?;
 
         let hints = load_model_metadata_hints(&path, &nxrt_loader::OnnxLoadLimits::default())?;
-        std::fs::remove_file(path)?;
 
         assert!(hints.warnings.is_empty());
         assert_eq!(hints.model.arena_cpu_mb, Some(512));
@@ -1249,13 +1244,11 @@ mod metadata_hint_tests {
             }),
             ..Default::default()
         };
-        let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
-        std::fs::create_dir_all(&directory)?;
-        let path = directory.join("metadata_hints_subgraph_scan.onnx");
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("metadata_hints_subgraph_scan.onnx");
         std::fs::write(&path, model.encode_to_vec())?;
 
         let hints = load_model_metadata_hints(&path, &nxrt_loader::OnnxLoadLimits::default())?;
-        std::fs::remove_file(path)?;
 
         assert!(hints.warnings.is_empty());
         assert_eq!(hints.model.architecture.as_deref(), Some("nested"));
@@ -1310,13 +1303,11 @@ mod metadata_hint_tests {
             }),
             ..Default::default()
         };
-        let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
-        std::fs::create_dir_all(&directory)?;
-        let path = directory.join("metadata_hints_collision.onnx");
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("metadata_hints_collision.onnx");
         std::fs::write(&path, model.encode_to_vec())?;
 
         let hints = load_model_metadata_hints(&path, &nxrt_loader::OnnxLoadLimits::default())?;
-        std::fs::remove_file(path)?;
 
         assert_eq!(hints.nodes.len(), 2);
         assert_eq!(
@@ -1358,13 +1349,11 @@ mod metadata_hint_tests {
             }),
             ..Default::default()
         };
-        let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
-        std::fs::create_dir_all(&directory)?;
-        let path = directory.join("metadata_hints_warnings.onnx");
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("metadata_hints_warnings.onnx");
         std::fs::write(&path, model.encode_to_vec())?;
 
         let hints = load_model_metadata_hints(&path, &nxrt_loader::OnnxLoadLimits::default())?;
-        std::fs::remove_file(path)?;
 
         assert!(hints.warnings.iter().any(|warning| matches!(
             warning,
@@ -1407,13 +1396,11 @@ mod metadata_hint_tests {
             }),
             ..Default::default()
         };
-        let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
-        std::fs::create_dir_all(&directory)?;
-        let path = directory.join("metadata_hints_anonymous.onnx");
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("metadata_hints_anonymous.onnx");
         std::fs::write(&path, model.encode_to_vec())?;
 
         let hints = load_model_metadata_hints(&path, &nxrt_loader::OnnxLoadLimits::default())?;
-        std::fs::remove_file(path)?;
 
         assert_eq!(hints.nodes.len(), 2);
         let mut layers: Vec<i64> = hints.nodes.values().filter_map(|node| node.layer).collect();

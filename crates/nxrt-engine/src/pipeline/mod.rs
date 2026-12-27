@@ -3183,18 +3183,14 @@ mod speculative_admission_tests {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/unsupported-candidate-tree")
     }
 
-    fn staged_missing_component_fixture(name: &str) -> PathBuf {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target/candidate-tree-admission")
-            .join(name);
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(&root).expect("create candidate-tree fixture");
+    fn staged_missing_component_fixture() -> tempfile::TempDir {
+        let root = tempfile::tempdir().expect("create candidate-tree fixture");
         let source = fs::read_to_string(fixture().join("inference_metadata.yaml"))
             .expect("read candidate-tree fixture");
         let from = "implementation: {kind: binding}";
         assert!(source.contains(from), "fixture no longer contains {from:?}");
         fs::write(
-            root.join("inference_metadata.yaml"),
+            root.path().join("inference_metadata.yaml"),
             source.replace(
                 from,
                 "implementation: {kind: onnx, artifact: must-not-load.onnx}",
@@ -3224,10 +3220,10 @@ mod speculative_admission_tests {
 
     #[test]
     fn workflow_runtime_constructor_fails_before_component_loading() {
-        let fixture = staged_missing_component_fixture("workflow-runtime");
+        let fixture = staged_missing_component_fixture();
         assert_candidate_tree_refusal(
             WorkflowRuntime::from_dir_with_session_options(
-                &fixture,
+                fixture.path(),
                 crate::fixture_engine_config(),
                 LoadOptions::default(),
             ),
@@ -3237,10 +3233,10 @@ mod speculative_admission_tests {
 
     #[test]
     fn workflow_runtime_memory_authority_constructor_fails_before_mutation() {
-        let fixture = staged_missing_component_fixture("workflow-runtime-memory-authority");
+        let fixture = staged_missing_component_fixture();
         assert_candidate_tree_refusal(
             WorkflowRuntime::from_dir_with_session_options_and_memory_authority_provider(
-                &fixture,
+                fixture.path(),
                 crate::fixture_engine_config(),
                 LoadOptions::default(),
                 Arc::new(NeverCalledAuthorityProvider),
