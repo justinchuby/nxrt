@@ -659,8 +659,8 @@ via three controls:
   bare-metal hosts also pin imported `NoCopy` weight slabs via
   `MTLResidencySet`).
 - `NXRT_DRIFT_METAL_PIPELINE_CACHE_DIR` (default
-  `$XDG_CACHE_HOME/nxrt/metal-pipelines` or
-  `~/.cache/nxrt/metal-pipelines`, or `NSCachesDirectory` on iOS; set to
+  `$XDG_CACHE_HOME/onnx-genai/metal-pipelines` or
+  `~/.cache/onnx-genai/metal-pipelines`, or `NSCachesDirectory` on iOS; set to
   `0`, `off`, `none`, or empty to disable): persistent on-disk
   `MTLBinaryArchive` compute-pipeline cache keyed by Metal device, OS build,
   and Metal language version. Stored in a private user-owned `0700` directory
@@ -673,7 +673,12 @@ via three controls:
   are read-only. Each process with misses checkpoints a separate archive
   to avoid reserializing a file-backed Metal object. The per-device cache
   can look up 32 snapshots per OS and language version. When all slots
-  are occupied, new pipelines still run but are not persisted.
+  are occupied, a writer can atomically replace the oldest numbered
+  snapshot it loaded if the file still matches its original identity,
+  size and modification time. Rotation skips the unnumbered archive,
+  which can contain a prepared package, and files replaced by other
+  writers. If no candidate qualifies, compilation continues in memory.
+  The directory-wide byte cap still applies independently.
 
 ## Validation scope
 
