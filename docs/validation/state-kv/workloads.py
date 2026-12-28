@@ -12,6 +12,7 @@ CASES = {
         "archive::tests::repack_preserves_shared_executor_and_verifies_all_source_members",
     ],
     "nxrt-loader-test": [
+        "weights::tests::concurrent_siblings_share_one_digest_scan_per_typed_span",
         "limits::tests::inline_loading_rejects_external_tensors_before_file_resolution",
     ],
     "nxrt-ep-qnn-test": [
@@ -26,6 +27,7 @@ CASES = {
         "selected::tests::stateless::container_predictions_need_no_state_scope_and_do_not_hide_mutable_nodes",
     ],
     "nxrt-session-test": [
+        "epcontext_cache::tests::verified_mapping_digest_cache_handles_sibling_reuse_and_live_replacement_safely",
         "epcontext_cache::tests::stage_includes_sparse_values_and_retained_function_bindings",
         "epcontext_cache::tests::device_cache_validates_registered_hardware_before_creating_an_ep",
         "epcontext_cache::tests::reload_restores_varying_axes_and_requires_the_ordered_feedback_interface",

@@ -302,6 +302,14 @@ runs against the paged cache. Run [scheduler fairness](fair-prefill.md)
 separately. External tool journaling, compaction policy and end-to-end agent
 latency belong to separate application experiments.
 
+The loader test creates eight stores under one package mapping scope
+before requesting a digest. Eight concurrent requests must scan the same
+typed extent once. After seven stores close, the last store reuses that
+digest. Offset, dtype, shape and extent changes take separate entries.
+A fresh mapping must read the bytes again. The session test verifies that
+changing a single interior byte on a replacement mapping changes the
+EPContext key and leaves the original key intact.
+
 The [suffix replay cases](../../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/recovery.rs)
 keep the parent readable while recomputing two slots from an earlier
 checkpoint. Exhaust one slot, reclaim the trial pages, then compare a

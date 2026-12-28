@@ -13,8 +13,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
 
+use nxrt_ep_api::WeightId;
 use nxrt_ep_api::abi::{NativePluginSpec, PluginLibrary, PluginModelCompatibility};
-use nxrt_ep_api::{SharedWeightGroup, WeightId};
 use nxrt_ir::{Attribute, Dim, Graph, WeightRef};
 use nxrt_loader::WeightStore;
 use prost::Message;
@@ -473,7 +473,7 @@ impl EpContextDiskCache {
         }
     }
 
-    /// Path to the on-disk JSON manifest for a [`SharedWeightGroup`].
+    /// Path to the on-disk JSON manifest for a [`nxrt_ep_api::SharedWeightGroup`].
     pub fn group_manifest_path(&self, group_id: &str) -> PathBuf {
         self.root.join(sanitize_group_filename(group_id))
     }
@@ -583,22 +583,6 @@ impl EpContextDiskCache {
             device_type,
         )))
     }
-
-    /// Compute the deterministic model fingerprint using exact verified SHA-256
-    /// content digests cached on `WeightStore` and `shared_group` (keyed by
-    /// immutable process-unique external mapping IDs and live `Arc<TensorData>`
-    /// owners). Never reopens pathnames or substitutes partial-window heuristics,
-    /// eliminating TOCTOU and silent collision risks while skipping redundant
-    /// multi-GB re-hashing across sibling sessions and warm profile builds.
-    pub fn compute_fingerprint_with_group(
-        &self,
-        graph: &Graph,
-        weights: &WeightStore,
-        plugin: &NativePluginSpec,
-        shared_group: Option<&SharedWeightGroup>,
-    ) -> Result<EpContextCacheKey> {
-        compute_model_fingerprint_inner(graph, weights, plugin, shared_group)
-    }
 }
 
 fn hash_str(h: &mut Sha256, s: &str) {
@@ -628,38 +612,12 @@ fn resolve_weight_digest(
     name: &str,
     weight: &WeightRef,
     weights: &WeightStore,
-    shared_group: Option<&SharedWeightGroup>,
 ) -> Result<[u8; 32]> {
     if matches!(weight, WeightRef::Unresolved { .. }) {
         return Err(SessionError::Internal(format!(
             "cannot fingerprint unresolved initializer '{name}'; bind external weights before computing EPContext cache key"
         )));
     }
-    if let (Some(group), WeightRef::External { dims, .. }) = (shared_group, weight)
-        && let Some((mapping_id, offset, length, dtype_onnx)) = weights.external_mapping_key(weight)
-    {
-        if let Some(wid) = group.cached_mapping_digest(mapping_id, offset, length, dtype_onnx, dims)
-        {
-            let digest = *wid.as_bytes();
-            weights.record_verified_external_digest(weight, digest);
-            return Ok(digest);
-        }
-        let digest = weights.content_digest(weight).ok_or_else(|| {
-            SessionError::Internal(format!(
-                "cannot fingerprint unbound external initializer '{name}'; bind external weights before computing EPContext cache key"
-            ))
-        })?;
-        group.record_mapping_digest(
-            mapping_id,
-            offset,
-            length,
-            dtype_onnx,
-            dims.clone(),
-            WeightId::from_digest(digest),
-        );
-        return Ok(digest);
-    }
-
     weights.content_digest(weight).ok_or_else(|| {
         SessionError::Internal(format!(
             "cannot fingerprint unbound external initializer '{name}'; bind external weights before computing EPContext cache key"
@@ -672,7 +630,7 @@ pub fn collect_graph_weight_ids(graph: &Graph, weights: &WeightStore) -> Result<
     let mut ids = BTreeSet::new();
     for (&vid, wref) in graph.initializers() {
         let name = graph.value(vid).name.as_deref().unwrap_or("<unnamed>");
-        let digest = resolve_weight_digest(name, wref, weights, None)?;
+        let digest = resolve_weight_digest(name, wref, weights)?;
         ids.insert(WeightId::from_digest(digest));
     }
     Ok(ids.into_iter().collect())
@@ -1075,11 +1033,7 @@ impl<'g> StageLayout<'g> {
         })
     }
 
-    fn weight_digest(
-        self,
-        weights: &WeightStore,
-        shared_group: Option<&SharedWeightGroup>,
-    ) -> Result<[u8; 32]> {
+    fn weight_digest(self, weights: &WeightStore) -> Result<[u8; 32]> {
         let mut bindings = Sha256::new();
         for body in self.bindings {
             // Bind contents to exact slots. Swapping equal-shape weights
@@ -1089,7 +1043,7 @@ impl<'g> StageLayout<'g> {
                 let name = body.graph.value(id).name.as_deref().unwrap_or("");
                 bindings.update(id.0.to_le_bytes());
                 hash_str(&mut bindings, name);
-                bindings.update(resolve_weight_digest(name, weight, weights, shared_group)?);
+                bindings.update(resolve_weight_digest(name, weight, weights)?);
             }
             bindings.update((body.sparse.len() as u64).to_le_bytes());
             for (&id, tensor) in body.sparse {
@@ -1141,7 +1095,7 @@ pub fn compute_stage_fingerprint_if(
     if !candidate(&graph) {
         return Ok(None);
     }
-    let digest = layout.weight_digest(weights, None)?;
+    let digest = layout.weight_digest(weights)?;
     Ok(Some(StageFingerprint {
         graph,
         weights: format!("nxrt-weights-v1:{}", encode_hex(&digest)),
@@ -1160,21 +1114,12 @@ pub fn compute_model_fingerprint(
     weights: &WeightStore,
     plugin: &NativePluginSpec,
 ) -> Result<EpContextCacheKey> {
-    compute_model_fingerprint_inner(graph, weights, plugin, None)
-}
-
-fn compute_model_fingerprint_inner(
-    graph: &Graph,
-    weights: &WeightStore,
-    plugin: &NativePluginSpec,
-    shared_group: Option<&SharedWeightGroup>,
-) -> Result<EpContextCacheKey> {
     let mut h = Sha256::new();
     h.update(CACHE_SCHEMA_TAG);
 
     let layout = StageLayout::inspect(graph)?;
     h.update(layout.graph);
-    h.update(layout.weight_digest(weights, shared_group)?);
+    h.update(layout.weight_digest(weights)?);
 
     // Target plugin identity & effective options (excluding ep.context_*).
     hash_str(&mut h, plugin.provider_name());
@@ -1862,49 +1807,39 @@ mod tests {
             (g, store)
         };
 
-        let cache = EpContextDiskCache::new(&dir);
         let spec = make_spec(&[]);
-        let group = SharedWeightGroup::new("digest-sharing-group");
-
-        // 1. Cold run computes exact SHA-256 and caches it on both WeightStore
-        //    and SharedWeightGroup keyed by immutable mapping_id.
         let (g1, store1) = build_ext_graph(&ext_path);
-        let k_strict = compute_model_fingerprint(&g1, &store1, &spec).unwrap();
-        let k_group1 = cache
-            .compute_fingerprint_with_group(&g1, &store1, &spec, Some(&group))
-            .unwrap();
-        assert_eq!(k_strict, k_group1);
-        assert_eq!(store1.cached_digest_count(), 1);
-
-        // 2. Sibling store sharing the exact same admitted Arc<MappedFile> reuses
-        //    the verified digest without re-hashing!
         let mut store_sib = WeightStore::new();
         store_sib.seed_shared_external_mappings_from(&store1);
-        let k_sib = cache
-            .compute_fingerprint_with_group(&g1, &store_sib, &spec, Some(&group))
-            .unwrap();
-        assert_eq!(k_sib, k_strict);
+        assert_eq!(store_sib.cached_digest_count(), 0);
+        let first = compute_model_fingerprint(&g1, &store1, &spec).unwrap();
         assert_eq!(store_sib.cached_digest_count(), 1);
-
-        // 3. Even if the pathname on disk is replaced while `store1` is live,
-        //    and a single interior byte outside any head/mid/tail window changes,
-        //    a fresh mapping MUST produce a distinct fingerprint (zero TOCTOU /
-        //    zero anchor collision!).
-        payload[10_001] ^= 0x01;
-        std::fs::write(&ext_path, &payload).unwrap();
-        let (g2, store2) = build_ext_graph(&ext_path);
-        let k_after_interior_edit = cache
-            .compute_fingerprint_with_group(&g2, &store2, &spec, Some(&group))
-            .unwrap();
-        assert_ne!(
-            k_after_interior_edit, k_strict,
-            "interior single-byte edit on new mapping must never collide"
+        assert_eq!(
+            compute_model_fingerprint(&g1, &store_sib, &spec).unwrap(),
+            first
         );
-        // Live original mapping still hashes its own exact admitted bytes.
-        let k_live_orig = cache
-            .compute_fingerprint_with_group(&g1, &store1, &spec, Some(&group))
-            .unwrap();
-        assert_eq!(k_live_orig, k_strict);
+
+        // A single interior byte changes on a fresh mapping. Never mutate
+        // the live mapping's backing inode, even in the test fixture.
+        payload[10_001] ^= 0x01;
+        #[cfg(unix)]
+        let replacement = {
+            std::fs::rename(&ext_path, dir.join("old.bin")).unwrap();
+            ext_path.clone()
+        };
+        #[cfg(not(unix))]
+        let replacement = dir.join("replacement.bin");
+        std::fs::write(&replacement, &payload).unwrap();
+        let (g2, store2) = build_ext_graph(&replacement);
+        assert_eq!(store2.cached_digest_count(), 0);
+        assert_ne!(
+            compute_model_fingerprint(&g2, &store2, &spec).unwrap(),
+            first
+        );
+        assert_eq!(
+            compute_model_fingerprint(&g1, &store1, &spec).unwrap(),
+            first
+        );
         drop((g1, store1, store_sib, g2, store2));
 
         let _ = std::fs::remove_dir_all(&dir);

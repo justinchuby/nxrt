@@ -12,7 +12,7 @@ use std::fs::File;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, RwLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 
 use memmap2::{Mmap, MmapOptions};
 use nxrt_ir::{
@@ -32,7 +32,6 @@ const WEIGHT_STRING_DIGEST_TAG: &[u8] = b"nxrt-weight-str-v1";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct ExternalDigestKey {
-    mapping_id: usize,
     offset: usize,
     length: usize,
     dtype_onnx: i32,
@@ -89,9 +88,6 @@ pub struct WeightStore {
     siblings: Option<Box<PackageMappings>>,
     // A package can grant a narrower scope than raw file loading.
     pub(crate) package_root: Option<PackageRoot>,
-    /// Verified SHA-256 content digests cached per immutable external mmap span
-    /// so warm/sibling sessions skip re-hashing multi-GB weight files.
-    external_digests: RwLock<HashMap<ExternalDigestKey, [u8; 32]>>,
     /// Verified SHA-256 content digests cached per live `Arc<TensorData>` owner
     /// (guarded by `Weak::upgrade` + `Arc::ptr_eq` to prevent ABA reuse).
     inline_digests: RwLock<HashMap<usize, InlineDigestEntry>>,
@@ -137,10 +133,17 @@ impl TensorByteStorage for MappedTensorBytes {
     }
 }
 
+type DigestCell = Arc<OnceLock<[u8; 32]>>;
+
 #[derive(Debug)]
 struct MappedFile {
     id: usize,
     mmap: Mmap,
+    // Each immutable mapping is its own identity domain. Sibling stores
+    // share these cells even when they were bound before the first hash.
+    digests: Mutex<HashMap<ExternalDigestKey, DigestCell>>,
+    #[cfg(test)]
+    digest_scans: AtomicUsize,
     import_backing_len: usize,
     _opened_source: Option<crate::OpenedWeightSource>,
     // Last: unmap the backing before returning its authority/process capacity.
@@ -263,6 +266,9 @@ fn map_file(
     Ok(Arc::new(MappedFile {
         id,
         mmap,
+        digests: Mutex::default(),
+        #[cfg(test)]
+        digest_scans: AtomicUsize::new(0),
         import_backing_len,
         _opened_source: source_owner,
         _lease: mapping_lease,
@@ -475,14 +481,6 @@ impl WeightStore {
                 .entry(alias.clone())
                 .or_insert_with(|| canonical.clone());
         }
-        if let (Ok(src_digests), Ok(mut dst_digests)) = (
-            source.external_digests.read(),
-            self.external_digests.write(),
-        ) {
-            for (key, &digest) in src_digests.iter() {
-                dst_digests.entry(key.clone()).or_insert(digest);
-            }
-        }
     }
 
     /// Compute the canonical content-addressed SHA-256 digest of a weight's
@@ -597,63 +595,28 @@ impl WeightStore {
                 let end = offset.checked_add(*length)?;
                 let slice = mapped.mmap.get(*offset..end)?;
                 let key = ExternalDigestKey {
-                    mapping_id: mapped.id,
                     offset: *offset,
                     length: *length,
                     dtype_onnx: dtype.to_onnx(),
                     dims: dims.clone(),
                 };
-                if let Ok(cache) = self.external_digests.read()
-                    && let Some(&digest) = cache.get(&key)
-                {
-                    return Some(digest);
-                }
-                let digest = Self::compute_content_digest(*dtype, dims, slice);
-                if let Ok(mut cache) = self.external_digests.write() {
-                    cache.insert(key, digest);
-                }
-                Some(digest)
+                // Release the index lock before reading any bytes. Independent
+                // spans can hash concurrently. Equal spans wait for one scan.
+                let cell = mapped
+                    .digests
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .entry(key)
+                    .or_default()
+                    .clone();
+                Some(*cell.get_or_init(|| {
+                    #[cfg(test)]
+                    mapped.digest_scans.fetch_add(1, Ordering::Relaxed);
+                    Self::compute_content_digest(*dtype, dims, slice)
+                }))
             }
             WeightRef::Unresolved { .. } => None,
         }
-    }
-
-    /// Pre-seed a verified content digest for an already-mapped external weight
-    /// span (for example, validated against a persistent disk digest index).
-    /// Returns `true` if `weight` resolved to a live external mapping in this
-    /// store and the digest was recorded.
-    pub fn record_verified_external_digest(&self, weight: &WeightRef, digest: [u8; 32]) -> bool {
-        let WeightRef::External {
-            path,
-            offset,
-            length,
-            dtype,
-            dims,
-        } = weight
-        else {
-            return false;
-        };
-        let Some(mapped) = self.mapped_file(path) else {
-            return false;
-        };
-        let Some(end) = offset.checked_add(*length) else {
-            return false;
-        };
-        if end > mapped.mmap.len() {
-            return false;
-        }
-        let key = ExternalDigestKey {
-            mapping_id: mapped.id,
-            offset: *offset,
-            length: *length,
-            dtype_onnx: dtype.to_onnx(),
-            dims: dims.clone(),
-        };
-        if let Ok(mut cache) = self.external_digests.write() {
-            cache.insert(key, digest);
-            return true;
-        }
-        false
     }
 
     /// Resolve the canonical file path, byte offset, and length of a bound
@@ -682,9 +645,20 @@ impl WeightStore {
         (end <= mapped.mmap.len()).then_some((resolved, *offset, *length))
     }
 
-    /// Number of verified weight digests currently cached in this store.
+    /// Verified digests in this store and on its live shared mappings.
     pub fn cached_digest_count(&self) -> usize {
-        let ext = self.external_digests.read().map_or(0, |m| m.len());
+        let ext: usize = self
+            .mmaps
+            .values()
+            .map(|m| {
+                m.digests
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .values()
+                    .filter(|cell| cell.get().is_some())
+                    .count()
+            })
+            .sum();
         let inline = self.inline_digests.read().map_or(0, |m| m.len());
         ext + inline
     }
@@ -1910,6 +1884,72 @@ mod tests {
         std::fs::remove_file(&first_path).unwrap();
         assert_eq!(active.load(Ordering::SeqCst), 0);
         assert!(weak_policy.upgrade().is_none());
+    }
+
+    #[test]
+    fn concurrent_siblings_share_one_digest_scan_per_typed_span() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("params.bin");
+        let bytes = [1, 2, 3, 4, 5, 6, 7, 8u8];
+        std::fs::write(&path, bytes).unwrap();
+        let mut scope = PackageMappings::default();
+        let mut stores = (0..8)
+            .map(|_| {
+                let mut store = WeightStore::new();
+                scope.build(&mut store, |s| s.map_external(&path)).unwrap();
+                store
+            })
+            .collect::<Vec<_>>();
+        drop(scope);
+        let weight = |offset, length, dtype, dims| WeightRef::External {
+            path: path.clone(),
+            offset,
+            length,
+            dtype,
+            dims,
+        };
+        let first = weight(0, 4, DataType::Uint8, vec![4]);
+        let expected = WeightStore::compute_content_digest(DataType::Uint8, &[4], &bytes[..4]);
+        let start = std::sync::Barrier::new(stores.len());
+        std::thread::scope(|scope| {
+            for store in &stores {
+                scope.spawn(|| {
+                    start.wait();
+                    assert_eq!(store.content_digest(&first), Some(expected));
+                });
+            }
+        });
+        let last = stores.pop().unwrap();
+        let map = last.mapped_file(&path).unwrap();
+        assert_eq!(map.digest_scans.load(Ordering::Relaxed), 1);
+        drop(stores);
+        assert_eq!(last.content_digest(&first), Some(expected));
+        for other in [
+            weight(4, 4, DataType::Uint8, vec![4]),
+            weight(0, 4, DataType::Int8, vec![4]),
+            weight(0, 4, DataType::Uint8, vec![2, 2]),
+            weight(0, 8, DataType::Uint8, vec![8]),
+        ] {
+            assert_ne!(last.content_digest(&other).unwrap(), expected);
+        }
+        assert!(
+            last.content_digest(&weight(6, 4, DataType::Uint8, vec![4]))
+                .is_none()
+        );
+        assert_eq!(last.cached_digest_count(), 5);
+        assert_eq!(map.digest_scans.load(Ordering::Relaxed), 5);
+        let mut fresh = WeightStore::new();
+        fresh.map_external(&path).unwrap();
+        assert_eq!(fresh.cached_digest_count(), 0);
+        assert_eq!(fresh.content_digest(&first), Some(expected));
+        assert_eq!(
+            fresh
+                .mapped_file(&path)
+                .unwrap()
+                .digest_scans
+                .load(Ordering::Relaxed),
+            1
+        );
     }
 
     #[test]

@@ -738,6 +738,18 @@ resource group. Only immutable compiled resources can be reused this way.
 Each session still binds its own feedback and each writer still needs a ticket.
 An artifact grants no access to a live version or authority to publish it.
 
+The immutable external mapping owns the digest of each typed weight
+span. Offset, byte length, dtype and dimensions identify a span within
+that mapping. The first caller computes the full digest. Concurrent
+consumers of the same span wait for that one read. Different spans can
+progress independently. Dropping the last mapping owner frees its digest
+index. A new mapping at the same path starts empty.
+
+The same identity serves package checkpoint binding, stage preparation
+and `nxrt_session::compute_model_fingerprint`. Joining a
+`SharedWeightGroup` controls sharing of runtime resources. Its lifetime
+does not extend the digest cache for a retired mapping.
+
 `SessionResources::ep_context_resolver` applies to each actual tensor stage.
 Keep the host's package index alive until that stage is needed. A native row
 can finish before the first lookup. On a later width decline, lower the

@@ -286,18 +286,12 @@ impl<A: ?Sized, P, R> ArtifactEntry<A, P, R> {
     }
 }
 
-type MappingDigestKey = (usize, usize, usize, i32, Vec<usize>);
-
 #[derive(Default)]
 struct SharedWeightGroupState {
     sessions: BTreeMap<u64, String>,
     weights: HashMap<WeightId, WeightEntry>,
     ep_weights: HashMap<EpWeightKey, EpWeightEntry>,
     ep_contexts: HashMap<EpContextKey, EpContextEntry>,
-    /// Verified content digests cached per immutable process-unique
-    /// `(mapping_id, offset, length, dtype_onnx, dims)` so sibling sessions
-    /// sharing an admitted mmap never re-hash multi-GB weights.
-    mapping_digests: HashMap<MappingDigestKey, WeightId>,
     total_registrations: u64,
     deduplicated_hits: u64,
     deduplicated_bytes_saved: u64,
@@ -768,41 +762,6 @@ impl SharedWeightGroup {
             .ep_weights
             .get(&(namespace.clone(), weight_id))
             .is_some_and(|e| e.artifact.is_some())
-    }
-
-    /// Look up a verified content [`WeightId`] previously cached for an
-    /// immutable process-unique external mapping span
-    /// `(mapping_id, offset, length, dtype_onnx, dims)`.
-    pub fn cached_mapping_digest(
-        &self,
-        mapping_id: usize,
-        offset: usize,
-        length: usize,
-        dtype_onnx: i32,
-        dims: &[usize],
-    ) -> Option<WeightId> {
-        let state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-        state
-            .mapping_digests
-            .get(&(mapping_id, offset, length, dtype_onnx, dims.to_vec()))
-            .copied()
-    }
-
-    /// Record a verified content [`WeightId`] computed from an admitted
-    /// immutable external mapping span so sibling sessions skip re-hashing.
-    pub fn record_mapping_digest(
-        &self,
-        mapping_id: usize,
-        offset: usize,
-        length: usize,
-        dtype_onnx: i32,
-        dims: Vec<usize>,
-        weight_id: WeightId,
-    ) {
-        let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-        state
-            .mapping_digests
-            .insert((mapping_id, offset, length, dtype_onnx, dims), weight_id);
     }
 
     /// Total bytes among `candidate_weights` that are *already* resident in

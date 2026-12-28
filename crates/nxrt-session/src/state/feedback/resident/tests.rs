@@ -872,9 +872,7 @@ fn cold_device_region_publishes_the_accepted_context_and_exact_compatibility() {
     let cache = EpContextDiskCache::new(plugin.spec().library().parent().unwrap());
     let (group, spec) = paired_schema(false);
     let graph = paired_graph();
-    let key = cache
-        .compute_fingerprint_with_group(&graph, &Default::default(), plugin.spec(), Some(&group))
-        .unwrap();
+    let key = crate::compute_model_fingerprint(&graph, &Default::default(), plugin.spec()).unwrap();
     let entry = cache.entry(&key);
     let provider = Arc::new(
         PluginExecutionProvider::new(
@@ -920,14 +918,8 @@ fn cached_feedback_runs_on_matching_hardware_and_rebuilds_on_mismatch() {
         let cache = EpContextDiskCache::new(plugin.spec().library().parent().unwrap());
         let (group, spec) = paired_schema(false);
         let graph = paired_graph();
-        let key = cache
-            .compute_fingerprint_with_group(
-                &graph,
-                &Default::default(),
-                plugin.spec(),
-                Some(&group),
-            )
-            .unwrap();
+        let key =
+            crate::compute_model_fingerprint(&graph, &Default::default(), plugin.spec()).unwrap();
         let entry = cache.entry(&key);
         let cached = paired_wrapper();
         let bytes = nxrt_loader::encode_model(&nxrt_loader::Model::new(&cached)).unwrap();
