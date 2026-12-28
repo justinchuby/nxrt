@@ -917,7 +917,7 @@ pub(crate) fn fixture_decoder_with_registration(
         plugin_interop::PluginDeviceEnumeration, plugin_interop::PluginDeviceFactory,
         plugin_interop::PluginDeviceGeometry,
     };
-    let (directory, library) = tests::fixture_library()?;
+    let (directory, library) = fixture_library()?;
     // SAFETY: the fixture finishes transfer and compute before each stream is released.
     // The growing fixture validates concrete output geometry before writing.
     let trusted = unsafe {
@@ -1097,6 +1097,25 @@ pub(crate) fn write_resident_fixture(
     Ok((model, io))
 }
 
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn fixture_library() -> anyhow::Result<(tempfile::TempDir, std::path::PathBuf)> {
+    let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let directory = tempfile::tempdir()?;
+    let library = directory.path().join("fixture.so");
+    ensure!(
+        std::process::Command::new("cc")
+            .args(["-shared", "-fPIC", "-I"])
+            .arg(crates.join("nxrt-ort-sys/third_party/onnxruntime/include"))
+            .arg(crates.join("nxrt-session/tests/fixtures/plugin_device_profile.c"))
+            .arg("-o")
+            .arg(&library)
+            .status()?
+            .success(),
+        "compile the resident Device plugin fixture with cc"
+    );
+    Ok((directory, library))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1189,25 +1208,6 @@ mod tests {
         graph.replace_input(cast, 0, Some(tokens));
         ensure_hidden_independent_of_indices(&graph, "hidden", "indices")?;
         Ok(())
-    }
-
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    pub(super) fn fixture_library() -> anyhow::Result<(tempfile::TempDir, std::path::PathBuf)> {
-        let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
-        let directory = tempfile::tempdir()?;
-        let library = directory.path().join("fixture.so");
-        ensure!(
-            std::process::Command::new("cc")
-                .args(["-shared", "-fPIC", "-I"])
-                .arg(crates.join("nxrt-ort-sys/third_party/onnxruntime/include"))
-                .arg(crates.join("nxrt-session/tests/fixtures/plugin_device_profile.c"))
-                .arg("-o")
-                .arg(&library)
-                .status()?
-                .success(),
-            "compile the resident Device plugin fixture with cc"
-        );
-        Ok((directory, library))
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]

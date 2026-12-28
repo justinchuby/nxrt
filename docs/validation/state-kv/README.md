@@ -477,6 +477,17 @@ re-export on a hit. Disk cache conflicts, bad warmup and wrapper size
 limits must fail before delivery. Missing output and sink rejection
 must fail preparation.
 
+The [clean-process test](../../../crates/nxrt-engine/src/packaged_context/tests.rs)
+warms a portable graph and adds just the captured ONNX wrapper to a new
+`.nxrtpackage`. Remove the original package and load the result in a child
+process with an independently compiled fixture. The receiver matches the
+live target and checks the wrapper digest supplied by the parent. The plugin
+rejects creation until it has validated the embedded claim, including its
+surrounding spaces. The producer publishes `v = 3, x = 4`. With a different
+seed the receiver must start at epoch zero and publish `v = 7, x = 12`.
+This exercises local process isolation on macOS and Linux. Physical
+cross-host compatibility still needs independent hardware runs.
+
 The [QNN mock](../../../crates/nxrt-ep-qnn/src/mock.rs) binds both a direct
 wrapper and authorized bytes to one group. Check one binary restore, two
 retrieved graphs, no extra graph compilation and independent fork, cancel

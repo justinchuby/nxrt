@@ -709,6 +709,22 @@ fn embedded_feedback_requires_the_exact_target_and_source_before_publication() {
     reject(&bytes, Some("defer"), "validator unavailable");
     reject(&bytes, Some(" "), "nonempty");
     reject(&bytes, Some("bad\0data"), "without NUL");
+    let claimed = |values: &[&str]| {
+        let graph = paired_wrapper();
+        let mut model = nxrt_loader::Model::new(&graph);
+        for value in values {
+            model
+                .metadata
+                .metadata_props
+                .push((crate::epcontext::COMPATIBILITY.into(), (*value).into()));
+        }
+        nxrt_loader::encode_model(&model).unwrap()
+    };
+    reject(&claimed(&["gpu:8"]), None, "unsupported target");
+    reject(&claimed(&[" "]), None, "nonempty");
+    reject(&claimed(&[" gpu:7 ", " gpu:7 "]), None, "duplicate");
+    reject(&claimed(&["gpu:8"]), Some(" gpu:7 "), "conflicts");
+    reject(&claimed(&[" gpu:7 "]), Some("gpu:7"), "conflicts");
     let mut reordered = paired_wrapper();
     reordered.set_outputs(reordered.outputs().iter().copied().rev().collect());
     reject(&encode(&reordered), None, "input/output contract");
@@ -893,6 +909,21 @@ fn capture_stage_round_trips_only_accepted_device_compilation() {
             .builder()
             .model_graph(paired_graph(), Default::default())
     };
+    let mut reserved = paired_graph();
+    reserved.model_metadata_props = Arc::from([nxrt_ir::onnx::StringStringEntryProto {
+        key: crate::epcontext::COMPATIBILITY.into(),
+        value: " gpu:7 ".into(),
+    }]);
+    let error = configured
+        .builder()
+        .model_graph(reserved, Default::default())
+        .build()
+        .err()
+        .unwrap();
+    assert!(
+        error.to_string().contains("reserved EPContext key"),
+        "{error}"
+    );
     let error = build().ep_context_cache_dir(".").build().err().unwrap();
     assert!(error.to_string().contains("disk caching"), "{error}");
     let error = build()

@@ -1080,10 +1080,11 @@ int32_t nxrt_get_semantic_state_api(uint32_t version, const struct SemanticApi *
     return 0;
 }
 
-static bool explicit_context;
+static bool explicit_context, whole_pair_approved;
 static size_t context_creations;
 static OrtStatus *validate_context(OrtEpFactory *factory, const OrtHardwareDevice *const *devices,
                                    size_t count, const char *info, OrtCompiledModelCompatibility *result) {
+    whole_pair_approved = false;
     if (context_creations || count != 1 || devices[0] != advertised ||
         api->HardwareDevice_Type(devices[0]) != OrtHardwareDeviceType_GPU ||
         api->HardwareDevice_VendorId(devices[0]) != 42 ||
@@ -1098,6 +1099,7 @@ static OrtStatus *validate_context(OrtEpFactory *factory, const OrtHardwareDevic
     else
         *result = !strcmp(info, " gpu:7 ") ? OrtCompiledModelCompatibility_EP_SUPPORTED_OPTIMAL
                                            : OrtCompiledModelCompatibility_EP_UNSUPPORTED;
+    whole_pair_approved = restore_whole_pair && *result == OrtCompiledModelCompatibility_EP_SUPPORTED_OPTIMAL;
     return NULL;
 }
 
@@ -1144,6 +1146,8 @@ static OrtStatus *unexpected_default_memory_device(const OrtEp *ep, const OrtMem
 static OrtStatus *create_ep(OrtEpFactory *factory, const OrtHardwareDevice *const *devices,
                             const OrtKeyValuePairs *const *metadata, size_t count,
                             const OrtSessionOptions *options, const OrtLogger *logger, OrtEp **ep) {
+    if (restore_whole_pair && !whole_pair_approved)
+        return api->CreateStatus(ORT_FAIL, "validate the captured plugin claim before CreateEp");
     if (factory->ValidateCompiledModelCompatibilityInfo) ++context_creations;
     int staged = 0;
     CHECK(api->HasSessionConfigEntry(options, "nxrt.internal.staged_device_partitions", &staged));

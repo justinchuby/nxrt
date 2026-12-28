@@ -837,6 +837,8 @@ impl ExecutionProviderOrder {
 /// Authenticate any plugin compatibility claim together with the bytes.
 pub struct EmbeddedEpContext {
     pub wrapper: Vec<u8>,
+    /// Optional independently authenticated claim. Capture also stores this
+    /// claim in the wrapper. Restore enforces both and rejects disagreement.
     pub compatibility: Option<String>,
 }
 
@@ -1452,7 +1454,8 @@ impl SessionBuilder {
     /// The caller must independently match graph, weights, semantics and target
     /// and authenticate the wrapper and any plugin compatibility string together.
     /// This checks the source boundary and provider admission, not equivalence.
-    /// An explicit compatibility string requires a positive plugin verdict.
+    /// A captured or explicit compatibility string requires a positive plugin
+    /// verdict. If both are present they must match byte for byte.
     /// A rejected wrapper returns an error without silently compiling the source.
     pub fn build_with_embedded_ep_context(
         self,
@@ -1986,7 +1989,7 @@ impl SessionBuilder {
                 .primary
                 .as_any()
                 .and_then(|any| any.downcast_ref::<PluginExecutionProvider>());
-            if let Some(info) = compatibility {
+            if let Some(info) = epcontext::required_claim(&compiled, compatibility)? {
                 epcontext_cache::require_compatible_plugin(primary, info)?;
             }
             if let Some(plugin) = primary {

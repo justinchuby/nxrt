@@ -913,8 +913,14 @@ let session = InvocationSession::new(graph, weights, resources, &owners)?;
 ```
 
 The host must authorize the exact bytes together with the full target.
-For plugin compatibility checks return `EpContextApproval::Plugin(claim)`
-after authenticating the claim as well. The primary plugin must accept it.
+Authenticate the full wrapper and its exact target before returning
+`EpContextApproval::Native`. When capture received a plugin compatibility
+string, the wrapper already contains it under
+`ModelProto.metadata_props["pkg.nxrt.ep_context.compatibility.v1"]`.
+Embedded restore requires the primary plugin to accept that exact string
+before creating the execution provider. Host approval cannot skip this check.
+For a separately authenticated claim, return `EpContextApproval::Plugin(claim)`.
+If both claims exist, their bytes must match. Duplicate keys fail restore.
 Return an error to deny execution. A matching interface alone cannot prove
 equivalence. The session rejects external tensor data, external context
 blobs and incompatible ports. Keep direct wrappers, disk caching, file
@@ -1038,7 +1044,7 @@ let resources = resources.capture_ep_context(move |stage, context| {
     let target = onnx_model_package::PreparedTarget {
         graph: stage.graph, weights: stage.weights, profile: profile.clone(),
     };
-    host.stage_privately(target, context.wrapper, context.compatibility)?;
+    host.stage_privately(target, context.wrapper)?;
     Ok(())
 });
 ```
@@ -1052,10 +1058,13 @@ Keep disk caching, file export, parameter overlays and compiled Host covers
 disabled for capture.
 
 Callbacks can run concurrently and a later component can fail. Publish only
-after validating the workload. Bind the target, wrapper and exact optional
-compatibility claim in the host's authenticated distribution record. Restore
-a supplied claim via `EpContextApproval::Plugin`. The callback carries no
-mutable slots, device handles or permission to run on another machine.
+after validating the workload. Store the original wrapper bytes as the
+prepared member. Sign or otherwise authenticate them with the full target.
+The optional `context.compatibility` mirrors the embedded value for inspection.
+No sidecar is needed. The source must leave the reserved compatibility key
+unused. A disk cache entry with an external blob or compatibility sidecar
+has a different contract. The callback carries no mutable slots, device
+handles or permission to run on another machine.
 
 When a host chooses to distribute a warmed artifact, keep the source graph
 available for other targets. Give the host's export a variant-relative
