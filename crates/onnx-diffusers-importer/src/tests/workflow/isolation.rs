@@ -98,6 +98,7 @@ fn check_isolation(pipeline: Pipeline, noise: NoiseInput) -> Result<()> {
             .path()
             .join(format!("keyed-{}", format.extension()))
     };
+    let standalone = exported.path().join("text-only");
     {
         let (root, mut options) = if flow {
             (flow_text_snapshot()?, flow_options())
@@ -106,8 +107,23 @@ fn check_isolation(pipeline: Pipeline, noise: NoiseInput) -> Result<()> {
             write_clip_tokenizers(root.path())?;
             (root, media_options(NoiseInput::Supplied, 1, 2))
         };
-        options.noise = noise;
         options.max_output_pixels = 192;
+        if edit {
+            let text = import_diffusers(
+                root.path(),
+                Arc::new(Admission),
+                TokenPipelineOptions {
+                    noise: NoiseInput::Supplied,
+                    ..options
+                },
+            )?;
+            WorkflowPackage::from_assembly(&text)?.write(
+                &standalone,
+                ModelFormat::Binary,
+                WeightExport::External,
+            )?;
+        }
+        options.noise = noise;
         let model = import_diffusers(root.path(), Arc::new(Admission), options)?;
         for format in formats {
             let mut observed = WorkflowPackage::from_assembly(&model)?;
@@ -135,7 +151,7 @@ fn check_isolation(pipeline: Pipeline, noise: NoiseInput) -> Result<()> {
             [1, 3, 6, 10]
         }
     };
-    let request = |case: Case| -> Result<_> {
+    let request_for = |case: Case, edit: bool| -> Result<_> {
         let alternate = matches!(case, Resized);
         let seed = if alternate { 17u64 } else { 42u64 };
         let prompt = if matches!(case, OtherPrompt | Resized) {
@@ -184,6 +200,7 @@ fn check_isolation(pipeline: Pipeline, noise: NoiseInput) -> Result<()> {
             req.with_negative_prompt("b")
         })
     };
+    let request = |case| request_for(case, edit);
     let render = |engine: &mut Engine, case| -> Result<_> {
         let outputs = engine.run_pipeline_outputs(request(case)?)?;
         let image = outputs.aggregate("image").unwrap();
@@ -192,7 +209,31 @@ fn check_isolation(pipeline: Pipeline, noise: NoiseInput) -> Result<()> {
     };
     let mut baseline = None;
     for format in formats {
-        let mut primary = open_engine(&exported.path().join(format.extension()))?;
+        let bundle = exported.path().join(format.extension());
+        let mut primary = open_engine(&bundle)?;
+        if edit {
+            let mut reference = open_engine(&standalone)?;
+            let mut bound = open_engine(&keyed(format))?;
+            for text in [&mut primary, &mut bound] {
+                let edited = render(text, Default)?;
+                for case in [Default, Resized, Default] {
+                    let actual = text.run_named_pipeline_outputs(
+                        Some("text2image"),
+                        request_for(case, false)?,
+                    )?;
+                    if matches!(case, Resized) {
+                        assert_eq!(render(text, Default)?, edited);
+                    }
+                    let expected = reference.run_pipeline_outputs(request_for(case, false)?)?;
+                    let image = actual.aggregate("image").unwrap();
+                    assert_eq!(image.shape(), dimensions(case));
+                    assert_eq!(
+                        image.to_vec_f32()?,
+                        expected.aggregate("image").unwrap().to_vec_f32()?
+                    );
+                }
+            }
+        }
         if baseline.is_none() {
             let mut cases = std::collections::BTreeMap::new();
             for case in [Default, OtherPrompt, Resized, OtherSource, FullStrength] {

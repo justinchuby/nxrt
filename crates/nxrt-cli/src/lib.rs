@@ -352,7 +352,7 @@ struct GenerateArgs {
     /// Model directory, config file, GGUF source or .nxpkg/.nxrtpackage workflow.
     model: PathBuf,
 
-    /// Exact managed workflow key under pipeline.additional_workflows. Defaults to the root.
+    /// Exact workflow key under pipeline.additional_workflows. Defaults to the root.
     #[arg(long, value_name = "NAME")]
     workflow: Option<String>,
 
@@ -756,6 +756,19 @@ mod tests {
     #[test]
     fn explicit_workflow_keys_never_fall_back_to_ordinary_model_discovery() {
         let key = "audio.render";
+        let media = Cli::try_parse_from([
+            "nxrt",
+            "generate",
+            "package",
+            "--workflow",
+            key,
+            "--output",
+            "sample.wav",
+        ])
+        .unwrap();
+        assert!(
+            matches!(media.command, Commands::Generate(args) if args.workflow.as_deref() == Some(key))
+        );
         let show = Cli::try_parse_from(["nxrt", "show", "model.nxpkg", "--workflow", key]).unwrap();
         let generate = Cli::try_parse_from([
             "nxrt",

@@ -55,7 +55,7 @@ pub struct ImportArgs {
 #[derive(Debug, clap::Args, Default, PartialEq)]
 #[command(next_help_heading = "Diffusers pipeline")]
 struct DiffusionArgs {
-    /// Export an RGB editing workflow with this default denoising strength in (0, 1].
+    /// Export RGB editing with default strength in (0, 1] and a text2image workflow.
     #[arg(long, conflicts_with_all=["motion_dir","max_audio_samples"])]
     edit_strength: Option<f64>,
     /// Raise the audio sample limit per channel, including the denoiser alignment.

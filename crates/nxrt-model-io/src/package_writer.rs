@@ -193,8 +193,12 @@ impl<'a> WorkflowPackage<'a> {
             names.len() == self.graphs.len(),
             "provide exactly the ONNX graphs declared by the workflow"
         );
-        for workflow in pipeline.additional_workflows.values_mut() {
-            workflow.components = pipeline.workflow.components.clone();
+        // Named workflows borrow the root registry on selection. Serializing
+        // a second registry makes the package invalid on reload.
+        for name in pipeline.additional_workflows.keys() {
+            pipeline
+                .selected_workflow(Some(name))
+                .map_err(anyhow::Error::msg)?;
         }
         let primary = names
             .get(self.primary)
