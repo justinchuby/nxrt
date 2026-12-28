@@ -845,8 +845,11 @@ pub(super) fn borrowed_plan(
     })
     .map_err(error)?;
     // The ABI still supplies every original boundary slot.
-    for (slot, _) in plan.inputs.values_mut() {
+    for (slot, transform) in plan.inputs.values_mut() {
         *slot = slots[*slot];
+        if let Some(Transform::Fourier(f)) = transform {
+            f.subtract = f.subtract.map(|rhs| slots[rhs]);
+        }
     }
     Ok(plan)
 }
