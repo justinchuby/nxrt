@@ -688,6 +688,18 @@ retained two targets with one 68,288-byte member. The ZIP went from
 This verifies selection across builds on one machine. Repeat on separate
 hosts before claiming cross-machine compatibility.
 
+The probe now derives both stage identities from the loaded portable
+graph and its weights. Regenerate packages from earlier probe revisions.
+On the same M5 Ultra with Drift plugin SHA-256
+`5fa61a8b4d16c7f29589c536893ffbc32c9108bfd16b7308e1320fc8419d3b10`
+and the bridge above, separate export and import runs each verified
+four replay hits and zero misses. The incompatible control rebuilt all
+four pipelines. The [assembly test](../../../crates/nxrt-engine/tests/mobius_assembly_package.rs)
+also moves external SafeTensors weights from a directory into a ZIP.
+A one-byte bias change must miss without opening the omitted plan.
+The [lazy projection test](../../../crates/nxrt-engine/tests/state_kv_pages/invoke/provenance.rs)
+checks matching identities and retry after denied approval on both media.
+
 #### Embedded Metal state kernels
 
 The [MLX build](../../../crates/nxrt-ep-mlx/build_metal.rs) embeds

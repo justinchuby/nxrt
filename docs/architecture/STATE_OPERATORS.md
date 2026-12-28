@@ -538,7 +538,10 @@ An artifact grants no access to a live version or authority to publish it.
 Keep the host's package index alive until that stage is needed. A native row
 can finish before the first lookup. On a later width decline, lower the
 admitted source, match the effective tensor graph and weights, then restore
-or plan that stage. Install it only after all signature and state checks.
+or plan that stage. Call `nxrt_session::compute_stage_fingerprint` inside
+the resolver and at warmup. Bind both results to the same host-defined
+state semantics, capacity and execution profile. Install the stage only
+after all signature and state checks.
 Failure leaves the row path and its original graph available for retry.
 
 ONNX serializes repeated anonymous dimensions as independent unknowns.
