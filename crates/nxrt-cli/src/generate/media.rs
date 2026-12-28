@@ -15,7 +15,7 @@ use std::{
 
 #[derive(Debug, clap::Args, Default)]
 pub(crate) struct MediaArgs {
-    /// Write one PNG, a directory of ordered PNGs for a batch or video, or a PCM16 WAV.
+    /// Write one PNG, ordered PNGs, a video (.mp4 with --fps), or a PCM16 WAV.
     #[arg(long, value_name="PATH", conflicts_with_all=["stream","images","videos","audio","max_new_tokens","max_context","temperature","top_p","top_k","greedy","no_greedy","stop","raw"])]
     pub(super) output: Option<PathBuf>,
     /// RGB edit input. Repeat for a batch of equal-sized images.
@@ -56,6 +56,9 @@ pub(crate) struct MediaArgs {
     /// Number of ordered frames for a video workflow.
     #[arg(long, requires="output", conflicts_with="batch", value_parser=clap::value_parser!(i64).range(1..))]
     frames: Option<i64>,
+    /// Playback frames per second for MP4 output only. Does not change sampling.
+    #[arg(long, requires = "output")]
+    fps: Option<f32>,
     /// Number of images to generate together.
     #[arg(long, requires="output", value_parser=clap::value_parser!(i64).range(1..))]
     batch: Option<i64>,
@@ -335,6 +338,7 @@ pub(super) fn render(
         video || options.frames.is_none(),
         "--frames requires video output"
     );
+    let fps = playback_rate(path, video, options.fps)?;
     let mut request = options.bind(spec, &port.contract.shape, prompt)?;
     if let Some(n) = options.samples(port.media.as_ref().and_then(|m| m.sample_rate_hz))? {
         ensure!(
@@ -352,13 +356,53 @@ pub(super) fn render(
         let image = outputs
             .aggregate(&name)
             .context("workflow returned no materialized pixels")?;
-        write_images(path, image, range, video)?;
+        if let Some(rate) = fps {
+            write_video(path, image, range, rate)?;
+        } else {
+            write_images(path, image, range, video)?;
+        }
     } else {
         let wav =
             engine.encode_audio_output(&outputs, &name, nxrt_engine::AudioOutputFormat::Wav)?;
         std::fs::File::create_new(path)?.write_all(&wav.bytes)?;
     }
     profiling.emit(&mut profile)?;
+    Ok(())
+}
+
+fn playback_rate(path: &Path, video: bool, fps: Option<f32>) -> Result<Option<f32>> {
+    if path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("mp4"))
+    {
+        ensure!(video, "MP4 requires a video workflow output");
+        let rate = fps.context("specify --fps for MP4 playback")?;
+        ensure!(
+            (0.1..=240.).contains(&rate),
+            "--fps must be between 0.1 and 240"
+        );
+        Ok(Some(rate))
+    } else {
+        ensure!(fps.is_none(), "--fps requires an .mp4 output path");
+        Ok(None)
+    }
+}
+
+fn write_video(
+    path: &Path,
+    image: &Value,
+    range: nxrt_metadata::PixelValueRange,
+    fps: f32,
+) -> Result<()> {
+    use nxrt_preprocess::video::{extract_rgb_frames, mux_mp4};
+    let shape = image.shape();
+    ensure!(
+        matches!(shape, [_, 3, _, _] | [1, _, _, _, _]),
+        "expected one video clip, got {shape:?}"
+    );
+    let frames = extract_rgb_frames(image.as_slice_f32()?, shape, range)?;
+    let bytes = mux_mp4(&frames, fps, None)?;
+    std::fs::File::create_new(path)?.write_all(&bytes)?;
     Ok(())
 }
 
@@ -489,7 +533,29 @@ mod tests {
     }
 
     #[test]
-    fn video_always_writes_an_ordered_frame_directory() -> Result<()> {
+    fn mp4_requires_video_and_explicit_playback_rate() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("clip.MP4");
+        for rate in [None, Some(f32::NAN), Some(0.), Some(241.)] {
+            assert!(playback_rate(&path, true, rate).is_err());
+        }
+        assert!(playback_rate(&path, false, Some(12.)).is_err());
+        assert!(playback_rate(root.path(), true, Some(12.)).is_err());
+        let rate = playback_rate(&path, true, Some(12.5))?.unwrap();
+        let pixels = Value::from_slice_f32(&[0.; 24], &[2, 3, 2, 2])?;
+        let range = nxrt_metadata::PixelValueRange::ZeroToOne;
+        write_video(&path, &pixels, range, rate)?;
+        let bytes = std::fs::read(&path)?;
+        assert_eq!(&bytes[4..8], b"ftyp");
+        let mdhd = bytes.windows(4).position(|w| w == b"mdhd").unwrap();
+        assert_eq!(&bytes[mdhd + 16..mdhd + 20], &12500u32.to_be_bytes());
+        assert_eq!(&bytes[mdhd + 20..mdhd + 24], &2000u32.to_be_bytes());
+        assert!(write_video(&path, &pixels, range, rate).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn video_defaults_to_an_ordered_frame_directory() -> Result<()> {
         let root = tempfile::tempdir()?;
         let path = root.path().join("frames");
         let pixels = Value::from_slice_f32(&[0., 1., 0.], &[1, 3, 1, 1])?;

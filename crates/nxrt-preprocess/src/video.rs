@@ -350,6 +350,21 @@ pub fn mux_mp4(
         fps.is_finite() && (0.1..=240.0).contains(&fps),
         "MP4 frame rate {fps} is outside supported range [0.1, 240.0] fps"
     );
+    ensure!(
+        sequence.width > 0
+            && sequence.height > 0
+            && sequence.width.is_multiple_of(2)
+            && sequence.height.is_multiple_of(2),
+        "H.264 4:2:0 requires positive even dimensions"
+    );
+    let frame_bytes = rgb_frame_bytes(sequence.width, sequence.height)?;
+    ensure!(
+        sequence
+            .frames
+            .iter()
+            .all(|frame| frame.len() == frame_bytes),
+        "inconsistent RGB frame size"
+    );
     // Exact rational timescale: (fps * 1000) ticks/sec with 1000 ticks/frame preserves
     // fractional frame rates such as 12.5 or 23.976 fps without integer rounding drift.
     let video_timescale: u32 = ((f64::from(fps) * 1000.0).round() as u32).max(100);
@@ -365,14 +380,19 @@ pub fn mux_mp4(
     let pps = encode_pps();
     let avcc = build_avcc(&sps, &pps);
 
-    // Encode each frame as an AVCC length-prefixed IDR NAL unit using H.264 I_PCM macroblocks.
-    let mut video_samples: Vec<Vec<u8>> = Vec::with_capacity(sequence.frames.len());
+    // Append each length-prefixed IDR directly to the final file. Only the
+    // sample lengths and one encoded frame need to live beside the output.
+    let mut out = build_ftyp();
+    let header = out.len();
+    out.extend_from_slice(b"\0\0\0\0mdat");
+    let video_data_start = u32::try_from(out.len())?;
+    let mut video_sample_sizes = Vec::with_capacity(sequence.frames.len());
     for (idx, frame_rgb) in sequence.frames.iter().enumerate() {
-        let idr_nal = encode_idr_ipcm_frame(frame_rgb, sequence.width, sequence.height, idx as u32);
-        let mut avcc_sample = Vec::with_capacity(4 + idr_nal.len());
-        avcc_sample.extend_from_slice(&(idr_nal.len() as u32).to_be_bytes());
-        avcc_sample.extend_from_slice(&idr_nal);
-        video_samples.push(avcc_sample);
+        let nal = encode_idr_ipcm_frame(frame_rgb, sequence.width, sequence.height, idx as u32);
+        let len = u32::try_from(nal.len())?;
+        video_sample_sizes.push(len.checked_add(4).context("MP4 sample exceeds 4 GiB")?);
+        out.extend_from_slice(&len.to_be_bytes());
+        out.extend_from_slice(&nal);
     }
 
     // Prepare optional audio PCM payload (big-endian signed 16-bit for ISO-BMFF `twos`).
@@ -397,28 +417,12 @@ pub fn mux_mp4(
         _ => None,
     };
 
-    // Layout: [ftyp][mdat][moov] — putting mdat before moov lets us know exact chunk offsets immediately!
-    let ftyp = build_ftyp();
-    let mdat_header_offset = ftyp.len() as u32;
-    let video_data_start = mdat_header_offset + 8;
-
-    let video_total_bytes: usize = video_samples.iter().map(Vec::len).sum();
-    let audio_data_start = video_data_start + video_total_bytes as u32;
-    let audio_total_bytes = audio_bytes.as_ref().map_or(0, |(b, _, _, _)| b.len());
-
-    let mut mdat = Vec::with_capacity(8 + video_total_bytes + audio_total_bytes);
-    let mdat_size = u32::try_from(8 + video_total_bytes + audio_total_bytes)
-        .context("MP4 mdat exceeds 4 GiB 32-bit box size")?;
-    mdat.extend_from_slice(&mdat_size.to_be_bytes());
-    mdat.extend_from_slice(b"mdat");
-    for sample in &video_samples {
-        mdat.extend_from_slice(sample);
-    }
+    let audio_data_start = u32::try_from(out.len()).context("MP4 chunk offset exceeds 4 GiB")?;
     if let Some((ref bytes, _, _, _)) = audio_bytes {
-        mdat.extend_from_slice(bytes);
+        out.extend_from_slice(bytes);
     }
-
-    let video_sample_sizes: Vec<u32> = video_samples.iter().map(|s| s.len() as u32).collect();
+    let mdat_size = u32::try_from(out.len() - header).context("MP4 mdat exceeds 4 GiB")?;
+    out[header..header + 4].copy_from_slice(&mdat_size.to_be_bytes());
     let video_trak = build_video_trak(
         1,
         sequence.width,
@@ -455,9 +459,6 @@ pub fn mux_mp4(
     }
     let moov = mp4_box(b"moov", &moov_body);
 
-    let mut out = Vec::with_capacity(ftyp.len() + mdat.len() + moov.len());
-    out.extend_from_slice(&ftyp);
-    out.extend_from_slice(&mdat);
     out.extend_from_slice(&moov);
     Ok(out)
 }
@@ -630,27 +631,25 @@ fn rgb_to_yuv_planes(rgb: &[u8], width: u32, height: u32) -> (Vec<u8>, Vec<u8>, 
         (rgb[base] as f32, rgb[base + 1] as f32, rgb[base + 2] as f32)
     };
 
-    for y in 0..ch {
-        for x in 0..cw {
-            let (r, g, b) = sample_rgb(x, y);
-            let yv = (0.299 * r + 0.587 * g + 0.114 * b)
-                .round()
-                .clamp(0.0, 255.0) as u8;
-            y_plane[y * cw + x] = yv;
-        }
-    }
-    let uv_w = cw / 2;
-    for y in 0..(ch / 2) {
-        for x in 0..uv_w {
-            let (r, g, b) = sample_rgb(x * 2, y * 2);
-            let cb = (128.0 - 0.168736 * r - 0.331264 * g + 0.5 * b)
-                .round()
-                .clamp(0.0, 255.0) as u8;
-            let cr = (128.0 + 0.5 * r - 0.418688 * g - 0.081312 * b)
-                .round()
-                .clamp(0.0, 255.0) as u8;
-            cb_plane[y * uv_w + x] = cb;
-            cr_plane[y * uv_w + x] = cr;
+    // Without a full-range flag in the SPS, players decode studio-range
+    // YUV. Average the entire 2x2 footprint for each 4:2:0 chroma pair.
+    for y in (0..ch).step_by(2) {
+        for x in (0..cw).step_by(2) {
+            let mut sum = [0.; 3];
+            for dy in 0..2 {
+                for dx in 0..2 {
+                    let (r, g, b) = sample_rgb(x + dx, y + dy);
+                    let luma = 0.299 * r + 0.587 * g + 0.114 * b;
+                    y_plane[(y + dy) * cw + x + dx] = (16. + luma * (219. / 255.)).round() as u8;
+                    sum[0] += r;
+                    sum[1] += g;
+                    sum[2] += b;
+                }
+            }
+            let [r, g, b] = sum.map(|v| v * (224. / (4. * 255.)));
+            let uv = (y / 2) * (cw / 2) + x / 2;
+            cb_plane[uv] = (128. - 0.168736 * r - 0.331264 * g + 0.5 * b).round() as u8;
+            cr_plane[uv] = (128. + 0.5 * r - 0.418688 * g - 0.081312 * b).round() as u8;
         }
     }
     (y_plane, cb_plane, cr_plane, mb_w, mb_h)
@@ -1054,6 +1053,44 @@ mod tests {
         assert!(mp4.windows(4).any(|w| w == b"avc1"));
         assert!(mp4.windows(4).any(|w| w == b"avcC"));
         assert!(mp4.windows(4).any(|w| w == b"twos"));
+        let word = |at: usize| u32::from_be_bytes(mp4[at..at + 4].try_into().unwrap()) as usize;
+        let header = word(0);
+        let end = header + word(header);
+        assert_eq!(&mp4[end + 4..end + 8], b"moov");
+        let mut offset = header + 8;
+        let mut chunks = mp4
+            .windows(4)
+            .enumerate()
+            .filter(|(_, w)| *w == b"stco")
+            .map(|(i, _)| word(i + 12));
+        assert_eq!(chunks.next(), Some(offset));
+        for _ in &seq.frames {
+            assert_eq!(mp4[offset + 4] & 31, 5); // IDR
+            offset += 4 + word(offset);
+        }
+        assert_eq!(chunks.next(), Some(offset));
+        assert_eq!(end - offset, pcm.len() * 2);
+        assert_eq!(&mp4[offset..offset + 2], &pcm[0].to_be_bytes());
+    }
+
+    #[test]
+    fn h264_uses_studio_luma_and_averages_chroma() {
+        let rgb = [0, 0, 0, 255, 255, 255, 255, 0, 0, 255, 0, 0];
+        let (y, cb, cr, ..) = rgb_to_yuv_planes(&rgb, 2, 2);
+        assert_eq!(&y[..2], &[16, 235]);
+        assert_eq!((cb[0], cr[0]), (109, 184));
+    }
+
+    #[test]
+    fn mux_rejects_incomplete_or_uncroppable_frames() {
+        let mut seq = RgbFrameSequence {
+            width: 2,
+            height: 2,
+            frames: vec![vec![0; 6]],
+        };
+        assert!(mux_mp4(&seq, 8., None).is_err());
+        seq.width = 1;
+        assert!(mux_mp4(&seq, 8., None).is_err());
     }
 
     #[test]
