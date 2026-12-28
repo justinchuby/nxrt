@@ -310,6 +310,21 @@ uncertain, quarantine keeps both endpoints and the transfer object alive.
 The stream identifies resources here. Copies remain synchronous and
 outside replay.
 
+**Who pays for Host staging?** The compiled program supplies a CPU
+provider. Its ordinary Host allocator funds private transfer storage,
+including replay seeds, borrowed uploads, fixed refills and readbacks.
+A governed allocator charges the full capacity until physical release.
+A standalone allocator provides no process quota. Explicit output
+destinations keep their own allocator. A caller asking for a `Vec<u8>`
+snapshot also owns the final vector outside the staging budget.
+
+A stream retains one reusable Host allocation across calls. To return
+idle capacity under pressure, call `PluginDeviceStream::trim_host_staging()`.
+It reports the released payload capacity, or zero while the workspace is
+in use or empty. Growing the workspace retires its old backing before
+requesting more. A failed transfer with ambiguous completion retains its
+allocation in quarantine. Trimming cannot release those bytes.
+
 Enqueue does not allocate Device backing, stage tensors, or flush the stream
 in the Native bridge; the caller explicitly finishes the submission before
 using any output. An undersized workspace fails rather than falling back to

@@ -1950,7 +1950,10 @@ impl PreparedDeviceReplay {
                 if seed {
                     seeds.push((
                         index,
-                        spec.value(HostOrtValueStorage::Staging(HostStaging::new(spec)?))?,
+                        spec.value(HostOrtValueStorage::Staging(HostStaging::new(
+                            &shared.host_provider,
+                            spec,
+                        )?))?,
                     ));
                 }
                 (&owner.banks[source].outputs[output], seed)
@@ -1965,7 +1968,8 @@ impl PreparedDeviceReplay {
                 let upload = &mut owner.uploads[index];
                 if let Some(bytes) = inputs[index].filter(|bytes| !bytes.is_empty()) {
                     let idle = upload.take().map(HostStaging::reclaim);
-                    let staged = upload.insert(staged_value(spec, bytes, idle)?);
+                    let staged =
+                        upload.insert(staged_value(&shared.host_provider, spec, bytes, idle)?);
                     if let Some(seal) = index_seals
                         .iter()
                         .flatten()
@@ -2026,7 +2030,12 @@ impl PreparedDeviceReplay {
         let mut readbacks = self
             .host_slots
             .iter()
-            .map(|&index| Ok((index, target.prepare_readback(&partition.outputs[index])?)))
+            .map(|&index| {
+                Ok((
+                    index,
+                    target.prepare_readback(&partition.outputs[index], &shared.host_provider)?,
+                ))
+            })
             .collect::<Result<Vec<_>>>()?;
         let reservation =
             bound::DispatchReservation::acquire(boundary, DeviceTransaction::PendingDispatch)?;
@@ -2714,7 +2723,9 @@ mod tests {
             ([2, -1], false),
         ] {
             let mut caller: Vec<_> = positions.into_iter().flat_map(i64::to_ne_bytes).collect();
-            let SubmissionInput::Staged(Some(owned)) = stage_input(spec, &caller).unwrap() else {
+            let SubmissionInput::Staged(Some(owned)) =
+                stage_input(&staging_provider(), spec, &caller).unwrap()
+            else {
                 panic!("expected owned position staging");
             };
             caller.fill(0);
@@ -2870,7 +2881,7 @@ mod tests {
         let input = &layout.capacity.inputs[1];
         for raw in [0_i64, -1, 1, -2, i64::MIN] {
             let SubmissionInput::Staged(Some(staged)) =
-                stage_input(input, &raw.to_ne_bytes()).unwrap()
+                stage_input(&staging_provider(), input, &raw.to_ne_bytes()).unwrap()
             else {
                 panic!("expected owned Host bytes");
             };

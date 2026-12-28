@@ -3001,6 +3001,20 @@ Installation still requires the representation observed by `plan_handoff`.
   writers to keep subsequent steps on B. Old pins, forks and any fixed cycles
   stay bound to their original buffers. Prepare fresh bindings on B.
 
+**What if two moves fit separately but overlap?** A transfer limit
+bounds one plan. Use a common governed Host allocator for sessions
+sharing a budget. The destination program funds each staged state input
+before reading the source, including the unwritten suffix during growth.
+A paused cursor holds its charge. Dropping the cursor releases completed
+copies. An ambiguous read or upload keeps the corresponding allocation
+charged until completion can be proven. Direct shared bindings and
+retained Host uploads need no additional staging.
+
+When pressure comes from an idle readback or refill workspace, call
+`plan.stream().trim_host_staging()?` on the owning feedback session,
+then reserve the still-current head and replan. This releases neither
+a pinned checkpoint nor any in-flight or quarantined allocation.
+
 **When is Device memory committed?** Starting from a seed, synchronous
 handoff, repair, growth and publication with a standby reserve all new
 Device inputs before the first state transfer. An allocator refusal releases

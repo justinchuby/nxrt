@@ -69,6 +69,8 @@ CASES = {
         "state::feedback::resident::tests::growth::failed_checkpoint_capture_identifies_the_unreadable_slot",
         "state::feedback::resident::tests::growth::checkpoint_reads_directly_into_governed_host_storage",
         "state::feedback::resident::tests::growth::staged_checkpoint_rechecks_device_health_before_commit",
+        "state::feedback::resident::tests::growth::paused_growth_consumes_the_shared_host_budget_until_release",
+        "state::feedback::resident::tests::growth::quarantine_only_the_runtime_that_lost_a_transfer_or_first_fence",
         "state::feedback::resident::tests::growth::prefetch_budgets_the_full_destination_and_reclaims_cancelled_slots",
         "state::feedback::resident::tests::growth::upload_releases_the_pin_only_after_proven_completion",
         "state::feedback::resident::tests::growth::moves::first_forward_moves_the_writer_in_both_directions",

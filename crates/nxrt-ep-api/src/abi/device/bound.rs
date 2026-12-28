@@ -540,7 +540,7 @@ impl PluginDeviceStream {
         Ok(Some(Self {
             stream,
             allocator,
-            transfers: Rc::default(),
+            transfers: Rc::new(SyncTransfers::new(&shared.host_provider)),
         }))
     }
 
@@ -900,7 +900,11 @@ impl PluginDeviceStream {
             .allocator
             .allocate(&spec, boundary.info, &mut HashSet::new())?;
         let mut device = spec.value(HostOrtValueStorage::Device(backing))?;
-        let host = source.readback_staging(&tensor.0, StagedReadback)?;
+        // The importing stream pays for the bridge, even if the source
+        // session uses an independent or ungoverned Host allocator.
+        let host = source.readback_region(&tensor.0, None, |spec| {
+            StagedReadback.prepare_readback(spec, &self.transfers.host)
+        })?;
         if let Err(error) = transfer.copy(0, action, &host, &mut device) {
             return Err(reservation.quarantine((host, device, transfer), error));
         }
@@ -917,6 +921,19 @@ impl PluginDeviceStream {
     // Keep one-off owned snapshots out of the stream's reusable workspace.
     fn snapshot(&self, value: &HostOrtValue) -> Result<Vec<u8>> {
         Ok(StagedReadback.finish(self.readback_staging(value, StagedReadback)?))
+    }
+
+    /// Return the cached Host transfer workspace to its issuing provider.
+    /// Reports its payload capacity, or zero if no idle workspace was held.
+    /// Active and quarantined transfers keep their backing. The next read
+    /// or refill can allocate again against the same Host budget.
+    pub fn trim_host_staging(&self) -> Result<usize> {
+        let Some(idle) = self.transfers.staging.take() else {
+            return Ok(0);
+        };
+        let bytes = idle.capacity();
+        idle.owner.release()?;
+        Ok(bytes)
     }
 
     /// Borrow the completed Host range for the duration of `consume`.
@@ -981,7 +998,9 @@ impl PluginDeviceStream {
         value: &HostOrtValue,
         target: impl ReadbackTarget,
     ) -> Result<HostOrtValue> {
-        self.readback_region(value, None, |spec| target.prepare_readback(spec))
+        self.readback_region(value, None, |spec| {
+            target.prepare_readback(spec, &self.transfers.host)
+        })
     }
 
     pub(super) fn readback_region(
@@ -1295,7 +1314,7 @@ impl RefillTarget<'_> {
 
     fn write(self, bytes: &[u8]) -> Result<()> {
         self.upload(|transfers, alignment| {
-            HostStaging::refill(transfers.staging.take(), bytes, alignment)
+            HostStaging::refill(&transfers.host, transfers.staging.take(), bytes, alignment)
         })
     }
 
@@ -1527,7 +1546,7 @@ pub(super) fn run_inline(
             .inline
             .insert(Rc::new(InlineResources {
                 allocator: DeviceAllocator::create(runtime, boundary.info)?,
-                transfers: SyncTransfers::default(),
+                transfers: SyncTransfers::new(&shared.host_provider),
             }))
             .clone(),
     };
