@@ -15968,17 +15968,30 @@ fn mixed_inputs_fail_before_first_dispatch_and_remain_replaceable() {
 }
 
 #[test]
+fn region_layout_checks_logical_bytes_separately_from_backing() {
+    let packed = BoundaryLayout::new(DataType::Int4, vec![5]).unwrap();
+    assert_eq!((packed.bytes, packed.allocation.size()), (3, 3));
+    let empty = BoundaryLayout::new(DataType::Float32, vec![3, 0]).unwrap();
+    assert_eq!((empty.bytes, empty.allocation.size()), (0, 1));
+    let scalar = BoundaryLayout::new(DataType::Float32, vec![]).unwrap();
+    assert_eq!((scalar.bytes, scalar.allocation.size()), (4, 4));
+    assert!(BoundaryLayout::new(DataType::Float32, vec![usize::MAX]).is_err());
+    assert!(BoundaryLayout::new(DataType::Uint8, vec![isize::MAX as usize]).is_err());
+}
+
+#[test]
 fn completed_host_output_moves_its_exact_buffer_and_retires_once() {
     let mut provider = AcceleratorEp::new(vec![]);
     provider.device = DeviceId::cpu();
     let owner = Arc::new(provider);
-    let mut value = ResidentValue::allocate(DataType::Float32, vec![1], owner.clone()).unwrap();
+    let layout = BoundaryLayout::new(DataType::Float32, vec![1]).unwrap();
+    let mut value = ResidentValue::allocate(&layout, owner.clone()).unwrap();
     owner
         .copy_from_host(&3.5f32.to_le_bytes(), value.buffer_mut())
         .unwrap();
     let ptr = value.buffer().as_ptr();
     // SAFETY: the synchronous copy initialized the only element, with no other bindings.
-    let output = unsafe { value.publish() }.unwrap();
+    let output = unsafe { value.publish(layout) }.unwrap();
     assert_eq!(output.device_ptr(), ptr);
     assert_eq!(output.to_vec_f32(), [3.5]);
     assert_eq!(owner.frees.load(Ordering::Relaxed), 0);
@@ -15999,15 +16012,14 @@ fn borrowed_host_output_is_copied_before_publication() {
             1,
         )
     };
+    let layout = BoundaryLayout::new(DataType::Float32, vec![1]).unwrap();
     let value = ResidentValue {
         owner,
         buffer: Some(borrowed),
         shared: None,
-        dtype: DataType::Float32,
-        shape: vec![1],
     };
     // SAFETY: no producers or consumers remain in flight.
-    let output = unsafe { value.publish() }.unwrap();
+    let output = unsafe { value.publish(layout) }.unwrap();
     assert_ne!(output.device_ptr(), bytes.as_ptr().cast());
     bytes.fill(0);
     assert_eq!(output.to_vec_f32(), [9.5]);
@@ -22726,13 +22738,28 @@ fn accel_cpu_accel_executes_with_two_planned_transfers_and_owned_lifetimes() {
     )
     .unwrap();
     let x = Tensor::from_f32(&[4], &[-1.0, 2.0, -3.0, 4.0]).unwrap();
+    let program = executor.routing().unwrap().program.clone();
+    let layout = |value, ep| {
+        program
+            .layouts
+            .get(program.slots.get(value, ep).unwrap())
+            .unwrap()
+    };
+    let warm = executor.run(&[("x", &x)]).unwrap();
+    assert_eq!(warm[0].to_vec_f32(), [-0., -2., -0., -4.]);
+    let x = Tensor::from_f32(&[4], &[5., -6., 7., -8.]).unwrap();
     let output = executor.run(&[("x", &x)]).unwrap();
-    assert_eq!(output[0].to_vec_f32(), vec![-0.0, -2.0, -0.0, -4.0]);
+    assert_eq!(output[0].to_vec_f32(), [-5., -0., -7., -0.]);
+    assert!(Arc::ptr_eq(&program, &executor.routing().unwrap().program));
     assert_eq!(executor.routing().unwrap().last_transfer_count(), 2);
     for (value, source, destination) in [
         (first_boundary, EpId(0), EpId(1)),
         (second_boundary, EpId(1), EpId(0)),
     ] {
+        let producer = layout(value, source);
+        assert!(std::ptr::eq(producer, layout(value, destination)));
+        assert_eq!(producer.shape, [4]);
+        assert_eq!(producer.bytes, 16);
         assert_eq!(
             executor
                 .routing()
@@ -23353,7 +23380,8 @@ fn async_transfer_only_the_submitting_provider_inherits_stream_order() {
     };
     assert_eq!(owner.device_id(), other.device_id());
     for consumer in [&owner, &other] {
-        let mut source = ResidentValue::allocate(DataType::Uint8, vec![4], cpu.clone()).unwrap();
+        let layout = BoundaryLayout::new(DataType::Uint8, vec![4]).unwrap();
+        let mut source = ResidentValue::allocate(&layout, cpu.clone()).unwrap();
         cpu.copy_from_host(&[1, 2, 3, 4], source.buffer_mut())
             .unwrap();
         let mut values = RegionValues::default();
@@ -23363,7 +23391,7 @@ fn async_transfer_only_the_submitting_provider_inherits_stream_order() {
             .unwrap();
         let mut recovery = TransferRecovery::default();
         let mut batch = TransferBatch::new(&mut values, &owner, &mut recovery);
-        let target = ResidentValue::allocate(DataType::Uint8, vec![4], owner.clone()).unwrap();
+        let target = ResidentValue::allocate(&layout, owner.clone()).unwrap();
         batch
             .submit(transfer, RegionSlot(0), RegionSlot(1), target, 4)
             .unwrap();
