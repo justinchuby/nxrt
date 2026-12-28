@@ -716,9 +716,7 @@ mod tests {
                 options: cold_options.clone(),
             },
         )?;
-        let incremental_hits_before =
-            crate::native_decode::NATIVE_SESSION_INCREMENTAL_PREFILL_TEST_HITS
-                .load(std::sync::atomic::Ordering::Relaxed);
+        let incremental_hits_before = crate::native_decode::LOCAL_INCREMENTAL_PREFILLS.get();
         let hit_result = cached.generate_in_session(
             second,
             GenerateRequest {
@@ -726,9 +724,7 @@ mod tests {
                 options: cold_options,
             },
         )?;
-        let incremental_hits_after =
-            crate::native_decode::NATIVE_SESSION_INCREMENTAL_PREFILL_TEST_HITS
-                .load(std::sync::atomic::Ordering::Relaxed);
+        let incremental_hits_after = crate::native_decode::LOCAL_INCREMENTAL_PREFILLS.get();
 
         assert_eq!(hit_result.token_ids, cold_result.token_ids);
         assert_eq!(hit_result.text, cold_result.text);
