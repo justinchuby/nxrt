@@ -22,7 +22,11 @@ pub(super) struct BoundPools {
     pub(super) ports: Vec<DeviceIoBinding>,
     pub(super) decline: Option<String>,
     phase: Phase,
+    layer: usize,
     resident: Option<Vec<Option<Source>>>,
+    // A cold sparse hint only initializes requested pages. No consumer
+    // can see the table or untouched padding until a complete upload.
+    complete: bool,
     placement: Placement,
     table: Tensor,
     page: Tensor,
@@ -35,6 +39,7 @@ impl BoundPools {
         layout: ReplicaLayout,
         plan: &ReaderPorts,
         capture: bool,
+        layer: usize,
     ) -> Result<Self> {
         let shapes = &plan.shapes;
         let inputs = session.inputs();
@@ -86,10 +91,12 @@ impl BoundPools {
         let stride = ports[1].allocation_bytes().max(ports[2].allocation_bytes()) / layout.blocks;
         Ok(Self {
             ports,
+            layer,
             decline: None,
             phase: if capture { Phase::Warmup } else { Phase::Eager },
             placement: Placement::default(),
             resident: None,
+            complete: false,
             table: host.zeros(DataType::Int32, shapes[0].2.clone())?,
             page: host.zeros(DataType::Uint8, vec![stride])?,
             downloads: shapes[inputs.len()..]
@@ -104,6 +111,7 @@ impl BoundPools {
         store: &PagedKvStore,
         layout: ReplicaLayout,
         inputs: &[ReplicaInput<'_>],
+        max_upload_bytes: Option<usize>,
     ) -> Result<ReplicaWrites> {
         ensure!(
             !matches!(self.phase, Phase::Failed),
@@ -113,16 +121,63 @@ impl BoundPools {
         let cache = loan.cache();
         let rows = index_rows(store, cache, layout, inputs, super::Indices::Table)?;
         let placement = &mut self.placement;
-        placement.build(cache, &rows, layout, self.resident.as_deref())?;
+        placement.build(
+            cache,
+            &rows,
+            layout,
+            self.resident.as_deref(),
+            max_upload_bytes.is_some(),
+        )?;
+        let sparse = max_upload_bytes.is_some() && placement.required.len() < layout.blocks;
+        let complete = self.complete && self.resident.is_some();
+        let size = cache.page_table.page_size();
+        let needed = |(_, update): &(usize, super::PageUpdate)| !sparse || update.source.is_some();
+        // Price the same changed spans and table words that the writer
+        // will submit. Refusal leaves even the previous residency map intact.
+        if let Some(limit) = max_upload_bytes {
+            let stride = self.ports[1..POOL_PORTS]
+                .iter()
+                .map(|port| port.allocation_bytes() / layout.blocks / size)
+                .sum::<usize>();
+            let old = self.resident.as_deref();
+            let changed_rows = placement
+                .updates(old, size, complete)
+                .filter(needed)
+                .map(|(_, update)| update.end - update.keep)
+                .sum::<usize>();
+            let words = if sparse {
+                0
+            } else if !complete {
+                layout.batch * layout.blocks_per_sequence
+            } else {
+                let table = self.table.try_as_host_bytes()?;
+                placement
+                    .table(&rows)
+                    .zip(table.chunks_exact(4))
+                    .filter(|(word, prior)| word.to_ne_bytes() != *prior)
+                    .count()
+            };
+            let bytes = changed_rows
+                .checked_mul(stride)
+                .and_then(|kv| kv.checked_add(words * 4))
+                .context("prefetch transfer size overflow, reduce the replica capacity")?;
+            ensure!(
+                bytes <= limit,
+                "paged prefetch needs {bytes} upload bytes, limit {limit}, reduce the working set or wait for demand"
+            );
+        }
         // A ranged write may fail after changing memory. Trust no cached bytes
         // again until a complete refresh (including all padding) succeeds.
         let old = self.resident.take();
         let mut writes = ReplicaWrites::default();
-        for (slot, update) in placement.updates(old.as_deref(), cache.page_table.page_size()) {
+        for (slot, update) in placement
+            .updates(old.as_deref(), size, complete)
+            .filter(needed)
+        {
             for (i, port) in self.ports[1..POOL_PORTS].iter_mut().enumerate() {
                 let stride = port.allocation_bytes() / layout.blocks;
                 let scratch = &mut self.page.unique_host_bytes_mut()?[..stride];
-                let span = update.apply(scratch, cache, i, &mut writes)?;
+                let span = update.apply(scratch, cache, 2 * self.layer + i, &mut writes)?;
                 port.write_bytes(slot * stride + span.start, &scratch[span])
                     .with_context(|| {
                         format!(
@@ -132,12 +187,26 @@ impl BoundPools {
             }
             writes.pages += usize::from(update.source.is_some());
         }
+        if sparse {
+            // Preserve identities only for untouched slots. Query placement
+            // will recheck generation and lengths and build the actual table.
+            if let Some(previous) = &old {
+                for (slot, prior) in placement.slots.iter_mut().zip(previous) {
+                    if slot.is_none() {
+                        *slot = *prior;
+                    }
+                }
+            }
+            self.complete = complete;
+            self.resident = Some(placement.finish(old));
+            return Ok(writes);
+        }
         let bytes = self.table.unique_host_bytes_mut()?;
         let mut start = None;
         for (i, value) in placement.table(&rows).enumerate() {
             let offset = i * 4;
             let word = value.to_ne_bytes();
-            if old.is_none() || bytes[offset..offset + 4] != word {
+            if !complete || bytes[offset..offset + 4] != word {
                 start.get_or_insert(offset);
                 bytes[offset..offset + 4].copy_from_slice(&word);
                 writes.index_bytes += 4;
@@ -152,6 +221,7 @@ impl BoundPools {
                 .write_bytes(begin, &bytes[begin..])
                 .context("upload final paged block indices, retry the entire batch")?;
         }
+        self.complete = true;
         self.resident = Some(placement.finish(old));
         Ok(writes)
     }

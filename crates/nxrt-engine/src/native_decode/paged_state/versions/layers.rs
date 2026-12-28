@@ -40,6 +40,17 @@ impl<C> PagedBundle<C> {
     }
 }
 
+impl super::ReplicaRowSession {
+    /// Read the selected KV layer without exposing an independently forkable
+    /// history or granting any right to mutate the bundle's carry.
+    pub fn read_bundles<C>(
+        &mut self,
+        batch: &[(&PagedBundle<C>, KvRowInputs<'_>)],
+    ) -> Result<(super::super::PagedBatchOutputs, super::ReplicaWrites)> {
+        self.read_views(batch, |bundle| &bundle.history)
+    }
+}
+
 pub struct PagedLayers {
     store: PagedKvStore,
     steps: Vec<PagedKvStep>,
