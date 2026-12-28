@@ -4,6 +4,7 @@ use crate::{
     ExecutionProviderOrder,
     state::{
         BoundInvocation, InvocationSession, ResidentTransfer, ResidentTransferLimits, SlotBinding,
+        TensorLink,
     },
 };
 
@@ -448,7 +449,6 @@ fn tapped(names: &[&str], labels: &[&str]) -> Graph {
 
 #[test]
 fn fixed_outputs_feed_the_next_host_graph_under_one_ticket() -> Result<()> {
-    use crate::state::TensorLink;
     let owner = BundleOwner::new();
     let bindings = ["a", "b"].map(|input| FixedBundleBinding {
         input,
@@ -704,6 +704,244 @@ fn host_return_reuses_fields_across_a_three_slot_rotation() -> Result<()> {
                 .try_as_host_bytes()?,
             expected
         );
+    }
+    Ok(())
+}
+
+fn linked_pair(owner: &BundleOwner) -> Result<(BoundInvocation, FixedBundleProgram)> {
+    let cpu = InvocationSession::new(
+        tapped(&["a"], &["feature"]),
+        Arc::new(nxrt_loader::WeightStore::new()),
+        ExecutionProviderOrder::new(Arc::new(CpuExecutionProvider::new().unwrap())),
+        &[("a", owner.clone())],
+    )?
+    .bind_slots(&[SlotBinding {
+        slot: "a",
+        input: "a",
+        successor: Some("a_next"),
+    }])?;
+    let mut g = tapped(&["b", "a"], &["right", "left"]);
+    let bias = g.create_named_value("bias", Float32, static_shape([4]));
+    let frame = g.create_named_value("frame", Float32, static_shape([4]));
+    g.set_inputs(vec![bias, g.inputs()[0], frame, g.inputs()[1]]);
+    let bindings = ["a", "b"].map(|input| FixedBundleBinding {
+        input,
+        slot: input,
+        owner,
+    });
+    let target = bound_source(&NativeStateGraph::new(g, &[]).unwrap(), &bindings)?;
+    let rebound = target.prepared().unwrap().bind(
+        FeedbackCapacity {
+            max_buffer_bytes: 64,
+            ..LIMIT
+        },
+        &bindings,
+    )?;
+    Ok((cpu, rebound))
+}
+
+#[test]
+fn fixed_links_borrow_inputs_in_graph_order_and_charge_the_complete_upload() -> Result<()> {
+    use crate::{HostTensorRef, state::StateInputs};
+    let owner = BundleOwner::new();
+    let (mut cpu, mut target) = linked_pair(&owner)?;
+    let host = HostTensorAllocator::standalone();
+    let head = initial(&owner)?.pin()?.host_checkpoint(&host, 32)?.fork();
+    let old = head.pin()?;
+    let link = TensorLink {
+        output: "feature",
+        input: "frame",
+    };
+    let limits = ResidentTransferLimits {
+        host_staging: 64,
+        device_inputs: 64,
+    };
+    let reserve = || head.reserve(old.version());
+    target.kernel = Box::new(Driver::new(
+        target.storage(),
+        Some(Box::new(|| panic!("budget must be checked before seed"))),
+    ));
+    let bias = host.from_raw(Float32, vec![4], &[3; 16])?;
+    let err = cpu
+        .stage(reserve()?, &[])?
+        .with_fixed(&mut target, &[link], &[("bias", &bias)], |step, inputs| {
+            assert_eq!(
+                step.transfer(),
+                ResidentTransfer::Checkpoint { upload_bytes: 64 }
+            );
+            step.stage_to_host(
+                &host,
+                ResidentTransferLimits {
+                    device_inputs: 63,
+                    ..limits
+                },
+                inputs,
+            )
+        })
+        .err()
+        .unwrap();
+    assert!(
+        err.to_string().contains("64 new Device input bytes"),
+        "{err}"
+    );
+    assert!(std::ptr::eq(head.pin()?.get(), old.get()));
+    target.kernel = Box::new(Driver::new(target.storage(), None));
+    let ticket = reserve()?;
+    let cancel = ticket.cancellation();
+    let pending = {
+        let data = [3u8; 16];
+        let borrowed = HostTensorRef::new(Float32, &[4], &data)?;
+        let first = cpu.stage(ticket, &[])?;
+        let original = first.inspect()?["feature"]
+            .as_tensor()
+            .unwrap()
+            .try_as_host_bytes()?
+            .as_ptr();
+        first.with_fixed(
+            &mut target,
+            &[link],
+            StateInputs::ScopedHost(&[("bias", borrowed)]),
+            |step, inputs| {
+                assert_eq!(inputs.len(), 2);
+                assert_eq!(inputs[0].data.0, data.as_ptr().cast());
+                assert_eq!(inputs[1].data.0, original.cast());
+                step.submit_to_host(&host, limits, inputs)
+            },
+        )?
+    };
+    cancel.cancel();
+    let retry = reserve()?;
+    assert!(pending.finish().is_err());
+    assert!(std::ptr::eq(head.pin()?.get(), old.get()));
+    // One ordinary result may feed multiple distinct ports without copies.
+    let result = cpu
+        .stage(retry, &[])?
+        .with_fixed(
+            &mut target,
+            &[
+                link,
+                TensorLink {
+                    input: "bias",
+                    ..link
+                },
+            ],
+            &[],
+            |step, inputs| {
+                assert_eq!(inputs[0].data.0, inputs[1].data.0);
+                step.stage_to_host(&host, limits, inputs)
+            },
+        )?
+        .publish()?;
+    assert_eq!(result.state.version().epoch(), 1);
+    assert_eq!(
+        result.outputs["left"].as_tensor().unwrap().to_vec_f32(),
+        [0.; 4]
+    );
+    Ok(())
+}
+
+#[test]
+fn invalid_fixed_links_abort_before_dispatch_and_preserve_the_writer() -> Result<()> {
+    let owner = BundleOwner::new();
+    let (mut cpu, mut target) = linked_pair(&owner)?;
+    let host = HostTensorAllocator::standalone();
+    let head = initial(&owner)?;
+    let old = head.pin()?;
+    let saved = old.host_checkpoint(&host, 32)?;
+    let good = host.from_raw(Float32, vec![4], &[3; 16])?;
+    let short = host.from_raw(Float32, vec![3], &[3; 12])?;
+    let integer = host.from_raw(nxrt_ir::DataType::Int32, vec![4], &[3; 16])?;
+    let link = TensorLink {
+        output: "feature",
+        input: "frame",
+    };
+    for (links, feeds, reason) in [
+        (
+            vec![TensorLink {
+                output: "a_next",
+                ..link
+            }],
+            vec![("bias", &good)],
+            "cannot link output",
+        ),
+        (vec![link], vec![], "missing fixed input"),
+        (vec![link], vec![("frame", &good)], "duplicate fixed input"),
+        (
+            vec![link, link],
+            vec![("bias", &good)],
+            "duplicate fixed input",
+        ),
+        (
+            vec![link],
+            vec![("bias", &good), ("a", &good)],
+            "unknown fixed tensor input",
+        ),
+        (vec![link], vec![("bias", &short)], "got Float32 [3]"),
+        (vec![link], vec![("bias", &integer)], "got Int32 [4]"),
+    ] {
+        let ticket = head.reserve(old.version())?;
+        let receipt = ticket.receipt();
+        let err = cpu
+            .stage_from_fixed(ticket, &saved, &[])?
+            .with_fixed(&mut target, &links, &feeds, |_, _| -> Result<()> {
+                panic!("invalid input reached dispatch")
+            })
+            .unwrap_err();
+        assert!(err.to_string().contains(reason), "{err}");
+        assert_eq!(receipt.outcome(), Some(&WriteOutcome::Aborted));
+        assert!(std::ptr::eq(head.pin()?.get(), old.get()));
+    }
+    Ok(())
+}
+
+#[test]
+fn fixed_links_recheck_host_backing_after_checkpoint_upload() -> Result<()> {
+    let owner = BundleOwner::new();
+    let (mut cpu, mut target) = linked_pair(&owner)?;
+    let host = HostTensorAllocator::standalone();
+    let head = initial(&owner)?.pin()?.host_checkpoint(&host, 32)?.fork();
+    let old = head.pin()?;
+    let (provider, _, _, _) = crate::host_tensor_tests::fixture(1 << 20);
+    let allocator = HostTensorAllocator::new(provider)?;
+    let link = TensorLink {
+        output: "feature",
+        input: "frame",
+    };
+    let limits = ResidentTransferLimits {
+        host_staging: 64,
+        device_inputs: 64,
+    };
+    for asynchronous in [false, true] {
+        let bias = allocator.prepare_retained_host_cache(host.zeros(Float32, vec![4])?, 4096)?;
+        let backing = bias
+            .borrow_host()?
+            .retained_backing()
+            .expect("registered CPU owner")
+            .retain();
+        target.kernel = Box::new(Driver::new(
+            target.storage(),
+            Some(Box::new(move || {
+                backing.invalidate_completion();
+                Ok(())
+            })),
+        ));
+        let err = cpu
+            .stage(head.reserve(old.version())?, &[])?
+            .with_fixed(&mut target, &[link], &[("bias", &bias)], |step, inputs| {
+                if asynchronous {
+                    step.submit_to_host(&host, limits, inputs)?.finish()
+                } else {
+                    step.stage_to_host(&host, limits, inputs)
+                }
+            })
+            .err()
+            .unwrap();
+        assert!(
+            err.to_string()
+                .contains("input #0 lost its completion proof"),
+            "{err}"
+        );
+        assert!(std::ptr::eq(head.pin()?.get(), old.get()));
     }
     Ok(())
 }

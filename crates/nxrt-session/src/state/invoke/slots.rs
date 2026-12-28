@@ -21,6 +21,16 @@ pub struct TensorLink<'a> {
     pub input: &'a str,
 }
 
+impl TensorLink<'_> {
+    fn resolve<'a>(&self, outputs: &'a HashMap<String, SessionOutput>) -> Result<&'a Tensor> {
+        let Self { output, input } = self;
+        outputs.get(*output).and_then(SessionOutput::as_tensor)
+            .ok_or_else(|| rejected(format!(
+                "cannot link output {output:?} to input {input:?}, select a tensor output of the preceding invocation"
+            )))
+    }
+}
+
 /// One immutable version of a caller-defined atomic bundle.
 #[derive(Clone)]
 pub struct StateSlots(HashMap<Arc<str>, StateValue>);
@@ -106,7 +116,42 @@ impl<T> PendingInvocation<T> {
     /// bind the entire group. Inspect ordinary outputs before this call.
     /// Only state crosses this boundary and any failure aborts the chain.
     pub fn plan_fixed(self, target: &mut FixedBundleProgram) -> Result<FixedBundleStep<'_, T>> {
-        target.plan_private_host(self.ticket, self.point.state)
+        target.plan_private_host(self.ticket, self.point.state, 0)
+    }
+
+    /// Plan a fixed step with the private slots, linked outputs and additional
+    /// Host feeds. The callback receives ordinary inputs in graph order and
+    /// a transfer budget covering all of them plus state. Borrowed views last
+    /// only through the callback. A submitted operation can outlive it.
+    pub fn with_fixed<'a, R, E: From<crate::SessionError>>(
+        self,
+        target: &mut FixedBundleProgram,
+        links: &[TensorLink<'_>],
+        tensors: impl Into<StateInputs<'a>>,
+        run: impl FnOnce(
+            FixedBundleStep<'_, T>,
+            &[nxrt_ep_api::TensorView<'_>],
+        ) -> std::result::Result<R, E>,
+    ) -> std::result::Result<R, E> {
+        self.ticket
+            .ensure_active()
+            .map_err(crate::SessionError::from)?;
+        let Candidate { state, outputs } = self.point;
+        let linked = links
+            .iter()
+            .map(|link| Ok((link.input, link.resolve(&outputs)?.borrow_host()?)));
+        let extra = tensors.into().iter().map(|(name, input)| {
+            Ok((
+                name,
+                match input {
+                    Input::Tensor(value) => value.borrow_host()?,
+                    Input::Host(value) => *value,
+                },
+            ))
+        });
+        target.with_host_inputs(linked.chain(extra), |target, bytes, inputs| {
+            run(target.plan_private_host(self.ticket, state, bytes)?, inputs)
+        })?
     }
 
     /// Provisional outputs for the decision maker. Drop to abort.
@@ -135,12 +180,9 @@ impl<T> PendingInvocation<T> {
             for (name, value) in tensors.iter() {
                 linked.push(name, value)?;
             }
-            for &TensorLink { output, input } in links {
-                let value = self.point.outputs.get(output).and_then(SessionOutput::as_tensor)
-                    .ok_or_else(|| rejected(format!(
-                        "cannot link output {output:?} to input {input:?}, select a tensor output of the preceding invocation"
-                    )))?;
-                linked.push(input, Input::Tensor(value))?;
+            for link in links {
+                let value = link.resolve(&self.point.outputs)?;
+                linked.push(link.input, Input::Tensor(value))?;
             }
             linked.state_inputs()
         };

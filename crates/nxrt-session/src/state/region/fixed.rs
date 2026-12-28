@@ -26,7 +26,8 @@ struct Origin {
     provider: String,
     device: DeviceId,
     slots: Option<checkpoint::Slots>,
-    outputs: checkpoint::HostOutputs,
+    inputs: checkpoint::HostPorts,
+    outputs: checkpoint::HostPorts,
 }
 
 impl Origin {
@@ -71,7 +72,8 @@ pub struct PreparedFixedBundle {
     device: DeviceId,
     state_bytes: usize,
     schema: Vec<(String, BundleSpec)>,
-    outputs: checkpoint::HostOutputs,
+    inputs: checkpoint::HostPorts,
+    outputs: checkpoint::HostPorts,
     factory: Arc<dyn FixedBundleFactory>,
 }
 
@@ -95,6 +97,7 @@ impl PreparedFixedBundle {
         let origin = Arc::new(Origin {
             provider: self.provider.clone(),
             device: self.device,
+            inputs: self.inputs.clone(),
             outputs: self.outputs.clone(),
             slots,
         });
@@ -192,7 +195,18 @@ impl FixedBundleProgram {
             let origin = Arc::new(Origin {
                 provider: ep.name().to_owned(),
                 device: ep.device_id(),
-                outputs: checkpoint::HostOutputs::capture(source, slots.is_some()),
+                inputs: checkpoint::HostPorts::capture(
+                    source,
+                    slots.is_some(),
+                    "input",
+                    source.graph().inputs(),
+                ),
+                outputs: checkpoint::HostPorts::capture(
+                    source,
+                    slots.is_some(),
+                    "output",
+                    source.graph().outputs(),
+                ),
                 slots,
             });
             let kernel = compiler
@@ -248,6 +262,7 @@ impl FixedBundleProgram {
             provider: self.origin.provider.clone(),
             device: self.origin.device,
             state_bytes: self.storage.state_bytes,
+            inputs: self.origin.inputs.clone(),
             outputs: self.origin.outputs.clone(),
             schema: self
                 .origin
@@ -288,11 +303,29 @@ impl FixedBundleProgram {
 
     /// One field per source bundle input in declaration order, then schema order.
     pub fn seed(&mut self, fields: &[TensorView]) -> Result<FixedBundleVersion> {
+        self.check_backing(fields)?;
         let state = self
             .kernel
             .seed(fields)
             .map_err(|e| self.origin.error("seed", e))?;
         Ok(self.origin.version(state))
+    }
+
+    // A retained Host input can lose its completion proof between binding
+    // and dispatch (including while uploading the state checkpoint).
+    fn check_backing(&self, inputs: &[TensorView]) -> Result<()> {
+        for (index, input) in inputs.iter().enumerate() {
+            if input
+                .retained_backing()
+                .is_some_and(|owner| !owner.completion_is_valid())
+            {
+                return Err(rejected(format!(
+                    "fixed {} input #{index} lost its completion proof. Retry with fresh Host storage",
+                    self.provider()
+                )));
+            }
+        }
+        Ok(())
     }
 
     fn owns(&self, base: &FixedBundleVersion) -> bool {
@@ -318,6 +351,7 @@ impl FixedBundleProgram {
         outputs: &mut [TensorMut],
     ) -> Result<FixedBundleVersion> {
         self.check(base)?;
+        self.check_backing(inputs)?;
         let state = self
             .kernel
             .stage(&*base.value, inputs, outputs)
@@ -333,6 +367,7 @@ impl FixedBundleProgram {
         inputs: &[TensorView],
     ) -> Result<PendingFixedBundle> {
         self.check(base)?;
+        self.check_backing(inputs)?;
         let pending = self
             .kernel
             .submit(&*base.value, inputs)

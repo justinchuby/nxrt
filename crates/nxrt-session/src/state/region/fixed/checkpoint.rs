@@ -86,39 +86,59 @@ impl Field {
 }
 
 /// Keep only ordinary port descriptions with reusable programs. Unsupported
-/// outputs must not disable the caller-buffer or state-only APIs.
+/// ports must not disable the caller-buffer or state-only APIs.
 #[derive(Clone)]
-pub(super) enum HostOutputs {
+pub(super) enum HostPorts {
     Local,
     Unsupported(Arc<str>),
-    Named(Arc<NamedOutputs>),
+    Named(Arc<NamedPorts>),
 }
 
-pub(super) struct NamedOutputs {
+pub(super) struct NamedPorts {
     fields: Vec<(String, Field)>,
     bytes: usize,
 }
 
-impl HostOutputs {
-    pub(super) fn capture(source: &NativeStateGraph, bound: bool) -> Self {
+impl HostPorts {
+    pub(super) fn capture(
+        source: &NativeStateGraph,
+        bound: bool,
+        kind: &str,
+        ports: &[nxrt_ir::ValueId],
+    ) -> Self {
         if !bound {
             return Self::Local;
         }
-        match NamedOutputs::capture(source) {
+        match NamedPorts::capture(source, kind, ports) {
             Ok(layout) => Self::Named(Arc::new(layout)),
             Err(reason) => Self::Unsupported(reason.into()),
         }
     }
+    fn layout(&self, kind: &str) -> Result<&Arc<NamedPorts>> {
+        match self {
+            Self::Named(layout) => Ok(layout),
+            Self::Unsupported(reason) => Err(rejected(format!(
+                "cannot bind named fixed {kind}s: {reason}. Provide named static tensors or use private buffers"
+            ))),
+            Self::Local => Err(rejected(format!(
+                "fixed {kind}s require named slots. Select with explicit checkpoint bindings"
+            ))),
+        }
+    }
 }
 
-impl NamedOutputs {
-    fn capture(source: &NativeStateGraph) -> std::result::Result<Self, String> {
+impl NamedPorts {
+    fn capture(
+        source: &NativeStateGraph,
+        kind: &str,
+        ports: &[nxrt_ir::ValueId],
+    ) -> std::result::Result<Self, String> {
         let mut fields = Vec::new();
         let mut bytes = 0usize;
         let mut names = HashSet::new();
         // Native lowering keeps ordinary values in graph order. A state
-        // successor can expand to many fields and never names a tensor link.
-        for &id in source.graph().outputs() {
+        // port can expand to many fields and never names a tensor link.
+        for &id in ports {
             if source.plan().schema().bundle_spec(id).is_some() {
                 continue;
             }
@@ -127,20 +147,20 @@ impl NamedOutputs {
                 .name
                 .as_deref()
                 .filter(|n| !n.is_empty() && names.insert(*n))
-                .ok_or_else(|| format!("missing or duplicate output name at {id:?}"))?;
+                .ok_or_else(|| format!("missing or duplicate {kind} name at {id:?}"))?;
             let dtype = value
                 .tensor_dtype()
                 .filter(|&d| d != DataType::String)
-                .ok_or_else(|| format!("output {name:?} needs a fixed-width tensor dtype"))?;
+                .ok_or_else(|| format!("{kind} {name:?} needs a fixed-width tensor dtype"))?;
             let shape = value
                 .tensor_shape()
                 .and_then(|s| as_static_shape(s))
-                .ok_or_else(|| format!("output {name:?} needs a static shape"))?;
+                .ok_or_else(|| format!("{kind} {name:?} needs a static shape"))?;
             bytes = checked_expected_bytes(dtype, &shape)
                 .and_then(|n| bytes.checked_add(n))
-                .ok_or_else(|| format!("size overflow at output {name:?}"))?;
+                .ok_or_else(|| format!("size overflow at {kind} {name:?}"))?;
             let strides = compute_contiguous_strides(&shape)
-                .map_err(|e| format!("invalid output {name:?} strides: {e}"))?;
+                .map_err(|e| format!("invalid {kind} {name:?} strides: {e}"))?;
             fields.push((
                 name.to_owned(),
                 Field {
@@ -157,28 +177,69 @@ impl NamedOutputs {
 /// Private Host destinations for a submitted fixed forward. The pending
 /// operation owns this storage until completion or retirement.
 pub struct FixedHostReadback {
-    layout: Arc<NamedOutputs>,
+    layout: Arc<NamedPorts>,
     outputs: Vec<PendingHostTensor>,
     slots: Vec<PendingHostTensor>,
 }
 
 impl FixedBundleProgram {
-    fn host_return(&self) -> Result<(&Slots, &Arc<NamedOutputs>, usize)> {
-        let slots = self.origin.bindings()?;
-        let layout = match &self.origin.outputs {
-            HostOutputs::Named(layout) => layout,
-            HostOutputs::Unsupported(reason) => {
+    // Borrow the allocation owners through submission. Only the small view
+    // table is reordered. Both the direct feeds and links use one namespace.
+    pub(in crate::state) fn with_host_inputs<'a, R>(
+        &mut self,
+        feeds: impl Iterator<Item = Result<(&'a str, crate::HostTensorRef<'a>)>>,
+        run: impl FnOnce(&mut Self, usize, &[TensorView]) -> R,
+    ) -> Result<R> {
+        let origin = self.origin.clone();
+        let layout = origin.inputs.layout("input")?;
+        let mut named = HashMap::with_capacity(layout.fields.len());
+        for feed in feeds {
+            let (name, value) = feed?;
+            if named.insert(name, value).is_some() {
                 return Err(rejected(format!(
-                    "cannot return named fixed outputs to Host: {reason}. Provide named static tensors or use private output buffers"
+                    "duplicate fixed input {name:?}, bind each port once across links and feeds"
                 )));
             }
-            HostOutputs::Local => {
-                return Err(rejected(
-                    "fixed outputs require named slots. Select with explicit checkpoint bindings"
-                        .into(),
-                ));
+        }
+        let mut views = Vec::with_capacity(layout.fields.len());
+        for (name, field) in &layout.fields {
+            let value = named.remove(name.as_str()).ok_or_else(|| {
+                rejected(format!(
+                    "missing fixed input {name:?}, supply a tensor link or a named Host feed"
+                ))
+            })?;
+            if value.dtype() != field.dtype || value.shape() != field.shape {
+                return Err(rejected(format!(
+                    "fixed input {name:?} expects {:?} {:?}, got {:?} {:?}. Select a matching profile or convert the input explicitly",
+                    field.dtype,
+                    field.shape,
+                    value.dtype(),
+                    value.shape()
+                )));
             }
-        };
+            let bytes = value.try_as_bytes()?;
+            views.push(
+                TensorView::new(
+                    DevicePtr(bytes.as_ptr().cast()),
+                    field.dtype,
+                    &field.shape,
+                    &field.strides,
+                    DeviceId::cpu(),
+                )
+                .with_retained_backing(value.retained_backing()),
+            );
+        }
+        if let Some(name) = named.keys().next() {
+            return Err(rejected(format!(
+                "unknown fixed tensor input {name:?}, bind only ordinary ports and supply opaque inputs through slots"
+            )));
+        }
+        Ok(run(self, layout.bytes, &views))
+    }
+
+    fn host_return(&self) -> Result<(&Slots, &Arc<NamedPorts>, usize)> {
+        let slots = self.origin.bindings()?;
+        let layout = self.origin.outputs.layout("output")?;
         let bytes = layout.bytes.checked_add(slots.bytes).ok_or_else(|| {
             rejected(
                 "combined fixed state and output size overflow. Select a smaller profile".into(),

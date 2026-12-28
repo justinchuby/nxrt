@@ -1122,6 +1122,12 @@ The 96-byte Host result frees both banks and the lane before CPU runs.
 CPU consumes 21 and both fields, producing 68 and (28, 47). Check that
 the original fork pin remains current until one publication at epoch 1.
 
+Link both edges on a fresh fork. CPU produces 21 and (7, 19). Charge a
+96-byte upload for the 32-byte ordinary tensor and the two fields. Finish
+ANE after the CPU inputs have left scope and check its result of 68.
+Return all 96 bytes and release both banks before the final CPU call.
+Expect 211 and (96, 143), one published epoch and no intermediate receipt.
+
 The deterministic tests also refuse a short readback limit, a partial
 group and a second transfer without allowance. Inject source loss,
 cancellation during readback and failure while finishing the second
@@ -1512,6 +1518,7 @@ completed invocation from the caller's decision to publish it.
 |Delayed tool result|Reject the old version even after slot reuse.|
 |Cancel after sampling|Accept two of four candidates. Retry and compare with uninterrupted generation.|
 |Fixed output preservation|Refuse 63 B for 32 B of output plus a 32 B input bridge before readback. Refuse insufficient backing for the second output. Inject failure after writing one output, cancel after completion, discard a pending submission and fail a standby. Check old handles and bytes, then retry both fixed and Host writer publication.|
+|Host outputs linked to fixed programs|Mix a linked result with a scoped feed in reverse order. Verify original addresses. Refuse 63 B before a 64 B upload. Reject missing, duplicate, unknown, state and incompatible ports before dispatch. Lose a retained input during upload and refuse both synchronous and asynchronous forwards. Cancel after submission, then reuse the same version with one tensor feeding two ports.|
 |Fixed outputs linked to Host|Fit two 16 B outputs and two 16 B slots into 64 B including the input bridge. Refuse 63 B or a failed slot allocation before the first read. Rotate three slots and verify all names and bytes. Fail readback after writing outputs, reject a state name as a tensor link and cancel after the next Host graph. Retry from the unchanged version.|
 |Sibling failure or veto|Retain the published output and state together. A lost transfer quarantines both endpoints.|
 |Owned Device startup|Fill the entire 20 B Host grant with a 4 B slot and a 16 B slot. Verify the plugin reads the original address, transfers 20 B and starts at epoch zero with exact values. After trimming idle memory, expect 0 B on success and only the second 16 B slot retained after losing its upload fence. A failed upload from a shared checkpoint instead retains its whole 20 B pin.|

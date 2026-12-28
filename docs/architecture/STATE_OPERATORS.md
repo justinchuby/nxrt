@@ -402,22 +402,39 @@ at its original base.
 the current candidate's own standby if present, otherwise reads back its
 fields. It releases the candidate bank and returns a private Host invocation
 with no ordinary outputs. Keep caller-owned device outputs private until
-commit. Inspect Host outputs before planning the next device call.
+commit. Use `plan_fixed` for a state-only edge with caller-supplied device
+feeds. Use `with_fixed` to link ordinary Host outputs into the fixed graph.
 
-When the next Host graph also consumes ordinary outputs, ask the fixed
-program to return both named tensors and successor slots together.
+For example, a CPU filter can send its frame directly to an encoder along
+with a separate calibration input. The CPU checker then consumes the
+encoder's features and successor slots. Only the checker's result commits.
 
 ```rust,ignore
+let first = filter.stage(head.reserve(expected)?, feeds)?;
 let bytes = encoder.host_return_bytes()?;
-let plan = first.plan_fixed(&mut encoder)?;
-let limits = choose_limits_for_return(plan.transfer(), bytes)?;
-let encoded = plan.submit_to_host(&host, limits, &input)?.finish()?;
-let links = [TensorLink { output: "features", input: "frame" }];
-let result = encoded.then(&mut check, &links, final_feeds)?.publish()?;
+let links = [TensorLink { output: "filtered", input: "frame" }];
+let pending = first.with_fixed(
+    &mut encoder, &links, &[("calibration", &calibration)],
+    |plan, inputs| {
+        let limits = choose_limits_for_return(plan.transfer(), bytes)?;
+        plan.submit_to_host(&host, limits, inputs)
+    },
+)?;
+let links = [TensorLink { output: "features", input: "observation" }];
+let result = pending.finish()?.then(&mut check, &links, final_feeds)?.publish()?;
 ```
 
-`stage_to_host` is the synchronous equivalent. This route requires bound
-slots and unique, named ordinary outputs with static shapes and fixed-width
+`with_fixed` validates each ordinary input once across links and extra
+feeds, then lends the tensors in graph order. A producer can feed several
+inputs. The checkpoint upload budget includes the state and every ordinary
+input port, including repeated uses. These views borrow existing Host
+storage. The EP must finish staging them before submit returns. The
+submission can outlive the callback. If an input loses its completion
+guarantee during state upload, the forward fails before dispatch.
+
+`stage_to_host` is the synchronous equivalent of submitting and finishing
+a private Host result. Named links in either direction require bound
+slots and unique, named ordinary ports on that side with static shapes and fixed-width
 element types. State successors travel by slot and cannot be linked by
 tensor name. The Host allocator reserves all ordinary outputs and all
 fields before transfer or dispatch. Budget the larger of the input bridge
