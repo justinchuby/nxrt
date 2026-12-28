@@ -96,7 +96,14 @@ pub(super) fn resize(
         n,
         g.effective_opset(n).ok_or_else(unsupported)? as u32,
     )?;
-    if sampling.antialias()
+    if n.attr("axes")
+        .is_some_and(|a| a.as_ints().is_none() || g.effective_opset(n).is_none_or(|v| v < 18))
+    {
+        return Err(unsupported().into());
+    }
+    let axes = sampling.normalized_axes(4)?;
+    if (0..4).any(|i| !axes.contains(&i) && x.shape()[i] != target[i])
+        || sampling.antialias()
         || n.attributes.keys().any(|k| {
             !matches!(
                 k.as_str(),
@@ -105,6 +112,7 @@ pub(super) fn resize(
                     | "coordinate_transformation_mode"
                     | "cubic_coeff_a"
                     | "antialias"
+                    | "axes"
             )
         })
     {
@@ -136,20 +144,19 @@ pub(super) fn resize(
         .unwrap_or_default();
     if let Some(sizes) = port(3) {
         if !scales.is_empty()
-            || dims(g, sizes)? != [4]
-            || ints(g, sizes)? != target.iter().map(|&i| i as i64).collect::<Vec<_>>()
+            || dims(g, sizes)? != [axes.len()]
+            || !ints(g, sizes)?
+                .into_iter()
+                .eq(axes.iter().map(|&i| target[i] as i64))
         {
             return Err(unsupported().into());
         }
-    } else if scales.len() != 4
-        || dims(g, input(n, 2)?)? != [4]
-        || scales
-            .iter()
-            .zip(x.shape())
-            .zip(target)
-            .any(|((&s, &a), &b)| {
-                !s.is_finite() || s < 1. || s.fract() != 0. || a.checked_mul(s as usize) != Some(b)
-            })
+    } else if scales.len() != axes.len()
+        || dims(g, input(n, 2)?)? != [axes.len()]
+        || scales.iter().zip(&axes).any(|(&s, &axis)| {
+            let (a, b) = (x.shape()[axis], target[axis]);
+            !s.is_finite() || s < 1. || s.fract() != 0. || a.checked_mul(s as usize) != Some(b)
+        })
     {
         return Err(unsupported().into());
     }

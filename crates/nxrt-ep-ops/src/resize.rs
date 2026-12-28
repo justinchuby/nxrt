@@ -340,6 +340,11 @@ impl ResizeSampling {
         })
     }
 
+    /// Logical axes in the order of the sizes or scales supplied to Resize.
+    pub fn normalized_axes(&self, rank: usize) -> Result<Vec<usize>> {
+        normalize_axes(self.axes.as_deref(), rank)
+    }
+
     /// Whether the node requested antialiasing.
     pub fn antialias(&self) -> bool {
         self.antialias
@@ -368,7 +373,7 @@ impl ResizeSampling {
             return Err(EpError::KernelFailed("Upsample: expected input X".into()));
         };
         let input_shape = input.shape;
-        let axes = normalize_axes(self.axes.as_deref(), input_shape.len())?;
+        let axes = self.normalized_axes(input_shape.len())?;
         let (roi_input, scales_data, sizes_data) = match &self.geometry {
             GeometryInputs::UpsampleAttribute(scales) => {
                 (None, Some(Cow::Borrowed(scales.as_slice())), None)

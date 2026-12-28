@@ -4573,3 +4573,99 @@ fn native_integer_views_preserve_order_and_nonzero_signs() {
     assert_eq!(y[0], [2., 0., -1., 0., -9., 8.]);
     assert_eq!(y[1], [1., 0., 1., 1., 0., 1., 0., 1., 1., 0., 1., 1.]);
 }
+
+fn spatial_norm(axes: &[i64], keep: bool) -> (Graph, ValueId) {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let x = g.create_value(DataType::Float32, static_shape([1, 2, 2, 3]));
+    g.add_input(x);
+    let axis = weight(&mut g, DataType::Int64, &[axes.len()], axes);
+    let target: &[usize] = if keep { &[1, 1, 1, 3] } else { &[1, 3] };
+    for kind in ["ReduceL2", "ReduceSumSquare"] {
+        let y = op(
+            &mut g,
+            kind,
+            &[x, axis],
+            target,
+            &[("keepdims", Attribute::Int(i64::from(keep)))],
+        );
+        g.add_output(y);
+    }
+    (g, axis)
+}
+
+#[test]
+fn spatial_norm_checks_axis_metadata() {
+    for keep in [true, false] {
+        let (mut g, axis) = spatial_norm(&[1, -2], keep);
+        plan(&g).unwrap();
+        g.add_input(axis);
+        assert!(plan(&g).is_err());
+        for axes in [[1, -3], [1, 4], [1, 3]] {
+            assert!(plan(&spatial_norm(&axes, keep).0).is_err());
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires Apple Neural Engine"]
+fn native_spatial_norm_preserves_batch_and_feature_axes() {
+    let x = [3., 0., -5., 0., 0., 12., -4., 0., 0., 0., 0., 0.];
+    for keep in [true, false] {
+        let y = run_native(spatial_norm(&[1, -2], keep).0, &[&x]);
+        assert_eq!(y[0], [5., 0., 13.]);
+        assert_eq!(y[1], [25., 0., 169.]);
+    }
+}
+
+fn spatial_resize(axes: &[i64], scales: bool) -> Graph {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let x = g.create_value(DataType::Float32, static_shape([1, 1, 2, 3]));
+    g.add_input(x);
+    let (ports, shape) = if scales {
+        let scales = weight(&mut g, DataType::Float32, &[2], &[3f32, 2.]);
+        (vec![Some(x), None, Some(scales)], [1, 1, 4, 9])
+    } else {
+        let sizes = weight(&mut g, DataType::Int64, &[2], &[5i64, 3]);
+        (vec![Some(x), None, None, Some(sizes)], [1, 1, 3, 5])
+    };
+    let y = g.create_value(DataType::Float32, static_shape(shape));
+    let mut n = Node::new(NodeId(0), "Resize", ports, vec![y]);
+    n.attributes
+        .insert("axes".into(), Attribute::Ints(axes.to_vec()));
+    n.attributes
+        .insert("mode".into(), Attribute::String(b"linear".to_vec()));
+    n.attributes.insert(
+        "coordinate_transformation_mode".into(),
+        Attribute::String(b"align_corners".to_vec()),
+    );
+    g.insert_node(n);
+    g.add_output(y);
+    g
+}
+
+#[test]
+fn spatial_resize_follows_declared_axis_order() {
+    for scales in [true, false] {
+        for axes in [&[3, 2][..], &[-1, -2]] {
+            plan(&spatial_resize(axes, scales)).unwrap();
+        }
+        for axes in [&[2, 3][..], &[3, -1], &[4, 2], &[3, 1], &[2]] {
+            assert!(plan(&spatial_resize(axes, scales)).is_err());
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires Apple Neural Engine"]
+fn native_spatial_resize_aligns_corners() {
+    let x = [0., 2., 4., 10., 12., 14.];
+    let y = run_native(spatial_resize(&[-1, -2], false), &[&x]);
+    assert_eq!(
+        y[0],
+        [
+            0., 1., 2., 3., 4., 5., 6., 7., 8., 9., 10., 11., 12., 13., 14.
+        ]
+    );
+}

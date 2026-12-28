@@ -154,6 +154,14 @@ fn surface_shape(g: &Graph, id: ValueId, logical: Vec<usize>) -> Vec<usize> {
     }
     logical
 }
+fn squeeze(b: &Builder, x: &Tensor, axes: &[i64], target: &[usize]) -> Result<Tensor> {
+    // Restoring just the removed singleton axes must recover the input.
+    if nxrt_ir::shape_transform::unsqueeze(target, axes, 1)? != x.shape() {
+        return Err(format!("Squeeze axes {axes:?} cannot remove singleton dimensions from {:?} to produce {target:?}", x.shape()).into());
+    }
+    reshape(b, x, target)
+}
+
 fn reshape(b: &Builder, x: &Tensor, dims: &[usize]) -> Result<Tensor> {
     Ok(match *dims {
         [a] => b.reshape(x, [a])?,
@@ -479,7 +487,6 @@ impl Compiler<'_> {
                 project(b, &x, floats(g, w)?, width, 0, width)
             }
             "Pad" => movement::pad(g, b, n, &x),
-            "ReduceL2" => Err(format!("unsupported {op} outside a framed transform").into()),
             "Expand" | "Tile" if n.attributes.is_empty() && n.inputs().len() == 2 => {
                 let requested = param(1)?
                     .into_iter()
@@ -559,13 +566,10 @@ impl Compiler<'_> {
                     && g.effective_opset(n).is_some_and(|v| v >= 13) =>
             {
                 let axes = param(1)?;
-                // Restoring just the removed singleton axes must recover the input.
-                if dims(g, input(n, 1)?)? != [axes.len()]
-                    || nxrt_ir::shape_transform::unsqueeze(&target, &axes, 1)? != x.shape()
-                {
-                    return Err(format!("Squeeze axes {axes:?} cannot remove singleton dimensions from {:?} to produce {target:?}", x.shape()).into());
+                if dims(g, input(n, 1)?)? != [axes.len()] {
+                    return Err("expected Squeeze axis vector".into());
                 }
-                reshape(b, &x, &target)
+                squeeze(b, &x, &axes, &target)
             }
             "Unsqueeze" => reshape(
                 b,
@@ -576,23 +580,31 @@ impl Compiler<'_> {
             "Sigmoid" if n.attributes.is_empty() && n.inputs().len() == 1 => logistic(b, &x),
             "Neg" => Ok(b.multiplication(&x, &scalar(b, -1.)?)?),
             "Exp" => Ok(b.exponent(&x)?),
-            "ReduceSumSquare"
+            "ReduceL2" | "ReduceSumSquare"
                 if n.inputs().len() == 2
                     && g.effective_opset(n).is_some_and(|v| v >= 18)
-                    && n.attributes
-                        .iter()
-                        .all(|(k, v)| k == "keepdims" && v.as_int() == Some(1))
+                    && n.attributes.iter().all(|(k, v)| {
+                        matches!(k.as_str(), "keepdims" | "noop_with_empty_axes")
+                            && matches!(v.as_int(), Some(0 | 1))
+                    })
                     && x.shape() == dims(g, id)? =>
             {
                 let axes = param(1)?;
-                if x.shape().is_empty()
-                    || dims(g, input(n, 1)?)? != [1]
-                    || nxrt_ir::try_resolve_axis(axes[0], x.shape().len())
-                        != Some(x.shape().len() - 1)
-                {
-                    return Err("expected last-axis ReduceSumSquare".into());
+                if axes.is_empty() || dims(g, input(n, 1)?)? != [axes.len()] {
+                    return Err(format!("{op} requires a nonempty constant axis vector").into());
                 }
-                Ok(b.reduction_sum_square(&x, &[-1])?)
+                // MIL keeps reduced dimensions and validates duplicate and
+                // out-of-range axes. Only remove the explicitly reduced axes.
+                let y = if op == "ReduceL2" {
+                    b.reduction_l2_norm(&x, &axes)?
+                } else {
+                    b.reduction_sum_square(&x, &axes)?
+                };
+                if n.attr("keepdims").and_then(|a| a.as_int()) == Some(0) {
+                    squeeze(b, &y, &axes, &target)
+                } else {
+                    Ok(y)
+                }
             }
             "ReduceMin" | "ReduceMax" | "ReduceMean" | "ReduceSum" => {
                 let mut axes = param(1)?;
