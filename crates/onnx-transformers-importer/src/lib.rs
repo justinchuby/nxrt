@@ -256,7 +256,7 @@ pub use rwkv::import_rwkv4_step_checkpoint;
 pub use siglip::{ImportedSiglip, SiglipVisionInput, import_siglip_checkpoint};
 pub use t5::{
     ImportedEncoderDecoderCheckpoint, ImportedT5Encoder, import_encoder_decoder_checkpoint,
-    import_t5_encoder_checkpoint,
+    import_t5_encoder_batch, import_t5_encoder_checkpoint,
 };
 pub use vision::clip_vision::{
     ImportedClipVision, bind_nested_clip_vision, import_clip_vision_checkpoint,

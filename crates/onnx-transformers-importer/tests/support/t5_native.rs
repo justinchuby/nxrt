@@ -567,6 +567,14 @@ fn standalone_encoder_matches_masked_reference_and_rejects_decoder_tensors() {
         let ids = [1, 3, 0];
         let mask = [1, 1, 0];
         let expected = stack(&weights, &ids, &mask, None);
+        let pair = onnx_transformers_importer::import_t5_encoder_batch(
+            root.path(),
+            Arc::new(Admission),
+            ImportOptions::default(),
+            std::num::NonZeroUsize::new(2).unwrap(),
+        )
+        .unwrap();
+        let other = stack(&weights, &[2, 1, 3], &[1, 1, 1], None);
         for optimization in ["none", "all"] {
             let output = InferenceSession::builder()
                 .model_graph(model.encoder.graph.clone(), model.encoder_weights.clone())
@@ -581,6 +589,32 @@ fn standalone_encoder_matches_masked_reference_and_rejects_decoder_tensors() {
             close(
                 &output[0].to_vec_f32(),
                 &expected.iter().flatten().copied().collect::<Vec<_>>(),
+            );
+            let batched = InferenceSession::builder()
+                .model_graph(pair.encoder.graph.clone(), pair.encoder_weights.clone())
+                .execution_provider(crate::cpu_for_test(optimization))
+                .build()
+                .unwrap()
+                .run(&[
+                    (
+                        "input_ids",
+                        &Tensor::from_i64(&[2, 3], &[1, 3, 0, 2, 1, 3]).unwrap(),
+                    ),
+                    (
+                        "attention_mask",
+                        &Tensor::from_i64(&[2, 3], &[1, 1, 0, 1, 1, 1]).unwrap(),
+                    ),
+                ])
+                .unwrap();
+            assert_eq!(&batched[0].shape[..2], &[2, 3]);
+            close(
+                &batched[0].to_vec_f32(),
+                &expected
+                    .iter()
+                    .chain(&other)
+                    .flatten()
+                    .copied()
+                    .collect::<Vec<_>>(),
             );
         }
         let shared = &weights["shared.weight"];
