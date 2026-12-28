@@ -13,11 +13,19 @@ decoding. The output limit is 67,108,864 pixels across the batch. Supply
 positive rows only or use a value above one for negative-first guidance.
 For FLUX supply a finite scale exactly when guidance embeddings are enabled.
 
+The export step count is the default for the optional INT64 scalar
+`steps`. Each request builds the full coefficient grid and derives its loop
+bound in ONNX. Use 1 to 10,000 steps, subject to the training grid length
+and configured offset. Skipped-PRK PNDM requires at least two steps and
+adds a retry. Edits must retain at least one step at the exported strength.
+The default is restored on the next request that omits this input.
+
 On a guided pipeline the export value is the default for an optional
 FP32 scalar application input. Override it per request on the same engine.
 
 ```rust,ignore
 // Start with a request containing the token IDs and initial noise.
+let request = request.with_input("steps", nxrt_model_io::Value::from_slice_i64(&[30], &[])?);
 let request = request.with_input(
     "guidance_scale",
     nxrt_model_io::Value::from_slice_f32(&[5.0], &[])?,
@@ -28,8 +36,8 @@ let outputs = engine.run_pipeline_outputs(request)?;
 Supply a finite value. This override preserves the exported conditioning
 layout. Guided SD and SDXL still require negative and positive rows.
 FLUX expands the scalar once per request to one value per batch row.
-Unguided profiles have no guidance input. Batch, latent dimensions,
-step count and T5 length remain fixed for this export profile. See
+Unguided profiles have no guidance input. Batch, latent dimensions
+and T5 length remain fixed for this export profile. See
 [#6102](https://github.com/justinchuby/nxrt/issues/6102) for dynamic profiles.
 
 `--model-format binary|textproto|json` applies to every graph. Use
@@ -136,7 +144,7 @@ All components use the unsuffixed checkpoint. The caller supplies pretokenized p
   The workflow initializes it once, reads actual timesteps from the schedule
   and carries only the original batch between iterations.
 - Read `image` as FP32 NCHW RGB in [0, 1]. The output declares the image role and pixel range. Set `max_output_pixels` for the
-  whole decoded batch. Image geometry and the step count are import options.
+  whole decoded batch. Image geometry is fixed and the step count is a request default.
 
 The offline Native Engine regression serializes the assembled components,
 copies each backing file once through the shared package writer, loads a temporary package

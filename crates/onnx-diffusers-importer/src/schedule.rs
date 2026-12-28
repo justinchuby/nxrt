@@ -1,8 +1,10 @@
 //! Compile immutable schedule coefficients at import time. The loop uses
 //! the row index, while the denoiser sees the actual coordinate in column zero.
 use super::*;
+use nxrt_mobius::models::diffusion::policy::schedule::Grid;
 
 pub struct Schedule {
+    pub(super) grid: Grid,
     pub linear_multistep: bool,
     pub initial_noise_sigma: f32,
     /// Model time, input scale, current state gain and prediction gain.
@@ -128,6 +130,9 @@ impl Component {
                 schedule.rows.insert(1, correction);
                 schedule.source_noise.insert(1, schedule.source_noise[1]);
                 schedule.linear_multistep = true;
+                if let Grid::Epsilon { retry, .. } = &mut schedule.grid {
+                    *retry = true;
+                }
                 schedule
             }
             "DDIMScheduler" | "EulerDiscreteScheduler" => {
@@ -247,6 +252,16 @@ impl Discrete {
         }
         Ok(Schedule {
             linear_multistep: false,
+            grid: if euler {
+                Grid::Euler { alpha, offset }
+            } else {
+                Grid::Epsilon {
+                    alpha,
+                    offset,
+                    terminal_one: self.set_alpha_to_one.unwrap_or(true),
+                    retry: false,
+                }
+            },
             initial_noise_sigma,
             source_noise,
             rows,
@@ -293,6 +308,9 @@ impl Flow {
             .collect();
         Ok(Schedule {
             linear_multistep: false,
+            grid: Grid::Flow {
+                shift: shift as f32,
+            },
             initial_noise_sigma: 1.,
             source_noise: (1..=steps)
                 .rev()
@@ -373,5 +391,79 @@ mod tests {
         let rows = cfg.schedule(2, Some(256)).unwrap().rows;
         assert!((rows[1][0] - 0.62245935).abs() < 1e-6);
         assert_eq!(rows[1][0], -rows[1][3]);
+    }
+}
+
+#[cfg(test)]
+mod request_tests {
+    use super::*;
+    use nxrt_session::{InferenceSession, Tensor};
+    use std::sync::Arc;
+
+    #[test]
+    fn dynamic_rows_match_each_complete_schedule() -> Result<()> {
+        for name in [
+            "PNDMScheduler",
+            "DDIMScheduler",
+            "EulerDiscreteScheduler",
+            "FlowMatchEulerDiscreteScheduler",
+        ] {
+            let flow = name.starts_with("Flow");
+            let config = if flow {
+                serde_json::json!({"_class_name":name,"num_train_timesteps":1000,"shift":1.0,"use_dynamic_shifting":true,"base_shift":0.5,"max_shift":1.15,"base_image_seq_len":256,"max_image_seq_len":4096})
+            } else {
+                serde_json::json!({"_class_name":name,"num_train_timesteps":1000,"beta_start":0.00085,"beta_end":0.012,"beta_schedule":"scaled_linear","steps_offset":1,"set_alpha_to_one":false,"clip_sample":false,"skip_prk_steps":true,"timestep_spacing":"leading"})
+            };
+            let source = Component {
+                class: name.into(),
+                config_path: Default::default(),
+                config,
+            };
+            let profile = |n| source.schedule(n, Some(768));
+            for strength in [None, Some(0.8), Some(0.6), Some(0.2)] {
+                let graph = profile(7)?.grid.build(
+                    nxrt_mobius::builder::Limits {
+                        max_nodes: 256,
+                        max_inline_bytes: 65536,
+                    },
+                    strength,
+                )?;
+                let mut session = InferenceSession::builder()
+                    .model_graph(graph, Arc::new(nxrt_loader::WeightStore::new()))
+                    .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused()?)
+                    .build()?;
+                for steps in [5, 7, 20, 5] {
+                    let mut reference = profile(steps)?;
+                    let mix = strength
+                        .map(|s| reference.start_from_source(s))
+                        .transpose()?;
+                    let n = Tensor::from_i64(&[], &[steps as i64])?;
+                    let result = session.run(&[("steps", &n)])?;
+                    let rows = &reference.rows;
+                    assert_eq!(result[0].shape, [rows.len(), 4]);
+                    assert_eq!(result[1].to_vec_i64(), [rows.len() as i64]);
+                    let check = |x: f32, y: f32| {
+                        assert!(
+                            (x - y).abs() < 2e-6 * (1. + y.abs()),
+                            "{name} {steps} {strength:?}: {x} vs {y}"
+                        )
+                    };
+                    for (x, &y) in result[0]
+                        .to_vec_f32()
+                        .into_iter()
+                        .zip(rows.iter().flatten())
+                    {
+                        check(x, y);
+                    }
+                    if let Some([a, b]) = mix {
+                        check(result[3].to_vec_f32()[0], a);
+                        check(result[4].to_vec_f32()[0], b);
+                    } else {
+                        check(result[2].to_vec_f32()[0], reference.initial_noise_sigma);
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 }

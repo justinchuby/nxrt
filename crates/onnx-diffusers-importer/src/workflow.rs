@@ -44,6 +44,7 @@ pub struct TokenPipelineOptions {
     pub batch: usize,
     pub latent_height: usize,
     pub latent_width: usize,
+    /// Default for the scalar steps input. The grid derives the evaluation count.
     pub steps: usize,
     /// Required for FLUX only. Includes all padding tokens.
     pub t5_tokens: Option<std::num::NonZeroUsize>,
@@ -334,7 +335,8 @@ fn assemble(
     let mut schedule = i.schedule(o.steps, geometry.map(|grid| grid.rows * grid.columns))?;
     let edit = match o.noise {
         NoiseInput::Edit { strength } | NoiseInput::ImageEdit { strength } => {
-            Some(schedule.start_from_source(strength)?)
+            schedule.start_from_source(strength)?;
+            Some(strength)
         }
         _ => None,
     };
@@ -437,18 +439,22 @@ fn assemble(
     )];
     let (conditioned, clip, prediction) =
         conditioning(root, &i, &o, admission, image, geometry, &mut stages)?;
-    let mut workflow = scheduled(conditioned.state("state", cell.clone()), schedule.rows)?
-        .output_raw(
-            "image",
-            rgb_output(
-                contract("float32", &image)?,
-                motion.is_some()
-                    || matches!(
-                        o.noise,
-                        NoiseInput::FrameWalk | NoiseInput::AnchoredFrameWalk
-                    ),
-            ),
-        );
+    let wf = conditioned.state("state", cell.clone());
+    stages.push(Stage::policy(
+        "sampling_grid",
+        schedule.grid.build(limits, edit)?,
+    ));
+    let mut workflow = scheduled(wf, o.steps)?.output_raw(
+        "image",
+        rgb_output(
+            contract("float32", &image)?,
+            motion.is_some()
+                || matches!(
+                    o.noise,
+                    NoiseInput::FrameWalk | NoiseInput::AnchoredFrameWalk
+                ),
+        ),
+    );
     body.push(prediction);
     let estimate = if guided {
         stages.push(Stage::policy("guidance", shape.guidance(limits, f)?));
@@ -562,10 +568,10 @@ fn assemble(
                 ))
         }
     };
-    if let Some(gains) = edit {
+    if edit.is_some() {
         stages.push(Stage::policy(
             "add_noise",
-            mix_latents(limits, latent, &[gains])?,
+            nxrt_mobius::models::diffusion::policy::schedule::initialize(limits, latent, true)?,
         ));
         workflow = if let Some(encoder) = encoder {
             let scale = decoder.scaling_factor;
@@ -607,7 +613,12 @@ fn assemble(
         }
         .step(invoke(
             "add_noise",
-            [("source", "source_latent"), ("noise", "noise")],
+            [
+                ("source", "source_latent"),
+                ("noise", "noise"),
+                ("source_gain", "source_gain"),
+                ("noise_gain", "noise_gain"),
+            ],
             [("mixed", if flow { "noised" } else { "initial" })],
         ));
     }
@@ -624,15 +635,15 @@ fn assemble(
             [("tokens", "initial")],
         ));
     } else if edit.is_none() {
-        stages.push(transform(
+        stages.push(Stage::policy(
             "initialize",
-            limits,
-            &latent,
-            schedule.initial_noise_sigma,
-            0.,
-            false,
-        )?);
-        workflow = workflow.step(invoke("initialize", [("x", "noise")], [("y", "initial")]));
+            nxrt_mobius::models::diffusion::policy::schedule::initialize(limits, latent, false)?,
+        ));
+        workflow = workflow.step(invoke(
+            "initialize",
+            [("noise", "noise"), ("noise_gain", "sigma")],
+            [("mixed", "initial")],
+        ));
     }
     let (mut workflow, mut model) = register_stages(workflow, clip, stages)?;
     workflow = workflow.step(sampling_loop(body, carried)?);
@@ -982,29 +993,30 @@ fn register_stages(
 }
 
 pub(super) mod pixel;
-fn scheduled(workflow: WorkflowBuilder, rows: Vec<[f32; 4]>) -> Result<WorkflowBuilder> {
-    let evaluations = rows.len();
-    Ok(workflow
-        .literal_input(
-            "schedule",
-            contract("float32", &[evaluations, 4])?,
-            LiteralValue::Elements(
-                rows.into_iter()
-                    .flatten()
-                    .map(|v| ScalarValue::Float(v.into()))
-                    .collect(),
-            ),
-        )
-        .literal_input(
-            "count",
+fn scheduled(wf: WorkflowBuilder, default_steps: usize) -> Result<WorkflowBuilder> {
+    Ok(wf
+        .application_input_with_default(
+            "steps",
+            "steps",
             contract("int64", &[])?,
-            LiteralValue::Scalar(ScalarValue::Integer(i64::try_from(evaluations)?)),
+            LiteralValue::Scalar(ScalarValue::Integer(i64::try_from(default_steps)?)),
         )
         .literal_input(
             "repeat",
             contract("bool", &[])?,
             LiteralValue::Scalar(ScalarValue::Bool(true)),
-        ))
+        )
+        .step(invoke(
+            "sampling_grid",
+            [("steps", "steps")],
+            [
+                ("rows", "schedule"),
+                ("evaluations", "count"),
+                ("sigma", "sigma"),
+                ("source_gain", "source_gain"),
+                ("noise_gain", "noise_gain"),
+            ],
+        )))
 }
 fn state_cell(contract: TensorContract, initial: &str) -> nxrt_metadata::WorkflowStateCell {
     nxrt_metadata::WorkflowStateCell {

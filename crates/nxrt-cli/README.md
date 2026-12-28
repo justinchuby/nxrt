@@ -31,7 +31,8 @@ assets are separate. A GGUF decoder can be a single file or any member of a
 complete numbered split set. Its workflow uses embedded tokenizer facts.
 A Diffusers directory with `model_index.json` exports multiple graphs and
 tokenizer assets. Specify a package, latent grid dimensions and step count.
-Batch, geometry, steps and FLUX `--t5-tokens` are fixed at export.
+Batch, geometry and FLUX `--t5-tokens` are fixed at export.
+`--steps` sets the default for the request's scalar `steps` input.
 For guided pipelines, `--guidance-scale` sets the default for the scalar
 `guidance_scale` input on each pipeline request. See the [pipeline contract](../onnx-diffusers-importer/README.md).
 Use `--exclude-weights` with Transformers, Diffusers or GGUF to keep only external
