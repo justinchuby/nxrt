@@ -313,6 +313,19 @@ fn render_clip(guidance: Option<f32>, xl: bool) -> Result<()> {
     let root = snapshot(xl);
     let path = root.path();
     write_clip_tokenizers(path)?;
+    if xl && guidance.is_some() {
+        // Match the SDXL beta adapter recipe. The complete checkpoint
+        // case above still exercises the base Euler scheduler.
+        let mut index: Value = read_json(&path.join("model_index.json"), Limits::default())?;
+        index["scheduler"] = json!(["diffusers", "DDIMScheduler"]);
+        write(path, "model_index.json", index);
+        let file = "scheduler/scheduler_config.json";
+        let mut cfg: Value = read_json(&path.join(file), Limits::default())?;
+        cfg["_class_name"] = json!("DDIMScheduler");
+        cfg["timestep_spacing"] = json!("linspace");
+        cfg["beta_schedule"] = json!("linear");
+        write(path, file, cfg);
+    }
     let checked = guidance.is_some() && !xl;
     if checked {
         checker::install(path, 1., 1.)?;

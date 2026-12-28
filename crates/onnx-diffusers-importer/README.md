@@ -328,7 +328,11 @@ share the admitted original VAE files. Text-only generation omits the encoder.
 
 
 Use `NoiseInput::Edit { strength: 0.6 }` with DDIM, skipped-PRK PNDM, discrete Euler, or flow
-matching. Euler supports leading, trailing and the default linspace spacing.
+matching. DDIM supports leading and linspace spacing. It rounds linspace
+model times to the nearest integer with ties to even. The DDIM update uses
+the training length divided by the requested steps, rounded down, as its
+stride even when the gap to the next model time differs.
+Euler supports leading, trailing and the default linspace spacing.
 Linspace interpolates training sigmas at fractional timesteps before slicing the edit schedule. Supply an FP32 NCHW `source_latent` at latent resolution with a `seed` or
 independent standard normal `noise` of the same shape. The source is already in scheduler coordinates
 after applying the VAE shift and scale. The workflow adds noise at the first
@@ -479,6 +483,12 @@ normalization groups. Adapters that replace the input convolution are
 unsupported. With `--exclude-weights`, supply both original sets of files
 for the UNet graph when loading. A complete `UNetMotionModel` supplies all
 UNet weights on its own.
+
+The base scheduler configuration controls sampling. For adapters trained
+with DDIM linspace, supply a `DDIMScheduler` snapshot with
+`timestep_spacing="linspace"` and the matching beta schedule. The importer
+does not choose a scheduler based on the adapter name.
+
 Set `options.batch` to the default frame count (2 through the smaller of 4096 and
 the checkpoint capacity). Use supplied TCHW noise or a Philox stream.
 With `NoiseInput::Supplied`, the workflow binds the frame
@@ -515,8 +525,8 @@ width. Image encoding, the sampler and video decoding are separate stages.
 ## Unconditional pixel diffusion
 
 Use `import_ddim(root, admission, PixelOptions { .. })` for a local
-`DDIMPipeline` with `UNet2DModel` and an unclipped leading epsilon
-`DDIMScheduler`. Supply a UINT64 `seed` or standard normal FP32 `noise`
+`DDIMPipeline` with `UNet2DModel` and an unclipped epsilon
+`DDIMScheduler` with leading or linspace spacing. Supply a UINT64 `seed` or standard normal FP32 `noise`
 in [batch,3,height,width]. Read FP32 `image` in [0,1] with the same shape.
 Optional INT64 controls `batch`, `height` and `width` override the export
 defaults for a seeded request. Explicit noise determines omitted extents

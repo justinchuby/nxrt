@@ -9,6 +9,10 @@ pub enum Grid {
         terminal_one: bool,
         retry: bool,
     },
+    DdimLinspace {
+        alpha: Vec<f64>,
+        terminal_one: bool,
+    },
     Euler {
         alpha: Vec<f64>,
         offset: usize,
@@ -141,9 +145,9 @@ fn linspace_sigma(
     Ok((time, op.add(&a, &extra)?))
 }
 
-// Diffusers rounds each trailing coordinate to nearest, ties to even.
+// Diffusers rounds discrete coordinates to nearest, ties to even.
 // Keep the ratio integral so large training grids cannot lose a step in f32.
-fn trailing_time(op: &mut OpBuilder<'_>, index: &Value, n: i64, steps: &Value) -> Result<Value> {
+fn rounded_ratio(op: &mut OpBuilder<'_>, index: &Value, n: i64, steps: &Value) -> Result<Value> {
     let numerator = op.onnx("Mul", &[index.into(), Input::I64(n)], &[])?;
     let q = op.div(&numerator, steps)?;
     let product = op.mul(&q, steps)?;
@@ -153,7 +157,11 @@ fn trailing_time(op: &mut OpBuilder<'_>, index: &Value, n: i64, steps: &Value) -
     let adjusted = op.add(&twice, &odd)?;
     let up = op.onnx("Greater", &[(&adjusted).into(), steps.into()], &[])?;
     let bump = op.cast(&up, DataType::Int64)?;
-    let rounded = op.add(&q, &bump)?;
+    op.add(&q, &bump)
+}
+
+fn trailing_time(op: &mut OpBuilder<'_>, index: &Value, n: i64, steps: &Value) -> Result<Value> {
+    let rounded = rounded_ratio(op, index, n, steps)?;
     op.onnx("Sub", &[(&rounded).into(), Input::I64(1)], &[])
 }
 
@@ -347,7 +355,9 @@ impl Grid {
         let retry = self.uses_history();
         let max = match &self {
             Self::Flow { .. } => 10000,
-            Self::EulerLinspace { alpha } | Self::EulerTrailing { alpha } => alpha.len().min(10000),
+            Self::DdimLinspace { alpha, .. }
+            | Self::EulerLinspace { alpha }
+            | Self::EulerTrailing { alpha } => alpha.len().min(10000),
             Self::Euler { alpha, offset } | Self::Epsilon { alpha, offset, .. } => {
                 // Stride is at least one, so all steps must fit after the
                 // offset. For offsets zero and one this bound is exact.
@@ -431,10 +441,15 @@ impl Grid {
                 )
             }
             grid => {
+                let linspace = matches!(grid, Self::DdimLinspace { .. });
                 let trailing = matches!(grid, Self::EulerTrailing { .. });
                 let (alpha, offset, euler, terminal_one) = match grid {
                     Self::Euler { alpha, offset } => (alpha, offset, true, false),
                     Self::EulerTrailing { alpha } => (alpha, 0, true, false),
+                    Self::DdimLinspace {
+                        alpha,
+                        terminal_one,
+                    } => (alpha, 0, false, terminal_one),
                     Self::Epsilon {
                         alpha,
                         offset,
@@ -461,7 +476,15 @@ impl Grid {
                 } else {
                     stride
                 };
-                let (t, prior) = if trailing {
+                let (t, prior) = if linspace {
+                    // DDIM uses a fixed training stride for the update even
+                    // when consecutive model coordinates are farther apart.
+                    let intervals = op.onnx("Sub", &[(&steps).into(), Input::I64(1)], &[])?;
+                    let divisor = op.onnx("Max", &[(&intervals).into(), Input::I64(1)], &[])?;
+                    let t = rounded_ratio(&mut op, &seq, n - 1, &divisor)?;
+                    let prior = op.sub(&t, &stride)?;
+                    (t, prior)
+                } else if trailing {
                     let next = op.onnx("Add", &[(&seq).into(), Input::I64(1)], &[])?;
                     (
                         trailing_time(&mut op, &next, n, &steps)?,
