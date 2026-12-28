@@ -288,6 +288,18 @@ impl StoredKv for PagedHistory {
         Ok(())
     }
 
+    fn check_projected_growth(&self, next: KvHistory) -> Result<()> {
+        // Both a full import and a verified extension must write at least
+        // one private page. Only complete, unchanged pages can be shared.
+        let loan = self.store.read().map_err(failure)?;
+        loan.cache().page_table.check_hot_page_budget().map_err(|error| failure(
+            anyhow::Error::new(error).context(format!(
+                "cannot retain projected KV growth from {} to {} rows, release a page or raise the pool budget",
+                self.length, next.length
+            ))
+        ))
+    }
+
     fn try_extend(&self, projection: ProjectedKv<'_>) -> Result<Option<Box<dyn StoredKv>>> {
         // A partial last page would need a private copy anyway. Rebuild it
         // from the result and compare only the complete pages we can keep.

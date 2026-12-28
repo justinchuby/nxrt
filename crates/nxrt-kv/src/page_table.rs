@@ -1400,21 +1400,39 @@ impl PageTable {
     }
 
     // Growth always constructs a Host store in the pool layout. A migrated
-    // page may have a different physical size. Reserve before evicting.
-    fn reserve_growth(&self) -> Result<Option<MemoryLease>, KvError> {
-        let Some(lease) = &self.pool_lease else {
-            return Ok(None);
-        };
-        let bytes = Self::planned_pool_bytes(
+    // page may have a different physical size.
+    fn growth_bytes(&self) -> u64 {
+        Self::planned_pool_bytes(
             self.page_size,
             1,
             &self.layer_configs,
             self.quant_config.as_ref(),
-        );
-        lease
-            .reserve_sibling(bytes)
-            .map(Some)
-            .map_err(KvError::MigrationPressure)
+        )
+    }
+
+    // Reserve before evicting.
+    fn reserve_growth(&self) -> Result<Option<MemoryLease>, KvError> {
+        if self.pool_lease.is_none() {
+            return Ok(None);
+        }
+        self.reserve_transient(self.growth_bytes())
+    }
+
+    /// Refuse only when even the first private hot page cannot fit alongside
+    /// this pool. Other users can release memory, so current free bytes alone
+    /// cannot establish failure. Allocation still checks the live grant.
+    pub fn check_hot_page_budget(&self) -> Result<(), KvError> {
+        if self.free_count(Device::Gpu(0)) == 0
+            && let Some(lease) = &self.pool_lease
+            && let Some(limit) = lease.configured_byte_limit()
+            && self.growth_bytes() > limit.saturating_sub(lease.bytes())
+        {
+            return Err(KvError::OutOfMemory {
+                needed: 1,
+                available: 0,
+            });
+        }
+        Ok(())
     }
 
     fn allocate_for_copy(
@@ -3117,6 +3135,43 @@ mod pool_lease_tests {
         assert_eq!(table.leased_bytes(), Some(want));
         assert_eq!(table.pool_bytes(), want, "leased and occupied must agree");
         assert_eq!(governor.available(Tier::Device), 0);
+    }
+
+    #[test]
+    fn private_page_check_observes_limits_without_claiming_or_reclaiming() {
+        let bytes = planned(1, 1);
+        let governor = LedgerGovernor::new(LeaseLedger::new(bytes, 0, 0));
+        let mut table = PageTable::new_leased(
+            16,
+            1,
+            KvDType::F32,
+            configs(1),
+            &governor,
+            Tier::Device,
+            HOLDER,
+        )
+        .unwrap();
+        table.check_hot_page_budget().unwrap();
+        let page = table.allocate(Device::Gpu(0)).unwrap();
+        assert!(table.check_hot_page_budget().is_err());
+        governor.ledger().set_limit(Tier::Device, 2 * bytes);
+        table.check_hot_page_budget().unwrap();
+        assert_eq!(governor.used(Tier::Device), bytes);
+        let peer = governor
+            .reserve(
+                Tier::Device,
+                bytes,
+                nxrt_memory_api::MemoryRole::Weights,
+                HOLDER,
+            )
+            .unwrap();
+        assert_eq!(governor.available(Tier::Device), 0);
+        table.check_hot_page_budget().unwrap();
+        drop(peer);
+        governor.ledger().set_limit(Tier::Device, bytes);
+        assert!(table.check_hot_page_budget().is_err());
+        table.free(page);
+        table.check_hot_page_budget().unwrap();
     }
 
     /// Too small a budget refuses the pool rather than quietly shrinking it.

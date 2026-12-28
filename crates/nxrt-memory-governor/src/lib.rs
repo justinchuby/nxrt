@@ -1800,6 +1800,12 @@ impl LeaseLimitGuard<'_> {
 /// it: growing in place is what lets a lease expand at a tier that is merely
 /// full rather than over-subscribed.
 pub trait LeaseAccounting: Send + Sync + std::fmt::Debug {
+    /// Current physical ceiling, independent of usage and reclaimable bytes.
+    /// Unknown authorities leave admission to the actual claim.
+    fn configured_byte_limit(&self, _tier: Tier) -> Option<u64> {
+        None
+    }
+
     fn authority_id(&self) -> Option<MemoryAuthorityId> {
         None
     }
@@ -1812,6 +1818,10 @@ pub trait LeaseAccounting: Send + Sync + std::fmt::Debug {
 }
 
 impl LeaseAccounting for LeaseLedger {
+    fn configured_byte_limit(&self, tier: Tier) -> Option<u64> {
+        Some(self.limit(tier))
+    }
+
     fn authority_id(&self) -> Option<MemoryAuthorityId> {
         Some(self.authority_id)
     }
@@ -1886,6 +1896,12 @@ impl MemoryLease {
     /// Who holds it.
     pub fn holder(&self) -> HolderId {
         self.holder
+    }
+
+    /// Snapshot of the tier ceiling from this lease's own authority. This
+    /// neither reserves headroom nor guarantees any subsequent claim.
+    pub fn configured_byte_limit(&self) -> Option<u64> {
+        self.accounting.configured_byte_limit(self.tier)
     }
 
     /// Reserve a temporary sibling lease from the same accounting authority.
