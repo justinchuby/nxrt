@@ -2995,3 +2995,94 @@ fn opaque_fp16_fields_share_one_publication() -> Result<()> {
     drop(prepared);
     Ok(())
 }
+
+#[test]
+fn gemm_packs_widened_immutable_weights_only() {
+    for dt in [DataType::Float16, DataType::BFloat16] {
+        let mut g = Graph::new();
+        g.set_opset_import("", 29);
+        let x = g.create_value(DataType::Float32, static_shape([1, 16]));
+        g.add_input(x);
+        let raw = weight(&mut g, dt, &[16, 8], &[0x3800u16; 128]);
+        let w = op(
+            &mut g,
+            "Cast",
+            &[raw],
+            &[16, 8],
+            &[("to", Attribute::Int(1))],
+        );
+        let y = op(&mut g, "Gemm", &[x, w], &[1, 8], &[]);
+        g.set_outputs(vec![y]);
+        plan(&g).unwrap();
+        g.add_input(raw);
+        assert!(plan(&g).is_err());
+    }
+}
+
+#[test]
+fn borrowed_gemm_packs_unaligned_fp32_without_skipping_validation() {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let f = DataType::Float32;
+    let x = g.create_value(f, static_shape([1, 16]));
+    g.add_input(x);
+    let w = g.create_value(f, static_shape([16, 8]));
+    g.set_initializer(
+        w,
+        WeightRef::Unresolved {
+            dtype: f,
+            dims: vec![16, 8],
+        },
+    );
+    let y = op(&mut g, "Gemm", &[x, w], &[1, 8], &[]);
+    g.set_outputs(vec![y]);
+    let mut data = vec![0u8];
+    data.extend_from_slice(bytemuck::cast_slice(&[0.125f32; 128]));
+    borrowed_plan(&g, &HashMap::from([(w, &data[1..])])).unwrap();
+    data[1..5].copy_from_slice(&f32::INFINITY.to_le_bytes());
+    assert!(borrowed_plan(&g, &HashMap::from([(w, &data[1..])])).is_err());
+}
+
+#[test]
+fn convolution_accepts_exact_widening_of_static_filter_and_bias() {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let x = g.create_value(DataType::Float32, static_shape([1, 16, 4, 4]));
+    g.add_input(x);
+    let raw = weight(&mut g, DataType::Float16, &[8, 16, 1, 1], &[0x3800u16; 128]);
+    let b = weight(&mut g, DataType::Float16, &[8], &[0u16; 8]);
+    let cast = [("to", Attribute::Int(1))];
+    let w = op(&mut g, "Cast", &[raw], &[8, 16, 1, 1], &cast);
+    let bias = op(&mut g, "Cast", &[b], &[8], &cast);
+    let y = op(&mut g, "Conv", &[x, w, bias], &[1, 8, 4, 4], &[]);
+    g.set_outputs(vec![y]);
+    plan(&g).unwrap();
+    g.add_input(b);
+    assert!(plan(&g).is_err());
+}
+
+#[test]
+#[ignore = "requires Apple Neural Engine"]
+fn native_widened_gemm_preserves_weight_order() {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let x = g.create_value(DataType::Float32, static_shape([1, 16]));
+    g.add_input(x);
+    let mut weights = [0u16; 128];
+    for i in 0..8 {
+        weights[8 * (i + 2) + i] = f16::ONE.to_bits();
+    }
+    let raw = weight(&mut g, DataType::Float16, &[16, 8], &weights);
+    let w = op(
+        &mut g,
+        "Cast",
+        &[raw],
+        &[16, 8],
+        &[("to", Attribute::Int(1))],
+    );
+    let y = op(&mut g, "Gemm", &[x, w], &[1, 8], &[]);
+    g.set_outputs(vec![y]);
+    let data = (0..16).map(|i| i as f32).collect::<Vec<_>>();
+    let out = run_native(g, &[&data]);
+    assert_eq!(out[0], data[2..10]);
+}

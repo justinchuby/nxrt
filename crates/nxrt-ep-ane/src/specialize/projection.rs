@@ -1,6 +1,20 @@
 //! Constant projections and depthwise causal filtering in explicit FP16 compute mode.
 use super::*;
 
+// Only exact widening preserves the source values. In particular, never
+// bypass an explicit rounding step or a runtime-overridable initializer.
+pub(super) fn widened_weight(g: &Source, out: ValueId) -> Option<ValueId> {
+    let n = g.node(g.value(out).producer()?);
+    let raw = n.input_values().next()?;
+    (n.op_type == "Cast"
+        && casts_to_fp32(n)
+        && g.value(out).dtype() == DataType::Float32
+        && matches!(g.value(raw).dtype(), DataType::Float16 | DataType::BFloat16)
+        && g.is_constant_initializer(raw)
+        && dims(g, raw).ok()? == dims(g, out).ok()?)
+    .then_some(raw)
+}
+
 // Pack from the original typed byte range into MIL output rows. The only
 // reordered buffer is the final FP16 constant, even for BF16 checkpoints.
 pub(super) fn projection_constant(
@@ -10,6 +24,7 @@ pub(super) fn projection_constant(
     shape: &[usize],
     transpose: bool,
 ) -> Result<Tensor> {
+    let id = widened_weight(g, id).unwrap_or(id);
     let dtype = g.value(id).dtype();
     let shape = if shape.is_empty() { &[1][..] } else { shape };
     let data = constant(g, id, dtype)?.data;
@@ -26,8 +41,15 @@ pub(super) fn projection_constant(
     };
     match dtype {
         DataType::Float32 => {
-            let values = floats(g, id)?;
-            embed(b, shape, (0..count).map(|i| values[source(i)]))
+            // A borrowed tensor can start at any byte offset in a checkpoint.
+            embed(
+                b,
+                shape,
+                (0..count).map(|i| {
+                    let start = 4 * source(i);
+                    f32::from_le_bytes(data[start..start + 4].try_into().unwrap())
+                }),
+            )
         }
         DataType::Float16 | DataType::BFloat16 => {
             let bits = |i: usize| {
