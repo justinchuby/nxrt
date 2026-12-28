@@ -247,6 +247,7 @@ fn is_candidate(node: &nxrt_ir::Node) -> bool {
                 | "Greater"
                 | "GreaterOrEqual"
                 | "Less"
+                | "LessOrEqual"
                 | "And"
                 | "CumSum"
                 | "GatherElements"
@@ -275,7 +276,7 @@ fn unresolved_inputs(graph: &Graph, node: &nxrt_ir::Node) -> Option<Vec<ValueId>
             }
         }
         "Add" | "Sub" | "Mul" | "Div" | "Mod" | "Min" | "Max" | "Equal" | "Greater"
-        | "GreaterOrEqual" | "Less" | "And" => {
+        | "GreaterOrEqual" | "Less" | "LessOrEqual" | "And" => {
             if node.inputs().len() != 2 {
                 return None;
             }
@@ -373,7 +374,7 @@ fn fold_node(
         "Add" | "Sub" | "Mul" | "Div" | "Mod" | "Min" | "Max" | "Equal" => {
             fold_binary_int(graph, node, MAX_FOLD_ELEMS)
         }
-        "Greater" | "GreaterOrEqual" | "Less" => fold_dense(fold_binary_int),
+        "Greater" | "GreaterOrEqual" | "Less" | "LessOrEqual" => fold_dense(fold_binary_int),
         "And" => fold_dense(fold_and),
         "CumSum" => fold_dense(fold_cumsum),
         "GatherElements" | "ScatterElements" => fold_dense(fold_indexed_elements),
@@ -703,6 +704,9 @@ fn fold_binary_int(graph: &Graph, node: &nxrt_ir::Node, limit: usize) -> Option<
         }
         "GreaterOrEqual" if opset? >= 12 && node.attributes.is_empty() => {
             (DataType::Bool, |lhs, rhs| Some(i64::from(lhs >= rhs)))
+        }
+        "LessOrEqual" if opset? >= 12 && node.attributes.is_empty() => {
+            (DataType::Bool, |lhs, rhs| Some(i64::from(lhs <= rhs)))
         }
         "Less" if opset? >= 9 && node.attributes.is_empty() => {
             (DataType::Bool, |lhs, rhs| Some(i64::from(lhs < rhs)))
@@ -2165,6 +2169,34 @@ mod tests {
         assert_eq!(result.dims, [2, 4]);
         assert_eq!(read_i64(result).unwrap(), [0, 1, 0, 0, 0, 1, 1, 0]);
         assert!(graph.validate().is_ok());
+    }
+
+    #[test]
+    fn inclusive_integer_mask_keeps_ties_and_adjacent_large_coordinates() {
+        for opset in [11, 12, 29] {
+            let mut g = Graph::new();
+            g.set_opset_import("", opset);
+            let keys = const_init(&mut g, "keys", vec![3], &[i64::MIN, i64::MAX - 1, i64::MAX]);
+            let queries = const_init(&mut g, "queries", vec![2, 1], &[i64::MIN, i64::MAX - 1]);
+            let mask = g.create_value(DataType::Bool, static_shape([2, 3]));
+            g.insert_node(Node::new(
+                NodeId(0),
+                "LessOrEqual",
+                vec![Some(keys), Some(queries)],
+                vec![mask],
+            ));
+            g.add_output(mask);
+            ConstantFolding.run(&mut g, &PassContext::new()).unwrap();
+            if opset < 12 {
+                assert_eq!(g.num_nodes(), 1);
+            } else {
+                assert_eq!(g.num_nodes(), 0);
+                let mask = inline_const(&g, mask).unwrap();
+                assert_eq!(mask.dtype, DataType::Bool);
+                assert_eq!(mask.dims, [2, 3]);
+                assert_eq!(&mask.data[..], &[1, 0, 0, 1, 1, 0]);
+            }
+        }
     }
 
     #[test]
