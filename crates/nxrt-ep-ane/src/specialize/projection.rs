@@ -344,7 +344,13 @@ pub(super) fn pack_filter(
     )
 }
 
-pub(super) fn gemm(g: &Source, b: &Builder, n: &Node, x: &Tensor) -> Result<Tensor> {
+pub(super) fn gemm(
+    g: &Source,
+    b: &Builder,
+    n: &Node,
+    x: &Tensor,
+    output: ValueId,
+) -> Result<Tensor> {
     let nd = g
         .effective_opset(n)
         .is_some_and(|v| v >= nxrt_ir::gemm::ND_GEMM_OPSET);
@@ -410,7 +416,27 @@ pub(super) fn gemm(g: &Source, b: &Builder, n: &Node, x: &Tensor) -> Result<Tens
                     tr.attr("perm").and_then(|a| a.as_ints()) == Some(&[0, 2, 1, 3][..])
                 })
         });
-    if geometry.axes.trans_a || head_view {
+    // MIL linear uses [1,B,S,C]. When splitting heads for batched
+    // attention, ANE can reject the move from that layout to [B,H,S,D]
+    // at the first score matmul. Keep B explicit in the projection.
+    let split_heads = matches!(target.as_slice(), [batch, _, _] if *batch > 1)
+        && g.uses(output).into_iter().any(|(id, slot)| {
+            let view = g.node(id);
+            if slot != 0 || view.op_type != "Reshape" {
+                return false;
+            }
+            let Some(v) = view.output_values().next() else {
+                return false;
+            };
+            dims(g, v).is_ok_and(|shape| shape.len() == 4 && shape[..2] == target[..2])
+                && g.uses(v).into_iter().any(|(id, slot)| {
+                    let tr = g.node(id);
+                    slot == 0
+                        && tr.op_type == "Transpose"
+                        && tr.attr("perm").and_then(|a| a.as_ints()) == Some(&[0, 2, 1, 3][..])
+                })
+        });
+    if geometry.axes.trans_a || head_view || split_heads {
         let (batch, tokens) = (geometry.batch, geometry.m);
         // MIL can fold the head permutation into linear with the wrong
         // channel order. Make those channels explicit before convolution.
