@@ -22,7 +22,7 @@ mod tests;
 mod transfer;
 pub use transfer::ResidentTransferStep;
 mod input;
-pub use input::{ResidentInput, StagedResidentInput};
+pub use input::{ResidentInput, ResidentInputs, StagedResidentInput};
 mod transition;
 pub use transition::{
     HostTransition, ResidentTransition, ResidentTransitionCost, ResidentTransitionPrefetch,
@@ -518,19 +518,23 @@ impl ResidentFeedbackSession {
         Ok(())
     }
 
+    fn check_feed_count(&self, count: usize) -> Result<()> {
+        let expected = self.layout.inputs.len() - self.layout.slots.len();
+        if count != expected {
+            return Err(rejected(format!(
+                "resident feedback expected {expected} ordinary inputs, got {count}. Omit feedback slots and supply the other ports in graph order"
+            )));
+        }
+        Ok(())
+    }
+
     fn inputs<'a>(
         &self,
         base: &'a ResidentState,
         feeds: &[&'a PluginDeviceTensor],
     ) -> Result<smallvec::SmallVec<&'a PluginDeviceTensor, 8>> {
         self.check(base)?;
-        let expected = self.layout.inputs.len() - base.values.len();
-        if feeds.len() != expected {
-            return Err(rejected(format!(
-                "resident feedback expected {expected} ordinary inputs, got {}. Omit feedback slots and supply the other ports in graph order",
-                feeds.len()
-            )));
-        }
+        self.check_feed_count(feeds.len())?;
         let mut ordinary = feeds.iter().copied();
         Ok(self
             .layout

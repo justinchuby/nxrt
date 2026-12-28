@@ -3018,6 +3018,37 @@ If the consumer already has a captured input address, use a
 [fixed feed refill](#feed-a-running-cycle-from-another-device-plan)
 to update that address between replays.
 
+### Admit all ordinary feeds before copying
+
+One invocation can need results from several producers. Per-edge
+limits alone cannot tell whether the destination can hold them all.
+For a graph with inputs `[frame, history, delta]` where `history` belongs
+to feedback, supply just the two ordinary inputs in graph order.
+
+```rust
+let plan = consumer.plan_inputs(&[
+    (encoder.stream(), &frame),
+    (controller.stream(), &delta),
+])?;
+let cost = plan.cost();
+let feeds = plan.stage(limits)?;
+let step = consumer.warmup(ticket, &[&feeds[0], &feeds[1]], &mut outputs, scratch_limit)?;
+let published = step.publish()?;
+```
+
+Planning checks every port and source. Synchronous staging reserves
+all new Device inputs and one reusable Host buffer before reading.
+For 16 and 4 bytes on independent runtimes, allow 20 Device bytes and
+16 Host bytes. If the frame already shares the destination runtime,
+both limits fall to 4 bytes and the frame stays pinned. Budget the
+forward's outputs and scratch separately.
+
+Only a complete set escapes. If a copy loses its fence, the responsible
+runtime quarantines the affected storage. The other private feeds drop.
+No state head moves. Replan with a healthy source or destination.
+For a scheduling decision between readback and upload, use the single
+edge API and bound all outstanding frames in the caller.
+
 ### Move a completed bundle between Device plans
 
 A second program may continue an iteration from the same logical version.

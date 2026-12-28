@@ -3,6 +3,7 @@ use crate::state::PrefixResize;
 use nxrt_memory_api::Tier;
 use nxrt_memory_governor::MemoryGovernor;
 
+mod feeds;
 mod moves;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod recovery_probe;
@@ -118,6 +119,15 @@ fn fixture_on(
     capacity: usize,
     cpu: Arc<nxrt_ep_cpu::CpuExecutionProvider>,
 ) -> (impl Drop, Fixture) {
+    let (dir, image, plugin) = growth_plugin(label, name);
+    let plan = build_plan(plugin, group, spec, capacity, cpu);
+    (dir, Fixture { plan, image })
+}
+
+fn growth_plugin(
+    label: &str,
+    name: &str,
+) -> (impl Drop, libloading::Library, StrictDevicePluginSpec) {
     let (dir, path) = crate::plugin_provider::domain_tests::device_fixture(label);
     // SAFETY: the test's local C image implements these static two-Add graphs.
     let image = unsafe { libloading::Library::new(&path).unwrap() };
@@ -133,8 +143,7 @@ fn fixture_on(
         )
     }
     .unwrap();
-    let plan = build_plan(plugin, group, spec, capacity, cpu);
-    (dir, Fixture { plan, image })
+    (dir, image, plugin)
 }
 
 fn build_plan(
