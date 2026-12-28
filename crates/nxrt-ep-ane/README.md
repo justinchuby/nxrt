@@ -173,8 +173,10 @@ With matching named bindings, `destination.try_share(&pin)?` can reuse a
 completed input bank across different compiled graphs. Both plans must
 use the same physical Host funding authority or both run without funding.
 The destination checks each original IOSurface against its compiled
-input spec in field order. Bindings of the same prepared projection
-reuse the check from bank allocation. The original grant remains live
+input spec after applying the session's slot permutation. A chain of
+imports maps directly to the original bank. Bindings of the same prepared
+projection reuse the allocation check only in the original field order.
+The original grant remains live
 through the last submission. A borrowed input uses a private
 request mapping so the destination cache cannot retain the source surfaces.
 The next output occupies a destination bank.

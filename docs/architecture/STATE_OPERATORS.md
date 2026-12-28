@@ -214,21 +214,37 @@ if let Some(shared) = second.try_share(&current)? {
 }
 ```
 
-Sharing across programs requires the complete ordered slot list, identical
-owners and compatible schemas. Local input names may differ. A missing
-binding or logical mismatch is an error. Reordered slots need a named
-checkpoint. If orders or devices differ or the EP declines physical sharing,
-`try_share` returns `None` without transferring anything. The caller can
-budget a checkpoint transfer. A shared pin keeps any existing Host standby.
+Sharing across programs requires the same complete set of logical slots,
+owners and compatible schemas. Local input names and slot order may differ.
+A missing binding or logical mismatch is an error. The session maps whole
+slots by name and preserves schema order inside each slot. For example,
+moving a two-field slot ahead of a one-field slot remaps three inputs.
+
+```text
+source bank       [ counter | hidden, cell ]
+source field          0          1      2
+consumer order    [ hidden, cell | counter ]
+borrowed field        1      2        0
+```
+
+`FixedBundleKernel::share_snapshot` receives the target-to-source
+`FeedbackFieldOrder`. Identity requires no mapping allocation. A provider
+that supports only identity declines when `order.indices().is_some()`.
+For incompatible devices or a physical decline, `try_share` returns
+`None` without transferring anything. The caller can budget a named Host
+checkpoint transfer. A shared pin keeps any existing Host standby.
 
 ANE can share a completed bank after the producer is dropped. Two
 independent compilations may have different operators. Each consumer
 checks the original IOSurfaces against its actual input layouts, including
 strides and required capacity. A compatible intermediate reader proves
 nothing about the next one. Both plans must share physical funding or
-both be unmanaged. Bindings of a single prepared projection reuse the
-allocation-time layout check. The destination maps borrowed surfaces
-only for that dispatch. Its own banks keep using cached requests.
+both be unmanaged. Compose successive permutations against the original
+bank. Only identity order on the same prepared projection can reuse the
+allocation-time layout check. Readback and dispatch use the same remapped
+surfaces. Fresh successors always use the destination's own order.
+The destination maps borrowed surfaces only for that dispatch. Its own
+banks keep using cached requests.
 Distribution of target-specific files requires a separate artifact format.
 
 ### Changing programs on the next committed forward

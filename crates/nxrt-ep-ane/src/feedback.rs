@@ -11,7 +11,9 @@ pub use pending::PendingAneFeedback;
 mod bundle;
 #[cfg(test)]
 pub(crate) mod funding_tests;
-use nxrt_ep_api::state_region::{FeedbackAvailability, FeedbackCapacity, FeedbackStorage};
+use nxrt_ep_api::state_region::{
+    FeedbackAvailability, FeedbackCapacity, FeedbackFieldOrder, FeedbackStorage,
+};
 
 #[derive(Clone)]
 struct Layout {
@@ -30,15 +32,27 @@ struct Bank {
     grant: Option<ResourceGrant>,
 }
 
+// Snapshot import checks the tuple width before indexing. Use this same
+// mapping for layout validation, explicit reads and device bindings.
+fn bank_index(order: &FeedbackFieldOrder, slot: usize) -> usize {
+    order.indices().map_or(slot, |indices| indices[slot])
+}
+
 /// A complete immutable version. Cloning shares a pin. Retaining the last
 /// pin prevents reuse and permits explicit export after plan destruction.
 #[derive(Clone)]
 pub struct AneFeedbackState {
     layout: Arc<Layout>,
     bank: Arc<Bank>,
+    // Directly indexes the original bank. Fresh writes always use local order.
+    order: FeedbackFieldOrder,
 }
 
 impl AneFeedbackState {
+    fn field(&self, slot: usize) -> &TensorData {
+        &self.bank.fields[bank_index(&self.order, slot)]
+    }
+
     /// Read state into host outputs in the declared link order.
     pub fn read(&self, outputs: &mut [TensorMut]) -> Result<()> {
         if outputs.len() != self.bank.fields.len() {
@@ -51,8 +65,8 @@ impl AneFeedbackState {
         for (out, shape) in outputs.iter().zip(&self.layout.shapes) {
             validate_output(out, self.layout.dtype, shape)?;
         }
-        for (out, buffer) in outputs.iter_mut().zip(&self.bank.fields) {
-            read_surface(out, buffer, false)?;
+        for (slot, out) in outputs.iter_mut().enumerate() {
+            read_surface(out, self.field(slot), false)?;
         }
         Ok(())
     }
@@ -549,6 +563,7 @@ impl AneFeedback {
             }
         }
         Ok(AneFeedbackState {
+            order: Default::default(),
             layout: self.layout.clone(),
             bank: bank.clone(),
         })
@@ -571,6 +586,7 @@ impl AneFeedback {
             .map_err(|e| error(format!("executing ANE feedback: {e}")))?;
         dispatch.lane.read(outputs)?;
         Ok(AneFeedbackState {
+            order: Default::default(),
             layout: base.layout.clone(),
             bank: dispatch.bank.clone(),
         })
@@ -600,7 +616,7 @@ impl AneFeedback {
         let mut feeds = Vec::with_capacity(self.prepared.feeds.len());
         for (feed, staging) in self.prepared.feeds.iter().zip(&lane.inputs) {
             feeds.push(match self.prepared.inputs[feed.index] {
-                Port::State(slot) => &base.bank.fields[slot],
+                Port::State(slot) => base.field(slot),
                 Port::Host(i) => {
                     let v = &inputs[i];
                     feed.validate(!v.is_absent(), v.dtype, v.shape)?;

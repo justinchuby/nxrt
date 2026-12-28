@@ -110,9 +110,9 @@ pub(super) fn local_bytes<'a>(
 }
 
 impl Slots {
-    // Exact binding sets may use different physical orders. Validate the
-    // whole group even when an early mismatch rules out direct sharing.
-    fn matches_order(&self, source: &Self) -> Result<bool> {
+    // Match every slot before asking the EP about physical sharing.
+    // Whole slot ranges move together, preserving field order within a slot.
+    fn field_order(&self, source: &Self) -> Result<FeedbackFieldOrder> {
         if source.slots.len() != self.slots.len() {
             return Err(rejected(format!(
                 "fixed bundle sharing requires all {} source slots, got {}. Bind the entire atomic group",
@@ -120,22 +120,39 @@ impl Slots {
                 self.slots.len()
             )));
         }
-        let mut index = None;
+        let same_order = self
+            .slots
+            .iter()
+            .map(|s| &s.name)
+            .eq(source.slots.iter().map(|s| &s.name));
+        let by_name = (!same_order).then(|| {
+            let mut start = 0;
+            source
+                .slots
+                .iter()
+                .map(|s| {
+                    let count = s.binding.bundle_spec().expect("fixed bundle").fields.len();
+                    let range = start..start + count;
+                    start += count;
+                    (s.name.as_str(), (s, range))
+                })
+                .collect::<HashMap<_, _>>()
+        });
+        let mut indices = if same_order {
+            Vec::new()
+        } else {
+            Vec::with_capacity(source.fields.len())
+        };
         for (a, b) in source.slots.iter().zip(&self.slots) {
-            let from = if a.name == b.name {
-                a
-            } else {
-                let by_name = index.get_or_insert_with(|| {
-                    source
-                        .slots
-                        .iter()
-                        .map(|s| (s.name.as_str(), s))
-                        .collect::<HashMap<_, _>>()
-                });
-                *by_name.get(b.name.as_str()).ok_or_else(|| rejected(format!(
+            let from = if let Some(index) = &by_name {
+                let (slot, range) = index.get(b.name.as_str()).ok_or_else(|| rejected(format!(
                     "missing fixed bundle slot {:?} in the source. Bind the same logical slots on both programs",
                     b.name
-                )))?
+                )))?;
+                indices.extend(range.clone());
+                *slot
+            } else {
+                a
             };
             b.binding
                 .clone()
@@ -144,7 +161,7 @@ impl Slots {
                     rejected(format!("cannot share fixed bundle slot {:?}: {e}", b.name))
                 })?;
         }
-        Ok(index.is_none())
+        FeedbackFieldOrder::new(indices).map_err(|e| rejected(e.to_string()))
     }
 
     pub(super) fn schema(&self) -> Vec<(String, BundleSpec)> {
@@ -391,20 +408,20 @@ impl VersionPin<StateSlots> {
 impl FixedBundleProgram {
     // Compare only logical bindings. Recovery from a checkpoint must
     // never ask a provider to open or share the original snapshot.
-    pub(super) fn matches_slot_order(&self, base: &FixedBundleVersion) -> Result<bool> {
+    pub(super) fn field_order(&self, base: &FixedBundleVersion) -> Result<FeedbackFieldOrder> {
         let (Some(from), Some(to)) = (&base.origin.slots, &self.origin.slots) else {
             return Err(rejected(
                 "local fixed bundle cannot cross programs. Bind named slots on both programs"
                     .into(),
             ));
         };
-        to.matches_order(from)
+        to.field_order(from)
     }
 
     /// Pin the same completed bank for use on this program without an
-    /// upload. Both programs must authorize the same ordered logical slots.
-    /// A different physical order or EP decline returns None. Use a Host checkpoint
-    /// for conversion or reordering. No writer moves until take_over_replica.
+    /// upload. Both programs must authorize the same complete logical slots.
+    /// The EP may decline a field permutation or incompatible backing.
+    /// No writer moves until take_over_replica.
     pub fn try_share(
         &self,
         source: &VersionPin<FixedBundleVersion>,
@@ -413,14 +430,18 @@ impl FixedBundleProgram {
         if Arc::ptr_eq(&base.origin, &self.origin) {
             return Ok(Some(source.clone()));
         }
-        if !self.matches_slot_order(base)? || self.device() != base.origin.device {
+        let order = self.field_order(base)?;
+        if self.device() != base.origin.device {
             return Ok(None);
         }
-        Ok(self.kernel.share_snapshot(&*base.value).map(|shared| {
-            let mut replica = self.origin.version(shared);
-            replica.standby = base.standby.clone();
-            source.verified_replica(replica)
-        }))
+        Ok(self
+            .kernel
+            .share_snapshot(&*base.value, &order)
+            .map(|shared| {
+                let mut replica = self.origin.version(shared);
+                replica.standby = base.standby.clone();
+                source.verified_replica(replica)
+            }))
     }
 
     /// Upload a read-only replica of the exact pin, without reserving,
@@ -501,5 +522,54 @@ impl FixedBundleProgram {
         head.check_transfer(&source)?;
         let replica = self.replicate(checkpoint, upload)?;
         Ok(head.transfer_to(&source, replica)?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nxrt_ir::{state::BundleField, static_shape};
+
+    #[test]
+    fn sharing_moves_complete_slot_ranges_in_consumer_order() -> Result<()> {
+        let owner = BundleOwner::new();
+        let bindings = ["a", "b", "c"].map(|input| FixedBundleBinding {
+            input,
+            slot: input,
+            owner: &owner,
+        });
+        let spec = |names: &[&str]| BundleSpec {
+            schema: "test.v1".into(),
+            fields: names
+                .iter()
+                .map(|name| BundleField {
+                    name: (*name).into(),
+                    dtype: DataType::Float32,
+                    shape: static_shape([2]),
+                })
+                .collect(),
+        };
+        let one = spec(&["value"]);
+        let pair = spec(&["hidden", "cell"]);
+        let bind = |slots: [(&str, &BundleSpec); 3]| {
+            Slots::bind(slots.into_iter(), &bindings).map(Option::unwrap)
+        };
+        let source = bind([("a", &one), ("b", &pair), ("c", &one)])?;
+        let target = bind([("b", &pair), ("c", &one), ("a", &one)])?;
+        let order = target.field_order(&source)?;
+        assert_eq!(order.indices().unwrap(), [1, 2, 3, 0]);
+        assert!(
+            source
+                .field_order(&target)?
+                .through(&order, 4)
+                .unwrap()
+                .indices()
+                .is_none()
+        );
+        // A permutation of fields *within* one logical schema is not a match.
+        let wrong = bind([("b", &spec(&["cell", "hidden"])), ("c", &one), ("a", &one)])?;
+        let err = wrong.field_order(&source).unwrap_err();
+        assert!(err.to_string().contains("slot \"b\""), "{err}");
+        Ok(())
     }
 }

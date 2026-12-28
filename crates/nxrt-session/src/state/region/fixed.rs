@@ -8,8 +8,9 @@ pub use checkpoint::{FixedBundleBinding, FixedBundleUpload};
 use nxrt_ep_api::{
     EpError, TensorMut, TensorView,
     state_region::{
-        FeedbackAvailability, FeedbackCapacity, FeedbackDrain, FeedbackSnapshot, FeedbackStorage,
-        FeedbackSubmission, FixedBundleCompiler, FixedBundleFactory, FixedBundleKernel,
+        FeedbackAvailability, FeedbackCapacity, FeedbackDrain, FeedbackFieldOrder,
+        FeedbackSnapshot, FeedbackStorage, FeedbackSubmission, FixedBundleCompiler,
+        FixedBundleFactory, FixedBundleKernel,
     },
 };
 use nxrt_ir::state::{BundleSpec, NativeStateGraph};
