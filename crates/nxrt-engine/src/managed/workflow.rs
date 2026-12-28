@@ -17,6 +17,7 @@ pub use package::{
     ManagedEngineBindings, ManagedEntrypoint, ManagedLoadOptions, ManagedPreparation,
     PreparedWorkflowPackage,
 };
+use sha2::{Digest, Sha256};
 use std::{cell::OnceCell, collections::BTreeSet};
 
 // Each private worker owns exactly one session. This key never crosses
@@ -26,6 +27,7 @@ const SESSION: &str = "managed";
 /// One immutable interpreter plan, with reusable component sessions.
 pub struct ManagedWorkflow {
     plan: ManagedPlan,
+    checkpoint_identity: Option<[u8; 32]>,
     graphs: ManagedComponents,
     tensors: BTreeMap<String, InferenceSession>,
     allocator: HostTensorAllocator,
@@ -159,6 +161,15 @@ enum Driver {
     Engine,
 }
 
+// Resolve file permission before opening any component. Only the opt-in
+// path inspects immutable contents, before ownership passes to providers.
+struct Declaration {
+    workflow: nxrt_metadata::WorkflowSpec,
+    compiled: nxrt_metadata::lowering::CompiledWorkflow,
+    policy: BundlePolicy,
+    checkpoint: Option<Sha256>,
+}
+
 fn tensor_request(inputs: pipeline::PipelineTensors) -> PipelineGenerateRequest {
     let mut request = PipelineGenerateRequest::new(crate::GenerateRequest::new(
         crate::GeneratePrompt::TokenIds(Vec::new()),
@@ -177,23 +188,17 @@ impl ManagedWorkflow {
         allocator: HostTensorAllocator,
         scope: crate::ProcessorAllocationScope,
     ) -> Result<Self> {
-        let (w, compiled) = Self::prepare(view, Driver::Explicit)?;
-        for (id, input) in &w.inputs {
+        let plan = Self::prepare(view, Driver::Explicit)?;
+        for (id, input) in &plan.workflow.inputs {
             ensure!(
                 !matches!(input.source, WorkflowInputSource::Artifact { .. }),
                 "input {id} needs an artifact, supply a bound value or use a package loader"
             );
         }
-        Self::finish(w, compiled, sessions, tensors, allocator, scope, None)
+        Self::finish(plan, sessions, tensors, allocator, scope, None)
     }
 
-    fn prepare(
-        view: WorkflowView<'_>,
-        driver: Driver,
-    ) -> Result<(
-        nxrt_metadata::WorkflowSpec,
-        nxrt_metadata::lowering::CompiledWorkflow,
-    )> {
+    fn prepare(view: WorkflowView<'_>, driver: Driver) -> Result<Declaration> {
         let mut spec = PipelineSpec {
             workflow: view.resolved_program(),
             additional_workflows: Default::default(),
@@ -261,22 +266,49 @@ impl ManagedWorkflow {
         if matches!(driver, Driver::Engine) {
             BundlePolicy::require_private(&compiled)?;
         }
-        Ok((w, compiled))
+        let mut policy = BundlePolicy::resolve(&compiled)?;
+        if let Some((id, _)) = w
+            .state
+            .iter()
+            .find(|(_, cell)| cell.management != StateManagement::Workflow)
+        {
+            policy
+                .private_group
+                .get_or_insert_with(|| format!("state cell {id}"));
+        }
+        let checkpoint = if policy.private_group.is_none() && policy.blocked_branch.is_none() {
+            let mut hash = Sha256::new();
+            crate::state_identity::canonical(&mut hash, &serde_json::to_value(&w)?)?;
+            Some(hash)
+        } else {
+            None
+        };
+        Ok(Declaration {
+            workflow: w,
+            compiled,
+            policy,
+            checkpoint,
+        })
     }
 
     fn finish(
-        w: nxrt_metadata::WorkflowSpec,
-        compiled: nxrt_metadata::lowering::CompiledWorkflow,
+        declaration: Declaration,
         mut sessions: BTreeMap<String, InvocationSession>,
         tensors: BTreeMap<String, InferenceSession>,
         allocator: HostTensorAllocator,
         scope: crate::ProcessorAllocationScope,
         assets: Option<nxrt_model_io::PipelineAssets>,
     ) -> Result<Self> {
+        let Declaration {
+            workflow: w,
+            compiled,
+            policy,
+            checkpoint,
+        } = declaration;
         for session in sessions.values_mut() {
             session.set_state_allocator(allocator.clone());
         }
-        let graphs = ManagedComponents::bind_plan(w.view(), &compiled, sessions)?;
+        let graphs = ManagedComponents::bind_plan(w.view(), &compiled, policy, sessions)?;
         let mut signatures = BTreeMap::new();
         for (id, bound) in &graphs.components {
             let names =
@@ -385,6 +417,7 @@ impl ManagedWorkflow {
         }
         drop(signatures);
         Ok(Self {
+            checkpoint_identity: checkpoint.map(|h| h.finalize().into()),
             plan: ManagedPlan::new(w, compiled, scope, assets),
             graphs,
             tensors,
@@ -567,13 +600,18 @@ impl ManagedWorkflow {
             slots: &self.graphs.slots,
             allocator: &self.allocator,
             artifacts,
+            program: self.checkpoint_identity.context(
+                "missing checkpoint identity, reopen the workflow with checkpoint permission",
+            )?,
             limits,
         })
     }
 
     /// Stream one immutable committed cut. Discard partial output on error.
-    /// Supply the same trusted content digest on both ends, covering the
-    /// entrypoint, graphs, weights and adapters. Never take it from the file.
+    /// Supply the same trusted deployment digest on both ends. Packages
+    /// also bind their loaded graphs, weights, input assets and tokenizers.
+    /// For programmatic sessions the host digest must cover the graphs,
+    /// weights and adapters. Never take the digest from the checkpoint.
     /// The checksum detects damage. Authenticate storage separately.
     pub fn write_checkpoint(
         &self,

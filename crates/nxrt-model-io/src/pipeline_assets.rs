@@ -106,6 +106,12 @@ impl PipelineAssets {
             prompt_template: self.prompt_template.clone(),
         }
     }
+    /// Borrow the immutable tensor sources in workflow input name order.
+    /// Shape and dtype live in the selected workflow's input contracts.
+    pub fn artifact_inputs(&self) -> impl ExactSizeIterator<Item = (&str, &[u8])> {
+        self.input_artifacts.bindings()
+    }
+
     /// Materialize a private turn value using only the admitted workflow assets.
     pub fn artifact_input(&self, name: &str) -> Result<crate::Value> {
         self.input_artifacts.value(name)

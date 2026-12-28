@@ -100,6 +100,7 @@ CASES = {
         "ordinary_and_guarded_sessions_share_packaged_projection_and_bias",
     ],
     "nxrt-engine-test-state_kv_pages": [
+        "invoke::slots::workflow::package::checkpoint_matches_loaded_inputs_graphs_and_weights_across_storage",
         "invoke::slots::workflow::package::mixed::cold_restart_rebinds_mixed_slots_after_package_relocation",
         "invoke::slots::workflow::attempt::checkpoint_restores_tensor_carries_rng_and_both_kv_slots",
         "native::old_version_read_and_read_only_export_preserve_source",

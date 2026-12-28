@@ -12,6 +12,7 @@ pub(crate) struct SlotFile<'a> {
     pub slots: &'a BTreeMap<String, (nxrt_metadata::SlotInitializer, SharedStateInput)>,
     pub allocator: &'a HostTensorAllocator,
     pub artifacts: [u8; 32],
+    pub program: [u8; 32],
     pub limits: WorkflowStateFileLimits,
 }
 
@@ -112,7 +113,7 @@ impl Slot {
 }
 
 impl Inventory for Layout {
-    const MARKER: &'static [u8; 8] = b"NXRTWS01";
+    const MARKER: &'static [u8; 8] = b"NXRTWS02";
 
     fn measure(
         &self,
@@ -155,12 +156,6 @@ impl Inventory for Layout {
 impl SlotFile<'_> {
     fn contract(&self, runtime: &WorkflowRuntime) -> anyhow::Result<FileContract> {
         self.limits.validate()?;
-        for (id, cell) in &runtime.plan.workflow.state {
-            ensure!(
-                cell.management == nxrt_metadata::StateManagement::Workflow,
-                "state cell {id} is private, checkpoint only workflow-owned tensor carries"
-            );
-        }
         ensure!(
             runtime.session_continuation_cell().is_none(),
             "managed checkpoint cannot reconstruct generation accounting, use an explicit tensor workflow"
@@ -168,10 +163,7 @@ impl SlotFile<'_> {
         let mut hash = Sha256::new();
         hash.update(Layout::MARKER);
         hash.update(self.artifacts);
-        crate::state_identity::canonical(
-            &mut hash,
-            &serde_json::to_value(&runtime.plan.workflow)?,
-        )?;
+        hash.update(self.program);
         Ok(FileContract {
             identity: hash.finalize().into(),
             limits: self.limits,

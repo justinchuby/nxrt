@@ -213,8 +213,7 @@ struct EngineDefaults<'a> {
 }
 
 struct PackagePlan {
-    workflow: nxrt_metadata::WorkflowSpec,
-    compiled: nxrt_metadata::lowering::CompiledWorkflow,
+    declaration: Declaration,
     weights: crate::keyed_weights::GraphWeightFiles,
     resources: BTreeMap<String, SessionResources>,
     placements: BTreeMap<String, ComponentPlacement>,
@@ -304,8 +303,7 @@ impl PreparedWorkflowPackage {
     /// ManagedWorkflow execution. Does not open graphs or map weights.
     /// The caller still supplies required initial state and request tensors.
     pub fn check_explicit_workflow(&self) -> Result<()> {
-        let plan = ManagedWorkflow::prepare_package(&self.assets, Driver::Explicit)?;
-        BundlePolicy::resolve(&plan.compiled)?;
+        ManagedWorkflow::prepare_package(&self.assets, Driver::Explicit)?;
         Ok(())
     }
 
@@ -313,8 +311,7 @@ impl PreparedWorkflowPackage {
     /// the configured context limit. Graph signatures, placement, concrete
     /// request inputs and resource availability are checked at load or run.
     pub fn check_text_generation(&self) -> Result<()> {
-        let plan = ManagedWorkflow::prepare_package(&self.assets, Driver::Engine)?;
-        BundlePolicy::resolve(&plan.compiled)?;
+        let plan = ManagedWorkflow::prepare_package(&self.assets, Driver::Engine)?.declaration;
         pipeline::generation_token_output(&plan.workflow, &plan.compiled)?;
         self.generation_capacity()?;
         ensure!(
@@ -494,8 +491,8 @@ impl ManagedWorkflow {
                 && metadata.hardware_requirements.is_none(),
             "this managed entrypoint cannot admit adapters, preprocessing, speculative drivers or hardware requirements, select a compatible runtime"
         );
-        let (w, compiled) = Self::prepare(directory.spec.root_workflow(), driver)?;
-        let slots = compiled.state_plan().opaque_slots();
+        let declaration = Self::prepare(directory.spec.root_workflow(), driver)?;
+        let slots = declaration.compiled.state_plan().opaque_slots();
         ensure!(
             !slots.groups().is_empty(),
             "managed execution requires slot_groups, use the tensor workflow runner for a tensor-only program"
@@ -513,7 +510,8 @@ impl ManagedWorkflow {
                 }
             }
         }
-        let artifacts = w
+        let artifacts = declaration
+            .workflow
             .components
             .values()
             .filter_map(|component| match &component.implementation {
@@ -527,8 +525,7 @@ impl ManagedWorkflow {
             |path| artifacts.contains(path),
         )?;
         Ok(PackagePlan {
-            workflow: w,
-            compiled,
+            declaration,
             weights,
             resources: BTreeMap::new(),
             placements: BTreeMap::new(),
@@ -579,7 +576,14 @@ impl ManagedWorkflow {
             .collect::<Result<Vec<_>>>()?;
         let mut types = BTreeMap::new();
         for (_, plan, _) in &plans {
-            for group in plan.compiled.state_plan().opaque_slots().groups().values() {
+            for group in plan
+                .declaration
+                .compiled
+                .state_plan()
+                .opaque_slots()
+                .groups()
+                .values()
+            {
                 for (id, slot) in &group.binding.slots {
                     let ty = &slot.value_type;
                     if let Some(previous) = types.insert(id.as_str(), ty) {
@@ -652,14 +656,26 @@ impl ManagedWorkflow {
         governed: &[(String, &dyn nxrt_session::state::KvRowStore)],
     ) -> Result<Self> {
         let PackagePlan {
-            workflow: w,
-            compiled,
+            mut declaration,
             weights,
             resources,
             placements,
         } = plan;
         let directory = &assets.directory;
-        let slots = compiled.state_plan().opaque_slots();
+        let slots = declaration.compiled.state_plan().opaque_slots();
+        if let Some(hash) = &mut declaration.checkpoint {
+            use crate::state_identity::{hash_workflow_tokenizers, part};
+            part(hash, b"nxrt.managed.package.v1");
+            crate::state_identity::canonical(hash, &serde_json::to_value(entry.name)?)?;
+            hash_workflow_tokenizers(hash, &assets)?;
+            let inputs = assets.artifact_inputs();
+            hash.update((inputs.len() as u64).to_le_bytes());
+            for (id, bytes) in inputs {
+                part(hash, id.as_bytes());
+                part(hash, bytes);
+            }
+            hash.update((directory.model_paths.len() as u64).to_le_bytes());
+        }
         let mut opaque = BTreeMap::new();
         let mut tensors = BTreeMap::new();
         for (id, path) in &directory.model_paths {
@@ -693,6 +709,15 @@ impl ManagedWorkflow {
                 nxrt_session::apply_dimension_overrides(&mut graph, &placement.dimensions)
                     .with_context(context)?;
             }
+            if let Some(hash) = &mut declaration.checkpoint {
+                // Bind the admitted graph and actual initializer contents before
+                // projection or EP preparation. No path is reopened at save time.
+                let stage = nxrt_session::compute_stage_fingerprint(&graph, &store)
+                    .with_context(|| format!("identify loaded component {id:?} for checkpointing, verify all initializer bindings"))?;
+                for field in [id, &stage.graph, &stage.weights] {
+                    crate::state_identity::part(hash, field.as_bytes());
+                }
+            }
             if inputs.is_empty() {
                 let session = resources
                     .builder()
@@ -711,8 +736,7 @@ impl ManagedWorkflow {
             }
         }
         let mut program = Self::finish(
-            w,
-            compiled,
+            declaration,
             opaque,
             tensors,
             options.allocator.clone(),

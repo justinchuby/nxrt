@@ -1768,15 +1768,25 @@ let mut state = reopened.read_checkpoint(deployment_digest, &mut input, limits)?
 let outputs = reopened.run_tensors(&mut state, next_inputs)?;
 ```
 
-The application supplies a trusted 32-byte content digest on both ends.
-Cover the selected entrypoint, graphs, external weights, adapters and any
-other dependencies that affect results. For a self-contained archive with
-one entrypoint, use the verified archive digest. For programmatic graphs
-the host owns that identity. NXRT combines it with the resolved workflow.
-Keep the digest independent of the checkpoint and authenticate the file
-before loading. The SHA-256 checksum detects accidental damage.
+Supply the same trusted 32-byte deployment digest on both ends. For
+programmatic graphs the host owns the identity of its sessions, including
+graphs, weights and adapters. For a self-contained archive the verified
+archive digest works when both ends use identical archive bytes. When
+repacking, use a trusted logical deployment digest that remains stable
+across storage formats. Include any application inputs or transformations
+that change the meaning of the state. Authenticate storage separately.
+The SHA-256 checksum detects accidental damage.
 
-`NXRTWS01` carries one committed turn, ordered logical slots, semantic
+NXRT binds the resolved workflow at load. For a package it also binds the
+selected entrypoint, actual graph structures and initializer contents,
+admitted tensor inputs and loaded tokenizers. Only workflows eligible for
+checkpoint files pay for this pass. Hashes use the existing stage identity
+before provider preparation. Saving never reopens the paths. An IR
+numbering change can conservatively invalidate a checkpoint. A different
+KV owner, device or archive location alone does not. Older managed files
+require replay from trusted input.
+
+`NXRTWS02` carries one committed turn, ordered logical slots, semantic
 tensor carries and output cursors. Tensor cells must be workflow-owned.
 Private groups, tensor service groups, runtime-owned cells, hidden kernel
 state and generation accounting are outside this adapter. A direct
