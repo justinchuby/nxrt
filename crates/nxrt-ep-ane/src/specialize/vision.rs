@@ -314,10 +314,12 @@ pub(super) fn tiled_conv_transpose(
 // each phase as one output channel, then interleave without zero-stuffing x.
 pub(super) fn width_upsample(g: &Source, b: &Builder, n: &Node, x: &Tensor) -> Result<Tensor> {
     let view = input(n, 1)?;
-    let [ic, oc, h, w] = dims(g, view)?[..] else {
-        return Err("expected IOHW filter".into());
+    let (temporal, [ic, oc, h, w]) = match dims(g, view)?[..] {
+        [i, o, w] => (true, [i, o, 1, w]),
+        [i, o, h, w] => (false, [i, o, h, w]),
+        _ => return Err("expected IOW or IOHW filter".into()),
     };
-    let d = lower::convolution_descriptor(n, false, [ic, oc, h, w])?;
+    let d = lower::convolution_descriptor(n, temporal, [ic, oc, h, w])?;
     let [top, bottom, left, right] = d.padding;
     let [1, s] = d.strides else {
         return Err("expected width-only ConvTranspose stride".into());
@@ -330,33 +332,31 @@ pub(super) fn width_upsample(g: &Source, b: &Builder, n: &Node, x: &Tensor) -> R
         || top >= h
         || bottom >= h
         || x.shape() != dims(g, input(n, 0)?)?
-        || x.shape().len() != 4
+        || x.shape().len() != if temporal { 3 } else { 4 }
         || x.shape()[1] != ic
         || oc * s > i32::MAX as usize
     {
-        return Err("width ConvTranspose requires matching NCHW input, unit groups and dilation, kernel width divisible by stride and vertical pads below kernel height".into());
+        return Err("width ConvTranspose requires matching NCW or NCHW input, unit groups and dilation, kernel width divisible by stride and vertical pads below kernel height".into());
     }
     let raw = lower::filter_source(g, view).map_or(view, |(id, _)| id);
-    let data = floats(g, raw)?;
-    if data.len() != ic * oc * h * w {
-        return Err("invalid width ConvTranspose filter size".into());
-    }
     let k = w / s;
     // Output phase p uses columns p, p+s, ... . Reverse both kernel
     // axes for cross-correlation and pack phases next to each channel.
-    let filter = embed(
+    let filter = projection::pack_filter(
+        g,
         b,
+        raw,
         &[oc * s, ic, h, k],
-        (0..data.len()).map(|j| {
+        (0..ic * oc * h * w).map(|j| {
             let p = j / (k * h * ic);
             let i = j / (k * h) % ic;
             let y = h - 1 - j / k % h;
             let col = (k - 1 - j % k) * s + p % s;
             let tap = (p / s * h + y) * w + col;
             if raw == view {
-                data[i * oc * h * w + tap]
+                i * oc * h * w + tap
             } else {
-                data[tap * ic + i]
+                tap * ic + i
             }
         }),
     )?;
@@ -365,19 +365,21 @@ pub(super) fn width_upsample(g: &Source, b: &Builder, n: &Node, x: &Tensor) -> R
         if dims(g, id)? != [oc] {
             return Err("expected ConvTranspose channel bias".into());
         }
-        Some(embed(
-            b,
-            &[oc * s],
-            floats(g, id)?
-                .iter()
-                .flat_map(|&v| std::iter::repeat_n(v, s)),
-        )?)
+        let data = projection::Weights::read(g, id)?;
+        Some(embed(b, &[oc * s], (0..oc * s).map(|i| data.at(i / s)))?)
     } else {
         None
     };
     let desc = ane::Convolution2dDescriptor {
         padding: [h - 1 - top, h - 1 - bottom, k - 1, k - 1],
         ..Default::default()
+    };
+    let expanded_input;
+    let x = if temporal {
+        expanded_input = b.reshape(x, [x.shape()[0], ic, 1, x.shape()[2]])?;
+        &expanded_input
+    } else {
+        x
     };
     let y = b.convolution_2d(x, &filter, bias.as_ref(), &desc)?;
     let [batch, _, rows, cols] = y.shape()[..] else {
@@ -392,11 +394,16 @@ pub(super) fn width_upsample(g: &Source, b: &Builder, n: &Node, x: &Tensor) -> R
     let y = b.reshape(&y, [batch * oc, s, rows, cols])?;
     let y = b.transpose(&y, [0, 2, 3, 1])?;
     let y = b.reshape(&y, [batch, oc, rows, expanded])?;
-    Ok(b.slice(
+    let cropped = b.slice(
         &y,
         [0, 0, 0, left],
         [batch, oc, rows, expanded - left - right],
-    )?)
+    )?;
+    if temporal {
+        reshape(b, &cropped, &[batch, oc, expanded - left - right])
+    } else {
+        Ok(cropped)
+    }
 }
 
 // A band contributes a contiguous rectangle of the projected frames to

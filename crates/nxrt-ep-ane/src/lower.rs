@@ -778,6 +778,7 @@ pub(super) fn op_with_mask(
         }
         ("Sub", [x, y]) if only(&[]) => b.subtraction(x, y),
         ("Div", [x, y]) if only(&[]) => b.division(x, y),
+        ("Reciprocal", [x]) if only(&[]) => b.reciprocal(x, 0.),
         ("Pow", [x, y]) if only(&[]) => b.power(x, y),
         ("Max", [x, y]) if only(&[]) => b.maximum(x, y),
         ("Erf", [x]) if only(&[]) => b.erf(x),

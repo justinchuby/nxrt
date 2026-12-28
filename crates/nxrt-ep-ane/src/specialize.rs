@@ -1581,7 +1581,11 @@ fn build_source(g: &Source) -> Result<lower::Plan> {
             c.node(n, out)
         }
         .map_err(|e| format!("lowering {id:?} {}: {e}", n.op_type))?;
-        let shape = surface_shape(g, out, dims(g, out)?);
+        let shape = if c.filters.contains_key(&out) {
+            lower::constant_shape(g, out, dims(g, out)?)
+        } else {
+            surface_shape(g, out, dims(g, out)?)
+        };
         if packed {
             if !tiled_time(&shape, t.shape()) {
                 return Err(format!(
