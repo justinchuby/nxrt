@@ -9,6 +9,7 @@ use crate::{
 use nxrt_ir::{Attribute, DataType, Dim, Graph};
 
 pub mod geometry;
+pub mod ipndm;
 pub mod schedule;
 
 const F: DataType = DataType::Float32;
@@ -199,7 +200,7 @@ impl LatentShape {
         let mut g = GraphBuilder::new(limits);
         let dims = self.dims(&mut g, guided)?;
         let state = g.input("state", F, dims)?;
-        let row = schedule_row(&mut g)?;
+        let row = schedule_row(&mut g, 4)?;
         let mut op = g.ops();
         let t = column(&mut op, &row, 0)?;
         let scale = column(&mut op, &row, 1)?;
@@ -249,7 +250,7 @@ impl LatentShape {
         let shape = self.dims(&mut g, false)?;
         let x = g.input("state", F, shape.clone())?;
         let dx = g.input("estimate", check_dtype(estimate_type)?, shape)?;
-        let row = schedule_row(&mut g)?;
+        let row = schedule_row(&mut g, 4)?;
         let mut op = g.ops();
         let a = column(&mut op, &row, 2)?;
         let b = column(&mut op, &row, 3)?;
@@ -263,7 +264,6 @@ impl LatentShape {
     /// Adams-Bashforth prediction with a second evaluation for the initial
     /// trapezoidal correction. The caller carries the three prior estimates.
     pub fn linear_multistep(self, limits: Limits) -> Result<Graph> {
-        use nxrt_ir::TensorData;
         let mut g = GraphBuilder::new(limits);
         let dims = self.dims(&mut g, false)?;
         let step = g.input("step", DataType::Int64, vec![])?;
@@ -274,31 +274,7 @@ impl LatentShape {
         let h2 = g.input("older", F, dims.clone())?;
         let h3 = g.input("oldest", F, dims)?;
         let mut op = g.ops();
-        let coefficients: [[f32; 4]; 5] = [
-            [1., 0., 0., 0.],
-            [0.5, 0.5, 0., 0.],
-            [1.5, -0.5, 0., 0.],
-            [23. / 12., -16. / 12., 5. / 12., 0.],
-            [55. / 24., -59. / 24., 37. / 24., -9. / 24.],
-        ];
-        let table = op.constant(&TensorData::from_raw(
-            F,
-            vec![5, 4],
-            coefficients
-                .into_iter()
-                .flatten()
-                .flat_map(f32::to_le_bytes)
-                .collect(),
-        ))?;
-        let phase = op.onnx("Min", &[(&step).into(), Input::I64(4)], &[])?;
-        let row = op.onnx("Gather", &[(&table).into(), (&phase).into()], &[])?;
-        let gain = column(&mut op, &row, 0)?;
-        let mut corrected = op.mul(&estimate, &gain)?;
-        for (idx, prior) in [(1, &h1), (2, &h2), (3, &h3)] {
-            let gain = column(&mut op, &row, idx)?;
-            let term = op.mul(prior, &gain)?;
-            corrected = op.add(&corrected, &term)?;
-        }
+        let corrected = extrapolate(&mut op, &step, &estimate, [&h1, &h2, &h3], true)?;
         let retry = op.onnx("Equal", &[(&step).into(), Input::I64(1)], &[])?;
         let base = op.onnx(
             "Where",
@@ -317,6 +293,46 @@ impl LatentShape {
         g.output("newest", &newest)?;
         g.finish()
     }
+}
+
+// PNDM evaluates a trapezoidal correction after the first prediction.
+// IPNDM advances directly to second order on the transformed estimates.
+fn extrapolate(
+    op: &mut OpBuilder<'_>,
+    step: &Value,
+    estimate: &Value,
+    history: [&Value; 3],
+    retry: bool,
+) -> Result<Value> {
+    let mut coefficients: Vec<[f32; 4]> = vec![
+        [1., 0., 0., 0.],
+        [1.5, -0.5, 0., 0.],
+        [23. / 12., -16. / 12., 5. / 12., 0.],
+        [55. / 24., -59. / 24., 37. / 24., -9. / 24.],
+    ];
+    if retry {
+        coefficients.insert(1, [0.5, 0.5, 0., 0.]);
+    }
+    let n = coefficients.len();
+    let table = op.constant(&nxrt_ir::TensorData::from_raw(
+        F,
+        vec![n, 4],
+        coefficients
+            .into_iter()
+            .flatten()
+            .flat_map(f32::to_le_bytes)
+            .collect(),
+    ))?;
+    let phase = op.onnx("Min", &[step.into(), Input::I64(n as i64 - 1)], &[])?;
+    let row = op.onnx("Gather", &[(&table).into(), (&phase).into()], &[])?;
+    let gain = column(op, &row, 0)?;
+    let mut corrected = op.mul(estimate, &gain)?;
+    for (idx, prior) in (1..=3).zip(history) {
+        let gain = column(op, &row, idx)?;
+        let term = op.mul(prior, &gain)?;
+        corrected = op.add(&corrected, &term)?;
+    }
+    Ok(corrected)
 }
 
 fn check_dtype(dtype: DataType) -> Result<DataType> {
@@ -548,10 +564,10 @@ fn expand_guidance(g: &mut GraphBuilder, ids: &Value) -> Result<()> {
     g.output("guidance", &values)
 }
 
-fn schedule_row(g: &mut GraphBuilder) -> Result<Value> {
+fn schedule_row(g: &mut GraphBuilder, width: usize) -> Result<Value> {
     let n = g.symbol("steps")?;
     let step = g.input("step", DataType::Int64, vec![])?;
-    let table = g.input("schedule", F, vec![n, 4.into()])?;
+    let table = g.input("schedule", F, vec![n, width.into()])?;
     g.ops()
         .onnx("Gather", &[(&table).into(), (&step).into()], &[])
 }
@@ -575,6 +591,33 @@ mod tests {
             .build()
             .unwrap()
     }
+    #[test]
+    fn ipndm_grid_bounds_requests_and_preserves_adjacent_endpoints() {
+        let mut graph = session(
+            ipndm::grid(Limits {
+                max_nodes: 64,
+                ..LIMITS
+            })
+            .unwrap(),
+        );
+        for n in [1, 3, 10000, 17] {
+            let steps = Tensor::from_i64(&[], &[n]).unwrap();
+            let outputs = graph.run(&[("steps", &steps)]).unwrap();
+            assert_eq!(outputs[0].shape, [n as usize, 5]);
+            assert_eq!(outputs[1].to_vec_i64(), [n]);
+            let data = outputs[0].to_vec_f32();
+            let mut previous = [0., 1.];
+            for row in data.chunks_exact(5) {
+                assert_eq!(&row[1..3], &previous);
+                let angle = row[2].atan2(row[1]) / std::f32::consts::FRAC_PI_2;
+                assert!((row[0] - angle).abs() < 1e-6);
+                assert!((row[1] * row[1] + row[2] * row[2] - 1.).abs() < 1e-6);
+                previous.copy_from_slice(&row[3..]);
+            }
+            assert_eq!(previous, [1., 0.]);
+        }
+    }
+
     #[test]
     fn guidance_follows_the_request_batch() {
         let mut graph = session(flow_text(LIMITS, 512, None, true).unwrap());

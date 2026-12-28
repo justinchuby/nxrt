@@ -103,6 +103,7 @@ nxrt import ./sd-base --motion-dir ./motion-unet --frames 8 --latent-height 32 -
 nxrt generate ./motion "A paper boat drifting downstream" --seed 42 --output frames
 nxrt import ./dance-diffusion --steps 50 --package-dir waveform
 nxrt generate ./waveform --seed 42 --output clip.wav
+nxrt generate ./waveform --seed 42 --steps 25 --output preview.wav
 nxrt import ./ddim --steps 20 --package-dir pixels
 nxrt generate ./pixels --seed 42 --output sample.png
 ```
@@ -115,8 +116,9 @@ and container when assembling the clip.
 
 Dance Diffusion produces one fixed-length clip at the checkpoint sample
 rate. The CLI uses the declared buffered PCM16 WAV contract. DDIM uses
-the checkpoint image geometry. Both unconditional profiles fix their
-sampling schedule at import.
+the checkpoint image geometry. Both unconditional profiles accept `--steps` at generation. The export
+count is the default. Changing it recomputes the full sampling grid and
+keeps the clip length or image dimensions unchanged.
 
 ### Text prompts
 

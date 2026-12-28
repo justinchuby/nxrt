@@ -89,6 +89,45 @@ impl FlowShift {
     }
 }
 
+// Bound Range even for speculative evaluation. Reject invalid requests
+// with an out-of-domain Gather instead of silently clamping the step count.
+pub(super) fn bounded_steps(
+    op: &mut OpBuilder<'_>,
+    requested: &Value,
+    min: usize,
+    max: usize,
+) -> Result<Value> {
+    let low = op.onnx("Less", &[requested.into(), Input::I64(min as i64)], &[])?;
+    let high = op.onnx("Greater", &[requested.into(), Input::I64(max as i64)], &[])?;
+    let bad = op.onnx("Or", &[(&low).into(), (&high).into()], &[])?;
+    let idx = op.cast(&bad, DataType::Int64)?;
+    let guard = op.onnx("Gather", &[Input::Ints(&[0]), (&idx).into()], &[])?;
+    let safe = op.onnx(
+        "Where",
+        &[(&bad).into(), Input::I64(1), requested.into()],
+        &[],
+    )?;
+    op.add(&safe, &guard)
+}
+
+pub(super) fn rows_and_count<const N: usize>(
+    op: &mut OpBuilder<'_>,
+    values: [Value; N],
+) -> Result<(Value, Value)> {
+    let mut cols = Vec::new();
+    for v in values {
+        cols.push(op.reshape_to(&v, &[-1, 1])?);
+    }
+    let rows = op.onnx(
+        "Concat",
+        &cols.iter().map(Into::into).collect::<Vec<_>>(),
+        &[("axis", Attribute::Int(1))],
+    )?;
+    let shape = op.shape(&rows)?;
+    let count = column(op, &shape, 0)?;
+    Ok((rows, count))
+}
+
 fn table(op: &mut OpBuilder<'_>, values: impl Iterator<Item = f32>) -> Result<Value> {
     let data: Vec<_> = values.flat_map(f32::to_le_bytes).collect();
     op.constant(&TensorData::from_raw(F, vec![data.len() / 4], data))
@@ -188,8 +227,6 @@ impl Grid {
         if max == 0 {
             return Err(invalid("empty training grid"));
         }
-        // Map out-of-domain inputs to an invalid Gather index before Range.
-        // This also prevents negative Gather indexing and unbounded allocations.
         let strength = strength.unwrap_or(1.);
         if !strength.is_finite() || strength <= 0. || strength > 1. {
             return Err(invalid("expected edit strength in (0, 1]"));
@@ -197,21 +234,7 @@ impl Grid {
         let min = (if retry { 2 } else { 1 }..=max)
             .find(|&n| strength * n as f64 >= 1.)
             .ok_or_else(|| invalid("edit retains no steps"))?;
-        let low = op.onnx("Less", &[(&requested).into(), Input::I64(min as i64)], &[])?;
-        let high = op.onnx(
-            "Greater",
-            &[(&requested).into(), Input::I64(max as i64)],
-            &[],
-        )?;
-        let bad = op.onnx("Or", &[(&low).into(), (&high).into()], &[])?;
-        let idx = op.cast(&bad, DataType::Int64)?;
-        let guard = op.onnx("Gather", &[Input::Ints(&[0]), (&idx).into()], &[])?;
-        let safe = op.onnx(
-            "Where",
-            &[(&bad).into(), Input::I64(1), (&requested).into()],
-            &[],
-        )?;
-        let steps = op.add(&safe, &guard)?;
+        let steps = bounded_steps(&mut op, &requested, min, max)?;
         let one = op.constant(&TensorData::from_raw(
             F,
             vec![],
@@ -339,17 +362,7 @@ impl Grid {
                 }
             }
         };
-        let mut cols = Vec::new();
-        for v in [time, scale, state, estimate] {
-            cols.push(op.reshape_to(&v, &[-1, 1])?);
-        }
-        let rows = op.onnx(
-            "Concat",
-            &cols.iter().map(Into::into).collect::<Vec<_>>(),
-            &[("axis", Attribute::Int(1))],
-        )?;
-        let shape = op.shape(&rows)?;
-        let count = column(&mut op, &shape, 0)?;
+        let (rows, count) = rows_and_count(&mut op, [time, scale, state, estimate])?;
         g.output("rows", &rows)?;
         g.output("evaluations", &count)?;
         g.output("sigma", &sigma)?;

@@ -338,7 +338,9 @@ clipped FP32 `audio` in [-1, 1]. Noise and audio have shape [1,channels,samples]
 starts fresh. The audio contract carries the checkpoint rate and channel
 count. Use `engine.encode_audio_output(&outputs, "audio", AudioOutputFormat::Wav)`
 to obtain a buffered PCM16 WAV from the emitted waveform.
-The model generates an unconditional clip at the checkpoint
+The `steps` scalar overrides the exported default for one request (1 to
+10,000). The ONNX sampling grid computes all IPNDM coordinates before the
+loop. The model generates an unconditional clip at the checkpoint
 length. There is no text encoder. Use original FP32 SafeTensors weights.
 PyTorch pickle files, custom betas and variable-length cropping are unsupported.
 
