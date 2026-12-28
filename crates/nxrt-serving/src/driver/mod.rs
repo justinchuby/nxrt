@@ -60,10 +60,19 @@ enum SessionArchive {
     },
 }
 
+enum LiveMigration {
+    Export {
+        registry: crate::session::SessionRegistry,
+        client_id: String,
+        limits: SessionTransferLimits,
+    },
+    Checkpoint(SessionRecoveryPoint),
+}
+
 /// An opt-in, in-process backup of exactly one registered session revision.
-/// Clones share one private file and track the same successful recoveries.
+/// Clones share one private file and follow moves made through this point.
 /// The last handle releases the file. No worker or session lease is retained.
-/// Only the originating model instance may use it after its source owner fails.
+/// Only the originating model instance may use it for migration or recovery.
 #[derive(Clone)]
 pub struct SessionRecoveryPoint(Arc<SavedSession>);
 
@@ -1170,6 +1179,22 @@ impl EngineDriver {
         migration_ack(imported.await)
     }
 
+    /// Take the exact owner lease before trusting the revision. A live
+    /// transfer holds it through publication just like a fresh export.
+    fn lease_checkpoint(&self, point: &SessionRecoveryPoint) -> anyhow::Result<SessionLeaseGuard> {
+        let point = &point.0;
+        let owner = point.owner()?;
+        self.validate_session_binding(&owner.binding)?;
+        let source = point
+            .registry
+            .acquire(owner.binding.clone(), &point.client_id)?;
+        anyhow::ensure!(
+            owner.revision.is_current(),
+            "session checkpoint is stale. Use a point for the last committed revision or rebuild the session"
+        );
+        Ok(source)
+    }
+
     /// Resume on a surviving owner after failed thread exit. No replay or
     /// rollback to an older cut is permitted. A refused import can be retried
     /// with the same point. Success moves that point to the new owner, so
@@ -1181,12 +1206,7 @@ impl EngineDriver {
         target: WorkerId,
     ) -> Result<SessionPlacement, SessionMigrationError> {
         let prepare = || -> anyhow::Result<_> {
-            let point = &point.0;
-            let owner = point.owner()?;
-            self.validate_session_binding(&owner.binding)?;
-            let source = point
-                .registry
-                .acquire(owner.binding.clone(), &point.client_id)?;
+            let source = self.lease_checkpoint(point)?;
             let from = source.placement().worker;
             anyhow::ensure!(
                 from != target,
@@ -1196,10 +1216,6 @@ impl EngineDriver {
                 self.workers.worker(from)?.failed_and_exited(),
                 "session owner has not failed and exited; migrate live sessions or wait for failure cleanup"
             );
-            anyhow::ensure!(
-                owner.revision.is_current(),
-                "session checkpoint is stale; recovery requires the last committed revision"
-            );
             let reservation = self.workers.reserve_session_on(target)?;
             Ok((source, reservation))
         };
@@ -1208,8 +1224,25 @@ impl EngineDriver {
         Ok(placement)
     }
 
-    /// Relocate an idle portable session through the existing worker queues.
+    /// Move a live session using an existing checkpoint. The same point
+    /// protects the destination immediately, including on caller disconnect.
+    /// Use [`Self::recover_session`] if the source has failed and exited.
+    pub async fn migrate_checkpoint(
+        &self,
+        point: &SessionRecoveryPoint,
+        target: WorkerId,
+    ) -> Result<SessionPlacement, SessionMigrationError> {
+        self.migrate_session_with_retirement(
+            LiveMigration::Checkpoint(point.clone()),
+            target,
+            async |driver, lease| driver.close_session(lease).await,
+        )
+        .await
+    }
+
+    /// Export and relocate an idle portable session under one lease.
     /// Once queued, the relocation owns its lease even if the caller disconnects.
+    /// Use [`Self::migrate_checkpoint`] to retain an existing recovery point.
     pub async fn migrate_session(
         &self,
         registry: crate::session::SessionRegistry,
@@ -1218,10 +1251,12 @@ impl EngineDriver {
         limits: SessionTransferLimits,
     ) -> Result<SessionPlacement, SessionMigrationError> {
         self.migrate_session_with_retirement(
-            registry,
-            client_id,
+            LiveMigration::Export {
+                registry,
+                client_id,
+                limits,
+            },
             target,
-            limits,
             async |driver, lease| driver.close_session(lease).await,
         )
         .await
@@ -1229,34 +1264,52 @@ impl EngineDriver {
 
     async fn migrate_session_with_retirement<F>(
         &self,
-        registry: crate::session::SessionRegistry,
-        client_id: String,
+        migration: LiveMigration,
         target: WorkerId,
-        limits: SessionTransferLimits,
         retire: impl FnOnce(Self, SessionLeaseGuard) -> F + Send + 'static,
     ) -> Result<SessionPlacement, SessionMigrationError>
     where
         F: std::future::Future<Output = anyhow::Result<()>> + Send,
     {
+        let source = match &migration {
+            LiveMigration::Export {
+                registry,
+                client_id,
+                ..
+            } => self.lease_session(registry, client_id),
+            LiveMigration::Checkpoint(point) => self.lease_checkpoint(point).and_then(|source| {
+                // Retirement needs a reachable owner. Only recovery can
+                // bypass this check after confirmed thread exit.
+                self.session_commands(source.placement()).context(
+                    "cannot migrate from an unavailable worker. After a failure, wait for exit and call recover_session"
+                )?;
+                Ok(source)
+            }),
+        }
+        .map_err(SessionMigrationError::Refused)?;
+        let from = source.placement();
+        if from.worker == target {
+            return Err(SessionMigrationError::Refused(anyhow::anyhow!(
+                "migration must target a different serving worker"
+            )));
+        }
+        let reservation = self
+            .workers
+            .reserve_session_on(target)
+            .map_err(|error| SessionMigrationError::Refused(error.into()))?;
         let driver = self.clone();
         tokio::spawn(async move {
-            let source = driver
-                .lease_session(&registry, &client_id)
-                .map_err(SessionMigrationError::Refused)?;
-            let from = source.placement();
-            if from.worker == target {
-                return Err(SessionMigrationError::Refused(anyhow::anyhow!(
-                    "migration must target a different serving worker"
-                )));
-            }
-            let reservation = driver
-                .workers
-                .reserve_session_on(target)
-                .map_err(|error| SessionMigrationError::Refused(error.into()))?;
-            let (source, point) = driver
-                .export_session(registry, client_id, source, limits)
-                .await
-                .map_err(SessionMigrationError::Refused)?;
+            let (source, point) = match migration {
+                LiveMigration::Export {
+                    registry,
+                    client_id,
+                    limits,
+                } => driver
+                    .export_session(registry, client_id, source, limits)
+                    .await
+                    .map_err(SessionMigrationError::Refused)?,
+                LiveMigration::Checkpoint(point) => (source, point),
+            };
             let (source, placement) = driver.import_session(&point, source, reservation).await?;
             retire(driver, source).await.map_err(|error| {
                 SessionMigrationError::RetirementFailed {

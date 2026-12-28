@@ -320,6 +320,13 @@ uninterrupted control. For a scoped decoder, move between colliding local
 IDs, reject the old stamp and resume with the pending token plus one input.
 The destination keeps the original prefix partition.
 
+For both execution paths, block the source thread after checkpointing.
+A live move using that point must publish while a second export would
+still be blocked. Drop the caller, allow the source to retire and fail the
+destination. Recover using a clone of the original point and compare the
+next turn with a control. Reject a separate file for the old owner, a
+truncated file, a busy session and a stale checkpoint.
+
 Fill two workers to their named session limits. Hold a lease while trying
 another open and an anonymous generation. Fail the owner, refuse recovery
 on the full peer, then free a slot and retry the same point. Check the
