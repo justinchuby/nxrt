@@ -864,8 +864,11 @@ that still has competing owners must have a complete cost estimate before
 replacing legacy placement. Inferring ownership from these pins does not
 displace a budgeted or governed Host allocation context; reported hardware
 capacity also counts as a placement budget.
-Assignments with EPContext cache or export configuration keep their existing
-placement and export path.
+A strict Device session with a validated cache hit or embedded EPContext
+runs the intact tensor program as one primary Device region. A cache miss
+uses the same whole-region plan for the source graph. An optional cache
+write uses the accepted claim and its compatibility information only after
+plan construction succeeds. Explicit export keeps its existing path.
 Compiled EPContext artifacts are restored on the primary and do not participate
 in ordered selection. The disk cache keys the specialized graph, including
 declared types, rank presence and caller-declared varying axes. Before plugin

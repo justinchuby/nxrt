@@ -678,6 +678,13 @@ pub(crate) fn validate_device_source(
     plugin: &crate::PluginExecutionProvider,
 ) -> Result<DeviceSourceGeometry> {
     validate_mixed_tensor_graph(graph)?;
+    validate_device_geometry(graph, plugin)
+}
+
+fn validate_device_geometry(
+    graph: &Graph,
+    plugin: &crate::PluginExecutionProvider,
+) -> Result<DeviceSourceGeometry> {
     if plugin.spec().contract().uses_symbolic_geometry() {
         // Explicit extents are currently certified only for whole programs.
         return Ok(DeviceSourceGeometry::ExplicitExtents);
@@ -862,10 +869,18 @@ fn validate_host_region_ports(graph: &Graph, ids: impl IntoIterator<Item = Value
 }
 
 pub(crate) fn validate_top_level_tensor_graph(graph: &Graph) -> Result<()> {
-    validate_tensor_program_boundary(graph, false)
+    validate_tensor_program_boundary(graph, TensorProgram::Region)
 }
 
-fn validate_tensor_program_boundary(graph: &Graph, owns_bodies: bool) -> Result<()> {
+#[derive(PartialEq, Eq)]
+enum TensorProgram {
+    Region,
+    WholeHost,
+    RestoredDevice,
+}
+
+fn validate_tensor_program_boundary(graph: &Graph, program: TensorProgram) -> Result<()> {
+    let owns_bodies = program == TensorProgram::WholeHost;
     if !owns_bodies && !graph.subgraphs().is_empty() {
         return Err(SessionError::HeterogeneousExecutionUnsupported {
             placement_summary: format!(
@@ -901,7 +916,9 @@ fn validate_tensor_program_boundary(graph: &Graph, owns_bodies: bool) -> Result<
                 ),
             });
         }
-        if nxrt_loader::is_ep_context_op(&node.op_type, node.domain()) {
+        if program != TensorProgram::RestoredDevice
+            && nxrt_loader::is_ep_context_op(&node.op_type, node.domain())
+        {
             return Err(SessionError::HeterogeneousExecutionUnsupported {
                 placement_summary: format!(
                     "node {} ({domain}::{}@{opset}) is a compiled EPContext; the first execution \
@@ -1886,6 +1903,22 @@ pub(crate) enum DeviceCoverPolicy {
 }
 
 impl DeviceCoverPolicy {
+    pub(crate) fn validate_source(
+        self,
+        graph: &Graph,
+        plugin: &crate::PluginExecutionProvider,
+    ) -> Result<DeviceSourceGeometry> {
+        // Only the session restore path has checked the target and boundary.
+        // Public placement and even a single cut must reject a compiled context.
+        if matches!(self, Self::WholeDevice(_)) && plugin.restores_ep_context() {
+            validate_tensor_program_boundary(graph, TensorProgram::RestoredDevice)?;
+            validate_immutable_initializer_inputs(graph)?;
+            validate_device_geometry(graph, plugin)
+        } else {
+            validate_device_source(graph, plugin)
+        }
+    }
+
     pub(crate) fn device_slot(self) -> EpId {
         match self {
             Self::WholeDevice(device)
@@ -2823,7 +2856,7 @@ impl SessionPlan {
         let (mut providers, device_id) =
             Self::device_cover_providers(host.clone(), device.clone(), plugin, policy)?;
         let geometry = match validate_region_source(graph, &providers, limits)
-            .and_then(|()| validate_device_source(graph, plugin))
+            .and_then(|()| policy.validate_source(graph, plugin))
         {
             Ok(geometry) => geometry,
             Err(SessionError::HeterogeneousExecutionUnsupported { placement_summary }) => {
@@ -2835,7 +2868,7 @@ impl SessionPlan {
         let resolver = nxrt_executor::WeightStoreInitializerResolver(weights.as_ref());
         let permit_cuts = geometry.permits_cuts(plugin.is_governed_static_device());
         use crate::plugin_provider::DeviceOffers;
-        let (offers, partitions) = match plugin.automatic_device_offers(
+        let (offers, partitions, cache) = match plugin.automatic_device_offers(
             graph,
             &resolver,
             model_path,
@@ -2843,9 +2876,11 @@ impl SessionPlan {
             permit_cuts,
             whole,
         )? {
-            DeviceOffers::Whole(claim, kernel) => {
-                (DeviceSelection::Complete(claim, kernel), Vec::new())
-            }
+            DeviceOffers::Whole {
+                claim,
+                kernel,
+                cache,
+            } => (DeviceSelection::Complete(claim, kernel), Vec::new(), cache),
             DeviceOffers::Cuts {
                 mut offers,
                 whole_decline,
@@ -2931,11 +2966,12 @@ impl SessionPlan {
                         automatic: Some(decline),
                     },
                     partitions,
+                    None,
                 )
             }
         };
         // SAFETY: only a split uses repeated Compile, certified by the caller.
-        unsafe {
+        let plan = unsafe {
             Self::compile_cover(
                 graph,
                 weights,
@@ -2947,7 +2983,13 @@ impl SessionPlan {
                 scratch_bytes_per_region,
                 build,
             )
+        }?;
+        if plan.is_some()
+            && let Some(cache) = cache
+        {
+            cache.publish(graph, &resolver, model_path);
         }
+        Ok(plan)
     }
 
     /// Complete disjoint Device cuts with Host claims only where needed.
@@ -4508,7 +4550,7 @@ fn validate_source_for_whole_host_region(
     limits: &OnnxLoadLimits,
 ) -> Result<()> {
     validate_region_source(graph, providers, limits)?;
-    validate_tensor_program_boundary(graph, true)?;
+    validate_tensor_program_boundary(graph, TensorProgram::WholeHost)?;
     validate_immutable_initializer_inputs(graph)?;
     validate_host_region_ports(graph, source_ports_requiring_fixed_geometry(graph))
 }
