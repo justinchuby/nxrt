@@ -8,6 +8,7 @@ use nxrt_ir::{Graph, Node, NodeId, TensorData, WeightRef, static_shape};
 use nxrt_loader::WeightStore;
 
 mod growth;
+mod sensors;
 
 fn builder(group: &SharedWeightGroup) -> SessionBuilder {
     SessionBuilder::new()
@@ -501,8 +502,20 @@ fn guarded_attention_checks_lineage_order_and_capacity_across_handoff() {
     drop(first);
     assert_eq!(one.outputs[0].to_vec_f32(), [3., 4.]);
     let inputs = [("q", &q), ("k", &row(5., 6.)), ("v", &row(7., 8.))];
-    let two = second.run(reserve(&head), &inputs).unwrap();
+    let sibling = head.pin().unwrap().fork();
+    let reference = second.run(reserve(&sibling), &inputs).unwrap();
+    let loans = inputs.map(|(name, t)| (name, t.borrow_host().unwrap()));
+    let two = second
+        .run(reserve(&head), StateInputs::ScopedHost(&loans))
+        .unwrap();
     assert_eq!(two.outputs[0].to_vec_f32(), [5., 6.]);
+    assert_eq!(two.outputs[0].as_bytes(), reference.outputs[0].as_bytes());
+    for name in ["a", "b"] {
+        assert_eq!(
+            two.state.get().get(name).unwrap().as_bytes(),
+            reference.state.get().get(name).unwrap().as_bytes()
+        );
+    }
     assert_eq!(
         two.state.get().get("a").unwrap().to_vec_f32(),
         [1., 2., 5., 6.]
@@ -510,6 +523,11 @@ fn guarded_attention_checks_lineage_order_and_capacity_across_handoff() {
     assert_eq!(
         two.state.get().get("b").unwrap().to_vec_f32(),
         [3., 4., 7., 8.]
+    );
+    assert!(
+        second
+            .run(reserve(&head), StateInputs::ScopedHost(&loans))
+            .is_err()
     );
     assert!(second.run(reserve(&head), &inputs).is_err());
     assert_eq!(head.version().unwrap(), *two.state.version());

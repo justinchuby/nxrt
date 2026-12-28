@@ -1,11 +1,21 @@
 //! Immutable values retain their own store or dense Host backing across
 //! session teardown. Sharing an owner authorizes handoff, never publication.
 use super::*;
+use crate::{HostTensorAllocator, PendingHostTensor};
 use nxrt_ep_api::state_region::{KvRowDispatch, KvRowReader, KvRowWriter};
 use nxrt_ir::state::BoundKvRows;
 use std::num::NonZeroUsize;
+mod segments;
 
 pub trait KvRowStore: Send + Sync {
+    /// Every imported and derived version supports private fixed-bank
+    /// replacements for all validated slot maps within its geometry.
+    /// Readers of the candidate must see the exact FP32 replacement,
+    /// including when consumed by Attention in the very same call.
+    fn supports_replacements(&self) -> bool {
+        false
+    }
+
     /// Import a validated FP32 pair. A failed import must release all staging.
     fn import(&self, history: KvHistory, tensors: &[Tensor; 2]) -> Result<Box<dyn StoredKv>>;
 
@@ -32,14 +42,65 @@ pub trait KvRowStore: Send + Sync {
     }
 }
 
+/// Two provisional, contiguous Host destinations. The session supplies the
+/// allocation authority and publishes neither field until both are complete.
+pub struct KvExport<'a> {
+    history: KvHistory,
+    fields: [&'a mut [u8]; 2],
+}
+
+impl<'a> KvExport<'a> {
+    /// Read a stored version into independent Host tensors. The store must
+    /// validate its snapshot against the requested geometry before writing.
+    pub fn read(
+        value: &dyn StoredKv,
+        history: KvHistory,
+        allocator: &HostTensorAllocator,
+    ) -> Result<[Tensor; 2]> {
+        kv_export_bytes(history)?;
+        let allocate = |width| {
+            allocator
+                .zeros(
+                    DataType::Float32,
+                    vec![history.batch, history.heads, history.length, width],
+                )
+                .map(PendingHostTensor::new)
+        };
+        let mut key = allocate(history.key_width)?;
+        let mut val = allocate(history.value_width)?;
+        value.export_into(KvExport {
+            history,
+            fields: [key.unique_host_bytes_mut()?, val.unique_host_bytes_mut()?],
+        })?;
+        Ok([key.publish(), val.publish()])
+    }
+
+    pub fn history(&self) -> KvHistory {
+        self.history
+    }
+
+    /// Writable K and V bytes in [batch, heads, length, width] order,
+    /// encoded as little-endian FP32. Fill every element before returning.
+    pub fn fields(self) -> [&'a mut [u8]; 2] {
+        self.fields
+    }
+}
+
 /// Trusted store implementation. No mutation of an observable version.
 /// Host projection is explicit even on a unified-memory device.
 pub trait StoredKv: Send + Sync {
-    fn export(&self) -> Result<[Tensor; 2]>;
+    fn export_into(&self, destination: KvExport<'_>) -> Result<()>;
     /// Opt in when export reconstructs this complete logical history
     /// exactly. This does not require support for interior prefix cuts.
     fn supports_exact_export(&self) -> bool {
         false
+    }
+
+    /// Optionally retain a longer tensor result by sharing a verified prefix
+    /// of this exact snapshot. Decline before writing to use ordinary import.
+    /// Errors discard all private work and never trigger a second attempt.
+    fn try_extend(&self, _projection: ProjectedKv<'_>) -> Result<Option<Box<dyn StoredKv>>> {
+        Ok(None)
     }
 
     /// Pin the complete current version for synchronous access. A borrow
@@ -49,11 +110,51 @@ pub trait StoredKv: Send + Sync {
     /// the child only after the writer and its synchronous reads succeed.
     fn append(&self, request: RowAppend<'_>) -> Result<Box<dyn StoredKv>>;
 
+    /// Produce a new full bank, preserving all untouched rows and the
+    /// immutable parent. An error discards the entire private candidate.
+    fn replace(&self, _request: RowReplacement<'_>) -> Result<Box<dyn StoredKv>> {
+        Err(rejected(
+            "KV store claimed fixed writes without implementing replacement".into(),
+        ))
+    }
+
     /// Opt in only when this pinned version preserves every row exactly.
     /// A rolling, lossy or evictable store
     /// must decline unless it can guarantee that for this version.
     fn exact_prefixes(&self) -> Option<&dyn ExactKvPrefixes> {
         None
+    }
+}
+
+/// The immutable Host feed and a validated, longer FP32 tensor result.
+/// An EP can rewrite the prefix. Only share rows proven bit-identical.
+pub struct ProjectedKv<'a> {
+    prior: &'a [Tensor; 2],
+    history: KvHistory,
+    pair: &'a [Tensor; 2],
+}
+
+impl<'a> ProjectedKv<'a> {
+    /// Borrow the complete result for a suffix import if the first `rows`
+    /// of every batch, head and component match the source exactly.
+    pub fn verified_prefix(
+        self,
+        rows: NonZeroUsize,
+    ) -> Result<Option<(KvHistory, &'a [Tensor; 2])>> {
+        let rows = rows.get();
+        for (old, new) in self.prior.iter().zip(self.pair) {
+            if rows > old.shape[2] || old.shape.contains(&0) {
+                return Ok(None);
+            }
+            let stride = old.shape[3] * size_of::<f32>();
+            let before = old.try_as_host_bytes()?.chunks_exact(old.shape[2] * stride);
+            let after = new.try_as_host_bytes()?.chunks_exact(new.shape[2] * stride);
+            let bytes = rows * stride;
+            if !before.zip(after).all(|(a, b)| a[..bytes] == b[..bytes]) {
+                return Ok(None);
+            }
+        }
+        Ok(Some((self.history, self.pair)))
     }
 }
 
@@ -95,7 +196,7 @@ pub struct RowAppend<'a>(RowRead<'a>);
 impl RowAppend<'_> {
     /// Number of staged tokens per head. This is independent of prefix length.
     pub fn row_count(&self) -> usize {
-        self.0.rows.row_count()
+        self.0.rows.appended()
     }
     pub fn history(&self) -> KvHistory {
         self.0.history()
@@ -136,6 +237,12 @@ impl KvOwner {
     }
     pub fn capacity(&self) -> NonZeroUsize {
         self.0.capacity
+    }
+    pub(super) fn supports_replacements(&self) -> bool {
+        self.0
+            .store
+            .as_ref()
+            .is_some_and(|s| s.supports_replacements())
     }
     pub(super) fn supports_rows(&self) -> bool {
         self.0.store.is_some()
@@ -188,46 +295,41 @@ impl KvOwner {
         // A store may have become unavailable since planning.
         self.check_migration(source)?;
         let kv = source.kv()?;
-        let staging;
-        let pair = match &kv.backing {
-            Backing::Dense(pair) => pair.as_ref(),
-            Backing::Stored { .. } => {
-                staging = source.export()?;
-                &staging
-            }
-        };
         if let Some(store) = &self.0.store {
-            return self.import(store.as_ref(), kv.history, pair);
+            let staging;
+            let pair = match &kv.backing {
+                Backing::Dense(pair) => pair.as_ref(),
+                Backing::Stored { value, .. } => {
+                    staging = KvExport::read(value.as_ref(), kv.history, allocator)?;
+                    &staging
+                }
+            };
+            return Ok(self.imported(kv.history, store.import(kv.history, pair)?));
         }
-        self.create(
-            kv.history,
-            [
-                allocator.copy_tensor(&pair[0])?,
-                allocator.copy_tensor(&pair[1])?,
-            ],
-        )
+        // The export already owns the destination's final dense allocation.
+        self.create(kv.history, source.export_in(allocator)?)
     }
 
-    fn import(
-        &self,
-        store: &dyn KvRowStore,
-        history: KvHistory,
-        pair: &[Tensor; 2],
-    ) -> Result<StateValue> {
-        Ok(StateValue::from_kv(KvSnapshot {
+    // Sharing physical storage alone cannot prove a direct append trajectory.
+    fn imported(&self, history: KvHistory, value: Box<dyn StoredKv>) -> StateValue {
+        StateValue::from_kv(KvSnapshot {
             owner: self.clone(),
             history,
             backing: Backing::Stored {
-                value: store.import(history, pair)?,
+                value,
                 appended: false,
             },
-        }))
+        })
     }
 
     pub(super) fn create(&self, history: KvHistory, tensors: [Tensor; 2]) -> Result<StateValue> {
         check_pair(history, &tensors)?;
+        self.retain_checked(history, tensors)
+    }
+
+    fn retain_checked(&self, history: KvHistory, tensors: [Tensor; 2]) -> Result<StateValue> {
         if let Some(store) = &self.0.store {
-            return self.import(store.as_ref(), history, &tensors);
+            return Ok(self.imported(history, store.import(history, &tensors)?));
         }
         let [k, v] = tensors;
         let backing = Backing::Dense(Box::new([
@@ -260,6 +362,7 @@ struct KvSnapshot {
 enum Snapshot {
     Kv(KvSnapshot),
     Bundle(BundleBinding, Box<[Tensor]>),
+    Segments(Box<segments::Segments>),
 }
 
 /// Clone pins the same immutable snapshot without copying or publishing it.
@@ -305,7 +408,7 @@ impl StateValue {
     fn kv(&self) -> Result<&KvSnapshot> {
         match self.0.as_ref() {
             Snapshot::Kv(kv) => Ok(kv),
-            Snapshot::Bundle(..) => Err(rejected(
+            Snapshot::Bundle(..) | Snapshot::Segments(_) => Err(rejected(
                 "expected KVCache, use export_fields for TensorBundle".into(),
             )),
         }
@@ -314,6 +417,7 @@ impl StateValue {
     pub(super) fn bundle(&self) -> Option<&BundleBinding> {
         match self.0.as_ref() {
             Snapshot::Bundle(binding, _) => Some(binding),
+            Snapshot::Segments(parts) => parts.base.bundle(),
             Snapshot::Kv(_) => None,
         }
     }
@@ -334,6 +438,7 @@ impl StateValue {
     pub fn export_bytes(&self) -> Result<usize> {
         match self.0.as_ref() {
             Snapshot::Kv(kv) => kv_export_bytes(kv.history),
+            Snapshot::Segments(parts) => Ok(parts.bytes),
             Snapshot::Bundle(binding, fields) => fields.iter().try_fold(0usize, |sum, t| {
                 sum.checked_add(t.try_as_host_bytes()?.len())
                     .ok_or_else(|| {
@@ -346,70 +451,144 @@ impl StateValue {
         }
     }
 
-    /// Explicitly copy independent writable Host tensors in schema order.
+    /// Independent writable Host copies in schema order. Dense fields use
+    /// their original allocators. A segmented history uses its tail allocator.
     pub fn export_fields(&self) -> Result<Vec<(String, Tensor)>> {
-        let Snapshot::Bundle(binding, fields) = self.0.as_ref() else {
-            return Err(rejected(
-                "expected TensorBundle, use export for KVCache".into(),
-            ));
-        };
-        binding
+        self.export_fields_with(None)
+    }
+
+    /// Copy every field through the supplied Host allocator, including
+    /// materialization of a segmented history.
+    pub fn export_fields_in(
+        &self,
+        allocator: &HostTensorAllocator,
+    ) -> Result<Vec<(String, Tensor)>> {
+        self.export_fields_with(Some(allocator))
+    }
+
+    fn export_fields_with(
+        &self,
+        allocator: Option<&HostTensorAllocator>,
+    ) -> Result<Vec<(String, Tensor)>> {
+        let (binding, fields) = self.copy_bundle_fields(allocator)?;
+        Ok(binding
             .spec
             .fields
             .iter()
+            .map(|f| f.name.clone())
             .zip(fields)
-            .map(|(field, tensor)| {
-                Ok((
-                    field.name.clone(),
-                    tensor.host_tensor_allocator()?.copy_tensor(tensor)?,
-                ))
-            })
-            .collect()
+            .collect())
     }
 
-    pub(super) fn kv_owner(&self) -> Result<&KvOwner> {
-        Ok(&self.kv()?.owner)
+    pub(super) fn copy_bundle_fields(
+        &self,
+        allocator: Option<&HostTensorAllocator>,
+    ) -> Result<(&BundleBinding, Vec<Tensor>)> {
+        match self.0.as_ref() {
+            Snapshot::Segments(parts) => Ok((
+                parts.base.bundle().expect("bundle base"),
+                vec![parts.materialize(allocator)?],
+            )),
+            Snapshot::Bundle(binding, fields) => {
+                let copies = bundle::allocate_fields(fields.iter().map(|field| match allocator {
+                    Some(a) => a.copy_tensor(field),
+                    None => field.host_tensor_allocator()?.copy_tensor(field),
+                }))?;
+                Ok((binding, copies))
+            }
+            Snapshot::Kv(_) => Err(rejected(
+                "expected TensorBundle, use export for KVCache".into(),
+            )),
+        }
     }
+
+    pub(super) fn projected_result(
+        &self,
+        prior: Option<&[Tensor; 2]>,
+        history: KvHistory,
+        pair: [Tensor; 2],
+    ) -> Result<Self> {
+        let kv = self.kv()?;
+        check_pair(history, &pair)?;
+        let extended = KvHistory {
+            length: history.length,
+            ..kv.history
+        };
+        if let (Backing::Stored { value, .. }, Some(prior)) = (&kv.backing, prior)
+            && kv.history.length > 0
+            && history.length > kv.history.length
+            && history == extended
+            && value.supports_exact_export()
+            && let Some(next) = value.try_extend(ProjectedKv {
+                prior,
+                history,
+                pair: &pair,
+            })?
+        {
+            return Ok(kv.owner.imported(history, next));
+        }
+        kv.owner.retain_checked(history, pair)
+    }
+
     pub fn history(&self) -> Result<KvHistory> {
         Ok(self.kv()?.history)
     }
-    /// Independent, writable Host tensors. Does not expose an alias of the state.
+    /// Independent, writable Host tensors. Dense fields retain their original
+    /// allocator. Stored values use standalone Host memory for this explicit
+    /// caller export. Use export_in to select a specific allocation authority.
     pub fn export(&self) -> Result<[Tensor; 2]> {
+        self.export_with(None)
+    }
+
+    /// Allocate both independent fields through the supplied Host allocator.
+    pub fn export_in(&self, allocator: &HostTensorAllocator) -> Result<[Tensor; 2]> {
+        self.export_with(Some(allocator))
+    }
+
+    fn export_with(&self, allocator: Option<&HostTensorAllocator>) -> Result<[Tensor; 2]> {
         let kv = self.kv()?;
-        let pair = match &kv.backing {
+        match &kv.backing {
             Backing::Dense(pair) => {
-                let [k, v] = pair.as_ref();
-                [
-                    k.host_tensor_allocator()?.copy_tensor(k)?,
-                    v.host_tensor_allocator()?.copy_tensor(v)?,
-                ]
+                let copy = |field: &Tensor| match allocator {
+                    Some(a) => a.copy_tensor(field),
+                    None => field.host_tensor_allocator()?.copy_tensor(field),
+                };
+                let key = PendingHostTensor::new(copy(&pair[0])?);
+                let val = copy(&pair[1])?;
+                Ok([key.publish(), val])
             }
-            Backing::Stored { value, .. } => value.export()?,
-        };
-        check_pair(kv.history, &pair)?;
-        Ok(pair)
+            Backing::Stored { value, .. } => {
+                let allocator = allocator
+                    .cloned()
+                    .unwrap_or_else(HostTensorAllocator::standalone);
+                KvExport::read(value.as_ref(), kv.history, &allocator)
+            }
+        }
     }
 
     pub(super) fn dense(&self) -> Option<&[Tensor]> {
         match self.0.as_ref() {
             Snapshot::Bundle(_, fields) => Some(fields),
+            Snapshot::Segments(_) => None,
             Snapshot::Kv(kv) => match &kv.backing {
                 Backing::Dense(t) => Some(t.as_ref()),
                 Backing::Stored { .. } => None,
             },
         }
     }
-    pub(super) fn exact_append(&self) -> Option<&dyn ExactKvPrefixes> {
-        let Snapshot::Kv(kv) = self.0.as_ref() else {
-            return None;
-        };
-        match &kv.backing {
-            Backing::Stored {
-                value,
-                appended: true,
-            } => value.exact_prefixes(),
+    pub(super) fn recoverable_parent_rows(&self, previous: &Self) -> Result<Option<usize>> {
+        Ok(match self.0.as_ref() {
+            Snapshot::Kv(KvSnapshot {
+                backing:
+                    Backing::Stored {
+                        value,
+                        appended: true,
+                    },
+                ..
+            }) if value.exact_prefixes().is_some() => Some(previous.history()?.length),
+            Snapshot::Segments(parts) => parts.parent_rows(previous),
             _ => None,
-        }
+        })
     }
 
     pub(super) fn has_exact_prefixes(&self) -> bool {
@@ -440,6 +619,9 @@ impl StateValue {
     /// The caller proves the selected boundary from the graph or a chain
     /// of direct appends. Imported anchors never extend that chain.
     fn fork_prefix(&self, rows: usize) -> Result<Self> {
+        if let Snapshot::Segments(parts) = self.0.as_ref() {
+            return parts.fork_prefix(rows);
+        }
         let kv = self.kv()?;
         let history = kv.history;
         let unavailable = || {
@@ -498,6 +680,23 @@ impl StateValue {
         }))
     }
 
+    pub(super) fn replace_rows(&self, request: RowReplacement<'_>) -> Result<Self> {
+        let kv = self.kv()?;
+        let Backing::Stored { value, .. } = &kv.backing else {
+            return Err(rejected("KV replacement requires a bound row store".into()));
+        };
+        let next = value.replace(request)?;
+        Ok(Self::from_kv(KvSnapshot {
+            owner: kv.owner.clone(),
+            history: kv.history,
+            // An arbitrary write grants no prefix recovery across the edit.
+            backing: Backing::Stored {
+                value: next,
+                appended: false,
+            },
+        }))
+    }
+
     pub(super) fn dispatch_rows(
         &self,
         program: &StateProgram<KvRowRegion>,
@@ -540,6 +739,51 @@ impl StateValue {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn projection_checks_every_lane_and_component_bitwise() -> Result<()> {
+        let history = KvHistory {
+            batch: 2,
+            heads: 2,
+            length: 3,
+            key_width: 1,
+            value_width: 2,
+        };
+        let make = |len: usize, changed: Option<usize>| -> Result<_> {
+            let field = |i, width| {
+                let mut data = vec![0f32; 4 * len * width];
+                // The final head in the final batch, with different strides.
+                data[3 * len * width] = f32::from_bits(0x7fc0_0001);
+                if changed == Some(i) {
+                    data[(3 * len + 2) * width - 1] = -0.;
+                }
+                Tensor::from_f32(&[2, 2, len, width], &data)
+            };
+            Ok([field(0, 1)?, field(1, 2)?])
+        };
+        let prior = make(2, None)?;
+        for changed in [None, Some(0), Some(1)] {
+            let pair = make(3, changed)?;
+            let request = || ProjectedKv {
+                prior: &prior,
+                history,
+                pair: &pair,
+            };
+            assert!(request().verified_prefix(NonZeroUsize::MIN)?.is_some());
+            assert_eq!(
+                request()
+                    .verified_prefix(NonZeroUsize::new(2).unwrap())?
+                    .is_some(),
+                changed.is_none()
+            );
+            assert!(
+                request()
+                    .verified_prefix(NonZeroUsize::new(3).unwrap())?
+                    .is_none()
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn kv_export_checks_combined_size_without_touching_storage() {

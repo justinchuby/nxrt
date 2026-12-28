@@ -35,8 +35,8 @@ pub use epcontext_cache::{
 pub use error::SessionError;
 pub use executor::{
     ActivationMemoryPlanStats, CacheStats, CaptureDecline, CaptureDeclineReport, CapturePathKind,
-    ControlFlowStats, DeviceAllocationCounts, DeviceGraphCaptureResult, ExecutionProviderDecline,
-    ExecutionProviderFallbackReport, SeamReason,
+    ControlFlowStats, DeviceAllocationCounts, DeviceGraphCaptureResult, DeviceGraphReplayResult,
+    ExecutionProviderDecline, ExecutionProviderFallbackReport, SeamReason,
 };
 pub use nxrt_cost_model::{
     DynamicShapeSupport, EpHardwareProfile, ExecutionPhase, MemoryTopology, PhaseKind,
@@ -108,9 +108,9 @@ pub mod plugin_interop {
         PluginDeviceAllocation, PluginDeviceEnumeration, PluginDeviceFactory, PluginDeviceGeometry,
         PluginDeviceInput, PluginDeviceOutput, PluginDeviceStream, PluginDeviceTensor,
         PluginHardwareDevice, PluginOutputDisposition, PluginPlacement, PreparedBudgetedDispatch,
-        PreparedDeviceDispatch, PreparedDeviceInvocation, StrictDevicePluginSpec,
-        is_plugin_fused_node, plugin_host_kv_tail_rows, plugin_host_retained_kv_tail_rows,
-        plugin_shape_graph, plugin_supports_host_alias,
+        PreparedDeviceDispatch, PreparedDeviceInvocation, StagedDeviceRefill,
+        StrictDevicePluginSpec, is_plugin_fused_node, plugin_host_kv_tail_rows,
+        plugin_host_retained_kv_tail_rows, plugin_shape_graph, plugin_supports_host_alias,
     };
     #[cfg(feature = "staged-kv-tail-test-probe")]
     pub use nxrt_ep_api::abi::{
@@ -828,6 +828,76 @@ impl ExecutionProviderOrder {
     }
 }
 
+/// An ONNX wrapper authorized by the host for one concrete tensor stage.
+/// Authenticate any plugin compatibility claim together with the bytes.
+pub struct EmbeddedEpContext {
+    pub wrapper: Vec<u8>,
+    pub compatibility: Option<String>,
+}
+
+type ContextResolution =
+    std::result::Result<Option<EmbeddedEpContext>, Box<dyn std::error::Error + Send + Sync>>;
+type ResolveContext =
+    dyn Fn(&nxrt_ir::Graph, &nxrt_loader::WeightStore) -> ContextResolution + Send + Sync;
+
+/// Reusable execution choices for sibling graphs and their tensor stages.
+/// A provider order alone selects independent sessions. Opting into a weight
+/// group shares immutable resources only, never a mutable state binding.
+#[derive(Clone)]
+pub struct SessionResources {
+    providers: ExecutionProviderOrder,
+    weights: Option<SharedWeightGroup>,
+    resolve_context: Option<std::sync::Arc<ResolveContext>>,
+}
+
+impl From<ExecutionProviderOrder> for SessionResources {
+    fn from(providers: ExecutionProviderOrder) -> Self {
+        Self {
+            providers,
+            weights: None,
+            resolve_context: None,
+        }
+    }
+}
+
+impl SessionResources {
+    /// Use the same group for every tensor session built from this configuration.
+    #[must_use]
+    pub fn weight_sharing_group(mut self, group: &SharedWeightGroup) -> Self {
+        self.weights = Some(group.clone());
+        self
+    }
+
+    /// Resolve a trusted artifact once per tensor stage preparation. Includes
+    /// lazy projections and sibling components. Native row dispatch never
+    /// needs to lower a graph just to attempt a lookup.
+    ///
+    /// Match the exact graph and weights plus the host's semantics, target
+    /// and execution options. Return None to plan normally. Approval, read
+    /// and restore errors must propagate. No mutable state travels with a hit.
+    #[must_use]
+    pub fn ep_context_resolver(
+        mut self,
+        resolve: impl Fn(&nxrt_ir::Graph, &nxrt_loader::WeightStore) -> ContextResolution
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        self.resolve_context = Some(std::sync::Arc::new(resolve));
+        self
+    }
+
+    /// Start a fresh builder. Only building a session attaches it to the group.
+    pub fn builder(&self) -> SessionBuilder {
+        let mut builder = InferenceSession::builder().execution_providers(self.providers.clone());
+        builder.resolve_context = self.resolve_context.clone();
+        match &self.weights {
+            Some(group) => builder.weight_sharing_group(group),
+            None => builder,
+        }
+    }
+}
+
 /// Explicit runtime execution policies supplied to [`SessionBuilder`].
 ///
 /// `nxrt-session` does not read process-global GenAI configuration;
@@ -929,6 +999,15 @@ impl Default for ExecutionPolicy {
 
 type HostCoverAdmission = Box<dyn FnMut(&hetero::HeterogeneousPlan) -> Result<bool> + Send + Sync>;
 
+enum ContextBuild<'a> {
+    Source,
+    Embedded {
+        wrapper: &'a [u8],
+        compatibility: Option<&'a str>,
+    },
+    Restore(&'a nxrt_ir::Graph),
+}
+
 /// Builder for advanced session configuration.
 #[derive(Default)]
 pub struct SessionBuilder {
@@ -948,6 +1027,7 @@ pub struct SessionBuilder {
     warmup_shapes: Vec<WarmupShape>,
     decode_precision: DecodePrecision,
     ep_context_cache_dir: Option<PathBuf>,
+    resolve_context: Option<std::sync::Arc<ResolveContext>>,
     weight_sharing_group: Option<SharedWeightGroup>,
     weight_sharing_profile_name: Option<String>,
     placement_control: Option<PlacementControl>,
@@ -1045,10 +1125,20 @@ impl SessionBuilder {
         graph: nxrt_ir::Graph,
         weights: std::sync::Arc<nxrt_loader::WeightStore>,
     ) -> Self {
+        self.model_graph_in(graph, weights, Path::new("."))
+    }
+
+    /// Supply a bound graph and preserve its base directory for relative assets.
+    pub fn model_graph_in(
+        self,
+        graph: nxrt_ir::Graph,
+        weights: std::sync::Arc<nxrt_loader::WeightStore>,
+        model_dir: &Path,
+    ) -> Self {
         self.prepared_model(PreparedSessionModel {
             graph,
             weights,
-            model_dir: PathBuf::from("."),
+            model_dir: model_dir.to_owned(),
             model_path: None,
             metadata: ModelMetadata::default(),
         })
@@ -1176,7 +1266,8 @@ impl SessionBuilder {
     /// compatibility validation (`ValidateCompiledModelCompatibilityInfo`) and
     /// binary serialization (`ep.context_enable=1` + `ep.context_file_path`)
     /// to the plugin EP, and reloads cached `*_ctx.onnx` files on subsequent
-    /// runs.
+    /// runs. Reload checks the ordered source ports and restores varying axes
+    /// before provider preparation. A mismatched interface triggers recompilation.
     pub fn ep_context_cache_dir(mut self, dir: impl Into<PathBuf>) -> Self {
         self.ep_context_cache_dir = Some(dir.into());
         self
@@ -1307,7 +1398,29 @@ impl SessionBuilder {
     /// explicitly requested in a CUDA-enabled build. "Compile" resolves a
     /// kernel per node into the shape-keyed cache.
     pub fn build(self) -> Result<InferenceSession> {
-        self.build_prepared(None).map(|(session, _)| session)
+        self.build_prepared(None, ContextBuild::Source)
+            .map(|(session, _)| session)
+    }
+
+    /// Restore a host-authorized ONNX wrapper against the configured source.
+    /// The caller must independently match graph, weights, semantics and target
+    /// and authenticate the wrapper and any plugin compatibility string together.
+    /// This checks the source boundary and provider admission, not equivalence.
+    /// An explicit compatibility string requires a positive plugin verdict.
+    /// A rejected wrapper returns an error without silently compiling the source.
+    pub fn build_with_embedded_ep_context(
+        self,
+        wrapper: &[u8],
+        compatibility: Option<&str>,
+    ) -> Result<InferenceSession> {
+        self.build_prepared(
+            None,
+            ContextBuild::Embedded {
+                wrapper,
+                compatibility,
+            },
+        )
+        .map(|(session, _)| session)
     }
 
     /// Lower proven ordinary matrix updates before optimization and compilation.
@@ -1320,7 +1433,7 @@ impl SessionBuilder {
         InferenceSession,
         Vec<nxrt_ir::parameter_overlay::ParameterInputLayout>,
     )> {
-        self.build_prepared(Some(sources))
+        self.build_prepared(Some(sources), ContextBuild::Source)
     }
 
     fn resolve_providers(&mut self) -> Result<ExecutionProviderOrder> {
@@ -1464,14 +1577,50 @@ impl SessionBuilder {
         })
     }
 
+    // Both disk cache hits and explicitly supplied artifacts must retain
+    // the caller's execution policy, funding and sibling resource ownership.
+    fn context_builder(&self, providers: ExecutionProviderOrder) -> Self {
+        let mut builder = Self::new()
+            .execution_providers(providers)
+            .load_limits(self.load_limits)
+            .runtime_policy(self.runtime_policy)
+            .warmup(self.warmup_shapes.clone());
+        for (port, axis, extent) in &self.dimension_overrides {
+            builder = builder.dimension_override(port.clone(), *axis, *extent);
+        }
+        if let Some(storage) = self.sibling_storage.clone() {
+            builder = builder.sibling_executor_storage(storage);
+        }
+        if let Some(cpu) = self.cpu_fallback_provider.clone() {
+            builder = builder.cpu_fallback_provider(cpu);
+        }
+        if let Some(group) = &self.weight_sharing_group {
+            builder = builder.weight_sharing_group(group);
+        }
+        if let Some(profile_name) = &self.weight_sharing_profile_name {
+            builder = builder.weight_sharing_profile_name(profile_name.clone());
+        }
+        builder.execution_resources = self.execution_resources.clone();
+        builder.external_mapping_admission = self.external_mapping_admission.clone();
+        builder
+    }
+
     fn build_prepared(
         mut self,
         sources: Option<&[nxrt_ir::parameter_overlay::ParameterSource]>,
+        context: ContextBuild<'_>,
     ) -> Result<(
         InferenceSession,
         Vec<nxrt_ir::parameter_overlay::ParameterInputLayout>,
     )> {
         let ep_context_config = Self::parse_options(&self.options)?;
+        if self.resolve_context.is_some() && !matches!(context, ContextBuild::Source) {
+            return Err(nxrt_loader::LoaderError::EpContext(
+                "two context sources configured, choose either a resolver or an explicit wrapper"
+                    .into(),
+            )
+            .into());
+        }
         if self.compiled_host_placement.is_some() {
             let unsupported = [
                 (
@@ -1538,12 +1687,6 @@ impl SessionBuilder {
         } else {
             PreparationOptions::Provider
         };
-        let can_plan_controlled_regions = allows_compiled_placement
-            && self.cpu_fallback_provider.is_none()
-            && self.execution_resources.is_none()
-            && self.varying_boundary_extents.is_empty()
-            && self.ep_context_cache_dir.is_none();
-
         let target_is_gpu = match &self.execution_policy {
             ExecutionPolicy::Auto(device) => device_preference_is_gpu(device),
             ExecutionPolicy::Explicit(order) => !order.primary.device_type().is_host_accessible(),
@@ -1561,7 +1704,14 @@ impl SessionBuilder {
         state::require_portable(&graph)?;
         executor::prepare_execution(&mut graph)?;
         apply_dimension_overrides(&mut graph, &self.dimension_overrides)?;
-        shape_specialization::declare_varying_extents(&mut graph, &self.varying_boundary_extents)?;
+        if let ContextBuild::Restore(source) = context {
+            epcontext_cache::restore_boundary(source, &mut graph)?;
+        } else {
+            shape_specialization::declare_varying_extents(
+                &mut graph,
+                &self.varying_boundary_extents,
+            )?;
+        }
 
         let parameter_inputs = if let Some(sources) = sources.filter(|sources| !sources.is_empty())
         {
@@ -1600,6 +1750,37 @@ impl SessionBuilder {
                 );
             }
         }
+
+        // Select only after the effective tensor signature is known. The
+        // inner wrapper builder never inherits the resolver. A miss leaves
+        // the original placement and disk-cache choices intact.
+        let selected = match self.resolve_context.take() {
+            Some(resolve) => resolve(&graph, &weights).map_err(SessionError::ExecutionPolicy)?,
+            None => None,
+        };
+        let context = match &selected {
+            Some(artifact) => ContextBuild::Embedded {
+                wrapper: &artifact.wrapper,
+                compatibility: artifact.compatibility.as_deref(),
+            },
+            None => context,
+        };
+        if matches!(context, ContextBuild::Embedded { .. })
+            && (!parameter_inputs.is_empty()
+                || self.compiled_host_placement.is_some()
+                || ep_context_config.enable
+                || self.ep_context_cache_dir.is_some())
+        {
+            return Err(nxrt_loader::LoaderError::EpContext(
+                "embedded restore requires a single source, disable parameter overlays, compiled Host covers, context export and disk caching".into()
+            ).into());
+        }
+        let can_plan_controlled_regions = allows_compiled_placement
+            && self.cpu_fallback_provider.is_none()
+            && self.execution_resources.is_none()
+            && self.varying_boundary_extents.is_empty()
+            && self.ep_context_cache_dir.is_none()
+            && !matches!(context, ContextBuild::Embedded { .. });
 
         if let Some(admit_resources) = self.compiled_host_placement.take() {
             let mut session = self.build_compiled_host_cover(
@@ -1723,6 +1904,7 @@ impl SessionBuilder {
             (None, Default::default())
         };
 
+        let mut cache_writer = None;
         let mut pending_manifest_profile: Option<(PathBuf, String, EpContextProfileEntry)> = None;
 
         let plan_allows_primary_plugin_cache = placement_plan.as_ref().is_none_or(|plan| {
@@ -1732,18 +1914,48 @@ impl SessionBuilder {
                 .all(|&ep| ep == nxrt_ep_api::EpId(0))
         });
 
+        if let ContextBuild::Embedded {
+            wrapper,
+            compatibility,
+        } = context
+        {
+            if !plan_allows_primary_plugin_cache || epcontext_cache::has_context(&graph) {
+                return Err(nxrt_loader::LoaderError::EpContext(
+                    "embedded restore requires an ordinary source on the primary provider, supply the original tensor graph and compatible placement".into()
+                ).into());
+            }
+            let (compiled, owner) =
+                nxrt_loader::load_inline_model_bytes(wrapper, &self.load_limits)?;
+            epcontext::require_embedded(&compiled)?;
+            let primary = providers
+                .primary
+                .as_any()
+                .and_then(|any| any.downcast_ref::<PluginExecutionProvider>());
+            if let Some(info) = compatibility {
+                epcontext_cache::require_compatible_plugin(primary, info)?;
+            }
+            if let Some(plugin) = primary {
+                providers.primary = std::sync::Arc::new(plugin.without_ep_context_dump()?);
+            }
+            let (mut restored, _) = self
+                .context_builder(providers)
+                .model_graph(compiled, owner)
+                .build_prepared(None, ContextBuild::Restore(&graph))?;
+            restored.model_metadata = model_metadata;
+            restored.placement_plan = placement_plan;
+            return Ok((restored, parameter_inputs));
+        }
+
         if let Some(cache_dir) = self.ep_context_cache_dir.as_deref()
             && plan_allows_primary_plugin_cache
             && parameter_inputs.is_empty()
-            && !graph
-                .nodes()
-                .values()
-                .any(|n| n.op_type == "EPContext" && n.domain() == "com.microsoft")
+            && !epcontext_cache::has_context(&graph)
             && let Some(plugin) = providers
                 .primary
                 .as_any()
                 .and_then(|any| any.downcast_ref::<PluginExecutionProvider>())
             && plugin.spec().options().get("ep.context_enable") != Some("1")
+            && let Ok(library) = plugin.library()
         {
             let cache = epcontext_cache::EpContextDiskCache::new(cache_dir);
             let key = cache.compute_fingerprint_with_group(
@@ -1752,12 +1964,7 @@ impl SessionBuilder {
                 plugin.spec(),
                 self.weight_sharing_group.as_ref(),
             )?;
-            let lookup = cache.lookup(
-                &key,
-                plugin.library().ok(),
-                plugin.spec().registration(),
-                plugin.spec().device_type(),
-            );
+            let entry = cache.entry(&key);
             let make_manifest_profile =
                 |target_path: &Path| -> Result<Option<(PathBuf, String, EpContextProfileEntry)>> {
                     let Some(group) = &self.weight_sharing_group else {
@@ -1788,66 +1995,43 @@ impl SessionBuilder {
                         },
                     )))
                 };
-            let write_target = match lookup {
-                epcontext_cache::EpContextCacheLookup::Hit(ctx_path) => {
-                    if let Ok(reload_ep) = plugin.without_ep_context_dump() {
-                        let mut reload_providers = providers.clone();
-                        reload_providers.primary = std::sync::Arc::new(reload_ep);
-                        let mut reload_builder = SessionBuilder::new()
-                            .model(&ctx_path)
-                            .execution_providers(reload_providers)
-                            .load_limits(self.load_limits)
-                            .runtime_policy(self.runtime_policy)
-                            .warmup(self.warmup_shapes.clone());
-                        for (port, axis, extent) in &self.dimension_overrides {
-                            reload_builder =
-                                reload_builder.dimension_override(port.clone(), *axis, *extent);
-                        }
-                        if let Some(storage) = self.sibling_storage.clone() {
-                            reload_builder = reload_builder.sibling_executor_storage(storage);
-                        }
-                        if let Some(cpu) = self.cpu_fallback_provider.clone() {
-                            reload_builder = reload_builder.cpu_fallback_provider(cpu);
-                        }
-                        if let Some(group) = &self.weight_sharing_group {
-                            reload_builder = reload_builder.weight_sharing_group(group);
-                        }
-                        if let Some(profile_name) = &self.weight_sharing_profile_name {
-                            reload_builder =
-                                reload_builder.weight_sharing_profile_name(profile_name.clone());
-                        }
-                        reload_builder.execution_resources = self.execution_resources.clone();
-                        if let Ok(mut cached_session) = reload_builder.build() {
-                            cached_session.placement_plan = placement_plan;
-                            if let Some((dir, group_id, profile_entry)) =
-                                make_manifest_profile(&ctx_path)?
-                            {
-                                let manifest_cache = epcontext_cache::EpContextDiskCache::new(dir);
-                                manifest_cache.register_group_profile(
-                                    &group_id,
-                                    profile_entry,
-                                    None,
-                                )?;
-                            }
-                            return Ok((cached_session, parameter_inputs));
-                        }
+            let reader = entry.try_read();
+            if reader.is_some()
+                && let epcontext_cache::EpContextCacheLookup::Hit(ctx_path) = cache.lookup(
+                    &key,
+                    Some(library),
+                    plugin.spec().registration(),
+                    plugin.spec().device_type(),
+                )
+                && let Ok(reload_ep) = plugin.without_ep_context_dump()
+            {
+                let mut reload_providers = providers.clone();
+                reload_providers.primary = std::sync::Arc::new(reload_ep);
+                let reload_builder = self.context_builder(reload_providers).model(&ctx_path);
+                if let Ok((mut cached_session, _)) =
+                    reload_builder.build_prepared(None, ContextBuild::Restore(&graph))
+                {
+                    // The wrapper describes the compiled graph, not the caller's model.
+                    cached_session.model_metadata = model_metadata;
+                    cached_session.placement_plan = placement_plan;
+                    if let Some((dir, group_id, profile_entry)) = make_manifest_profile(&ctx_path)?
+                    {
+                        let manifest_cache = epcontext_cache::EpContextDiskCache::new(dir);
+                        manifest_cache.register_group_profile(&group_id, profile_entry, None)?;
                     }
-                    // Cached entry failed to load (e.g. corrupt file or driver
-                    // upgrade rejected it); fall back to fresh compile.
-                    let _ = std::fs::remove_file(&ctx_path);
-                    let _ = std::fs::remove_file(epcontext_cache::compat_sidecar_path(&ctx_path));
-                    ctx_path
+                    return Ok((cached_session, parameter_inputs));
                 }
-                epcontext_cache::EpContextCacheLookup::Miss(entry) => entry.ctx_onnx_path,
-            };
-            if let Some(parent) = write_target.parent().filter(|p| !p.as_os_str().is_empty()) {
-                let _ = std::fs::create_dir_all(parent);
             }
-            pending_manifest_profile = make_manifest_profile(&write_target)?;
-            let dump_ep = plugin
-                .with_ep_context_cache_target(&write_target)
-                .map_err(SessionError::Ep)?;
-            providers.primary = std::sync::Arc::new(dump_ep);
+            // Release the read lease before attempting replacement. Another
+            // user of the entry can finish undisturbed while we compile locally.
+            if let Some(writer) = reader.and_then(|guard| guard.try_replace()) {
+                cache_writer = Some(writer);
+                pending_manifest_profile = make_manifest_profile(&entry.ctx_onnx_path)?;
+                let dump_ep = plugin
+                    .with_ep_context_cache_target(&entry.ctx_onnx_path)
+                    .map_err(SessionError::Ep)?;
+                providers.primary = std::sync::Arc::new(dump_ep);
+            }
         }
 
         let original_weights = std::sync::Arc::clone(&weights);
@@ -1877,6 +2061,7 @@ impl SessionBuilder {
             let cache = epcontext_cache::EpContextDiskCache::new(cache_dir);
             cache.register_group_profile(&group_id, profile_entry, None)?;
         }
+        drop(cache_writer);
         // Packed overlay capabilities are published only after the actual
         // provider has compiled the base without expanding its original matrix.
         for ports in &parameter_inputs {
@@ -2382,7 +2567,10 @@ impl BlockQuantizedMoeTrafficObserver<'_> {
             .try_capture_with_device_bindings(inputs, bindings)?)
     }
 
-    pub fn replay_device_graph(&mut self, bindings: &mut [DeviceIoBinding]) -> Result<bool> {
+    pub fn replay_device_graph(
+        &mut self,
+        bindings: &mut [DeviceIoBinding],
+    ) -> Result<DeviceGraphReplayResult> {
         Ok(self.exec.replay_device_graph(bindings)?)
     }
 
@@ -2695,12 +2883,8 @@ impl InferenceSession {
             }
             (inputs, outputs)
         };
-        // EPContext consume path: restore any pre-compiled EP contexts
-        // before building the executor. Dispatch is a pure `source`-key lookup
-        // over the session's selected EP, so a model carrying EPContext nodes
-        // for an unloaded compiled EP fails with a clear `NoEpForContext`. The
-        // executor then bypasses these nodes (they are pre-compiled, never run
-        // as ordinary kernels).
+        // Native providers bind graph-local kernels before placement. Plugin
+        // providers restore their own nodes while compiling the candidate.
         let ep = &providers.primary;
         if ep.handles_ep_context_in_custom_passes() {
             epcontext::validate_ep_context_nodes_before_plugin(&graph, model_dir)?;
@@ -2708,7 +2892,12 @@ impl InferenceSession {
             let eps: [(nxrt_ep_api::EpId, &dyn nxrt_ep_api::ExecutionProvider); 1] =
                 [(nxrt_ep_api::EpId(0), ep.as_ref())];
             let mut span = trace_span("session.epcontext_restore", "session");
-            epcontext::load_ep_context_nodes(&graph, model_dir, &eps)?;
+            nxrt_executor::bind_ep_context_nodes(
+                &mut graph,
+                model_dir,
+                &eps,
+                shared_weights.as_deref(),
+            )?;
             if let Some(span) = span.as_mut() {
                 span.set_args(
                     Args::new()
@@ -3190,15 +3379,13 @@ impl InferenceSession {
     }
 
     /// Replay the decode-inline sibling's installed device graph. Mirrors
-    /// [`Self::replay_device_graph`] on the sibling executor. Returns `false`
-    /// when a control-flow seam retired the graph this step (token produced
-    /// eagerly; caller re-warms/re-captures).
+    /// [`Self::replay_device_graph`] on the sibling executor.
     ///
     /// Errors if [`Self::enable_decode_inline`] has not built a sibling.
     pub fn replay_decode_inline_device_graph(
         &mut self,
         bindings: &mut [DeviceIoBinding],
-    ) -> Result<bool> {
+    ) -> Result<DeviceGraphReplayResult> {
         let exec = self.decode_inline_exec.as_deref_mut().ok_or_else(|| {
             SessionError::Internal(
                 "decode-inline replay requested but no sibling built; call enable_decode_inline first"
@@ -3306,13 +3493,13 @@ impl InferenceSession {
     }
 
     /// Replay the verify-dedicated sibling's installed `Verify`-slot device graph.
-    /// Returns `false` when a seam retired the graph this step (logits produced
-    /// eagerly; caller re-warms/re-captures). Errors if
+    /// Only [`DeviceGraphReplayResult::NotExecuted`] permits an eager retry.
+    /// Errors if
     /// [`Self::enable_verify_sibling`] has not built a sibling.
     pub fn replay_verify_sibling_device_graph(
         &mut self,
         bindings: &mut [DeviceIoBinding],
-    ) -> Result<bool> {
+    ) -> Result<DeviceGraphReplayResult> {
         let exec = self.verify_exec.as_deref_mut().ok_or_else(|| {
             SessionError::Internal(
                 "verify sibling replay requested but no sibling built; call enable_verify_sibling first".into(),
@@ -3510,11 +3697,13 @@ impl InferenceSession {
     }
 
     /// Replay the installed device graph after the caller has refreshed any
-    /// persistent scalar inputs. Returns `true` when the graph is still valid for
-    /// the next step, or `false` when a control-flow branch flip retired it this
-    /// step (the token was produced correctly via eager fallback) and the caller
-    /// should re-warm and re-capture.
-    pub fn replay_device_graph(&mut self, bindings: &mut [DeviceIoBinding]) -> Result<bool> {
+    /// persistent scalar inputs. Only [`DeviceGraphReplayResult::NotExecuted`]
+    /// permits an eager retry. A retired graph may have completed this step.
+    /// On error, discard the result and propagate the failure.
+    pub fn replay_device_graph(
+        &mut self,
+        bindings: &mut [DeviceIoBinding],
+    ) -> Result<DeviceGraphReplayResult> {
         self.exec.replay_device_graph(bindings)
     }
 
@@ -3799,23 +3988,18 @@ impl InferenceSession {
     /// `partitions` are the EP-compiled partitions to serialise — each names the
     /// [`ExecutionProvider`](nxrt_ep_api::ExecutionProvider) that
     /// compiled it, so the driver pulls the blob + SDK version via
-    /// [`save_context`](nxrt_ep_api::ExecutionProvider::save_context) and
+    /// [`save_partition_context`](nxrt_ep_api::ExecutionProvider::save_partition_context) and
     /// the `source` key via
     /// [`context_source_keys`](nxrt_ep_api::ExecutionProvider::context_source_keys)
     /// (nothing is hardcoded).
     ///
     /// When `ep.context_enable` is `false` (the default) this is a **no-op**: no
-    /// EP `save_context` is called and no files are written; it returns the path
+    /// EP `save_partition_context` is called and no files are written; it returns the path
     /// it *would* have written to.
     ///
-    /// # Compiler-integration seam
-    ///
-    /// The Phase-1 CPU EP has **no compile step**, so no real EP yet yields
-    /// [`CompiledPartition`]s — `partitions` is therefore supplied by the
-    /// caller (proven end-to-end with a mock compiling EP in the crate tests).
-    /// TODO(compiler): when a real compiling EP lands, collect its partitions
-    /// from the compile/placement stage and call this internally at build time
-    /// so a session created with `ep.context_enable=1` dumps automatically.
+    /// Select partitions from [`Self::graph`] after optimization. A provider
+    /// can require its exact compiled node and graph name so re-export uses
+    /// the same binary as execution even when sessions share a provider.
     pub fn export_ep_context(
         &self,
         orig_path: &Path,
@@ -3962,7 +4146,10 @@ mod device_binding_tests {
 
         let before = session.device_allocation_counts().unwrap();
         input_write(&mut bindings[0], 23);
-        session.replay_device_graph(&mut bindings).unwrap();
+        assert_eq!(
+            session.replay_device_graph(&mut bindings).unwrap(),
+            DeviceGraphReplayResult::Replayed
+        );
         assert_eq!(read_bound_f32(&mut bindings[1]), 23.0);
         assert_eq!(session.device_allocation_counts().unwrap(), before);
         assert!(session.reset_device_graph().unwrap());
@@ -3976,7 +4163,10 @@ mod device_binding_tests {
         ));
         assert_eq!(read_bound_f32(&mut bindings[1]), 31.0);
         input_write(&mut bindings[0], 47);
-        session.replay_device_graph(&mut bindings).unwrap();
+        assert_eq!(
+            session.replay_device_graph(&mut bindings).unwrap(),
+            DeviceGraphReplayResult::Replayed
+        );
         assert_eq!(read_bound_f32(&mut bindings[1]), 47.0);
         assert!(session.reset_device_graph().unwrap());
     }
@@ -4062,7 +4252,10 @@ mod device_binding_tests {
 
         let before = session.device_allocation_counts().unwrap();
         input_write(&mut bindings[0], 23);
-        session.replay_device_graph(&mut bindings).unwrap();
+        assert_eq!(
+            session.replay_device_graph(&mut bindings).unwrap(),
+            DeviceGraphReplayResult::Replayed
+        );
         assert_eq!(read_bound_f32(&mut bindings[1]), 23.0);
         assert_eq!(session.device_allocation_counts().unwrap(), before);
         assert!(session.reset_device_graph().unwrap());
@@ -4082,7 +4275,10 @@ mod device_binding_tests {
         ));
         assert_eq!(read_bound_f32(&mut bindings[1]), 31.0);
         input_write(&mut bindings[0], 47);
-        session.replay_device_graph(&mut bindings).unwrap();
+        assert_eq!(
+            session.replay_device_graph(&mut bindings).unwrap(),
+            DeviceGraphReplayResult::Replayed
+        );
         assert_eq!(read_bound_f32(&mut bindings[1]), 47.0);
         assert!(session.reset_device_graph().unwrap());
     }
@@ -4206,7 +4402,10 @@ mod device_binding_tests {
         // segment graphs with the eager Clip seam, and stays token-exact.
         let values_b = [7i64, -1, 0, -8];
         write_bound_i64(&mut bindings[0], &values_b);
-        session.replay_device_graph(&mut bindings).unwrap();
+        assert_eq!(
+            session.replay_device_graph(&mut bindings).unwrap(),
+            DeviceGraphReplayResult::Replayed
+        );
         let replay_b = read_bound_i64_vec(&mut bindings[1]);
 
         // Independent eager reference for input B.
@@ -4409,9 +4608,12 @@ mod device_binding_tests {
         );
 
         // Replay stays byte-exact for the same inputs.
-        session
-            .replay_decode_inline_device_graph(&mut bindings)
-            .unwrap();
+        assert_eq!(
+            session
+                .replay_decode_inline_device_graph(&mut bindings)
+                .unwrap(),
+            DeviceGraphReplayResult::Replayed
+        );
         assert_eq!(read_f32(&mut bindings[2]), eager_present);
         assert_eq!(read_f32(&mut bindings[3]), eager_scan);
 

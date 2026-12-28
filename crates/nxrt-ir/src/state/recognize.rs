@@ -63,53 +63,49 @@ pub fn recognize_kv(g: &Graph, bindings: &[KvBinding]) -> Option<KvPlan> {
         if n.op_type != "Attention" {
             continue;
         }
+        // Normalize only the proof. ONNX permits omitted trailing ports
+        // and explicit empty slots at the same positions.
+        let [Some(query), Some(k), Some(v), mask, pk, pv, lengths] = attention_ports(n.inputs())?
+        else {
+            continue;
+        };
+        let [output, nk, nv, score] = attention_ports(n.outputs())?;
         // Attention-25 can also append through its own past and present
         // slots. Preserve the original fused node and every output ID.
-        if let [Some(query), Some(k), Some(v), mask, Some(pk), Some(pv)] = n.inputs()
-            && versions.resolve(g, [*pk, *pv])?
+        if let (Some(pk), Some(pv), None) = (pk, pv, lengths)
+            && versions.resolve(g, [pk, pv])?
         {
-            let past = [*pk, *pv];
-            let [Some(output), Some(nk), Some(nv), score @ ..] = n.outputs() else {
-                return None;
-            };
-            let next = [*nk, *nv];
+            let past = [pk, pv];
+            let next = [nk?, nv?];
             // Past-based ONNX aligns queries with the first step key.
             // Native attention aligns their *ends*. These agree for U=T.
-            let aligned = sequence_axis(g, *query)? == sequence_axis(g, *k)?;
-            let reader = attention(n, next, *query, *mask, *output, score, aligned)?;
-            versions.update(past, [*k, *v], next, KvWrite::Append)?;
+            let aligned = alignment(g, query, k, KvAlignment::AfterPast)?;
+            let reader = attention(n, next, query, mask, output?, score, aligned)?;
+            versions.update(past, [k, v], next, KvWrite::Append)?;
             versions.ops.push(reader);
             continue;
         }
-        let [Some(query), Some(k), Some(v), tail @ ..] = n.inputs() else {
-            continue;
-        };
-        let state = [*k, *v];
+        let state = [k, v];
         // Indexed readers may build an arbitrary physical visibility mask.
         // Preserve the original tensor reader and every input to that mask.
         if !versions.resolve(g, state)? || versions.indexed.contains(&state) {
             continue;
         }
-        let (output, score) = match n.outputs() {
-            [Some(y)] => (*y, &[][..]),
-            [Some(y), None, None, rest @ ..] => (*y, rest),
-            _ => return None,
+        if pk.is_some() || pv.is_some() || nk.is_some() || nv.is_some() {
+            return None;
+        }
+        // Preserve an explicit external frontier even when the same
+        // version also feeds full readers. Only a proven full vector can
+        // be erased. Other computed lengths stay on the tensor path.
+        let aligned = match lengths {
+            None => alignment(g, query, k, KvAlignment::Start)?,
+            Some(id) if g.value(id).is_graph_input() => KvAlignment::External(id),
+            Some(_) => {
+                full_lengths(g, n)?;
+                KvAlignment::End
+            }
         };
-        let aligned = if tail.len() <= 1 {
-            sequence_axis(g, *query)? == sequence_axis(g, *k)?
-        } else {
-            full_lengths(g, n)?;
-            true
-        };
-        let reader = attention(
-            n,
-            state,
-            *query,
-            tail.first().copied().flatten(),
-            output,
-            score,
-            aligned,
-        )?;
+        let reader = attention(n, state, query, mask, output?, score, aligned)?;
         if let Some(seen) = versions.read_only.get_mut(&state) {
             *seen = true;
         }
@@ -289,8 +285,23 @@ fn same_width(g: &Graph, [k, v]: Pair) -> bool {
     width(k).is_some_and(|d| Some(d) == width(v))
 }
 
-fn sequence_axis(g: &Graph, id: ValueId) -> Option<Dim> {
-    g.value(id).tensor_shape()?.get(2).copied()
+// The destructuring pattern fixes the schema arity. Reject extra slots
+// even when they are empty, and never shift a value across a missing port.
+fn attention_ports<const N: usize>(slots: &[Option<ValueId>]) -> Option<[Option<ValueId>; N]> {
+    let mut ports = [None; N];
+    ports.get_mut(..slots.len())?.copy_from_slice(slots);
+    Some(ports)
+}
+
+// A shared dimension is checked again at binding. Only then can we use
+// the same end-aligned implementation as native KVAttention.
+fn alignment(g: &Graph, query: ValueId, key: ValueId, origin: KvAlignment) -> Option<KvAlignment> {
+    let length = |id| g.value(id).tensor_shape()?.get(2).copied();
+    Some(if length(query)? == length(key)? {
+        KvAlignment::End
+    } else {
+        origin
+    })
 }
 
 fn attention(
@@ -299,25 +310,28 @@ fn attention(
     query: ValueId,
     mask: Option<ValueId>,
     output: ValueId,
-    score: &[Option<ValueId>],
-    aligned: bool,
+    score: Option<ValueId>,
+    aligned: KvAlignment,
 ) -> Option<KvOp<KvSource>> {
     if !n.is_default_domain() || !n.overload.is_empty() || n.has_runtime_artifact() {
         return None;
     }
     let (options, mode) = KvAttentionOptions::parse(n).ok()?;
-    if !aligned && options.visibility != KvVisibility::default() {
-        return None;
-    }
-    let scores = match score {
-        [] if !n.attributes.contains_key("qk_matmul_output_mode") => None,
-        [Some(id)] => Some((*id, mode)),
-        _ => return None,
+    // With no window, a start offset is unobservable. An external
+    // frontier still determines padding even for unrestricted reads.
+    let alignment = if !aligned.end_aligned() && options.visibility == KvVisibility::default() {
+        KvAlignment::End
+    } else {
+        aligned
     };
+    // On standard Attention the validated mode only selects the optional
+    // fourth output. Exporters can spell out defaults even without scores.
+    let scores = score.map(|id| (id, mode));
     Some(KvOp::Attention {
         state: KvSource::Tensors(state),
         query,
         mask,
+        alignment,
         options,
         output,
         scores,

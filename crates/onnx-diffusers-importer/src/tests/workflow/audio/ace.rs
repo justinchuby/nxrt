@@ -1,0 +1,163 @@
+use super::*;
+fn checkpoint() -> TempDir {
+    let root = tempdir().unwrap();
+    write(
+        root.path(),
+        "transformer/config.json",
+        json!({"_class_name":"AceStepTransformer1DModel","hidden_size":16,"intermediate_size":24,"num_hidden_layers":2,"num_attention_heads":2,"num_key_value_heads":1,"head_dim":8,"in_channels":12,"audio_acoustic_hidden_dim":4,"patch_size":2,"rope_theta":1000000.0,"attention_bias":false,"attention_dropout":0.0,"rms_norm_eps":1e-6,"sliding_window":1,"layer_types":null,"encoder_hidden_size":10,"is_turbo":false,"model_version":null}),
+    );
+    named_weights(
+        &root
+            .path()
+            .join("transformer/diffusion_pytorch_model.safetensors"),
+        "F32",
+        |name, n| {
+            let mut v = values(n);
+            if name.starts_with("layers.1.") || name.starts_with("time_embed_r.") {
+                for f in &mut v {
+                    *f *= -0.75;
+                }
+            }
+            v
+        },
+        |tensor| {
+            tensor("scale_shift_table", &[1, 2, 16]);
+            for i in 0..2 {
+                let n = format!("layers.{i}");
+                tensor(&format!("{n}.scale_shift_table"), &[1, 6, 16]);
+                for key in ["self_attn", "cross_attn"] {
+                    let a = format!("{n}.{key}");
+                    tensor(&format!("{a}_norm.weight"), &[16]);
+                    for axis in ["q", "k"] {
+                        tensor(&format!("{a}.norm_{axis}.weight"), &[8]);
+                    }
+                    for axis in ["to_q", "to_out.0"] {
+                        tensor(&format!("{a}.{axis}.weight"), &[16, 16]);
+                    }
+                    for axis in ["to_k", "to_v"] {
+                        tensor(&format!("{a}.{axis}.weight"), &[8, 16]);
+                    }
+                }
+                tensor(&format!("{n}.mlp_norm.weight"), &[16]);
+                for key in ["gate", "up"] {
+                    tensor(&format!("{n}.mlp.{key}_proj.weight"), &[24, 16]);
+                }
+                tensor(&format!("{n}.mlp.down_proj.weight"), &[16, 24]);
+            }
+            tensor("norm_out.weight", &[16]);
+            tensor("proj_in_conv.weight", &[16, 12, 2]);
+            tensor("proj_in_conv.bias", &[16]);
+            tensor("proj_out_conv.weight", &[16, 4, 2]);
+            tensor("proj_out_conv.bias", &[4]);
+            let mut linear = |n: &str, i, o| {
+                tensor(&format!("{n}.weight"), &[o, i]);
+                tensor(&format!("{n}.bias"), &[o]);
+            };
+            linear("condition_embedder", 10, 16);
+            for n in ["time_embed", "time_embed_r"] {
+                linear(&format!("{n}.linear_1"), 256, 16);
+                linear(&format!("{n}.linear_2"), 16, 16);
+                linear(&format!("{n}.time_proj"), 16, 96);
+            }
+        },
+    );
+    root
+}
+
+// Diffusers 0fe91f0, layer 0 has a bidirectional radius of one and layer 1
+// attends globally. Distinct second timestep weights exercise the t-r branch.
+#[test]
+fn native_ace_step_handles_aligned_and_padded_audio() -> Result<()> {
+    let root = checkpoint();
+    let dir = root.path().join("transformer");
+    let build = || {
+        import_ace_step(
+            &dir,
+            Limits::default(),
+            WeightLimits::default(),
+            dance::limits(),
+            Arc::new(Admission),
+        )
+    };
+    let component = build()?;
+    let windows = component
+        .graph
+        .nodes()
+        .values()
+        .filter(|n| n.op_type == "Attention")
+        .map(|n| {
+            assert_eq!(
+                n.inputs().len(),
+                3,
+                "window attributes should avoid a dense mask"
+            );
+            ["left_window_size", "right_window_size"]
+                .map(|a| n.attr(a).and_then(nxrt_ir::Attribute::as_int))
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(windows.len(), 4);
+    assert_eq!(windows.iter().filter(|w| **w == [Some(1); 2]).count(), 1);
+    assert_eq!(windows.iter().filter(|w| **w == [None; 2]).count(), 3);
+    let mut engine = package(root.path(), component.into_transformer()?)?;
+    let odd: [f32; 56] = [
+        -1.138661, -1.401495, 0.018692, 0.617493, -1.470769, -0.710677, -0.001093, 0.103475,
+        -1.275415, -1.576097, -0.083499, 0.575481, -1.522769, -0.835277, -0.080874, 0.077538,
+        -1.169446, -1.369069, 0.095002, 0.738114, -1.439096, -0.649148, 0.089999, 0.217264,
+        -1.262491, -1.503354, -0.033195, 0.616727, 0.213282, -0.410337, -0.868158, -0.320294,
+        0.101782, -1.02396, -0.78849, 0.001938, 0.254616, -0.315606, -0.772927, -0.257907,
+        0.108918, -0.9144, -0.707588, 0.067375, 0.140072, -0.416427, -0.823483, -0.321953,
+        -0.026218, -0.957898, -0.765201, 0.00402, 0.217561, -0.39009, -0.839111, -0.3027,
+    ];
+    let even: [f32; 64] = [
+        -1.13825, -1.401466, 0.018598, 0.617288, -1.47042, -0.710711, -0.001247, 0.103261,
+        -1.275041, -1.576054, -0.083568, 0.575308, -1.522455, -0.83529, -0.080999, 0.077351,
+        -1.17166, -1.370331, 0.094335, 0.737824, -1.441078, -0.650117, 0.089634, 0.217297,
+        -1.317333, -1.505165, -0.012118, 0.663063, -1.550385, -0.774067, 0.000678, 0.160822,
+        0.126425, -0.547248, -0.723443, -0.220896, -0.02531, -0.862829, -0.660189, 0.08643,
+        0.203383, -0.366199, -0.885348, -0.405157, -0.008347, -1.003241, -0.843588, -0.097661,
+        0.281327, -0.365166, -0.900898, -0.348339, 0.143733, -1.057216, -0.820713, -0.013071,
+        0.238182, -0.264198, -0.876997, -0.3179996, 0.127272, -1.027723, -0.802404, 0.009644,
+    ];
+    for (n, expected) in [(7, &odd[..]), (8, &even[..])] {
+        let req = PipelineGenerateRequest::new(GenerateRequest {
+            prompt: GeneratePrompt::TokenIds(vec![]),
+            options: Default::default(),
+        })
+        .with_input(
+            "sample",
+            Tensor::from_slice_f32(&values(8 * n), &[2, n as i64, 4])?,
+        )
+        .with_input(
+            "context_latents",
+            Tensor::from_slice_f32(&values(16 * n), &[2, n as i64, 8])?,
+        )
+        .with_input("timestep", Tensor::from_slice_f32(&[0.43, 0.72], &[2])?)
+        .with_input("timestep_r", Tensor::from_slice_f32(&[0.43, 0.15], &[2])?)
+        .with_input(
+            "encoder_hidden_states",
+            Tensor::from_slice_f32(&values(60), &[2, 3, 10])?,
+        );
+        let actual = engine
+            .run_pipeline_outputs(req)?
+            .aggregate("velocity")
+            .unwrap()
+            .to_vec_f32()?;
+        assert_eq!(actual.len(), expected.len());
+        for (i, (a, b)) in actual.iter().zip(expected).enumerate() {
+            assert!((a - b).abs() < 2e-5, "length {n} index {i}: {a} vs {b}");
+        }
+    }
+    let cfg: Value = read_json(&dir.join("config.json"), Limits::default())?;
+    for (key, bad) in [
+        ("layer_types", json!(["full_attention"])),
+        ("layer_types", json!(["sliding_attention", "unknown"])),
+        ("encoder_hidden_size", json!(12)),
+        ("num_key_value_heads", json!(3)),
+    ] {
+        let mut changed = cfg.clone();
+        changed[key] = bad;
+        write(&dir, "config.json", changed);
+        assert!(build().is_err(), "{key}");
+    }
+    Ok(())
+}

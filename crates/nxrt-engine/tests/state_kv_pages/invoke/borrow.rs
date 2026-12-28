@@ -4,7 +4,7 @@ use super::*;
 use nxrt_ir::state::{NativeKvInput, NativeStateGraph};
 use nxrt_session::state::{SlotBinding, StateSlots, TensorKvBinding};
 
-fn graph() -> anyhow::Result<Graph> {
+fn graph(split: bool) -> anyhow::Result<Graph> {
     let mut g = GraphBuilder::new(Limits {
         max_nodes: 8,
         max_inline_bytes: 0,
@@ -20,16 +20,28 @@ fn graph() -> anyhow::Result<Graph> {
         DataType::Float32,
         vec![1.into(), 2.into(), t, 2.into()],
     )?;
+    // Retain the shared-query case and also test a single-row borrow
+    // next to a chunked successor of that very same history.
+    let (read, width) = if split {
+        let q = g.input(
+            "read",
+            DataType::Float32,
+            vec![1.into(), 2.into(), 1.into(), 2.into()],
+        )?;
+        (q, 1.into())
+    } else {
+        (q.clone(), t)
+    };
     let visible = g.input(
         "visible",
         DataType::Bool,
-        vec![1.into(), 1.into(), t, 3.into()],
+        vec![1.into(), 1.into(), width, 3.into()],
     )?;
     let mut op = g.ops();
     let next = past.append(&mut op, &k, &v)?;
     let new = next.attention(&mut op, &q, None)?;
-    let cross = bank.attention(&mut op, &q, Some(&visible))?;
-    let old = past.attention(&mut op, &q, None)?;
+    let cross = bank.attention(&mut op, &read, Some(&visible))?;
+    let old = past.attention(&mut op, &read, None)?;
     g.output("cross", &cross)?;
     g.output("old", &old)?;
     g.kv_state_output("next", &next)?;
@@ -38,7 +50,15 @@ fn graph() -> anyhow::Result<Graph> {
 }
 
 fn open(source: KvOwner, target: KvOwner, paired: bool) -> anyhow::Result<InvocationSession> {
-    let g = graph()?;
+    build(graph(false)?, source, target, paired)
+}
+
+fn build(
+    g: Graph,
+    source: KvOwner,
+    target: KvOwner,
+    paired: bool,
+) -> anyhow::Result<InvocationSession> {
     let weights = Arc::new(nxrt_loader::WeightStore::new());
     if !paired {
         return Ok(InvocationSession::new(
@@ -83,6 +103,55 @@ fn open(source: KvOwner, target: KvOwner, paired: bool) -> anyhow::Result<Invoca
             },
         ],
     )?)
+}
+
+#[test]
+fn parent_and_successor_bind_different_query_counts_on_both_ingress_paths() -> anyhow::Result<()> {
+    for paired in [false, true] {
+        // This store can lend a single row but cannot serve chunk queries.
+        let single = Arc::new(StoreCounts::default());
+        let chunks = StoreCounts::chunks();
+        let source = KvOwner::with_store(3.try_into()?, single.observe(pool(2)?));
+        let target = KvOwner::with_store(6.try_into()?, chunks.observe(pool(4)?));
+        let mut s = build(graph(true)?, source, target, paired)?;
+        assert!(s.row_provider().is_some());
+        let zeros = |heads, len| Tensor::zeros(DataType::Float32, vec![1, heads, len, 2]);
+        let bank = s.initial(
+            "source",
+            [
+                zeros(1, 3)?,
+                Tensor::from_f32(&[1, 1, 3, 2], &[1., 2., 3., 4., 5., 6.])?,
+            ],
+        )?;
+        let past = s.initial(
+            "target",
+            [zeros(1, 1)?, Tensor::from_f32(&[1, 1, 1, 2], &[2., 4.])?],
+        )?;
+        let mask = Tensor::from_raw(DataType::Bool, vec![1, 1, 1, 3], &[0, 0, 1])?;
+        let v = Tensor::from_f32(&[1, 1, 2, 2], &[8., 10., 14., 16.])?;
+        let out = s.invoke(
+            &[
+                ("k", &zeros(1, 2)?),
+                ("v", &v),
+                ("q", &zeros(2, 2)?),
+                ("read", &zeros(2, 1)?),
+                ("visible", &mask),
+            ],
+            &[("source", &bank), ("target", &past)],
+        )?;
+        assert!(!s.has_tensor_projection());
+        assert_eq!(out.tensor("old")?.to_vec_f32(), [2., 4., 2., 4.]);
+        assert_eq!(out.tensor("cross")?.to_vec_f32(), [5., 6., 5., 6.]);
+        let new = out.tensor("new")?;
+        assert_eq!(new.shape, [1, 2, 2, 2]);
+        for (a, b) in new.to_vec_f32().into_iter().zip([8., 10.].repeat(4)) {
+            assert!((a - b).abs() < 2e-5);
+        }
+        assert_eq!(single.calls(), (1, 0, 0));
+        assert_eq!(chunks.calls(), (1, 0, 1));
+        assert_eq!((single.reads(), chunks.reads()), (1, 1));
+    }
+    Ok(())
 }
 
 #[test]
@@ -226,9 +295,18 @@ fn immutable_bank_survives_a_private_append_and_rollback() -> anyhow::Result<()>
         assert_eq!(counts.reads(), reads);
         let pending = run(&mask)?;
         let outputs = pending.inspect()?;
-        assert_eq!(outputs["old"].to_vec_f32(), [2., 4., 2., 4.]);
-        assert_eq!(outputs["new"].to_vec_f32(), [4., 7., 4., 7.]);
-        assert_eq!(outputs["cross"].to_vec_f32(), [2., 3., 4., 2., 3., 4.]);
+        assert_eq!(
+            outputs["old"].as_tensor().unwrap().to_vec_f32(),
+            [2., 4., 2., 4.]
+        );
+        assert_eq!(
+            outputs["new"].as_tensor().unwrap().to_vec_f32(),
+            [4., 7., 4., 7.]
+        );
+        assert_eq!(
+            outputs["cross"].as_tensor().unwrap().to_vec_f32(),
+            [2., 3., 4., 2., 3., 4.]
+        );
         drop(pending);
         assert_eq!(branch.version()?, version);
         assert_eq!(counts.calls(), (i, e, a + 1));
@@ -299,6 +377,62 @@ fn sibling_appends_share_only_the_immutable_prefix() -> anyhow::Result<()> {
     assert_eq!(parent.export()?[1].to_vec_f32(), [2., 2.]);
     drop(result);
     assert_eq!(store.live_page_counts()?, (1, 0));
+    Ok(())
+}
+
+#[test]
+fn sibling_appends_align_causal_queries_to_their_own_widths() -> anyhow::Result<()> {
+    let mut g = GraphBuilder::new(Limits {
+        max_nodes: 4,
+        max_inline_bytes: 0,
+    });
+    let past = g.kv_state_input("kv_tensor_0")?;
+    for (n, k, v, state, ctx) in [(1usize, "x", "a", "left", "l"), (2, "y", "b", "right", "r")] {
+        let shape = vec![1.into(), 1.into(), n.into(), 2.into()];
+        let qk = g.input(k, DataType::Float32, shape.clone())?;
+        let value = g.input(v, DataType::Float32, shape)?;
+        let next = past.append(&mut g.ops(), &qk, &value)?;
+        let mut options = nxrt_ir::state::KvAttentionOptions::default();
+        options.visibility.causal = true;
+        let y = next.attention_with_options(&mut g.ops(), &qk, options, None)?;
+        g.kv_state_output(state, &next)?;
+        g.output(ctx, &y)?;
+    }
+    let graph = g.finish()?;
+    // Q and K are zero. With causal visibility each row sees just its own
+    // branch through the current position, including the borrowed prefix.
+    let zeros = |n| Tensor::zeros(DataType::Float32, vec![1, 1, n, 2]);
+    let counts = StoreCounts::chunks();
+    let capacity = 3.try_into()?;
+    for (paged, owner) in [
+        (
+            true,
+            KvOwner::with_store(capacity, counts.observe(pool(4)?)),
+        ),
+        (false, KvOwner::dense(capacity)),
+    ] {
+        let mut s = session(graph.clone(), cpu()?, &owner)?;
+        let parent = s.initial(
+            "kv_tensor_0",
+            [zeros(1)?, Tensor::from_f32(&[1, 1, 1, 2], &[2., 2.])?],
+        )?;
+        let a = Tensor::from_f32(&[1, 1, 1, 2], &[4., 4.])?;
+        let b = Tensor::from_f32(&[1, 1, 2, 2], &[8., 8., 14., 14.])?;
+        let result = s.invoke(
+            &[("x", &zeros(1)?), ("a", &a), ("y", &zeros(2)?), ("b", &b)],
+            &[("kv_tensor_0", &parent)],
+        )?;
+        assert_eq!(s.has_tensor_projection(), !paged);
+        assert_eq!(result.state("left")?.history()?.length, 2);
+        assert_eq!(result.state("right")?.history()?.length, 3);
+        assert_eq!(result.tensor("l")?.to_vec_f32(), [3., 3.]);
+        let r = result.tensor("r")?;
+        assert_eq!(r.shape, [1, 1, 2, 2]);
+        for (actual, expected) in r.to_vec_f32().into_iter().zip([5., 5., 8., 8.]) {
+            assert!((actual - expected).abs() < 2e-5);
+        }
+    }
+    assert_eq!(counts.calls(), (1, 0, 2));
     Ok(())
 }
 

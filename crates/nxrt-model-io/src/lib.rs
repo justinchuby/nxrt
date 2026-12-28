@@ -42,7 +42,7 @@ mod input_artifacts;
 pub mod io_roles;
 pub mod model_assets;
 mod package_members;
-pub use package_members::open_package_graph;
+pub use package_members::{GraphArtifacts, open_package_graph, open_package_graph_with_artifacts};
 pub mod pipeline_admission;
 mod pipeline_assets;
 pub use model_assets::{

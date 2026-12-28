@@ -672,28 +672,6 @@ fn normalize_axis(axis: i64, rank: usize) -> Option<usize> {
     }
 }
 
-fn scan_list_attr(node: &Node, name: &str, count: usize, default: i64) -> Result<Vec<i64>> {
-    match node.attr(name) {
-        None => Ok(vec![default; count]),
-        Some(attr) => {
-            let values = attr.as_ints().ok_or_else(|| RuntimeError::ControlFlow {
-                op: "Scan".to_string(),
-                reason: format!("attribute '{name}' must be an INTS list"),
-            })?;
-            if values.len() != count {
-                return Err(RuntimeError::ControlFlow {
-                    op: "Scan".to_string(),
-                    reason: format!(
-                        "attribute '{name}' has {} value(s), expected {count}",
-                        values.len()
-                    ),
-                });
-            }
-            Ok(values.to_vec())
-        }
-    }
-}
-
 pub use crate::is_control_flow_op;
 
 use nxrt_ep_api::capability::{is_cast_map, is_dict_vectorizer, is_zip_map};
@@ -931,15 +909,10 @@ impl Executor {
         ) {
             record_cleanup_error(&mut first, error);
         }
-        if let Some(registration) = self.validation_registration.as_mut() {
-            match cleanup_provider_call(
-                ep.as_ref(),
-                "unregistering executor validation ownership",
-                || ep.unregister_device_validation_owner(registration),
-            ) {
-                Ok(()) => self.validation_registration = None,
-                Err(error) => record_cleanup_error(&mut first, error),
-            }
+        if let Some(registration) = self.validation_registration.take()
+            && let Err(error) = registration.retire(&ep)
+        {
+            record_cleanup_error(&mut first, error);
         }
         match first {
             Some(error) => Err(error),
@@ -976,8 +949,8 @@ pub use build::{
 use capture::*;
 pub use capture::{
     CaptureDecline, CaptureDeclineReport, CapturePathKind, ControlFlowStats,
-    DeviceAllocationCounts, DeviceGraphCaptureResult, ExecutionProviderDecline,
-    ExecutionProviderFallbackReport, SeamReason,
+    DeviceAllocationCounts, DeviceGraphCaptureResult, DeviceGraphReplayResult,
+    ExecutionProviderDecline, ExecutionProviderFallbackReport, SeamReason,
 };
 pub use kernel_cache::CacheStats;
 use kernel_cache::*;

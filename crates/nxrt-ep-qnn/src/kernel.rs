@@ -129,6 +129,35 @@ pub struct QnnCompiledGraphKernel {
     inner: Arc<CompiledGraphInner>,
 }
 
+/// A shared graph handle needs a single synchronization domain for its
+/// execution descriptors. Weak entries release scratch when a graph goes
+/// idle, even if a sibling keeps another graph in the binary live.
+#[derive(Default)]
+pub(crate) struct ReplayKernels(
+    std::sync::Mutex<std::collections::HashMap<String, std::sync::Weak<CompiledGraphInner>>>,
+);
+
+impl ReplayKernels {
+    pub(crate) fn bind(
+        &self,
+        context: &Arc<QnnSharedContext>,
+        info: &crate::runtime::ContextGraphMetadata,
+    ) -> Result<QnnCompiledGraphKernel> {
+        let mut kernels = self.0.lock().expect("QNN replay kernel mutex poisoned");
+        if let Some(inner) = kernels.get(&info.name).and_then(std::sync::Weak::upgrade) {
+            return Ok(QnnCompiledGraphKernel { inner });
+        }
+        let kernel = QnnCompiledGraphKernel::new(
+            context.clone(),
+            info.name.clone(),
+            info.inputs.clone(),
+            info.outputs.clone(),
+        )?;
+        kernels.insert(info.name.clone(), Arc::downgrade(&kernel.inner));
+        Ok(kernel)
+    }
+}
+
 struct CompiledGraphInner {
     /// Optional `rpcmem` zero-copy bindings on HTP (zero allocations per `execute_raw` call).
     /// Declared BEFORE `shared_context` (and explicitly cleared in `Drop`) so every
@@ -189,21 +218,13 @@ impl QnnCompiledGraphKernel {
         unsafe { Self::from_raw_handle(shared_context, graph_name, graph_handle, inputs, outputs) }
     }
 
-    /// Wrap a raw `Qnn_GraphHandle_t` and its boundary tensor specs.
-    ///
-    /// # Safety
-    /// `graph_handle` must be a valid, finalized `Qnn_GraphHandle_t` owned by `shared_context`,
-    /// and `inputs`/`outputs` must accurately describe its QNN tensor boundary metadata.
-    pub unsafe fn from_raw_handle(
-        shared_context: Arc<QnnSharedContext>,
-        graph_name: String,
-        graph_handle: Qnn_GraphHandle_t,
-        inputs: Vec<IoTensorSpec>,
-        outputs: Vec<IoTensorSpec>,
-    ) -> Result<Self> {
+    pub(crate) fn validation_outputs(
+        graph_name: &str,
+        outputs: &[IoTensorSpec],
+    ) -> Result<Vec<RuntimeCheck>> {
         let mut checks = Vec::new();
-        for spec in &outputs {
-            match RuntimeCheck::from_tensor_name(&graph_name, &spec.qnn_name)? {
+        for spec in outputs {
+            match RuntimeCheck::from_tensor_name(graph_name, &spec.qnn_name)? {
                 Some(check)
                     if spec.dims == [1, 1]
                         && spec.data_type == QNN_DATATYPE_FLOAT_32
@@ -224,6 +245,22 @@ impl QnnCompiledGraphKernel {
                 }
             }
         }
+        Ok(checks)
+    }
+
+    /// Wrap a raw `Qnn_GraphHandle_t` and its boundary tensor specs.
+    ///
+    /// # Safety
+    /// `graph_handle` must be a valid, finalized `Qnn_GraphHandle_t` owned by `shared_context`,
+    /// and `inputs`/`outputs` must accurately describe its QNN tensor boundary metadata.
+    pub unsafe fn from_raw_handle(
+        shared_context: Arc<QnnSharedContext>,
+        graph_name: String,
+        graph_handle: Qnn_GraphHandle_t,
+        inputs: Vec<IoTensorSpec>,
+        outputs: Vec<IoTensorSpec>,
+    ) -> Result<Self> {
+        let checks = Self::validation_outputs(&graph_name, &outputs)?;
         let input_names = inputs
             .iter()
             .map(|spec| {

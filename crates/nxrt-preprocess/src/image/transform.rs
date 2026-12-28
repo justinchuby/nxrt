@@ -16,12 +16,14 @@ pub(super) fn resize_image(
             min_pixels,
             max_pixels,
             size_multiple,
+            adjust_aspect,
         }) => pixel_area_size(
             image.width(),
             image.height(),
             *min_pixels,
             *max_pixels,
             *size_multiple,
+            *adjust_aspect,
         )?,
         Some(DynamicResize::PatchBudget {
             patch_size,
@@ -50,10 +52,67 @@ fn pixel_area_size(
     min_pixels: usize,
     max_pixels: usize,
     multiple: usize,
+    adjust_aspect: bool,
 ) -> anyhow::Result<(u32, u32)> {
-    let (width, height) = pixel_area_dimensions(width, height, min_pixels, max_pixels, multiple)?;
+    let (width, height) = if adjust_aspect {
+        adjusted_pixel_area_dimensions(width, height, min_pixels, max_pixels, multiple)?
+    } else {
+        pixel_area_dimensions(width, height, min_pixels, max_pixels, multiple)?
+    };
     validate_image_dimensions(width, height, "pixel_area resize")?;
     Ok((width, height))
+}
+
+pub(super) fn adjusted_pixel_area_dimensions(
+    width: u32,
+    height: u32,
+    min_pixels: usize,
+    max_pixels: usize,
+    multiple: usize,
+) -> anyhow::Result<(u32, u32)> {
+    anyhow::ensure!(
+        width > 0 && height > 0 && multiple > 0,
+        "pixel_area_adjust_aspect requires positive image dimensions and size_multiple"
+    );
+    let short = width.min(height);
+    let long = width.max(height);
+    let multiple =
+        u32::try_from(multiple).context("pixel_area_adjust_aspect size_multiple exceeds u32")?;
+    let (short, long) = if short < multiple {
+        (
+            multiple,
+            (f64::from(multiple) / f64::from(short) * f64::from(long)).round_ties_even(),
+        )
+    } else {
+        (short, f64::from(long.min(short.saturating_mul(200))))
+    };
+    let (width, height) = if width >= height {
+        (long, f64::from(short))
+    } else {
+        (f64::from(short), long)
+    };
+    let factor = f64::from(multiple);
+    let area = width * height;
+    let mut w = (width / factor).round_ties_even();
+    let mut h = (height / factor).round_ties_even();
+    if w * h * factor * factor > max_pixels as f64 {
+        let beta = (area / max_pixels as f64).sqrt();
+        w = (width / beta / factor).floor();
+        h = (height / beta / factor).floor();
+    } else if w * h * factor * factor < min_pixels as f64 {
+        let beta = (min_pixels as f64 / area).sqrt();
+        w = (width * beta / factor).ceil();
+        h = (height * beta / factor).ceil();
+    }
+    let checked = |units: f64| -> anyhow::Result<u32> {
+        let size = units * factor;
+        anyhow::ensure!(
+            size >= 1. && size <= f64::from(u32::MAX),
+            "pixel_area_adjust_aspect cannot resize to {size} pixels on an axis; choose a less extreme aspect ratio or a different pixel budget"
+        );
+        Ok(size as u32)
+    };
+    Ok((checked(w)?, checked(h)?))
 }
 
 pub(super) fn pixel_area_dimensions(
@@ -159,6 +218,17 @@ pub(super) fn resize_rgb(
     interpolation: Interpolation,
 ) -> anyhow::Result<RgbImage> {
     validate_image_dimensions(width, height, "resized image")?;
+    if interpolation == Interpolation::BilinearFloatAntialias {
+        return resize_bilinear_float(rgb, width, height);
+    }
+    if interpolation == Interpolation::BilinearUint8Antialias {
+        return super::pillow::resize(
+            rgb,
+            width,
+            height,
+            super::pillow::PillowFilter::BilinearUint8,
+        );
+    }
     if interpolation == Interpolation::PillowBicubic {
         return super::pillow::resize(rgb, width, height, super::pillow::PillowFilter::Bicubic);
     }
@@ -166,7 +236,10 @@ pub(super) fn resize_rgb(
         return super::pillow::resize(rgb, width, height, super::pillow::PillowFilter::Lanczos);
     }
     let filter = match interpolation {
-        Interpolation::PillowBicubic | Interpolation::PillowLanczos => {
+        Interpolation::PillowBicubic
+        | Interpolation::PillowLanczos
+        | Interpolation::BilinearFloatAntialias
+        | Interpolation::BilinearUint8Antialias => {
             unreachable!("handled above")
         }
         Interpolation::Bicubic => FilterType::CatmullRom,
@@ -174,6 +247,69 @@ pub(super) fn resize_rgb(
         Interpolation::Lanczos3 => FilterType::Lanczos3,
     };
     Ok(image::imageops::resize(rgb, width, height, filter))
+}
+
+fn resize_bilinear_float(rgb: &RgbImage, width: u32, height: u32) -> anyhow::Result<RgbImage> {
+    fn weights(input: u32, output: u32, index: u32) -> (u32, Vec<f32>) {
+        let scale = input as f32 / output as f32;
+        let support = scale.max(1.);
+        let center = (index as f32 + 0.5) * scale;
+        let start = ((center - support + 0.5) as u32).min(input - 1);
+        let end = ((center + support + 0.5) as u32).min(input);
+        let inv_support = support.recip();
+        let mut weights: Vec<_> = (start..end)
+            .map(|i| (1. - ((i as f32 - center + 0.5) * inv_support).abs()).max(0.))
+            .collect();
+        let sum = weights.iter().sum::<f32>();
+        for weight in &mut weights {
+            *weight /= sum;
+        }
+        (start, weights)
+    }
+
+    anyhow::ensure!(
+        rgb.width() > 0 && rgb.height() > 0,
+        "bilinear_float_antialias requires a nonempty source image"
+    );
+    validate_image_dimensions(width, rgb.height(), "bilinear Float32 intermediate")?;
+    let elements = checked_image_elements(
+        width as usize,
+        rgb.height() as usize,
+        "bilinear Float32 intermediate",
+    )?;
+    let stride = width as usize * 3;
+    let mut horizontal = vec![0.; elements];
+    for x in 0..width {
+        let (start, weights) = weights(rgb.width(), width, x);
+        for (y, row) in horizontal.chunks_exact_mut(stride).enumerate() {
+            let offset = x as usize * 3;
+            for (i, &weight) in weights.iter().enumerate() {
+                let pixel = rgb.get_pixel(start + i as u32, y as u32);
+                for c in 0..3 {
+                    row[offset + c] += f32::from(pixel[c]) * weight;
+                }
+            }
+        }
+    }
+    let mut output = RgbImage::new(width, height);
+    for y in 0..height {
+        let (start, weights) = weights(rgb.height(), height, y);
+        for x in 0..width {
+            let mut pixel = [0.; 3];
+            for (i, &weight) in weights.iter().enumerate() {
+                let offset = (start as usize + i) * stride + x as usize * 3;
+                for c in 0..3 {
+                    pixel[c] += horizontal[offset + c] * weight;
+                }
+            }
+            output.put_pixel(
+                x,
+                y,
+                Rgb(pixel.map(|v| v.round_ties_even().clamp(0., 255.) as u8)),
+            );
+        }
+    }
+    Ok(output)
 }
 
 pub(super) fn resize_image_to(

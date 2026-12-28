@@ -1,50 +1,11 @@
-//! Decode-specialized lowering of single-trip `Scan` bodies (Inc-1b PR-1).
+//! Specialize eligible recurrent Scan bodies for a one-iteration execution.
+//! The caller must select this graph only for a single step on every
+//! symbolic scan axis. Empty and multi-step inputs use ordinary Scan.
+//! The session can prepare this as a sibling of the original graph.
 //!
-//! [`inline_single_trip_scan_bodies`] rewrites every structurally
-//! *single-trip-eligible* `Scan` node into one straight-line iteration of its
-//! body spliced directly into the parent graph. It is the graph transform
-//! described in the Inc-1b design: at decode
-//! a LinearAttention `Scan` runs its body exactly once (scan-axis extent 1), so
-//! the control-flow node degenerates to a straight-line body that — once inlined
-//! into the parent's own [`ValueId`] namespace — can later fold into the parent
-//! CUDA-graph capture (PR-3) instead of running through a separate child
-//! [`Executor`] in eager mode.
-//!
-//! ## Scope / status (READ THIS)
-//!
-//! This is a **pure `Graph -> Graph` transform and nothing else**. It is
-//! deliberately **not wired into any executor, decoder, loader, or run path** —
-//! it is dead code exercised only by this crate's unit tests. Wiring the
-//! decode-inline plan in behind a default-off flag (PR-2) and letting the
-//! inlined body capture (PR-3) are separate, later PRs and are explicitly out of
-//! scope here. This PR changes **zero** runtime behavior.
-//!
-//! Because `nxrt-ir` is the pure base contract with no dependency on
-//! `nxrt-shape-inference`, this transform performs only the structural
-//! merge (mirroring the graph-building half of `ChildExecutor::compile`). It
-//! produces a graph whose interior values already carry the body's declared
-//! shapes, so a caller (PR-2) — or this crate's tests via a dev-dependency — can
-//! run `InferenceRegistry::infer_graph` (Permissive) over the result to
-//! re-resolve interior shapes exactly as `ChildExecutor::compile` does today.
-//!
-//! ## What "single-trip-eligible" means here
-//!
-//! A `Scan` is lowered only when it is *structurally* safe to specialize to one
-//! iteration:
-//! * default-domain `Scan` with a registered `body` subgraph,
-//! * it carries **recurrent state** (`num_state >= 1`) — i.e. a LinearAttention
-//!   body threading `state_pairs`, not a pure element-wise map,
-//! * every scan input's scan axis is **not a static extent > 1** (`Static(1)` or
-//!   dynamic/symbolic — the decode case), so lowering to a single iteration is
-//!   valid by construction,
-//! * the body contains **no nested control flow** (no `If`/`Loop`/`Scan`
-//!   subgraphs), keeping the splice bounded and its captures name-resolvable,
-//! * every body lexical capture resolves by name to a value already in parent
-//!   scope.
-//!
-//! Any `Scan` failing these checks — and any graph with no such `Scan` — is left
-//! structurally untouched, so the transform is a safe no-op on the prefill /
-//! multi-trip / dense paths.
+//! Splice only straight-line bodies with resolvable captures. Keep the
+//! original node when axes, directions or arity are invalid. The caller
+//! runs shape inference after rewriting.
 
 use std::collections::{HashMap, HashSet};
 
@@ -110,19 +71,17 @@ struct ScanInlinePlan {
 impl ScanInlinePlan {
     fn extract(graph: &Graph, scan_id: NodeId) -> Option<Self> {
         let node = graph.try_node(scan_id)?;
-        let body = graph.subgraphs().get(&(scan_id, "body".into()))?.clone();
+        let body = graph.subgraph(scan_id, &"body".into())?;
 
-        let num_scan_inputs = usize::try_from(node.attr("num_scan_inputs")?.as_int()?).ok()?;
-        if num_scan_inputs == 0 || node.inputs.len() < num_scan_inputs {
-            return None;
-        }
-        let num_state = node.inputs.len() - num_scan_inputs;
+        let spec = crate::scan::ScanSpec::from_node(node).ok()?;
+        let num_state = spec.carries;
+        let num_scan_inputs = spec.inputs.len();
         // Recurrent state is what makes a Scan single-trip-eligible per the
         // design; a pure element-wise map (num_state == 0) is left alone.
-        if num_state == 0 || node.outputs.len() < num_state {
+        if num_state == 0 {
             return None;
         }
-        let num_scan_outputs = node.outputs.len() - num_state;
+        let num_scan_outputs = spec.outputs.len();
 
         // The body's formal signature must line up with the node arity.
         if body.inputs().len() != num_state + num_scan_inputs
@@ -132,8 +91,8 @@ impl ScanInlinePlan {
         }
 
         // A nested control-flow body would require recursively remapping its own
-        // captures; keep PR-1 bounded to straight-line (LinearAttention) bodies.
-        if body_has_nested_control_flow(&body) {
+        // captures. Keep these scopes intact for ordinary execution.
+        if body_has_nested_control_flow(body) {
             return None;
         }
 
@@ -142,17 +101,13 @@ impl ScanInlinePlan {
         let state_outputs = collect_present(&node.outputs[..num_state])?;
         let scan_outputs = collect_present(&node.outputs[num_state..])?;
 
-        let input_axes_raw = int_list_attr(node, "scan_input_axes", num_scan_inputs)?;
-        let output_axes_raw = int_list_attr(node, "scan_output_axes", num_scan_outputs)?;
-
         let mut input_axes = Vec::with_capacity(num_scan_inputs);
-        for (scan_input, &raw_axis) in scan_inputs.iter().zip(&input_axes_raw) {
+        for (scan_input, &raw_axis) in scan_inputs.iter().zip(&spec.inputs) {
             let rank = graph.value(*scan_input).shape().len();
-            let axis = normalize_axis(raw_axis, rank)?;
-            // Single-trip gate: refuse to statically collapse an axis that is a
-            // concrete extent > 1 (a genuine multi-trip / prefill Scan).
+            let axis = raw_axis.resolve(rank)?;
+            // An empty scan preserves the initial state without executing the body.
             if let Some(Dim::Static(extent)) = graph.value(*scan_input).shape().get(axis)
-                && *extent > 1
+                && *extent != 1
             {
                 return None;
             }
@@ -160,16 +115,20 @@ impl ScanInlinePlan {
         }
 
         let mut output_axes = Vec::with_capacity(num_scan_outputs);
-        for (scan_output, &raw_axis) in scan_outputs.iter().zip(&output_axes_raw) {
+        for (scan_output, &raw_axis) in scan_outputs.iter().zip(&spec.outputs) {
             // scan_output_axes index the *output* tensor (the body slice rank + 1).
-            let out_rank = graph.value(*scan_output).shape().len().max(1);
-            output_axes.push(normalize_axis(raw_axis, out_rank)?);
+            let shape = graph.value(*scan_output).shape();
+            let axis = raw_axis.resolve(shape.len().max(1))?;
+            if matches!(shape.get(axis), Some(Dim::Static(n)) if *n != 1) {
+                return None;
+            }
+            output_axes.push(axis);
         }
 
         // Every lexical capture must resolve by name in the parent, exactly as
         // ChildExecutor::new does; otherwise the splice would dangle.
         let name_index = parent_name_index(graph);
-        for name in body_capture_names(&body) {
+        for name in body_capture_names(body) {
             if !name_index.contains_key(&name) {
                 return None;
             }
@@ -177,7 +136,7 @@ impl ScanInlinePlan {
 
         Some(Self {
             scan_id,
-            body,
+            body: body.clone(),
             state_inputs,
             scan_inputs,
             state_outputs,
@@ -393,25 +352,6 @@ fn parent_name_index(graph: &Graph) -> HashMap<String, ValueId> {
 /// if any slot is empty (ONNX forbids omitted Scan state/scan inputs).
 fn collect_present(slots: &[Option<ValueId>]) -> Option<Vec<ValueId>> {
     slots.iter().copied().collect()
-}
-
-/// Read an `Ints` list attribute of the expected length, defaulting a missing
-/// attribute to all-zeros (the ONNX default axis).
-fn int_list_attr(node: &Node, name: &str, expected: usize) -> Option<Vec<i64>> {
-    match node.attr(name) {
-        None => Some(vec![0; expected]),
-        Some(attr) => {
-            let values = attr.as_ints()?;
-            (values.len() == expected).then(|| values.to_vec())
-        }
-    }
-}
-
-/// Normalize a possibly-negative ONNX axis into `0..rank`.
-fn normalize_axis(axis: i64, rank: usize) -> Option<usize> {
-    let rank_i = i64::try_from(rank).ok()?;
-    let resolved = if axis < 0 { axis + rank_i } else { axis };
-    (0..rank_i).contains(&resolved).then_some(resolved as usize)
 }
 
 #[cfg(test)]

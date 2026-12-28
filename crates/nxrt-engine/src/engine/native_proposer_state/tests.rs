@@ -273,6 +273,34 @@ fn native_mtp_local_capture_restores_head_and_retains_the_displaced_owner() -> a
 }
 
 #[test]
+fn dormant_export_uses_the_waiting_proposer_and_leaves_the_peer_rng_alone() -> anyhow::Result<()> {
+    let root = session_fixture()?;
+    let mut source = engine(root.path())?;
+    let waiting = source.create_session()?;
+    let peer = source.create_session()?;
+    source.generate_in_session(waiting, request([0, 1], 7))?;
+    let waiting_head = peek_head(&source)?;
+    let history = source.native_sessions[&waiting].tokens.clone();
+    source.generate_in_session(peer, request([1, 0], 2))?;
+    let peer_head = peek_head(&source)?;
+    assert_ne!(waiting_head, peer_head);
+    let mut file = Vec::new();
+    source.write_native_session_state(waiting, &mut file, Default::default())?;
+    assert_eq!(peek_head(&source)?, peer_head);
+    assert_eq!(source.native_active_session, Some(peer));
+
+    let mut restarted = engine(root.path())?;
+    let target = restarted.create_session()?;
+    restarted.restore_native_session_state(target, &mut file.as_slice(), Default::default())?;
+    assert_eq!(peek_head(&restarted)?, waiting_head);
+    let expected = source.generate_in_session(waiting, request(&history, 4))?;
+    let actual = restarted.generate_in_session(target, request(&history, 4))?;
+    assert_eq!(actual.token_ids, expected.token_ids);
+    assert_eq!(peek_head(&restarted)?, peek_head(&source)?);
+    Ok(())
+}
+
+#[test]
 fn native_mtp_state_file_roundtrip_preserves_complete_head_target_and_warm_none()
 -> anyhow::Result<()> {
     for retained in [false, true] {

@@ -12,7 +12,13 @@ static bool packed_projection;
 static int8_t packed_codes[32];
 static float compiled_weight;
 static size_t copies;
+static size_t feedback_allocations, feedback_local_copies;
+static uintptr_t feedback_from, feedback_to;
 static size_t growth_bytes;
+// Observe address reuse without retaining or reading transfer payloads.
+static uintptr_t growth_from, growth_to;
+uintptr_t fixture_growth_from(void) { return growth_from; }
+uintptr_t fixture_growth_to(void) { return growth_to; }
 static size_t growth_live_allocations;
 size_t fixture_growth_live_allocations(void) { return growth_live_allocations; }
 static size_t growth_fail_fence_at;
@@ -108,7 +114,7 @@ struct DeferredCall {
     struct ResidentStream *stream;
 };
 
-static bool pair_decline, pair_feed;
+static bool pair_decline, pair_feed, pair_no_local;
 static size_t fail_copy_at;
 struct ResidentStream {
     OrtSyncStreamImpl api;
@@ -1034,9 +1040,30 @@ int32_t nxrt_get_semantic_state_api(uint32_t version, const struct SemanticApi *
     return 0;
 }
 
+static bool explicit_context;
+static size_t context_creations;
+static OrtStatus *validate_context(OrtEpFactory *factory, const OrtHardwareDevice *const *devices,
+                                   size_t count, const char *info, OrtCompiledModelCompatibility *result) {
+    if (context_creations || count != 1 || devices[0] != advertised ||
+        api->HardwareDevice_Type(devices[0]) != OrtHardwareDeviceType_GPU ||
+        api->HardwareDevice_VendorId(devices[0]) != 42 ||
+        api->HardwareDevice_DeviceId(devices[0]) != 7)
+        return api->CreateStatus(ORT_FAIL, "validate before CreateEp with the registered GPU");
+    if (!strcmp(info, "callback-error"))
+        return api->CreateStatus(ORT_FAIL, "injected validation failure");
+    if (!strcmp(info, "future-result"))
+        *result = (OrtCompiledModelCompatibility)99;
+    else if (!strcmp(info, "defer"))
+        *result = OrtCompiledModelCompatibility_EP_NOT_APPLICABLE;
+    else
+        *result = !strcmp(info, " gpu:7 ") ? OrtCompiledModelCompatibility_EP_SUPPORTED_OPTIMAL
+                                           : OrtCompiledModelCompatibility_EP_UNSUPPORTED;
+    return NULL;
+}
+
 static OrtStatus *discover(OrtEpFactory *factory, const OrtHardwareDevice *const *devices,
                            size_t count, OrtEpDevice **out, size_t capacity, size_t *written) {
-    if (!capacity || (count && (mode != 20 || count != 1)))
+    if (!capacity || (count && ((mode != 20 && !explicit_context) || count != 1)))
         return api->CreateStatus(ORT_FAIL, "fixture expected room to enumerate a device");
     const OrtEpApi *ep_api = api->GetEpApi();
     OrtStatus *status;
@@ -1077,6 +1104,7 @@ static OrtStatus *unexpected_default_memory_device(const OrtEp *ep, const OrtMem
 static OrtStatus *create_ep(OrtEpFactory *factory, const OrtHardwareDevice *const *devices,
                             const OrtKeyValuePairs *const *metadata, size_t count,
                             const OrtSessionOptions *options, const OrtLogger *logger, OrtEp **ep) {
+    if (factory->ValidateCompiledModelCompatibilityInfo) ++context_creations;
     int staged = 0;
     CHECK(api->HasSessionConfigEntry(options, "nxrt.internal.staged_device_partitions", &staged));
     if (offer_reordered_owned_remainder || offer_retained_neg_identity)
@@ -1137,6 +1165,7 @@ static void *alloc(OrtAllocator *allocator, size_t size) {
         return block + 1;
     }
     void *data = malloc(size);
+    if (data && mode == 18) ++feedback_allocations;
     if (data && mode == 21) ++growth_live_allocations;
     if (data && mode == 11) ++retained_allocations;
     return data;
@@ -1170,7 +1199,7 @@ static OrtStatus *create_allocator(OrtEpFactory *factory, const OrtMemoryInfo *i
 static void release_allocator(OrtEpFactory *factory, OrtAllocator *allocator) { free(allocator); }
 
 static bool can_copy(const OrtDataTransferImpl *transfer, const OrtMemoryDevice *src,
-                     const OrtMemoryDevice *dst) { return true; }
+                     const OrtMemoryDevice *dst) { return !pair_no_local || src != dst; }
 static OrtStatus *copy(OrtDataTransferImpl *transfer, const OrtValue **src, OrtValue **dst,
                        OrtSyncStream **streams, size_t count) {
     if (count != 1 || (mode == 4 ? !streams || !*streams || copies : mode != 5 && mode != 6 && mode != 7 && mode != 8 && mode != 9 && mode != 10 && mode != 11 && mode != 19 && mode != 20 && mode != 22 && streams != NULL))
@@ -1201,7 +1230,27 @@ static OrtStatus *copy(OrtDataTransferImpl *transfer, const OrtValue **src, OrtV
             last_downloads[0] = (uintptr_t)to;
         }
     }
-    if (mode == 21) growth_bytes += bytes;
+    if (mode == 21) {
+        size_t destination;
+        CHECK(api->GetTensorSizeInBytes(dst[0], &destination));
+        if (destination != bytes)
+            return api->CreateStatus(ORT_FAIL, "growth copy must expose matching payload lengths");
+        growth_bytes += bytes;
+        growth_from = (uintptr_t)from;
+        growth_to = (uintptr_t)to;
+    }
+    if (mode == 18) {
+        const OrtMemoryInfo *memory;
+        OrtMemoryInfoDeviceType source, destination;
+        CHECK(api->GetTensorMemoryInfo(src[0], &memory));
+        api->MemoryInfoGetDeviceType(memory, &source);
+        CHECK(api->GetTensorMemoryInfo(dst[0], &memory));
+        api->MemoryInfoGetDeviceType(memory, &destination);
+        if (source != OrtMemoryInfoDeviceType_CPU && destination != OrtMemoryInfoDeviceType_CPU)
+            ++feedback_local_copies;
+        feedback_from = (uintptr_t)from;
+        feedback_to = (uintptr_t)to;
+    }
     memcpy(to, from, bytes);
     ++copies;
     if (copies == fail_copy_at)
@@ -1272,7 +1321,8 @@ OrtStatus *CreateEpFactories(const char *name, const OrtApiBase *base,
     if (name && !strcmp(name, "growth-upload-failure")) fail_copy_at = 2;
     if (name && !strcmp(name, "growth-read-failure")) fail_copy_at = 4;
     growth_bytes = 0;
-    pair_feed = fail_copy_at || (name && !strcmp(name, "feedback-feed"));
+    pair_no_local = name && !strcmp(name, "feedback-no-local");
+    pair_feed = fail_copy_at || pair_no_local || (name && !strcmp(name, "feedback-feed"));
     pair_decline = name && !strcmp(name, "feedback-decline");
     mode = name && (!strcmp(name, "whole") || !strcmp(name, "domain-success") || !strcmp(name, "batch-check")) ? 1 :
            name && !strcmp(name, "partial") ? 2 :
@@ -1294,12 +1344,20 @@ OrtStatus *CreateEpFactories(const char *name, const OrtApiBase *base,
            name && !strncmp(name, "growth-", 7) ? 21 :
            name && !strcmp(name, "staged-pair") ? 22 :
            (pair_feed || pair_decline || (name && !strcmp(name, "feedback-pair"))) ? 18 : 0;
+    if (name && !strncmp(name, "validate-", 9)) {
+        mode = !strcmp(name, "validate-pair") ? 18 : 1;
+        explicit_context = !strcmp(name, "validate-explicit");
+        factory.ort_version_supported = !strcmp(name, "validate-future-abi")
+                                          ? ORT_API_VERSION + 1 : ORT_API_VERSION;
+        factory.ValidateCompiledModelCompatibilityInfo = validate_context;
+    }
     if (mode == 17) require_scope = !strcmp(name, "host-scoped-add");
     if (mode == 14 || mode == 15) {
         batch_compiles = batch_releases = live_batch_infos = invalid_batch_release = 0;
         staged_infos[0] = staged_infos[1] = NULL;
     }
     copies = 0;
+    feedback_local_copies = 0;
     standard_factory = &factory;
     *count = capacity ? 1 : 0;
     if (capacity)

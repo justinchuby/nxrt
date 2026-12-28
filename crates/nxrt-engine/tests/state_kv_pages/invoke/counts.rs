@@ -1,6 +1,6 @@
 //! Observe the actual storage boundary without production instrumentation.
 use super::*;
-use nxrt_session::state::{KvRowStore, RowAppend, RowRead, StoredKv};
+use nxrt_session::state::{KvExport, KvRowStore, RowAppend, RowRead, RowReplacement, StoredKv};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[derive(Default)]
@@ -11,6 +11,8 @@ pub(super) struct StoreCounts {
     exported_bytes: AtomicUsize,
     appends: AtomicUsize,
     reads: AtomicUsize,
+    replacements: AtomicUsize,
+    fail_read: AtomicUsize,
 }
 impl StoreCounts {
     // Ordinary observers deliberately exercise singleton-only fallback.
@@ -34,6 +36,12 @@ impl StoreCounts {
     pub(super) fn exported_bytes(&self) -> usize {
         self.exported_bytes.load(Ordering::Relaxed)
     }
+    pub(super) fn fail_on_read(&self, n: usize) {
+        self.fail_read.store(n, Ordering::Relaxed);
+    }
+    pub(super) fn replacements(&self) -> usize {
+        self.replacements.load(Ordering::Relaxed)
+    }
     pub(super) fn reads(&self) -> usize {
         self.reads.load(Ordering::Relaxed)
     }
@@ -54,6 +62,10 @@ struct CountOperations<T> {
 type StoreResult<T> = Result<T, nxrt_session::SessionError>;
 
 impl<S: KvRowStore> KvRowStore for CountOperations<S> {
+    fn supports_replacements(&self) -> bool {
+        self.inner.supports_replacements()
+    }
+
     fn supports_chunks(&self) -> bool {
         self.counts.chunks && self.inner.supports_chunks()
     }
@@ -77,18 +89,32 @@ impl StoredKv for CountOperations<Box<dyn StoredKv>> {
     }
 
     fn read(&self, request: RowRead<'_>) -> StoreResult<()> {
-        self.counts.reads.fetch_add(1, Ordering::Relaxed);
-        self.inner.read(request)
-    }
-    fn export(&self) -> StoreResult<[Tensor; 2]> {
-        self.counts.exports.fetch_add(1, Ordering::Relaxed);
-        let pair = self.inner.export()?;
-        for field in &pair {
-            self.counts
-                .exported_bytes
-                .fetch_add(field.try_as_host_bytes()?.len(), Ordering::Relaxed);
+        let n = self.counts.reads.fetch_add(1, Ordering::Relaxed) + 1;
+        self.inner.read(request)?;
+        if self.counts.fail_read.load(Ordering::Relaxed) == n {
+            return Err(nxrt_session::SessionError::UnsupportedExecutionState {
+                reason: format!("injected failure after read {n}"),
+            });
         }
-        Ok(pair)
+        Ok(())
+    }
+    fn export_into(&self, destination: KvExport<'_>) -> StoreResult<()> {
+        self.counts.exports.fetch_add(1, Ordering::Relaxed);
+        let h = destination.history();
+        self.inner.export_into(destination)?;
+        self.counts.exported_bytes.fetch_add(
+            h.batch * h.heads * h.length * (h.key_width + h.value_width) * size_of::<f32>(),
+            Ordering::Relaxed,
+        );
+        Ok(())
+    }
+
+    fn replace(&self, request: RowReplacement<'_>) -> StoreResult<Box<dyn StoredKv>> {
+        self.counts.replacements.fetch_add(1, Ordering::Relaxed);
+        Ok(Box::new(Self {
+            inner: self.inner.replace(request)?,
+            counts: self.counts.clone(),
+        }))
     }
 
     fn append(&self, request: RowAppend<'_>) -> StoreResult<Box<dyn StoredKv>> {

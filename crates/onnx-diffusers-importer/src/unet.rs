@@ -1,0 +1,310 @@
+//! Bind an original conditional UNet checkpoint to a portable prediction graph.
+use super::*;
+use nxrt_ir::{Attribute, DataType, Graph};
+use nxrt_loader::ExternalMappingAdmission;
+use nxrt_mobius::{
+    builder::{GraphBuilder, Limits as GraphLimits, Module},
+    models::diffusion::*,
+    nn::Activation,
+};
+use std::sync::Arc;
+mod audio;
+pub use audio::AudioUnet;
+mod bind;
+mod config;
+use crate::spatial::{Bindings, SpatialProfile};
+use config::Config;
+
+pub type UnetGraph = ComponentGraph;
+impl crate::spatial::SourceProfile for Config {
+    fn compute_dtype(&self, stored: DataType) -> DataType {
+        if self.audio.is_some() || self.motion.is_some() || self.temporal.is_some() {
+            DataType::Float32
+        } else {
+            stored
+        }
+    }
+}
+impl SpatialProfile for Config {
+    fn groups(&self) -> usize {
+        self.groups
+    }
+    fn epsilon(&self) -> f32 {
+        self.eps
+    }
+    fn time_width(&self) -> Option<usize> {
+        Some(self.time)
+    }
+}
+
+fn features(width: usize) -> TimeFeatures {
+    TimeFeatures {
+        width,
+        frequency_shift: 0.,
+        max_period: 10000.,
+        cosine_first: true,
+    }
+}
+
+impl Inventory {
+    /// Build and validate before mapping the original files. The caller supplies
+    /// one timestep per sample and precomputed text encoder states.
+    pub fn import_unet(
+        &self,
+        variant: Option<&str>,
+        limits: WeightLimits,
+        budget: GraphLimits,
+        admission: Arc<dyn ExternalMappingAdmission>,
+    ) -> Result<UnetGraph> {
+        self.unet_with_layout(variant, limits, budget, admission, None)
+    }
+
+    pub(super) fn unet_with_layout(
+        &self,
+        variant: Option<&str>,
+        limits: WeightLimits,
+        budget: GraphLimits,
+        admission: Arc<dyn ExternalMappingAdmission>,
+        layout: Option<[std::num::NonZeroUsize; 2]>,
+    ) -> Result<UnetGraph> {
+        let mut config = Config::parse(self).context("unet/config.json")?;
+        config.frame_layout = layout;
+        let inspected = self.inspect_weights(Role::Denoiser, variant, limits)?;
+        let bindings = Bindings::new(&config, &inspected)?;
+        let graph = bindings.graph(budget)?;
+        bindings.finish(graph, inspected, admission)
+    }
+}
+
+impl Bindings<'_, Config> {
+    fn graph(&self, budget: GraphLimits) -> Result<Graph> {
+        let model = self.model()?;
+        let c = self.config;
+        let dtype = self.dtype;
+        let mut g = GraphBuilder::new(budget);
+        let b = if let Some([groups, frames]) = c.frame_layout {
+            groups
+                .get()
+                .checked_mul(frames.get())
+                .context("video batch overflow")?
+                .into()
+        } else {
+            g.symbol("batch")?
+        };
+        let h = g.symbol("height")?;
+        let w = g.symbol("width")?;
+
+        let x = g.input("sample", dtype, vec![b, c.channels.into(), h, w])?;
+        let t = g.input("timestep", DataType::Float32, vec![b])?;
+        let text = if let Some(cross) = c.cross {
+            let seq = g.symbol("sequence")?;
+            Some(g.input("encoder_hidden_states", dtype, vec![b, seq, cross.into()])?)
+        } else {
+            None
+        };
+        let extra = if let Some((dim, pooled)) = c.extra {
+            let p = g.input("text_embeds", dtype, vec![b, pooled.into()])?;
+            let ids = g.input("time_ids", DataType::Float32, vec![b, 6.into()])?;
+            let mut op = g.ops();
+            let flat = op.reshape_to(&ids, &[-1])?;
+            let f = features(dim).forward(&mut op, flat)?;
+            let rows = op.reshape_to(&f, &[-1, i64::try_from(6 * dim)?])?;
+            let rows = op.cast(&rows, dtype)?;
+            let joined = op.onnx(
+                "Concat",
+                &[(&p).into(), (&rows).into()],
+                &[("axis", Attribute::Int(1))],
+            )?;
+            let proj = self
+                .linear("add_embedding.linear_1", pooled + 6 * dim, c.time, true)?
+                .forward(&mut op, joined)?;
+            let active = Activation::Silu.forward(&mut op, proj)?;
+            Some(
+                self.linear("add_embedding.linear_2", c.time, c.time, true)?
+                    .forward(&mut op, active)?,
+            )
+        } else {
+            None
+        };
+        let ctx = SpatialContext {
+            tensors: &self.tensors,
+            dtype,
+        };
+        let out = model.forward(&mut g.ops(), &ctx, &x, t, text.as_ref(), extra.as_ref())?;
+        g.output("noise_pred", &out)?;
+        Ok(g.finish()?)
+    }
+}
+
+pub(super) fn pixel(
+    component: &Component,
+    limits: WeightLimits,
+    budget: GraphLimits,
+    admission: Arc<dyn ExternalMappingAdmission>,
+) -> Result<UnetGraph> {
+    let config = Config::pixel(&component.config).context("unet/config.json")?;
+    let size = component.dimension("sample_size")?;
+    ensure!(
+        size.is_multiple_of(1 << (config.widths.len() - 1)),
+        "sample_size {size} must divide evenly across UNet downsampling levels"
+    );
+    let inspected = component.inspect_weights(Role::Denoiser, None, limits)?;
+    let bindings = Bindings::new(&config, &inspected)?;
+    bindings.finish(bindings.graph(budget)?, inspected, admission)
+}
+
+fn check_geometry(dims: &[usize]) -> Result<()> {
+    ensure!(
+        dims.iter()
+            .copied()
+            .try_fold(1usize, usize::checked_mul)
+            .is_some_and(|n| n > 0 && i64::try_from(n).is_ok()),
+        "invalid U-Net dimensions {dims:?}"
+    );
+    Ok(())
+}
+
+/// Fixed clip geometry. The motion model accepts per-frame encoder states.
+#[derive(Clone, Copy)]
+pub struct VideoUnet {
+    pub batch: usize,
+    pub frames: usize,
+    pub height: usize,
+    pub width: usize,
+    pub tokens: usize,
+}
+impl VideoUnet {
+    pub fn import_motion(
+        self,
+        dir: &Path,
+        config: Limits,
+        limits: WeightLimits,
+        budget: GraphLimits,
+        admission: Arc<dyn ExternalMappingAdmission>,
+    ) -> Result<UnetGraph> {
+        let source = Component::read(dir.into(), Role::Denoiser, "UNetMotionModel".into(), config)?;
+        self.build(source, limits, budget, admission)
+    }
+    /// Image-conditioned video with per-clip context and additional time IDs.
+    pub fn import_spatio_temporal(
+        self,
+        dir: &Path,
+        config: Limits,
+        limits: WeightLimits,
+        budget: GraphLimits,
+        admission: Arc<dyn ExternalMappingAdmission>,
+    ) -> Result<UnetGraph> {
+        let source = Component::read(
+            dir.into(),
+            Role::Denoiser,
+            "UNetSpatioTemporalConditionModel".into(),
+            config,
+        )?;
+        self.build(source, limits, budget, admission)
+    }
+    fn build(
+        self,
+        source: Component,
+        limits: WeightLimits,
+        budget: GraphLimits,
+        admission: Arc<dyn ExternalMappingAdmission>,
+    ) -> Result<UnetGraph> {
+        ensure!((1..=65536).contains(&self.frames), "invalid frame count");
+        let c = Config::video(&source.config, self)?;
+        let Self {
+            batch,
+            frames,
+            height,
+            width,
+            tokens,
+        } = self;
+        let cross = c.cross.context("missing context width")?;
+        check_geometry(&[
+            batch,
+            frames,
+            height,
+            width,
+            c.channels.max(c.output_channels),
+        ])?;
+        check_geometry(&[batch, frames, tokens, cross])?;
+        let inspected = source.inspect_weights(Role::Denoiser, None, limits)?;
+        let bindings = Bindings::new(&c, &inspected)?;
+        let dtype = bindings.dtype;
+        let mut g = GraphBuilder::new(budget);
+        let svd = c.temporal.is_some();
+        let [first, second] = if svd {
+            [frames, c.channels]
+        } else {
+            [c.channels, frames]
+        };
+        let sample = g.input(
+            "sample",
+            dtype,
+            vec![
+                batch.into(),
+                first.into(),
+                second.into(),
+                height.into(),
+                width.into(),
+            ],
+        )?;
+        let step = g.input("timestep", DataType::Float32, vec![batch.into()])?;
+        let contexts = if svd { batch } else { batch * frames };
+        let text = g.input(
+            "encoder_hidden_states",
+            dtype,
+            vec![contexts.into(), tokens.into(), cross.into()],
+        )?;
+        let extra = if let Some(time) = &c.temporal {
+            let ids = g.input("added_time_ids", dtype, vec![batch.into(), time.ids.into()])?;
+            let mut op = g.ops();
+            let ids = op.reshape_to(&ids, &[-1])?;
+            let encoded = features(time.dim).forward(&mut op, ids)?;
+            let d = time.dim * time.ids;
+            let rows = op.reshape_to(&encoded, &[batch as i64, d as i64])?;
+            let hidden = bindings
+                .linear("add_embedding.linear_1", d, c.time, true)?
+                .forward(&mut op, rows)?;
+            let y = Activation::Silu.forward(&mut op, hidden)?;
+            Some(
+                bindings
+                    .linear("add_embedding.linear_2", c.time, c.time, true)?
+                    .forward(&mut op, y)?,
+            )
+        } else {
+            None
+        };
+        let mut op = g.ops();
+        let x = if svd {
+            sample
+        } else {
+            op.transpose(&sample, &[0, 2, 1, 3, 4])?
+        };
+        let x = op.reshape_to(&x, &[-1, c.channels as i64, height as i64, width as i64])?;
+        let ctx = SpatialContext {
+            tensors: &bindings.tensors,
+            dtype,
+        };
+        let out =
+            bindings
+                .model()?
+                .forward(&mut op, &ctx, &x, step, Some(&text), extra.as_ref())?;
+        let out = op.reshape_to(
+            &out,
+            &[
+                batch as i64,
+                frames as i64,
+                c.output_channels as i64,
+                height as i64,
+                width as i64,
+            ],
+        )?;
+        let out = if svd {
+            out
+        } else {
+            op.transpose(&out, &[0, 2, 1, 3, 4])?
+        };
+        g.output("noise_pred", &out)?;
+        bindings.finish(g.finish()?, inspected, admission)
+    }
+}

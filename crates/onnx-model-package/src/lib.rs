@@ -3,8 +3,9 @@
 pub mod archive;
 
 mod graph;
+pub use graph::ArchiveGraphIndex;
 mod prepared;
-pub use prepared::{PreparedArtifact, PreparedSelection, PreparedTarget};
+pub use prepared::{PreparedArtifact, PreparedExport, PreparedSelection, PreparedTarget};
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -310,20 +311,27 @@ impl Manifest {
 }
 
 impl Variant {
+    fn executor_key(
+        entries: &Map<String, Value>,
+        variant: &str,
+    ) -> Result<&'static str, PackageError> {
+        ["nxrt", "ort"]
+            .into_iter()
+            .find(|&key| entries.contains_key(key))
+            .ok_or_else(|| {
+                PackageError::Invalid(format!(
+                    "variant '{variant}' has no executor_info.nxrt or executor_info.ort"
+                ))
+            })
+    }
+
     fn executor(
         &self,
         variant_name: &str,
         read: impl FnOnce(&str) -> Result<ExecutorInfo, PackageError>,
     ) -> Result<ExecutorInfo, PackageError> {
-        let (namespace, value) = self
-            .executor_info
-            .get_key_value("nxrt")
-            .or_else(|| self.executor_info.get_key_value("ort"))
-            .ok_or_else(|| {
-                PackageError::Invalid(format!(
-                    "variant '{variant_name}' has no executor_info.nxrt or executor_info.ort"
-                ))
-            })?;
+        let namespace = Self::executor_key(&self.executor_info, variant_name)?;
+        let value = &self.executor_info[namespace];
         let executor_info = match value {
             Value::String(reference) => read(reference),
             Value::Object(_) => serde_json::from_value(value.clone()).map_err(|source| {
@@ -385,17 +393,17 @@ pub struct SelectedVariant {
 }
 
 /// Selected index facts whose executable payloads have not yet been inspected.
-/// The borrow binds every later path resolution to its admitted package owner.
+/// Keep the admitted root, path policy and parsed manifest for deferred reads.
 #[derive(Debug)]
-pub struct SelectedVariantIndex<'a> {
-    package: &'a ModelPackage,
+pub struct SelectedVariantIndex {
+    package: ModelPackage,
     component_name: String,
     variant_name: String,
     variant_directory: PathBuf,
     executor_info: ExecutorInfo,
 }
 
-impl SelectedVariantIndex<'_> {
+impl SelectedVariantIndex {
     pub fn variant_directory(&self) -> &Path {
         &self.variant_directory
     }
@@ -507,7 +515,7 @@ impl SelectedVariantIndex<'_> {
 #[derive(Debug, Clone)]
 pub struct ModelPackage {
     root: PathBuf,
-    manifest: Manifest,
+    manifest: std::sync::Arc<Manifest>,
     trust: HostTrust,
     json_limit: u64,
 }
@@ -553,7 +561,7 @@ impl ModelPackage {
         manifest.validate_index()?;
         Ok(Self {
             root,
-            manifest,
+            manifest: manifest.into(),
             trust,
             json_limit,
         })
@@ -579,7 +587,7 @@ impl ModelPackage {
         &self,
         component_name: &str,
         request: &SelectionRequest,
-    ) -> Result<SelectedVariantIndex<'_>, PackageError> {
+    ) -> Result<SelectedVariantIndex, PackageError> {
         let component = self.load_component(component_name)?;
         let (variant_name, variant) = component.select_variant(request)?;
         self.describe_selected(component_name, variant_name, variant)
@@ -592,7 +600,7 @@ impl ModelPackage {
             for (variant_name, variant) in &component.variants {
                 let index = self.describe_selected(component_name, variant_name, variant)?;
                 index.resolve()?;
-                for artifact in index.prepared_artifacts()? {
+                for artifact in index.executor_info.prepared_artifacts(variant_name)? {
                     index.resolve_artifact(&artifact.file)?;
                 }
             }
@@ -619,7 +627,7 @@ impl ModelPackage {
         component_name: &str,
         variant_name: &str,
         variant: &Variant,
-    ) -> Result<SelectedVariantIndex<'_>, PackageError> {
+    ) -> Result<SelectedVariantIndex, PackageError> {
         let variant_directory = self.resolve_path(&self.root, &variant.variant_directory, true)?;
         if !variant_directory.is_dir() {
             return Err(PackageError::Invalid(format!(
@@ -632,7 +640,7 @@ impl ModelPackage {
             read_json(&path, self.json_limit)
         })?;
         Ok(SelectedVariantIndex {
-            package: self,
+            package: self.clone(),
             component_name: component_name.to_owned(),
             variant_name: variant_name.to_owned(),
             variant_directory,

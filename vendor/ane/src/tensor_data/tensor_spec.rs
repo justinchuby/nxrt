@@ -93,21 +93,57 @@ impl TensorSpec {
     pub fn allocation_size(&self) -> usize {
         self.bytes
     }
+    /// Bytes requested from IOSurface by `allocate`, including the binding's
+    /// minimum. The OS may round up. Charge the returned allocation as well.
+    pub fn requested_surface_bytes(&self) -> usize {
+        self.bytes.max(16384)
+    }
+    /// Page capacity for a one-row IOSurface. Check the returned allocation
+    /// independently. Property alignment alone omits the final partial page.
+    pub fn surface_page_bytes(&self) -> usize {
+        // TensorSpec construction bounds the requested size by isize::MAX.
+        objc2_foundation::NSRoundUpToMultipleOfPageSize(self.requested_surface_bytes())
+    }
     pub fn element_count(&self) -> usize {
         self.shape.iter().product()
     }
     pub fn is_contiguous(&self) -> bool {
-        let Ok(shape) = checked_shape(&self.shape) else {
-            return false;
-        };
-        let mut stride = self.dtype.byte_width();
-        for axis in (0..4).rev() {
-            if shape[axis] > 1 && self.strides[axis] != stride {
-                return false;
+        self.copy_layout().0 == [1; 3]
+    }
+
+    // All constructors validate positive dimensions, a dense innermost
+    // axis, non-overlapping strides and the maximum addressable extent.
+    // Fold the contiguous suffix once, ignoring arbitrary singleton strides.
+    fn copy_layout(&self) -> ([usize; 3], usize) {
+        let [n, c, h, w] = padded_shape(&self.shape).expect("validated TensorSpec");
+        let mut counts = [n, c, h];
+        let mut bytes = w * self.dtype.byte_width();
+        for axis in (0..3).rev() {
+            if counts[axis] > 1 && self.strides[axis] != bytes {
+                break;
             }
-            stride *= shape[axis];
+            bytes *= counts[axis];
+            counts[axis] = 1;
         }
-        true
+        (counts, bytes)
+    }
+
+    /// Visit (dense offset, surface offset, length) in logical order.
+    /// Padding between rows, planes or batches is never part of a run.
+    pub(super) fn for_each_run(&self, mut visit: impl FnMut(usize, usize, usize)) {
+        let ([batches, channels, rows], bytes) = self.copy_layout();
+        let [batch, channel, row, _] = self.strides;
+        let mut dense = 0;
+        for n in 0..batches {
+            for c in 0..channels {
+                let plane = n * batch + c * channel;
+                for h in 0..rows {
+                    visit(dense, plane + h * row, bytes);
+                    dense += bytes;
+                }
+            }
+        }
+        debug_assert_eq!(dense, self.element_count() * self.dtype.byte_width());
     }
     pub fn byte_offset(&self, index: usize) -> Result<usize, TensorDataError> {
         let count = self.element_count();
@@ -142,7 +178,7 @@ impl TensorSpec {
     pub fn allocate(&self) -> Result<TensorData, TensorDataError> {
         unsafe {
             TensorData::from_layout(
-                IOSurface::with_byte_count(self.bytes.max(16384))?,
+                IOSurface::with_byte_count(self.requested_surface_bytes())?,
                 self.clone(),
             )
         }

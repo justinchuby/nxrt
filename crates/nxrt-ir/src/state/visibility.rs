@@ -35,6 +35,27 @@ pub enum KvScoreMode {
     Probabilities = 3,
 }
 
+impl KvScoreMode {
+    /// The softmax denominator describes the masked scores only. Its log
+    /// reduction can replace the whole score matrix exactly when the key axis
+    /// is the sole reduction and nobody observes the unreduced scores.
+    /// Returns the reduced value and its immutable axis operand.
+    pub fn log_normalizer(self, g: &Graph, scores: ValueId) -> Option<(ValueId, ValueId)> {
+        if self != Self::Masked || g.try_value(scores)?.is_graph_output() {
+            return None;
+        }
+        let [(id, 0)] = g.uses(scores)[..] else {
+            return None;
+        };
+        let n = g.node(id);
+        let [Some(output)] = n.outputs() else {
+            return None;
+        };
+        let axis = n.inputs().get(1).copied().flatten()?;
+        (projection::reduced_scores(g, *output)? == scores).then_some((*output, axis))
+    }
+}
+
 fn positive(name: &str, n: f32) -> Result<f32, String> {
     if n.is_finite() && n > 0. {
         Ok(n)
@@ -57,6 +78,9 @@ impl KvAttentionOptions {
                 ))
             };
             match name.as_str() {
+                // Both native and recognized tensor rows are FP32. An
+                // explicit FLOAT cast is identical to their default.
+                "softmax_precision" => crate::storage_attention::validate_f32_softmax(node)?,
                 "qk_matmul_output_mode" => {
                     mode = match value.as_int() {
                         Some(0) => KvScoreMode::Raw,

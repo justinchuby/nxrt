@@ -926,9 +926,7 @@ fn sam3_mask_decoder_uses_floor_resize_skip_and_separate_readouts() {
     );
 }
 
-#[test]
-fn sam3_image_head_returns_final_normalized_corners_and_logits() {
-    let root = tempfile::tempdir().unwrap();
+fn detector_head_fixture() -> (serde_json::Value, Vec<SourceTensor>) {
     let cfg = json!({"model_type":"sam3","vision_config":{"scale_factors":[2.,1.]},
         "detr_encoder_config":{"hidden_size":8,"intermediate_size":8,"num_attention_heads":2,"num_layers":1},
         "detr_decoder_config":{"hidden_size":8,"intermediate_size":8,"num_attention_heads":2,"num_layers":2,"num_queries":2},
@@ -1048,6 +1046,13 @@ fn sam3_image_head_returns_final_normalized_corners_and_logits() {
     ] {
         put(format!("detr_decoder.{name}"), shape, 0.);
     }
+    (cfg, tensors)
+}
+
+#[test]
+fn sam3_image_head_returns_final_normalized_corners_and_logits() {
+    let root = tempfile::tempdir().unwrap();
+    let (cfg, tensors) = detector_head_fixture();
     write_checkpoint(root.path(), &cfg, &tensors, true);
     let m = import_sam3_image_head_checkpoint(
         root.path(),
@@ -1098,8 +1103,8 @@ fn sam3_image_head_returns_final_normalized_corners_and_logits() {
     for weight in &mut prefixed {
         weight.name = format!("detector_model.{}", weight.name);
     }
-    let parent =
-        json!({"model_type":"sam3_video","architectures":["Sam3VideoModel"],"detector_config":cfg});
+    let parent = json!({"model_type":"sam3_video","architectures":["Sam3VideoModel"],
+        "low_res_mask_size": 2, "detector_config":cfg});
     write_checkpoint(&wrapped, &parent, &prefixed, true);
     let m = import_sam3_image_head_checkpoint(
         &wrapped,
@@ -1112,19 +1117,70 @@ fn sam3_image_head_returns_final_normalized_corners_and_logits() {
             .named_initializer("detector_model.detr_decoder.query_embed.weight")
             .is_some()
     );
-    let wrapped = session(m.graph, m.weights, "none")
-        .run(&[
-            ("vision_features", &image),
-            ("vision_positions", &image),
-            ("prompt_features", &prompt),
-            ("prompt_mask", &mask),
-        ])
-        .unwrap();
-    assert_eq!(wrapped.len(), out.len());
-    for (actual, expected) in wrapped.iter().zip(&out) {
+    let filter = onnx_transformers_importer::import_sam3_video_detection_filter(
+        &wrapped,
+        ImportOptions::default(),
+    )
+    .unwrap();
+    let planner = onnx_transformers_importer::import_sam3_video_frame_planner(
+        &wrapped,
+        ImportOptions::default(),
+    )
+    .unwrap();
+    let wrapped =
+        nxrt_engine::pipeline::frame_bank::FrameDetector::new(session(m.graph, m.weights, "none"))
+            .unwrap()
+            .detect(&[
+                ("vision_features", &image),
+                ("vision_positions", &image),
+                ("prompt_features", &prompt),
+                ("prompt_mask", &mask),
+            ])
+            .unwrap();
+    for (actual, expected) in [
+        &wrapped.mask_logits,
+        &wrapped.boxes,
+        &wrapped.class_logits,
+        &wrapped.presence_logits,
+    ]
+    .into_iter()
+    .zip(&out)
+    {
         assert_eq!(actual.shape, expected.shape);
         assert_eq!(actual.as_bytes(), expected.as_bytes());
     }
+    let logits = wrapped.mask_logits.to_vec_f32();
+    let pixels = std::num::NonZeroUsize::new(6).unwrap();
+    let selected = filter
+        .select_for_prompt(
+            7,
+            &wrapped.class_logits.to_vec_f32(),
+            wrapped.presence_logits.to_vec_f32()[0],
+            &logits,
+            pixels,
+        )
+        .unwrap();
+    // The two queries overlap completely and tie in score.
+    assert_eq!(selected.len(), 1);
+    assert_eq!(selected[0].query, 0);
+    assert_eq!(selected[0].detection.prompt_id, 7);
+    assert_eq!(selected[0].detection.mask_logits, &logits[..6]);
+    let error = planner
+        .plan(
+            &Default::default(),
+            onnx_transformers_importer::Sam3VideoFrame {
+                index: 0,
+                reverse: false,
+                streaming: false,
+                mask_shape: [2, 3],
+                detections: std::slice::from_ref(&selected[0].detection),
+                tracks: &[],
+                tracker_scores: &Default::default(),
+            },
+        )
+        .err()
+        .expect("rectangular detector mask does not match the declared tracker raster");
+    assert!(error.to_string().contains("expects 2x2") && error.to_string().contains("got 2x3"));
     near(&out[0].to_vec_f32(), &[4.; 12], "composed masks");
     near(
         &out[1].to_vec_f32(),
@@ -1143,19 +1199,10 @@ fn sam3_image_head_returns_final_normalized_corners_and_logits() {
     check_sam3_text_image(root.path(), cfg, tensors);
 }
 
-fn check_sam3_text_image(root: &Path, mut cfg: serde_json::Value, mut tensors: Vec<SourceTensor>) {
-    let path = root.join("text-image");
-    fs::create_dir(&path).unwrap();
-    let (backbone, tower) = windowed_tower();
-    cfg["vision_config"] =
-        json!({"backbone_config":backbone,"fpn_hidden_size":8,"scale_factors":[1.,0.5]});
+fn add_sam3_detector_text(cfg: &mut serde_json::Value, tensors: &mut Vec<SourceTensor>) {
     cfg["text_config"] = json!({"dtype":"float32","hidden_size":8,"projection_dim":4,"vocab_size":3,
         "eos_token_id":2,"intermediate_size":8,"num_hidden_layers":1,"num_attention_heads":2,
         "max_position_embeddings":3});
-    tensors.extend(tower.into_iter().map(|mut role| {
-        role.name = format!("vision_encoder.backbone.{}", role.name);
-        role
-    }));
     let mut put = |name: String, shape: &[usize], fill: f32| {
         tensors.push(SourceTensor {
             name,
@@ -1168,11 +1215,6 @@ fn check_sam3_text_image(root: &Path, mut cfg: serde_json::Value, mut tensors: V
         put(format!("{name}.weight"), shape, 0.);
         put(format!("{name}.bias"), &[shape[0]], 0.);
     };
-    for i in 0..2 {
-        let stem = format!("vision_encoder.neck.fpn_layers.{i}");
-        affine(&format!("{stem}.proj1"), &[8, 4, 1, 1]);
-        affine(&format!("{stem}.proj2"), &[8, 8, 3, 3]);
-    }
     affine("text_projection", &[8, 8]);
     let layer = "text_encoder.text_model.encoder.layers.0";
     for role in [
@@ -1204,6 +1246,35 @@ fn check_sam3_text_image(root: &Path, mut cfg: serde_json::Value, mut tensors: V
         0.,
     );
     put("text_encoder.text_projection.weight".into(), &[4, 8], 0.);
+}
+
+fn check_sam3_text_image(root: &Path, mut cfg: serde_json::Value, mut tensors: Vec<SourceTensor>) {
+    let path = root.join("text-image");
+    fs::create_dir(&path).unwrap();
+    let (backbone, tower) = windowed_tower();
+    cfg["vision_config"] =
+        json!({"backbone_config":backbone,"fpn_hidden_size":8,"scale_factors":[1.,0.5]});
+    tensors.extend(tower.into_iter().map(|mut role| {
+        role.name = format!("vision_encoder.backbone.{}", role.name);
+        role
+    }));
+    for i in 0..2 {
+        let stem = format!("vision_encoder.neck.fpn_layers.{i}");
+        for (role, shape) in [
+            ("proj1.weight", vec![8, 4, 1, 1]),
+            ("proj1.bias", vec![8]),
+            ("proj2.weight", vec![8, 8, 3, 3]),
+            ("proj2.bias", vec![8]),
+        ] {
+            tensors.push(SourceTensor {
+                name: format!("{stem}.{role}"),
+                dtype: "F32",
+                bytes: vec![0; 4 * shape.iter().product::<usize>()],
+                shape,
+            });
+        }
+    }
+    add_sam3_detector_text(&mut cfg, &mut tensors);
     let geometry_path = root.join("box-image");
     write_checkpoint(&path, &cfg, &tensors, true);
     let model = import_sam3_text_prompted_image_checkpoint(

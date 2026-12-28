@@ -587,6 +587,9 @@ pub struct ContextBinaryMetadata {
     pub backend_api_version: Qnn_Version_t,
     pub soc_version: Option<String>,
     pub num_context_tensors: u32,
+    /// All context tensors are static, graph I/O is directional, and no
+    /// graph exposes updateable tensors. Unknown descriptors disable sharing.
+    pub supports_shared_replay: bool,
     pub graph_names: Vec<String>,
     pub graphs: Vec<ContextGraphMetadata>,
 }
@@ -599,6 +602,7 @@ impl PartialEq for ContextBinaryMetadata {
             && qnn_version_eq(self.backend_api_version, other.backend_api_version)
             && self.soc_version == other.soc_version
             && self.num_context_tensors == other.num_context_tensors
+            && self.supports_shared_replay == other.supports_shared_replay
             && self.graph_names == other.graph_names
     }
 }
@@ -694,6 +698,7 @@ fn inspect_binary_with_system(
         blob_v,
         soc_ptr,
         num_ctx_tensors,
+        ctx_tensors,
         num_graphs,
         graphs_ptr,
     ) = match info.version {
@@ -708,6 +713,7 @@ fn inspect_binary_with_system(
                 v.contextBlobVersion,
                 v.socVersion,
                 v.numContextTensors,
+                v.contextTensors,
                 v.numGraphs,
                 v.graphs,
             )
@@ -723,6 +729,7 @@ fn inspect_binary_with_system(
                 v.contextBlobVersion,
                 v.socVersion,
                 v.numContextTensors,
+                v.contextTensors,
                 v.numGraphs,
                 v.graphs,
             )
@@ -738,6 +745,7 @@ fn inspect_binary_with_system(
                 v.contextBlobVersion,
                 v.socVersion,
                 v.numContextTensors,
+                v.contextTensors,
                 v.numGraphs,
                 v.graphs,
             )
@@ -901,6 +909,30 @@ fn inspect_binary_with_system(
         Ok(specs)
     };
 
+    // Only inspect the tensor version and role. The binary can contain
+    // static weights with encodings that are never valid on graph I/O.
+    let has_role = |ptr: *const crate::ffi::Qnn_Tensor_t, count: u32, expected| {
+        (0..count as usize).all(|index| {
+            if ptr.is_null() {
+                return false;
+            }
+            // SAFETY: QnnSystem owns count descriptors through the guard
+            // above. Read the role only for the declared union arm.
+            unsafe {
+                let t = ptr.add(index);
+                match (*t).version {
+                    crate::ffi::QNN_TENSOR_VERSION_1 => (*t).__bindgen_anon_1.v1.type_ == expected,
+                    crate::ffi::QNN_TENSOR_VERSION_2 => (*t).__bindgen_anon_1.v2.type_ == expected,
+                    _ => false,
+                }
+            }
+        })
+    };
+    let mut supports_shared_replay = has_role(
+        ctx_tensors,
+        num_ctx_tensors,
+        crate::ffi::QNN_TENSOR_TYPE_STATIC,
+    );
     let mut graph_names = Vec::with_capacity(num_graphs as usize);
     let mut graphs = Vec::with_capacity(num_graphs as usize);
     if !graphs_ptr.is_null() {
@@ -920,6 +952,7 @@ fn inspect_binary_with_system(
                 },
                 QNN_SYSTEM_CONTEXT_GRAPH_INFO_VERSION_2 => unsafe {
                     let v = g.__bindgen_anon_1.graphInfoV2;
+                    supports_shared_replay &= v.numUpdateableTensors == 0;
                     (
                         v.graphName,
                         v.numGraphInputs,
@@ -930,6 +963,7 @@ fn inspect_binary_with_system(
                 },
                 QNN_SYSTEM_CONTEXT_GRAPH_INFO_VERSION_3 => unsafe {
                     let v = g.__bindgen_anon_1.graphInfoV3;
+                    supports_shared_replay &= v.numUpdateableTensors == 0;
                     (
                         v.graphName,
                         v.numGraphInputs,
@@ -946,6 +980,8 @@ fn inspect_binary_with_system(
                     std::ptr::null_mut(),
                 ),
             };
+            supports_shared_replay &= has_role(p_in, n_in, crate::ffi::QNN_TENSOR_TYPE_APP_WRITE)
+                && has_role(p_out, n_out, crate::ffi::QNN_TENSOR_TYPE_APP_READ);
             if let Some(name) = cstr_opt(name_ptr) {
                 graph_names.push(name.clone());
                 graphs.push(ContextGraphMetadata {
@@ -965,6 +1001,9 @@ fn inspect_binary_with_system(
             backend_api_version: back_v,
             soc_version: cstr_opt(soc_ptr),
             num_context_tensors: num_ctx_tensors,
+            supports_shared_replay: supports_shared_replay
+                && !graphs.is_empty()
+                && graphs.len() == num_graphs as usize,
             graph_names,
             graphs,
         },

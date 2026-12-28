@@ -26,7 +26,10 @@ pub(crate) enum PreparedPrompt {
         tokens: usize,
     },
     Evaluated {
+        /// Total materialized rows after evaluating the gap.
         tokens: usize,
+        /// Rows already available before this request.
+        cached: usize,
         elapsed: std::time::Duration,
     },
 }
@@ -41,7 +44,7 @@ impl PreparedPrompt {
     pub(crate) fn cached_tokens(self) -> usize {
         match self {
             Self::Reused { tokens } | Self::Exact { tokens } => tokens,
-            Self::Evaluated { .. } => 0,
+            Self::Evaluated { cached, .. } => cached,
         }
     }
     fn elapsed(self) -> std::time::Duration {
@@ -2554,6 +2557,12 @@ mod generation_clock_tests {
             PreparedPrompt::Reused { tokens: 3 },
             PreparedPrompt::Evaluated {
                 tokens: 3,
+                cached: 0,
+                elapsed: Duration::from_millis(40),
+            },
+            PreparedPrompt::Evaluated {
+                tokens: 3,
+                cached: 2,
                 elapsed: Duration::from_millis(40),
             },
         ] {

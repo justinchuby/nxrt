@@ -28,6 +28,20 @@ fn fixture() -> anyhow::Result<nxrt_ir::Graph> {
     fixture_with_geometry(16, 2)
 }
 
+fn fixture_with_length() -> anyhow::Result<nxrt_ir::Graph> {
+    let mut g = fixture()?;
+    let valid = g.create_named_value("valid", DataType::Int64, vec![1.into()]);
+    g.add_input(valid);
+    let node = g.value(g.outputs()[0]).producer().unwrap();
+    let mut inputs = g.node(node).inputs().to_vec();
+    inputs.resize(6, None);
+    inputs.push(Some(valid));
+    let mut reader = g.node(node).clone();
+    reader.set_inputs(inputs);
+    g.replace_node(node, reader);
+    Ok(g)
+}
+
 fn fixture_with_geometry(capacity: usize, value_width: usize) -> anyhow::Result<nxrt_ir::Graph> {
     fixture_with_masks(capacity, value_width, [None, None])
 }
@@ -497,28 +511,3 @@ mod layers;
 
 #[path = "state_kv_pages/replica.rs"]
 mod replica;
-
-/// Shape slices use the query heads even for grouped attention. The final
-/// axis is the logical key length, independent of allocation capacity.
-fn live_score_grid(
-    g: &mut GraphBuilder,
-    history: &nxrt_mobius::builder::KvState,
-    q: &nxrt_mobius::builder::Value,
-    mask: &nxrt_mobius::builder::Value,
-) -> anyhow::Result<nxrt_mobius::builder::Value> {
-    use nxrt_ir::Attribute::Int;
-    let [k, _] = history.read(&mut g.ops())?;
-    let q_axes = g.ops().onnx("Shape", &[q.into()], &[("end", Int(3))])?;
-    let length = g.ops().onnx(
-        "Shape",
-        &[(&k).into()],
-        &[("start", Int(2)), ("end", Int(3))],
-    )?;
-    let target = g.ops().onnx(
-        "Concat",
-        &[(&q_axes).into(), (&length).into()],
-        &[("axis", Int(0))],
-    )?;
-    Ok(g.ops()
-        .onnx("Expand", &[mask.into(), (&target).into()], &[])?)
-}

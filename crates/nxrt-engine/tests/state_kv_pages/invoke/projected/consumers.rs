@@ -63,6 +63,58 @@ fn shared_producers_and_public_context_reach_the_output_stage_once() -> anyhow::
 }
 
 #[test]
+fn tied_weights_span_row_stages_and_lazy_fallback_without_granting_history() -> anyhow::Result<()> {
+    let group = nxrt_session::SharedWeightGroup::new("siblings");
+    let resources = nxrt_session::SessionResources::from(cpu()?).weight_sharing_group(&group);
+    let open = |owner| -> anyhow::Result<_> {
+        // Independent loads ensure reuse does not rely on graph or store identity.
+        let (graph, weights) = reload(Readout::Logits)?;
+        Ok(InvocationSession::new(
+            graph,
+            weights,
+            resources.clone(),
+            &[("history", owner)],
+        )?)
+    };
+    let mut rows = open(KvOwner::with_store(
+        8.try_into()?,
+        Arc::new(StoreCounts::default()).observe(pool(12)?),
+    ))?;
+    // The only [4, 3] matrix is tied between the query and readout.
+    let matrix = group
+        .shared_weight_ids()
+        .into_iter()
+        .find(|&id| group.weight_record(id).unwrap().dims == [4, 3])
+        .expect("query projection");
+    let refs = || group.weight_record(matrix).unwrap().ref_count;
+    assert_eq!(refs(), 2);
+    assert!(!rows.has_tensor_projection());
+    let sibling = open(KvOwner::dense(8.try_into()?))?;
+    assert_eq!(refs(), 3);
+    let foreign = sibling.empty("history")?;
+    drop(sibling);
+    assert_eq!(refs(), 2);
+
+    let own = rows.empty("history")?;
+    let x = Tensor::from_f32(&[1, 2, 3], &[1., 2., 3., 4., 5., 6.])?;
+    let mask = visible(2, 0)?;
+    let index = Tensor::from_i64(&[], &[0])?;
+    let feeds = [("hidden", &x), ("index", &index), ("visible", &mask)];
+    assert!(rows.invoke(&feeds, &[("history", &foreign)]).is_err());
+    assert!(!rows.has_tensor_projection());
+    for _ in 0..2 {
+        let out = rows.invoke(&feeds, &[("history", &own)])?;
+        assert_eq!(out.state("extended")?.history()?.length, 2);
+        assert!(rows.has_tensor_projection());
+        assert_eq!(refs(), 3);
+    }
+    drop(rows);
+    assert_eq!(group.stats().active_sessions, 0);
+    assert_eq!(group.stats().unique_weights, 0);
+    Ok(())
+}
+
+#[test]
 fn logits_and_next_state_match_whole_tensor_execution() -> anyhow::Result<()> {
     let counts = Arc::new(StoreCounts::default());
     let mut direct = open(
@@ -198,8 +250,8 @@ fn check_failed_append(
             let step = attempt?;
             assert_eq!(step.state.get().get("kv")?.history()?.length, 1);
             assert_eq!(
-                step.outputs["score"].to_vec_f32(),
-                [step.outputs["logits"].to_vec_f32()[1]]
+                step.outputs["score"].as_tensor().unwrap().to_vec_f32(),
+                [step.outputs["logits"].as_tensor().unwrap().to_vec_f32()[1]]
             );
             assert_eq!(counts.calls(), (1, 0, 2));
         }

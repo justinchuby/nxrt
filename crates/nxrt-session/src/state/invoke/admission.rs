@@ -45,6 +45,7 @@ type PortNames<'a> = HashMap<ValueId, Option<&'a str>>;
 fn ports(
     graph: &Graph,
     ids: &[ValueId],
+    output: bool,
     schema: &state::NativeSchema,
     aliases: &PortNames<'_>,
     resolve: impl Fn(ValueId) -> Option<(NativeStateVersion, StateRequirements)>,
@@ -84,10 +85,12 @@ fn ports(
                     name: ty.name.clone(),
                     requirements,
                 }
+            } else if output && let Some(ty) = CollectionType::declared(value) {
+                InvocationType::Collection(ty)
             } else {
                 let dtype = value.tensor_dtype().ok_or_else(|| {
                     rejected(format!(
-                        "port {name:?} needs a tensor type or a supported opaque state type"
+                        "port {name:?} needs a tensor or supported opaque state type. Only outputs may also declare tensor sequences or sequences of Float32 maps keyed by String or Int64"
                     ))
                 })?;
                 InvocationType::Tensor {
@@ -114,10 +117,12 @@ fn ports(
 impl InvocationSession {
     /// Supply one owner per opaque input by its original graph name. This
     /// authorizes sharing but never establishes an output-to-input mapping.
+    /// Pass an EP order alone or [`SessionResources`] to opt tensor stages
+    /// into the same weight group as sibling sessions.
     pub fn new(
         graph: Graph,
         weights: Arc<WeightStore>,
-        providers: ExecutionProviderOrder,
+        resources: impl Into<SessionResources>,
         bindings: &[(&str, impl Clone + Into<StateOwner>)],
     ) -> Result<Self> {
         let mut owners = HashMap::new();
@@ -155,7 +160,7 @@ impl InvocationSession {
         Self::prepare(
             InvocationGraph::Native(admitted),
             weights,
-            providers,
+            resources.into(),
             owners,
             &HashMap::new(),
         )
@@ -167,7 +172,7 @@ impl InvocationSession {
     pub fn from_tensor_kv(
         graph: Graph,
         weights: Arc<WeightStore>,
-        providers: ExecutionProviderOrder,
+        resources: impl Into<SessionResources>,
         bindings: &[TensorKvBinding<'_>],
     ) -> Result<Self> {
         let mut owners = HashMap::new();
@@ -191,7 +196,7 @@ impl InvocationSession {
         Self::prepare(
             InvocationGraph::Paired(admitted),
             weights,
-            providers,
+            resources.into(),
             owners,
             &aliases,
         )
@@ -200,7 +205,7 @@ impl InvocationSession {
     fn prepare(
         admitted: InvocationGraph,
         weights: Arc<WeightStore>,
-        providers: ExecutionProviderOrder,
+        resources: SessionResources,
         mut owners: HashMap<ValueId, StateOwner>,
         aliases: &PortNames<'_>,
     ) -> Result<Self> {
@@ -210,19 +215,50 @@ impl InvocationSession {
             .enumerate()
             .map(|(i, p)| (p.name.clone(), i))
             .collect();
-        let mut direct = None;
-        if admitted.source().1.kv().is_some()
-            && owners.values().all(|owner| match owner {
-                StateOwner::Kv(kv) => kv.supports_rows(),
-                StateOwner::Bundle(_) => true,
-            })
-        {
-            let chunks = owners.values().all(|owner| match owner {
-                StateOwner::Kv(kv) => kv.supports_chunks(),
-                StateOwner::Bundle(_) => true,
-            });
-            direct = Rows::select(&admitted, &out_ports, &providers, &weights, chunks)?;
-        }
+        // Row stages exchange tensors only. Keep collection producers in
+        // the complete projected graph, including their state dependencies.
+        let tensor_stages = !out_ports
+            .iter()
+            .any(|p| matches!(p.kind, InvocationType::Collection(_)));
+        let replacements = match &admitted {
+            InvocationGraph::Paired(graph)
+                if tensor_stages
+                    && owners.values().all(
+                        |owner| matches!(owner, StateOwner::Kv(kv) if kv.supports_replacements()),
+                    ) =>
+            {
+                graph.replacements()
+            }
+            _ => None,
+        };
+        let select = |graph: &InvocationGraph| {
+            Rows::select(graph, &out_ports, &resources, &weights, &owners)
+        };
+        // A split is all or nothing. If a reader cannot be claimed, retain
+        // the original graph with all scatter and attention edges together.
+        let (writes, direct) = match replacements {
+            Some(state::KvReplacements {
+                writes,
+                readers: None,
+            }) => (Some(writes), None),
+            Some(state::KvReplacements {
+                writes,
+                readers: Some(readers),
+            }) => {
+                let rows = select(&InvocationGraph::Paired(readers))?;
+                (rows.is_some().then_some(writes), rows)
+            }
+            None if tensor_stages
+                && admitted.source().1.kv().is_some()
+                && owners.values().all(|owner| match owner {
+                    StateOwner::Kv(kv) => kv.supports_rows(),
+                    StateOwner::Bundle(_) => true,
+                }) =>
+            {
+                (None, select(&admitted)?)
+            }
+            None => (None, None),
+        };
         let mut bindings = HashMap::with_capacity(owners.len());
         for port in &in_ports {
             if let Some(owner) = owners.remove(&port.id) {
@@ -230,16 +266,43 @@ impl InvocationSession {
                 bindings.insert(port.id, input);
             }
         }
-        let execution = if let Some(rows) = direct {
+        let order = &resources.providers;
+        let state_allocator = std::iter::once(&order.primary)
+            .chain(&order.additional)
+            .find(|p| p.device_id().is_host_accessible())
+            .map(|p| crate::HostTensorAllocator::new(p.clone()))
+            .transpose()?;
+        let execution = if state_allocator.is_some()
+            && matches!(&admitted, InvocationGraph::Native(graph) if graph.only_bundle_appends())
+        {
+            Execution::Appends
+        } else if let Some(writes) = writes {
+            let plan = admitted
+                .source()
+                .1
+                .kv_guards()
+                .expect("proven fixed writes");
+            let readers = direct.map(|rows| {
+                Box::new(replacement::Readers {
+                    rows,
+                    wider: Wider::new(admitted, weights, resources),
+                })
+            });
+            Execution::Replacements {
+                plan,
+                writes,
+                readers,
+            }
+        } else if let Some(rows) = direct {
             let wider = rows
                 .dynamic_rows()
-                .then(|| Wider::new(admitted, weights, providers));
+                .then(|| Wider::new(admitted, weights, resources));
             Execution::Rows {
                 rows: Box::new(rows),
                 wider,
             }
         } else {
-            let projection = Projection::new(admitted, weights, providers)?;
+            let projection = Projection::new(admitted, weights, &resources)?;
             Execution::Tensor(Box::new(projection))
         };
         Ok(Self {
@@ -247,6 +310,7 @@ impl InvocationSession {
             by_name,
             outputs: out_ports,
             bindings,
+            state_allocator,
             execution,
         })
     }
@@ -297,8 +361,8 @@ impl InvocationSession {
             Some((v, specs[&v.root].clone()))
         };
         Ok((
-            ports(graph, graph.inputs(), schema, aliases, resolve)?,
-            ports(graph, graph.outputs(), schema, aliases, resolve)?,
+            ports(graph, graph.inputs(), false, schema, aliases, resolve)?,
+            ports(graph, graph.outputs(), true, schema, aliases, resolve)?,
         ))
     }
 }

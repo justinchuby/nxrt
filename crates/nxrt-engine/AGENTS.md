@@ -9,7 +9,7 @@ Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separatio
 - Bind opaque graph invocations into the common generation workflow. Share the interpreter, token policy, output validation and commit boundary.
 - Open a selected package program with caller-provided Native resources. Share immutable package assets across managed workers and validate tensor and opaque ports before dispatch.
 - Execute mixed tensor and opaque workflows in the existing interpreter. Commit the private slot frame with tensor carries under exclusive access. Price Host copies and stage all committed carries before transferring workflow ownership.
-- Expose bounded candidate selection and lineage-checked restoration of complete managed bundles. Only committed results may reach consumers.
+- Expose bounded candidate selection and lineage-checked restoration and promotion of complete managed bundles. Only committed results may reach consumers.
 - Bind declared opaque slots to graph sessions. Keep the direct component API separate from workflow scheduling and reject unsupported tensor-only execution.
 - Enforce branch authorization for both Native and workflow session forks. Validate the live participants and their retained state before publishing a child.
 - Exercise cross-session slot handoff and rollback against the real page pool. Keep slot validation and publication in the session layer.
@@ -23,6 +23,9 @@ Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separatio
 - Share immutable pages across concurrent attention readers. Require exclusive pool access for writes and adapt one private fork per direct append to synchronous row dispatches. Validate ragged chunks before dispatch and isolate partial acceptance by version. Retire unpublished children on every failure and keep page identities out of provider kernels. Bind versioned page histories to their original cache and retain its governor grant through the last snapshot.
 - Keep nxrt-ort exclusively in dev-dependencies. Load Native placement through nxrt-runtime-config. In differential fixtures keep the ORT environment alive through the final shared session drop.
 - Invoke declared workflow components directly and reserve source weights once. Leave graph fusion to EPs and ahead-of-time tooling.
+- Predict all tracks in one frame from a single pinned bank. Apply caller-owned mask policy, then encode propagated masks and initialize external masks before publishing a shared frame-bank version.
+- Return prepared frame output only after publication; do not keep display tensors in pinned history.
+- Run prepared frame detectors and validate query-axis alignment. Leave score interpretation, suppression, and track association with the caller.
 - Keep one Native decoder owner per engine. Use complete committed boundaries for named forks and checkpoint restore. Keep ORT page mirroring and reference state under cfg(test).
 - Explicit trusted AMD aggregate replay is named buffered text only. Bare GGUF preparation pins the same trusted factory, original keyed sources, and operator byte ceiling, and proves FP16 append roles before loading. Keep the compiled allocation recipe Send and the authorized turn owner thread-affine; publish the logical cursor only when the owning buffered turn commits.
 - Bind indexed static-cache writes to the committed cursor and pass the valid post-write length separately. Never count these complete replacement tensors as paged KV.

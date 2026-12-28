@@ -4,7 +4,8 @@ pub(super) mod growth;
 pub(super) mod resident;
 
 use super::{
-    InferenceSession, Result, StateHandle, StateSession, Tensor, VersionPin, WriteTicket, rejected,
+    InferenceSession, Result, StateFeed, StateHandle, StateInputs, StateSession, Tensor,
+    VersionPin, WriteTicket, rejected,
 };
 use crate::{IoMeta, SharedWeightGroup};
 use nxrt_ir::DataType;
@@ -375,10 +376,12 @@ impl FeedbackSession {
         })
     }
 
-    pub fn run(
+    /// Lend external inputs for one synchronous step. Outputs and the
+    /// published state own their storage.
+    pub fn run<'a>(
         &mut self,
         ticket: WriteTicket<TensorState>,
-        inputs: &[(&str, &Tensor)],
+        inputs: impl Into<StateInputs<'a>>,
     ) -> Result<PublishedStep> {
         self.run_with_decision(ticket, inputs, |_| Ok(StateDecision::Publish))?
             .ok_or_else(|| rejected("missing publication for an accepted step".into()))
@@ -387,14 +390,14 @@ impl FeedbackSession {
     /// Decide once on complete graph outputs in original order, outside the
     /// coordinator lock. Do not perform external effects in this callback.
     /// Errors, unwind and Abort leave the whole previous bundle visible.
-    pub fn run_with_decision(
+    pub fn run_with_decision<'a>(
         &mut self,
         ticket: WriteTicket<TensorState>,
-        inputs: &[(&str, &Tensor)],
+        inputs: impl Into<StateInputs<'a>>,
         decide: impl FnOnce(&[Tensor]) -> Result<StateDecision>,
     ) -> Result<Option<PublishedStep>> {
         ticket.ensure_active()?;
-        let result = self.evaluate(ticket.base().get(), inputs)?;
+        let result = self.evaluate(ticket.base().get(), inputs.into())?;
         ticket.ensure_active()?;
         if matches!(decide(&result)?, StateDecision::Abort) {
             return Ok(None);
@@ -409,16 +412,17 @@ impl FeedbackSession {
 
     /// Compose feedback with other work under one outer write ticket. This
     /// computes an owned successor without publishing any intermediate head.
-    pub fn stage(
+    /// Input storage may be recycled before the publication decision.
+    pub fn stage<'a>(
         &mut self,
         base: &TensorState,
-        inputs: &[(&str, &Tensor)],
+        inputs: impl Into<StateInputs<'a>>,
     ) -> Result<StagedFeedback> {
-        let result = self.evaluate(base, inputs)?;
+        let result = self.evaluate(base, inputs.into())?;
         self.collect_feedback(result)
     }
 
-    fn evaluate(&mut self, base: &TensorState, inputs: &[(&str, &Tensor)]) -> Result<Vec<Tensor>> {
+    fn evaluate(&mut self, base: &TensorState, inputs: StateInputs<'_>) -> Result<Vec<Tensor>> {
         if !Arc::ptr_eq(&self.spec.0, &base.spec.0) {
             return Err(rejected(
                 "foreign state spec, use the same authorized spec across sibling sessions".into(),
@@ -429,7 +433,18 @@ impl FeedbackSession {
 
     fn evaluate_slots<'a>(
         &mut self,
-        inputs: &[(&str, &Tensor)],
+        inputs: StateInputs<'a>,
+        value_at: impl Fn(usize) -> &'a Tensor,
+    ) -> Result<Vec<Tensor>> {
+        match inputs {
+            StateInputs::Tensors(inputs) => self.execute(inputs, value_at),
+            StateInputs::ScopedHost(inputs) => self.execute(inputs, value_at),
+        }
+    }
+
+    fn execute<'a, I: StateFeed<'a>>(
+        &mut self,
+        inputs: &[(&str, I)],
         value_at: impl Fn(usize) -> &'a Tensor,
     ) -> Result<Vec<Tensor>> {
         let mut feeds = Vec::with_capacity(self.inputs.len() + inputs.len());
@@ -444,11 +459,11 @@ impl FeedbackSession {
         for (port, slot) in &self.inputs {
             let value = value_at(*slot);
             self.spec.0.slots[*slot].check_profile(port, value)?;
-            feeds.push((port.name.as_str(), value));
+            feeds.push((port.name.as_str(), I::slot(value)?));
         }
         let result = match &mut self.program {
-            Program::Plain(s) => s.run(&feeds)?,
-            Program::Guarded(s) => s.run(&feeds)?,
+            Program::Plain(s) => I::execute(s, &feeds)?,
+            Program::Guarded(s) => s.run_checked(&feeds)?,
         };
         if result.len() != self.outputs.len() {
             return Err(rejected(format!(

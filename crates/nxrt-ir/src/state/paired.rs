@@ -2,6 +2,25 @@
 //! rewrite, opaque opset import or persistent state is implied by recognition.
 use super::*;
 
+/// One independent fixed-bank replacement. Graph-level proof only. The
+/// invocation must still bind the complete plan before addressing any row.
+pub struct KvReplacement {
+    pub past: ValueId,
+    pub next: ValueId,
+    pub step: [String; 2],
+    pub control: String,
+    pub write: KvWrite,
+    /// Read by the residual graph even if publication is not requested.
+    pub observed: bool,
+}
+
+/// Disjoint store writes followed by an optional read-only graph. The
+/// reader retains the original value IDs. Both plans must be admitted.
+pub struct KvReplacements {
+    pub writes: Vec<KvReplacement>,
+    pub readers: Option<RecognizedKvGraph>,
+}
+
 #[derive(Clone)]
 pub struct RecognizedKvGraph {
     graph: Graph,
@@ -52,6 +71,150 @@ impl RecognizedKvGraph {
     }
     pub fn plan(&self) -> &NativeStatePlan {
         &self.plan
+    }
+
+    /// Split independent fixed-bank writes from their consumers. Keep
+    /// every other computation in a closed read-only graph, including
+    /// consumers of the original versions. No implicit storage order.
+    /// Writes follow logical output order (the position of each key).
+    pub fn replacements(&self) -> Option<KvReplacements> {
+        let g = &self.graph;
+        let mut roots = HashMap::new();
+        let mut banks = Vec::new();
+        let mut outputs = HashSet::new();
+        let mut writes = HashMap::new();
+        let feed = |id| {
+            let v = g.value(id);
+            (v.is_graph_input()
+                && !g.is_initializer(id)
+                && v.producer().is_none()
+                && self.plan.schema().version(id).is_none())
+            .then(|| v.name.clone())
+            .flatten()
+        };
+        for op in self.plan.kv()?.source_operations() {
+            match op {
+                KvOp::Import {
+                    state: KvSource::Tensors(pair),
+                    capacity,
+                } => {
+                    if pair.iter().any(|&id| {
+                        !g.value(id).is_graph_input()
+                            || g.is_initializer(id)
+                            || g.value(id).producer().is_some()
+                    }) {
+                        return None;
+                    }
+                    roots.insert(pair, capacity);
+                }
+                KvOp::Update {
+                    past: KvSource::Tensors(past),
+                    next: KvSource::Tensors(next),
+                    step: [key, value],
+                    write,
+                } => {
+                    if self.ports.get(&next[0]) != Some(&next) {
+                        return None;
+                    }
+                    let capacity = std::num::NonZeroUsize::new(roots.remove(&past)?)?;
+                    for pair in [past, next] {
+                        banks.push(KvBinding {
+                            past: pair,
+                            present: None,
+                            capacity,
+                        });
+                    }
+                    writes.insert(
+                        next[0],
+                        KvReplacement {
+                            past: past[0],
+                            next: next[0],
+                            step: [feed(key)?, feed(value)?],
+                            control: feed(write.control()?)?,
+                            write,
+                            observed: false,
+                        },
+                    );
+                    outputs.extend(next);
+                }
+                _ => return None,
+            }
+        }
+        if !roots.is_empty() || writes.is_empty() {
+            return None;
+        }
+        // Recognition proved the scatter and any private index grid. Its
+        // only leaves may be graph feeds and immutable axes constants.
+        let mut stack = outputs.iter().copied().collect::<Vec<_>>();
+        let mut nodes = HashSet::new();
+        while let Some(id) = stack.pop() {
+            let v = g.value(id);
+            if let Some(producer) = v.producer() {
+                if nodes.insert(producer) {
+                    stack.extend(g.node(producer).inputs().iter().flatten().copied());
+                }
+            } else if !v.is_graph_input() && !g.is_constant_initializer(id) {
+                return None;
+            }
+        }
+        let results = g
+            .outputs()
+            .iter()
+            .copied()
+            .filter(|id| !outputs.contains(id))
+            .collect::<Vec<_>>();
+        let readers = if nodes.len() == g.num_nodes() {
+            if !results.is_empty() {
+                return None;
+            }
+            None
+        } else {
+            // Reuse the ordinary paired reader proof. An exposed index grid,
+            // unpaired K/V tap or unsupported mask must keep tensor execution.
+            let residual = g
+                .nodes()
+                .keys()
+                .filter(|id| !nodes.contains(id))
+                .collect::<Vec<_>>();
+            if results.is_empty() || !residual.iter().any(|&id| g.node(id).op_type == "Attention") {
+                return None;
+            }
+            let uses = residual
+                .iter()
+                .flat_map(|&id| g.node(id).input_values())
+                .collect::<HashSet<_>>();
+            let mut boundary = g
+                .inputs()
+                .iter()
+                .copied()
+                .filter(|id| uses.contains(id))
+                .collect::<Vec<_>>();
+            banks.retain(|b| b.past.iter().any(|id| uses.contains(id)));
+            for bank in &banks {
+                if !bank.past.iter().all(|id| uses.contains(id)) {
+                    return None;
+                }
+                if let Some(write) = writes.get_mut(&bank.past[0]) {
+                    write.observed = true;
+                    boundary.extend(bank.past);
+                }
+            }
+            boundary.extend(
+                g.initializers()
+                    .keys()
+                    .copied()
+                    .filter(|id| g.is_constant_initializer(*id) && uses.contains(id)),
+            );
+            let mut graph = g.isolate_region(&residual, &boundary, &results).ok()?;
+            graph.retain_inputs(|id| !g.is_constant_initializer(id));
+            Some(Self::new(graph, &banks).ok()?)
+        };
+        let writes = g
+            .outputs()
+            .iter()
+            .filter_map(|id| writes.remove(id))
+            .collect();
+        Some(KvReplacements { writes, readers })
     }
 
     pub fn partition_kv_rows(&self) -> Option<KvRowPartition<'_>> {

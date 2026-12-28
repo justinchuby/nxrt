@@ -277,7 +277,39 @@ The caller can also recover an output's original allocation after completion.
 Recovery fails without consuming the resident if a prepared or submitted
 reader still owns it. A completed input can likewise be reclaimed and
 refilled on the exact runtime without changing its Device address. Refill
-is a synchronous Host upload outside capture, not part of graph replay.
+is a synchronous Host upload outside capture.
+
+`FixedDeviceFeedback::try_refill_from_device` copies a completed resident to
+an exclusive ordinary feed on the same live runtime. Both allocations must
+be distinct and match the registered memory descriptor and compiled port.
+Preflight the Device pair with `CanCopy` before first use. A successful
+`CopyTensors` with no streams must complete the copy before returning so
+the producer can reuse its output immediately. Cache the transfer separately
+from uploads and readbacks. A different runtime or a declined pair returns
+`false` before writing. Errors propagate. Uncertain completion quarantines
+the runtime with both allocations, the transfer and the captured binding.
+
+`FixedDeviceFeedback::stage_refill_via_host` explicitly bridges a completed
+Device tensor into an existing ordinary feed. Check both directions for
+external readers and verify source identity, port geometry and the Host
+payload limit before readback. Hold the exclusive cycle borrow across the
+pause. A staging value owns the completed bytes independently of the source
+runtime. Its `finish` reserves the target again and writes to the original
+address. Dropping before upload leaves that address unchanged. A failed
+copy with uncertain completion quarantines its endpoints on the runtime
+that issued the copy. Both transfers are synchronous and outside capture.
+
+For repeated uploads, resolve the invocation once and use its
+`upload_input` or `upload_retained_input` with the issuing runtime's
+stream. Both use the stream's allocator and synchronous upload transfer.
+Each new resident still owns its own backing. A borrowed input uses the
+stream's reusable Host staging allocation. A retained, element-aligned
+input supplies its own bytes and leaves that staging allocation untouched.
+On success the upload releases the retained owner. If completion is
+uncertain, quarantine keeps both endpoints and the transfer object alive.
+The stream identifies resources here. Copies remain synchronous and
+outside replay.
+
 Enqueue does not allocate Device backing, stage tensors, or flush the stream
 in the Native bridge; the caller explicitly finishes the submission before
 using any output. An undersized workspace fails rather than falling back to
@@ -326,16 +358,17 @@ notifications, streams and calls. Ordinary session scheduling, caller-certified
 unsafe dispatch and fixed graph capture still use one stream.
 
 `prepare_fixed_sequence` retains the same certified compiled states and Device
-bindings across fenced runs. The sequence exposes only owned Host snapshots
-of its outputs, so a later run can overwrite its private buffers at unchanged
-addresses. A submitted failure invalidates the plan; a missing completion
-fence quarantines the retained owners. The caller can refill resident inputs
+bindings across fenced runs. The sequence exposes outputs through owned
+Host snapshots or scoped reads, so a later run can overwrite its private
+buffers at unchanged addresses. A submitted failure invalidates the plan.
+A missing completion fence quarantines the retained owners.
+The caller can refill resident inputs
 at the same address only after outside owners and prepared readers release
 them. A refill updates every in-sequence reader of that input and invalidates
 the prior outputs. A forwarded input is not refillable.
 
-A resolved input upload and a fixed sequence refill share the issuing
-stream's private Host staging and transfer object. The stream must belong
+A resolved input upload, a fixed sequence refill and a scoped `with_readback`
+share the issuing stream's private Host staging. The stream must belong
 to the exact compiled runtime. These copies complete synchronously, so
 subsequent ports can reuse the same allocation. Capacity and alignment
 grow to the largest requirements observed on that stream. Only the current
@@ -343,7 +376,10 @@ port's initialized bytes are visible to the transfer. A failed copy
 quarantines the workspace with the bindings. The last stream or sequence
 owner releases idle storage. The stream also retains a separately checked
 transfer for readbacks. Cross-runtime handoff uses the source stream's
-readback and the target stream's upload. Output snapshots remain independent.
+readback and the target stream's upload. During a scoped read the callback
+holds the workspace exclusively. Nested reads need their own storage.
+Once the callback returns, the stream retains one idle workspace. Owned
+`readback` snapshots use independent staging and leave that workspace alone.
 
 An application can explicitly `capture()` a warmed fixed sequence if the
 pinned image advertises `CAP_BOUND_DEVICE_GRAPH_V1` and accepts every compiled

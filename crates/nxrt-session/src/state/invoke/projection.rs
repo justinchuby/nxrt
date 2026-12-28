@@ -3,11 +3,7 @@
 use super::*;
 
 pub(super) enum Wider {
-    Source(
-        Box<InvocationGraph>,
-        Arc<WeightStore>,
-        ExecutionProviderOrder,
-    ),
+    Source(Box<InvocationGraph>, Arc<WeightStore>, SessionResources),
     Prepared(Box<Projection>),
 }
 
@@ -15,17 +11,20 @@ impl Wider {
     pub(super) fn new(
         graph: InvocationGraph,
         weights: Arc<WeightStore>,
-        providers: ExecutionProviderOrder,
+        resources: SessionResources,
     ) -> Self {
-        Self::Source(Box::new(graph), weights, providers)
+        Self::Source(Box::new(graph), weights, resources)
     }
-    pub(super) fn ready(&self) -> bool {
-        matches!(self, Self::Prepared(_))
+    pub(super) fn graph(&self) -> Option<&Graph> {
+        match self {
+            Self::Source(..) => None,
+            Self::Prepared(p) => Some(p.graph()),
+        }
     }
     pub(super) fn prepare(&mut self) -> Result<&mut Projection> {
-        if let Self::Source(graph, weights, providers) = self {
+        if let Self::Source(graph, weights, resources) = self {
             // Retain the original on preparation failure so a later call can retry.
-            let plan = Projection::new((**graph).clone(), weights.clone(), providers.clone())?;
+            let plan = Projection::new((**graph).clone(), weights.clone(), resources)?;
             *self = Self::Prepared(Box::new(plan));
         }
         let Self::Prepared(p) = self else {
@@ -54,10 +53,14 @@ fn projection_names(graph: &Graph, ids: &[ValueId]) -> Vec<String> {
 }
 
 impl Projection {
+    pub(super) fn graph(&self) -> &Graph {
+        self.session.graph()
+    }
+
     pub(super) fn new(
         admitted: InvocationGraph,
         weights: Arc<WeightStore>,
-        providers: ExecutionProviderOrder,
+        resources: &SessionResources,
     ) -> Result<Self> {
         let projected = admitted.lower().map_err(rejected)?;
         let graph = projected.graph;
@@ -82,12 +85,8 @@ impl Projection {
                 feeds.insert(id, projection_names(&graph, fields));
             }
         }
-        let kv_plan = projected.plan.into_kv_guards();
-        let session = crate::state::prepare_tensor(
-            InferenceSession::builder().execution_providers(providers),
-            graph,
-            weights,
-        )?;
+        let kv_plan = projected.plan.kv_guards();
+        let session = crate::state::prepare_tensor(resources.builder(), graph, weights)?;
         Ok(Self {
             session,
             kv_plan,
@@ -98,10 +97,11 @@ impl Projection {
     pub(super) fn invoke(
         &mut self,
         outputs: &[InvocationPort],
-        tensors: &[(&str, &Tensor)],
+        tensors: StateInputs<'_>,
         states: &HashMap<ValueId, &StateValue>,
         expected: &HashMap<ValueId, KvHistory>,
         selected: Option<&HashSet<ValueId>>,
+        staging: Option<&crate::HostTensorAllocator>,
     ) -> Result<InvocationOutputs> {
         let mut exported = HashMap::new();
         // Two inputs can pin one immutable parent and still produce
@@ -111,19 +111,30 @@ impl Projection {
                 && let std::collections::hash_map::Entry::Vacant(entry) =
                     exported.entry(state.snapshot_key())
             {
-                entry.insert(state.export()?);
+                let allocator = staging.ok_or_else(|| rejected(
+                    "stored KV projection requires Host staging, supply InvocationSession::set_state_allocator or a Host-accessible provider".into()
+                ))?;
+                entry.insert(state.export_in(allocator)?);
             }
         }
-        let mut args = tensors.to_vec();
+        let mut args = tensors
+            .arguments(tensors.iter().len() + self.feeds.values().map(Vec::len).sum::<usize>());
+        for (name, value) in tensors.iter() {
+            args.push(name, value)?;
+        }
         for (&id, state) in states {
             let fields = state
                 .dense()
                 .unwrap_or_else(|| &exported[&state.snapshot_key()]);
             for (name, t) in self.feeds[&id].iter().zip(fields) {
-                args.push((name, t));
+                args.push(name, Input::Tensor(t))?;
             }
         }
-        let mut values = self.session.run(&args)?.into_iter();
+        let mut values = self
+            .session
+            .exec
+            .run_input_values(args.region())?
+            .into_iter();
         let mut next = || {
             values.next().ok_or_else(|| {
                 rejected("incomplete tensor projection, check provider output arity".into())
@@ -132,18 +143,26 @@ impl Projection {
         let mut result = InvocationOutputs::default();
         for port in outputs {
             if let Some(version) = port.lineage {
+                let mut field = || {
+                    next()?.into_tensor().ok_or_else(|| {
+                        rejected(format!(
+                            "projected field of state {:?} must be a tensor, check the provider output signature",
+                            port.name
+                        ))
+                    })
+                };
                 let root = version.root;
                 let source = states[&root];
                 let discarded = selected.is_some_and(|ids| !ids.contains(&port.id));
                 if let Some(binding) = source.bundle() {
                     let fields = (0..binding.spec.fields.len())
-                        .map(|_| next())
+                        .map(|_| field())
                         .collect::<Result<Vec<_>>>()?;
                     let prior = port.prior(source, |name| {
-                        tensors.iter().find_map(|&(n, t)| (n == name).then_some(t))
+                        tensors.iter().find_map(|(n, t)| (n == name).then_some(t))
                     })?;
                     if discarded || port.id == root {
-                        binding.check(fields.iter(), Some(prior))?;
+                        binding.check(fields.iter().map(Input::Tensor), Some(prior))?;
                         if !discarded {
                             result.states.insert(port.name.clone(), source.clone());
                         }
@@ -154,7 +173,7 @@ impl Projection {
                     }
                     continue;
                 }
-                let pair = [next()?, next()?];
+                let pair = [field()?, field()?];
                 if discarded {
                     // Validate even a discarded branch, without charging the
                     // state store for a version nobody can observe.
@@ -171,11 +190,17 @@ impl Projection {
                     // Do not charge the store for a second copy of its pages.
                     source.clone()
                 } else {
-                    source.kv_owner()?.create(expected[&port.id], pair)?
+                    source.projected_result(
+                        exported.get(&source.snapshot_key()),
+                        expected[&port.id],
+                        pair,
+                    )?
                 };
                 result.states.insert(port.name.clone(), version);
             } else {
-                result.tensors.insert(port.name.clone(), next()?);
+                let value = next()?;
+                port.check_output(&value)?;
+                result.outputs.insert(port.name.clone(), value);
             }
         }
         if values.next().is_some() {

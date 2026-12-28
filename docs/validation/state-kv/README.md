@@ -123,6 +123,45 @@ target/debug/examples/state_kv_probe target/state-kv/portable.onnx --handoff \
     "$DRIFT/libnxrt_ep_drift_plugin.dylib"
 ```
 
+### Two sessions from one opaque package
+
+The [managed round trip](../../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/package/branch.rs)
+loads one entry twice after removing the source directory. A CPU row reader
+forks a complete two-row page, an exclusive Metal session appends a third row,
+and the CPU continues both the returned branch and its untouched sibling.
+After the Metal step the pool holds two pages, one shared by both branches. Both
+handoff plans report zero host copy bytes. Tensor execution can still move
+data. The test compares both attention results against FP64 within 2e-5,
+checks all K/V values exactly and requires the page pool to drain.
+
+This passed on M5 Ultra with the plugin and bridge hashes in
+[Distributing Metal pipeline archives](#distributing-metal-pipeline-archives).
+Use that section's Bazel build and environment, then run
+
+```sh
+bazel-bin/_nxrt-engine-test-state_kv_pages --ignored --exact \
+  invoke::slots::workflow::package::branch::repeated_entrypoint_round_trip_on_metal \
+  --test-threads=1
+```
+
+The [bounded pool test](../../../crates/nxrt-engine/tests/state_kv_pages/invoke.rs)
+`projected_chunks_keep_full_pages_and_rebuild_only_the_tail` starts with
+two or three rows and one free two-row page. A five-row result exhausts
+the pool after staging private data. A four-row retry fits while the
+parent stays pinned. Both heads and unequal K/V widths match dense
+execution, and dropping both branches releases every page.
+
+The [32K tensor fallback test](../../../crates/nxrt-engine/tests/state_kv_pages/invoke/projected/traffic.rs)
+keeps the parent pinned during each append. With 16 rows per page the
+pool records one page allocation at each length. This counts physical
+KV pages only. The projected graph still receives full Host tensors.
+
+|Prior rows|Shared pages|Live pages with both versions|Rows written to the new page|
+|---:|---:|---:|---:|
+|32,767|2,047|2,049|16|
+|32,768|2,048|2,049|1|
+|32,769|2,048|2,050|2|
+
 ## Import baselines on the same host
 
 The paired Llama fixture uses equivalent FP32 weights and independently
@@ -209,14 +248,16 @@ done
 
 The [ONNX feedback discussion draft](onnx-feedback.md) gives a terminal-state
 counterexample, an opset-29 recovery graph and a reproducible comparison
-of 16 models and 133 Native CPU datasets. The draft identifies limitations
+of 17 models and 138 Native CPU datasets. The draft identifies limitations
 of the ONNX reference evaluator for empty scans and padded recurrent inputs.
 The [RNG example](onnx-rng.md) isolates the effects of changing draw boundaries.
 
 For KV specifically, run the [example and vector generator](../../architecture/STATE_OPERATORS.md#reproduce-the-checks).
 Each KV directory contains a model and five datasets ordered by graph input
-and output. Both growing-cache models use the same inputs. Expected outputs
-come from a separate FP64 softmax reference rounded to FP32. All five models,
+and output. The direct control and single-reader projection use the same
+inputs. The [two-reader projection](onnx-feedback.md#two-readers-of-one-successor)
+adds per-lane lengths. Expected outputs come from a separate FP64 softmax
+reference rounded to FP32. All six models,
 including [contiguous](../../architecture/STATE_OPERATORS.md#linear-and-circular-kv-snapshots) and
 [noncontiguous writes](../../architecture/STATE_OPERATORS.md#noncontiguous-kv-rows),
 run with the stock ONNX reference evaluator. Shape checks
@@ -235,6 +276,523 @@ cuts. It does not demonstrate a need to standardize new serialized
 operators. In particular the Metal run uses ordinary tensor expansion. An
 upstream proposal would still need independent backend review and a concrete
 case where bindings and existing operators cannot express the required result.
+
+## State workload checks
+
+Run the [#4186](https://github.com/justinchuby/nxrt/issues/4186)
+acceptance cases on macOS or Linux from the repository root with Python 3
+and Bazelisk. The resident plugin fixtures require one of these hosts.
+
+```sh
+python3 docs/validation/state-kv/workloads.py
+```
+
+The [runner](workloads.py) passes exact Rust test names to Bazel and checks
+each target's log for every expected pass. A renamed or ignored case fails
+the run even if libtest exits successfully. Keep the default
+`bazel-testlogs` link. Set `BAZEL` to select an executable. Extra arguments
+such as `--jobs=4` go to Bazel. The suite uses Native CPU and local plugin
+fixtures with ORT disabled. No weights, live tools or accelerator are required.
+
+The three [agent traces](delta.md) cover a 32K prompt with 100 tool returns,
+a simulated wait with peer traffic and a middle edit. A separate recurrent
+case extends a shorter saved prefix after cancellation and compares the
+result with fresh segmented and whole-prompt execution. The eight-way fork
+runs against the paged cache. Run [scheduler fairness](fair-prefill.md)
+separately. External tool journaling, compaction policy and end-to-end agent
+latency belong to separate application experiments.
+
+### Execution paths
+
+|Path|What establishes the result|
+|---|---|
+|Native|CPU programs read page rows directly. Classifier admission, ordinary collection outputs and indexed updates exercise independent capabilities.|
+|Converted|Compare managed slots with explicit tensor feedback for attention, convolution, gated delta, RNN, GRU, LSTM, windows and stochastic steps. Unsupported row widths can use tensor lowering before a write.|
+|Device fixture|Check feedback bank ownership, replay eviction, recovery, cross-session staging and a local copy decline followed by explicit Host transfer. Check EPContext port order and plugin table compatibility.|
+|Rejected|Implicit draws in a closed loop, incompatible slot extents and incomplete API tables fail admission. A failed device copy or uncertain submission cannot be retried as a decline.|
+
+#### Prepared KV graph and runtime fallback
+
+The [package test](../../../crates/nxrt-engine/tests/state_kv_pages/native.rs)
+loads an opaque graph and an approved, pre-lowered tensor graph from the
+same variant. Repeat with a directory and a single ZIP. Two readers attend
+to the first row at capacity 16. At capacity 32 the target misses and the
+second session lowers the source at runtime. Check both contexts and the
+two-row successor. On Unix the test also replaces the archive path between
+source loading and artifact selection. Both reads use the original file.
+This exercises portable graph preparation. Hardware binary reload remains
+a separate check.
+
+The same suite runs `prepared_file_admission_is_lazy_bounded_and_reentrant`
+with a 256 KiB payload in both layouts. Verify that a miss skips file creation,
+an oversized member leaves the file empty, and approval can read the same
+archive again. Reject a nonempty destination, a negative host verdict, a
+verifier error and a ZIP with a corrupted last byte.
+
+#### Compiled feedback reuse
+
+When a cached wrapper includes a compatibility sidecar, a Device plugin
+registers its hardware before validation. The factory can inspect the
+selected device without creating an EP. The [lookup test](../../../crates/nxrt-session/src/epcontext_cache.rs)
+covers both explicit selection and plugin enumeration. Discovery failure,
+an unsupported factory ABI, a negative verdict, an unknown result or a
+callback error causes a miss. Missing validators and an explicit
+`EP_NOT_APPLICABLE` leave the final decision to compilation. A Host
+interface that hides an accelerator supplies no accelerator descriptor.
+
+The [two-slot test](../../../crates/nxrt-session/src/state/feedback/resident/tests.rs)
+seeds an embedded EPContext for one of two additions. A matching sidecar
+keeps the wrapper and registers its profile. A wrong device or callback
+error withdraws the entry and compiles the source. In all three runs the
+stream finishes with the original epoch visible. One publish advances it
+to 1 and returns `v = 3` and `x = 4` from seeds 2 and 1. This C fixture
+exercises Native discovery, cache reload, compilation and state ownership.
+It does not measure a physical GPU or an external compiler.
+
+The same fixture checks explicit in-memory restore. A bad target, missing
+validator for a supplied claim, external context or swapped output fails
+before dispatch. Retry with the right device, drop the wrapper bytes and
+verify both slots publish together. The loader also rejects nested external
+tensor references before file resolution.
+
+The [QNN mock](../../../crates/nxrt-ep-qnn/src/mock.rs) binds both a direct
+wrapper and authorized bytes to one group. Check one binary restore, two
+retrieved graphs, no extra graph compilation and independent fork, cancel
+and retry results. To exercise the FP16 variant on a configured Qualcomm
+HTP host with QAIRT installed, run
+
+```sh
+cargo test -p nxrt-ep-qnn --test qnn_hardware -- --ignored --exact htp_real_hardware_fp16_and_cross_session_shared_context
+```
+
+Require one passing test. An ignored test on another host proves only that
+the harness built.
+
+The [lazy projection test](../../../crates/nxrt-engine/tests/state_kv_pages/invoke/provenance.rs)
+opens a native opaque graph from a directory and a ZIP. One row runs without
+artifact access. On Unix, replace the ZIP pathname before the first wider
+input. Deny the first authorization and check that the store counters stay
+unchanged. Retry against the original open file. A mock provider binds
+both updates to graph kernels and resolves their output sizes from tensor
+metadata. Compare output and complete K/V bytes to a CPU planning miss
+across widths 2, 1 and 2. Require one successful lookup across these calls.
+
+#### ANE feedback banks
+
+The in-process [feedback plan](../../../crates/nxrt-ep-ane/src/feedback.rs)
+binds the previous bank directly as inputs and a free bank as outputs.
+The caller seeds the first version, stages or submits steps and can read
+any immutable version back explicitly. The tests below take the Darwin
+host lock and require Apple Silicon with ANE and IOSurface access.
+
+```sh
+export NXRT_ORT_LIB=/nonexistent/nxrt-no-ort RUST_MIN_STACK=16777216
+bazelisk build //:_nxrt-ep-ane-test //:_nxrt-ep-ane-test-transformer
+bazel-bin/_nxrt-ep-ane-test --ignored --exact --test-threads=1 --nocapture \
+  specialize::tests::resident_history_and_linear_attention_match_host_feedback \
+  specialize::tests::opaque_fp16_fields_share_one_publication \
+  feedback::pending::tests::delayed_completion_holds_both_banks
+bazel-bin/_nxrt-ep-ane-test-transformer --ignored --exact --test-threads=1 --nocapture \
+  feedback::resident_feedback_keeps_pinned_versions_across_abort_and_reuse \
+  feedback::async_feedback_isolates_cancelled_and_replacement_writers
+```
+
+On Apple M5 Ultra, build `26B131`, the following are allocation sizes
+reported by IOSurface. Bank bytes include all versions. Staging covers
+ordinary I/O. Neither column counts the compiled model or driver storage.
+
+|Graph and port type|One logical state|Banks|Bank bytes|Staging bytes|
+|---|---:|---:|---:|---:|
+|CausalConvWithState FP32|128|2|32,768|32,768|
+|LinearAttention gated delta FP32|1,024|2|32,768|98,304|
+|Two linked additions and a reader FP16|64|3|98,304|32,768|
+|Two linked additions and a reader FP32|128|3|98,304|32,768|
+|Same FP32 graph with two staging lanes|128|3|98,304|65,536|
+
+For the first two graphs select opaque `StateRead` and `StateReplace`
+ports via `FixedBundleProgram::select`. The default ANE instance declines
+FP32 ports. The second instance explicitly allows FP16 compute. Compare
+eight successive outputs and
+the final state to separate tensor-only ANE calls that read and upload
+the history each step.
+All values matched exactly. The resident path binds the state surfaces
+directly across seven intermediate boundaries. This removes 1,792 and
+14,336 logical bytes of explicit state copies respectively (seven reads
+and seven writes). Physical bus traffic and latency were not measured.
+
+The FP16 opaque test first offers a 4 KiB budget. The logical state fits,
+but the minimum staging and bank allocations exceed it. With sufficient
+space, discard a completed request, then publish two asynchronous steps.
+Check the previous pair before each publication and read the final pair
+after dropping the program. Reject a 63-byte transfer limit for the
+64-byte pair. Restore the same epoch in a second compiled plan, then
+reuse that checkpoint for CPU execution. Verify CPU output 21 at epoch
+3 and ANE output 30 at epoch 4. Prepare a 64-byte Host standby before
+publishing epoch 4. Cancel a later submission and retain its drain.
+Fork the standby on CPU and check output 41. Refuse upload while the
+drain holds the second bank, then wait on a worker. Upload the
+child into the freed ANE bank and verify (11, 39) while the parent
+remains at epoch 4. Promote to epoch 5 and verify the Host allocation
+is shared. Reject takeover by the child or the stale parent. Resume from
+the promoted standby and check CPU output 54 at epoch 6. The old pin
+still reads (5, 12).
+Separately round-trip FP16 and FP32 negative zero, a subnormal, infinity
+and a NaN payload through a Host checkpoint without arithmetic. Compare
+the raw bits, including FP32 ports with FP16 compute enabled.
+
+`bazelisk test //:nxrt-session-test` also exercises reordered slots,
+foreign owners, incomplete groups, upload failure and a competing
+commit during upload. The late upload must lose without retiring
+the current writer. Reject a short standby budget before reading, fail
+a readback and cancel during a successful read. Only a replacement
+writer can commit. Retrieving the prepared copy must never reread the device.
+Replicate an earlier pin while its child writer is busy. Reject a sibling
+fork point and stale promotion. Reuse the same Host storage across a new
+fork while keeping the three lineages distinct.
+
+The IR tests cover reversed equal-schema outputs, ambiguity, dynamic
+fields and a mixed graph whose KV guards must survive tensor fallback.
+
+The [two-slot case](../../../crates/nxrt-ep-ane/tests/transformer/feedback.rs)
+uses reversed input order and an ordinary output between the state outputs.
+Reject a budget one byte below the allocation. Cancel a completed candidate,
+advance two branches, exhaust the pool, release a pin and resume. Destroy
+the program and use a saved pin to restore explicitly into a different
+plan. Direct use of a foreign bank must fail before dispatch.
+
+For asynchronous execution, cancel the first ticket, resubmit from the
+same version and overwrite host inputs. Collect the replacement before the
+old result. Only the replacement can publish. Exercise exhaustion, discard,
+abandonment and completion after plan destruction. Separately, delay an FP16
+request with an IOSurface shared event and verify that a timed wait leaves
+both banks pinned after the caller releases the base. Repeat with a
+drain on another thread. Verify that the worker can poll before the event
+is signalled and that both bank grants survive program destruction.
+The hardware-free
+`failed_fence_refuses_candidate_and_returns_leases` test injects a completion
+error. The session test `movable_drain_reports_late_failure_and_local_decline_preserves_finish`
+checks asynchronous error context and a thread-affine decline. These
+checks establish ownership and ordering, with no assumption
+about concurrent device execution.
+
+The funded run uses one Host memory authority for overlapping plans.
+On the local M5 Ultra the 64-byte FP16 state needed two 32 KiB banks
+and a 32 KiB staging lane. Dropping the plan with one version pinned
+retained 32 KiB. Compiling a replacement failed at 131,071 bytes and
+succeeded at 131,072 bytes. Check both the process and Host counters
+against IOSurface allocation sizes. These numbers exclude Host copies,
+compiled programs and driver allocations. They measure buffer capacity,
+with no claim about process RSS. The shared-event test also destroys
+the plan before releasing the device. Both banks stay charged until
+completion. Finishing keeps only the readable successor. Discarding on
+the worker releases both banks.
+
+#### ANE readback
+
+On Apple Silicon macOS, run the following in isolation. The test takes the
+Darwin benchmark lock after the release build.
+
+```sh
+cargo test --release -p nxrt-ane-bindings --lib -- --ignored --exact \
+  tensor_data::transfer_tests::completed_fp16_readback --nocapture --test-threads=1
+```
+
+The binding runs an FP16 ReLU on the ANE with shape `[1,128,1,1024]`.
+Each completion yields one contiguous 256 KiB output. Read it twice in
+alternating order. Direct readback writes into caller storage. Staged
+readback allocates a 256 KiB temporary with `read_bytes` and copies it
+to the same destination. Both paths use the same binding revision.
+Change an input each step, fill the destination with a sentinel before
+each read and compare every output byte after timing.
+
+Local M5 Ultra, macOS build 26B131. Three runs of 10 warmups and 100
+measured submissions each. Times in microseconds, p50 / p95 per run.
+
+|Phase|Run 1|Run 2|Run 3|
+|---|---:|---:|---:|
+|Submit|47.9 / 54.7|51.0 / 74.9|47.1 / 60.6|
+|Wait for completion|120.1 / 135.5|109.0 / 125.0|123.3 / 134.0|
+|Direct read|5.5 / 6.5|4.8 / 6.5|5.0 / 7.1|
+|Staged read|10.0 / 11.3|9.7 / 12.1|10.2 / 12.3|
+
+These are warm binding costs. Compilation, allocation of reusable storage,
+input writes and validation are outside the timed sections. Wait includes
+host synchronization. The probe measures neither model throughput nor
+physical bus traffic. For layout coverage, run
+`bazelisk test //:nxrt-ane-bindings-test //:nxrt-ep-ane-test`. The tests
+check scalar addresses, padding, lock refusal, Host offsets and strides,
+uninitialized outputs, NaN restoration and exact state bits.
+
+#### Rebinding a loaded ANE model
+
+The opaque FP16 test above keeps a `PreparedFixedBundle` after dropping
+the original execution instance. Bind the same projection while an older
+bank is pinned and check refusal at one byte below the required overlap.
+For the final bind, drop all prior banks and observe zero Host grants
+while the prepared object is still live. On another thread, change to
+three banks and two lanes under a new slot and owner. Require refusal
+one byte below the new budget. At the exact budget, issue two requests,
+drop the instance and collect in reverse order. Expect 25 then 23,
+followed by zero retained grants after releasing the last seed.
+
+Run this binding test to check the lifetime of the mappings themselves.
+
+```sh
+bazelisk build //:_nxrt-ane-bindings-test
+bazel-bin/_nxrt-ane-bindings-test --ignored --exact \
+  executable::private_requests_share_code_but_release_mappings --test-threads=1
+```
+
+On Apple M5 Ultra the two instances shared the loaded program and
+procedure. The same surfaces reused one request within an instance but
+produced distinct mappings across instances. A weak reference to the
+first mapping expired when its instance dropped, with the second instance
+and prepared executable still live. An initialized graph variable rejected
+reuse. This checks process-local binding isolation. The compiler cache
+test below covers a separate cross-process path.
+
+#### ANE system compiler cache
+
+On Apple Silicon with access to AppleNeuralEngine and IOSurface, run the
+[feedback test](../../../crates/nxrt-ep-ane/tests/transformer/cache.rs)
+with the matching trusted plugin. The parent takes the Darwin lock.
+
+```sh
+bazelisk build //:nxrt-ep-ane-cdylib //:_nxrt-ep-ane-test-transformer
+export NXRT_ANE_PLUGIN="$PWD/bazel-bin/libnxrt_ep_ane.dylib"
+export NXRT_ORT_LIB=/nonexistent/nxrt-no-ort RUST_MIN_STACK=16777216
+bazel-bin/_nxrt-ep-ane-test-transformer --ignored --exact \
+  cache::system_cache_reloads_graph_without_request_state --test-threads=1 --nocapture
+```
+
+Five processes use the same static opset 29 graph computing
+`next = Conv(x, filter) + prior`. A fresh diagonal filter establishes a
+cold control without deleting shared cache entries. Require a strict miss,
+warm with runtime compilation enabled, reload in strict mode, negate one
+coefficient and require a miss, then reload the original in strict mode.
+Strict mode requires a positive system cache query and successful load.
+It cannot invoke the binding's compiler path.
+
+Each successful process requires one exclusive ANE partition, FP32 ports,
+explicit FP16 compute and zero fallback. It starts with a different
+history, aborts one complete forward, advances two forks independently
+and resumes the first fork. Check every state element and the original
+pin exactly. Values are representable in FP16.
+
+All five checks passed on Apple M5 Ultra, OS build `26B131`, plugin SHA-256
+`58960f4f4b8a2ff2a4d79b075fac4ec946a0b358e5959d40434cd00536fcb701`.
+This covers local reuse of an entire compiled feedback graph. MIL lowering
+and surface binding still run. The system cache supplies no distributable
+binary through this API. Cross-host replay and a damaged system entry
+remain unverified.
+
+#### Distributing Metal pipeline archives
+
+On macOS, set `NXRT_ML_DRIFT_BACKEND_LIBRARY` to the absolute path of a
+trusted Drift Metal bridge with binary cache diagnostics. Use a private
+workspace under trusted ancestors. The probe takes the Darwin host lock.
+
+```sh
+bazelisk build //:nxrt-ep-drift-cdylib //:_nxrt-engine-test-state_kv_pages
+mkdir -p target
+export NXRT_TEST_PRIVATE_ROOT="$PWD/target"
+export NXRT_TEST_PLUGIN_PATH="$PWD/bazel-bin/libnxrt_ep_drift.dylib"
+export NXRT_ORT_LIB=/nonexistent/nxrt-no-ort RUST_MIN_STACK=16777216
+bazel-bin/_nxrt-engine-test-state_kv_pages --ignored --exact \
+  replica::dispatch::probe::prepared::metal_pipeline_distribution \
+  --test-threads=1 --nocapture
+```
+
+Run three processes with independent cache directories. Start cold from
+a portable graph, then stream the Metal archive from its file into a new
+`.nxrtpackage`. Request a deliberately mismatched device identity and
+run the same package from source. Finally stream the matched archive into a
+private temporary file, verify its SHA-256 against the local cold run and
+publish that file under the host's cache filename without overwriting.
+Each child rebuilds the graph and runs four FP32 forks from a shared
+19-row prefix. Check both attention readers against the scalar oracle,
+all K/V values and the unchanged parent. Require one Metal dispatch per
+fork. Read the last cumulative pipeline counters in each process.
+
+On Apple M5 Ultra (OS build `26B131`) the archive occupied 68,288 bytes.
+Cold and incompatible runs each missed four pipelines. The matched run
+loaded one archive with four hits and zero misses. This covers host-directed
+pipeline reuse on one machine. Whole-graph compilation and cross-device
+portability require separate evidence.
+
+|Binary|SHA-256|
+|---|---|
+|Drift plugin|`8ec0418b2f3e63bc8b51d1d381f6b9865d675d3b1ec7c1b7dc035e28e0ae29a5`|
+|Metal bridge|`a21b9ace21a33f507b22b9d7ddc22b1183ce8a27197209ee2e44f84c56d6753d`|
+
+##### Independent producers and receivers
+
+Use the same test binary and setup above on each host. Supply each host's
+own trusted plugin and bridge. Run the producer first. The export needs
+a new path on the private test volume. Transfer the package separately
+from the two trusted digests printed by the test. A digest obtained
+alongside an untrusted download cannot authorize executable code.
+
+```sh
+probe=bazel-bin/_nxrt-engine-test-state_kv_pages
+case_name=replica::dispatch::probe::prepared::metal_pipeline_distribution
+NXRT_TEST_METAL_EXPORT="$PWD/target/a.nxrtpackage" \
+  "$probe" --ignored --exact "$case_name" --test-threads=1 --nocapture
+
+# On a receiver expected to hit, use the package and pipeline digests from A.
+NXRT_TEST_METAL_IMPORT="$PWD/target/a.nxrtpackage" \
+NXRT_TEST_METAL_PACKAGE_SHA256="$package_a" NXRT_TEST_METAL_EXPECT="$pipeline_a" \
+  "$probe" --ignored --exact "$case_name" --test-threads=1 --nocapture
+
+# On a different target B, verify source fallback and add its warmed profile.
+# Omit the export variable to test only the miss.
+NXRT_TEST_METAL_IMPORT="$PWD/target/a.nxrtpackage" \
+NXRT_TEST_METAL_PACKAGE_SHA256="$package_a" NXRT_TEST_METAL_EXPECT=miss \
+NXRT_TEST_METAL_EXPORT="$PWD/target/ab.nxrtpackage" \
+  "$probe" --ignored --exact "$case_name" --test-threads=1 --nocapture
+```
+
+Repeat the hit command on both receivers with `ab.nxrtpackage`, its **new**
+package digest, and each receiver's expected pipeline digest. The probe
+checks a bounded private copy and the exact locally generated graph before
+dispatch. It uses a separate cold control for counters and the local Metal
+cache name, including the device registry ID. It never imports the sender's
+cache name. A changed plugin, bridge or device identity must miss. A denied
+matched payload fails the test. The control is test setup, so these runs
+do not measure application startup latency.
+
+On the M5 Ultra above, a second plugin built with
+`--@rules_rust//rust/settings:per_crate_rustc_flag=crates/nxrt-ep-drift/src/lib.rs@-Copt-level=1`
+had SHA-256 `00d0bfe3294bfd2740d43e5c11d5fa954b52b4a428f72caec6ac2011ef5f3230`.
+It missed the first profile and executed the source with four cold misses.
+After extending the package, each plugin loaded one archive with four hits
+and zero misses. Both builds produced identical pipeline bytes. Using a
+path derived from the payload digest and checking equality during repack
+retained two targets with one 68,288-byte member. The ZIP went from
+150,607 bytes with separate paths to 80,845 bytes with a shared path.
+This verifies selection across builds on one machine. Repeat on separate
+hosts before claiming cross-machine compatibility.
+
+#### Embedded Metal state kernels
+
+The [MLX build](../../../crates/nxrt-ep-mlx/build_metal.rs) embeds
+`gdn_direct.metallib` and, when supported by the toolchain,
+`int8_paged_nax.metallib`. These are compiled kernels. The plugin still
+constructs a graph at runtime. Whole-model EPContext export and reload
+require separate evidence.
+
+On an Apple Silicon host with Metal 4 NAX, set `MLX_PREFIX` to the
+[scoped SDK](../../../crates/nxrt-ep-mlx/README.md) and run
+
+```sh
+bazelisk test --repo_env=MLX_PREFIX --test_env=ONNXRUNTIME_EP_MLX_REQUIRE_NAX=1 \
+  --test_env=NXRT_ORT_LIB=/nonexistent/nxrt-no-ort --test_arg=--test-threads=1 \
+  --test_arg=state_writes_check_evaluated --test_arg=gdn_direct_tests \
+  --test_arg=int8_nax_scatter_rejects --test_arg=int8_nax_misaligned \
+  --test_arg=int8_decode_nax_matches --test_arg=int8_prefill_nax_matches \
+  //:nxrt-ep-mlx-test
+```
+
+Check seven passes. The device requirement prevents the NAX tests from
+silently skipping. The scatter test binds K and V to aligned views shifted
+by one page. It checks the error returned by synchronous evaluation, the
+entire unchanged backing, then all K/V bytes after retry with independent
+destinations. The other tests check offset slices, adjacent ranges,
+read-only aliases, inactive outputs, prefill and decode against an FP32
+oracle, and direct state and capture outputs against the reference scans.
+
+### Publication failures
+
+The [architecture](../../architecture/STATE_OPERATORS.md) separates a
+completed invocation from the caller's decision to publish it.
+
+|Interruption|Observable check|
+|---|---|
+|Memory wait|A peer commits first. The original version cannot acquire a new writer.|
+|Cancel at layer 20 of 32|Pin and fork during the partial append. Cancel from another thread and admit a new writer. The first forward finishes its remaining 12 layers privately. Its second token never starts. Compare all retried K/V layers with the uninterrupted branch. Late cancellation observes the published version.|
+|Pinned destination|Hold a reader through fixed-bank reuse. Diverge using private storage and leave the pinned version intact.|
+|Lost response|Recover the committed result from an in-memory receipt after another commit and teardown. This provides no process-crash durability.|
+|Delayed tool result|Reject the old version even after slot reuse.|
+|Cancel after sampling|Accept two of four candidates. Retry and compare with uninterrupted generation.|
+|Sibling failure or veto|Retain the published output and state together. A lost transfer quarantines both endpoints.|
+|Host checkpoint before commit|Read a 4-byte slot then a 16-byte slot. Stop before either read or after both. Check no later transfer, no retained provisional storage and an intact replacement writer. Refuse the second allocation under a 19-byte grant. After growth, lose the Device fence before publication and retry on the original runtime.|
+|Random loop|Cancel, replay and compare draws and carried fields. Untaken branches consume no draws.|
+
+The suite also checks 19 rows across a 16-row page boundary, misaligned
+recovery cuts, cancelled prefetch, import cleanup, migration racing a
+writer, growth with a standby and
+[serial and overlapping scratch](scratch.md). Physical device peaks, real
+driver faults and independent runtimes need separate runs.
+
+### Workload evidence
+
+|Workload|What the test checks|Limit of the evidence|
+|---|---|---|
+|Classifier|[Stateless admission](../../../crates/nxrt-executor/src/selected/tests/stateless.rs) allocates nothing. A [stateful classifier](../../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/collections.rs) returns ordinary collections alongside feedback.|The allocation check covers state admission and inventory visits only.|
+|Diffusion|A [cross-session iteration](../../../crates/nxrt-mobius/src/state/tests/conformance/iteration.rs) commits draws, latents and history together. A [solver loop](../../../crates/nxrt-mobius/src/state/tests/conformance/native_loop.rs) restores history and draws. An [untaken branch](../../../crates/nxrt-mobius/src/state/tests/conformance/native_if.rs) skips an invalid gather and consumes no randomness.|The loop can use tensor lowering. Fixed Device storage is tested separately.|
+|Music generation|[ACE fixtures](../../../crates/nxrt-engine/tests/ace_music_v1_flash_e2e.rs) resume and fork codes and compare windowed rendering with serial output.|Synthetic graphs exercise workflow semantics.|
+|Recurrent stream|[Scan](../../../crates/nxrt-mobius/src/state/tests/conformance/native_scan.rs) carries a hidden vector across sessions and variable chunks. A final-step failure rolls back the whole chunk.|Native CPU with fixed per-step tensor shapes.|
+|Streaming audio|[Window tests](../../../crates/nxrt-mobius/src/state/tests/conformance.rs) check chunk boundaries and flush. [Filter chains](../../../crates/nxrt-mobius/src/state/tests/conformance/stream/chain.rs) advance both histories at the accepted cut.|No real-time latency bound.|
+|Sensors|[Borrowed frames](../../../crates/nxrt-session/src/state/feedback/tests/sensors.rs) can be reused before publication. Late and cancelled updates leave independent streams intact.|Synchronous Host loans only.|
+|Recommendation|[Indexed reads](../../../crates/nxrt-session/src/state/publication/tests/indexed.rs) combine shared weights with pinned row corrections under a buffer budget.|The mutable corrections are independent of immutable expert caching.|
+|Mixture of experts|[Cached programs](../../../crates/nxrt-executor/src/selected/expert_dispatch_tests/cache_selection.rs) protect selected experts through eviction, split CPU misses and retry failed cold builds. [Mapped reload](#mapped-expert-weights) preserves placement with external shape constants.|The portable adapter tests the rewrite. The MLX run also checks actual target calls. Neither counts OS page faults.|
+|Transformer|[Projected decode](../../../crates/nxrt-engine/tests/state_kv_pages/invoke/projected/traffic.rs) checks traffic at 32K. [Forks](../../../crates/nxrt-engine/tests/state_kv_pages/batch/agents.rs) exercise tail copies, rewind and eviction. [Eight Metal branches](fork.md#direct-indexed-pool-inputs) compare fixed and shared pool storage. [Alternating sessions](fork.md#alternating-sessions) measure reuse across batch widths.|Device allocation snapshots exclude within-step peaks.|
+|Multi-model pipelines|[Mixed workflows](../../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/attempt.rs) hand off committed values under budget. [Device tests](../../../crates/nxrt-session/src/state/feedback/resident/tests/handoff.rs) cover sharing, explicit copies and recovery after lost replay.|The default Device tests simulate transfers and completion.|
+|Fixed pipeline inputs|[Two recurrent plans](../../../crates/nxrt-session/src/state/feedback/resident/tests/input/fixed.rs) exchange eight frames at stable addresses. Excluding diagnostic reads, each frame takes one local Device copy or two Host transfers. A declined copy preserves the old feed. Uncertain completion blocks replay.|The C fixture counts plugin calls and allocations. [The CUDA case](../../architecture/STATE_OPERATORS.md#feed-a-running-cycle-from-another-device-plan) needs hardware.|
+
+The optional `metal_chain_commits_solver_and_draws_together` case uses
+the trusted Drift Metal setup and exclusive lock described below. Run the
+ignored case in `bazel-bin/_nxrt-mobius-test` with
+`NXRT_DRIFT_COMPILE_PARTITION=0` and `1`. The sampler and readout run on CPU.
+The CPU encoder exits before the first iteration. The same conditioning
+tensor feeds every branch. After a cancelled attempt, the solver runs on
+Metal for steps 1–2 and a fresh CPU session for steps 3–15. Four children
+then share the exact step-15 slot snapshot. The parent is dropped and
+the sampler, solver and readout sessions are replaced. The solver returns
+to Metal for steps 16–17, with a different gain per child and reversed
+execution order on the second step.
+
+Each child starts at epoch zero while its Philox counter continues from
+15. Compare every draw with an uninterrupted sampler and every latent,
+prior and image with the FP32 recurrence. The ordinary CPU case runs the
+same checks. The plugin uses Host I/O. This checks state continuity and
+placement without claiming Device residency or allocation-free execution.
+
+For interoperability, [the two-step comparison](../../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/portable.rs)
+checks managed slots against explicit tensor feedback. Both paths use NXRT.
+For a second implementation see the [independent ONNX checks](onnx-feedback.md).
+Run [CUDA recovery](../../architecture/STATE_OPERATORS.md#repair-a-lost-device-runtime-from-host)
+separately to check recapture on hardware.
+
+### Mapped expert weights
+
+Moving a Reshape target such as `[-1, 3]` into external data must preserve
+the known expert count. The [reload regression](../../../crates/nxrt-executor/src/selected/expert_dispatch_tests/cache_selection/softmax_first.rs)
+compares two route selections with the unfused graph. It also checks the
+partition because a correct CPU result could hide a lost placement. The
+loader and executor supply their existing weight store to shape inference.
+Only immutable, bounded INT32 and INT64 scalars and vectors are eligible
+for this external read. Without an admitted mapping inference remains
+conservative. The graph keeps the original initializer references.
+
+On M5 Ultra, macOS 27.2.1, all eight optional cache-selection tests passed
+with MLX 0.32.4. These cover dense, affine and packed Q4_K banks, changing
+token counts and ordered Softmax-first routing. The authored graph made
+4, 3 and 4 target calls as routing changed and returned. The separate
+arena test checked release of the physical grant at final scope drop.
+Use the [scoped MLX build](../../../crates/nxrt-ep-mlx/README.md#build-and-verify)
+and the shared host lock. This suite needs the Native arena factory. The
+Drift build used for indexed attention lacks that export.
+
+```sh
+bazelisk test //:nxrt-executor-test //:nxrt-ep-api-test
+export NXRT_ORT_LIB=/nonexistent/nxrt-no-ort
+export NXRT_MLX_PLUGIN_PATH="$PWD/target/debug/libnxrt_ep_mlx.dylib"
+export NXRT_HYBRID_MOE_TEST_PLUGIN="$NXRT_MLX_PLUGIN_PATH"
+export NXRT_HYBRID_MOE_TEST_DEVICE=mlx NXRT_HYBRID_MOE_TEST_PROVIDER=mlx
+bazel-bin/_nxrt-executor-test --ignored --test-threads=1 expert_dispatch_fixture::cache_selection::
+bazel-bin/_nxrt-ep-api-test --ignored --exact abi::native_arena::tests::mlx_factory_holds_real_physical_grant_until_final_scope_drop
+```
 
 ## Acceptance record for Mobius and functional state
 
@@ -291,10 +849,12 @@ python3 .github/scripts/verify_hotpath_invariants.py
   reads and explicit host exports still cost work.
 - Package tests cover an encoder, denoiser and VAE fixture, shared external
   ranges and guarded prepared-artifact selection. The host approves exact
-  bytes after matching its own target. No vendor binary was executed.
+  bytes after matching its own target. The CPU tests use inert payloads.
+  See [Metal pipeline distribution](#distributing-metal-pipeline-archives)
+  for the hardware check.
 
 This evidence is limited to the tested profiles. GPU-native paged execution,
-GPU Philox replay, direct ANE and CUDA execution, asynchronous publication
+GPU Philox replay, ANE plugin-resident feedback, CUDA execution, asynchronous publication
 across providers and large-checkpoint throughput remain unverified. The
 assembly and decoder fixtures are deliberately small.
 
@@ -336,8 +896,24 @@ The calling thread's largest Rust allocation request must stay below one
 old K field (8P bytes). After first use, the sum of requests must also
 stay below that field. Cold initialization can exceed the cumulative
 threshold. Reallocations count their entire new size. Explicit export
-outside the interval must trigger at least two requests of the exact
-successor field size, proving that the observer sees real dense payloads.
+outside the interval must trigger exactly two requests of the successor
+field size and none of the previous field size. The paged store fills the
+final K and V tensors directly.
+
+The [Host allocation test](../../../crates/nxrt-engine/tests/state_kv_pages/invoke.rs)
+`kv_staging_reserves_both_fields_before_read_and_moves_dense_result`
+uses a 32-byte governed allocator and a 32-byte history. With 16 bytes
+already held, explicit export, migration and tensor execution all fail
+before the store reads a row. Releasing those bytes allows migration
+and a tensor retry. The test also checks the pinned parent after retry.
+
+The [bundle tests](../../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/package/bundle.rs)
+leave room for two scalar fields but refuse their RNG field. Export,
+migration and zero initialization must leave no provisional buffers in
+the idle cache. A zero-copy handoff succeeds under the same constraint.
+The receiver and its fork refuse export while the original branch can
+still export. Restoring capacity allows the fork to export all three
+fields through the receiving allocator.
 
 These checks allow score scratch and page indices. Borrow counts do not
 measure bus traffic. The allocator observes neither other threads nor
@@ -363,9 +939,11 @@ by the plugin.
 Two histories have 16 common rows and distinct tails, one KV head of
 width two, FP32 K and V, three physical slots of 16 rows each. The four
 INT32 index tensors occupy 44 bytes. The shared payload is 812 bytes
-including 768 bytes of KV. The allocation test refuses a budget of 811
-bytes, admits a smaller configuration immediately afterwards, and
-checks that dropping the full replica returns its credits.
+including 768 bytes of KV. With an 811-byte budget the allocation test
+requires a refusal for all 812 bytes before the plugin allocates a slab.
+It checks that all 811 bytes remain available, exercises explicit Host
+fallback and retries a smaller layout under the same limit. At exactly
+812 bytes the shared reader succeeds. Dropping it returns the full grant.
 
 |Bind operation|Live KV bytes written|Other writes checked|
 |---|---:|---|
@@ -409,6 +987,51 @@ one INT64 live length per batch member (`nonpad_kv_seqlen`). That input
 already excludes tiled attention. Any visible intermediate or unproven
 shape preserves the source operators. Each call checks every index before
 dispatch. Negative indices use the ordinary Gather normalization rule.
+
+For a private `Less(Range(0, capacity, 1), ends)`, the indexed plan
+verifies the INT32 range or an identical immutable initializer. The
+rank-four end tensor has one column, with optional batch, head and
+query broadcast. Signed comparisons hide every key for nonpositive
+ends. Ends above capacity still respect the live length. Both score
+shaders clip the range after aligning the window to that length.
+
+The [replica fixture](../../../crates/nxrt-engine/tests/state_kv_pages/replica/dispatch/groups.rs)
+checks 18 queries against 32,768 keys. A single head-shared Boolean grid
+would require 589,824 bytes. The bound reader uploads 72 bytes of ends
+plus the usual 8-byte live length. One trailing query skips the ends.
+When every consumer excludes future keys, the 18-query group also
+skips the ends. With zero right extent and only the last key marked
+valid, a single 32,768-byte padding row suffices. The first 17 outputs
+are zero and the last sees that key. The mixed-window case keeps a
+single shared grid when one reader still needs lookahead.
+
+The same bank also splits at key 32,760, halfway through the final
+16-key page. With 18 trailing queries, ten read the earlier chunk and
+eight read the last eight keys. One pair of INT32 bounds per query
+costs 144 bytes for the batch. The fixture checks the exact binding
+budget, rejects one byte less and compares both heads against the
+expected averages (1 and 3 for the first value component).
+
+With distinct holes on two heads, the same case reserves 65,536 bytes of
+padding and uploads 144 bytes of bounds per call. Explicit per-query Boolean
+rows would take 1,179,648 bytes. The first head averages 1 and 9 across
+the two chunks. The second sees an empty first chunk and only the final
+key in the last chunk, returning 0 and 17. Swapping just the padding
+swaps those answers and writes zero KV pages on the second call.
+The initial padding upload costs 65,536 bytes. Swapping the heads changes
+keys N−9 and N−6 in each head, spanning four bytes. The second
+call writes eight bytes across two intervals. An identical third call
+writes zero. The three calls upload 65,544 padding bytes in total.
+These counts describe input payloads. They exclude Q, page tables, KV
+updates, device padding and temporary buffers on unfused paths.
+
+The [indexed tests](../../../crates/nxrt-ep-drift/src/operators/attention/indexed.rs)
+reject changed comparisons, ramps and interval columns, preserve graph outputs and
+verify a streaming plan whose logical grid exceeds the tensor limit.
+The combined-mask test verifies both orders of the conjunction and
+retains the original mask for observed grids or varying query rows.
+The Metal case rebinds signed bounds across two heads and two lanes,
+with 48 and 768 keys to exercise both score paths.
 
 The historical counts below predate [packed Boolean inputs](#multiple-queries-per-history).
 
@@ -515,7 +1138,11 @@ all contexts with direct CPU row dispatch to absolute tolerance 0.00003
 for standard ONNX with feedback. Check exported tail
 rows per head after all sessions and handles have gone away.
 
-On the M5 Ultra setup above there were eight reads per setting across
+The current second batch writes 80 live bytes. A retains the committed
+row in its replica slot across a private page copy and B starts again
+from a page boundary.
+
+In the earlier M5 Ultra control before tail reuse, there were eight reads per setting across
 both source encodings. Each default or strict Metal read ran one
 five-input graph with three shader nodes and 320 repacked bytes. The
 disabled-partition control ran three graphs with 2,912 repacked bytes
@@ -550,7 +1177,18 @@ the rejected suffix and verifies two tokens per branch in reverse order.
 |Batch|Physical pages refreshed|Live K/V bytes written into the replica|
 |---|---:|---:|
 |A × 3, B × 1|3|800|
-|B × 2, A × 2|2|240|
+|B × 2, A × 2|2|160|
+
+The second batch reuses A's two committed rows, replacing its rejected
+third row even though the replica still contains that value. A second
+case accepts just the first row of each two-row proposal for 15 rounds.
+Each round writes 80 live bytes. Two siblings then append independently
+to the same 15-row prefix. One inherits its slot and writes one row,
+the other writes all 16, for 680 bytes total. Both readers check their
+contexts against the expected means before either branch can publish.
+Drop both proposals and reverse the branches on retry. Each slot now
+retains the same 15 committed rows. The two changed final rows cost
+80 live bytes in total, down from 1,280 without the common-parent check.
 
 The assertions cover both Host tensors and persistent bindings on Native
 CPU. Counts describe one projection shared by both readers. They exclude
@@ -603,6 +1241,32 @@ at 16 and 19 committed rows.
 
 ### Persistent reader bindings
 
+The [32K boundary test](../../../crates/nxrt-engine/tests/state_kv_pages/replica/dispatch/lengths.rs)
+also binds 256 queries to the same 32,767-row Host history. The replica
+has 2,048 blocks of 16 rows and one 2 MiB INT32 block table. On a second
+identical bind it keeps the table address, writes zero KV and index bytes,
+and requests less than 32 KiB from the calling thread's Rust allocator.
+The test excludes initial allocation, first placement, execution and any
+provider storage. Before borrowing the rows this case requested 4,771,772
+bytes on macOS arm64, including two temporary tables.
+
+The [window test](../../../crates/nxrt-engine/tests/state_kv_pages/replica/dispatch/lengths.rs)
+varies two query lengths over an immutable 48-row bank. Each row holds
+two FP32 keys and two FP32 values. The test compares reader results with
+the visible keys and checks the sum of the actual K and V binding uploads
+against the replica's live and cleared bytes on every call.
+
+|Visible end|Live bytes written|Bytes cleared|Reason|
+|---|---:|---:|---|
+|35 → 36|16|0|Expose one more row of the same page.|
+|38 → 37|0|16|Hide one row while retaining the visible prefix.|
+|37 → 34|256|48|The first query can see key 31 again. Reload its 16-row page and clear three rows in the last page.|
+
+These counts cover binding writes. A provider can still pack data internally.
+The [grouped test](../../../crates/nxrt-engine/tests/state_kv_pages/replica.rs)
+cuts a 19-row branch back to 17 and restores it using shared or Host storage
+with two KV heads and unequal K and V widths.
+
 Run `cargo test --locked -p nxrt-engine --test state_kv_pages replica::dispatch`.
 The same two-reader fixture above exercises Native CPU persistent I/O with
 each source encoding. The two distinct queries and contexts, one explicit
@@ -615,11 +1279,11 @@ copies.
 |Batch|Live K/V|Zero fill|Q + mask + lengths uploads|Context downloads|
 |---|---:|---:|---:|---:|
 |First|720|1,200|128 + 64 + 16|192|
-|Reversed, after one branch commits|120|0|128 + 64 + 16|192|
+|Reversed, after one branch commits|80|0|128 + 17 + 16|192|
 
 The initial INT32 block table costs 16 more bytes. Subsequent writes cover
-changed words. The second batch keeps the common 16 rows in place. It
-rewrites one row for the cancelled branch and two for the extended branch.
+changed words. The second batch keeps the common 16 rows in place plus
+the committed branch's first tail row. It writes one new row per branch.
 Both readers share each update.
 
 The mock provider fails after a ranged write has modified its destination.
@@ -629,6 +1293,12 @@ heads and page counts, and retries with
 new values on a fresh bound session. The ordinary tensor session also
 supports retry on its original executor. These tests cover synchronous
 CPU transfers.
+
+The [mask retry](../../../crates/nxrt-engine/tests/state_kv_pages/replica/dispatch/groups.rs)
+injects a failure after the first of two FP32 head edits reaches the
+binding. Retrying the identical input restores both heads with one full
+mask upload and zero KV page writes. Reverting both edits writes eight
+bytes, then another identical request writes zero mask bytes.
 
 #### Historical Metal control with serial reader bindings
 
@@ -773,12 +1443,23 @@ use 512 bytes, two table entries use 8, lengths use 16, Q uses 32 and
 the two outputs use 64. There is no mask port. The test also covers
 three-row chunks, per-head holes and a windowed FP32 bias.
 
-The CPU test `two_slots_span_a_32k_boundary` repeats the aligned case
-with 32,767 committed rows. It checks the same 632-byte binding budget
+The CPU test `two_slots_span_a_32k_boundary` and the exclusive Metal test
+`metal_reads_committed_32k_bank` repeat the aligned case with 32,767
+committed rows. Both check the same 632-byte binding budget
 and 272 live bytes copied. Both rows are scored before accepting just
 the first. The original pin and the new 32,768-row version share 2,047
 complete pages. Each has its own tail. These counts exclude the source
 store, page metadata and workspace.
+
+At 32,768 committed rows the [grouped bias check](../../../crates/nxrt-engine/tests/state_kv_pages/replica/dispatch/groups.rs)
+binds two heads with three FP32 query rows each (786,432 bytes). Hiding
+the final key in rows zero and two and revealing the first key in row
+three used to upload 262,152 bytes. Row-level tracking uploads 12 bytes
+in two writes. The last two edits touch across the head boundary.
+Repeating the input uploads zero mask bytes. Both rebinds leave KV pages
+and indices untouched. These are Host binding counters, excluding the
+Host scan, provider packing and workspace. The test checks the contexts
+on CPU and Metal with partition compilation both enabled and disabled.
 
 The [position tests](../../../crates/nxrt-engine/tests/state_kv_pages/replica/dispatch/positions.rs)
 reuse one compiled reader for prefixes of 31 and 5 rows. Both two-query
@@ -792,7 +1473,9 @@ fit 1,288 or 1,672 binding bytes respectively. One byte less fails.
 These are binding counters, excluding provider packing and workspace.
 
 Use the Metal environment and lock above, with timing disabled. Repeat the
-first command with `NXRT_DRIFT_COMPILE_PARTITION=0` for the unfused control.
+first command with `NXRT_DRIFT_COMPILE_PARTITION=0` for the unfused control,
+adding `--skip metal_reduced_logit_preserves_the_original_column` because
+that score reduction requires whole-partition compilation.
 
 ```sh
 cargo test --locked -p nxrt-engine --test state_kv_pages -- \
@@ -809,11 +1492,25 @@ checks the result against the selected physical rows.
 
 Run the same engine test binary with `--ignored --exact
 replica::dispatch::groups::metal_grouped_bank_keeps_one_table_and_compact_padding`
-under the lock. Enable both timing variables above with partition
-compilation on. Sum `repacked_bytes` across the `drift-metal inputs=`
-lines. The fixture reads two histories (2 and 17 tokens), four query
-positions each and two readers. It covers plain, padding, bias and chunk
-rules with dynamic and bound readers, eight calls in total.
+under the lock with partition compilation enabled. The current fixture
+uses histories of 2 and 17 tokens, four query positions each and three
+readers. The causal and bidirectional local readers share the same left
+edge. Only the latter can see key zero at position −1. The third reader
+has no window. Native CPU and exclusive Drift Metal both passed the
+dynamic and bound checks. With a padded prefix, the bound reader uploads
+64 bytes of padding and 32 bytes of ends across all three readers.
+These are Host binding counters before private packing.
+
+Run `bazel-bin/_nxrt-ep-drift-test --ignored --test-threads=1 lookahead
+metal_direct_half_attention` with the same Metal backend. This checks
+short and streaming indexed reads against FP64 through 32K keys, dense
+and flash appends against uniform-logit means, and FP16 and BF16 reads
+in both layouts. The runs above check correctness without timing.
+
+The historical measurements below used two readers and only plain,
+padding, bias and chunk rules, eight calls in total. They sum
+`repacked_bytes` across the `drift-metal inputs=` lines with both timing
+variables enabled and partition compilation on.
 
 |Debug plugin on the same Metal backend|Graph executions|Repacked input bytes|
 |---|---:|---:|
@@ -827,7 +1524,7 @@ rows added 8 bytes instead of 256. Eight chunk rows added 32 instead of
 keeps one byte per key. Drift writes one bit per key to a private INT32
 input, rounding each row up to a whole word. The scalar mask broadcasts.
 A short vector hides every missing key, including unused bits in its last
-word. The 32,768-key packing test checks a 4,096-byte payload. Run both
+word. The 32,768-key packing test checks a 4,096-byte payload. Run the
 indexed kernel tests by replacing the exact filter with
 `attention::indexed::tests::metal_` and removing `--exact`.
 
@@ -843,6 +1540,22 @@ key width 32 and value width 64. It maps 32,768 logical keys onto five
 repeated 16-token pages. A short Boolean mask, causal alignment and softcap
 are all active. The FP64 reference checks every output, including empty
 rows. The second call rebinds the same kernel with different lengths.
+
+The separate `metal_streamed_log_normalizers_match_fp64` test checks the
+second output on grouped and single-query reads, repeated pages, disjoint
+pages and a sliding window. It compares the log of the FP64 denominator
+and all context values. The [engine checks](../../../crates/nxrt-engine/tests/state_kv_pages/replica/dispatch/reductions.rs)
+use exclusive plugin placement with indexed fusion enabled. Run these
+correctness checks with the Metal environment and lock described above.
+
+```sh
+bazel-bin/_nxrt-ep-drift-test --ignored --exact \
+    attention::indexed::stream_tests::metal_streamed_log_normalizers_match_fp64
+NXRT_DRIFT_COMPILE_PARTITION=1 bazel-bin/_nxrt-engine-test-state_kv_pages \
+    --ignored replica::dispatch::reductions::metal_ --test-threads=1
+```
+
+The measurements below cover the context-only path.
 
 |Apple M5 Ultra, 32K capacity|Metal nodes|Buffer plan live peak (bytes)|Second call GPU ms, median (range)|
 |---|---:|---:|---:|
@@ -878,6 +1591,34 @@ engine binding before any provider packing.
 Run it with partition compilation both on and off. With compilation on,
 the full reader emitted one node. The 48-key local view retained the
 three-stage fallback. Both preserve the version and exact binding limits.
+
+#### Scalar visibility and bias
+
+The [indexed tests](../../../crates/nxrt-ep-drift/src/operators/attention/indexed.rs)
+separate two checks.
+
+- The rewrite test uses a logical `[2,2,4096,196608]` score grid
+  (3,221,225,472 elements). Direct and expanded Boolean and FP32 scalars
+  each bind a single value. Only a streaming-capable plan may fuse this
+  graph. This test inspects the plan without executing that workload.
+- On Apple M5 Ultra, `metal_expanded_scalar_rebinds_over_paged_prefixes`
+  runs a smaller graph with three physical pages of 16,384 keys each.
+  Each of two heads reads the same pages in opposite order across two
+  sequences. The first sequence sees two pages and averages 2 and 6.
+  The second sees only the page containing 10. Rebinding the same kernel
+  from visible to hidden and back returns (4, 10), (0, 0), (4, 10)
+  for both a Boolean mask and FP32 bias. This checks addressing and
+  rebinding. No timing or peak-memory claim follows from this test.
+
+Use the backend setup above and run the correctness checks under the
+shared host lock with ORT unavailable.
+
+```sh
+cargo test --locked -p nxrt-ep-drift --no-default-features --lib -- \
+    --ignored --test-threads=1 attention::indexed::
+cargo test --locked -p nxrt-engine --test state_kv_pages -- \
+    --ignored --test-threads=1 replica:: --skip probe::
+```
 
 #### Single query over paged KV
 

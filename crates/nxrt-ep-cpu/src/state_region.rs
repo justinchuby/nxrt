@@ -59,12 +59,17 @@ impl StateKernel<KvRowRegion> for RowAttention {
                 "KV query profile changed, recompile the complete row region".into(),
             ));
         }
+        // Even a write with no attention output must acquire its private
+        // successor exactly once. No score storage or history read is needed.
+        let history = call.acquire()?;
+        if self.readers == 0 {
+            return Ok(Vec::new());
+        }
         let key_width = rows.key_width();
         let value_width = rows.value_width();
         let group = self.heads / rows.kv_heads();
         let default_scale = 1.0 / (key_width as f32).sqrt();
         let end = rows.read_len();
-        let history = call.acquire()?;
         // Reuse score storage across heads and readers. Sparse masks only
         // populate visible entries, and no per-head index list is needed.
         let mut scores = Vec::new();
@@ -77,11 +82,11 @@ impl StateKernel<KvRowRegion> for RowAttention {
                 KvScore::Mask(KvRowMask::Boolean(shape, data)) => Some((shape, data)),
                 KvScore::Positions { visible, .. }
                 | KvScore::Linear { visible, .. }
-                | KvScore::SameChunk { visible, .. } => visible,
+                | KvScore::Indices { visible, .. } => visible,
                 KvScore::Plain | KvScore::Mask(KvRowMask::Additive(..)) => None,
-                KvScore::Mask(KvRowMask::Coordinates(..)) => {
+                KvScore::Mask(KvRowMask::Coordinates(..) | KvRowMask::ValidLength(_)) => {
                     return Err(EpError::KernelFailed(
-                        "coordinate row requires a position rule".into(),
+                        "coordinates and lengths require a typed reader control".into(),
                     ));
                 }
             };
@@ -91,16 +96,20 @@ impl StateKernel<KvRowRegion> for RowAttention {
                     // The first query has the earliest window start and
                     // the last query aligns with the final key. Older holes
                     // cannot force per-key filtering inside this chunk.
-                    let (lo, _) = key_range(rows.row_count());
-                    crate::kernels::attention::boolean_span(visible, lo, end)
+                    let (lo, _) = key_range(reader.count);
+                    crate::kernels::attention::boolean_span(
+                        visible,
+                        lo.min(reader.valid_keys),
+                        reader.valid_keys,
+                    )
                 }
                 _ => None,
             };
             let (first, last) = span.unwrap_or((0, end));
-            let mut output = vec![0.; rows.context_len()];
+            let mut output = vec![0.; reader.context_len];
             let mut normalizers = reader
                 .log_normalizer
-                .then(|| vec![0.; self.heads * rows.row_count()]);
+                .then(|| vec![0.; self.heads * reader.count]);
             for (index, (q, out)) in reader
                 .values
                 .chunks_exact(key_width)
@@ -108,10 +117,10 @@ impl StateKernel<KvRowRegion> for RowAttention {
                 .enumerate()
             {
                 // Broadcast on the query head before mapping it to a KV head.
-                let head = index / rows.row_count();
+                let head = index / reader.count;
                 let kv_head = head / group;
-                let token = index % rows.row_count();
-                let (lo, hi) = key_range(rows.row_count() - token);
+                let token = index % reader.count;
+                let (lo, hi) = key_range(reader.count - token);
                 let (lo, hi) = (lo.max(first), hi.min(last));
                 let range = |[_, h, u, width]: [usize; 4]| {
                     let start = ((if h == 1 { 0 } else { head * u })
@@ -137,7 +146,7 @@ impl StateKernel<KvRowRegion> for RowAttention {
                     } => {
                         // The plan proved that the queries are the final U
                         // coordinates. Their numerical order is unconstrained.
-                        let query = i32::from_le_bytes(positions[end - rows.row_count() + token]);
+                        let query = i32::from_le_bytes(positions[end - reader.count + token]);
                         let bias = if let KvPositionRule::Distance(slopes) = rule {
                             Some(ScoreBias::Distance {
                                 keys: positions,
@@ -185,8 +194,12 @@ impl StateKernel<KvRowRegion> for RowAttention {
                         slopes[if slopes.len() == 1 { 0 } else { head }],
                     )),
                     KvScore::Plain
-                    | KvScore::SameChunk { .. }
-                    | KvScore::Mask(KvRowMask::Coordinates(..) | KvRowMask::Boolean(..)) => None,
+                    | KvScore::Indices { .. }
+                    | KvScore::Mask(
+                        KvRowMask::Coordinates(..)
+                        | KvRowMask::ValidLength(_)
+                        | KvRowMask::Boolean(..),
+                    ) => None,
                 };
                 if let Some((shape, data)) = visibility
                     && span.is_none()

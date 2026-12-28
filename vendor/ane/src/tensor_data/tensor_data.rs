@@ -1,4 +1,5 @@
 use std::ffi::c_void;
+use std::mem::MaybeUninit;
 use std::ptr::{self, NonNull};
 
 use half::f16;
@@ -6,7 +7,7 @@ use objc2::Message;
 use objc2::rc::Retained;
 use objc2_io_surface::IOSurface;
 
-use crate::io_surface::{IOSurfaceExt, SurfaceLock};
+use crate::io_surface::SurfaceLock;
 use crate::tensor_data::{LockedSlice, LockedSliceMut, TensorDataError, TensorElement, TensorSpec};
 use crate::{DataType, logical_shape};
 
@@ -100,34 +101,45 @@ impl TensorData {
         }
     }
     pub fn write_bytes(&self, data: &[u8]) -> Result<(), TensorDataError> {
-        let size = self.data_type().byte_width();
         self.expect_byte_length(data.len())?;
-        if self.spec.is_contiguous() {
-            return Ok(unsafe { self.surface.write_bytes(data) }?);
-        }
         let lock = SurfaceLock::new(&self.surface, true)?;
         let base = lock.base_address();
-        for (index, value) in data.chunks_exact(size).enumerate() {
-            let offset = self.spec.byte_offset(index)?;
-            unsafe { ptr::copy_nonoverlapping(value.as_ptr(), base.add(offset), size) };
-        }
+        self.spec.for_each_run(|dense, surface, len| {
+            // SAFETY: from_layout checks the full strided extent. The write
+            // lease excludes aliases and the input has the exact dense size.
+            unsafe { ptr::copy_nonoverlapping(data.as_ptr().add(dense), base.add(surface), len) };
+        });
         Ok(lock.unlock()?)
     }
-    pub fn read_bytes(&self) -> Result<Box<[u8]>, TensorDataError> {
-        let size = self.data_type().byte_width();
-        let mut bytes = vec![0; self.spec.element_count() * size];
-        if self.spec.is_contiguous() {
-            unsafe { self.surface.read_bytes(&mut bytes) }?;
-            return Ok(bytes.into());
-        }
+
+    /// Fill one dense destination directly, including uninitialized Host
+    /// output storage. Only a successful read exposes initialized bytes.
+    pub fn read_bytes_into<'a>(
+        &self,
+        dst: &'a mut [MaybeUninit<u8>],
+    ) -> Result<&'a mut [u8], TensorDataError> {
+        self.expect_byte_length(dst.len())?;
         let lock = SurfaceLock::new(&self.surface, false)?;
         let base = lock.base_address();
-        for (index, value) in bytes.chunks_exact_mut(size).enumerate() {
-            let offset = self.spec.byte_offset(index)?;
-            unsafe { ptr::copy_nonoverlapping(base.add(offset), value.as_mut_ptr(), size) };
-        }
+        self.spec.for_each_run(|dense, surface, len| {
+            // SAFETY: the read lease protects initialized logical bytes
+            // within the checked surface extent. Runs partition the exact
+            // destination and never read surface padding.
+            unsafe {
+                ptr::copy_nonoverlapping(base.add(surface), dst.as_mut_ptr().add(dense).cast(), len)
+            };
+        });
         lock.unlock()?;
-        Ok(bytes.into())
+        // SAFETY: the complete logical payload was copied under the lock.
+        Ok(unsafe { dst.assume_init_mut() })
+    }
+
+    pub fn read_bytes(&self) -> Result<Box<[u8]>, TensorDataError> {
+        let size = self.data_type().byte_width();
+        let mut bytes = Box::new_uninit_slice(self.spec.element_count() * size);
+        self.read_bytes_into(&mut bytes)?;
+        // SAFETY: read_bytes_into succeeded for this entire allocation.
+        Ok(unsafe { bytes.assume_init() })
     }
     pub fn as_f32_slice(&self) -> Result<LockedSlice<'_>, TensorDataError> {
         self.try_into()

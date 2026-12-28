@@ -1,8 +1,10 @@
 use super::*;
 use std::sync::{
-    Barrier,
+    Barrier, Weak,
     atomic::{AtomicUsize, Ordering},
 };
+
+mod indexed;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Bundle {
@@ -322,6 +324,32 @@ fn late_fences_cannot_release_recycled_slots_or_newer_tickets() {
 }
 
 #[test]
+fn guarded_forks_reject_equal_replicas_with_unsuitable_storage() {
+    struct FixedBank;
+    impl PublicationGuard<Vec<u8>> for FixedBank {
+        type Error = StateConflict;
+
+        fn check(base: &Vec<u8>, candidate: &Vec<u8>) -> Result<(), Self::Error> {
+            if candidate.capacity() > base.capacity() {
+                return Err(StateConflict::Inexact);
+            }
+            Ok(())
+        }
+    }
+    let head = StateHandle::<_, FixedBank>::with_guard(vec![1]);
+    let branch = head.pin().unwrap().fork();
+    let pin = branch.pin().unwrap();
+    let mut extra = Vec::with_capacity(pin.get().capacity() + 1);
+    extra.push(1);
+    assert_eq!(
+        branch.install_replica(&pin, extra),
+        Err(StateConflict::Inexact)
+    );
+    branch.install_replica(&pin, vec![1]).unwrap();
+    assert_eq!(branch.version().unwrap(), *pin.version());
+}
+
+#[test]
 fn transfer_checks_both_source_version_and_representation() {
     let state = StateHandle::new(vec![0u8]);
     let old = state.pin().unwrap();
@@ -354,6 +382,71 @@ fn transfer_checks_both_source_version_and_representation() {
     assert!(matches!(state.pin(), Err(StateConflict::Revoked)));
     assert!(matches!(state.reserve(&v2), Err(StateConflict::Revoked)));
     assert_eq!(child.pin().unwrap().get(), &[0]);
+}
+
+#[test]
+fn typed_transfer_rechecks_the_pin_and_moves_write_admission_once() {
+    let head = StateHandle::new(5u32);
+    let old = head.pin().unwrap();
+    head.check_transfer(&old).unwrap();
+    head.install_replica(&old, 5).unwrap();
+    assert!(matches!(
+        head.transfer_to(&old, old.verified_replica::<u64, ()>(5u64)),
+        Err(StateConflict::Replaced)
+    ));
+    let current = head.pin().unwrap();
+    head.check_transfer(&current).unwrap();
+    let writer = head.reserve(current.version()).unwrap();
+    assert!(matches!(
+        head.transfer_to(&current, current.verified_replica::<u64, ()>(5u64)),
+        Err(StateConflict::Busy)
+    ));
+    writer.publish(7).unwrap();
+    assert!(matches!(
+        head.transfer_to(&current, current.verified_replica::<u64, ()>(5u64)),
+        Err(StateConflict::Stale { .. })
+    ));
+
+    let source = head.pin().unwrap();
+    assert!(matches!(
+        head.transfer_to(&source, current.verified_replica::<u64, ()>(5u64)),
+        Err(StateConflict::Stale { .. })
+    ));
+    assert!(matches!(
+        head.transfer_to(&source, source.fork().pin().unwrap()),
+        Err(StateConflict::Foreign)
+    ));
+    let both = Barrier::new(2);
+    let take = || {
+        head.check_transfer(&source).unwrap();
+        both.wait();
+        head.transfer_to(
+            &source,
+            source.verified_replica::<u64, ()>(u64::from(*source.get())),
+        )
+    };
+    let attempts = std::thread::scope(|s| {
+        let other = s.spawn(take);
+        (take(), other.join().unwrap())
+    });
+    let owner = match attempts {
+        (Ok(owner), Err(StateConflict::Revoked)) | (Err(StateConflict::Revoked), Ok(owner)) => {
+            owner
+        }
+        _ => panic!("exactly one destination must retain write authority"),
+    };
+    assert_eq!(owner.version().unwrap(), *source.version());
+    assert_eq!(head.version(), Err(StateConflict::Revoked));
+    assert_eq!(
+        owner
+            .reserve(source.version())
+            .unwrap()
+            .publish(9)
+            .unwrap()
+            .epoch(),
+        2
+    );
+    assert_eq!(*source.get(), 7);
 }
 
 #[test]
@@ -421,7 +514,7 @@ fn abandoned_attempts_and_epoch_exhaustion_do_not_strand_a_writer() {
 
 #[test]
 fn payloads_are_released_outside_the_publication_lock() {
-    struct Payload(Weak<Mutex<Head<Payload>>>);
+    struct Payload(Weak<Mutex<Head<Payload, ()>>>);
     impl Drop for Payload {
         fn drop(&mut self) {
             if let Some(head) = self.0.upgrade() {
@@ -438,6 +531,67 @@ fn payloads_are_released_outside_the_publication_lock() {
     aborted.cancellation().cancel();
     assert_eq!(aborted.publish(make()), Err(StateConflict::Cancelled));
     state.revoke();
+}
+
+#[test]
+fn pin_many_locks_aliases_once_and_preserves_fork_identity_and_storage() {
+    struct Payload;
+    assert!(StateHandle::<Payload>::pin_many(&[]).unwrap().is_empty());
+    let a = StateHandle::new(Payload);
+    let alias = a.clone();
+    let b = a.pin().unwrap().fork();
+    let writer = a.reserve(&a.version().unwrap()).unwrap();
+    let pins = StateHandle::pin_many(&[&alias, &b, &a]).unwrap();
+    assert_eq!(pins[0].version(), writer.base().version());
+    assert_eq!(pins[1].version(), &b.version().unwrap());
+    assert_ne!(pins[0].version(), pins[1].version());
+    assert_eq!(pins[2].version(), pins[0].version());
+    assert!(Arc::ptr_eq(&pins[0].value, &pins[1].value));
+    writer.publish(Payload).unwrap();
+    assert!(!Arc::ptr_eq(&a.pin().unwrap().value, &pins[2].value));
+    b.revoke();
+    let live = a.pin().unwrap();
+    assert!(matches!(
+        StateHandle::pin_many(&[&a, &b, &alias, &b]),
+        Err(StateConflict::RevokedMember { index: 1 })
+    ));
+    a.revoke();
+    assert!(live.try_into_value().is_ok());
+    assert!(matches!(
+        StateHandle::pin_many(&[&b, &a]),
+        Err(StateConflict::RevokedMember { index: 0 })
+    ));
+}
+
+#[test]
+fn pin_many_opposite_orders_observe_only_coexisting_commits() {
+    let a = StateHandle::new(0);
+    let b = StateHandle::new(0);
+    let start = Barrier::new(3);
+    std::thread::scope(|scope| {
+        for (members, left) in [([&a, &b, &a], 0), ([&b, &a, &b], 1)] {
+            let start = &start;
+            scope.spawn(move || {
+                start.wait();
+                for _ in 0..1024 {
+                    let pins = StateHandle::pin_many(&members).unwrap();
+                    assert_eq!(pins[0].version(), pins[2].version());
+                    let (left, right) = (*pins[left].get(), *pins[1 - left].get());
+                    // A advances first. The in-between state is observable.
+                    assert!(left == right || left == right + 1);
+                }
+            });
+        }
+        start.wait();
+        for epoch in 1..=1024 {
+            for head in [&a, &b] {
+                head.reserve(&head.version().unwrap())
+                    .unwrap()
+                    .publish(epoch)
+                    .unwrap();
+            }
+        }
+    });
 }
 
 #[test]
@@ -484,6 +638,40 @@ fn batch_writers_distinguish_shared_versions_from_shared_heads_and_unwind_confli
 }
 
 #[test]
+fn remote_cancel_needs_neither_the_owner_lock_nor_a_sendable_payload() {
+    let payload = std::rc::Rc::new(());
+    let owner = StateHandle::new(payload.clone());
+    let base = owner.version().unwrap();
+    let ticket = owner.reserve(&base).unwrap();
+    let cancel = ticket.cancellation();
+    let receipt = ticket.receipt();
+    let late = ticket.cancellation();
+    {
+        // The device owner cannot service requests while it drains a fence.
+        let _busy = lock(&owner.0);
+        let decision = std::thread::spawn(move || cancel.cancel()).join().unwrap();
+        assert_eq!(decision, WriteOutcome::Aborted);
+        assert_eq!(receipt.outcome(), Some(&decision));
+    }
+    assert_eq!(ticket.ensure_active(), Err(StateConflict::Cancelled));
+    let retry = owner.reserve(&base).unwrap();
+    assert_eq!(
+        ticket.publish(payload.clone()),
+        Err(StateConflict::Cancelled)
+    );
+    let winner = retry.cancellation();
+    let committed = retry.publish(payload.clone()).unwrap();
+    drop(owner);
+    assert_eq!(std::rc::Rc::strong_count(&payload), 1);
+    std::thread::spawn(move || {
+        assert_eq!(late.cancel(), WriteOutcome::Aborted);
+        assert_eq!(winner.cancel(), WriteOutcome::Published(committed));
+    })
+    .join()
+    .unwrap();
+}
+
+#[test]
 fn passive_receipt_crosses_threads_without_retaining_or_aborting_the_owner() {
     let payload = std::rc::Rc::new(());
     let head = StateHandle::new(payload.clone());
@@ -506,4 +694,87 @@ fn passive_receipt_crosses_threads_without_retaining_or_aborting_the_owner() {
     assert_eq!(receipt.outcome(), Some(&WriteOutcome::Published(committed)));
     assert_eq!(lost.outcome(), Some(&WriteOutcome::Aborted));
     assert_eq!(revoked.outcome(), Some(&WriteOutcome::Aborted));
+}
+
+#[test]
+fn promotion_requires_both_ends_of_the_exact_fork() {
+    let parent = StateHandle::new(String::from("base"));
+    let base = parent.pin().unwrap();
+    let (child, point) = base.fork_for_promotion();
+    let (sibling, other) = base.fork_for_promotion();
+    let chosen = child
+        .reserve(&child.version().unwrap())
+        .unwrap()
+        .publish_pinned("selected".into())
+        .unwrap();
+    let next = child
+        .reserve(chosen.version())
+        .unwrap()
+        .publish("later".into())
+        .unwrap();
+    let ticket = || parent.reserve(point.parent()).unwrap();
+    let wrong = sibling
+        .reserve(&sibling.version().unwrap())
+        .unwrap()
+        .publish_pinned("wrong".into())
+        .unwrap();
+    assert_eq!(chosen.version().epoch(), wrong.version().epoch());
+    assert_eq!(
+        ticket().promote(&point, &wrong).err(),
+        Some(StateConflict::WrongBranch)
+    );
+    assert_eq!(
+        ticket().promote(&other, &chosen).err(),
+        Some(StateConflict::WrongBranch)
+    );
+    assert_eq!(
+        child.reserve(&next).unwrap().promote(&point, &chosen).err(),
+        Some(StateConflict::Foreign)
+    );
+    let cancelled = ticket();
+    let receipt = cancelled.receipt();
+    assert_eq!(cancelled.cancellation().cancel(), WriteOutcome::Aborted);
+    let winner = ticket();
+    assert_eq!(
+        cancelled.promote(&point, &chosen).err(),
+        Some(StateConflict::Cancelled)
+    );
+    assert_eq!(receipt.outcome(), Some(&WriteOutcome::Aborted));
+    assert_eq!(
+        parent.reserve(point.parent()).err(),
+        Some(StateConflict::Busy)
+    );
+    let receipt = winner.receipt();
+    let promoted = winner.promote(&point, &chosen).unwrap();
+    assert_eq!(
+        receipt.outcome(),
+        Some(&WriteOutcome::Published(promoted.version().clone()))
+    );
+    assert_eq!(promoted.version().epoch(), 1);
+    assert_ne!(promoted.version(), chosen.version());
+    assert!(std::ptr::eq(promoted.get(), chosen.get()));
+    assert_eq!(child.pin().unwrap().get(), "later");
+
+    // Even restoring the identical backing cannot revive a stale proof.
+    let restored = parent
+        .reserve(promoted.version())
+        .unwrap()
+        .restore(&base)
+        .unwrap();
+    let stale = parent.reserve(&restored).unwrap();
+    assert_eq!(
+        stale.promote(&point, &chosen).err(),
+        Some(StateConflict::Stale {
+            expected: 0,
+            actual: 2
+        })
+    );
+    assert_eq!(parent.version().unwrap(), restored);
+    assert!(std::ptr::eq(base.get(), parent.pin().unwrap().get()));
+    drop(parent);
+    drop(child);
+    drop(promoted);
+    assert_eq!(base.try_into_value().ok().as_deref(), Some("base"));
+    assert_eq!(chosen.try_into_value().ok().as_deref(), Some("selected"));
+    assert_eq!(point.parent().epoch(), 0);
 }

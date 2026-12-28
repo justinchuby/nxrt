@@ -1,18 +1,28 @@
 use super::{
-    attention::{AttentionConfig, bind_attention},
+    attention::{AttentionFields, bind_attention},
     *,
 };
 use nxrt_mobius::{
     models::{
         conformer_convolution::{AffineConv1d, ConformerConvolution},
-        relative_conformer::{RelativeConformerBlock, build_relative_conformer},
+        relative_conformer::{
+            RelativeConformerBlock, build_relative_conformer, build_relative_conformer_ctc,
+        },
     },
     nn::{LayerNorm, Linear, Mlp},
 };
 
 #[derive(Deserialize)]
-struct StackConfig {
-    encoder_config: Stack,
+struct NestedStack {
+    encoder_config: EncoderStack,
+}
+
+#[derive(Deserialize)]
+struct EncoderStack {
+    #[serde(flatten)]
+    attention: AttentionFields,
+    #[serde(flatten)]
+    stack: Stack,
 }
 
 #[derive(Deserialize)]
@@ -24,27 +34,113 @@ struct Stack {
     scale_input: Option<bool>,
 }
 
-/// Import original TDT mel features to final encoder rows and their Int32 mask.
+#[derive(Deserialize)]
+struct Ctc {
+    vocab_size: NonZeroUsize,
+    pad_token_id: usize,
+}
+
+pub struct ImportedParakeetCtc {
+    pub graph: Graph,
+    pub weights: Arc<WeightStore>,
+    pub blank_token_id: usize,
+}
+
+/// Import original Parakeet CTC mel features to logits and their Int32 mask.
+pub fn import_parakeet_ctc_checkpoint(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: ImportOptions,
+) -> Result<ImportedParakeetCtc> {
+    let bytes = read_checkpoint_metadata(directory, CONFIG, 1024 * 1024)?;
+    ensure!(
+        resolver::checkpoint_identity(&bytes)?.model_type == "parakeet_ctc",
+        "Parakeet CTC requires the original parakeet_ctc parent; supply the checkpoint with the convolutional CTC head"
+    );
+    let ctc: Ctc =
+        serde_json::from_slice(&bytes).context("read Parakeet CTC vocab_size and pad_token_id")?;
+    ensure!(
+        ctc.pad_token_id < ctc.vocab_size.get(),
+        "Parakeet CTC blank ID {} is outside vocabulary {}; restore the original pad_token_id",
+        ctc.pad_token_id,
+        ctc.vocab_size
+    );
+    let blank_token_id = ctc.pad_token_id;
+    let (graph, weights) = import_encoder(directory, admission, options, &bytes, Some(ctc))?;
+    Ok(ImportedParakeetCtc {
+        graph,
+        weights,
+        blank_token_id,
+    })
+}
+
+/// Import a standalone Parakeet encoder or the encoder of the original TDT parent.
 /// Inputs are Float32 processor-padded features and a Boolean right-padding mask.
 pub fn import_parakeet_encoder_checkpoint(
     directory: &Path,
     admission: Arc<dyn ExternalMappingAdmission>,
     options: ImportOptions,
 ) -> Result<(Graph, Arc<WeightStore>)> {
+    let bytes = read_checkpoint_metadata(directory, CONFIG, 1024 * 1024)?;
+    import_encoder(directory, admission, options, &bytes, None)
+}
+
+fn import_encoder(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: ImportOptions,
+    bytes: &[u8],
+    ctc: Option<Ctc>,
+) -> Result<(Graph, Arc<WeightStore>)> {
     ensure!(
         options.context_limit.is_none(),
-        "Parakeet TDT encoder does not use a text context_limit"
+        "Parakeet encoder does not use a text context_limit"
     );
-    let bytes = read_checkpoint_metadata(directory, CONFIG, 1024 * 1024)?;
-    let cfg = Parent::parse(&bytes)?;
-    let attention = serde_json::from_slice::<AttentionConfig>(&bytes)
-        .context("read original Parakeet TDT attention geometry")?
-        .encoder_config;
-    let stack = serde_json::from_slice::<StackConfig>(&bytes)
-        .context("read original Parakeet TDT Conformer geometry")?
-        .encoder_config;
+    let (config, EncoderStack { attention, stack }, namespace) =
+        match resolver::checkpoint_identity(bytes)?.model_type.as_str() {
+            model_type @ ("parakeet_tdt" | "parakeet_rnnt" | "parakeet_ctc") => (
+                if model_type == "parakeet_ctc" {
+                    let parent = Parent::parse_layout(bytes, "ParakeetForCTC")?;
+                    let dtype = parent.encoder_dtype()?;
+                    ensure!(
+                        matches!(dtype, Some(DataType::Float32 | DataType::BFloat16)),
+                        "Parakeet CTC needs a Float32 or BF16 inference declaration and original Float32 tensor storage; got config dtype {dtype:?}"
+                    );
+                    parent
+                } else if model_type == "parakeet_rnnt" {
+                    let parent = Parent::parse_layout(bytes, "ParakeetForRNNT")?;
+                    require_float32(parent.encoder_dtype()?)?;
+                    parent
+                } else {
+                    Parent::parse(bytes)?
+                }
+                .encoder_config,
+                serde_json::from_slice::<NestedStack>(bytes)
+                    .context("read original Parakeet Conformer geometry")?
+                    .encoder_config,
+                "encoder.",
+            ),
+            "parakeet_encoder" => {
+                let config: Encoder = serde_json::from_slice(bytes)
+                    .context("read standalone Parakeet encoder config")?;
+                ensure!(
+                    config
+                        .architectures
+                        .as_deref()
+                        .is_none_or(|a| a == ["ParakeetEncoder"]),
+                    "standalone Parakeet encoder must declare ParakeetEncoder; restore the original config"
+                );
+                require_float32(config.declared_dtype(None)?)?;
+                let fields = serde_json::from_slice(bytes)
+                    .context("read standalone Parakeet Conformer geometry")?;
+                (config, fields, "")
+            }
+            other => anyhow::bail!(
+                "Parakeet encoder cannot read model_type {other:?}; supply a parakeet_encoder, parakeet_tdt, parakeet_rnnt or parakeet_ctc checkpoint"
+            ),
+        };
     let depth = attention.num_hidden_layers.get();
-    let hidden = cfg.encoder_config.hidden_size.get();
+    let hidden = config.hidden_size.get();
     let inner = stack.intermediate_size.get();
     let kernel = stack.conv_kernel_size.get();
     ensure!(
@@ -61,11 +157,12 @@ pub fn import_parakeet_encoder_checkpoint(
         .checked_mul(2)
         .context("Parakeet convolution GLU width overflowed")?;
     let source = open_checkpoint_weights(directory, admission.clone())?;
-    let stem = bind_stem(&cfg.encoder_config, &source)?;
+    // The CTC release's BF16 inference declaration does not change its Float32 storage.
+    let stem = bind_stem(&config, &source, namespace)?;
     let dtype = DataType::Float32;
     let mut blocks = Vec::with_capacity(depth);
     for i in 0..depth {
-        let prefix = format!("encoder.layers.{i}.");
+        let prefix = format!("{namespace}layers.{i}.");
         let mut roles =
             Roles::in_namespace(&source, &prefix, "norm_feed_forward1.weight", Some(dtype))?;
         let norm = |r: &mut Roles<'_>, p: &str| -> Result<_> {
@@ -118,7 +215,7 @@ pub fn import_parakeet_encoder_checkpoint(
             first_ffn: ffn(&mut roles, 1)?,
             attention: (
                 norm(&mut roles, "norm_self_att")?,
-                bind_attention(&attention, hidden, &source, i)?,
+                bind_attention(&attention, hidden, &source, namespace, i)?,
             ),
             convolution: (
                 norm(&mut roles, "norm_conv")?,
@@ -145,7 +242,32 @@ pub fn import_parakeet_encoder_checkpoint(
     } else {
         1.
     };
-    let graph = build_relative_conformer(&stem, &blocks, input_scale, options.graph_limits)
-        .context("compose the Parakeet TDT mel subsampler and relative Conformer")?;
-    bind_output("parakeet_encoder", graph, &source, admission)
+    let (name, graph) = if let Some(ctc) = ctc {
+        let vocab = ctc.vocab_size.get();
+        let mut roles = Roles::in_namespace(&source, "ctc_head.", "weight", Some(dtype))?;
+        let head = AffineConv1d {
+            weight: roles.take_parameter("weight", &[vocab, hidden, 1])?,
+            bias: Some(roles.take_parameter("bias", &[vocab])?),
+        };
+        ensure!(
+            roles.source.is_empty(),
+            "unexpected Parakeet CTC head tensor {:?}; restore the original pointwise convolution",
+            roles.source.keys().next()
+        );
+        (
+            "parakeet_ctc",
+            build_relative_conformer_ctc(&stem, &blocks, input_scale, &head, options.graph_limits),
+        )
+    } else {
+        (
+            "parakeet_encoder",
+            build_relative_conformer(&stem, &blocks, input_scale, options.graph_limits),
+        )
+    };
+    bind_output(
+        name,
+        graph.context("compose the Parakeet mel subsampler and relative Conformer")?,
+        &source,
+        admission,
+    )
 }

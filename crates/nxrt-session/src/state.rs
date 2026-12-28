@@ -3,23 +3,43 @@
 //! [StateHandle] optionally coordinates publication across executors.
 //! Use immutable bundles that own their backing and allocation credits.
 //! Providers must retain each in-flight use until completion, even on abort.
+
+/// Ordinary inputs to a stateful call. Borrowed Host inputs are valid
+/// only for synchronous execution. State values have separate owners.
+/// Pass a slice of named tensor references directly, or explicitly choose
+/// `StateInputs::ScopedHost` to lend fixed-width Host buffers.
+#[derive(Clone, Copy)]
+pub enum StateInputs<'a> {
+    Tensors(&'a [(&'a str, &'a Tensor)]),
+    ScopedHost(&'a [(&'a str, HostTensorRef<'a>)]),
+}
+
+impl<'a, T: AsRef<[(&'a str, &'a Tensor)]> + ?Sized> From<&'a T> for StateInputs<'a> {
+    fn from(inputs: &'a T) -> Self {
+        Self::Tensors(inputs.as_ref())
+    }
+}
+
 mod invoke;
 pub use invoke::{
-    BoundInvocation, BundleOwner, ExactKvPrefixes, InvocationOutputs, InvocationPort,
-    InvocationSession, InvocationType, KvOwner, KvRowStore, PendingInvocation, PendingKvChunk,
-    RowAppend, RowRead, SharedStateInput, SlotBinding, SlotRecovery, SlotResults, SlotTrajectory,
-    StateMigration, StateOwner, StateRequirements, StateSlots, StateValue, StoredKv,
-    TensorKvBinding,
+    BoundInvocation, BundleOwner, CollectionType, ExactKvPrefixes, InvocationOutputs,
+    InvocationPort, InvocationSession, InvocationType, KvExport, KvOwner, KvRowStore,
+    PendingAppendChunk, PendingInvocation, ProjectedKv, RowAppend, RowRead, RowReplacement,
+    SharedStateInput, SlotBinding, SlotRecovery, SlotResults, SlotTrajectory, StateMigration,
+    StateOwner, StateRequirements, StateSlots, StateValue, StoredKv, TensorKvBinding, TensorLink,
 };
 mod conv_chain;
 pub use conv_chain::{ConvChain, ConvChainState, StagedConvChain};
 mod feedback;
 pub use feedback::growth::{FeedbackGrowth, GrowthCost, HostPrefixCopy, PrefixGrowth};
 pub use feedback::resident::{
-    PendingResidentStep, PublishedResidentStep, ReadyResidentStep, ResidentCandidate,
+    PendingHostCheckpoint, PendingResidentCheckpoint, PendingResidentStandby, PendingResidentStep,
+    PublishedResidentStep, ReadyResidentStep, ResidentCandidate, ResidentCycleRun,
     ResidentFeedbackCycle, ResidentFeedbackSession, ResidentGrowth, ResidentGrowthCost,
-    ResidentHandoff, ResidentPrefetch, ResidentReplica, ResidentState, ResidentTransfer,
-    ResidentTransferLimits, StagedResidentGrowth,
+    ResidentGrowthPrefetch, ResidentHandle, ResidentHandoff, ResidentInput, ResidentPin,
+    ResidentPrefetch, ResidentReplica, ResidentState, ResidentTicket, ResidentTransfer,
+    ResidentTransferLimits, ResidentTransferStep, StagedResidentCheckpoint, StagedResidentGrowth,
+    StagedResidentInput, StagedResidentStandby,
 };
 pub use feedback::{
     FeedbackSession, GraphStateBinding, PublishedStep, StagedFeedback, StateDecision, StateExtent,
@@ -27,14 +47,18 @@ pub use feedback::{
 };
 pub use nxrt_ir::state::KvBinding;
 mod region;
-pub use region::{StateDecline, StateProgram, StateSelection};
+pub use region::{
+    FixedBundleBinding, FixedBundleDrain, FixedBundleProgram, FixedBundleUpload,
+    FixedBundleVersion, PendingFixedBundle, PreparedFixedBundle, StateDecline, StateProgram,
+    StateSelection,
+};
 mod publication;
 pub use publication::{
-    StateConflict, StateHandle, StateVersion, VersionPin, WriteCancellation, WriteOutcome,
-    WriteReceipt, WriteTicket,
+    ForkPoint, PublicationGuard, StateConflict, StateHandle, StateVersion, VersionPin,
+    WriteCancellation, WriteOutcome, WriteReceipt, WriteTicket,
 };
 
-use crate::{InferenceSession, Result, SessionBuilder, SessionError, Tensor};
+use crate::{HostTensorRef, InferenceSession, Result, SessionBuilder, SessionError, Tensor};
 use nxrt_ir::{
     DataType, Graph,
     state::{self, Binding, KvPlan},
@@ -208,6 +232,39 @@ impl SessionBuilder {
     }
 }
 
+// The external feeds and the pinned state use the same executor path.
+// Views exist only during the synchronous call. Neither a signature nor
+// a feedback successor can keep an address from the call.
+trait StateFeed<'a>: nxrt_tensor::input::RunInput + Copy {
+    fn slot(value: &'a Tensor) -> Result<Self>;
+    fn guard_bytes(&self) -> Option<&[u8]>;
+    fn execute(session: &mut InferenceSession, inputs: &[(&str, Self)]) -> Result<Vec<Tensor>>;
+}
+
+impl<'a> StateFeed<'a> for &'a Tensor {
+    fn slot(value: &'a Tensor) -> Result<Self> {
+        Ok(value)
+    }
+    fn guard_bytes(&self) -> Option<&[u8]> {
+        self.try_as_host_bytes().ok()
+    }
+    fn execute(session: &mut InferenceSession, inputs: &[(&str, Self)]) -> Result<Vec<Tensor>> {
+        session.run(inputs)
+    }
+}
+
+impl<'a> StateFeed<'a> for HostTensorRef<'a> {
+    fn slot(value: &'a Tensor) -> Result<Self> {
+        Ok(value.borrow_host()?)
+    }
+    fn guard_bytes(&self) -> Option<&[u8]> {
+        self.try_as_bytes().ok()
+    }
+    fn execute(session: &mut InferenceSession, inputs: &[(&str, Self)]) -> Result<Vec<Tensor>> {
+        session.run_scoped_host_inputs(inputs)
+    }
+}
+
 impl StateSession {
     fn build(
         builder: SessionBuilder,
@@ -242,14 +299,22 @@ impl StateSession {
 
     /// No state is retained across calls. Dropping an unsuccessful candidate
     /// leaves the caller's previous version available for retry.
-    pub fn run(&mut self, inputs: &[(&str, &Tensor)]) -> Result<Vec<Tensor>> {
+    /// Use [StateInputs::ScopedHost] to lend fixed-width inputs synchronously.
+    pub fn run<'a>(&mut self, inputs: impl Into<StateInputs<'a>>) -> Result<Vec<Tensor>> {
+        match inputs.into() {
+            StateInputs::Tensors(ts) => self.run_checked(ts),
+            StateInputs::ScopedHost(ts) => self.run_checked(ts),
+        }
+    }
+
+    fn run_checked<'a, I: StateFeed<'a>>(&mut self, inputs: &[(&str, I)]) -> Result<Vec<Tensor>> {
         if !self.signature.is_empty()
             && self.signature.len() == inputs.len()
             && self.signature.iter().zip(inputs).all(|(sig, &(name, t))| {
-                sig.name == name && sig.dtype == t.dtype && sig.shape == t.shape
+                sig.name == name && sig.dtype == t.dtype() && sig.shape == t.shape()
             })
         {
-            return self.session.run(inputs);
+            return I::execute(&mut self.session, inputs);
         }
         let mut feeds = std::collections::HashMap::with_capacity(inputs.len());
         for &(name, tensor) in inputs {
@@ -261,29 +326,29 @@ impl StateSession {
             .bind(|name| {
                 let t = feeds.get(name)?;
                 Some(Binding {
-                    dtype: t.dtype,
-                    shape: &t.shape,
-                    data: if matches!(t.dtype, DataType::Bool | DataType::Int64) {
-                        t.try_as_host_bytes().ok()
+                    dtype: t.dtype(),
+                    shape: t.shape(),
+                    data: if matches!(t.dtype(), DataType::Bool | DataType::Int64) {
+                        t.guard_bytes()
                     } else {
                         None
                     },
                 })
             })
             .map_err(rejected)?;
-        let outputs = self.session.run(inputs)?;
+        let outputs = I::execute(&mut self.session, inputs)?;
         if !self.plan.has_value_guards() {
             self.signature.truncate(inputs.len());
             for (index, &(name, t)) in inputs.iter().enumerate() {
                 if let Some(s) = self.signature.get_mut(index) {
                     name.clone_into(&mut s.name);
-                    s.dtype = t.dtype;
-                    t.shape.as_slice().clone_into(&mut s.shape);
+                    s.dtype = t.dtype();
+                    t.shape().clone_into(&mut s.shape);
                 } else {
                     self.signature.push(InputSignature {
                         name: name.to_owned(),
-                        dtype: t.dtype,
-                        shape: t.shape.to_vec(),
+                        dtype: t.dtype(),
+                        shape: t.shape().to_vec(),
                     });
                 }
             }

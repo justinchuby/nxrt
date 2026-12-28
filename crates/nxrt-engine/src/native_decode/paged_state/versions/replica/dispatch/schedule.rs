@@ -25,7 +25,7 @@ impl Schedule {
         self,
         part: &[u8],
         readers: usize,
-        contexts: &mut Vec<Vec<f32>>,
+        mut emit: impl FnMut(usize, Vec<f32>),
     ) -> Result<()> {
         match self {
             Schedule::Packed { kv_heads, .. } => {
@@ -43,15 +43,15 @@ impl Schedule {
                                 .map(f32::from_le_bytes),
                         );
                     }
-                    contexts.push(context);
+                    emit(reader, context);
                 }
             }
             Schedule::Repeat => {
-                for _ in 0..readers {
-                    contexts.push(nxrt_ir::read_vec_le::<f32>(part)?);
+                for reader in 0..readers {
+                    emit(reader, nxrt_ir::read_vec_le::<f32>(part)?);
                 }
             }
-            Schedule::Joint | Schedule::Serial => contexts.push(nxrt_ir::read_vec_le::<f32>(part)?),
+            Schedule::Joint | Schedule::Serial => emit(0, nxrt_ir::read_vec_le::<f32>(part)?),
         }
         Ok(())
     }
@@ -91,20 +91,95 @@ impl ReaderPorts {
     }
 }
 
+pub(super) struct ReaderPlan {
+    pub(super) layout: ReplicaLayout,
+    pub(super) order: PageOrder,
+    pub(super) graph: Graph,
+    pub(super) ports: ReaderPorts,
+    pub(super) schedule: Schedule,
+}
+
 pub(super) fn plan_readers(
     layout: ReplicaLayout,
     layer: LayerTensorConfig,
     size: usize,
     region: &KvRowRegion,
+    widest: NonZeroUsize,
+    limit: Option<usize>,
+) -> Result<ReaderPlan> {
+    let plan = |pin_ramps| -> Result<ReaderPlan> {
+        let order = PageOrder::select(region, pin_ramps);
+        // Existing tensor replicas have already committed their physical
+        // layout. Only new bindings can shrink to the proven windows.
+        let layout = if limit.is_some() {
+            bounded_layout(layout, region, size, widest, order)
+        } else {
+            layout
+        };
+        let heads = region.query_heads();
+        let width = widest.get();
+        let capacity = size * layout.blocks_per_sequence;
+        let query_shape = [layout.batch, heads, width, layer.key_width];
+        for shape in [
+            query_shape,
+            [layout.batch, layer.num_kv_heads, capacity, layer.key_width],
+            [
+                layout.batch,
+                layer.num_kv_heads,
+                capacity,
+                layer.value_width,
+            ],
+            [layout.batch, heads, width, layer.value_width],
+            [layout.batch, heads, width, capacity],
+        ] {
+            ensure!(
+                nxrt_ir::checked_expected_bytes(DataType::Float32, &shape)
+                    .is_some_and(|n| n <= isize::MAX as usize),
+                "paged Attention shape {shape:?} exceeds addressable memory, reduce batch, heads or page capacity"
+            );
+        }
+        let policies =
+            Policy::resolve(region, size, layout.blocks_per_sequence, widest, pin_ramps)?;
+        let (graph, ports, schedule) = select(layout, layer, size, region, policies, limit)?;
+        Ok(ReaderPlan {
+            layout,
+            order,
+            graph,
+            ports,
+            schedule,
+        })
+    };
+    // A fixed bias can replace a serial scratch binding with several
+    // persistent inputs. Keep the compact dynamic plan under pressure.
+    if Policy::can_pin_ramps(region) {
+        let candidate = plan(true)?;
+        if limit.is_none_or(|max| {
+            candidate
+                .ports
+                .binding_bytes()
+                .is_ok_and(|bytes| bytes <= max)
+        }) {
+            return Ok(candidate);
+        }
+    }
+    let result = plan(false)?;
+    if let Some(limit) = limit {
+        result.ports.require_budget(limit)?;
+    }
+    Ok(result)
+}
+
+fn select(
+    layout: ReplicaLayout,
+    layer: LayerTensorConfig,
+    size: usize,
+    region: &KvRowRegion,
+    mut policies: Vec<Policy>,
     limit: Option<usize>,
 ) -> Result<(Graph, ReaderPorts, Schedule)> {
-    let mut policies = Policy::resolve(region, size, layout.queries / layout.batch)?;
     let first = policies[0];
     let build = |rules: &[Policy], schedule| -> Result<_> {
         let (g, ports) = reader_graph(layout, layer, size, region, rules, schedule)?;
-        if let Some(limit) = limit {
-            ports.require_budget(limit)?;
-        }
         Ok((g, ports, schedule))
     };
     // Both packing Q and sharing a staged mask across windows may grow
@@ -121,13 +196,19 @@ pub(super) fn plan_readers(
     // A batch of independent queries with the same score rule can use
     // Attention's existing grouped head axis. Every operand other than
     // Q must be independent of the reader, including the logical window.
-    if common_score && identical(region.reader_options()) {
+    let common_end = identical(region.reader_length_sources());
+    if common_score
+        && common_end
+        && identical(region.reader_options())
+        && policies.iter().all(|p| p.width == first.width)
+    {
         if identical(region.reader_queries()) {
             return build(&[first], Schedule::Repeat);
         }
         if matches!(
             first.score,
-            ScorePort::Lengths
+            ScorePort::Plain
+                | ScorePort::Bounds(_, None | Some(1))
                 | ScorePort::Rows(_, 1)
                 | ScorePort::Repeated(_, 1)
                 | ScorePort::Linear { heads: 1, .. }
@@ -145,7 +226,7 @@ pub(super) fn plan_readers(
                 .filter(|&h| {
                     nxrt_ir::checked_expected_bytes(
                         DataType::Float32,
-                        &[layout.batch, h, layout.queries / layout.batch, largest],
+                        &[layout.batch, h, first.width, largest],
                     )
                     .is_some_and(|n| n <= isize::MAX as usize)
                 })
@@ -160,10 +241,10 @@ pub(super) fn plan_readers(
         }
     }
     if policies.len() > 1 && policies.iter().all(|p| *p == first) {
-        // Equal compiled policies can hide distinct left windows folded
-        // into the same score edge. Stage the widest mask once and use
-        // the projected length to align each narrower ONNX window.
-        if common_score && matches!(first.score, ScorePort::Rows(..)) {
+        // Identical kernels can still require separate length bindings
+        // or different windows over one mask. Prefer a joint call when
+        // the common operand can stay live and the outputs fit.
+        if common_score && (!common_end || matches!(first.score, ScorePort::Rows(..))) {
             Policy::share_scores(region, &mut policies);
             if policies.iter().any(Policy::needs_lengths) {
                 return combine(&policies, Schedule::Joint);

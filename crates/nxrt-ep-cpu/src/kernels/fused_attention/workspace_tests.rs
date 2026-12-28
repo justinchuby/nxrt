@@ -258,7 +258,8 @@ fn optional_attention_phase_alignment_cannot_reject_a_valid_complete_minimum() {
         OperationPlan::f32_shapes(&shape, &shape, crate::backend::CpuBackend::Generic).unwrap();
     let value =
         OperationPlan::f32_shapes(&shape, &shape, crate::backend::CpuBackend::Generic).unwrap();
-    let mut plan = AttentionPlan::new(score, value, shape.to_vec(), &shape).unwrap();
+    let mut plan =
+        AttentionPlan::new(Products { score, value }, None, shape.to_vec(), &shape).unwrap();
     assert_eq!(plan.requirement().capacity.minimum(), 32);
     plan.preferred = WorkspaceLayout::new([
         Layout::array::<f32>(4).unwrap(),
@@ -347,8 +348,11 @@ fn empty_attention_preserves_host_checks_and_shared_destination_errors_precede_r
 fn attention_rejects_an_unaddressable_combined_peak_before_any_allocation() {
     let len = isize::MAX as usize / 8 + 1;
     let error = AttentionPlan::new(
-        OperationPlan::EMPTY,
-        OperationPlan::EMPTY,
+        Products {
+            score: OperationPlan::EMPTY,
+            value: OperationPlan::EMPTY,
+        },
+        None,
         vec![1, len],
         &[1, len],
     )
@@ -357,11 +361,211 @@ fn attention_rejects_an_unaddressable_combined_peak_before_any_allocation() {
     .to_string();
     assert!(error.contains("workspace"), "{error}");
     let empty = AttentionPlan::new(
-        OperationPlan::EMPTY,
-        OperationPlan::EMPTY,
+        Products {
+            score: OperationPlan::EMPTY,
+            value: OperationPlan::EMPTY,
+        },
+        None,
         vec![usize::MAX, 0, 2],
         &[0, 2],
     )
     .unwrap();
     assert_eq!(empty.requirement().capacity.minimum(), 0);
+}
+
+#[test]
+fn long_prefill_plans_one_score_tile_and_the_final_result() {
+    let kernel = FusedAttentionKernel {
+        backend: crate::backend::CpuBackend::Generic,
+        scale: 0.5,
+        k_transposed: false,
+    };
+    for keys in [32768, tiles::SCORE_ELEMENTS + 1] {
+        let q = [2, 8, 128, 16];
+        let k = [2, 1, keys, 16];
+        let v = [2, 1, keys, 4];
+        let bias = [keys];
+        let inputs =
+            [&q[..], &k, &v, &bias].map(|s| TensorMetadata::new(DataType::Float32, s, true));
+        let req = kernel
+            .workspace_requirement(&inputs, &[])
+            .unwrap()
+            .require_ready()
+            .unwrap();
+        let expected = (tiles::SCORE_ELEMENTS.max(keys) + 2 * 8 * 128 * 4) * 4;
+        assert_eq!(req.capacity, CapacityRange::exact(expected as u64));
+    }
+}
+
+#[test]
+fn tiled_scores_preserve_broadcast_masks_tail_and_shared_output_storage() {
+    // Independent batch axes from Q, K and V. The last query occupies
+    // a one-row tail. Only the first and last keys have finite scores.
+    const K: usize = 4096;
+    const Q: usize = tiles::SCORE_ELEMENTS / K + 1;
+    let mut bias = vec![f32::NEG_INFINITY; 2 * Q * K];
+    let mut q_data = Vec::new();
+    for b in 0..2 {
+        for i in 0..Q {
+            q_data.extend([b as f32 + 1., (i % 3) as f32]);
+            let base = (b * Q + i) * K;
+            bias[base] = if i + 1 == Q { 2. } else { (i % 2) as f32 };
+            bias[base + K - 1] = b as f32;
+        }
+    }
+    let mask = Owned::f32(&[2, 1, Q, K], &bias);
+    for (dtype, transposed) in [
+        (DataType::Float32, false),
+        (DataType::Float16, true),
+        (DataType::BFloat16, true),
+    ] {
+        let kernel = FusedAttentionKernel {
+            backend: crate::backend::CpuBackend::from_env().unwrap(),
+            scale: 0.5,
+            k_transposed: transposed,
+        };
+        let make = |shape: &[usize], data: &[f32]| match dtype {
+            DataType::Float16 => Owned::f16(shape, data),
+            DataType::BFloat16 => Owned::bf16(shape, data),
+            _ => Owned::f32(shape, data),
+        };
+        let q = make(&[2, 1, Q, 2], &q_data);
+        let mut keys = vec![0.; 4 * K];
+        for h in 0..2 {
+            keys[h * 2 * K] = h as f32 + 1.;
+            keys[(h + 1) * 2 * K - 1] = 1.;
+        }
+        let k_shape = if transposed {
+            [1, 2, 2, K]
+        } else {
+            [1, 2, K, 2]
+        };
+        let k = make(&k_shape, &keys);
+        let mut values = vec![0.; 2 * K];
+        values[0] = 1.;
+        values[K] = 3.;
+        let mut v = Owned::f32(&[2, 1, 1, K, 1], &values);
+        let base = v.bytes.as_mut_ptr();
+        let inputs = [q.view(), k.view(), v.view(), mask.view()];
+        let shape = [2, 2, 2, Q, 1];
+        let strides = compute_contiguous_strides(&shape).unwrap();
+        let output = || {
+            TensorMut::new(
+                DevicePtrMut(base.cast()),
+                DataType::Float32,
+                &shape,
+                &strides,
+                DeviceId::cpu(),
+            )
+        };
+        let plan = kernel
+            .operation_plan(&inputs[0], &inputs[1], &inputs[2])
+            .unwrap();
+        assert_eq!(plan.score_len, (Q - 1) * K);
+        let req = plan.requirement();
+        let mut backing = vec![u128::MAX; (req.capacity.preferred() as usize).div_ceil(16)];
+        let mut run = |bytes| {
+            let view = WorkspaceView::new(DevicePtrMut(backing.as_mut_ptr().cast()), bytes);
+            kernel.execute_in_context(
+                &inputs,
+                &mut [output()],
+                nxrt_ep_api::resources::KernelExecutionContext::new(Some(view), None),
+            )
+        };
+        assert!(run(req.capacity.minimum() as usize - 1).is_err());
+        assert_eq!(v.to_f32(), values);
+        run(req.capacity.minimum() as usize).unwrap();
+        let out = v.to_f32();
+        for r in 0..2 {
+            for b in 0..2 {
+                for h in 0..2 {
+                    for i in 0..Q {
+                        let first = ((b + 1) * (h + 1)) as f32 * 0.5 + bias[(b * Q + i) * K];
+                        let last = (i % 3) as f32 * 0.5 + b as f32;
+                        let expected = (1 + 2 * r) as f32 / (1. + (last - first).exp());
+                        let got = out[((r * 2 + b) * 2 + h) * Q + i];
+                        assert!(
+                            (got - expected).abs() < 1e-5,
+                            "{dtype:?} {r} {b} {h} {i}: {got} vs {expected}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn tiled_scores_handle_zero_depth_and_an_empty_value_batch() {
+    use crate::kernels::testutil::PreparedTestKernel;
+    const KEYS: usize = 4096;
+    const ROWS: usize = tiles::SCORE_ELEMENTS / KEYS + 1;
+    let kernel = FusedAttentionKernel {
+        backend: crate::backend::CpuBackend::from_env().unwrap(),
+        scale: 1.,
+        k_transposed: true,
+    };
+    let q = Owned::f32(&[ROWS, 0], &[]);
+    let k = Owned::f32(&[0, KEYS], &[]);
+    let v = Owned::f32(&[KEYS, 1], &[2.; KEYS]);
+    let mut out = Owned::zeros_f32(&[ROWS, 1]);
+    kernel
+        .execute_prepared(&[q.view(), k.view(), v.view()], &mut [out.view_mut()])
+        .unwrap();
+    assert_eq!(out.to_f32(), vec![2.; ROWS]);
+
+    let empty = Owned::f32(&[0, KEYS, 1], &[]);
+    let mut out = Owned::zeros_f32(&[0, ROWS, 1]);
+    let mut inputs = [q.view(), k.view(), empty.view(), v.view()];
+    let plan = kernel
+        .operation_plan(&inputs[0], &inputs[1], &inputs[2])
+        .unwrap();
+    assert_eq!(plan.requirement().capacity.minimum(), 0);
+    kernel.execute(&inputs[..3], &mut [out.view_mut()]).unwrap();
+    // The empty output cannot hide an incompatible mask.
+    let err = kernel.execute(&inputs, &mut [out.view_mut()]).unwrap_err();
+    assert!(err.to_string().contains("must broadcast"), "{err}");
+    inputs[2].device = DeviceId::cuda(0);
+    assert!(
+        kernel
+            .execute(&inputs[..3], &mut [out.view_mut()])
+            .unwrap_err()
+            .to_string()
+            .contains("host-accessible")
+    );
+}
+
+#[test]
+fn generic_prefill_reuses_dirty_tiles_over_a_broadcast_32k_bias() {
+    use crate::kernels::testutil::PreparedTestKernel;
+    const KEYS: usize = 32768;
+    const ROWS: usize = 33;
+    let kernel = FusedAttentionKernel {
+        backend: crate::backend::CpuBackend::Generic,
+        scale: 1.,
+        k_transposed: true,
+    };
+    let mut queries = [0.; ROWS];
+    queries[0] = 1.;
+    queries[16] = -1.;
+    queries[32] = 2.;
+    let mut keys = vec![0.; KEYS];
+    keys[0] = 1.;
+    let mut bias = vec![f32::NEG_INFINITY; KEYS];
+    bias[0] = 0.;
+    bias[KEYS - 1] = 0.;
+    let q = Owned::f32(&[ROWS, 1], &queries);
+    let k = Owned::f32(&[1, KEYS], &keys);
+    let v = Owned::f32(&[KEYS, 1], &keys);
+    let row = Owned::f32(&[KEYS], &bias);
+    let mut mask = row.view();
+    mask.shape = &[ROWS, KEYS];
+    mask.strides = &[0, 1];
+    let mut out = Owned::zeros_f32(&[ROWS, 1]);
+    kernel
+        .execute_prepared(&[q.view(), k.view(), v.view(), mask], &mut [out.view_mut()])
+        .unwrap();
+    for (got, x) in out.to_f32().into_iter().zip(queries) {
+        assert!((got - 1. / (1. + (-x).exp())).abs() < 1e-5, "{got} at {x}");
+    }
 }

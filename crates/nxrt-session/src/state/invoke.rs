@@ -1,9 +1,10 @@
 //! Raw invocation of a state graph. Caller-supplied authorities and
 //! named results are independent of workflows, slot bindings and publication.
 use super::{
-    Binding, DataType, Graph, InferenceSession, Result, StateProgram, Tensor, WeightStore, rejected,
+    Binding, DataType, Graph, InferenceSession, Result, StateInputs, StateProgram, Tensor,
+    WeightStore, rejected,
 };
-use crate::ExecutionProviderOrder;
+use crate::{SessionOutput, SessionResources};
 use nxrt_ir::{
     Shape, ValueId,
     state::{
@@ -17,6 +18,10 @@ use std::{
     sync::Arc,
 };
 
+mod inputs;
+use inputs::{Feeds, Input};
+mod collection;
+pub use collection::CollectionType;
 mod bundle;
 use bundle::BundleBinding;
 pub use bundle::BundleOwner;
@@ -28,11 +33,16 @@ mod shared_input;
 pub use shared_input::{SharedStateInput, StateMigration, StateOwner};
 mod slots;
 pub use slots::{
-    BoundInvocation, PendingInvocation, PendingKvChunk, SlotBinding, SlotRecovery, SlotResults,
-    SlotTrajectory, StateSlots,
+    BoundInvocation, PendingAppendChunk, PendingInvocation, SlotBinding, SlotRecovery, SlotResults,
+    SlotTrajectory, StateSlots, TensorLink,
 };
+mod replacement;
+pub use replacement::RowReplacement;
 mod value;
-pub use value::{ExactKvPrefixes, KvOwner, KvRowStore, RowAppend, RowRead, StateValue, StoredKv};
+pub use value::{
+    ExactKvPrefixes, KvExport, KvOwner, KvRowStore, ProjectedKv, RowAppend, RowRead, StateValue,
+    StoredKv,
+};
 
 #[derive(Debug, Clone)]
 pub enum StateRequirements {
@@ -45,6 +55,8 @@ pub enum StateRequirements {
 
 #[derive(Debug)]
 pub enum InvocationType {
+    /// Ordinary ONNX collection output, never a feedback field.
+    Collection(CollectionType),
     Tensor {
         dtype: DataType,
         shape: Option<Shape>,
@@ -68,14 +80,22 @@ pub struct InvocationPort {
 
 #[derive(Default)]
 pub struct InvocationOutputs {
-    tensors: HashMap<String, Tensor>,
+    outputs: HashMap<String, SessionOutput>,
     states: HashMap<String, StateValue>,
 }
 impl InvocationOutputs {
     pub fn tensor(&self, name: &str) -> Result<&Tensor> {
-        self.tensors.get(name).ok_or_else(|| {
+        self.output(name)?.as_tensor().ok_or_else(|| {
             rejected(format!(
-                "no tensor output {name:?}, check outputs() for its name and type"
+                "output {name:?} is a collection, use output() to read it"
+            ))
+        })
+    }
+    /// Ordinary graph result, independent of any state successor.
+    pub fn output(&self, name: &str) -> Result<&SessionOutput> {
+        self.outputs.get(name).ok_or_else(|| {
+            rejected(format!(
+                "no ordinary output {name:?}, check outputs() for its name and type"
             ))
         })
     }
@@ -86,12 +106,18 @@ impl InvocationOutputs {
             ))
         })
     }
-    pub fn into_parts(self) -> (HashMap<String, Tensor>, HashMap<String, StateValue>) {
-        (self.tensors, self.states)
+    pub fn into_parts(self) -> (HashMap<String, SessionOutput>, HashMap<String, StateValue>) {
+        (self.outputs, self.states)
     }
 }
 
 enum Execution {
+    Appends,
+    Replacements {
+        plan: Arc<KvPlan>,
+        writes: Vec<state::KvReplacement>,
+        readers: Option<Box<replacement::Readers>>,
+    },
     Rows {
         rows: Box<Rows>,
         wider: Option<Wider>,
@@ -104,6 +130,7 @@ pub struct InvocationSession {
     outputs: Vec<InvocationPort>,
     bindings: HashMap<ValueId, SharedStateInput>,
     execution: Execution,
+    state_allocator: Option<crate::HostTensorAllocator>,
 }
 
 mod admission;
@@ -121,8 +148,17 @@ impl KvOwner {
 }
 
 impl InvocationSession {
+    /// Select the Host allocator for future state staging and bundle appends.
+    /// Defaults to the first Host-accessible provider in the execution order.
+    /// Does not change existing snapshots, graph placement or row dispatch.
+    pub fn set_state_allocator(&mut self, allocator: crate::HostTensorAllocator) {
+        self.state_allocator = Some(allocator);
+    }
+
     fn kv_plan(&self) -> Option<&KvPlan> {
         match &self.execution {
+            Execution::Appends => None,
+            Execution::Replacements { plan, .. } => Some(plan),
             Execution::Rows { rows, .. } => Some(&rows.plan),
             Execution::Tensor(p) => p.kv_plan.as_deref(),
         }
@@ -133,19 +169,28 @@ impl InvocationSession {
     pub fn outputs(&self) -> &[InvocationPort] {
         &self.outputs
     }
-    /// A direct synchronous row claim, or None for the tensor projection.
+    /// A direct synchronous EP row claim. Pure store writes need no EP.
     pub fn row_provider(&self) -> Option<&str> {
         match &self.execution {
             Execution::Rows { rows, .. } => Some(rows.provider()),
-            Execution::Tensor(_) => None,
+            Execution::Replacements { readers, .. } => readers.as_ref().map(|r| r.rows.provider()),
+            Execution::Tensor(_) | Execution::Appends => None,
         }
     }
     /// Whether full-history tensor execution has been prepared.
     /// Ordinary tensor producers before a row kernel do not export history.
     pub fn has_tensor_projection(&self) -> bool {
+        self.tensor_projection_graph().is_some()
+    }
+
+    /// Inspect placement on a prepared tensor projection without triggering
+    /// lowering. Node IDs belong to this graph and can differ from the source.
+    pub fn tensor_projection_graph(&self) -> Option<&Graph> {
         match &self.execution {
-            Execution::Rows { wider, .. } => wider.as_ref().is_some_and(Wider::ready),
-            Execution::Tensor(_) => true,
+            Execution::Appends => None,
+            Execution::Rows { wider, .. } => wider.as_ref()?.graph(),
+            Execution::Replacements { readers, .. } => readers.as_ref()?.wider.graph(),
+            Execution::Tensor(p) => Some(p.graph()),
         }
     }
     fn state_input(&self, name: &str) -> Result<(&InvocationPort, &SharedStateInput)> {
@@ -184,12 +229,12 @@ impl InvocationSession {
     }
 
     /// No implicit feedback. The application owns every returned version.
-    pub fn invoke(
+    pub fn invoke<'a>(
         &mut self,
-        tensors: &[(&str, &Tensor)],
+        tensors: impl Into<StateInputs<'a>>,
         states: &[(&str, &StateValue)],
     ) -> Result<InvocationOutputs> {
-        self.invoke_selected(tensors, states, None)
+        self.invoke_selected(tensors.into(), states, None)
     }
 
     // Raw callers retain all graph results. Managed callers only need
@@ -197,16 +242,19 @@ impl InvocationSession {
     // still need validation, including unselected tuple replacements.
     fn invoke_selected(
         &mut self,
-        tensors: &[(&str, &Tensor)],
+        tensors: StateInputs<'_>,
         states: &[(&str, &StateValue)],
         selected: Option<&HashSet<ValueId>>,
     ) -> Result<InvocationOutputs> {
         // Check all public names once. State ports occupy a name but never
         // provide a tensor to the KV shape and mask guards.
-        let mut feeds = HashMap::with_capacity(self.inputs.len());
+        let mut feeds = Feeds {
+            source: tensors,
+            named: HashMap::with_capacity(self.inputs.len()),
+        };
         let mut values = HashMap::with_capacity(self.bindings.len());
-        for &(name, t) in tensors {
-            if feeds.insert(name, Some(t)).is_some() {
+        for (name, t) in tensors.iter() {
+            if feeds.named.insert(name, Some(t)).is_some() {
                 return Err(rejected(format!(
                     "duplicate input {name:?}, bind each port once"
                 )));
@@ -221,17 +269,18 @@ impl InvocationSession {
                     "input {name:?} requires opaque state, supply a state value"
                 )));
             };
-            if dtype != t.dtype {
+            if dtype != t.dtype() {
                 return Err(rejected(format!(
                     "input {name:?} requires {dtype:?}, got {:?}",
-                    t.dtype
+                    t.dtype()
                 )));
             }
-            t.try_as_host_bytes()?;
+            t.bytes()?;
         }
         let mut symbols = HashMap::new();
+        let mut segmented = Vec::new();
         for &(name, value) in states {
-            if feeds.insert(name, None).is_some() {
+            if feeds.named.insert(name, None).is_some() {
                 return Err(rejected(format!(
                     "duplicate input {name:?}, bind each port once"
                 )));
@@ -241,7 +290,10 @@ impl InvocationSession {
                 .validate(value)
                 .map_err(|e| rejected(format!("input {name:?}: {e}")))?;
             if let Some(spec) = binding.bundle_spec() {
-                bundle::bind_symbols(spec, value.dense().expect("validated bundle"), &mut symbols)?;
+                value.bind_fields(spec, &mut symbols)?;
+                if value.dense().is_none() && !matches!(self.execution, Execution::Appends) {
+                    segmented.push((port.id, value));
+                }
             }
             values.insert(port.id, value);
         }
@@ -251,21 +303,21 @@ impl InvocationSession {
         let split =
             matches!(&self.execution, Execution::Rows {rows, ..} if rows.needs_dimension_join());
         if split || !symbols.is_empty() || self.kv_plan().is_some_and(KvPlan::has_tensor_history) {
-            for &(name, value) in tensors {
+            for (name, value) in tensors.iter() {
                 let InvocationType::Tensor {
                     shape: Some(shape), ..
                 } = &self.inputs[self.by_name[name]].kind
                 else {
                     continue;
                 };
-                if shape.len() != value.shape.len() {
+                if shape.len() != value.shape().len() {
                     return Err(rejected(format!(
                         "input {name:?} requires rank {}, got {:?}, supply all declared axes",
                         shape.len(),
-                        value.shape
+                        value.shape()
                     )));
                 }
-                for (axis, (&dim, &extent)) in shape.iter().zip(&value.shape).enumerate() {
+                for (axis, (&dim, &extent)) in shape.iter().zip(value.shape()).enumerate() {
                     let expected = match dim {
                         nxrt_ir::Dim::Static(n) => n,
                         nxrt_ir::Dim::Symbolic(id) => *symbols.entry(id).or_insert(extent),
@@ -273,7 +325,7 @@ impl InvocationSession {
                     if extent != expected {
                         return Err(rejected(format!(
                             "input {name:?} axis {axis} must match state extent {expected} for {dim:?}, got shape {:?}, align the invocation inputs",
-                            value.shape
+                            value.shape()
                         )));
                     }
                 }
@@ -282,26 +334,51 @@ impl InvocationSession {
         if let Some(missing) = self
             .inputs
             .iter()
-            .find(|p| !feeds.contains_key(p.name.as_str()))
+            .find(|p| !feeds.named.contains_key(p.name.as_str()))
         {
             return Err(rejected(format!(
                 "missing input {:?}, supply {:?} explicitly",
                 missing.name, missing.kind
             )));
         }
+        // Only a tensor consumer needs a contiguous field. Keep this
+        // projection private to the call and leave every retained pin intact.
+        let mut projected;
+        if !segmented.is_empty() {
+            projected = HashMap::with_capacity(segmented.len());
+            for &(_, source) in &segmented {
+                if let std::collections::hash_map::Entry::Vacant(entry) =
+                    projected.entry(source.snapshot_key())
+                {
+                    entry.insert(source.projected_bundle(self.state_allocator.as_ref())?);
+                }
+            }
+            for (id, source) in segmented {
+                values.insert(id, &projected[&source.snapshot_key()]);
+            }
+        }
+        let tensor = |name: &str| {
+            let t = feeds.named.get(name).copied().flatten()?;
+            Some(Binding {
+                dtype: t.dtype(),
+                shape: t.shape(),
+                data: t.bytes().ok(),
+            })
+        };
+        let reader_symbols = matches!(
+            self.execution,
+            Execution::Replacements {
+                readers: Some(_),
+                ..
+            }
+        )
+        .then(|| symbols.clone());
         let state::BoundKvTransitions {
             successors: expected,
-            uniform_rows,
+            row_counts,
         } = if let Some(plan) = self.kv_plan() {
             plan.bind_successors(
-                |name| {
-                    let t = feeds.get(name).copied().flatten()?;
-                    Some(Binding {
-                        dtype: t.dtype,
-                        shape: &t.shape,
-                        data: t.try_as_host_bytes().ok(),
-                    })
-                },
+                tensor,
                 |id| values.get(&id).and_then(|v| v.history().ok()),
                 |root, index| {
                     let t = values.get(&root)?.dense()?.get(index)?;
@@ -318,8 +395,74 @@ impl InvocationSession {
             state::BoundKvTransitions::default()
         };
         match &mut self.execution {
+            Execution::Appends => {
+                let allocator = self
+                    .state_allocator
+                    .as_ref()
+                    .expect("append admission requires Host storage");
+                let mut result = InvocationOutputs::default();
+                for port in &self.outputs {
+                    let root = port.lineage.expect("proven bundle output").root;
+                    let (axis, name) = port.append.as_ref().expect("proven append");
+                    let step = feeds.named[name.as_str()].expect("public append step");
+                    let retain = selected.is_none_or(|ids| ids.contains(&port.id));
+                    if let Some(value) =
+                        values[&root].append_field(*axis, step, allocator, retain)?
+                    {
+                        result.states.insert(port.name.clone(), value);
+                    }
+                }
+                Ok(result)
+            }
+            Execution::Replacements {
+                writes, readers, ..
+            } => {
+                let read = if let Some(r) = readers {
+                    // Query count is independent of the number of slots written.
+                    // A row proof may require more than ordinary tensor execution.
+                    // Decline before any page is detached, never retry after staging.
+                    let count = r
+                        .rows
+                        .plan
+                        .bind_successors(
+                            tensor,
+                            |id| {
+                                expected
+                                    .get(&id)
+                                    .copied()
+                                    .or_else(|| values.get(&id)?.history().ok())
+                            },
+                            |_, _| None,
+                            reader_symbols.expect("reader symbols"),
+                        )
+                        .ok()
+                        .and_then(|b| r.rows.direct_counts(b.row_counts));
+                    let Some(count) = count else {
+                        return r.wider.prepare()?.invoke(
+                            &self.outputs,
+                            tensors,
+                            &values,
+                            &expected,
+                            selected,
+                            self.state_allocator.as_ref(),
+                        );
+                    };
+                    Some((&mut r.rows, count))
+                } else {
+                    None
+                };
+                replacement::invoke(
+                    writes,
+                    &self.outputs,
+                    &feeds,
+                    values,
+                    &expected,
+                    selected,
+                    read,
+                )
+            }
             Execution::Rows { rows, wider } => {
-                if let Some(count) = rows.direct_count(uniform_rows) {
+                if let Some(count) = rows.direct_counts(row_counts) {
                     rows.invoke(&self.outputs, &feeds, &values, &expected, selected, count)
                 } else {
                     let fallback = wider.as_mut().ok_or_else(|| {
@@ -328,12 +471,24 @@ impl InvocationSession {
                                 .into(),
                         )
                     })?;
-                    fallback
-                        .prepare()?
-                        .invoke(&self.outputs, tensors, &values, &expected, selected)
+                    fallback.prepare()?.invoke(
+                        &self.outputs,
+                        tensors,
+                        &values,
+                        &expected,
+                        selected,
+                        self.state_allocator.as_ref(),
+                    )
                 }
             }
-            Execution::Tensor(p) => p.invoke(&self.outputs, tensors, &values, &expected, selected),
+            Execution::Tensor(p) => p.invoke(
+                &self.outputs,
+                tensors,
+                &values,
+                &expected,
+                selected,
+                self.state_allocator.as_ref(),
+            ),
         }
     }
 }

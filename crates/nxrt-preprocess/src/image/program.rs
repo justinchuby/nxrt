@@ -200,6 +200,7 @@ pub(super) enum DynamicResize {
         min_pixels: usize,
         max_pixels: usize,
         size_multiple: usize,
+        adjust_aspect: bool,
     },
     PatchBudget {
         patch_size: usize,
@@ -474,6 +475,60 @@ impl ImagePreprocessor {
             decoded.push(decode_budget.decode(bytes.as_ref(), image_index)?);
         }
         self.preprocess(&decoded)
+    }
+
+    /// Decodes an encoded clip at a fixed uniform frame count, then applies this spatial program.
+    /// The output retains per-frame geometry.
+    pub fn preprocess_uniform_video(
+        &self,
+        decoder: &crate::video_input::FfmpegVideoDecoder,
+        encoded: &[u8],
+        count: std::num::NonZeroU32,
+    ) -> anyhow::Result<ImageTensorBundle> {
+        anyhow::ensure!(
+            count.get() as usize <= MAX_IMAGE_COUNT,
+            "requested {count} decoded video frames, exceeding the image program limit of {MAX_IMAGE_COUNT}; sample fewer frames"
+        );
+        let sampled = decoder.decode_uniform_frame_count(encoded, count)?;
+        self.preprocess_sampled_video_frames(sampled)
+    }
+
+    /// Runs the spatial image program on the selected RGB24 frames in clip order.
+    /// Outputs retain their per-frame geometry; this does not merge temporal patches.
+    pub fn preprocess_sampled_video_frames(
+        &self,
+        video: crate::video_input::SampledVideo,
+    ) -> anyhow::Result<ImageTensorBundle> {
+        let count = video.frames.len();
+        anyhow::ensure!(
+            (1..=MAX_IMAGE_COUNT).contains(&count)
+                && count == video.indices.len()
+                && video.indices.windows(2).all(|pair| pair[0] < pair[1])
+                && video
+                    .indices
+                    .last()
+                    .is_some_and(|&i| i < video.info.frame_count),
+            "sampled video has {count} RGB frames and {} indices; supply 1..={MAX_IMAGE_COUNT} frames with matching strictly increasing source indices below {}",
+            video.indices.len(),
+            video.info.frame_count
+        );
+        let (width, height) = (video.info.width, video.info.height);
+        let expected = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|n| n.checked_mul(3))
+            .filter(|&n| n != 0)
+            .with_context(|| format!("sampled video RGB24 dimensions {width}x{height} are empty or exceed the platform byte limit; downscale or correct the clip geometry"))?;
+        let images = video.frames.into_iter().zip(video.indices).map(|(frame, index)| {
+            anyhow::ensure!(
+                frame.len() == expected,
+                "sampled video frame {index} has {} bytes, expected {expected} for {width}x{height} RGB24; supply complete decoded frames",
+                frame.len()
+            );
+            let image = image::RgbImage::from_raw(width, height, frame)
+                .with_context(|| format!("construct sampled video frame {index} from {width}x{height} RGB24"))?;
+            Ok(DynamicImage::ImageRgb8(image))
+        }).collect::<anyhow::Result<Vec<_>>>()?;
+        self.preprocess(&images)
     }
 
     /// Preprocesses decoded images into a named typed tensor bundle.
@@ -833,7 +888,7 @@ fn typed_program_from_metadata(
                     }
                     "pad" | "longest_edge_pad" => ResizeMode::LongestEdgePad,
                     "longest_edge_pad_ceil" => ResizeMode::LongestEdgePadCeil,
-                    "pixel_area" => {
+                    "pixel_area" | "pixel_area_adjust_aspect" => {
                         let min_pixels = transform
                             .min_pixels
                             .context("pixel_area resize requires min_pixels metadata")?;
@@ -856,6 +911,7 @@ fn typed_program_from_metadata(
                             min_pixels,
                             max_pixels,
                             size_multiple,
+                            adjust_aspect: mode_name == "pixel_area_adjust_aspect",
                         });
                         ResizeMode::PixelArea
                     }
@@ -882,7 +938,7 @@ fn typed_program_from_metadata(
                         ResizeMode::PatchBudget
                     }
                     other => anyhow::bail!(
-                        "unsupported image resize transform mode '{other}'; expected stretch, crop, pad, pixel_area, or aspect_ratio_patch_budget"
+                        "unsupported image resize transform mode '{other}'; expected stretch, crop, pad, pixel_area, pixel_area_adjust_aspect, or aspect_ratio_patch_budget"
                     ),
                 };
                 let size = match mode {
@@ -1600,6 +1656,8 @@ fn parse_interpolation(value: Option<&str>) -> anyhow::Result<Interpolation> {
         "pillow_bicubic" => Ok(Interpolation::PillowBicubic),
         "pillow_lanczos" => Ok(Interpolation::PillowLanczos),
         "bilinear" => Ok(Interpolation::Bilinear),
+        "bilinear_float_antialias" => Ok(Interpolation::BilinearFloatAntialias),
+        "bilinear_uint8_antialias" => Ok(Interpolation::BilinearUint8Antialias),
         "lanczos" | "lanczos3" => Ok(Interpolation::Lanczos3),
         other => anyhow::bail!("unsupported image interpolation '{other}'"),
     }
@@ -1662,6 +1720,8 @@ fn preprocessing_from_metadata(
         "pillow_bicubic" => Interpolation::PillowBicubic,
         "pillow_lanczos" => Interpolation::PillowLanczos,
         "bilinear" => Interpolation::Bilinear,
+        "bilinear_float_antialias" => Interpolation::BilinearFloatAntialias,
+        "bilinear_uint8_antialias" => Interpolation::BilinearUint8Antialias,
         "lanczos" | "lanczos3" => Interpolation::Lanczos3,
         other => anyhow::bail!("unsupported image interpolation '{other}'"),
     };

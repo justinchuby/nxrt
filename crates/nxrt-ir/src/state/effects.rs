@@ -53,6 +53,7 @@ impl<S> KvOp<S> {
                 state,
                 query,
                 mask,
+                alignment,
                 options,
                 scores,
                 output,
@@ -60,6 +61,7 @@ impl<S> KvOp<S> {
                 state: edge(state, Access::Read)?,
                 query,
                 mask,
+                alignment,
                 options,
                 scores,
                 output,
@@ -112,7 +114,10 @@ impl<S: Copy + Debug + Eq + Hash> KvEffects<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ValueId, state::KvWrite};
+    use crate::{
+        ValueId,
+        state::{KvAlignment, KvWrite},
+    };
 
     fn branches<S: Copy>([root, a, b]: [S; 3]) -> Vec<KvOp<S>> {
         let append = |next| KvOp::Update {
@@ -125,6 +130,7 @@ mod tests {
             state,
             query: ValueId(13),
             mask: None,
+            alignment: KvAlignment::End,
             options: Default::default(),
             scores: None,
             output: ValueId(output),

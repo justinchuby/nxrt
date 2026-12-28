@@ -356,6 +356,9 @@ Use [`ManagedWorkflow::open_package_group`](../architecture/STATE_OPERATORS.md#h
 to load related stages from one directory or archive. Only requested programs
 resolve their dependencies. They share external weight mappings, a single
 budget for package input tensors, and one owner for each common slot ID.
+Callers can choose different provider orders, weight groups and prepared
+context resolvers per entry or invoked ONNX component with `ManagedEntrypoint`.
+These choices stay outside the package.
 Each program still needs its own initial state or an explicit handoff.
 Open unrelated programs separately when the same slot name has different
 meanings.
@@ -388,8 +391,18 @@ replace it. The model declares its tool protocol in `package.tool_protocol`.
 The loader passes the selected archive to the worker without reopening it.
 Keep the package immutable. The service currently admits one Native CPU
 owner and one sequence per turn. Concurrent clients queue independently.
+
+Send `X-Session-Id` to reuse a committed history. For plain session chat,
+send the additional content in the last message. The response reports
+`session_token_count`, the logical position used for branching. This
+can differ from the number of rows in the underlying KV store.
+If every participating group allows branching, POST
+`{"position": N}` to `/v1/sessions/{id}/fork` with that current position.
+Use the returned `id` as the child session header. Each branch owns its
+subsequent turns independently.
+
 The [loopback tests](../../crates/nxrt-server/src/tests/managed_package.rs)
-cover restart, request isolation, SSE, disconnect during selection, tool
+cover restart, session forks, request isolation, SSE, disconnect during selection, tool
 calls and failure before publication when a declared member is missing.
 
 ### 3.2 Example directory
@@ -717,6 +730,147 @@ Only graph dependencies are opened. The caller supplies tensor bindings and
 session options. Workflow metadata and tokenizers are optional and unused on
 this path. Keep the directory or ZIP immutable while mapped views are live.
 ZIP weights must use STORE and pass CRC verification before mapping.
+
+For optional [prepared artifacts](../architecture/MOBIUS_MODELING.md),
+retain the index alongside the source graph. Build the target from trusted
+configuration and the bound graph. Approve the exact bytes for that
+target before passing them to the relevant provider.
+
+```rust,ignore
+let (graph, weights, artifacts) = nxrt_model_io::open_package_graph_with_artifacts(
+    path, None, &request, &limits, admission,
+)?;
+```
+
+Keep directory contents immutable while the index is live. ZIPs use the same open
+archive for the selected graph, external weights and matched member. The reader
+checks size and CRC before releasing the read lock and calling the host.
+The variant may use a relative member or a shared asset. A missing index
+or incompatible target leaves runtime planning available without reading
+any prepared member. Propagate a selected member's read or approval error.
+The application owns authorization and the provider owns executable loading.
+
+For providers that consume a file, `stage_prepared` streams a directory or
+ZIP member into private storage. It checks the length and ZIP CRC before
+calling the host verifier on the staged bytes. A target miss skips file
+creation. A matched file that fails verification is an error.
+
+```rust,ignore
+let selection = artifacts.stage_prepared(
+    &target, max_bytes,
+    || tempfile::tempfile_in(&private_cache),
+    |profile, reader| host.verify_stream(profile, reader),
+)?;
+match selection {
+    PreparedSelection::Absent | PreparedSelection::Incompatible => host.plan_from_source()?,
+    PreparedSelection::Admitted(file) => host.consume_verified_file(file)?,
+}
+```
+
+Supply a new empty read/write file. The returned handle is rewound. Keep it
+private and immutable once staged. If a provider requires a pathname, keep a
+named temporary file in a private directory, supply a handle to that file,
+and publish it under a host-chosen name only after admission. Discard the
+temporary file on failure. Budget for one file on disk and a verification
+read. Neither host callback holds the archive lock.
+
+For a tensor graph whose approved member is an ONNX wrapper with embedded
+EPContext data, reuse the configured source builder. The host authenticates
+the graph, weights, semantics, target and any plugin compatibility string
+together with the bytes. A matching interface alone cannot prove equivalence.
+
+```rust,ignore
+use onnx_model_package::PreparedSelection;
+let target = host.target_for(&graph, &weights)?;
+let selection = artifacts.load_prepared(&target, max_bytes,
+    |profile, bytes| host.approves(profile, bytes))?;
+let builder = InferenceSession::builder()
+    .model_graph(graph, weights)
+    .execution_provider(provider)
+    .weight_sharing_group(&group);
+let session = match selection {
+    PreparedSelection::Absent | PreparedSelection::Incompatible => builder.build()?,
+    PreparedSelection::Admitted(bytes) => {
+        builder.build_with_embedded_ep_context(&bytes, compatibility.as_deref())?
+    }
+};
+```
+
+An explicit compatibility string requires a positive primary plugin verdict.
+Omit it for a native EP that validates its own binary. The session rejects
+external tensor data, external context blobs and incompatible ports. Keep
+disk caching, context export and compiled Host covers disabled for this call.
+Surface errors on the selected artifact to the host.
+
+An opaque invocation can prepare several tensor stages, sometimes only
+when a later call has a width the native provider declines. Defer artifact
+selection to each actual stage. Bind the host policy to the original
+program, live provider options and state capacity before constructing the
+resources. Decline unrelated stages. Lazy preparation can outlive the
+original loading call.
+
+```rust,ignore
+let resources = SessionResources::from(providers).ep_context_resolver(move |stage, weights| {
+    let target = host.target_for(stage, weights)?;
+    let selected = artifacts.load_prepared(&target, max_bytes,
+        |profile, bytes| host.approves(profile, bytes))?;
+    Ok(match selected {
+        PreparedSelection::Absent | PreparedSelection::Incompatible => None,
+        PreparedSelection::Admitted(wrapper) => Some(EmbeddedEpContext {
+            wrapper, compatibility: host.plugin_claim(&target),
+        }),
+    })
+});
+let session = InvocationSession::new(graph, weights, resources, &owners)?;
+```
+
+A resolver and a direct wrapper are mutually exclusive. A miss keeps
+runtime planning available. Neither a cache hit nor an approval failure
+changes the source graph's state effects.
+
+#### Repacking after warmup
+
+When a host chooses to distribute a warmed artifact, keep the source graph
+available for other targets. Give the host's export a variant-relative
+path and an exact target derived from the live configuration. Include the
+artifact kind and revision in that contract. A Metal pipeline archive and
+an embedded EPContext require different consumers.
+
+```rust,ignore
+use onnx_model_package::{PreparedExport, archive::{Limits, PackageArchive}};
+use std::fs::File;
+
+let mut exports = Vec::new();
+for (artifact, path) in &profiles {
+    let source = File::open(path)?;
+    exports.push(PreparedExport {
+        component: "model", variant: "portable",
+        artifact, length: source.metadata()?.len(), source,
+    });
+}
+let mut source = PackageArchive::open(File::open(input)?, Limits::default())?;
+let output = source.repack_with_prepared(File::create_new(staging_path)?, exports)?;
+output.sync_all()?;
+```
+
+Each entry in `profiles` pairs a `PreparedArtifact` with its local file path.
+Submit all profiles together, including profiles for other variants or
+components. Use a unique target per variant. The writer checks the batch
+before reading new payloads and inlines only selected documents. The combined
+external JSON input to inline and the resulting manifest each have a 4 MiB limit.
+
+To share identical bytes across targets in one variant, give each profile
+the same exact prepared member path, for example a path derived from the
+payload digest. Supply a reader for every export, even when extending an
+existing package. The writer compares the streams byte for byte as it writes
+one member. A mismatch fails the repack. Different variants must use distinct
+paths. Each target still requires independent host approval when loaded.
+
+Write to a fresh staging file. The writer orders new profiles by file name,
+checks each reader against its declared length and streams the original
+weights once through CRC verification. Discard an incomplete output. Verify and authenticate
+the new package before publishing it. Only export immutable, redistributable
+bytes. Exclude live KV, request data, device addresses and handles.
 
 The following higher-level session builder integration remains a proposal.
 

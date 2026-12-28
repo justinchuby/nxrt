@@ -256,7 +256,7 @@ fn token_major_gather_and_reordered_index_reuse() -> anyhow::Result<()> {
     Ok(())
 }
 
-fn metal() -> anyhow::Result<Arc<PluginExecutionProvider>> {
+pub(crate) fn metal() -> anyhow::Result<Arc<PluginExecutionProvider>> {
     let path = std::env::var_os("NXRT_TEST_PLUGIN_PATH").expect("set NXRT_TEST_PLUGIN_PATH");
     let spec = NativePluginSpec::host(
         path.into(),
@@ -290,17 +290,21 @@ fn shared_page_gather() -> anyhow::Result<()> {
     );
     let host = session.host_tensor_allocator()?;
     let (store, cpu) = setup()?;
-    eprintln!("paged replica control, ordinary Host storage");
+    assert_eq!(store.replica_payload_bytes(LAYOUT)?, 812);
+    let tight = nxrt_engine::ProcessorAllocationScope::standalone(811);
+    let refusal = store
+        .shared_replica(LAYOUT, &host, &shared, &tight)
+        .err()
+        .expect("the last index byte exceeds the shared payload budget");
+    assert!(format!("{refusal:#}").contains("812 bytes"), "{refusal:#}");
+    let role = nxrt_engine::ProcessorAllocationRole::SemanticState;
+    tight.reserve_external(811, role)?;
+    eprintln!("paged replica explicit Host fallback after shared budget rejection");
     let mut control = store.host_replica(LAYOUT, &host)?;
     exercise(&store, &cpu, &mut control, &mut session)?;
     drop(control);
-    let tight = nxrt_engine::ProcessorAllocationScope::standalone(811);
-    assert!(
-        store
-            .shared_replica(LAYOUT, &host, &shared, &tight)
-            .is_err()
-    );
-    // A late refusal after both KV slabs must release all preceding credits.
+    // Admission must fail on the entire payload. Retry a smaller layout
+    // under the same authority without disturbing the source.
     let small = ReplicaLayout {
         blocks: 2,
         ..LAYOUT
@@ -316,6 +320,7 @@ fn shared_page_gather() -> anyhow::Result<()> {
     );
     exercise(&store, &cpu, &mut replica, &mut session)?;
     drop(replica);
+    budget.reserve_external(812, role)?;
     let _retry = store.shared_replica(LAYOUT, &host, &shared, &budget)?;
     Ok(())
 }
@@ -352,14 +357,9 @@ fn recycled_ids_and_shorter_forks_cannot_expose_previous_data() -> anyhow::Resul
     assert_eq!(long.writes.pages, 2);
     let full_slot = indices(long.block_table)[0];
     let short = replica.bind(&[short_input])?;
-    assert_eq!(short.writes.kv_bytes, 7 * 16);
-    // Only formerly live rows outside the replacement need clearing.
-    let overwritten = if indices(short.block_table)[0] == full_slot {
-        7
-    } else {
-        3
-    };
-    assert_eq!(short.writes.cleared_bytes, (19 - overwritten) * 16);
+    assert_eq!(indices(short.block_table)[0], full_slot);
+    assert_eq!(short.writes.kv_bytes, 0);
+    assert_eq!(short.writes.cleared_bytes, (19 - 7) * 16);
     // Physical slots are intentionally independent of logical page order.
     let start = indices(short.block_table)[0] as usize * 32;
     for tensor in &short.layers[0] {
@@ -373,6 +373,8 @@ fn recycled_ids_and_shorter_forks_cannot_expose_previous_data() -> anyhow::Resul
     }
     let restored = replica.bind(&[full_input])?;
     assert_eq!(restored.writes.pages, 2);
+    assert_eq!(restored.writes.kv_bytes, (19 - 7) * 16);
+    assert_eq!(restored.writes.cleared_bytes, 0);
     let data = restored.layers[0][1].to_vec_f32();
     let expected = full.get().export()?;
     for (block, reference) in indices(restored.block_table)
@@ -393,16 +395,22 @@ fn invalid_authority_or_capacity_is_rejected_before_refilling() -> anyhow::Resul
         blocks: 2,
         ..LAYOUT
     };
+    let invalid = ReplicaLayout {
+        blocks: usize::MAX,
+        ..layout
+    };
+    let refused = store.replica_payload_bytes(invalid).unwrap_err();
     assert!(
+        refused.to_string().contains("invalid replica shape"),
+        "{refused:#}"
+    );
+    assert_eq!(
         store
-            .host_replica(
-                ReplicaLayout {
-                    blocks: usize::MAX,
-                    ..layout
-                },
-                &host
-            )
-            .is_err()
+            .host_replica(invalid, &host)
+            .err()
+            .unwrap()
+            .to_string(),
+        refused.to_string()
     );
     let mut replica = store.host_replica(layout, &host)?;
     let a = store.start()?;
@@ -466,13 +474,15 @@ fn hybrid_replica_projects_each_layer_and_ragged_suffix() -> anyhow::Result<()> 
             },
         )?
         .publish_prefix(19.try_into()?)?;
-    let mut replica = store.host_replica(
-        ReplicaLayout {
-            queries: 5,
-            ..LAYOUT
-        },
-        &HostTensorAllocator::standalone(),
-    )?;
+    let layout = ReplicaLayout {
+        queries: 5,
+        ..LAYOUT
+    };
+    let price = store.replica_payload_bytes(layout)?;
+    // Distinct layer widths and four independent INT32 index tensors.
+    assert_eq!(price, 3 * 16 * (4 + 5) * 4 + (4 + 5 + 2 + 3) * 4);
+    let mut replica = store.host_replica(layout, &HostTensorAllocator::standalone())?;
+    assert_eq!(replica.payload_bytes(), price);
     let view = replica.bind(&[
         pin.get().replica_input(4.try_into()?),
         pin.get().replica_input(NonZeroUsize::MIN),
@@ -649,7 +659,7 @@ fn grouped(query_heads: usize, plugin: Option<Arc<PluginExecutionProvider>>) -> 
     }
     let b = a.pin()?.fork();
     let first = append(&a, 3., &qa)?;
-    append(&b, -1., &qb)?;
+    let mut short = append(&b, -1., &qb)?;
     append(&b, -2., &qb)?;
     let second = append(&b, -3., &qb)?;
     let mut check =
@@ -686,6 +696,11 @@ fn grouped(query_heads: usize, plugin: Option<Arc<PluginExecutionProvider>>) -> 
         };
     check([(&first, &qa), (&second, &qb)], 3, 16 + 1 + 3)?;
     check([(&second, &qb), (&first, &qa)], 0, 0)?;
+    // Use the serial context at row 17 with a cut of the 19-row version.
+    // Its tail now shares the allocation while K and V have unequal strides.
+    short.state = second.state.get().fork_at(17)?.pin()?;
+    check([(&first, &qa), (&short, &qb)], 1, 0)?;
+    check([(&first, &qa), (&second, &qb)], 1, 2)?;
     let next = append(&a, 4., &qa)?;
     check([(&next, &qa), (&second, &qb)], 1, 2)?;
     check([(&first, &qa), (&second, &qb)], 1, 1)

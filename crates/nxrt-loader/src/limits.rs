@@ -173,9 +173,19 @@ impl TensorSize {
             .ok_or_else(|| malformed("typed payload size overflow"))
     }
 }
+#[derive(Clone, Copy)]
+pub(crate) enum TensorStorage {
+    AllowExternal,
+    InlineOnly,
+}
+
 /// Runs before prost/DynamicMessage allocations. Descriptor-driven structure
 /// validation counts packed repeated elements individually, not packed fields.
-pub(crate) fn admit_wire(bytes: &[u8], limits: &OnnxLoadLimits) -> Result<(), LoaderError> {
+pub(crate) fn admit_wire(
+    bytes: &[u8],
+    limits: &OnnxLoadLimits,
+    storage: TensorStorage,
+) -> Result<(), LoaderError> {
     use std::sync::OnceLock;
     static POOL: OnceLock<DescriptorPool> = OnceLock::new();
     limits.check_binary(bytes)?;
@@ -187,6 +197,7 @@ pub(crate) fn admit_wire(bytes: &[u8], limits: &OnnxLoadLimits) -> Result<(), Lo
         .get_message_by_name("onnx.ModelProto")
         .expect("ONNX ModelProto descriptor");
     let mut budget = WireBudget {
+        storage,
         limits,
         items: 0,
         nodes: 0,
@@ -196,6 +207,7 @@ pub(crate) fn admit_wire(bytes: &[u8], limits: &OnnxLoadLimits) -> Result<(), Lo
     Ok(())
 }
 struct WireBudget<'a> {
+    storage: TensorStorage,
     limits: &'a OnnxLoadLimits,
     items: usize,
     nodes: usize,
@@ -295,6 +307,15 @@ impl WireBudget<'_> {
                 )?;
             }
             if tensor {
+                // Check every occurrence, including nested initializers and
+                // singular tensor fragments that prost merges on decode.
+                if matches!(self.storage, TensorStorage::InlineOnly)
+                    && (number == 13 || (number == 14 && scalar != 0))
+                {
+                    return Err(LoaderError::GraphBuild(
+                        "embedded model contains an external tensor reference, re-export with inline tensor data".into()
+                    ));
+                }
                 // Count duplicate fields too: prost appends repeated values and
                 // last scalar wins. Charge raw/string occurrences conservatively.
                 match number {
@@ -531,6 +552,52 @@ mod tests {
         }
         .encode_to_vec()
     }
+    #[test]
+    fn inline_loading_rejects_external_tensors_before_file_resolution() {
+        let limits = OnnxLoadLimits::default();
+        let tensor = onnx::TensorProto {
+            name: "w".into(),
+            data_type: 1,
+            data_location: 1,
+            ..Default::default()
+        };
+        let nested = onnx::ModelProto {
+            graph: Some(onnx::GraphProto {
+                node: vec![onnx::NodeProto {
+                    attribute: vec![onnx::AttributeProto {
+                        g: Some(onnx::GraphProto {
+                            initializer: vec![tensor.clone()],
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let reference = onnx::TensorProto {
+            external_data: vec![onnx::StringStringEntryProto {
+                key: "location".into(),
+                value: "adjacent.bin".into(),
+            }],
+            ..Default::default()
+        };
+        for bytes in [
+            model_with_tensors(vec![tensor]),
+            model_with_tensors(vec![reference]),
+            nested.encode_to_vec(),
+        ] {
+            crate::proto::admit_model(&bytes, &limits).unwrap();
+            let error = crate::load_inline_model_bytes(&bytes, &limits).unwrap_err();
+            assert!(
+                error.to_string().contains("external tensor reference"),
+                "{error}"
+            );
+        }
+    }
+
     fn rejected(result: Result<(), LoaderError>, expected: &str) {
         assert!(matches!(result, Err(LoaderError::LoadLimit { limit, .. }) if limit == expected));
     }

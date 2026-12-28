@@ -9,6 +9,392 @@ use onnx_transformers_importer::{
     import_ovis25_vision_encoder_checkpoint,
 };
 
+fn verify_ovis25_mixed_media_generation(
+    config: &mut serde_json::Value,
+    tensors: &mut Vec<SourceTensor>,
+    admission: Arc<Admission>,
+    options: ImportOptions,
+) {
+    use nxrt_preprocess::image::{ImagePreprocessor, ImageTensorData};
+    use nxrt_preprocess::video_input::{SampledVideo, VideoStreamInfo};
+    use onnx_transformers_importer::{
+        Ovis25StandaloneVisionInputs, import_ovis25_transformers_image_program,
+        import_ovis25_transformers_text_checkpoint, import_ovis25_transformers_video_preprocessing,
+        import_ovis25_transformers_vision_embeddings_checkpoint,
+    };
+
+    let root = tempfile::tempdir().unwrap();
+    config["vision_config"]["num_channels"] = json!(3);
+    let fixture = oracle::qwen(true, false);
+    let width = fixture.hidden;
+    let mut text = qwen_config(true, false);
+    text["tie_word_embeddings"] = json!(true);
+    text["dtype"] = json!("bfloat16");
+    text.as_object_mut().unwrap().remove("torch_dtype");
+    let vocab = text["vocab_size"].as_u64().unwrap() as usize;
+    config["text_config"] = text;
+    for (key, id) in [
+        ("image_token_id", 1),
+        ("video_token_id", 2),
+        ("image_start_token_id", 3),
+        ("image_end_token_id", 4),
+        ("video_start_token_id", 5),
+        ("video_end_token_id", 6),
+    ] {
+        config[key] = json!(id);
+    }
+    let stem = tensors
+        .iter_mut()
+        .find(|tensor| tensor.name.ends_with("embeddings.patch_embedding.weight"))
+        .unwrap();
+    stem.shape = vec![4, 3, 1, 1];
+    stem.bytes = voxtral_bf16_bytes(&[1., 0., 0., 0., 1., 0., 0., 0., 1., 1., 0., 0.]);
+    let mut visual = vec![0.; 7 * width];
+    visual[0] = 1.;
+    visual[width + 1] = 1.;
+    visual[3 * width..4 * width].fill(0.5);
+    visual[4 * width..5 * width].fill(-0.5);
+    visual[5 * width..6 * width].fill(0.25);
+    visual[6 * width..7 * width].fill(-0.25);
+    let vte = tensors
+        .iter_mut()
+        .find(|tensor| tensor.name == "vte.weight")
+        .unwrap();
+    vte.shape = vec![7, width];
+    vte.bytes = voxtral_bf16_bytes(&visual);
+    let mut language = hf_tensors(&fixture, false, "BF16");
+    language.retain(|tensor| tensor.name != HEAD_KEY);
+    let text_rows = language
+        .iter()
+        .find(|tensor| tensor.name == "model.embed_tokens.weight")
+        .unwrap();
+    let text_rows = bf16_rows(&text_rows.bytes);
+    for tensor in &mut language {
+        tensor.name = format!("llm.{}", tensor.name);
+    }
+    tensors.retain(|tensor| tensor.name != "llm.model.extra");
+    tensors.extend(language);
+    write_checkpoint(root.path(), config, tensors, false);
+    let mut processor = json!({
+            "processor_class": "Ovis2_5Processor",
+            "image_processor": {
+                "image_processor_type": "Ovis2_5ImageProcessor",
+                "do_convert_rgb": true, "do_normalize": true,
+                "do_rescale": true, "do_resize": true, "resample": 2,
+                "size": {"shortest_edge": 4, "longest_edge": 4},
+                "patch_size": 1, "temporal_patch_size": 1, "merge_size": 1,
+                "rescale_factor": 1. / 255.,
+                "image_mean": [0.5, 0.5, 0.5], "image_std": [0.5, 0.5, 0.5]
+            }
+    });
+    let mut video = processor["image_processor"].clone();
+    video
+        .as_object_mut()
+        .unwrap()
+        .remove("image_processor_type");
+    video["video_processor_type"] = json!("Ovis2_5VideoProcessor");
+    video["do_sample_frames"] = json!(true);
+    video["num_frames"] = json!(2);
+    processor["video_processor"] = video;
+    std::fs::write(
+        root.path().join("processor_config.json"),
+        processor.to_string(),
+    )
+    .unwrap();
+    let program = import_ovis25_transformers_image_program(root.path()).unwrap();
+    let preprocess = ImagePreprocessor::from_input_and_program(&[-1, 3], &program).unwrap();
+    // A 4x4 PNG with uniform RGB(0,128,255), so 2x2 downsampling preserves the codes.
+    let png = [
+        137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 4, 0, 0, 0, 4, 8, 2,
+        0, 0, 0, 38, 147, 9, 41, 0, 0, 0, 15, 73, 68, 65, 84, 120, 156, 99, 96, 104, 248, 143, 64,
+        196, 113, 0, 94, 194, 23, 241, 84, 117, 20, 132, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96,
+        130,
+    ];
+    let prepared = preprocess.preprocess_encoded([png]).unwrap();
+    let patches = prepared.tensor("pixel_values").unwrap();
+    let ImageTensorData::Fp32(pixels) = &patches.data else {
+        panic!("expected Float32 patch rows");
+    };
+    let grids = prepared.tensor("image_grid_thw").unwrap();
+    let ImageTensorData::Int64(grids) = &grids.data else {
+        panic!("expected Int64 image grids");
+    };
+    let grid: [i64; 3] = grids.as_slice().try_into().unwrap();
+    assert_eq!(grid, [1, 2, 2]);
+    assert_eq!(patches.shape, [4, 3]);
+    let shape = [4, 3];
+    let video = import_ovis25_transformers_video_preprocessing(root.path()).unwrap();
+    let frames = SampledVideo {
+        info: VideoStreamInfo {
+            width: 4,
+            height: 4,
+            fps: 24.,
+            frame_count: 4,
+        },
+        indices: vec![0, 2],
+        frames: vec![[255, 0, 128].repeat(16), [128, 255, 0].repeat(16)],
+    };
+    let video_input = ImagePreprocessor::from_input_and_program(&[-1, 3], &video.frame_program)
+        .unwrap()
+        .preprocess_sampled_video_frames(frames)
+        .unwrap();
+    let frame_grid = video_input.tensor("frame_grid_thw").unwrap();
+    let ImageTensorData::Int64(grid_data) = &frame_grid.data else {
+        panic!("expected Int64 frame grids");
+    };
+    let (grids, tail) = grid_data.as_chunks::<3>();
+    assert!(tail.is_empty());
+    let clip_grid = video.clip_grid(grids).unwrap();
+    assert_eq!(clip_grid, [2, 2, 2]);
+    let video_pixels = video_input.tensor("pixel_values_videos").unwrap();
+    let ImageTensorData::Fp32(video_pixels_data) = &video_pixels.data else {
+        panic!("expected Float32 video patches");
+    };
+    assert_eq!(video_pixels.shape, [8, 3]);
+    let video_shape = [8, 3];
+    let model = import_ovis25_transformers_vision_embeddings_checkpoint(
+        root.path(),
+        admission.clone(),
+        options,
+    )
+    .unwrap();
+    let plan = model.prepare_inputs(shape, &[grid], 256, 16).unwrap();
+    let video_plan = model
+        .prepare_inputs(video_shape, &[clip_grid], 512, 64)
+        .unwrap();
+    assert_eq!(video_plan.encoder.frame_ids, [0, 0, 0, 0, 1, 1, 1, 1]);
+    assert!(
+        model
+            .prepare_inputs(video_shape, &[clip_grid], 512, 16)
+            .is_err()
+    );
+    let framewise = model
+        .prepare_video_frames(&video, video_shape, grids, 256, 16)
+        .unwrap();
+    assert_eq!(framewise.clip_grid, clip_grid);
+    assert_eq!(framewise.frame_patch_shape, [4, 3]);
+    assert!(
+        model
+            .prepare_video_frames(&video, [7, 3], grids, 256, 16)
+            .is_err()
+    );
+    assert!(
+        model
+            .prepare_video_frames(&video, video_shape, grids, 256, 15)
+            .is_err()
+    );
+    let mut vision = session(model.graph, model.weights, "none");
+    let mut run = |shape: [usize; 2], pixel: &[f32], plan: &Ovis25StandaloneVisionInputs| {
+        let rows = shape[0];
+        let pixel = Tensor::from_f32(&shape, pixel).unwrap();
+        let indices = Tensor::from_i64(&[rows, 16], plan.taps.indices.as_flattened()).unwrap();
+        let weights = Tensor::from_f32(&[rows, 16], plan.taps.weights.as_flattened()).unwrap();
+        let pos = Tensor::from_i64(&[rows, 2], plan.encoder.position_yx.as_flattened()).unwrap();
+        let frames = Tensor::from_i64(&[rows], &plan.encoder.frame_ids).unwrap();
+        vision
+            .run(&[
+                ("pixel_values", &pixel),
+                ("interp_indices", &indices),
+                ("interp_weights", &weights),
+                ("position_yx", &pos),
+                ("frame_ids", &frames),
+            ])
+            .unwrap()
+    };
+    let actual = run(shape, pixels, &plan);
+    let middle = 0.5 / 127.5;
+    let expected_pixels = [-1., middle, 1.].repeat(4);
+    assert_eq!(*pixels, expected_pixels);
+    let expected = run(shape, &expected_pixels, &plan);
+    assert_eq!(actual[2].shape, [4, width]);
+    assert_eq!(actual[2].as_bytes(), expected[2].as_bytes());
+    let video_features = run(video_shape, video_pixels_data, &video_plan);
+    assert_eq!(video_features[2].shape, [8, width]);
+    let video_rows = bf16_rows(video_features[2].as_bytes());
+    let [frame_rows, patch_width] = framewise.frame_patch_shape;
+    for (frame, pixels) in video_pixels_data
+        .chunks_exact(frame_rows * patch_width)
+        .enumerate()
+    {
+        let expected = [[1., -1., middle], [middle, 1., -1.]][frame];
+        assert_eq!(pixels, expected.repeat(frame_rows));
+        let isolated = run(framewise.frame_patch_shape, pixels, &framewise.frame);
+        assert_eq!(
+            &video_rows[frame * frame_rows * width..(frame + 1) * frame_rows * width],
+            bf16_rows(isolated[2].as_bytes())
+        );
+    }
+    assert_ne!(video_rows[..4 * width], video_rows[4 * width..]);
+
+    let model =
+        import_ovis25_transformers_text_checkpoint(root.path(), admission, options).unwrap();
+    let mut prompt = session(model.embeddings, model.embedding_weights, "none");
+    let mut decoder = session(model.decoder.model.graph, model.decoder.weights, "none");
+    let output_names = decoder
+        .outputs()
+        .iter()
+        .map(|port| port.name.clone())
+        .collect::<Vec<_>>();
+    let count = prepared.images[0].image_token_count().unwrap().unwrap();
+    assert_eq!(count, 4);
+    let video_count: usize = video_input
+        .images
+        .iter()
+        .map(|frame| frame.image_token_count().unwrap().unwrap())
+        .sum();
+    assert_eq!(video_count, 8);
+    let expected = [0, 3]
+        .into_iter()
+        .chain(std::iter::repeat_n(1, count))
+        .chain([4, 5])
+        .chain(std::iter::repeat_n(2, video_count))
+        .chain([6])
+        .collect::<Vec<_>>();
+    let expand = |input: &[i64], images: &[[i64; 3]], videos: &[[i64; 3]], limit: usize| {
+        onnx_transformers_importer::prepare_ovis25_transformers_prompt_ids(
+            root.path(),
+            input,
+            images,
+            videos,
+            limit.try_into().unwrap(),
+        )
+    };
+    let ids = expand(&[0, 1, 2], &[grid], &[clip_grid], expected.len()).unwrap();
+    assert_eq!(ids, expected);
+    assert!(
+        expand(&[0, 1, 2], &[grid], &[clip_grid], expected.len() - 1)
+            .unwrap_err()
+            .to_string()
+            .contains("exceeds")
+    );
+    assert!(
+        expand(&[0, 2], &[grid], &[], expected.len())
+            .unwrap_err()
+            .to_string()
+            .contains("no prepared grid")
+    );
+    assert!(
+        expand(&[0], &[grid], &[], expected.len())
+            .unwrap_err()
+            .to_string()
+            .contains("uses 0 image")
+    );
+    assert!(expand(&[1], &[[1, 0, 4]], &[], expected.len()).is_err());
+    assert!(expand(&ids, &[grid], &[clip_grid], expected.len()).is_err());
+    let sequence = ids.len();
+    let ids = Tensor::from_i64(&[1, sequence], &ids).unwrap();
+    let empty = Tensor::zeros(DataType::BFloat16, vec![0, width]).unwrap();
+    let embeds = prompt
+        .run(&[
+            ("input_ids", &ids),
+            ("image_features", &actual[2]),
+            ("video_features", &video_features[2]),
+        ])
+        .unwrap();
+    assert_eq!(embeds[0].shape, [1, sequence, width]);
+    assert_eq!(embeds[0].dtype, DataType::Float32);
+    assert_eq!(actual[2].dtype, DataType::BFloat16);
+    let rows = embeds[0].to_vec_f32();
+    assert_eq!(&rows[..width], &text_rows[..width]);
+    assert_eq!(&rows[width..2 * width], &visual[3 * width..4 * width]);
+    let image_end = 2 + count;
+    let video_start = image_end + 1;
+    let video_end = video_start + 1 + video_count;
+    assert_eq!(
+        &rows[2 * width..image_end * width],
+        bf16_rows(actual[2].as_bytes())
+    );
+    assert_eq!(
+        &rows[image_end * width..video_start * width],
+        &visual[4 * width..5 * width]
+    );
+    assert_eq!(
+        &rows[video_start * width..(video_start + 1) * width],
+        &visual[5 * width..6 * width]
+    );
+    assert_eq!(
+        &rows[(video_start + 1) * width..video_end * width],
+        video_rows
+    );
+    assert_eq!(&rows[video_end * width..], &visual[6 * width..7 * width]);
+
+    let empty_cache: BTreeMap<_, _> = fixture
+        .head_dims
+        .iter()
+        .enumerate()
+        .flat_map(|(layer, &dim)| {
+            ["key", "value"].map(|role| {
+                (
+                    format!("past_key_values.{layer}.{role}"),
+                    Tensor::zeros(DataType::Float32, vec![1, fixture.kv_heads, 0, dim]).unwrap(),
+                )
+            })
+        })
+        .collect();
+    let mut run = |start, n: usize, input: &Tensor, cache: &BTreeMap<String, Tensor>| {
+        let pos =
+            Tensor::from_i64(&[1, n], &(start..start + n as i64).collect::<Vec<_>>()).unwrap();
+        let feeds = [("inputs_embeds", input), ("position_ids", &pos)]
+            .into_iter()
+            .chain(cache.iter().map(|(name, tensor)| (name.as_str(), tensor)))
+            .collect::<Vec<_>>();
+        decoder.run(&feeds).unwrap()
+    };
+    let prefill = run(0, sequence, &embeds[0], &empty_cache);
+    let prefill_logits = prefill[0].to_vec_f32();
+    assert_eq!(prefill[0].shape, [1, sequence, vocab]);
+    let logits = &prefill_logits[(sequence - 1) * vocab..];
+    // Select the highest-scoring text ID, excluding the six fixture media markers.
+    let token = (0..vocab)
+        .filter(|id| !(1..=6).contains(id))
+        .max_by(|&a, &b| logits[a].total_cmp(&logits[b]))
+        .unwrap();
+    assert!(logits.iter().all(|logit| logit.is_finite()));
+    let continuation_id = Tensor::from_i64(&[1, 1], &[token as i64]).unwrap();
+    let continuation = prompt
+        .run(&[
+            ("input_ids", &continuation_id),
+            ("image_features", &empty),
+            ("video_features", &empty),
+        ])
+        .unwrap();
+    let mut cache = BTreeMap::new();
+    for (name, state) in output_names.iter().zip(prefill) {
+        let Some(suffix) = name.strip_prefix("present.") else {
+            continue;
+        };
+        assert_eq!(state.shape[2], sequence);
+        cache.insert(format!("past_key_values.{suffix}"), state);
+    }
+    assert_eq!(cache.len(), empty_cache.len());
+    let cached = run(sequence as i64, 1, &continuation[0], &cache);
+    let mut all = rows;
+    all.extend_from_slice(&text_rows[token * width..(token + 1) * width]);
+    let full_input = Tensor::from_f32(&[1, sequence + 1, width], &all).unwrap();
+    let full = run(0, sequence + 1, &full_input, &empty_cache);
+    assert_eq!(cached.len(), full.len());
+    near(
+        &cached[0].to_vec_f32(),
+        &full[0].to_vec_f32()[sequence * vocab..],
+        "cached image continuation",
+    );
+    for (name, (chunk, replay)) in output_names.iter().zip(cached.iter().zip(&full)) {
+        if !name.starts_with("present.") {
+            continue;
+        }
+        assert_eq!(chunk.shape, replay.shape);
+        assert_eq!(chunk.shape[2], sequence + 1);
+        near(&chunk.to_vec_f32(), &replay.to_vec_f32(), name);
+    }
+}
+
+fn bf16_rows(bytes: &[u8]) -> Vec<f32> {
+    bytes
+        .chunks_exact(2)
+        .map(|bits| half::bf16::from_le_bytes([bits[0], bits[1]]).to_f32())
+        .collect()
+}
+
 #[test]
 fn ovis25_visual_prompt_places_atoms_and_indicators_in_batch_major_order() {
     let root = tempfile::tempdir().unwrap();
@@ -209,7 +595,7 @@ fn ovis25_tokenizer_groups_rows_and_excludes_reserved_lanes_from_softmax() {
     ) else {
         panic!("visual vocabulary needs at least one non-indicator lane");
     };
-    assert!(error.to_string().contains("four reserved indicator lanes"));
+    assert!(error.to_string().contains("reserved indicator lanes"));
     assert_eq!(admission.calls.load(Ordering::SeqCst), 0);
     cfg["visual_vocab_size"] = json!(7);
     let weight = [[1., 0., 0., 0.5], [0., 2., 0., 0.], [0., 0., -1., 0.]];
@@ -270,6 +656,33 @@ fn ovis25_tokenizer_groups_rows_and_excludes_reserved_lanes_from_softmax() {
         .run(&[("pre_norm_hidden_states", &input)])
         .unwrap();
     assert_eq!(out[0].shape, [2, 7]);
+    let published = tempfile::tempdir().unwrap();
+    let published_cfg = json!({
+        "model_type": "ovis2_5", "architectures": ["Ovis2_5ForConditionalGeneration"],
+        "vision_config": {"model_type": "ovis2_5_vision", "hidden_size": 1,
+            "spatial_merge_size": 2, "vocab_size": 5, "num_visual_indicator_tokens": 2}
+    });
+    write_checkpoint(published.path(), &published_cfg, &tensors, true);
+    fs::remove_file(published.path().join(SHARD_B)).unwrap();
+    let (graph, weights) =
+        onnx_transformers_importer::import_ovis25_transformers_visual_tokenizer_checkpoint(
+            published.path(),
+            admission.clone(),
+            ImportOptions::default(),
+        )
+        .unwrap_or_else(|e| panic!("{e:#}"));
+    let published_out = session(graph, weights, "none")
+        .run(&[("pre_norm_hidden_states", &input)])
+        .unwrap();
+    assert_eq!(published_out[0].shape, [2, 5]);
+    for (published, legacy) in published_out[0]
+        .as_bytes()
+        .chunks_exact(10)
+        .zip(out[0].as_bytes().chunks_exact(14))
+    {
+        assert_eq!(&published[..6], &legacy[..6]);
+        assert_eq!(&published[6..], &[0; 4]);
+    }
     let bf = |x| half::bf16::from_f32(x).to_f32();
     let expected = states.map(|row| {
         let raw = weight.map(|w| bf(w.into_iter().zip(row).map(|(a, b)| a * b).sum::<f32>()));
@@ -702,9 +1115,10 @@ fn ovis25_vision_block_preserves_separate_qkv_and_float32_attention() {
     let published = tempfile::tempdir().unwrap();
     let mut vision_config = bare_config.clone();
     vision_config["rope_parameters"]["rope_type"] = json!("default");
-    let published_config = json!({
+    vision_config["vocab_size"] = json!(7);
+    let mut published_config = json!({
         "model_type": "ovis2_5", "architectures": ["Ovis2_5ForConditionalGeneration"],
-        "vision_config": vision_config,
+        "vision_config": vision_config, "text_config": {"hidden_size": 2},
     });
     let mut published_tensors = bare_tensors
         .iter()
@@ -728,6 +1142,29 @@ fn ovis25_vision_block_preserves_separate_qkv_and_float32_attention() {
         bytes: vec![0; 2],
         dtype: "BF16",
     });
+    let visual_table = [1., 0., 0., 1., 0., 0., 9., 9., 9., 9., 9., 9., 9., 9.];
+    published_tensors.push(SourceTensor {
+        name: "vte.weight".into(),
+        shape: vec![7, 2],
+        dtype: "BF16",
+        bytes: voxtral_bf16_bytes(&visual_table),
+    });
+    for (role, shape, data) in [
+        (
+            "0.weight",
+            vec![3, 4],
+            vec![1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0.],
+        ),
+        ("1.weight", vec![3], vec![1.; 3]),
+        ("1.bias", vec![3], vec![0.; 3]),
+    ] {
+        published_tensors.push(SourceTensor {
+            name: format!("visual_tokenizer.head.{role}"),
+            shape,
+            dtype: "BF16",
+            bytes: voxtral_bf16_bytes(&data),
+        });
+    }
     write_checkpoint(
         published.path(),
         &published_config,
@@ -768,6 +1205,85 @@ fn ovis25_vision_block_preserves_separate_qkv_and_float32_attention() {
         ])
         .unwrap();
     assert_eq!(parent[0].as_bytes(), actual[0].as_bytes());
+    let composed = onnx_transformers_importer::import_ovis25_transformers_vision_tokens_checkpoint(
+        published.path(),
+        admission.clone(),
+        options,
+    )
+    .unwrap_or_else(|e| panic!("{e:#}"));
+    let (graph, weights_store) =
+        onnx_transformers_importer::import_ovis25_transformers_visual_tokenizer_checkpoint(
+            published.path(),
+            admission.clone(),
+            options,
+        )
+        .unwrap();
+    let mut tokenizer = session(graph, weights_store, "none");
+    let staged = tokenizer
+        .run(&[("pre_norm_hidden_states", &reference[1])])
+        .unwrap();
+    let wrong = tokenizer
+        .run(&[("pre_norm_hidden_states", &reference[0])])
+        .unwrap();
+    assert_ne!(staged[0].as_bytes(), wrong[0].as_bytes());
+    let result = session(composed.graph, composed.weights, "none")
+        .run(&[
+            ("pixel_values", &pixels),
+            ("interp_indices", &indices),
+            ("interp_weights", &weights),
+            ("position_yx", &coordinates),
+            ("frame_ids", &frames),
+        ])
+        .unwrap();
+    assert_eq!(result.len(), 2);
+    assert_eq!(result[0].as_bytes(), parent[0].as_bytes());
+    assert_eq!(result[1].shape, [4, 7]);
+    assert_eq!(result[1].as_bytes(), staged[0].as_bytes());
+    let projected =
+        onnx_transformers_importer::import_ovis25_transformers_vision_embeddings_checkpoint(
+            published.path(),
+            admission.clone(),
+            options,
+        )
+        .unwrap_or_else(|e| panic!("{e:#}"));
+    let bound = projected.weights.named_initializer("vte.weight").unwrap();
+    assert!(
+        projected
+            .weights
+            .external_mmap_provenance(bound.weight())
+            .is_some()
+    );
+    assert!(
+        projected
+            .weights
+            .named_initializer("llm.model.extra")
+            .is_none()
+    );
+    let projection = session(projected.graph, projected.weights, "none")
+        .run(&[
+            ("pixel_values", &pixels),
+            ("interp_indices", &indices),
+            ("interp_weights", &weights),
+            ("position_yx", &coordinates),
+            ("frame_ids", &frames),
+        ])
+        .unwrap();
+    assert_eq!(projection.len(), 3);
+    assert_eq!(projection[0].as_bytes(), result[0].as_bytes());
+    assert_eq!(projection[1].as_bytes(), result[1].as_bytes());
+    assert_eq!(projection[2].shape, [4, 2]);
+    let expected = result[1]
+        .as_bytes()
+        .chunks_exact(14)
+        .flat_map(|row| row[..4].iter().copied())
+        .collect::<Vec<_>>();
+    assert_eq!(projection[2].as_bytes(), expected);
+    verify_ovis25_mixed_media_generation(
+        &mut published_config,
+        &mut published_tensors,
+        admission.clone(),
+        options,
+    );
     let windowed = tempfile::tempdir().unwrap();
     let mut window_config = bare_config.clone();
     window_config["window_size"] = json!(1);
@@ -1246,4 +1762,80 @@ fn ovis25_standalone_patch_stem_keeps_temporal_planes_in_source_order() {
         .unwrap();
     assert_eq!(out[0].shape, [2, 2]);
     assert_eq!(out[0].to_vec_f32(), [49.5, 1.5, 26.5, -2.5]);
+}
+
+#[test]
+fn ovis25_transformers_prompt_replaces_atoms_and_positive_boundaries() {
+    use onnx_transformers_importer::import_ovis25_transformers_visual_prompt_checkpoint;
+    let root = tempfile::tempdir().unwrap();
+    let config = json!({
+        "model_type": "ovis2_5", "architectures": ["Ovis2_5ForConditionalGeneration"],
+        "dtype": "float32",
+        "text_config": {"model_type": "qwen3", "hidden_size": 2, "vocab_size": 10},
+        "vision_config": {"model_type": "ovis2_5_vision", "vocab_size": 8, "num_visual_indicator_tokens": 4},
+        "image_token_id": 1, "video_token_id": 2,
+        "image_start_token_id": 4, "image_end_token_id": 5,
+        "video_start_token_id": 6, "video_end_token_id": 7
+    });
+    let tensors = [
+        SourceTensor {
+            name: "llm.model.embed_tokens.weight".into(),
+            shape: vec![10, 2],
+            dtype: "F32",
+            bytes: (0..20).flat_map(|i| (i as f32).to_le_bytes()).collect(),
+        },
+        SourceTensor {
+            name: "vte.weight".into(),
+            shape: vec![8, 2],
+            dtype: "F32",
+            bytes: (0..16)
+                .flat_map(|i| (100. + i as f32).to_le_bytes())
+                .collect(),
+        },
+    ];
+    write_checkpoint(root.path(), &config, &tensors, false);
+    let (graph, weights) = import_ovis25_transformers_visual_prompt_checkpoint(
+        root.path(),
+        Arc::new(Admission::default()),
+        ImportOptions::default(),
+    )
+    .unwrap_or_else(|e| panic!("{e:#}"));
+    let mut native = session(graph, weights, "none");
+    let ids = Tensor::from_i64(&[2, 4], &[4, 1, 2, 5, 6, 2, 1, 7]).unwrap();
+    let images = Tensor::from_f32(&[2, 2], &[30., 31., 32., 33.]).unwrap();
+    let videos = Tensor::from_f32(&[2, 2], &[40., 41., 42., 43.]).unwrap();
+    let out = native
+        .run(&[
+            ("input_ids", &ids),
+            ("image_features", &images),
+            ("video_features", &videos),
+        ])
+        .unwrap();
+    assert_eq!(out[0].shape, [2, 4, 2]);
+    assert_eq!(
+        out[0].to_vec_f32(),
+        [
+            108., 109., 30., 31., 40., 41., 110., 111., 112., 113., 42., 43., 32., 33., 114., 115.
+        ]
+    );
+    let ids = Tensor::from_i64(&[1, 3], &[4, 1, 3]).unwrap();
+    let image = Tensor::from_f32(&[1, 2], &[30., 31.]).unwrap();
+    let empty = Tensor::zeros(DataType::Float32, vec![0, 2]).unwrap();
+    let out = native
+        .run(&[
+            ("input_ids", &ids),
+            ("image_features", &image),
+            ("video_features", &empty),
+        ])
+        .unwrap();
+    assert_eq!(out[0].to_vec_f32(), [108., 109., 30., 31., 6., 7.]);
+    assert!(
+        native
+            .run(&[
+                ("input_ids", &ids),
+                ("image_features", &empty),
+                ("video_features", &empty)
+            ])
+            .is_err()
+    );
 }

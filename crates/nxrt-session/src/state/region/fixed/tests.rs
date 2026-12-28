@@ -1,0 +1,711 @@
+use super::*;
+use nxrt_ep_api::Result as EpResult;
+use nxrt_ep_cpu::CpuExecutionProvider;
+use nxrt_ir::{
+    DataType::Float32,
+    Graph, Node, NodeId,
+    state::{self, FixedBundleFeedback},
+    static_shape,
+};
+
+const LIMIT: FeedbackCapacity = FeedbackCapacity {
+    banks: 2,
+    lanes: 1,
+    max_buffer_bytes: 32,
+};
+const STORAGE: FeedbackStorage = FeedbackStorage {
+    banks: 2,
+    lanes: 1,
+    state_bytes: 16,
+    bank_bytes: 32,
+    staging_bytes: 0,
+};
+
+fn source() -> NativeStateGraph {
+    graph(&["prior"])
+}
+
+fn graph(names: &[&str]) -> NativeStateGraph {
+    let mut g = Graph::new();
+    g.ir_version = Some(14);
+    g.set_opset_import("", 29);
+    g.set_opset_import(state::DOMAIN, state::VERSION);
+    for &name in names {
+        let [prior, next] = [name.to_string(), format!("{name}_next")].map(|name| {
+            let id = g.create_named_value(name, Float32, vec![]);
+            g.value_mut(id)
+                .set_declared_type(Some(state::bundle_type()));
+            id
+        });
+        let shape = static_shape([4]);
+        let x = g.create_value(Float32, shape.clone());
+        let y = g.create_value(Float32, shape.clone());
+        let spec = state::BundleSpec {
+            schema: "counter.v1".into(),
+            fields: vec![state::BundleField {
+                name: "x".into(),
+                dtype: Float32,
+                shape,
+            }],
+        };
+        g.add_input(prior);
+        g.add_output(next);
+        g.insert_node(Node::new(NodeId(0), "Relu", vec![Some(x)], vec![y]));
+        for n in [
+            Node::new(NodeId(0), "StateRead", vec![Some(prior)], vec![x]),
+            Node::new(
+                NodeId(0),
+                "StateReplace",
+                vec![Some(prior), Some(y)],
+                vec![next],
+            ),
+        ] {
+            let mut n = n.with_domain(state::DOMAIN);
+            n.attributes.extend(spec.attributes());
+            g.insert_node(n);
+        }
+    }
+    NativeStateGraph::new(g, &[]).unwrap()
+}
+
+enum Offer {
+    Decline,
+    Fail,
+    Bind(FeedbackStorage),
+    Copy(FeedbackStorage),
+    Unreachable,
+}
+
+impl FixedBundleCompiler for Offer {
+    fn supports_exact_transfer(&self) -> bool {
+        matches!(self, Self::Copy(_))
+    }
+    fn probe(&self, graph: &FixedBundleFeedback, capacity: FeedbackCapacity) -> StateSupport {
+        if matches!(self, Self::Copy(_)) {
+            assert!(!graph.links.is_empty());
+            return StateSupport::Whole;
+        }
+        assert_eq!(graph.links, [(0, 0)]);
+        assert_eq!(capacity.max_buffer_bytes, LIMIT.max_buffer_bytes);
+        match self {
+            Self::Decline => StateSupport::Decline("no resident storage"),
+            Self::Unreachable => panic!("continued probing after acceptance"),
+            _ => StateSupport::Whole,
+        }
+    }
+    fn compile(
+        &self,
+        _: &FixedBundleFeedback,
+        _: FeedbackCapacity,
+    ) -> EpResult<Box<dyn FixedBundleKernel>> {
+        match self {
+            Self::Bind(s) | Self::Copy(s) => Ok(Box::new(Driver(*s, None))),
+            Self::Fail => Err(EpError::KernelFailed("compiler fault".into())),
+            _ => panic!("compiled an unaccepted offer"),
+        }
+    }
+}
+
+struct Driver(FeedbackStorage, Option<Box<dyn FnOnce() -> EpResult<()>>>);
+struct Repeat(FeedbackStorage);
+impl FixedBundleFactory for Repeat {
+    fn bind(self: Arc<Self>, _: FeedbackCapacity) -> EpResult<Box<dyn FixedBundleKernel>> {
+        // Deliberately return the old sizes even for a changed capacity.
+        Ok(Box::new(Driver(self.0, None)))
+    }
+}
+struct Snapshot(Vec<Vec<u8>>);
+impl FeedbackSnapshot for Snapshot {
+    fn read(&self, out: &mut [TensorMut]) -> EpResult<()> {
+        if self.0.is_empty() {
+            return Err(EpError::KernelFailed("read fault".into()));
+        }
+        assert_eq!(out.len(), self.0.len());
+        for (tensor, bytes) in out.iter_mut().zip(&self.0) {
+            nxrt_ep_api::tensor::host::write_dense_bytes(tensor, bytes)?;
+        }
+        Ok(())
+    }
+}
+impl FixedBundleKernel for Driver {
+    fn factory(&self) -> Option<Arc<dyn FixedBundleFactory>> {
+        Some(Arc::new(Repeat(self.0)))
+    }
+    fn storage(&self) -> FeedbackStorage {
+        self.0
+    }
+    fn seed(&mut self, fields: &[TensorView]) -> EpResult<Box<dyn FeedbackSnapshot>> {
+        let bytes = fields
+            .iter()
+            .map(nxrt_ep_api::tensor::host::to_dense_bytes)
+            .collect::<EpResult<_>>()?;
+        if let Some(hook) = self.1.take() {
+            hook()?;
+        }
+        Ok(Box::new(Snapshot(bytes)))
+    }
+    fn stage(
+        &mut self,
+        _: &dyn FeedbackSnapshot,
+        _: &[TensorView],
+        _: &mut [TensorMut],
+    ) -> EpResult<Box<dyn FeedbackSnapshot>> {
+        panic!("foreign program reached the kernel")
+    }
+    fn submit(
+        &mut self,
+        _: &dyn FeedbackSnapshot,
+        _: &[TensorView],
+    ) -> EpResult<Box<dyn FeedbackSubmission>> {
+        panic!("foreign program reached the kernel")
+    }
+}
+
+fn select(offers: &[Offer]) -> Result<StateSelection<FixedBundleProgram>> {
+    let cpu = CpuExecutionProvider::new().unwrap();
+    FixedBundleProgram::select_from(
+        &source(),
+        offers.iter().map(|o| {
+            (
+                &cpu as &dyn ExecutionProvider,
+                Some(o as &dyn FixedBundleCompiler),
+            )
+        }),
+        LIMIT,
+        &[],
+    )
+}
+
+#[test]
+fn movable_drain_reports_late_failure_and_local_decline_preserves_finish() -> Result<()> {
+    use std::{rc::Rc, sync::mpsc};
+    struct Late(mpsc::Receiver<()>);
+    impl FeedbackDrain for Late {
+        fn wait_timeout(&self, _: Duration) -> bool {
+            // This test polls only before releasing the fence.
+            assert!(matches!(self.0.try_recv(), Err(mpsc::TryRecvError::Empty)));
+            false
+        }
+        fn discard(self: Box<Self>) -> EpResult<()> {
+            self.0.recv_timeout(Duration::from_secs(5)).unwrap();
+            Err(EpError::KernelFailed("late device failure".into()))
+        }
+    }
+    // The complete submission itself cannot move. A provider can separate
+    // its thread-local result machinery from a portable retirement fence.
+    struct Local(Rc<[u8; 16]>, Option<Late>);
+    impl FeedbackDrain for Local {
+        fn wait_timeout(&self, timeout: Duration) -> bool {
+            self.1.as_ref().is_none_or(|f| f.wait_timeout(timeout))
+        }
+        fn discard(self: Box<Self>) -> EpResult<()> {
+            self.1.map_or(Ok(()), |f| Box::new(f).discard())
+        }
+    }
+    impl FeedbackSubmission for Local {
+        fn try_into_drain(
+            mut self: Box<Self>,
+        ) -> std::result::Result<Box<dyn FeedbackDrain + Send>, Box<dyn FeedbackSubmission>>
+        {
+            match self.1.take() {
+                Some(fence) => Ok(Box::new(fence)),
+                None => Err(self),
+            }
+        }
+        fn finish(self: Box<Self>, _: &mut [TensorMut]) -> EpResult<Box<dyn FeedbackSnapshot>> {
+            assert!(self.1.is_none());
+            Ok(Box::new(Snapshot(vec![self.0.to_vec()])))
+        }
+    }
+    let plan = select(&[Offer::Bind(STORAGE)])?.program.unwrap();
+    let make = |fence| PendingFixedBundle {
+        origin: plan.origin.clone(),
+        pending: Box::new(Local(Rc::new([3; 16]), fence)),
+    };
+    let local = make(None).try_into_drain().err().unwrap();
+    assert!(local.wait_timeout(Duration::ZERO));
+    let mut out = [0; 4];
+    local.finish(&mut [])?.read(&mut [output(&mut out)])?;
+    assert_eq!(out, [0x03030303; 4]);
+    let (signal, fence) = mpsc::channel();
+    let drain = make(Some(Late(fence))).try_into_drain().ok().unwrap();
+    let provider = plan.provider().to_owned();
+    drop(plan);
+    assert!(!drain.wait_timeout(Duration::ZERO));
+    let worker = std::thread::spawn(move || drain.wait());
+    signal.send(()).unwrap();
+    let err = worker.join().unwrap().unwrap_err();
+    assert!(
+        matches!(&err, SessionError::StateProvider { provider: name, phase: "discard", .. } if *name == provider)
+    );
+    assert!(err.to_string().contains("late device failure"), "{err}");
+    Ok(())
+}
+
+#[test]
+fn declines_allow_fallback_and_compile_failure_is_terminal() {
+    let native = source();
+    let cpu = CpuExecutionProvider::new().unwrap();
+    let none = FixedBundleProgram::select(&native, &[&cpu], LIMIT, &[]).unwrap();
+    assert!(none.program.is_none());
+    assert!(none.declines[0].reason.contains("no fixed bundle"));
+    assert_eq!(native.lower_fixed_feedback().unwrap().links, [(0, 0)]);
+    let e = select(&[Offer::Decline, Offer::Fail, Offer::Unreachable])
+        .err()
+        .unwrap();
+    assert!(matches!(
+        e,
+        SessionError::StateProvider {
+            phase: "compile",
+            ..
+        }
+    ));
+    assert!(e.to_string().contains("compiler fault"));
+}
+
+#[test]
+fn lying_or_overflowing_storage_is_rejected_before_dispatch() {
+    for storage in [
+        FeedbackStorage {
+            banks: 3,
+            ..STORAGE
+        },
+        FeedbackStorage {
+            lanes: 2,
+            ..STORAGE
+        },
+        FeedbackStorage {
+            staging_bytes: 1,
+            ..STORAGE
+        },
+        FeedbackStorage {
+            staging_bytes: usize::MAX,
+            ..STORAGE
+        },
+    ] {
+        let e = select(&[Offer::Bind(storage), Offer::Unreachable])
+            .err()
+            .unwrap();
+        assert!(e.to_string().contains("buffer limit"), "{e}");
+    }
+}
+
+#[test]
+fn same_provider_and_shape_never_authorize_foreign_versions() {
+    let plan = || {
+        let s = select(&[Offer::Decline, Offer::Bind(STORAGE), Offer::Unreachable]).unwrap();
+        assert_eq!(s.declines[0].reason, "no resident storage");
+        s.program.unwrap()
+    };
+    let base = plan().seed(&[]).unwrap();
+    let mut another = plan();
+    assert!(
+        another
+            .stage(&base, &[], &mut [])
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("foreign")
+    );
+    assert!(
+        another
+            .submit(&base, &[])
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("foreign")
+    );
+    assert!(
+        base.read(&mut [])
+            .unwrap_err()
+            .to_string()
+            .contains("read fault")
+    );
+}
+
+use crate::{
+    HostTensorAllocator,
+    state::{BundleOwner, StateConflict, StateHandle, WriteCancellation, WriteOutcome},
+};
+use nxrt_ep_api::{DevicePtr, DevicePtrMut};
+
+fn bound(names: &[&str], bindings: &[FixedBundleBinding<'_>]) -> Result<FixedBundleProgram> {
+    let ep = CpuExecutionProvider::new().unwrap();
+    let storage = FeedbackStorage {
+        state_bytes: 16 * names.len(),
+        bank_bytes: 32 * names.len(),
+        ..STORAGE
+    };
+    let offers = [Offer::Unreachable, Offer::Copy(storage)];
+    let choice = FixedBundleProgram::select_from(
+        &graph(names),
+        offers.iter().map(|c| {
+            (
+                &ep as &dyn ExecutionProvider,
+                Some(c as &dyn FixedBundleCompiler),
+            )
+        }),
+        FeedbackCapacity {
+            max_buffer_bytes: storage.bank_bytes,
+            ..LIMIT
+        },
+        bindings,
+    )?;
+    assert!(choice.declines[0].reason.contains("lossless"));
+    Ok(choice.program.unwrap())
+}
+
+fn view(data: &[u32; 4]) -> TensorView<'_> {
+    TensorView::new(
+        DevicePtr(data.as_ptr().cast()),
+        Float32,
+        &[4],
+        &[1],
+        DeviceId::cpu(),
+    )
+}
+fn output(data: &mut [u32; 4]) -> TensorMut<'_> {
+    TensorMut::new(
+        DevicePtrMut(data.as_mut_ptr().cast()),
+        Float32,
+        &[4],
+        &[1],
+        DeviceId::cpu(),
+    )
+}
+
+#[test]
+fn prepared_code_rechecks_capacity_and_never_inherits_slot_authority() -> Result<()> {
+    let host = HostTensorAllocator::new(Arc::new(CpuExecutionProvider::new().unwrap()))?;
+    let owner = BundleOwner::new();
+    let binding = FixedBundleBinding {
+        input: "a",
+        slot: "left",
+        owner: &owner,
+    };
+    let mut original = bound(&["a"], &[binding])?;
+    let prepared = original.prepared().unwrap();
+    let mut invalid = original.prepared().unwrap();
+    invalid.factory = Arc::new(Repeat(FeedbackStorage {
+        state_bytes: 8,
+        ..STORAGE
+    }));
+    let err = invalid.bind(LIMIT, &[]).err().unwrap();
+    assert!(err.to_string().contains("expected 16"), "{err}");
+    let head = StateHandle::new(original.seed(&[view(&[42; 4])])?);
+    let old = head.pin()?;
+    let cut = old.host_checkpoint(&host, 16)?;
+    drop(original);
+
+    for capacity in [
+        FeedbackCapacity { lanes: 0, ..LIMIT },
+        FeedbackCapacity {
+            banks: 3,
+            max_buffer_bytes: 48,
+            ..LIMIT
+        },
+        FeedbackCapacity {
+            max_buffer_bytes: 31,
+            ..LIMIT
+        },
+    ] {
+        assert!(prepared.bind(capacity, &[binding]).is_err());
+    }
+    assert!(
+        prepared
+            .bind(
+                LIMIT,
+                &[FixedBundleBinding {
+                    input: "other",
+                    ..binding
+                }]
+            )
+            .is_err()
+    );
+    let upload = FixedBundleUpload::DeviceOnly { max_bytes: 16 };
+    let other = BundleOwner::new();
+    let mut isolated = prepared.bind(
+        LIMIT,
+        &[FixedBundleBinding {
+            owner: &other,
+            ..binding
+        }],
+    )?;
+    assert!(isolated.replicate(&cut, upload).is_err());
+    let mut renamed = prepared.bind(
+        LIMIT,
+        &[FixedBundleBinding {
+            slot: "right",
+            ..binding
+        }],
+    )?;
+    assert!(renamed.replicate(&cut, upload).is_err());
+    let mut local = prepared.bind(LIMIT, &[])?;
+    assert!(local.replicate(&cut, upload).is_err());
+    assert!(local.prepared().unwrap().bind(LIMIT, &[binding]).is_err());
+    let mut authorized = prepared.bind(LIMIT, &[binding])?;
+    assert!(authorized.submit(old.get(), &[]).is_err());
+    let restored = authorized.replicate(&cut, upload)?;
+    let mut values = [0; 4];
+    restored.get().read(&mut [output(&mut values)])?;
+    assert_eq!(values, [42; 4]);
+    assert_eq!(head.version()?, *cut.version());
+    Ok(())
+}
+
+#[test]
+fn checkpoint_reorders_by_slot_and_requires_the_entire_authorized_set() -> Result<()> {
+    let allocator = HostTensorAllocator::new(Arc::new(CpuExecutionProvider::new().unwrap()))?;
+    let owner = BundleOwner::new();
+    let a = FixedBundleBinding {
+        input: "a",
+        slot: "left",
+        owner: &owner,
+    };
+    let b = FixedBundleBinding {
+        input: "b",
+        slot: "right",
+        owner: &owner,
+    };
+    for bindings in [
+        vec![a],
+        vec![a, a],
+        vec![a, FixedBundleBinding { slot: "left", ..b }],
+        vec![a, b],
+    ] {
+        assert!(bound(&["a", "c"], &bindings).is_err());
+    }
+    let mut first = bound(&["a", "b"], &[b, a])?;
+    let left = [0x80000000, 0x7fc01234, 1, 0x7f800000];
+    let right = [0, 1, 2, 3];
+    let head = StateHandle::new(first.seed(&[view(&left), view(&right)])?);
+    let pin = head.pin()?;
+    drop(first);
+    let checkpoint = pin.host_checkpoint(&allocator, 32)?;
+    let upload = FixedBundleUpload::KeepHost { max_bytes: 32 };
+    let wrong = BundleOwner::new();
+    let mut foreign = bound(&["a", "b"], &[a, FixedBundleBinding { owner: &wrong, ..b }])?;
+    let reason = foreign
+        .take_over_checkpoint(&head, &checkpoint, upload)
+        .err()
+        .unwrap();
+    assert!(
+        reason.to_string().contains("foreign TensorBundle"),
+        "{reason}"
+    );
+    let mut partial = bound(&["a"], &[a])?;
+    assert!(
+        partial
+            .take_over_checkpoint(&head, &checkpoint, upload)
+            .is_err()
+    );
+    let mut second = bound(&["z", "a"], &[a, FixedBundleBinding { input: "z", ..b }])?;
+    let writer = head.reserve(pin.version())?;
+    assert!(matches!(
+        second.take_over_checkpoint(&head, &checkpoint, upload),
+        Err(SessionError::StateConflict(StateConflict::Busy))
+    ));
+    drop(writer);
+    let moved = second.take_over_checkpoint(&head, &checkpoint, upload)?;
+    assert_eq!(moved.version()?, *pin.version());
+    let retained = moved.pin()?.host_standby().unwrap();
+    assert!(std::ptr::eq(retained.get(), checkpoint.get()));
+    assert_eq!(head.version(), Err(StateConflict::Revoked));
+    let mut x = [0; 4];
+    let mut y = [0; 4];
+    moved
+        .pin()?
+        .get()
+        .read(&mut [output(&mut x), output(&mut y)])?;
+    assert_eq!((x, y), (right, left));
+    Ok(())
+}
+
+#[test]
+fn replication_preserves_the_selected_branch_and_does_not_move_a_writer() -> Result<()> {
+    let host = HostTensorAllocator::new(Arc::new(CpuExecutionProvider::new().unwrap()))?;
+    let owner = BundleOwner::new();
+    let mut plan = bound(
+        &["a"],
+        &[FixedBundleBinding {
+            input: "a",
+            slot: "left",
+            owner: &owner,
+        }],
+    )?;
+    let seed = plan.seed(&[view(&[4; 4])])?.with_host_standby(&host, 16)?;
+    let parent = StateHandle::new(seed);
+    let origin = parent.pin()?.host_standby().unwrap();
+    let (child, point) = origin.fork_for_promotion();
+    let (sibling, other) = origin.fork_for_promotion();
+    let selected = child.pin()?;
+    let newer = child
+        .reserve(selected.version())?
+        .publish(selected.get().clone())?;
+    let busy = child.reserve(&newer)?;
+    let upload = FixedBundleUpload::KeepHost { max_bytes: 16 };
+    let short = FixedBundleUpload::KeepHost { max_bytes: 15 };
+    plan.kernel = Box::new(Driver(
+        STORAGE,
+        Some(Box::new(|| {
+            Err(EpError::KernelFailed("upload fault".into()))
+        })),
+    ));
+    let err = plan.replicate(&selected, short).err().unwrap();
+    assert!(err.to_string().contains("limit 15"), "{err}");
+    let err = plan.replicate(&selected, upload).err().unwrap();
+    assert!(err.to_string().contains("upload fault"), "{err}");
+    let replica = plan.replicate(&selected, upload)?;
+    assert_eq!(replica.version(), selected.version());
+    busy.ensure_active()?;
+    assert_eq!(child.version()?, newer);
+    assert_eq!(parent.version()?, *origin.version());
+    assert!(matches!(
+        parent.reserve(other.parent())?.promote(&other, &replica),
+        Err(StateConflict::WrongBranch)
+    ));
+    let winner = parent.reserve(point.parent())?.promote(&point, &replica)?;
+    let standby = winner.host_standby().unwrap();
+    assert_eq!(standby.version(), winner.version());
+    assert!(std::ptr::eq(standby.get(), selected.get()));
+    assert!(matches!(
+        parent.reserve(winner.version())?.promote(&point, &replica),
+        Err(StateConflict::Stale { .. })
+    ));
+    assert!(matches!(
+        selected.take_over_fixed(&parent),
+        Err(SessionError::StateConflict(StateConflict::Foreign))
+    ));
+    let fork = replica.fork();
+    let copy = fork.pin()?.host_standby().unwrap();
+    assert_eq!(copy.version(), &fork.version()?);
+    assert_ne!(copy.version(), selected.version());
+    assert!(std::ptr::eq(copy.get(), standby.get()));
+    assert_eq!(sibling.version()?.epoch(), 0);
+    Ok(())
+}
+
+#[test]
+fn standby_and_device_share_one_publication_decision() -> Result<()> {
+    struct ReadOnce {
+        used: std::cell::Cell<bool>,
+        byte: u8,
+        cancel: Option<WriteCancellation>,
+    }
+    impl FeedbackSnapshot for ReadOnce {
+        fn read(&self, out: &mut [TensorMut]) -> EpResult<()> {
+            assert!(!self.used.replace(true), "read back twice");
+            nxrt_ep_api::tensor::host::write_dense_bytes(&mut out[0], &[self.byte; 16])?;
+            if let Some(cancel) = &self.cancel {
+                assert_eq!(cancel.cancel(), WriteOutcome::Aborted);
+            }
+            Ok(())
+        }
+    }
+    let host = HostTensorAllocator::new(Arc::new(CpuExecutionProvider::new().unwrap()))?;
+    let owner = BundleOwner::new();
+    let mut plan = bound(
+        &["a"],
+        &[FixedBundleBinding {
+            input: "a",
+            slot: "left",
+            owner: &owner,
+        }],
+    )?;
+    let candidate = |byte, cancel| {
+        plan.origin.version(Box::new(ReadOnce {
+            used: false.into(),
+            byte,
+            cancel,
+        }))
+    };
+    let head = StateHandle::new(candidate(1, None).with_host_standby(&host, 16)?);
+    let base = head.pin()?.host_standby().unwrap();
+    for limit in [15, 16] {
+        let write = head.reserve(base.version())?;
+        let receipt = write.receipt();
+        let attempt = || -> Result<()> {
+            let failed = plan.origin.version(Box::new(Snapshot(vec![])));
+            write.publish(failed.with_host_standby(&host, limit)?)?;
+            Ok(())
+        };
+        let err = attempt().unwrap_err();
+        let reason = if limit < 16 { "limit 15" } else { "read fault" };
+        assert!(err.to_string().contains(reason), "{err}");
+        assert_eq!(receipt.outcome(), Some(&WriteOutcome::Aborted));
+    }
+    let late = head.reserve(base.version())?;
+    let stale = candidate(2, Some(late.cancellation())).with_host_standby(&host, 16)?;
+    let write = head.reserve(base.version())?;
+    let ready = candidate(7, None)
+        .with_host_standby(&host, 16)?
+        .with_host_standby(&host, 16)?;
+    let committed = write.publish(ready)?;
+    assert_eq!(late.publish(stale), Err(StateConflict::Cancelled));
+    assert_eq!(committed.epoch(), 1);
+    assert!(base.take_over_fixed(&head).is_err());
+    let cut = head.pin()?.host_standby().unwrap();
+    assert_eq!(cut.version(), &committed);
+    let cpu = cut.take_over_fixed(&head)?;
+    let resumed =
+        plan.take_over_host(&cpu, &cut, FixedBundleUpload::DeviceOnly { max_bytes: 16 })?;
+    let mut data = [0; 4];
+    resumed.pin()?.get().read(&mut [output(&mut data)])?;
+    assert_eq!(data, [0x07070707; 4]);
+    assert!(resumed.pin()?.host_standby().is_none());
+    Ok(())
+}
+
+#[test]
+fn failed_upload_and_commit_during_upload_leave_the_host_writer_intact() -> Result<()> {
+    let host = HostTensorAllocator::new(Arc::new(CpuExecutionProvider::new().unwrap()))?;
+    let owner = BundleOwner::new();
+    let mut receiver = bound(
+        &["a"],
+        &[FixedBundleBinding {
+            input: "a",
+            slot: "left",
+            owner: &owner,
+        }],
+    )?;
+    let upload = FixedBundleUpload::KeepHost { max_bytes: 16 };
+    let snapshot = receiver.seed(&[view(&[1; 4])])?;
+    let fixed = StateHandle::new(snapshot);
+    let cut = fixed.pin()?.host_checkpoint(&host, 16)?;
+    let head: StateHandle<StateSlots> = cut.take_over_fixed(&fixed)?;
+    receiver.kernel = Box::new(Driver(
+        STORAGE,
+        Some(Box::new(|| {
+            Err(EpError::KernelFailed("upload fault".into()))
+        })),
+    ));
+    let err = receiver.take_over_host(&head, &cut, upload).err().unwrap();
+    assert!(err.to_string().contains("upload fault"), "{err}");
+    assert_eq!(head.version()?, *cut.version());
+    // Reenter from the EP between the preflight and the final move. The
+    // coordinator must hold no lock during upload and must recheck the pin.
+    let alias = head.clone();
+    receiver.kernel = Box::new(Driver(
+        STORAGE,
+        Some(Box::new(move || {
+            let old = alias.pin().unwrap();
+            alias
+                .reserve(old.version())
+                .unwrap()
+                .publish(old.get().clone())
+                .unwrap();
+            Ok(())
+        })),
+    ));
+    assert!(matches!(
+        receiver.take_over_host(&head, &cut, upload),
+        Err(SessionError::StateConflict(StateConflict::Stale { .. }))
+    ));
+    assert_eq!(head.version()?.epoch(), 1);
+    let latest = head.pin()?;
+    let recovered = receiver.take_over_host(&head, &latest, upload)?;
+    let retained = recovered.pin()?.host_standby().unwrap();
+    assert!(std::ptr::eq(retained.get(), latest.get()));
+    assert_eq!(recovered.version()?.epoch(), 1);
+    Ok(())
+}

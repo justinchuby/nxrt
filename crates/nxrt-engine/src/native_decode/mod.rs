@@ -154,11 +154,12 @@ mod paged_gqa;
 pub use contiguous_kv::ContiguousKvStore;
 mod paged_state;
 pub use paged_state::{
-    BoundPagedBatch, PagedBundle, PagedChunk, PagedChunkOutcome, PagedForkCost, PagedHistory,
-    PagedKvSession, PagedKvStep, PagedKvStore, PagedLayerStep, PagedLayers, PagedReplica,
-    PagedStepResult, PagedStoreBusy, PendingPagedChunk, PendingPagedLayers, PendingPagedStep,
-    RecoveredPrefix, ReplicaInput, ReplicaLayout, ReplicaRowSession, ReplicaView, ReplicaWrites,
-    SparsePagedLayers, StagedKvStep,
+    BoundPagedBatch, PagedBatchOutputs, PagedBundle, PagedChunk, PagedChunkOutcome, PagedForkCost,
+    PagedHistory, PagedKvSession, PagedKvStep, PagedKvStore, PagedLayerStep, PagedLayers,
+    PagedReplica, PagedRowOutputs, PagedStepResult, PagedStoreBusy, PendingPagedChunk,
+    PendingPagedLayers, PendingPagedStep, RecoveredPrefix, ReplicaInput, ReplicaLayout,
+    ReplicaRowGroup, ReplicaRowSession, ReplicaView, ReplicaWrites, SparsePagedLayers,
+    StagedKvStep,
 };
 mod parameter_bindings;
 mod prefix_window;

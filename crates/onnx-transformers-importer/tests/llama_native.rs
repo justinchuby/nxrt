@@ -1908,20 +1908,27 @@ fn voxtral_realtime_encoder_replays_beyond_the_sliding_window() {
 }
 
 #[test]
-fn voxtral_realtime_audio_composes_stages_and_replays_both_state_families() {
+fn voxtral_realtime_waveform_conditions_generation_and_replays_audio_and_text_state() {
+    use nxrt_preprocess::audio::{
+        AnalysisFrameCount, AnalysisWindow, CenterPadding, LogMelConfig, LogMelExtractor,
+        MelLogarithm, SpectrumProjection, WindowFunction, WindowSampling, roundtrip_pcm16_floor,
+    };
     use onnx_transformers_importer::{
         import_voxtral_realtime_audio_checkpoint, import_voxtral_realtime_encoder_checkpoint,
-        import_voxtral_realtime_projector_checkpoint, import_voxtral_realtime_stem_checkpoint,
+        import_voxtral_realtime_input_profile, import_voxtral_realtime_projector_checkpoint,
+        import_voxtral_realtime_stem_checkpoint,
     };
     let root = tempfile::tempdir().unwrap();
-    let (cfg, mut tensors) = voxtral_realtime_encoder_fixture();
+    let (mut cfg, mut tensors) = voxtral_realtime_encoder_fixture();
+    let (text, text_tensors) = voxtral_realtime_text::text_fixture();
+    cfg["text_config"] = text;
     for (name, shape) in [
         ("audio_tower.embedder.conv1.weight", vec![3, 1, 3]),
         ("audio_tower.embedder.conv1.bias", vec![3]),
         ("audio_tower.embedder.conv2.weight", vec![3, 3, 3]),
         ("audio_tower.embedder.conv2.bias", vec![3]),
-        ("multi_modal_projector.linear_1.weight", vec![3, 6]),
-        ("multi_modal_projector.linear_2.weight", vec![3, 3]),
+        ("multi_modal_projector.linear_1.weight", vec![4, 6]),
+        ("multi_modal_projector.linear_2.weight", vec![4, 4]),
     ] {
         let data = (0..shape.iter().product::<usize>())
             .map(|i| (i * 3 % 13) as f32 / 16. - 0.375)
@@ -1933,12 +1940,137 @@ fn voxtral_realtime_audio_composes_stages_and_replays_both_state_families() {
             bytes: voxtral_bf16_bytes(&data),
         });
     }
+    let audio_tensors = tensors.len();
+    tensors.extend(text_tensors);
     write_checkpoint(root.path(), &cfg, &tensors, true);
+    let processor = json!({
+        "processor_class": "VoxtralRealtimeProcessor",
+        "feature_extractor": {
+            "feature_extractor_type": "VoxtralRealtimeFeatureExtractor",
+            "feature_size": 1, "sampling_rate": 16000, "hop_length": 16,
+            "n_fft": 40, "win_length": 40, "padding_value": 0,
+            "padding_side": "right", "global_log_mel_max": 1.5
+        }
+    });
+    let processor_path = root.path().join("processor_config.json");
+    std::fs::write(&processor_path, processor.to_string()).unwrap();
+    std::fs::write(
+        root.path().join("tekken.json"),
+        json!({
+            "audio": {
+                "sampling_rate": 16000, "frame_rate": 250,
+                "audio_encoding_config": {"num_mel_bins": 1, "hop_length": 16, "window_size": 40},
+                "transcription_delay_ms": 8,
+                "streaming_n_left_pad_tokens": 1, "transcription_format": "streaming"
+            },
+            "special_tokens": [
+                {"rank": 1, "token_str": "<s>", "is_control": true},
+                {"rank": 2, "token_str": "[STREAMING_PAD]", "is_control": true}
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let profile = import_voxtral_realtime_input_profile(root.path()).unwrap();
+    let mut mismatched = processor;
+    mismatched["feature_extractor"]["hop_length"] = json!(8);
+    std::fs::write(processor_path, mismatched.to_string()).unwrap();
+    let Err(mismatch) = import_voxtral_realtime_input_profile(root.path()) else {
+        panic!("an inconsistent processor hop was accepted");
+    };
+    assert!(mismatch.to_string().contains("hop 8"));
+    let features = &mut mismatched["feature_extractor"];
+    features["hop_length"] = json!(16);
+    features["n_fft"] = json!(48);
+    features["win_length"] = json!(48);
+    std::fs::write(
+        root.path().join("processor_config.json"),
+        mismatched.to_string(),
+    )
+    .unwrap();
+    let Err(mismatch) = import_voxtral_realtime_input_profile(root.path()) else {
+        panic!("an inconsistent processor window was accepted");
+    };
+    assert!(
+        mismatch
+            .to_string()
+            .contains("processor window 48 disagrees with Tekken window_size 40")
+    );
+    let features = &mut mismatched["feature_extractor"];
+    features["n_fft"] = json!(40);
+    features["win_length"] = json!(40);
+    features["sampling_rate"] = json!(8000);
+    std::fs::write(
+        root.path().join("processor_config.json"),
+        mismatched.to_string(),
+    )
+    .unwrap();
+    let Err(mismatch) = import_voxtral_realtime_input_profile(root.path()) else {
+        panic!("a sample rate with a different Nyquist frequency was accepted");
+    };
+    assert!(mismatch.to_string().contains("fixed 8 kHz mel limit"));
+    let mut waveform = (0..65)
+        .map(|i| ((i * 31 % 101) - 50) as f32 / 100.)
+        .collect::<Vec<_>>();
+    roundtrip_pcm16_floor(&mut waveform).unwrap();
+    let plan = profile
+        .padding
+        .offline_plan(waveform.len().try_into().unwrap())
+        .unwrap();
+    assert_eq!(
+        (plan.left_samples, plan.right_samples, plan.padded_samples),
+        (64, 895, 1024)
+    );
+    let mut padded = vec![0.; plan.padded_samples];
+    padded[plan.left_samples..][..waveform.len()].copy_from_slice(&waveform);
+    let mel_config = LogMelConfig {
+        projection: SpectrumProjection::Power,
+        logarithm: MelLogarithm::default(),
+        center_padding: CenterPadding::Reflect,
+        frame_count: AnalysisFrameCount::HopFloor,
+        window: AnalysisWindow {
+            function: WindowFunction::Hann,
+            sampling: WindowSampling::Periodic,
+        },
+        n_mels: profile.mel_bins,
+        sample_rate: profile.sample_rate,
+        n_fft: profile.fft_length,
+        hop_length: profile.hop_length,
+        win_length: profile.fft_length,
+    };
+    let centered = LogMelExtractor::from_config(mel_config).unwrap();
+    let reference = profile.log_reference.unwrap();
+    let waveform_features = centered
+        .extract_with_log_reference(&padded, profile.sample_rate, reference)
+        .unwrap();
+    assert_eq!(waveform_features.shape(), [1, 1, 64]);
+    assert_eq!(profile.mel_frames_per_token, 4);
+    assert_eq!(waveform_features.data[0], -0.625);
+    // Transformers 5.27.1 after the reference PCM16 WAV round trip and padding.
+    for (frame, expected) in [
+        -0.29075003,
+        0.33293605,
+        0.37232977,
+        0.37176287,
+        0.3714124,
+        0.29020733,
+        -0.48233438,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let actual = waveform_features.data[3 + frame];
+        assert!(
+            (actual - expected).abs() <= 5e-5,
+            "log-mel frame {}: {actual} vs {expected}",
+            3 + frame
+        );
+    }
     let admission = Arc::new(Admission::default());
     let opts = ImportOptions::default();
     let (whole, weights) =
         import_voxtral_realtime_audio_checkpoint(root.path(), admission.clone(), opts).unwrap();
-    for t in tensors {
+    for t in &tensors[..audio_tensors] {
         let w = weights.named_initializer(&t.name).unwrap();
         assert_eq!(weights.bytes(w.weight()).unwrap(), t.bytes);
     }
@@ -1957,7 +2089,7 @@ fn voxtral_realtime_audio_composes_stages_and_replays_both_state_families() {
     let projector =
         import_voxtral_realtime_projector_checkpoint(root.path(), admission, opts).unwrap();
     let mut projector = session(projector.graph, projector.weights, "none");
-    let samples = [0.5, -1., 2., 3., 0.25, 1.5, -3., 1.75];
+    let prepared = [0.5, -1., 2., 3., 0.25, 1.5, -3., 1.75];
     let input = |rows: &[f32], group| {
         Tensor::from_raw(
             DataType::BFloat16,
@@ -1972,26 +2104,6 @@ fn voxtral_realtime_audio_composes_stages_and_replays_both_state_families() {
         Tensor::zeros(DataType::Float32, vec![1, 1, 0, 2]).unwrap(),
         Tensor::zeros(DataType::Float32, vec![1, 1, 0, 2]).unwrap(),
     ];
-    let stem_out = stem
-        .run(&[
-            ("input_features", &input(&samples, 2)),
-            ("past_state.0.convolution", &h1),
-            ("past_state.1.convolution", &h2),
-        ])
-        .unwrap();
-    let ids = (0i64..4).flat_map(i64::to_le_bytes).collect::<Vec<_>>();
-    let ids = Tensor::from_raw(DataType::Int64, vec![1, 4], &ids).unwrap();
-    let encoded = encoder
-        .run(&[
-            ("inputs_embeds", &stem_out[0]),
-            ("position_ids", &ids),
-            ("past_state.0.key", &k),
-            ("past_state.0.value", &v),
-        ])
-        .unwrap();
-    let packed =
-        Tensor::from_raw(DataType::BFloat16, vec![1, 2, 2, 3], encoded[0].as_bytes()).unwrap();
-    let projected = projector.run(&[("audio_hidden_states", &packed)]).unwrap();
     let mut run = |rows: &[f32], offset: i64, [h1, h2, k, v]: [&Tensor; 4]| {
         let offset = Tensor::from_raw(DataType::Int64, vec![], &offset.to_le_bytes()).unwrap();
         audio
@@ -2005,34 +2117,144 @@ fn voxtral_realtime_audio_composes_stages_and_replays_both_state_families() {
             ])
             .unwrap()
     };
-    let all = run(&samples, 0, [&h1, &h2, &k, &v]);
-    assert_eq!(all[0].shape, [1, 2, 3]);
-    for (actual, expected) in all.iter().zip([
-        &projected[0],
-        &stem_out[1],
-        &stem_out[2],
-        &encoded[1],
-        &encoded[2],
-    ]) {
-        assert_eq!(actual.shape, expected.shape);
-        assert_eq!(actual.as_bytes(), expected.as_bytes());
-    }
-    let first = run(&samples[..4], 0, [&h1, &h2, &k, &v]);
-    let second = run(
-        &samples[4..],
-        2,
-        [&first[1], &first[2], &first[3], &first[4]],
+    let mut check_audio = |samples: &[f32], audio_tokens, split| {
+        let stem_out = stem
+            .run(&[
+                ("input_features", &input(samples, 2)),
+                ("past_state.0.convolution", &h1),
+                ("past_state.1.convolution", &h2),
+            ])
+            .unwrap();
+        let encoder_frames = audio_tokens * 2;
+        let ids = (0..i64::try_from(encoder_frames).unwrap())
+            .flat_map(i64::to_le_bytes)
+            .collect::<Vec<_>>();
+        let ids = Tensor::from_raw(DataType::Int64, vec![1, encoder_frames], &ids).unwrap();
+        let encoded = encoder
+            .run(&[
+                ("inputs_embeds", &stem_out[0]),
+                ("position_ids", &ids),
+                ("past_state.0.key", &k),
+                ("past_state.0.value", &v),
+            ])
+            .unwrap();
+        let packed = Tensor::from_raw(
+            DataType::BFloat16,
+            vec![1, audio_tokens, 2, 3],
+            encoded[0].as_bytes(),
+        )
+        .unwrap();
+        let projected = projector.run(&[("audio_hidden_states", &packed)]).unwrap();
+        let all = run(samples, 0, [&h1, &h2, &k, &v]);
+        assert_eq!(all[0].shape, [1, audio_tokens, 4]);
+        for (actual, expected) in all.iter().zip([
+            &projected[0],
+            &stem_out[1],
+            &stem_out[2],
+            &encoded[1],
+            &encoded[2],
+        ]) {
+            assert_eq!(actual.shape, expected.shape);
+            assert_eq!(actual.as_bytes(), expected.as_bytes());
+        }
+        let first = run(&samples[..split], 0, [&h1, &h2, &k, &v]);
+        let second = run(
+            &samples[split..],
+            i64::try_from(split / 2).unwrap(),
+            [&first[1], &first[2], &first[3], &first[4]],
+        );
+        let joined = [first[0].as_bytes(), second[0].as_bytes()].concat();
+        assert_eq!(joined, all[0].as_bytes());
+        for (actual, expected) in second[1..].iter().zip(&all[1..]) {
+            assert_eq!(actual.as_bytes(), expected.as_bytes());
+        }
+        all
+    };
+    check_audio(&prepared, 2, 4);
+    let offline = check_audio(&waveform_features.data, 16, 8);
+    assert_eq!(
+        offline[0].shape[1],
+        plan.padded_samples / profile.padding.samples_per_token
     );
-    let joined = [first[0].as_bytes(), second[0].as_bytes()].concat();
-    assert_eq!(joined, all[0].as_bytes());
-    for (actual, expected) in second[1..].iter().zip(&all[1..]) {
+    voxtral_realtime_text::assert_waveform_generation(
+        root.path(),
+        &profile.padding,
+        plan.streaming_pad_tokens,
+        &offline[0],
+        |start, count| voxtral_realtime_text::audio_rows(&offline[0], start, count),
+    );
+
+    let live = profile.streaming_plan().unwrap();
+    let mut wave = (0..129)
+        .map(|i| ((i * 31 % 101) as f32 - 50.) / 100.)
+        .collect::<Vec<_>>();
+    assert!(wave.len() < live.first_samples);
+    let end = profile
+        .streaming_end(wave.len().try_into().unwrap())
+        .unwrap();
+    wave.resize(wave.len() + end.right_samples, 0.);
+    let mut live_pcm = vec![0.; live.left_samples];
+    live_pcm.extend_from_slice(&wave);
+    let uncentered = LogMelExtractor::from_config(LogMelConfig {
+        center_padding: CenterPadding::None,
+        frame_count: AnalysisFrameCount::CompleteWindows,
+        ..mel_config
+    })
+    .unwrap();
+    let prefill = live.first_mel_frames / profile.mel_frames_per_token;
+    let frames = (prefill + end.continuation_count) * profile.mel_frames_per_token;
+    let continuous = centered
+        .extract_with_log_reference(&live_pcm, profile.sample_rate, reference)
+        .unwrap();
+    let all = run(&continuous.data[..frames], 0, [&h1, &h2, &k, &v]);
+    let mut state = [h1, h2, k, v];
+    voxtral_realtime_text::assert_waveform_generation(
+        root.path(),
+        &profile.padding,
+        profile.padding.left_pad_tokens + profile.padding.delay_tokens,
+        &all[0],
+        |start, count| {
+            let features = if start == 0 {
+                assert_eq!(count, prefill);
+                centered.extract_with_log_reference(
+                    &live_pcm[..live.left_samples + live.first_samples],
+                    profile.sample_rate,
+                    reference,
+                )
+            } else {
+                assert_eq!(count, 1);
+                let range = live.continuation_range(start - prefill).unwrap();
+                uncentered.extract_with_log_reference(
+                    &wave[range.start..range.end - profile.hop_length],
+                    profile.sample_rate,
+                    reference,
+                )
+            }
+            .unwrap();
+            assert_eq!(features.n_frames, count * profile.mel_frames_per_token);
+            let chunk = run(
+                &features.data,
+                i64::try_from(start * 2).unwrap(),
+                state.each_ref(),
+            );
+            let expected = voxtral_realtime_text::audio_rows(&all[0], start, count);
+            assert_eq!(chunk[0].shape, expected.shape);
+            assert_eq!(chunk[0].as_bytes(), expected.as_bytes());
+            state = std::array::from_fn(|i| chunk[i + 1].clone());
+            chunk[0].clone()
+        },
+    );
+    for (actual, expected) in state.iter().zip(&all[1..]) {
+        assert_eq!(actual.shape, expected.shape);
         assert_eq!(actual.as_bytes(), expected.as_bytes());
     }
 }
 
 #[test]
 fn voxtral_offline_adds_original_float32_positions_before_bf16_rounding() {
-    use onnx_transformers_importer::import_voxtral_audio_checkpoint;
+    use onnx_transformers_importer::{
+        import_voxtral_audio_checkpoint, import_voxtral_encoder_checkpoint,
+    };
     let root = tempfile::tempdir().unwrap();
     let cfg = json!({
         "model_type":"voxtral", "torch_dtype":"bfloat16",
@@ -2121,7 +2343,7 @@ fn voxtral_offline_adds_original_float32_positions_before_bf16_rounding() {
         let x = [bf(conv[0] + p[0]), bf(conv[1] + p[1])];
         let mean = (x[0] + x[1]) * 0.5;
         let var = ((x[0] - mean).powi(2) + (x[1] - mean).powi(2)) * 0.5;
-        bf((x[lane] - mean) / (var + 1e-5).sqrt()).max(0.)
+        bf((x[lane] - mean) / (var + 1e-5).sqrt())
     };
     let expect = [norm(&positions[..2], 0), norm(&positions[2..], 1)];
     assert_ne!(
@@ -2142,7 +2364,49 @@ fn voxtral_offline_adds_original_float32_positions_before_bf16_rounding() {
         .run(&[("input_features", &input)])
         .unwrap();
     assert_eq!(out[0].shape, [1, 2]);
-    assert_eq!(out[0].as_bytes(), enc(&expect));
+    assert_eq!(out[0].as_bytes(), enc(&expect.map(|v| v.max(0.))));
+
+    let standalone = tempfile::tempdir().unwrap();
+    let mut audio_cfg = cfg["audio_config"].clone();
+    audio_cfg["architectures"] = json!(["VoxtralEncoder"]);
+    audio_cfg["dtype"] = json!("bfloat16");
+    let bare_tensors = tensors
+        .iter()
+        .filter_map(|tensor| {
+            Some(SourceTensor {
+                name: tensor.name.strip_prefix("audio_tower.")?.into(),
+                shape: tensor.shape.clone(),
+                dtype: tensor.dtype,
+                bytes: tensor.bytes.clone(),
+            })
+        })
+        .collect::<Vec<_>>();
+    write_checkpoint(standalone.path(), &audio_cfg, &bare_tensors, true);
+    let (graph, weights) = import_voxtral_encoder_checkpoint(
+        standalone.path(),
+        Arc::new(Admission::default()),
+        ImportOptions::default(),
+    )
+    .unwrap_or_else(|e| panic!("{e:#}"));
+    for tensor in &bare_tensors {
+        let weight = weights.named_initializer(&tensor.name).unwrap();
+        assert_eq!(weights.bytes(weight.weight()).unwrap(), tensor.bytes);
+        assert!(weights.external_mmap_provenance(weight.weight()).is_some());
+    }
+    let raw = session(graph, weights, "none")
+        .run(&[("input_features", &input)])
+        .unwrap();
+    assert_eq!(raw[0].shape, [1, 2, 2]);
+    assert_eq!(raw[0].dtype, DataType::BFloat16);
+    assert_eq!(
+        raw[0].as_bytes(),
+        enc(&[
+            expect[0],
+            norm(&positions[..2], 1),
+            norm(&positions[2..], 0),
+            expect[1],
+        ])
+    );
 }
 
 #[test]
@@ -3264,6 +3528,158 @@ enum PlaceholderDecoder {
 #[test]
 fn ovis25_replaces_negative_visual_markers_and_replays_tied_qwen3_kv() {
     check_media_placeholder_decoder(PlaceholderDecoder::Ovis25);
+}
+
+#[test]
+fn ovis25_transformers_prompt_and_decoder_replay_original_tied_qwen3() {
+    use onnx_transformers_importer::import_ovis25_transformers_text_checkpoint;
+    let root = tempfile::tempdir().unwrap();
+    let standalone = tempfile::tempdir().unwrap();
+    let fixture = oracle::qwen(true, false);
+    let mut text = qwen_config(true, false);
+    text["tie_word_embeddings"] = json!(true);
+    text["dtype"] = json!("bfloat16");
+    text.as_object_mut().unwrap().remove("torch_dtype");
+    let mut tensors = hf_tensors(&fixture, false, "BF16");
+    tensors.retain(|tensor| tensor.name != HEAD_KEY);
+    write_checkpoint(standalone.path(), &text, &tensors, false);
+    let width = fixture.hidden;
+    let embedding = &tensors
+        .iter()
+        .find(|x| x.name == "model.embed_tokens.weight")
+        .unwrap()
+        .bytes;
+    let row = |id: usize| &embedding[id * width * 2..(id + 1) * width * 2];
+    let image = Tensor::from_raw(DataType::BFloat16, vec![1, width], row(3)).unwrap();
+    let video = Tensor::from_raw(DataType::BFloat16, vec![1, width], row(4)).unwrap();
+    let empty = Tensor::zeros(DataType::BFloat16, vec![0, width]).unwrap();
+    let vte = [0, 1, 2, 3, 4, 5, 6, 2]
+        .into_iter()
+        .flat_map(|id| row(id).iter().copied())
+        .collect();
+    for tensor in &mut tensors {
+        tensor.name = format!("llm.{}", tensor.name);
+    }
+    tensors.push(SourceTensor {
+        name: "vte.weight".into(),
+        shape: vec![8, width],
+        dtype: "BF16",
+        bytes: vte,
+    });
+    write_checkpoint(
+        root.path(),
+        &json!({
+            "model_type": "ovis2_5", "architectures": ["Ovis2_5ForConditionalGeneration"],
+            "text_config": text,
+            "vision_config": {"model_type": "ovis2_5_vision", "vocab_size": 8, "num_visual_indicator_tokens": 4},
+            "image_token_id": 1, "video_token_id": 2,
+            "image_start_token_id": 3, "image_end_token_id": 4,
+            "video_start_token_id": 5, "video_end_token_id": 6
+        }),
+        &tensors,
+        true,
+    );
+    let options = ImportOptions::default();
+    let admission = Arc::new(Admission::default());
+    let model = import_ovis25_transformers_text_checkpoint(root.path(), admission.clone(), options)
+        .unwrap_or_else(|e| panic!("{e:#}"));
+    let bound = model
+        .embedding_weights
+        .named_initializer("vte.weight")
+        .unwrap();
+    assert!(
+        model
+            .embedding_weights
+            .external_mmap_provenance(bound.weight())
+            .is_some()
+    );
+    assert!(
+        model
+            .decoder
+            .weights
+            .named_initializer("vte.weight")
+            .is_none()
+    );
+    assert!(
+        model
+            .decoder
+            .weights
+            .named_initializer("llm.model.embed_tokens.weight")
+            .is_some()
+    );
+    assert_eq!(
+        model
+            .decoder
+            .model
+            .decoder
+            .state_groups
+            .iter()
+            .map(|group| group.ports.len())
+            .sum::<usize>(),
+        2 * fixture.head_dims.len()
+    );
+    let reference = import_checkpoint(standalone.path(), admission, options).unwrap();
+    let mut reference = session(reference.model.graph, reference.weights, "none");
+    let mut prompt = session(model.embeddings, model.embedding_weights, "none");
+    let mut decoder = session(model.decoder.model.graph, model.decoder.weights, "none");
+    let mut cache: BTreeMap<_, _> = fixture
+        .head_dims
+        .iter()
+        .enumerate()
+        .flat_map(|(layer, &dim)| {
+            ["key", "value"].map(|role| {
+                (
+                    format!("past_key_values.{layer}.{role}"),
+                    Tensor::zeros(DataType::Float32, vec![1, fixture.kv_heads, 0, dim]).unwrap(),
+                )
+            })
+        })
+        .collect();
+    for (ids, expected, start, img, vid) in [
+        (
+            &[3, 1, 4, 5, 2, 6][..],
+            &[4, 3, 5, 6, 4, 2][..],
+            0,
+            &image,
+            &video,
+        ),
+        (&[0][..], &[0][..], 6, &empty, &empty),
+    ] {
+        let positions = Tensor::from_i64(
+            &[1, ids.len()],
+            &(start..start + ids.len() as i64).collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let ids = Tensor::from_i64(&[1, ids.len()], ids).unwrap();
+        let expected = Tensor::from_i64(&[1, expected.len()], expected).unwrap();
+        let embeds = prompt
+            .run(&[
+                ("input_ids", &ids),
+                ("image_features", img),
+                ("video_features", vid),
+            ])
+            .unwrap();
+        let feeds = |first| {
+            [first, ("position_ids", &positions)]
+                .into_iter()
+                .chain(cache.iter().map(|(key, value)| (key.as_str(), value)))
+                .collect::<Vec<_>>()
+        };
+        let actual = decoder.run(&feeds(("inputs_embeds", &embeds[0]))).unwrap();
+        let expected = reference.run(&feeds(("input_ids", &expected))).unwrap();
+        assert_eq!(actual.len(), expected.len());
+        cache.clear();
+        for ((port, actual), expected) in decoder.outputs().iter().zip(actual).zip(expected) {
+            assert_eq!(actual.shape, expected.shape);
+            near(&actual.to_vec_f32(), &expected.to_vec_f32(), &port.name);
+            if port.name.starts_with("present.") {
+                cache.insert(
+                    port.name.replacen("present.", "past_key_values.", 1),
+                    actual,
+                );
+            }
+        }
+    }
 }
 
 #[test]

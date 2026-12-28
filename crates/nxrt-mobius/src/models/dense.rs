@@ -2177,7 +2177,25 @@ enum RotarySections {
     Contiguous([usize; 3]),
     Interleaved([usize; 3]),
 }
+fn fits_interleaved_lanes(sections: [usize; 3], half: usize) -> bool {
+    sections[1] <= half.saturating_add(1) / 3 && sections[2] <= half / 3
+}
 impl Rotary {
+    /// Shared stride-three multimodal coordinates for non-cached attention.
+    pub(crate) fn interleaved(width: usize, base: f64, sections: [usize; 3]) -> Result<Self> {
+        let half = width / 2;
+        if sections.into_iter().try_fold(0usize, usize::checked_add) != Some(half)
+            || !fits_interleaved_lanes(sections, half)
+        {
+            return Err(invalid(
+                "interleaved rotary sections",
+                "expected frequency pairs fitting the temporal, height and width lanes",
+            ));
+        }
+        let mut rotary = Self::new(width, base, 1., RotaryLayout::SplitHalves, None, 1.)?;
+        rotary.sections = Some(RotarySections::Interleaved(sections));
+        Ok(rotary)
+    }
     pub fn new(
         width: usize,
         base: f64,
@@ -3894,8 +3912,7 @@ impl DenseDecoder {
             let half = rotary.width / 2;
             require(
                 "rope.dimension_sections",
-                !interleaved
-                    || (sections[1] <= half.saturating_add(1) / 3 && sections[2] <= half / 3),
+                !interleaved || fits_interleaved_lanes(sections, half),
                 &format!(
                     "sections {sections:?} exceed stride-three lanes in layer {index}; correct the height and width section extents"
                 ),

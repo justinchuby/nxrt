@@ -10,6 +10,10 @@ pub struct Submission {
     submission_result: Arc<SubmissionResult>,
     results: Box<[TensorData]>,
     consumed: bool,
+    // An executable can disappear or evict this binding while work is in
+    // flight. Keep the mapping through wait so that the completion callback
+    // cannot transfer its last owner to a deferred cleanup worker.
+    pub(crate) mapping: Option<Arc<crate::Request>>,
 }
 
 impl Submission {
@@ -18,6 +22,7 @@ impl Submission {
             submission_result,
             results,
             consumed: false,
+            mapping: None,
         }
     }
 
@@ -51,6 +56,7 @@ impl Future for Submission {
                 None => return Poll::Pending,
                 Some(result) => {
                     this.consumed = true;
+                    this.mapping = None;
                     result?;
                 }
             }

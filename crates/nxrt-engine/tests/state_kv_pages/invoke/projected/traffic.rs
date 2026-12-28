@@ -140,7 +140,11 @@ fn projected_decode_borrows_rows_without_flat_history_allocations() -> anyhow::R
             past.export().map_err(anyhow::Error::from)
         });
         let pair = pair?;
-        assert!(hits[1] >= 2, "expected both flat payloads, saw {hits:?}");
+        assert_eq!(
+            hits,
+            [0, 2],
+            "only the final K and V payloads should be allocated"
+        );
         for ((got, expected), contiguous) in
             pair.iter().zip(control.export()?).zip(linear.export()?)
         {
@@ -150,6 +154,52 @@ fn projected_decode_borrows_rows_without_flat_history_allocations() -> anyhow::R
     }
     drop((past, linear));
     assert_eq!(books.used(Tier::Host), 0);
+    assert_eq!(store.live_page_counts()?, (0, 0));
+    Ok(())
+}
+
+#[test]
+fn tensor_fallback_keeps_all_full_pages_across_32k() -> anyhow::Result<()> {
+    const PAGE: usize = 16;
+    const EDGE: usize = 32 * 1024;
+    let mut cache = PagedKvCache::new_with_layer_tensor_configs(
+        PAGE,
+        KvDType::F32,
+        vec![LayerTensorConfig::with_widths(1, 2, 2)],
+        EDGE / PAGE + 2,
+    );
+    let meter = Arc::new(KvTelemetry::default());
+    cache.page_table.attach_telemetry(meter.clone());
+    let store = PagedKvStore::new(cache)?;
+    let owner = KvOwner::with_store((EDGE + 2).try_into()?, Arc::new(store.clone()));
+    let tensor = ExecutionProviderOrder::new(Arc::new(CpuExecutionProvider::for_ort_plugin()?));
+    let mut s = session(native::reload()?.0, tensor, &owner)?;
+    assert!(s.row_provider().is_none());
+    let mut state = s.initial(
+        "kv_tensor_0",
+        [
+            Tensor::zeros(DataType::Float32, vec![1, 1, EDGE - 1, 2])?,
+            Tensor::zeros(DataType::Float32, vec![1, 1, EDGE - 1, 2])?,
+        ],
+    )?;
+    for (i, prefix) in [EDGE - 1, EDGE, EDGE + 1].into_iter().enumerate() {
+        let allocated = meter.snapshot().allocations;
+        let x = (i + 1) as f32;
+        let out = step(&mut s, &state, x)?;
+        let next = out.state("next")?;
+        assert_eq!(meter.snapshot().allocations - allocated, 1);
+        assert_eq!(
+            store.live_page_counts()?,
+            (prefix.div_ceil(PAGE) + 1, prefix / PAGE)
+        );
+        assert_eq!(state.history()?.length, prefix);
+        assert_eq!(next.history()?.length, prefix + 1);
+        let [k, v] = next.export()?;
+        assert_eq!(&k.to_vec_f32()[prefix * 2..], &[x, 1.]);
+        assert_eq!(&v.to_vec_f32()[prefix * 2..], &[x, 2. * x]);
+        state = next.clone();
+    }
+    drop(state);
     assert_eq!(store.live_page_counts()?, (0, 0));
     Ok(())
 }

@@ -5,6 +5,165 @@ use nxrt_session::state::{StateConflict, StateHandle, StateVersion, WriteOutcome
 #[path = "batch/agents.rs"]
 mod agents;
 
+pub(super) fn reduction_graph(
+    mode: nxrt_ir::state::KvScoreMode,
+    axis: i64,
+) -> anyhow::Result<nxrt_ir::Graph> {
+    use nxrt_ir::state::KvAttentionOptions;
+    use nxrt_mobius::builder::Input;
+    let mut g = GraphBuilder::new(Limits {
+        max_nodes: 12,
+        max_inline_bytes: 128,
+    });
+    let history = g.kv_state_input("history")?;
+    let n = g.symbol("keys")?;
+    let visible = g.input("keep", DataType::Bool, vec![n])?;
+    let mut row = |name, heads: usize| {
+        g.input(
+            name,
+            DataType::Float32,
+            vec![1.into(), heads.into(), 1.into(), 2.into()],
+        )
+    };
+    let k = row("k", 1)?;
+    let v = row("v", 1)?;
+    let q = row("q", 2)?;
+    let next = history.append(&mut g.ops(), &k, &v)?;
+    let opts = KvAttentionOptions {
+        scale: Some(1.),
+        ..Default::default()
+    };
+    for (name, mask) in [("masked", Some(&visible)), ("all", None)] {
+        let [y, scores] = next.attention_with_scores(&mut g.ops(), &q, opts, mask, mode)?;
+        let z = g.ops().onnx(
+            "ReduceLogSumExp",
+            &[(&scores).into(), Input::Ints(&[axis])],
+            &[],
+        )?;
+        g.output(name, &y)?;
+        g.output(&format!("{name}_z"), &z)?;
+        if mask.is_some() {
+            let y = next.attention(&mut g.ops(), &q, None)?;
+            g.output("plain", &y)?;
+        }
+    }
+    g.kv_state_output("next", &next)?;
+    let bytes = nxrt_loader::encode_model(&nxrt_loader::Model::new(&g.finish()?))?;
+    Ok(nxrt_loader::load_model_ir_bytes(
+        &bytes,
+        &Default::default(),
+    )?)
+}
+
+#[test]
+fn paged_reductions_follow_their_readers_across_partial_acceptance() -> anyhow::Result<()> {
+    use nxrt_ir::state::{KvScoreMode, NativeKvInput};
+    let probe = |graph: &nxrt_ir::Graph| {
+        KvRowRegion::native(
+            graph,
+            NativeKvInput {
+                input: graph.inputs()[0],
+                capacity: NonZeroUsize::new(8).unwrap(),
+            },
+        )
+        .map_err(anyhow::Error::msg)
+    };
+    for (mode, axis) in [(KvScoreMode::Raw, -1), (KvScoreMode::Masked, 2)] {
+        assert!(probe(&reduction_graph(mode, axis)?)?.is_none());
+    }
+    let mut graph = reduction_graph(KvScoreMode::Masked, -1)?;
+    let region = probe(&graph)?.expect("closed score reductions");
+    let mut ports = graph.outputs().to_vec();
+    ports.swap(1, 2);
+    graph.set_outputs(ports);
+    assert!(probe(&graph)?.is_none());
+    assert_eq!(
+        region
+            .reader_options()
+            .map(|r| r.log_normalizer)
+            .collect::<Vec<_>>(),
+        [true, false, true]
+    );
+    let pool = store(2, 4, 1, 2)?;
+    let head = pool.start()?;
+    let session = pool.bind(
+        StateProgram::select(region, &[&CpuExecutionProvider::new()?])?
+            .program
+            .unwrap(),
+    );
+    let rows = [[2., 4.], [4., 6.]];
+    let feeds = rows.each_ref().map(|v| {
+        [
+            ("k", &[1., 0.][..]),
+            ("v", &v[..]),
+            ("q", &[1000., 0., -1000., 0.][..]),
+        ]
+    });
+    let masks = [
+        [("keep", KvRowMask::padding(&[0]))],
+        [("keep", KvRowMask::padding(&[1, 0]))],
+    ];
+    let steps: [_; 2] = std::array::from_fn(|i| KvRowInputs {
+        rows: &feeds[i],
+        masks: &masks[i],
+    });
+    let base = head.version()?;
+    let staged = session
+        .bind_batch(&[chunk(&head, &base, &steps)])?
+        .stage()?
+        .pop()
+        .unwrap()
+        .staged?;
+    assert_eq!(staged.contexts()[0][0], [0.; 4]);
+    assert_eq!(
+        staged.log_normalizer(0, 0),
+        Some(&[f32::NEG_INFINITY; 2][..])
+    );
+    assert_eq!(staged.log_normalizer(0, 1), None);
+    assert_eq!(staged.log_normalizer(0, 2), Some(&[1000., -1000.][..]));
+    let z = [1000. + 2f32.ln(), -1000. + 2f32.ln()];
+    assert_eq!(staged.log_normalizer(1, 0), Some(&[1000., -1000.][..]));
+    assert_eq!(staged.log_normalizer(1, 1), None);
+    assert_eq!(staged.log_normalizer(1, 2), Some(&z[..]));
+    assert_eq!(
+        staged.contexts()[1],
+        [
+            vec![2., 4., 2., 4.],
+            vec![3., 5., 3., 5.],
+            vec![3., 5., 3., 5.]
+        ]
+    );
+    let cut = staged.publish_prefix(NonZeroUsize::MIN)?;
+    assert_eq!(cut.get().rows(), 1);
+    let retry = session.stage(head.reserve(cut.version())?, steps[1])?;
+    assert_eq!(retry.log_normalizer(2), Some(&z[..]));
+    let result = retry.publish()?;
+    assert_eq!(result.state.get().rows(), 2);
+    assert_eq!(result.contexts.len(), 3);
+    assert_eq!(result.log_normalizer(1), None);
+    assert_eq!(result.log_normalizer(2), Some(&z[..]));
+    // Five visible keys across readers per head. Reductions add no K/V reads.
+    assert_eq!(result.bytes_read, 5 * 2 * (2 + 2) * 4);
+
+    let region = probe(&reduction_graph(KvScoreMode::Masked, 3)?)?.unwrap();
+    let program = StateProgram::select(region, &[&CpuExecutionProvider::new()?])?
+        .program
+        .unwrap();
+    let layers = pool.bind_layers(vec![program])?;
+    let owner = layers.start(())?;
+    let pending = layers.stage(
+        owner.reserve(&owner.version()?)?,
+        &steps,
+        |step, _, &input| Ok(((), step.run(0, input)?)),
+    )?;
+    let last = &pending.outputs()[1];
+    assert_eq!(last.contexts, result.contexts);
+    for reader in 0..3 {
+        assert_eq!(last.log_normalizer(reader), result.log_normalizer(reader));
+    }
+    Ok(())
+}
+
 fn store(
     page_size: usize,
     pages: usize,

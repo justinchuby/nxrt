@@ -24,6 +24,18 @@ pub fn load_ep_context_nodes(
     )?)
 }
 
+/// The authorized bytes cannot grant access to a second file via a
+/// residual control-flow branch or a secondary context.
+pub(super) fn require_embedded(graph: &Graph) -> Result<()> {
+    for node in ep_context_nodes(graph) {
+        node.require_embedded()?;
+    }
+    for subgraph in graph.subgraphs().values() {
+        require_embedded(subgraph)?;
+    }
+    Ok(())
+}
+
 /// Pre-validate `com.microsoft::EPContext` nodes recursively across the root
 /// graph and all nested subgraphs before handing them to an ORT plugin EP's
 /// `GetCapability`/`Compile` callbacks: every `main_context=1` external sidecar
@@ -79,7 +91,7 @@ pub(crate) fn validate_ep_context_nodes_before_plugin(
 /// The session owns compilation and partition boundaries; it names the owning
 /// EP and the graph nodes that EP compiled. The driver ([`dump_session_ep_context`])
 /// pulls the compiled blob + SDK version from the EP via
-/// [`ExecutionProvider::save_context`] and the `source` key from
+/// [`ExecutionProvider::save_partition_context`] and the `source` key from
 /// [`ExecutionProvider::context_source_keys`] — nothing is hardcoded.
 pub struct CompiledPartition<'a> {
     /// The EP that compiled this partition (and owns its context).
@@ -94,7 +106,7 @@ pub struct CompiledPartition<'a> {
 /// model, replacing each compiled `partition`'s subgraph with a single
 /// `com.microsoft::EPContext` node.
 ///
-/// For each partition the driver calls [`ExecutionProvider::save_context`] to
+/// For each partition the driver calls [`ExecutionProvider::save_partition_context`] to
 /// obtain the runtime context (blob + `ep_version`) and takes the EP's first
 /// declared [`ExecutionProvider::context_source_keys`] as the node's `source`
 /// key (model-agnostic; no vendor name is hardcoded here). It then hands
@@ -102,7 +114,7 @@ pub struct CompiledPartition<'a> {
 /// ([`nxrt_loader::dump_ep_context`]). Returns the written model path.
 ///
 /// If [`EpContextDumpConfig::enable`] is `false` this is a no-op: it does **not**
-/// call any EP's `save_context`, writes no files, and returns the path it *would*
+/// call any EP's `save_partition_context`, writes no files, and returns the path it *would*
 /// have written to — so a disabled config has no side effects by construction.
 ///
 /// # Errors
@@ -135,7 +147,11 @@ pub fn dump_session_ep_context(
     }
     let mut owned = Vec::with_capacity(partitions.len());
     for part in partitions {
-        let ctx = part.ep.save_context()?;
+        let ctx = part.ep.save_partition_context(
+            model.graph,
+            &part.covered_nodes,
+            &part.partition_name,
+        )?;
         let source = part
             .ep
             .context_source_keys()
@@ -161,6 +177,7 @@ pub fn dump_session_ep_context(
         .map(|o| EpContextPartition {
             source: &o.source,
             ep_sdk_version: &o.ctx.ep_version,
+            hardware_architecture: &o.ctx.device_fingerprint,
             partition_name: &o.partition_name,
             // The session emits primaries; multi-graph `main_context=0`
             // referencing is an EP-packing concern handled on the load side.

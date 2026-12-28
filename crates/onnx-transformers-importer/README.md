@@ -845,11 +845,106 @@ For detection from normalized pixels and text token IDs, use
 `import_sam3_text_prompted_image_checkpoint` on the parent checkpoint.
 `import_sam3_text_and_box_prompted_image_checkpoint` also accepts box
 prompts. Both use the detector's own neck and leave tracking separate.
+
+For split detector execution, `import_sam3_video_detector_vision_checkpoint`
+binds the parent detector's backbone and neck. Use the coarsest retained
+feature and position maps and successively finer skips with
+`import_sam3_image_head_checkpoint`. Use the separate tracker vision graph
+for raw features passed to tracking and memory; the two necks are not
+interchangeable.
+Use `import_sam3_video_parent` to admit the streaming frame program, prompt,
+detector, tracker, external-mask initializer, and frame policy together.
+It checks the shared frame geometry and detector prompt width. It does not
+create sessions, tokenize prompts, or select storage slots.
+
+The Cargo example runs this composition on Native CPU over ordered PNG or
+JPEG frames and prints each frame's visible objects, scores, and pixel boxes.
+Pass `--text "prompt"` to use the checkpoint's `tokenizer.json`, including
+its special tokens and attention mask, or supply comma-separated token IDs
+directly (without padding). The example uses one fixed prompt and
+forward-only history.
+
+```text
+cargo run -p onnx-transformers-importer --example sam3_video -- CHECKPOINT MAPPING_BYTES BANK_SLOTS SEED_BYTES OUTPUT_PIXELS --text "prompt" FRAME...
+```
+
+Replace `FRAME...` with `--video FFMPEG_BIN SAMPLE_COUNT CLIP` to decode a
+local container with explicitly configured `ffmpeg` and `ffprobe`. The example
+selects exactly `SAMPLE_COUNT` evenly spaced frames (rejecting shorter clips)
+and tracks those samples in order. This is an explicit example sampling
+policy, not an import of the checkpoint's video-processor settings.
+
+The limits bound retained checkpoint mappings, frame-bank slots and seed bytes,
+and total projected mask pixels per frame. Conditioning frames are retained;
+increase the slot budget if the stream cannot fit.
+`import_sam3_video_frame_program` imports the nested streaming image recipe
+from `processor_config.json`. It produces normalized Float32 NCHW pixels for
+the matching detector and Int64 `original_sizes` in height-width order.
+It does not select frames from a clip.
+The engine's `PyramidFrameDetector` binds these split graphs using the head's
+`skip_levels` and reuses one detector pyramid for all prepared prompts in a frame.
+`TrackingFrameVision` runs both prepared vision paths on one normalized frame
+and binds raw tracker features for propagation and external-mask seeding.
+Pass no detector prompts on a tracker-only frame.
+`TrackingFrameRuntime` combines that preparation with the transactional
+frame update. Supply selected histories in track order and use the policy
+callback to filter detections, choose writes, and prepare visible results.
+For SAM3 policy, call `prepare_update` with filtered detections and raw
+selected tracker logits. It derives prompt IDs from committed state and
+returns memory rows, external-mask seeds and visible masks from one plan.
+Use `select_histories` on the committed SAM3 state to derive propagation
+requests in object order, using frame-bank placements from the same pin.
+Pass that pin's version as `expected_version`; a stale request is rejected
+before decoding or running any frame graph.
+For one encoded image frame, `run_encoded` executes the portable frame
+preprocessor first and passes the original height and width to the callback.
+Use `FrameBankRuntime::new_zeroed` to allocate the shared reader/writer seed
+from its bundle schema with explicit batch size and byte budget.
+Keep a `FrameBankSlots` map in committed metadata to assign distinct slots
+to retained object/frame pairs and record whether each frame is conditioning
+or tracked. Use `object_history` for read selection. Retire or evict entries
+only in candidate metadata, and publish the map with the corresponding writes.
+For forward-only streaming, `forward_stream_eviction_cutoff(next_frame)`
+identifies ordinary tracked frames that cannot be read again. Pass it to
+`evict_tracked_before` for each object. Do not use this cutoff for reverse
+or seekable video.
+`import_sam3_prompt_checkpoint` also accepts the video parent. Its
+`pooler_output` contains per-token detector features. Use the engine's
+`FramePromptEncoder` to pair them with the matching Boolean keep mask and
+reuse the resulting prompt across frames.
+
 For each frame and prompt, `import_sam3_video_detection_filter` combines
 class and presence probabilities, applies the checkpoint's strict score
 threshold, and suppresses overlapping positive-logit masks when enabled.
-It returns accepted query indices and scores in detector order; use those
-indices to select boxes and masks for the tracker.
+`select_for_prompt` preserves accepted query indices for box lookup and
+returns prompt-tagged, borrowed mask rows for association. `select_prompts`
+applies suppression independently on each prompt's detector raster and merges
+the rows in request and query order without copying the masks. For the
+published Video profile, validate both the
+detector and selected low-resolution tracker masks with the planner's
+`association_pixels`. Pass that common height-width shape to `plan`;
+memory preparation reuses the validated geometry. Do not substitute
+upscaled tracker masks.
+Apply `clean_low_res_mask` to propagated logits before association and to
+new detector masks only for output; detection filtering and external-mask
+initialization still use the original detector logits.
+Use `output_masks` with the committed frame plan to select visible masks.
+`build_output_mask_projection` builds a portable graph that resizes visible
+Float32 logits to the original frame dimensions before thresholding at zero.
+Pass the original height and width as a rank-one `output_size` tensor.
+The engine's `FrameMaskProjector` binds that tensor and checks the combined
+output pixel budget before executing the graph.
+`finish_sam3_video_results` assembles boxes and scores from projected masks,
+drops initially empty masks, and resolves overlap separately for each prompt.
+Pass the frame plan's `output_scores` in the same object-ID order as
+`output_masks`; detection probabilities persist from admission, while
+tracker probabilities come from the current frame.
+Boxes describe each mask before overlap resolution; `mask_row` identifies the
+updated mask in the caller's buffer.
+Use `initialization_masks` to build binary external-mask inputs from the
+admitted detections in plan order, before any display cleanup.
+It cleans newly admitted masks and uses the original matched detection for
+reconditioned output, even when the tracker mask is retained in memory.
 Use `import_sam3_video_associator` to compare accepted detections with
 existing tracks on a common mask raster. It keeps prompt groups separate
 and returns new detections, unmatched and empty tracks, and candidates
@@ -1271,6 +1366,103 @@ and language model are not part of this graph.
 `import_ovis25_transformers_vision_checkpoint` uses the same tower math
 for the published Transformers parent layout (`vision_config`), binding
 the publisher's original `visual_tokenizer.vit.vision_model.*` weights.
+`import_ovis25_transformers_visual_tokenizer_checkpoint` imports the
+matching soft-token head separately. Feed the last encoder block's
+pre-normalization rows, not the tower's post-normalized `last_hidden_state`.
+`import_ovis25_transformers_vision_tokens_checkpoint` connects the head
+internally and returns both `last_hidden_state` and `visual_tokens`.
+`import_ovis25_transformers_vision_embeddings_checkpoint` also projects
+the soft tokens with the original `vte.weight` table, returning
+`visual_embeddings` in `text_config.hidden_size` without loading text weights.
+On 12 prepared patches from two unequal grids, the released BF16
+`ovis-community/Ovis2.5-2B` checkpoint at `da59606320c7e77f3c167c4ac6436f9f3d4f75c4`
+produced the same top visual token at all three merge positions as
+Transformers 5.27.1 eager CPU. The soft probabilities still differed by
+4.025% relative L2 and the projected embeddings by 3.657%. Matching top
+tokens does not establish soft-feature or image-to-text parity.
+
+`import_ovis25_transformers_visual_prompt_checkpoint` assembles decoder
+embeddings from text IDs and separate `image_features` and `video_features`
+streams. Supply projected rows in batch-major placeholder order and an
+empty tensor for an unused modality. Boundary IDs use learned `vte.weight`
+indicator rows; this graph does not run the decoder.
+For one tokenized prompt with unexpanded image/video placeholders, use
+`prepare_ovis25_transformers_prompt_ids` with the prepared grids in
+per-modality order and an explicit token budget. It inserts the checkpoint's
+boundary IDs and repeats each visual placeholder once per merged feature row.
+With the original tokenizer and processor at the revision above, one
+video-first mixed prompt matched all 1,788 IDs from Transformers 5.27.1,
+including 196 image and 1,568 video placeholders. This checks prompt IDs,
+not the associated media features or generated text.
+`import_ovis25_transformers_text_checkpoint` imports that prompt assembly
+together with the tied Qwen3 decoder. Feed `inputs_embeds` and positions
+to the decoder and carry its declared KV state into continuation; use
+empty image and video features for ordinary text steps.
+
+On one synthetic PNG with the original `ovis-community/Ovis2.5-2B` shards
+at the revision above, Native CPU and Transformers 5.27.1 eager BF16
+matched the 231-token image prompt and the first four greedy continuation
+IDs. The Native run decoded the PNG, projected 836 patches through the
+visual tokenizer and embedding table, and replayed the Qwen3 KV state.
+This short generation check does not establish vision-feature parity or
+general image-understanding accuracy.
+
+Run the same local CPU path with
+`cargo run -p onnx-transformers-importer --example ovis25_image -- CHECKPOINT_DIRECTORY IMAGE RENDERED_PROMPT_FILE STEPS`.
+Supply a rendered UTF-8 chat prompt containing one unexpanded image
+placeholder. The example applies the original tokenizer and processor,
+then prints a JSON array of up to 32 greedy continuation IDs. It does not
+render the chat template or serve requests.
+
+For the published image processor's resize geometry, use the
+program returned by `import_ovis25_transformers_image_program`, which reads
+`config.json` and `processor_config.json` without loading weights. For manual
+metadata, use the
+`nxrt-preprocess` image transform `mode: pixel_area_adjust_aspect`, with
+`min_pixels` and `max_pixels` from `processor_config.json` and
+`size_multiple` equal to `patch_size * merge_size`. It expands a short
+axis below one merge block and caps extreme aspect ratios before applying
+the pixel budget. Set `interpolation: bilinear_uint8_antialias` for the
+published processor's batched RGB resize, which rounds to uint8 after each axis.
+For the published 2B image profile, normalize the resized pixel codes with
+mean and standard deviation `[127.5, 127.5, 127.5]`, then
+`patchify` with `patch_size: 16`, `temporal_patch_size: 1`, `merge_size: 2`,
+`channel_order: channels_first`, `patch_order: merge_groups`, and
+`flatten: true`. Emit Float32 `pixel_values` and Int64 `image_grid_thw`
+using the `pixels` and `grid_dimensions` outputs. Pass those patch rows
+and grids to the vision import's `prepare_inputs`; the patch count divided
+by `merge_size²` is the number of image placeholders for each image.
+The image and video programs fold the rescale coefficient into mean and
+standard deviation to match Torchvision's Float32 rounding before BF16 conversion.
+
+`import_ovis25_transformers_video_preprocessing` reads the published
+single-frame temporal-patch video profile. Compile its spatial program and pass
+its frame count, encoded clip, and configured FFmpeg decoder to
+`ImagePreprocessor::preprocess_uniform_video`. For already sampled RGB24
+frames, use `ImagePreprocessor::preprocess_sampled_video_frames`. The published 2B
+profile selects eight frames and applies its pixel budget separately to each.
+The resulting `pixel_values_videos` are in frame order. Call `clip_grid`
+with the `frame_grid_thw` rows to validate and combine them into one
+`[frames, H, W]` grid for the vision input planner. This path does not stack
+multiple frames into one temporal patch.
+If a whole clip exceeds the dense attention budget, call the vision
+import's `prepare_video_frames` with the video profile and per-frame grids.
+Reuse its single-frame plan on successive patch slices, concatenate the
+projected rows in sampled order, and use the returned clip grid for prompt
+expansion.
+On a lossless 19-frame FFV1 clip, the released video recipe sampled the
+same eight frame indices as Transformers 5.27.1 and matched its
+`[8, 22, 38]` grid and all 5,136,384 Float32 patch values byte-for-byte.
+The reference processor took the original RGB frames; Native decoded
+the encoded clip with FFmpeg 9.1. This compares video preprocessing,
+not the vision tower or video-conditioned generation.
+
+On the same clip and with both original Ovis2.5-2B shards, Native CPU
+processed each of the eight frames independently, then fed the visual rows
+to the Qwen3 decoder and carried its KV state. With thinking disabled,
+Native matched the 1,696-token prompt and first four greedy continuation
+IDs from Transformers 5.27.1 eager BF16: "The visible pattern is".
+This is one short generation check, not general video or vision-feature parity.
 
 `import_ovis25_position_taps_checkpoint` imports the pinned standalone
 `Ovis2_5VisionModel` position table. Pass positioned-grid metadata from
@@ -1377,24 +1569,89 @@ subsampled states and a Boolean mask, before encoder input scaling.
 relative-attention branch. Pass already normalized `hidden_states`
 `[batch, frames, hidden]` and its Boolean valid-key mask. It returns
 `attention_output` before residual addition.
-`import_parakeet_encoder_checkpoint` composes the Float32 TDT subsampler,
-relative attention, and Macaron Conformer blocks. It accepts the same mel
-inputs as the subsampler and returns `last_hidden_state` plus the reduced
-Int32 `output_attention_mask`.
+`import_parakeet_encoder_checkpoint` accepts a standalone `ParakeetEncoder`
+or the encoder of the original TDT parent. It composes the Float32 subsampler,
+relative attention, and Macaron Conformer blocks, returning `last_hidden_state`
+and the reduced Int32 `output_attention_mask` from the same mel inputs.
+`import_parakeet_ctc_checkpoint` imports a Float32 `ParakeetForCTC` parent
+with its original pointwise convolutional head. It returns frame `logits`
+and the reduced mask, and reports the CTC blank ID from `pad_token_id`.
+The `nvidia/parakeet-ctc-0.6b` release declares BF16 in its config but stores
+Float32 weights. This route executes those original weights in Float32
+without retyping them. Actual BF16 tensor storage is not supported.
+On revision `ad09ba1cc62743fbc9814de5d2016fca9096485a`, Native CPU and
+Transformers 5.27.1 forced to Float32 agreed on the argmax of all three
+valid frames of a masked synthetic mel input. Relative L2 error over those
+logits was `2.14e-7`.
+`import_parakeet_preprocessing` reads the original feature-extractor recipe
+without opening weights. It reads nested `processor_config.json` when present,
+or the legacy flat `preprocessor_config.json`. Execute it with
+`nxrt_preprocess::audio::AudioProgram`
+to obtain Float32 `[batch, mel_bins, frames]` `mel_features` and an Int64
+`frame_validity` mask. Transpose the features to `[batch, frames, mel_bins]`
+and convert the mask to Boolean for the encoder's `attention_mask`. Each clip
+needs at least two complete hops for sample-variance normalization.
+On one 16 kHz synthesized speech clip, the same released checkpoint and
+Float32 Transformers reference matched all 36 valid frame argmax IDs after
+independent waveform preprocessing. Both collapsed to the same 16 CTC token
+IDs and decoded to "the blue lantern is on the kitchen table" with the
+released tokenizer. Relative L2 error was `5.23e-7` for mel features and
+`1.80e-7` for valid-frame logits. This is a single-clip comparison, not
+corpus-level transcription validation.
+
+Run the local CPU example with an original Parakeet CTC checkpoint directory
+and a short audio file:
+
+```text
+cargo run -p onnx-transformers-importer --example parakeet_ctc -- CHECKPOINT_DIRECTORY AUDIO_FILE
+```
+
+The example uses the checkpoint tokenizer and greedy CTC collapse. It needs
+neither ONNX Runtime nor a separate feature-generation step, and does not
+support RNN-T or TDT checkpoints.
+
+For the transducer checkpoints, use:
+
+```text
+cargo run -p onnx-transformers-importer --example parakeet_transducer -- rnnt CHECKPOINT_DIRECTORY AUDIO_FILE
+cargo run -p onnx-transformers-importer --example parakeet_transducer -- tdt CHECKPOINT_DIRECTORY AUDIO_FILE
+```
+
+The transducer example uses Native `InvocationSession` to carry the original
+predictor and LSTM bundles. It runs greedy decoding for one short clip:
+RNN-T uses the checkpoint's symbol limit and TDT has a total budget of ten
+steps per valid encoder frame.
+
+The released `nvidia/parakeet-tdt-0.6b-v3` checkpoint at revision
+`541d1f99c6b0c3cd0b11a95167540bb8edefd82b` uses the nested processor file.
+On the same speech clip, the Native CPU encoder and lowered predictor
+matched all 16 greedy token and duration decisions from Transformers 5.27.1
+Float32 eager, including blanks, across 36 valid encoder frames.
 `import_parakeet_tdt_step_checkpoint` imports the separate predictor/joint
-graph. Feed one Float32 `encoder_frame` `[batch, 1, encoder_width]` and
+graph for TDT. For the Float32 RNN-T parent, use the same encoder and
+preprocessing entry points with `import_parakeet_rnnt_step_checkpoint`.
+RNN-T returns vocabulary-only logits and the configured blank ID and symbol
+limit; the caller advances on blank or when that per-frame limit is reached.
+On the same speech clip, the released `nvidia/parakeet-rnnt-0.6b` checkpoint at
+`1b6b548f70b93d2410c3d13cc0654cab300f06ef` matched all 52 greedy token and
+frame-advance decisions from Transformers 5.27.1 Float32 eager.
+The following step inputs and feedback also apply to RNN-T.
+Feed one Float32 `encoder_frame` `[batch, 1, encoder_width]` and
 one Int64 `decoder_input_ids` token per lane. Initialize `past_prediction`
 with zero Float32 `prediction` [batch, 1, hidden] and false `initialized`
 [batch, 1]. Give each `past_lstm.{i}` a zero Float32 pair `h`, `c`
 [1, batch, hidden]. Feed the complete `present_prediction` and
 `present_lstm.{i}` bundles to the next call. The first blank runs the
-predictor. Later blanks keep the cached state. `logits` place vocabulary
+predictor. Later blanks keep the cached state. TDT `logits` place vocabulary
 lanes before configured duration lanes. The caller owns token selection
-and frame advancement. Use [tensor export](../../docs/architecture/STATE_OPERATORS.md#forward-recurrent-state)
+and frame advancement. Use `nxrt_session::state::InvocationSession` with
+`BundleOwner` bindings to replay the opaque state on Native. Use
+[tensor export](../../docs/architecture/STATE_OPERATORS.md#forward-recurrent-state)
 for consumers requiring ordinary ONNX ports.
 
-`import_omniasr_audio_checkpoint` imports the Float32 waveform tower from the
-original OmniASR CTC parent. Pass normalized mono `input_values` shaped
+`import_omniasr_audio_checkpoint` imports the Float32 waveform tower from a
+standalone `OmniASRAudioModel` or the original OmniASR CTC parent. Pass
+normalized mono `input_values` shaped
 `[batch, 1, samples]` with at least `minimum_samples` valid samples per item.
 The masked variant also takes right-padded binary Int64 `padding_mask` and
 returns the reduced Int32 `attention_mask` alongside `last_hidden_state`.
@@ -1403,9 +1660,10 @@ returns frame-wise Float32 `logits` from the original CTC head instead of
 hidden states, with the vocabulary size and blank token ID as metadata.
 Waveform normalization and transcript decoding are caller-owned.
 
-`import_fun_asr_nano_encoder_checkpoint` imports the audio tower from the
-original Fun-ASR-Nano parent. Feed Float32 stacked mel `input_features` shaped
-`[batch, frames, feature_width]` and a binary Int64 `input_features_mask`.
+`import_fun_asr_nano_encoder_checkpoint` accepts a standalone `FunAsrNanoEncoder`
+or the audio tower of the original Fun-ASR-Nano parent. Feed Float32 stacked mel
+`input_features` shaped `[batch, frames, feature_width]` and a binary Int64
+`input_features_mask`.
 Each row needs at least one valid frame; enforce the returned `max_frames`
 before running the graph. `last_hidden_state` uses checkpoint precision.
 Waveform processing and the text decoder are separate.
@@ -1435,8 +1693,9 @@ layer's convolution branch. Pass already normalized checkpoint-dtype
 layer's bidirectional QK-normalized rotary attention. Feed the same normalized
 hidden layout and a Boolean key mask with at least one valid frame per row.
 The result is `attention_output` before residual addition.
-`import_cohere_asr_v2_encoder_checkpoint` composes the subsampler and all
-Macaron encoder layers with their final RMS norm. Feed the same mel inputs
+`import_cohere_asr_v2_encoder_checkpoint` accepts a standalone
+`CohereAsrV2Encoder` or the original parent. It composes the subsampler and
+all Macaron encoder layers with their final RMS norm. Feed the same mel inputs
 and a right-padding mask with at least one valid frame per row. The outputs
 are checkpoint-dtype `hidden_states` and the Int32 `output_attention_mask`.
 Waveform preprocessing, text decoding, and alignment are separate.
@@ -1610,7 +1869,11 @@ and multimodal MLP. Feed checkpoint-dtype `audio_hidden_states` in
 `[clips, frames, hidden]` order. `audio_embeds` contains all groups in
 clip/frame order; the released 1,500-frame encoder output packs four frames
 per row. This import does not run the encoder or language model.
-`import_voxtral_audio_checkpoint` combines the offline encoder and projector.
+`import_voxtral_encoder_checkpoint` imports a standalone offline `VoxtralEncoder`.
+It accepts padded checkpoint-dtype `input_features` and returns unprojected
+`last_hidden_state` in clip, frame, hidden order.
+`import_voxtral_audio_checkpoint` combines the parent checkpoint's offline
+encoder and projector.
 Pass padded `input_features` in `[clips, mel_bins, mel_frames]` order and
 checkpoint dtype. It preserves the original Float32 position table and
 returns packed `audio_embeds`; waveform preprocessing and text decoding
@@ -1619,6 +1882,69 @@ are separate.
 audio-placeholder graph. Feed `audio_embeds` as `projected_features` in
 placeholder order; pass zero rows for text-only steps. The resulting
 `inputs_embeds` feed the decoder with ordinary positions and explicit KV.
+`import_voxtral_realtime_input_profile` cross-checks the original processor,
+Tekken tokenizer, and model metadata before opening weights. Apply its
+`padding.offline_plan` to mono PCM at the declared sample rate. To match the
+offline reference processor, apply `roundtrip_pcm16_floor` to finite PCM
+before padding; it reproduces the processor's default PCM16 WAV conversion
+without serializing. Extract
+centered, periodic-Hann Slaney log-mel features with the declared FFT and hop,
+dropping the final centered frame. Use `LogMelExtractor::extract_with_log_reference`
+for a fixed reference (1.5 in the released processor) or `extract` for clip-peak
+normalization when the reference is null. Pack the mel-major output as
+`[1, mel_bins, audio_tokens, mel_frames_per_token]` in the graph's input dtype.
+The text prefix is BOS followed by the planned number of streaming-pad IDs.
+Pass the prefix with the same number of leading projected audio rows and the
+tokenizer's `delay_tokens` as `num_delay_tokens`. On each continuation step,
+feed the generated token with the next projected audio row at its absolute
+text position and carry the decoder's returned KV history.
+
+For live input, `profile.streaming_plan()` gives the real PCM prefill length,
+left silence, and overlapping continuation ranges. Do not apply the offline
+PCM16 round trip. Analyze prefill with the centered recipe above. For each
+continuation range, drop its final hop of input, then use uncentered
+`CompleteWindows` analysis. This omits the reference's discarded final STFT
+frame before log normalization. Advance by one audio token, not by the full
+overlapping window length. Feed the returned audio convolution and attention
+state into the next audio invocation, and the projected row and previous
+text KV into the next decoder invocation. Once the utterance ends, use
+`profile.streaming_end(sample_count)` to get the minimum right silence and
+total number of continuation windows for an offline-equivalent generation
+budget. Count windows already processed toward that total. The Native fixture
+closes a short stream before prefill is ready and compares prefill and all
+continuations against continuous replay. It does not exercise live request
+buffering or scheduling.
+
+Released offline check: Native CPU and Transformers 5.27.1 (PyTorch 2.9.1
+CPU, eager attention, `mistral-common` 1.11.7) used the same original BF16
+`mistralai/Voxtral-Mini-4B-Realtime-2602` weights at revision
+`8160ae27f7475eb76809dc4ac296817a05fc60e8`. For a single 16 kHz Windows
+Speech Synthesis clip of "The blue lantern is on the kitchen table", both
+runs used 39 prefix IDs, 680 mel frames, and 85 projected audio rows.
+All 46 generated greedy token IDs matched, including the streaming control
+tokens. On the same clip, Native also matched all 46 IDs from the
+Transformers live feature generator, replaying the audio and text state
+at each continuation. Both live runs used a bounded zero tail for that
+comparison; this does not validate production scheduling.
+
+To run the live-window graphs locally on an already recorded clip:
+
+```text
+cargo run -p onnx-transformers-importer --example voxtral_realtime -- CHECKPOINT_DIRECTORY AUDIO_FILE
+```
+
+The CPU example takes audio at the checkpoint's 16 kHz rate and prints a
+JSON array of greedy token IDs, including streaming control tokens. Add
+`--text` after the audio path to decode the original Tekken v7 vocabulary
+and omit control tokens. Both modes use the full finalization budget rather
+than stopping on a token. Pass `-` instead of a file path to read mono
+signed PCM16 little-endian samples from standard input at the checkpoint
+rate. In that mode the example reads one overlapping window at a time
+and finalizes on EOF. Use `--stream-tokens` instead of `--text` to emit
+one JSON integer per line, flushed before reading the next window. This
+includes control tokens and emits no final array. The example does not
+expose a live request API.
+
 `import_voxtral_realtime_projector_checkpoint` imports the separate Realtime
 readout. Feed encoded frames as `[streams, audio_tokens, frames_per_token,
 hidden]` in checkpoint dtype. It preserves streams and accepts a dynamic
@@ -1670,6 +1996,17 @@ the original grouped-QKV transformer. Use `prepare_inputs` with processor
 Pass finite, original-order Float32 `pixel_values` and the five returned
 Int64 metadata tensors. The graph returns `last_hidden_state` in window order
 and `pooler_output` in original merge-block order.
+
+Released vision check: Native CPU without optional fusions and Transformers
+5.27.1 (PyTorch 2.9.1 CPU, eager attention) ran the full 28-layer BF16 tower
+from `LGAI-EXAONE/EXAONE-4.5-33B` at revision
+`570aa4b15a4f45ba1133072b45f50198f6e3b4fd`. The comparison used 44
+deterministic prepared patches across two unequal grids, crossing a window
+boundary. Relative L2 error was 0.484% for `last_hidden_state` and 1.256%
+for `pooler_output`; cosine similarity was 0.9999883 and 0.9999213,
+respectively. This is a prepared-patch comparison, not bitwise equality
+or image-to-text validation.
+
 `import_exaone45_text_checkpoint` imports the main causal decoder and an
 embedding graph. Pass vision `pooler_output` as packed `image_features` or
 `video_features` in placeholder order, with zero rows for absent modalities.

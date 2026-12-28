@@ -13,7 +13,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
-fn fixture(
+pub(crate) fn fixture(
     limit: u64,
 ) -> (
     Arc<CpuExecutionProvider>,

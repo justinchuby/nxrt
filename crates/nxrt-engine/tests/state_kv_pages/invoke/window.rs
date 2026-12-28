@@ -89,7 +89,7 @@ fn windowed_chunk_retains_global_history_across_fork_cancel_and_decode() -> anyh
             // This wrapper promises only whole versions. A rejected cut
             // request must not even export the input to the tensor provider.
             let err = prefill
-                .stage_kv_chunk(head.reserve(base.version())?, &inputs)
+                .stage_append_chunk(head.reserve(base.version())?, &inputs)
                 .err()
                 .unwrap();
             assert!(err.to_string().contains("exact imported prefixes"), "{err}");
@@ -113,8 +113,8 @@ fn windowed_chunk_retains_global_history_across_fork_cancel_and_decode() -> anyh
             &head.pin()?.get().get("history")?.export()?[1],
             &[0., 0., 30., 0.],
         )?;
-        check(&child.outputs["near"], &[10., 4.])?;
-        check(&child.outputs["all"], &[6., 7.])?;
+        check(child.outputs["near"].as_tensor().unwrap(), &[10., 4.])?;
+        check(child.outputs["all"].as_tensor().unwrap(), &[6., 7.])?;
         drop((head, base, prefill));
 
         // A fresh session can consume the fork without preparing a tensor graph.
@@ -135,8 +135,8 @@ fn windowed_chunk_retains_global_history_across_fork_cancel_and_decode() -> anyh
                 ("global", &global),
             ],
         )?;
-        check(&result.outputs["near"], &[11.])?;
-        check(&result.outputs["all"], &[9.])?;
+        check(result.outputs["near"].as_tensor().unwrap(), &[11.])?;
+        check(result.outputs["all"].as_tensor().unwrap(), &[9.])?;
         if paged {
             assert_eq!(counts.calls().1, before);
             assert!(decode.session().row_provider().is_some());

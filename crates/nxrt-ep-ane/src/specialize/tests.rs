@@ -2323,6 +2323,7 @@ fn plugin_precision_requires_opt_in_and_preserves_boundary_slots() {
     g.set_outputs(vec![y]);
     let provider = crate::AneExecutionProvider {
         allow_fp16_compute: true,
+        ..Default::default()
     };
     for materialize in [false, true] {
         assert!(
@@ -2409,4 +2410,528 @@ fn static_shape_program_is_folded_only_on_the_private_partition() {
     assert_eq!(g.num_nodes(), 3);
     assert!(g.value(shape).producer().is_some());
     assert!(g.initializer(shape).is_none());
+}
+
+#[test]
+fn invalid_compiler_policy_is_rejected_before_probing_ane() {
+    use nxrt_ep_api::{EpConfig, ExecutionProvider};
+    let mut provider = crate::AneExecutionProvider::default();
+    for key in ["allow_fp16_compute", "require_cached_model"] {
+        let config = EpConfig {
+            options: [(key.into(), "true".into())].into(),
+        };
+        let error = provider.initialize(&config).unwrap_err().to_string();
+        assert!(
+            error.contains(&format!("ep.ane.{key} to 0 or 1")),
+            "{error}"
+        );
+    }
+}
+
+// Lift the reference's state tensors into one opaque input and successor.
+// Only the test author knows the original tensor slots.
+fn bundle_source(
+    mut g: Graph,
+    links: &[(usize, usize)],
+) -> Result<nxrt_ir::state::NativeStateGraph> {
+    use nxrt_ir::state::{self, BundleField, BundleSpec};
+    g.ir_version = Some(14);
+    g.set_opset_import(state::DOMAIN, state::VERSION);
+    let [prior, next] = ["prior", "next"].map(|name| {
+        let id = g.create_named_value(name, DataType::Float32, vec![]);
+        g.value_mut(id)
+            .set_declared_type(Some(state::bundle_type()));
+        id
+    });
+    let mut read = Vec::new();
+    let mut write = vec![Some(prior)];
+    let mut fields = Vec::new();
+    for &(i, o) in links {
+        let id = g.inputs()[i];
+        read.push(id);
+        write.push(Some(g.outputs()[o]));
+        fields.push(BundleField {
+            name: format!("field_{i}"),
+            dtype: g.value(id).dtype(),
+            shape: g.value(id).tensor_shape().unwrap().clone(),
+        });
+    }
+    let spec = BundleSpec {
+        schema: "history.v1".into(),
+        fields,
+    };
+    g.retain_inputs(|id| !read.contains(&id));
+    g.retain_outputs(|id| !write.contains(&Some(id)));
+    for id in g
+        .inputs()
+        .iter()
+        .chain(g.outputs())
+        .copied()
+        .collect::<Vec<_>>()
+    {
+        g.value_mut(id).set_name(Some(format!("tensor_{id:?}")));
+    }
+    g.add_input(prior);
+    g.add_output(next);
+    for node in [
+        Node::new(NodeId(0), "StateRead", vec![Some(prior)], read),
+        Node::new(NodeId(0), "StateReplace", write, vec![next]),
+    ] {
+        let mut node = node.with_domain(state::DOMAIN);
+        node.attributes.extend(spec.attributes());
+        g.insert_node(node);
+    }
+    Ok(state::NativeStateGraph::new(g, &[])?)
+}
+
+#[test]
+#[ignore = "requires Apple Neural Engine and IOSurfaces"]
+fn resident_history_and_linear_attention_match_host_feedback() -> Result<()> {
+    use nxrt_ep_api::{DevicePtr, DevicePtrMut, TensorMut, TensorView};
+    use nxrt_ir::{DeviceId, compute_contiguous_strides};
+    use nxrt_session::{
+        HostTensorAllocator,
+        state::{BundleOwner, FixedBundleBinding, FixedBundleUpload, StateHandle},
+    };
+    let host = HostTensorAllocator::new(std::sync::Arc::new(
+        nxrt_ep_cpu::CpuExecutionProvider::new()?,
+    ))?;
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open("/tmp/onnx-genai-hostlock-darwin.flock")?;
+    lock.lock()?;
+    let ep = crate::AneExecutionProvider {
+        allow_fp16_compute: true,
+        ..Default::default()
+    };
+    for (g, slot) in [(causal_history(true), 1), (recurrence(1, "gated_delta"), 3)] {
+        let layout = |&id| {
+            let d = dims(&g, id).unwrap();
+            let s = compute_contiguous_strides(&d).unwrap();
+            (d, s)
+        };
+        let inputs = g.inputs().iter().map(layout).collect::<Vec<_>>();
+        let outputs = g.outputs().iter().map(layout).collect::<Vec<_>>();
+        let source = bundle_source(g.clone(), &[(slot, 1)])?;
+        let disabled = crate::AneExecutionProvider::default();
+        let owner = BundleOwner::new();
+        let choice = nxrt_session::state::FixedBundleProgram::select(
+            &source,
+            &[&disabled, &ep],
+            nxrt_ep_api::state_region::FeedbackCapacity {
+                banks: 2,
+                lanes: 1,
+                max_buffer_bytes: 1 << 20,
+            },
+            &[FixedBundleBinding {
+                input: "prior",
+                slot: "history",
+                owner: &owner,
+            }],
+        )?;
+        assert_eq!(choice.declines.len(), 1);
+        assert!(choice.declines[0].reason.contains("FP16"));
+        let mut plan = choice.program.unwrap();
+        assert_eq!(plan.provider(), "ane");
+        let mut data = inputs
+            .iter()
+            .map(|(d, _)| vec![0f32; d.iter().product()])
+            .collect::<Vec<_>>();
+        data[slot].fill(0.125);
+        let mut state = plan.seed(&[TensorView::new(
+            DevicePtr(data[slot].as_ptr().cast()),
+            DataType::Float32,
+            &inputs[slot].0,
+            &inputs[slot].1,
+            DeviceId::cpu(),
+        )])?;
+        let mut y = vec![0f32; outputs[0].0.iter().product()];
+        for step in 0..8 {
+            for (i, values) in data.iter_mut().enumerate().filter(|(i, _)| *i != slot) {
+                for (j, v) in values.iter_mut().enumerate() {
+                    *v = (((j * 7 + i * 5 + step * 3) % 19) as f32 - 9.) / 32.;
+                }
+            }
+            let views = inputs
+                .iter()
+                .zip(&data)
+                .enumerate()
+                .filter(|(i, _)| *i != slot)
+                .map(|(_, ((d, s), x))| {
+                    TensorView::new(
+                        DevicePtr(x.as_ptr().cast()),
+                        DataType::Float32,
+                        d,
+                        s,
+                        DeviceId::cpu(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            let dst = TensorMut::new(
+                DevicePtrMut(y.as_mut_ptr().cast()),
+                DataType::Float32,
+                &outputs[0].0,
+                &outputs[0].1,
+                DeviceId::cpu(),
+            );
+            state = plan.stage(&state, &views, &mut [dst])?;
+            // The independent host path explicitly reads and feeds back every step.
+            let [expected, successor]: [Vec<f32>; 2] = run_native(
+                g.clone(),
+                &data.iter().map(Vec::as_slice).collect::<Vec<_>>(),
+            )
+            .try_into()
+            .unwrap();
+            assert_eq!(y, expected);
+            data[slot] = successor;
+        }
+        let mut history = vec![0f32; data[slot].len()];
+        state.read(&mut [TensorMut::new(
+            DevicePtrMut(history.as_mut_ptr().cast()),
+            DataType::Float32,
+            &outputs[1].0,
+            &outputs[1].1,
+            DeviceId::cpu(),
+        )])?;
+        assert_eq!(history, data[slot]);
+        println!("state={:?} {:?}", inputs[slot].0, plan.storage());
+        drop(state);
+
+        // FP16 arithmetic permission does not authorize narrowing a checkpoint.
+        let bits = [0x8000_0000u32, 0x7fc0_2345, 1, 0x7f80_0000];
+        let payload = bits
+            .into_iter()
+            .cycle()
+            .take(history.len())
+            .collect::<Vec<_>>();
+        let head = StateHandle::new(plan.seed(&[TensorView::new(
+            DevicePtr(payload.as_ptr().cast()),
+            DataType::Float32,
+            &inputs[slot].0,
+            &inputs[slot].1,
+            DeviceId::cpu(),
+        )])?);
+        let limit = plan.storage().state_bytes;
+        let cut = head.pin()?.host_checkpoint(&host, limit)?;
+        let moved = plan.take_over_checkpoint(
+            &head,
+            &cut,
+            FixedBundleUpload::DeviceOnly { max_bytes: limit },
+        )?;
+        moved.pin()?.get().read(&mut [TensorMut::new(
+            DevicePtrMut(history.as_mut_ptr().cast()),
+            DataType::Float32,
+            &outputs[1].0,
+            &outputs[1].1,
+            DeviceId::cpu(),
+        )])?;
+        assert_eq!(bytemuck::cast_slice::<_, u32>(&history), payload);
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Apple Neural Engine and IOSurfaces"]
+fn opaque_fp16_fields_share_one_publication() -> Result<()> {
+    use half::f16;
+    use nxrt_ep_api::{DevicePtr, DevicePtrMut, TensorMut, TensorView};
+    use nxrt_ir::{DataType::Float16, DeviceId};
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open("/tmp/onnx-genai-hostlock-darwin.flock")?;
+    lock.lock()?;
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let [x, a, b, c, d, y] =
+        std::array::from_fn(|_| g.create_value(Float16, static_shape([1, 16])));
+    g.set_inputs(vec![b, x, a]);
+    g.set_outputs(vec![c, y, d]);
+    for (left, right, out) in [(x, a, c), (c, b, d), (x, d, y)] {
+        g.insert_node(Node::new(
+            NodeId(0),
+            "Add",
+            vec![Some(left), Some(right)],
+            vec![out],
+        ));
+    }
+    let source = bundle_source(g, &[(2, 0), (0, 2)])?;
+    let books = crate::feedback::funding_tests::Books::new(nxrt_memory_api::DeviceKey::HOST);
+    let mut ep =
+        crate::AneExecutionProvider::default().with_feedback_funding(books.funding.clone())?;
+    nxrt_ep_api::ExecutionProvider::initialize(&mut ep, &Default::default())?;
+    let mut capacity = nxrt_ep_api::state_region::FeedbackCapacity {
+        banks: 2,
+        lanes: 1,
+        // The logical tuple fits. The mandatory surfaces do not.
+        max_buffer_bytes: 4096,
+    };
+    use nxrt_session::state::{FixedBundleProgram, FixedBundleUpload};
+    let upload = FixedBundleUpload::KeepHost { max_bytes: 64 };
+    let cpu = nxrt_ep_cpu::CpuExecutionProvider::new()?;
+    let owner = nxrt_session::state::BundleOwner::new();
+    let bindings = [nxrt_session::state::FixedBundleBinding {
+        input: "prior",
+        slot: "pair",
+        owner: &owner,
+    }];
+    let declined = FixedBundleProgram::select(&source, &[&cpu, &ep], capacity, &bindings)?;
+    assert!(declined.program.is_none());
+    assert_eq!(declined.declines.len(), 2);
+    assert!(declined.declines[1].reason.contains("budget"));
+    books.check(0);
+    capacity.max_buffer_bytes = 1 << 20;
+    let mut plan = FixedBundleProgram::select(&source, &[&ep], capacity, &bindings)?
+        .program
+        .unwrap();
+    assert_eq!(plan.storage().state_bytes, 64);
+    let prepared = plan.prepared().expect("reusable ANE projection");
+    let storage = plan.storage();
+    let bank = storage.bank_bytes / storage.banks;
+    let total = storage.bank_bytes + storage.staging_bytes;
+    books.check(total);
+    fn view(v: &[f16; 16]) -> TensorView<'_> {
+        TensorView::new(
+            DevicePtr(v.as_ptr().cast()),
+            Float16,
+            &[1, 16],
+            &[16, 1],
+            DeviceId::cpu(),
+        )
+    }
+    fn out(v: &mut [f16; 16]) -> TensorMut<'_> {
+        TensorMut::new(
+            DevicePtrMut(v.as_mut_ptr().cast()),
+            Float16,
+            &[1, 16],
+            &[16, 1],
+            DeviceId::cpu(),
+        )
+    }
+    let fill = |v| [f16::from_f32(v); 16];
+    let head =
+        nxrt_session::state::StateHandle::new(plan.seed(&[view(&fill(1.)), view(&fill(4.))])?);
+    let abandoned = plan.submit(head.pin()?.get(), &[view(&fill(3.))])?;
+    assert!(abandoned.wait_timeout(std::time::Duration::from_secs(5)));
+    abandoned.discard()?;
+    let mut y = fill(0.);
+    let (mut a, mut b) = (fill(0.), fill(0.));
+    for (expected, before) in [(9., (1., 4.)), (14., (3., 7.))] {
+        let ticket = head.reserve(&head.version()?)?;
+        let candidate = plan
+            .submit(ticket.base().get(), &[view(&fill(2.))])?
+            .finish(&mut [out(&mut y)])?;
+        head.pin()?.get().read(&mut [out(&mut a), out(&mut b)])?;
+        assert_eq!((a, b), (fill(before.0), fill(before.1)));
+        ticket.publish(candidate)?;
+        assert_eq!(y, fill(expected));
+    }
+    assert_eq!(head.version()?.epoch(), 2);
+    drop(plan);
+    books.check(bank);
+    head.pin()?.get().read(&mut [out(&mut a), out(&mut b)])?;
+    assert_eq!((a, b), (fill(5.), fill(12.)));
+
+    use nxrt_session::{
+        ExecutionProviderOrder, HostTensorAllocator,
+        state::{InvocationSession, SlotBinding, StateConflict},
+    };
+    use std::sync::Arc;
+    let cpu = Arc::new(cpu);
+    let host = HostTensorAllocator::new(cpu.clone())?;
+    let old = head.pin()?;
+    assert!(old.host_standby().is_none());
+    assert!(old.host_checkpoint(&host, 63).is_err());
+    let cut = old.host_checkpoint(&host, 64)?;
+    // With a single old pin, the last bank of the replacement plan is
+    // one byte too expensive. Unwind all partial grants, then retry.
+    books.limit(bank + total - 1);
+    let refused = FixedBundleProgram::select(&source, &[&ep], capacity, &bindings)
+        .err()
+        .unwrap();
+    assert!(refused.to_string().contains("cannot reserve"), "{refused}");
+    books.check(bank);
+    let refused = prepared.bind(capacity, &bindings).err().unwrap();
+    assert!(refused.to_string().contains("cannot reserve"), "{refused}");
+    books.check(bank);
+    books.limit(bank + total);
+    drop(ep);
+    let mut next = prepared.bind(capacity, &bindings)?;
+    assert!(next.submit(old.get(), &[view(&fill(2.))]).is_err());
+    books.check(bank + total);
+    println!("feedback bytes: {storage:?}, overlap={}", bank + total);
+    assert!(
+        next.take_over_checkpoint(&head, &cut, FixedBundleUpload::KeepHost { max_bytes: 63 })
+            .is_err()
+    );
+    assert_eq!(head.version()?, *old.version());
+    let moved = next.take_over_checkpoint(&head, &cut, upload)?;
+    assert_eq!(head.version(), Err(StateConflict::Revoked));
+    assert_eq!(moved.version()?, *old.version());
+    moved.pin()?.get().read(&mut [out(&mut a), out(&mut b)])?;
+    assert_eq!((a, b), (fill(5.), fill(12.)));
+
+    // No second readback. Continue from the same cut on a normal Host
+    // invocation and upload its successor into the resident program.
+    let host_head = cut.take_over_fixed(&moved)?;
+    assert_eq!(moved.version(), Err(StateConflict::Revoked));
+    let graph = source.graph();
+    let name = |id| graph.value(id).name.as_deref().unwrap();
+    let input = name(graph.inputs()[0]);
+    let output = name(graph.outputs()[0]);
+    let mut invocation = InvocationSession::new(
+        graph.clone(),
+        Arc::new(nxrt_loader::WeightStore::new()),
+        ExecutionProviderOrder::new(cpu),
+        &[("prior", owner.clone())],
+    )?
+    .bind_slots(&[SlotBinding {
+        input: "prior",
+        slot: "pair",
+        successor: Some("next"),
+    }])?;
+    let x = host.from_raw(Float16, vec![1, 16], bytemuck::cast_slice(&fill(2.)))?;
+    let result = invocation.run(host_head.reserve(cut.version())?, &[(input, &x)])?;
+    assert_eq!(
+        result.outputs[output]
+            .as_tensor()
+            .unwrap()
+            .try_as_host_bytes()?,
+        bytemuck::cast_slice::<_, u8>(&fill(21.))
+    );
+    assert_eq!(result.state.version().epoch(), 3);
+    let restored = next.take_over_host(&host_head, &result.state, upload)?;
+    assert!(std::ptr::eq(
+        restored.pin()?.host_standby().unwrap().get(),
+        result.state.get()
+    ));
+    assert_eq!(host_head.version(), Err(StateConflict::Revoked));
+    assert_eq!(restored.version()?, *result.state.version());
+    assert!(cut.take_over_fixed(&restored).is_err());
+    let ticket = restored.reserve(result.state.version())?;
+    let candidate = next.stage(ticket.base().get(), &[view(&fill(2.))], &mut [out(&mut y)])?;
+    assert_eq!(
+        ticket
+            .publish(candidate.with_host_standby(&host, 64)?)?
+            .epoch(),
+        4
+    );
+    assert_eq!(y, fill(30.));
+    old.get().read(&mut [out(&mut a), out(&mut b)])?;
+    assert_eq!((a, b), (fill(5.), fill(12.)));
+    let cancelled = restored.reserve(&restored.version()?)?;
+    let pending = next.submit(cancelled.base().get(), &[view(&fill(9.))])?;
+    drop(cancelled);
+    let drain = pending
+        .try_into_drain()
+        .unwrap_or_else(|_| panic!("ANE refused drain transfer"));
+    // A different caller can recover the published pair from the head,
+    // even without the original writer's receipt or another device read.
+    let standby = restored.pin()?.host_standby().unwrap();
+    // Run an independent CPU branch. Its device replica occupies the
+    // second bank without replacing either the child or its parent.
+    let (branch, point) = standby.fork_for_promotion();
+    let chosen = invocation.run(branch.reserve(&branch.version()?)?, &[(input, &x)])?;
+    // CPU execution is independent of the cancelled result, but uploading
+    // the selected cut must wait for a bank even after logical cancellation.
+    let busy = next.replicate(&chosen.state, upload).err().unwrap();
+    assert!(busy.to_string().contains("pinned"), "{busy}");
+    assert_eq!(restored.version()?.epoch(), 4);
+    std::thread::spawn(move || drain.wait().map_err(Box::new))
+        .join()
+        .unwrap()?;
+    let replica = next.replicate(&chosen.state, upload)?;
+    assert_eq!(replica.version(), &branch.version()?);
+    assert_eq!(restored.version()?, *standby.version());
+    replica.get().read(&mut [out(&mut a), out(&mut b)])?;
+    assert_eq!((a, b), (fill(11.), fill(39.)));
+    let winner = restored
+        .reserve(point.parent())?
+        .promote(&point, &replica)?;
+    assert_eq!(winner.version().epoch(), 5);
+    let copy = winner.host_standby().unwrap();
+    assert_eq!(copy.version(), winner.version());
+    assert!(std::ptr::eq(copy.get(), chosen.state.get()));
+    assert!(chosen.state.take_over_fixed(&restored).is_err());
+    assert!(standby.take_over_fixed(&restored).is_err());
+    drop((replica, winner));
+    let cpu_head = copy.take_over_fixed(&restored)?;
+    assert_eq!(restored.version(), Err(StateConflict::Revoked));
+    let resumed = invocation.run(cpu_head.reserve(copy.version())?, &[(input, &x)])?;
+    assert_eq!(resumed.state.version().epoch(), 6);
+    assert_eq!(
+        chosen.outputs[output]
+            .as_tensor()
+            .unwrap()
+            .try_as_host_bytes()?,
+        bytemuck::cast_slice::<_, u8>(&fill(41.))
+    );
+    assert_eq!(
+        resumed.outputs[output]
+            .as_tensor()
+            .unwrap()
+            .try_as_host_bytes()?,
+        bytemuck::cast_slice::<_, u8>(&fill(54.))
+    );
+    drop(old);
+    books.check(total);
+
+    // Transfer alone must preserve field bits even when the compute
+    // program would change them. Do not run a forward on these values.
+    let bits = std::array::from_fn(|i| [0x8000, 0x7e55, 0x0001, 0x7c00][i % 4]);
+    let payload = bits.map(f16::from_bits);
+    let exact =
+        nxrt_session::state::StateHandle::new(next.seed(&[view(&payload), view(&fill(-1.))])?);
+    let checkpoint = exact.pin()?.host_checkpoint(&host, 64)?;
+    let rebound = next.take_over_checkpoint(&exact, &checkpoint, upload)?;
+    rebound.pin()?.get().read(&mut [out(&mut a), out(&mut b)])?;
+    assert_eq!(a.map(f16::to_bits), bits);
+    assert_eq!(b, fill(-1.));
+    drop(next);
+    books.check(bank);
+    drop(rebound);
+    books.check(0);
+    // Keep just the compiled projection. Rebind with a fresh request
+    // owner, two staging lanes and a separate bank per private result.
+    let larger = 3 * bank + 2 * storage.staging_bytes;
+    books.limit(larger);
+    capacity.banks = 3;
+    capacity.lanes = 2;
+    capacity.max_buffer_bytes = larger - 1;
+    assert!(prepared.bind(capacity, &bindings).is_err());
+    books.check(0);
+    capacity.max_buffer_bytes = larger;
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                let owner = nxrt_session::state::BundleOwner::new();
+                let mut fresh = prepared
+                    .bind(
+                        capacity,
+                        &[nxrt_session::state::FixedBundleBinding {
+                            input: "prior",
+                            slot: "independent",
+                            owner: &owner,
+                        }],
+                    )
+                    .unwrap();
+                books.check(larger);
+                let initial = fresh.seed(&[view(&fill(8.)), view(&fill(11.))]).unwrap();
+                let first = fresh.submit(&initial, &[view(&fill(2.))]).unwrap();
+                let second = fresh.submit(&initial, &[view(&fill(3.))]).unwrap();
+                drop(fresh);
+                let mut y = fill(0.);
+                second.finish(&mut [out(&mut y)]).unwrap();
+                assert_eq!(y, fill(25.));
+                first.finish(&mut [out(&mut y)]).unwrap();
+                assert_eq!(y, fill(23.));
+                books.check(bank);
+            })
+            .join()
+            .unwrap();
+    });
+    books.check(0);
+    drop(prepared);
+    Ok(())
 }

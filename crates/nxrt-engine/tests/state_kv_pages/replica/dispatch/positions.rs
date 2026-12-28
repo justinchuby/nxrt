@@ -14,6 +14,8 @@ use nxrt_mobius::{
 enum Rule {
     Linear,
     GlobalAndLocal,
+    Independent { local: bool },
+    LocalWithMaskedGlobal,
     Shared,
     Causal,
     Local,
@@ -40,8 +42,12 @@ fn region(rule: Rule, compact: bool) -> anyhow::Result<KvRowRegion> {
     let next = past.append(&mut g.ops(), &k, &v)?;
     let length = g.symbol("length")?;
     let keep = match rule {
-        Rule::Masked | Rule::Coordinates => {
-            let h = if matches!(rule, Rule::Masked) { 2 } else { 1 };
+        Rule::Masked | Rule::Coordinates | Rule::LocalWithMaskedGlobal => {
+            let h = if matches!(rule, Rule::Coordinates) {
+                1
+            } else {
+                2
+            };
             let axes = [1.into(), h.into(), 1.into(), length];
             let omit = if !compact {
                 0
@@ -68,7 +74,7 @@ fn region(rule: Rule, compact: bool) -> anyhow::Result<KvRowRegion> {
     } else {
         None
     };
-    let common = if matches!(rule, Rule::GlobalAndLocal) {
+    let common = if matches!(rule, Rule::GlobalAndLocal | Rule::Independent { .. }) {
         Some(LinearDistanceBias::new(vec![0.125, -0.25])?.for_history(&mut g.ops(), &next)?)
     } else {
         None
@@ -105,14 +111,18 @@ fn region(rule: Rule, compact: bool) -> anyhow::Result<KvRowRegion> {
                 _ => vec![-0.0625, 0.5],
             };
             let bias = LinearDistanceBias::new(slopes)?.for_history(&mut op, &next)?;
-            PositionMaskValue::restrict_bias(&mut op, bias, keep.as_ref())?
+            let holes = keep
+                .as_ref()
+                .filter(|_| i != 0 || !matches!(rule, Rule::LocalWithMaskedGlobal));
+            PositionMaskValue::restrict_bias(&mut op, bias, holes)?
         };
         let options = KvAttentionOptions {
             visibility: KvVisibility {
                 causal: true,
                 left: match rule {
-                    Rule::Linear | Rule::Shared => None,
-                    Rule::GlobalAndLocal if i == 1 => None,
+                    Rule::Linear | Rule::Shared | Rule::Independent { local: false } => None,
+                    Rule::Independent { .. } if i == 1 => None,
+                    Rule::GlobalAndLocal | Rule::LocalWithMaskedGlobal if i == 1 => None,
                     _ => Some(3),
                 },
                 right: None,
@@ -131,6 +141,9 @@ fn region(rule: Rule, compact: bool) -> anyhow::Result<KvRowRegion> {
         capacity: 64.try_into()?,
     };
     let plan = NativeStateGraph::new(graph, &[root]).map_err(anyhow::Error::msg)?;
+    if matches!(rule, Rule::Independent { .. }) {
+        return with_reader_lengths(plan);
+    }
     let mut part = plan
         .partition_kv_rows()
         .expect("readers over one successor");
@@ -159,6 +172,9 @@ fn exercise(plugin: Option<Arc<PluginExecutionProvider>>) -> anyhow::Result<()> 
     for rule in [
         Rule::Linear,
         Rule::GlobalAndLocal,
+        Rule::Independent { local: true },
+        Rule::Independent { local: false },
+        Rule::LocalWithMaskedGlobal,
         Rule::Shared,
         Rule::Local,
         Rule::Masked,
@@ -175,7 +191,11 @@ fn exercise(plugin: Option<Arc<PluginExecutionProvider>>) -> anyhow::Result<()> 
             blocks_per_sequence: 3,
             ..LAYOUT
         };
-        for bound in [false, true] {
+        let mixed = matches!(rule, Rule::LocalWithMaskedGlobal);
+        for (bound, tight) in [(false, false), (true, false)]
+            .into_iter()
+            .chain(mixed.then_some((true, true)))
+        {
             let placement = || match &plugin {
                 Some(ep) => InferenceSession::builder().execution_provider(ep.clone()),
                 None => InferenceSession::builder().device(nxrt_session::DevicePreference::Cpu),
@@ -202,6 +222,9 @@ fn exercise(plugin: Option<Arc<PluginExecutionProvider>>) -> anyhow::Result<()> 
                         "{error:#}"
                     );
                     bytes
+                } else if tight {
+                    // One dynamic score buffer, Q and context reused serially.
+                    768 + 24 + 32 + 32 + 2 * 2 * 48 * 4
                 } else {
                     4096
                 };
@@ -243,9 +266,15 @@ fn exercise(plugin: Option<Arc<PluginExecutionProvider>>) -> anyhow::Result<()> 
                     bits[n - 2] = 0;
                     bits
                 });
+                let ends = [past as i64 + 1, past as i64 + 2].map(i64::to_le_bytes);
+                let other = [0i64, past as i64].map(i64::to_le_bytes);
                 let masks: [_; 2] = std::array::from_fn(|i| {
                     let n = past + 1 + i;
                     match rule {
+                        Rule::Independent { .. } => vec![
+                            ("a", KvRowMask::ValidLength(&ends[i])),
+                            ("b", KvRowMask::ValidLength(&other[i])),
+                        ],
                         Rule::Causal => {
                             vec![("coords", KvRowMask::Coordinates([1, 1, 1, n], &coords[..n]))]
                         }
@@ -253,7 +282,9 @@ fn exercise(plugin: Option<Arc<PluginExecutionProvider>>) -> anyhow::Result<()> 
                             ("coords", KvRowMask::Coordinates([1, 1, 1, n], &coords[..n])),
                             ("keep", KvRowMask::padding(&keep[i][..n])),
                         ],
-                        Rule::Masked => vec![("keep", KvRowMask::Boolean([1, 2, 1, n], &keep[i]))],
+                        Rule::Masked | Rule::LocalWithMaskedGlobal => {
+                            vec![("keep", KvRowMask::Boolean([1, 2, 1, n], &keep[i]))]
+                        }
                         _ => Vec::new(),
                     }
                 });
@@ -296,7 +327,40 @@ fn exercise(plugin: Option<Arc<PluginExecutionProvider>>) -> anyhow::Result<()> 
                 let stats = reader
                     .binding_transfers()
                     .collect::<std::collections::HashMap<_, _>>();
+                // Each dynamic port needs one complete initialization.
+                // Changes stay inside the projected prefixes (at most 33
+                // keys globally or 17 locally, then only 7 on the last read).
+                let dynamic = |name: &str, width: u64, bytes_per_key: u64, serial: bool| {
+                    let first = bytes_per_key * width;
+                    let max_live = if width == 48 { 33 } else { 17 };
+                    let limit =
+                        first + bytes_per_key * if serial { max_live * 2 + 7 } else { max_live };
+                    let actual = stats[name].host_upload_bytes;
+                    assert!(
+                        first < actual && actual <= limit,
+                        "{rule:?} {name} uploaded {actual} bytes, expected ({first}, {limit}]"
+                    );
+                };
                 match rule {
+                    Rule::LocalWithMaskedGlobal if tight => {
+                        assert_eq!(reader.runs_per_batch(), 2);
+                        assert!(!stats.contains_key("bias"));
+                        dynamic("mask", 48, 2 * 2 * 4, true);
+                    }
+                    Rule::LocalWithMaskedGlobal => {
+                        assert_eq!(reader.runs_per_batch(), 1);
+                        assert_eq!(stats["bias"].host_upload_bytes, 2 * 48 * 4);
+                        dynamic("mask1", 48, 2 * 2 * 4, false);
+                        assert_eq!(stats["lengths"].host_upload_bytes, 2 * 2 * 8);
+                    }
+                    Rule::Independent { local: false } => {
+                        assert_eq!(stats["bias"].host_upload_bytes, 2 * 48 * 4);
+                        assert!(!stats.contains_key("mask"));
+                    }
+                    Rule::Independent { local: true } => {
+                        // An empty global reader leaves the local origin free to move.
+                        dynamic("mask1", 48, 2 * 2 * 4, false);
+                    }
                     Rule::GlobalAndLocal => {
                         assert_eq!(stats["lengths"].host_upload_bytes, 2 * 2 * 8);
                         assert_eq!(stats["bias1"].host_upload_bytes, 2 * 48 * 4);
@@ -311,10 +375,10 @@ fn exercise(plugin: Option<Arc<PluginExecutionProvider>>) -> anyhow::Result<()> 
                     }
                     Rule::Coordinates | Rule::Causal => {
                         let heads = if matches!(rule, Rule::Causal) { 1 } else { 2 };
-                        assert_eq!(stats["mask"].host_upload_bytes, 2 * 2 * 32);
-                        assert_eq!(stats["mask1"].host_upload_bytes, 2 * 2 * heads * 32 * 4);
+                        dynamic("mask", 32, 2, false);
+                        dynamic("mask1", 32, 2 * heads * 4, false);
                     }
-                    _ => assert_eq!(stats["mask"].host_upload_bytes, 2 * 2 * 2 * 2 * 32 * 4),
+                    _ => dynamic("mask", 32, 2 * 2 * 4, true),
                 }
             }
         }

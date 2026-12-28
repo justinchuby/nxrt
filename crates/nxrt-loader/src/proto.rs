@@ -22,7 +22,7 @@ pub const FILE_DESCRIPTOR_SET: &[u8] = nxrt_ir::ONNX_FILE_DESCRIPTOR_SET;
 /// Admit serialized ONNX structure without allocating its decoded messages.
 /// Inspection/projection readers must call this before their own protobuf decode.
 pub fn admit_model(bytes: &[u8], limits: &crate::OnnxLoadLimits) -> Result<(), LoaderError> {
-    crate::limits::admit_wire(bytes, limits)
+    crate::limits::admit_wire(bytes, limits, crate::limits::TensorStorage::AllowExternal)
 }
 
 /// Decode a [`ModelProto`] from serialized protobuf bytes after admission.
@@ -30,7 +30,15 @@ pub fn decode_model(
     bytes: &[u8],
     limits: &crate::OnnxLoadLimits,
 ) -> Result<ModelProto, LoaderError> {
-    admit_model(bytes, limits)?;
+    decode_with_policy(bytes, limits, crate::limits::TensorStorage::AllowExternal)
+}
+
+pub(crate) fn decode_with_policy(
+    bytes: &[u8],
+    limits: &crate::OnnxLoadLimits,
+    storage: crate::limits::TensorStorage,
+) -> Result<ModelProto, LoaderError> {
+    crate::limits::admit_wire(bytes, limits, storage)?;
     ModelProto::decode(bytes).map_err(|e| LoaderError::ProtobufParse(e.to_string()))
 }
 

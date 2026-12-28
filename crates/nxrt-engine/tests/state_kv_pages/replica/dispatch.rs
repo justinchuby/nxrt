@@ -4,6 +4,8 @@ mod borrow;
 mod chunks;
 #[path = "dispatch/groups.rs"]
 mod groups;
+#[path = "dispatch/import.rs"]
+mod import;
 #[path = "dispatch/lengths.rs"]
 mod lengths;
 #[path = "dispatch/positions.rs"]
@@ -11,8 +13,58 @@ mod positions;
 use super::*;
 use nxrt_session::state::WriteTicket;
 
+fn boundary_reader(
+    store: &PagedKvStore,
+    plugin: Option<&Arc<PluginExecutionProvider>>,
+    layout: ReplicaLayout,
+    region: KvRowRegion,
+    budget: usize,
+) -> anyhow::Result<nxrt_engine::native_decode::ReplicaRowSession> {
+    let builder = match plugin {
+        Some(ep) => InferenceSession::builder().execution_provider(ep.clone()),
+        None => InferenceSession::builder().device(nxrt_session::DevicePreference::Cpu),
+    };
+    let reader = store.compile_bound_rows(layout, region, builder, budget, false)?;
+    if plugin.is_some() {
+        assert!(
+            reader.graph().num_nodes() > 0
+                && reader.graph().nodes().values().all(is_plugin_fused_node)
+        );
+    }
+    Ok(reader)
+}
+
 fn reserve(head: &StateHandle<PagedHistory>) -> WriteTicket<PagedHistory> {
     head.reserve(&head.version().unwrap()).unwrap()
+}
+
+fn with_reader_lengths(plan: nxrt_ir::state::NativeStateGraph) -> anyhow::Result<KvRowRegion> {
+    // Exercise the tensor recognition path with two independent live
+    // lengths over one physical history. Remove the unused full-length
+    // calculation so every node still belongs to the recognized region.
+    let mut graph = plan.lower().map_err(anyhow::Error::msg)?.graph;
+    for (i, name) in ["a", "b"].into_iter().enumerate() {
+        let end = graph.create_named_value(name, DataType::Int64, vec![1.into()]);
+        graph.add_input(end);
+        let id = graph.value(graph.outputs()[i]).producer().unwrap();
+        let mut inputs = graph.node(id).inputs().to_vec();
+        let full = inputs[6].replace(end).unwrap();
+        graph.set_node_inputs(id, inputs);
+        if graph.value(full).consumers().is_empty() {
+            let expand = graph.value(full).producer().unwrap();
+            let extents = graph.predecessors(expand);
+            graph.remove_node(expand);
+            graph.remove_nodes(&extents);
+        }
+    }
+    let binding = fixture_binding(&graph, 64);
+    let recognized = nxrt_ir::state::RecognizedKvGraph::new(graph, &[binding])
+        .expect("independent prefix readers");
+    let mut parts = recognized
+        .partition_kv_rows()
+        .expect("independent prefix partition");
+    assert_eq!(parts.regions.len(), 1);
+    Ok(parts.regions.pop().unwrap().0)
 }
 
 fn region() -> anyhow::Result<KvRowRegion> {
@@ -189,14 +241,16 @@ fn exercise_dispatch(
     };
     let want = [check(&b, b_feed)?, check(&a, next)?];
     let (staged, changes) = reader.stage(vec![(reserve(&b), b_feed), (reserve(&a), next)])?;
-    assert_eq!(changes.kv_bytes, 3 * 40);
+    // B restarts from a page boundary. A inherits one row from its
+    // committed tail even though its private append changed page ID.
+    assert_eq!(changes.kv_bytes, 2 * 40);
     assert_eq!(changes.cleared_bytes, 0);
     if bound {
         let stats = reader
             .binding_transfers()
             .collect::<std::collections::HashMap<_, _>>();
-        assert_eq!(stats["keys"].host_upload_bytes, 768 + 48);
-        assert_eq!(stats["values"].host_upload_bytes, 1152 + 72);
+        assert_eq!(stats["keys"].host_upload_bytes, 768 + 32);
+        assert_eq!(stats["values"].host_upload_bytes, 1152 + 48);
         assert_eq!(
             stats["blocks"].host_upload_bytes,
             16 + changes.index_bytes as u64
@@ -204,7 +258,8 @@ fn exercise_dispatch(
         for name in ["q", "q1"] {
             assert_eq!(stats[name].host_upload_bytes, 2 * 64);
         }
-        assert_eq!(stats["mask"].host_upload_bytes, 2 * 64);
+        // Only the first member changes, from the last key to its prefix.
+        assert_eq!(stats["mask"].host_upload_bytes, 64 + 17);
         assert_eq!(stats["lengths"].host_upload_bytes, 2 * 16);
         for name in ["context", "context1"] {
             assert_eq!(stats[name].host_download_bytes, 2 * 96);
@@ -482,8 +537,9 @@ fn exercise_failure(bound: bool, mixed: bool) -> anyhow::Result<()> {
             .insert("scale".into(), Attribute::Float(0.25));
     }
     let proof = KvRowRegion::probe(&graph, fixture_binding(&graph, 64)).unwrap();
-    let builder = InferenceSession::builder()
-        .execution_provider(super::super::negotiation::fail_second_tensor_read()?);
+    let builder = InferenceSession::builder().execution_provider(
+        super::super::negotiation::fail_second_tensor_read("Attention")?,
+    );
     let mut session = if bound {
         store.compile_bound_rows(
             LAYOUT,
@@ -650,7 +706,7 @@ fn partial_upload_discards_candidates_and_forces_a_full_refresh() -> anyhow::Res
     let proof = KvRowRegion::probe(&graph, fixture_binding(&graph, 64)).unwrap();
     let armed = Arc::new(AtomicBool::new(false));
     let builder = InferenceSession::builder().execution_provider(
-        super::super::negotiation::fail_upload_after_copy(armed.clone())?,
+        super::super::negotiation::fail_upload_after_copy(armed.clone(), None)?,
     );
     let mut session = store.compile_bound_rows(LAYOUT, proof, builder, 1024, false)?;
     let rows = [
@@ -692,3 +748,6 @@ fn partial_upload_discards_candidates_and_forces_a_full_refresh() -> anyhow::Res
 
 #[path = "dispatch/probe.rs"]
 mod probe;
+
+#[path = "dispatch/reductions.rs"]
+mod reductions;

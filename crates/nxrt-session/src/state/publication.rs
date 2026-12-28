@@ -7,12 +7,17 @@
 //! after logical cancellation. This module never waits for a device.
 //!
 //! No payload, user callback or provider destructor runs under the head lock.
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
+use std::marker::PhantomData;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub enum StateConflict {
     #[error("the state belongs to another lineage or generation, bind a version from this handle")]
     Foreign,
+    #[error(
+        "the selected snapshot belongs to another branch, use a committed pin from this fork point’s direct child"
+    )]
+    WrongBranch,
     #[error(
         "expected state epoch {expected}, found {actual}, reread the committed bundle before retrying"
     )]
@@ -27,6 +32,8 @@ pub enum StateConflict {
     Cancelled,
     #[error("the lineage was revoked, bind a new handle")]
     Revoked,
+    #[error("batch member {index} was revoked, rebind it before taking a new snapshot")]
+    RevokedMember { index: usize },
     #[error("state epoch exhausted, create a fresh lineage")]
     Exhausted,
     #[error("the source representation changed, restart the transfer from a fresh pin")]
@@ -56,7 +63,7 @@ impl StateVersion {
         self.epoch
     }
 
-    fn check(&self, actual: &Self) -> Result<(), StateConflict> {
+    pub(super) fn check(&self, actual: &Self) -> Result<(), StateConflict> {
         if !Arc::ptr_eq(&self.lineage, &actual.lineage) {
             return Err(StateConflict::Foreign);
         }
@@ -70,28 +77,61 @@ impl StateVersion {
     }
 }
 
+/// Proof of one direct fork. Retains only lineage identities and the
+/// parent epoch. It cannot keep old payloads or coordinators alive.
+#[derive(Clone, Debug)]
+pub struct ForkPoint {
+    parent: StateVersion,
+    child: Arc<()>,
+}
+
+impl ForkPoint {
+    /// Reserve this exact parent version when the winner is known.
+    pub fn parent(&self) -> &StateVersion {
+        &self.parent
+    }
+}
+
 /// An explicit, repeatable read, including after reset or executor destruction.
-pub struct VersionPin<T> {
+pub struct VersionPin<T, G = ()> {
+    guard: PhantomData<G>,
     version: StateVersion,
     value: Arc<T>,
 }
 
-impl<T> Clone for VersionPin<T> {
+impl<T, G> Clone for VersionPin<T, G> {
     fn clone(&self) -> Self {
         Self {
             version: self.version.clone(),
+            guard: PhantomData,
             value: self.value.clone(),
         }
     }
 }
 
-impl<T> VersionPin<T> {
+impl<T, G> VersionPin<T, G> {
     pub fn version(&self) -> &StateVersion {
         &self.version
     }
 
     pub fn get(&self) -> &T {
         &self.value
+    }
+
+    /// Retain the immutable backing without carrying a branch's version
+    /// into a different lineage when a replica is forked or promoted.
+    pub(super) fn shared_value(&self) -> Arc<T> {
+        self.value.clone()
+    }
+
+    /// Only for adapters that completed a lossless conversion of this
+    /// exact pin. A replica grants read access, never a second writer.
+    pub(super) fn verified_replica<U, H>(&self, value: impl Into<Arc<U>>) -> VersionPin<U, H> {
+        VersionPin {
+            version: self.version.clone(),
+            guard: PhantomData,
+            value: value.into(),
+        }
     }
 
     fn check_representation(&self, current: &Self) -> Result<(), StateConflict> {
@@ -108,13 +148,25 @@ impl<T> VersionPin<T> {
     pub fn try_into_value(self) -> Result<T, Self> {
         Arc::try_unwrap(self.value).map_err(|value| Self {
             version: self.version,
+            guard: PhantomData,
             value,
         })
     }
 
     /// Start an independent lineage at epoch zero without copying the payload.
-    pub fn fork(&self) -> StateHandle<T> {
-        StateHandle::from_shared(self.value.clone())
+    pub fn fork(&self) -> StateHandle<T, G> {
+        StateHandle::from_shared(self.value.clone(), Arc::new(()))
+    }
+
+    /// Like [Self::fork], with the option to publish a complete child
+    /// snapshot back to this exact parent version via [WriteTicket::promote].
+    pub fn fork_for_promotion(&self) -> (StateHandle<T, G>, ForkPoint) {
+        let point = ForkPoint {
+            parent: self.version.clone(),
+            child: Arc::new(()),
+        };
+        let child = StateHandle::from_shared(self.value.clone(), point.child.clone());
+        (child, point)
     }
 }
 
@@ -124,8 +176,8 @@ pub enum WriteOutcome {
     Published(StateVersion),
 }
 
-// Each reservation gets a distinct identity. Cancellation observers retain
-// only the resolution and a weak reference to the coordinator.
+// Only the owner thread needs access to the payload. Cancellation, drop,
+// revocation and commit all compete for this one terminal decision.
 type Attempt = Arc<OnceLock<WriteOutcome>>;
 
 /// Read-only completion of exactly one reservation. Holds no head, payload,
@@ -142,20 +194,28 @@ impl WriteReceipt {
     }
 }
 
-struct Head<T> {
-    current: Option<VersionPin<T>>,
+struct Head<T, G> {
+    current: Option<VersionPin<T, G>>,
     writer: Option<Attempt>,
 }
 
-impl<T> Head<T> {
-    fn current(&self) -> Result<&VersionPin<T>, StateConflict> {
+impl<T, G> Head<T, G> {
+    fn current(&self) -> Result<&VersionPin<T, G>, StateConflict> {
         self.current.as_ref().ok_or(StateConflict::Revoked)
     }
 
-    fn owns(&self, attempt: &Attempt) -> bool {
-        self.writer
-            .as_ref()
-            .is_some_and(|a| Arc::ptr_eq(a, attempt))
+    // Cancellation can resolve the attempt without touching a thread-local
+    // head. The next reservation replaces the resolved marker in place.
+    fn active_writer(&self) -> Option<&Attempt> {
+        self.writer.as_ref().filter(|a| a.get().is_none())
+    }
+
+    fn check_transfer(&self, source: &VersionPin<T, G>) -> Result<(), StateConflict> {
+        source.check_representation(self.current()?)?;
+        if self.active_writer().is_some() {
+            return Err(StateConflict::Busy);
+        }
+        Ok(())
     }
 
     fn abort(&mut self) {
@@ -165,15 +225,15 @@ impl<T> Head<T> {
     }
 }
 
-fn lock<T>(head: &Mutex<Head<T>>) -> MutexGuard<'_, Head<T>> {
+fn lock<T, G>(head: &Mutex<Head<T, G>>) -> MutexGuard<'_, Head<T, G>> {
     head.lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// Cloning a handle follows the same latest head. Use a pin for a snapshot.
-pub struct StateHandle<T>(Arc<Mutex<Head<T>>>);
+pub struct StateHandle<T, G = ()>(Arc<Mutex<Head<T, G>>>);
 
-impl<T> Clone for StateHandle<T> {
+impl<T, G> Clone for StateHandle<T, G> {
     fn clone(&self) -> Self {
         Self(self.0.clone())
     }
@@ -181,16 +241,31 @@ impl<T> Clone for StateHandle<T> {
 
 impl<T> StateHandle<T> {
     pub fn new(initial: T) -> Self {
-        Self::from_shared(Arc::new(initial))
+        Self::with_guard(initial)
+    }
+}
+
+impl<T, G> StateHandle<T, G> {
+    /// Start with an already admitted value. All later replacements and
+    /// all forks use the same storage check, selected at compile time.
+    pub fn with_guard(initial: T) -> Self
+    where
+        G: PublicationGuard<T>,
+    {
+        Self::from_shared(Arc::new(initial), Arc::new(()))
     }
 
-    fn from_shared(value: Arc<T>) -> Self {
-        let version = StateVersion {
-            lineage: Arc::new(()),
-            epoch: 0,
-        };
+    fn from_shared(value: Arc<T>, lineage: Arc<()>) -> Self {
+        Self::from_pin(VersionPin {
+            guard: PhantomData,
+            value,
+            version: StateVersion { lineage, epoch: 0 },
+        })
+    }
+
+    fn from_pin(pin: VersionPin<T, G>) -> Self {
         Self(Arc::new(Mutex::new(Head {
-            current: Some(VersionPin { version, value }),
+            current: Some(pin),
             writer: None,
         })))
     }
@@ -200,16 +275,50 @@ impl<T> StateHandle<T> {
         Ok(lock(&self.0).current()?.version.clone())
     }
 
-    pub fn pin(&self) -> Result<VersionPin<T>, StateConflict> {
+    pub fn pin(&self) -> Result<VersionPin<T, G>, StateConflict> {
         Ok(lock(&self.0).current()?.clone())
     }
 
+    /// Capture committed versions that coexisted at one instant, in input
+    /// order. Aliases repeat the same pin. Pending writes stay private.
+    /// Revocation fails the whole read, identifying a rejected input.
+    ///
+    /// Locks only the selected heads, never across caller or device work.
+    /// This does not group independent publications into one transaction.
+    pub fn pin_many(members: &[&Self]) -> Result<Vec<VersionPin<T, G>>, StateConflict> {
+        let identity = |index: usize| Arc::as_ptr(&members[index].0);
+        let mut order: Vec<_> = (0..members.len()).collect();
+        order.sort_by_key(|&i| identity(i));
+
+        // Strong references keep the lock order stable. Group by head, not
+        // payload: aliases must lock once, forks must lock independently.
+        let mut positions = vec![0; members.len()];
+        let mut pins = Vec::with_capacity(members.len());
+        let mut locks = Vec::with_capacity(members.len());
+        for group in order.chunk_by(|&a, &b| identity(a) == identity(b)) {
+            for &i in group {
+                positions[i] = locks.len();
+            }
+            locks.push(lock(&members[group[0]].0));
+        }
+        // All selected heads are now stable. Read in caller order so even
+        // the first rejected input is independent of allocation order.
+        for (index, position) in positions.into_iter().enumerate() {
+            let pin = locks[position]
+                .current
+                .as_ref()
+                .ok_or(StateConflict::RevokedMember { index })?;
+            pins.push(pin.clone());
+        }
+        Ok(pins)
+    }
+
     /// Reserve before doing work. Dropping the returned ticket aborts it.
-    pub fn reserve(&self, expected: &StateVersion) -> Result<WriteTicket<T>, StateConflict> {
+    pub fn reserve(&self, expected: &StateVersion) -> Result<WriteTicket<T, G>, StateConflict> {
         let mut head = lock(&self.0);
         let current = head.current()?;
         expected.check(current.version())?;
-        if head.writer.is_some() {
+        if head.active_writer().is_some() {
             return Err(StateConflict::Busy);
         }
         let next_epoch = expected
@@ -233,7 +342,7 @@ impl<T> StateHandle<T> {
     /// under one handle containing the entire bundle.
     pub fn reserve_many(
         members: &[(&Self, &StateVersion)],
-    ) -> Result<Vec<WriteTicket<T>>, StateConflict> {
+    ) -> Result<Vec<WriteTicket<T, G>>, StateConflict> {
         // Only compare addresses of live, strongly held heads. A fork can
         // share the same payload while owning a completely different head.
         let identity = |index: usize| {
@@ -271,28 +380,58 @@ impl<T> StateHandle<T> {
 
     /// Avoid starting another transfer after the source changed. This is
     /// advisory only. Installation repeats the check under the head lock.
-    pub(super) fn check_replica_source(&self, source: &VersionPin<T>) -> Result<(), StateConflict> {
+    pub(super) fn check_replica_source(
+        &self,
+        source: &VersionPin<T, G>,
+    ) -> Result<(), StateConflict> {
         source.check_representation(lock(&self.0).current()?)
+    }
+
+    /// Check before starting a representation change that also moves the
+    /// writer to a differently typed handle. The final check is authoritative.
+    pub(super) fn check_transfer(&self, source: &VersionPin<T, G>) -> Result<(), StateConflict> {
+        lock(&self.0).check_transfer(source)
+    }
+
+    /// Move the writer to a complete replica of this exact version.
+    /// Prepare the destination privately. Closing the old handle (including
+    /// all aliases) is the sole linearization point. Pins survive the move.
+    pub(super) fn transfer_to<U, H>(
+        &self,
+        source: &VersionPin<T, G>,
+        replica: VersionPin<U, H>,
+    ) -> Result<StateHandle<U, H>, StateConflict> {
+        replica.version.check(source.version())?;
+        let destination = StateHandle::from_pin(replica);
+        let retired = {
+            let mut head = lock(&self.0);
+            head.check_transfer(source)?;
+            head.current.take()
+        };
+        drop(retired);
+        Ok(destination)
     }
 
     /// Install a ready, lossless copy of the exact source allocation. T's
     /// equality must compare all logical data. Existing readers keep their
     /// backing. A representation change is not a semantic update.
-    pub fn install_replica(&self, source: &VersionPin<T>, replica: T) -> Result<(), StateConflict>
+    pub fn install_replica(&self, source: &VersionPin<T, G>, replica: T) -> Result<(), G::Error>
     where
         T: Eq,
+        G: PublicationGuard<T>,
     {
         if source.get() != &replica {
-            return Err(StateConflict::Inexact);
+            return Err(StateConflict::Inexact.into());
         }
-        self.install_verified_replica(source, replica)
+        G::check(source.get(), &replica)?;
+        Ok(self.install_verified_replica(source, replica)?)
     }
 
     /// Only for state adapters which have completed a lossless transfer of
     /// this exact pin. Never expose unchecked installation to callers.
     pub(super) fn install_verified_replica(
         &self,
-        source: &VersionPin<T>,
+        source: &VersionPin<T, G>,
         replica: T,
     ) -> Result<(), StateConflict> {
         let replica = Arc::new(replica);
@@ -307,37 +446,29 @@ impl<T> StateHandle<T> {
     }
 }
 
-/// Authority to cancel only this attempt. Cancellation after publication
-/// reports the committed version, even after another writer advances it.
-pub struct WriteCancellation<T> {
-    head: Weak<Mutex<Head<T>>>,
-    attempt: Attempt,
-}
+/// Authority to cancel one attempt from any thread. This holds no state,
+/// writer or device handles. It neither waits for nor releases device loans.
+pub struct WriteCancellation(Attempt);
 
-impl<T> WriteCancellation<T> {
+impl WriteCancellation {
+    /// The winning decision is stable even after a new writer takes over.
     pub fn cancel(&self) -> WriteOutcome {
-        if let Some(head) = self.head.upgrade() {
-            let mut head = lock(&head);
-            if head.owns(&self.attempt) {
-                head.abort();
-            }
-        }
-        self.attempt.get().cloned().unwrap_or(WriteOutcome::Aborted)
+        self.0.get_or_init(|| WriteOutcome::Aborted).clone()
     }
 }
 
 /// Non-cloneable coordinator authority for one candidate. A provider receives
 /// scoped access to data, never this ticket.
 #[must_use = "dropping an unpublished write aborts the reservation"]
-pub struct WriteTicket<T> {
-    handle: StateHandle<T>,
+pub struct WriteTicket<T, G = ()> {
+    handle: StateHandle<T, G>,
     attempt: Attempt,
-    base: VersionPin<T>,
+    base: VersionPin<T, G>,
     next_epoch: u64,
 }
 
-impl<T> WriteTicket<T> {
-    pub fn base(&self) -> &VersionPin<T> {
+impl<T, G> WriteTicket<T, G> {
+    pub fn base(&self) -> &VersionPin<T, G> {
         &self.base
     }
 
@@ -346,11 +477,8 @@ impl<T> WriteTicket<T> {
         WriteReceipt(self.attempt.clone())
     }
 
-    pub fn cancellation(&self) -> WriteCancellation<T> {
-        WriteCancellation {
-            head: Arc::downgrade(&self.handle.0),
-            attempt: self.attempt.clone(),
-        }
+    pub fn cancellation(&self) -> WriteCancellation {
+        WriteCancellation(self.attempt.clone())
     }
 
     /// Skip work for a cancelled or revoked attempt. Success is advisory,
@@ -364,45 +492,95 @@ impl<T> WriteTicket<T> {
         self.check_writer(&lock(&self.handle.0))
     }
 
-    fn check_writer(&self, head: &Head<T>) -> Result<(), StateConflict> {
+    fn check_writer(&self, head: &Head<T, G>) -> Result<(), StateConflict> {
         let current = head.current()?;
-        if !head.owns(&self.attempt) {
+        if !head
+            .active_writer()
+            .is_some_and(|a| Arc::ptr_eq(a, &self.attempt))
+        {
             return Err(StateConflict::Cancelled);
         }
         self.base.version.check(&current.version)
     }
+}
 
+/// A storage adapter can require a last availability check on every write,
+/// including restore, promotion and equal replicas. It runs before the head
+/// lock. The guard must only inspect already completed resources. The adapter
+/// keeps them valid through commit. The default leaves validation to the caller.
+pub trait PublicationGuard<T> {
+    type Error: From<StateConflict>;
+    fn check(base: &T, candidate: &T) -> Result<(), Self::Error>;
+}
+
+impl<T> PublicationGuard<T> for () {
+    type Error = StateConflict;
+
+    fn check(_: &T, _: &T) -> Result<(), Self::Error> {
+        Ok(())
+    }
+}
+
+impl<T, G: PublicationGuard<T>> WriteTicket<T, G> {
     /// Publish a complete new bundle, including an explicit reset.
-    pub fn publish(self, candidate: T) -> Result<StateVersion, StateConflict> {
+    pub fn publish(self, candidate: T) -> Result<StateVersion, G::Error> {
         self.publish_pinned(candidate).map(|pin| pin.version)
     }
 
     /// Return exactly this commit even if a sibling immediately advances the head.
-    pub fn publish_pinned(self, candidate: T) -> Result<VersionPin<T>, StateConflict> {
+    pub fn publish_pinned(self, candidate: T) -> Result<VersionPin<T, G>, G::Error> {
         self.commit(Arc::new(candidate))
     }
 
+    /// Publish a pinned child outcome as a fresh parent epoch, sharing
+    /// its immutable backing. The child may have advanced since the cut.
+    /// A nested choice must be promoted one direct edge at a time.
+    pub fn promote(
+        self,
+        point: &ForkPoint,
+        selected: &VersionPin<T, G>,
+    ) -> Result<VersionPin<T, G>, G::Error> {
+        point.parent.check(self.base.version())?;
+        if !Arc::ptr_eq(&point.child, &selected.version.lineage) {
+            return Err(StateConflict::WrongBranch.into());
+        }
+        self.commit(selected.value.clone())
+    }
+
     /// Restore exact data from this lineage at a fresh epoch.
-    pub fn restore(self, snapshot: &VersionPin<T>) -> Result<StateVersion, StateConflict> {
+    pub fn restore(self, snapshot: &VersionPin<T, G>) -> Result<StateVersion, G::Error> {
         if !Arc::ptr_eq(&self.base.version.lineage, &snapshot.version.lineage) {
-            return Err(StateConflict::Foreign);
+            return Err(StateConflict::Foreign.into());
         }
         self.commit(snapshot.value.clone()).map(|pin| pin.version)
     }
 
-    fn commit(self, value: Arc<T>) -> Result<VersionPin<T>, StateConflict> {
+    fn commit(self, value: Arc<T>) -> Result<VersionPin<T, G>, G::Error> {
+        G::check(self.base.get(), &value)?;
         let version = StateVersion {
             lineage: self.base.version.lineage.clone(),
             epoch: self.next_epoch,
         };
-        let committed = VersionPin { version, value };
+        let committed = VersionPin {
+            version,
+            value,
+            guard: PhantomData,
+        };
         let retired = {
             let mut head = lock(&self.handle.0);
             self.check_writer(&head)?;
-            let previous = head.current.replace(committed.clone());
-            self.attempt
-                .get_or_init(|| WriteOutcome::Published(committed.version.clone()));
-            head.writer = None;
+            // Cancellation can win even after check_writer. Only the winning
+            // initializer may swap the pin. Publish the receipt after the swap
+            // and retire the displaced payload outside both locks.
+            let mut previous = None;
+            let outcome = self.attempt.get_or_init(|| {
+                previous = head.current.replace(committed.clone());
+                head.writer = None;
+                WriteOutcome::Published(committed.version.clone())
+            });
+            if matches!(outcome, WriteOutcome::Aborted) {
+                return Err(StateConflict::Cancelled.into());
+            }
             previous
         };
         drop(retired);
@@ -410,15 +588,9 @@ impl<T> WriteTicket<T> {
     }
 }
 
-impl<T> Drop for WriteTicket<T> {
+impl<T, G> Drop for WriteTicket<T, G> {
     fn drop(&mut self) {
-        if self.attempt.get().is_some() {
-            return;
-        }
-        let mut head = lock(&self.handle.0);
-        if head.owns(&self.attempt) {
-            head.abort();
-        }
+        self.attempt.get_or_init(|| WriteOutcome::Aborted);
     }
 }
 

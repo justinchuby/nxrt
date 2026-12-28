@@ -457,7 +457,7 @@
   "facts": {
     "@@rules_rust+//crate_universe:extensions.bzl%crate": {
       "crates": {
-        "checksum": "0fda92e84729e8d25802e16d172d6bca059c7697b624d5da68d6f7a579539169",
+        "checksum": "239a5654c838133a3d5285f776cb1b90c113f8cad03498cc52b0a8fabde30287",
         "crates": {
           "adler2 2.0.1": "{\"common_attrs\":{\"edition\":\"2021\"},\"license\":\"0BSD OR MIT OR Apache-2.0\",\"repository\":{\"Http\":{\"sha256\":\"320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa\",\"url\":\"https://static.crates.io/crates/adler2/2.0.1/download\"}},\"targets\":[{\"Library\":{\"crate_name\":\"adler2\",\"crate_root\":\"src/lib.rs\"}}]}",
           "ahash 0.8.17": "{\"build_script_attrs\":{\"deps\":[{\"id\":\"version_check 0.9.5\",\"target\":\"version_check\"}]},\"common_attrs\":{\"crate_features\":[\"default\",\"getrandom\",\"runtime-rng\",\"serde\",\"std\"],\"deps\":{\"common\":[{\"id\":\"cfg-if 1.0.5\",\"target\":\"cfg_if\"},{\"id\":\"getrandom 0.4.4\",\"target\":\"getrandom\"},{\"id\":\"serde 1.0.230\",\"target\":\"serde\"},{\"id\":\"zerocopy 0.8.66\",\"target\":\"zerocopy\"}],\"selects\":{\"cfg(not(all(target_arch = \\\"arm\\\", target_os = \\\"none\\\")))\":[{\"id\":\"once_cell 1.21.4\",\"target\":\"once_cell\"}]}},\"edition\":\"2018\",\"extra_deps\":[\":build_script_build\"]},\"license\":\"MIT OR Apache-2.0\",\"repository\":{\"Http\":{\"sha256\":\"ee2b2e91eb5db869ce567ad25f44ac14e1e3d1017d9866214b4314c108909860\",\"url\":\"https://static.crates.io/crates/ahash/0.8.17/download\"}},\"targets\":[{\"Library\":{\"crate_name\":\"ahash\",\"crate_root\":\"src/lib.rs\"}},{\"BuildScript\":{\"crate_name\":\"build_script_build\",\"crate_root\":\"build.rs\"}}]}",
@@ -798,6 +798,7 @@
           "objc2-io-surface 0.3.2": "{\"common_attrs\":{\"crate_features\":[\"IOSurface\",\"IOSurfaceAPI\",\"IOSurfaceBase\",\"IOSurfaceRef\",\"IOSurfaceTypes\",\"alloc\",\"bitflags\",\"default\",\"libc\",\"objc2\",\"objc2-core-foundation\",\"objc2-foundation\",\"std\"],\"deps\":[{\"id\":\"bitflags 2.13.2\",\"target\":\"bitflags\"},{\"id\":\"libc 0.2.192\",\"target\":\"libc\"},{\"id\":\"objc2 0.6.5\",\"target\":\"objc2\"},{\"id\":\"objc2-core-foundation 0.3.2\",\"target\":\"objc2_core_foundation\"},{\"id\":\"objc2-foundation 0.3.2\",\"target\":\"objc2_foundation\"}],\"edition\":\"2021\"},\"license\":\"Zlib OR Apache-2.0 OR MIT\",\"repository\":{\"Http\":{\"sha256\":\"180788110936d59bab6bd83b6060ffdfffb3b922ba1396b312ae795e1de9d81d\",\"url\":\"https://static.crates.io/crates/objc2-io-surface/0.3.2/download\"}},\"targets\":[{\"Library\":{\"crate_name\":\"objc2_io_surface\",\"crate_root\":\"src/lib.rs\"}}]}",
           "once_cell 1.21.4": "{\"common_attrs\":{\"crate_features\":[\"alloc\",\"default\",\"race\",\"std\"],\"edition\":\"2021\"},\"license\":\"MIT OR Apache-2.0\",\"repository\":{\"Http\":{\"sha256\":\"9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50\",\"url\":\"https://static.crates.io/crates/once_cell/1.21.4/download\"}},\"targets\":[{\"Library\":{\"crate_name\":\"once_cell\",\"crate_root\":\"src/lib.rs\"}}]}",
           "once_cell_polyfill 1.70.2": "{\"common_attrs\":{\"crate_features\":[\"default\"],\"edition\":\"2021\"},\"license\":\"MIT OR Apache-2.0\",\"repository\":{\"Http\":{\"sha256\":\"384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe\",\"url\":\"https://static.crates.io/crates/once_cell_polyfill/1.70.2/download\"}},\"targets\":[{\"Library\":{\"crate_name\":\"once_cell_polyfill\",\"crate_root\":\"src/lib.rs\"}}]}",
+          "onnx-diffusers-importer 0.1.0-dev.9": "{\"common_attrs\":{\"deps\":[{\"id\":\"anyhow 1.0.105\",\"target\":\"anyhow\"},{\"id\":\"serde 1.0.230\",\"target\":\"serde\"},{\"id\":\"serde_json 1.0.157\",\"target\":\"serde_json\"}],\"deps_dev\":[{\"id\":\"tempfile 3.27.0\",\"target\":\"tempfile\"}],\"edition\":\"2024\"},\"license\":\"MIT\",\"package_url\":\"https://github.com/justinchuby/nxrt\",\"repository\":null,\"targets\":[{\"Library\":{\"crate_name\":\"onnx_diffusers_importer\",\"crate_root\":\"src/lib.rs\"}}]}",
           "onnx-gguf-importer 0.1.0-dev.9": "{\"common_attrs\":{\"deps\":[{\"id\":\"serde 1.0.230\",\"target\":\"serde\"},{\"id\":\"serde_json 1.0.157\",\"target\":\"serde_json\"}],\"deps_dev\":[{\"id\":\"half 2.7.1\",\"target\":\"half\"},{\"id\":\"tempfile 3.27.0\",\"target\":\"tempfile\"}],\"edition\":\"2024\"},\"license\":\"MIT\",\"package_url\":\"https://github.com/justinchuby/nxrt\",\"repository\":null,\"targets\":[{\"Library\":{\"crate_name\":\"onnx_gguf_importer\",\"crate_root\":\"src/lib.rs\"}}]}",
           "onnx-model-package 0.1.0-dev.9": "{\"common_attrs\":{\"deps\":[{\"id\":\"indexmap 2.15.0\",\"target\":\"indexmap\"},{\"id\":\"serde 1.0.230\",\"target\":\"serde\"},{\"id\":\"serde_json 1.0.157\",\"target\":\"serde_json\"},{\"id\":\"thiserror 2.0.24\",\"target\":\"thiserror\"},{\"id\":\"zip 9.10.1\",\"target\":\"zip\"}],\"edition\":\"2024\"},\"license\":\"MIT\",\"package_url\":\"https://github.com/justinchuby/nxrt\",\"repository\":null,\"targets\":[{\"Library\":{\"crate_name\":\"onnx_model_package\",\"crate_root\":\"src/lib.rs\"}}]}",
           "onnx-std 0.1.0-dev.9": "{\"common_attrs\":{\"deps\":[{\"id\":\"half 2.7.1\",\"target\":\"half\"},{\"id\":\"prost 0.14.6\",\"target\":\"prost\"},{\"id\":\"prost-reflect 0.16.5\",\"target\":\"prost_reflect\"},{\"id\":\"serde 1.0.230\",\"target\":\"serde\"},{\"id\":\"serde_json 1.0.157\",\"target\":\"serde_json\"},{\"id\":\"serde_yaml 0.9.34+deprecated\",\"target\":\"serde_yaml\"},{\"id\":\"thiserror 2.0.24\",\"target\":\"thiserror\"}],\"edition\":\"2024\"},\"license\":\"MIT\",\"package_url\":\"https://github.com/justinchuby/nxrt\",\"repository\":null,\"targets\":[{\"Library\":{\"crate_name\":\"onnx_std\",\"crate_root\":\"src/lib.rs\"}}]}",
@@ -1222,10 +1223,10 @@
         "inputs": {
           "cargo_bazel_version": "\"0.18.0\"",
           "cargo_config": "\"sha256:74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b\"",
-          "cargo_lock": "\"sha256:28054f82836524f15bb523a0e1aa6a63961003e44d0d6556083d38ce572f2ec2\"",
+          "cargo_lock": "\"sha256:4ecd01c6141f7e8dcba3f7c0308ef0d567fc238ba31d27c7527f9f5dd628add4\"",
           "direct_packages": "\"sha256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a\"",
-          "manifests": "\"sha256:eeceac55562e0ea90af52faa8afe923476f6205723b1d8f8797e42eb22256720\"",
-          "resolution": "\"sha256:2479c275ba5d67a9e283a4c6d8aaa9629e349ab7df82c1ed1fedcf90707ae94c\"",
+          "manifests": "\"sha256:1d5b3c9b16719b1dc0a215992922bf07296f7420842667203084058d1f8f2367\"",
+          "resolution": "\"sha256:cca9599b2b8ca7a2e5fa35c2da450ab63b1be760fb3656e251b4ee3b2c572243\"",
           "resolver_version": "\"2\"",
           "rustc_cfgs": "\"sha256:956e1dcbff0ede81a69d0ef23db2edbfb34a6cba8cdc0413ba232f34bc1a64f3\"",
           "rustc_release": "\"1.100.1\"",
@@ -1309,6 +1310,7 @@
           "nxrt-toktrie-hf-tokenizers 0.1.0-dev.9": "\"crates/nxrt-toktrie-hf-tokenizers\"",
           "nxrt-tracer 0.1.0-dev.9": "\"crates/nxrt-tracer\"",
           "nxrt-virtual-memory 0.1.0-dev.9": "\"crates/nxrt-virtual-memory\"",
+          "onnx-diffusers-importer 0.1.0-dev.9": "\"crates/onnx-diffusers-importer\"",
           "onnx-gguf-importer 0.1.0-dev.9": "\"crates/onnx-gguf-importer\"",
           "onnx-model-package 0.1.0-dev.9": "\"crates/onnx-model-package\"",
           "onnx-std 0.1.0-dev.9": "\"crates/onnx-std\"",

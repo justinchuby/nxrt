@@ -1,5 +1,5 @@
 use super::{
-    attention::{AttentionConfig, bind_attention},
+    attention::{AttentionFields, bind_attention},
     boundary::bind_boundary,
     *,
 };
@@ -12,8 +12,16 @@ use nxrt_mobius::{
 };
 
 #[derive(Deserialize)]
-struct MacaronConfig {
-    encoder_config: MacaronFields,
+struct NestedEncoder {
+    encoder_config: EncoderFields,
+}
+
+#[derive(Deserialize)]
+struct EncoderFields {
+    #[serde(flatten)]
+    attention: AttentionFields,
+    #[serde(flatten)]
+    macaron: MacaronFields,
 }
 
 #[derive(Deserialize)]
@@ -67,7 +75,8 @@ pub fn import_cohere_asr_v2_alignment_encoder_checkpoint(
     import_encoder(directory, admission, options, EncoderTask::Alignment)
 }
 
-/// Import the original mel-to-encoder-state graph. Feed checkpoint-dtype
+/// Import a standalone Cohere ASR v2 encoder or the original parent's tower.
+/// Feed checkpoint-dtype
 /// mel rows and a Boolean right-padding mask with at least one valid frame.
 pub fn import_cohere_asr_v2_encoder_checkpoint(
     directory: &Path,
@@ -108,13 +117,43 @@ fn import_encoder(
         "Cohere ASR v2 encoder does not take a text context_limit"
     );
     let bytes = read_checkpoint_metadata(directory, CONFIG, 1024 * 1024)?;
-    let cfg = Config::parse(&bytes)?;
-    let attn = serde_json::from_slice::<AttentionConfig>(&bytes)
-        .context("read original Cohere ASR v2 attention geometry")?
-        .encoder_config;
-    let ffn = serde_json::from_slice::<MacaronConfig>(&bytes)
-        .context("read original Cohere ASR v2 feed-forward geometry")?
-        .encoder_config;
+    let (cfg, fields, layout) = match resolver::checkpoint_identity(&bytes)?.model_type.as_str() {
+        "cohere_asr_v2" => (
+            Config::parse(&bytes)?,
+            serde_json::from_slice::<NestedEncoder>(&bytes)
+                .context("read original Cohere ASR v2 block geometry")?
+                .encoder_config,
+            &PARENT_ENCODER,
+        ),
+        "cohere_asr_v2_encoder" if matches!(task, EncoderTask::Raw) => {
+            let encoder_config: Encoder = serde_json::from_slice(&bytes)
+                .context("read standalone Cohere ASR v2 encoder config")?;
+            ensure!(
+                encoder_config
+                    .architectures
+                    .as_deref()
+                    .is_none_or(|a| a == ["CohereAsrV2Encoder"]),
+                "standalone Cohere ASR v2 encoder must declare CohereAsrV2Encoder; restore the original config"
+            );
+            (
+                Config {
+                    encoder_config,
+                    dtype: None,
+                    torch_dtype: None,
+                },
+                serde_json::from_slice(&bytes)
+                    .context("read standalone Cohere ASR v2 block geometry")?,
+                &STANDALONE_ENCODER,
+            )
+        }
+        other => anyhow::bail!(
+            "Cohere ASR v2 encoder route cannot read model_type {other:?}; projected and alignment routes require the original cohere_asr_v2 parent, while the raw route also accepts cohere_asr_v2_encoder"
+        ),
+    };
+    let EncoderFields {
+        attention: attn,
+        macaron: ffn,
+    } = fields;
     let enc = &cfg.encoder_config;
     let depth = enc
         .num_hidden_layers
@@ -125,7 +164,7 @@ fn import_encoder(
         "Cohere ASR v2 encoder declares {depth} layers exceeding the graph node budget; check the original config or increase graph limits"
     );
     let source = open_checkpoint_weights(directory, admission.clone())?;
-    let stem = bind_subsampler(&cfg, &source)?;
+    let stem = bind_subsampler(&cfg, &source, layout)?;
     let h = enc.hidden_size.get();
     let bridge = matches!(task, EncoderTask::DecoderMemory).then(|| -> Result<Linear> {
         let dec = serde_json::from_slice::<BridgeConfig>(&bytes)
@@ -152,7 +191,7 @@ fn import_encoder(
     let inner = ffn.intermediate_size.get();
     let mut layers = Vec::with_capacity(depth);
     for i in 0..depth {
-        let prefix = format!("encoder.layers.{i}.");
+        let prefix = format!("{}layers.{i}.", layout.root);
         let mut roles = Roles::in_namespace(
             &source,
             &prefix,
@@ -179,11 +218,11 @@ fn import_encoder(
         let last_ffn = bind_ffn("feed_forward2", "norm_feed_forward2.weight")?;
         let attention = (
             roles.take_parameter("norm_self_att.weight", &[h])?,
-            bind_attention(&cfg, &attn, &source, i)?,
+            bind_attention(&cfg, &attn, &source, i, layout)?,
         );
         let convolution = (
             roles.take_parameter("norm_conv.weight", &[h])?,
-            bind_convolution(&cfg, &source, i)?,
+            bind_convolution(&cfg, &source, i, layout)?,
         );
         ensure!(
             roles
@@ -204,8 +243,8 @@ fn import_encoder(
         });
     }
     let mut roles =
-        Roles::in_namespace(&source, "encoder.", "final_norm.weight", Some(stem.dtype))?;
-    let final_norm = roles.take_parameter("final_norm.weight", &[h])?;
+        Roles::in_namespace(&source, layout.root, layout.output_norm, Some(stem.dtype))?;
+    let final_norm = roles.take_parameter(layout.output_norm, &[h])?;
     let graph = build_conformer_encoder(
         &stem,
         &layers,

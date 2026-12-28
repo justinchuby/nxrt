@@ -28,6 +28,40 @@ fn key_padding_requires_a_validity_matrix_before_emitting_any_nodes() -> Result<
 }
 
 #[test]
+fn live_mask_checks_inputs_before_emitting_a_history_read() -> Result<()> {
+    let mut g = builder();
+    let history = g.kv_state_input("past")?;
+    let q = row(&mut g, "q", 2)?;
+    let wide = g.input("wide", DataType::Bool, vec![2.into(), 1.into()])?;
+    let integer = g.input("integer", DataType::Int64, vec![1.into()])?;
+    let keep = g.input("keep", DataType::Bool, vec![1.into(), 1.into()])?;
+    for (query, operand, reason) in [
+        (&q, &wide, "cannot broadcast"),
+        (&q, &integer, "Boolean or FP32"),
+        (&integer, &keep, "rank-4"),
+    ] {
+        let err = history
+            .broadcast_mask(&mut g.ops(), query, operand)
+            .unwrap_err();
+        assert!(err.to_string().contains(reason), "{err}");
+    }
+    let grid = history.broadcast_mask(&mut g.ops(), &q, &keep)?;
+    let context = history.attention(&mut g.ops(), &q, Some(&grid))?;
+    g.output("context", &context)?;
+    let graph = g.finish()?;
+    assert_eq!(graph.num_nodes(), 6);
+    assert_eq!(
+        graph
+            .nodes()
+            .values()
+            .filter(|node| node.op_type == "KVRead")
+            .count(),
+        1
+    );
+    Ok(())
+}
+
+#[test]
 fn versions_are_values_without_a_management_contract() -> Result<()> {
     let mut g = builder();
     let parent = g.kv_state_input("past")?;
@@ -79,6 +113,75 @@ fn versions_are_values_without_a_management_contract() -> Result<()> {
 }
 
 #[test]
+fn length_only_reader_keeps_the_control_edge_and_plan_on_export() -> Result<()> {
+    use crate::builder::KvAttentionInputs;
+    use nxrt_ir::state::{KvAlignment, KvBinding, recognize_kv};
+    let mut g = builder();
+    let past = g.kv_state_input("past")?;
+    let query = row(&mut g, "q", 2)?;
+    let valid = g.input("length", DataType::Int64, vec![1.into()])?;
+    let narrow = g.input("narrow", DataType::Int32, vec![1.into()])?;
+    let matrix = g.input("matrix", DataType::Int64, vec![1.into(), 1.into()])?;
+    let extra = g.input("extra", DataType::Int64, vec![2.into()])?;
+    let read = |g: &mut GraphBuilder, lengths: &Value| {
+        past.attention(
+            &mut g.ops(),
+            &query,
+            KvAttentionInputs {
+                valid_lengths: Some(lengths),
+                mask: None,
+            },
+        )
+    };
+    for invalid in [&narrow, &matrix, &extra] {
+        let err = read(&mut g, invalid).unwrap_err();
+        assert!(err.to_string().contains("nonpad_kv_seqlen"), "{err}");
+    }
+    let context = read(&mut g, &valid)?;
+    g.output("y", &context)?;
+    let graph = g.finish()?;
+    assert_eq!(graph.num_nodes(), 1);
+    let reader = graph.value(graph.outputs()[0]).producer().unwrap();
+    let [input, q, length, invalid @ ..] = graph.inputs() else {
+        panic!("missing test inputs")
+    };
+    assert_eq!(
+        graph.node(reader).inputs(),
+        &[Some(*q), Some(*input), None, Some(*length)]
+    );
+    let input = *input;
+    let capacity = NonZeroUsize::new(8).unwrap();
+    let inputs = [NativeKvInput { input, capacity }];
+    for &id in invalid {
+        let mut bad = graph.clone();
+        bad.replace_input(reader, 3, Some(id));
+        let err = inspect_kv(&bad, &inputs).unwrap_err();
+        assert!(err.contains("nonpad_kv_seqlen"), "{err}");
+    }
+    let plan = inspect_kv(&graph, &inputs).unwrap();
+    assert!(plan.has_value_guards());
+    assert!(
+        matches!(plan.operations()[1], KvOp::Attention {alignment: KvAlignment::External(id), ..} if id == *length)
+    );
+    let export = lower_kv(graph, &inputs).unwrap();
+    assert_eq!(export.graph.num_nodes(), 1);
+    let reader = export.graph.node(reader);
+    assert_eq!(reader.op_type, "Attention");
+    assert_eq!(
+        &reader.inputs()[3..],
+        &[None, None, None, Some(export.graph.inputs()[3])]
+    );
+    let binding = KvBinding {
+        past: export.ports[&input],
+        present: None,
+        capacity,
+    };
+    let recognized = recognize_kv(&export.graph, &[binding]).unwrap();
+    assert_eq!(recognized.operations(), plan.operations());
+    Ok(())
+}
+
+#[test]
 fn read_only_attention_needs_no_writer_or_feedback() -> Result<()> {
     use nxrt_ir::state::{KvBinding, KvRowRegion, recognize_kv};
     let mut g = builder();
@@ -96,6 +199,16 @@ fn read_only_attention_needs_no_writer_or_feedback() -> Result<()> {
     let capacity = NonZeroUsize::new(2).unwrap();
     let inputs = [NativeKvInput { input, capacity }];
     let native = inspect_kv(&graph, &inputs).unwrap();
+    let mut graph = graph;
+    let reader = graph.value(graph.outputs()[0]).producer().unwrap();
+    graph
+        .node_mut(reader)
+        .attributes_mut()
+        .insert("softmax_precision".into(), Attribute::Int(1));
+    assert_eq!(
+        inspect_kv(&graph, &inputs).unwrap().operations(),
+        native.operations()
+    );
     let export = lower_kv(graph, &inputs).unwrap();
     let feeds = export.ports[&input].map(|id| export.graph.value(id).name.clone().unwrap());
     let k = Tensor::from_f32(&[1, 1, 2, 2], &[1., 2., 3., 4.]).unwrap();
@@ -302,6 +415,8 @@ fn kv_visibility_rejects_unknown_and_malformed_rules() -> Result<()> {
         ("scale", Attribute::Float(0.)),
         ("softcap", Attribute::Float(-1.)),
         ("softcap", Attribute::Float(f32::INFINITY)),
+        ("softmax_precision", Attribute::Int(10)),
+        ("softmax_precision", Attribute::Float(1.)),
         ("unrecognized", Attribute::Int(1)),
     ] {
         let mut bad = graph.clone();

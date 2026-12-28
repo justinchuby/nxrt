@@ -158,9 +158,13 @@ fn compare(
             expected.push(lane.matrix);
         }
     }
-    assert_eq!(out.outputs["y"].shape, [lanes.len(), n, 1]);
-    close(&out.outputs["y"], &expected);
+    assert_eq!(
+        out.outputs["y"].as_tensor().unwrap().shape,
+        [lanes.len(), n, 1]
+    );
+    close(out.outputs["y"].as_tensor().unwrap(), &expected);
     if let Some(trace) = out.outputs.get("trace") {
+        let trace = trace.as_tensor().unwrap();
         assert_eq!(trace.shape, [lanes.len(), n, 1, 1, 1]);
         close(trace, &expected);
     }

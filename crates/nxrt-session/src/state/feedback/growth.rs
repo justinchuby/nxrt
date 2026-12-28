@@ -1,6 +1,8 @@
 //! Transfer an explicitly declared live prefix into a larger Host tensor.
 //! Only the caller knows which rows are live and which padding is disposable.
-use super::{FeedbackSession, Program, Result, StagedFeedback, Tensor, TensorState, rejected};
+use super::{
+    FeedbackSession, Program, Result, StagedFeedback, StateInputs, Tensor, TensorState, rejected,
+};
 use crate::HostTensorAllocator;
 use std::sync::Arc;
 
@@ -20,6 +22,12 @@ pub(super) struct PrefixFill<'a> {
     live_stride: usize,
     source_stride: usize,
     target_stride: usize,
+}
+
+pub(super) enum PrefixSource<'a> {
+    Borrowed(&'a [u8]),
+    /// The original contiguous input occupies the first N bytes of the target.
+    Staged(usize),
 }
 
 impl<'a> HostPrefixCopy<'a> {
@@ -62,7 +70,11 @@ impl<'a> HostPrefixCopy<'a> {
         let source = self.source.try_as_host_bytes()?;
         let seed = self.fill.seed;
         Ok(allocator.fill(seed.dtype, seed.shape.clone(), |target| {
-            self.fill.write(source, seed.try_as_host_bytes()?, target)?;
+            self.fill.write(
+                PrefixSource::Borrowed(source),
+                seed.try_as_host_bytes()?,
+                target,
+            )?;
             Ok(())
         })?)
     }
@@ -145,17 +157,31 @@ impl<'a> PrefixFill<'a> {
     pub(super) fn copied_bytes(&self) -> usize {
         self.outer * self.live_stride
     }
+    /// Smallest contiguous read from byte zero covering every live span.
+    /// Geometry was checked against the full source during planning.
+    pub(super) fn readback_bytes(&self) -> usize {
+        if self.outer == 0 || self.live_stride == 0 {
+            0
+        } else {
+            (self.outer - 1) * self.source_stride + self.live_stride
+        }
+    }
+
     pub(super) fn destination_bytes(&self) -> usize {
         self.outer * self.target_stride
     }
 
     pub(super) fn write(
         &self,
-        source: &[u8],
+        source: PrefixSource<'_>,
         seed: &[u8],
         target: &mut [u8],
     ) -> std::io::Result<()> {
-        if (self.live_stride != 0 && source.len() != self.outer * self.source_stride)
+        let valid = match source {
+            PrefixSource::Borrowed(bytes) => bytes.len() == self.outer * self.source_stride,
+            PrefixSource::Staged(len) => len == self.readback_bytes(),
+        };
+        if !valid
             || seed.len() != self.destination_bytes()
             || target.len() != self.destination_bytes()
         {
@@ -167,13 +193,20 @@ impl<'a> PrefixFill<'a> {
             target.copy_from_slice(seed);
             return Ok(());
         }
-        for ((src, dst), initial) in source
-            .chunks_exact(self.source_stride)
-            .zip(target.chunks_exact_mut(self.target_stride))
-            .zip(seed.chunks_exact(self.target_stride))
-        {
-            dst[..self.live_stride].copy_from_slice(&src[..self.live_stride]);
-            dst[self.live_stride..].copy_from_slice(&initial[self.live_stride..]);
+        // Growth moves every span right or leaves it in place. Work from
+        // the end so neither a move nor its padding destroys a later source.
+        for i in (0..self.outer).rev() {
+            let src = i * self.source_stride;
+            let dst = i * self.target_stride;
+            let live = src..src + self.live_stride;
+            match source {
+                PrefixSource::Borrowed(bytes) => {
+                    target[dst..dst + self.live_stride].copy_from_slice(&bytes[live]);
+                }
+                PrefixSource::Staged(_) => target.copy_within(live, dst),
+            }
+            let padding = dst + self.live_stride..dst + self.target_stride;
+            target[padding.clone()].copy_from_slice(&seed[padding]);
         }
         Ok(())
     }
@@ -296,9 +329,9 @@ impl FeedbackGrowth<'_> {
     /// Run the first destination step with private inputs. Publish its
     /// successor with the same outer ticket as any other coupled work.
     /// No padded intermediate becomes visible, even on a failed first step.
-    pub fn stage(
+    pub fn stage<'a>(
         self,
-        inputs: &[(&str, &Tensor)],
+        inputs: impl Into<StateInputs<'a>>,
         destination_byte_limit: usize,
     ) -> Result<StagedFeedback> {
         let required = self
@@ -319,7 +352,7 @@ impl FeedbackGrowth<'_> {
             .into_iter()
             .map(|change| change.map(|p| p.materialize(&allocator)).transpose())
             .collect::<Result<Vec<_>>>()?;
-        let result = self.session.evaluate_slots(inputs, |i| {
+        let result = self.session.evaluate_slots(inputs.into(), |i| {
             grown[i].as_ref().unwrap_or(&self.base.values[i])
         })?;
         self.session.collect_feedback(result)

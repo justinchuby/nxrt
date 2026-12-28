@@ -1002,6 +1002,15 @@ pub(super) fn attention_with_key_dtype(
     };
     ctx.set_output(0, dtype, y_shape);
 
+    if ctx.node.op_type == nxrt_ir::storage_attention::WITH_LOG_NORMALIZER {
+        ctx.set_output(
+            1,
+            DataType::Float32,
+            vec![batch, q_heads, q_seq, DimExpr::constant(1)],
+        );
+        return Ok(());
+    }
+
     // present_key / present_value (4D), when those outputs exist.
     if ctx.num_outputs() > 1
         && let Some(key_dtype) = key_dtype

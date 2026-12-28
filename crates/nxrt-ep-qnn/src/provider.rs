@@ -1,6 +1,9 @@
 //! Unified [`QnnExecutionProvider`] implementing [`nxrt_ep_api::ExecutionProvider`]
 //! for BOTH `QnnBackendKind::Htp` (Hexagon NPU) and `QnnBackendKind::Gpu` (Adreno GPU).
 
+mod context;
+use context::validate_context_target;
+
 use std::alloc::{Layout, alloc, dealloc};
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
@@ -68,6 +71,27 @@ struct QnnProviderIdentity {
 }
 
 impl QnnProviderIdentity {
+    fn executable_node(
+        self: &Arc<Self>,
+        inputs: Vec<Option<nxrt_ir::ValueId>>,
+        outputs: Vec<nxrt_ir::ValueId>,
+        kernel: QnnCompiledGraphKernel,
+    ) -> Node {
+        let mut node = Node::new(NodeId(0), QNN_FUSED_OP, inputs, outputs);
+        node.set_domain(QNN_FUSED_DOMAIN);
+        node.name = format!("qnn_compiled_{}", kernel.graph_name());
+        node.device = Some(DeviceId::new(DeviceType::Qnn, self.config.device_ordinal));
+        node.attributes.insert(
+            QNN_GRAPH_NAME_ATTR.to_string(),
+            Attribute::String(kernel.graph_name().as_bytes().to_vec()),
+        );
+        node.set_runtime_artifact(Arc::new(QnnGraphArtifact {
+            provider: Arc::clone(self),
+            kernel,
+        }));
+        node
+    }
+
     fn create_context(&self) -> Result<Arc<QnnSharedContext>> {
         QnnSharedContext::new(QnnRuntime::new(self.config.clone())?)
     }
@@ -723,31 +747,27 @@ impl ExecutionProvider for QnnExecutionProvider {
     }
 
     fn save_context(&self) -> nxrt_ep_api::Result<EpContext> {
-        let shared = self.identity.get_or_init_context()?;
-        let data = shared.serialize_binary()?;
-        let api = shared.runtime().api_version();
-        let version = format!(
-            "core:{}.{}.{}/backend:{}.{}.{}",
-            api.coreApiVersion.major,
-            api.coreApiVersion.minor,
-            api.coreApiVersion.patch,
-            api.backendApiVersion.major,
-            api.backendApiVersion.minor,
-            api.backendApiVersion.patch,
-        );
-        let fingerprint = format!(
-            "{}:{}:{}",
-            self.identity.config.backend,
-            shared.runtime().library().backend_id(),
-            shared.runtime().build_id().unwrap_or("unknown"),
-        );
-        Ok(EpContext::new(
-            self.name(),
-            version,
-            data,
-            Vec::new(),
-            fingerprint,
-        ))
+        self.serialize_context(self.identity.get_or_init_context()?.as_ref())
+    }
+
+    fn save_partition_context(
+        &self,
+        graph: &Graph,
+        nodes: &[NodeId],
+        partition_name: &str,
+    ) -> nxrt_ep_api::Result<EpContext> {
+        let invalid = || {
+            EpError::KernelFailed(format!(
+                "QNN export requires one compiled node owned by this provider for partition {partition_name:?}; select the matching node and qnn_graph_name from the executable graph"
+            ))
+        };
+        let [id] = nodes else { return Err(invalid()) };
+        let node = graph.try_node(*id).ok_or_else(invalid)?;
+        let artifact = self.own_artifact(node)?.ok_or_else(invalid)?;
+        if artifact.kernel.graph_name() != partition_name {
+            return Err(invalid());
+        }
+        self.serialize_context(artifact.kernel.shared_context())
     }
 
     fn load_context(&self, ctx: &EpContext) -> nxrt_ep_api::Result<()> {
@@ -765,13 +785,23 @@ impl ExecutionProvider for QnnExecutionProvider {
             }
             .into());
         };
-        let runtime = if let Some(existing) = base {
+        let runtime = if let Some(existing) = restored.as_ref().or(base.as_ref()) {
             Arc::clone(existing.runtime())
         } else {
             QnnRuntime::new(self.identity.config.clone())?
         };
+        validate_context_target(&runtime, ctx)?;
         *restored = Some(QnnSharedContext::from_binary(runtime, &ctx.data)?);
         Ok(())
+    }
+
+    fn bind_context(
+        &self,
+        graph: &Graph,
+        ctx: &EpContext,
+        session: Option<&SharedWeightSessionGuard>,
+    ) -> nxrt_ep_api::Result<Vec<Node>> {
+        self.bind_binary(graph, ctx, session).map_err(Into::into)
     }
 
     fn hardware_profile(&self) -> Option<EpHardwareProfile> {
@@ -955,36 +985,22 @@ impl OptimizationPass for QnnCompilePass {
 
         let mut groups = Vec::with_capacity(partitions.len());
         let prefix = self.identity.config.graph_name_prefix.as_deref();
-        let ordinal = self.identity.config.device_ordinal;
-
-        for (idx, partition) in partitions.iter().enumerate() {
+        for partition in &partitions {
             let graph_name = shared.allocate_graph_name(prefix);
             let kernel = compile_partition(
                 &shared,
                 graph,
                 ctx.initializer_resolver(),
                 partition,
-                graph_name.clone(),
+                graph_name,
             )
             .map_err(|err| OptimizerError::Fusion(err.to_string()))?;
 
-            let mut fused = Node::new(
-                NodeId(0),
-                QNN_FUSED_OP,
+            let fused = self.identity.executable_node(
                 partition.input_values.iter().copied().map(Some).collect(),
                 partition.output_values.clone(),
-            );
-            fused.set_domain(QNN_FUSED_DOMAIN);
-            fused.name = format!("qnn_compiled_{graph_name}_{idx}");
-            fused.device = Some(DeviceId::new(DeviceType::Qnn, ordinal));
-            fused.attributes.insert(
-                QNN_GRAPH_NAME_ATTR.to_string(),
-                Attribute::String(graph_name.into_bytes()),
-            );
-            fused.set_runtime_artifact(Arc::new(QnnGraphArtifact {
-                provider: Arc::clone(&self.identity),
                 kernel,
-            }));
+            );
             groups.push((partition.node_ids.clone(), fused));
         }
 

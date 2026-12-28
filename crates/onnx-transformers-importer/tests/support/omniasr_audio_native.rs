@@ -132,6 +132,56 @@ fn omniasr_preserves_original_weights_and_subsamples_padding_before_position_con
             .flat_map(i32::to_le_bytes)
             .collect::<Vec<_>>()
     );
+    let standalone = tempfile::tempdir().unwrap();
+    let mut audio_cfg = cfg["audio_config"].clone();
+    audio_cfg["architectures"] = json!(["OmniASRAudioModel"]);
+    audio_cfg["dtype"] = json!("float32");
+    let bare_tensors = tensors[..audio_roles]
+        .iter()
+        .map(|tensor| SourceTensor {
+            name: tensor
+                .name
+                .strip_prefix("model.audio_tower.")
+                .unwrap()
+                .into(),
+            shape: tensor.shape.clone(),
+            dtype: tensor.dtype,
+            bytes: tensor.bytes.clone(),
+        })
+        .collect::<Vec<_>>();
+    write_checkpoint(standalone.path(), &audio_cfg, &bare_tensors, true);
+    let bare = import_omniasr_audio_checkpoint(
+        standalone.path(),
+        Arc::new(Admission::default()),
+        ImportOptions::default(),
+        true,
+    )
+    .unwrap_or_else(|e| panic!("{e:#}"));
+    assert_eq!(bare.minimum_samples, 2);
+    for tensor in &bare_tensors {
+        let weight = bare.weights.named_initializer(&tensor.name).unwrap();
+        assert_eq!(bare.weights.bytes(weight.weight()).unwrap(), tensor.bytes);
+    }
+    let bare_output = session(bare.graph, bare.weights, "none")
+        .run(&[("input_values", &x), ("padding_mask", &keep)])
+        .unwrap();
+    for (actual, expected) in bare_output.iter().zip(&y) {
+        assert_eq!(actual.shape, expected.shape);
+        assert_eq!(actual.as_bytes(), expected.as_bytes());
+    }
+    let Err(error) = import_omniasr_ctc_checkpoint(
+        standalone.path(),
+        Arc::new(Admission::default()),
+        ImportOptions::default(),
+        true,
+    ) else {
+        panic!("CTC import accepted the standalone audio tower");
+    };
+    assert!(
+        error
+            .to_string()
+            .contains("supply the checkpoint with the CTC head")
+    );
     let model = import(false);
     let mut unmasked = session(model.graph, model.weights, "none");
     let x = Tensor::from_f32(&[1, 1, 3], &[1., -2., 3.]).unwrap();

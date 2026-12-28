@@ -8,6 +8,30 @@ uses the nxrt version, expands upstream workspace dependencies and omits
 upstream examples and doctests. Omit the unused private event_sequence
 and w8a8 modules and their imports. Run rustfmt on the retained sources. This package uses private Apple APIs.
 
+Pass the compilation descriptor through to the model loader. NXRT adds
+`require_cached_model` for strict, local reuse of a warmed program.
+Only the normal compile path may stage and clean up source files or purge
+a stale entry. Preserve the explicit cache miss and load errors on refresh.
+
+Keep the minimum surface request in `TensorSpec::requested_surface_bytes`.
+Use `surface_page_bytes` for page-rounded admission and verify the returned allocation.
+The allocator and NXRT's feedback admission use the same size rule.
+
+Keep the mapped request for caller-supplied results in an executable's
+asynchronous submission through completion. A caller draining it after
+cache eviction or executable destruction can then release surface grants
+without racing deferred request cleanup.
+
+Keep `Executable::with_private_requests` for externally bound state. Share
+the loaded program and procedure, reject graph-owned variables and give
+each execution instance an empty request cache. Normal clones intentionally
+share the cache.
+
+Preserve `TensorData::read_bytes_into` for direct readback into uninitialized
+Host storage. Both copy directions use the contiguous suffix of a validated
+layout and skip padding. Keep the independent address and lease tests in
+`tensor_data/transfer_tests.rs` when refreshing the bindings.
+
 To refresh, copy the upstream crates/ane/src directory, README.md and LICENSE
 from a reviewed revision, reapply the library root changes, reconcile
 the upstream Cargo manifests, and test nxrt-ep-ane on Apple Silicon.

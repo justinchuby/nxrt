@@ -56,23 +56,8 @@ pub fn build(
         &[(&present).into(), (&mask).into(), Input::F32(absent_logit)],
         &[],
     )?;
-    let high = op.onnx(
-        "Resize",
-        &[
-            (&mask).into(),
-            Input::Missing,
-            Input::Missing,
-            Input::Ints(&[side; 2]),
-        ],
-        &[
-            ("axes", Attribute::Ints(vec![2, 3])),
-            ("mode", Attribute::String(b"linear".to_vec())),
-            (
-                "coordinate_transformation_mode",
-                Attribute::String(b"half_pixel".to_vec()),
-            ),
-        ],
-    )?;
+    let high =
+        super::spatial_mask_projection::resize_logits(&mut op, &mask, Input::Ints(&[side; 2]))?;
     graph.output("selected_mask_logits", &mask)?;
     graph.output("high_res_mask_logits", &high)?;
     graph.output("object_pointer", &pointer)?;

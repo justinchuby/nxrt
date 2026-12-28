@@ -186,11 +186,26 @@ fn mixed_successors_cross_sessions_and_publish_together() -> anyhow::Result<()> 
         assert_eq!(raw.has_tensor_projection(), !paged);
         let empty = raw.empty("history")?;
         let seed = raw.initial_fields("prior", initial()?)?;
-        let a = row([1., 2.])?;
-        let out = raw.invoke(
-            &[("kv_tensor_0", &a)],
-            &[("history", &empty), ("prior", &seed)],
-        )?;
+        let mut bytes = [0_u8; 16];
+        let offset = bytes.as_ptr().align_offset(align_of::<f32>());
+        let shape = SHAPE;
+        let mut invoke = |source: &[u8]| -> anyhow::Result<_> {
+            let view = nxrt_session::HostTensorRef::new(DataType::Float32, &shape, source)?;
+            Ok(raw.invoke(
+                StateInputs::ScopedHost(&[("kv_tensor_0", view)]),
+                &[("history", &empty), ("prior", &seed)],
+            )?)
+        };
+        if paged && align_of::<f32>() > 1 {
+            let err = invoke(&bytes[offset + 1..]).err().unwrap();
+            assert!(format!("{err:#}").contains("unaligned"), "{err:#}");
+            assert_eq!(store.live_page_counts()?, (0, 0));
+        }
+        bytes[offset..offset + 8].copy_from_slice(row([1., 2.])?.try_as_host_bytes()?);
+        let out = invoke(&bytes[offset..])?;
+        // The same public feed becomes both a KV row and a retained field.
+        // Recycle the padded frame before observing either state.
+        bytes.fill(0);
         drop(raw);
         let history = out.state("extended")?;
         let carry = out.state("next")?;
@@ -205,7 +220,7 @@ fn mixed_successors_cross_sessions_and_publish_together() -> anyhow::Result<()> 
         let reserve = || head.reserve(base.version());
         let x = row([3., 4.])?;
         let feeds = [("kv_tensor_0", &x)];
-        assert!(bound.stage_kv_chunk(reserve()?, &feeds).is_err());
+        assert!(bound.stage_append_chunk(reserve()?, &feeds).is_err());
         let ticket = reserve()?;
         let cancel = ticket.cancellation();
         let pending = bound.stage(ticket, &feeds)?;
@@ -214,7 +229,10 @@ fn mixed_successors_cross_sessions_and_publish_together() -> anyhow::Result<()> 
         assert_eq!(head.version()?, *base.version());
         let committed = bound.run(reserve()?, &feeds)?;
         close(
-            &committed.outputs["state_field_0"].to_vec_f32(),
+            &committed.outputs["state_field_0"]
+                .as_tensor()
+                .unwrap()
+                .to_vec_f32(),
             second([3., 4.]),
         );
         if paged {
@@ -272,7 +290,7 @@ fn direct_append_cannot_cut_across_a_fixed_replacement() -> anyhow::Result<()> {
     let x = row([1., 2.])?;
     let feeds = [("kv_tensor_0", &x)];
     let error = bound
-        .stage_kv_chunk(head.reserve(&base)?, &feeds)
+        .stage_append_chunk(head.reserve(&base)?, &feeds)
         .err()
         .unwrap();
     assert!(error.to_string().contains("full bundle"), "{error}");
@@ -351,7 +369,7 @@ fn replay_archive(
     opts.capacity = 2.try_into()?;
     let counts = Arc::new(StoreCounts::default());
     if let Some(order) = providers {
-        opts.providers = order;
+        opts.resources = order.into();
         let owner = KvOwner::with_store(opts.capacity, counts.observe(pool(12)?));
         opts.owners.insert("history".into(), owner.into());
     }
@@ -359,8 +377,9 @@ fn replay_archive(
     let seed = program.initial_fields("carry", initial()?)?;
     let mut state = program.start(&[("carry", seed)])?;
     program.run_tensors(&mut state, feeds([1., 2.])?)?;
-    let mut fork = program.fork(&state)?;
-    for (s, x) in [(&mut state, [3., 4.]), (&mut fork, [-4., 6.])] {
+    let mut first = program.fork_for_promotion(&state)?;
+    let mut second_choice = program.fork_for_promotion(&state)?;
+    for (s, x) in [(&mut first, [3., 4.]), (&mut second_choice, [-4., 6.])] {
         let output = program.run_tensors(s, feeds(x)?)?;
         close(&output["result"].to_vec_f32()?, second(x));
         assert!(program.run_tensors(s, feeds([10., 11.])?).is_err());
@@ -370,8 +389,20 @@ fn replay_archive(
         assert_eq!(k.to_vec_f32(), [0., 0., 1., 2.]);
         assert_eq!(v.to_vec_f32(), [1., 2., x[0], x[1]]);
     }
-    // Three invocations, two explicit exports and no retries on overflow.
+    program.promote(&mut state, &second_choice)?;
+    assert!(program.promote(&mut state, &first).is_err());
+    drop((first, second_choice));
+    // Three invocations, two explicit exports, no retries or extra KV I/O at selection.
     assert_eq!(counts.calls(), expected);
+    assert_eq!(state.turn(), 2);
+    close(
+        &state.export_fields("carry")?[0].1.to_vec_f32(),
+        second([-4., 6.]),
+    );
+    assert_eq!(
+        state.export_kv("history")?[1].to_vec_f32(),
+        [1., 2., -4., 6.]
+    );
     Ok(())
 }
 
@@ -791,7 +822,7 @@ fn one_feed_reaches_both_the_tensor_producer_and_paged_kernel() -> anyhow::Resul
     )?;
     for x in [[-0.5, 1.], [3.5, 7.]] {
         let out = s.invoke(
-            &[("x", &row(x)?)],
+            StateInputs::ScopedHost(&[("x", row(x)?.borrow_host()?)]),
             &[("prior", &carry), ("history", &cache)],
         )?;
         cache = out.state("extended")?.clone();
@@ -811,7 +842,7 @@ fn one_feed_reaches_both_the_tensor_producer_and_paged_kernel() -> anyhow::Resul
 
 #[test]
 fn moved_package_keeps_growing_positions_with_their_pages() -> anyhow::Result<()> {
-    for mode in ["empty", "required"] {
+    for mode in ["empty", "required", "zero"] {
         run_position_package(mode)?;
     }
     Ok(())
@@ -848,17 +879,21 @@ fn run_position_package(mode: &str) -> anyhow::Result<()> {
         "history".into(),
         KvOwner::with_store(opts.capacity, counts.observe(pool(8)?)).into(),
     );
+    if mode == "zero" {
+        refuses(&path, None, opts, "fixed-shape TensorBundle");
+        return Ok(());
+    }
     let mut program = ManagedWorkflow::open_package(&path, None, opts)?;
     let seed = program.initial_fields(
         "carry",
         vec![("rows", Tensor::zeros(DataType::Int32, vec![1, 0])?)],
-    )?;
+    );
     let mut head = if mode == "empty" {
-        assert!(program.start(&[("carry", seed)]).is_err());
+        assert!(seed.is_err());
         program.start(&[])?
     } else {
         assert!(program.start(&[]).is_err());
-        program.start(&[("carry", seed)])?
+        program.start(&[("carry", seed?)])?
     };
     let request = |position: i32, v: f32| -> anyhow::Result<_> {
         let mut args = feeds([0., 0.])?;

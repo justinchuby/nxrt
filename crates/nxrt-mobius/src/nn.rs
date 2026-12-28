@@ -35,6 +35,39 @@ pub(crate) fn zeros(op: &mut OpBuilder<'_>, shape: Input<'_>, dtype: DataType) -
     )
 }
 
+pub(crate) fn scatter_add(
+    op: &mut OpBuilder<'_>,
+    base: &Value,
+    indices: &Value,
+    updates: &Value,
+) -> Result<Value> {
+    op.onnx(
+        "ScatterND",
+        &[base.into(), indices.into(), updates.into()],
+        &[("reduction", Attribute::String(b"add".to_vec()))],
+    )
+}
+
+/// Convert per-sample [batch, groups, selections] row IDs to offsets in
+/// a flat [batch * rows, ...] activation without expanding over channels.
+pub(crate) fn batch_row_indices(
+    op: &mut OpBuilder<'_>,
+    ids: &Value,
+    batch: i64,
+    rows: i64,
+) -> Result<Value> {
+    let end = batch
+        .checked_mul(rows)
+        .ok_or_else(|| invalid("row index overflow"))?;
+    let offsets = op.onnx(
+        "Range",
+        &[Input::I64(0), Input::I64(end), Input::I64(rows)],
+        &[],
+    )?;
+    let offsets = op.reshape_to(&offsets, &[batch, 1, 1])?;
+    op.add(ids, &offsets)
+}
+
 /// Read an original parameter using an explicit computation precision policy.
 /// This constructs graph operations; the canonical loader retains the payload.
 pub fn read_parameter(
@@ -429,7 +462,8 @@ impl RmsNorm {
         })
     }
 
-    pub(crate) fn with_scale_offset(mut self, offset: f32) -> Result<Self> {
+    /// Add a constant to the checkpoint scale in the graph, preserving source storage.
+    pub fn with_scale_offset(mut self, offset: f32) -> Result<Self> {
         if !offset.is_finite() {
             return Err(invalid(
                 "RMS scale offset must be finite; restore the source normalization rule",
@@ -710,6 +744,10 @@ pub struct Mlp {
     activation: Activation,
 }
 impl Mlp {
+    pub(crate) fn input_width(&self) -> usize {
+        self.up.input_width()
+    }
+
     pub fn new(up: Linear, down: Linear, activation: Activation) -> Result<Self> {
         if up.output_width() != down.input_width() {
             return Err(invalid(
@@ -857,7 +895,7 @@ pub use routed::{
 pub use routed::{
     ExpertActivation, ExpertGroupRouting, ExpertGroupScoring, ExpertWeightPlacement, RouterScore,
 };
-pub(crate) use split_routed::{SplitExpert, SplitRoutedMlp};
+pub use split_routed::{SplitExpert, SplitRoutedMlp};
 
 mod mamba;
 pub(crate) use mamba::{MambaMixer, RawMambaFeedback};
@@ -939,6 +977,7 @@ pub use indexed_sparse_attention::{
 mod attention_window;
 pub use attention_window::{
     ChunkedAttentionMask, PrefixWindowInputs, PrefixWindowMask, SlidingWindowMask, WindowInputs,
+    prefix_lm_mask,
 };
 
 mod projection;
@@ -992,3 +1031,5 @@ fn flattened_lookup_uses_logical_rank_and_retains_storage() -> Result<()> {
     assert_eq!(table.dims(), [6, 4]);
     Ok(())
 }
+mod choice;
+pub use choice::ExpertChoice;

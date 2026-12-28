@@ -58,6 +58,43 @@ Use [versioned Append](../../NATIVE_SESSION_STATE.md#returning-to-a-session-afte
 only after proving the token boundary. A changed template or an ambiguous
 token merge requires the complete prompt in versioned Full mode.
 
+## Waiting while another conversation uses the decoder
+
+The [Native CPU trace](../../../crates/nxrt-engine/src/engine/runtime/tests/native_delta.rs)
+starts A with one 1 followed by 32,767 zeros. Its pending sample is 0.
+The caller models a 60-second wait with one B request per logical second
+on the same decoder. Each B request appends a 1 and a parity bit. The test
+checks all K rows, causal V sums and samples after every request.
+
+|A during the wait|After B's first request|Rows reused on return|Rows evaluated on return|
+|---|---|---:|---:|
+|Retain in memory|Keep A's exact Host boundary|32,768|2|
+|Offload to file|Write dormant A to a temporary file and close A|32,768|2|
+
+Both paths evaluate the pending 0 and the new 1. The resulting greedy
+sample changes to 1. B then resumes from its own pre-switch stamp. The
+file path also checks that A's closed stamp is rejected. The macOS arm64
+fixture wrote 328,074 bytes and closing A released 394,839 bytes of Host
+governor charges. The test requires release of at least the two FP32
+payloads, 262,144 bytes. The exact ledger delta includes history and
+other owned state and can vary across builds.
+
+The clock is synthetic. This test covers single-lane reuse, state export
+and exact resumption. It does not measure wall-clock latency, process RSS,
+scratch retention, durable file publication or idle power. The writer
+holds the engine for the duration of the call.
+
+```sh
+bazelisk test //:nxrt-engine-test --test_env=NXRT_ORT_LIB=/nonexistent/nxrt-no-ort \
+  --test_arg=dormant_export --test_arg=--nocapture --test_output=all
+```
+
+This selects three tests. The [failure cases](../../../crates/nxrt-engine/src/native_decode/state_file_tests.rs)
+cover an absent boundary, token limits and a partial header write. A
+[separate proposer test](../../../crates/nxrt-engine/src/engine/native_proposer_state/tests.rs)
+uses different MTP random states for A and B and verifies continuation on
+a freshly loaded engine.
+
 ## Editing the middle of a 32K prompt
 
 The same command runs a second graph. Each K row holds the token ID and
@@ -83,3 +120,46 @@ Once that retry commits, a repeat at the old version fails before admission.
 The edit still supplies 32,768 IDs. Evaluated rows exclude the graph's
 read of past K and construction of dense present tensors. No claim about
 elapsed time or transfer savings follows from these row counts.
+
+## Extending a saved recurrent prefix
+
+A caller can set `semantic_prefix_len` to request a checkpoint before the
+last prompt row. When the current cursor cannot serve an edit, Native looks
+for the longest compatible complete checkpoint up to that boundary. It
+validates the key length, model and conditioning identities, physical owner
+and snapshot before restoring. A checkpoint past the requested boundary
+cannot be truncated. The normal policy, cold-start and hidden-state guards
+still apply. The Host reservation includes the full key even if its token
+spans are currently shared in the index.
+
+For a seven-row prompt, the [Native CPU regression](../../../crates/nxrt-engine/src/engine/runtime/tests/native_delta.rs)
+first saves three rows. It cancels a capture at five rows before commit and
+then retries. Only the original three rows may be reused.
+
+```text
+row                1 2 3 | 4 5 | 6 7
+saved checkpoint   A B C |
+edited prompt      A B C | X E | F G
+work               reuse | gap | remaining prompt
+progress               3     5     7
+```
+
+The retry reports three cached and four evaluated rows. A later edit can
+extend the five-row checkpoint to six or request an earlier boundary at
+four. The test checks each progress update and compares tokens with fresh
+whole-prompt execution. Packed state must match exactly. The small fixture's
+FP32 state allows an absolute difference of `f32::EPSILON` across different
+forward shapes. With identical forward shapes, all Host state bytes must
+match a fresh segmented run.
+
+The [index test](../../../crates/nxrt-kv/src/prefix_cache.rs) uses 32,768
+IDs and 100 divergent edits on a 512 KiB thread stack. It checks that a
+single unbranched key occupies one edge, evicted branches release their
+labels, and arena slots are reused. The separate dense case drops 2,048
+nested checkpoints. These checks cover structure and ownership. They do
+not measure RSS or latency.
+
+```sh
+bazelisk test //:nxrt-kv-test //:nxrt-engine-test \
+  --test_env=NXRT_ORT_LIB=/nonexistent/nxrt-no-ort --test_arg=radix
+```

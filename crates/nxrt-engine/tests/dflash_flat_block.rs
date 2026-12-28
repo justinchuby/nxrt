@@ -8,8 +8,12 @@
 #[path = "support/canonical_token_policy_oracle.rs"]
 mod canonical_token_policy_oracle;
 
+#[path = "support/package.rs"]
+mod test_package;
+use test_package::TestPackage;
+
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -646,7 +650,7 @@ speculative:
     )
 }
 
-fn package(version: &str, probabilities: bool, candidates: &[i64]) -> anyhow::Result<PathBuf> {
+fn package(version: &str, probabilities: bool, candidates: &[i64]) -> anyhow::Result<TestPackage> {
     package_with_target(version, probabilities, candidates, TARGET)
 }
 
@@ -655,7 +659,7 @@ fn package_with_target(
     probabilities: bool,
     candidates: &[i64],
     target: &str,
-) -> anyhow::Result<PathBuf> {
+) -> anyhow::Result<TestPackage> {
     package_with_target_scales(
         version,
         probabilities,
@@ -665,14 +669,8 @@ fn package_with_target(
     )
 }
 
-fn fixture_root() -> anyhow::Result<PathBuf> {
-    let root =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-fixtures/dflash-flat-block");
-    fs::create_dir_all(&root)?;
-    Ok(tempfile::Builder::new()
-        .prefix("case-")
-        .tempdir_in(root)?
-        .keep())
+fn fixture_root() -> anyhow::Result<TestPackage> {
+    Ok(TestPackage::new("dflash-flat-block")?)
 }
 
 fn render_target(target: &str, tap_scales: &[f32; 5]) -> String {
@@ -739,7 +737,7 @@ fn package_with_target_scales(
     candidates: &[i64],
     target: &str,
     tap_scales: &[f32; 5],
-) -> anyhow::Result<PathBuf> {
+) -> anyhow::Result<TestPackage> {
     let lm_head = if target.contains("dflash_contextual_target") {
         [1.0, 0.0, -1.0, 0.0, 0.0, 1.0, 0.0, -1.0]
     } else {
@@ -765,7 +763,7 @@ fn package_with_target_scales_and_weights(
     tap_scales: &[f32; 5],
     token_embedding: &[f32; 8],
     lm_head: &[f32; 8],
-) -> anyhow::Result<PathBuf> {
+) -> anyhow::Result<TestPackage> {
     assert_eq!(candidates.len(), 8);
     let root = fixture_root()?;
     fs::write(
@@ -834,7 +832,7 @@ fn install_tool_protocol_tokenizer(root: &Path, token: u64, text: &str) -> anyho
     Ok(())
 }
 
-fn alternate_geometry_package() -> anyhow::Result<PathBuf> {
+fn alternate_geometry_package() -> anyhow::Result<TestPackage> {
     let root = fixture_root()?;
     fs::write(
         root.join("inference_metadata.yaml"),
@@ -2225,7 +2223,7 @@ fn indentation_stops_preserve_real_specialized_prefix_state() -> anyhow::Result<
 
 // Keep this processor fixture's actual greedy proposals and exported q in
 // agreement across anchors; the broader conditioning fixtures remain unchanged.
-fn hosted_policy_dflash_package() -> anyhow::Result<PathBuf> {
+fn hosted_policy_dflash_package() -> anyhow::Result<TestPackage> {
     use anyhow::Context as _;
     // An offset-one proposal remains genuinely conditioned on every required
     // DFlash semantic input, while differing from the repeated target token.

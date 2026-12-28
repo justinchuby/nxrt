@@ -6,11 +6,11 @@ mod workflow;
 use anyhow::{Context, Result, ensure};
 use nxrt_metadata::{BranchAccess, SlotInitializer, WorkflowView};
 use nxrt_session::{
-    Tensor,
+    HostTensorAllocator, SessionOutput, Tensor,
     state::{
-        BoundInvocation, InvocationSession, InvocationType, PendingKvChunk, SharedStateInput,
-        SlotBinding, SlotTrajectory, StateHandle, StateSlots, StateValue, StateVersion, VersionPin,
-        WriteCancellation,
+        BoundInvocation, ForkPoint, InvocationSession, InvocationType, PendingAppendChunk,
+        SharedStateInput, SlotBinding, SlotTrajectory, StateHandle, StateInputs, StateSlots,
+        StateValue, StateVersion, VersionPin, WriteCancellation,
     },
 };
 use std::{
@@ -18,10 +18,10 @@ use std::{
     num::NonZeroUsize,
     sync::Arc,
 };
-pub(crate) use workflow::ManagedBackend;
+pub(crate) use workflow::{ManagedBackend, ManagedFork};
 pub use workflow::{
-    ManagedLoadOptions, ManagedWorkflow, ManagedWorkflowState, PreparedWorkflowPackage,
-    ProvisionalTensor, WorkflowAttempt, WorkflowHandoff,
+    ManagedEntrypoint, ManagedLoadOptions, ManagedWorkflow, ManagedWorkflowState,
+    PreparedWorkflowPackage, ProvisionalTensor, WorkflowAttempt, WorkflowHandoff,
 };
 
 struct BundlePolicy {
@@ -98,6 +98,24 @@ impl ManagedState {
         Ok(self.head.reserve(expected)?.restore(&snapshot.pin)?)
     }
 
+    /// Publish one complete child snapshot if this parent still matches
+    /// its fork point. No component can select a different boundary.
+    pub fn promote(
+        &self,
+        point: &ForkPoint,
+        selected: &ManagedSnapshot,
+    ) -> Result<ManagedSnapshot> {
+        self.policy.require_branch()?;
+        let pin = self
+            .head
+            .reserve(point.parent())?
+            .promote(point, &selected.pin)?;
+        Ok(ManagedSnapshot {
+            policy: self.policy.clone(),
+            pin,
+        })
+    }
+
     pub fn fork(&self) -> Result<Self> {
         self.snapshot()?.fork()
     }
@@ -115,6 +133,19 @@ impl ManagedSnapshot {
         self.pin.version()
     }
 
+    /// Keep the direct parent identity for a later [ManagedState::promote].
+    pub fn fork_for_promotion(&self) -> Result<(ManagedState, ForkPoint)> {
+        self.policy.require_branch()?;
+        let (head, point) = self.pin.fork_for_promotion();
+        Ok((
+            ManagedState {
+                policy: self.policy.clone(),
+                head,
+            },
+            point,
+        ))
+    }
+
     pub fn fork(&self) -> Result<ManagedState> {
         self.policy.require_branch()?;
         Ok(ManagedState {
@@ -124,24 +155,24 @@ impl ManagedSnapshot {
     }
 }
 
-/// One provisional KV chunk. Its outputs belong to the full invocation.
+/// One provisional chunk of synchronized appends. Its outputs belong to the full invocation.
 /// Publishing an interior cut returns only a pin on the selected state.
-#[must_use = "publish a nonempty KV prefix or drop to reject the entire chunk"]
-pub struct ManagedKvChunk {
+#[must_use = "publish a nonempty row prefix or drop to reject the entire chunk"]
+pub struct ManagedAppendChunk {
     policy: Arc<BundlePolicy>,
-    staged: PendingKvChunk,
+    staged: PendingAppendChunk,
 }
 
-impl ManagedKvChunk {
+impl ManagedAppendChunk {
     pub fn rows(&self) -> NonZeroUsize {
         self.staged.rows()
     }
 
-    pub fn cancellation(&self) -> WriteCancellation<StateSlots> {
+    pub fn cancellation(&self) -> WriteCancellation {
         self.staged.cancellation()
     }
 
-    pub fn inspect(&self) -> Result<&HashMap<String, Tensor>> {
+    pub fn inspect(&self) -> Result<&HashMap<String, SessionOutput>> {
         Ok(self.staged.inspect()?)
     }
 
@@ -184,18 +215,21 @@ impl ManagedTrajectory {
         Ok(self.staged.recovery(step, slot)?)
     }
 
-    pub fn cancellation(&self) -> WriteCancellation<StateSlots> {
+    pub fn cancellation(&self) -> WriteCancellation {
         self.staged.cancellation()
     }
 
     /// Borrow provisional decision inputs. Do not stream these to consumers.
-    pub fn inspect(&self, step: NonZeroUsize) -> Result<&HashMap<String, Tensor>> {
+    pub fn inspect(&self, step: NonZeroUsize) -> Result<&HashMap<String, SessionOutput>> {
         Ok(self.staged.inspect(step)?)
     }
 
     /// The returned pin identifies exactly the outcome that was published,
     /// even if another writer advances the same head immediately afterwards.
-    pub fn publish(self, step: NonZeroUsize) -> Result<(ManagedSnapshot, HashMap<String, Tensor>)> {
+    pub fn publish(
+        self,
+        step: NonZeroUsize,
+    ) -> Result<(ManagedSnapshot, HashMap<String, SessionOutput>)> {
         let result = self.staged.publish(step)?;
         Ok((
             ManagedSnapshot {
@@ -274,10 +308,17 @@ impl ManagedComponents {
                     });
                 }
                 let shared = shared.context("missing slot binding")?;
-                ensure!(
-                    slot.initializer == SlotInitializer::Required || !shared.requires_bundle_seed(),
-                    "slot {id:?} requires an explicit TensorBundle seed, set initializer to required"
-                );
+                match slot.initializer {
+                    SlotInitializer::Zero => ensure!(
+                        shared.bundle_spec().is_some_and(|b| b.has_static_shapes()),
+                        "slot {id:?} needs a fixed-shape TensorBundle for zero initialization, use required for an explicit value"
+                    ),
+                    SlotInitializer::Empty => ensure!(
+                        shared.bundle_spec().is_none() || shared.supports_empty_bundle(),
+                        "slot {id:?} cannot start empty, use initializer required or zero for fixed shapes"
+                    ),
+                    SlotInitializer::Required => {}
+                }
                 slots.insert(id.clone(), (slot.initializer, shared));
             }
         }
@@ -321,11 +362,17 @@ impl ManagedComponents {
     pub fn start(&self, initial: &[(&str, StateValue)]) -> Result<ManagedState> {
         Ok(ManagedState {
             policy: self.policy.clone(),
-            head: StateHandle::new(self.initial_slots(initial)?),
+            head: StateHandle::new(
+                self.initial_slots(initial, &HostTensorAllocator::standalone())?,
+            ),
         })
     }
 
-    fn initial_slots(&self, initial: &[(&str, StateValue)]) -> Result<StateSlots> {
+    fn initial_slots(
+        &self,
+        initial: &[(&str, StateValue)],
+        allocator: &HostTensorAllocator,
+    ) -> Result<StateSlots> {
         let mut supplied = BTreeMap::new();
         for (id, value) in initial {
             ensure!(
@@ -343,6 +390,9 @@ impl ManagedComponents {
                 SlotInitializer::Empty => input
                     .empty()
                     .with_context(|| format!("initializing slot {id}"))?,
+                SlotInitializer::Zero => input
+                    .zeroed_fields(allocator)
+                    .with_context(|| format!("zeroing slot {id}"))?,
                 SlotInitializer::Required => {
                     let value = supplied
                         .get(id.as_str())
@@ -360,19 +410,19 @@ impl ManagedComponents {
     }
 
     /// Select a synchronized row prefix inside one invocation. The caller
-    /// determines row correspondence across all selected KV appends.
-    pub fn stage_kv_chunk(
+    /// determines row correspondence across all selected appends.
+    pub fn stage_append_chunk<'a>(
         &mut self,
         component: &str,
         state: &ManagedState,
         expected: &StateVersion,
-        tensors: &[(&str, &Tensor)],
-    ) -> Result<ManagedKvChunk> {
+        tensors: impl Into<StateInputs<'a>>,
+    ) -> Result<ManagedAppendChunk> {
         let invocation = self.invocation(component, &state.policy)?;
         let staged = invocation
-            .stage_kv_chunk(state.head.reserve(expected)?, tensors)
-            .with_context(|| format!("staging KV chunk for component {component}"))?;
-        Ok(ManagedKvChunk {
+            .stage_append_chunk(state.head.reserve(expected)?, tensors)
+            .with_context(|| format!("staging append chunk for component {component}"))?;
+        Ok(ManagedAppendChunk {
             policy: state.policy.clone(),
             staged,
         })
@@ -380,13 +430,13 @@ impl ManagedComponents {
 
     /// Begin an optional bounded trajectory. Dropping it selects the
     /// unchanged base without creating a new epoch.
-    pub fn stage(
+    pub fn stage<'a>(
         &mut self,
         component: &str,
         state: &ManagedState,
         expected: &StateVersion,
         limit: NonZeroUsize,
-        tensors: &[(&str, &Tensor)],
+        tensors: impl Into<StateInputs<'a>>,
     ) -> Result<ManagedTrajectory> {
         let invocation = self.invocation(component, &state.policy)?;
         let ticket = state.head.reserve(expected)?;
@@ -402,11 +452,11 @@ impl ManagedComponents {
 
     /// Run another writer against the previous private outcome. On any error
     /// the entire attempt retires and the committed head remains unchanged.
-    pub fn advance(
+    pub fn advance<'a>(
         &mut self,
         component: &str,
         trajectory: ManagedTrajectory,
-        tensors: &[(&str, &Tensor)],
+        tensors: impl Into<StateInputs<'a>>,
     ) -> Result<ManagedTrajectory> {
         let invocation = self.invocation(component, &trajectory.policy)?;
         let staged = trajectory
@@ -435,12 +485,12 @@ impl ManagedComponents {
 
     /// Readers pin one cut. A writer publishes every selected successor
     /// together before exposing any tensor output.
-    pub fn run(
+    pub fn run<'a>(
         &mut self,
         component: &str,
         state: &ManagedState,
-        tensors: &[(&str, &Tensor)],
-    ) -> Result<HashMap<String, Tensor>> {
+        tensors: impl Into<StateInputs<'a>>,
+    ) -> Result<HashMap<String, SessionOutput>> {
         let invocation = self.invocation(component, &state.policy)?;
         let base = state.head.pin()?;
         let result = if invocation.is_read_only() {

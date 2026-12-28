@@ -59,7 +59,7 @@ const SCORE_BOUNDS: &str = r#"
   for (int lane = 0; lane < 4; ++lane) {
     int kpos = slice * 4 + lane;
     if (kpos < args.output.Channels()) {
-      bool blocked = kpos >= valid || (args.causal != 0 && kpos - qpos > causal_frontier);
+      bool blocked = kpos >= valid || (args.bounded != 0 && kpos - qpos > causal_frontier + args.lookahead);
 "#;
 
 const SCORE_WINDOW: &str = r#"
@@ -529,7 +529,7 @@ pub(crate) struct ScoreOptions<V = Value> {
     pub query_heads: i32,
     pub lengths: Option<V>,
     pub mask: Option<Bias<V>>,
-    pub causal: bool,
+    pub right: Option<i32>,
     pub causal_offset: i32,
     pub scale: f32,
     pub softcap: f32,
@@ -559,7 +559,7 @@ pub(crate) fn scores<B: AttentionBuilder>(
     key: B::Port,
     o: ScoreOptions<B::Port>,
 ) -> Result<B::Port> {
-    scores_with_cache(builder, query, key, o, CacheLayout::Dense, None)
+    scores_with_cache(builder, query, key, o, CacheLayout::Dense, None, None)
 }
 
 fn flat_cache_read(
@@ -608,6 +608,7 @@ pub(super) enum CacheLayout<P> {
         pages: super::indexed::Pages,
         batches: i32,
         kv_heads: i32,
+        width: i32,
     },
     Flat([i32; 4], super::FlatCache),
     Append {
@@ -622,22 +623,39 @@ impl<P> From<Option<([i32; 4], super::FlatCache)>> for CacheLayout<P> {
     }
 }
 
+// Drift stores channel slices ahead of spatial rows. A flat port keeps
+// the caller's [page, token, head, vector] order and permits direct upload.
+// An incomplete vector needs Drift's per-row padding instead. Decide
+// separately for K and V, which can have different head widths.
+fn indexed_shape(pages: super::indexed::Pages, heads: i32, width: i32) -> [i32; 4] {
+    // The planner checks the entire physical pool against the i32 limit.
+    let rows = pages.size * heads;
+    if width % 4 == 0 {
+        [1, 1, 1, pages.count * rows * width]
+    } else {
+        [1, pages.count, rows, width]
+    }
+}
+
 // The batch selects the table row, the local KV head selects the
 // interleaved vector within each physical token.
 fn indexed_read(
     pages: super::indexed::Pages,
     kv_heads: i32,
-    tensor: &str,
-    position: &str,
-    head: &str,
-    slice: &str,
+    width: i32,
+    [tensor, position, head, slice]: [&str; 4],
 ) -> String {
     let size = pages.size;
     let cols = pages.columns;
     let index = format!("({head} / {kv_heads} * {cols} + {position} / {size})");
     let page = format!("args.blocks.Read(0, 0, {index} / 4, 0)[{index} % 4]");
     let row = format!("({position} % {size}) * {kv_heads} + {head} % {kv_heads}");
-    format!("args.{tensor}.Read({row}, {page}, {slice}, 0)")
+    if width % 4 == 0 {
+        let physical = format!("{page} * {} + {row}", size * kv_heads);
+        flat_cache_read(tensor, &physical, slice, width, super::FlatCache::Float32)
+    } else {
+        format!("args.{tensor}.Read({row}, {page}, {slice}, 0)")
+    }
 }
 
 impl<P> CacheLayout<P> {
@@ -659,12 +677,13 @@ impl<P> CacheLayout<P> {
                 pages,
                 batches,
                 kv_heads,
+                width,
             } => {
                 inputs.push((c"blocks", table));
                 let cols = pages.columns;
                 let size = pages.size;
-                let read = indexed_read(pages, kv_heads, tensor, position, head, slice);
-                return ([1, batches * kv_heads, cols * size, shape[3]], Some(read));
+                let read = indexed_read(pages, kv_heads, width, [tensor, position, head, slice]);
+                return ([1, batches * kv_heads, cols * size, width], Some(read));
             }
             Self::Flat(full, kind) => {
                 shape = full;
@@ -706,6 +725,39 @@ pub(super) fn flat_prefix(
 }
 
 #[test]
+fn indexed_ports_keep_logical_width_and_time_independent_of_storage() {
+    use super::indexed::{MaskStorage, Pages};
+    let pages = Pages {
+        count: 5,
+        size: 16,
+        columns: 3,
+        mask_storage: MaskStorage::Bias,
+        log_normalizer: false,
+        bounds: None,
+    };
+    for (width, expected) in [(12, [1, 1, 1, 5 * 16 * 2 * 12]), (7, [1, 5, 32, 7])] {
+        let physical = indexed_shape(pages, 2, width);
+        assert_eq!(physical, expected);
+        let layout = CacheLayout::Indexed {
+            table: 2,
+            pages,
+            batches: 2,
+            kv_heads: 2,
+            width,
+        };
+        let mut inputs = vec![(c"values", 1)];
+        let (logical, read) = layout.bind(
+            physical,
+            &mut inputs,
+            ["values", "token", "value_head", "slice"],
+        );
+        assert_eq!(logical, [1, 4, 48, width]);
+        assert_eq!(inputs, [(c"values", 1), (c"blocks", 2)]);
+        assert!(read.is_some());
+    }
+}
+
+#[test]
 fn flat_prefix_requires_exact_vector_storage_and_extends_only_time() {
     for width in [4, 12] {
         let mut inputs = vec![(c"values", 1)];
@@ -725,6 +777,19 @@ fn flat_prefix_requires_exact_vector_storage_and_extends_only_time() {
     assert!(CacheLayout::append((), [1, 1, 1, 4], 2, i32::MAX, 4).is_none());
 }
 
+// Padding and bounds broadcast independently. The limits are addressed
+// by logical query position even when the padding row has width one.
+fn read_bounds([b, h, q, _]: [i32; 4], heads: i32) -> String {
+    let batch = if b == 1 { "0" } else { "batch" };
+    let head = if h == 1 {
+        "0".to_owned()
+    } else {
+        format!("head % {heads}")
+    };
+    let row = if q == 1 { "0" } else { "qpos" };
+    format!("args.limits.Read({row}, {batch} * {h} + {head}, 0, 0)")
+}
+
 pub(super) fn scores_with_cache<B: AttentionBuilder>(
     builder: &mut B,
     query: B::Port,
@@ -732,20 +797,28 @@ pub(super) fn scores_with_cache<B: AttentionBuilder>(
     o: ScoreOptions<B::Port>,
     layout: CacheLayout<B::Port>,
     mask_limit: Option<B::Port>,
+    limits: Option<(B::Port, [i32; 4])>,
 ) -> Result<B::Port> {
     let [b, h, q, _] = B::shape(&query);
     let physical = B::shape(&key);
-    let packed = matches!(&layout, CacheLayout::Indexed { pages, .. } if pages.boolean_mask);
+    use super::indexed::MaskStorage;
+    let storage = match &layout {
+        CacheLayout::Indexed { pages, .. } => pages.mask_storage,
+        _ => MaskStorage::Bias,
+    };
+    let packed = storage == MaskStorage::Packed;
+    let interval = limits.as_ref().is_some_and(|(_, shape)| shape[3] == 2);
     let mut inputs = vec![(c"query", query), (c"key", key)];
     let ([_, kh, k, key_width], read_key) =
         layout.bind(physical, &mut inputs, ["key", "kpos", "key_head", "d"]);
     // A score slice covers four keys. Reuse the query read across valid
     // lanes while retaining the order of the depth reduction for each key.
     let reuse_query = q == 1
+        && limits.is_none()
         && key_width % 4 == 0
         && k % 4 == 0
         && o.lengths.is_none()
-        && !o.causal
+        && o.right.is_none()
         && !o.bfloat
         && !o.exporter_bias
         && !o.empty_external_bias
@@ -824,11 +897,25 @@ pub(super) fn scores_with_cache<B: AttentionBuilder>(
         inputs.push((c"lengths", lengths));
         code.push_str(SCORE_LENGTHS);
     }
+    if let Some((port, shape)) = limits {
+        inputs.push((c"limits", port));
+        // Keep the original length for aligning the causal/window frontier.
+        let read = read_bounds(shape, o.query_heads);
+        code.push_str(&format!("int4 bounds = {read};\n"));
+        code.push_str(if interval {
+            "valid = min(valid, bounds.y);\n"
+        } else {
+            "valid = min(valid, bounds.x);\n"
+        });
+    }
     code.push_str(SCORE_BOUNDS);
+    if interval {
+        code.push_str("blocked = blocked || kpos < bounds.x;\n");
+    }
     if o.window > 0 {
         code.push_str(SCORE_WINDOW);
     }
-    if o.exporter_bias && o.causal {
+    if o.exporter_bias && o.right.is_some() {
         code.push_str("{\n");
     } else {
         code.push_str(SCORE_BLOCKED);
@@ -882,7 +969,7 @@ pub(super) fn scores_with_cache<B: AttentionBuilder>(
     if o.empty_external_bias {
         code.push_str(ADD_NEGATIVE_INFINITY);
     }
-    if o.exporter_bias && o.causal {
+    if o.exporter_bias && o.right.is_some() {
         code.push_str("if (blocked) {\n");
         code.push_str(ADD_NEGATIVE_INFINITY);
         code.push_str("} else { score += 0.0f; }\n");
@@ -906,7 +993,8 @@ pub(super) fn scores_with_cache<B: AttentionBuilder>(
             ("head_group", h / kh),
             ("query_heads", o.query_heads),
             ("causal_offset", o.causal_offset),
-            ("causal", i32::from(o.causal)),
+            ("bounded", i32::from(o.right.is_some())),
+            ("lookahead", o.right.unwrap_or(0)),
             ("window", o.window),
         ],
     )
@@ -3035,10 +3123,10 @@ pub(super) fn compile_with_pages(
         scalar,
         capacity,
         window,
-        _,
+        lookahead,
         _,
     ] = d;
-    let causal = flags & 1 != 0;
+    let right = (flags & 1 != 0).then_some(lookahead);
     let present = flags & 2 != 0;
     let sequence_first = flags & 4 != 0;
     let external = flags & 8 != 0;
@@ -3104,8 +3192,8 @@ pub(super) fn compile_with_pages(
                 k.clone(),
                 v.clone(),
                 None,
-                causal,
-                past,
+                right.is_some(),
+                past + lookahead,
                 f32::from_bits(scale as u32),
                 None,
                 None,
@@ -3146,8 +3234,8 @@ pub(super) fn compile_with_pages(
     let (q, mut k, mut v) = if let Some(pages) = pages {
         (
             bind(&mut builder, qh, queries, depth)?,
-            builder.float_input([1, pages.count, pages.size * kh, depth])?,
-            builder.float_input([1, pages.count, pages.size * kh, value_depth])?,
+            builder.float_input(indexed_shape(pages, kh, depth))?,
+            builder.float_input(indexed_shape(pages, kh, value_depth))?,
         )
     } else if packed {
         let input =
@@ -3174,12 +3262,16 @@ pub(super) fn compile_with_pages(
     };
     let mask = if let Some([batches, heads, q, k]) = mask_shape {
         let shape = [1, batches * heads, q, k];
-        let boolean = pages.is_some_and(|p| p.boolean_mask);
-        let tensor = if boolean {
-            // Positive validated channel extent. Round each row independently.
-            builder.word_input([1, batches * heads, q, 1 + (k - 1) / 32])?
-        } else {
-            builder.float_input(shape)?
+        use super::indexed::MaskStorage;
+        let (tensor, boolean) = match pages.map(|p| p.mask_storage) {
+            Some(MaskStorage::Packed) => {
+                // Positive validated channel extent. Round each row independently.
+                (
+                    builder.word_input([1, batches * heads, q, 1 + (k - 1) / 32])?,
+                    true,
+                )
+            }
+            Some(MaskStorage::Bias) | None => (builder.float_input(shape)?, false),
         };
         Some(Bias {
             tensor,
@@ -3191,6 +3283,15 @@ pub(super) fn compile_with_pages(
     } else {
         None
     };
+    let limits = pages
+        .and_then(|p| p.bounds)
+        .map(|shape| {
+            let [b, h, q, words] = shape;
+            builder
+                .word_input([1, b * h, q, words])
+                .map(|port| (port, shape))
+        })
+        .transpose()?;
     let prior = if past > 0 {
         Some((
             builder.float_input([1, batch * kh, past, depth])?,
@@ -3221,10 +3322,21 @@ pub(super) fn compile_with_pages(
         .transpose()?;
     if let Some((pages, blocks)) = table
         && builder.supports_subgroup()
-        && stream::eligible(d)
+        && stream::eligible(d, pages.log_normalizer)
     {
-        let output = stream::emit(&mut builder, d, pages, [q, k, v, blocks], lengths, mask)?;
-        return builder.finish(&[output]);
+        let outputs = stream::emit(
+            &mut builder,
+            d,
+            pages,
+            [q, k, v, blocks],
+            lengths,
+            mask,
+            limits,
+        )?;
+        return builder.finish(&outputs);
+    }
+    if pages.is_some_and(|p| p.log_normalizer) {
+        return Err(EpError::KernelFailed("indexed Attention log normalizers require the streaming subgroup shader, recompile for the selected device".into()));
     }
     // Recheck at preparation in case a private rewrite is presented to a
     // backend with different capabilities. Never allocate oversized scores.
@@ -3234,12 +3346,13 @@ pub(super) fn compile_with_pages(
     {
         return Err(EpError::KernelFailed("indexed Attention scores exceed the Drift tensor limit on this backend, reduce the query batch or use a streaming provider".into()));
     }
-    let layout = || match table {
+    let layout = |width| match table {
         Some((pages, table)) => CacheLayout::Indexed {
             table,
             pages,
             batches: batch,
             kv_heads: kh,
+            width,
         },
         None => CacheLayout::Dense,
     };
@@ -3251,7 +3364,7 @@ pub(super) fn compile_with_pages(
             query_heads: qh,
             lengths,
             mask,
-            causal,
+            right,
             causal_offset: past,
             scale: f32::from_bits(scale as u32),
             softcap: f32::from_bits(softcap as u32),
@@ -3263,11 +3376,20 @@ pub(super) fn compile_with_pages(
             exporter_bias: false,
             empty_external_bias: false,
         },
-        layout(),
+        layout(depth),
         None,
+        limits,
     )?;
     let probability = softmax(&mut builder, logits, None, false)?;
-    let mut output = values_with_bound(&mut builder, probability, v, false, None, false, layout())?;
+    let mut output = values_with_bound(
+        &mut builder,
+        probability,
+        v,
+        false,
+        None,
+        false,
+        layout(value_depth),
+    )?;
     if sequence_first && queries > 1 && qh > 1 {
         output = builder.reshape(output, [batch, qh, queries, value_depth])?;
         output = builder.transpose(output, [0, 2, 1, 3], [batch, queries, qh, value_depth])?;
@@ -3409,7 +3531,7 @@ pub(crate) fn compile_multi_head(
             query_heads: heads,
             lengths: None,
             mask,
-            causal: flags & 4 != 0 && queries > 1,
+            right: (flags & 4 != 0 && queries > 1).then_some(0),
             causal_offset: past,
             scale: f32::from_bits(scale as u32),
             softcap: 0.0,
@@ -3571,7 +3693,7 @@ pub(crate) fn compile_packed(
                 query_heads: heads,
                 lengths: None,
                 mask: bias,
-                causal: false,
+                right: None,
                 causal_offset: 0,
                 scale: f32::from_bits(scale as u32),
                 softcap: 0.0,

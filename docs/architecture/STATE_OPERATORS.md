@@ -50,11 +50,11 @@ Delivery order and acceptance gates
    and ZIP loading offline, chat and non-language workflows, isolated requests,
    streaming and cancellation. Leave adaptive compression deferred.
 
-The initial native profile covers bounded FP32 append and attention. Its
-schema, [Mobius authoring](MOBIUS_MODELING.md#authoring-native-kv), shared
-plan, [raw invocation](#named-invocation-without-a-manifest), CPU page dispatch
-and tensor lowering are available. Managed packages and migration of
-existing tensor model families are separate delivery steps.
+Start with [Mobius authoring](MOBIUS_MODELING.md#authoring-native-kv),
+[raw invocation](#named-invocation-without-a-manifest) or
+[managed packages](#opening-a-managed-package). The
+[workload checks](../validation/state-kv/README.md#state-workload-checks)
+map each use case to runnable tests and describe what they establish.
 
 ## Fixed tensor bundles
 
@@ -96,14 +96,37 @@ the entire pattern of equalities. For example, [B,H] and [B,H] cannot be
 shared with [X,H] and [Y,H] even if X and Y happen to be equal today.
 
 [Mobius](MOBIUS_MODELING.md#authoring-a-fixed-bundle) checks declarations
-and cross-component slot compatibility. A shared bundle requires an
-explicit seed. `NativeStateGraph::new` retains the source and validated
+and cross-component slot compatibility. A shared bundle needs an explicit
+initialization policy. `NativeStateGraph::new` retains the source and validated
 plan. Calling `lower()` explicitly expands each opaque port in place into
 ordered tensor ports and returns their IDs keyed by source version.
 For named calls, pass the original graph to `InvocationSession`. It checks
 the original ports and prepares a tensor projection when needed.
-This implementation keeps fixed state in Host memory. A graph can
+This named invocation path keeps fixed state in Host memory. A graph can
 also [combine fixed fields with KV](#mixed-state-in-one-graph).
+
+For a whole graph whose fixed bundles always advance together, a caller
+can opt into `NativeStateGraph::lower_fixed_feedback()`. It pairs every
+input with its single exported terminal replacement by source lineage,
+then maps each field to the actual tensor boundary indices. This preserves
+ordinary output order and works even when two bundles share a schema.
+Missing, ambiguous, pass-through or intermediate successors, symbolic
+fields and KV guards require a different plan.
+
+Use `FixedBundleProgram::select(&source, providers, capacity, &[])` to request
+resident feedback from in-process Rust providers. The first provider with
+a `fixed_bundle_compiler` triggers a single shared projection. Probe in
+caller order. A decline permits another offer. If none accepts, inspect
+the declines and reuse the source for an explicit fallback. A compile
+error or a buffer limit violation after acceptance ends the attempt.
+
+The selected program owns execution resources. The caller owns each
+immutable version and publishes through a separate write ticket. Even
+identical programs on the same provider cannot exchange a snapshot
+implicitly. Use a named checkpoint to move a live writer between programs.
+An asynchronous submission owns its input and output storage until drained.
+Cancellation can revoke publication while a complete forward finishes.
+See the [ANE implementation](../../crates/nxrt-ep-ane/README.md#fixed-feedback-on-iosurfaces).
 
 ```rust
 let owner = BundleOwner::new();
@@ -124,16 +147,188 @@ A clone pins one immutable version. Explicit export returns new writable
 Host tensors, including a copy of the stream. The caller chooses which
 version to consume next.
 
-A managed workflow declares a fixed `TensorBundle` slot with `initializer: required`.
-Use `ManagedWorkflow::initial_fields` followed by `start`. A package creates a
-fresh owner per slot by default. Set `ManagedLoadOptions::owners` to the
-same owner used by a raw session for an explicit handoff. The engine entry
-point that requires empty initialization cannot start such a program.
+Choose the initialization policy per slot. Static shapes establish how
+much storage a field needs. Only the caller or workflow knows its initial value.
+
+| Workflow declaration | Bare graph equivalent | When to use it |
+| --- | --- | --- |
+| `initializer: zero` | `session.shared_state_input("prior")?.zeroed_fields(&allocator)?` | Every field has a static shape and the model specifies all-zero bits, such as an initial Scan carry. |
+| `initializer: required` | `session.initial_fields("prior", fields)?` | A caller supplies a full snapshot, learned initial state, runtime dimensions or an explicit RNG seed. |
+| `initializer: empty` | `session.empty("prior")?` | All consumers prove an empty history with known remaining dimensions. |
+
+Each `start(&[])` creates fresh automatic values using the workflow's
+allocator for zeroed fields. Only `required` slots accept overrides via
+`ManagedWorkflow::initial_fields` and `start`. Automatic engine startup
+rejects those slots. A package creates a fresh owner per slot by default.
+Set `ManagedLoadOptions::owners` to the same owner used by a raw session
+for an explicit handoff to a required slot.
+
 A single slot trajectory can include calls to KV and fixed-state graphs.
 For an earlier cut, retain each overwritten fixed value. A row prefix
 cannot restore it. A snapshot limit failure aborts the entire attempt.
 The [Native tests](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/package/bundle.rs)
 cover mixed rollback, a moved archive, branch isolation and owner rejection.
+
+### Reusing a compiled fixed bundle
+
+After the first selection, a caller can cache a `PreparedFixedBundle`
+when the EP offers one. This is an in-process object for one exact graph,
+weights, precision, device and provider configuration. It can outlive
+every execution instance. Keep it scoped to that model and resource
+domain. Select again when those inputs change.
+
+```rust,ignore
+if let Some(prepared) = first.prepared() {
+    drop(first);
+    let bindings = [FixedBundleBinding {
+        input: "prior", slot: "history", owner: &another_owner,
+    }];
+    let mut second = prepared.bind(capacity, &bindings)?;
+    let head = StateHandle::new(second.seed(&[h, c])?);
+}
+```
+
+The prepared object carries no checkpoint owner, live state, request
+mapping or write authority. Bind each request with its own slots and
+owners, or pass an empty list for local use. A local-only preparation
+cannot grant Host transfer rights. Even a sibling with the same slots
+needs an explicit checkpoint to import live state. Rebinding rechecks
+capacity and the provider's storage report. Providers can reject a new
+capacity if their compiled code depends on it.
+
+On ANE this reuses the loaded model and procedure, avoiding a second
+lowering and system cache lookup. Request mappings and IOSurfaces have
+instance lifetime. A prepared object is process-local. Distribution of
+target-specific files requires a separately supported artifact format.
+
+### Cancelling a fixed bundle without blocking the caller
+
+Cancelling revokes the right to publish immediately. A device may still be
+using both state banks and ordinary I/O. When a caller needs to resume from
+a Host standby while that work retires, it can give up the result and
+transfer just the wait to its own worker.
+
+```rust,ignore
+drop(ticket);
+match pending.try_into_drain() {
+    Ok(drain) => worker_queue.push(drain),
+    Err(local) => local_queue.push(local),
+}
+```
+
+Only the drain is guaranteed to be `Send`. It has no way to read outputs
+or publish state. A thread-affine provider can return the original
+submission intact. The caller chooses the queues, bounds outstanding
+work and retains ownership on enqueue failure. NXRT starts no worker.
+
+Poll `drain.wait_timeout(duration)` or `local.wait_timeout(duration)`.
+Readiness includes failure. Consume a ready item with `drain.wait()?`
+or `local.discard()?` to observe the result. Dropping either item can
+block, so do this outside coordinator locks. A timeout leaves ownership
+unchanged. If completion remains unknown, keep the item isolated and
+budget its storage while admitting replacement work.
+
+### Fixed bundle checkpoints
+
+A program can keep state on device for every step and pay for a Host
+copy only at a chosen recovery point. For example, bind a recurrent
+model's local input `prior` to the same slot and owner as a CPU invocation.
+
+```rust,ignore
+let bindings = [FixedBundleBinding { input: "prior", slot: "pair", owner: &owner }];
+let choice = FixedBundleProgram::select(&source, providers, capacity, &bindings)?;
+if let Some(mut plan) = choice.program {
+    let head = StateHandle::new(plan.seed(&[h, c])?);
+    let cut = head.pin()?.host_checkpoint(&host, limit)?;
+    let upload = FixedBundleUpload::KeepHost { max_bytes: limit };
+    let cpu_head = cut.take_over_fixed(&head)?;
+    let step = cpu.run(cpu_head.reserve(cut.version())?, &inputs)?;
+    let resumed = plan.take_over_host(&cpu_head, &step.state, upload)?;
+    assert_eq!(resumed.version()?, *step.state.version());
+}
+```
+
+Bind every bundle exactly once. Graph names and port order may change.
+The entire slot set, owner identities and ordered field schemas must
+match. Only providers promising bit-exact reads and uploads qualify.
+Each transfer limit covers the logical field bytes in that direction.
+Budget allocator padding, staging and device banks separately.
+
+Exporting a checkpoint leaves the original writer live. To move directly
+to another program, call `other.take_over_checkpoint(&head, &cut, upload)?`
+in place of the CPU handoff. Both recovery paths can use a saved Host
+copy after device loss, provided it still matches the current version.
+The final handoff rechecks the idle head after upload. Success retires
+the old handle, preserves pinned reads and keeps the same lineage and
+epoch. A failed upload or a competing commit cannot publish stale state.
+
+When losing the device immediately after a commit must be recoverable,
+prepare the Host copy **before** publishing. A later reader can retrieve
+it from the head even if the writer lost its reply.
+
+```rust,ignore
+let write = head.reserve(&head.version()?)?;
+let candidate = plan.submit(write.base().get(), &inputs)?.finish(&mut outputs)?;
+write.ensure_active()?;
+write.publish(candidate.with_host_standby(&host, limit)?)?;
+// Only now expose ordinary outputs. On device loss, inspect the current head.
+if let Some(copy) = head.pin()?.host_standby() {
+    let cpu_head = copy.take_over_fixed(&head)?;
+}
+```
+
+Readback failure drops the private candidate. Cancellation can still win
+at publication. A successful commit exposes both representations under
+one version. Only preparing the standby reads device memory. Retrieving it
+requires no device access and retains no device bank. Use the same builder
+on a seed to protect epoch zero. Each new computation starts device-only,
+so opt in at every required recovery point and budget live copies across
+pins. This protects in-process handoff only. An older cut cannot take over
+a newer head.
+
+Uploading an existing Host cut gives a separate choice. `KeepHost`
+retains the exact immutable slot set without another copy. `DeviceOnly`
+allows it to be freed when the last Host owner releases it. Both require
+the same upload budget.
+
+### Trying a branch on another device
+
+Use `replicate` to put a candidate on a device while the parent stays
+live. For example, a recurrent model can evaluate an alternative on CPU
+and upload the selected outcome into a free bank of the parent's program.
+
+```rust,ignore
+let (branch, point) = cut.fork_for_promotion();
+let candidate = cpu.run(branch.reserve(&branch.version()?)?, &inputs)?;
+let chosen = plan.replicate(&candidate.state, upload)?;
+let winner = head.reserve(point.parent())?.promote(&point, &chosen)?;
+```
+
+The replica pins the selected child epoch even if that child advances.
+It grants no write rights. Promotion checks the direct child and parent
+epoch, then shares the device bank and any retained Host storage at a
+fresh parent epoch. Use `winner.host_standby()` for recovery. The child's
+original Host pin still belongs to the child. To continue independently
+on the device, call `chosen.fork()` instead of promoting.
+
+### Returning model predictions with state
+
+A classifier can accumulate observations in a bundle and return scores,
+a sequence of tensors, or ONNX-ML label maps. Only the bundle successor
+feeds the next call. Use `result.output("predictions")?.as_map_sequence()`
+for typed map rows and `result.tensor("scores")?` for a tensor. The
+[streaming classifier test](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/collections.rs)
+round-trips string labels and scalar scores through Native CPU. It cancels
+one candidate and publishes the first of two retained steps.
+
+Raw results, slot inspection, direct component calls and published slot
+outputs use the same `SessionOutput` variants as ordinary inference.
+Collection outputs require declared types and the complete projected
+graph. Verify element and key types before accepting a candidate.
+Inputs remain tensors and opaque states. The executor returns `ZipMap`
+as a terminal sequence of maps. Select a row with `maps.at(index)?` after
+the call. Tensor workflows can leave collections unbound. Use direct
+invocation to read them.
 
 ## Appending a tensor field
 
@@ -175,16 +370,43 @@ rows. A read-only binding, an unknown width or a nonempty prefix calls
 for `initializer: required` and `initial_fields`. The runtime never
 substitutes an empty field for a missing required value.
 
-The tensor graph retains the Concat. A paged reader can borrow its
-result before publication. Once all readers finish, a private result
-with one destination can move into the retained bundle. Shared and public
-results require independent storage. Whole-invocation recovery pins
-the previous tensor. The append proof alone grants no interior cut,
-bounded retention or right to evict. Account for the full tensor and
-any pinned versions when sizing a trajectory.
+### Storage-only appends
 
-See [Mobius construction](MOBIUS_MODELING.md#appending-observations) and
-the [session tests](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/coordinates.rs).
+When every output is a direct append with fixed non-history dimensions,
+the IR checks that the proven reads, concatenations and replacements
+cover the entire graph. With a configured Host allocator the session
+can then skip tensor lowering. The first block owns a contiguous field.
+Subsequent writes copy only the step into an immutable linked segment.
+The step can be borrowed because the session detaches it before returning.
+
+```text
+                         ┌─ step B ── writer 1
+base ── step A ── pin ───┤
+                         └─ step C ── writer 2 ── tensor reader
+                                                    │
+                                 temporary Concat(base, A, C)
+```
+
+Forks and same-owner handoffs pin the shared prefix. Cancellation drops
+the private tail. The last owner releases unshared segments iteratively.
+Budget for one allocation and descriptor per nonempty step plus the
+retained base. `export_bytes()` counts logical payload only. An explicit
+export or a migration assembles a contiguous field in the destination.
+A tensor consumer assembles it once per distinct snapshot per call.
+Non-leading append axes preserve ONNX Concat order within each outer lane.
+
+An ordinary output, other computation or unresolved non-history dimension
+keeps the tensor graph and its Concat. A paged reader can borrow its
+result before publication. Once all readers finish, a private result with
+one destination can move into the retained bundle. Shared and public
+results require independent storage. In either path, whole-invocation
+recovery pins the previous version. An [interior cut](#selecting-rows-inside-one-invocation)
+requires a synchronized row decision across every writer. Append alone
+grants no bounded retention or right to evict.
+
+See [Mobius construction](MOBIUS_MODELING.md#appending-observations),
+[segment and allocation tests](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/segments.rs)
+and [position consumers](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/coordinates.rs).
 
 ## Mixed state in one graph
 
@@ -265,6 +487,25 @@ for cancellation, capacity errors, explicit handoff and archive replay.
 
 ## Named invocation without a manifest
 
+Share immutable weights independently of state ownership. Pass an
+`ExecutionProviderOrder` for independent execution, or reuse one configuration
+across ordinary graphs, native invocations and recognized tensor graphs.
+
+```rust,ignore
+let group = SharedWeightGroup::new("siblings");
+let resources = SessionResources::from(order).weight_sharing_group(&group);
+let encoder = resources.builder().model_graph(graph, weights).build()?;
+let first = InvocationSession::new(native, store, resources.clone(), &owners)?;
+let second = InvocationSession::from_tensor_kv(tensor, other_store, resources, &bindings)?;
+```
+
+Each built tensor session joins the group for its own lifetime. Input
+projections and output consumers can reuse a tied matrix. A row-only graph
+with no tensor stages needs no weight registration. A width fallback joins
+on first preparation and releases its registration if validation fails.
+The group handle selects the sharing scope. A matching label, EP order or
+weight digest grants no access to another invocation's state.
+
 Bind each state projection and tensor stage to its ordered source ports.
 Session I/O metadata precedes private provider rewrites. Check the prepared
 graph too, before dispatch. A provider can allocate new graph-local IDs,
@@ -274,6 +515,26 @@ static dimensions and retain the original invocation guards. The
 [boundary tests](../../crates/nxrt-engine/tests/state_kv_pages/invoke/provenance.rs)
 also exercise a failed lazy projection. The previous row plan and caller's
 version remain usable without touching the store.
+
+For a compiled tensor stage, the host can [select an embedded wrapper](../genai/MODEL_PACKAGE.md)
+against the original graph. Check its ordered ports, symbolic equalities and
+provider compatibility before dispatch. Preserve varying axes and the caller's
+resource group. Only immutable compiled resources can be reused this way.
+Each session still binds its own feedback and each writer still needs a ticket.
+An artifact grants no access to a live version or authority to publish it.
+
+`SessionResources::ep_context_resolver` applies to each actual tensor stage.
+Keep the host's package index alive until that stage is needed. A native row
+can finish before the first lookup. On a later width decline, lower the
+admitted source, match the effective tensor graph and weights, then restore
+or plan that stage. Install it only after all signature and state checks.
+Failure leaves the row path and its original graph available for retry.
+
+ONNX serializes repeated anonymous dimensions as independent unknowns.
+Give K and V the same fresh length name at each cut. Keep the next cut
+distinct and reuse unknown geometry across the lineage. A wrapper that
+splits a required equality during inference must be recompiled with a
+compatible boundary. The runtime still checks the actual append length.
 
 An explicit checkpoint must cover every advancing cursor. The prepared
 tensor projection, guarded KV session and tensor feedback binding check
@@ -348,6 +609,36 @@ the actual field extents for a bundle. A KV export contains
 The count excludes padding, field names, allocator overhead and provider
 scratch. It says nothing about device traffic or peak resident memory.
 
+Choose the Host allocator before reading a stored value. `StateValue::export_in`
+uses the supplied authority for both tensors. Plain `export` keeps dense
+fields on their original allocators and uses standalone Host memory for
+an explicit stored-value export. A raw `InvocationSession` stages state
+through the first Host-accessible provider in its execution order.
+Set `session.set_state_allocator(allocator)` to override that choice or
+to provide Host staging for a device-only order. Direct row execution
+needs no Host projection.
+
+For a TensorBundle, `StateValue::export_fields_in` copies every field
+through the supplied allocator. A segmented history is assembled directly
+in its final tensor. Plain `export_fields` uses each dense field's original
+allocator or the last segment's allocator. If a later allocation fails
+during export, migration or zero initialization, earlier fields of that
+bundle release their backing immediately.
+
+Managed workflows bind their Host allocator to every opaque session.
+Forks keep the original export authority. Installing a handoff switches
+future KV and bundle exports to the destination allocator even when both
+workflows share the same backing. A refused export leaves the committed
+version available for retry.
+
+For a stored value the session allocates both fields before asking
+`StoredKv::export_into` to fill a `KvExport`. A store checks the pinned
+geometry and writes contiguous little-endian FP32 K and V in
+`[batch, heads, length, width]` order. Neither field escapes on error.
+Paged and contiguous stores write directly into these buffers. Migration
+to dense Host storage takes ownership of this same pair. Migration to
+another store uses it as staging for import.
+
 Cloning a value pins its immutable contents. A tensor projection borrows
 dense fields and exports each distinct stored snapshot once per call.
 Two inputs bound to clones can therefore share a read-only projection
@@ -356,6 +647,19 @@ and still produce distinct successors. A later call exports again.
 counts a single 16-byte payload for two inputs sharing a one-row parent,
 then two 48-byte payloads for their three-row children. Each explicit
 caller export still returns an independent writable copy.
+
+When a tensor result grows a stored FP32 history, the store may reuse
+complete pages. `StoredKv::try_extend` gets a `ProjectedKv` for the exact
+source snapshot. Its `verified_prefix` compares the original Host feed
+and the returned K and V bit for bit across all heads and lanes, using
+each tensor's own stride. Only stores with exact export qualify.
+
+The paged store forks at the last complete page and writes the rest
+from the result, including any previous partial page. A mismatch or a
+declined optimization uses ordinary import. A failed private write rolls
+back without retry. Physical sharing grants no additional recovery cuts.
+This saves page capacity and writes. Tensor execution still materializes
+the history, and verification reads the proposed shared prefix.
 
 The [external weight examples](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/weights.rs)
 load only an ONNX file and its relative weight file. One graph uses
@@ -445,24 +749,29 @@ Ordinary tensor-only applications continue using `InferenceSession::run`.
 
 The store and the selected EP must both opt into multi-row calls through
 `KvRowStore::supports_chunks` and `ExecutionProvider::supports_kv_chunks`.
-This applies to both fixed and dynamic row counts. Each query and write
-must have batch one and the same positive token count T. Histories can
-start at different lengths. If an input has a different number of queries
-and writes, or a participant declines chunks, keep tensor execution
-available. A fixed multi-row graph needs a complete chunk claim up front.
-A dynamic graph can keep a singleton claim alongside a lazy tensor plan.
+Each batch-one append writes a positive number of rows W. Every reader
+chooses its own positive query count U. Only K and V of the same write
+must agree on W. Check the fixed extents before compiling a region and
+all dynamic extents before staging any write. A dynamic graph can keep a
+singleton claim alongside a lazy tensor plan if a participant declines chunks.
 
 ```text
-                 incoming version with P rows
-                     /                 \
-   borrow, read T queries          fork once per append
-       mask [T,P]                 stage all T new K/V rows
-                                             |
-                                  read T queries over P+T
-                                    mask [T,P+T] if present
-                                             |
-                                    immutable successor
+                     incoming version with P rows
+                         /                \
+              borrow P keys          append W rows once
+                      |                   |
+                U queries          borrow P+W keys
+                                     /          \
+                              1 query          3 queries
+                             [1,H,1,Dv]       [1,H,3,Dv]
 ```
+
+Both successor readers see the same complete version. They can share a
+single padding row of length P+W. Each aligns its own final query with
+its last valid key. Its context and optional log normalizer keep that
+reader's query axis. For example, the [shared mask test](../../crates/nxrt-engine/tests/state_kv_pages/invoke/scores/normalizer.rs)
+uses four Boolean values across two heads and readers of length one and
+three. The readers share a single store borrow. No query grid is needed.
 
 Rows arrive in head-major order. The page store reuses at most one
 token of staging space for reordering. It retires the private sequence
@@ -529,12 +838,94 @@ declared pair  -> tensor recognition ┘                          └-> full ten
 Both paths validate concrete lengths, masks, symbols and capacity before a
 write. Recognition carries scale, softcap, Boolean masks, additive bias and
 optional score outputs. Causal and windowed reads require a proven alignment.
-For past/present Attention, the query count must equal the step key count.
-For standalone Attention, the query and key counts must agree unless the
-seventh input supplies the full length of that exact key via
-`Expand(Shape(K, 2:3), Shape(K, 0:1))`. The row proof can absorb those
-three extent nodes, even when multiple readers share them. A caller-supplied
-valid length can hide padding and cannot be assumed to equal the full length.
+
+An explicit [ONNX softmax precision](https://onnx.ai/onnx/operators/onnx__Attention.html)
+is a computation requirement independent of K/V storage. For FP32 rows,
+`softmax_precision=1` requests FLOAT and leaves the logical plan unchanged.
+Native `KVAttention` can omit that redundant cast on export. A different
+requested precision blocks FP32 row recognition and CPU log-normalizer
+fusion. Keep the original standard graph for a capable provider. The native
+FP32 schema rejects the unsupported request before dispatch.
+
+For standard ONNX Attention, omitted trailing slots and explicit empty
+slots have identical meaning. Match by position within seven inputs and
+four outputs. Never compact holes or rewrite the source graph. Validate
+`qk_matmul_output_mode` even when no fourth output is requested. In that
+case the mode has no effect and the reader needs no score tensor. Native
+`KVAttention` still requires a score output when the mode is specified.
+
+Query position belongs to the reader. For U queries over L stored keys,
+the first query position and valid key count are independent. Intersect
+the causal or sliding window at position `first + i` with the valid
+interval and explicit mask.
+
+|Reader|First query|Valid keys|
+|---|---:|---:|
+|Native KVAttention without lengths|L − U|L|
+|Native KVAttention with prefix N|N − U|N|
+|[Standard Attention](https://onnx.ai/onnx/operators/onnx__Attention.html) with P past keys and T new keys|P|P + T|
+|Standard Attention with neither past nor lengths|0|L|
+|Standard Attention with nonpad length N|N − U|N|
+
+For example, one past value 2 and two new values 4 and 12 give a
+single causal query with uniform scores a context of 3. All three values
+survive. Reading the concatenated bank with no past or length inputs gives
+2, while an end-aligned native read gives 6. Equal query and step widths
+let a fused reader use the native end alignment. Recheck shared symbols
+when binding. No position rule can shorten the published history.
+
+Native input four is the optional INT64 graph input `nonpad_kv_seqlen[B]`.
+Omit slot three with an empty name when no mask is needed. Export maps
+this to standard input seven, including on noncausal reads. Both ingress
+paths record `KvAlignment::External` on that reader. The seventh standard
+input can provide a frontier in two ways.
+
+- `Expand(Shape(K, 2:3), Shape(K, 0:1))` proves the entire key is valid.
+  The row proof can absorb all three nodes, including shared ones.
+- A public INT64 `nonpad_kv_seqlen[B]` supplies a valid prefix per lane.
+  Keep its graph edge on each read. Recheck values against that version
+  on every binding, even when shapes are unchanged. Other computed lengths
+  still require the original tensor operators.
+
+For a prefix N and U queries, query i aligns to N − U + i, which can
+be negative. Intersect its window with [0, N) and any explicit mask. Keep
+the original key axis for addressing that mask. A zero prefix yields empty
+rows. The length controls visibility only. It never changes the history
+length, commit cursor, or another reader's alignment.
+
+The CPU tensor kernel validates the same interval `0..=L` for every lane
+before computing the context. It borrows an aligned, contiguous INT64
+vector directly. Only private `StorageAttention` also accepts INT32 lengths.
+For a block of queries, the longest valid prefix gives an upper bound
+on the keys needed by every lane. Shorter lanes still apply their own
+padding, causal alignment and mask. No separate per-lane offset or padding
+array is needed.
+
+Probe `KvReaderOptions::alignment` for every reader. Direct FP32 rows
+consume `KvRowMask::ValidLength` as one borrowed INT64 per lane and
+expose signed `KvQueryRow::query_start` and checked `valid_keys` to
+the kernel. `AttentionWindow::reader_range` intersects these with the
+reader's window without allocating a grid. Compiled replicas share
+projected pages across readers and rebase each distinct length control
+to the first projected page. Preserve the query origin in the private graph.
+
+* At key zero, use standard Attention's causal and window attributes without
+  a length input. A length would move the query origin. If the window fits
+  within the guaranteed live keys, no extra mask is needed. A staged mask
+  or bias row can also hide unused slots directly.
+* With a possibly short bank, share one INT32 projected length per lane.
+  Build one Boolean padding row across the key axis. A three-query and a
+  ten-query reader can use that same row. Only the original score operand
+  can require additional head or query axes.
+* A chunk predicate can skip the first page. In that case retain explicit
+  rebased endpoints, one or two INT32 values per query. A provider running
+  this decomposition literally can still materialize the predicate.
+
+For two causal queries over 48 live keys in 16-key pages, only the first
+two keys need copying. The [replica tests](../../crates/nxrt-engine/tests/state_kv_pages/replica/dispatch/lengths.rs)
+check a 324-byte binding budget with one KV head, two query heads and
+width two. This includes one 256-byte FP32 page, four table bytes and 64
+bytes of Q and context. It excludes provider workspace.
 
 An EP may consume a row or a chunk from a closed append and its readers
 without exporting the history. An extra tensor user of K or V requires
@@ -602,12 +993,24 @@ history already contains a prefix. Each reader sees its own successor.
                   return all candidates together
 ```
 
-Each appended version must be public and have a reader. A history can
-also be borrowed directly. An EP must accept all regions before any
+Each appended version must be public. A writer can have zero readers.
+A bound invocation validates every group before dispatch and skips a
+write only when its successor is unselected and has no readers. Raw
+invocations retain all public successors. A history can also be
+borrowed directly. An EP must accept all regions before any
 compilation. An uncovered node, a chain of appends or a dense owner
 prevents the direct claim. Each input may have its own capacity, length and query
 geometry. Region-local version numbers apply only inside that region.
 Use source IDs to wire the results and the full plan for recovery rights.
+
+A graph can
+[read one row from a parent and two from its successor](../../crates/nxrt-engine/tests/state_kv_pages/invoke/borrow.rs).
+Sibling appends can also use different widths. Each causal window aligns
+to its own history. Only regions with multiple rows require chunk support
+from both the selected EP and their store. If a dynamic width exceeds
+either capability, fall back for the whole call before writing any pages.
+[Publishing an interior prefix](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/chunk.rs)
+still requires a common cut across participating writes.
 
 The [two-history example](../../crates/nxrt-engine/tests/state_kv_pages/invoke/multiple.rs)
 checks that a bad mask prevents both appends. With one available page,
@@ -742,12 +1145,102 @@ keep more than one successor of an input. A read-only binding uses
 When all bindings are read-only, call `read(&pin, &inputs)` even while
 a writer is active. No epoch advances. A managed writer uses `run` or
 `stage` and `publish`. Keep the ticket's cancellation handle or receipt
-before moving it into the call. State and tensor results become visible
+before moving it into the call. State and ordinary results become visible
 together on success.
 
 See the [multi-slot tests](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots.rs)
 for rollback on a second-slot allocation failure, read-only access,
 cross-session forks and explicit branch selection with a one-page budget.
+
+### Publish a chain of calls once
+
+Use [`PendingInvocation::then`](../../crates/nxrt-session/src/state/invoke/slots.rs)
+when only the final result of several calls is a valid recovery point.
+A stochastic solver needs the new random stream and the corresponding
+latent together. Committing after sampling alone would skip a draw on retry.
+
+```text
+committed n   {stream, latent, prior}
+                 │
+CPU sampler   stream′ ── sample ────┐
+                 │                  ▼
+                 │       solver + conditioning
+                 │             latent′, prior′ ──► readout
+                 ▼                  ▼                ▼
+publish n+1   {stream′, latent′, prior′}           result
+```
+
+```rust
+use nxrt_session::state::TensorLink;
+
+let noise = TensorLink { output: "sample", input: "noise" };
+let ticket = head.reserve(&head.version()?)?;
+let step = sampler.stage(ticket, &[])?
+    .then(&mut solver, &[noise], &[("conditioning", &conditioning)])?
+    .then(&mut readout, &[], &[])?;
+let committed = step.publish()?;
+```
+
+Each call sees the latest private slots through its own bindings. The
+first call must write state. Later calls can also read without replacing
+a slot. A link borrows an ordinary tensor from the immediately preceding
+call for one synchronous invocation. Additional inputs can be tensors or
+scoped Host views. All normal name, type and owner checks still apply.
+Only the last ordinary outputs survive, including sequences and maps.
+A missing link, downstream error, cancellation or drop aborts the ticket.
+
+No intermediate cut is recorded. Calling `retain` after a chain counts
+the whole chain as one boundary. To choose among earlier results, start
+a trajectory at the first selectable boundary instead.
+
+The [iteration test](../../crates/nxrt-mobius/src/state/tests/conformance/iteration.rs)
+runs an opaque solver on CPU or through an exclusive Drift Metal tensor
+projection, then resumes on CPU. `tensor_projection_graph()` inspects
+prepared placement without triggering lowering. The [classifier test](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/collections.rs)
+feeds scores back into the same slot and recovers the matching collections.
+
+### Promoting a fork
+
+Use an ordinary `fork()` for independent work. When several branches
+compete to continue one request, fork with a `ForkPoint`. Each point
+records the direct parent version and the new child identity. It holds
+no state payload, page, writer or link to earlier ancestors.
+
+```rust,ignore
+let (child, point) = parent.pin()?.fork_for_promotion();
+let selected = step.run(child.reserve(&child.version()?)?, &inputs)?.state;
+// Other branches can compute without reserving the parent.
+let committed = parent.reserve(point.parent())?.promote(&point, &selected)?;
+```
+
+```text
+parent @7 ──────┬─────────────────────────────────────► parent @8
+                │                                           ▲
+                ├── child A @0 ──► A @1 (pin) ──► A @2     │
+                │                    └── promote A @1 ──────┘
+                └── child B @0 ──► B @1 (now stale for parent @7)
+```
+
+The caller chooses a **committed, complete child snapshot**. It may be
+a previously accepted KV prefix or a whole step with coupled recurrent
+and RNG state. Recover partial work in the child first. Promotion shares
+that immutable bundle in one parent commit, without copying or consuming
+the child. Child updates after the pin are independent. The caller must
+coordinate any external effects and outputs with publication.
+
+A sibling, grandchild or unrelated pin fails the child check. For nested
+choices, promote one edge at a time from the leaf upward. Each edge has
+its own atomic commit. A stale outer choice leaves the inner result on
+its own branch. Any intervening parent commit invalidates the point,
+including restoration of identical data. Cancellation and receipts use
+the ordinary writer contract. Dropping rejected branches releases their
+ownership subject to remaining pins and in-flight work.
+
+For direct managed components, call `snapshot.fork_for_promotion()?`
+and `parent.promote(&point, &selected_snapshot)?`. Branch permission
+covers every group in the bundle. This API does not transfer state across
+workflow owners. See the [nested two-slot test](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/recovery.rs)
+for selection at empty, partial and full page boundaries.
 
 ### Selecting a retained outcome
 
@@ -779,7 +1272,7 @@ let (accepted, outputs) = proposal.publish(2.try_into()?)?;
 let restored_version = state.restore(accepted.version(), &base)?;
 ```
 
-`publish` returns the selected invocation's tensor outputs and a pin on the
+`publish` returns the selected invocation's ordinary outputs and a pin on the
 complete committed bundle. Dropping the proposal rejects all invocations
 and preserves the base epoch. `restore` checks the expected head and the
 snapshot lineage, then publishes the retained data at a fresh epoch.
@@ -799,8 +1292,11 @@ One invocation can advance multiple slots, each with its own history length.
 
 | Live evidence | How the runtime recovers the displaced slot |
 |---|---|
+| Identical immutable snapshot before and after the call | Record the invocation and its outputs without a slot change. |
+| Displaced version is the reservation's base for that slot | Reuse the base pin, even if other slots advanced earlier. |
 | Direct row append and a store that guarantees exact prefix forks | Record the previous row count. Fork the selected prefix once from the nearest retained descendant. |
-| Tensor import, dense value or store without that guarantee | Keep the original immutable version. A later import ends any preceding chain of exact appends. |
+| Host field append links to the exact dense base or previous segment | Record the previous extent on the append axis. Follow links back to that boundary and share the retained chunks. |
+| Other replacement, including tensor import or a store without exact forks | Keep the original immutable version. A later import ends any preceding chain of exact appends. |
 | No later writer for the slot | Use the current pinned value. |
 
 For example, suppose a direct append takes A from 3 to 4 rows. A tensor
@@ -824,18 +1320,43 @@ The [mixed recovery tests](../../crates/nxrt-engine/tests/state_kv_pages/invoke/
 compare every choice against serial execution on native pages and tensor
 lowering. The [prefix tests](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/recovery/prefix.rs)
 resume at and between page boundaries and check the next write. The
+[segment tests](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/segments.rs)
+resume through a sibling session, check empty steps and bound allocations
+when recovering a prefix across a tensor projection. The
 [eviction test](../../crates/nxrt-engine/src/native_decode/paged_state/versions/invoke.rs)
 removes a required page in the second slot after planning and checks that
 both private histories are released.
 
-#### Selecting rows inside one KV append
+#### Selecting rows inside one invocation
 
-When the choice is inside a single invocation, use `stage_kv_chunk` on
+When the choice is inside a single invocation, use `stage_append_chunk` on
 `BoundInvocation` or `ManagedComponents`. Each selected successor must append
 once to its bound input. The caller asserts that each row denotes the
 same decision across slots and batch lanes. The runtime checks one common
 positive width and keeps each slot's own starting length. Only the selected
 writes advance. Read-only slots keep their original pins.
+
+A single decision can include KV, a growing `TensorBundle` field, or both.
+For example, accepting two tokens must retain their keys, values and
+position IDs together. Position IDs can be discontinuous. A cut counts
+rows in append order and never compares position values.
+
+```text
+                      proposed       accept two
+K/V [a b]          + [c d e]    →   [a b c d]   ┐
+IDs [3 1]          + [5 9 2]    →   [3 1 5 9]   ┴─ one epoch
+query at 5 can see the rejected position 2 → discard full-call outputs
+```
+
+For a bundle the selected output must prove `Concat(StateRead(input), step)`
+on the declared axis. The public step supplies its own row count. A
+replacement of an entire hidden matrix, a computed step or a sibling's
+append proof cannot authorize that cut. Use whole invocations or replay
+for such a graph. A partial acceptance detaches just the selected part of
+the step for each outer lane and shares the prior field. Changing the
+append axis of a segmented history creates a new contiguous accepted
+rectangle. See the [two-axis tests](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/segments.rs)
+and [position tests](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/coordinates.rs).
 
 `KvPlan::prefix_appends` proves that later feed rows cannot influence earlier
 K/V rows. A direct K/V feed or a row plus immutable bias uses axis 2 of
@@ -852,7 +1373,7 @@ and [stack](../../crates/nxrt-engine/tests/state_kv_pages/invoke/stack.rs) tests
 
 ```rust,ignore
 let base = state.version()?;
-let chunk = components.stage_kv_chunk("verify", &state, &base, &inputs)?;
+let chunk = components.stage_append_chunk("verify", &state, &base, &inputs)?;
 let accepted = decide(chunk.inspect()?)?;
 if let Some(rows) = std::num::NonZeroUsize::new(accepted) {
     let committed = chunk.publish(rows)?;
@@ -873,7 +1394,7 @@ Use a proven causal reader or compute the required read from the chosen state.
 For coupled tensor carries, sampler decisions or other effects use
 [complete workflow turns](../genai/AUTHORING_GUIDE.md#selecting-a-prefix-of-whole-turns).
 
-An interior cut copies the accepted dense history per batch and head, or
+For KV an interior cut copies the accepted dense history per batch and head, or
 forks a checked exact prefix from a pinned FP32 page store. A multi-row
 invocation can still require tensor lowering and reimport. The store must
 opt into exact imported prefixes. This proof applies within that result
@@ -922,6 +1443,28 @@ program reuses the compiled plan and graph sessions serially. Fork copies
 committed tensor state and output cursors and shares immutable slot values.
 Every group must allow the fork.
 
+When several branches compete to continue the same workflow, keep the
+parent available while evaluating candidates. Choose a complete turn on
+the child first, optionally using a bounded `attempt`.
+
+```rust,ignore
+let mut candidate = program.fork_for_promotion(&state)?;
+let proposed = program.run_tensors(&mut candidate, inputs)?;
+if accept(&proposed) {
+    program.promote(&mut state, &candidate)?;
+    deliver(proposed)?;
+}
+```
+
+The candidate remembers only its direct parent's interpreter identity and
+turn. Promotion stages a normal fork of the winner, including tensor carries
+and output cursors, then replaces the parent under exclusive access. The
+child remains runnable. Failed staging leaves both branches available for
+retry. A successful replacement invalidates sibling candidates even when
+the turn number stays the same. Promote nested choices from the leaves up.
+Ordinary forks and handoffs start independent lineages. The caller must
+withhold speculative outputs and external effects until selection succeeds.
+
 Use `run` with a generation control for cancellation. The state already
 identifies the session. A failed graph, invalid output or cancellation before
 commit drops the private frame. The final slot swap is infallible and runs
@@ -949,8 +1492,27 @@ weights. It creates one owner per slot ID or uses the supplied
 `ManagedLoadOptions::owners` override. Separate loads can also hand off
 history when the caller supplies matching owners.
 
+Source mappings belong to the load. Execution choices belong to the caller.
+Each `ManagedEntrypoint` selects one occurrence of a workflow. Two entries
+can name the same workflow and use different EPs. For each invoked ONNX
+component the loader takes the first complete `SessionResources` it finds
+in the component overrides, the entry default and `ManagedLoadOptions::resources`.
+The choice covers provider order, immutable weight group and prepared context
+resolver together. To share a weight group with a sibling, explicitly include
+it in both choices. Ordinary graphs and opaque graphs follow the same rule,
+including any tensor stages prepared later.
+
+The loader rejects overrides for unused or non-ONNX components before
+mapping weights. The package cannot authorize a provider or a weight group.
+Selection leaves the shared slot owners and the handoff checks unchanged.
+Zero host copy at handoff does not guarantee zero transfers during execution.
+
 ```rust,ignore
-let programs = ManagedWorkflow::open_package_group(root, &[None, Some("next")], options)?;
+let mut next = ManagedEntrypoint::new(Some("next"));
+next.resources = Some(&next_resources);
+next.components.insert("encoder", &encoder_resources);
+let entries = [ManagedEntrypoint::default(), next];
+let programs = ManagedWorkflow::open_package_group(root, &entries, options)?;
 let mut programs = programs.into_iter();
 let mut producer = programs.next().unwrap();
 let mut consumer = programs.next().unwrap();
@@ -1161,8 +1723,31 @@ empty initial slots and commit-only publication. An unnamed request owns
 its history for one turn. A named request reuses its committed head.
 Cancellation or validation failure before commit leaves that head unchanged.
 A disconnected consumer after commit cannot roll back the turn. For
-explicit initial values or a fork use the managed workflow API above.
-Tensor-only checkpoints cannot capture a managed generation session.
+explicit initial values use the managed workflow API above.
+
+For an independent branch within the same engine, use the standard
+session API. A token workflow needs a slot with a successor or a
+session carry. Read-only slots alone cannot remember a conversation.
+
+```rust,ignore
+let parent = engine.create_session()?;
+engine.generate_in_session(parent, first_turn)?;
+let position = engine.session_position(parent)?;
+let plan = engine.prepare_session_fork(parent, position)?;
+let child = engine.fork_session(plan)?;
+engine.close_session(parent)?;
+let reply = engine.generate_in_session(child, next_turn)?;
+```
+
+Preparation checks branch access across all participating groups and
+pins the committed slot frame alongside the tensor carries. Publication
+checks the parent version again, even when the token position did not
+change. Parent and child can then advance or close independently.
+An uninitialized session stays lazy in both branches. Raw workflow
+names share the same namespace, so generated IDs skip live names.
+Tensor-only checkpoints and portable tensor state files cannot capture
+a managed generation session.
+
 Slot capacity limits storage even if the graph selects its own tokens.
 Only an explicit deployment context ceiling requires the runtime to
 measure a generation clock. The [server](../genai/MODEL_PACKAGE.md#serving-the-root-workflow)
@@ -1216,6 +1801,34 @@ let restored = state.reserve(&committed)?.restore(&saved)?;
 assert!(restored.epoch() > committed.epoch());
 ```
 
+### Reading selected rows together
+
+Suppose a writer updates A and then B. Two separate reads could return
+old A and new B, a pair that never existed. Use `pin_many` when one
+invocation needs a consistent view across independent heads.
+
+```rust
+// Resolve and authorize the requested IDs in the caller first.
+let selected = StateHandle::pin_many(&[&b, &a, &b])?;
+assert_eq!(selected[0].version(), selected[2].version());
+let update = b.reserve(selected[0].version())?;
+```
+
+The coordinator briefly locks the distinct selected heads in a common
+order. It returns pins in request order, or fails the whole read with
+the first revoked input index. The caller can reuse the pins in another
+session. The directory mapping IDs to handles must itself be stable
+during selection. Independent commits remain visible individually, so
+new A with old B is valid. Put coupled writes under a single bundle root.
+
+The [indexed CPU test](../../crates/nxrt-session/src/state/publication/tests/indexed.rs)
+shares a frozen embedding table across two sessions. ONNX Gather selects
+the requested rows and Add applies only their pinned corrections. A
+256 KiB table exceeds the 64 KiB governed CPU buffer budget. This bound
+covers tensor payload staging, excluding model weights and caller memory.
+
+### Publishing a single successor
+
 ```text
                  handle + clone
                        |
@@ -1236,6 +1849,15 @@ Reusing the same application slot for another handle creates a fresh
 identity. A write ticket reserves one attempt. Its cancellation observer
 can only abort that attempt, and returns its original result if publication
 won the race. An aborted write releases its reservation immediately.
+
+**Cancellation revokes the right to publish. Execution may finish.**
+An admitted forward can finish in private, including a fused or captured
+graph. The runtime checks cancellation at invocation boundaries and
+arbitrates cancellation against publication atomically. For example,
+a paged chunk checks between tokens, even during sparse replay. It needs
+no layer boundaries or provider interrupts. A provider can stop early
+when safe. Releasing a reservation never makes in-flight storage reusable.
+
 An exact replica install checks the logical version and the precise
 source backing again after comparison. Existing pins keep their original
 allocation. Restore and reset advance the epoch even for identical data.
@@ -1425,6 +2047,51 @@ outputs. The callback may race cancellation, so defer external effects
 until a successful receipt. Use explicit RNG feedback where rollback is
 required. Binding refuses implicit node state and incomplete inventories.
 
+An application can lend a fixed-width Host frame to the same execution
+and publication path. It may overwrite or return the source buffer as soon
+as staging returns, even if it has yet to decide whether to commit.
+
+```rust,ignore
+let ticket = head.reserve(&head.version()?)?;
+let candidate = {
+    let view = HostTensorRef::new(dtype, &shape, &frame_bytes)?;
+    feedback.stage(ticket.base().get(), StateInputs::ScopedHost(&[("frame", view)]))?
+};
+drop(frame_bytes);
+if accept(&candidate.outputs) {
+    let committed = ticket.publish_pinned(candidate.state)?;
+    deliver(committed, candidate.outputs);
+}
+```
+
+Use one `nxrt_session::state::StateInputs` per call. Pass named tensor
+references directly or choose `ScopedHost` for contiguous fixed-width
+inputs. Use `Tensor::borrow_host()` to include an existing Host tensor
+in a borrowed batch. The same choice applies to guarded calls, feedback
+(including growth), raw opaque invocations, bound slots and direct
+`ManagedComponents` calls. A staged chunk or trajectory can outlive each
+step’s input buffers. Each step rechecks its masks and write addresses.
+
+```rust,ignore
+let feeds = [("q", query), ("k", keys), ("v", values)];
+let outputs = session.invoke(StateInputs::ScopedHost(&feeds), &[("past", &history)])?;
+```
+
+Direct KV rows and additive masks need aligned, little-endian FP32
+storage on a little-endian host. A rejected loan leaves the prior version
+available for retry. A feed retained as a replacement field in a row plan
+gets an independent copy funded by the selected Host provider.
+
+Tensor fragments follow the executor’s synchronous Host loan contract. An
+aligned read-only input can bypass staging. A misaligned buffer or an input
+returned directly as a graph output requires independent storage. No
+external pointer enters a retained signature or candidate. This does not
+authorize asynchronous use of foreign surfaces. The [sensor test](../../crates/nxrt-session/src/state/feedback/tests/sensors.rs)
+runs a 1 MiB frame with 64 KiB of governed CPU buffer funding, reuses the
+frame across streams before publishing, and discards late and cancelled
+updates. Each stream owns its own handle. Its caller decides how to order
+frames and enforce deadlines.
+
 This reference path replaces full tensors. It can copy borrowed output
 storage and materialize the entire present cache. It gives no guarantee of
 bounded device scratch or page reuse. See the [Native CPU examples](../../crates/nxrt-session/src/state/feedback/tests.rs)
@@ -1563,18 +2230,18 @@ unavailable. A submitted failure is terminal for that attempt.
 
 ```rust
 let plan = provider.prepare_resident_feedback(&session, &spec, &ports)?;
-let head = StateHandle::new(plan.upload(&host_state)?);
+let head = plan.start(&host_state)?;
 let first = plan.warmup(
     head.reserve(&head.version()?)?, &inputs, &mut first_outputs, scratch_limit,
 )?;
 let first = first.publish()?;
 let mut scratch = first.scratch;
 let ticket = head.reserve(first.state.version())?;
+// Send the attempt handles to the request thread. Keep the ticket here.
+let receipt = ticket.receipt();
 let cancel = ticket.cancellation();
+request_owner.send((receipt, cancel))?;
 let pending = plan.enqueue(ticket, &next_inputs, &mut next_outputs, &mut scratch)?;
-if stop_requested {
-    cancel.cancel();
-}
 let ready = pending.finish()?;
 let committed = ready.publish()?;
 ```
@@ -1585,7 +2252,12 @@ let committed = ready.publish()?;
   exclusive allocation for every output in graph order via `plan.stream()`.
   A bounded warmup executes a real step. Its scratch is evidence for this
   invocation only. A larger request can fail.
-- Cancellation releases the logical writer immediately. The runtime can
+- A request handler can keep a passive `WriteReceipt` or receive explicit
+  authority to call `WriteCancellation::cancel` on disconnect. Both refer
+  to one attempt and hold no device buffers. Cancellation and publication
+  resolve the same decision exactly once. A late cancellation returns
+  that attempt's outcome even after a retry or owner teardown.
+- An abort releases the logical writer immediately. The runtime can
   still be busy. Always finish to observe errors. Dropping a pending step
   cancels and may block to drain the stream. Compute failure with a successful
   fence permits retry. Failed fencing quarantines the physical loans and
@@ -1610,6 +2282,10 @@ update. A device tensor handle would let another dispatch retain that result
 even if the solver subsequently vetoed the update. Instead, the decision
 can inspect a temporary Host copy of an ordinary output. Select by index in
 graph order after removing feedback ports. The limit bounds one readback.
+The stream lends its synchronous transfer workspace to the inspection.
+Repeated checks of the same shape reuse the Host allocation after warmup.
+Each check still copies the selected output. Nested checks need separate
+storage while the outer bytes are borrowed.
 
 ```rust
 let accepted = ready.publish_with_decision(|candidate| {
@@ -1651,6 +2327,58 @@ on Linux or macOS. For hardware qualification on Linux set
 The local C callbacks test ordering and ownership. Actual CUDA overlap,
 device memory peaks and capture remain unverified.
 
+### Feed a completed value to a second Device plan
+
+An encoder and a streaming decoder can each own a different recurrence.
+Pass the encoder's published feature tensor to an ordinary decoder input.
+Each step commits independently. No common state spec, shared weights or
+joint write ticket is needed. Keep the two plans in an authorized scope.
+
+```text
+A state → step A → A successor
+               └→ published feature ──┬─ same runtime → retained reader ──┐
+                                      └─ independent → read → upload ────┤
+                                                                         ↓
+B state ──────────────────────────────────────────────────────────────→ step B → B successor
+```
+
+```rust
+let edge = decoder.plan_input(1, encoder.stream(), &published.outputs[0])?;
+let cost = edge.transfer();
+let staged = edge.stage(limits)?;
+drop(published);
+// Drop staged here to cancel, e.g. if the frame missed its deadline.
+let feature = staged.finish()?;
+let candidate = decoder.warmup(ticket, &[&feature], &mut outputs, scratch_limit)?;
+let result = candidate.publish()?;
+```
+
+The input index is in compiled graph order. The call to `warmup` takes
+only ordinary feeds. Planning rejects feedback ports, foreign source
+streams and mismatched types or dimensions before copying. Insert an
+explicit conversion when producer and consumer contracts differ.
+
+- On the same runtime, zero transfer limits suffice. The staged reader
+  retains the output allocation. A fixed producer may return
+  `ResidentCycleRun::Pinned` until the last reader releases it. The caller
+  can wait and retry that ticket or use independent output storage.
+- Across runtimes, budget one payload each for Host staging and the new
+  Device input. Staging completes a synchronous readback. The producer
+  may now be destroyed. Finishing uploads from those owned bytes.
+  Dropping the stage avoids that upload. Bound the number of pending
+  frames in the caller. Limits apply per edge.
+
+The [pipeline tests](../../crates/nxrt-session/src/state/feedback/resident/tests/input.rs)
+count copies on two small recurrences, check reuse after a pinned output,
+and inject a lost upload on the consumer. The producer's committed result
+remains readable. To check two independent CUDA runtimes with a trusted
+plugin in `NXRT_CUDA_PLUGIN_PATH`, run
+`cargo test --locked -p nxrt-session --lib cuda_independent_feedback_consumes_a_published_output -- --ignored`.
+
+If the consumer already has a captured input address, use a
+[fixed feed refill](#feed-a-running-cycle-from-another-device-plan)
+to update that address between replays.
+
 ### Move a completed bundle between Device plans
 
 A second program may continue an iteration from the same logical version.
@@ -1661,18 +2389,20 @@ also have matching concrete dimensions, even for bounded specs. The two
 programs may have different local port names or orders.
 
 ```text
-pin version n on A ───► B.plan_handoff(pin)
-                               │
-                 same compiled runtime?
-                    /                  \
-       share immutable buffers       copy one slot at a time
-       no Host staging               A → Host staging → B
-                    \                  /
-                   private complete replica
-                               │
-                 recheck B and exact source
-                    /                  \
-            install at n          discard replica
+current pin A at n ──► B.plan_handoff(pin) ──► expected representation A
+                               │                         │
+                   choose one input at n                 │
+                    /                  \                 │
+          Device A or replica C      Host checkpoint     │
+              /           \                  │           │
+     same runtime     independent            │           │
+     share buffers    via Host         direct upload     │
+              \            │                /            │
+                complete private B at n                  │
+                   /              \                      │
+         into_pin()                install(head) ◄───────┘
+       retain read copy          recheck B and exact A
+       head stays on A           replace A or reject
 ```
 
 ```rust
@@ -1689,6 +2419,11 @@ let current = head.pin()?;    // same version, destination bindings
 assert_eq!(old.version(), current.version());
 ```
 
+- The current pin is the default input. `plan.with_replica(&saved)?`
+  selects a Device pin from the same lineage and epoch with the same
+  spec and concrete shapes. Transfer costs and runtime health checks
+  follow the selected input. Installation still requires the exact
+  representation observed by `plan_handoff`.
 - `Shared` requires the exact live plugin runtime. The new plan retains the
   original allocations through read leases. Even a retired source cannot
   recycle them while a destination reader remains. A second binding of the
@@ -1702,6 +2437,12 @@ assert_eq!(old.version(), current.version());
   ceilings exclude allocator overhead and plugin internals. They reserve
   no global capacity. Default limits permit sharing only.
   This API does not negotiate peer DMA, change precision or resize state.
+- `Checkpoint` requires an explicit `plan.with_checkpoint(&saved)?`.
+  The saved Host pin supplies every slot, even when the source is
+  quarantined. This route checks the same lineage, epoch, spec and
+  concrete shapes before any upload. It needs `upload_bytes` of new
+  Device inputs and zero extra Host staging. The caller has already
+  paid for the checkpoint. There is no automatic readback on a miss.
 - A failed copy with uncertain completion quarantines the affected runtime
   and its outstanding loans. Earlier successful slots remain unpublished.
   A failed readback may make the original runtime unusable. Recover from a
@@ -1714,6 +2455,29 @@ assert_eq!(old.version(), current.version());
   writers to keep subsequent steps on B. Old pins, forks and any fixed cycles
   stay bound to their original buffers. Prepare fresh bindings on B.
 
+**Keep a standby without moving the writer.** A completed transfer can
+become a read pin. The caller owns its lifetime and pays for any retained
+Device buffers. Use an independent runtime for fault isolation.
+
+```rust
+let pin = head.pin()?;
+let saved = standby.plan_handoff(&pin)?.stage(&head, limits)?.into_pin()?;
+// A later attempt on the primary loses its fence before publication.
+let current = head.pin()?;
+let repair = standby.plan_handoff(&current)?.with_replica(&saved)?;
+repair.stage(&head, ResidentTransferLimits::default())?.install(&head)?;
+```
+
+Here the standby already owns the committed buffers. Repair needs zero
+Host staging and zero new Device payload bytes. A successful intervening
+commit makes the saved pin stale. The same rule lets a caller switch
+A → B → A using the original pin on A when the epoch still matches.
+Every installation creates a fresh representation identity, so a request
+planned before the round trip cannot overwrite the result. The
+[three-runtime test](../../crates/nxrt-session/src/state/feedback/resident/tests/growth.rs)
+also checks that replacing the head between slots stops the next
+readback even when a separate Device pin still supplies valid bytes.
+
 For speculative work, replace `stage` and `install` above with a loop.
 The caller controls pacing and cancellation without holding a write ticket.
 
@@ -1721,8 +2485,8 @@ The caller controls pacing and cancellation without holding a write ticket.
 use std::ops::ControlFlow;
 let mut pending = plan.prefetch(&head, limits)?;
 loop {
-    let (slot, bytes) = pending.next_slot();
-    if !still_needed(slot, bytes) {
+    let (slot, transfer) = pending.next_transfer();
+    if !still_needed(slot, transfer) {
         drop(pending);
         break;
     }
@@ -1736,13 +2500,25 @@ loop {
 }
 ```
 
-Each advance checks the source and completes one slot synchronously. A
-caller can yield or discard partial work between slots. An in-flight copy
-runs to completion. Only a complete replica can reach the final atomic
-source check. With 4-byte and 16-byte slots a bridge needs 16 Host bytes
-and 20 Device bytes. [Fixture tests](../../crates/nxrt-session/src/state/feedback/resident/tests/growth.rs)
-verify that cancellation after the first slot releases its 4 bytes and
-that a superseded source stops the second copy.
+Admit the whole route up front. Each advance checks the exact source
+before and after one synchronous operation. An in-flight copy runs to
+completion. No stream transaction spans a pause. Only a complete replica
+can reach the final atomic source check at installation.
+
+```text
+Two slots     v (4 bytes)                 x (16 bytes)
+Via Host      read 4 → upload 4       →   read 16 → upload 16
+Checkpoint             upload 4       →             upload 16
+Same runtime           share 4        →             share 16
+```
+
+Every arrow is a cancellation point. The bridge reuses the readback
+allocation for upload and needs at most 16 Host bytes plus 20 new Device
+bytes. A pinned Host checkpoint removes both staging and source readback.
+Sharing retains the payload without copying it.
+[Fixture tests](../../crates/nxrt-session/src/state/feedback/resident/tests/growth.rs)
+verify that a commit, revocation or same-epoch replacement stops the
+next transfer and that dropping partial work releases its allocations.
 
 [Handoff tests](../../crates/nxrt-session/src/state/feedback/resident/tests/handoff.rs)
 continue the two-slot recurrence after a direct share and after a bridge
@@ -1751,6 +2527,429 @@ counts and injects failures on the second upload and second readback. The option
 `cuda_resident_handoff_shares_and_bridges` test uses the same CUDA setup as
 the preceding section. Local fixture results do not establish hardware
 latency or overlap.
+
+### Repair a lost Device runtime from Host
+
+A lost fence can make even a committed input unreadable on its original
+runtime. When this failure must be recoverable, keep a
+[`VersionPin<TensorState>`](../../crates/nxrt-session/src/state/feedback/resident/handoff.rs)
+at a healthy commit boundary. If this version came from Host, keep its
+original pin. Otherwise download a complete copy before losing the device.
+Neither case pins the Device allocations.
+For a replacement with a larger capacity, [grow directly from that
+checkpoint](#recover-directly-on-a-larger-profile) instead of installing
+an equal-shape replica first.
+
+```text
+commit n ─── capture n ───────────────────── Host checkpoint n
+   │                                               │
+attempt n+1 loses its fence                       │
+   │                                               ▼
+head n on quarantined A                      upload to fresh B
+   └──────── check current pin at installation ─────┘
+                           │
+                   same head n on B
+```
+
+```rust
+use nxrt_session::state::ResidentTransferLimits;
+
+let saved = head.pin()?.host_checkpoint(&host, 20)?;
+// Later, after settling the failed submission and opening a compatible plan.
+let limits = ResidentTransferLimits { host_staging: 0, device_inputs: 20 };
+let repair = replacement_plan.stage_repair(&head, &saved, limits)?;
+repair.install(&head)?;
+assert_eq!(&head.version()?, saved.version());
+```
+
+For a scheduled backup, first inspect the complete retained cost with
+`source.get().checkpoint_bytes()?`. To keep interactive work moving, yield
+between slots without reserving a writer. Each advance synchronously
+reads one slot into its final Host allocation.
+
+```rust
+let source = head.pin()?;
+let mut pending = source.prefetch_checkpoint(&head, &host, host_limit)?;
+let saved = loop {
+    let (slot, bytes) = pending.next_slot();
+    // The caller chooses when to proceed, or drops pending to cancel.
+    match pending.advance()? {
+        std::ops::ControlFlow::Continue(next) => pending = next,
+        std::ops::ControlFlow::Break(saved) => break saved,
+    }
+};
+assert_eq!(saved.version(), source.version());
+```
+
+Check the exact head before each read and again before exposing the
+checkpoint. A new commit, revocation or same-version replacement stops
+the capture and releases provisional Host storage. A complete checkpoint
+is an immutable pin. Taking over write authority still requires a separate
+[version check](#continue-on-host-when-no-replacement-device-is-available).
+For an intentional archive of an older pin, use `source.host_checkpoint`.
+A scheduled backup can lose its race with the next commit. If every commit
+needs a backup, [require one before publication](#require-a-checkpoint-before-publication).
+
+The [two-slot tests](../../crates/nxrt-session/src/state/feedback/resident/tests/growth.rs)
+share both upload and capture steps with the optional
+`cuda_growth_across_static_profiles` test. The fixture checks Host charges
+after cancellation and resumes on CPU after the Device session is gone.
+
+For an interruptible repair, use the same prefetch loop as an ordinary
+handoff. The current Device pin identifies the representation to replace.
+The saved pin supplies the data. Only the destination receives Device
+calls. A same-epoch move during a yield invalidates this plan. Start a
+fresh plan with the new Device pin and reuse the exact Host checkpoint.
+
+```rust
+let source = head.pin()?;
+let plan = replacement_plan.plan_handoff(&source)?.with_checkpoint(&saved)?;
+let pending = plan.prefetch(&head, limits)?;
+```
+
+For 4-byte and 16-byte slots, capture admits 20 Host payload bytes before
+reading either slot. Each synchronous transfer writes directly into its
+final tensor on the supplied Host allocator. There is no extra staging slot.
+The allocator may independently refuse the next destination. On refusal
+or cancellation the attempt releases completed destinations. If a copy
+loses completion, its runtime quarantines both endpoints and retains their
+funding. [Fixture tests](../../crates/nxrt-session/src/state/feedback/resident/tests/growth.rs)
+check the actual destination address and the live Host charges in each case.
+
+Repair needs a matching spec and concrete profile. Only the destination
+runtime receives transfers. It reads directly from the immutable Host pin,
+so the 20-byte upload needs no temporary Host payload. The Device input
+limit still covers all 20 bytes. Staging checks the current lineage and epoch.
+Installation also checks that the representation seen when staging began
+is still current. Concurrent replacement, a new commit or revocation
+discards a late repair. Existing pins retain their original backing.
+
+The transfer owns a clone of the source pin for the duration of each
+synchronous upload. It exposes a read-only pointer. Success releases the
+clone immediately. If the Device cannot prove completion, quarantine
+retains the destination and the **whole pinned Host bundle** for the
+process lifetime. This keeps every byte accessible to the pending reader
+without granting write access. The caller can retry from its existing pin
+on a fresh runtime. Borrowed seeds passed to `start` still need a staging
+copy because their owners may disappear when the call returns.
+
+**Recovering captured execution.** The logical version survives repair.
+The captured calls still name buffers on the failed runtime. Discard the
+old cycle, supply the pending ordinary inputs again and call
+[`prepare_cycle`](#reuse-fixed-device-addresses-across-committed-steps)
+on the repaired head with fresh output allocations. When supported, the
+new cycle captures each direction on first use. The failed ticket stays
+aborted even when a new attempt commits the step.
+
+The [replay test](../../crates/nxrt-session/src/state/feedback/resident/tests/handoff.rs)
+loses the fence on step three, restores step two, then checks both the
+ordinary output and state after step five. The default test uses two
+C fixtures. To use a real CUDA destination, set `NXRT_CUDA_PLUGIN_PATH`
+to a trusted matching plugin with graph capture and run
+`cargo test --locked -p nxrt-session --lib cuda_recaptures_after_lost_replay -- --ignored`.
+The source failure is always injected.
+
+### Require a checkpoint before publication
+
+If a commit must be recoverable even when the next readback fails, keep
+the previous checkpoint and request a copy of the fenced candidate before
+advancing the head. Query `ready.checkpoint_bytes()?` for this candidate.
+After growth the committed layout can underestimate the new charge.
+
+```rust
+use nxrt_session::state::StateDecision;
+
+let result = ready.publish_with_checkpoint(&host, 20, |candidate| {
+    // Inspect ordinary outputs here if the caller needs to veto the step.
+    Ok(StateDecision::Publish)
+})?;
+if let Some((step, saved)) = result {
+    assert_eq!(step.state.version(), saved.version());
+    // Retain saved before discarding the previous checkpoint.
+}
+```
+
+A veto skips the state copy. On acceptance the caller pays for the new
+checkpoint while the old checkpoint is still live. Check cancellation
+between slots and after the last readback. Only the successful publication supplies
+the version for the completed copy. A failed copy returns no output handles
+and leaves the old epoch current. A lost fence on the original runtime can
+still require its previous checkpoint. Ordinary publication adds no copy.
+
+To schedule work between slot reads, use the same path explicitly.
+`ReadyResidentStep::prefetch_checkpoint` reserves the candidate's writer
+throughout the copy. In contrast, `ResidentPin::prefetch_checkpoint` reads
+a previously committed version and holds no writer. Neither cursor holds a
+stream transaction across calls.
+
+```text
+fenced candidate    decision and whole-checkpoint budget
+        │
+        ├─ advance → Host slot 0 ─ pause ─ advance → Host slot 1
+        │                                                │
+        │             all reads complete, still private ─┘
+        │
+        └─ publish → Device version and Host recovery pin at the same epoch
+```
+
+```rust
+use std::ops::ControlFlow;
+if let Some(mut pending) = ready.prefetch_checkpoint(&host, limit, decide)? {
+    loop {
+        let (slot, bytes) = pending.next_slot();
+        schedule_read(slot, bytes)?;
+        match pending.advance()? {
+            ControlFlow::Continue(next) => pending = next,
+            ControlFlow::Break(staged) => {
+                let (step, saved) = staged.publish()?;
+                assert_eq!(step.state.version(), saved.version());
+                break;
+            }
+        }
+    }
+}
+```
+
+Each advance reads one slot synchronously into its final Host allocation.
+Dropping the cursor or the fully staged checkpoint aborts the attempt and
+refunds those allocations without pooling. The final commit rechecks the
+writer and Device health. A late cancellation or failed Device fence cannot
+turn the private copy into a recovery pin. Keep the prior pin through this
+decision.
+
+This is opt-in, in-process recovery. Repair and takeover reject an older
+checkpoint. Explicitly restoring older data through a write ticket commits
+a fresh epoch. A caller that needs every committed version recoverable must
+capture at each such boundary or retain a separate replay path. Recovering
+state does not replay a response or decide whether to retry an operation.
+
+### Require a Device standby before publication
+
+Making a replica after publication leaves a gap. If the primary fails in
+that gap, the newest committed version may be unreadable. When a second
+runtime needs to take over immediately, prepare its copy before advancing
+the head. The caller selects the standby and retains the last good pin.
+
+```text
+head n + saved n
+       │
+       ├─ primary computes and fences a private successor
+       ├─ inspect ordinary outputs ── veto → keep n
+       ├─ copy all state slots to the standby under budget
+       │      └─ cancelled writer or failed copy → keep n
+       └─ publish once → primary head n+1, outputs and standby pin n+1
+```
+
+```rust
+let cost = ready.standby_transfer(&standby)?;
+let outcome = ready.publish_with_standby(&standby, limits, |candidate| {
+    inspect(candidate)?;
+    Ok(StateDecision::Publish)
+})?;
+if let Some((step, saved)) = outcome {
+    assert_eq!(step.state.version(), saved.version());
+    // Keep saved for a later with_replica or plan_growth_from_replica.
+}
+```
+
+The standby must match the candidate's shared spec and concrete shapes,
+including the new capacity after growth. Two plans on one runtime share
+quarantine and cannot protect each other. Separate runtimes may still
+share hardware or a process. Choose the fault boundary accordingly.
+
+For explicit pacing, use the same steps as `publish_with_standby`.
+The decision runs once. A veto returns `None` before any copy. The
+candidate retains its write ticket while paused. Dropping either the
+pending or fully staged backup aborts the candidate and leaves the
+previous version current.
+
+```rust
+use std::ops::ControlFlow;
+if let Some(mut pending) = ready.prefetch_standby(&standby, limits, decide)? {
+    loop {
+        let (slot, transfer) = pending.next_transfer();
+        if !still_needed(slot, transfer) {
+            break;
+        }
+        match pending.advance()? {
+            ControlFlow::Continue(next) => pending = next,
+            ControlFlow::Break(staged) => {
+                let (step, saved) = staged.publish()?;
+                assert_eq!(step.state.version(), saved.version());
+                break;
+            }
+        }
+    }
+}
+```
+
+The bridge reads each slot synchronously through Host memory.
+Budget the largest slot for staging and the full new state for Device
+inputs, in addition to any previous standby still held. Ordinary outputs
+and scratch stay on the primary. Check cancellation before and after each
+transfer. Publication rechecks the ticket and both runtimes, even after
+the last upload. A failed readback can quarantine the primary, so keep
+the previous backup until the commit succeeds.
+
+The [failure tests](../../crates/nxrt-session/src/state/feedback/resident/tests/growth/standby.rs)
+lose completion on the second slot in either direction and verify recovery
+after growth. The [capture test](../../crates/nxrt-session/src/state/feedback/resident/tests/handoff.rs)
+retains four versions through reuse of both primary banks. The default
+tests use C plugins. With a trusted CUDA plugin in `NXRT_CUDA_PLUGIN_PATH`,
+run `cargo test --locked -p nxrt-session --lib cuda_captured_standby_preserves_old_versions -- --ignored`.
+
+### Continue on Host when no replacement device is available
+
+An application can explicitly move the right to advance a fixed tensor
+bundle between a Device plan and a Host feedback session. Bind both with
+the same `TensorStateSpec` and weight group. The runtime never retries
+the failed step automatically.
+
+```text
+Device A head n ─── failed n+1, ticket settled
+     │
+     └── checkpoint n ──► Host head n ── run ──► Host head n+1
+                                                       │
+                            bounded, complete upload ──┘
+                                       │
+                                       ▼
+                                Device B head n+1
+```
+
+```rust
+let cpu_head = cpu.take_over_checkpoint(&device_head, &saved)?;
+let next = cpu.run(cpu_head.reserve(saved.version())?, inputs)?;
+let device_head = replacement.take_over_host(&cpu_head, &next.state, limits)?;
+assert_eq!(&device_head.version()?, next.state.version());
+// Keep next.state until a later Device commit has its own recovery path.
+// If the first attempt loses its fence, settle it before resuming on Host.
+let recovered = cpu.take_over_checkpoint(&device_head, &next.state)?;
+```
+
+Host takeover shares the immutable checkpoint without reading the source
+device. Validate the exact version, spec, fixed extents and shared symbols
+among feedback inputs. Ordinary feeds and invocation-specific guards
+remain checks on the next run. A fresh upload with `take_over_host`
+requires a compatible concrete profile and a budget for all Device inputs.
+
+For an interruptible upload, keep executing on Host until the destination
+is ready. The same [handoff planner](../../crates/nxrt-session/src/state/feedback/resident/handoff.rs)
+accepts a Host or Device head. Its source type controls the final action.
+Installing a Device representation keeps the original writer. Moving a Host
+writer to Device retires the old aliases and returns the new handle.
+
+```rust
+let pin = cpu_head.pin()?;
+let route = replacement.plan_upload(&pin)?;
+let cost = route.transfer(); // Checkpoint, zero extra Host staging
+let mut pending = route.prefetch(&cpu_head, limits)?;
+let active = loop {
+    // The caller can yield here or drop pending to cancel.
+    match pending.advance()? {
+        std::ops::ControlFlow::Continue(next) => pending = next,
+        std::ops::ControlFlow::Break(ready) => break ready.take_over(&cpu_head)?,
+    }
+};
+```
+
+Admission covers all slots. Before each upload, check that the pinned
+source still backs the head. Each call retains the source pin through
+completion. A Host commit after the first 4 bytes of a 20-byte pair
+prevents the remaining 16-byte upload. A later commit, an active writer
+or a lost destination fence prevents takeover. To keep a read replica
+without moving the writer, call `ready.into_pin()` instead.
+
+If the Host writer has yet to advance, a retained standby can resume the
+same version directly. This also lets a caller pre-upload a Host checkpoint
+while deciding where to execute. The upload spends the budget once.
+
+```rust
+let replica = staging_plan.upload_checkpoint(&cpu_head.pin()?, limits)?;
+// Another binding on the same live runtime may consume the buffers.
+let active = execution_plan.take_over_replica(&cpu_head, &replica)?;
+```
+
+The [standby tests](../../crates/nxrt-session/src/state/feedback/resident/tests/growth/standby.rs)
+check zero additional transfer bytes and Device allocations. The replica
+must match the Host lineage and epoch, target spec, concrete shapes and
+healthy runtime. A different runtime requires an explicit upload. Fresh
+wrappers around the shared buffers prevent an old staged installation
+from becoming valid again after a round trip.
+
+Each successful move keeps the lineage and epoch. All clones of the old
+handle become revoked. Pass the returned handle to every future writer.
+Pins retain their backing and independent forks keep their own admission.
+An active writer prevents takeover. The final check requires the same
+physical source pin under the old head lock. Concurrent takeover has one
+winner. Failed preparation leaves the source alone. Use same-type replica
+installation when existing aliases should follow a new Device placement.
+
+The [feedback tests](../../crates/nxrt-session/src/state/feedback/resident/tests/growth.rs)
+continue a two-slot recurrence after a lost fence, run the next step on
+Native CPU, reject a partial upload and return to a fresh Device plan.
+The [coordinator tests](../../crates/nxrt-session/src/state/publication/tests.rs)
+race two transfers and reject replaced or stale sources.
+
+### Run a branch on another device
+
+A checkpoint preserves both the lineage and the epoch. Its owner can read
+or fork it without moving the original writer. This lets a Host session
+evaluate a branch while the Device plan keeps the parent available.
+
+```text
+Device parent n ── download ──► Host pin n
+      │                              └── fork ──► child 0 ── run ──► child 1
+      │                                                                  │
+      └── reserve n ── promote ◄──── Device pin of child 1 ◄── upload ────┘
+                         │
+                   Device parent n+1
+```
+
+```rust
+let saved = parent.pin()?.host_checkpoint(&host, 20)?;
+let (branch, point) = saved.fork_for_promotion();
+let next = cpu.run(branch.reserve(&branch.version()?)?, inputs)?;
+let selected = device.upload_checkpoint(&next.state, limits)?;
+let committed = parent.reserve(point.parent())?.promote(&point, &selected)?;
+```
+
+Only the final promotion writes the parent. The upload checks the bound
+spec, concrete dimensions and destination budget. Reserve
+the parent after uploading to keep its writer available during the copy.
+If another writer advanced it, discard the uploaded candidate. Promotion
+also rejects a snapshot from a different child.
+
+An upload can succeed and a later command on the same runtime can lose
+its fence before the parent commits. A valid lineage alone cannot prove
+that the selected storage is still usable.
+
+```text
+restore / promote / publish
+          │
+          ├─ same plan       → check for quarantine ──────────┐
+          └─ changing plans  → check spec and idle target ────┤
+                                                            ▼
+                                                check writer and commit
+```
+
+`plan.start` returns a `ResidentHandle`. Its `ResidentPin` and
+`ResidentTicket` preserve the publication guard across forks and
+checkpoint uploads. Each semantic write checks the destination before
+taking the head lock. A busy target can be retried after completion with
+a new reservation. If it lost a fence, upload the saved Host checkpoint
+to a healthy plan. Either failure aborts the attempt and preserves the
+parent epoch. Ordinary Host tickets use a zero-sized, no-op guard.
+Other stores can implement `PublicationGuard<T>` and start with
+`StateHandle::<_, Guard>::with_guard(admitted_value)`. The store owns
+initial admission and must keep the checked storage valid through commit.
+The [injected failure test](../../crates/nxrt-session/src/state/feedback/resident/tests/handoff.rs)
+resumes the parent on its original runtime after replica installation,
+promotion and restore all reject a quarantined target.
+
+For the reverse route,
+fork a Device pin and promote the Host pin from `publish_with_checkpoint`
+into the Host parent. The [two-way test](../../crates/nxrt-session/src/state/feedback/resident/tests/growth.rs)
+keeps the old readers live throughout.
 
 ### Change Device capacity with the next step
 
@@ -1793,14 +2992,37 @@ supply destination output loans in the new graph's order. A fixed capture
 on the old addresses stays with that profile. Prepare any new cycle using
 the committed destination state.
 
-- Stage one slot at a time. A changed slot uses a full synchronous readback
-  and one destination upload. Skip the readback for an empty live prefix.
-  Copy each live span and the destination seed's suffix directly into the
-  upload allocation. A compatible unchanged slot follows the same rules
-  as an equal-shape handoff.
+To yield between copies, replace `plan.stage(limits)` with the following
+loop. The synchronous path drives the same cursor to completion.
+
+```rust
+let mut cursor = plan.prefetch(limits)?;
+let inputs = loop {
+    let (slot, transfer) = cursor.next_transfer();
+    // The caller can schedule this transfer now, pause or drop the cursor.
+    match cursor.advance()? {
+        std::ops::ControlFlow::Continue(next) => cursor = next,
+        std::ops::ControlFlow::Break(inputs) => break inputs,
+    }
+};
+```
+
+Each advance shares one allocation or completes one synchronous readback
+or upload. A paused cursor holds the writer and its private inputs. It
+holds no stream transaction. Other calls can use the streams. A lost
+destination fence stops the next readback. Cancellation cannot interrupt
+a submitted copy. It prevents the next advance and publication. Drop the
+cursor promptly to release the staged bytes and provisional Device inputs.
+
+- Stage one slot at a time. Read a changed slot into the start of its
+  destination-sized Host buffer. Stop at the last live element. A single
+  contiguous copy includes gaps between rows and skips the final padding.
+  After completion, move live spans from last to first and fill each
+  suffix from the destination seed. Upload the same
+  allocation with the new shape. Skip readback for an empty live prefix.
+  An unchanged slot follows the same rules as an equal-shape handoff.
 - Check both budgets before transfers. The Host limit covers the largest
-  simultaneous pair of staging payloads. An unchanged bridged slot uses
-  one staging buffer. The Device limit covers the sum of new input payloads.
+  single upload payload. The Device limit covers the sum of new input payloads.
   Existing seeds, outputs, scratch and provider-private memory are separate.
 - Cancellation after submission still requires draining the destination
   stream. The original writer can be replaced without publishing its late
@@ -1808,17 +3030,93 @@ the committed destination state.
   If a readback loses completion the old version stays selected, but its
   runtime can no longer be trusted. Restore an independent checkpoint.
 
+For example, grow two rows from width two to four with one live element
+each. Writing the first row's suffix too early would overwrite B.
+
+```text
+read back    A  ·  B  0  0  0  0  0
+move row 1   A  ·  B  0  B  b  c  d
+move row 0   A  x  y  z  B  b  c  d   → upload
+```
+
+Uppercase values are live. Lowercase values come from the new seed.
+For N outer rows with stride S bytes and L live bytes per row, one
+readback needs `(N − 1) × S + L` bytes when N and L are positive.
+For a single row the transfer costs exactly L bytes. The Device token
+stays at offset zero and the entire allocation survives through completion.
+The plugin API's `upload_input_with` accepts an optional issuing stream,
+resident tensor and prefix length in bytes. Pass `None` for an entirely
+zeroed buffer. The fill runs outside both transactions. A fill error
+skips upload. An ambiguous copy quarantines the allocation with the
+runtime responsible for that copy. To defer upload, use `stage_input`
+and edit the initialized range through `StagedDeviceInput::bytes_mut`.
+The upload consumes the range. Its temporary allocation is released on
+success, leaving the stream's ordinary reusable input workspace intact.
+
+#### Recover directly on a larger profile
+
+If the old runtime is unavailable, a replacement may only support a
+larger capacity. An exact Device pin or Host checkpoint can supply the
+next step directly. Use an equal-shape handoff to preserve the epoch.
+Use growth to commit the new capacity and the next step together.
+
+```text
+head at n ── reserve ───────────────────────────────┐
+                                                    │
+saved Device n  ─┐                                  │
+                 ├─ choose one → grow live rows     │
+saved Host n    ─┘               keep other slots   │
+                                        ↓           │
+                            larger step + fence     │
+                                        └─ publish → n+1
+```
+
+```rust
+let plan = larger.plan_growth_from_checkpoint(
+    head.reserve(saved.version())?, &saved, &prefixes,
+)?;
+let inputs = plan.stage(limits)?;
+let ready = inputs.warmup(&ordinary, &mut outputs, scratch_limit)?;
+let next = ready.publish()?;
+```
+
+For a Device pin retained with `into_pin()`, replace the planning call
+with `larger.plan_growth_from_replica(head.reserve(saved.version())?,
+&saved, &prefixes)?`. The plan retains the selected pin through staging.
+A stale epoch or another lineage fails before any transfer. Every slot
+comes from the same cut. The ticket supplies write authority even when
+its original runtime has lost a fence.
+
+With a Host checkpoint, upload unchanged slots directly from the pin.
+Only slots that need a new layout count toward peak Host staging. With
+a Device pin, read live prefixes from that runtime. Unchanged slots
+share backing within the same runtime or use the bounded Host bridge.
+Keep an independent pin until success to allow another attempt after a
+failed upload, lost fence or cancellation.
+
 [The C fixture](../../crates/nxrt-session/src/state/feedback/resident/tests/growth.rs)
 moves a two-row FP32 buffer from width two to four plus a scalar carry
-across independent runtimes. It counts 20 bytes read back and 36 uploaded.
-The plan requires 48 bytes of Host staging. With an empty prefix only the
-4-byte carry is read back. The test reverses output order and defers the
+across independent runtimes. Preserving one element per row reads back
+16 bytes total (12 for the growing slot and 4 for the carry), down from
+20 for the complete source. Upload still costs 36 bytes.
+The fixture checks that the 12-byte readback and 32-byte upload use the
+same Host address. Peak staging remains 32 bytes. With an empty prefix only the
+4-byte carry is read back. From an existing 20-byte Host checkpoint
+the same step needs zero readback, 36 uploaded bytes and 32 bytes of
+temporary Host staging. The checkpoint itself is accounted separately.
+The standby test loses the primary fence, cancels the first larger
+dispatch and retries from the retained Device copy. Each attempt reads
+16 bytes from the standby and uploads 36 bytes. The original head stays
+on the failed runtime through both attempts until the retry publishes.
+The test reverses output order and defers the
 scalar update until Flush. It also injects failures during readback,
 upload, the first fence and an unrelated later fence.
 
 Run `cargo test --locked -p nxrt-session --lib resident::tests::growth`.
 On a CUDA runner with `NXRT_CUDA_PLUGIN_PATH` set, add the hardware check
 `cargo test --locked -p nxrt-session --lib cuda_growth_across_static_profiles -- --ignored`.
+The CUDA case also stages the new 4-byte carry and 32-byte state separately
+before publishing the grown Device version with its Host recovery pin.
 The fixture verifies transfer accounting and ordering. Hardware latency,
 physical peak memory and peer copies remain unverified.
 
@@ -1866,14 +3164,37 @@ let captured = cycle.captured_count(); // 0, 1 or 2 directions
   stable addresses. To change one, release its original uploaded tensor and
   other readers, then call `cycle.refill_input(graph_index, bytes)`.
 - A retained fork, candidate, output or prepared reader blocks overwriting
-  its allocation. Release the reader or explicitly use fresh storage with
-  `enqueue`. After switching to a different bank, prepare a new cycle.
-  A submitted error never advances the head. Discard an invalidated cycle.
-  Failed fences still quarantine the runtime.
+  its allocation. Strict `run` aborts that reservation. Use `try_run` to
+  keep the same writer, base version, receipt and cancellation handle.
+  Only a pinned destination can return the ticket, before any submission.
+  An invalid binding, replay error or failed fence is an error even if a
+  retry might seem safe. Discard an invalidated cycle. An unproven fence
+  quarantines the runtime, including other cycles with pinned outputs.
 - The [ABI wrapper](../../crates/nxrt-ep-api/src/abi/device/bound/feedback.rs)
   privately owns both sequences. Each backing appears once in each call.
   Any additional owner prevents writing. No public mutable alias, state
   pointer embedded in the model or new plugin extension is required.
+
+For example, a child reading A can encounter B pinned by its parent.
+The child can run A → C with fresh output loans. The parent keeps its
+executables and can run B → A once all readers of A retire.
+
+```rust
+let ready = match cycle.try_run(ticket)? {
+    ResidentCycleRun::Ready(step) => step,
+    ResidentCycleRun::Pinned { ticket, .. } => {
+        // Supply this step's ordinary feeds and independent output storage.
+        plan.enqueue(ticket, &feeds, &mut spare, &mut scratch)?.finish()?
+    }
+};
+let committed = ready.publish()?;
+```
+
+Prepare a new cycle for the child after committing C. If spare storage
+is unavailable, release the readers and retry the original ticket on the
+same cycle, or drop it to abort. Holding a ticket excludes other writers
+on that branch. Feed contents are caller-managed, so keep them stable
+across retries of the same computation.
 
 The C fixture exercises both captured directions and checks the final
 position and velocity against eight reference steps. It rejects extra
@@ -1884,6 +3205,59 @@ with and without confirmed completion. To require actual CUDA capture, use
 the same trusted plugin environment and run
 `cargo test --locked -p nxrt-session --lib cuda_fixed_feedback_captures_both_directions -- --ignored`.
 The fixture is a correctness check. It provides no evidence of GPU speedup.
+
+### Feed a running cycle from another Device plan
+
+Two captured programs may need to recycle their output and input addresses
+independently. The decoder keeps its original input address in both replay
+directions. If the two plans share a runtime, a single synchronous Device
+copy can free the encoder to reuse its output without a Host round trip.
+Use `plan_input` instead when the decoder can follow the producer's address
+and keep it pinned.
+
+```text
+encoder output ── same runtime + CanCopy ──→ fixed decoder feed
+       │                                            ↑
+       └─ explicit read → Host frame ─── upload ────┘
+                             └─ discard to keep the previous feed
+```
+
+```rust
+let frame = encoder_cycle.run(encoder_ticket)?.publish()?;
+if decoder_cycle.try_refill_from_device(1, encoder.stream(), &frame.outputs[0])? {
+    drop(frame);
+} else {
+    let staged = decoder_cycle.stage_refill_via_host(
+        1, encoder.stream(), &frame.outputs[0], host_limit,
+    )?;
+    drop(frame);
+    // The caller can discard a late frame here. The previous feed is still intact.
+    staged.finish()?;
+}
+let decoded = decoder_cycle.run(decoder_ticket)?.publish()?;
+```
+
+Only a different runtime or a declined Device pair returns `false`.
+Matching plugin names or device ordinals alone cannot authorize a copy.
+Propagate errors without retrying. To keep a cancellation point even on
+one runtime, call `stage_refill_via_host` directly.
+
+The receiving cycle is exclusively borrowed until finish or drop. Staging
+itself reserves no state writer. Each successful refill returns the Host
+workspace to the receiving stream. The limit covers one active payload.
+Refilling an ordinary input does not publish state or
+roll back with a later veto. The caller controls retries.
+
+The [two-cycle test](../../crates/nxrt-session/src/state/feedback/resident/tests/input/fixed.rs)
+compares eight successive frames and both final states to scalar reference
+calculations. The C plugin reports allocation and copy counts and endpoint
+addresses. The test checks one Device copy per local frame or one readback
+and one upload per bridged frame, in addition to the diagnostic output read.
+The same fixture checks that the refill source and scoped inspection
+use one Host address across veto, retry and both captured directions.
+A separate CUDA check requires both directions of both cycles to capture. Run
+`cargo test --locked -p nxrt-session --lib cuda_two_captured_cycles_exchange_frames -- --ignored`
+with a trusted `NXRT_CUDA_PLUGIN_PATH`.
 
 ## Which state belongs in the model?
 
@@ -1950,7 +3324,7 @@ a provider permission to mutate or publish any of these results.
   pair is checked against its own capacity. Other tensor computation remains
   intact. Use `nxrt_ir::state::recognize_kv` to probe without consuming the graph.
   This recognizes chains of paired Concats, with or without a full Attention
-  reader, and aligned Attention with both past inputs and both present outputs.
+  reader, and Attention with both past inputs and both present outputs.
   The latter keeps the fused source node while describing the same two logical
   operations. Fixed-bank updates can use [contiguous writes](#linear-and-circular-kv-snapshots)
   or [whole-row assignments](#noncontiguous-kv-rows). See the [alignment
@@ -1980,8 +3354,13 @@ For KV, state inputs, intermediate versions and returned successors have type
 `opaque(pkg.nxrt.state, KVCache)`. The caller supplies live values. The graph
 stores no pages, owners, capacities or initializers for these ports.
 Only KVAttention accepts visibility and score attributes. Reject v1, unknown state
-operators, local functions, extra domains and state overloads. The only
-supported subgraphs are [closed tensor loops](#cancel-and-replay-a-graph-loop).
+operators, local functions, custom domains and state overloads. Native
+graphs may also import standard `ai.onnx.ml` opsets 1 through 5.
+Those operators cannot consume opaque values. Structural recognition
+of tensor state retains its original domain restrictions. The only
+supported subgraphs are [closed tensor loops](#cancel-and-replay-a-graph-loop),
+[sequence scans](#scan-a-sequence-under-one-checkpoint) and
+[tensor branches](#select-a-state-transition-with-if).
 Concrete shapes must agree with all declared symbols.
 
 |Operation|Contract|Standard expansion|
@@ -1989,7 +3368,7 @@ Concrete shapes must agree with all declared symbols.
 |Graph input S|Caller supplies an immutable history. P may be zero.|FP32 K,V inputs [B,H,P,D] and [B,H,P,Dv]|
 |`KVAppend(S,K,V) → S'`|FP32 step tensors with T positive rows. Checked P+T ≤ capacity. B,H,D,Dv agree with the parent.|Two past-first Concat operations on axis 2|
 |`KVRead(S) → K,V`|Chronological FP32 [B,H,L,D] and [B,H,L,Dv] over exactly the selected version. L may be zero.|Identity edges from that version. Flat graphs omit an unused V alias.|
-|`KVAttention(Q,S,mask?) → Y, scores?`|Q [B,Hq,U,D], Hq a multiple of H. Nonempty history L. Optional Boolean mask or FP32 additive bias of rank zero through four. Fully masked rows yield zero. Y [B,Hq,U,Dv]. Optional scores [B,Hq,U,L].|Attention on complete K,V with matching visibility, scale and softcap. Scores occupy ONNX output 4 with both present outputs omitted.|
+|`KVAttention(Q,S,mask?,nonpad_kv_seqlen?) → Y, scores?`|Q [B,Hq,U,D], Hq a multiple of H. Nonempty history L. Optional Boolean mask or FP32 additive bias of rank zero through four and INT64 [B] valid lengths. Fully masked rows yield zero. Y [B,Hq,U,Dv]. Optional scores [B,Hq,U,L].|Attention on complete K,V with matching lengths, visibility, scale and softcap. Scores occupy ONNX output 4 with both present outputs omitted.|
 |Graph output S'|Return a version without publishing it.|Return the corresponding K,V pair|
 
 State defines what persists. Operators define what it means. EPs decide how to execute it.
@@ -2038,12 +3417,58 @@ and 8192 keys that is 196,608 bytes. The
 returns six FP32 normalizers (24 bytes) and retains one row of score
 scratch. It visits the same keys and values once per query row.
 
+The [Native CPU tensor optimizer](../../crates/nxrt-ep-cpu/src/optimizer/normalizer.rs)
+also recognizes this reduction after lowering to standard ONNX Attention.
+It keeps the ordinary FP32 score arithmetic and applies the CPU
+`ReduceLogSumExp` kernel to each masked row before softmax overwrites it.
+This saves the matrix allocation while retaining the reduction arithmetic.
+The private execution graph returns Y and log Z. Public scores, nested
+captures or live present K/V outputs keep the original operations.
+
+At 32,768 keys, four heads and 16 queries, a single lane would produce
+8 MiB of scores. A single scratch row needs 128 KiB and log Z needs
+256 bytes. The [tensor test](../../crates/nxrt-engine/tests/state_kv_pages/invoke/scores/normalizer.rs)
+compares both outputs with a graph exposing all scores and bounds total
+calling-thread Rust allocation requests during the fused call below 8 MiB.
+The bound excludes input construction and session preparation.
+
 Batch, head counts, widths and query length must be positive. Use a public
 mask input, [projected padding or a proven key bias](#scores-and-padding).
 Indexed banks and quantized caches use standard tensor
 paths. Linear attention, causal convolution, forward recurrent cells,
 streaming windows and Philox streams use the [bundle contract](#fixed-tensor-bundles) with standard tensor export.
 See [Mobius modeling](MOBIUS_MODELING.md) for the broader authoring API.
+
+### Choosing the persistent representation
+
+Start with the smallest value a future query will need. The graph describes
+the computation on that value. Check the chosen provider separately.
+
+| Persistent state | Reader | Native CPU evidence and boundary |
+| --- | --- | --- |
+| K and V rows | `KVAttention` per layer | [Window, bias and sink combinations](../../crates/nxrt-engine/tests/state_kv_pages/invoke/stack.rs) can stay on pages. [Public score stages](../../crates/nxrt-engine/tests/state_kv_pages/invoke/scores.rs) can require a dense result. |
+| K and V rows | `KVRead` followed by custom math | [Old and new versions](../../crates/nxrt-engine/tests/state_kv_pages/invoke/read.rs) agree across dense and paged stores. Projection can copy the history. |
+| Shared latent and rotated position rows | Ordinary tensor math | [Multi-head latent attention](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/latent.rs) uses a growing `TensorBundle`. Host concatenation can copy the prefix. |
+| A recurrent matrix and convolution history | A state transition per chunk | [Linear attention and causal convolution](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/sequence.rs) publish both at the selected cut. Recovery needs the corresponding matrix. |
+
+In the latent example each row of H contains two content coordinates and
+two already rotated position coordinates shared by both heads. For each
+head let A expand the row into a key and B project its content into a value.
+The position rows of B are zero. For the last query in a chunk, all rows
+are visible. Associativity gives two equivalent computations.
+
+```text
+Expanded   softmax(q (H A)ᵀ / 2) (H B)
+Absorbed   (softmax((q Aᵀ / 2) Hᵀ) H) B
+```
+
+The graph uses the second form. An independent FP64 reference explicitly
+expands each key and value. The test changes content and position separately,
+drops both writers and queries every branch again from a read-only session.
+At FP32 the logical history is 16 bytes per token, compared with 48 for two
+heads each storing a four-element key and a two-element value. These counts
+exclude workspace, copies and allocator overhead. The fixture exercises
+state composition and provides no evidence of a fused MLA kernel.
 
 ### Producers without a local reader
 
@@ -2224,8 +3649,8 @@ them individually. A hole inside a query keeps the explicit mask active.
 False and additive negative
 infinity exclude a key. A fully hidden row yields zero. A finite bias
 is added after softcap, using the original logical key index.
-All positions remain relative to the physical input sequence including
-padding. Use explicit visibility for other alignments.
+Padding masks leave the query origin unchanged. Use `nonpad_kv_seqlen`
+to align queries to the valid end of a right-padded prefix.
 
 For append-order linear bias, all visible keys satisfy j ≤ i. The
 distance term `slope[h] * (j - i)` and the key term `slope[h] * j` give
@@ -2305,6 +3730,20 @@ tensor key or its identity projection. GQA uses the query head count.
 Check the declared grid against the live shapes even if a dimension
 was assigned a new symbol on reload.
 
+In Mobius, use [`KvState::broadcast_mask`](../../crates/nxrt-mobius/src/builder/kv_state.rs)
+when the operand intentionally repeats along the key axis. For example,
+a Boolean `[U,1]` gate can disable entire queries for every head and lane.
+
+```rust
+let mask = history.broadcast_mask(&mut op, &query, &gate)?;
+let context = history.attention(&mut op, &query, Some(&mask))?;
+```
+
+This emits the shape computation and expansion above. A compatible
+reader consumes the U flags. A tensor fallback can materialize the grid.
+Pass a scalar or a complete key row directly to `attention` to avoid
+adding these nodes. Use `kv_padding` for per-lane validity.
+
 The expanded operand always covers the full key axis. A target ending
 in one only preserves the supplied key length. A target supplying the
 full length can also repeat one source key across the whole axis. For
@@ -2321,8 +3760,10 @@ and reads key zero at the correct batch, head and query. An authored
 `Expand` can also repeat a complete padding or bias row over those three
 axes. In that case the indexed reader keeps the original row and uses
 the actual key index. Only the source must fit the device tensor limits
-when streaming eliminates the private grid. A plain short mask continues
-to hide the remaining keys. A symbolic width reserves
+when streaming eliminates the private grid. A declared scalar is one
+value for all keys, both as a direct input and behind a proven full-key
+expansion. Unknown rank cannot establish a scalar. An expansion to one
+key still produces a short mask and hides the remaining keys. A symbolic width reserves
 room for full rows so the same plan can rebind a longer operand.
 
 The selection may precede or follow expansion. Exact FP32 scalar zero
@@ -2368,8 +3809,23 @@ CPU `FusedAttention` also collapses repeated axes before reading an
 additive bias. Its fused `Add` follows ordinary broadcasting, so a singleton
 key covers every key. For the same grid, a contiguous FP32 bias row
 requires 128 KiB of borrowed storage. Widening a strided FP16 row produces
-32,768 FP32 values instead of 67,108,864. This does not reduce the fused
-kernel's separate score workspace.
+32,768 FP32 values instead of 67,108,864.
+
+This fusion returns only the final product. Each query row can therefore
+finish both matrix products before the next block reuses its scores.
+For grids above 2 MiB the CPU plan keeps as many complete FP32 score rows
+from one matrix as fit in 2 MiB, with a minimum of one row. The example
+above needs 16 rows at a time, reducing the score workspace from 256 MiB
+to 2 MiB. The [workspace tests](../../crates/nxrt-ep-cpu/src/kernels/fused_attention/workspace_tests.rs)
+check that plan and execute a 33-query case over 32,768 keys.
+
+Mask indexing uses the original batch, head and query coordinates.
+When V broadcasts the same probabilities into multiple outputs, all
+consumers finish before the tile is reused. The full result stays private
+until the last input read so an overlapping output is safe. Allow separate
+space for that result, GEMM packing and any input conversions. Widened
+operands can now be live together across blocks. The score bound says
+nothing about total process memory or latency.
 
 CPU also moves an eligible floating-point `Cast` or a `Where` with two
 scalar alternatives before a private `Expand`. For example, an exported
@@ -2404,12 +3860,84 @@ The CPU paged path requires the two exact length sources, axes, positive
 identical constant divisors and unit steps. It intersects each chunk
 with the reader window and optional causal bound. Integer division truncates
 toward zero even when U exceeds L. Direct reads avoid materializing both
-the U × L predicate and the full KV tensors. `SameChunk` needs no mask
-input. `MaskedChunk` also consumes Boolean visibility. An observable
+the U × L predicate and the full KV tensors. `KvScoreKind::Indices`
+describes the index rule, whether it consumes Boolean visibility and
+whether heads share that operand. An observable
 intermediate or an EP without support for this rule can require
 tensor execution, including the full predicate and a history export.
 The [chunk tests](../../crates/nxrt-engine/tests/state_kv_pages/invoke/scores/chunk.rs)
 compare direct, decomposed and reloaded tensor graphs on the same inputs.
+
+#### Bidirectional prefixes
+
+Prefix LM gives each query access to the whole prompt and to causal
+history. For a fixed prefix length P, key k is visible when
+`k < P || k <= q`. A causal sliding window with a retained prefix
+would still hide later prompt tokens. The two rules differ at query 0.
+
+```text
+P = 3, L = 5, U = 5      keys 0 1 2 3 4
+                 query 0      + + + . .
+                 query 1      + + + . .
+                 query 2      + + + . .
+                 query 3      + + + + .
+                 query 4      + + + + +
+```
+
+Mobius emits `Or(Less(k,P), LessOrEqual(k,q))` with the same trailing
+indices as chunk membership. The proof requires a nonnegative inline
+INT64 scalar, the same key range in both comparisons and the actual
+query and observed KV version. It survives tensor export and reload.
+Per-request lengths can still use an explicit Boolean mask.
+
+The direct CPU row path clips the exclusive end to `max(P, q + 1)`
+within the observed history. Padding, reader windows and an explicit
+causal flag further restrict this interval. Padding never renumbers the
+prefix. For U > L, queries preceding key zero can still see prefix keys.
+No query can read keys absent from the selected version. Supply the
+complete prompt before computing representations that need it.
+
+The [32K case](../../crates/nxrt-engine/tests/state_kv_pages/invoke/scores/chunk.rs)
+gives 32 queries a single 32 KiB padding row and bounds calling-thread
+allocations during the read below the 1 MiB Boolean grid alone. A tensor
+fallback may construct that grid. Neither path shortens the history.
+
+If every reader of a prefix mask is causal or has zero right extent,
+the row planner can drop the prefix test. With R queries remaining,
+every admitted key satisfies `k <= valid_length - R <= L - R = q`.
+The causal arm of the predicate already holds. A negative frontier admits
+no keys. Keep the original input checks and any explicit holes. A shared
+padding vector then needs only one row. A reader with lookahead keeps
+the original predicate for the whole group so no second mask is staged.
+
+Drift computes the right edge inside the kernel. With live length L,
+U queries, zero-based row i and inclusive right distance R, the exclusive
+end is `L - max(0, U - 1 - R - i)`. An end at or below zero hides every
+key. Causality forces R to zero. For fixed banks and appends, substitute
+the total key count for L and the new key count for U. Clip R to the
+largest observable distance before narrowing to shader integers.
+Compute the left edge from the original position. Intersect both edges
+with any explicit bounds, padding and holes. No extra window tensor or
+change to the stored history is needed.
+
+For a group that still needs the predicate, the replica can upload
+one exclusive end per query as INT32 [B,1,U,1]. A single trailing query
+needs only the ordinary live length to enforce the prefix. With holes,
+an independent padding row can broadcast over all queries. Explicit
+per-query holes still use Boolean rows.
+
+```text
+observed version → max(P, q + 1) → clip and rebase to projected pages → ends
+Range(0, capacity, 1) ──────────────────────────────────────────────── Less
+                                                                       ↓
+live lengths + window ────────────────────────────────────────── Attention
+```
+
+Lengths keep the original query alignment. Two readers can share the
+same end limits while applying different windows. The private graph
+uses standard ONNX operations. Drift indexed Attention can consume
+[the ends directly](../validation/state-kv/README.md#reading-pages-inside-attention).
+Other plans can materialize the comparison.
 
 #### Explicit position history
 
@@ -2484,10 +4012,10 @@ indices ─► Gather ─► RMSNormalization ─► Q/K/V ─► KVAppend + KVA
               └──► logits projection ◄── feed-forward + residual
 ```
 
-Use the bound KV plan to check that every write and query has batch
-one and the same positive length. A single write with two queries needs the wider path,
-as does a two-row write with one query. Neither the rank of an index input
-nor an unrelated scalar output selector decides the dispatch.
+The bound plan keeps one count when all rows agree. Otherwise it keeps
+the resolved axes of each Q/K/V source. A two-row append with one query
+can run on pages, including when a projection produces the query. Index
+rank and unrelated scalar output selectors do not affect this decision.
 
 The [Native CPU fixture](../../crates/nxrt-engine/tests/state_kv_pages/invoke/stack/embedded.rs)
 reloads three blocks with a tied table, normalization, gated feed-forward
@@ -2533,8 +4061,8 @@ from the same state after a failed lookup.
 
 #### Paged execution with tensor producers
 
-For uniform rows, a graph can keep its projections and avoid exporting
-the history. The [IR partition](../../crates/nxrt-ir/src/state/rows/wiring.rs)
+A graph can run its projections without exporting the history.
+The [IR partition](../../crates/nxrt-ir/src/state/rows/wiring.rs)
 accounts for each source node and each visible output before placement.
 
 ```text
@@ -2670,13 +4198,52 @@ tentative rows. Keep this commit cursor separate from the attention length.
 For a single sequence, `lower_fixed_attention_prefix` verifies the
 length comes from the same positions as the linear writes, then reuses it
 as the slice end for K/V before any storage casts. Full scatter outputs
-stay available to the next call. Each reader may also supply a rank-four
-Boolean mask or FP32 bias whose last dimension equals capacity. Slice
-only that axis, preserving broadcast axes and the reader's window. Readers
-of the same value share its slice. A key mask stays [1,1,1,L] for written
-length L even when several queries read the bank. The pass also accepts
-a proved explicit causal slot mask in place of lengths. It checks all
-readers before modifying the graph.
+stay available to the next call. A reader can supply a Boolean mask or
+FP32 bias. Keep scalars intact. For ranks one through four, slice only
+the final capacity axis, preserving broadcast axes and the reader's window.
+Readers of the same value share its slice. A key mask stays [1,1,1,L] for
+written length L even when several queries read the bank.
+
+The same opt-in pass accepts a canonical slot comparison in place of
+lengths. Different readers can compute separate comparisons or mix them
+with lengths. Verify each control against the same position value used by
+the writes. Equal shapes alone cannot establish that two timelines agree.
+Reuse an existing proven length for the shared slices when available.
+
+Supply consecutive, increasing in-bank positions in query order.
+For U writes and exclusive end L, position i equals L − U + i. With
+one position per query and no pre-existing window, Attention from opset
+24 onward can express this comparison with `is_causal` and the shared
+length L. No [U,C] comparison or [U,L] mask slice is needed.
+
+The same proof applies when a reader combines causality with padding
+or an additive bias. Let `causal` denote the verified slot comparison.
+For aligned readers, pass the following operands to causal Attention
+with length L. Slice the final key axis once per distinct operand.
+
+|Original operand|Operand after lowering|
+|---|---|
+|`And(causal, keep)` in either order|Boolean keep|
+|`Where(And(causal, keep), 0, -∞)`|Boolean keep|
+|`Where(causal, bias, -∞)`|FP32 bias, or no operand for constant scalar +0|
+
+For example, a [1,1,1,C] padding vector stays [1,1,1,L] across all U
+rows. The graph need not build a [1,1,U,C] Boolean or FP32 intermediate.
+Retain observable intermediates at full capacity. Independent row symbols
+keep the original broadcast check. A scalar can pass through unchanged.
+A nonscalar operand must cover C keys because a singleton key axis can
+broadcast in a composition yet act as a short mask in Attention. Only
+immutable scalar negative infinity proves exclusion in a selection.
+A finite fill can still contribute when a row has no visible keys.
+The [Native CPU tests](../../crates/nxrt-mobius/src/state/tests/conformance/frontier.rs)
+compare full and bounded executions at the start and end of a 32K bank.
+
+A single position broadcast to several queries has different semantics.
+Such readers, older schemas and independently anchored windows keep
+explicit visibility. If a private comparison is available, slice its slot
+vector first and share one [U,L] result across those readers. Preserve the original
+capacity when another consumer, graph output or nested graph observes
+the comparison. Check all readers before modifying the graph.
 
 ```text
 C = 5, start = 4, T = 2, oldest = 3, valid = 3
@@ -2741,6 +4308,57 @@ The [CPU checks](../../crates/nxrt-mobius/src/state/tests/conformance/positions.
 cover signed aliases, independent lanes, invalid maps and unchanged input
 banks. The [portable example](../../crates/nxrt-mobius/examples/state_kv.rs)
 also exercises masked attention over the updated physical slots.
+
+### Private page writes for a complete fixed bank
+
+A fork often edits just one page. Exporting the old bank and importing
+a new one would still move every row. An explicit paired invocation can
+[skip that round trip](../../crates/nxrt-ir/src/state/paired.rs) when
+each input bank has one independent fixed replacement. Updates and
+compact indices are ordinary graph feeds. The proof covers every node,
+including private index expansion. A raw tensor tap on the bank, a
+computed update or a store without replacement support keeps the original
+execution path. Bare ONNX execution is unchanged.
+
+The session binds all original guards before the first write. It passes
+[borrowed updates and a slot iterator](../../crates/nxrt-session/src/state/invoke/replacement.rs)
+to each selected store. Linear and circular TensorScatter use one start
+per lane. ScatterElements uses signed positions. A write-only call needs
+no expanded grid, full tensor projection or attention EP.
+
+An Attention reader can borrow either version in the same call.
+Isolate the remaining nodes with the original value IDs, then prove
+the ordinary read-only paired graph and negotiate its row programs.
+The write controls say nothing about visibility. For example, wrapping
+a physical address does not rotate a caller's mask or imply a causal
+window. The mask still indexes the physical slots.
+
+For example, a caller can write slots 6 and 7 of an eight-slot bank, read
+the new bank with valid length 7 and read the old bank in full. The new
+reader skips slot 7 even though it was written. The successor still holds
+both updates. Direct paged execution can do this without exporting either
+bank or expanding a length to a score matrix.
+
+```text
+old bank ─┬──────────────────────────→ old-version readers ─┐
+          └→ checked writes → private bank → new readers ──┤
+                                  └────────────────────────┴→ results
+```
+
+A two-row replacement may have a single query or many. Check the
+reader's own dimensions and chunk support before staging. If that
+additional proof fails, the original tensor graph can run instead.
+After the first write, any error discards all candidates without replay.
+The [integration tests](../../crates/nxrt-engine/tests/state_kv_pages/invoke/paired/replacements.rs)
+count history exports, compare contexts against dense execution and
+inject a failure after both readers dispatch.
+
+The single-lane FP32 paged store forks page references and detaches each
+touched page once. Fork metadata still scales with the page count.
+Multi-head gathering needs at most one K/V row of scratch. A replacement
+does not establish an append prefix. The caller publishes all staged
+successors together. Cancellation or a later bank running out of pages
+releases the candidates and leaves the pinned parents intact.
 
 ## Linear attention and causal convolution
 
@@ -2889,15 +4507,27 @@ Cancellation can still win between inspection and publication.
 
 ```rust,ignore
 let pending = step.stage(head.reserve(&head.version()?)?, &feeds)?;
-if pending.inspect()?["accepted"].try_as_host_bytes()? == [1] {
+if pending.inspect()?["accepted"].as_tensor().ok_or("expected a tensor flag")?.try_as_host_bytes()? == [1] {
     let committed = pending.publish()?;
-    consume(&committed.outputs["frames"])?;
+    consume(committed.outputs["frames"].as_tensor().ok_or("expected tensor frames")?)?;
 }
 ```
 
-The [Native CPU test](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/framing.rs)
+Treat a discontinuity as an application decision. To keep the old
+recording, fork the committed pin before resetting the live stream.
+Cancel any staged write and check that cancellation won. Reserve the
+expected version and publish a fresh checkpoint for the live stream.
+If publication already won, reconcile the new committed position before
+retrying. A reset advances the slot version even though the sample cursor
+returns to zero. Both streams can reuse one bound session.
+
+The [Native CPU suite](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/framing.rs)
 resumes a partially framed stream in a new session, rejects a different
 hop, cancels and retries a flush, and checks sample-by-sample output.
+It also interleaves the fork and reset stream across uneven chunks,
+checking each frame against the corresponding full recording. With
+width 7 and hop 3, the four fields occupy 41 payload bytes per
+checkpoint regardless of stream length.
 The [portable stream example](../../crates/nxrt-mobius/examples/state_stream.rs)
 exports both tail policies and forward RNN, GRU and LSTM graphs. The
 [cross-runtime checks](../validation/state-kv/onnx-feedback.md#stream-checkpoints-across-calls)
@@ -2965,6 +4595,135 @@ Normal samples use FP32 transcendental operations with provider-dependent
 rounding. The [draw boundary example](../validation/state-kv/onnx-rng.md)
 shows why an optimizer must preserve both the samples and stream position.
 
+### Select a state transition with If
+
+An optional stochastic step should consume a draw only when it runs.
+Read the checkpoint once and give each arm only the tensors it needs.
+Return the next latent and stream together. A skipped step can publish a
+new version with unchanged fields. A cancelled or failed step publishes
+nothing, so a retry sees the original stream.
+
+```text
+                  StateRead(checkpoint)
+                      latent, stream
+                         │      │
+enabled ──► If ── true ──┤      └─ false
+               gather + draw       pass through
+                      └──────┬──────┘
+                      latent′, stream′
+                             │
+                StateReplace(checkpoint, …)
+                             │
+                     outer commit only
+```
+
+```rust,ignore
+let fields = checkpoint.read(&mut op)?;
+let step = op.tensor_if(
+    &enabled,
+    (advance, &[&fields[0], &fields[1], &order]),
+    (skip, &[&fields[0], &fields[1]]),
+)?;
+let next = checkpoint.replace(&mut op, &[("latent", &step[0]), ("stream", &step[1])])?;
+```
+
+Pass a scalar BOOL and two Mobius builders. Bind each builder's tensor inputs
+in declaration order. A repeated symbol in one arm must bind to the same
+outer dimension throughout. Mobius converts inputs to ONNX lexical
+captures and counts both arms against construction limits. Both arms
+must return the same nonempty list of fixed tensor shapes and dtypes.
+Only the selected arm runs. Admission checks both arms for hidden state,
+even when the caller always selects the other one. Keep opaque operations
+outside the branches. Tensor branches, closed loops and sequence scans
+can nest within one another.
+
+The [Native CPU test](../../crates/nxrt-mobius/src/state/tests/conformance/native_if.rs)
+round-trips the graph through ONNX. An invalid index is harmless when
+skipping and fails when advancing. After cancellation, a fresh session
+reproduces the first draw from the same checkpoint as a sibling fork.
+
+### Compose tensor scopes under one publication
+
+A stochastic solver might refine only certain steps. Moving the choice
+outside the graph would require a return to the caller at every step.
+Keep the decision near its inputs and pass only tensors across it.
+
+```text
+StateRead ─► Loop (latent, stream, order) ─► StateReplace ─► one candidate
+               │                      ▲
+               └─► If (refine) ───────┤
+                    true   gather, draw, update
+                    false  keep both fields
+```
+
+A branch can capture a tensor used only in a deeper arm. Look up its
+definition through enclosing branches, stopping at the nearest Loop or Scan.
+A tensor from outside that scope must first enter through a positional input.
+Symbol IDs are local to each graph. Mobius gives definitions and all
+their lexical uses the same new name when attaching a subtree. The
+parent pays for every descendant node and inline constant, including
+unselected arms. Native admission limits nesting to 16 levels before
+recursive validation. Loader limits apply independently.
+
+The [conditional loop](../../crates/nxrt-mobius/src/state/tests/conformance/native_if.rs)
+runs three iterations on Native CPU. Only the middle step advances
+the Philox counter. Its trace contains the initial latent followed by
+two copies of the updated latent. An error in that middle step leaves
+the original checkpoint intact. Cancelling after staging also discards
+the entire candidate. Retrying on a fresh session reproduces the trace.
+An implicit generator in either arm prevents replayable execution even
+if that arm would be skipped.
+
+### Scan a sequence under one checkpoint
+
+Use standard ONNX `Scan` when the inputs determine the number of steps.
+A stream may deliver different chunk lengths to different sessions. Only
+the final carried tensors need to survive the call. Request a stacked
+output when a reader also needs every intermediate result.
+
+```text
+checkpoint ─► StateRead ─► h₀ ──► step ──► step ──► h₂ ─► StateReplace
+                                  ▲  │      ▲  │
+frames [D,T]       forward        x₀ │      x₁ │
+order  [T,D]       reverse        p₁ │      p₀ │
+                                     ▼         ▼
+stacked output [T,D]                 y₀        y₁
+```
+
+```rust,ignore
+use nxrt_mobius::builder::ScanAxis::{Forward, Reverse};
+let fields = checkpoint.read(&mut op)?;
+let step = op.tensor_scan(
+    &[&fields[0]],
+    &[(&frames, Forward(-1)), (&order, Reverse(0))],
+    &[Forward(0)],
+    body,
+)?;
+let updated = checkpoint.replace(&mut op, &[("hidden", &step.carried[0])])?;
+root.bundle_output("updated", &updated)?;
+root.output("rows", &step.scans[0])?;
+```
+
+The body takes the current carries followed by one slice per input.
+Return the next carries followed by one row per requested output.
+An empty output-axis list requests final carries only. With no carries,
+the body maps each slice independently. Each axis addresses the full
+tensor. Output reversal changes row order only. Input reversal applies
+within the supplied chunk, so callers splitting a reversed stream must
+supply its chunks in execution order.
+
+The native profile requires the same declared iteration extent on every
+sequence. It can be symbolic. Per-step tensors have fixed shapes and each
+carry preserves dtype and shape. At zero steps the initial carries pass
+through unchanged and the stacked tensors have a zero iteration extent.
+A single-trip specialization requires exactly one step at dispatch.
+
+The [Native CPU test](../../crates/nxrt-mobius/src/state/tests/conformance/native_scan.rs)
+round-trips through ONNX and compares a three-step call with chunks of
+lengths one, zero and two across sessions. A failing final gather and
+cancellation after staging both leave the initial state available for
+retry. No intermediate step acquires publication rights.
+
 ### Cancel and replay a graph loop
 
 Keep the publication boundary in the outer graph. A body receives all its
@@ -3001,8 +4760,8 @@ dtypes, then optional fixed-shape rows. All stacked scans share one symbolic
 leading dimension for the number of iterations actually executed.
 Mobius accepts inline constants and accounts for body nodes and bytes in
 the parent limits. Keep parameters and model metadata outside the body.
-Native admission excludes captures, nested graphs, opaque body operations,
-`If` and `Scan`. These restrictions apply to native state graphs.
+A loop body can contain tensor control flow. It cannot read through the
+loop boundary by name or operate on opaque values.
 
 An ONNX `Loop` can carry the latent and the six stream words together.
 The [denoising fixture](../../crates/nxrt-mobius/src/state/tests/conformance/denoising.rs)
@@ -3062,11 +4821,13 @@ uv run --no-project --with onnx==1.24.0 python scripts/verify_state_rng.py targe
 
 The Rust suite checks branches, invalid inputs and retries on Native CPU.
 Python checks the native opaque signature and adds a control graph using standard Attention's past and
-present ports directly. ONNX checks the three indexed graphs, append
-projection and direct control. ReferenceEvaluator runs five steps per graph
+present ports directly. ONNX checks the three indexed graphs, both append
+projections and the direct control. ReferenceEvaluator runs five steps per graph
 against an independent FP64 NumPy reference. Each indexed step checks both
 explicit holes and a causal two-key reader with scale, softcap and shared
-key bias. The optional vectors include 25 KV datasets across five
+key bias. The [paired readers](../validation/state-kv/onnx-feedback.md#two-readers-of-one-successor)
+check that a local read can hide rows without shortening a sibling read
+or the next call's history. The optional vectors include 30 KV datasets across six
 models plus three Philox cases covering three known blocks,
 five loop invocations and six symbolic tensor draws. Native schema validation,
 direct page execution and tensor lowering have separate Rust tests in
@@ -3323,7 +5084,7 @@ Use `KvRowRegion::native` for a typed graph and `KvRowRegion::probe` with
 `KvBinding` for tensor inputs. Both borrow the graph. A malformed native
 graph is an error. A declined region leaves tensor execution available. The
 probe grants no access to a cache. It accepts a closed set of reads of one
-incoming history or a direct append followed by reads of its successor.
+incoming history or a direct append with optional reads of its successor.
 For an append, all context outputs precede the opaque successor or the
 projected K,V pair. No extra computation may be skipped.
 
@@ -3331,10 +5092,17 @@ Check `region.appends()` during probing. The standalone page step, batch,
 layer and replica writers require an append. Use `InvocationSession` for
 [borrowed histories](#borrowing-paged-histories). The store handles
 `RowRead` with an immutable reader and `RowAppend` with a private writer.
-The kernel calls `KvRowDispatch::acquire()` exactly once and iterates
-`rows.read_len()` positions before masking. The dispatcher only stages the
-declared pair for an append. A wrong access mode, omitted acquisition or
+The kernel calls `KvRowDispatch::acquire()` exactly once. A write-only
+region has zero readers and zero query heads. It stages the supplied K,V
+pair and returns no contexts. Providers requiring attention must decline
+this profile. A wrong access mode, omitted acquisition, extra output or
 second attempt fails the invocation.
+
+Bind one named FP32 row per distinct Q,K,V graph value. The same value
+can supply several roles when its full axes satisfy each role. Masks and
+past state keep separate bindings. The [standard Attention tests](../../crates/nxrt-engine/tests/state_kv_pages/invoke/paired.rs)
+compare each alias combination with dense execution. The [write-only chunk test](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/chunk.rs)
+checks zero history reads and exports on the direct path.
 
 ```text
 committed parent ── fork ── append one row ── read Q1, Q2, ...
@@ -3370,10 +5138,21 @@ At dispatch the caller supplies a compatible sequence, FP32 page store and
 named contiguous rows. Batch, step and query length must be one.
 Probe `region.reader_options()` in context output order. Each item
 pairs visibility, scale and softcap with an optional `KvScoreKind` and
-a `log_normalizer` requirement. The invocation partition binds reductions
-via `bind_chunk`. Standalone steps accept contexts only. Each context
-[1,Hq,U,Dv] is immediately followed by its requested normalizer [1,Hq,U,1].
+a `log_normalizer` requirement. Each provider context [1,Hq,U,Dv] is
+immediately followed by its requested normalizer [1,Hq,U,1].
 `BoundKvRows::output_shapes()` defines the order for completion validation.
+Standalone graphs must expose the reduction directly after its context.
+Both standalone and partitioned graphs must prove a sole masked-score
+consumer reducing the key axis with dimensions retained.
+
+The [direct paged API](../../crates/nxrt-engine/tests/state_kv_pages/batch.rs)
+keeps context indices stable. Call `log_normalizer(reader)` on a staged
+or published step and `log_normalizer(token, reader)` on a pending chunk.
+`PagedLayerStep::run` returns `PagedRowOutputs` with `.contexts` and the
+same per-reader accessor. A requested reduction has one FP32 value per
+query head, including negative infinity for an empty row. The CPU provider
+uses the existing softmax pass. The compiled replica exposes the same
+values through ordinary ONNX operations as described below.
 Decline the region if any reader requires an unsupported combination.
 `mask_inputs()` only counts distinct explicit inputs. Linear bias or
 chunk membership can apply even when this count is zero.
@@ -3514,6 +5293,18 @@ let next = pending.publish()?;
 let rows = next.state.get().rows(); // no tensor export
 ```
 
+To resume an existing dense prefix, import one complete layer and lane.
+Supply contiguous Host FP32 K and V in `[1, heads, length, width]` order.
+The store copies the rows once and releases a partial import on failure.
+The caller must establish model and prefix compatibility. A snapshot
+restores values only. It carries no authority to publish into the old lineage.
+
+```rust
+let restored = StateHandle::new(store.import_history(history, &[key, value])?);
+let prefix = restored.pin()?;
+let branch = prefix.fork();
+```
+
 A pin or a full fork shares the same immutable sequence until a write.
 Use `pin.get().fork_at(rows)` to start an independent shorter branch or
 `PagedHistory::rewind(ticket, rows)` to publish a shorter prefix at a fresh
@@ -3581,7 +5372,9 @@ FP32 histories for synchronous tensor readers, with a fixed physical shape.
 let layout = ReplicaLayout {
     blocks: 3, batch: 2, blocks_per_sequence: 2, queries: 2,
 };
+let bytes = store.replica_payload_bytes(layout)?;
 let mut replica = store.shared_replica(layout, &host, &allocator, &scope)?;
+assert_eq!(replica.payload_bytes(), bytes);
 let view = replica.bind(&[
     a.get().replica_input(NonZeroUsize::MIN),
     b.get().replica_input(NonZeroUsize::MIN),
@@ -3598,10 +5391,37 @@ another member sees a longer span of the same block. The table contains
 replica-local indices. Never write to the slots or interpret table padding
 as a live block. The source page size must be a power of two of at least 16.
 
-The store checks identity, allocation generation and visible row count
-before skipping a copy. Host and shared tensors start fully zeroed. When
-a slot changes, write its live rows and clear only previously live rows
-past the new end. A lost residency map requires a full refresh. Updating
+The price covers every FP32 key and value pool at its own width and the
+four INT32 index tensors. It excludes workspace, allocator overhead and
+later sibling tables. Querying the price reserves nothing. A shared
+replica reserves the entire payload before its first plugin allocation.
+Each tensor takes its share of that reservation. If construction fails,
+the partial tensors and unused credit drop together. The caller can retry
+with a smaller layout or explicitly select ordinary Host storage.
+
+The [index row](../../crates/nxrt-kv/src/paged_index.rs) borrows a
+page-aligned range under the store's read loan. The same checks guard
+ordinary index tensor emission and direct replica binding. For a replica,
+validate the largest requested extent of each distinct page, then write
+local indices and padding directly into the stable table. A compiled
+reader requests no write slots. The raw view also emits query slots,
+past lengths and cumulative counts in batch order. No borrowed page
+list escapes into graph execution.
+
+The replica keeps planning storage for the largest admitted set of pages.
+The next placement uses the old slot vector as scratch after a successful
+refresh. A preflight rejection preserves the published map. A failed
+transfer invalidates it. See the [shared history allocation test](../validation/state-kv/README.md#persistent-reader-bindings).
+
+Host and shared tensors start fully zeroed. Each replica slot tracks a
+page ID, allocation generation and visible row count. Writers detach
+before changing a frozen page. With the same ID and a matching known
+generation, keep the overlap and write only newly visible rows or clear
+the newly hidden suffix. Use the longest visible prefix across readers
+of that page. A different allocation needs a full rewrite of live rows
+unless a [direct append](#independent-paged-chunks) proves inheritance.
+An unknown previous generation prevents reuse. Clear any stale tail.
+A lost residency map requires a full refresh including padding. Updating
 the replica never publishes model state. The view borrows the replica
 exclusively until its last use. The source may retire after binding because
 the projection owns its backing. No raw buffer may escape for asynchronous
@@ -3623,30 +5443,74 @@ one nonempty history and one set of query inputs per row.
 
 ```rust
 let mut reader = replica.compile_rows(read_only_region, builder)?;
-let (contexts, writes) = reader.read(&[
+let (outputs, writes) = reader.read(&[
     (bank.get(), feeds_a),
     (bank.get(), feeds_b),
 ])?;
-consume(&contexts[0], &contexts[1]);
+consume(&outputs.contexts[0], &outputs.contexts[1]);
+if let Some(z) = outputs.log_normalizer(0, 0) {
+    consume_log_denominators(z);
+}
 ```
 
-For read-only regions `ReplicaLayout.batch` counts histories and
-`queries` is the total number of queries. Each history supplies the same
-positive width `U = queries / batch`. This must match any fixed query
-axis in the region. Use the row partition of `NativeStateGraph` for a
-fixed multi-row graph. A symbolic axis can use different widths in
-different compiled sessions. Query and result tensors preserve the
-`[head, U, component]` order within each lane. Contexts are returned in
-batch order, then graph reader order.
+For a compiled read-only bank, `ReplicaLayout.batch` counts histories.
+Set `queries / batch` to the widest query group per history. A symbolic
+query axis takes that width. Each fixed reader keeps its own positive
+width U. All lanes use the same widths in a compiled session. A different
+session can specialize the symbolic axes again. Use the row partition of
+`NativeStateGraph` for fixed multi-row programs. Queries and results
+preserve `[head, U, component]` order within a lane. Contexts come back
+in batch order, then graph reader order.
 
-The last query aligns to the last key in that lane. For a bank of length
-`L`, query `i` uses logical position `L - U + i`. Repeating an input bank
-creates independent invocations with the same alignment.
+Each requested log normalizer in `PagedBatchOutputs` follows the same
+lane and reader indices as its context. It keeps the head and query
+axes and has one FP32 value per pair. A model can use these values to
+combine independently normalized attention results. A reader without
+a reduction has no corresponding output binding.
+
+```text
+frozen pages + table → Attention → context [B,H,U,Dv]  → caller
+                          └─ masked scores [B,H,U,K]
+                                   ↓ ReduceLogSumExp over K
+                              log Z [B,H,U,1]         → caller
+```
+
+The score matrix stays inside the execution graph. A provider executing
+these operations separately can still allocate the full intermediate.
+The direct CPU row path and eligible Native CPU tensor and Drift streaming
+kernels avoid that temporary. The [replica tests](../../crates/nxrt-engine/tests/state_kv_pages/replica/dispatch/reductions.rs)
+compare mixed outputs against direct execution, exercise packed, repeated
+and serial schedules, and inject failure in the second reduction.
+
+```text
+                      one bank per batch lane
+                              |
+                  one page table and K/V pool
+                       /                  \
+             Q [B,H,1,D]                  Q [B,H,4,D]
+                   |                             |
+              Attention ◄── mask [B,1,1,L] ──► Attention
+                   |                             |
+           context [B,H,1,Dv]           context [B,H,4,Dv]
+```
+
+With two histories and these readers, set `queries` to eight. The two
+readers use five actual rows per head per history. Stage one Boolean or
+additive row per shared mask head when the same score edge broadcasts
+to both widths. Even a symbolic mask axis must then resolve to one.
+Check every consumer before uploading. A generated position or chunk
+rule can depend on the query position, so its staged grid also depends
+on U. Budget all contexts and requested reductions before allocating the bindings.
+
+For native KVAttention the last query aligns to the last valid key in
+that lane. Query `i` uses logical position `N - U + i`, where N defaults
+to the bank length L. Repeated inputs can have independent valid lengths.
 
 ```text
 L = 2, U = 4        query index   0   1   2   3
                     position     -2  -1   0   1
                     causal keys   ∅   ∅   0   0,1
+                    right = 1     ∅   0  0,1 0,1
                     full keys    0,1 0,1 0,1 0,1
 ```
 
@@ -3676,19 +5540,20 @@ reader reserves at most three 16-key pages and uploads 48 padding bytes.
 The first query can straddle a different page from the last. These are
 input payloads. Provider-private score or KV temporaries depend on the EP.
 Drift can index the physical pages directly for multiple queries per
-lane when the graph supplies `nonpad_kv_seqlen`. Without lengths the
-multi-row case stays eligible for tiled attention. Drift packs each
+lane when the graph supplies `nonpad_kv_seqlen`. Without lengths a
+context-only multi-row read stays eligible for tiled attention. Drift packs each
 Boolean row into 32-bit words for indexed reads. At 32,768 keys the
 shader input for a full Boolean row is 4,096 bytes. For a repeated
 column it is one word per row. With two heads and 18 independent
 queries the repeated mask takes 36 binding bytes (144 for FP32),
 independent of key count.
 
-On a backend with 32-lane subgroups, Drift can stream an indexed FP32
-row with at least 512 logical key slots and key and value widths up to
-128 each. With live lengths the final query aligns with the final valid
-key. A fixed bank with one query uses the ONNX top-left causal origin,
-even if many keys are present.
+On a backend with 32-lane subgroups, Drift can stream indexed FP32
+attention with key and value widths up to 128 each. For context alone
+the threshold is 512 logical keys. When a reader also requests log Z,
+shorter rows use the same shader with one subgroup. With live lengths
+the final query aligns with the final valid key. A fixed bank without
+lengths uses the ONNX top-left causal origin.
 
 One workgroup owns a query and head. Multi-row reads use one subgroup
 per workgroup. For a single query, up to eight subgroups share a row
@@ -3701,6 +5566,15 @@ nonzero probability and merges the partial contexts in subgroup order.
 This trades a second K read for eliminating the two dense intermediate
 matrices. In particular, a NaN in V cannot poison a row after its weight
 has rounded to zero. Caller-supplied biases retain their declared shape.
+
+The [indexed rewrite](../../crates/nxrt-ep-drift/src/operators/attention/indexed.rs)
+can replace the only consumer of masked scores when it reduces the key
+axis with dimensions retained. Both present K/V ports must be absent or
+unused. After the stripe merge, one lane writes `maximum + log(total)`
+from the same shifted sum that normalizes the context. Empty rows return
+negative infinity. The extra output has shape `[B,H,U,1]` even when
+`[B,H,U,K]` would exceed the backend tensor limit. Unsupported shapes,
+observable scores or another score mode leave the original graph intact.
 
 The [Metal comparison](../validation/state-kv/README.md#streaming-indexed-attention)
 separates provider workspace from binding bytes. Other indexed shapes keep
@@ -3753,22 +5627,115 @@ separate from the synchronous Rust EP row callback.
 The contract covers one FP32 layer, a fixed total query count and
 independent output readers. Use `stage` for one position per lineage or
 `stage_chunks` for different counts. Each reader owns its window, scale
-and softcap. Each flattened query sees the prefix ending at that token,
-so a right bound cannot exclude any additional keys.
+and softcap. Each flattened query sees the prefix ending at that token
+unless its reader has an explicit shorter valid length. Publication always
+uses the write cut, independently of the chosen read lengths.
 
-For each lane, intersect each reader's earliest query window with its logical
-chunk, if any. Round the earliest start across readers down to a page
-boundary. The replica projects pages from there through the last key. A
-single global reader keeps the entire prefix in scope. Explicit holes
-cannot shorten the projection. The source sequence remains intact.
+For each lane, intersect each reader's query windows with its logical
+chunk, if any. Round starts down to page boundaries and merge overlapping
+or adjacent runs. Bind each run directly against the page authority.
+An all-empty lane needs no pages. Explicit mask holes alone never prove
+a page can be omitted. Public update views still map every requested page
+and return their slot mappings.
 
-Single-query readers share ONNX `nonpad_kv_seqlen`, one INT64 per lane
-relative to the first projected page. A different left window changes
-an Attention attribute without creating a mask. When all readers use
-the same page-aligned chunk size, the table itself enforces the chunk
-boundary. Otherwise the chunk reader stages Boolean visibility over the
-projection. It intersects any explicit visibility using absolute logical
-positions, including when the chunk size does not divide the page size.
+The planner chooses one page order for allocation and execution.
+
+- A single reader or readers with a common trailing frontier use one
+  contiguous range.
+- Independent windows can sit next to each other in the private table.
+  Removing a gap shifts each trailing window and its valid end equally.
+  A leading window still starts at zero. Map each mask or
+  dynamic bias column back to its **original** key before staging.
+- Compute chunk and prefix bounds against the original history. Map both
+  endpoints through the same projection as the valid length. A chunk
+  outside the valid prefix stays empty even if a sibling reads earlier keys.
+- Only a fixed linear ramp needs the original column offsets. Its gaps use
+  the ordinary in-range padding index and cost no KV slots. If a binding
+  budget forces a dynamic ramp, reconsider compaction before allocation.
+
+```text
+16 keys per page     0..15       16..31       32..47
+reader A              0..1
+reader B                                      44..46
+source ends           2                       47
+
+private table        slot 0      slot 1
+source keys           0..15       32..46
+local ends            2           31
+```
+
+The [distant-window test](../../crates/nxrt-engine/tests/state_kv_pages/replica/dispatch/lengths.rs)
+also places two readers at opposite ends of 32,767 keys. With two queries
+each and left distance one, each window can straddle at most two pages.
+The joint binding drops from 42,096 to **1,216 bytes**. Four 256-byte
+KV slots, a 16-byte INT32 table, a 64-byte Boolean mask, two INT64 lengths,
+Q and both contexts fit. The first read writes two live pages and swapping
+the ends copies no KV. The caller's source mask and full history stay
+intact. This budget excludes execution workspace. A dense Gather now
+sees 64 key positions instead of 32,768.
+
+Each distinct ONNX `nonpad_kv_seqlen` input uses one INT64 per lane,
+expressed in projected coordinates. A reader of the physical end uses
+the full observed extent. Equal values at run time do not prove identical
+sources. For example, with 16-row pages and visible ends 0 and 35, a
+two-query group with left distance 1 needs only slots 32 through 34.
+The local lengths are 0 and 3. Exchanging the ends reuses the page but
+changes the two contexts. Independent ends use the original mask strides
+and one common score binding when the operand is shared. The graph applies
+each window and valid length separately.
+
+A different left window changes an Attention attribute without creating
+a mask. The same-chunk predicate uses the **physical** KV extent. A valid
+length clips this predicate without moving the chunk boundary. At 35
+stored rows with chunks of 16, a single trailing query can read keys
+32 through 34. A valid length of 17 sees nothing. It contributes no
+pages even when another reader sees all three keys. If all readers miss
+the chunk, the projection and its local lengths are empty. The write
+still commits all 35 rows if accepted.
+
+When each reader has one query and all use the same page-aligned chunk
+size, the table itself enforces membership. Otherwise a chunk without
+holes needs just an INT32 pair per query. Compute the half-open interval
+on the observed history, intersect it with the common page projection
+and subtract the first projected key. An empty intersection has equal
+endpoints. Keep live lengths and windows separate so the same interval
+can serve readers with different alignment. Explicit holes still need
+Boolean visibility over the projection.
+
+```text
+[batch, 1, queries, 2]  ── Gather column 0 ── start <= k ─┐
+                        └─ Gather column 1 ── k < end ───┴─ And → Attention
+                                              k = Range(0, capacity, 1)
+```
+
+The indexed Drift kernels read the two columns directly when the
+comparisons and gathers are private and exact. The streaming kernel
+iterates only over the intersection with the reader's own window.
+Providers executing the standard ONNX expressions may build the grid.
+
+#### Shared key validity with query-dependent bounds
+
+The IR reports the strongest broadcast it can prove in
+`KvReaderOptions.score_rows`. `KvScoreRows::Shared` covers the entire
+operand. `SharedVisibility` means only the Boolean key validity is
+independent of the query. `PerQuery` makes no sharing promise. A symbolic
+query axis can change on the next invocation, even if it is currently one.
+
+For grouped prefix and same-chunk readers with shared validity, stage
+the projected holes once per stored head. Do not intersect the padding
+row with the first query's window. Later queries may need different keys.
+
+```text
+ends or intervals [B,1,U,1 or 2] ─► key comparisons ─┐
+padding           [B,H or 1,1,K] ────────────────────┴─ And → Attention
+```
+
+This replaces B×H×U×K Boolean bytes with B×H×K bytes plus 4 or 8
+bytes per query per batch member. Use separate operands only when the
+page size and query count guarantee that the input payload cannot grow.
+Keep per-head padding separate when packing queries from multiple readers.
+Drift packs the Boolean input into bits and reads the signed bounds
+independently. The fused kernels never write the combined grid.
 
 Readers in the same graph can share a Boolean mask or FP32 additive bias
 when they consume the same score edge of the same KV version. A matching
@@ -3791,13 +5758,36 @@ inputs upload 524,544 bias bytes. One shared input uploads 262,272 bias
 bytes and 16 length bytes. These counts exclude Q, KV, page indices and
 context downloads. The global reader still needs the full prefix.
 
+Persistent bindings reuse Host staging as a mirror of the last successful
+upload. On a new batch or a serial reader change, compare projected Boolean
+rows and FP32 bias bits, including newly hidden keys. Within each stored
+query row, write from the first changed element through the last. Merge
+touching byte ranges in binding order, even across heads and batch members.
+Skip clean rows. This also covers compact key padding. The same 32K
+test hides one final key and writes four bytes per independent bias input,
+then zero bias bytes on an identical repeat.
+
+This saves binding traffic. It still scans the projected rows and can
+issue more writes for disjoint changes. The reusable range list grows
+with the number of disjoint intervals, at most one per changed row.
+A failed fill or upload forces full input
+initialization on retry. The KV pool and table have separate validity.
+
 The graph determines the budget. A singleton head axis uses one row per
 query. An explicit per-head or symbolic axis reserves all query heads.
 For a symbolic axis each token can supply either one row or one per head.
 For new persistent bindings, `blocks_per_sequence` and `blocks` are upper
-bounds. Cap the former at the widest reader's worst-case page count and
-the latter at the total table entries. This bounds the pools, table,
-explicit mask bindings and any dense fallback. A preallocated tensor
+bounds. A common end lets the widest sliding window bound the page count.
+With independent ends, two narrow windows can be far apart. A chunk
+bound still applies because all readers use the same physical extent.
+For page size P and chunk size S, a chunk can start at most
+`P - gcd(P, S)` rows into a page. Allow S rows from that start plus one
+row per additional query. For example, a single query over 8-row chunks
+fits in one 16-row page, while 15-row chunks can straddle two pages.
+Cap the pool at the smaller of the total table entries and the sum of
+per-reader page bounds across the batch. Compact order also caps each
+table row at the sum of its reader bounds. This bounds the key axis
+of staged masks and dense fallback tensors. A preallocated tensor
 replica keeps its original shapes. If a query exceeds the available
 width, staging fails before any fork. Use `InvocationSession` for
 readers that also need a log normalizer.
@@ -3808,24 +5798,44 @@ batches, and one batch may run several readers serially.
 
 |Input|When it changes|Shape on the private graph|
 |---|---|---|
-|Unmasked linear bias without a left bound|Once per reader|FP32 `[1,H,1,C]`|
-|Valid lengths|Once per batch|INT64 `[B]`|
-|Proven single key repeated by Expand|Once per distinct mask binding|Boolean or FP32 `[B,H,R,1]`|
-|Other explicit mask, local or masked linear bias, coordinate rule|Once per distinct staged row in a joint graph, or per serial execution unless shared across the batch|Boolean or FP32 `[B,H,R,C]`|
+|Unmasked linear bias with proven zero origin and sufficient budget|Once per persistent binding|FP32 `[1,H,1,C]`|
+|Valid lengths|Once per distinct source per batch, refreshed on serial reuse across different sources|INT64 `[B]`|
+|Proven repeated single key|Once per distinct mask binding|Boolean or FP32 `[B,H,R,1]`|
+|Other explicit mask, dynamic linear bias, coordinate rule|Once per distinct staged row in a joint graph, or per serial execution unless shared across the batch|Boolean or FP32 `[B,H,R,C]`|
 
 `B` counts projected histories and `C` is the projected page capacity.
 `R` is one for a proven query broadcast and U otherwise. A symbolic
 mask axis reserves U rows even if a particular invocation supplies one.
 Coordinate and chunk membership predicates depend on the query.
-`H` is one only when both slopes and visibility allow sharing. An
-unbounded linear reader forces the projection to start at key zero.
-Its bias therefore depends only on the immutable slopes and column
-index. Persistent bindings upload it once after admission, retrying
-initialization if the first upload fails. A local reader of that same
-edge can use the ramp with its own window. Distinct linear terms retain
-separate biases even if their shapes match.
+`H` is one only when both slopes and visibility allow sharing.
 
-For a local linear rule, apply the slope to the original key index.
+When a repeated gate meets a padding row, `And` (Boolean) or `Where`
+(additive bias) broadcasts its last axis directly. This drops one
+`[B,H,R,C]` intermediate while keeping the combined mask. A direct
+Attention input still needs `Expand` to distinguish a repeated gate
+from a short mask that hides the remaining keys.
+
+A linear bias multiplies each slope by the **absolute** key index. When
+the table starts at zero and preserves offsets, the column index suffices.
+Even a local reader can then reuse an immutable ramp and let Attention
+apply its window. Distinct score edges retain separate biases.
+
+A reader without a left or chunk bound fixes the origin if it uses the
+full physical history. With independent valid lengths, each length source
+needs such a reader unless the physical history already fixes the origin.
+For example, if the only global reader has length zero, a local reader
+ending at 35 may start on page 2. Column 0 then represents key 32 for
+16-row pages. Stage the bias using the absolute keys in that case.
+
+Persistent bindings upload the ramp once, retrying after failed
+initialization. If the additional ports would exceed the binding budget,
+plan again with dynamic staging for the affected readers before compiling.
+The [mixed reader test](../../crates/nxrt-engine/tests/state_kv_pages/replica/dispatch/lengths.rs)
+pairs a chunk with a dynamic ramp and checks a single visible logit via
+`ReduceLogSumExp`. A uniform bias error would disappear under softmax.
+The [position tests](../../crates/nxrt-engine/tests/state_kv_pages/replica/dispatch/positions.rs)
+check transfer counts and compare both schedules to direct CPU reads.
+
 Coordinate readers consume the full logical INT32 history for each query
 through `KvRowMask::Coordinates` shaped `[1,1,1,L]`, even when only a
 suffix of the pages is projected. Entry `L-U+i` supplies query `i`.
@@ -3842,9 +5852,9 @@ is fixed before compiling a session or allocating persistent bindings.
 Inspect `runs_per_batch()` for synchronous session runs. An EP can still
 split a session run into several device submissions.
 
-* Identical Q, score edge and read options need one context computation.
+* Identical Q, score edge, length source and read options need one context computation.
   Return an independent result for each original output.
-* With different Q inputs and otherwise identical reads, pack queries
+* With equal query widths, different Q inputs and otherwise identical reads, pack queries
   within each KV group. Any score input must broadcast over the head axis.
   This leaves the page table, K/V, logical positions and mask unchanged.
   Unpack each result using the value width, which may differ from the key width.
@@ -3854,9 +5864,10 @@ split a session run into several device submissions.
   projected lengths for narrower windows. Budget the additional contexts
   and lengths before compilation.
 * If the combined bindings exceed the limit, reuse one set of
-  bindings serially. The same applies to compatible programs that need
-  different staged masks. Refresh a dynamic input for every batch and
-  again within the batch when its source or staged window changes.
+  bindings serially when shapes and kernels agree. Different widths need
+  separate Q and context bindings in a joint program. Refresh a dynamic
+  input for every batch and again within the batch when its source or
+  staged window changes.
 * Different compiled policies run in one graph with shared page views
   and one context per reader. Drift can remove a view when every consumer
   reads it through the indexed kernel. Other consumers keep the ordinary
@@ -3952,13 +5963,50 @@ Contexts follow ticket, token and graph output order. The same
 without replay. Drop the candidate to accept zero. See the
 [ragged and page-boundary tests](../../crates/nxrt-engine/tests/state_kv_pages/replica/dispatch/chunks.rs).
 
+#### Sharing a projection between sessions
+
+Two sessions that alternate can share one K/V allocation and its page
+placement. Each still compiles its own graph, schedule, staging and scratch.
+Start with a Host or plugin-shared replica sized for the widest batch.
+
+```rust
+let group = replica.into_reader_group();
+let mut wide = group.compile_rows(8, 8, wide_region, first_builder)?;
+let mut single = group.compile_rows(1, 1, single_region, second_builder)?;
+drop(group); // Both sessions retain the projection.
+```
+
+The counts are batch rows and total queries. Appending a chunk uses one
+table row per query. Smaller batches need an exact INT32 table allocated
+under the original budget. In one group the allocator and column count
+are fixed. The first reader of each smaller batch size reserves
+`batch * blocks_per_sequence * 4` bytes before compilation on shared
+storage. It allocates the table after successful compilation. A concurrent
+request for the same size during construction gets `PagedStoreBusy` and
+can retry. A failed plan returns its reservation.
+
+Readers of that size share the exact buffer until the last one drops.
+For example, two single-row sessions can overlap in lifetime while taking
+turns with the same table. A shorter view of the widest table would violate
+allocators that require an exact port size. The widest batch keeps using
+the original table. Every dispatch compares the table with the current
+placement, including after another reader moved or evicted pages.
+
+Keep the source store and history alive separately. Feed each session the
+appropriate pin or ticket. The projection confers no publication rights.
+A dispatch holds the projection through its last synchronous reader.
+Conflicting access returns `PagedStoreBusy`. Use independent replicas for
+overlapping execution. Failed staging discards the private candidate.
+Executor-owned persistent bindings and captured addresses stay local to
+one executor. See the [32K handoff](../validation/state-kv/fork.md#alternating-sessions).
+
 #### Reusing bindings across batches
 
 When the executor accepts persistent I/O and synchronous ranged writes,
 the same reader can keep its page pool at stable addresses. Use
 `store.compile_bound_rows(layout, region, builder, binding_byte_limit, try_capture)`.
 The limit covers all input and output binding payloads, including the
-additional contexts for different policies. Host scratch and executor
+additional contexts and log normalizers for different policies. Host scratch and executor
 workspace have separate allocators. Select ordinary `compile_rows` for an
 executor that cannot provide these bindings.
 
@@ -3967,20 +6015,25 @@ private forks → one placement for the batch
                   ├─ changed K/V slots via one page-component scratch buffer
                   └─ changed spans of the local INT32 table
                                    ↓
-          Q + lengths and/or masks → read graph → all Host contexts
+          Q + lengths and/or masks → read graph → contexts and optional log Z
                                    ↓
                          return pending steps
 ```
 
-A matching allocation generation and live row count allow reuse. On first
-use, initialize every slot and the full block table. Later, clear only the
-stale suffix when replacing a longer page. Losing a page or table write
+A first bind initializes every slot and the full block table. Later binds
+upload the changed range of each page at the corresponding K or V byte
+offset. See the [window example](../validation/state-kv/README.md#persistent-reader-bindings).
+Losing a page or table write
 invalidates the whole projection. Retrying then refreshes all slots even
 if an address or page number was recycled.
 
 Optional recording follows one successful eager read. A pre-submit decline
-allows eager execution. A replay that retires its graph already produced
-the current context. A failed execution or download discards every private
+allows eager execution. On replay, only `DeviceGraphReplayResult::NotExecuted`
+permits an eager invocation. The old output bindings are stale in that case.
+`Replayed` and `ExecutedAndRetired` both produced the current context.
+The latter requires a fresh warmup on the next call. Never retry a replay
+error automatically, since a device may already have executed part of
+the graph. A failed execution or download discards every private
 fork and requires rebuilding the reader. The caller retains the original
 committed versions. Inspect `binding_transfers()`, `capture_decline()` and
 `captured_segments()` separately. A provider may still gather dense KV
@@ -3990,6 +6043,36 @@ read. When the provider accepts a shared pool directly, consider
 counters. See the [binding checks](../validation/state-kv/README.md#persistent-reader-bindings).
 
 ### Independent paged chunks
+
+An append to a partial page creates a private copy. The reader can keep
+the parent's rows in place even though the child has a new page ID.
+The pending chunk lends its pinned parent to placement for this call.
+For direct inheritance the old replica slot must match the parent's page
+ID and known allocation generation. Reuse at most the minimum of the
+resident extent, the committed parent extent and the requested child
+extent on that page.
+
+```text
+last proposal in replica     [ a b X ]     X was rejected
+ticket's committed parent    [ a b   ]
+next private append          [ a b c d ]
+binding writes                   [ c d ]
+```
+
+One child can inherit the parent's slot. Other siblings receive separate storage.
+If two successive proposals occupy the same slot, they can also share a
+prefix through a common parent. The replica remembers the parent page ID,
+generation and committed row count for each copied tail in the last
+successful binding. Compare parent identities across bindings even if the
+child page numbers match. Bound reuse by both committed cuts and by both
+visible extents. For example, replacing `[a b X]` with `[a b Y]` from the
+same two-row base always writes Y. A recycled parent ID with a different
+generation requires rewriting all three rows.
+
+Ordinary reads and arbitrary replacements supply no append proof.
+After a partial transfer the next bind refreshes all slots and padding.
+The replica retains no parent pin after dispatch. The source store still
+performs its own copy on write. See the [ragged test](../validation/state-kv/README.md#ragged-prefix-decisions).
 
 The scheduler may reorder requests and choose different proposal counts.
 A batch position is temporary. The expected version identifies the lineage

@@ -24,7 +24,9 @@ pub use artifacts::{
     CapturedProviderArtifactRequirement, CompiledProviderArtifacts, ExecutorRouteResidency,
     cleanup_provider_call, issue_executor_instance_id, record_cleanup_error,
 };
-pub use epcontext::{EpContextPlacement, restore_ep_context_nodes, validate_ep_context_opsets};
+pub use epcontext::{
+    EpContextPlacement, bind_ep_context_nodes, restore_ep_context_nodes, validate_ep_context_opsets,
+};
 pub use functions::{
     MANAGED_STRING_DEVICE_DECLINE, ProviderPlacement, contains_model_function_calls,
     expand_model_function_nodes, legalize_declined_model_functions, legalize_for_placement,

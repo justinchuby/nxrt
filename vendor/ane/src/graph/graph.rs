@@ -85,11 +85,7 @@ impl Graph {
                 self.checked_program(&format!("f{index}"), tensors, &types, &effects)
             })
             .collect::<Result<Vec<_>, _>>()?;
-        Executable::compile(
-            &programs,
-            &self.state.borrow().states,
-            descriptor.quality_of_service,
-        )
+        Executable::compile(&programs, &self.state.borrow().states, descriptor)
     }
 
     fn is_buffer_output(&self, tensor: &Tensor) -> bool {

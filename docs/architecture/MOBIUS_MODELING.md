@@ -512,6 +512,26 @@ projections, rotary transforms, residuals and output head. Only the attention
 step splits the projected rows into heads and issues `KVAppend` followed
 by `KVAttention` on the successor.
 
+For a right-padded bank, a reader can take one valid length per lane.
+Declare `lengths` as an INT64 graph input of shape `[B]`.
+
+```rust
+use nxrt_mobius::builder::KvAttentionInputs;
+
+let controls = KvAttentionInputs {
+    valid_lengths: Some(&lengths),
+    mask: None,
+};
+let y = history.attention_with_options(&mut op, &query, options, controls)?;
+```
+
+With four stored keys, two queries and a valid length of three, causal
+attention sees two keys then three. A Boolean mask hiding only the last
+column would instead show three keys to both queries. To also mask holes,
+set `mask` on the same controls. The mask still addresses all four columns.
+The next invocation can read all four stored keys. Valid lengths apply
+only to this read and cannot skip padding during append.
+
 For unpadded append-order chunks, pass `None` as the last argument to
 `build_with_history`. Each reader derives its own
 frontier from the observed version. After two cached rows, a two-token chunk
@@ -559,6 +579,19 @@ Use a rank-four query, the exact version being read and Boolean key
 visibility or `None`. The predicate compares chunk membership. Set
 `causal_options.visibility.causal` to exclude later keys in that chunk.
 See [chunk membership](STATE_OPERATORS.md#chunk-membership) for costs.
+
+For a bidirectional prompt and causal suffix, put the prompt in the
+history before reading it. A prefix of four lets query 0 see keys 0–3
+and query 5 see keys 0–5. Leave the reader's causal flag off.
+
+```rust
+let mask = nxrt_mobius::nn::prefix_lm_mask(op, &q, &next, 4, Some(&keep))?;
+let context = next.attention_with_options(op, &q, Default::default(), Some(&mask))?;
+```
+
+The length counts chronological slots, including padding. See
+[bidirectional prefixes](STATE_OPERATORS.md#bidirectional-prefixes) for
+the proof and the cost of each execution path.
 
 For append-order ALiBi, derive the bias from the same version the query
 reads. Share the resulting value among readers with identical slopes.
@@ -698,9 +731,12 @@ the original checkpoint and uses separate sessions for its two steps.
 A provider can still make its own packed copy.
 
 Applications may serialize an array of `onnx_model_package::PreparedArtifact`
-as `executor_info.nxrt.prepared_v1`. Use `ModelPackage::select_index` and
-`SelectedVariantIndex::load_prepared` only when the host has independently
-established the following identities from the admitted graph and live target.
+as `executor_info.nxrt.prepared_v1`. For a ZIP distribution, [repack all
+warmed profiles together](../genai/MODEL_PACKAGE.md#repacking-after-warmup)
+to copy the portable weights once. For both directory and ZIP packages,
+[`open_package_graph_with_artifacts`](../genai/MODEL_PACKAGE.md#44-session-loading)
+binds the source and retains the selected variant for deferred payload reads. The host independently establishes the following identities
+from the admitted graph and live target.
 
 |PreparedTarget fields|What must agree|
 |---|---|
@@ -720,7 +756,7 @@ The package library never infers compatibility from filenames or a provider name
   An index entry cannot grant either. Load the returned bytes, without
   reopening a filename. An ambiguous, missing, oversized or rejected matched
   artifact is an error.
-- Full package validation checks every indexed file. It cannot verify whether
+- Full directory package validation checks every indexed file. It cannot verify whether
   binary contents are suitable for a device. Default execution does not
   load prepared files. This API provides optional admission and fallback.
   Export and execution of native binaries belong to their providers.

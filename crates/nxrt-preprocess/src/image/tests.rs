@@ -1222,6 +1222,44 @@ preprocessing:
 }
 
 #[test]
+fn adjusted_pixel_area_resize_matches_pinned_processor_geometry() {
+    use crate::image::transform::{adjusted_pixel_area_dimensions, pixel_area_dimensions};
+
+    for (width, height, min_pixels, expected) in [
+        (16, 256, 200704, (128, 1792)),
+        (8000, 32, 200704, (6400, 32)),
+        (80, 48, 1, (64, 64)),
+        (149, 100, 200704, (576, 384)),
+        (3000, 2000, 200704, (1888, 1248)),
+    ] {
+        assert_eq!(
+            adjusted_pixel_area_dimensions(width, height, min_pixels, 2408448, 32).unwrap(),
+            expected,
+        );
+    }
+
+    assert!(pixel_area_dimensions(8000, 32, 200704, 2408448, 32).is_err());
+}
+
+#[test]
+fn float_bilinear_antialias_matches_torchvision_rgb() {
+    use crate::image::transform::resize_rgb;
+    let source =
+        RgbImage::from_raw(5, 7, (0..5 * 7 * 3).map(|i| (i * 31 + 17) as u8).collect()).unwrap();
+    let actual = resize_rgb(&source, 4, 3, Interpolation::BilinearFloatAntialias).unwrap();
+    assert_eq!(
+        actual.into_raw(),
+        [
+            123, 72, 103, 108, 139, 132, 164, 131, 92, 111, 114, 131, 136, 130, 161, 119, 89, 114,
+            123, 145, 134, 168, 116, 87, 123, 86, 117, 140, 171, 156, 99, 130, 116, 124, 155, 145
+        ],
+    );
+    let source = RgbImage::from_raw(2, 1, vec![0, 1, 254, 1, 2, 255]).unwrap();
+    let actual = resize_rgb(&source, 1, 1, Interpolation::BilinearFloatAntialias).unwrap();
+    assert_eq!(actual.into_raw(), [0, 2, 254]);
+}
+
+#[test]
 fn qwen_area_resize_and_temporal_patch_packing_are_executable() {
     const PROGRAM: &str = r#"
 preprocessing:
@@ -1270,6 +1308,81 @@ preprocessing:
         bundle.images[0].image_token_count().unwrap(),
         Some(plan.merged_feature_count())
     );
+}
+
+#[test]
+fn ovis_image_program_matches_pinned_processor_patches_and_grids() {
+    const PROGRAM: &str = r#"
+preprocessing:
+  image:
+    transforms:
+      - op: decode_rgb
+      - op: resize
+        mode: pixel_area_adjust_aspect
+        min_pixels: 16
+        max_pixels: 32
+        size_multiple: 4
+        interpolation: bilinear_uint8_antialias
+      - op: rescale
+        scale: 0.00392156862745098
+      - op: normalize
+        mean: [0.5, 0.5, 0.5]
+        std: [0.5, 0.5, 0.5]
+      - op: patchify
+        patch_size: 2
+        temporal_patch_size: 1
+        merge_size: 2
+        channel_order: channels_first
+        patch_order: merge_groups
+        flatten: true
+    outputs:
+      - name: pixel_values
+        content: pixels
+        dtype: fp32
+      - name: image_grid_thw
+        content: grid_dimensions
+        dtype: int64
+"#;
+    let image = |w, h| {
+        let bytes = (0..w * h * 3).map(|i| (31 * i + 17) as u8).collect();
+        DynamicImage::ImageRgb8(RgbImage::from_raw(w, h, bytes).unwrap())
+    };
+    let preprocessor = typed_preprocessor(&[-1, 12], PROGRAM);
+    let bundle = preprocessor
+        .preprocess(&[image(5, 7), image(9, 4)])
+        .unwrap();
+    let grid = bundle.tensor("image_grid_thw").unwrap();
+    assert_eq!(grid.shape, [2, 3]);
+    assert_eq!(grid.data, ImageTensorData::Int64(vec![1, 4, 2, 1, 2, 4]));
+    for image in &bundle.images {
+        assert_eq!(image.image_token_count().unwrap(), Some(2));
+    }
+    let pixels = bundle.tensor("pixel_values").unwrap();
+    assert_eq!(pixels.shape, [16, 12]);
+    let ImageTensorData::Fp32(values) = &pixels.data else {
+        panic!("expected Float32 patch rows");
+    };
+    let reference: [u8; 192] = [
+        40, 149, 158, 111, 71, 180, 33, 142, 102, 104, 64, 153, 108, 110, 191, 124, 139, 141, 101,
+        103, 63, 172, 112, 134, 153, 70, 148, 112, 124, 101, 143, 60, 155, 132, 174, 91, 178, 95,
+        137, 162, 162, 106, 168, 85, 91, 93, 133, 88, 134, 136, 93, 129, 129, 84, 124, 160, 160,
+        115, 155, 157, 95, 204, 88, 163, 126, 127, 119, 194, 157, 74, 116, 93, 88, 161, 206, 123,
+        83, 192, 45, 154, 114, 136, 76, 185, 120, 122, 82, 84, 151, 153, 113, 115, 95, 184, 144,
+        146, 31, 133, 100, 138, 62, 164, 131, 169, 93, 131, 162, 200, 146, 82, 49, 151, 177, 113,
+        80, 182, 42, 144, 111, 98, 169, 207, 200, 84, 162, 46, 231, 115, 193, 77, 44, 146, 118,
+        105, 187, 174, 149, 136, 128, 64, 180, 167, 159, 95, 184, 120, 112, 99, 74, 61, 143, 130,
+        105, 92, 59, 161, 133, 235, 202, 86, 164, 48, 41, 79, 195, 79, 72, 110, 66, 168, 135, 71,
+        97, 199, 166, 102, 128, 64, 197, 133, 79, 117, 84, 186, 110, 148, 115, 217, 77, 179, 146,
+        30,
+    ];
+    assert_eq!(values.len(), reference.len());
+    for (index, (&actual, code)) in values.iter().zip(reference).enumerate() {
+        let expected = (f32::from(code) * (1. / 255.) - 0.5) * 2.;
+        assert!(
+            (actual - expected).abs() <= f32::EPSILON,
+            "patch lane {index}: {actual} vs {expected}"
+        );
+    }
 }
 
 #[test]

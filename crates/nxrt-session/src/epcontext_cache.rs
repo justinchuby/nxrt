@@ -7,7 +7,7 @@
 //! remain owned by the execution provider itself; this module only manages
 //! cache-path naming and lookup.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::CStr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -17,12 +17,13 @@ use nxrt_ep_api::abi::{NativePluginSpec, PluginLibrary, PluginModelCompatibility
 use nxrt_ep_api::{SharedWeightGroup, WeightId};
 use nxrt_ir::{Attribute, Dim, Graph, WeightRef};
 use nxrt_loader::WeightStore;
+use prost::Message;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest, Sha256};
 
 use crate::error::{Result, SessionError};
 
-const CACHE_SCHEMA_TAG: &[u8] = b"nxrt-epcontext-cache-v4";
+const CACHE_SCHEMA_TAG: &[u8] = b"nxrt-epcontext-cache-v5";
 const GROUP_MANIFEST_SCHEMA_VERSION: u32 = 1;
 
 static MANIFEST_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
@@ -174,9 +175,9 @@ fn sanitize_group_filename(group_id: &str) -> String {
     }
 }
 
-/// Write `json` to a unique temporary sibling file and atomically replace `path`.
+/// Write to a unique temporary sibling file and atomically replace `path`.
 /// Caller must hold the manifest lock when performing read-merge-write updates.
-fn atomic_write_json(path: &Path, json: &str) -> Result<()> {
+fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
     if let Some(parent) = parent {
         std::fs::create_dir_all(parent).map_err(|e| {
@@ -196,7 +197,8 @@ fn atomic_write_json(path: &Path, json: &str) -> Result<()> {
         Some(p) => p.join(tmp_name),
         None => PathBuf::from(tmp_name),
     };
-    std::fs::write(&tmp, json).map_err(|e| {
+    std::fs::write(&tmp, bytes).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
         SessionError::Internal(format!(
             "failed to write temporary EPContext cache file '{}': {e}",
             tmp.display()
@@ -262,6 +264,141 @@ pub struct EpContextCacheEntry {
     pub compat_path: PathBuf,
 }
 
+fn remove_optional(path: &Path) -> std::io::Result<()> {
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
+
+/// The wrapper is the publication point. A plugin that supplies compatibility
+/// data must never publish a wrapper after its sidecar failed to commit.
+pub(super) fn publish_context(
+    path: &Path,
+    bytes: &[u8],
+    compatibility: Option<&str>,
+) -> Result<()> {
+    let sidecar = compat_sidecar_path(path);
+    if let Some(info) = compatibility {
+        if !valid_compatibility(info) {
+            return Err(SessionError::Internal(format!(
+                "invalid plugin compatibility data for '{}': expected a nonempty string without NUL",
+                path.display()
+            )));
+        }
+        atomic_write(&sidecar, info.as_bytes())?;
+    } else {
+        remove_optional(&sidecar).map_err(|e| {
+            SessionError::Internal(format!(
+                "could not clear stale EPContext compatibility file '{}': {e}",
+                sidecar.display()
+            ))
+        })?;
+    }
+    atomic_write(path, bytes)
+}
+
+fn valid_compatibility(info: &str) -> bool {
+    !info.trim().is_empty() && !info.contains('\0')
+}
+
+/// A distributed artifact with an explicit validation requirement cannot
+/// rely on the best-effort policy used by a local disk cache.
+pub(super) fn require_compatible_plugin(
+    plugin: Option<&crate::PluginExecutionProvider>,
+    info: &str,
+) -> Result<()> {
+    let reject = |reason: &str| {
+        nxrt_loader::LoaderError::EpContext(format!(
+            "embedded context compatibility check failed ({reason}), select the matching plugin and device or rebuild from source"
+        ))
+    };
+    if !valid_compatibility(info) {
+        return Err(reject("expected nonempty plugin data without NUL").into());
+    }
+    let plugin = plugin.ok_or_else(|| reject("no primary plugin"))?;
+    match plugin.library()?.validate_compiled_model_compatibility(
+        plugin.spec().registration(),
+        plugin.spec().device_type(),
+        info,
+    )? {
+        PluginModelCompatibility::Optimal | PluginModelCompatibility::PreferRecompilation => Ok(()),
+        PluginModelCompatibility::Unsupported => Err(reject("unsupported target").into()),
+        PluginModelCompatibility::Unavailable => Err(reject("validator unavailable").into()),
+    }
+}
+
+/// Unlock at the end of this lease. Closing one descriptor can leave
+/// the lock live while a subprocess still holds a duplicate.
+pub(super) struct CacheLock(std::fs::File);
+
+impl Drop for CacheLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+pub(super) struct CacheReader<'a> {
+    entry: &'a EpContextCacheEntry,
+    lock: CacheLock,
+}
+
+impl CacheReader<'_> {
+    /// Only a reader that actually probed this entry can attempt replacement.
+    /// Withdraw the wrapper before the EP can replace any external blobs.
+    /// Keep the exclusive file open through compilation and publication.
+    pub(super) fn try_replace(self) -> Option<CacheLock> {
+        self.lock.0.unlock().ok()?;
+        self.lock.0.try_lock().ok()?;
+        remove_optional(&self.entry.ctx_onnx_path).ok()?;
+        Some(self.lock)
+    }
+}
+
+impl EpContextCacheEntry {
+    /// Lock a stable sibling: both the wrapper and its sidecar are replaced.
+    /// Contention or unavailable locking bypasses this optional cache.
+    pub(super) fn try_read(&self) -> Option<CacheReader<'_>> {
+        let dir = self.ctx_onnx_path.parent()?;
+        std::fs::create_dir_all(dir).ok()?;
+        let path = dir.join("context.lock");
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .or_else(|_| std::fs::File::open(path))
+            .ok()?;
+        file.try_lock_shared().ok()?;
+        Some(CacheReader {
+            entry: self,
+            lock: CacheLock(file),
+        })
+    }
+
+    fn compatible(&self, validate: impl FnOnce(&str) -> Option<PluginModelCompatibility>) -> bool {
+        match std::fs::symlink_metadata(&self.compat_path) {
+            Err(e) => return e.kind() == std::io::ErrorKind::NotFound,
+            Ok(meta) if !meta.is_file() => return false,
+            Ok(_) => {}
+        }
+        let Ok(info) = std::fs::read_to_string(&self.compat_path) else {
+            return false;
+        };
+        // The EP owns the string. Preserve its bytes, including whitespace.
+        valid_compatibility(&info)
+            && matches!(
+                validate(&info),
+                Some(
+                    PluginModelCompatibility::Optimal
+                        | PluginModelCompatibility::PreferRecompilation
+                        | PluginModelCompatibility::Unavailable
+                )
+            )
+    }
+}
+
 /// Outcome of probing [`EpContextDiskCache`] before compiling a session.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum EpContextCacheLookup {
@@ -309,6 +446,12 @@ impl EpContextDiskCache {
     /// Probe the cache for `key`. When a `.compat` sidecar is present and
     /// `plugin` implements `ValidateCompiledModelCompatibilityInfo`, delegates
     /// hardware/driver/SDK compatibility checks directly to the EP.
+    /// A present sidecar requires a plugin and readable compatibility data.
+    /// Device profiles register hardware before validation without creating
+    /// an execution instance. A registration error or a negative verdict
+    /// means a cache miss. A missing validator on a loaded EP defers to its
+    /// compile callback.
+    /// This path is a snapshot. SessionBuilder holds the entry through reload.
     pub fn lookup(
         &self,
         key: &EpContextCacheKey,
@@ -317,32 +460,17 @@ impl EpContextDiskCache {
         device_type: nxrt_ir::DeviceType,
     ) -> EpContextCacheLookup {
         let entry = self.entry(key);
-        if !entry.ctx_onnx_path.is_file() {
-            return EpContextCacheLookup::Miss(entry);
-        }
-        if entry.compat_path.is_file()
-            && let Some(plugin) = plugin
-            && let Ok(compat_info) = std::fs::read_to_string(&entry.compat_path)
+        if entry.ctx_onnx_path.is_file()
+            && entry.compatible(|info| {
+                plugin?
+                    .validate_compiled_model_compatibility(registration, device_type, info)
+                    .ok()
+            })
         {
-            let compat_info = compat_info.trim();
-            if !compat_info.is_empty() {
-                match plugin.validate_compiled_model_compatibility(
-                    registration,
-                    device_type,
-                    compat_info,
-                ) {
-                    Ok(
-                        PluginModelCompatibility::Optimal
-                        | PluginModelCompatibility::PreferRecompilation
-                        | PluginModelCompatibility::Unavailable,
-                    ) => {}
-                    Ok(PluginModelCompatibility::Unsupported) | Err(_) => {
-                        return EpContextCacheLookup::Miss(entry);
-                    }
-                }
-            }
+            EpContextCacheLookup::Hit(entry.ctx_onnx_path)
+        } else {
+            EpContextCacheLookup::Miss(entry)
         }
-        EpContextCacheLookup::Hit(entry.ctx_onnx_path)
     }
 
     /// Path to the on-disk JSON manifest for a [`SharedWeightGroup`].
@@ -415,6 +543,7 @@ impl EpContextDiskCache {
             ))
         })?;
 
+        let _lock = CacheLock(lock_file);
         let mut manifest = self
             .load_group_manifest(group_id)?
             .unwrap_or_else(|| EpContextGroupManifest::new(group_id));
@@ -427,9 +556,7 @@ impl EpContextDiskCache {
                 "failed to serialize EPContext group manifest for '{group_id}': {e}"
             ))
         })?;
-        let commit_res = atomic_write_json(&manifest_path, &json);
-        let _ = lock_file.unlock();
-        commit_res?;
+        atomic_write(&manifest_path, json.as_bytes())?;
         Ok(manifest)
     }
 
@@ -642,11 +769,73 @@ fn hash_value_ref(h: &mut Sha256, graph: &Graph, vid: nxrt_ir::ValueId) {
     h.update(vid.0.to_le_bytes());
     let val = graph.value(vid);
     hash_str(h, val.name.as_deref().unwrap_or(""));
+    // Preserve recursive types, nominal state identity and absent rank.
+    // Tensor inference can specialize a declaration without replacing it.
+    if let Some(ty) = nxrt_loader::encoder::value_info_type(graph, vid) {
+        h.update([1]);
+        hash_bytes(h, &ty.encode_to_vec());
+    } else {
+        h.update([0]);
+    }
+    h.update([
+        val.tensor_dtype().is_some() as u8,
+        val.tensor_shape().is_some() as u8,
+    ]);
     h.update((val.dtype().to_onnx() as u32).to_le_bytes());
     h.update((val.shape().len() as u64).to_le_bytes());
     for dim in val.shape() {
         hash_dim(h, dim);
     }
+}
+
+pub(super) fn has_context(graph: &Graph) -> bool {
+    graph
+        .nodes()
+        .values()
+        .any(|n| nxrt_ir::is_ep_context_op(&n.op_type, n.domain()))
+}
+
+/// Check the decoded artifact before provider preparation. Arena and symbol
+/// IDs are graph-local. Match ordered declarations and the equality relation
+/// across *both* inputs and outputs after dimension specialization.
+pub(super) fn restore_boundary(source: &Graph, cached: &mut Graph) -> Result<()> {
+    let mut forward = HashMap::new();
+    let mut reverse = HashMap::new();
+    let mut same_dim = |(a, b): (&Dim, &Dim)| match (a, b) {
+        (Dim::Symbolic(x), Dim::Symbolic(y)) => {
+            *forward.entry(*x).or_insert(*y) == *y && *reverse.entry(*y).or_insert(*x) == *x
+        }
+        _ => a == b,
+    };
+    let matches = |(left, right): (&[nxrt_ir::ValueId], &[nxrt_ir::ValueId])| {
+        left.len() == right.len()
+            && left.iter().zip(right).all(|(&x, &y)| {
+                let a = source.value(x);
+                let b = cached.value(y);
+                a.name == b.name
+                    && a.tensor_dtype() == b.tensor_dtype()
+                    && a.rank() == b.rank()
+                    && nxrt_loader::encoder::value_info_type(source, x)
+                        == nxrt_loader::encoder::value_info_type(cached, y)
+                    && a.shape().iter().zip(b.shape()).all(&mut same_dim)
+            })
+    };
+    if !has_context(cached)
+        || ![
+            (source.inputs(), cached.inputs()),
+            (source.outputs(), cached.outputs()),
+        ]
+        .into_iter()
+        .all(matches)
+    {
+        return Err(nxrt_loader::LoaderError::EpContext(
+            "compiled wrapper is missing EPContext or has a different input/output contract, recompile from the source graph".into()
+        ).into());
+    }
+    for (port, axis) in source.varying_boundary_extents() {
+        cached.declare_varying_boundary_extent(port, axis);
+    }
+    Ok(())
 }
 
 fn hash_graph_body(
@@ -671,6 +860,13 @@ fn hash_graph_body(
     }
 
     // 2. Graph inputs & outputs (including canonical ValueId & resolved static shapes).
+    let mut axes: Vec<_> = graph.varying_boundary_extents().collect();
+    axes.sort_unstable();
+    h.update((axes.len() as u64).to_le_bytes());
+    for (port, axis) in axes {
+        hash_str(h, port);
+        h.update((axis as u64).to_le_bytes());
+    }
     for port_list in [graph.inputs(), graph.outputs()] {
         h.update((port_list.len() as u64).to_le_bytes());
         for &vid in port_list {
@@ -926,6 +1122,112 @@ mod tests {
     }
 
     #[test]
+    fn cache_separates_rank_nominal_type_and_replay_contracts() {
+        let store = WeightStore::new();
+        let spec = make_spec(&[]);
+        let key = |g: &Graph| compute_model_fingerprint(g, &store, &spec).unwrap();
+        let mut graph = Graph::new();
+        let port = graph.create_named_value("feedback", DataType::Float32, vec![]);
+        graph.add_input(port);
+        let scalar = key(&graph);
+        graph.mark_value_shape_unknown(port);
+        assert_ne!(key(&graph), scalar);
+
+        graph
+            .value_mut(port)
+            .set_declared_type(Some(nxrt_ir::state::kv_cache_type()));
+        let kv = key(&graph);
+        graph
+            .value_mut(port)
+            .set_declared_type(Some(nxrt_ir::state::bundle_type()));
+        assert_ne!(kv, key(&graph));
+
+        let mut a = make_graph(1, 1.0);
+        let mut b = a.clone();
+        a.declare_varying_boundary_extent("x", 1);
+        assert_ne!(key(&a), key(&b));
+        b.declare_varying_boundary_extent("y", 1);
+        assert_ne!(key(&a), key(&b));
+        b.declare_varying_boundary_extent("x", 1);
+        a.declare_varying_boundary_extent("y", 1);
+        assert_eq!(key(&a), key(&b));
+    }
+
+    fn feedback_graph() -> Graph {
+        let mut g = Graph::new();
+        g.set_opset_import("", 21);
+        g.set_opset_import("com.microsoft", 1);
+        // The unused symbol disappears on export.
+        g.intern_symbol("unused");
+        let rows = g.intern_symbol("rows");
+        let mut port =
+            |name| g.create_named_value(name, DataType::Float32, vec![rows.into(), 4.into()]);
+        let x = port("x");
+        let h = port("h");
+        let y = port("y");
+        let next = port("next");
+        g.set_inputs(vec![x, h]);
+        g.set_outputs(vec![y, next]);
+        g.insert_node(
+            Node::new(
+                NodeId(0),
+                "EPContext",
+                vec![Some(x), Some(h)],
+                vec![y, next],
+            )
+            .with_domain("com.microsoft"),
+        );
+        g
+    }
+
+    #[test]
+    fn reload_restores_varying_axes_and_requires_the_ordered_feedback_interface() {
+        let mut source = feedback_graph();
+        source.declare_varying_boundary_extent("next", 0);
+        let bytes = nxrt_loader::encode_model(&nxrt_loader::Model::new(&source)).unwrap();
+        let mut cached = nxrt_loader::load_model_bytes(&bytes, &Default::default()).unwrap();
+        assert!(!cached.preserves_varying_boundary_extents(&source));
+        let rows = cached.intern_symbol("rows");
+        assert_ne!(source.intern_symbol("rows"), rows);
+        restore_boundary(&source, &mut cached).unwrap();
+        assert_eq!(cached.varying_extent_symbols().collect::<Vec<_>>(), [rows]);
+
+        let mut swapped = cached.clone();
+        swapped.set_outputs(vec![cached.outputs()[1], cached.outputs()[0]]);
+        assert!(restore_boundary(&source, &mut swapped).is_err());
+        swapped = cached.clone();
+        swapped.set_inputs(vec![cached.inputs()[1], cached.inputs()[0]]);
+        assert!(restore_boundary(&source, &mut swapped).is_err());
+
+        let next = cached.outputs()[1];
+        let mut resized = cached.clone();
+        resized
+            .value_mut(next)
+            .set_shape(vec![rows.into(), 8.into()]);
+        assert!(restore_boundary(&source, &mut resized).is_err());
+        // Retain the original declaration but break the inferred equality.
+        let split = cached.intern_symbol("other");
+        cached
+            .value_mut(next)
+            .set_shape(vec![split.into(), 4.into()]);
+        assert!(restore_boundary(&source, &mut cached).is_err());
+        assert!(restore_boundary(&cached, &mut source).is_err());
+    }
+
+    #[test]
+    fn reload_declines_an_ordinary_model_before_dispatch() {
+        let graph = make_graph(1, 1.0);
+        let bytes = nxrt_loader::encode_model(&nxrt_loader::Model::new(&graph)).unwrap();
+        let result = crate::SessionBuilder::new()
+            .model_bytes(bytes)
+            .build_prepared(None, crate::ContextBuild::Restore(&graph));
+        let Err(SessionError::Load(nxrt_loader::LoaderError::EpContext(reason))) = result else {
+            panic!("ordinary graph was accepted as a cached EPContext");
+        };
+        assert!(reason.contains("recompile from the source graph"));
+    }
+
+    #[test]
     fn disk_cache_reports_miss_then_hit_after_ctx_file_exists() {
         let dir =
             std::env::temp_dir().join(format!("nxrt-epctx-cache-test-{}", std::process::id()));
@@ -951,6 +1253,169 @@ mod tests {
         assert_eq!(hit_path, entry.ctx_onnx_path);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sidecars_require_a_usable_validation_path_and_preserve_plugin_bytes() {
+        let dir = std::env::temp_dir().join(format!("nxrt-context-compat-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cache = EpContextDiskCache::new(&dir);
+        let spec = make_spec(&[]);
+        let key =
+            compute_model_fingerprint(&make_graph(1, 1.0), &WeightStore::new(), &spec).unwrap();
+        let entry = cache.entry(&key);
+        let lookup = || cache.lookup(&key, None, None, spec.device_type());
+        let info = " device=7\n";
+        publish_context(&entry.ctx_onnx_path, b"model", Some(info)).unwrap();
+        assert!(matches!(lookup(), EpContextCacheLookup::Miss(_)));
+        for result in [
+            PluginModelCompatibility::Optimal,
+            PluginModelCompatibility::PreferRecompilation,
+            PluginModelCompatibility::Unavailable,
+        ] {
+            assert!(entry.compatible(|bytes| {
+                assert_eq!(bytes, info);
+                Some(result)
+            }));
+        }
+        assert!(!entry.compatible(|_| Some(PluginModelCompatibility::Unsupported)));
+        assert!(!entry.compatible(|_| None));
+        for invalid in [b"".as_slice(), b" \t", b"\xff", b"a\0b"] {
+            std::fs::write(&entry.compat_path, invalid).unwrap();
+            assert!(!entry.compatible(|_| panic!("malformed data reached the EP")));
+        }
+        publish_context(&entry.ctx_onnx_path, b"other", None).unwrap();
+        assert!(!entry.compat_path.exists());
+        assert!(matches!(lookup(), EpContextCacheLookup::Hit(_)));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn device_cache_validates_registered_hardware_before_creating_an_ep() {
+        use nxrt_ep_api::abi::{
+            PluginDeviceEnumeration, PluginDeviceFactory, PluginDeviceGeometry,
+            PluginHardwareDevice, StrictDevicePluginSpec,
+        };
+        let (_cleanup, path) = crate::plugin_provider::domain_tests::device_fixture("context");
+        let cache = EpContextDiskCache::new(path.parent().unwrap());
+        let graph = make_graph(1, 1.);
+        let device = nxrt_ir::DeviceType::Custom(42);
+        let probe = |name: &str, enumeration, info: &str| {
+            // SAFETY: the test owns the compiled fixture and uses only its
+            // discovery and validation hooks. No execution buffers are bound.
+            let (spec, library) = unsafe {
+                let spec = StrictDevicePluginSpec::new(
+                    path.clone(),
+                    Some(name.into()),
+                    "fixture",
+                    device,
+                    Default::default(),
+                    PluginDeviceFactory::Standard(enumeration),
+                    PluginDeviceGeometry::Static,
+                )
+                .unwrap();
+                let library = PluginLibrary::open_native(spec.spec()).unwrap();
+                (spec, library)
+            };
+            let spec = spec.spec();
+            let key = compute_model_fingerprint(&graph, &WeightStore::new(), spec).unwrap();
+            let entry = cache.entry(&key);
+            let writer = entry.try_read().unwrap().try_replace().unwrap();
+            publish_context(&entry.ctx_onnx_path, b"fixture", Some(info)).unwrap();
+            drop(writer);
+            matches!(
+                cache.lookup(&key, Some(&library), spec.registration(), device),
+                EpContextCacheLookup::Hit(_)
+            )
+        };
+        let explicit = |ordinal| {
+            PluginDeviceEnumeration::Explicit(PluginHardwareDevice::new(
+                nxrt_api::OrtHardwareDeviceType_GPU,
+                42,
+                ordinal,
+            ))
+        };
+        let automatic = PluginDeviceEnumeration::Plugin;
+        assert!(probe("whole", automatic, "no validator"));
+        for (name, selection) in [
+            ("validate-auto", automatic),
+            ("validate-explicit", explicit(7)),
+        ] {
+            assert!(probe(name, selection, " gpu:7 "));
+            for info in ["gpu:8", "callback-error", "future-result"] {
+                assert!(!probe(name, selection, info), "{name} accepted {info}");
+            }
+            assert!(probe(name, selection, "defer"));
+            assert!(probe(name, selection, " gpu:7 "));
+        }
+        assert!(!probe("validate-explicit", explicit(8), " gpu:7 "));
+        assert!(!probe("validate-future-abi", automatic, " gpu:7 "));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cache_leases_end_even_with_a_duplicated_file_descriptor() {
+        let dir = std::env::temp_dir().join(format!("nxrt-context-lock-{}", std::process::id()));
+        let cache = EpContextDiskCache::new(&dir);
+        let key =
+            compute_model_fingerprint(&make_graph(1, 1.0), &WeightStore::new(), &make_spec(&[]))
+                .unwrap();
+        let entry = cache.entry(&key);
+
+        // A child process can hold a duplicate between fork and exec.
+        let writer = entry.try_read().unwrap().try_replace().unwrap();
+        let inherited_writer = writer.0.try_clone().unwrap();
+        assert!(entry.try_read().is_none());
+        drop(writer);
+        let reader = entry
+            .try_read()
+            .expect("dropping the writer must allow a new reader");
+        let inherited_reader = reader.lock.0.try_clone().unwrap();
+        assert!(entry.try_read().unwrap().try_replace().is_none());
+        drop(reader);
+        let retry = entry
+            .try_read()
+            .unwrap()
+            .try_replace()
+            .expect("dropping the reader must allow replacement");
+        drop((retry, inherited_reader, inherited_writer));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn readers_exclude_replacement_and_failed_sidecar_commit_leaves_a_miss() {
+        let dir = std::env::temp_dir().join(format!("nxrt-context-replace-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cache = EpContextDiskCache::new(&dir);
+        let spec = make_spec(&[]);
+        let key =
+            compute_model_fingerprint(&make_graph(1, 1.0), &WeightStore::new(), &spec).unwrap();
+        let entry = cache.entry(&key);
+        publish_context(&entry.ctx_onnx_path, b"old", None).unwrap();
+        let reader = entry.try_read().unwrap();
+        let sibling = entry.try_read().unwrap();
+        assert!(entry.try_read().unwrap().try_replace().is_none());
+        assert!(reader.try_replace().is_none());
+        assert_eq!(std::fs::read(&entry.ctx_onnx_path).unwrap(), b"old");
+        let writer = sibling.try_replace().unwrap();
+        assert!(entry.try_read().is_none());
+        assert!(!entry.ctx_onnx_path.exists());
+        std::fs::create_dir(&entry.compat_path).unwrap();
+        let err = publish_context(&entry.ctx_onnx_path, b"new", Some("device")).unwrap_err();
+        assert!(err.to_string().contains("model_ctx.onnx.compat"));
+        assert!(!entry.ctx_onnx_path.exists());
+        drop(writer);
+        std::fs::remove_dir(&entry.compat_path).unwrap();
+        let retry = entry.try_read().unwrap().try_replace().unwrap();
+        publish_context(&entry.ctx_onnx_path, b"new", Some("device")).unwrap();
+        drop(retry);
+        assert_eq!(std::fs::read(&entry.ctx_onnx_path).unwrap(), b"new");
+        assert!(entry.compatible(|info| {
+            assert_eq!(info, "device");
+            Some(PluginModelCompatibility::Optimal)
+        }));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

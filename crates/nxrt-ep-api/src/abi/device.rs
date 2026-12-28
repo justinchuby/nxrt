@@ -505,8 +505,8 @@ mod bound;
 mod replay;
 pub use bound::{
     CompletedDeviceDispatch, DeviceDispatchInput, FixedDeviceFeedback, FixedDeviceSequence,
-    PendingDeviceDispatch, PluginDeviceAllocation, PluginDevicePorts, PluginDeviceStream,
-    PreparedBudgetedDispatch, PreparedDeviceDispatch,
+    FixedFeedbackRun, PendingDeviceDispatch, PluginDeviceAllocation, PluginDevicePorts,
+    PluginDeviceStream, PreparedBudgetedDispatch, PreparedDeviceDispatch, StagedDeviceRefill,
 };
 pub(super) use bound::{DispatchWorkspace, prepare_dispatch};
 pub use replay::{
@@ -1146,6 +1146,22 @@ impl Transfer {
         src: *const ort::OrtMemoryDevice,
         dst: *const ort::OrtMemoryDevice,
     ) -> Result<()> {
+        if !self.supports_pair(action, src, dst)? {
+            return Err(kernel_error(format!(
+                "{action} was rejected by CanCopy for {:?} -> {:?}; use a plugin supporting this device/Host pair",
+                memory_info::memory_device(src),
+                memory_info::memory_device(dst)
+            )));
+        }
+        Ok(())
+    }
+
+    fn supports_pair(
+        &self,
+        action: &str,
+        src: *const ort::OrtMemoryDevice,
+        dst: *const ort::OrtMemoryDevice,
+    ) -> Result<bool> {
         let table = unsafe { &*self.raw };
         if !(23..=ort::ORT_API_VERSION).contains(&table.ort_version_supported) {
             return Err(kernel_error(format!(
@@ -1161,14 +1177,7 @@ impl Transfer {
                 "transfer has no CopyTensors; use a complete device plugin",
             ));
         }
-        if !unsafe { can_copy(self.raw, src, dst) } {
-            return Err(kernel_error(format!(
-                "{action} was rejected by CanCopy for {:?} -> {:?}; use a plugin supporting this device/Host pair",
-                memory_info::memory_device(src),
-                memory_info::memory_device(dst)
-            )));
-        }
-        Ok(())
+        Ok(unsafe { can_copy(self.raw, src, dst) })
     }
 
     fn copy(
@@ -1207,8 +1216,45 @@ impl Transfer {
             (Some(a), Some(b)) => (a == host && Some(b) == desc) || (Some(a) == desc && b == host),
             _ => false,
         };
-        if !matched
-            || src.tensor.dtype != dst.tensor.dtype
+        if !matched {
+            return Err(kernel_error(format!(
+                "{action} descriptor mismatch; use one Host tensor and one tensor from the registered allocator"
+            )));
+        }
+        self.submit(index, action, src, dst, stream)
+    }
+
+    fn copy_local(
+        &self,
+        index: usize,
+        action: &str,
+        src: &HostOrtValue,
+        dst: &mut HostOrtValue,
+    ) -> Result<()> {
+        let info = self.runtime.device.as_ref().expect("Device runtime").info;
+        let owned = |buffer: &DeviceBuffer| {
+            buffer.info == info && Arc::ptr_eq(&buffer.allocator.runtime, &self.runtime)
+        };
+        if !matches!((&src.storage, &dst.storage),
+            (HostOrtValueStorage::Resident(a), HostOrtValueStorage::BoundDeviceOutput(b))
+                if owned(a) && owned(b) && a.token != b.token)
+        {
+            return Err(kernel_error(format!(
+                "{action} requires distinct allocations on this exact runtime. Check the source stream and fixed input binding"
+            )));
+        }
+        self.submit(index, action, src, dst, None)
+    }
+
+    fn submit(
+        &self,
+        index: usize,
+        action: &str,
+        src: &HostOrtValue,
+        dst: &mut HostOrtValue,
+        stream: Option<&InvocationStream>,
+    ) -> Result<()> {
+        if src.tensor.dtype != dst.tensor.dtype
             || src.tensor.dims != dst.tensor.dims
             || src.byte_len() != dst.byte_len()
         {
@@ -1216,8 +1262,7 @@ impl Transfer {
                 "{action} descriptor, shape, dtype or byte extent mismatch; use matching tensors from the registered allocator"
             )));
         }
-        let copy =
-            unsafe { (*self.raw).CopyTensors }.expect("both copy directions were preflighted");
+        let copy = unsafe { (*self.raw).CopyTensors }.expect("copy direction was preflighted");
         let mut source = ptr::from_ref(src).cast();
         let mut destination = ptr::from_mut(dst).cast();
         let mut stream_handle = stream.map(|stream| stream.raw.cast());
@@ -1441,18 +1486,17 @@ impl HostStaging {
         owner
     }
 
-    /// Keep the largest required extent and alignment across refills.
-    fn refill(previous: Option<Self>, bytes: &[u8], alignment: usize) -> Result<Self> {
+    /// Keep the largest required extent and alignment across refills. The
+    /// caller must overwrite the entire active range before consuming it.
+    fn workspace(previous: Option<Self>, size: usize, alignment: usize) -> Result<Self> {
         let mut staging = match previous {
-            Some(owner)
-                if owner.layout.size() >= bytes.len() && owner.layout.align() >= alignment =>
-            {
+            Some(owner) if owner.layout.size() >= size && owner.layout.align() >= alignment => {
                 owner
             }
             other => {
-                let (len, align) = other.as_ref().map_or((bytes.len(), alignment), |owner| {
+                let (len, align) = other.as_ref().map_or((size, alignment), |owner| {
                     (
-                        owner.layout.size().max(bytes.len()),
+                        owner.layout.size().max(size),
                         owner.layout.align().max(alignment),
                     )
                 });
@@ -1463,9 +1507,14 @@ impl HostStaging {
                 Self::allocate(layout)?
             }
         };
+        staging.len = size;
+        Ok(staging)
+    }
+
+    fn refill(previous: Option<Self>, bytes: &[u8], alignment: usize) -> Result<Self> {
+        let staging = Self::workspace(previous, bytes.len(), alignment)?;
         // SAFETY: this exclusive allocation has sufficient extent and alignment.
         unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), staging.ptr(), bytes.len()) };
-        staging.len = bytes.len();
         Ok(staging)
     }
 
@@ -1475,6 +1524,12 @@ impl HostStaging {
 
     pub(super) fn len(&self) -> usize {
         self.len
+    }
+
+    fn as_bytes(&self) -> &[u8] {
+        // SAFETY: allocation zeroes the full capacity. Transfers retain
+        // exclusive ownership until completion. Only expose the active range.
+        unsafe { std::slice::from_raw_parts(self.ptr(), self.len()) }
     }
 }
 
@@ -1603,7 +1658,7 @@ enum SubmissionInput<'a> {
     External(Box<dyn FnMut(usize) -> Result<usize>>),
 }
 
-/// Own the destination before submitting any transfer. Both implementations
+/// Own the destination before submitting any transfer. All implementations
 /// travel through the same completion and quarantine paths. Only a successful
 /// readback can turn this storage into a result.
 pub(super) trait ReadbackTarget: Copy {
@@ -1626,8 +1681,56 @@ impl ReadbackTarget for StagedReadback {
         let HostOrtValueStorage::Staging(bytes) = host.storage else {
             unreachable!("private Host staging")
         };
-        // SAFETY: the completed transfer initialized the owned staging range.
-        unsafe { std::slice::from_raw_parts(bytes.ptr(), bytes.len()) }.to_vec()
+        bytes.as_bytes().to_vec()
+    }
+}
+
+/// A complete read into a stream's reusable synchronous transfer workspace.
+/// Never use this for a prefix, whose suffix must be initialized separately.
+#[derive(Clone, Copy)]
+struct WorkspaceReadback<'a>(&'a SyncTransfers);
+
+impl ReadbackTarget for WorkspaceReadback<'_> {
+    type Output = HostStaging;
+
+    fn prepare_readback(self, spec: &TensorSpec) -> Result<HostOrtValue> {
+        let workspace =
+            HostStaging::workspace(self.0.staging.take(), spec.len, spec.dtype.byte_size())?;
+        spec.value(HostOrtValueStorage::Staging(workspace))
+    }
+
+    fn finish(self, host: HostOrtValue) -> HostStaging {
+        HostStaging::reclaim(host)
+    }
+}
+
+/// Stage the source at the beginning of one zeroed upload allocation.
+/// Only the source extent is accessible through the readback ABI.
+#[derive(Clone, Copy)]
+struct UploadReadback<'a>(&'a TensorSpec);
+
+impl ReadbackTarget for UploadReadback<'_> {
+    type Output = HostStaging;
+
+    fn prepare_readback(self, source: &TensorSpec) -> Result<HostOrtValue> {
+        let target = self.0;
+        if source.dtype != target.dtype || source.len == 0 || source.len > target.len {
+            return Err(kernel_error(format!(
+                "cannot stage {:?} ({} bytes) in a {:?} input ({} bytes). Use a nonempty source of the same type that fits the destination",
+                source.dtype, source.len, target.dtype, target.len
+            )));
+        }
+        let mut staging = HostStaging::new(target)?;
+        staging.len = source.len;
+        source.value(HostOrtValueStorage::Staging(staging))
+    }
+
+    fn finish(self, host: HostOrtValue) -> HostStaging {
+        let mut staging = HostStaging::reclaim(host);
+        // Restore the actual allocation extent only after synchronous
+        // completion. The untouched suffix is still zero initialized.
+        staging.len = staging.layout.size();
+        staging
     }
 }
 
@@ -1689,9 +1792,7 @@ fn seal_host_indices(staged: &HostOrtValue, spec: &TensorSpec, bound: i64) -> Re
         ));
     }
 
-    // SAFETY: staging owns the initialized logical prefix checked above.
-    let bytes = unsafe { std::slice::from_raw_parts(storage.ptr(), storage.len()) };
-    for (offset, word) in bytes.chunks_exact(width).enumerate() {
+    for (offset, word) in storage.as_bytes().chunks_exact(width).enumerate() {
         let raw = if spec.dtype == DataType::Int32 {
             i64::from(i32::from_ne_bytes(
                 word.try_into().expect("four-byte Index32"),
@@ -1991,11 +2092,15 @@ fn matches_device_input(
     value: &HostOrtValue,
     buffer: &DeviceBuffer,
 ) -> Result<bool> {
-    let expected =
-        HostTensorTypeAndShapeInfo::concrete(spec.dtype, &spec.shape).map_err(kernel_error)?;
     Ok(Arc::ptr_eq(&buffer.allocator.runtime, runtime)
         && buffer.info == info
-        && buffer.len == spec.len
+        && matches_port(spec, value, buffer)?)
+}
+
+fn matches_port(spec: &TensorSpec, value: &HostOrtValue, buffer: &DeviceBuffer) -> Result<bool> {
+    let expected =
+        HostTensorTypeAndShapeInfo::concrete(spec.dtype, &spec.shape).map_err(kernel_error)?;
+    Ok(buffer.len == spec.len
         && value.tensor.dtype == expected.dtype
         && value.tensor.dims == expected.dims)
 }
@@ -2019,10 +2124,22 @@ fn resident_output(value: HostOrtValue) -> PluginDeviceTensor {
 struct SyncTransfers {
     upload: std::cell::Cell<Option<Transfer>>,
     readback: std::cell::Cell<Option<Transfer>>,
+    local: std::cell::Cell<Option<Transfer>>,
     staging: std::cell::Cell<Option<HostStaging>>,
 }
 
 impl SyncTransfers {
+    fn take_local(&self, runtime: &Arc<PluginRuntime>, action: &str) -> Result<Option<Transfer>> {
+        if let Some(transfer) = self.local.take() {
+            return Ok(Some(transfer));
+        }
+        let device = runtime.device.as_ref().expect("Device stream").info.cast();
+        let transfer = Transfer::create(runtime)?;
+        Ok(transfer
+            .supports_pair(action, device, device)?
+            .then_some(transfer))
+    }
+
     fn take_upload(&self, runtime: &Arc<PluginRuntime>, action: &str) -> Result<Transfer> {
         match self.upload.take() {
             Some(transfer) => Ok(transfer),
@@ -2055,6 +2172,13 @@ pub(super) enum ResidentUploadStorage<'a> {
     Caller(&'a mut Option<PluginDeviceAllocation>),
 }
 
+// Borrow the owners together only after checking the stream's exact
+// runtime. A standalone upload creates its allocator on demand.
+struct UploadResources<'a> {
+    transfers: &'a SyncTransfers,
+    allocator: Option<&'a Rc<DeviceAllocator>>,
+}
+
 fn upload_spec(contract: &Partition, slot: usize) -> Result<&TensorSpec> {
     let spec = contract.inputs.get(slot).ok_or_else(|| {
         kernel_error(format!(
@@ -2065,29 +2189,105 @@ fn upload_spec(contract: &Partition, slot: usize) -> Result<&TensorSpec> {
     Ok(spec)
 }
 
-pub(super) fn upload_filled_input(
+// Only a borrowed input should populate the stream's reusable workspace.
+// Caller-owned staging and pinned uploads are retired on synchronous success.
+enum UploadSource<'a> {
+    Borrowed(&'a [u8]),
+    Retained(crate::HostOutputBytes),
+    Staged(HostStaging),
+}
+
+/// One initialized Host payload for a specific compiled input. No Device
+/// transaction or allocation is held while the caller prepares the bytes.
+#[must_use = "upload the input or drop its private staging"]
+pub struct StagedDeviceInput<'a> {
+    shared: &'a Arc<PluginKernelShared>,
+    contract: std::borrow::Cow<'a, Partition>,
+    slot: usize,
+    staging: HostStaging,
+}
+
+impl<'a> StagedDeviceInput<'a> {
+    pub(super) fn new(
+        shared: &'a Arc<PluginKernelShared>,
+        contract: std::borrow::Cow<'a, Partition>,
+        slot: usize,
+        initial: Option<(&PluginDeviceStream, &PluginDeviceTensor, usize)>,
+    ) -> Result<Self> {
+        let spec = upload_spec(&contract, slot)?;
+        if spec.len == 0 {
+            return Err(kernel_error(format!(
+                "cannot fill empty input {slot}, use upload_input with an empty slice"
+            )));
+        }
+        let staging = if let Some((stream, tensor, bytes)) = initial {
+            let target = UploadReadback(spec);
+            target.finish(stream.readback_region(&tensor.0, Some(bytes), target)?)
+        } else {
+            HostStaging::new(spec)?
+        };
+        Ok(Self {
+            shared,
+            contract,
+            slot,
+            staging,
+        })
+    }
+
+    /// The full destination, including any zeroed suffix after the readback.
+    pub fn bytes_mut(&mut self) -> &mut [u8] {
+        // SAFETY: staging owns the entire initialized range. Any readback
+        // completed before construction and the borrow excludes upload.
+        unsafe { std::slice::from_raw_parts_mut(self.staging.ptr(), self.staging.len()) }
+    }
+
+    /// Finish synchronously, optionally reusing the exact runtime's allocator
+    /// and transfer. An ambiguous copy quarantines both endpoints.
+    pub fn upload(self, stream: Option<&PluginDeviceStream>) -> Result<PluginDeviceTensor> {
+        upload_prepared(
+            self.shared,
+            &self.contract.inputs[self.slot],
+            self.slot,
+            ResidentUploadStorage::Allocate,
+            stream,
+            UploadSource::Staged(self.staging),
+        )
+    }
+}
+
+fn checked_upload_spec(contract: &Partition, slot: usize, len: usize) -> Result<&TensorSpec> {
+    let spec = upload_spec(contract, slot)?;
+    if len != spec.len {
+        return Err(kernel_error(format!(
+            "cannot upload input {slot} ({:?} {:?}): expected {} native-endian bytes, got {}; supply the complete input",
+            spec.dtype, spec.shape, spec.len, len
+        )));
+    }
+    Ok(spec)
+}
+
+pub(super) fn upload_retained_input(
     shared: &Arc<PluginKernelShared>,
     contract: &Partition,
     slot: usize,
-    fill: impl FnOnce(&mut [u8]) -> Result<()>,
+    bytes: crate::HostOutputBytes,
+    stream: Option<&PluginDeviceStream>,
 ) -> Result<PluginDeviceTensor> {
-    let spec = upload_spec(contract, slot)?;
-    if spec.len == 0 {
+    let spec = checked_upload_spec(contract, slot, bytes.len())?;
+    let alignment = spec.dtype.byte_size();
+    if !bytes.is_empty() && !(bytes.as_ptr() as usize).is_multiple_of(alignment) {
         return Err(kernel_error(format!(
-            "cannot fill empty input {slot}, use upload_input with an empty slice"
+            "retained input {slot} needs {alignment}-byte alignment for {:?}, use upload_input for unaligned Host bytes",
+            spec.dtype
         )));
     }
-    let staging = HostStaging::new(spec)?;
-    // SAFETY: this zeroed allocation owns precisely spec.len bytes. No
-    // transfer or other view exists until the callback's borrow expires.
-    fill(unsafe { std::slice::from_raw_parts_mut(staging.ptr(), staging.len()) })?;
     upload_prepared(
         shared,
         spec,
         slot,
         ResidentUploadStorage::Allocate,
-        &SyncTransfers::default(),
-        |_| spec.value(HostOrtValueStorage::Staging(staging)),
+        stream,
+        UploadSource::Retained(bytes),
     )
 }
 
@@ -2099,24 +2299,15 @@ pub(super) fn upload_resident_input(
     storage: ResidentUploadStorage<'_>,
     stream: Option<&PluginDeviceStream>,
 ) -> Result<PluginDeviceTensor> {
-    let spec = upload_spec(contract, slot)?;
-    if bytes.len() != spec.len {
-        return Err(kernel_error(format!(
-            "cannot upload input {slot} ({:?} {:?}): expected {} native-endian bytes, got {}; supply the complete input",
-            spec.dtype,
-            spec.shape,
-            spec.len,
-            bytes.len()
-        )));
-    }
-    let transient = SyncTransfers::default();
-    let transfers = match stream {
-        Some(stream) => stream.transfers_for(shared)?,
-        None => &transient,
-    };
-    upload_prepared(shared, spec, slot, storage, transfers, |idle| {
-        staged_value(spec, bytes, idle)
-    })
+    let spec = checked_upload_spec(contract, slot, bytes.len())?;
+    upload_prepared(
+        shared,
+        spec,
+        slot,
+        storage,
+        stream,
+        UploadSource::Borrowed(bytes),
+    )
 }
 
 // Caller fill callbacks finish before reservation. No transaction mutex
@@ -2126,9 +2317,17 @@ fn upload_prepared(
     spec: &TensorSpec,
     slot: usize,
     storage: ResidentUploadStorage<'_>,
-    transfers: &SyncTransfers,
-    stage: impl FnOnce(Option<HostStaging>) -> Result<HostOrtValue>,
+    stream: Option<&PluginDeviceStream>,
+    stage: UploadSource<'_>,
 ) -> Result<PluginDeviceTensor> {
+    let transient = SyncTransfers::default();
+    let resources = match stream {
+        Some(stream) => stream.upload_resources(shared)?,
+        None => UploadResources {
+            transfers: &transient,
+            allocator: None,
+        },
+    };
     let runtime = &shared.runtime;
     let boundary = runtime.device.as_ref().expect("prepared Device runtime");
     let mut reservation =
@@ -2139,7 +2338,7 @@ fn upload_prepared(
         spec,
         slot,
         storage,
-        transfers,
+        resources,
         stage,
     )
 }
@@ -2150,9 +2349,13 @@ fn upload_reserved(
     spec: &TensorSpec,
     slot: usize,
     storage: ResidentUploadStorage<'_>,
-    transfers: &SyncTransfers,
-    stage: impl FnOnce(Option<HostStaging>) -> Result<HostOrtValue>,
+    resources: UploadResources<'_>,
+    stage: UploadSource<'_>,
 ) -> Result<PluginDeviceTensor> {
+    let UploadResources {
+        transfers,
+        allocator,
+    } = resources;
     let runtime = &shared.runtime;
     let boundary = runtime.device.as_ref().expect("prepared Device runtime");
     if let ResidentUploadStorage::Caller(loan) = &storage {
@@ -2166,8 +2369,17 @@ fn upload_reserved(
             .validate_binding(runtime, spec)?;
     }
     let take_backing = || match storage {
-        ResidentUploadStorage::Allocate => DeviceAllocator::create(runtime, boundary.info)?
-            .allocate(spec, boundary.info, &mut HashSet::new()),
+        ResidentUploadStorage::Allocate => {
+            let local;
+            let allocator = match allocator {
+                Some(cached) => cached,
+                None => {
+                    local = DeviceAllocator::create(runtime, boundary.info)?;
+                    &local
+                }
+            };
+            allocator.allocate(spec, boundary.info, &mut HashSet::new())
+        }
         ResidentUploadStorage::Caller(loan) => Ok(loan.take().expect("validated upload loan").0),
     };
     // Empty symbolic seeds require a unique registered token and no
@@ -2177,7 +2389,12 @@ fn upload_reserved(
     }
     let action = "resident Host upload";
     let transfer = transfers.take_upload(runtime, action)?;
-    let source = stage(transfers.staging.take())?;
+    let workspace = matches!(stage, UploadSource::Borrowed(_));
+    let source = match stage {
+        UploadSource::Borrowed(bytes) => staged_value(spec, bytes, transfers.staging.take())?,
+        UploadSource::Retained(bytes) => spec.value(HostOrtValueStorage::Upload(bytes))?,
+        UploadSource::Staged(staging) => spec.value(HostOrtValueStorage::Staging(staging))?,
+    };
     let tensor =
         HostTensorTypeAndShapeInfo::concrete(spec.dtype, &spec.shape).map_err(kernel_error)?;
     let backing = take_backing()?;
@@ -2190,7 +2407,11 @@ fn upload_reserved(
     if let Err(error) = transfer.copy(shared.index, action, &source, &mut device) {
         return Err(reservation.quarantine_active((source, device, transfer), error));
     }
-    transfers.recycle_upload(source, transfer);
+    if workspace {
+        transfers.recycle_upload(source, transfer);
+    } else {
+        transfers.upload.set(Some(transfer));
+    }
     Ok(resident_output(device))
 }
 
@@ -2332,11 +2553,7 @@ pub(super) fn execute_external_to_host(
         SubmissionCompletion::Selective(vec![(0, staging)]),
         |_| Ok(()),
     )?;
-    let HostOrtValueStorage::Staging(bytes) = values.pop().expect("one checked output").storage
-    else {
-        unreachable!("selected Host output");
-    };
-    Ok(unsafe { std::slice::from_raw_parts(bytes.ptr(), bytes.len()) }.to_vec())
+    Ok(StagedReadback.finish(values.pop().expect("one checked output")))
 }
 
 pub(super) fn execute(
@@ -2465,6 +2682,7 @@ mod tests {
             static WAITS: Cell<usize> = const { Cell::new(0) };
             static REFILL_SOURCE: Cell<usize> = const { Cell::new(0) };
             static TRANSFERS_CREATED: Cell<usize> = const { Cell::new(0) };
+            static ALLOCATORS_CREATED: Cell<usize> = const { Cell::new(0) };
             static EXTRA_SCRATCH: Cell<Option<usize>> = const {Cell::new(None)};
             static FIRST_SCRATCH: Cell<usize> = const {Cell::new(0)};
             static LAST_SYNC_DESTINATION: Cell<usize> = const { Cell::new(0) };
@@ -2555,6 +2773,7 @@ mod tests {
             _: *const ort::OrtKeyValuePairs,
             out: *mut *mut ort::OrtAllocator,
         ) -> ort::OrtStatusPtr {
+            ALLOCATORS_CREATED.with(|count| count.set(count.get() + 1));
             unsafe {
                 *out = Box::into_raw(Box::new(Allocator {
                     api: ort::OrtAllocator {
@@ -3896,12 +4115,30 @@ mod tests {
         assert!(invocation.upload_input(0, &seed[..3], None).is_err());
         assert!(
             invocation
-                .upload_input_with(1, None, |_| unreachable!())
+                .upload_retained_input(0, seed[..3].to_vec().into(), None)
+                .is_err()
+        );
+        #[repr(align(4))]
+        struct Unaligned([u8; 5]);
+        impl AsRef<[u8]> for Unaligned {
+            fn as_ref(&self) -> &[u8] {
+                &self.0[1..]
+            }
+        }
+        let odd = crate::HostOutputBytes::retain(Unaligned([0; 5]));
+        let error = invocation
+            .upload_retained_input(0, odd, None)
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("alignment"), "{error}");
+        assert!(
+            invocation
+                .upload_input_with(1, None, None, |_| unreachable!())
                 .is_err()
         );
         assert!(
             invocation
-                .upload_input_with(0, None, |bytes| {
+                .upload_input_with(0, None, None, |bytes| {
                     assert_eq!(bytes, &[0; 4]);
                     bytes[0] = 42;
                     Err(kernel_error("injected Host fill failure"))
@@ -3913,7 +4150,7 @@ mod tests {
             copies
         );
         let prepared = invocation
-            .upload_input_with(0, None, |bytes| {
+            .upload_input_with(0, None, None, |bytes| {
                 assert_eq!(bytes, &[0; 4]);
                 bytes.copy_from_slice(&seed);
                 Ok(())
@@ -3946,6 +4183,74 @@ mod tests {
             };
             let input_token = token_of(&prepared);
             let stream = invocation.open_device_stream().unwrap();
+            let foreign = other
+                .prepare_device_invocation(&resident_only[..1])
+                .unwrap()
+                .open_device_stream()
+                .unwrap();
+            let copies = SYNCHRONOUS_COPIES.load(Relaxed);
+            let staged = invocation.stage_input(0, None, None).unwrap();
+            let reason = staged.upload(Some(&foreign)).err().unwrap();
+            assert!(
+                reason.to_string().contains("different Device runtime"),
+                "{reason}"
+            );
+            assert_eq!(SYNCHRONOUS_COPIES.load(Relaxed), copies);
+            let staging = STAGING_ALLOCS.with(Cell::get);
+            for bytes in [0, 3, 8, usize::MAX] {
+                let error = invocation
+                    .upload_input_with(
+                        0,
+                        None,
+                        Some((&stream, &prepared, bytes)),
+                        |_| unreachable!(),
+                    )
+                    .err()
+                    .unwrap();
+                assert!(error.to_string().contains("prefix"), "{error}");
+            }
+            assert_eq!(SYNCHRONOUS_COPIES.load(Relaxed), copies);
+            let seeded = invocation
+                .upload_input_with(
+                    0,
+                    None,
+                    Some((&stream, &prepared, prepared.byte_len())),
+                    |out| {
+                        stream.ensure_idle()?;
+                        assert_eq!(out, seed);
+                        out.copy_from_slice(&42_u32.to_ne_bytes());
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            assert_eq!(STAGING_ALLOCS.with(Cell::get), staging + 1);
+            assert_eq!(SYNCHRONOUS_COPIES.load(Relaxed), copies + 2);
+            assert_eq!(stream.readback(&seeded).unwrap(), 42_u32.to_ne_bytes());
+            drop(seeded);
+            let copies = SYNCHRONOUS_COPIES.load(Relaxed);
+            assert!(
+                invocation
+                    .upload_input_with(
+                        0,
+                        None,
+                        Some((&stream, &prepared, prepared.byte_len())),
+                        |_| { Err(kernel_error("injected fill failure after readback")) }
+                    )
+                    .is_err()
+            );
+            assert_eq!(SYNCHRONOUS_COPIES.load(Relaxed), copies + 1);
+            stream.ensure_idle().unwrap();
+            // An explicit migration buffer must not become the stream's
+            // idle workspace. A normal borrowed refill then caches its own.
+            let mut staged = invocation.stage_input(0, None, None).unwrap();
+            staged.bytes_mut().copy_from_slice(&seed);
+            let staging = STAGING_ALLOCS.with(Cell::get);
+            drop(staged.upload(Some(&stream)).unwrap());
+            let resident = invocation.resolve_resident(None).unwrap();
+            for _ in 0..2 {
+                drop(resident.upload_input(&stream, 0, &seed, &mut None).unwrap());
+                assert_eq!(STAGING_ALLOCS.with(Cell::get), staging + 1);
+            }
             let output = stream.allocate(4).unwrap();
             let output_token = output.0.token;
             let mut reader = invocation
@@ -4000,6 +4305,7 @@ mod tests {
             let result = result.pop().unwrap();
             assert_eq!(token_of(&result), output_token);
             let copies = SYNCHRONOUS_COPIES.load(Relaxed);
+            let staging = STAGING_ALLOCS.with(Cell::get);
             let word = stream
                 .with_readback(&result, |bytes| {
                     u32::from_ne_bytes(bytes.try_into().unwrap())
@@ -4007,6 +4313,23 @@ mod tests {
                 .unwrap();
             assert_eq!(word, 12);
             assert_eq!(SYNCHRONOUS_COPIES.load(Relaxed), copies + 1);
+            assert_eq!(STAGING_ALLOCS.with(Cell::get), staging);
+            // A nested read cannot borrow the outer callback's workspace.
+            stream
+                .with_readback(&result, |outer| {
+                    stream
+                        .with_readback(&input, |inner| {
+                            assert_eq!(inner, 11_u32.to_ne_bytes());
+                            assert_eq!(outer, 12_u32.to_ne_bytes());
+                        })
+                        .unwrap();
+                })
+                .unwrap();
+            assert_eq!(STAGING_ALLOCS.with(Cell::get), staging + 1);
+            stream
+                .with_readback(&result, |bytes| assert_eq!(bytes, 12_u32.to_ne_bytes()))
+                .unwrap();
+            assert_eq!(STAGING_ALLOCS.with(Cell::get), staging + 1);
             assert_eq!(stream.readback(&result).unwrap(), 12_u32.to_ne_bytes());
             assert_eq!(DEVICE_ALLOCS.load(Relaxed), allocations);
             let prepare = |stream: &PluginDeviceStream, input, scratch_bytes| {
@@ -4202,17 +4525,38 @@ mod tests {
             assert!(!invocation.supports_ordered_dispatch_on(&stream));
             let resolved = invocation.resolve_resident(None).unwrap();
             let transfers = TRANSFERS_CREATED.with(Cell::get);
+            let allocators = ALLOCATORS_CREATED.with(Cell::get);
             let staging = STAGING_ALLOCS.with(Cell::get);
             let first = resolved
                 .upload_input(&stream, 0, &5_u32.to_ne_bytes(), &mut None)
                 .unwrap();
             let seed_source = REFILL_SOURCE.with(Cell::get);
+            // Retained uploads use the original bytes and leave the
+            // borrowed-input staging buffer available for the next seed.
+            #[repr(C, align(4))]
+            struct Seed([u8; 4], Arc<()>);
+            impl AsRef<[u8]> for Seed {
+                fn as_ref(&self) -> &[u8] {
+                    &self.0
+                }
+            }
+            let owner = Arc::new(());
+            for value in [11_u32, 13] {
+                let bytes =
+                    crate::HostOutputBytes::retain(Seed(value.to_ne_bytes(), owner.clone()));
+                let ptr = bytes.as_ptr().addr();
+                let uploaded = resolved.upload_retained_input(&stream, 0, bytes).unwrap();
+                assert_eq!(REFILL_SOURCE.with(Cell::get), ptr);
+                assert_eq!(Arc::strong_count(&owner), 1);
+                assert_eq!(uploaded.byte_len(), 4);
+            }
             let mut loan = Some(first.try_into_allocation().ok().unwrap());
             let seed = resolved
                 .upload_input(&stream, 0, &7_u32.to_ne_bytes(), &mut loan)
                 .unwrap();
             assert!(loan.is_none());
             assert_eq!(REFILL_SOURCE.with(Cell::get), seed_source);
+            assert_eq!(ALLOCATORS_CREATED.with(Cell::get) - allocators, 0);
             assert_eq!(TRANSFERS_CREATED.with(Cell::get), transfers + 1);
             assert_eq!(STAGING_ALLOCS.with(Cell::get), staging + 1);
             let prepare = |seed: &PluginDeviceTensor, mut scratch| {
@@ -4346,10 +4690,12 @@ mod tests {
                     .unwrap();
                 assert!(ran);
                 assert_eq!(fixed.readback(0, 0).unwrap(), 8_u32.to_ne_bytes());
+                let staging = STAGING_ALLOCS.with(Cell::get);
                 let word = fixed
                     .with_readback(1, 0, |bytes| u32::from_ne_bytes(bytes.try_into().unwrap()))
                     .unwrap();
                 assert_eq!(word, 9);
+                assert_eq!(STAGING_ALLOCS.with(Cell::get), staging);
             }
             assert_eq!(COMPUTES.load(Relaxed), computes + 9);
             assert_eq!(FLUSHES.load(Relaxed), flushes + 3);
@@ -4440,6 +4786,16 @@ mod tests {
                 error.to_string().contains("different Device runtime"),
                 "{error}"
             );
+            let bytes = crate::HostOutputBytes::retain(Seed(changed, owner.clone()));
+            let error = resolved
+                .upload_retained_input(&next_stream, 0, bytes)
+                .err()
+                .unwrap();
+            assert!(
+                error.to_string().contains("different Device runtime"),
+                "{error}"
+            );
+            assert_eq!(Arc::strong_count(&owner), 1);
             let next_seed = next_invocation.upload_input(0, &changed, None).unwrap();
             let next_call = next_invocation
                 .prepare_bound_dispatch(
@@ -6376,6 +6732,82 @@ mod tests {
         assert!(discovery.adopt(released).is_none());
         assert!(discovery.adopt(live).is_some());
         assert!(discovery.adopt(live).is_none());
+    }
+
+    #[test]
+    fn upload_readback_exposes_only_the_source_then_the_initialized_destination() {
+        use std::cell::Cell;
+
+        let spec = |dtype: DataType, count: usize| TensorSpec {
+            dtype,
+            shape: vec![count],
+            len: count * dtype.byte_size(),
+        };
+        let destination = spec(DataType::Float32, 4);
+        let target = UploadReadback(&destination);
+        let before = STAGING_ALLOCS.with(Cell::get);
+        for invalid in [
+            spec(DataType::Float32, 0),
+            spec(DataType::Float32, 5),
+            spec(DataType::Int32, 2),
+        ] {
+            let error = target.prepare_readback(&invalid).err().unwrap();
+            assert!(error.to_string().contains("nonempty source"), "{error}");
+        }
+        assert_eq!(STAGING_ALLOCS.with(Cell::get), before);
+        let host = target
+            .prepare_readback(&spec(DataType::Float32, 2))
+            .unwrap();
+        assert_eq!(host.byte_len(), 8);
+        let HostOrtValueStorage::Staging(staging) = &host.storage else {
+            unreachable!();
+        };
+        let ptr = staging.ptr();
+        // SAFETY: the simulated synchronous readback initializes the exposed
+        // source bytes. No reference to the allocation survives this write.
+        unsafe { ptr.write_bytes(0x5a, 8) };
+        let complete = target.finish(host);
+        assert_eq!(complete.ptr(), ptr);
+        assert_eq!(complete.len(), 16);
+        // SAFETY: the owned range was zeroed before the mock copy above.
+        let bytes = unsafe { std::slice::from_raw_parts(complete.ptr(), complete.len()) };
+        assert_eq!(bytes[..8], [0x5a; 8]);
+        assert_eq!(bytes[8..], [0; 8]);
+        assert_eq!(STAGING_ALLOCS.with(Cell::get), before + 1);
+    }
+
+    #[test]
+    fn fixed_readback_borrows_the_full_workspace_but_exposes_only_the_frame() {
+        use std::cell::Cell;
+
+        let transfers = SyncTransfers::default();
+        let owner = HostStaging::refill(None, &[42; 64], 8).unwrap();
+        let address = owner.ptr();
+        transfers.staging.set(Some(owner));
+        let target = WorkspaceReadback(&transfers);
+        let before = STAGING_ALLOCS.with(Cell::get);
+        for len in [64, 4, 32, 8, 64] {
+            let frame = TensorSpec {
+                dtype: DataType::Float32,
+                shape: vec![len / 4],
+                len,
+            };
+            let host = target.prepare_readback(&frame).unwrap();
+            assert!(transfers.staging.take().is_none());
+            assert_eq!(host.byte_len(), len);
+            let HostOrtValueStorage::Staging(range) = &host.storage else {
+                panic!("readback must own its workspace")
+            };
+            assert_eq!(range.ptr(), address);
+            // SAFETY: emulate a completed full copy into this exclusive range.
+            unsafe { range.ptr().write_bytes(7, len) };
+            let staged = target.finish(host);
+            assert_eq!(staged.len(), len);
+            assert_eq!(staged.as_bytes(), vec![7; len]);
+            assert_eq!(staged.layout.size(), 64);
+            transfers.staging.set(Some(staged));
+        }
+        assert_eq!(STAGING_ALLOCS.with(Cell::get), before);
     }
 
     #[test]

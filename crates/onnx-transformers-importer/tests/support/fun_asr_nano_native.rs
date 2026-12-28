@@ -211,4 +211,47 @@ fn fun_asr_nano_encoder_filters_values_with_asymmetric_padding() {
         assert_eq!(actual.dtype, expected.dtype);
         assert_eq!(actual.as_bytes(), expected.as_bytes());
     }
+    let standalone = tempfile::tempdir().unwrap();
+    let mut audio_cfg = cfg["audio_config"].clone();
+    audio_cfg["architectures"] = json!(["FunAsrNanoEncoder"]);
+    audio_cfg["dtype"] = json!("bfloat16");
+    let bare_tensors = tensors[..encoder_roles]
+        .iter()
+        .map(|tensor| SourceTensor {
+            name: tensor
+                .name
+                .strip_prefix("model.audio_tower.")
+                .unwrap()
+                .into(),
+            shape: tensor.shape.clone(),
+            dtype: tensor.dtype,
+            bytes: tensor.bytes.clone(),
+        })
+        .collect::<Vec<_>>();
+    write_checkpoint(standalone.path(), &audio_cfg, &bare_tensors, true);
+    let admission = Arc::new(Admission::default());
+    let bare = import_fun_asr_nano_encoder_checkpoint(standalone.path(), admission.clone(), opts)
+        .unwrap_or_else(|e| panic!("{e:#}"));
+    for tensor in &bare_tensors {
+        let weight = bare.weights.named_initializer(&tensor.name).unwrap();
+        assert_eq!(bare.weights.bytes(weight.weight()).unwrap(), tensor.bytes);
+    }
+    let actual = session(bare.graph, bare.weights, "none")
+        .run(&[("input_features", &mel), ("input_features_mask", &mask)])
+        .unwrap();
+    assert_eq!(actual.len(), padded.len());
+    for (actual, expected) in actual.iter().zip(&padded) {
+        assert_eq!(actual.shape, expected.shape);
+        assert_eq!(actual.dtype, expected.dtype);
+        assert_eq!(actual.as_bytes(), expected.as_bytes());
+    }
+    let Err(error) = import_fun_asr_nano_audio_checkpoint(standalone.path(), admission, opts)
+    else {
+        panic!("composed audio import accepted a standalone encoder");
+    };
+    assert!(
+        error
+            .to_string()
+            .contains("supply the checkpoint with the adaptor")
+    );
 }

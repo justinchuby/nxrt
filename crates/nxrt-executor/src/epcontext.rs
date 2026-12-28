@@ -1,6 +1,6 @@
 //! Restore compiled contexts on the providers that own their source keys.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, hash_map::Entry};
 use std::path::Path;
 
 use nxrt_ep_api::{
@@ -13,10 +13,9 @@ use crate::{PreparationError, Result};
 
 /// Outcome of the EPContext consume pass over a graph.
 ///
-/// [`handled`](Self::handled) lists the EPContext nodes that bypassed placement
-/// and were restored (or resolved as a reference) through their owning EP. The
-/// executor skips exactly these nodes — they are pre-compiled and must never be
-/// run as ordinary kernels.
+/// [`handled`](Self::handled) lists the nodes dispatched by the explicit
+/// provider restore API. Session construction uses [`bind_ep_context_nodes`]
+/// to acquire executable nodes with graph-local lifetimes.
 #[derive(Clone, Debug, Default)]
 pub struct EpContextPlacement {
     /// EPContext node ids that were dispatched to an EP (bypassing placement).
@@ -29,10 +28,6 @@ impl EpContextPlacement {
         self.handled.is_empty()
     }
 }
-
-/// Identity of a loaded primary context, used to resolve `main_context=0`
-/// references. Owned `String`s so the map outlives the borrowed graph.
-type PrimaryKey = (Option<String>, Option<String>); // (source, partition_name)
 
 /// Consume every `com.microsoft::EPContext` node in `graph`.
 ///
@@ -48,7 +43,7 @@ type PrimaryKey = (Option<String>, Option<String>); // (source, partition_name)
 ///
 /// `model_dir` is the directory of the ONNX model file, needed to resolve
 /// `embed_mode=0` external blob paths (identical policy to external weights).
-/// Returns the set of handled node ids so the executor can bypass them.
+/// Returns the set of handled node ids. This does not build an executable graph.
 ///
 /// # Errors
 ///
@@ -63,6 +58,59 @@ pub fn restore_ep_context_nodes(
     model_dir: &Path,
     eps: &[(EpId, &dyn ExecutionProvider)],
 ) -> Result<EpContextPlacement> {
+    dispatch_contexts(graph, model_dir, eps, |ep, ctx| {
+        ep.load_context(ctx)?;
+        Ok(())
+    })
+}
+
+/// Bind native contexts to executable nodes. Only rewrite the source after
+/// every binary and every replacement boundary has been admitted.
+pub fn bind_ep_context_nodes(
+    graph: &mut Graph,
+    model_dir: &Path,
+    eps: &[(EpId, &dyn ExecutionProvider)],
+    session: Option<&nxrt_ep_api::SharedWeightSessionGuard>,
+) -> Result<()> {
+    let mut groups = Vec::new();
+    dispatch_contexts(graph, model_dir, eps, |ep, ctx| {
+        let nodes = ep.bind_context(graph, ctx, session)?;
+        if nodes.len() != ctx.covered_nodes.len() {
+            return Err(PreparationError::Internal(format!(
+                "{} returned {} executable nodes for {} EPContext occurrences; bind each occurrence exactly once",
+                ep.name(),
+                nodes.len(),
+                ctx.covered_nodes.len()
+            )));
+        }
+        for (&id, replacement) in ctx.covered_nodes.iter().zip(nodes) {
+            let original = graph.node(id);
+            if replacement.domain() != nxrt_ir::RUNTIME_DOMAIN
+                || replacement.inputs() != original.inputs()
+                || replacement.outputs() != original.outputs()
+            {
+                return Err(PreparationError::Internal(format!(
+                    "{} returned an invalid binding for EPContext {id:?}; use a private node with the same ordered inputs and outputs",
+                    ep.name()
+                )));
+            }
+            groups.push((vec![id], replacement));
+        }
+        Ok(())
+    })?;
+    if !groups.is_empty() {
+        graph.ensure_opset_import(nxrt_ir::RUNTIME_DOMAIN, 1);
+        graph.replace_node_groups(groups, &graph.outputs().iter().copied().collect());
+    }
+    Ok(())
+}
+
+fn dispatch_contexts(
+    graph: &Graph,
+    model_dir: &Path,
+    eps: &[(EpId, &dyn ExecutionProvider)],
+    mut dispatch: impl FnMut(&dyn ExecutionProvider, &EpContext) -> Result<()>,
+) -> Result<EpContextPlacement> {
     let nodes: Vec<EpContextNode<'_>> = ep_context_nodes(graph).collect();
     if nodes.is_empty() {
         return Ok(EpContextPlacement::default());
@@ -73,62 +121,101 @@ pub fn restore_ep_context_nodes(
     let registry = build_ep_context_registry(eps.iter().copied())?;
     let ep_by_id: HashMap<EpId, &dyn ExecutionProvider> = eps.iter().copied().collect();
 
+    // Resolve all declarations before mutating a provider. Equal bytes can
+    // share a load only if both primaries declare the same target.
     let mut handled = Vec::with_capacity(nodes.len());
-    // Primaries loaded so far, for reference resolution.
-    let mut primaries: HashSet<PrimaryKey> = HashSet::new();
-    // Payloads already handed to `load_context`, to avoid loading identical
-    // bytes twice. Keyed by (source, bytes).
-    let mut loaded_payloads: HashSet<(Option<String>, Vec<u8>)> = HashSet::new();
-
-    // Phase 1 — primaries (`main_context=1`) load their blobs first.
+    let mut primaries = HashMap::new();
+    let mut payloads = HashMap::new();
+    let mut pending = Vec::new();
     for node in nodes.iter().filter(|n| n.main_context) {
         let ep = claim_ep(&registry, &ep_by_id, node)?;
-
-        let blob = resolve_ep_context(model_dir, node)?;
-        let dedup_key = (node.source.map(str::to_owned), blob.bytes().to_vec());
-        if loaded_payloads.insert(dedup_key) {
-            // First time we see these exact bytes for this source → restore.
-            let ctx = EpContext {
-                ep_name: ep.name().to_string(),
-                // `ep_sdk_version` attr → runtime `ep_version` (diagnostics).
-                ep_version: node.sdk_version.unwrap_or_default().to_string(),
-                // Opaque `ep_cache_context` payload.
-                data: blob.bytes().to_vec(),
-                // This node's boundary == the partition it replaces.
-                covered_nodes: vec![node.node],
-                // Filled/validated by the EP.
-                device_fingerprint: String::new(),
-            };
-            ep.load_context(&ctx)?;
-        }
-
-        primaries.insert((
-            node.source.map(str::to_owned),
-            node.partition_name.map(str::to_owned),
-        ));
+        node.validate_target()?;
+        let bytes = resolve_ep_context(model_dir, node)?.into_bytes();
+        let index = match payloads.entry((node.source, bytes)) {
+            Entry::Vacant(entry) => {
+                let index = pending.len();
+                entry.insert(index);
+                pending.push((
+                    ep,
+                    node,
+                    EpContext::new(
+                        ep.name(),
+                        node.sdk_version.unwrap_or_default(),
+                        Vec::new(),
+                        vec![node.node],
+                        node.hardware_architecture.unwrap_or_default(),
+                    ),
+                ));
+                index
+            }
+            Entry::Occupied(entry) => {
+                let index = *entry.get();
+                let (_, first, ctx) = &mut pending[index];
+                check_target(first, node)?;
+                ctx.covered_nodes.push(node.node);
+                index
+            }
+        };
+        // Self-contained primaries can reuse a name. Only a reference
+        // needs a unique source/name lookup.
+        primaries
+            .entry((node.source, node.partition_name))
+            .and_modify(|owner| {
+                if *owner != Some(index) {
+                    *owner = None;
+                }
+            })
+            .or_insert(Some(index));
         handled.push(node.node);
     }
 
-    // Phase 2 — references (`main_context=0`) resolve against a loaded primary;
-    // no second blob load.
     for node in nodes.iter().filter(|n| !n.main_context) {
-        // Still require an EP for this source (model-agnostic; no guessing).
         claim_ep(&registry, &ep_by_id, node)?;
-
-        let key = (
-            node.source.map(str::to_owned),
-            node.partition_name.map(str::to_owned),
-        );
-        if !primaries.contains(&key) {
-            return Err(PreparationError::DanglingEpContext {
+        node.validate_target()?;
+        let index = primaries
+            .get(&(node.source, node.partition_name))
+            .ok_or_else(|| PreparationError::DanglingEpContext {
                 source_key: node.source.map(str::to_owned),
                 partition_name: node.partition_name.map(str::to_owned),
-            });
-        }
+            })?;
+        let index = index.ok_or_else(|| nxrt_loader::LoaderError::EpContext(format!(
+            "reference {:?} has multiple binaries for source {:?} partition {:?}; use distinct partition names",
+            node.node, node.source, node.partition_name
+        )))?;
+        let (_, primary, ctx) = &mut pending[index];
+        check_target(primary, node)?;
+        ctx.covered_nodes.push(node.node);
         handled.push(node.node);
+    }
+
+    for ((_, bytes), index) in payloads {
+        pending[index].2.data = bytes;
+    }
+    for (ep, _, ctx) in pending {
+        dispatch(ep, &ctx)?;
     }
 
     Ok(EpContextPlacement { handled })
+}
+
+/// References may inherit omitted attributes from their primary.
+fn check_target(primary: &EpContextNode<'_>, node: &EpContextNode<'_>) -> Result<()> {
+    for (field, expected, actual) in [
+        ("ep_sdk_version", primary.sdk_version, node.sdk_version),
+        (
+            "hardware_architecture",
+            primary.hardware_architecture,
+            node.hardware_architecture,
+        ),
+    ] {
+        if (node.main_context || actual.is_some()) && actual != expected {
+            return Err(nxrt_loader::LoaderError::EpContext(format!(
+                "nodes {:?} and {:?} disagree on {field} ({expected:?} vs {actual:?}); re-export the context for one target",
+                primary.node, node.node
+            )).into());
+        }
+    }
+    Ok(())
 }
 
 /// Resolve the EP that owns `node` by its `source` key. An unclaimed

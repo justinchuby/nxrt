@@ -187,8 +187,8 @@ impl NativeStatePlan {
     pub fn kv(&self) -> Option<&KvPlan> {
         self.kv.as_deref()
     }
-    pub fn into_kv_guards(self) -> Option<Arc<KvPlan>> {
-        self.kv
+    pub fn kv_guards(&self) -> Option<Arc<KvPlan>> {
+        self.kv.clone()
     }
 }
 
@@ -213,8 +213,9 @@ pub fn inspect_native(graph: &Graph, inputs: &[NativeKvInput]) -> Result<NativeS
             graph.ir_version
         ));
     }
-    tensor_loop::check_scopes(graph)?;
+    tensor_control::preflight(graph, 0)?;
     require_revisions(graph)?;
+    tensor_control::check_scopes(graph)?;
     let mut bounds = HashMap::new();
     for input in inputs {
         if input.capacity.get() > i64::MAX as usize {
@@ -290,7 +291,7 @@ pub fn inspect_native(graph: &Graph, inputs: &[NativeKvInput]) -> Result<NativeS
     {
         let n = graph.node(id);
         if n.domain() != DOMAIN {
-            tensor_loop::check_node(graph, id, n)?;
+            tensor_control::check_node(graph, id, n)?;
             if n.input_values().chain(n.output_values()).any(|v| {
                 graph
                     .value(v)
@@ -321,7 +322,7 @@ pub fn inspect_native(graph: &Graph, inputs: &[NativeKvInput]) -> Result<NativeS
         }
         let malformed = || {
             error(format!(
-                "{id:?} invalid {DOMAIN}::{} at opset {VERSION}, use KVRead(state) with two distinct FP32 outputs or KVAppend(state,K,V) or KVAttention(Q,state,mask?) returning context and optional scores. Only KVAttention accepts visibility and score attributes",
+                "{id:?} invalid {DOMAIN}::{} at opset {VERSION}, use KVRead(state) with two distinct FP32 outputs or KVAppend(state,K,V) or KVAttention(Q,state,mask?,nonpad_kv_seqlen?) returning context and optional scores. Only KVAttention accepts visibility and score attributes",
                 n.op_type
             ))
         };
@@ -375,7 +376,7 @@ pub fn inspect_native(graph: &Graph, inputs: &[NativeKvInput]) -> Result<NativeS
                     write: KvWrite::Append,
                 }
             }
-            ("KVAttention", [Some(q), Some(state), tail @ ..]) if tail.len() <= 1 => {
+            ("KVAttention", [Some(q), Some(state), tail @ ..]) if tail.len() <= 2 => {
                 let (options, mode) =
                     KvAttentionOptions::parse(n).map_err(|reason| format!("{id:?} {reason}"))?;
                 if scores.is_none() && n.attributes.contains_key("qk_matmul_output_mode") {
@@ -387,6 +388,11 @@ pub fn inspect_native(graph: &Graph, inputs: &[NativeKvInput]) -> Result<NativeS
                     state: read(*state)?,
                     query: *q,
                     mask: tail.first().copied().flatten(),
+                    alignment: tail
+                        .get(1)
+                        .copied()
+                        .flatten()
+                        .map_or(KvAlignment::End, KvAlignment::External),
                     options,
                     scores: scores.map(|s| (s, mode)),
                     output,

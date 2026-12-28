@@ -83,9 +83,10 @@ pub use device::{
 };
 pub use device::{
     CompletedDeviceDispatch, DeviceDispatchInput, FixedDeviceFeedback, FixedDeviceSequence,
-    PendingDeviceDispatch, PluginDeviceAllocation, PluginDeviceInput, PluginDeviceOutput,
-    PluginDevicePorts, PluginDeviceStream, PluginDeviceTensor, PluginHardwareDevice,
-    PluginOutputDisposition, PreparedBudgetedDispatch, PreparedDeviceDispatch,
+    FixedFeedbackRun, PendingDeviceDispatch, PluginDeviceAllocation, PluginDeviceInput,
+    PluginDeviceOutput, PluginDevicePorts, PluginDeviceStream, PluginDeviceTensor,
+    PluginHardwareDevice, PluginOutputDisposition, PreparedBudgetedDispatch,
+    PreparedDeviceDispatch, StagedDeviceInput, StagedDeviceRefill,
 };
 use host::{HostGraph, HostNode, HostSupportInfo, check_status};
 
@@ -166,7 +167,8 @@ pub enum PluginModelCompatibility {
     PreferRecompilation,
     /// Cached model is not compatible and must be recompiled.
     Unsupported,
-    /// Plugin factory does not implement `ValidateCompiledModelCompatibilityInfo`.
+    /// No validator, hardware descriptor or compatibility determination.
+    /// The plugin still has to accept the artifact during compilation.
     Unavailable,
 }
 
@@ -322,6 +324,9 @@ impl PluginLibrary {
     /// upload needed initializer data into its own storage during Compile.
     /// A stream-aware plugin must submit invocation work to the supplied stream
     /// (or order it before that stream's `Flush` completes).
+    /// For every pair accepted by `CanCopy`, a successful `CopyTensors` with
+    /// null streams must have finished accessing both endpoints on return.
+    /// This includes same-device copies between distinct resident allocations.
     /// An `ORT_INVALID_ARGUMENT` Compute error is recoverable only after this
     /// same stream's `Flush` proves that every use of invocation buffers ended.
     /// A single-output plugin without stream support must order its synchronous
@@ -413,30 +418,23 @@ impl PluginLibrary {
 
     /// Ask the plugin's `OrtEpFactory::ValidateCompiledModelCompatibilityInfo`
     /// whether a previously cached `EPContext` compatibility string is valid on
-    /// this device/driver/SDK, passing the exact hardware descriptor used by
-    /// `CreateEp` for this library. Returns [`PluginModelCompatibility::Unavailable`]
-    /// when the factory does not implement the hook or when the profile's
-    /// hardware descriptor is not statically known.
+    /// this device/driver/SDK. Device profiles use the same registration
+    /// procedure as `CreateEp`, including the selected ordinal. An accelerator
+    /// behind a Host interface has no registered hardware to validate here.
     pub fn validate_compiled_model_compatibility(
         &self,
         registration: Option<&CStr>,
         device_type: nxrt_ir::DeviceType,
         compatibility_info: &str,
     ) -> Result<PluginModelCompatibility> {
-        let hw_device = match (self.contract.host_accessible(), device_type) {
-            (true, nxrt_ir::DeviceType::Cpu) => device::cpu_hardware_device(),
-            // Non-CPU Host-profile plugins (e.g. QNN HTP selected via
-            // `backend_path`) do not have a platform-enumerated accelerator
-            // OrtHardwareDevice here; passing a synthetic CPU descriptor would
-            // misreport hardware incompatibility. Let the EP's own Compile()
-            // on the real backend validate the cached EPContext binary.
-            _ => return Ok(PluginModelCompatibility::Unavailable),
-        };
+        if self.contract.host_accessible() && device_type != nxrt_ir::DeviceType::Cpu {
+            return Ok(PluginModelCompatibility::Unavailable);
+        }
         let compat_c = CString::new(compatibility_info).map_err(|_| EpError::EpLoadFailed {
             path: self.path.clone(),
             reason: "compiled model compatibility string contains an interior NUL byte".into(),
         })?;
-        let runtime = PluginRuntime::create_factory_only(self, registration)?;
+        let runtime = PluginRuntime::registered_factory(self, registration)?;
         if unsafe { (*runtime.factory).ort_version_supported } < 23 {
             return Ok(PluginModelCompatibility::Unavailable);
         }
@@ -444,8 +442,10 @@ impl PluginLibrary {
         else {
             return Ok(PluginModelCompatibility::Unavailable);
         };
-        let hardware = [hw_device];
+        let hardware = [runtime.hardware()];
         let mut compat = ort::OrtCompiledModelCompatibility_EP_NOT_APPLICABLE;
+        // SAFETY: the runtime retains the factory and registered hardware
+        // through this synchronous call. Both input arrays remain live.
         let status = unsafe {
             validate(
                 runtime.factory,
@@ -466,10 +466,11 @@ impl PluginLibrary {
             ort::OrtCompiledModelCompatibility_EP_SUPPORTED_PREFER_RECOMPILATION => {
                 PluginModelCompatibility::PreferRecompilation
             }
-            ort::OrtCompiledModelCompatibility_EP_UNSUPPORTED => {
-                PluginModelCompatibility::Unsupported
+            ort::OrtCompiledModelCompatibility_EP_NOT_APPLICABLE => {
+                PluginModelCompatibility::Unavailable
             }
-            _ => PluginModelCompatibility::Unavailable,
+            // An unknown wire value cannot authorize a cache hit.
+            _ => PluginModelCompatibility::Unsupported,
         })
     }
 }

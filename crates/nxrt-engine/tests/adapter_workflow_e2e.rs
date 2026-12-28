@@ -1,5 +1,8 @@
+#[path = "support/package.rs"]
+mod test_package;
+use test_package::TestPackage;
+
 use std::fs;
-use std::path::{Path, PathBuf};
 
 use nxrt_engine::{
     AdapterActivation, AdapterSelection, Engine, EngineConfig, GeneratePrompt, GenerateRequest,
@@ -7,9 +10,8 @@ use nxrt_engine::{
 };
 use nxrt_model_io::Value;
 
-fn package(metadata: &str, red: &[u8], blue: &[u8]) -> anyhow::Result<PathBuf> {
-    let root =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-fixtures/adapter-workflow");
+fn package(metadata: &str, red: &[u8], blue: &[u8]) -> anyhow::Result<TestPackage> {
+    let root = TestPackage::new("adapter-workflow")?;
     fs::create_dir_all(root.join("adapters/red"))?;
     fs::create_dir_all(root.join("adapters/blue"))?;
     fs::write(root.join("inference_metadata.yaml"), metadata)?;

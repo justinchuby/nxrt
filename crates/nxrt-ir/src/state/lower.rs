@@ -77,17 +77,14 @@ impl NativeStateGraph {
 }
 
 fn used_names(graph: &Graph) -> HashSet<String> {
-    graph
-        .values()
-        .values()
-        .chain(
-            graph
-                .subgraphs()
-                .values()
-                .flat_map(|body| body.values().values()),
-        )
-        .filter_map(|v| v.name.clone())
-        .collect()
+    let mut names = HashSet::new();
+    let mut pending = vec![graph];
+    while let Some(g) = pending.pop() {
+        names.extend(g.values().values().filter_map(|v| v.name.clone()));
+        names.extend(g.symbol_constraints.values().filter_map(|s| s.name.clone()));
+        pending.extend(g.subgraphs().values());
+    }
+    names
 }
 
 /// The projected K contains the whole history, not just the new block.
@@ -122,6 +119,16 @@ fn external_lengths(graph: &mut Graph, key: ValueId) -> ValueId {
     lengths
 }
 
+fn fresh_name(used: &mut HashSet<String>, prefix: &str, counter: &mut usize) -> String {
+    loop {
+        let name = format!("{prefix}_{counter}");
+        *counter += 1;
+        if used.insert(name.clone()) {
+            return name;
+        }
+    }
+}
+
 fn project_kv(
     graph: &mut Graph,
     plan: &KvPlan,
@@ -129,23 +136,25 @@ fn project_kv(
 ) -> Result<HashMap<ValueId, Pair>, String> {
     let mut ports: HashMap<ValueId, Pair> = HashMap::new();
     let mut next_name = 0usize;
-    let mut project = |graph: &mut Graph, dims: [Dim; 4]| {
-        let length = Dim::Symbolic(graph.create_symbol(None));
-        [dims[2], dims[3]].map(|width| {
-            let name = loop {
-                let name = format!("kv_tensor_{next_name}");
-                next_name += 1;
-                if names.insert(name.clone()) {
-                    break name;
-                }
-            };
-            graph.create_named_value(
-                name,
-                DataType::Float32,
-                vec![dims[0], dims[1], length, width],
-            )
-        })
+    // Anonymous dimensions lose their equality on ONNX round-trip. Keep
+    // every pair's shared length and each lineage's unknown geometry named,
+    // with a fresh length for every successor.
+    let mut next_dim = 0usize;
+    let mut dimension = |graph: &mut Graph, names: &mut HashSet<String>| {
+        let name = fresh_name(names, "kv_dim", &mut next_dim);
+        Dim::Symbolic(graph.create_symbol(Some(name)))
     };
+    let mut project =
+        |graph: &mut Graph, dims: [Dim; 4], length: Dim, names: &mut HashSet<String>| {
+            [dims[2], dims[3]].map(|width| {
+                let name = fresh_name(names, "kv_tensor", &mut next_name);
+                graph.create_named_value(
+                    name,
+                    DataType::Float32,
+                    vec![dims[0], dims[1], length, width],
+                )
+            })
+        };
     let mut shapes = HashMap::new();
     let mut lengths = HashMap::new();
     for op in plan.source_operations() {
@@ -158,11 +167,10 @@ fn project_kv(
                     .requirements(id)
                     .expect("native input")
                     .dimensions()
-                    .map(|d| {
-                        d.map_or_else(|| Dim::Symbolic(graph.create_symbol(None)), Dim::Static)
-                    });
+                    .map(|d| d.map_or_else(|| dimension(graph, names), Dim::Static));
                 shapes.insert(id, dims);
-                ports.insert(id, project(graph, dims));
+                let length = dimension(graph, names);
+                ports.insert(id, project(graph, dims, length, names));
             }
             KvOp::Update {
                 past: KvSource::Native(past),
@@ -175,7 +183,8 @@ fn project_kv(
                     .producer()
                     .ok_or_else(|| error(format!("missing KVAppend for {next:?}")))?;
                 let dims = shapes[&past];
-                let pair = project(graph, dims);
+                let length = dimension(graph, names);
+                let pair = project(graph, dims, length, names);
                 let concat = |i: usize| {
                     let mut n = Node::new(
                         NodeId(0),
@@ -214,6 +223,7 @@ fn project_kv(
                 state: KvSource::Native(state),
                 query,
                 mask,
+                alignment: alignment @ (KvAlignment::End | KvAlignment::External(_)),
                 options,
                 scores,
                 output,
@@ -224,7 +234,10 @@ fn project_kv(
                     .ok_or_else(|| error(format!("missing KVAttention for {output:?}")))?;
                 let [key, value] = ports[&state];
                 let mut inputs = vec![Some(query), Some(key), Some(value), mask];
-                if options.visibility != KvVisibility::default() {
+                if let Some(valid) = alignment.lengths() {
+                    // Even an unrestricted read must exclude the padded suffix.
+                    inputs.extend([None, None, Some(valid)]);
+                } else if options.visibility != KvVisibility::default() {
                     let valid = *lengths
                         .entry(state)
                         .or_insert_with(|| external_lengths(graph, key));

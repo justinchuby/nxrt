@@ -53,10 +53,16 @@ pub fn partition_graph(
             field: "graph",
             reason: format!("graph is not a valid DAG: {err}"),
         })?;
-    let map_nodes: HashSet<_> = topo
+    // A restored graph is already executable. Keep it as a partition
+    // boundary when fresh operators surround it. A model-authored tag
+    // without a QNN artifact is never sufficient.
+    let retained_nodes: HashSet<_> = topo
         .iter()
         .copied()
-        .filter(|&id| is_executor_map(graph.node(id)))
+        .filter(|&id| {
+            let node = graph.node(id);
+            is_executor_map(node) || crate::compiled_qnn_backend(node) == Some(runtime.backend())
+        })
         .collect();
     let mut candidates =
         lower_graph_candidates_in_order(runtime, graph, resolver, &topo, &captures);
@@ -67,7 +73,7 @@ pub fn partition_graph(
     let mut first_error: Option<QnnError> = None;
 
     for &nid in &topo {
-        if node_to_unit.contains_key(&nid) || map_nodes.contains(&nid) {
+        if node_to_unit.contains_key(&nid) || retained_nodes.contains(&nid) {
             continue;
         }
         match candidates.remove(&nid) {
@@ -76,7 +82,7 @@ pub fn partition_graph(
                 if unit
                     .consumed_nodes
                     .iter()
-                    .any(|cid| node_to_unit.contains_key(cid) || map_nodes.contains(cid))
+                    .any(|cid| node_to_unit.contains_key(cid) || retained_nodes.contains(cid))
                 {
                     continue;
                 }
@@ -109,7 +115,7 @@ pub fn partition_graph(
         }
         if let Some(&uncovered) = topo
             .iter()
-            .find(|nid| !node_to_unit.contains_key(nid) && !map_nodes.contains(nid))
+            .find(|nid| !node_to_unit.contains_key(nid) && !retained_nodes.contains(nid))
         {
             let node = graph.node(uncovered);
             return Err(QnnError::UnsupportedOp {

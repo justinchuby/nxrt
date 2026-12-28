@@ -30,12 +30,7 @@ pub(in crate::state) fn broadcast(
     let outer = unexpand(g, mask, query, state);
     let (mut id, mut target) = outer.unwrap_or((mask, BroadcastTarget::PreserveKeys));
     if let Some((keep, zero)) = restricted(g, id) {
-        let WeightRef::Inline(value) = immutable(g, zero)? else {
-            return None;
-        };
-        if value.dtype != DataType::Float32
-            || !value.dims.is_empty()
-            || value.data.as_slice() != 0f32.to_le_bytes()
+        if !is_zero(g, zero)
             || g.value(keep).tensor_shape()?.len() != g.value(id).tensor_shape()?.len()
         {
             return None;

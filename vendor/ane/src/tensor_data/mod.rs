@@ -4,6 +4,8 @@ mod locked_slice_mut;
 mod tensor_data;
 mod tensor_element;
 mod tensor_spec;
+#[cfg(test)]
+mod transfer_tests;
 
 pub use error::TensorDataError;
 pub use locked_slice::LockedSlice;

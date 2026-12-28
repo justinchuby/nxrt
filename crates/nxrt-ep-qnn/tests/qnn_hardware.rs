@@ -9,6 +9,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
+#[path = "common/context_replay.rs"]
+mod context_replay;
+
 use nxrt_ep_qnn::{
     BwFloatBlockBitwidth, GpuPrecision, HtpPerformanceMode, HtpPrecision, QnnCompiledGraphKernel,
     QnnConfig, QnnRuntime, QnnSharedContext, compile_partition, partition_graph,
@@ -2093,21 +2096,30 @@ fn htp_real_hardware_fp16_and_cross_session_shared_context() {
 
     // 3. Serialize BOTH graphs + ONE shared weight bank into ONE `.bin`, inspect via
     //    `QnnSystem.dll`, reload into a fresh `QnnSharedContext`, and re-execute!
-    let bin = shared
-        .serialize_binary()
-        .expect("QnnContext_getBinary on HTP");
+    use nxrt_ep_api::ExecutionProvider;
+    use nxrt_ep_qnn::QnnExecutionProvider;
+    let ep = QnnExecutionProvider::with_shared_context(Arc::clone(&shared), None);
+    let mut saved = ep.save_context().expect("QnnContext_getBinary on HTP");
     println!(
         "[HTP] serialized shared AR-64+AR-1 .bin = {} bytes",
-        bin.len()
+        saved.data.len()
     );
-    if let Ok(meta) = shared.inspect_binary(&bin) {
+    if let Ok(meta) = shared.inspect_binary(&saved.data) {
         println!("[HTP] QnnSystem metadata: {meta:?}");
         assert!(meta.graph_names.contains(&"ar64_prefill".to_string()));
         assert!(meta.graph_names.contains(&"ar1_decode".to_string()));
     }
 
-    let reloaded = QnnSharedContext::from_binary(Arc::clone(&runtime), &bin)
+    let fingerprint = std::mem::replace(&mut saved.device_fingerprint, "other-target".into());
+    let err = ep.load_context(&saved).unwrap_err();
+    assert!(err.to_string().contains("hardware_architecture"), "{err}");
+    assert!(Arc::ptr_eq(&shared, &ep.shared_context().unwrap()));
+
+    saved.device_fingerprint = fingerprint;
+    ep.load_context(&saved)
         .expect("QnnContext_createFromBinary on HTP");
+    let reloaded = ep.shared_context().unwrap();
+    assert!(!Arc::ptr_eq(&shared, &reloaded));
     let k1_rel = QnnCompiledGraphKernel::new(
         Arc::clone(&reloaded),
         "ar1_decode".into(),
@@ -2140,6 +2152,79 @@ fn htp_real_hardware_fp16_and_cross_session_shared_context() {
         y64_bytes, y64_rel,
         "reloaded AR-64 output must match live output bit-for-bit"
     );
+
+    // Replay both named partitions using only the packaged boundary and
+    // QnnSystem metadata. Keep the low-level test above as an independent oracle.
+    use nxrt_session::state::{GraphStateBinding, StateExtent, TensorSlot, TensorStateSpec};
+    let group = nxrt_session::SharedWeightGroup::anonymous();
+    let owner = Arc::new(QnnExecutionProvider::with_shared_context(
+        shared.clone(),
+        None,
+    ));
+    let mut sessions = Vec::new();
+    for (graph, name, rows, x, y) in [
+        (&g_ar1, "ar1_decode", 1, &x1_bytes, &y1_bytes),
+        (&g_ar1, "ar1_decode", 1, &x1_bytes, &y1_bytes),
+        (&g_ar64, "ar64_prefill", 64, &x64_bytes, &y64_bytes),
+    ] {
+        let model = context_replay::wrapper(graph, name, &saved);
+        let bytes = nxrt_loader::encode_model(&nxrt_loader::Model::new(&model)).unwrap();
+        let mut replay = nxrt_session::InferenceSession::builder()
+            .model_graph(graph.clone(), Default::default())
+            .execution_provider(owner.clone())
+            .weight_sharing_group(&group)
+            .build_with_embedded_ep_context(&bytes, None)
+            .unwrap();
+        let input =
+            nxrt_session::Tensor::from_raw(DataType::Float16, vec![1, rows, hidden], x).unwrap();
+        assert_eq!(replay.run(&[("x", &input)]).unwrap()[0].as_bytes(), y);
+        sessions.push(replay);
+    }
+
+    assert_eq!(
+        group.stats().ep_shared_contexts,
+        2,
+        "compiler and one shared binary"
+    );
+
+    // Pass a published FP16 result between the two AR-1 sessions. Check both
+    // steps against direct HTP execution while the AR-64 session stays live.
+    let spec = TensorStateSpec::new(
+        &group,
+        vec![TensorSlot {
+            name: "history".into(),
+            dtype: DataType::Float16,
+            shape: [1, 1, hidden].map(StateExtent::Fixed).into(),
+        }],
+    )
+    .unwrap();
+    let input =
+        nxrt_session::Tensor::from_raw(DataType::Float16, vec![1, 1, hidden], &x1_bytes).unwrap();
+    let head = spec.start(vec![("history", input)]).unwrap();
+    let mut second = vec![0u8; hidden * 2];
+    k1.execute_raw(&[&y1_bytes], &mut [&mut second]).unwrap();
+    for (session, expected) in sessions.drain(..2).zip([&y1_bytes, &second]) {
+        let mut feedback = session
+            .bind_state(
+                &spec,
+                &[GraphStateBinding {
+                    slot: "history",
+                    input: "x",
+                    output: "y",
+                }],
+            )
+            .unwrap();
+        let result = feedback
+            .run(head.reserve(&head.version().unwrap()).unwrap(), &[])
+            .unwrap();
+        assert_eq!(
+            result.state.get().get("history").unwrap().as_bytes(),
+            expected
+        );
+    }
+    assert_eq!(group.stats().ep_shared_contexts, 2);
+    drop(sessions);
+    assert_eq!(group.stats().ep_shared_contexts, 1);
 
     // Warm latency measurement on HTP.
     for _ in 0..5 {

@@ -4,6 +4,7 @@ use super::committed_state::CommittedWorkflowSessionState;
 
 pub(crate) struct WorkflowSessionSnapshot {
     pub(super) maps: CommittedWorkflowSessionState,
+    pub(super) managed: Option<crate::managed::ManagedFork>,
     pub(super) native_components: Option<super::native_component::NativeComponentSnapshot>,
 }
 impl WorkflowSessionSnapshot {

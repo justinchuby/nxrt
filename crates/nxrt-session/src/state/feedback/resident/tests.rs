@@ -4,7 +4,7 @@ use crate::{
     plugin_interop::{
         PluginDeviceEnumeration, PluginDeviceFactory, PluginDeviceGeometry, StrictDevicePluginSpec,
     },
-    state::{StateConflict, StateExtent, StateHandle, TensorSlot, WriteOutcome},
+    state::{StateConflict, StateExtent, TensorSlot, WriteOutcome},
 };
 use nxrt_ir::{Attribute, DataType, DeviceType, Graph, Node, NodeId, static_shape};
 use std::path::Path;
@@ -87,7 +87,7 @@ fn seed(spec: &TensorStateSpec) -> TensorState {
         .unwrap()
 }
 
-fn check(pin: &VersionPin<ResidentState>, expected: f32) {
+fn check(pin: &ResidentPin, expected: f32) {
     let host = pin
         .get()
         .download(&HostTensorAllocator::standalone())
@@ -95,7 +95,7 @@ fn check(pin: &VersionPin<ResidentState>, expected: f32) {
     assert_eq!(host.get("history").unwrap().to_vec_f32(), [expected]);
 }
 
-fn reserve(head: &StateHandle<ResidentState>) -> WriteTicket<ResidentState> {
+fn reserve(head: &ResidentHandle) -> ResidentTicket {
     head.reserve(&head.version().unwrap()).unwrap()
 }
 
@@ -105,7 +105,7 @@ fn loans(plan: &ResidentFeedbackSession) -> Vec<PluginDeviceAllocation> {
 
 fn submit(
     plan: &ResidentFeedbackSession,
-    ticket: WriteTicket<ResidentState>,
+    ticket: ResidentTicket,
     control: i64,
 ) -> PendingResidentStep {
     let input = plan.upload_input(0, &control.to_ne_bytes()).unwrap();
@@ -184,13 +184,7 @@ fn resident_ticket_fences_before_commit_and_recycles_only_unpinned_history() {
     check(&committed.state, 8.);
 }
 
-fn fixture(
-    label: &str,
-) -> (
-    impl Drop,
-    ResidentFeedbackSession,
-    StateHandle<ResidentState>,
-) {
+fn fixture(label: &str) -> (impl Drop, ResidentFeedbackSession, ResidentHandle) {
     let (dir, path) = crate::plugin_provider::domain_tests::device_fixture(label);
     let group = SharedWeightGroup::new("filter");
     let (provider, session) = build(&path, &group);
@@ -198,7 +192,7 @@ fn fixture(
     let plan = provider
         .prepare_resident_feedback(&session, &spec, &[PORT])
         .unwrap();
-    let head = StateHandle::new(plan.upload(&seed(&spec)).unwrap());
+    let head = plan.start(&seed(&spec)).unwrap();
     (dir, plan, head)
 }
 
@@ -268,7 +262,10 @@ fn provider_failure_fences_disposable_state_and_unproven_completion_quarantines(
     let ticket = reserve(&head);
     let cancel = ticket.cancellation();
     let pending = submit(&plan, ticket, 14);
-    cancel.cancel();
+    assert_eq!(
+        std::thread::spawn(move || cancel.cancel()).join().unwrap(),
+        WriteOutcome::Aborted
+    );
     let error = pending.finish().err().expect("missing fence").to_string();
     assert!(
         error.contains("failed after writing disposable state")
@@ -320,17 +317,28 @@ fn resident_bindings_check_authority_before_consuming_loans() {
     };
     let plan = bind();
     let other = bind();
-    assert!(plan.upload(&seed(&foreign)).is_err());
+    assert!(plan.start(&seed(&foreign)).is_err());
     let wide = spec
         .initial(vec![(
             "history",
             Tensor::from_f32(&[1, 2], &[7., 8.]).unwrap(),
         )])
         .unwrap();
-    assert!(plan.upload(&wide).is_err());
+    assert!(plan.start(&wide).is_err());
     assert!(plan.upload_input(1, &7f32.to_ne_bytes()).is_err());
-    let head = StateHandle::new(plan.upload(&seed(&spec)).unwrap());
+    let head = plan.start(&seed(&spec)).unwrap();
     let pin = head.pin().unwrap();
+    let unrelated = schema(&group);
+    let outside = provider
+        .prepare_resident_feedback(&session, &unrelated, &[PORT])
+        .unwrap();
+    let reset = outside.upload_seed(&seed(&unrelated)).unwrap();
+    let error = reserve(&head).publish(reset).unwrap_err();
+    assert!(
+        error.to_string().contains("foreign resident state"),
+        "{error}"
+    );
+    assert_eq!(head.version().unwrap(), *pin.version());
     let input = plan.upload_input(0, &7_i64.to_ne_bytes()).unwrap();
     let mut outputs = loans(&plan);
     let mut scratch = vec![plan.stream().allocate(8).unwrap()];
@@ -370,7 +378,7 @@ fn resident_bindings_check_authority_before_consuming_loans() {
         .get()
         .download(&HostTensorAllocator::standalone())
         .unwrap();
-    let imported = StateHandle::new(other.upload(&host).unwrap());
+    let imported = other.start(&host).unwrap();
     check(&imported.pin().unwrap(), 7.);
 }
 
@@ -379,7 +387,7 @@ fn resident_bindings_check_authority_before_consuming_loans() {
 fn paired_plan(
     plugin: StrictDevicePluginSpec,
     feed: bool,
-) -> (ResidentFeedbackSession, StateHandle<ResidentState>) {
+) -> (ResidentFeedbackSession, ResidentHandle) {
     let (group, spec) = paired_schema(feed);
     let (provider, session) = paired_session(plugin, &group);
     let plan = bind_pair(&provider, &session, &spec, feed);
@@ -387,7 +395,7 @@ fn paired_plan(
     if !feed {
         seed.insert(0, ("v", Tensor::from_f32(&[1], &[2.]).unwrap()));
     }
-    let head = StateHandle::new(plan.upload(&spec.initial(seed).unwrap()).unwrap());
+    let head = plan.start(&spec.initial(seed).unwrap()).unwrap();
     (plan, head)
 }
 
@@ -402,6 +410,16 @@ fn paired_session(
         )
         .unwrap(),
     );
+    let session = InferenceSession::builder()
+        .model_graph(paired_graph(), Default::default())
+        .execution_provider(provider.clone())
+        .weight_sharing_group(group)
+        .build()
+        .unwrap();
+    (provider, session)
+}
+
+fn paired_graph() -> Graph {
     let mut graph = Graph::new();
     graph.set_opset_import("", 29);
     let [x, v, v1, x1] = ["x", "v", "v1", "x1"]
@@ -411,13 +429,7 @@ fn paired_session(
     for (a, b, y) in [(v, x, v1), (x, v1, x1)] {
         graph.insert_node(Node::new(NodeId(0), "Add", vec![Some(a), Some(b)], vec![y]));
     }
-    let session = InferenceSession::builder()
-        .model_graph(graph, Default::default())
-        .execution_provider(provider.clone())
-        .weight_sharing_group(group)
-        .build()
-        .unwrap();
-    (provider, session)
+    graph
 }
 
 fn paired_schema(feed: bool) -> (SharedWeightGroup, TensorStateSpec) {
@@ -466,6 +478,7 @@ fn bind_pair(
 
 mod growth;
 mod handoff;
+mod input;
 mod publication;
 
 fn paired_feedback(plugin: StrictDevicePluginSpec) {
@@ -584,6 +597,190 @@ fn paired_history_uses_one_ticket_across_reversed_ports() {
     paired_feedback(plugin);
 }
 
+fn paired_wrapper() -> Graph {
+    // The fixture implements the two additions for both source and
+    // cached execution. Replace the first with an embedded partition.
+    let mut cached = paired_graph();
+    cached.set_opset_import("com.microsoft", 1);
+    let first = cached.topological_order().unwrap()[0];
+    {
+        let mut node = cached.node_mut(first);
+        node.set_op_type("EPContext");
+        node.set_domain("com.microsoft");
+        node.attributes_mut()
+            .insert("embed_mode".into(), Attribute::Int(1));
+        node.attributes_mut()
+            .insert("source".into(), Attribute::String(b"fixture".to_vec()));
+        node.attributes_mut().insert(
+            "ep_cache_context".into(),
+            Attribute::String(b"add".to_vec()),
+        );
+    }
+    cached
+}
+
+fn check_paired_publication(
+    provider: &PluginExecutionProvider,
+    session: &InferenceSession,
+    spec: &TensorStateSpec,
+) {
+    let plan = bind_pair(provider, session, spec, false);
+    let seed = spec
+        .initial(vec![
+            ("x", Tensor::from_f32(&[1], &[1.]).unwrap()),
+            ("v", Tensor::from_f32(&[1], &[2.]).unwrap()),
+        ])
+        .unwrap();
+    let head = plan.start(&seed).unwrap();
+    let step = plan
+        .warmup(reserve(&head), &[], &mut loans(&plan), 65536)
+        .unwrap();
+    assert_eq!(head.version().unwrap().epoch(), 0);
+    step.publish().unwrap();
+    let state = head.pin().unwrap();
+    assert_eq!(state.version().epoch(), 1);
+    let host = state
+        .get()
+        .download(&HostTensorAllocator::standalone())
+        .unwrap();
+    assert_eq!(host.get("v").unwrap().to_vec_f32(), [3.]);
+    assert_eq!(host.get("x").unwrap().to_vec_f32(), [4.]);
+}
+
+#[test]
+fn embedded_feedback_requires_the_exact_target_and_source_before_publication() {
+    let (_dir, plugin) = pair_fixture("embedded-pair", "validate-pair");
+    let provider = Arc::new(
+        PluginExecutionProvider::new(
+            plugin,
+            Arc::new(nxrt_ep_cpu::CpuExecutionProvider::new().unwrap()),
+        )
+        .unwrap(),
+    );
+    let (group, spec) = paired_schema(false);
+    let build = || {
+        InferenceSession::builder()
+            .model_graph(paired_graph(), Default::default())
+            .execution_provider(provider.clone())
+            .weight_sharing_group(&group)
+    };
+    let resources =
+        crate::SessionResources::from(crate::ExecutionProviderOrder::new(provider.clone()))
+            .ep_context_resolver(|_, _| {
+                panic!("ambiguous configuration must not read an artifact")
+            });
+    let error = resources
+        .builder()
+        .model_graph(paired_graph(), Default::default())
+        .build_with_embedded_ep_context(&[], None)
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("two context sources"), "{error}");
+    let encode = |g: &Graph| nxrt_loader::encode_model(&nxrt_loader::Model::new(g)).unwrap();
+    let bytes = encode(&paired_wrapper());
+    let reject = |wrapper: &[u8], info, reason: &str| {
+        let error = build()
+            .build_with_embedded_ep_context(wrapper, info)
+            .err()
+            .expect("rejected artifact must not run the source");
+        assert!(error.to_string().contains(reason), "{error}");
+    };
+    for info in ["gpu:8", "callback-error", "future-result"] {
+        reject(&bytes, Some(info), "unsupported target");
+    }
+    reject(&bytes, Some("defer"), "validator unavailable");
+    reject(&bytes, Some(" "), "nonempty");
+    reject(&bytes, Some("bad\0data"), "without NUL");
+    let mut reordered = paired_wrapper();
+    reordered.set_outputs(reordered.outputs().iter().copied().rev().collect());
+    reject(&encode(&reordered), None, "input/output contract");
+    reject(&encode(&paired_graph()), None, "EPContext");
+    let mut external = paired_wrapper();
+    let first = external.topological_order().unwrap()[0];
+    external
+        .node_mut(first)
+        .attributes_mut()
+        .insert("embed_mode".into(), Attribute::Int(0));
+    reject(&encode(&external), None, "embed_mode=1");
+    external
+        .node_mut(first)
+        .attributes_mut()
+        .insert("embed_mode".into(), Attribute::Int(2));
+    reject(&encode(&external), None, "embed_mode=1");
+    let mut nested = paired_wrapper();
+    let parent = nested.topological_order().unwrap()[1];
+    nested.set_subgraph(parent, "branch", external);
+    assert!(crate::epcontext::require_embedded(&nested).is_err());
+    let error = build()
+        .ep_context_cache_dir(".")
+        .build_with_embedded_ep_context(&bytes, None)
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("disk caching"), "{error}");
+    // This validator rejects validation after any CreateEp call. The
+    // preceding errors must leave the same plugin available for the retry.
+    let session = build()
+        .build_with_embedded_ep_context(&bytes, Some(" gpu:7 "))
+        .unwrap();
+    drop(bytes);
+    check_paired_publication(&provider, &session, &spec);
+}
+
+#[test]
+fn cached_feedback_runs_on_matching_hardware_and_rebuilds_on_mismatch() {
+    use crate::epcontext_cache::{EpContextDiskCache, publish_context};
+    for (info, hit) in [
+        (" gpu:7 ", true),
+        ("gpu:8", false),
+        ("callback-error", false),
+    ] {
+        let (_dir, plugin) = pair_fixture("context-pair", "validate-pair");
+        let cache = EpContextDiskCache::new(plugin.spec().library().parent().unwrap());
+        let (group, spec) = paired_schema(false);
+        let graph = paired_graph();
+        let key = cache
+            .compute_fingerprint_with_group(
+                &graph,
+                &Default::default(),
+                plugin.spec(),
+                Some(&group),
+            )
+            .unwrap();
+        let entry = cache.entry(&key);
+        let cached = paired_wrapper();
+        let bytes = nxrt_loader::encode_model(&nxrt_loader::Model::new(&cached)).unwrap();
+        let writer = entry.try_read().unwrap().try_replace().unwrap();
+        publish_context(&entry.ctx_onnx_path, &bytes, Some(info)).unwrap();
+        drop(writer);
+
+        let provider = Arc::new(
+            PluginExecutionProvider::new(
+                plugin,
+                Arc::new(nxrt_ep_cpu::CpuExecutionProvider::new().unwrap()),
+            )
+            .unwrap(),
+        );
+        let session = InferenceSession::builder()
+            .model_graph(graph, Default::default())
+            .execution_provider(provider.clone())
+            .weight_sharing_group(&group)
+            .ep_context_cache_dir(cache.root())
+            .build()
+            .unwrap();
+        // The fixture never emits a replacement. Only a successful reload
+        // keeps the wrapper and publishes it in the shared group manifest.
+        assert_eq!(entry.ctx_onnx_path.exists(), hit, "{info}");
+        assert_eq!(
+            cache
+                .load_group_manifest(group.group_id())
+                .unwrap()
+                .is_some(),
+            hit
+        );
+        check_paired_publication(&provider, &session, &spec);
+    }
+}
+
 fn cuda_plugin() -> StrictDevicePluginSpec {
     let path = std::env::var_os("NXRT_CUDA_PLUGIN_PATH").expect("set NXRT_CUDA_PLUGIN_PATH");
     // SAFETY: the hardware runner supplies the matching first-party CUDA image.
@@ -646,19 +843,29 @@ fn cycle_history(plugin: StrictDevicePluginSpec, capture: bool, expected: usize)
     // Retry A -> B. Direction must not have advanced on the aborted call.
     cycle.run(reserve(&head)).unwrap().publish().unwrap();
     assert_eq!(head.version().unwrap().epoch(), 1);
-    assert!(cycle.run(reserve(&head)).is_err());
+    let ticket = reserve(&head);
+    let receipt = ticket.receipt();
+    let ResidentCycleRun::Pinned { output: 0, ticket } = cycle.try_run(ticket).unwrap() else {
+        panic!("fork must protect the first bank")
+    };
     drop(fork);
-    assert!(
-        cycle
-            .run(reserve(&head))
-            .err()
-            .unwrap()
-            .to_string()
-            .contains("still pinned")
-    );
+    let ResidentCycleRun::Pinned { ticket, .. } = cycle.try_run(ticket).unwrap() else {
+        panic!("prepared reader still owns the first bank")
+    };
+    assert_eq!(cycle.captured_count(), expected.min(1));
+    assert_eq!(receipt.outcome(), None);
+    assert!(matches!(
+        head.reserve(ticket.base().version()),
+        Err(StateConflict::Busy)
+    ));
     drop(reader);
-    let (mut x, mut v) = (4., 3.);
-    for _ in 1..8 {
+    cycle.run(ticket).unwrap().publish().unwrap();
+    assert_eq!(
+        receipt.outcome(),
+        Some(&WriteOutcome::Published(head.version().unwrap()))
+    );
+    let (mut x, mut v) = (11., 7.);
+    for _ in 2..8 {
         cycle.run(reserve(&head)).unwrap().publish().unwrap();
         v += x;
         x += v;
@@ -673,6 +880,46 @@ fn cycle_history(plugin: StrictDevicePluginSpec, capture: bool, expected: usize)
         .unwrap();
     assert_eq!(host.get("x").unwrap().to_vec_f32(), [x]);
     assert_eq!(host.get("v").unwrap().to_vec_f32(), [v]);
+}
+
+#[test]
+fn pinned_cycle_can_diverge_with_independent_loans_on_the_same_attempt() {
+    let (_dir, plugin) = pair_fixture("branch", "feedback-pair");
+    let (plan, parent) = paired_plan(plugin, false);
+    let fork = parent.pin().unwrap().fork();
+    let mut cycle = plan
+        .prepare_cycle(parent.pin().unwrap().get(), &[], &mut loans(&plan), true)
+        .unwrap();
+    cycle.run(reserve(&parent)).unwrap().publish().unwrap();
+
+    // The fork reads A. Its destination B belongs to the parent.
+    let ticket = reserve(&fork);
+    let receipt = ticket.receipt();
+    let ResidentCycleRun::Pinned { ticket, .. } = cycle.try_run(ticket).unwrap() else {
+        panic!("parent must keep its committed bank")
+    };
+    let ready = plan
+        .enqueue(ticket, &[], &mut loans(&plan), &mut Vec::new())
+        .unwrap()
+        .finish()
+        .unwrap();
+    assert_eq!(receipt.outcome(), None);
+    ready.publish().unwrap();
+    assert_eq!(
+        receipt.outcome(),
+        Some(&WriteOutcome::Published(fork.version().unwrap()))
+    );
+
+    // A is now free. The original cycle can run B -> A without rebinding.
+    assert_eq!(cycle.captured_count(), 1);
+    cycle.run(reserve(&parent)).unwrap().publish().unwrap();
+    assert_eq!(cycle.captured_count(), 2);
+    let host = HostTensorAllocator::standalone();
+    for (head, x, v) in [(parent, 11., 7.), (fork, 4., 3.)] {
+        let state = head.pin().unwrap().get().download(&host).unwrap();
+        assert_eq!(state.get("x").unwrap().to_vec_f32(), [x]);
+        assert_eq!(state.get("v").unwrap().to_vec_f32(), [v]);
+    }
 }
 
 #[test]
@@ -725,7 +972,7 @@ fn cycle_rejects_uncertified_calls_incomplete_mappings_and_unrelated_banks() {
         .unwrap()
         .publish()
         .unwrap();
-    let error = cycle.run(reserve(&head)).err().unwrap();
+    let error = cycle.try_run(reserve(&head)).err().unwrap();
     assert!(error.to_string().contains("complete input bank"));
     assert_eq!(cycle.captured_count(), 0);
     assert_eq!(head.version().unwrap().epoch(), 1);
@@ -799,8 +1046,18 @@ fn fixed_feedback_refill_and_submission_failure_preserve_the_head() {
             3f32.to_ne_bytes()
         );
         // The ordinary output is common to both directions.
-        assert!(cycle.run(reserve(&head)).is_err());
+        let ticket = reserve(&head);
+        let cancel = ticket.cancellation();
+        let ResidentCycleRun::Pinned { output: 0, ticket } = cycle.try_run(ticket).unwrap() else {
+            panic!("ordinary output must remain pinned")
+        };
         drop(first);
+        assert_eq!(cancel.cancel(), WriteOutcome::Aborted);
+        assert!(matches!(
+            cycle.try_run(ticket),
+            Err(SessionError::StateConflict(StateConflict::Cancelled))
+        ));
+        assert_eq!(cycle.captured_count(), 1);
         cycle.refill_input(1, &5f32.to_ne_bytes()).unwrap();
         let second = cycle.run(reserve(&head)).unwrap().publish().unwrap();
         assert_eq!(
@@ -810,8 +1067,24 @@ fn fixed_feedback_refill_and_submission_failure_preserve_the_head() {
         drop(second);
         assert_eq!(cycle.captured_count(), 2);
         let previous = head.version().unwrap();
+        // A sibling on the same runtime wants to write back to the
+        // parent's current bank. A lost fence must supersede contention.
+        let sibling = head.pin().unwrap().fork();
+        let input = plan.upload_input(1, &2f32.to_ne_bytes()).unwrap();
+        let mut other = plan
+            .prepare_cycle(
+                sibling.pin().unwrap().get(),
+                &[&input],
+                &mut loans(&plan),
+                false,
+            )
+            .unwrap();
+        other.run(reserve(&sibling)).unwrap().publish().unwrap();
         cycle.refill_input(1, &control.to_ne_bytes()).unwrap();
-        let error = cycle.run(reserve(&head)).err().unwrap().to_string();
+        let ticket = reserve(&head);
+        let receipt = ticket.receipt();
+        let error = cycle.try_run(ticket).err().unwrap().to_string();
+        assert_eq!(receipt.outcome(), Some(&WriteOutcome::Aborted));
         assert!(error.contains("fixture replay error"), "{error}");
         assert_eq!(
             error.contains("fixture replay fence failed"),
@@ -820,9 +1093,15 @@ fn fixed_feedback_refill_and_submission_failure_preserve_the_head() {
         );
         assert_eq!(head.version().unwrap(), previous);
         assert!(cycle.run(reserve(&head)).is_err());
+        let blocked = other.try_run(reserve(&sibling));
         if control == -2. {
+            assert!(blocked.err().unwrap().to_string().contains("Quarantined"));
             assert!(plan.stream().allocate(4).is_err());
         } else {
+            assert!(matches!(
+                blocked,
+                Ok(ResidentCycleRun::Pinned { output: 1, .. })
+            ));
             let pin = head.pin().unwrap();
             assert_eq!(
                 plan.stream().readback(pin.get().get("x").unwrap()).unwrap(),

@@ -68,7 +68,7 @@ fn private_broadcasts_read_only_the_original_score_row() -> anyhow::Result<()> {
             );
             assert_eq!(region.reader_options().count(), 2);
             for reader in region.reader_options() {
-                assert!(reader.shared_score_rows);
+                assert_eq!(reader.score_rows, nxrt_ir::state::KvScoreRows::Shared);
                 let kind = if dtype == DataType::Float32 {
                     KvScoreKind::Additive {
                         shared_heads: true,
@@ -114,7 +114,7 @@ fn check_long_history(live: bool) -> anyhow::Result<()> {
     let keys = g.symbol("live_keys")?;
     let mask = g.input("mask", DataType::Bool, vec![keys])?;
     let grid = if live {
-        live_score_grid(&mut g, &history, &q, &mask)?
+        history.broadcast_mask(&mut g.ops(), &q, &mask)?
     } else {
         g.ops().onnx(
             "Expand",
@@ -272,7 +272,7 @@ fn live_readers(dtype: DataType) -> anyhow::Result<Graph> {
         vec![1.into(), 2.into(), rows, 2.into()],
     )?;
     let mask = g.input("mask", dtype, vec![1.into(), 2.into(), rows, keys])?;
-    let grid = live_score_grid(&mut g, &state, &q, &mask)?;
+    let grid = state.broadcast_mask(&mut g.ops(), &q, &mask)?;
     let scores = if dtype == DataType::Bool {
         select(&mut g, grid)?
     } else {
@@ -385,7 +385,7 @@ fn a_grid_must_read_the_exact_query_and_version() -> anyhow::Result<()> {
         } else {
             (&second, &q)
         };
-        let grid = live_score_grid(&mut g, source, axes, &input)?;
+        let grid = source.broadcast_mask(&mut g.ops(), axes, &input)?;
         let ctx = first.attention(&mut g.ops(), &q, Some(&grid))?;
         let other_ctx = second.attention(&mut g.ops(), &other, None)?;
         g.output("a", &ctx)?;
@@ -456,7 +456,7 @@ fn a_sibling_reader_cannot_inherit_key_repetition() -> anyhow::Result<()> {
     )?;
     let length = g.symbol("length")?;
     let keep = g.input("keep", DataType::Bool, vec![length])?;
-    let grid = live_score_grid(&mut g, &state, &q, &keep)?;
+    let grid = state.broadcast_mask(&mut g.ops(), &q, &keep)?;
     let expanded = state.attention(&mut g.ops(), &q, Some(&grid))?;
     let strict = state.attention(&mut g.ops(), &q, Some(&keep))?;
     g.output("expanded", &expanded)?;

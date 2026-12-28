@@ -23,14 +23,16 @@ mod block;
 mod embedding;
 mod encoder;
 mod positions;
+mod preprocessing;
 mod standalone;
 mod text;
 mod tokenizer;
 mod vision_pipeline;
 pub use block::import_ovis25_vision_block_checkpoint;
 pub use embedding::{
-    Ovis25VisualEmbeddingInput, import_ovis25_visual_embedding_checkpoint,
-    import_ovis25_visual_prompt_checkpoint,
+    Ovis25VisualEmbeddingInput, import_ovis25_transformers_visual_prompt_checkpoint,
+    import_ovis25_visual_embedding_checkpoint, import_ovis25_visual_prompt_checkpoint,
+    prepare_ovis25_transformers_prompt_ids,
 };
 pub use encoder::{
     ImportedOvis25VisionEncoder, Ovis25VisionEncoderInputs, import_ovis25_vision_encoder_checkpoint,
@@ -39,12 +41,24 @@ pub use positions::{
     ImportedOvis25PositionTaps, ImportedOvis25Positions, Ovis25PositionInputs, Ovis25PositionTaps,
     import_ovis25_position_taps_checkpoint, import_ovis25_positions_checkpoint,
 };
-pub use standalone::{
-    ImportedOvis25StandaloneVision, Ovis25StandaloneVisionInputs,
-    import_ovis25_standalone_vision_checkpoint, import_ovis25_transformers_vision_checkpoint,
+pub use preprocessing::{
+    ImportedOvis25VideoPreprocessing, import_ovis25_transformers_image_program,
+    import_ovis25_transformers_video_preprocessing,
 };
-pub use text::{ImportedOvis25Text, import_ovis25_text_checkpoint};
-pub use tokenizer::import_ovis25_visual_tokenizer_checkpoint;
+pub use standalone::{
+    ImportedOvis25StandaloneVision, Ovis25FramewiseVideoInputs, Ovis25StandaloneVisionInputs,
+    import_ovis25_standalone_vision_checkpoint, import_ovis25_transformers_vision_checkpoint,
+    import_ovis25_transformers_vision_embeddings_checkpoint,
+    import_ovis25_transformers_vision_tokens_checkpoint,
+};
+pub use text::{
+    ImportedOvis25Text, ImportedOvis25TransformersText, import_ovis25_text_checkpoint,
+    import_ovis25_transformers_text_checkpoint,
+};
+pub use tokenizer::{
+    import_ovis25_transformers_visual_tokenizer_checkpoint,
+    import_ovis25_visual_tokenizer_checkpoint,
+};
 pub use vision_pipeline::{
     ImportedOvis25Vision, Ovis25VisionInputs, import_ovis25_vision_checkpoint,
 };
@@ -122,6 +136,8 @@ struct StandaloneVision {
     rope_parameters: Option<StandaloneRope>,
     output_attentions: Option<bool>,
     output_hidden_states: Option<bool>,
+    vocab_size: Option<NonZeroUsize>,
+    num_visual_indicator_tokens: Option<NonZeroUsize>,
     dtype: Option<String>,
     torch_dtype: Option<String>,
 }

@@ -236,6 +236,7 @@ jobs:
     if: needs.changes.outputs.docs_only != 'true'
     runs-on: ubuntu-latest
     env:
+      TOKENIZER_FIXTURE_DIR: .cache/tokenizer-test-fixtures
       CARGO_TERM_COLOR: always
       RUSTFLAGS: "-D warnings"
       # Even limited DWARF across the offline binaries filled the hosted
@@ -306,6 +307,8 @@ jobs:
         run: |
           python -m unittest discover -s scripts -p test_prepare_ace_music_v1_flash.py
           python -m unittest discover -s scripts -p test_ace_music_generation.py
+      - name: Check tiny TTS fixture vocabularies
+        run: python -m unittest discover -s scripts -p test_tiny_tts_tokenizer.py
       - name: Check ONNX export precision
         run: python -m unittest discover -s scripts -p test_export_precision.py
       - name: Check formatting
@@ -411,13 +414,21 @@ jobs:
       # each token reaches cargo as part of the package name.
       # NETWORK SETUP: bounded public upstream fixtures, pinned independently
       # of Cargo. The following offline tests never fetch tokenizer data.
-      - name: Cache pinned tokenizer test fixtures
-        uses: actions/cache@v6
+      - name: Restore pinned tokenizer test fixtures
+        id: tokenizer-fixtures
+        uses: actions/cache/restore@v6
         with:
-          path: .cache/tokenizer-test-fixtures
+          path: ${{ env.TOKENIZER_FIXTURE_DIR }}
           key: tokenizer-test-fixtures-${{ hashFiles('.github/scripts/tokenizer_test_fixtures.json') }}
       - name: Prepare and verify pinned tokenizer test fixtures
         run: python .github/scripts/prepare_tokenizer_test_fixtures.py
+      # Keep verified downloads even when an unrelated check later fails.
+      - name: Save verified tokenizer test fixtures
+        if: steps.tokenizer-fixtures.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ env.TOKENIZER_FIXTURE_DIR }}
+          key: ${{ steps.tokenizer-fixtures.outputs.cache-primary-key }}
       - name: Compare tokenizer IDs and decoding on the pinned corpus
         shell: bash
         run: |

@@ -181,6 +181,10 @@ struct Samples {
     present: usize,
 }
 
+#[cfg(target_os = "macos")]
+#[path = "probe/prepared.rs"]
+mod prepared;
+
 fn dense(work: &Work, gpu: bool, count: usize) -> anyhow::Result<Samples> {
     let n = work.prefix.len();
     // Setup includes provider loading and graph preparation, excluding feeds.
@@ -191,9 +195,20 @@ fn dense(work: &Work, gpu: bool, count: usize) -> anyhow::Result<Samples> {
     } else {
         builder.device(DevicePreference::Cpu)
     };
-    let mut session = builder
+    let session = builder
         .model_graph(dense_graph(n), Arc::new(nxrt_loader::WeightStore::new()))
         .build()?;
+    run_dense(work, gpu, count, session, start)
+}
+
+fn run_dense(
+    work: &Work,
+    gpu: bool,
+    count: usize,
+    mut session: InferenceSession,
+    start: Instant,
+) -> anyhow::Result<Samples> {
+    let n = work.prefix.len();
     let mut samples = Samples {
         setup: start.elapsed(),
         nodes: session.graph().num_nodes(),
@@ -357,7 +372,7 @@ fn paged(
     if let Some(reader) = reader {
         samples.captured = reader.captured_segments();
         assert_eq!(samples.first.kv_bytes, (n + 1) * 40);
-        assert_eq!(samples.repeat.kv_bytes, (n + 1 - 16) * 40);
+        assert_eq!(samples.repeat.kv_bytes, 40);
     }
     let after = meter.page_traffic();
     assert_eq!(after.cow_bytes, plan.cow_bytes() * count as u64);
@@ -380,6 +395,15 @@ fn cpu_forks_match_at_both_cuts() -> anyhow::Result<()> {
         let work = Work::new(n);
         dense(&work, false, 4)?;
         paged(&work, false, 4)?;
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires exclusive Drift Metal placement and shared FP32 and INT32 storage"]
+fn metal_forks_match_at_both_cuts() -> anyhow::Result<()> {
+    for n in [16, 19] {
+        paged(&Work::new(n), true, 4)?;
     }
     Ok(())
 }

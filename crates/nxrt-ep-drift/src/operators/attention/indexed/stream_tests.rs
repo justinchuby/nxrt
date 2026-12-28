@@ -10,7 +10,7 @@ fn metal_grouped_long_history() -> Result<()> {
     let path = std::path::PathBuf::from(std::env::var_os(crate::BACKEND_PATH).unwrap());
     let backend = Arc::new(Backend::load(&path)?);
     for (keys, window) in [(32768, 0), (528, 37)] {
-        compare::<32, 64>(backend.clone(), keys, window, 16, 5)?;
+        compare::<32, 64>(backend.clone(), keys, window, 16, 5, false, 0)?;
     }
     Ok(())
 }
@@ -21,7 +21,7 @@ fn metal_single_query_long_history() -> Result<()> {
     let path = std::path::PathBuf::from(std::env::var_os(crate::BACKEND_PATH).unwrap());
     let backend = Arc::new(Backend::load(&path)?);
     for (keys, window) in [(32768, 0), (8192, 0), (4112, 37)] {
-        compare::<32, 64>(backend.clone(), keys, window, 1, 5)?;
+        compare::<32, 64>(backend.clone(), keys, window, 1, 5, false, 0)?;
     }
     Ok(())
 }
@@ -31,7 +31,49 @@ fn metal_single_query_long_history() -> Result<()> {
 fn metal_single_query_disjoint_pages() -> Result<()> {
     let path = std::path::PathBuf::from(std::env::var_os(crate::BACKEND_PATH).unwrap());
     let backend = Arc::new(Backend::load(&path)?);
-    compare::<128, 128>(backend, 8192, 0, 1, 1024)
+    compare::<128, 128>(backend, 8192, 0, 1, 1024, false, 0)
+}
+
+#[test]
+#[ignore = "requires a built Drift Metal backend and a Metal device"]
+fn metal_streamed_log_normalizers_match_fp64() -> Result<()> {
+    let path = std::path::PathBuf::from(std::env::var_os(crate::BACKEND_PATH).unwrap());
+    let backend = Arc::new(Backend::load(&path)?);
+    for queries in [1, 16] {
+        for (keys, window) in [(32768, 0), (528, 37)] {
+            compare::<32, 64>(backend.clone(), keys, window, queries, 5, true, 0)?;
+        }
+    }
+    compare::<128, 128>(backend, 8192, 0, 1, 1024, true, 0)
+}
+
+#[test]
+#[ignore = "requires a built Drift Metal backend and a Metal device"]
+fn metal_independent_pool_layouts() -> Result<()> {
+    let path = std::path::PathBuf::from(std::env::var_os(crate::BACKEND_PATH).unwrap());
+    let backend = Arc::new(Backend::load(&path)?);
+    assert!(backend.builder_api.supports_subgroup());
+    // Both score paths, one padded pool and one directly addressable
+    // pool. Vary the physical page and both KV heads in each row.
+    for keys in [48, 528] {
+        let pages = 2 * (keys / 16);
+        compare::<12, 7>(backend.clone(), keys, 0, 2, pages, false, 0)?;
+        compare::<7, 12>(backend.clone(), keys, 0, 2, pages, false, 0)?;
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a built Drift Metal backend and a Metal device"]
+fn metal_indexed_lookahead() -> Result<()> {
+    let path = std::path::PathBuf::from(std::env::var_os(crate::BACKEND_PATH).unwrap());
+    let backend = Arc::new(Backend::load(&path)?);
+    assert!(backend.builder_api.supports_subgroup());
+    // Materialized scores, streaming and streaming with log normalizers.
+    for (keys, window, log) in [(48, 4, false), (528, 4, false), (32768, 0, true)] {
+        compare::<32, 64>(backend.clone(), keys, window, 16, 5, log, 3)?;
+    }
+    Ok(())
 }
 
 fn compare<const D: usize, const V: usize>(
@@ -40,11 +82,13 @@ fn compare<const D: usize, const V: usize>(
     window: i32,
     queries: usize,
     pages: usize,
+    log_normalizer: bool,
+    lookahead: usize,
 ) -> Result<()> {
     let spec = AttentionSpec {
         q_heads: None,
         kv_heads: None,
-        causal: true,
+        right: Some(lookahead as i64),
         window,
         scale: Some(0.25),
         softcap: 3.0,
@@ -79,7 +123,9 @@ fn compare<const D: usize, const V: usize>(
             count: pages as i32,
             size: 16,
             columns: columns as i32,
-            boolean_mask: true,
+            mask_storage: MaskStorage::Packed,
+            log_normalizer,
+            bounds: None,
         },
         external_cache: true,
     };
@@ -130,8 +176,9 @@ fn compare<const D: usize, const V: usize>(
             (blocks.as_ptr().cast(), DataType::Int32),
         ];
         let execute = || run(&plan, kernel.as_ref(), &ports);
-        let out = execute()?;
-        if disjoint && lengths == first {
+        let mut z = log_normalizer.then(|| vec![f32::NAN; 8 * queries]);
+        let out = execute_rows(&plan, kernel.as_ref(), &ports, z.as_deref_mut())?;
+        if disjoint && !log_normalizer && lengths == first {
             // Include view setup, synchronous dispatch and Host result.
             // Compare the complete output outside each timed interval.
             let mut samples = Vec::new();
@@ -147,11 +194,14 @@ fn compare<const D: usize, const V: usize>(
         for (row, actual) in out.chunks_exact(V).enumerate() {
             let batch = row / (4 * queries);
             let head = row / queries % 4;
-            let end = (lengths[batch] + row % queries + 1).saturating_sub(queries);
+            let origin_end = lengths[batch] + row % queries + 1;
+            let end = (origin_end + lookahead)
+                .saturating_sub(queries)
+                .min(lengths[batch]);
             let start = if window == 0 {
                 0
             } else {
-                end.saturating_sub(window as usize)
+                origin_end.saturating_sub(queries + window as usize)
             };
             // Collapse repeated physical rows only in the reference.
             let mut counts = vec![0u32; 16 * pages];
@@ -174,6 +224,14 @@ fn compare<const D: usize, const V: usize>(
                     *s += w * f64::from(x);
                 }
             }
+            if let Some(z) = &z {
+                let log = f64::from(z[row]);
+                let expected_log = denom.ln();
+                assert!(
+                    log == expected_log || (log - expected_log).abs() < 3e-4,
+                    "row {row}, {lengths:?}, log Z {log} vs {expected_log}"
+                );
+            }
             for (&x, s) in actual.iter().zip(expected) {
                 let y = if denom > 0. { s / denom } else { 0. };
                 assert!(
@@ -186,7 +244,20 @@ fn compare<const D: usize, const V: usize>(
     Ok(())
 }
 
-fn run(plan: &Plan, kernel: &dyn Kernel, ports: &[(*const c_void, DataType)]) -> Result<Vec<f32>> {
+pub(super) fn run(
+    plan: &Plan,
+    kernel: &dyn Kernel,
+    ports: &[(*const c_void, DataType)],
+) -> Result<Vec<f32>> {
+    execute_rows(plan, kernel, ports, None)
+}
+
+fn execute_rows(
+    plan: &Plan,
+    kernel: &dyn Kernel,
+    ports: &[(*const c_void, DataType)],
+    z: Option<&mut [f32]>,
+) -> Result<Vec<f32>> {
     assert_eq!(ports.len(), plan.inputs.len());
     let strides: Vec<_> = plan
         .inputs
@@ -209,17 +280,29 @@ fn run(plan: &Plan, kernel: &dyn Kernel, ports: &[(*const c_void, DataType)]) ->
             )
         })
         .collect::<Vec<_>>();
-    kernel.execute(
-        &inputs,
-        &mut [TensorMut::new(
-            DevicePtrMut(out.as_mut_ptr().cast()),
+    let context = TensorMut::new(
+        DevicePtrMut(out.as_mut_ptr().cast()),
+        DataType::Float32,
+        &plan.output,
+        &output_strides,
+        DeviceId::cpu(),
+    );
+    if let Some(z) = z {
+        let mut shape = plan.output.clone();
+        shape[3] = 1;
+        let strides_z = compute_contiguous_strides(&shape).unwrap();
+        assert_eq!(z.len(), shape.iter().product::<usize>());
+        let reduction = TensorMut::new(
+            DevicePtrMut(z.as_mut_ptr().cast()),
             DataType::Float32,
-            &plan.output,
-            &output_strides,
+            &shape,
+            &strides_z,
             DeviceId::cpu(),
-        )],
-    )?;
-
+        );
+        kernel.execute(&inputs, &mut [context, reduction])?;
+    } else {
+        kernel.execute(&inputs, &mut [context])?;
+    }
     Ok(out)
 }
 
@@ -251,19 +334,20 @@ fn metal_bias_and_unmasked_rows_skip_zero_weight_values() -> Result<()> {
     }
     // Repeat the same ten rows as ten independent decode heads. The
     // fixed bank has no lengths and must use the top-left causal origin.
-    for (queries, live, biased) in [
-        (5, true, false),
-        (5, true, true),
-        (1, true, false),
-        (1, true, true),
-        (1, false, false),
-        (1, false, true),
+    for (queries, live, biased, right) in [
+        (5, true, false, None),
+        (5, true, true, None),
+        (1, true, false, None),
+        (1, true, true, None),
+        (1, false, false, Some(0)),
+        (1, false, false, Some(1)),
+        (1, false, true, None),
     ] {
         let heads = 10 / queries;
         let spec = AttentionSpec {
             q_heads: None,
             kv_heads: None,
-            causal: !live && !biased,
+            right,
             window: -1,
             scale: None,
             softcap: 0.,
@@ -317,17 +401,32 @@ fn metal_bias_and_unmasked_rows_skip_zero_weight_values() -> Result<()> {
                 count: 1,
                 size: 512,
                 columns: 1,
-                boolean_mask: false,
+                mask_storage: MaskStorage::Bias,
+                log_normalizer: true,
+                bounds: None,
             },
             external_cache: live,
         };
         let kernel = plan.prepare(backend.clone())?;
-        let out = run(&plan, kernel.as_ref(), &ports)?;
+        let mut z = [f32::NAN; 10];
+        let out = execute_rows(&plan, kernel.as_ref(), &ports, Some(&mut z))?;
         for (i, row) in out.chunks_exact(5).enumerate() {
             let h = i / 5;
+            let log = if biased {
+                [f32::INFINITY, f32::NAN, f32::NEG_INFINITY, 2f32.ln(), 0.][i % 5]
+            } else if live || right == Some(1) {
+                2f32.ln()
+            } else {
+                0.
+            };
+            assert!(
+                log == z[i] || (log.is_nan() && z[i].is_nan()) || (z[i] - log).abs() < 1e-6,
+                "row {i}, log Z {} vs {log}",
+                z[i]
+            );
             let want = if biased {
                 [[7., f32::NAN, 0., 4., 2.], [9., f32::NAN, 0., 4., 6.]][h][i % 5]
-            } else if live {
+            } else if live || right == Some(1) {
                 4.
             } else {
                 2.

@@ -130,6 +130,17 @@ impl PluginDeviceStream {
     }
 }
 
+/// Only the destination loan check can decline before submission.
+/// No capture, execution or fence error is retryable through this outcome.
+#[must_use]
+pub enum FixedFeedbackRun {
+    Completed(CompletedDeviceDispatch),
+    /// First compiled output with an outstanding reader.
+    Pinned {
+        output: usize,
+    },
+}
+
 impl FixedDeviceFeedback {
     /// Number of directions with a live backend executable.
     pub fn captured_count(&self) -> usize {
@@ -150,25 +161,79 @@ impl FixedDeviceFeedback {
     /// Update one ordinary feed after dropping its original owner and other
     /// readers. The same input address is stable across both executables.
     pub fn refill_input(&mut self, index: usize, bytes: &[u8]) -> Result<()> {
+        self.refill_target(index, bytes.len())?.write(bytes)
+    }
+
+    fn refill_target(&mut self, index: usize, len: usize) -> Result<RefillTarget<'_>> {
         if self.inputs.contains(&index) {
             return Err(kernel_error(format!(
                 "fixed Device input {index} is feedback; refill only unpaired inputs or prepare another cycle for new history"
             )));
         }
         let [first, other] = &mut self.directions;
-        first.refill(
+        first.refill_target(
             0,
             index,
-            bytes,
+            len,
             other.calls.as_deref().ok_or_else(invalidated)?,
         )
+    }
+
+    fn device_refill_target(
+        &mut self,
+        index: usize,
+        source: &PluginDeviceStream,
+        tensor: &PluginDeviceTensor,
+    ) -> Result<RefillTarget<'_>> {
+        let target = self.refill_target(index, tensor.byte_len())?;
+        let calls = target.sequence.calls.as_ref().ok_or_else(invalidated)?;
+        source.check_input_source(tensor, partition(&calls[0]), index)?;
+        Ok(target)
+    }
+
+    /// Synchronously copy to a fixed ordinary feed without Host staging.
+    /// False means different runtimes or CanCopy declined before submission.
+    /// Only then may the caller choose an explicit Host bridge.
+    #[must_use = "check for a declined copy before replaying the cycle"]
+    pub fn try_refill_from_device(
+        &mut self,
+        index: usize,
+        source: &PluginDeviceStream,
+        tensor: &PluginDeviceTensor,
+    ) -> Result<bool> {
+        self.device_refill_target(index, source, tensor)?
+            .try_copy_local(source, tensor)
+    }
+
+    /// Read a completed tensor into one Host workspace for an ordinary feed.
+    /// This permits cancellation even on a shared runtime. No source handle
+    /// is needed after synchronous readback.
+    pub fn stage_refill_via_host(
+        &mut self,
+        index: usize,
+        source: &PluginDeviceStream,
+        tensor: &PluginDeviceTensor,
+        host_limit: usize,
+    ) -> Result<StagedDeviceRefill<'_>> {
+        let len = tensor.byte_len();
+        let target = self.device_refill_target(index, source, tensor)?;
+        let sequence = &target.sequence;
+        if len > host_limit {
+            return Err(kernel_error(format!(
+                "fixed Device input {index} requires {len} Host staging bytes, limit {host_limit}. Increase the budget or use a compatible shared binding"
+            )));
+        }
+        sequence.stream.ensure_idle()?;
+        let workspace = WorkspaceReadback(&sequence.stream.transfers);
+        let staging = workspace.finish(source.readback_staging(&tensor.0, workspace)?);
+        Ok(StagedDeviceRefill { target, staging })
     }
 
     /// Select the direction by the complete ordered input bank, never by
     /// call count. The caller may abort after completion and retry the same
     /// base. Previous outputs and all readers of the destination must have
     /// retired. The returned tensors are ordered by compiled output port.
-    pub fn run(&mut self, base: &[PluginDeviceTensor]) -> Result<CompletedDeviceDispatch> {
+    pub fn try_run(&mut self, base: &[PluginDeviceTensor]) -> Result<FixedFeedbackRun> {
         let mut selected = None;
         for (index, direction) in self.directions.iter().enumerate() {
             let calls = direction.calls.as_ref().ok_or_else(invalidated)?;
@@ -189,9 +254,8 @@ impl FixedDeviceFeedback {
         // call. Never release those two internal owners to the caller.
         for i in 0..partition(call).outputs.len() {
             if Rc::strong_count(output(call, i)) != 2 {
-                return Err(kernel_error(format!(
-                    "fixed Device feedback output {i} is still pinned; release snapshots, outputs and readers or use separate dispatch storage"
-                )));
+                direction.stream.ensure_not_quarantined()?;
+                return Ok(FixedFeedbackRun::Pinned { output: i });
             }
         }
         if self.record[index] {
@@ -210,10 +274,10 @@ impl FixedDeviceFeedback {
                     .map(PluginDeviceTensor)
             })
             .collect::<Result<_>>()?;
-        Ok(CompletedDeviceDispatch {
+        Ok(FixedFeedbackRun::Completed(CompletedDeviceDispatch {
             outputs,
             scratch: vec![],
-        })
+        }))
     }
 }
 

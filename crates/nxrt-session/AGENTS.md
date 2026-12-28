@@ -3,17 +3,23 @@
 Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
+- Retain reusable fixed-bundle code and schemas independently of live instances. Reauthorize checkpoint slots and validate capacity on each binding.
+- Select fixed-bundle programs in provider order. Scope snapshots to one compiled program and validate the reported capacity before dispatch. Replicate complete, explicitly bound Host checkpoints matching slot, owner and schema. Keep retention, writer transfer, fallback and publication explicit. Allow moving a completion wait independently of the write ticket when the provider permits it.
 - Import nonempty KV against the intersection of all graph consumers. Return independent Host copies only on explicit export.
+- Keep borrowed Host inputs to guarded, feedback and opaque state calls scoped to synchronous execution. Return owned candidates before publication.
 - Support caller-owned private slot frames. Check all graph successors before replacing any slot and leave workflow publication to the caller.
+- Validate optional fork promotion against the exact parent epoch and direct child lineage. Share only complete immutable snapshots.
 - Recover exact invocation boundaries under one writer. Use prefix forks only across proven direct appends with an explicit store guarantee. Pin displaced values across imports and never infer recoverability from tensor shape.
 - Intersect shared input constraints and verify owner identity before initialization. Enforce each graph's read preconditions at invocation.
 - Bind explicit slot transitions to source value lineages. Use one existing write ticket for the caller-selected bundle, and retain read-only access to pinned versions without advancing the epoch.
-- Bind named tensor and opaque inputs to a validated graph without a workflow. Return immutable values scoped to explicit owners. Keep source guards on tensor projections, select compatible row programs before lowering, and leave page allocation with the store.
+- Bind named tensor and opaque inputs to a validated graph without a workflow. Keep ordinary ONNX outputs typed through publication and separate from state successors. Return immutable values scoped to explicit owners. Keep source guards on tensor projections, select compatible row programs before lowering, and leave page allocation with the store.
 - Keep fenced resident outputs private until publication. Offer optional bounded Host inspection inside the decision and recheck the ticket and destination before handing out Device handles.
-- Expose passive in-process write receipts without retaining model state or granting cancellation. Keep operation IDs, request digests and response storage outside the coordinator.
+- Route completed Device values to ordinary feedback-plan inputs under explicit transfer limits. Let callers select shared bindings, direct fixed-address copies or bounded Host staging. Keep the two state owners independent. Queueing, deadlines and cross-model orchestration belong to the caller.
+- Let any thread observe a passive write receipt or explicitly cancel a single attempt without retaining model state. Keep device loans on their owner thread and operation IDs, request digests and response storage outside the coordinator.
 - Plan growth across static Device profiles under the original write ticket. Bound the explicit Host bridge and new Device inputs, retain destination bindings through completion and publish only the first successful successor.
 - Validate explicit Host feedback growth against the shared spec and target ports. Copy live prefixes using the destination initializer, borrow unchanged inputs and leave the first successor private for the outer writer. Keep capacity choice and logical length policy with the caller.
-- Plan explicit, lossless handoffs of completed resident feedback. Bound both sides of a transfer and allow cancellation between slots. Check the exact spec, shape and physical source before changing a representation without advancing its version.
+- Represent bounded in-process feedback checkpoints as immutable version pins across Host and Device. Keep copy, fork, promotion, repair and transfer of write authority distinct. Revalidate physical ownership at installation.
+- Plan explicit, lossless handoffs of completed resident feedback. Bound staging and destination bytes. Allow cancellation between readback and upload for handoff, growth and standby. Recheck the source or write ticket at each transfer. Check the exact spec, shape and physical source before changing a representation without advancing its version.
 - Select fixed Device feedback by the ticket’s actual input bank. Preserve explicit publication after a synchronous replay and keep branch overflow policy with the caller.
 - Bind invariant tensor feedback on strict Device partitions. Keep reservations separate from submitted stream loans. Fence before exposing candidates and preserve the plugin runtime's quarantine on ambiguous completion.
 - Select an entire causal convolution chain or its separate stages in provider order, share immutable decoded parameters and stage all chronological feedback at a common caller-selected cut. Leave publication and stream policy to the caller.

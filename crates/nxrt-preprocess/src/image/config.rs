@@ -27,6 +27,10 @@ pub enum Interpolation {
     /// Pillow a=3 antialiased uint8 separable 22-bit Lanczos resampling.
     PillowLanczos,
     Bilinear,
+    /// Antialiased bilinear with Float32 intermediate pixels and one final rounding.
+    BilinearFloatAntialias,
+    /// Antialiased bilinear with fixed-point coefficients and uint8 intermediate pixels.
+    BilinearUint8Antialias,
     Lanczos3,
 }
 

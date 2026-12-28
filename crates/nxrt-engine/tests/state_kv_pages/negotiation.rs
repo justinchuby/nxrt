@@ -18,16 +18,17 @@ enum Fault {
     QueryWidth,
     MissingAccess,
     Duplicate,
-    SecondTensorRead(Arc<std::sync::atomic::AtomicUsize>),
+    SecondTensorRead(&'static str, Arc<std::sync::atomic::AtomicUsize>),
     NoInventory,
     Rewrite(fn(&mut nxrt_ir::Graph)),
+    ReplayConcat,
 }
 
 struct Mock {
     inner: CpuExecutionProvider,
     fault: Fault,
     pause: Option<Pause>,
-    fail_upload: Option<Arc<std::sync::atomic::AtomicBool>>,
+    fail_upload: Option<(Arc<std::sync::atomic::AtomicBool>, Option<usize>)>,
 }
 
 impl ExecutionProvider for Mock {
@@ -38,10 +39,62 @@ impl ExecutionProvider for Mock {
         if matches!(self.fault, Fault::NoInventory) {
             return None;
         }
-        if matches!(self.fault, Fault::Rewrite(_)) {
+        if matches!(self.fault, Fault::Rewrite(_) | Fault::ReplayConcat) {
             return self.inner.kv_row_compiler();
         }
         Some(self)
+    }
+
+    fn claim_graph(&self, graph: &nxrt_ir::Graph) -> EpResult<Vec<NodeId>> {
+        Ok(graph
+            .nodes()
+            .iter()
+            .filter_map(|(id, n)| is_bound(n).then_some(id))
+            .collect())
+    }
+
+    fn get_graph_kernel(
+        &self,
+        request: nxrt_ep_api::GraphKernelRequest<'_>,
+        shapes: &[Vec<usize>],
+        _: u64,
+    ) -> EpResult<Box<dyn Kernel>> {
+        let node = bound_concat(request.node).expect("claimed a bound concat");
+        Ok(Box::new(BoundConcat(
+            self.inner.get_kernel(&node, shapes, 29)?,
+        )))
+    }
+
+    fn context_source_keys(&self) -> Vec<String> {
+        if matches!(self.fault, Fault::ReplayConcat) {
+            vec!["test-concat".into()]
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn bind_context(
+        &self,
+        graph: &nxrt_ir::Graph,
+        ctx: &nxrt_ep_api::EpContext,
+        _: Option<&nxrt_ep_api::SharedWeightSessionGuard>,
+    ) -> EpResult<Vec<Node>> {
+        assert!(matches!(self.fault, Fault::ReplayConcat));
+        assert_eq!(ctx.data, b"concat-axis-2");
+        assert_eq!(ctx.covered_nodes.len(), 2);
+        Ok(ctx
+            .covered_nodes
+            .iter()
+            .map(|&id| {
+                let mut node = graph.node(id).clone();
+                node.set_domain(nxrt_ir::RUNTIME_DOMAIN);
+                node.op_type = "BoundConcat".into();
+                node.attributes.clear();
+                node.attributes
+                    .insert("axis".into(), nxrt_ir::Attribute::Int(2));
+                node
+            })
+            .collect())
     }
 
     fn optimize_graph(
@@ -67,6 +120,9 @@ impl ExecutionProvider for Mock {
                 "test_state_ep cannot inventory {}, select a provider with replay support",
                 node.op_type
             )));
+        }
+        if let Some(concat) = bound_concat(node) {
+            return self.inner.create_node_run_state(&concat, 29);
         }
         self.inner.create_node_run_state(node, opset)
     }
@@ -105,9 +161,9 @@ impl ExecutionProvider for Mock {
     ) -> EpResult<Box<dyn Kernel>> {
         let kernel = self.inner.get_kernel(op, shapes, opset)?;
         // A reader can be another launch of this kernel or another
-        // Attention node in the same graph. Count both in the same domain.
-        if op.op_type == "Attention"
-            && let Fault::SecondTensorRead(calls) = &self.fault
+        // node in the same graph. Count both in the same domain.
+        if let Fault::SecondTensorRead(target, calls) = &self.fault
+            && op.op_type == *target
         {
             return Ok(Box::new(FailSecondRead(kernel, calls.clone())));
         }
@@ -132,11 +188,10 @@ impl ExecutionProvider for Mock {
     }
     fn copy_from_host_at(&self, src: &[u8], dst: &mut DeviceBuffer, offset: usize) -> EpResult<()> {
         self.inner.copy_from_host_at(src, dst, offset)?;
-        if self
-            .fail_upload
-            .as_ref()
-            .is_some_and(|armed| armed.swap(false, std::sync::atomic::Ordering::Relaxed))
-        {
+        if self.fail_upload.as_ref().is_some_and(|(armed, at)| {
+            at.is_none_or(|n| n == offset)
+                && armed.swap(false, std::sync::atomic::Ordering::Relaxed)
+        }) {
             return Err(EpError::KernelFailed(
                 "injected failure after ranged upload".into(),
             ));
@@ -151,7 +206,10 @@ impl ExecutionProvider for Mock {
 impl StateCompiler<KvRowRegion> for Mock {
     fn probe(&self, region: &KvRowRegion) -> StateSupport {
         if region.reader_options().any(|rule| {
-            rule.log_normalizer || rule.score.is_some() || rule.attention != Default::default()
+            rule.alignment != nxrt_ir::state::KvAlignment::End
+                || rule.log_normalizer
+                || rule.score.is_some()
+                || rule.attention != Default::default()
         }) {
             StateSupport::Decline("only unrestricted reads supported")
         } else if matches!(self.fault, Fault::Decline) {
@@ -176,7 +234,11 @@ impl StateKernel<KvRowRegion> for Fault {
     fn run(&self, call: &mut KvRowDispatch<'_>) -> EpResult<Vec<Vec<f32>>> {
         let outputs = vec![vec![0.; 4]; 2];
         if matches!(self, Self::MissingAccess) {
-            return Ok(outputs);
+            return Ok(call
+                .rows()
+                .output_shapes()
+                .map(|shape| vec![0.; shape.into_iter().product()])
+                .collect());
         }
         let reader = call.acquire()?;
         if matches!(self, Self::QueryWidth) {
@@ -194,6 +256,62 @@ impl StateKernel<KvRowRegion> for Fault {
             _ => unreachable!(),
         }
     }
+}
+
+#[test]
+fn external_prefix_is_a_reader_requirement_and_checked_before_dispatch() -> anyhow::Result<()> {
+    let g = fixture_with_length()?;
+    let region = KvRowRegion::probe(&g, fixture_binding(&g, 16)).expect("external length");
+    assert!(region.plan().has_value_guards());
+    let ep = Mock {
+        inner: CpuExecutionProvider::new()?,
+        fault: Fault::Compile,
+        fail_upload: None,
+        pause: None,
+    };
+    let cpu = CpuExecutionProvider::new()?;
+    let selected = StateProgram::select(region, &[&ep, &cpu])?;
+    assert_eq!(
+        selected.declines[0].reason,
+        "only unrestricted reads supported"
+    );
+    let program = selected.program.unwrap();
+    assert_eq!(program.provider(), cpu.name());
+    let q = [1., 2., 3., 4.];
+    let rows = [
+        ("q", q.as_slice()),
+        ("q2", &q),
+        ("k", &[1., 2.]),
+        ("v", &[3., 4.]),
+    ];
+    // The append grows two keys to three. Only the first reader is bounded.
+    for n in [-1i64, 0, 1, 3, 4, i64::MAX] {
+        let raw = n.to_le_bytes();
+        let masks = [("valid", KvRowMask::ValidLength(&raw))];
+        let result = program.region().bind(
+            2,
+            1,
+            2,
+            2,
+            KvRowInputs {
+                rows: &rows,
+                masks: &masks,
+            },
+        );
+        if (0..=3).contains(&n) {
+            let bound = result.map_err(anyhow::Error::msg)?;
+            assert_eq!(bound.read_len(), 3);
+            assert_eq!(bound.queries()[0].valid_keys, n as usize);
+            assert_eq!(bound.queries()[1].valid_keys, 3);
+        } else {
+            let error = result.err().expect("invalid length");
+            assert!(
+                error.contains("nonpad_kv_seqlen") && error.contains("lane 0"),
+                "{error}"
+            );
+        }
+    }
+    Ok(())
 }
 
 #[test]
@@ -344,7 +462,8 @@ fn query_sized_context_is_rejected_after_private_append() -> anyhow::Result<()> 
         .err()
         .expect("published a truncated context");
     assert!(
-        error.to_string().contains("complete context rows of 6"),
+        error.to_string().contains("complete context tensors")
+            && error.to_string().contains("[1, 2, 1, 3]"),
         "{error}"
     );
     assert_eq!(cache.page_table.live_page_counts(), live);
@@ -638,6 +757,48 @@ impl Kernel for FailSecondRead {
     }
 }
 
+struct BoundConcat(Box<dyn Kernel>);
+
+impl Kernel for BoundConcat {
+    fn supports_metadata_output_shapes(&self) -> bool {
+        true
+    }
+
+    fn resolve_output_shapes(
+        &self,
+        inputs: &[nxrt_ep_api::TensorMetadata<'_>],
+    ) -> EpResult<Option<Vec<Vec<usize>>>> {
+        let mut output = inputs[0].shape.to_vec();
+        output[2] += inputs[1].shape[2];
+        Ok(Some(vec![output]))
+    }
+
+    fn execute(
+        &self,
+        inputs: &[nxrt_ep_api::TensorView<'_>],
+        outputs: &mut [nxrt_ep_api::TensorMut<'_>],
+    ) -> EpResult<()> {
+        self.0.execute(inputs, outputs)
+    }
+}
+
+fn is_bound(op: &Node) -> bool {
+    op.domain() == nxrt_ir::RUNTIME_DOMAIN && op.op_type == "BoundConcat"
+}
+
+fn bound_concat(op: &Node) -> Option<Node> {
+    is_bound(op).then(|| {
+        let mut node = op.clone();
+        node.set_domain("");
+        node.op_type = "Concat".into();
+        node
+    })
+}
+
+pub(super) fn replay_concat() -> anyhow::Result<nxrt_session::ExecutionProviderOrder> {
+    order(Fault::ReplayConcat)
+}
+
 pub(super) fn rewriting(
     rewrite: fn(&mut nxrt_ir::Graph),
 ) -> anyhow::Result<nxrt_session::ExecutionProviderOrder> {
@@ -657,10 +818,12 @@ fn order(fault: Fault) -> anyhow::Result<nxrt_session::ExecutionProviderOrder> {
     })))
 }
 
-pub(super) fn fail_second_tensor_read() -> anyhow::Result<Arc<dyn ExecutionProvider>> {
+pub(super) fn fail_second_tensor_read(
+    op: &'static str,
+) -> anyhow::Result<Arc<dyn ExecutionProvider>> {
     Ok(Arc::new(Mock {
         inner: CpuExecutionProvider::new()?,
-        fault: Fault::SecondTensorRead(Default::default()),
+        fault: Fault::SecondTensorRead(op, Default::default()),
         fail_upload: None,
         pause: None,
     }))
@@ -668,13 +831,95 @@ pub(super) fn fail_second_tensor_read() -> anyhow::Result<Arc<dyn ExecutionProvi
 
 pub(super) fn fail_upload_after_copy(
     armed: Arc<std::sync::atomic::AtomicBool>,
+    at: Option<usize>,
 ) -> anyhow::Result<Arc<dyn ExecutionProvider>> {
     Ok(Arc::new(Mock {
         inner: CpuExecutionProvider::new()?,
         fault: Fault::Decline,
-        fail_upload: Some(armed),
+        fail_upload: Some((armed, at)),
         pause: None,
     }))
+}
+
+#[test]
+fn a_write_without_contexts_still_requires_one_successful_append() -> anyhow::Result<()> {
+    let mut g = GraphBuilder::new(Limits {
+        max_nodes: 1,
+        max_inline_bytes: 0,
+    });
+    let bank = g.kv_state_input("bank")?;
+    let x = g.input(
+        "x",
+        DataType::Float32,
+        vec![1.into(), 1.into(), 1.into(), 2.into()],
+    )?;
+    let next = bank.append(&mut g.ops(), &x, &x)?;
+    g.kv_state_output("next", &next)?;
+    let graph = g.finish()?;
+    let proof = || {
+        KvRowRegion::native(
+            &graph,
+            nxrt_ir::state::NativeKvInput {
+                input: graph.inputs()[0],
+                capacity: 2.try_into().unwrap(),
+            },
+        )
+        .unwrap()
+        .unwrap()
+    };
+    let region = proof();
+    assert_eq!(region.readers(), 0);
+    assert_eq!(region.query_heads(), 0);
+    let feeds = [("x", &[1., 2.][..])];
+    let inputs = KvRowInputs::unmasked(&feeds);
+    let bound = region.bind(0, 1, 2, 2, inputs).unwrap();
+    let [k, v] = bound.step().unwrap();
+    assert!(std::ptr::eq(k, v));
+    assert!(region.bind(0, 1, 2, 3, inputs).is_err());
+    assert!(
+        region
+            .bind(0, 1, 2, 2, KvRowInputs::unmasked(&[feeds[0], feeds[0]]))
+            .is_err()
+    );
+    let mut cache = PagedKvCache::new_with_tensor_config(
+        PageTensorConfig {
+            num_layers: 1,
+            num_kv_heads: 1,
+            head_dim: 2,
+            page_size: 2,
+            dtype: KvDType::F32,
+        },
+        1,
+    );
+    let root = cache.create_sequence();
+    let cpu = CpuExecutionProvider::new()?;
+    for fault in [Fault::MissingAccess, Fault::QueryWidth] {
+        let ep = Mock {
+            inner: CpuExecutionProvider::new()?,
+            fault,
+            fail_upload: None,
+            pause: None,
+        };
+        let step = PagedKvStep::new(
+            StateProgram::select(proof(), &[&ep, &cpu])?
+                .program
+                .unwrap(),
+        );
+        let err = step.stage(&mut cache, root, inputs).err().unwrap();
+        assert!(
+            format!("{err:#}").contains("one successful append"),
+            "{err:#}"
+        );
+        assert_eq!(cache.page_table.live_page_counts(), (0, 0));
+    }
+    let step = PagedKvStep::new(StateProgram::select(proof(), &[&cpu])?.program.unwrap());
+    let staged = step.stage(&mut cache, root, inputs)?;
+    assert!(staged.contexts().is_empty());
+    assert_eq!(staged.bytes_read(), 0);
+    let id = staged.commit();
+    assert_eq!(cache.len(id)?, 1);
+    assert_eq!(cache.len(root)?, 0);
+    Ok(())
 }
 
 #[test]

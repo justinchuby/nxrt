@@ -88,18 +88,7 @@ fn strict_transformer() -> Result<(), Box<dyn std::error::Error>> {
 #[test]
 #[ignore = "requires Apple Silicon, IOSurface access and NXRT_ANE_PLUGIN"]
 fn strict_opset_upgrade_executes_activations_on_ane() -> Result<(), Box<dyn std::error::Error>> {
-    let cpu = Arc::new(CpuExecutionProvider::new()?);
-    let provider = Arc::new(PluginExecutionProvider::new(
-        NativePluginSpec::host(
-            std::env::var("NXRT_ANE_PLUGIN")?.into(),
-            Some("ane".into()),
-            "ane",
-            "ane",
-            Default::default(),
-            PluginPlacement::Exclusive,
-        )?,
-        cpu,
-    )?);
+    let provider = exclusive_ane(Default::default())?;
     let x_data = [-2.0f32, -0.5, 0.0, 2.0].repeat(16);
     let data = x_data
         .iter()
@@ -118,7 +107,9 @@ fn strict_opset_upgrade_executes_activations_on_ane() -> Result<(), Box<dyn std:
             .model_graph(g, Default::default())
             .execution_provider(provider.clone())
             .build()?;
-        assert_eq!(session.graph().opset_import(""), Some(29));
+        // The plugin converts a private partition. The session retains the source opset.
+        assert_eq!(session.graph().opset_import(""), Some(source));
+        assert!(session.execution_provider_fallback_report().is_none());
         assert_eq!(session.graph().num_nodes(), 1);
         assert!(session.graph().nodes().values().all(is_plugin_fused_node));
         let tensor = Tensor::from_raw(Float16, dims.to_vec(), bytemuck::cast_slice(&data))?;
@@ -141,17 +132,7 @@ fn strict_opset_upgrade_executes_activations_on_ane() -> Result<(), Box<dyn std:
 #[test]
 #[ignore = "requires Apple Silicon, IOSurface access and NXRT_ANE_PLUGIN"]
 fn strict_group_normalization_upgrade_executes_on_ane() -> Result<(), Box<dyn std::error::Error>> {
-    let provider = Arc::new(PluginExecutionProvider::new(
-        NativePluginSpec::host(
-            std::env::var("NXRT_ANE_PLUGIN")?.into(),
-            Some("ane".into()),
-            "ane",
-            "ane",
-            Default::default(),
-            PluginPlacement::Exclusive,
-        )?,
-        Arc::new(CpuExecutionProvider::new()?),
-    )?);
+    let provider = exclusive_ane(Default::default())?;
     let mut g = Graph::new();
     g.set_opset_import("", 18);
     let x = g.create_named_value("x", Float16, static_shape([1, 4, 1]));
@@ -175,7 +156,8 @@ fn strict_group_normalization_upgrade_executes_on_ane() -> Result<(), Box<dyn st
         .model_graph(g, Default::default())
         .execution_provider(provider)
         .build()?;
-    assert_eq!(session.graph().opset_import(""), Some(29));
+    assert_eq!(session.graph().opset_import(""), Some(18));
+    assert_eq!(session.graph().num_nodes(), 1);
     assert!(session.graph().nodes().values().all(is_plugin_fused_node));
     assert!(session.execution_provider_fallback_report().is_none());
     let tensor = |shape, values: &[f32]| {
@@ -205,17 +187,7 @@ fn strict_group_normalization_upgrade_executes_on_ane() -> Result<(), Box<dyn st
 #[ignore = "requires Apple Silicon, IOSurface access and NXRT_ANE_PLUGIN"]
 fn strict_ml_forest_preserves_fp16_root_order_and_sparse_targets_on_ane()
 -> Result<(), Box<dyn std::error::Error>> {
-    let provider = Arc::new(PluginExecutionProvider::new(
-        NativePluginSpec::host(
-            std::env::var("NXRT_ANE_PLUGIN")?.into(),
-            Some("ane".into()),
-            "ane",
-            "ane",
-            Default::default(),
-            PluginPlacement::Exclusive,
-        )?,
-        Arc::new(CpuExecutionProvider::new()?),
-    )?);
+    let provider = exclusive_ane(Default::default())?;
     let mut g = Graph::new();
     g.set_opset_import("ai.onnx.ml", 5);
     let x = g.create_named_value("x", Float16, static_shape([2, 1]));
@@ -300,17 +272,7 @@ fn strict_ml_forest_preserves_fp16_root_order_and_sparse_targets_on_ane()
 #[test]
 #[ignore = "requires Apple Silicon, IOSurface access and NXRT_ANE_PLUGIN"]
 fn strict_ml_tree_ensemble_executes_on_ane() -> Result<(), Box<dyn std::error::Error>> {
-    let provider = Arc::new(PluginExecutionProvider::new(
-        NativePluginSpec::host(
-            std::env::var("NXRT_ANE_PLUGIN")?.into(),
-            Some("ane".into()),
-            "ane",
-            "ane",
-            Default::default(),
-            PluginPlacement::Exclusive,
-        )?,
-        Arc::new(CpuExecutionProvider::new()?),
-    )?);
+    let provider = exclusive_ane(Default::default())?;
     let mut g = Graph::new();
     g.set_opset_import("ai.onnx.ml", 5);
     let x = g.create_named_value("x", Float16, static_shape([4, 2]));
@@ -514,20 +476,10 @@ fn fp32_ports_require_session_opt_in() -> Result<(), Box<dyn std::error::Error>>
         let options = PluginSessionOptions::new(
             setting.map(|v| ("ep.ane.allow_fp16_compute".into(), v.to_owned())),
         )?;
-        let provider = PluginExecutionProvider::new(
-            NativePluginSpec::host(
-                std::env::var("NXRT_ANE_PLUGIN")?.into(),
-                Some("ane".into()),
-                "ane",
-                "ane",
-                options,
-                PluginPlacement::Exclusive,
-            )?,
-            Arc::new(CpuExecutionProvider::new()?),
-        )?;
+        let provider = exclusive_ane(options)?;
         Ok(InferenceSession::builder()
             .model_graph(graph.clone(), Arc::new(Default::default()))
-            .execution_provider(Arc::new(provider))
+            .execution_provider(provider)
             .build()?)
     };
     let mut session = build(Some("1"))?;
@@ -554,3 +506,25 @@ fn fp32_ports_require_session_opt_in() -> Result<(), Box<dyn std::error::Error>>
     }
     Ok(())
 }
+
+fn exclusive_ane(
+    options: nxrt_ep_api::abi::PluginSessionOptions,
+) -> Result<Arc<PluginExecutionProvider>, Box<dyn std::error::Error>> {
+    Ok(Arc::new(PluginExecutionProvider::new(
+        NativePluginSpec::host(
+            std::env::var("NXRT_ANE_PLUGIN")?.into(),
+            Some("ane".into()),
+            "ane",
+            "ane",
+            options,
+            PluginPlacement::Exclusive,
+        )?,
+        Arc::new(CpuExecutionProvider::new()?),
+    )?))
+}
+
+#[path = "transformer/cache.rs"]
+mod cache;
+
+#[path = "transformer/feedback.rs"]
+mod feedback;

@@ -8,6 +8,9 @@ use crate::pattern::{Input, MatchOptions, MatchSession, Pattern, PatternError};
 use crate::{Attribute, DataType, Graph, Node, NodeId, ValueId};
 
 pub const OP: &str = "StorageAttention";
+/// Private FP32 Attention-25 with standard inputs, Y and the key-axis
+/// log-sum-exp of the masked scores [B,H,Q,1]. No present K/V outputs.
+pub const WITH_LOG_NORMALIZER: &str = "AttentionWithLogNormalizer";
 pub const SOURCE_OPSET: &str = "source_opset";
 pub const KV_COMPUTE_DTYPE: &str = "kv_compute_dtype";
 pub const SOURCE_VERSIONS: [u32; 3] = [23, 24, 25];
@@ -125,6 +128,19 @@ impl KvComputePrecision {
     }
 }
 
+/// A lowering with a fixed FP32 softmax can honor an explicit ONNX
+/// precision only when the requested cast is to FLOAT. Omission preserves
+/// each operator's existing default. This says nothing about KV storage.
+pub fn validate_f32_softmax(node: &Node) -> Result<(), String> {
+    match node.attr("softmax_precision") {
+        None | Some(Attribute::Int(1)) => Ok(()),
+        Some(value) => Err(format!(
+            "{}: softmax_precision={value:?} cannot use a Float32 softmax. Request FLOAT (1) or use a provider implementing the requested precision",
+            node.op_type
+        )),
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Metadata {
     pub source_opset: u32,
@@ -164,13 +180,7 @@ impl Metadata {
                     node.attr(SOURCE_OPSET)
                 )
             })?;
-        if let Some(value) = node.attr("softmax_precision")
-            && !matches!(value, Attribute::Int(0 | 1))
-        {
-            return Err(format!(
-                "{OP}: softmax_precision={value:?} is not implemented by Float32 accumulation; use source-default/Float32 precision or retain a provider that implements the requested precision"
-            ));
-        }
+        validate_f32_softmax(node)?;
         Ok(Self {
             source_opset,
             compute: KvComputePrecision::from_node(node)?,

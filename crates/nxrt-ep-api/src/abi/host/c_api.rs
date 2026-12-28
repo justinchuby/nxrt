@@ -1102,6 +1102,7 @@ pub(super) unsafe extern "C" fn host_get_tensor_mutable_data(
     if matches!(
         &ort_value_from_ptr(value).storage,
         HostOrtValueStorage::Retained(_)
+            | HostOrtValueStorage::Upload(_)
             | HostOrtValueStorage::Strings(_)
             | HostOrtValueStorage::Resident(_)
             | HostOrtValueStorage::Replay {

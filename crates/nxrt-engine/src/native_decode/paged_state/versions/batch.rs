@@ -1,6 +1,6 @@
 //! Ragged causal chunks. One ticket and one private page fork per lineage,
 //! even when several one-token invocations run against the same candidate.
-use super::super::{Candidate, geometry};
+use super::super::{Candidate, PagedBatchOutputs, geometry};
 use super::{PagedHistory, PagedKvSession, PagedKvStore};
 use anyhow::{Context, Result, ensure};
 use nxrt_ir::state::{BoundKvRows, KvRowInputs, KvRowRegion};
@@ -111,9 +111,7 @@ impl PagedKvSession {
 
 impl BoundPagedBatch<'_> {
     /// Cancellation is scoped to this attempt, even if the same version is retried.
-    pub fn cancellations(
-        &self,
-    ) -> impl Iterator<Item = (&StateVersion, WriteCancellation<PagedHistory>)> {
+    pub fn cancellations(&self) -> impl Iterator<Item = (&StateVersion, WriteCancellation)> {
         self.members
             .iter()
             .map(|m| (m.ticket.base().version(), m.ticket.cancellation()))
@@ -148,14 +146,18 @@ impl Member<'_> {
         let base = ticket.base().get();
         let mut candidate = Candidate::fork(cache, base.sequence, base.length)?;
         let mut contexts = Vec::with_capacity(rows.len());
+        let mut normalizers = Vec::new();
         for row in rows {
             ticket.ensure_active()?;
-            contexts.push(
-                session
-                    .step
-                    .dispatch(&row, &mut candidate)
-                    .with_context(|| format!("stage paged token at position {}", row.prefix()))?,
-            );
+            let outputs = session
+                .step
+                .dispatch(&row, &mut candidate)
+                .with_context(|| format!("stage paged token at position {}", row.prefix()))?;
+            contexts.push(outputs.contexts);
+            // Every token uses the same region and reduction signature.
+            if !outputs.normalizers.0.is_empty() {
+                normalizers.push(outputs.normalizers);
+            }
         }
         ticket.ensure_active()?;
         let bytes_read = candidate.bytes_read.get();
@@ -167,7 +169,10 @@ impl Member<'_> {
         Ok(PendingPagedChunk {
             ticket,
             next,
-            contexts,
+            outputs: PagedBatchOutputs {
+                contexts,
+                normalizers,
+            },
             bytes_read,
         })
     }
@@ -186,13 +191,18 @@ pub struct PagedChunkOutcome {
 pub struct PendingPagedChunk {
     pub(super) ticket: WriteTicket<PagedHistory>,
     pub(super) next: PagedHistory,
-    pub(super) contexts: Vec<Vec<Vec<f32>>>,
+    pub(super) outputs: PagedBatchOutputs,
     pub(super) bytes_read: usize,
 }
 
 impl PendingPagedChunk {
     pub fn contexts(&self) -> &[Vec<Vec<f32>>] {
-        &self.contexts
+        &self.outputs.contexts
+    }
+
+    /// One value per query head for this tentative token and reader.
+    pub fn log_normalizer(&self, token: usize, reader: usize) -> Option<&[f32]> {
+        self.outputs.log_normalizer(token, reader)
     }
 
     /// Includes reads made for subsequently rejected tokens.
@@ -205,11 +215,11 @@ impl PendingPagedChunk {
     pub fn publish_prefix(mut self, accepted: NonZeroUsize) -> Result<VersionPin<PagedHistory>> {
         self.ticket.ensure_active()?;
         ensure!(
-            accepted.get() <= self.contexts.len(),
+            accepted.get() <= self.outputs.contexts.len(),
             "cannot accept {accepted} tokens from a {}-token paged chunk, choose a shorter prefix",
-            self.contexts.len()
+            self.outputs.contexts.len()
         );
-        if accepted.get() < self.contexts.len() {
+        if accepted.get() < self.outputs.contexts.len() {
             let cut = self.ticket.base().get().length + accepted.get();
             self.next.trim(cut)?;
         }

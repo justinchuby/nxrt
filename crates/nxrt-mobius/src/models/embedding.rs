@@ -9,7 +9,7 @@ use crate::{
 use nxrt_ir::{Attribute, DataType, Graph, TensorData};
 
 mod visual_prompt;
-pub use visual_prompt::build_visual_token_prompt;
+pub use visual_prompt::{build_projected_visual_prompt, build_visual_token_prompt};
 
 /// Alternative inputs to an original vocabulary table.
 #[derive(Clone, Copy)]
@@ -42,7 +42,7 @@ pub fn build_vocabulary_projection(
     graph.finish()
 }
 
-fn vocabulary_geometry(table: &Parameter) -> Result<(usize, usize, DataType)> {
+pub(super) fn vocabulary_geometry(table: &Parameter) -> Result<(usize, usize, DataType)> {
     let binding = table.binding();
     let [vocab, hidden] = *binding.logical_shape.as_slice() else {
         return Err(MobiusError::InvalidArgument(
@@ -64,7 +64,7 @@ fn vocabulary_geometry(table: &Parameter) -> Result<(usize, usize, DataType)> {
     Ok((vocab, hidden, dtype))
 }
 
-fn project_probabilities(
+pub(super) fn project_probabilities(
     op: &mut OpBuilder<'_>,
     table: &Parameter,
     x: &Value,

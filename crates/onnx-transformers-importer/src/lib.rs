@@ -45,8 +45,10 @@ pub use omniasr_audio::{
     import_omniasr_ctc_checkpoint,
 };
 pub use parakeet_encoder::{
-    ImportedParakeetTdtStep, import_parakeet_attention_checkpoint,
-    import_parakeet_encoder_checkpoint, import_parakeet_subsampler_checkpoint,
+    ImportedParakeetCtc, ImportedParakeetRnntStep, ImportedParakeetTdtStep,
+    import_parakeet_attention_checkpoint, import_parakeet_ctc_checkpoint,
+    import_parakeet_encoder_checkpoint, import_parakeet_preprocessing,
+    import_parakeet_rnnt_step_checkpoint, import_parakeet_subsampler_checkpoint,
     import_parakeet_tdt_step_checkpoint,
 };
 mod mistral_large4_projector;
@@ -79,8 +81,11 @@ mod whisper;
 
 pub use voxtral::{
     ImportedVoxtralProjector, ImportedVoxtralRealtimeProjector, ImportedVoxtralText,
-    import_voxtral_audio_checkpoint, import_voxtral_projector_checkpoint,
+    VoxtralRealtimeInputProfile, VoxtralRealtimeOfflinePlan, VoxtralRealtimePadding,
+    VoxtralRealtimeStreamEnd, VoxtralRealtimeStreamingPlan, import_voxtral_audio_checkpoint,
+    import_voxtral_encoder_checkpoint, import_voxtral_projector_checkpoint,
     import_voxtral_realtime_audio_checkpoint, import_voxtral_realtime_encoder_checkpoint,
+    import_voxtral_realtime_input_profile, import_voxtral_realtime_padding,
     import_voxtral_realtime_projector_checkpoint, import_voxtral_realtime_stem_checkpoint,
     import_voxtral_realtime_text_checkpoint, import_voxtral_text_checkpoint,
 };
@@ -111,10 +116,7 @@ use nxrt_mobius::{
         SelectedNormalization,
     },
 };
-use serde::{
-    Deserialize, Deserializer,
-    de::{IgnoredAny, MapAccess, Visitor},
-};
+use serde::{Deserialize, de::IgnoredAny};
 use std::{
     collections::{BTreeMap, BTreeSet},
     num::NonZeroUsize,
@@ -144,7 +146,7 @@ pub use encodec::{
 };
 pub use encoder::clip_text::{
     ImportedClipText, ImportedSam3Prompt, import_clip_text_checkpoint,
-    import_sam3_prompt_checkpoint,
+    import_clip_text_conditioning, import_sam3_prompt_checkpoint,
 };
 pub use encoder::embedding_gemma2::audio_conv::{
     EmbeddingGemma2AudioFeedForward, ImportedEmbeddingGemma2AudioAttention,
@@ -252,8 +254,13 @@ pub use nemotron_speaker_fusion::{
 pub use resolver::{ArchitectureResolvers, CheckpointTensors};
 pub use rwkv::import_rwkv4_step_checkpoint;
 pub use siglip::{ImportedSiglip, SiglipVisionInput, import_siglip_checkpoint};
-pub use t5::{ImportedEncoderDecoderCheckpoint, import_encoder_decoder_checkpoint};
-pub use vision::clip_vision::{ImportedClipVision, import_clip_vision_checkpoint};
+pub use t5::{
+    ImportedEncoderDecoderCheckpoint, ImportedT5Encoder, import_encoder_decoder_checkpoint,
+    import_t5_encoder_checkpoint,
+};
+pub use vision::clip_vision::{
+    ImportedClipVision, bind_nested_clip_vision, import_clip_vision_checkpoint,
+};
 pub use vision::cohere_compass::{
     CohereCompassMerger, CohereCompassPositionInputs, CohereCompassVisionInputs,
     ImportedCohereCompassPatchStem, ImportedCohereCompassPositions, ImportedCohereCompassVision,
@@ -285,16 +292,22 @@ pub use vision::llava_onevision15::{
 pub use vision::mgp_str::{ImportedMgpStr, import_mgp_str_checkpoint};
 pub use vision::ovis25::{
     ImportedOvis25PatchStem, ImportedOvis25PositionTaps, ImportedOvis25Positions,
-    ImportedOvis25StandaloneVision, ImportedOvis25Text, ImportedOvis25Vision,
-    ImportedOvis25VisionEncoder, Ovis25PositionInputs, Ovis25PositionTaps,
+    ImportedOvis25StandaloneVision, ImportedOvis25Text, ImportedOvis25TransformersText,
+    ImportedOvis25VideoPreprocessing, ImportedOvis25Vision, ImportedOvis25VisionEncoder,
+    Ovis25FramewiseVideoInputs, Ovis25PositionInputs, Ovis25PositionTaps,
     Ovis25StandaloneVisionInputs, Ovis25VisionEncoderInputs, Ovis25VisionInputs,
     Ovis25VisualEmbeddingInput, import_ovis25_patch_stem_checkpoint,
     import_ovis25_position_taps_checkpoint, import_ovis25_positions_checkpoint,
     import_ovis25_standalone_vision_checkpoint, import_ovis25_text_checkpoint,
-    import_ovis25_transformers_vision_checkpoint, import_ovis25_vision_block_checkpoint,
+    import_ovis25_transformers_image_program, import_ovis25_transformers_text_checkpoint,
+    import_ovis25_transformers_video_preprocessing, import_ovis25_transformers_vision_checkpoint,
+    import_ovis25_transformers_vision_embeddings_checkpoint,
+    import_ovis25_transformers_vision_tokens_checkpoint,
+    import_ovis25_transformers_visual_prompt_checkpoint,
+    import_ovis25_transformers_visual_tokenizer_checkpoint, import_ovis25_vision_block_checkpoint,
     import_ovis25_vision_checkpoint, import_ovis25_vision_encoder_checkpoint,
     import_ovis25_visual_embedding_checkpoint, import_ovis25_visual_prompt_checkpoint,
-    import_ovis25_visual_tokenizer_checkpoint,
+    import_ovis25_visual_tokenizer_checkpoint, prepare_ovis25_transformers_prompt_ids,
 };
 pub use vision::qianfan_projector::{
     ImportedQianfanOcrProjector, import_qianfan_ocr_projector_checkpoint,
@@ -315,8 +328,8 @@ pub use vision::sam3::prepare_sam3_video_memory_masks;
 pub use vision::sam3::{
     ImportedSam3BoxEmbedding, ImportedSam3Vision, ImportedSam3Vit, ImportedSam3VitPatchStem,
     import_sam3_box_embedding_checkpoint, import_sam3_tracker_video_vision_checkpoint,
-    import_sam3_vision_checkpoint, import_sam3_vit_checkpoint,
-    import_sam3_vit_patch_stem_checkpoint,
+    import_sam3_video_detector_vision_checkpoint, import_sam3_vision_checkpoint,
+    import_sam3_vit_checkpoint, import_sam3_vit_patch_stem_checkpoint,
 };
 pub use vision::sam3::{ImportedSam3DetrDecoder, import_sam3_detr_decoder_checkpoint};
 pub use vision::sam3::{ImportedSam3DetrEncoder, import_sam3_detr_encoder_checkpoint};
@@ -358,16 +371,19 @@ pub use vision::sam3::{
 };
 pub use vision::sam3::{
     ImportedSam3TrackerVideoComponents, ImportedSam3TrackerVideoExternalMaskComponents,
-    import_sam3_tracker_video_components, import_sam3_tracker_video_external_mask_components,
+    ImportedSam3VideoParent, import_sam3_tracker_video_components,
+    import_sam3_tracker_video_external_mask_components, import_sam3_video_parent,
 };
 pub use vision::sam3::{
     Sam3VideoAssociation, Sam3VideoAssociationDetection, Sam3VideoAssociationTrack,
-    Sam3VideoAssociator, Sam3VideoDetection, Sam3VideoDetectionFilter,
-    import_sam3_video_associator, import_sam3_video_detection_filter,
+    Sam3VideoAssociator, Sam3VideoDetection, Sam3VideoDetectionFilter, Sam3VideoPromptDetections,
+    Sam3VideoSelectedMask, import_sam3_video_associator, import_sam3_video_detection_filter,
 };
 pub use vision::sam3::{
-    Sam3VideoFrame, Sam3VideoFramePlan, Sam3VideoFramePlanner, Sam3VideoFrameState,
-    Sam3VideoMemoryBatch, import_sam3_video_frame_planner,
+    Sam3VideoFrame, Sam3VideoFrameObservation, Sam3VideoFramePlan, Sam3VideoFramePlanner,
+    Sam3VideoFrameState, Sam3VideoMemoryBatch, Sam3VideoObjectResult, Sam3VideoObjectScore,
+    Sam3VideoPreparedUpdate, Sam3VideoTrackPrediction, finish_sam3_video_results,
+    import_sam3_video_frame_planner, import_sam3_video_frame_program,
 };
 pub use vision::sam3::{
     Sam3VideoLifecycle, Sam3VideoLifecycleState, Sam3VideoLifecycleUpdate,
@@ -732,7 +748,7 @@ fn open_checkpoint_weights(
 struct ShardIndex {
     #[serde(rename = "metadata")]
     _metadata: Option<IgnoredAny>,
-    #[serde(deserialize_with = "unique_weight_map")]
+    #[serde(deserialize_with = "nxrt_loader::deserialize_safetensors_weight_map")]
     weight_map: BTreeMap<String, String>,
 }
 
@@ -760,31 +776,6 @@ impl ShardIndex {
             admission,
         )?)
     }
-}
-
-fn unique_weight_map<'de, D: Deserializer<'de>>(
-    input: D,
-) -> Result<BTreeMap<String, String>, D::Error> {
-    struct Weights;
-    impl<'de> Visitor<'de> for Weights {
-        type Value = BTreeMap<String, String>;
-        fn expecting(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            out.write_str("an object mapping each tensor key once to its original shard filename")
-        }
-        fn visit_map<A: MapAccess<'de>>(self, mut entries: A) -> Result<Self::Value, A::Error> {
-            let mut keys = BTreeMap::new();
-            while let Some((key, value)) = entries.next_entry::<String, String>()? {
-                if keys.contains_key(&key) {
-                    return Err(serde::de::Error::custom(format!(
-                        "duplicate weight_map key {key:?}; restore the original index"
-                    )));
-                }
-                keys.insert(key, value);
-            }
-            Ok(keys)
-        }
-    }
-    input.deserialize_map(Weights)
 }
 
 struct Roles<'a> {

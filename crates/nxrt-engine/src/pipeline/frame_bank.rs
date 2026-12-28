@@ -1,20 +1,40 @@
 //! Transactional execution over prepared spatial frame-bank graphs.
 
 use anyhow::{Context, Result, ensure};
+use nxrt_ir::Dim;
 use nxrt_session::{
     InferenceSession, Tensor,
     state::{InvocationSession, StateHandle, StateValue, VersionPin},
 };
+use std::num::NonZeroUsize;
 
+mod detector;
+pub use detector::{DetectedFrame, FrameDetector, FrameDetectorPrompt, PyramidFrameDetector};
+mod prompt;
+pub use prompt::{EncodedFramePrompt, FramePromptEncoder};
 mod external_masks;
 pub use external_masks::{
     ExternalMaskFrame, ExternalMaskFrameInitializer, ExternalMaskPrediction,
     InitializedExternalMaskBatch,
 };
+mod mask_projection;
 mod memory;
-pub use memory::{EncodedFrameMemory, FrameMemoryEncoder};
+pub use mask_projection::FrameMaskProjector;
+pub use memory::{EncodedFrameMemory, FrameMemoryEncoder, PlannedFrameMemory};
 mod propagation;
 pub use propagation::{FrameHistory, FramePropagation, FramePropagationInput, PropagatedFrame};
+mod slots;
+mod update;
+pub use slots::{FrameBankSlots, FrameHistoryKind, PlacedFrame};
+mod vision;
+pub use update::{
+    ExternalFrameUpdate, FramePredictionRequest, FrameUpdatePlan, FrameUpdateResult,
+    FrameUpdateRuntime, PropagatedFrameUpdate,
+};
+pub use vision::{
+    EncodedTrackingFrameRequest, PreparedTrackingFrame, PreprocessedTrackingFrameRequest,
+    TrackingFrameRequest, TrackingFrameRuntime, TrackingFrameVision,
+};
 
 fn output_indices<const N: usize>(
     session: &InferenceSession,
@@ -83,19 +103,88 @@ impl<M> FrameBankRuntime<M> {
         seed_fields: Vec<(&str, Tensor)>,
         metadata: M,
     ) -> Result<Self> {
-        let reader_input = reader.shared_state_input("prior_frames")?;
-        let writer_input = writer.shared_state_input("prior_frames")?;
-        let input = reader_input
-            .intersect(writer_input)
-            .context("frame-bank reader and writer must share a bundle schema and owner")?;
+        let input = Self::shared_input(&reader, &writer)?;
         let bank = input
             .initial_fields(seed_fields)
             .context("initialize the frame bank with its complete seed fields")?;
-        Ok(Self {
+        Ok(Self::from_seed(reader, writer, bank, metadata))
+    }
+
+    /// Initialize a new bank using the graphs' common bundle schema. Resolve
+    /// the shared batch dimension explicitly; reject multiple unresolved symbols.
+    /// The budget covers the complete seed, not later versions.
+    /// No slot is logically occupied until the caller commits its placement.
+    pub fn new_zeroed(
+        reader: InvocationSession,
+        writer: InvocationSession,
+        batch: NonZeroUsize,
+        max_seed_bytes: NonZeroUsize,
+        metadata: M,
+    ) -> Result<Self> {
+        let input = Self::shared_input(&reader, &writer)?;
+        let spec = input
+            .bundle_spec()
+            .context("frame-bank seed requires a TensorBundle input")?;
+        let mut total = 0usize;
+        let mut batch_symbol = None;
+        let fields = spec.fields.iter().map(|field| {
+            let shape = field.shape.iter().map(|dim| match dim {
+                Dim::Static(size) => Ok(*size),
+                Dim::Symbolic(symbol) => {
+                    ensure!(
+                        *batch_symbol.get_or_insert(*symbol) == *symbol,
+                        "frame-bank field {:?} has another dynamic dimension besides batch; supply explicit seed tensors",
+                        field.name
+                    );
+                    Ok(batch.get())
+                }
+            }).collect::<Result<Vec<_>>>()?;
+            let bytes = shape.iter()
+                .try_fold(field.dtype.byte_size(), |bytes, &size| bytes.checked_mul(size))
+                .with_context(|| format!("frame-bank field {:?} size overflows; use a smaller bank", field.name))?;
+            total = total.checked_add(bytes).context("frame-bank seed size overflows; use a smaller bank")?;
+            Ok((field.name.as_str(), field.dtype, shape))
+        }).collect::<Result<Vec<_>>>()?;
+        ensure!(
+            total <= max_seed_bytes.get(),
+            "frame-bank seed needs {total} bytes, exceeding its {max_seed_bytes}-byte budget; reduce bank capacity or raise the seed budget"
+        );
+        let fields = fields
+            .into_iter()
+            .map(|(name, dtype, shape)| {
+                let tensor = Tensor::zeros(dtype, shape)
+                    .with_context(|| format!("allocate zeroed frame-bank field {name:?}"))?;
+                Ok((name, tensor))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let bank = input
+            .initial_fields(fields)
+            .context("bind the zeroed frame-bank seed")?;
+        Ok(Self::from_seed(reader, writer, bank, metadata))
+    }
+
+    fn shared_input(
+        reader: &InvocationSession,
+        writer: &InvocationSession,
+    ) -> Result<nxrt_session::state::SharedStateInput> {
+        let reader_input = reader.shared_state_input("prior_frames")?;
+        let writer_input = writer.shared_state_input("prior_frames")?;
+        reader_input
+            .intersect(writer_input)
+            .context("frame-bank reader and writer must share a bundle schema and owner")
+    }
+
+    fn from_seed(
+        reader: InvocationSession,
+        writer: InvocationSession,
+        bank: StateValue,
+        metadata: M,
+    ) -> Self {
+        Self {
             reader,
             writer,
             state: StateHandle::new(FrameBankSnapshot { bank, metadata }),
-        })
+        }
     }
 
     pub fn pin(&self) -> Result<VersionPin<FrameBankSnapshot<M>>> {
@@ -282,8 +371,7 @@ mod tests {
         assert_eq!(*runtime.pin().unwrap().get().metadata(), 2);
     }
 
-    #[test]
-    fn frame_bank_runtime_external_mask_batch_publishes_only_after_encoding() {
+    pub(super) fn external_mask_fixture() -> (ExternalMaskFrameInitializer, FrameMemoryEncoder) {
         let limits = Limits {
             max_nodes: 32,
             max_inline_bytes: 1024,
@@ -336,13 +424,18 @@ mod tests {
         memory.output("memory_features", &features).unwrap();
         memory.output("memory_positions", &positions).unwrap();
         let memory = memory.finish().unwrap();
-        let mut propagation_encoder =
-            FrameMemoryEncoder::new(tensor_session(memory.clone())).unwrap();
-        let mut initializer = ExternalMaskFrameInitializer::new(
+        let propagation_encoder = FrameMemoryEncoder::new(tensor_session(memory.clone())).unwrap();
+        let initializer = ExternalMaskFrameInitializer::new(
             tensor_session(prediction.finish().unwrap()),
             tensor_session(memory),
         )
         .unwrap();
+        (initializer, propagation_encoder)
+    }
+
+    #[test]
+    fn frame_bank_runtime_external_mask_batch_publishes_only_after_encoding() {
+        let (mut initializer, mut propagation_encoder) = external_mask_fixture();
         let mut bank = bank_fixture();
         let prior = bank.pin().unwrap();
         let coarse = Tensor::zeros(DataType::Float32, vec![1; 4]).unwrap();
@@ -445,5 +538,50 @@ mod tests {
             .unwrap();
         assert_eq!(rows.positions.to_vec_f32(), [19., 6.]);
         assert_eq!(rows.pointers.to_vec_f32(), [3., 13.]);
+
+        let prior = mixed.version;
+        let planned = |slot, raw_vision_features| PlannedFrameMemory {
+            slot,
+            raw_vision_features,
+            mask_logits: &planned_logits,
+            object_score_logits: &planned_score,
+            pointer: &pointer,
+        };
+        let error = initializer
+            .commit_planned_batch(
+                &mut bank,
+                &prior,
+                &mut propagation_encoder,
+                &[planned(0, &raw_rows), planned(1, &invalid)],
+                &[],
+                5,
+            )
+            .err()
+            .expect("second propagated encoding must discard the first entry");
+        assert!(format!("{error:#}").contains("encode propagated memory at frame-bank slot 1"));
+        assert_eq!(bank.pin().unwrap().version(), prior.version());
+        let updated = initializer
+            .commit_planned_batch(
+                &mut bank,
+                &prior,
+                &mut propagation_encoder,
+                &[planned(0, &raw_rows)],
+                &[frame(1, &a, &raw_rows)],
+                6,
+            )
+            .unwrap();
+        assert_eq!(
+            updated.version.version().epoch(),
+            prior.version().epoch() + 1
+        );
+        assert_eq!(*updated.version.get().metadata(), 6);
+        let current = bank
+            .read(&updated.version, &[0, 1], &[0, 0], &[0, 1])
+            .unwrap();
+        assert_eq!(current.positions.to_vec_f32(), [6., 16.]);
+        assert_eq!(current.pointers.to_vec_f32(), [13., 2.]);
+        let old = bank.read(&prior, &[0, 1], &[0, 0], &[0, 1]).unwrap();
+        assert_eq!(old.positions.to_vec_f32(), [19., 6.]);
+        assert_eq!(old.pointers.to_vec_f32(), [3., 13.]);
     }
 }

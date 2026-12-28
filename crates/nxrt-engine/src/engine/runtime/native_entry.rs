@@ -271,13 +271,17 @@ impl Engine {
         {
             let key = native_semantic_prefix_key(native, &prompt_tokens[..boundary]);
             self.native_recurrent_prefix_stats.lookups += 1;
-            if let Some((_, snapshot)) = self
+            if let Some((matched, snapshot)) = self
                 .prefix_cache
                 .lookup_snapshot::<NativePrefixSnapshot>(&key)
-                .filter(|(matched, _)| *matched == key.len())
             {
+                // The key begins with framed artifact and conditioning IDs.
+                // A partial match must cover that header and exactly one
+                // complete checkpoint, never a slice of recurrent state.
+                let restored = snapshot.snapshot.len();
                 anyhow::ensure!(
-                    snapshot.snapshot.len() == boundary
+                    (1..=boundary).contains(&restored)
+                        && matched == key.len() - boundary + restored
                         && snapshot.loaded_identity == native.state_identity
                         && snapshot.snapshot.conditioning_identity()
                             == native.conditioning_identity(),
@@ -286,10 +290,11 @@ impl Engine {
                 native.restore_affine_host_snapshot(&snapshot.snapshot, &snapshot.origin)
                     .context("restore an already funded Native semantic prefix; discard the cache if its origin or state is invalid")?;
                 self.native_recurrent_prefix_stats.hits += 1;
-                self.native_recurrent_prefix_stats.restored_tokens += boundary as u64;
-                resume_from = boundary;
+                self.native_recurrent_prefix_stats.restored_tokens += restored as u64;
+                resume_from = restored;
                 prepared_boundary = true;
-            } else {
+            }
+            if resume_from < boundary {
                 semantic_key = Some((boundary, key));
             }
         }
@@ -298,8 +303,8 @@ impl Engine {
             if let Some(control) = control {
                 control.report_prompt_progress(crate::pipeline::PromptProgress {
                     total: prompt_tokens.len(),
-                    cache: 0,
-                    processed: 0,
+                    cache: resume_from,
+                    processed: resume_from,
                     elapsed: std::time::Duration::ZERO,
                 })?;
             }
@@ -307,31 +312,40 @@ impl Engine {
             let snapshot = {
                 // An active owner's old suffix can still be installed on a
                 // miss. Never append a replacement prefix to those rows.
-                if native.current_len() > 0 {
+                if resume_from == 0 && native.current_len() > 0 {
                     native.reset()?;
                     native.bind_logical_state(identity)?;
                 }
                 let progress_scope =
                     control.map(|control| crate::decode_loop::PrefillProgressScope {
                         total: prompt_tokens.len(),
-                        cache: 0,
-                        base_processed: 0,
+                        cache: resume_from,
+                        base_processed: resume_from,
                         base_elapsed: std::time::Duration::ZERO,
                         started: preparation_started,
                         control: control.clone(),
                     });
                 native.with_prefill_progress(progress_scope, |native| {
-                    native.prefill_prefix(&prompt_tokens[..boundary])
+                    native.prefill_prefix(&prompt_tokens[resume_from..boundary])
                 })?;
                 // The prefill succeeded even if a cache export is refused.
+                evaluated_semantic_prefix = Some(crate::decode_loop::PreparedPrompt::Evaluated {
+                    tokens: boundary,
+                    cached: resume_from,
+                    elapsed: preparation_started.elapsed(),
+                });
                 resume_from = boundary;
                 prepared_boundary = true;
-                evaluated_semantic_prefix = Some((boundary, preparation_started.elapsed()));
                 native.snapshot_past()
             };
             match snapshot {
                 Ok(snapshot) => {
-                    let reservation_bytes = snapshot.reservation_bytes()?;
+                    // Fund the entire key even when a shared radix edge
+                    // currently saves part of its storage. An ancestor may
+                    // be evicted while this checkpoint remains reachable.
+                    let reservation_bytes = snapshot.reservation_bytes()?
+                        .checked_add(u64::try_from(std::mem::size_of_val(key.as_slice()))?)
+                        .context("Native prefix key and snapshot exceed the Host byte limit, shorten the semantic prefix")?;
                     // Borrow the governor field directly, not through
                     // `governor()`: the closure below runs while
                     // `self.prefix_cache` is mutably borrowed, and a
@@ -494,7 +508,7 @@ impl Engine {
                         control.map(|control| crate::decode_loop::PrefillProgressScope {
                             total: prompt_tokens.len(),
                             cache: resume_from,
-                            base_processed: 0,
+                            base_processed: resume_from,
                             base_elapsed: std::time::Duration::ZERO,
                             started: capture_started,
                             control: control.clone(),
@@ -506,8 +520,12 @@ impl Engine {
                 }
                 // Prefill succeeded: advance `resume_from` unconditionally even
                 // if exporting the advisory checkpoint subsequently fails.
+                evaluated_semantic_prefix = Some(crate::decode_loop::PreparedPrompt::Evaluated {
+                    tokens: deepest_boundary,
+                    cached: resume_from,
+                    elapsed: capture_started.elapsed(),
+                });
                 resume_from = deepest_boundary;
-                evaluated_semantic_prefix = Some((deepest_boundary, capture_started.elapsed()));
                 let export_res = self
                     .native_session
                     .as_mut()
@@ -536,17 +554,11 @@ impl Engine {
         }
 
         Ok(NativePreparedSessionPrompt {
-            prefix: match evaluated_semantic_prefix {
-                Some((boundary, elapsed)) if boundary == resume_from => {
-                    crate::decode_loop::PreparedPrompt::Evaluated {
-                        tokens: resume_from,
-                        elapsed,
-                    }
-                }
-                _ => crate::decode_loop::PreparedPrompt::Reused {
+            prefix: evaluated_semantic_prefix.unwrap_or(
+                crate::decode_loop::PreparedPrompt::Reused {
                     tokens: resume_from,
                 },
-            },
+            ),
             semantic_snapshot: pending_semantic_snapshot,
         })
     }

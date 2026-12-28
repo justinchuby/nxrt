@@ -1,0 +1,170 @@
+//! Adapt private IOSurface leases to the optional in-process EP profile.
+use super::*;
+use nxrt_ep_api::state_region::{
+    FeedbackDrain, FeedbackSnapshot, FeedbackSubmission, FixedBundleCompiler, FixedBundleFactory,
+    FixedBundleKernel, StateSupport,
+};
+use nxrt_ir::state::FixedBundleFeedback;
+use std::{any::Any, time::Duration};
+
+impl FixedBundleCompiler for AneExecutionProvider {
+    // Feedback admission excludes converted inputs and restored outputs.
+    // Both Host transfers copy the native field bytes.
+    fn supports_exact_transfer(&self) -> bool {
+        true
+    }
+
+    fn probe(&self, fixed: &FixedBundleFeedback, capacity: FeedbackCapacity) -> StateSupport {
+        use StateSupport::{Decline, Whole};
+        let graph = &fixed.projection.graph;
+        let links = &fixed.links;
+        if links.is_empty() || capacity.validate().is_err() {
+            return Decline("expected state links and valid bank and lane counts");
+        }
+        let Ok((inputs, _)) = ports(graph.inputs().len(), links.iter().map(|p| p.0), "input")
+        else {
+            return Decline("invalid projected feedback inputs");
+        };
+        let Ok((outputs, _)) = ports(graph.outputs().len(), links.iter().map(|p| p.1), "output")
+        else {
+            return Decline("invalid projected feedback outputs");
+        };
+        if state_layout(graph, links).is_err() {
+            return Decline("requires identical fixed nonempty state fields");
+        }
+        // Projections are already opset 29. Inspect live native bindings
+        // without a device compilation or IOSurface allocation.
+        let Ok((plan, dtype)) = self.partition_plan(graph, &Default::default(), false) else {
+            return Decline(
+                "unsupported ANE partition, check shapes, inline constants and FP16 compute permission",
+            );
+        };
+        let Ok(program) = plan.graph.program(&plan.outputs, &[surface_dtype(dtype)]) else {
+            return Decline("cannot lower the entire feedback partition to one ANE program");
+        };
+        let mut floor = Budget {
+            limit: capacity.max_buffer_bytes,
+            used: 0,
+        };
+        let mut bound = vec![false; links.len()];
+        for (feed, (_, shape, ty)) in program.feed_tensors().iter().zip(program.inputs()) {
+            let Some((index, fourier)) = plan.inputs.get(feed) else {
+                // Dry lowering may stand in a placeholder for an inline constant.
+                continue;
+            };
+            match inputs[*index] {
+                Port::State(slot) => {
+                    if fourier.is_some()
+                        || graph.value(graph.inputs()[*index]).dtype() != dtype
+                        || std::mem::replace(&mut bound[slot], true)
+                    {
+                        return Decline("feedback requires one unconverted native input per field");
+                    }
+                }
+                Port::Host(_) => {
+                    let Ok(spec) = TensorSpec::new("", shape, *ty) else {
+                        return Decline("invalid ANE input layout");
+                    };
+                    if floor.charge(&spec, capacity.lanes).is_err() {
+                        return Decline("minimum input staging exceeds the feedback buffer budget");
+                    }
+                }
+            }
+        }
+        if bound.contains(&false) {
+            return Decline("feedback requires a live input for every state field");
+        }
+        for (i, (&port, (_, shape, ty))) in outputs.iter().zip(program.outputs()).enumerate() {
+            if matches!(port, Port::State(_)) && restore_nan(graph, i) {
+                return Decline("feedback requires a result without host restoration");
+            }
+            let Ok(spec) = TensorSpec::new("", shape, *ty) else {
+                return Decline("invalid ANE output layout");
+            };
+            if floor.charge_output(&spec, port, capacity).is_err() {
+                return Decline("minimum IOSurface allocation exceeds the feedback buffer budget");
+            }
+        }
+        if super::super::probe().is_err() {
+            return Decline("Apple Neural Engine unavailable");
+        }
+        Whole
+    }
+
+    fn compile(
+        &self,
+        fixed: &FixedBundleFeedback,
+        capacity: FeedbackCapacity,
+    ) -> Result<Box<dyn FixedBundleKernel>> {
+        Ok(Box::new(self.compile_feedback(
+            &fixed.projection.graph,
+            &fixed.links,
+            capacity,
+        )?))
+    }
+}
+
+impl FeedbackSnapshot for AneFeedbackState {
+    fn read(&self, fields: &mut [TensorMut]) -> Result<()> {
+        self.read(fields)
+    }
+}
+
+fn local(base: &dyn FeedbackSnapshot) -> Result<&AneFeedbackState> {
+    (base as &dyn Any).downcast_ref().ok_or_else(|| {
+        error("foreign feedback representation, read it back and seed this ANE plan")
+    })
+}
+
+impl FixedBundleFactory for PreparedFeedback {
+    fn bind(self: Arc<Self>, capacity: FeedbackCapacity) -> Result<Box<dyn FixedBundleKernel>> {
+        Ok(Box::new(self.instantiate(capacity)?))
+    }
+}
+
+impl FixedBundleKernel for AneFeedback {
+    fn factory(&self) -> Option<Arc<dyn FixedBundleFactory>> {
+        Some(self.prepared.clone())
+    }
+    fn storage(&self) -> FeedbackStorage {
+        self.storage()
+    }
+    fn seed(&mut self, fields: &[TensorView]) -> Result<Box<dyn FeedbackSnapshot>> {
+        Ok(Box::new(self.seed(fields)?))
+    }
+    fn stage(
+        &mut self,
+        base: &dyn FeedbackSnapshot,
+        inputs: &[TensorView],
+        outputs: &mut [TensorMut],
+    ) -> Result<Box<dyn FeedbackSnapshot>> {
+        Ok(Box::new(self.stage(local(base)?, inputs, outputs)?))
+    }
+    fn submit(
+        &mut self,
+        base: &dyn FeedbackSnapshot,
+        inputs: &[TensorView],
+    ) -> Result<Box<dyn FeedbackSubmission>> {
+        Ok(Box::new(self.submit(local(base)?, inputs)?))
+    }
+}
+
+impl FeedbackDrain for PendingAneFeedback {
+    fn wait_timeout(&self, timeout: Duration) -> bool {
+        self.wait_timeout(timeout)
+    }
+    fn discard(self: Box<Self>) -> Result<()> {
+        (*self).discard()
+    }
+}
+
+impl FeedbackSubmission for PendingAneFeedback {
+    fn finish(self: Box<Self>, outputs: &mut [TensorMut]) -> Result<Box<dyn FeedbackSnapshot>> {
+        Ok(Box::new((*self).finish(outputs)?))
+    }
+    fn try_into_drain(
+        self: Box<Self>,
+    ) -> std::result::Result<Box<dyn FeedbackDrain + Send>, Box<dyn FeedbackSubmission>> {
+        Ok(self)
+    }
+}

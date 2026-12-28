@@ -64,13 +64,7 @@ impl StateMigration<'_> {
         match &self.target.0 {
             Input::Kv(owner, _) => owner.migrate(&self.source, allocator),
             Input::Bundle(binding, _) => {
-                let fields = self
-                    .source
-                    .dense()
-                    .expect("checked TensorBundle")
-                    .iter()
-                    .map(|field| allocator.copy_tensor(field))
-                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                let (_, fields) = self.source.copy_bundle_fields(Some(allocator))?;
                 binding.retain(fields, None)
             }
         }
@@ -84,6 +78,28 @@ impl InvocationSession {
 }
 
 impl SharedStateInput {
+    pub(in crate::state) fn fixed_bundle(owner: BundleOwner, spec: state::BundleSpec) -> Self {
+        Self(Input::Bundle(
+            BundleBinding {
+                owner,
+                spec: Arc::new(spec),
+            },
+            None,
+        ))
+    }
+
+    pub(in crate::state) fn fixed_fields<'a>(&self, value: &'a StateValue) -> Result<&'a [Tensor]> {
+        self.validate(value)?;
+        if let Input::Bundle(..) = &self.0
+            && let Some(fields) = value.dense()
+        {
+            return Ok(fields);
+        }
+        Err(rejected(
+            "fixed feedback requires a dense TensorBundle, materialize the fields first".into(),
+        ))
+    }
+
     pub(super) fn bind(
         port: &InvocationPort,
         owner: StateOwner,
@@ -163,9 +179,42 @@ impl SharedStateInput {
         }
     }
 
-    /// True when an empty initializer cannot supply the bundle fields.
-    pub fn requires_bundle_seed(&self) -> bool {
-        matches!(self.0, Input::Bundle(_, None))
+    /// All consumers agree on a zero-length append history.
+    pub fn supports_empty_bundle(&self) -> bool {
+        matches!(self.0, Input::Bundle(_, Some(_)))
+    }
+
+    /// Create a fresh immutable value only on explicit request. A fixed
+    /// shape proves the size, never that zeros are a meaningful seed.
+    pub fn zeroed_fields(&self, allocator: &crate::HostTensorAllocator) -> Result<StateValue> {
+        let Input::Bundle(binding, _) = &self.0 else {
+            return Err(rejected(
+                "zero initialization requires a TensorBundle, use empty or initial for KVCache"
+                    .into(),
+            ));
+        };
+        let shapes = binding
+            .spec
+            .fields
+            .iter()
+            .map(|f| {
+                nxrt_ir::as_static_shape(&f.shape).ok_or_else(|| {
+                    rejected(format!(
+                        "cannot zero symbolic field {:?}, supply initial_fields",
+                        f.name
+                    ))
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let fields = bundle::allocate_fields(
+            binding
+                .spec
+                .fields
+                .iter()
+                .zip(shapes)
+                .map(|(field, shape)| allocator.zeros(field.dtype, shape)),
+        )?;
+        binding.retain(fields, None)
     }
 
     pub fn initial_fields(&self, fields: Vec<(&str, Tensor)>) -> Result<StateValue> {

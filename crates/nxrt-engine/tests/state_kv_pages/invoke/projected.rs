@@ -9,6 +9,7 @@ use nxrt_mobius::functional::{WeightOrientation, linear};
 #[derive(Clone, Copy)]
 enum Readout {
     Contexts,
+    IndependentQuery,
     Logits,
     ImplicitRandom,
 }
@@ -23,6 +24,12 @@ fn graph(readout: Readout) -> anyhow::Result<Graph> {
     let l = g.symbol("length")?;
     let x = g.input("hidden", DataType::Float32, vec![1.into(), t, 3.into()])?;
     let mask = g.input("visible", DataType::Bool, vec![1.into(), 1.into(), t, l])?;
+    let reader = if matches!(readout, Readout::IndependentQuery) {
+        let u = g.symbol("queries")?;
+        Some(g.input("reader", DataType::Float32, vec![1.into(), u, 3.into()])?)
+    } else {
+        None
+    };
     let index = matches!(readout, Readout::Logits)
         .then(|| g.input("index", DataType::Int64, vec![]))
         .transpose()?;
@@ -38,21 +45,25 @@ fn graph(readout: Readout) -> anyhow::Result<Graph> {
     let wk = weight(&[3, 2], &[1., 0., 0., 1., 0., -1.])?;
     let wv = weight(&[2, 3], &[0., 1., 0., -1., 0., 2.])?;
     let bias = weight(&[2], &[0.5, -1.])?;
-    let mut project = |w, b, orientation, heads| {
-        let z = linear(&mut op, &x, w, b, orientation)?;
+    let mut project = |input, w, b, orientation, heads| {
+        let z = linear(&mut op, input, w, b, orientation)?;
         let split = op.reshape_to(&z, &[0, 0, heads, 2])?;
         op.transpose(&split, &[0, 2, 1, 3])
     };
-    let q = project(&wq, None, WeightOrientation::OutputInput, 2)?;
-    let k = project(&wk, None, WeightOrientation::InputOutput, 1)?;
-    let v = project(&wv, Some(&bias), WeightOrientation::OutputInput, 1)?;
+    let q = project(&x, &wq, None, WeightOrientation::OutputInput, 2)?;
+    let k = project(&x, &wk, None, WeightOrientation::InputOutput, 1)?;
+    let v = project(&x, &wv, Some(&bias), WeightOrientation::OutputInput, 1)?;
+    let extra = reader
+        .as_ref()
+        .map(|x| project(x, &wq, None, WeightOrientation::OutputInput, 2))
+        .transpose()?;
     let next = history.append(&mut op, &k, &v)?;
-    let global = next.attention(&mut op, &q, None)?;
+    let global = next.attention(&mut op, extra.as_ref().unwrap_or(&q), None)?;
     let visible = next.attention(&mut op, &q, Some(&mask))?;
     // Neither public ordering nor the presence of a second reader can
     // change which producer or history feeds a query.
     match readout {
-        Readout::Contexts => g.output("masked", &visible)?,
+        Readout::Contexts | Readout::IndependentQuery => g.output("masked", &visible)?,
         Readout::Logits => {
             // Combine two readers, a projected row and the residual input.
             // Tie the query, output and logits projections to one weight.
@@ -179,6 +190,51 @@ fn visible(t: usize, past: usize) -> anyhow::Result<Tensor> {
 }
 
 #[test]
+fn independently_projected_readers_share_one_append_and_no_exports() -> anyhow::Result<()> {
+    let (g, weights) = reload(Readout::IndependentQuery)?;
+    let counts = StoreCounts::chunks();
+    let owner = KvOwner::with_store(8.try_into()?, counts.observe(pool(8)?));
+    let mut s = InvocationSession::new(g, weights, cpu()?, &[("history", owner)])?;
+    let mut state = s.empty("history")?;
+    let mut total = 0;
+    for (index, (writes, reads)) in [(2, 1), (1, 3)].into_iter().enumerate() {
+        let x = Tensor::from_f32(&[1, writes, 3], &[1., 2., 3.].repeat(writes))?;
+        let q = Tensor::zeros(DataType::Float32, vec![1, reads, 3])?;
+        let mask = visible(writes, total)?;
+        let inputs = [("history", &state)];
+        if index == 0 {
+            // This mask would fit the global reader but not its actual consumer.
+            let wrong = Tensor::from_raw(DataType::Bool, vec![1, 1, 1, 2], &[1, 0])?;
+            assert!(
+                s.invoke(
+                    &[("hidden", &x), ("reader", &q), ("visible", &wrong)],
+                    &inputs
+                )
+                .is_err()
+            );
+            assert_eq!(counts.calls(), (1, 0, 0));
+        }
+        let result = s.invoke(
+            &[("hidden", &x), ("reader", &q), ("visible", &mask)],
+            &inputs,
+        )?;
+        assert!(!s.has_tensor_projection());
+        assert_eq!(counts.calls(), (1, 0, index + 1));
+        for (name, n) in [("global", reads), ("masked", writes)] {
+            let y = result.tensor(name)?;
+            assert_eq!(y.shape, [1, 2, n, 2]);
+            for (a, b) in y.to_vec_f32().into_iter().zip([2.5, 4.].repeat(n * 2)) {
+                assert!((a - b).abs() < 2e-5);
+            }
+        }
+        total += writes;
+        state = result.state("extended")?.clone();
+        assert_eq!(state.history()?.length, total);
+    }
+    Ok(())
+}
+
+#[test]
 fn projected_prefix_matches_a_shorter_run_and_resumes_in_a_second_session() -> anyhow::Result<()> {
     use nxrt_session::state::{SlotBinding, StateSlots};
     let (g, weights) = reload(Readout::Contexts)?;
@@ -209,7 +265,7 @@ fn projected_prefix_matches_a_shorter_run_and_resumes_in_a_second_session() -> a
         for accepted in 1..=4usize {
             let branch = root.fork();
             let oracle = root.fork();
-            let chunk = producer.stage_kv_chunk(
+            let chunk = producer.stage_append_chunk(
                 branch.reserve(&branch.version()?)?,
                 &[("hidden", &input(4)?), ("visible", &visible(4, 0)?)],
             )?;
@@ -239,8 +295,8 @@ fn projected_prefix_matches_a_shorter_run_and_resumes_in_a_second_session() -> a
             let actual = consumer.run(branch.reserve(cut.version())?, &feeds)?;
             let expected = producer.run(oracle.reserve(short.state.version())?, &feeds)?;
             assert_eq!(
-                actual.outputs["global"].as_bytes(),
-                expected.outputs["global"].as_bytes()
+                actual.outputs["global"].as_tensor().unwrap().as_bytes(),
+                expected.outputs["global"].as_tensor().unwrap().as_bytes()
             );
         }
     }

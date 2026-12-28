@@ -19,6 +19,7 @@ pub(in crate::state) enum ScoreTerm {
     Linear(ValueId),
     Positions(ValueId, PositionRule),
     SameChunk(std::num::NonZeroU64),
+    BidirectionalPrefix(u64),
 }
 
 impl ScoreRule {
@@ -178,69 +179,102 @@ fn unsqueezed(g: &Graph, id: ValueId, dtype: DataType, axes: &[i64]) -> Option<V
         .then_some(*x)
 }
 
-fn quotient(g: &Graph, id: ValueId) -> Option<(ValueId, i64)> {
-    let div = derived(g, id, "Div", DataType::Int64)?;
-    let [Some(indices), Some(size)] = div.inputs() else {
+fn binary(g: &Graph, id: ValueId, op: &str, dtype: DataType) -> Option<(ValueId, ValueId)> {
+    let node = derived(g, id, op, dtype)?;
+    let [Some(a), Some(b)] = node.inputs() else {
         return None;
     };
-    let WeightRef::Inline(t) = immutable(g, *size)? else {
-        return None;
-    };
-    let width = i64::from_le_bytes(t.data.as_slice().try_into().ok()?);
-    (div.attributes.is_empty() && t.dtype == DataType::Int64 && t.dims.is_empty() && width > 0)
-        .then_some((*indices, width))
+    node.attributes.is_empty().then_some((*a, *b))
 }
 
-/// Prove Equal(k / C, q / C) with k = 0..L and q = L-U..L.
-/// Both lengths must come from the actual operands of this reader.
-pub(in crate::state) fn same_chunk(
+fn constant(g: &Graph, id: ValueId) -> Option<i64> {
+    let WeightRef::Inline(t) = immutable(g, id)? else {
+        return None;
+    };
+    (t.dtype == DataType::Int64 && t.dims.is_empty()).then_some(())?;
+    Some(i64::from_le_bytes(t.data.as_slice().try_into().ok()?))
+}
+
+/// Both predicates must use k = 0..L and q = L-U..L from this reader.
+/// A numerically equal length or a different axis is insufficient.
+pub(in crate::state) fn index_predicate(
     g: &Graph,
     mask: ValueId,
     state: KvSource,
     query: ValueId,
 ) -> Option<ScoreRule> {
-    let (same, visible) = if let Some(and) = derived(g, mask, "And", DataType::Bool) {
-        let [Some(keep), Some(same)] = and.inputs() else {
-            return None;
-        };
-        if !and.attributes.is_empty() || g.value(*keep).tensor_dtype()? != DataType::Bool {
-            return None;
+    let term = |predicate| {
+        let test = unsqueezed(g, predicate, DataType::Bool, &[0, 1])?;
+        if let Some((a, b)) = binary(g, test, "Equal", DataType::Bool) {
+            let (x, size) = binary(g, a, "Div", DataType::Int64)?;
+            let (y, other) = binary(g, b, "Div", DataType::Int64)?;
+            let width = constant(g, size)?;
+            if width != constant(g, other)? {
+                return None;
+            }
+            trailing_indices(g, x, y, state, query)
+                .or_else(|| trailing_indices(g, y, x, state, query))?;
+            return Some(ScoreTerm::SameChunk(std::num::NonZeroU64::new(
+                width.try_into().ok()?,
+            )?));
         }
-        (*same, Some(*keep))
-    } else {
-        (mask, None)
+
+        // k < P or k <= q. Neither comparison is commutative, but Or is.
+        let (a, b) = binary(g, test, "Or", DataType::Bool)?;
+        [(a, b), (b, a)].into_iter().find_map(|(prefix, causal)| {
+            let (keys, length) = binary(g, prefix, "Less", DataType::Bool)?;
+            let (other, queries) = binary(g, causal, "LessOrEqual", DataType::Bool)?;
+            if keys != other {
+                return None;
+            }
+            trailing_indices(g, keys, queries, state, query)?;
+            Some(ScoreTerm::BidirectionalPrefix(
+                constant(g, length)?.try_into().ok()?,
+            ))
+        })
     };
-    let equal = unsqueezed(g, same, DataType::Bool, &[0, 1])?;
-    let compare = derived(g, equal, "Equal", DataType::Bool)?;
-    let [Some(k), Some(q)] = compare.inputs() else {
-        return None;
-    };
-    let (keys, size) = quotient(g, *k)?;
-    let (queries, other) = quotient(g, *q)?;
-    let (zero, total) = interval(g, keys)?;
-    let (start, end) = interval(g, unsqueezed(g, queries, DataType::Int64, &[1])?)?;
-    let sub = derived(g, start, "Sub", DataType::Int64)?;
-    let [Some(length), Some(count)] = sub.inputs() else {
-        return None;
-    };
-    if !compare.attributes.is_empty()
-        || size != other
-        || !fixed_prefix::scalar(g, zero, 0)
-        || total != end
-        || total != *length
-        || !sub.attributes.is_empty()
-        || extent_source(g, *count)? != query
-    {
-        return None;
+    if let Some((a, b)) = binary(g, mask, "And", DataType::Bool) {
+        return [(a, b), (b, a)].into_iter().find_map(|(keep, predicate)| {
+            (g.value(keep).tensor_dtype()? == DataType::Bool).then_some(())?;
+            Some(ScoreRule {
+                term: term(predicate)?,
+                visible: Some(keep),
+            })
+        });
     }
-    key_length(g, total, state)?;
     Some(ScoreRule {
-        term: ScoreTerm::SameChunk(std::num::NonZeroU64::new(size.try_into().ok()?)?),
-        visible,
+        term: term(mask)?,
+        visible: None,
     })
 }
 
-fn restricted(g: &Graph, mask: ValueId) -> Option<(ValueId, ValueId)> {
+fn trailing_indices(
+    g: &Graph,
+    keys: ValueId,
+    queries: ValueId,
+    state: KvSource,
+    query: ValueId,
+) -> Option<()> {
+    let (zero, total) = interval(g, keys)?;
+    let (start, end) = interval(g, unsqueezed(g, queries, DataType::Int64, &[1])?)?;
+    let (length, count) = binary(g, start, "Sub", DataType::Int64)?;
+    if !fixed_prefix::scalar(g, zero, 0)
+        || total != end
+        || total != length
+        || extent_source(g, count)? != query
+    {
+        return None;
+    }
+    key_length(g, total, state)
+}
+
+pub(in crate::state) fn is_zero(g: &Graph, id: ValueId) -> bool {
+    matches!(immutable(g, id), Some(WeightRef::Inline(value))
+        if value.dtype == DataType::Float32 && value.dims.is_empty()
+            && value.data.as_slice() == 0f32.to_le_bytes())
+}
+
+pub(in crate::state) fn restricted(g: &Graph, mask: ValueId) -> Option<(ValueId, ValueId)> {
     let select = node(g, mask, "Where")?;
     let [Some(keep), Some(bias), Some(hidden)] = select.inputs() else {
         return None;

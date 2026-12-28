@@ -5,12 +5,17 @@ use super::*;
 
 use std::collections::BTreeMap;
 
-#[must_use = "publish a nonempty KV prefix or drop to reject the entire chunk"]
-pub struct PendingKvChunk {
+#[must_use = "publish a nonempty row prefix or drop to reject the entire chunk"]
+pub struct PendingAppendChunk {
     pending: PendingInvocation,
     rows: NonZeroUsize,
     // Original logical lengths can differ even when the width is shared.
-    starts: BTreeMap<Arc<str>, usize>,
+    cuts: BTreeMap<Arc<str>, Cut>,
+}
+
+enum Cut {
+    Kv { start: usize },
+    Field { axis: usize, start: usize },
 }
 
 impl BoundInvocation {
@@ -18,115 +23,130 @@ impl BoundInvocation {
     /// direct appends to bound inputs from row-local producers, with the same
     /// positive row count. Other inputs may be read-only. Only the caller
     /// can assert that a row denotes the same decision across all slots.
-    pub fn stage_kv_chunk(
+    pub fn stage_append_chunk<'a>(
         &mut self,
         ticket: WriteTicket<StateSlots>,
-        tensors: &[(&str, &Tensor)],
-    ) -> Result<PendingKvChunk> {
+        tensors: impl Into<StateInputs<'a>>,
+    ) -> Result<PendingAppendChunk> {
         ticket.ensure_active()?;
-        let feeds = tensors.iter().copied().collect::<HashMap<_, _>>();
-        let mut starts = BTreeMap::new();
+        let tensors = tensors.into();
+        let feeds = tensors.iter().collect::<HashMap<_, _>>();
+        let mut cuts = BTreeMap::new();
         let mut width = None;
-        {
-            let plan = self.session.kv_plan().ok_or_else(|| {
-                rejected("interior row cuts require a KV append graph, use whole invocation recovery for bundles".into())
-            })?;
-            let appends = plan
-                .prefix_appends()
-                .filter_map(|(past, next, inputs)| {
-                    let (input, output) = (past.anchor(), next.anchor());
-                    self.selected.contains(&output).then_some((input, inputs))
-                })
-                .collect::<HashMap<_, _>>();
-            for b in &self.bindings {
-                if b.successor.is_none() {
-                    continue;
-                }
-                let (port, shared) = self.session.state_input(&b.input)?;
-                let (owner, _) = shared.kv().map_err(|_| rejected(format!(
-                    "slot {:?} replaces a full bundle, use whole invocation recovery instead of a KV row cut", b.slot
-                )))?;
-                let Some(operands) = appends.get(&port.id) else {
-                    return Err(rejected(format!(
-                        "slot {:?} needs one direct append with proven row-local inputs for interior cuts, use whole invocations or validated replay",
+        let appends = self
+            .session
+            .kv_plan()
+            .into_iter()
+            .flat_map(KvPlan::prefix_appends)
+            .filter_map(|(past, next, inputs)| {
+                self.selected
+                    .contains(&next.anchor())
+                    .then_some(((past.anchor(), next.anchor()), inputs))
+            })
+            .collect::<HashMap<_, _>>();
+        for b in &self.bindings {
+            let Some(index) = b.successor else { continue };
+            let output = &self.session.outputs[index];
+            let (port, shared) = self.session.state_input(&b.input)?;
+            let (slot, base) = ticket
+                .base()
+                .get()
+                .0
+                .get_key_value(b.slot.as_str())
+                .ok_or_else(|| {
+                    rejected(format!(
+                        "missing slot {:?}, initialize it before staging a chunk",
                         b.slot
+                    ))
+                })?;
+            let mut require_width = |name: &str, axis: usize| -> Result<()> {
+                let rows = feeds
+                    .get(name)
+                    .and_then(|x| x.shape().get(axis))
+                    .copied()
+                    .and_then(NonZeroUsize::new)
+                    .ok_or_else(|| {
+                        rejected(format!(
+                            "slot {slot:?} requires a nonempty row dimension on input {name:?}"
+                        ))
+                    })?;
+                let expected = *width.get_or_insert(rows);
+                if rows != expected {
+                    return Err(rejected(format!(
+                        "slot {slot:?} appends {rows} rows from {name:?}, supply {expected} rows for every synchronized write"
+                    )));
+                }
+                Ok(())
+            };
+            let cut = if let Some((axis, name)) = &output.append {
+                require_width(name, *axis)?;
+                Cut::Field {
+                    axis: *axis,
+                    start: base.field_rows(*axis)?,
+                }
+            } else {
+                let (owner, _) = shared.kv().map_err(|_| rejected(format!(
+                    "slot {slot:?} replaces a full bundle, use whole invocation recovery instead of a row cut"
+                )))?;
+                let Some(operands) = appends.get(&(port.id, output.id)) else {
+                    return Err(rejected(format!(
+                        "slot {slot:?} needs one direct append with proven row-local inputs for interior cuts, use whole invocations or validated replay"
                     )));
                 };
                 for operand in operands {
-                    let name = operand.name;
-                    let rows = feeds
-                        .get(name)
-                        .and_then(|x| x.shape.get(operand.axis))
-                        .copied()
-                        .and_then(NonZeroUsize::new)
-                        .ok_or_else(|| {
-                            rejected(format!(
-                                "slot {:?} requires a nonempty row dimension on input {name:?}",
-                                b.slot
-                            ))
-                        })?;
-                    let expected = *width.get_or_insert(rows);
-                    if rows != expected {
-                        return Err(rejected(format!(
-                            "slot {:?} appends {rows} rows from {name:?}, supply {expected} rows for every synchronized write",
-                            b.slot
-                        )));
-                    }
+                    require_width(operand.name, operand.axis)?;
                 }
                 if width.is_some_and(|n| n.get() > 1) && !owner.supports_chunk_prefixes() {
                     return Err(rejected(format!(
-                        "slot {:?} cannot guarantee exact imported prefixes, retain whole invocations or choose an exact store",
-                        b.slot
+                        "slot {slot:?} cannot guarantee exact imported prefixes, retain whole invocations or choose an exact store"
                     )));
                 }
-                let (slot, base) = ticket
-                    .base()
-                    .get()
-                    .0
-                    .get_key_value(b.slot.as_str())
-                    .ok_or_else(|| {
-                        rejected(format!(
-                            "missing slot {:?}, initialize it before staging a chunk",
-                            b.slot
-                        ))
-                    })?;
-                starts.insert(slot.clone(), base.history()?.length);
-            }
+                Cut::Kv {
+                    start: base.history()?.length,
+                }
+            };
+            cuts.insert(slot.clone(), cut);
         }
-        let rows = width.ok_or_else(|| rejected("no KV writer, use a pinned read".into()))?;
+        let rows = width.ok_or_else(|| rejected("no append writer, use a pinned read".into()))?;
         let pending = self.stage(ticket, tensors)?;
-        for (slot, &start) in &starts {
+        for (slot, cut) in &cuts {
             let value = pending.point.state.get(slot)?;
-            if rows.get() > 1 && !value.has_exact_prefixes() {
-                return Err(rejected(format!(
-                    "slot {slot:?} cannot provide the promised exact prefix, retain whole invocations"
-                )));
-            }
-            if value.history()?.length.checked_sub(start) != Some(rows.get()) {
+            let added = match *cut {
+                Cut::Kv { start } => {
+                    if rows.get() > 1 && !value.has_exact_prefixes() {
+                        return Err(rejected(format!(
+                            "slot {slot:?} cannot provide the promised exact prefix, retain whole invocations"
+                        )));
+                    }
+                    value.history()?.length.checked_sub(start)
+                }
+                Cut::Field { axis, start } => value.field_rows(axis)?.checked_sub(start),
+            };
+            if added != Some(rows.get()) {
                 return Err(rejected(format!(
                     "slot {slot:?} did not append the verified {rows} rows, discard this candidate"
                 )));
             }
         }
-        Ok(PendingKvChunk {
+        Ok(PendingAppendChunk {
             pending,
             rows,
-            starts,
+            cuts,
         })
     }
 }
 
-impl PendingKvChunk {
+impl PendingAppendChunk {
     pub fn rows(&self) -> NonZeroUsize {
         self.rows
     }
 
-    pub fn cancellation(&self) -> crate::state::WriteCancellation<StateSlots> {
+    pub fn cancellation(&self) -> crate::state::WriteCancellation {
         self.pending.ticket.cancellation()
     }
 
     /// Whole-chunk decision inputs only. Even an early query can see rejected rows.
-    pub fn inspect(&self) -> Result<&HashMap<String, Tensor>> {
+    pub fn inspect(&self) -> Result<&HashMap<String, SessionOutput>> {
         self.pending.inspect()
     }
 
@@ -144,12 +164,26 @@ impl PendingKvChunk {
         let Candidate { mut state, outputs } = point;
         drop(outputs);
         if accepted < self.rows {
-            for (slot, start) in self.starts {
+            for (slot, cut) in self.cuts {
                 ticket.ensure_active()?;
                 let current = state.0.get_mut(&slot).expect("verified selected slot");
                 // Staging checked start + full width against the actual length.
-                let rows = start + accepted.get();
-                *current = current.recover_prefix(&slot, NonZeroUsize::MIN, rows)?;
+                *current = match cut {
+                    Cut::Kv { start } => {
+                        current.recover_prefix(&slot, NonZeroUsize::MIN, start + accepted.get())?
+                    }
+                    Cut::Field { axis, start } => {
+                        let prior = ticket.base().get().get(&slot)?;
+                        current
+                            .accept_field_rows(prior, axis, start, accepted)
+                            .map_err(|source| crate::SessionError::SlotRecoveryFailed {
+                                slot: slot.to_string(),
+                                step: 1,
+                                rows: start + accepted.get(),
+                                source: Box::new(source),
+                            })?
+                    }
+                };
             }
         }
         Ok(ticket.publish_pinned(state)?)

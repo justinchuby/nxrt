@@ -762,6 +762,25 @@ impl LogMelExtractor {
         self.extract_log_resampled(&resampled)
     }
 
+    /// Extract normalized log-mel features with a fixed reference in log-energy units.
+    /// Clamp below `reference - 8`, then apply `(log_energy + 4) / 4`.
+    /// Unlike [`Self::extract`], this does not derive the reference from this clip.
+    pub fn extract_with_log_reference(
+        &self,
+        samples: &[f32],
+        input_sample_rate: u32,
+        reference: f32,
+    ) -> Result<LogMelFeatures, AudioPreprocessError> {
+        if !reference.is_finite() {
+            return Err(AudioPreprocessError::InvalidConfig(format!(
+                "log-mel normalization reference {reference} is nonfinite; supply a finite reference in log-energy units"
+            )));
+        }
+        let mut features = self.extract_log(samples, input_sample_rate)?;
+        normalize_log_mel_from_reference(&mut features.data, reference);
+        Ok(features)
+    }
+
     /// Pads with silence or truncates to 30 seconds at the configured rate.
     /// The standard 16 kHz / 160-hop recipe produces 3000 frames.
     pub fn extract_padded(
@@ -899,10 +918,14 @@ impl LogMelExtractor {
 
 fn normalize_log_mel(features: &mut [f32]) {
     if let Some(maximum) = features.iter().copied().reduce(f32::max) {
-        let floor = maximum - 8.0;
-        for value in features {
-            *value = (value.max(floor) + 4.0) / 4.0;
-        }
+        normalize_log_mel_from_reference(features, maximum);
+    }
+}
+
+fn normalize_log_mel_from_reference(features: &mut [f32], reference: f32) {
+    let floor = reference - 8.0;
+    for value in features {
+        *value = (value.max(floor) + 4.0) / 4.0;
     }
 }
 
@@ -1442,6 +1465,22 @@ pub fn quantize_pcm16(sample: f32) -> i16 {
     (sample.clamp(-1.0, 1.0) * f32::from(i16::MAX)).round() as i16
 }
 
+/// Apply a normalized, floor-quantized PCM16 encode/decode round trip in place.
+/// Reproduces libsndfile's default WAV conversion without creating a container.
+/// Nonfinite samples are rejected before modifying the waveform.
+pub fn roundtrip_pcm16_floor(samples: &mut [f32]) -> Result<(), AudioPreprocessError> {
+    if let Some(index) = samples.iter().position(|sample| !sample.is_finite()) {
+        return Err(AudioPreprocessError::InvalidConfig(format!(
+            "PCM16 round trip cannot encode nonfinite sample {index}; supply finite waveform samples"
+        )));
+    }
+    for sample in samples {
+        let code = (sample.clamp(-1., 1.) * 32768.).floor() as i16;
+        *sample = f32::from(code) / 32768.;
+    }
+    Ok(())
+}
+
 /// Encode integer PCM16 WAV output; finite amplitudes outside [-1,1] are clipped.
 pub fn encode_wav_pcm16(
     samples: &[f32],
@@ -1684,6 +1723,109 @@ fn mel_to_hz(mel: f64) -> f64 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn pcm16_floor_roundtrip_matches_default_wav_conversion() {
+        use super::roundtrip_pcm16_floor;
+
+        let mut waveform = [
+            -2.,
+            -1.,
+            -0.99999,
+            -0.5,
+            -2.9 / 32768.,
+            -1.5 / 32768.,
+            -0.6 / 32768.,
+            -0.1 / 32768.,
+            0.,
+            0.1 / 32768.,
+            0.6 / 32768.,
+            1.5 / 32768.,
+            2.9 / 32768.,
+            0.5,
+            0.99999,
+            1.,
+            2.,
+        ];
+        // Float32 WAV written and read by libsndfile 1.2.2's default PCM_16 path.
+        let codes: [i16; 17] = [
+            -32768, -32768, -32768, -16384, -3, -2, -1, -1, 0, 0, 0, 1, 2, 16384, 32767, 32767,
+            32767,
+        ];
+        roundtrip_pcm16_floor(&mut waveform).unwrap();
+        assert_eq!(waveform, codes.map(|code| f32::from(code) / 32768.));
+
+        let mut invalid = [0.1, f32::INFINITY];
+        let error = roundtrip_pcm16_floor(&mut invalid).unwrap_err();
+        assert!(error.to_string().contains("nonfinite sample 1"));
+        assert_eq!(invalid, [0.1, f32::INFINITY]);
+    }
+
+    #[test]
+    fn fixed_log_mel_reference_matches_voxtral_realtime_centered_waveform() {
+        use super::LogMelExtractor;
+
+        let extractor = LogMelExtractor::new(128, 16_000).unwrap();
+        let samples = (0..960)
+            .map(|i| ((i * 31 % 101) - 50) as f32 / 100.)
+            .collect::<Vec<_>>();
+        let features = extractor
+            .extract_with_log_reference(&samples, 16_000, 1.5)
+            .unwrap();
+        assert_eq!(features.shape(), [1, 128, 6]);
+        for (band, expected) in [
+            (
+                0,
+                [0.5310572, -0.12939405, -0.625, -0.625, -0.625, -0.08234453],
+            ),
+            (
+                10,
+                [
+                    0.21749753, 0.21218026, 0.20405561, 0.20458788, 0.20447838, 0.21512985,
+                ],
+            ),
+            (
+                35,
+                [
+                    0.1218887, 0.46650404, 0.43924165, 0.45343053, 0.4510982, 0.4970315,
+                ],
+            ),
+            (
+                95,
+                [
+                    0.89322174, 0.95461094, 0.95471406, 0.9547737, 0.9547602, 0.95481426,
+                ],
+            ),
+            (
+                127,
+                [
+                    0.649896, 0.5290089, 0.52691567, 0.52704954, 0.5270208, 0.52756107,
+                ],
+            ),
+        ] {
+            for (frame, (&actual, expected)) in features.data[band * 6..(band + 1) * 6]
+                .iter()
+                .zip(expected)
+                .enumerate()
+            {
+                assert!(
+                    (actual - expected).abs() <= 5e-5,
+                    "band {band} frame {frame}: {actual} vs {expected}"
+                );
+            }
+        }
+        let silence = extractor
+            .extract_with_log_reference(&[0.; 960], 16_000, 1.5)
+            .unwrap();
+        assert_eq!(silence.data, vec![-0.625; 128 * 6]);
+        let dynamic = extractor.extract(&[0.; 960], 16_000).unwrap();
+        assert_eq!(dynamic.data, vec![-1.5; 128 * 6]);
+        assert!(
+            extractor
+                .extract_with_log_reference(&samples, 16_000, f32::NAN)
+                .is_err()
+        );
+    }
+
     use super::*;
 
     #[test]

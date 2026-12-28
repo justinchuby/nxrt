@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 pub enum SlotRecovery {
     /// The exact immutable version is still pinned.
     Retained,
-    /// Fork this logical prefix from a pinned descendant.
+    /// Fork the indicated length along the append axis from a pinned descendant.
     ExactPrefix { rows: usize },
 }
 
@@ -19,6 +19,7 @@ struct Change {
 }
 
 enum Before {
+    Base,
     Pin(StateValue),
     Prefix(usize),
 }
@@ -26,6 +27,7 @@ enum Before {
 /// Resolve only within a continuous chain of proven appends. An imported
 /// tensor or a store decline ends the chain, even if lengths still increase.
 fn resolve<'a>(
+    base: &'a StateValue,
     tip: &'a StateValue,
     changes: &'a [Change],
     step: NonZeroUsize,
@@ -35,11 +37,13 @@ fn resolve<'a>(
         return (SlotRecovery::Retained, tip);
     };
     match &change.before {
+        Before::Base => (SlotRecovery::Retained, base),
         Before::Pin(value) => (SlotRecovery::Retained, value),
         Before::Prefix(rows) => {
             let anchor = changes[i + 1..]
                 .iter()
                 .find_map(|later| match &later.before {
+                    Before::Base => Some(base),
                     Before::Pin(value) => Some(value),
                     Before::Prefix(_) => None,
                 })
@@ -50,7 +54,7 @@ fn resolve<'a>(
 }
 
 /// Exact post-invocation outcomes under one reservation. Only displaced
-/// slots need records. The output tensors remain private until publication.
+/// slots need records. The outputs remain private until publication.
 #[must_use = "publish one retained boundary or drop to abort"]
 pub struct SlotTrajectory {
     ticket: WriteTicket<StateSlots>,
@@ -58,7 +62,7 @@ pub struct SlotTrajectory {
     tip: StateSlots,
     // Resolve participants in stable slot order, independent of graph traversal.
     changes: BTreeMap<Arc<str>, Vec<Change>>,
-    outputs: Vec<HashMap<String, Tensor>>,
+    outputs: Vec<HashMap<String, SessionOutput>>,
     pins: usize,
     max_pins: usize,
 }
@@ -80,7 +84,7 @@ impl SlotTrajectory {
         }
     }
 
-    pub fn cancellation(&self) -> crate::state::WriteCancellation<StateSlots> {
+    pub fn cancellation(&self) -> crate::state::WriteCancellation {
         self.ticket.cancellation()
     }
 
@@ -90,7 +94,7 @@ impl SlotTrajectory {
 
     /// Limit additional immutable slot versions retained after a step.
     /// Excludes the base, latest bundle, outputs and private execution workspace.
-    /// Zero requires exact prefix recovery for every subsequent overwrite.
+    /// Zero permits overwriting only the base or a recoverable prefix.
     pub fn limit_snapshots(mut self, limit: usize) -> Result<Self> {
         self.ticket.ensure_active()?;
         if self.pins > limit {
@@ -119,27 +123,25 @@ impl SlotTrajectory {
     }
 
     /// Provisional outputs for the decision maker only.
-    pub fn inspect(&self, step: NonZeroUsize) -> Result<&HashMap<String, Tensor>> {
+    pub fn inspect(&self, step: NonZeroUsize) -> Result<&HashMap<String, SessionOutput>> {
         Ok(&self.outputs[self.index(step)?])
     }
 
     pub fn recovery(&self, step: NonZeroUsize, slot: &str) -> Result<SlotRecovery> {
         self.index(step)?;
         let tip = self.tip.get(slot)?;
-        Ok(self
-            .changes
-            .get(slot)
-            .map_or(SlotRecovery::Retained, |changes| {
-                resolve(tip, changes, step).0
-            }))
+        let Some(changes) = self.changes.get(slot) else {
+            return Ok(SlotRecovery::Retained);
+        };
+        Ok(resolve(self.ticket.base().get().get(slot)?, tip, changes, step).0)
     }
 
     /// A failed dispatch or budget check consumes the entire attempt. The
     /// previous bundle stays pinned until the replacement has been validated.
-    pub fn advance(
+    pub fn advance<'a>(
         mut self,
         next: &mut BoundInvocation,
-        tensors: &[(&str, &Tensor)],
+        tensors: impl Into<StateInputs<'a>>,
     ) -> Result<Self> {
         let through = self.steps();
         if through >= self.limit {
@@ -151,18 +153,27 @@ impl SlotTrajectory {
         self.outputs
             .try_reserve(1)
             .map_err(|e| rejected(format!("cannot retain another invocation boundary: {e}")))?;
-        let mut result = next.evaluate_writer(&self.ticket, &self.tip, tensors)?;
+        let mut result = next.evaluate_writer(&self.ticket, &self.tip, tensors.into())?;
         for binding in &next.bindings {
-            let Some(name) = &binding.successor else {
+            let Some(index) = binding.successor else {
                 continue;
             };
+            let name = &next.session.outputs[index].name;
             let (slot, previous) = self
                 .tip
                 .0
                 .get_key_value(binding.slot.as_str())
                 .expect("validated slot binding");
-            let before = if result.states[name].exact_append().is_some() {
-                Before::Prefix(previous.history()?.length)
+            let successor = &result.states[name];
+            if successor.snapshot_key() == previous.snapshot_key() {
+                continue;
+            }
+            let before = if previous.snapshot_key()
+                == self.ticket.base().get().get(slot)?.snapshot_key()
+            {
+                Before::Base
+            } else if let Some(rows) = successor.recoverable_parent_rows(previous)? {
+                Before::Prefix(rows)
             } else {
                 if self.pins >= self.max_pins {
                     return Err(rejected(format!(
@@ -180,7 +191,7 @@ impl SlotTrajectory {
             changes.push(Change { through, before });
         }
         next.replace(&mut self.tip, &mut result);
-        self.outputs.push(result.tensors);
+        self.outputs.push(result.outputs);
         Ok(self)
     }
 
@@ -192,7 +203,8 @@ impl SlotTrajectory {
             for (slot, changes) in &self.changes {
                 self.ticket.ensure_active()?;
                 let tip = self.tip.0.get_mut(slot).expect("recorded slot");
-                let (method, source) = resolve(tip, changes, step);
+                let base = self.ticket.base().get().get(slot)?;
+                let (method, source) = resolve(base, tip, changes, step);
                 *tip = match method {
                     SlotRecovery::Retained => source.clone(),
                     SlotRecovery::ExactPrefix { rows } => {

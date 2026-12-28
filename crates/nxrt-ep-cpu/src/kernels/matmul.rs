@@ -3411,8 +3411,6 @@ fn try_matmul_half_into(
         operation::DenseSelection::NotHalf => return Ok(false),
         operation::DenseSelection::Half(format) => format,
     };
-    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
-    let _ = format;
     if geom.result_len == 0 || geom.k == 0 {
         validate_f32_widen_input("half MatMul empty A", a)?;
         validate_f32_widen_input("half MatMul empty B", b)?;
@@ -3429,36 +3427,124 @@ fn try_matmul_half_into(
         return Ok(false);
     };
 
-    let out = out.initialized();
-    {
-        // BNNS fp16→f32 path for M≥2 on macOS: reaches AMX, ~15–25× faster than
-        // the portable NEON blocked GEMM at prefill shapes. Only for f16 (not bf16).
-        // Called from the dispatch level, NOT from inside a Rayon parallel region.
-        //
-        // The M≥2 threshold is categorical (GEMV at M=1 vs GEMM at M≥2), not a
-        // tuned crossover: there is no integer between 1 and 2, so this carries no
-        // machine-specific assumption and should not be "tuned" to a higher value.
-        // At M=1 the bandwidth-optimal NEON GEMV path (above) dominates; at M=2+
-        // the arithmetic intensity is high enough for AMX to outperform even at
-        // small M despite the ~50 µs GCD dispatch overhead per call.
-        #[cfg(any(target_os = "macos", target_os = "ios"))]
-        if format == HalfFormat::F16 && geom.m >= 2 && accelerate_gemm::bnns_matmul_available() {
-            #[cfg(test)]
-            BNNS_F16_TEST_HITS.set(BNNS_F16_TEST_HITS.get() + 1);
-            let t0 = std::time::Instant::now();
-            bnns_half_dense_into(a_bits, b_bits, geom, out, tile)?;
-            let elapsed = t0.elapsed();
-            BNNS_PREFILL_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            BNNS_PREFILL_NANOS.fetch_add(
-                elapsed.as_nanos() as u64,
-                std::sync::atomic::Ordering::Relaxed,
-            );
-            return Ok(true);
-        }
-
-        half_dense_into(a_bits, b_bits, geom, out, tile)?;
-    }
+    run_half_product(format, a_bits, b_bits, geom, out.initialized(), tile)?;
     Ok(true)
+}
+
+fn run_half_product(
+    format: HalfFormat,
+    a_bits: &[u16],
+    b_bits: &[u16],
+    geom: &MatMulGeometry,
+    out: &mut [f32],
+    tile: &mut half_workspace::BoundTile<'_, '_>,
+) -> Result<()> {
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    let _ = format;
+    // BNNS fp16→f32 path for M≥2 on macOS: reaches AMX, ~15–25× faster than
+    // the portable NEON blocked GEMM at prefill shapes. Only for f16 (not bf16).
+    // Called from the dispatch level, NOT from inside a Rayon parallel region.
+    //
+    // The M≥2 threshold is categorical (GEMV at M=1 vs GEMM at M≥2), not a
+    // tuned crossover: there is no integer between 1 and 2, so this carries no
+    // machine-specific assumption and should not be "tuned" to a higher value.
+    // At M=1 the bandwidth-optimal NEON GEMV path (above) dominates; at M=2+
+    // the arithmetic intensity is high enough for AMX to outperform even at
+    // small M despite the ~50 µs GCD dispatch overhead per call.
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    if format == HalfFormat::F16 && geom.m >= 2 && accelerate_gemm::bnns_matmul_available() {
+        #[cfg(test)]
+        BNNS_F16_TEST_HITS.set(BNNS_F16_TEST_HITS.get() + 1);
+        let t0 = std::time::Instant::now();
+        bnns_half_dense_into(a_bits, b_bits, geom, out, tile)?;
+        let elapsed = t0.elapsed();
+        BNNS_PREFILL_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        BNNS_PREFILL_NANOS.fetch_add(
+            elapsed.as_nanos() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        return Ok(());
+    }
+
+    half_dense_into(a_bits, b_bits, geom, out, tile)
+}
+
+/// Prepared operands shared by successive matrix tiles. Gather or widen
+/// strided inputs once and preserve native contiguous half dispatch.
+pub(super) enum MatrixTiles<'a> {
+    Empty,
+    Float(Cow<'a, [f32]>, Cow<'a, [f32]>),
+    Half(HalfFormat, &'a [u16], &'a [u16]),
+}
+
+impl<'a> MatrixTiles<'a> {
+    pub(super) fn new(a: &'a TensorView, b: &'a TensorView, tile: &MatMulGeometry) -> Result<Self> {
+        if tile.k == 0 {
+            validate_f32_widen_input("MatMul empty A", a)?;
+            validate_f32_widen_input("MatMul empty B", b)?;
+            return Ok(Self::Empty);
+        }
+        Ok(match operation::select_dense(a, b, tile) {
+            operation::DenseSelection::NotHalf => Self::Float(
+                to_dense_f32_widen("MatMul tiled A", a)?,
+                to_dense_f32_widen("MatMul tiled B", b)?,
+            ),
+            operation::DenseSelection::Half(format) => {
+                let invalid = || {
+                    EpError::KernelFailed(
+                        "MatMul half tiles need contiguous aligned input matrices, rebind both operands".into()
+                    )
+                };
+                Self::Half(
+                    format,
+                    half_source::contiguous("MatMul tiled A", a)?.ok_or_else(invalid)?,
+                    half_source::contiguous("MatMul tiled B", b)?.ok_or_else(invalid)?,
+                )
+            }
+        })
+    }
+
+    pub(super) fn run(
+        &self,
+        geom: &MatMulGeometry,
+        left: usize,
+        right: usize,
+        out: &mut [f32],
+        execution: &mut operation::BoundOperation<'_, '_>,
+    ) -> Result<()> {
+        if !geom.batch_shape.is_empty() || out.len() != geom.c_mat {
+            return Err(EpError::KernelFailed(format!(
+                "MatMul tile expected one matrix with {} output elements, received batch {:?} and {} elements, bind one complete tile",
+                geom.c_mat,
+                geom.batch_shape,
+                out.len()
+            )));
+        }
+        match self {
+            Self::Empty => {
+                out.fill(0.);
+                Ok(())
+            }
+            Self::Float(a, b) => execution.run_f32(
+                &a[left..left + geom.a_mat],
+                &b[right..right + geom.b_mat],
+                out,
+            ),
+            Self::Half(format, a, b) => {
+                let tile = execution.half_tile().ok_or_else(|| EpError::KernelFailed(
+                    "MatMul half tile requires its planned half workspace, prepare the matching matrix operation".into()
+                ))?;
+                run_half_product(
+                    *format,
+                    &a[left..left + geom.a_mat],
+                    &b[right..right + geom.b_mat],
+                    geom,
+                    out,
+                    tile,
+                )
+            }
+        }
+    }
 }
 
 /// Drive the half GEMM over a single, batched, or broadcast operand pair into
@@ -4115,7 +4201,10 @@ fn checked_matmul_numel(shape: &[usize], operand: &str) -> Result<usize> {
     shape.iter().try_fold(1usize,|elements,&extent|elements.checked_mul(extent)).ok_or_else(|| EpError::KernelFailed(format!("MatMul {operand} shape {shape:?} element count overflowed usize; reduce the dimensions")))
 }
 
-fn matmul_geometry_from_shapes(a_raw: &[usize], b_raw: &[usize]) -> Result<MatMulGeometry> {
+pub(super) fn matmul_geometry_from_shapes(
+    a_raw: &[usize],
+    b_raw: &[usize],
+) -> Result<MatMulGeometry> {
     // Promote 1-D operands per numpy matmul: a [K] -> [1,K] (drop row after),
     // b [K] -> [K,1] (drop col after).
     let a_1d = a_raw.len() == 1;
@@ -11298,6 +11387,9 @@ mod weight_cache_accounting {
             nxrt_ir::storage_attention::OP => NoWeightCache(
                 "retains only attention metadata; uses execution-local tiles and explicit KV inputs/outputs",
             ),
+            nxrt_ir::storage_attention::WITH_LOG_NORMALIZER => {
+                NoWeightCache("reduces execution-local score rows and retains no weights")
+            }
             "CompactGroupQueryAttention" => NoWeightCache(
                 "retains only parsed attention attributes; SDPA and candidate KV buffers are execution-local",
             ),

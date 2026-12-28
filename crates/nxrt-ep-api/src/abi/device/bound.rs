@@ -1,7 +1,7 @@
 use super::*;
 mod feedback;
 mod queue;
-pub use feedback::FixedDeviceFeedback;
+pub use feedback::{FixedDeviceFeedback, FixedFeedbackRun};
 use queue::QueueEdge;
 
 /// Caller-owned stream and allocator from one exact compiled Device runtime.
@@ -218,6 +218,30 @@ pub struct FixedDeviceSequence {
     stream: PluginDeviceStream,
     calls: Option<Vec<BoundCall>>,
     completed: bool,
+}
+
+// Only the sequence may lend this address for writing. The mutable borrow
+// prevents a replay or a new reader until the refill completes or is dropped.
+struct RefillTarget<'a> {
+    sequence: &'a mut FixedDeviceSequence,
+    index: usize,
+    destination: HostOrtValue,
+    alignment: usize,
+}
+
+/// A completed readback for one exclusive, fixed-address feed. Neither
+/// runtime has a stream transaction outstanding on behalf of this refill.
+#[must_use = "finish the refill or drop it to keep the old input"]
+pub struct StagedDeviceRefill<'a> {
+    target: RefillTarget<'a>,
+    staging: HostStaging,
+}
+
+impl StagedDeviceRefill<'_> {
+    /// Upload synchronously without rebinding the input or recapturing.
+    pub fn finish(self) -> Result<()> {
+        self.target.upload(|_, _| Ok(self.staging))
+    }
 }
 
 // The executable must outlive all submitted work, even on a failed fence.
@@ -515,13 +539,19 @@ impl PluginDeviceStream {
         }))
     }
 
-    pub(super) fn transfers_for(&self, shared: &PluginKernelShared) -> Result<&SyncTransfers> {
+    pub(super) fn upload_resources(
+        &self,
+        shared: &PluginKernelShared,
+    ) -> Result<UploadResources<'_>> {
         if !Arc::ptr_eq(&self.stream.runtime, &shared.runtime) {
             return Err(kernel_error(
                 "cannot upload through a stream from a different Device runtime; open the stream on this invocation",
             ));
         }
-        Ok(&self.transfers)
+        Ok(UploadResources {
+            transfers: &self.transfers,
+            allocator: Some(&self.allocator),
+        })
     }
 
     pub(in crate::abi) fn certifies_ordered_call(&self, shared: &PluginKernelShared) -> bool {
@@ -789,6 +819,39 @@ impl PluginDeviceStream {
         Arc::ptr_eq(&self.stream.runtime, &other.stream.runtime)
     }
 
+    fn source_buffer<'t>(&self, tensor: &'t PluginDeviceTensor) -> Result<&'t Rc<DeviceBuffer>> {
+        let HostOrtValueStorage::Resident(buffer) = &tensor.0.storage else {
+            unreachable!("completed tensor has a resident owner");
+        };
+        let origin = &self.stream.runtime;
+        if !Arc::ptr_eq(&buffer.allocator.runtime, origin)
+            || buffer.info != origin.device.as_ref().expect("Device stream").info
+        {
+            return Err(kernel_error(
+                "resident handoff needs the tensor's exact source runtime. Pass its issuing stream",
+            ));
+        }
+        Ok(buffer)
+    }
+
+    pub(in crate::abi) fn check_input_source(
+        &self,
+        tensor: &PluginDeviceTensor,
+        contract: &Partition,
+        slot: usize,
+    ) -> Result<()> {
+        let spec = upload_spec(contract, slot)?;
+        let buffer = self.source_buffer(tensor)?;
+        if !matches_port(spec, &tensor.0, buffer)? {
+            let actual = bound_tensor_spec(&tensor.0, buffer.len)?;
+            return Err(kernel_error(format!(
+                "Device input {slot} requires {:?} {:?}, got {:?} {:?}. Supply a matching tensor or convert explicitly",
+                spec.dtype, spec.shape, actual.dtype, actual.shape
+            )));
+        }
+        Ok(())
+    }
+
     /// Retain a read-only allocation within a runtime, or explicitly bridge
     /// one completed tensor through a bounded Host allocation. Both copies
     /// are synchronous. Set the budget to zero to require direct sharing.
@@ -798,19 +861,9 @@ impl PluginDeviceStream {
         tensor: &PluginDeviceTensor,
         host_staging_limit: usize,
     ) -> Result<PluginDeviceTensor> {
-        let HostOrtValueStorage::Resident(buffer) = &tensor.0.storage else {
-            unreachable!("completed tensor has a resident owner");
-        };
+        let buffer = source.source_buffer(tensor)?;
         let runtime = &self.stream.runtime;
         let boundary = runtime.device.as_ref().expect("Device stream");
-        let origin = &source.stream.runtime;
-        if !Arc::ptr_eq(&buffer.allocator.runtime, origin)
-            || buffer.info != origin.device.as_ref().expect("Device stream").info
-        {
-            return Err(kernel_error(
-                "resident handoff needs the tensor's exact source runtime. Pass its issuing stream",
-            ));
-        }
         let spec = bound_tensor_spec(&tensor.0, buffer.len)?;
         let reservation =
             DispatchReservation::acquire(boundary, DeviceTransaction::PreparingDispatch)?;
@@ -842,11 +895,17 @@ impl PluginDeviceStream {
     /// Explicit synchronous readback of a completed allocation from this
     /// runtime. It is not part of dispatch or completion.
     pub fn readback(&self, tensor: &PluginDeviceTensor) -> Result<Vec<u8>> {
-        self.with_readback(tensor, <[u8]>::to_vec)
+        self.snapshot(&tensor.0)
     }
 
-    /// Borrow the completed Host staging range directly for the duration of
-    /// `consume`. A failed or pending transfer never exposes its destination.
+    // Keep one-off owned snapshots out of the stream's reusable workspace.
+    fn snapshot(&self, value: &HostOrtValue) -> Result<Vec<u8>> {
+        Ok(StagedReadback.finish(self.readback_staging(value, StagedReadback)?))
+    }
+
+    /// Borrow the completed Host range for the duration of `consume`.
+    /// The stream reuses one workspace across synchronous refills and reads.
+    /// A failed or pending transfer never exposes its destination.
     pub fn with_readback<T>(
         &self,
         tensor: &PluginDeviceTensor,
@@ -869,22 +928,29 @@ impl PluginDeviceStream {
         value: &HostOrtValue,
         consume: impl FnOnce(&[u8]) -> T,
     ) -> Result<T> {
-        let host = self.readback_staging(value, StagedReadback)?;
-        let HostOrtValueStorage::Staging(bytes) = host.storage else {
-            unreachable!("explicit Host staging");
-        };
-        // SAFETY: the Native Device copy without a stream completes before
-        // returning; HostStaging owns this initialized range.
-        Ok(consume(unsafe {
-            std::slice::from_raw_parts(bytes.ptr(), bytes.len())
-        }))
+        let workspace = WorkspaceReadback(&self.transfers);
+        let bytes = workspace.finish(self.readback_staging(value, workspace)?);
+        // Keep the owner out of the stream during the callback. Reentrant
+        // transfers need separate storage, and unwinding drops this loan.
+        let result = consume(bytes.as_bytes());
+        self.transfers.staging.set(Some(bytes));
+        Ok(result)
     }
 
     // Keep ownership through any subsequent Device upload, including
     // quarantine. No staging pointer escapes into Session code.
-    fn readback_staging(
+    pub(super) fn readback_staging(
         &self,
         value: &HostOrtValue,
+        target: impl ReadbackTarget,
+    ) -> Result<HostOrtValue> {
+        self.readback_region(value, None, target)
+    }
+
+    pub(super) fn readback_region(
+        &self,
+        value: &HostOrtValue,
+        prefix: Option<usize>,
         target: impl ReadbackTarget,
     ) -> Result<HostOrtValue> {
         let runtime = &self.stream.runtime;
@@ -901,11 +967,35 @@ impl PluginDeviceStream {
                 "readback needs a completed tensor from this exact Device runtime; use the tensor's issuing stream",
             ));
         }
-        let spec = bound_tensor_spec(value, buffer.len)?;
+        let mut spec = bound_tensor_spec(value, buffer.len)?;
+        if let Some(bytes) = prefix {
+            let element = spec.dtype.byte_size();
+            if bytes == 0 || bytes > spec.len || element == 0 || !bytes.is_multiple_of(element) {
+                return Err(kernel_error(format!(
+                    "invalid readback prefix of {bytes} bytes for {:?} ({} bytes), request a nonempty prefix of whole elements within the completed tensor",
+                    spec.dtype, spec.len
+                )));
+            }
+            if bytes < spec.len {
+                spec.len = bytes;
+                spec.shape.clear();
+                spec.shape.push(bytes / element);
+            }
+        }
         let mut host = target.prepare_readback(&spec)?;
         let action = "explicit Device readback";
         let transfer = self.transfers.take_readback(runtime, action)?;
-        let source = spec.value(HostOrtValueStorage::Resident(buffer.clone()))?;
+        // Like replay, lend a bounded view while retaining the allocation
+        // through completion. Never offset an opaque Device token.
+        let source = spec.value(if spec.len == buffer.len {
+            HostOrtValueStorage::Resident(buffer.clone())
+        } else {
+            HostOrtValueStorage::Replay {
+                buffer: buffer.clone(),
+                len: spec.len,
+                writable: false,
+            }
+        })?;
         if let Err(error) = transfer.copy(0, action, &source, &mut host) {
             return Err(reservation.quarantine((source, host, transfer), error));
         }
@@ -1088,16 +1178,17 @@ impl FixedDeviceSequence {
     /// Forwarded inputs cannot be refilled. A successful refill invalidates the
     /// previous outputs; an unproven transfer quarantines the sequence.
     pub fn refill_input(&mut self, call: usize, input: usize, bytes: &[u8]) -> Result<()> {
-        self.refill(call, input, bytes, &[])
+        self.refill_target(call, input, bytes.len(), &[])?
+            .write(bytes)
     }
 
-    fn refill(
+    fn refill_target(
         &mut self,
         call: usize,
         input: usize,
-        bytes: &[u8],
+        len: usize,
         idle_companions: &[BoundCall],
-    ) -> Result<()> {
+    ) -> Result<RefillTarget<'_>> {
         let calls = self.calls.as_ref().ok_or_else(|| {
             kernel_error("fixed Device sequence no longer owns its prepared calls; prepare a new sequence before refilling")
         })?;
@@ -1138,41 +1229,103 @@ impl FixedDeviceSequence {
         let dtype = DataType::from_onnx(value.tensor.dtype as _).ok_or_else(|| {
             kernel_error("fixed Device refill requires a compiled numeric input dtype")
         })?;
-        if bytes.is_empty() || bytes.len() != buffer.len {
+        if len == 0 || len != buffer.len {
             return Err(kernel_error(format!(
-                "fixed Device sequence call {call} input {input} ({dtype:?} {:?}) requires {} nonempty native-endian bytes, got {}; supply the complete input",
+                "fixed Device sequence call {call} input {input} ({dtype:?} {:?}) requires {} nonempty native-endian bytes, got {len}; supply the complete input",
                 value.tensor.dims.as_deref(),
                 buffer.len,
-                bytes.len(),
             )));
         }
-        let runtime = &self.stream.stream.runtime;
+        Ok(RefillTarget {
+            index: bound.state.shared.index,
+            destination: HostOrtValue {
+                tensor: value.tensor.clone(),
+                storage: HostOrtValueStorage::BoundDeviceOutput(buffer.clone()),
+            },
+            alignment: dtype.byte_size(),
+            sequence: self,
+        })
+    }
+}
+
+impl RefillTarget<'_> {
+    const ACTION: &'static str = "fixed Device input refill";
+
+    fn write(self, bytes: &[u8]) -> Result<()> {
+        self.upload(|transfers, alignment| {
+            HostStaging::refill(transfers.staging.take(), bytes, alignment)
+        })
+    }
+
+    fn upload(
+        self,
+        prepare: impl FnOnce(&SyncTransfers, usize) -> Result<HostStaging>,
+    ) -> Result<()> {
+        let runtime = Arc::clone(&self.sequence.stream.stream.runtime);
         let boundary = runtime.device.as_ref().expect("Device stream");
         let reservation =
             DispatchReservation::acquire(boundary, DeviceTransaction::PreparingDispatch)?;
-        let action = "fixed Device input refill";
-        let transfer = self.stream.transfers.take_upload(runtime, action)?;
+        let transfers = &self.sequence.stream.transfers;
+        let transfer = transfers.take_upload(&runtime, Self::ACTION)?;
         let source = HostOrtValue {
-            tensor: value.tensor.clone(),
-            storage: HostOrtValueStorage::Staging(HostStaging::refill(
-                self.stream.transfers.staging.take(),
-                bytes,
-                dtype.byte_size(),
-            )?),
+            tensor: self.destination.tensor.clone(),
+            storage: HostOrtValueStorage::Staging(prepare(transfers, self.alignment)?),
         };
-        // Every reader belongs to the idle sequence. Only this temporary
-        // destination grants write access while the reservation blocks dispatch.
-        let mut destination = HostOrtValue {
-            tensor: value.tensor.clone(),
-            storage: HostOrtValueStorage::BoundDeviceOutput(buffer.clone()),
+        self.submit(reservation, transfer, source)
+    }
+
+    fn try_copy_local(
+        self,
+        source: &PluginDeviceStream,
+        tensor: &PluginDeviceTensor,
+    ) -> Result<bool> {
+        let stream = &self.sequence.stream;
+        if !stream.shares_runtime_with(source) {
+            source.ensure_not_quarantined()?;
+            stream.ensure_not_quarantined()?;
+            return Ok(false);
+        }
+        let runtime = Arc::clone(&stream.stream.runtime);
+        let boundary = runtime.device.as_ref().expect("Device stream");
+        let reservation =
+            DispatchReservation::acquire(boundary, DeviceTransaction::PreparingDispatch)?;
+        let Some(transfer) = stream.transfers.take_local(&runtime, Self::ACTION)? else {
+            return Ok(false);
         };
-        let index = bound.state.shared.index;
-        self.completed = false;
-        if let Err(error) = transfer.copy(index, action, &source, &mut destination) {
+        // Retain an independent reader through completion or quarantine.
+        let value = HostOrtValue {
+            tensor: tensor.0.tensor.clone(),
+            storage: HostOrtValueStorage::Resident(source.source_buffer(tensor)?.clone()),
+        };
+        self.submit(reservation, transfer, value)?;
+        Ok(true)
+    }
+
+    fn submit(
+        self,
+        reservation: DispatchReservation<'_>,
+        transfer: Transfer,
+        source: HostOrtValue,
+    ) -> Result<()> {
+        let Self {
+            sequence,
+            index,
+            mut destination,
+            ..
+        } = self;
+        let transfers = &sequence.stream.transfers;
+        sequence.completed = false;
+        let local = matches!(source.storage, HostOrtValueStorage::Resident(_));
+        let result = if local {
+            transfer.copy_local(index, Self::ACTION, &source, &mut destination)
+        } else {
+            transfer.copy(index, Self::ACTION, &source, &mut destination)
+        };
+        if let Err(error) = result {
             return Err(reservation.quarantine(
                 (
-                    self.executable.take(),
-                    self.calls.take(),
+                    sequence.executable.take(),
+                    sequence.calls.take(),
                     source,
                     destination,
                     transfer,
@@ -1180,10 +1333,16 @@ impl FixedDeviceSequence {
                 error,
             ));
         }
-        self.stream.transfers.recycle_upload(source, transfer);
+        if local {
+            transfers.local.set(Some(transfer));
+        } else {
+            transfers.recycle_upload(source, transfer);
+        }
         Ok(())
     }
+}
 
+impl FixedDeviceSequence {
     /// Run in order on the retained stream and fence once. A submitted
     /// failure invalidates the sequence, including any previous outputs.
     pub fn run(&mut self) -> Result<()> {
@@ -1248,7 +1407,7 @@ impl FixedDeviceSequence {
     /// Read an owned snapshot of one output after a successful run. No
     /// reference to the writable backing escapes the sequence.
     pub fn readback(&self, call: usize, output: usize) -> Result<Vec<u8>> {
-        self.with_readback(call, output, <[u8]>::to_vec)
+        self.stream.snapshot(self.completed_output(call, output)?)
     }
 
     /// Borrow a Host snapshot after completion. Only the transfer destination
@@ -1360,8 +1519,11 @@ pub(super) fn run_inline(
             spec,
             index,
             ResidentUploadStorage::Caller(&mut Some(port)),
-            &resources.transfers,
-            |idle| staged_value(spec, bytes, idle),
+            UploadResources {
+                transfers: &resources.transfers,
+                allocator: Some(&resources.allocator),
+            },
+            UploadSource::Borrowed(bytes),
         )?);
     }
     let mut call = prepare_call(

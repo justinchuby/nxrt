@@ -94,7 +94,8 @@ fn borrow(plugin: Option<Arc<PluginExecutionProvider>>) -> anyhow::Result<()> {
             });
             let a = (prefix.get(), feeds[0]);
             let b = (full.get(), feeds[1]);
-            let (first, writes) = reader.read(&[a, b])?;
+            let (batch_outputs, writes) = reader.read(&[a, b])?;
+            let first = batch_outputs.contexts;
             // The first page is shared, the newer bank adds just one row.
             assert_eq!(writes.pages, 2);
             assert_eq!(writes.kv_bytes, 17 * 2 * 2 * 4);
@@ -114,7 +115,8 @@ fn borrow(plugin: Option<Arc<PluginExecutionProvider>>) -> anyhow::Result<()> {
                 }
             }
             // Refresh per-query operands even when all pages are resident.
-            let (second, writes) = reader.read(&[b, b])?;
+            let (batch_outputs, writes) = reader.read(&[b, b])?;
+            let second = batch_outputs.contexts;
             assert_eq!(second, [first[1].clone(), first[1].clone()]);
             assert_eq!((writes.pages, writes.kv_bytes), (0, 0));
             if bound {
@@ -124,7 +126,7 @@ fn borrow(plugin: Option<Arc<PluginExecutionProvider>>) -> anyhow::Result<()> {
                 assert_eq!(ports.contains_key("mask"), masked);
                 assert!(!ports.contains_key("mask1"));
                 if masked {
-                    assert_eq!(ports["mask"].host_upload_bytes, 2 * 2 * 32);
+                    assert_eq!(ports["mask"].host_upload_bytes, 2 * 32 + 1);
                 }
                 assert_eq!(reader.runs_per_batch(), 1);
                 assert_eq!(ports["lengths"].host_upload_bytes, 2 * 2 * 8);
@@ -178,7 +180,8 @@ fn invalid_borrows_leave_bindings_and_writers_alone() -> anyhow::Result<()> {
             .binding_transfers()
             .all(|(_, s)| s.host_upload_bytes == 0)
     );
-    let (result, writes) = reader.read(&[a, a])?;
+    let (batch_outputs, writes) = reader.read(&[a, a])?;
+    let result = batch_outputs.contexts;
     assert_eq!(writes.pages, 1);
     assert_eq!(result[0][0], [3., -3., 3., -3.]);
     writer.ensure_active()?;
@@ -214,7 +217,8 @@ fn a_resident_reader_neither_pins_nor_confuses_recycled_pages() -> anyhow::Resul
     for x in [3., -9.] {
         let pin = append(&cpu, &store.start()?, x)?;
         let query = (pin.get(), KvRowInputs::unmasked(&q));
-        let (result, writes) = reader.read(&[query; 2])?;
+        let (batch_outputs, writes) = reader.read(&[query; 2])?;
+        let result = batch_outputs.contexts;
         assert_eq!(writes.kv_bytes, 16);
         assert_eq!(result[1][0], [x, -x, x, -x]);
         drop(pin);

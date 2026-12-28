@@ -1,14 +1,17 @@
 //! Optional prepared artifacts for an already selected semantic variant.
 //! Runtime planning remains available without inspecting or loading a binary.
-use super::{PackageError, SelectedVariantIndex};
+use super::{ExecutorInfo, PackageError, SelectedVariantIndex};
 use serde::{Deserialize, Serialize};
-use std::{fs::File, io::Read};
+use std::{
+    fs::File,
+    io::{self, Read, Seek},
+};
 
 /// Exact, host-derived identities for one prepared execution profile.
 /// Construct independently from the selected graph, bound weights and live
 /// provider configuration. Never copy these facts from the untrusted manifest.
 /// Each identity includes its own revision. No wildcard matching is permitted.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PreparedTarget {
     pub graph: String,
@@ -25,7 +28,7 @@ pub struct PreparedTarget {
 }
 
 impl PreparedTarget {
-    fn validate(&self) -> Result<(), PackageError> {
+    pub(super) fn validate(&self) -> Result<(), PackageError> {
         for (name, value) in [
             ("graph", &self.graph),
             ("weights", &self.weights),
@@ -57,37 +60,147 @@ pub struct PreparedArtifact {
     pub file: String,
 }
 
+/// One immutable product to add to a package. The reader must supply
+/// exactly `length` bytes from its current position through EOF. Use the
+/// same variant-relative path to share identical payloads within a variant.
+/// Every profile supplies its own reader. The writer checks byte equality.
+pub struct PreparedExport<'a, S> {
+    pub component: &'a str,
+    pub variant: &'a str,
+    pub artifact: &'a PreparedArtifact,
+    pub length: u64,
+    pub source: S,
+}
+
 #[derive(Debug, PartialEq, Eq)]
-pub enum PreparedSelection {
+pub enum PreparedSelection<T = Vec<u8>> {
     /// No optional artifact declared. Use the ordinary model.
     Absent,
     /// No exact target. Replan without opening mismatched artifacts.
     Incompatible,
     /// The exact bytes approved by the caller. No path needs to be reopened.
-    Admitted(Vec<u8>),
+    Admitted(T),
 }
 
-impl SelectedVariantIndex<'_> {
-    pub(super) fn prepared_artifacts(&self) -> Result<Vec<PreparedArtifact>, PackageError> {
-        let Some(index) = self.executor_info.unknown_fields.get("prepared_v1") else {
+impl ExecutorInfo {
+    pub(super) fn prepared_artifacts(
+        &self,
+        variant: &str,
+    ) -> Result<Vec<PreparedArtifact>, PackageError> {
+        let Some(index) = self.unknown_fields.get("prepared_v1") else {
             return Ok(Vec::new());
         };
-        let candidates = Vec::<PreparedArtifact>::deserialize(index).map_err(|e| {
-            PackageError::Invalid(format!("variant {:?} prepared_v1: {e}", self.variant_name))
-        })?;
+        let candidates = Vec::<PreparedArtifact>::deserialize(index)
+            .map_err(|e| PackageError::Invalid(format!("variant {variant:?} prepared_v1: {e}")))?;
         let mut seen = std::collections::HashSet::new();
         for candidate in &candidates {
             candidate.target.validate()?;
             if !seen.insert(&candidate.target) {
                 return Err(PackageError::Invalid(format!(
-                    "ambiguous prepared_v1 target for variant {:?}",
-                    self.variant_name
+                    "ambiguous prepared_v1 target for variant {variant:?}"
                 )));
             }
         }
         Ok(candidates)
     }
 
+    pub(super) fn load_prepared(
+        &self,
+        variant: &str,
+        target: &PreparedTarget,
+        byte_limit: u64,
+        read: impl FnOnce(&str) -> Result<Vec<u8>, PackageError>,
+        approve: impl FnOnce(&PreparedTarget, &[u8]) -> bool,
+    ) -> Result<PreparedSelection, PackageError> {
+        self.admit_prepared(
+            variant,
+            target,
+            byte_limit,
+            |file| {
+                let bytes = read(file)?;
+                let length = bytes.len() as u64;
+                Ok((bytes, length))
+            },
+            |bytes| Ok(approve(target, bytes)),
+        )
+    }
+
+    pub(super) fn stage_prepared(
+        &self,
+        variant: &str,
+        target: &PreparedTarget,
+        byte_limit: u64,
+        create: impl FnOnce() -> io::Result<File>,
+        copy: impl FnOnce(&str, &mut File) -> Result<u64, PackageError>,
+        approve: impl FnOnce(&PreparedTarget, &mut dyn Read) -> io::Result<bool>,
+    ) -> Result<PreparedSelection<File>, PackageError> {
+        let staging_error = |e| {
+            PackageError::Invalid(format!(
+                "stage prepared artifact for variant {variant:?} in a private read/write file: {e}"
+            ))
+        };
+        let stage = |name: &str| {
+            let mut file = create().map_err(staging_error)?;
+            if file.seek(io::SeekFrom::End(0)).map_err(staging_error)? != 0 {
+                return Err(PackageError::Invalid(format!(
+                    "prepared artifact {name:?} needs a new empty staging file"
+                )));
+            }
+            let length = copy(name, &mut file)?;
+            if file.metadata().map_err(staging_error)?.len() != length {
+                return Err(PackageError::Invalid(format!(
+                    "prepared artifact {name:?} expected {length} staged bytes, check the private file"
+                )));
+            }
+            Ok((file, length))
+        };
+        let verify = |file: &mut File| {
+            file.rewind().map_err(staging_error)?;
+            let allowed = approve(target, file).map_err(|e| {
+                PackageError::Invalid(format!(
+                    "verify prepared artifact for variant {variant:?}: {e}"
+                ))
+            })?;
+            file.rewind().map_err(staging_error)?;
+            Ok(allowed)
+        };
+        self.admit_prepared(variant, target, byte_limit, stage, verify)
+    }
+
+    fn admit_prepared<T>(
+        &self,
+        variant: &str,
+        target: &PreparedTarget,
+        byte_limit: u64,
+        read: impl FnOnce(&str) -> Result<(T, u64), PackageError>,
+        approve: impl FnOnce(&mut T) -> Result<bool, PackageError>,
+    ) -> Result<PreparedSelection<T>, PackageError> {
+        target.validate()?;
+        let candidates = self.prepared_artifacts(variant)?;
+        if candidates.is_empty() {
+            return Ok(PreparedSelection::Absent);
+        }
+        let Some(PreparedArtifact { file, .. }) =
+            candidates.into_iter().find(|a| a.target == *target)
+        else {
+            return Ok(PreparedSelection::Incompatible);
+        };
+        let (mut payload, length) = read(&file)?;
+        if length == 0 || length > byte_limit {
+            return Err(PackageError::Invalid(format!(
+                "prepared artifact {file:?} requires 1..={byte_limit} bytes"
+            )));
+        }
+        if !approve(&mut payload)? {
+            return Err(PackageError::Invalid(format!(
+                "host rejected prepared artifact {file:?} for variant {variant:?}"
+            )));
+        }
+        Ok(PreparedSelection::Admitted(payload))
+    }
+}
+
+impl SelectedVariantIndex {
     /// Resolve at most one exact candidate under the package path policy.
     /// The embedding host must approve the bytes *for this target* using its
     /// independent trust policy. A match alone conveys no trust. Selected file
@@ -98,38 +211,67 @@ impl SelectedVariantIndex<'_> {
         byte_limit: u64,
         approve: impl FnOnce(&PreparedTarget, &[u8]) -> bool,
     ) -> Result<PreparedSelection, PackageError> {
-        target.validate()?;
-        let candidates = self.prepared_artifacts()?;
-        if candidates.is_empty() {
-            return Ok(PreparedSelection::Absent);
-        }
-        let Some(PreparedArtifact { file, .. }) =
-            candidates.into_iter().find(|a| a.target == *target)
-        else {
-            return Ok(PreparedSelection::Incompatible);
-        };
-        let path = self.resolve_artifact(&file)?;
-        let io = |source| PackageError::Io {
+        self.executor_info.load_prepared(
+            &self.variant_name,
+            target,
+            byte_limit,
+            |file| {
+                let mut bytes = Vec::new();
+                self.copy_artifact(file, byte_limit, &mut bytes)?;
+                Ok(bytes)
+            },
+            approve,
+        )
+    }
+
+    /// Stream the exact candidate into a fresh private read/write file supplied
+    /// only on a match. Keep it isolated and remove it on error. Approval reads
+    /// the staged bytes. Only the approved, rewound handle is returned.
+    pub fn stage_prepared(
+        &self,
+        target: &PreparedTarget,
+        byte_limit: u64,
+        create: impl FnOnce() -> io::Result<File>,
+        approve: impl FnOnce(&PreparedTarget, &mut dyn Read) -> io::Result<bool>,
+    ) -> Result<PreparedSelection<File>, PackageError> {
+        self.executor_info.stage_prepared(
+            &self.variant_name,
+            target,
+            byte_limit,
+            create,
+            |name, out| self.copy_artifact(name, byte_limit, out),
+            approve,
+        )
+    }
+
+    fn copy_artifact(
+        &self,
+        name: &str,
+        byte_limit: u64,
+        out: &mut impl io::Write,
+    ) -> Result<u64, PackageError> {
+        let path = self.resolve_artifact(name)?;
+        let io_error = |source| PackageError::Io {
             path: path.clone(),
             source,
         };
-        let mut bytes = Vec::new();
-        File::open(&path)
-            .map_err(io)?
-            .take(byte_limit.saturating_add(1))
-            .read_to_end(&mut bytes)
-            .map_err(io)?;
-        if bytes.is_empty() || bytes.len() as u64 > byte_limit {
+        let mut file = File::open(&path).map_err(io_error)?;
+        let length = file.metadata().map_err(io_error)?.len();
+        if length > byte_limit {
             return Err(PackageError::Invalid(format!(
-                "prepared artifact {file:?} requires 1..={byte_limit} bytes"
+                "prepared artifact {name:?} needs {length} bytes, exceeding read limit {byte_limit}"
             )));
         }
-        if !approve(target, &bytes) {
+        let n = io::copy(&mut file.by_ref().take(length), out).map_err(|e| {
+            PackageError::Invalid(format!(
+                "copy prepared artifact {name:?} into private storage: {e}"
+            ))
+        })?;
+        if n != length || file.read(&mut [0]).map_err(io_error)? != 0 {
             return Err(PackageError::Invalid(format!(
-                "host rejected prepared artifact {file:?} for variant {:?}",
-                self.variant_name
+                "prepared artifact {name:?} changed length while staging, keep the package immutable"
             )));
         }
-        Ok(PreparedSelection::Admitted(bytes))
+        Ok(n)
     }
 }

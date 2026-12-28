@@ -11,11 +11,23 @@ pub struct SlotBinding<'a> {
     pub successor: Option<&'a str>,
 }
 
+/// Borrow an ordinary tensor from the previous invocation for this input.
+/// Stateful ports are connected separately by [SlotBinding].
+#[derive(Clone, Copy, Debug)]
+pub struct TensorLink<'a> {
+    pub output: &'a str,
+    pub input: &'a str,
+}
+
 /// One immutable version of a caller-defined atomic bundle.
 #[derive(Clone)]
 pub struct StateSlots(HashMap<Arc<str>, StateValue>);
 
 impl StateSlots {
+    pub(in crate::state) fn slot_count(&self) -> usize {
+        self.0.len()
+    }
+
     pub fn start(values: &[(&str, StateValue)]) -> Result<StateHandle<Self>> {
         Ok(StateHandle::new(Self::new(values)?))
     }
@@ -48,7 +60,8 @@ impl StateSlots {
 struct Resolved {
     slot: String,
     input: String,
-    successor: Option<String>,
+    /// Index of the selected output, including its exact transition proof.
+    successor: Option<usize>,
 }
 
 pub struct BoundInvocation {
@@ -59,13 +72,13 @@ pub struct BoundInvocation {
 
 /// The exact version used by a reader or committed by a writer.
 pub struct SlotResults {
-    pub outputs: HashMap<String, Tensor>,
+    pub outputs: HashMap<String, SessionOutput>,
     pub state: VersionPin<StateSlots>,
 }
 
 struct Candidate {
     state: StateSlots,
-    outputs: HashMap<String, Tensor>,
+    outputs: HashMap<String, SessionOutput>,
 }
 
 /// Owned synchronous results stay private through cancellation and commit.
@@ -78,9 +91,43 @@ pub struct PendingInvocation {
 impl PendingInvocation {
     /// Provisional outputs for the decision maker. Drop to abort. Only
     /// publish() returns results that may be delivered to consumers.
-    pub fn inspect(&self) -> Result<&HashMap<String, Tensor>> {
+    pub fn inspect(&self) -> Result<&HashMap<String, SessionOutput>> {
         self.ticket.ensure_active()?;
         Ok(&self.point.outputs)
+    }
+
+    /// Run another session under the original ticket. It sees the latest
+    /// private slots and may also borrow ordinary outputs from the last call.
+    /// Only its ordinary results survive. Any error aborts the entire attempt.
+    /// Use [Self::retain] instead to preserve selectable intermediate cuts.
+    pub fn then<'a>(
+        mut self,
+        next: &mut BoundInvocation,
+        links: &[TensorLink<'_>],
+        tensors: impl Into<StateInputs<'a>>,
+    ) -> Result<Self> {
+        let tensors = tensors.into();
+        let mut linked;
+        let feeds = if links.is_empty() {
+            tensors
+        } else {
+            linked = tensors.arguments(tensors.iter().len() + links.len());
+            for (name, value) in tensors.iter() {
+                linked.push(name, value)?;
+            }
+            for &TensorLink { output, input } in links {
+                let value = self.point.outputs.get(output).and_then(SessionOutput::as_tensor)
+                    .ok_or_else(|| rejected(format!(
+                        "cannot link output {output:?} to input {input:?}, select a tensor output of the preceding invocation"
+                    )))?;
+                linked.push(input, Input::Tensor(value))?;
+            }
+            linked.state_inputs()
+        };
+        let mut result = next.evaluate_checked(&self.ticket, &self.point.state, feeds)?;
+        next.replace(&mut self.point.state, &mut result);
+        self.point.outputs = result.outputs;
+        Ok(self)
     }
 
     pub fn publish(self) -> Result<SlotResults> {
@@ -88,7 +135,8 @@ impl PendingInvocation {
     }
 
     /// Opt into retaining exact invocation boundaries under this reservation.
-    /// The first successful invocation counts against the caller's limit.
+    /// The current result counts as one cut, including all preceding
+    /// [Self::then] calls. Earlier intermediate results cannot be selected.
     pub fn retain(self, limit: NonZeroUsize) -> SlotTrajectory {
         SlotTrajectory::new(self.ticket, limit, self.point)
     }
@@ -105,7 +153,7 @@ impl Candidate {
 }
 
 mod chunk;
-pub use chunk::PendingKvChunk;
+pub use chunk::PendingAppendChunk;
 mod trajectory;
 pub use trajectory::{SlotRecovery, SlotTrajectory};
 
@@ -121,7 +169,8 @@ impl InvocationSession {
         let outputs = self
             .outputs
             .iter()
-            .map(|p| (p.name.as_str(), p))
+            .enumerate()
+            .map(|(i, p)| (p.name.as_str(), i))
             .collect::<HashMap<_, _>>();
         for (i, binding) in bindings.iter().enumerate() {
             let SlotBinding {
@@ -146,25 +195,28 @@ impl InvocationSession {
                     "bindings {first} and {i} both use state input {input:?}, bind it once"
                 )));
             }
-            if let Some(name) = successor {
-                let Some(port) = outputs
-                    .get(name)
-                    .filter(|p| p.lineage.is_some_and(|v| v.root == root) && p.id != root)
-                else {
+            let successor = if let Some(name) = successor {
+                let Some(&index) = outputs.get(name).filter(|&&i| {
+                    let p = &self.outputs[i];
+                    p.lineage.is_some_and(|v| v.root == root) && p.id != root
+                }) else {
                     return Err(rejected(format!(
                         "slot {slot:?} cannot publish {name:?}, choose a state output descended from input {input:?}"
                     )));
                 };
-                selected.insert(port.id);
+                selected.insert(self.outputs[index].id);
+                Some(index)
             } else if source.lineage.is_some_and(|v| v.updated) {
                 return Err(rejected(format!(
                     "slot {slot:?} advances input {input:?}, select an explicit successor or use raw invocation"
                 )));
-            }
+            } else {
+                None
+            };
             resolved.push(Resolved {
                 slot: slot.into(),
                 input: input.into(),
-                successor: successor.map(str::to_owned),
+                successor,
             });
         }
         if let Some(p) = self
@@ -199,7 +251,7 @@ impl BoundInvocation {
     fn evaluate(
         &mut self,
         base: &StateSlots,
-        tensors: &[(&str, &Tensor)],
+        tensors: StateInputs<'_>,
     ) -> Result<InvocationOutputs> {
         let values = self
             .bindings
@@ -212,9 +264,12 @@ impl BoundInvocation {
         // Validate all successors before changing any member. Binding proved
         // distinct successor lineages and evaluate resolved every input.
         for b in &self.bindings {
-            if let Some(name) = &b.successor
-                && !result.states.contains_key(name)
+            if let Some(index) = b.successor
+                && !result
+                    .states
+                    .contains_key(&self.session.outputs[index].name)
             {
+                let name = &self.session.outputs[index].name;
                 return Err(rejected(format!(
                     "missing successor {name:?} for slot {:?}, check the execution result",
                     b.slot
@@ -225,45 +280,45 @@ impl BoundInvocation {
     }
 
     /// A read observes the supplied pin, even while a writer is active.
-    pub fn read(
+    pub fn read<'a>(
         &mut self,
         base: &VersionPin<StateSlots>,
-        tensors: &[(&str, &Tensor)],
+        tensors: impl Into<StateInputs<'a>>,
     ) -> Result<SlotResults> {
         if !self.selected.is_empty() {
             return Err(rejected(
                 "this entrypoint updates state, reserve a write ticket and call run".into(),
             ));
         }
-        let result = self.evaluate(base.get(), tensors)?;
+        let result = self.evaluate(base.get(), tensors.into())?;
         Ok(SlotResults {
-            outputs: result.tensors,
+            outputs: result.outputs,
             state: base.clone(),
         })
     }
 
-    pub fn run(
+    pub fn run<'a>(
         &mut self,
         ticket: WriteTicket<StateSlots>,
-        tensors: &[(&str, &Tensor)],
+        tensors: impl Into<StateInputs<'a>>,
     ) -> Result<SlotResults> {
         self.stage(ticket, tensors)?.publish()
     }
 
     /// Evaluate against one immutable base and retain all results privately.
     /// Unselected sibling outputs are dropped. Untouched slots keep their pins.
-    pub fn stage(
+    pub fn stage<'a>(
         &mut self,
         ticket: WriteTicket<StateSlots>,
-        tensors: &[(&str, &Tensor)],
+        tensors: impl Into<StateInputs<'a>>,
     ) -> Result<PendingInvocation> {
         let base = ticket.base().get();
-        let mut result = self.evaluate_writer(&ticket, base, tensors)?;
+        let mut result = self.evaluate_writer(&ticket, base, tensors.into())?;
         let mut state = base.clone();
         self.replace(&mut state, &mut result);
         let point = Candidate {
             state,
-            outputs: result.tensors,
+            outputs: result.outputs,
         };
         Ok(PendingInvocation { ticket, point })
     }
@@ -272,13 +327,24 @@ impl BoundInvocation {
         &mut self,
         ticket: &WriteTicket<StateSlots>,
         base: &StateSlots,
-        tensors: &[(&str, &Tensor)],
+        tensors: StateInputs<'_>,
     ) -> Result<InvocationOutputs> {
         if self.selected.is_empty() {
             return Err(rejected(
                 "read-only entrypoint, call read with a pinned version".into(),
             ));
         }
+        self.evaluate_checked(ticket, base, tensors)
+    }
+
+    // A chain can end in a read of private state. Only the first call
+    // needs a successor to justify the original write reservation.
+    fn evaluate_checked(
+        &mut self,
+        ticket: &WriteTicket<StateSlots>,
+        base: &StateSlots,
+        tensors: StateInputs<'_>,
+    ) -> Result<InvocationOutputs> {
         ticket.ensure_active()?;
         let result = self.evaluate(base, tensors)?;
         ticket.ensure_active()?;
@@ -288,24 +354,24 @@ impl BoundInvocation {
     /// Advance a private workflow frame. The caller owns publication of the
     /// complete turn. Copy the slot map only on the first write to a shared
     /// cut. A reader never changes the frame.
-    pub fn apply(
+    pub fn apply<'a>(
         &mut self,
         frame: &mut Arc<StateSlots>,
-        tensors: &[(&str, &Tensor)],
-    ) -> Result<HashMap<String, Tensor>> {
-        let mut result = self.evaluate(frame, tensors)?;
+        tensors: impl Into<StateInputs<'a>>,
+    ) -> Result<HashMap<String, SessionOutput>> {
+        let mut result = self.evaluate(frame, tensors.into())?;
         if !self.is_read_only() {
             self.replace(Arc::make_mut(frame), &mut result);
         }
-        Ok(result.tensors)
+        Ok(result.outputs)
     }
 
     fn replace(&self, candidate: &mut StateSlots, result: &mut InvocationOutputs) {
         for b in &self.bindings {
-            if let Some(name) = &b.successor {
+            if let Some(index) = b.successor {
                 let value = result
                     .states
-                    .remove(name)
+                    .remove(&self.session.outputs[index].name)
                     .expect("validated distinct successor");
                 *candidate
                     .0

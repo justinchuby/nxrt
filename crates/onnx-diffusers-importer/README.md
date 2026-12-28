@@ -1,0 +1,1075 @@
+# onnx-diffusers-importer
+
+Inspect an immutable local Diffusers snapshot in Rust. The inspection API
+reads configuration files only. It never downloads models, runs Python or
+maps weights. A successful inventory does not prove inference support.
+
+```rust,no_run
+use onnx_diffusers_importer::{inspect_diffusers, Limits, Role};
+use std::path::Path;
+
+let model = inspect_diffusers(Path::new("snapshot"), Limits::default())?;
+println!("{:?} {}", model.pipeline, model.components[&Role::Denoiser].class);
+# Ok::<(), anyhow::Error>(())
+```
+
+| Pipeline | Denoiser | Sequence conditioning | Latent input |
+| --- | --- | --- | --- |
+| Stable Diffusion | Conditional UNet | CLIP hidden states | VAE channels |
+| Stable Diffusion XL | Conditional UNet | Concatenated CLIP hidden states | VAE channels |
+| FLUX | Transformer | T5 hidden states plus separate CLIP pooled input | Four times VAE channels |
+
+Supply materialized component directories and regular JSON files. The caller
+must keep the snapshot immutable. Symlinked members, custom code and unknown
+pipeline declarations are rejected. The inspector records declared safety
+and watermark requirements. The assembled workflow handles supported safety
+processing and rejects a required watermark.
+
+Use `model.inspect_weights(Role::Denoiser, Some("fp16"), WeightLimits::default())`
+to pin the exact component files and inspect bounded tensor headers. Passing
+`None` selects the unsuffixed checkpoint. An ambiguous single-file and indexed
+layout fails. Variant names select files and never control arithmetic or rewrite
+storage. Call `admit` with the application mapping authority on the returned
+inventory to map its original handles. Tensor bytes borrow those mappings.
+
+## Conditional UNet component
+
+Call `model.import_unet(variant, weight_limits, graph_limits, admission)` for a
+validated SD or SDXL denoiser. Supply a mapping authority and explicit Mobius
+graph budgets. Pass the result's `graph` and `weights.keyed_files()` together
+to the session builder. Storage must have one floating dtype across the UNet
+(F16, BF16 or F32). The importer keeps original layouts and rejects unused
+parameters before requesting bulk mappings.
+
+The component predicts `noise_pred` for a single model evaluation. Supply
+`sample` in NCHW, `encoder_hidden_states` in batch, sequence, channel order,
+and an F32 `timestep` vector with one coordinate per batch row. SDXL also
+takes projected `text_embeds` and six F32 `time_ids` per row (original height
+and width, crop top and left, target height and width). Supply samples and
+text in the checkpoint dtype. Scheduling, classifier-free guidance, text
+encoding, decoding and safety checks belong to the enclosing workflow.
+
+## Decode-only AutoencoderKL
+
+`model.import_decoder(variant, weight_limits, graph_limits, admission)` returns
+a component and its latent contract. Supply NCHW `latent` values after applying
+`latents / scaling_factor + shift_factor` in the workflow. The `image` output
+is raw NCHW decoder output. The workflow applies final image normalization.
+Only SD 1.x can omit the scaling factor in this profile. FLUX requires an
+explicit shift. FP16 checkpoints requesting upcast use FP32 graph arithmetic
+while retaining FP16 source storage.
+
+The importer skips the encoder namespace and enabled encoder-side quantization
+projection. Every other weight must be used. The decoder accepts either the complete
+`to_q`, `to_k`, `to_v`, `to_out.0` set or the original SD 1.5
+`query`, `key`, `value`, `proj_attn` set. Mixed layouts fail validation.
+
+## Prompt preparation
+
+Call `import_diffusers(root, admission, options)` with `TokenPipelineOptions`
+to include fixed-length tokenizer assets in the model artifact. CLIP needs
+`vocab.json` and `merges.txt`. T5 needs a Unigram `tokenizer.json` with
+the standard trailing EOS template. At the application boundary, load
+`tokenizer.json` from the artifact with `nxrt_model_io::Tokenizer::from_json_bytes`
+and call `encode_i64` on each prompt to prepare `input_ids`. For SDXL and
+FLUX, repeat with `tokenizer_2.json` and the same prompts for `input_ids_2`.
+Each tower applies its own padding and truncation. Pass the resulting
+tensors to the workflow. Use `import_token_pipeline` when supplying your own
+tokenizers.
+
+## Token-conditioned reference workflow
+
+`import_token_pipeline(root, admission, options)` assembles a portable model
+with a CLIP text encoder, conditional UNet, deterministic scheduler, decode-only
+VAE and RGB normalization. The SD reference profile accepts an unclipped
+epsilon DDIM or skipped-PRK PNDM scheduler and FP32 model inputs.
+All components use the unsuffixed checkpoint. The caller supplies pretokenized prompts.
+
+- Provide `input_ids` as fully padded int64 CLIP rows at the encoder context
+  length. The mask is all ones. For guidance, provide all negative rows
+  followed by all positive rows. Use `guidance_scale: None` for positive only.
+- With `NoiseInput::Supplied`, provide `noise` as FP32 NCHW for the original batch at latent resolution.
+  The workflow initializes it once, reads actual timesteps from the schedule
+  and carries only the original batch between iterations.
+- Read `image` as FP32 NCHW RGB in [0, 1]. Set `max_output_pixels` for the
+  whole decoded batch. Image geometry and the step count are import options.
+
+The offline Native Engine regression serializes the assembled components,
+references original SafeTensors through hard links, loads a temporary package
+and checks every pixel against a two-step synthetic reference.
+
+With skipped-PRK PNDM, N requested steps require N+1 denoiser evaluations.
+The correction uses the initial sample, preserves the first prediction and
+repeats the second model timestep. Three invocation-local history cells feed
+the subsequent multistep estimates. When a checker is declared, the pipeline
+requires its paired RGB feature extractor. It computes a quantized bicubic
+center crop for the original projected CLIP vision tower, checks special
+and ordinary concept thresholds and emits a Boolean `flagged` vector.
+Only the checked full-resolution image is published. Flagged rows become
+black, and other rows preserve their floating pixel values. The supported
+profile requires an FP32 checker and equal scalar resize and crop sizes.
+
+For SDXL, supply a second padded batch in `input_ids_2` with the same row
+ordering and sequence length. Both towers contribute their penultimate
+hidden states. The second also supplies the projected pooled embedding.
+Original and target sizes both equal the decoded size, with zero crop.
+Guided calls require explicit negative tokens for both towers. Omitting a
+negative prompt to request zero embeddings is outside this interface.
+
+## Packed flow transformer
+
+Use `import_flow_transformer` with the batch, T5 sequence length and spatial
+patch grid. Rows and columns count 2×2 latent patches. Supply FP32 packed
+`sample`, normalized `timestep`, T5 `encoder_hidden_states` and CLIP
+`pooled_projections`. For checkpoints declaring `guidance_embeds`, provide
+one `guidance` value per batch row. This reference graph uses FP32 arithmetic
+with the original weight storage. Its `noise_pred` is the flow velocity.
+
+For a FLUX token workflow, set `t5_tokens` to an explicit nonzero sequence
+length up to 512. Supply padded CLIP and T5 rows as `input_ids` and
+`input_ids_2` respectively. The two context lengths are independent. Set
+`guidance_scale` only for checkpoints declaring a guidance embedding.
+Use the original batch for both text inputs and even latent height and width
+for the NCHW noise. The workflow packs once before FlowMatch Euler sampling
+and unpacks once before scaling and shifting the decoder input. For SD and
+SDXL, leave `t5_tokens` unset.
+
+### Request-local seeded noise
+
+Select `NoiseInput::Philox` at import to replace the noise port with a
+`stream` input of type UINT32[6]. Use `PhiloxSeed::new(seed).root()` for
+a fresh request. The word order is counter, label and seed, each low word
+first. A single Philox4x32-10 draw fills the complete NCHW batch in row-major
+order, using adjacent lanes for Box-Muller normal samples. The workflow
+never retains or advances a stream across requests. Reusing a stream replays
+the draw. Use distinct seeds or split labels for independent requests.
+
+Transcendental rounding can vary by provider. Use identical supplied noise
+when comparing implementations with different RNG algorithms.
+
+## Editing RGB or an existing latent
+
+Use `NoiseInput::ImageEdit { strength: 0.6 }` for an FP32 `source_image`
+in [0,1] with shape [batch,3,height,width] at the decoded resolution.
+Supply independent `noise` at latent resolution. The workflow normalizes
+the input and uses the deterministic VAE posterior mean. Both directions
+share the admitted original VAE files. Text-only generation omits the encoder.
+
+
+Use `NoiseInput::Edit { strength: 0.6 }` with DDIM, skipped-PRK PNDM, leading Euler or flow
+matching. Supply FP32 `source_latent` and independent standard normal `noise`,
+both NCHW at latent resolution. The source is already in scheduler coordinates
+after applying the VAE shift and scale. The workflow keeps the final
+`floor(steps * strength)` evaluations and adds noise at the first retained
+coordinate before any packing. The strength must be at most one and retain
+at least one step. PNDM retains one additional startup
+evaluation and starts with fresh history. Neither mode needs a mask.
+
+## Video frame walks
+
+Set `NoiseInput::FrameWalk` and use the batch as the ordered frame count
+(2 to 4096, within the total pixel budget). Supply independent standard
+normal `start_noise` and `end_noise` tensors of shape [1,C,H,W] and one
+prompt row per frame, repeated for a fixed prompt. CFG still groups all
+negative rows first. An ONNX stage mixes the endpoints with cosine and
+sine gains over a quarter turn, preserving unit variance for independent
+inputs. Read `image` as [frames,3,height,width] at an application-selected
+frame rate. This is an image model animation technique. It adds no temporal
+attention, optical flow or container encoding.
+
+For SD and SDXL, `NoiseInput::AnchoredFrameWalk` uses the same input and
+output layout. At each UNet self-attention layer, all frame queries attend
+to keys and values from the first frame of their own guidance group. Text
+cross-attention remains per frame. The first frame therefore influences
+later frames, and changing the last endpoint cannot affect the first frame.
+The joint FLUX transformer requires the ordinary frame walk.
+
+## Dance Diffusion music and sound
+
+Call `inspect_dance_diffusion(root, limits)` on a local
+`DanceDiffusionPipeline` with a Fourier-conditioned `UNet1DModel` and
+analytic `IPNDMScheduler`. Use the resulting inventory's `sample_rate()`,
+`sample_size()` and `channels()` for the audio contract. Call
+`import_pipeline(steps, weight_limits, graph_limits, admission)` to assemble
+the Native workflow. It takes standard normal FP32 `noise` and returns
+clipped FP32 `audio` in [-1, 1], both [1,channels,samples]. Each invocation
+starts fresh. The model generates an unconditional clip at the checkpoint
+length. There is no text encoder. Use original FP32 SafeTensors weights.
+PyTorch pickle files, custom betas and variable-length cropping are unsupported.
+
+## AudioLDM2 prediction
+
+Call `AudioUnet { batch, height, width, tokens: [n0, n1] }.import(...)`
+on a local `AudioLDM2UNet2DConditionModel` directory, then use
+`into_transformer()` to package the standalone noise prediction.
+Supply FP32 `sample` [B,C,H,W], `timestep` [B], `encoder_hidden_states`
+[B,n0,d0], `encoder_hidden_states_1` [B,n1,d1] and corresponding
+`encoder_attention_mask` [B,n0] and `encoder_attention_mask_1` [B,n1].
+Use 1 to keep a token and 0 to discard it. Supply all ones for an
+unmasked sequence. Read `noise_pred` with the latent sample shape.
+
+The dual-encoder profile reads F16, BF16 or F32 weights directly, with
+FP32 computation. In each resolution's `cross_attention_dim` list,
+slots 0 and 1 use the first encoder, slots 2 and 3 the second. A null
+slot runs two self-attentions. Each active encoder must have a consistent
+width across resolutions. Prompt encoding, sampling and waveform decoding
+are separate stages.
+
+## Video U-Net prediction
+
+Use `VideoUnet { batch, frames, height, width, tokens }.import_motion(...)`
+on a combined `UNetMotionModel` component directory. Call `into_transformer()`
+to package the prediction as a standalone workflow. Supply FP32 `sample`
+[B,C,F,H,W], `timestep` [B] and per-frame `encoder_hidden_states`
+[B*F,tokens,cross_attention_dim] in clip-major order. Read `noise_pred`
+with the sample shape. The graph reads original F16, BF16 or F32 weights
+and the saved position buffers, with FP32 computation. Choose F up to
+`motion_max_seq_length`. The profile supports symmetric block depths,
+optional middle motion and affine or pointwise spatial projections.
+Separate adapters, additional embeddings and asymmetric depths are unsupported.
+
+For Stable Video Diffusion call `VideoUnet::import_spatio_temporal` on
+a `UNetSpatioTemporalConditionModel` directory. Use the same packaging
+and precision conventions. Supply `sample` [B,F,in_channels,H,W] including
+the conditioning latents, `timestep` [B], `encoder_hidden_states`
+[B,tokens,cross_attention_dim] and `added_time_ids` [B,N]. N is the
+projection input width divided by the additional time embedding width.
+Typical IDs encode adjusted frame rate, motion bucket and noise strength.
+The prediction is [B,F,out_channels,H,W]. This fixed video profile uses
+one context per clip, uniform residual block counts and a scalar context
+width. Image encoding, the sampler and video decoding are separate stages.
+
+## Unconditional pixel diffusion
+
+Use `import_ddim(root, admission, PixelOptions { .. })` for a local
+`DDIMPipeline` with `UNet2DModel` and an unclipped leading epsilon
+`DDIMScheduler`. Supply standard normal FP32 `noise` in [batch,3,size,size].
+Read FP32 `image` in [0,1] with the same shape. The scalar `sample_size`
+must divide evenly across the downsampling stages. Set `max_pixels` for
+the entire batch. The model uses positional time embeddings, convolutional
+resolution changes, optional raster attention and no class labels.
+Sampling is deterministic with eta zero. This workflow needs no tokenizer
+or autoencoder. The importer interprets the unconditional attention field
+as width per head and the SD field as number of heads.
+
+### Packed Bria and FIBO predictions
+
+Use `BriaModel::Bria.import(...)` or `BriaModel::Fibo.import(...)` on the
+local transformer directory. Call `into_transformer()` on the result to
+package one prediction with named tensor inputs and a `noise_pred` output.
+The caller supplies packed `sample` rows in raster order, `encoder_hidden_states`
+and raw scheduler `timestep` values. FIBO additionally consumes
+`text_encoder_layers` in [block, batch, token, channel] order, dual blocks
+first. Both profiles use stationary text coordinates, patch size one and
+no guidance embedding. Prompt encoding, sampling and decoding are external.
+The offline Native tests compare tiny FP32 predictions with Diffusers
+0fe91f0 using distinct time and rotary bases.
+
+`PackedImageModel` extends this interface to FLUX, LongCat Image and Ovis
+Image. These three use normalized sigma. LongCat and Ovis use diagonal text
+positions. For LongCat the padded text length must equal the tokenizer maximum
+used to offset both image axes. Only the single-image raster layout is supported.
+LongCat records a pooled dimension in its config but consumes no pooled input.
+Ovis normalizes text before projection and uses value-first SwiGLU weights.
+
+### Qwen Image and Qwen Image 2.1
+
+Select `PackedImageModel::QwenImage` or `PackedImageModel::QwenImage21`,
+import the transformer directory with `FlowGeometry` and package via
+`into_transformer()`. Both profiles accept one raster target, unpadded
+`encoder_hidden_states` [batch, text_tokens, context_width], normalized
+`timestep` [batch] and packed `sample` [batch, rows × columns, packed_width].
+The original uses `in_channels` directly. Version 2.1 multiplies it by
+`patch_size²` and requires four target tokens per image slot.
+
+The original returns target rows only. The 2.1 `noise_pred` follows the
+upstream full forward pass with text rows first. Use the final rows × columns
+rows for denoising. The graph derives the target layout from the grid and
+runs separate causal prefix and full target attention. It does not cache
+prefix state between calls. Condition images, layered positions and extra
+time conditions are outside these single-target profiles.
+
+### DiT and PixArt predictions
+
+Call `PatchImageModel::DiT.import(...)` or
+`PatchImageModel::PixArt { text_tokens }.import(...)` with the transformer
+directory and batch size. Use `into_transformer()` to package one prediction.
+Supply FP32 NCHW `sample` at the configured square size and a vector of raw
+FP32 `timestep` values. DiT takes Int64 `class_labels` per sample. PixArt
+takes unmasked FP32 `encoder_hidden_states` shaped [batch, tokens, caption
+channels]. The PixArt profile excludes additional size and aspect embeddings.
+The output `noise_pred` retains every channel, including predicted variance
+where present. The caller owns the scheduler, text encoder and codec.
+
+### Latte video predictions
+
+Use `PatchImageModel::Latte { text_tokens }` with the configured
+`video_length`. Input `sample` and output `noise_pred` are FP32 tensors
+in [batch, channel, frame, height, width] order. Provide a raw timestep
+and unmasked caption sequence per clip. The fixed square profile uses
+single adaptive normalization and approximate GELU with alternating spatial
+and temporal attention. It emits one prediction for the entire clip.
+Text encoding, scheduling and video decoding remain caller responsibilities.
+
+### Allegro video predictions
+
+Use `PatchImageModel::Allegro { text_tokens }` for a fixed rectangular
+NCTHW latent grid with `patch_size_t = 1`. The graph uses the configured
+sample dimensions and three interpolation scales for full-grid rotary
+positions. Supply FP32 `sample`, raw `timestep` per clip, caption states
+`encoder_hidden_states` and a [batch, tokens] FP32 `encoder_attention_mask`
+with one for retained tokens and zero for padding. The output is a single
+`noise_pred` tensor in NCTHW order. Spatial masks, custom crops, text
+encoding, sampling and video decoding are outside this prediction profile.
+
+### Stable Audio latent predictions
+
+Call `import_stable_audio` on a StableAudioDiTModel transformer directory,
+then `into_transformer()` to package a prediction. Supply FP32 `sample`
+[batch, channels, frames], `timestep` [batch], `encoder_hidden_states`
+[batch, tokens, context input width] and `global_hidden_states`
+[batch, 1, global input width]. The same graph accepts variable latent lengths
+and projects unmasked text and duration embeddings. The graph generates
+partial rotary positions including the duration prefix, then removes it
+before emitting `noise_pred`. Text and duration encoding, scheduling and
+waveform decoding are external.
+
+### Stable Audio 3 latent predictions
+
+Use `StableAudio3::Generate.import(...)` or `StableAudio3::Inpaint.import(...)`
+on the same transformer directory, then call `into_transformer()`. Both
+profiles use FP32 samples in [batch, channel, frame] order, `timestep`
+[batch], `global_hidden_states` [batch, global width], `encoder_hidden_states`
+[batch, tokens, context width] and `encoder_attention_mask` [batch, tokens].
+A zero mask entry selects the learned padding embedding before projection.
+
+Inpainting also takes `local_add_cond` [batch, local channels, frames],
+the mask concatenated with masked latents. Generation omits the local
+projections and their biases. Both profiles support ordinary and differential
+attention at patch size one, with the checkpoint's own rotary frequencies.
+The graphs emit a single latent prediction. Prompt preparation, sampling
+and waveform decoding remain external.
+
+### ACE-Step latent velocity
+
+Use `import_ace_step` on the ACE-Step transformer directory and call
+`into_transformer()` to package one velocity prediction. FP32 `sample` and
+`context_latents` use [batch, frames, channels] order. Supply source latents
+and chunk masks together as context. The graph concatenates context first,
+right-pads partial patches and crops `velocity` to the original length.
+Supply `encoder_hidden_states` [batch, tokens, encoder width] and vectors
+`timestep` and `timestep_r`. The latter may equal the current timestep.
+The graph uses the configured per-layer attention schedule. Condition
+encoding, guidance, sampling and waveform decoding remain external.
+
+### LongCat Audio DiT
+
+Call `import_longcat_audio` on a transformer directory and use
+`into_transformer()` for a Native velocity prediction. This profile supports
+biased self and cross attention with global or local adaptive normalization.
+Pass FP32 `sample` [batch, frames, latent_dim], `encoder_hidden_states`
+[batch, tokens, dit_text_dim] and `timestep` [batch]. Supply binary FP32
+`attention_mask` [batch, frames] and `encoder_attention_mask` [batch, tokens]
+with one for valid positions. For `use_latent_condition`, also provide
+`latent_cond` with the sample shape. Output `velocity` has the sample shape
+and zeros at padded frames. Text encoding, integration and audio decoding
+remain external.
+
+### Volumetric video prediction
+
+Select `VideoDenoiser::Wan { extent }` or `VideoDenoiser::SkyReelsV2 { extent }`.
+Use `import` with a transformer directory and batch size, then call
+`into_transformer()`. Set `extent` to the three latent dimensions
+[frames, height, width] before patching. Each dimension must contain whole
+patches. SkyReels V2 groups larger than one require whole groups of patched
+frames and attend through the end of the current group.
+
+Supply FP32 `sample` [batch, in_channels, frames, height, width],
+`encoder_hidden_states` [batch, tokens, text_dim] and `timestep` [batch].
+The output `noise_pred` uses the same grid and the configured output channels.
+The graph covers a single prediction. FPS injection, per-token timesteps,
+diffusion forcing, image encoding and latent decoding remain outside it.
+
+For image editing select `VideoDenoiser::ChronoEdit { extent }`. Two-frame
+edits require a temporal patch size of one and use the endpoints of the
+configured rotary prefix. Longer clips use consecutive temporal positions.
+
+Image-conditioned ChronoEdit, Wan and SkyReels V2 checkpoints require 512
+caption tokens and a separate FP32 `encoder_hidden_states_image` input of
+shape [batch, image_tokens, image_dim]. When `pos_embed_seq_len` is present,
+supply pairs in consecutive rows of shape [2 × batch, pos_embed_seq_len / 2,
+image_dim]. The graph combines the two rows per sample before adding the
+original learned positions. Image and caption attention share the query
+projection and normalize scores independently.
+
+For Wan VACE use `VideoDenoiser::WanVace { extent, control_frames }` with the
+same video and caption inputs. Add FP32 `control_hidden_states`
+[batch, vace_in_channels, control_frames, height, width] and a rank-one
+FP32 `control_hidden_states_scale` with one value per entry in `vace_layers`.
+The layers must increase from zero. Supply ones for the upstream default.
+Control frames may cover a shorter clip in whole temporal patches. The graph
+pads the projected sequence to the sample length. Changing scales between
+requests reuses the same package.
+
+### Stable Diffusion 3 and 3.5
+
+Call `import_sd3` on an SD3 transformer directory, then `into_transformer()`.
+Set `FlowGeometry.rows` and `columns` to the patch counts after dividing
+latent height and width by the configured patch size. The grid must fit the
+stored square position table. Rectangular crops are centered independently
+on each axis.
+
+Supply FP32 NCHW `sample`, `encoder_hidden_states` [batch, text_tokens,
+joint_attention_dim], `pooled_projections` [batch, pooled_projection_dim]
+and raw scheduler `timestep` [batch]. The NCHW `noise_pred` uses the original
+spatial extent and configured output channels. The graph supports ordinary
+and RMS-normalized queries and keys, plus the optional second image attention
+on selected layers. This workflow makes one prediction. Prompt encoding,
+scheduler updates, ControlNet inputs and VAE decoding remain external.
+
+### AuraFlow
+
+Call `import_auraflow` on the transformer directory, then `into_transformer()`.
+Set `FlowGeometry.rows` and `columns` to the latent patch counts. Both axes
+must fit the square positional grid. The graph prepends eight learned register
+tokens to the projected caption and broadcasts them across the batch.
+
+Supply FP32 NCHW `sample`, `encoder_hidden_states` of shape
+[batch, text_tokens, joint_attention_dim] and normalized FP32 `timestep`
+of shape [batch]. One prediction returns NCHW `noise_pred`. Prompt encoding,
+scheduler updates and VAE decoding remain external.
+
+### FLUX.2
+
+Call `import_flux2` on a transformer directory, then `into_transformer()`.
+Set `FlowGeometry.rows` and `columns` to the packed latent grid dimensions.
+Supply FP32 `sample` [batch, rows * columns, in_channels], unpadded
+`encoder_hidden_states` [batch, text_tokens, joint_attention_dim] and
+normalized `timestep` [batch]. Supply `guidance` [batch] when
+`guidance_embeds` is true. The graph multiplies both scalars by 1000.
+
+The graph derives four-axis positions from the text sequence and raster grid
+and returns one packed `noise_pred`. This profile covers patch size 1,
+epsilon 1e-6 and both dual and single blocks. Reference images and KV cache
+modes are outside this profile. Encoding, latent packing, sampling and
+decoding remain external.
+
+### Chroma
+
+Call `import_chroma` on a transformer directory, then `into_transformer()`.
+For patch size 1, supply FP32 packed `sample` [batch, rows * columns,
+in_channels], `encoder_hidden_states` [batch, text_tokens, joint_attention_dim],
+`encoder_attention_mask` [batch, text_tokens] and normalized `timestep`
+[batch]. Use 1 for valid text positions and 0 for padding. Image tokens
+are always visible. The graph broadcasts a key mask across queries and
+heads and computes all layer modulations from time and slot indices.
+
+The output is one packed `noise_pred`. Prompt encoding, scheduler updates,
+latent unpacking and decoding remain external. ControlNet residuals and
+IP-Adapter inputs are outside this profile.
+
+### Bria FIBO 2.0
+
+Use `import_fibo2` on a transformer directory with `FlowGeometry` in patch
+units and an ordered slice of [rows, columns] context patch grids. Use an
+empty slice for generation. Call `into_transformer()` to package one
+velocity prediction. Supply these FP32 inputs.
+
+- `sample` is the target NCHW latent. Optional `context_latents_0`,
+  `context_latents_1`, etc. are clean NCHW latents of the configured sizes.
+- `encoder_hidden_states` has shape [batch, bundles, text_tokens, cap_feat_dim].
+  Supply the Perceiver bundle first, then one per injection layer in
+  `injection_layer_ids` order.
+- `encoder_attention_mask` has shape [batch, text_tokens]. Use 1 for real
+  tokens and 0 for padding. Each prompt needs at least one real token.
+- `timestep` contains one normalized noise level per batch row.
+
+The graph uses the configured text capacity to size the learned query bank
+and masks unused queries according to each prompt's valid length. Only the
+target plane is returned as NCHW `noise_pred`. Text and latent encoding,
+scheduler steps and decoding remain external.
+
+### Z-Image
+
+Use `import_z_image` on a standard single-frame transformer directory with
+one spatial patch scale, then call `into_transformer()`. Set the grid in
+patch units. Supply FP32 NCHW `sample`, `encoder_hidden_states` of shape
+[batch, text_tokens, cap_feat_dim] and normalized `timestep` [batch].
+Group captions by unpadded token count. The graph adds the learned image
+and caption tokens up to the next multiple of 32. These tokens participate
+in attention. Only the real image patches reach the final projection.
+
+The result is one NCHW `noise_pred`. Text encoding, sampling and decoding
+remain external. This profile excludes Omni inputs, SigLIP, ControlNet
+residuals and multiple patch scales.
+
+### Lumina 2
+
+Call `import_lumina2` with the transformer directory and latent grid in
+patch units, then `into_transformer()`. Supply FP32 NCHW `sample`,
+`encoder_hidden_states` [batch, text_tokens, cap_feat_dim],
+`encoder_attention_mask` [batch, text_tokens] and the transformer's
+`timestep` [batch] without additional scaling. Use a nonempty prefix of
+ones followed by zeros for each mask row. The graph handles different
+caption lengths in one batch and retains the configured KV head count.
+
+The output is a single NCHW `noise_pred` with the configured output
+channel count. Prompt encoding, scheduling and decoding remain external.
+
+### Lumina NextDiT
+
+Call `import_lumina_next` with the transformer directory, latent patch grid
+and `LuminaNextOptions`, then `into_transformer()`. Supply FP32 NCHW
+`sample`, `encoder_hidden_states` [batch, text_tokens, cross_attention_dim],
+`encoder_attention_mask` [batch, text_tokens] and `timestep` [batch].
+Use a binary mask with at least one valid token per row. The mask controls
+both pooling and cross-attention. Transformer time runs from noise at 0
+towards the clean image at 1.
+
+The default options enable proportional self-attention. The graph uses the
+first timestep in the batch to select linear rotary interpolation below
+`scaling_watershed` (default 1) and NTK scaling at or above it. The ratio
+comes from the configured sample size and requested latent grid. One NCHW
+`noise_pred` includes the extra channels when `learn_sigma` is enabled.
+Encoding, scheduler updates, sigma selection and decoding remain external.
+
+### Sana image predictions
+
+Use `SanaImage { batch, text_tokens }.import(...)` on a standalone
+`SanaTransformer2DModel` directory. Package with `into_transformer()`.
+Supply NCHW `sample` at the configured square size, `encoder_hidden_states`,
+a binary `encoder_attention_mask` (one keeps a token), and one `timestep`
+per sample. Guidance-embedded models also take one `guidance` value per
+sample. Apply pipeline scaling before the call. The output is one NCHW
+`noise_pred`. This profile accepts optional sinusoidal patch positions,
+non-affine layer norms and optional across-head RMS normalization of queries and keys. Both attention
+projections span the model width and may use different head counts.
+
+### Sana video predictions
+
+Use `SanaVideo { batch, text_tokens, extent, patch_timesteps }.import(...)`
+for `SanaVideoTransformer3DModel`. Set `extent` to the latent frame count,
+height and width. The sample and prediction use NCTHW. All three axes must
+align to the patch strides, with equal spatial strides. Supply captions and
+a keep mask as for Sana images. Set `patch_timesteps` to false for one
+timestep per clip, or true for a matrix of shape `[batch, patch_count]` in
+time, row, column order. For image conditioning, set the reference patch
+times to zero and provide the conditioned latents in the sample. Optional
+guidance uses the same shape as time. This component predicts a single
+step with external conditioning and does not encode or decode video.
+
+### Packed LTX video and Sana WM refinement
+
+Use `LtxVideo { model, batch, video_tokens, text_tokens }.import(...)`
+with `LtxModel::Video` for `LTXVideoTransformer3DModel` or
+`LtxModel::SanaWmRefiner` for `SanaWMLTX2RefinerTransformer3DModel`.
+Package the prediction with `into_transformer()`. Supply packed `sample`
+rows [batch, video tokens, channels], one already scaled `timestep` per
+token, `encoder_hidden_states` and a binary `encoder_attention_mask`.
+The output `noise_pred` retains the packed token order.
+
+Pass `video_coords` [batch, 3, video tokens] in time, height, width order.
+LTX takes its explicit coordinates. For the refiner use absolute patch
+centers in seconds and pixels, after VAE scaling and causal offset. The
+graph computes interleaved rotary phases once per invocation. This profile
+uses ungated attention and a single window without cached history. The
+refiner's unused audio modules stay in the source checkpoint. The joint
+LTX2 audio-video transformer has a separate forward contract.
+
+### Joint LTX2 prediction
+
+Select `LtxModel::AudioVideo { audio_tokens, audio_text_tokens }` for
+`LTX2VideoTransformer3DModel`. Supply the video inputs above with absolute
+patch centers. Also supply `audio_sample` [batch, audio tokens, channels],
+`audio_coords` [batch, 1, audio tokens] in seconds, `audio_timestep`
+[batch, audio tokens], `audio_encoder_hidden_states` and the binary keep
+mask `audio_encoder_attention_mask`. The video and audio streams can have
+different sequence lengths, widths and attention head counts.
+
+Read both `noise_pred` and `audio_noise_pred` from one invocation.
+Both directions of cross-attention use the same pair of pre-update states.
+This profile covers the default coupled forward with each stream's own
+timesteps, projected captions, interleaved rotary embeddings, ungated
+attention and no prompt modulation. It excludes keyframe markers, modality
+isolation, perturbation and self-attention masks. The caller handles latent
+packing, scheduling and codecs.
+
+### Sana WM video prediction
+
+Use `SanaWorld { batch, extent, text_tokens }.import(...)` for
+`SanaWMTransformer3DModel`. Set `extent` to latent frames, height and
+width. Supply `sample` and `chunk_plucker` in NCTHW on the same grid,
+`timestep` [batch, frames], `encoder_hidden_states` [batch, text tokens,
+caption channels] and a binary `encoder_attention_mask`. The graph truncates
+timesteps to integers before embedding them. Package with `into_transformer()`
+to read one NCTHW `noise_pred`.
+
+This profile combines bidirectional gated delta layers and periodic softmax
+layers with Wan rotary phases, key-only temporal filters and post-attention
+Plücker projections. All frames must be valid. It uses precomputed Plücker
+features without the separate raw-camera ray transform branch. The two
+scans are unrolled at import time, so graph size grows with clip length.
+
+### CogVideoX and EasyAnimate predictions
+
+Import with `JointClip { model, batch, frames, text_tokens }.import(...)`.
+Use the latent frame count and the spatial dimensions from the source
+configuration. Supply `encoder_hidden_states` [batch, text tokens, text
+width], one `timestep` per clip and `sample`. Read `noise_pred` in the
+same axis order after packaging with `into_transformer()`.
+
+* `JointVideoModel::CogVideoX` uses [batch, frames, channels, height,
+  width]. Fixed sinusoidal positions require the configured maximum caption
+  length. Rotary checkpoints use the native patch grid. Temporal patch
+  strides must divide the clip length. Supply one `ofs` value per clip if
+  the checkpoint has an offset embedding. Learned positions are excluded.
+* `JointVideoModel::EasyAnimate` uses [batch, channels, frames, height,
+  width] with a single projected text encoder. The graph computes the
+  aspect-preserving rotary crop and supports a prefix of separate text
+  projections followed by shared blocks, with optional post-MLP norms.
+
+These profiles predict one denoising step from external latents and captions.
+
+### ConsisID
+
+Use `JointVideoModel::ConsisId { vision_tokens }` with `JointClip` and
+the CogVideoX spatial layout. For face-enabled checkpoints supply
+`id_cond` [batch, LFE_id_dim] and one `id_vit_hidden_0`, `id_vit_hidden_1`,
+… [batch, vision_tokens, LFE_vit_dim] per scale. The graph maps these
+features to learned queries once and applies the checkpoint's cross-attention
+at its configured interval. Face detection, vision encoding and any keypoint
+preprocessing remain external. The scale count must divide extractor depth
+and the injection interval must divide video depth.
+
+### CogView3 Plus and CogView4
+
+Use `CogView` with the desired batch, text token count and latent
+`extent` [height, width]. Select `CogViewModel::Plus3` for the fixed
+sinusoidal grid or `CogViewModel::V4 { attention_mask }` for two-axis
+rotary positions. Both spatial dimensions must divide into whole patches.
+The Plus3 patch grid must fit within `pos_embed_max_size` on each axis.
+
+Package the imported component with `into_transformer()`. Supply FP32
+`sample` [batch, channels, height, width], `encoder_hidden_states`
+[batch, text tokens, text width], `timestep` [batch] and three [batch, 2]
+inputs named `original_size`, `crop_coords` and `target_size` in pipeline
+pixel coordinates. For masked V4 supply `attention_mask` [batch, text
+tokens] with 1 for real tokens and 0 for padding. The graph generates
+the position and conditioning embeddings and returns one NCHW prediction
+as `noise_pred`. Text encoding and scheduler steps are external.
+
+### GLM-Image
+
+Select `CogViewModel::GlmImage { attention_mask }` in `CogView`. The
+standalone transformer shares the CogView4 raster and mask conventions.
+Supply glyph features as `encoder_hidden_states`, plus `sample`, `timestep`,
+`crop_coords` and `target_size`. Omit `original_size`. Two additional
+inputs have shape [batch, patch rows × patch columns] in raster order.
+
+* `prior_token_id` contains Int64 indices into the checkpoint codebook.
+* `prior_token_drop` contains Boolean flags. True clears the selected row
+  before projection. Pass all true for the unconditional guidance branch.
+
+The graph looks up selected rows at source precision and computes the
+glyph and prior projections. Token generation, upsampling to the patch
+grid and glyph encoding are external. This profile does not consume
+reference-image KV caches.
+
+### JoyImage Edit and Edit Plus
+
+Import a fixed layout with `JoyImage::import` and package the component
+with `into_transformer()`. Both profiles take FP32 `sample`, `timestep`
+[batch] and `encoder_hidden_states` [batch, text tokens, text width].
+The single-step `noise_pred` retains the input layout with the configured
+output channel count. Text encoding, latent preparation and scheduling
+remain external.
+
+* `JoyImage::Edit` takes a latent `extent` [frames, height, width] and
+  NCTHW inputs for `items: None`. With an item count, insert the item
+  axis after batch and place the target last, after equal-sized references.
+  Multiple items require temporal patch size one. The graph assigns the
+  target the first rotary coordinates without moving the latent buffers.
+* `JoyImage::Plus` takes [batch, capacity, channels, pt, ph, pw].
+  Supply one list of [frames, rows, columns] **in patches** per batch
+  entry in `grids`. Pack the target first, then each reference in raster
+  order, and pad the tail to capacity. For example, grids [1, 2, 2] and
+  [1, 1, 2] occupy six slots. Use `masked: true` with Boolean
+  `encoder_hidden_states_mask` [batch, text tokens] to exclude padding
+  and false text positions from attention. Without a mask every slot
+  participates, as in the upstream transformer.
+
+### Kandinsky 5
+
+Use `Kandinsky5 { batch, extent, text_tokens, scale_factor }` with
+`import` and `into_transformer()` for one regular-attention video
+prediction. Set extent to the unpatched latent duration, height and
+width. Positions start at zero on each axis. The three positive scale
+factors divide temporal, row and column positions.
+
+Supply FP32 `sample` [batch, frames, height, width, channels],
+`encoder_hidden_states` [batch, text_tokens, in_text_dim],
+`pooled_projections` [batch, in_text_dim2] and `timestep` [batch].
+For visual conditioning, supply the already concatenated sample,
+condition and mask with 2 × in_visual_dim + 1 channels. Read
+channel-last `noise_pred`. Sparse attention, text encoding, scheduling
+and latent codecs are outside this profile.
+
+### Kandinsky 6
+
+`Kandinsky6` imports one channel-last prediction. Set `extent` to the
+latent frame count, height and width. Use `into_transformer()` with
+FP32 `sample` [batch, frames, height, width, channels], `timestep`
+[batch], `encoder_hidden_states` [batch, text tokens, in_text_dim]
+and `pooled_projections` [batch, in_text_dim2]. A visual conditioning
+checkpoint expects the noisy latent, conditioning latent and mask
+concatenated along channels. Read `noise_pred` in the same axis order.
+
+* Set `audio_tokens` to the audio sequence length for joint prediction.
+  Supply `audio_hidden_states` [batch, audio tokens, in_audio_dim] and
+  read `audio_noise_pred` alongside video. With `None` the graph omits
+  the audio projections, encoder and cross-modal updates.
+* Enable `masked` for a Boolean `encoder_attention_mask` [batch, text
+  tokens] with true for visible keys. Enable `token_types` for Int64
+  `visual_token_type_ids` [batch, patch frames] on checkpoints with
+  a type table. Set `tail_reference` to give the final patch frame
+  temporal coordinate zero, as used for an appended reference.
+* Each video grid axis supports up to 128 patches. Audio and text
+  each support up to 2048 tokens. Cross-modal rotary attention needs
+  equal head widths. Legacy swapped modulation needs equal time widths.
+
+The caller supplies encoded inputs and runs the scheduler and codecs.
+
+### Kandinsky 6 SR
+
+`Kandinsky6Sr { batch, extent }` imports one super-resolution tile.
+Use `into_transformer()` with FP32 `sample` [batch, frames, height,
+width, channels] containing the noisy latent, anchor latent and mask
+in channel order, plus `timestep` [batch]. Read `noise_pred` in the same
+layout. The caller handles tile overlap, scheduling and decoding.
+
+Each patch grid axis is limited to 128 positions. Spatial grid dimensions
+must be divisible by eight. The graph computes NABLA visibility per head
+and layer, combining cumulative attention mass with an odd-sized sliding
+window. Each 8×8 query tile shares a visibility row through grouped-query
+Attention. A window covering the whole grid or threshold 1 skips the
+selector. This represents the mask with standard ONNX operators. Skipping
+masked dot products depends on the execution provider.
+
+### AnyFlow and AnyFlow FAR
+
+Use `VideoDenoiser::AnyFlow { extent }` or
+`VideoDenoiser::AnyFlowFar { extent, last_only }` with
+`extent = [frames, height, width]` and `into_transformer()`.
+Supply FP32 `sample` in [batch, frames, channels, height, width] order,
+`timestep` and `r_timestep` in [batch, frames] order, and
+`encoder_hidden_states` plus optional `encoder_hidden_states_image` as
+[batch, sequence, features]. The config selects r or t-r for the second
+embedding. Spatial patches share each frame's modulation.
+
+FAR requires a fixed positive `chunk_partition` covering all frames.
+History before the last `full_chunk_limit` chunks uses double-sized
+spatial patches. Each chunk attends through its own end. Read
+`noise_pred` in sample order for the full-resolution suffix or, with
+`last_only`, just the final chunk. The latter combines prefix prefill
+and one prediction, including the upstream attention padding. It
+recomputes history on each call and has no persistent KV cache.
+These profiles cover inference without a separate clean training clip.
+
+### HunyuanVideo and HunyuanVideo 1.5
+
+Call `import_hunyuan_video` with `VideoGeometry` and convert the result with
+`into_transformer()`. Supply FP32 `sample` in [batch, channels, frames,
+height, width] order, `timestep` in model units per batch row, and
+`encoder_hidden_states` in [batch, tokens, features] order. Use unpadded
+embeddings of the specified lengths. Read `noise_pred` in sample order.
+
+* `HunyuanVideo::Base` takes `pooled_projections` and, for distilled
+  checkpoints, `guidance`. For latent concatenation supply the combined
+  sample. First-frame token replacement is unsupported.
+* `HunyuanVideo::V15` takes `encoder_hidden_states_2` (ByT5) and
+  `image_embeds`. As in Diffusers, an all-zero image tensor across the
+  batch disables image attention. MeanFlow checkpoints take `timestep_r`.
+
+These profiles use RMS query/key normalization and 4× feed-forward
+expansion. Prompt encoding, sampling and video decoding remain external.
+
+For `HunyuanVideo::Framepack`, supply four fixed lists of frame indices
+in current, clean, 2× history and 4× history order. Each list must be
+nonempty. All batch rows share these positions. The checkpoint needs
+both the vision projection and the history embedder with 1×2×2 base
+patches. Add `image_embeds` and three sample-layout inputs
+`latents_clean`, `latents_history_2x` and `latents_history_4x` to the
+base inputs. Each history input uses the sample's spatial extent and
+the frame count of its own list. The graph replicates partial patch
+edges, averages rotary phases at import time, and returns predictions
+for current frames only.
+
+### HunyuanImage
+
+Use `import_hunyuan_image` with `VideoGeometry` and `into_transformer()`.
+A two-axis patch configuration requires one frame in the geometry and
+uses NCHW for `sample` and `noise_pred`. A three-axis configuration
+uses NCFHW. Patch and rotary ranks must agree. All extents are latent
+sizes before patching.
+
+Supply FP32 `encoder_hidden_states` without padding and one `timestep`
+per batch row. Set the optional ByT5 token count and supply unpadded
+`encoder_hidden_states_2` when the checkpoint has a second text
+projection. MeanFlow uses `timestep_r` and averages the two time
+embeddings before adding optional `guidance`. The same RMS QK and 4×
+feed-forward constraints apply as for HunyuanVideo.
+
+### Helios
+
+Use `VideoDenoiser::Helios { extent, indices }` and `into_transformer()`
+with a multi-term memory checkpoint and 1×2×2 patches. The four fixed
+frame index lists correspond to the current clip and the short, medium
+and long histories. All lists must be nonempty and shared across batch
+rows. The first list must span `extent[0]` frames.
+
+Supply FP32 `sample`, `latents_history_short`, `latents_history_mid`
+and `latents_history_long` in [batch, channels, frames, height, width]
+order, using each list's frame count and the same spatial extent.
+Also supply `timestep` per batch row and `encoder_hidden_states` in
+[batch, tokens, features] order. Read `noise_pred` for the current clip.
+
+The graph honors zero or shared history time, current-only or full
+cross-attention and optional scalar or per-head history key gains. It
+replicates partial patch edges and pools rotary phases as in Framepack.
+The last block projects queries only for current frames while retaining
+all history keys and values. The caller manages history between calls.
+
+### MotifVideo
+
+Use `import_motif_video` with `VideoGeometry` and `into_transformer()`.
+Set the optional image token count when the model includes a vision
+projection. Supply FP32 `sample` in [batch, channels, frames, height,
+width] order, `timestep` per batch row and unpadded
+`encoder_hidden_states` in [batch, tokens, features] order. Supply
+`image_embeds` in the same token layout for vision conditioning.
+Read `noise_pred` in sample order.
+
+The profile supports LayerNorm, RMS query/key normalization and 4×
+feed-forward expansion. The dual and single encoder stages can each
+enable extra text attention. These paths exclude vision tokens from
+their keys and values. Decoder blocks restart from the original
+projected patches with the encoded video as context. The caller handles
+latent preparation, scheduling and decoding.
+
+### HunyuanDiT
+
+Call `import_hunyuan_dit` on the transformer directory with
+`[batch, latent_height, latent_width]`. Use `into_transformer()` for a
+single prediction. Supply FP32 NCHW `sample`, one FP32 `timestep` per
+row, FP32 `encoder_hidden_states` and `encoder_hidden_states_t5` at the
+configured text lengths, and int64 `text_embedding_mask` and
+`text_embedding_mask_t5` with 1 for valid tokens. The pooler reads
+all T5 rows before learned padding replaces masked caption rows.
+
+For style conditioning also supply FP32 `image_meta_size` with six
+values per row and int64 `style` with one zero per row. With
+`learn_sigma`, the second half of the `noise_pred` channels carries
+the variance prediction. The profile uses the centered 512px rotary
+grid, even block depth, LayerNorm and approximate GELU. Text encoding,
+ControlNet residuals, scheduling and image decoding are outside this
+profile.
+
+### PriorTransformer
+
+Call `import_prior` with the prior directory and `PriorOptions`, then
+`into_transformer()`. This profile uses a linear text projection, four
+additional tokens including a learned prediction token, SiLU time
+conditioning and optional input and projection LayerNorm.
+
+Supply FP32 `encoder_hidden_states` in [batch, tokens, features] order,
+`proj_embedding` and noisy `hidden_states` as matrices, and `timestep`
+as a batch vector. With `masked: true`, supply an int64 `attention_mask`
+in [batch, tokens] order with 1 for valid text. This also activates
+causal attention. With `masked: false`, all tokens attend bidirectionally.
+
+Use `predicted_image_embedding` for the scheduler. The additional
+`post_processed_prediction` applies the checkpoint's CLIP scale and
+mean to that prediction. When sampling, apply the CLIP transform to
+the final latent after the scheduler loop. Scheduling and downstream
+image decoding remain caller responsibilities.
+
+### Ideogram 4 and 4.6
+
+Use `import_ideogram` with `IdeogramOptions` and `into_transformer()`
+for one packed prediction. Choose `Ideogram::V4` or
+`Ideogram::V46 { reference_tokens }` with zero reference tokens for
+generation and a positive count for editing.
+
+Supply compact FP32 `encoder_hidden_states`, optional
+`reference_hidden_states` and `hidden_states` in that order. Each
+tensor is [batch, modality tokens, features]. The graph projects only
+the rows for that modality. Use the same concatenation order for
+int64 `position_ids` in [batch, total tokens, 3] with time, height
+and width coordinates. With `segmented`, supply int64 `segment_ids`
+as [batch, total tokens] to isolate samples. Otherwise each batch row
+is one sequence. FP32 `timestep` is a vector per batch or a matrix
+[batch, total tokens] with `token_time`.
+
+Read the final `image_tokens` rows of `noise_pred` for the target
+velocity. The graph returns all packed rows. The caller handles text
+encoding, patchification, scheduling and decoding.
+
+### Ernie Image
+
+Use `import_ernie_image` with `FlowGeometry` and `into_transformer()`
+for one prediction. Rows and columns count patches. Supply NCHW
+FP32 `hidden_states`, one FP32 `timestep` per row, FP32 `text_bth`
+of shape [batch, text_tokens, text_in_dim] and int64 `text_lens`
+of shape [batch]. Allocate at least one text slot. Each length is the
+number of valid leading tokens, from zero through `text_tokens`.
+It also sets the first rotary coordinate of every image patch in
+that row. Read the NCHW output from `noise_pred`.
+
+This profile uses QK RMSNorm, optional text projection and three
+positive even rotary axis widths. Text encoding, scheduling and
+latent decoding stay with the caller.
+
+### PRX
+
+Use `import_prx` with `FlowGeometry` and `into_transformer()` for a
+single prediction. Rows and columns count patches. Supply FP32 NCHW
+`hidden_states`, FP32 `encoder_hidden_states` in [batch, text tokens,
+features] order, one FP32 `timestep` per row and an FP32
+`attention_mask` of shape [batch, text tokens]. Use 1 for visible
+tokens and 0 for padding. An all-ones mask selects the unmasked path.
+Read the NCHW result from `noise_pred`.
+
+Both direct and bottleneck patch projections support optional resolution
+conditioning. The graph derives height and width from the input grid
+before patching. Text encoding, scheduling and any latent decoding
+remain external.
+
+### Krea 2
+
+Use `import_krea2` with `FlowGeometry` and `into_transformer()` for one
+packed prediction. Supply FP32 `hidden_states` in [batch, image tokens,
+channels] order, `encoder_hidden_states` in [batch, text tokens, encoder
+layers, text width] order, `encoder_attention_mask` as [batch, text
+tokens] with 1 for visible keys, and one `timestep` per batch row.
+Use the same text layer ordering as the checkpoint. Read `noise_pred`
+in image token order.
+
+The graph fuses encoder layers at each token, refines the caption and
+runs joint attention with the pipeline's rectangular grid coordinates.
+Text positions are at the origin. Text encoding, image packing, sampling
+and decoding remain external.
+
+### OmniGen
+
+Call `import_omnigen` with target `FlowGeometry` and an ordered slice of
+`OmniReference` entries. Rows and columns count patches. Each
+`after_tokens` counts only the original text IDs before that reference.
+For example, offsets 1 and 3 with four IDs produce one text token, the
+first reference, two text tokens, the second reference and the last
+text token. Pass an empty slice for text-only conditioning.
+
+Use `into_transformer()` with int64 `input_ids` shaped [batch, text
+tokens] without padding or placeholders, FP32 `timestep` per row and
+FP32 NCHW `hidden_states`. Supply each reference as an NCHW FP32
+latent named `reference_0`, `reference_1`, and so on. All batch rows
+use the same layout. The graph adds the time token and derives rotary
+positions and attention boundaries. Read NCHW `noise_pred`.
+
+The profile supports equal query and KV head counts, SiLU timestep
+embeddings and short and long Su rotary factors. Tokenization, image
+encoding, scheduling and decoding are external.
+
+### NucleusMoE Image
+
+Use `import_nucleus_image` with a single packed image grid per row and
+`into_transformer()`. Supply FP32 `hidden_states` [batch, rows × columns,
+in_channels], `encoder_hidden_states` [batch, text_tokens, joint_attention_dim],
+`encoder_hidden_states_mask` [batch, text_tokens] with ones for visible
+keys and zeros for padding, and normalized `timestep` [batch]. The graph
+returns packed `noise_pred` with patch_size² × out_channels features.
+
+Dense and expert-choice blocks can coexist. Each expert selects tokens
+within each image according to the configured capacity. Expert matrices
+stay in their source layout. The graph supports grouped KV heads and
+both sigmoid and softmax routing. Caption encoding, scheduling and
+latent packing and decoding are external.
+
+### HiDream Image
+
+Use `import_hidream` with `HiDreamGeometry` and `into_transformer()`.
+The grid specifies patch rows, patch columns and T5 sequence length.
+Supply FP32 NCHW `hidden_states`, `timesteps` in scheduler units [batch],
+`pooled_embeds` [batch, text_emb_dim], `encoder_hidden_states_t5`
+[batch, T5 tokens, caption_channels[0]] and `encoder_hidden_states_llama3`
+[available states, batch, Llama tokens, caption_channels[1]].
+Read FP32 NCHW `noise_pred`.
+
+Provide the Llama hidden states in encoder order. The graph selects a
+state for every double and single block using `llama_layers`, including
+negative indices. This profile uses full-head three-axis rotary embeddings,
+dense or shared plus routed SwiGLU experts and the upstream padding
+capacity for rectangular images. Text encoders, scheduling and the
+image codec remain external.
+
+### Mochi
+
+Use `import_mochi` with `VideoGeometry` and `into_transformer()`.
+Set extent to latent frames, height and width before patching. Supply
+FP32 NCTHW `hidden_states`, FP32 `encoder_hidden_states` [batch, tokens,
+text_embed_dim], boolean `encoder_attention_mask` [batch, tokens] with
+true for visible caption tokens and FP32 `timestep` [batch]. Read
+NCTHW `noise_pred`.
+
+The graph pools masked captions, computes head-specific rotary phases
+from the original learned frequencies and updates both streams until
+the final video prediction. Text encoding, scheduling and latent video
+decoding remain external. This profile uses RMS-normalized queries and
+keys, SwiGLU and a fixed grid with whole spatial patches.
+
+### Cosmos video
+
+Use `Cosmos { video, fps, per_frame }` with `import` and `into_transformer()`.
+The video extent is the latent frame count, height and width. Set `fps`
+to the actual video frame rate or omit it for unscaled temporal positions.
+
+Supply FP32 NCTHW `hidden_states` with the configured input channels,
+including any condition channel, FP32 `encoder_hidden_states` [batch,
+tokens, text width] before optional cross-attention projection and a
+boolean `attention_mask` [batch, tokens] with true for visible text.
+For models with `concat_padding_mask`, supply FP32 `padding_mask`
+[batch, 1, height, width] already resized to the latent grid.
+FP32 `timestep` has shape [batch] or [batch, 1, frames, 1, 1] in
+per-frame mode, which requires temporal patch size one.
+
+Read NCTHW `noise_pred`. This text-conditioned profile supports
+optional learned axis positions. Image-context attention, ControlNet
+residuals, scheduling and codecs are outside this profile.
+
+### Cosmos 3 Omni
+
+Use `Cosmos3::import` and `into_transformer()` with a flat Diffusers
+checkpoint. Each prediction packs one causal text prefix, one latent
+video and optional sound and action sequences, in that order. The
+action domain is selected at import. Supply these tensors.
+
+| Input | Type | Layout |
+| --- | --- | --- |
+| `input_ids` | INT64 | [text_tokens] |
+| `position_ids` | INT64 | [3, total_tokens] in temporal, height and width order |
+| `vision_tokens` | FP32 | [1, channels, frames, height, width] |
+| `sound_tokens` | FP32 | [sound_dim, sound_tokens] when enabled |
+| `action_tokens` | FP32 | [action_tokens, action_dim] when enabled |
+| `timesteps` | FP32 | One value per noisy vision patch, then each sound and action token |
+
+Set `condition_frames` to the zero-based clean frame indices or an empty
+vector. Include all frames in the coordinates. The graph pads spatial
+edges to whole patches, so each frame uses ceil(height / patch_size)
+× ceil(width / patch_size) positions. The caller supplies the upstream
+coordinates including modality offsets and frame-rate scaling. The
+graph applies the configured timestep scale internally.
+
+The outputs `noise_pred`, `audio_noise_pred` and `action_noise_pred`
+match their respective latent input layouts. Clean video frames have
+zero predictions. All sound and action rows are noisy. This profile
+covers a single packed item. Tokenization, scheduling and codecs are
+external.

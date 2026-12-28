@@ -1,9 +1,91 @@
 use super::*;
+use nxrt_ir::scan::ScanSpec;
 
 /// Final carried tensors followed by any stacked per-iteration results.
 pub struct LoopOutputs {
     pub carried: Vec<Value>,
     pub scans: Vec<Value>,
+}
+
+// Scope attachment and construction limits are the same for Loop and
+// Scan. Only their positional contracts and time dimensions differ.
+struct Body {
+    graph: Graph,
+    bytes: usize,
+    room: usize,
+}
+
+impl Body {
+    fn prepare(op: &OpBuilder<'_>, kind: &str, builder: GraphBuilder) -> Result<Self> {
+        if !builder.parameters.is_empty() || !builder.graph.model_metadata_props.is_empty() {
+            return Err(invalid(format!(
+                "a closed {kind} body needs inline constants and no model metadata, supply external tensors explicitly as carries"
+            )));
+        }
+        let bytes = builder.inline_bytes;
+        op.check_inline_budget(bytes)?;
+        let graph = builder.finish()?;
+        let room = op
+            .builder
+            .limits
+            .max_nodes
+            .saturating_sub(body_nodes(&graph));
+        if room <= op.builder.graph.num_nodes() {
+            return Err(invalid(format!(
+                "{kind} body and owner exceed max_nodes, reduce the body or increase the graph limit"
+            )));
+        }
+        Ok(Self { graph, bytes, room })
+    }
+
+    fn attach(
+        mut self,
+        op: &mut OpBuilder<'_>,
+        inputs: Vec<Option<ValueId>>,
+        results: Vec<(DataType, Vec<DimExpr>)>,
+        carries: usize,
+        scan: Option<&ScanSpec>,
+    ) -> LoopOutputs {
+        op.builder.rename_body(&mut self.graph, &HashMap::new());
+        let mut outputs = Vec::with_capacity(results.len());
+        for (dtype, shape) in results {
+            let port = op.builder.auto_value();
+            op.builder
+                .facts
+                .insert(port, NodeIo::typed(TypeInfo::new(dtype, shape)));
+            outputs.push(port);
+        }
+        op.builder.limits.max_nodes = self.room;
+        op.builder.inline_bytes += self.bytes;
+        let mut carried: Vec<_> = outputs.iter().map(|&id| op.builder.handle(id)).collect();
+        let scans = carried.split_off(carries);
+        let kind = if scan.is_some() { "Scan" } else { "Loop" };
+        let mut node = Node::new(NodeId(0), kind, inputs, outputs);
+        if let Some(spec) = scan {
+            node.attributes.insert(
+                "num_scan_inputs".into(),
+                Attribute::Int(spec.inputs.len() as i64),
+            );
+            for (name, axes) in [("input", &spec.inputs), ("output", &spec.outputs)] {
+                if axes.iter().any(|a| a.axis() != 0) {
+                    node.attributes.insert(
+                        format!("scan_{name}_axes"),
+                        Attribute::Ints(axes.iter().map(|a| a.axis()).collect()),
+                    );
+                }
+                if axes.iter().any(|a| a.reversed()) {
+                    node.attributes.insert(
+                        format!("scan_{name}_directions"),
+                        Attribute::Ints(axes.iter().map(|a| i64::from(a.reversed())).collect()),
+                    );
+                }
+            }
+        }
+        node.name = op.next_node_name(kind);
+        let owner = op.builder.graph.insert_node(node);
+        op.builder.graph.set_subgraph(owner, "body", self.graph);
+        LoopOutputs { carried, scans }
+    }
 }
 
 impl OpBuilder<'_> {
@@ -21,25 +103,9 @@ impl OpBuilder<'_> {
         initial: &[&Value],
         body: GraphBuilder,
     ) -> Result<LoopOutputs> {
-        if !body.parameters.is_empty() || !body.graph.model_metadata_props.is_empty() {
-            return Err(invalid(
-                "a closed Loop body needs inline constants and no model metadata, supply external tensors explicitly as carries",
-            ));
-        }
-        let bytes = body.inline_bytes;
-        self.check_inline_budget(bytes)?;
-        let mut body = body.finish()?;
-        nxrt_ir::state::validate_tensor_loop_body(&body).map_err(invalid)?;
-        let room = self
-            .builder
-            .limits
-            .max_nodes
-            .saturating_sub(body.num_nodes());
-        if room <= self.builder.graph.num_nodes() {
-            return Err(invalid(
-                "Loop body and owner exceed max_nodes, reduce the body or increase the graph limit",
-            ));
-        }
+        let scope = Body::prepare(self, "Loop", body)?;
+        let body = &scope.graph;
+        nxrt_ir::state::validate_tensor_loop_body(body).map_err(invalid)?;
         if body.inputs().len() - 2 != initial.len() {
             return Err(invalid(format!(
                 "Loop needs {} initial tensors, received {}",
@@ -72,7 +138,7 @@ impl OpBuilder<'_> {
             }
             inputs.push(Some(value.id));
         }
-        let mut outputs = Vec::with_capacity(body.outputs().len() - 1);
+        let mut results = Vec::with_capacity(body.outputs().len() - 1);
         let scan = if body.outputs().len() - 1 > initial.len() {
             // Anonymous dimensions are independent unknowns after an ONNX
             // round trip. Name the common scan axis without reusing a user
@@ -90,11 +156,6 @@ impl OpBuilder<'_> {
         } else {
             None
         };
-        // Closed scopes have no external references. Give every body value
-        // a fresh name to prevent shadowing during ONNX serialization.
-        for mut value in body.values_mut() {
-            value.set_name(Some(self.builder.fresh_name()));
-        }
         for (i, &id) in body.outputs()[1..].iter().enumerate() {
             let result = body.value(id);
             let mut shape: Vec<_> = result.shape().iter().copied().map(DimExpr::from).collect();
@@ -105,20 +166,44 @@ impl OpBuilder<'_> {
                         .into(),
                 );
             }
-            let port = self.builder.auto_value();
-            self.builder
-                .facts
-                .insert(port, NodeIo::typed(TypeInfo::new(result.dtype(), shape)));
-            outputs.push(port);
+            results.push((result.dtype(), shape));
         }
-        self.builder.limits.max_nodes = room;
-        self.builder.inline_bytes += bytes;
-        let mut carried: Vec<_> = outputs.iter().map(|&id| self.builder.handle(id)).collect();
-        let scans = carried.split_off(initial.len());
-        let mut node = Node::new(NodeId(0), "Loop", inputs, outputs);
-        node.name = self.next_node_name("Loop");
-        let owner = self.builder.graph.insert_node(node);
-        self.builder.graph.set_subgraph(owner, "body", body);
-        Ok(LoopOutputs { carried, scans })
+        Ok(scope.attach(self, inputs, results, initial.len(), None))
+    }
+
+    /// Iterate over equally long tensors. Each axis is relative to its full
+    /// sequence. The closed body takes carries then slices and returns their
+    /// successors then the rows to stack. An empty sequence preserves all
+    /// initial tensors. Omit output axes for a final-state-only reduction.
+    pub fn tensor_scan(
+        &mut self,
+        initial: &[&Value],
+        sequences: &[(&Value, ScanAxis)],
+        output_axes: &[ScanAxis],
+        body: GraphBuilder,
+    ) -> Result<LoopOutputs> {
+        let scope = Body::prepare(self, "Scan", body)?;
+        let spec = ScanSpec {
+            carries: initial.len(),
+            inputs: sequences.iter().map(|&(_, axis)| axis).collect(),
+            outputs: output_axes.to_vec(),
+        };
+        let mut inputs = Vec::new();
+        let mut types = Vec::new();
+        for (i, value) in initial
+            .iter()
+            .copied()
+            .chain(sequences.iter().map(|&(v, _)| v))
+            .enumerate()
+        {
+            let ty = self
+                .type_info(value)?
+                .ok_or_else(|| invalid(format!("Scan input {i} needs a tensor dtype and shape")))?;
+            types.push((ty.dtype, ty.shape.as_slice()));
+            inputs.push(Some(value.id));
+        }
+        let results =
+            nxrt_ir::state::tensor_scan_outputs(&scope.graph, &spec, &types).map_err(invalid)?;
+        Ok(scope.attach(self, inputs, results, initial.len(), Some(&spec)))
     }
 }

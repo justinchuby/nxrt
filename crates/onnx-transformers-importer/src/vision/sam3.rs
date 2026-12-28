@@ -16,6 +16,7 @@ mod detr_encoder;
 pub use detr_decoder::{ImportedSam3DetrDecoder, import_sam3_detr_decoder_checkpoint};
 mod geometry;
 mod image_head;
+pub(crate) use image_head::detector_config;
 pub use image_head::{
     ImportedSam3ImageHead, ImportedSam3TextPromptedImage, import_sam3_image_head_checkpoint,
     import_sam3_text_and_box_prompted_image_checkpoint, import_sam3_text_prompted_image_checkpoint,
@@ -46,10 +47,18 @@ pub use tracker_video_components::{
 mod video_association;
 mod video_detections;
 mod video_frame_plan;
+mod video_mask_cleanup;
+mod video_preprocessing;
 pub use video_frame_plan::{
-    Sam3VideoFrame, Sam3VideoFramePlan, Sam3VideoFramePlanner, Sam3VideoFrameState,
-    Sam3VideoMemoryBatch, import_sam3_video_frame_planner,
+    Sam3VideoFrame, Sam3VideoFrameObservation, Sam3VideoFramePlan, Sam3VideoFramePlanner,
+    Sam3VideoFrameState, Sam3VideoMemoryBatch, Sam3VideoPreparedUpdate, Sam3VideoTrackPrediction,
+    import_sam3_video_frame_planner,
 };
+pub use video_preprocessing::import_sam3_video_frame_program;
+mod video_parent;
+pub use video_parent::{ImportedSam3VideoParent, import_sam3_video_parent};
+mod video_results;
+pub use video_results::{Sam3VideoObjectResult, Sam3VideoObjectScore, finish_sam3_video_results};
 mod video_lifecycle;
 mod video_memory_masks;
 pub use video_memory_masks::prepare_sam3_video_memory_masks;
@@ -74,7 +83,8 @@ pub use video_association::{
     Sam3VideoAssociator, import_sam3_video_associator,
 };
 pub use video_detections::{
-    Sam3VideoDetection, Sam3VideoDetectionFilter, import_sam3_video_detection_filter,
+    Sam3VideoDetection, Sam3VideoDetectionFilter, Sam3VideoPromptDetections, Sam3VideoSelectedMask,
+    import_sam3_video_detection_filter,
 };
 pub use video_lifecycle::{
     Sam3VideoLifecycle, Sam3VideoLifecycleState, Sam3VideoLifecycleUpdate,
@@ -87,7 +97,8 @@ pub use video_update::{
 mod tracker_prompts;
 
 pub use pyramid::{
-    ImportedSam3Vision, import_sam3_tracker_video_vision_checkpoint, import_sam3_vision_checkpoint,
+    ImportedSam3Vision, import_sam3_tracker_video_vision_checkpoint,
+    import_sam3_video_detector_vision_checkpoint, import_sam3_vision_checkpoint,
 };
 pub use tower::{ImportedSam3Vit, import_sam3_vit_checkpoint};
 pub use tracker_decoder::{
@@ -231,14 +242,19 @@ fn read_config(directory: &Path, options: ImportOptions) -> Result<(Config, Vec<
 }
 
 impl Config {
-    fn bind_stem(&self, source: &AdmittedSafeTensors, namespace: &str) -> Result<TiledPatchStem> {
+    fn image_shape(&self) -> [usize; 3] {
         let [h, w] = match self.image_size.as_ref() {
             None => [1008; 2],
             Some(Size::Scalar(n)) => [*n; 2],
             Some(Size::Pair(hw)) => *hw,
         };
-        let patch = self.patch_size.unwrap_or(NonZeroUsize::new(14).unwrap());
         let channels = self.num_channels.map_or(3, NonZeroUsize::get);
+        [channels, h, w]
+    }
+
+    fn bind_stem(&self, source: &AdmittedSafeTensors, namespace: &str) -> Result<TiledPatchStem> {
+        let [channels, h, w] = self.image_shape();
+        let patch = self.patch_size.unwrap_or(NonZeroUsize::new(14).unwrap());
         let hidden = self.hidden_size.map_or(1024, NonZeroUsize::get);
         let p = patch.get();
         let pretrain = self.pretrain_image_size.map_or(336, NonZeroUsize::get);

@@ -3,7 +3,8 @@ use super::{
 };
 use nxrt_session::{InferenceSession, Tensor};
 use onnx_transformers_importer::{
-    ImportOptions, import_clip_text_checkpoint, import_sam3_prompt_checkpoint,
+    ImportOptions, import_clip_text_checkpoint, import_clip_text_conditioning,
+    import_sam3_prompt_checkpoint,
 };
 use serde_json::{Value, json};
 use std::{fs, sync::Arc};
@@ -249,8 +250,62 @@ fn clip_text_uses_causal_attention_and_source_eos_pooling_for_each_layout() {
                 }
             })
             .collect();
+        // The one-block fixture exposes raw token plus position embeddings
+        // before its final block. The projected pool must still use its output.
+        let mut before = Vec::new();
+        for batch in ids {
+            for (pos, id) in batch.into_iter().enumerate() {
+                for d in 0..HIDDEN {
+                    before.push(
+                        weights[TOKENS].values[id as usize * HIDDEN + d]
+                            + weights[POS].values[pos * HIDDEN + d],
+                    );
+                }
+            }
+        }
+        let selected = import_clip_text_conditioning(
+            root.path(),
+            Arc::new(Admission),
+            ImportOptions::default(),
+            1.try_into().unwrap(),
+        )
+        .unwrap();
+        assert!(
+            import_clip_text_conditioning(
+                root.path(),
+                Arc::new(Admission),
+                ImportOptions::default(),
+                2.try_into().unwrap()
+            )
+            .is_err()
+        );
+        if !projected {
+            assert!(
+                selected
+                    .weights
+                    .named_initializer(&disk("encoder.layers.0.self_attn.q_proj.weight"))
+                    .is_none()
+            );
+        }
         let ids = Tensor::from_i64(&[2, 5], ids.as_flattened()).unwrap();
         let mask = Tensor::from_i64(&[2, 5], keep.as_flattened()).unwrap();
+        let mut conditioned = InferenceSession::builder()
+            .model_graph(selected.graph, selected.weights)
+            .execution_provider(crate::cpu_for_test("all"))
+            .build()
+            .unwrap();
+        let features = conditioned
+            .run(&[("input_ids", &ids), ("attention_mask", &mask)])
+            .unwrap();
+        assert_eq!(features.len(), 1 + usize::from(projected));
+        assert_eq!(features.last().unwrap().to_vec_f32(), before);
+        if projected {
+            let actual = features[0].to_vec_f32();
+            assert_eq!(actual.len(), pooled.len());
+            for (a, b) in actual.iter().zip(&pooled) {
+                assert!((a - b).abs() < 5e-5);
+            }
+        }
         for optimization in ["none", "all"] {
             let mut session = InferenceSession::builder()
                 .model_graph(imported.graph.clone(), imported.weights.clone())
@@ -367,6 +422,66 @@ fn sam3_prompt_projects_all_causal_clip_rows_at_detector_width() {
     assert_eq!(native.outputs()[1].name, "pooler_output");
     assert_eq!(out[0].shape, [1, 5, HIDDEN]);
     assert_eq!(out[1].shape, [1, 5, 2]);
+    let wrapped = tempfile::tempdir().unwrap();
+    let parent = json!({
+        "model_type": "sam3_video",
+        "architectures": ["Sam3VideoModel"],
+        "detector_config": cfg
+    });
+    write_mapped_checkpoint_with_positions(
+        wrapped.path(),
+        &weights,
+        &parent,
+        |name| {
+            Some(if name == OUT {
+                format!("detector_model.text_encoder.{name}")
+            } else {
+                format!("detector_model.text_encoder.text_model.{name}")
+            })
+        },
+        &[
+            (
+                "detector_model.text_projection.weight",
+                &[2, HIDDEN],
+                &matrix,
+            ),
+            ("detector_model.text_projection.bias", &[2], &bias),
+            ("tracker_neck.unused.weight", &[1], &[1.]),
+        ],
+        None,
+    );
+    let imported = import_sam3_prompt_checkpoint(
+        wrapped.path(),
+        Arc::new(Admission),
+        ImportOptions::default(),
+    )
+    .unwrap_or_else(|error| panic!("{error:#}"));
+    assert_eq!(imported.projection_width, 2);
+    assert!(
+        imported
+            .weights
+            .named_initializer("detector_model.text_projection.weight")
+            .is_some()
+    );
+    assert!(
+        imported
+            .weights
+            .named_initializer("tracker_neck.unused.weight")
+            .is_none()
+    );
+    let mut video = InferenceSession::builder()
+        .model_graph(imported.graph, imported.weights)
+        .execution_provider(nxrt_session::CpuExecutionProvider::unfused().unwrap())
+        .build()
+        .unwrap();
+    let video = video
+        .run(&[("input_ids", &ids), ("attention_mask", &keep)])
+        .unwrap();
+    assert_eq!(video.len(), out.len());
+    for (actual, expected) in video.iter().zip(&out) {
+        assert_eq!(actual.shape, expected.shape);
+        assert_eq!(actual.as_bytes(), expected.as_bytes());
+    }
     for (tensor, want) in out.iter().zip([
         expected.into_iter().flatten().collect::<Vec<_>>(),
         expected_prompt,
@@ -408,4 +523,129 @@ fn clip_text_rejects_an_invalid_eos_or_missing_original_projection() {
     cfg["eos_token_id"] = json!(5);
     write(&cfg);
     assert!(error().contains("text_projection.weight"));
+}
+
+#[test]
+fn standalone_clip_preserves_half_storage_and_matches_rounded_reference() {
+    use nxrt_ir::DataType;
+    for (tag, dtype, storage) in [
+        ("F16", "float16", DataType::Float16),
+        ("BF16", "bfloat16", DataType::BFloat16),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut weights = fixture(false);
+        let mut header = serde_json::Map::new();
+        let mut body = Vec::new();
+        for (key, t) in &mut weights {
+            let start = body.len();
+            for v in &mut t.values {
+                let bits = if storage == DataType::Float16 {
+                    let x = half::f16::from_f32(*v);
+                    *v = x.to_f32();
+                    x.to_bits()
+                } else {
+                    let x = half::bf16::from_f32(*v);
+                    *v = x.to_f32();
+                    x.to_bits()
+                };
+                body.extend(bits.to_le_bytes());
+            }
+            header.insert(
+                key.clone(),
+                json!({"shape":t.shape,"dtype":tag,"data_offsets":[start,body.len()]}),
+            );
+        }
+        let mut header = serde_json::to_vec(&header).unwrap();
+        header.resize(header.len().next_multiple_of(8), b' ');
+        fs::write(
+            dir.path().join("model.safetensors"),
+            [(header.len() as u64).to_le_bytes().to_vec(), header, body].concat(),
+        )
+        .unwrap();
+        let cfg = dir.path().join("config.json");
+        let mut c = config("CLIPTextModel", 5);
+        fs::write(&cfg, serde_json::to_vec(&c).unwrap()).unwrap();
+        let import = || {
+            import_clip_text_checkpoint(dir.path(), Arc::new(Admission), ImportOptions::default())
+        };
+        assert!(import().is_err());
+        c["dtype"] = json!(dtype);
+        fs::write(&cfg, serde_json::to_vec(&c).unwrap()).unwrap();
+        let model = import().unwrap();
+        for key in weights.keys() {
+            let bound = model.weights.named_initializer(key).unwrap();
+            assert_eq!(bound.weight().dtype(), storage);
+            assert_eq!(
+                model
+                    .weights
+                    .external_backing_location(bound.weight())
+                    .unwrap()
+                    .2,
+                weights[key].values.len() * 2
+            );
+        }
+        let mut session = InferenceSession::builder()
+            .model_graph(model.graph, model.weights)
+            .execution_provider(crate::cpu_for_test("all"))
+            .build()
+            .unwrap();
+        let ids = [1, 5, 11, 5, 11];
+        let mask = [1, 1, 1, 1, 0];
+        let expected = reference(&weights, &ids, &mask);
+        let y = session
+            .run(&[
+                ("input_ids", &Tensor::from_i64(&[1, 5], &ids).unwrap()),
+                ("attention_mask", &Tensor::from_i64(&[1, 5], &mask).unwrap()),
+            ])
+            .unwrap();
+        assert_eq!(y[0].shape, [1, 5, HIDDEN]);
+        for (a, b) in y[0]
+            .to_vec_f32()
+            .into_iter()
+            .zip(expected.into_iter().flatten())
+        {
+            assert!((a - b).abs() < 5e-5, "{tag}: {a} vs {b}");
+        }
+    }
+}
+
+#[test]
+fn conditioning_accepts_legacy_training_hint_but_preserves_explicit_storage() {
+    let root = tempfile::tempdir().unwrap();
+    let mut cfg = config("CLIPTextModel", 2);
+    cfg.as_object_mut().unwrap().remove("dtype");
+    cfg["torch_dtype"] = json!("float16");
+    super::write_mapped_checkpoint(
+        root.path(),
+        &fixture(false),
+        &cfg,
+        |name| Some(format!("text_model.{name}")),
+        &[],
+    );
+    let import = || {
+        import_clip_text_conditioning(
+            root.path(),
+            Arc::new(Admission),
+            ImportOptions::default(),
+            std::num::NonZeroUsize::MIN,
+        )
+    };
+    let model = import().unwrap();
+    assert!(
+        model
+            .weights
+            .named_initializer("text_model.embeddings.token_embedding.weight")
+            .is_some()
+    );
+    assert!(
+        import_clip_text_checkpoint(root.path(), Arc::new(Admission), ImportOptions::default())
+            .is_err()
+    );
+    cfg["dtype"] = json!("float16");
+    std::fs::write(
+        root.path().join("config.json"),
+        serde_json::to_vec(&cfg).unwrap(),
+    )
+    .unwrap();
+    assert!(import().is_err());
 }

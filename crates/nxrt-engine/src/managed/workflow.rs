@@ -12,8 +12,8 @@ use nxrt_metadata::{
     ComponentImplementation, PipelineSpec, StateManagement, WorkflowInputSource,
     WorkflowPublicationMode, WorkflowStep,
 };
-use nxrt_session::{HostTensorAllocator, InferenceSession};
-pub use package::{ManagedLoadOptions, PreparedWorkflowPackage};
+use nxrt_session::InferenceSession;
+pub use package::{ManagedEntrypoint, ManagedLoadOptions, PreparedWorkflowPackage};
 use std::collections::BTreeSet;
 
 // Each private worker owns exactly one session. This key never crosses
@@ -31,9 +31,13 @@ pub struct ManagedWorkflow {
 /// Exclusive ownership makes publication of the tensor and opaque participants
 /// unobservable until the complete turn returns. Drop to release the worker.
 pub struct ManagedWorkflowState {
+    allocator: HostTensorAllocator,
     policy: Arc<BundlePolicy>,
     slots: Arc<StateSlots>,
     runtime: WorkflowRuntime,
+    // Only an explicit candidate records its immediate parent's fork point.
+    // The interpreter stamp pins an identity, never a worker or its state.
+    parent: Option<pipeline::SessionTurnVersion>,
 }
 
 /// An exclusive, checked handoff of one committed workflow boundary.
@@ -84,15 +88,24 @@ impl WorkflowHandoff<'_> {
             Arc::new(StateSlots::new(&values)?)
         };
         *self.state = ManagedWorkflowState {
+            allocator: self.target.allocator.clone(),
             policy: self.target.graphs.policy.clone(),
             slots,
             runtime,
+            parent: None,
         };
         Ok(())
     }
 }
 
 impl ManagedWorkflowState {
+    // A private worker has its own fresh incarnation, even at the same turn.
+    // Preserve our right to compete one level up, never the child's right.
+    fn replace_committed(&mut self, mut next: Self) -> Self {
+        next.parent = self.parent.take();
+        std::mem::replace(self, next)
+    }
+
     /// Logical payload bytes of one Host export of this committed slot.
     /// Querying a paged history never reads its pages.
     pub fn export_bytes(&self, slot: &str) -> Result<usize> {
@@ -102,12 +115,12 @@ impl ManagedWorkflowState {
     /// Export independent Host copies of one committed KV pair. No writable alias
     /// or branch authority escapes from the workflow.
     pub fn export_kv(&self, slot: &str) -> Result<[Tensor; 2]> {
-        Ok(self.slots.get(slot)?.export()?)
+        Ok(self.slots.get(slot)?.export_in(&self.allocator)?)
     }
 
-    /// Copy a complete committed fixed bundle in schema order.
+    /// Copy a committed bundle in schema order through the workflow allocator.
     pub fn export_fields(&self, slot: &str) -> Result<Vec<(String, Tensor)>> {
-        Ok(self.slots.get(slot)?.export_fields()?)
+        Ok(self.slots.get(slot)?.export_fields_in(&self.allocator)?)
     }
 
     /// Counts committed turns of the current workflow, including read-only turns.
@@ -228,12 +241,15 @@ impl ManagedWorkflow {
     fn finish(
         w: nxrt_metadata::WorkflowSpec,
         compiled: nxrt_metadata::lowering::CompiledWorkflow,
-        sessions: BTreeMap<String, InvocationSession>,
+        mut sessions: BTreeMap<String, InvocationSession>,
         tensors: BTreeMap<String, InferenceSession>,
         allocator: HostTensorAllocator,
         scope: crate::ProcessorAllocationScope,
         assets: Option<nxrt_model_io::PipelineAssets>,
     ) -> Result<Self> {
+        for session in sessions.values_mut() {
+            session.set_state_allocator(allocator.clone());
+        }
         let graphs = ManagedComponents::bind_plan(w.view(), &compiled, sessions)?;
         let mut signatures = BTreeMap::new();
         for (id, bound) in &graphs.components {
@@ -247,7 +263,7 @@ impl ManagedWorkflow {
                             InvocationType::Tensor { dtype, shape } => {
                                 Some((port.name.as_str(), *dtype, shape.as_deref()))
                             }
-                            InvocationType::State { .. } => None,
+                            InvocationType::State { .. } | InvocationType::Collection(_) => None,
                         }),
                     )
                 };
@@ -353,33 +369,36 @@ impl ManagedWorkflow {
     /// Import a caller-provided history under the shared requirements of
     /// all graphs using this slot. No execution or publication occurs.
     pub fn initial_kv(&self, slot: &str, pair: [Tensor; 2]) -> Result<StateValue> {
-        let (init, shared) = self.graphs.slots.get(slot).with_context(|| {
-            format!("unknown KV slot {slot:?}, choose a declared required slot")
-        })?;
-        ensure!(
-            *init == SlotInitializer::Required,
-            "slot {slot:?} starts empty, omit the supplied value"
-        );
-        shared
+        self.required_input(slot)?
             .initial(slot, pair)
             .with_context(|| format!("import initial KV for slot {slot:?}"))
     }
 
     /// Supply one complete initial value checked against all slot consumers.
     pub fn initial_fields(&self, slot: &str, fields: Vec<(&str, Tensor)>) -> Result<StateValue> {
-        let (_, shared) = self.graphs.slots.get(slot).with_context(|| {
-            format!("unknown state slot {slot:?}, choose a declared bundle slot")
-        })?;
-        shared
+        self.required_input(slot)?
             .initial_fields(fields)
             .with_context(|| format!("import initial fields for slot {slot:?}"))
     }
 
+    fn required_input(&self, slot: &str) -> Result<&SharedStateInput> {
+        let (init, shared) = self.graphs.slots.get(slot).with_context(|| {
+            format!("unknown state slot {slot:?}, choose a declared required slot")
+        })?;
+        ensure!(
+            *init == SlotInitializer::Required,
+            "slot {slot:?} starts automatically, omit the supplied value"
+        );
+        Ok(shared)
+    }
+
     pub fn start(&self, initial: &[(&str, StateValue)]) -> Result<ManagedWorkflowState> {
         Ok(ManagedWorkflowState {
+            allocator: self.allocator.clone(),
             policy: self.graphs.policy.clone(),
-            slots: Arc::new(self.graphs.initial_slots(initial)?),
+            slots: Arc::new(self.graphs.initial_slots(initial, &self.allocator)?),
             runtime: self.plan.worker(),
+            parent: None,
         })
     }
 
@@ -437,7 +456,7 @@ impl ManagedWorkflow {
         for (id, (init, input)) in &target.slots {
             ensure!(
                 *init == SlotInitializer::Required,
-                "destination slot {id:?} starts empty, declare a required initializer for handoff"
+                "destination slot {id:?} starts automatically, declare a required initializer for handoff"
             );
             let value = state.slots.get(id).with_context(|| {
                 format!("missing source slot {id:?}, use matching slot names for handoff")
@@ -486,10 +505,46 @@ impl ManagedWorkflow {
         self.check(source)?;
         source.policy.require_branch()?;
         Ok(ManagedWorkflowState {
+            allocator: source.allocator.clone(),
             policy: source.policy.clone(),
             slots: source.slots.clone(),
             runtime: self.plan.fork(&source.runtime, SESSION)?,
+            parent: None,
         })
+    }
+
+    /// Fork a candidate that can later replace this exact committed parent.
+    /// Independent forks and handoffs carry no promotion rights.
+    pub fn fork_for_promotion(
+        &self,
+        parent: &ManagedWorkflowState,
+    ) -> Result<ManagedWorkflowState> {
+        let mut child = self.fork(parent)?;
+        child.parent = Some(parent.runtime.bind_session_turn_version(SESSION)?);
+        Ok(child)
+    }
+
+    /// Publish a direct candidate's complete committed turn, keeping it
+    /// independently runnable. Finish any partial selection on the child
+    /// first. The caller coordinates external effects and output delivery.
+    /// A stale parent or staging error leaves both states unchanged.
+    pub fn promote(
+        &self,
+        parent: &mut ManagedWorkflowState,
+        child: &ManagedWorkflowState,
+    ) -> Result<()> {
+        self.check(parent)?;
+        self.check(child)?;
+        let point = child.parent.as_ref().context(
+            "workflow state has no parent, use fork_for_promotion on the intended destination",
+        )?;
+        ensure!(
+            parent.runtime.session_version_matches(SESSION, point),
+            "stale or unrelated workflow parent, fork a fresh candidate from the destination or promote nested choices one level at a time"
+        );
+        let next = self.fork(child)?;
+        parent.replace_committed(next);
+        Ok(())
     }
 
     /// Run a tensor workflow without constructing a generation prompt.
@@ -583,7 +638,51 @@ pub(crate) struct ManagedBackend {
     histories: std::collections::HashMap<String, Arc<StateSlots>>,
 }
 
+/// Pin only the committed frame, including the absence of a first turn.
+/// The policy identity prevents installing a frame under different owners.
+pub(crate) struct ManagedFork {
+    policy: Arc<BundlePolicy>,
+    head: Option<Arc<StateSlots>>,
+}
+
 impl ManagedBackend {
+    pub(crate) fn capture_fork(&self, source: &str) -> Result<ManagedFork> {
+        let policy = &self.program.graphs.policy;
+        policy.require_branch()?;
+        Ok(ManagedFork {
+            policy: policy.clone(),
+            head: self.histories.get(source).cloned(),
+        })
+    }
+
+    /// Reserve the child before the interpreter commits its maps. Dropping
+    /// this closure on any staging failure leaves no visible slot entry.
+    pub(crate) fn prepare_fork<'a>(
+        &'a mut self,
+        child: &str,
+        fork: ManagedFork,
+    ) -> Result<impl FnOnce() + 'a> {
+        ensure!(
+            Arc::ptr_eq(&self.program.graphs.policy, &fork.policy),
+            "foreign managed slot frame for {child:?}, fork within the original workflow"
+        );
+        self.histories
+            .try_reserve(1)
+            .context("reserve managed fork history, release unused sessions and retry")?;
+        let std::collections::hash_map::Entry::Vacant(entry) =
+            self.histories.entry(child.to_owned())
+        else {
+            anyhow::bail!(
+                "workflow session {child:?} already owns opaque slots, choose an unused child session"
+            );
+        };
+        Ok(move || {
+            if let Some(head) = fork.head {
+                entry.insert(head);
+            }
+        })
+    }
+
     pub(crate) fn allocator(&self) -> HostTensorAllocator {
         self.program.allocator.clone()
     }
@@ -591,7 +690,11 @@ impl ManagedBackend {
     pub(crate) fn turn(&mut self, id: Option<&str>) -> Result<impl WorkflowNodeHost + '_> {
         let frame = match id.and_then(|id| self.histories.get(id)) {
             Some(head) => head.clone(),
-            None => Arc::new(self.program.graphs.initial_slots(&[])?),
+            None => Arc::new(
+                self.program
+                    .graphs
+                    .initial_slots(&[], &self.program.allocator)?,
+            ),
         };
         let entry = if let Some(id) = id {
             self.histories
@@ -618,7 +721,7 @@ impl ManagedBackend {
         let slots = self.histories.get(id).with_context(|| {
             format!("no committed history for session {id:?}, run a named turn first")
         })?;
-        Ok(slots.get(slot)?.export()?)
+        Ok(slots.get(slot)?.export_in(&self.program.allocator)?)
     }
 }
 
@@ -694,7 +797,7 @@ impl WorkflowNodeHost for Host<'_> {
                 .outputs()
                 .iter()
                 .map(|p| p.name.clone())
-                .zip(results)
+                .zip(results.into_iter().map(SessionOutput::Tensor))
                 .collect()
         };
         for (port, name) in request.outputs {
@@ -703,7 +806,13 @@ impl WorkflowNodeHost for Host<'_> {
                 .with_context(|| format!("component {component} did not produce {port}"))?;
             request.values.insert(
                 name.clone(),
-                pipeline::native_tensor_to_value(component, port, result)?,
+                pipeline::native_tensor_to_value(
+                    component,
+                    port,
+                    result.into_tensor().with_context(|| {
+                        format!("component {component} output {port} requires a tensor")
+                    })?,
+                )?,
             );
         }
         Ok(true)

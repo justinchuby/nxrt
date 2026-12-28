@@ -1,4 +1,4 @@
-//! Interior cuts of one graph invocation. Only KV is prefix-stable.
+//! Interior cuts of one graph invocation with proven row-local KV appends.
 //! Compare every cut and its first dependent read with a shorter execution.
 use super::*;
 
@@ -48,10 +48,10 @@ fn every_interior_cut_resumes_without_rejected_rows() -> anyhow::Result<()> {
         for accepted in 0usize..=4 {
             let branch = original.fork();
             let base = branch.version()?;
-            let proposal =
-                bound.stage_kv_chunk(branch.reserve(&base)?, &[("k", &k), ("q", &q), ("v", &v)])?;
+            let proposal = bound
+                .stage_append_chunk(branch.reserve(&base)?, &[("k", &k), ("q", &q), ("v", &v)])?;
             assert_eq!(proposal.rows().get(), 4);
-            let observed = proposal.inspect()?["y"].to_vec_f32();
+            let observed = proposal.inspect()?["y"].as_tensor().unwrap().to_vec_f32();
             assert_eq!(branch.version()?, base);
             if accepted == 0 {
                 drop(proposal);
@@ -74,7 +74,10 @@ fn every_interior_cut_resumes_without_rejected_rows() -> anyhow::Result<()> {
             // The unmasked verifier read every row, including the rejected
             // suffix. Even its first query is invalid as committed output.
             if accepted < 4 {
-                assert!((observed[0] - exact.outputs["y"].to_vec_f32()[0]).abs() > 0.1);
+                assert!(
+                    (observed[0] - exact.outputs["y"].as_tensor().unwrap().to_vec_f32()[0]).abs()
+                        > 0.1
+                );
             }
             let check = |a: &StateSlots, b: &StateSlots| -> anyhow::Result<()> {
                 for (actual, want) in a
@@ -95,9 +98,11 @@ fn every_interior_cut_resumes_without_rejected_rows() -> anyhow::Result<()> {
             check(actual.state.get(), expected.state.get())?;
             check(cut.get(), exact.state.get())?;
             for (x, y) in actual.outputs["y"]
+                .as_tensor()
+                .unwrap()
                 .to_vec_f32()
                 .into_iter()
-                .zip(expected.outputs["y"].to_vec_f32())
+                .zip(expected.outputs["y"].as_tensor().unwrap().to_vec_f32())
             {
                 assert!((x - y).abs() < 2e-5, "{x} vs {y}");
             }
@@ -112,6 +117,7 @@ fn two_writers(
     owner: &KvOwner,
     other: &KvOwner,
     chained: bool,
+    widths: Option<[usize; 2]>,
 ) -> anyhow::Result<InvocationSession> {
     let mut g = GraphBuilder::new(Limits {
         max_nodes: 4,
@@ -119,8 +125,10 @@ fn two_writers(
     });
     let a = g.kv_state_input("a")?;
     let b = g.kv_state_input("b")?;
-    let n = g.symbol("n")?;
-    let m = g.symbol("m")?;
+    let [n, m] = match widths {
+        Some(widths) => widths.map(Into::into),
+        None => [g.symbol("n")?, g.symbol("m")?],
+    };
     let x = g.input(
         "x",
         DataType::Float32,
@@ -156,6 +164,95 @@ fn batch(xs: &[f32]) -> anyhow::Result<Tensor> {
 }
 
 #[test]
+fn write_only_chunks_append_without_reading_or_exporting_a_prefix() -> anyhow::Result<()> {
+    let store = pool(8)?;
+    let counts = StoreCounts::chunks();
+    let owner = KvOwner::with_store(8.try_into()?, counts.observe(store.clone()));
+    let mut session = two_writers(&owner, &owner, false, None)?;
+    assert!(session.row_provider().is_some());
+    let first = session.initial("a", [batch(&[1., 2., 3.])?, batch(&[4., 5., 6.])?])?;
+    let second = session.initial("b", [batch(&[7., 8.])?, batch(&[9., 10.])?])?;
+    let initial = store.live_page_counts()?;
+    let x = batch(&[11., 12.])?;
+    let y = batch(&[13., 14.])?;
+    let inputs = [("a", &first), ("b", &second)];
+    let out = session.invoke(&[("x", &x), ("y", &y)], &inputs)?;
+    assert!(!session.has_tensor_projection());
+    assert_eq!(counts.calls(), (2, 0, 2));
+    assert_eq!(store.invocation_bytes_read(), 0);
+    assert_eq!(store.live_page_counts()?, (6, 2));
+    let [ak, av] = out.state("a_out")?.export()?;
+    assert_eq!(
+        ak.to_vec_f32(),
+        batch(&[1., 2., 3., 11., 12.])?.to_vec_f32()
+    );
+    assert_eq!(
+        av.to_vec_f32(),
+        batch(&[4., 5., 6., 11., 12.])?.to_vec_f32()
+    );
+    let [bk, bv] = out.state("b_out")?.export()?;
+    assert_eq!(bk.to_vec_f32(), batch(&[7., 8., 13., 14.])?.to_vec_f32());
+    assert_eq!(bv.to_vec_f32(), batch(&[9., 10., 13., 14.])?.to_vec_f32());
+    drop(out);
+    assert_eq!(store.live_page_counts()?, initial);
+    // Independent writes need no common width for whole-step publication.
+    let shorter = batch(&[15.])?;
+    let out = session.invoke(&[("x", &x), ("y", &shorter)], &inputs)?;
+    assert_eq!(out.state("a_out")?.history()?.length, 5);
+    assert_eq!(out.state("b_out")?.history()?.length, 3);
+    assert!(!session.has_tensor_projection());
+    assert_eq!(counts.calls(), (2, 2, 4));
+    Ok(())
+}
+
+#[test]
+fn negotiate_chunk_support_per_store_before_any_private_write() -> anyhow::Result<()> {
+    for fixed in [false, true] {
+        let multi = StoreCounts::chunks();
+        let single = Arc::new(StoreCounts::default());
+        let a = KvOwner::with_store(8.try_into()?, multi.observe(pool(8)?));
+        let b = KvOwner::with_store(8.try_into()?, single.observe(pool(8)?));
+        let s = two_writers(&a, &b, false, fixed.then_some([2, 1]))?;
+        assert!(s.row_provider().is_some());
+        let mut bound = s.bind_slots(&PAIR)?;
+        let head = StateSlots::start(&[
+            ("first", bound.session().empty("a")?),
+            ("second", bound.session().empty("b")?),
+        ])?;
+        let base = head.version()?;
+        let x = batch(&[1., 2.])?;
+        let y = batch(&[3.])?;
+        let feeds = [("x", &x), ("y", &y)];
+        // Independent widths do not authorize a common interior cut.
+        assert!(
+            bound
+                .stage_append_chunk(head.reserve(&base)?, &feeds)
+                .is_err()
+        );
+        assert_eq!(head.version()?, base);
+        let out = bound.run(head.reserve(&base)?, &feeds)?;
+        assert_eq!(out.state.get().get("first")?.history()?.length, 2);
+        assert_eq!(out.state.get().get("second")?.history()?.length, 1);
+        assert_eq!(multi.calls(), (1, 0, 1));
+        assert_eq!(single.calls(), (1, 0, 1));
+        assert!(!bound.session().has_tensor_projection());
+        if fixed {
+            let unsupported = two_writers(&a, &b, false, Some([1, 2]))?;
+            assert!(unsupported.row_provider().is_none());
+            assert!(unsupported.has_tensor_projection());
+        } else {
+            let out = bound.run(head.reserve(out.state.version())?, &[("x", &y), ("y", &x)])?;
+            assert_eq!(out.state.get().get("first")?.history()?.length, 3);
+            assert_eq!(out.state.get().get("second")?.history()?.length, 3);
+            assert!(bound.session().has_tensor_projection());
+            assert_eq!(multi.calls(), (2, 1, 1));
+            assert_eq!(single.calls(), (2, 1, 1));
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn managed_cut_uses_per_slot_starts_and_one_ticket() -> anyhow::Result<()> {
     let store = pool(20)?;
     let dense = KvOwner::dense(16.try_into()?);
@@ -175,7 +272,7 @@ fn managed_cut_uses_per_slot_starts_and_one_ticket() -> anyhow::Result<()> {
         .insert("other".into(), reader);
     let mut sessions = executors(&dense)?;
     sessions.insert("other".into(), reader_session(paged.clone())?);
-    sessions.insert("populate".into(), two_writers(&dense, &paged, false)?);
+    sessions.insert("populate".into(), two_writers(&dense, &paged, false, None)?);
     let seed = batch(&[10.])?;
     let seed = sessions["populate"].initial("b", [seed.clone(), seed])?;
     let mut p = ManagedComponents::bind(spec.view(), sessions)?;
@@ -187,28 +284,39 @@ fn managed_cut_uses_per_slot_starts_and_one_ticket() -> anyhow::Result<()> {
     let live = store.live_page_counts()?;
     let partial = batch(&[2., 6.])?;
     let error = p
-        .stage_kv_chunk("populate", &state, &base, &[("x", &x), ("y", &partial)])
+        .stage_append_chunk("populate", &state, &base, &[("x", &x), ("y", &partial)])
         .err()
         .unwrap();
     assert!(format!("{error:#}").contains("synchronized"), "{error:#}");
-    let rejected = p.stage_kv_chunk("populate", &state, &base, &feeds)?;
+    let rejected = p.stage_append_chunk("populate", &state, &base, &feeds)?;
     assert!(rejected.publish(5.try_into()?).is_err());
-    let cancelled = p.stage_kv_chunk("populate", &state, &base, &feeds)?;
+    let cancelled = p.stage_append_chunk("populate", &state, &base, &feeds)?;
     assert_eq!(cancelled.cancellation().cancel(), WriteOutcome::Aborted);
     assert!(cancelled.inspect().is_err());
     assert!(cancelled.publish(2.try_into()?).is_err());
     assert_eq!(state.version()?, base);
     assert_eq!(store.live_page_counts()?, live);
-    let proposal = p.stage_kv_chunk("populate", &state, &base, &feeds)?;
+    let proposal = p.stage_append_chunk(
+        "populate",
+        &state,
+        &base,
+        StateInputs::ScopedHost(&[("x", x.borrow_host()?), ("y", y.borrow_host()?)]),
+    )?;
     assert_eq!(proposal.rows().get(), 4);
     assert!(proposal.inspect()?.is_empty());
     let saved = proposal.publish(2.try_into()?)?;
     assert_eq!(saved.version().epoch(), base.epoch() + 1);
-    assert!(p.stage_kv_chunk("populate", &state, &base, &feeds).is_err());
+    assert!(
+        p.stage_append_chunk("populate", &state, &base, &feeds)
+            .is_err()
+    );
     let q = Tensor::zeros(DataType::Float32, vec![1, 2, 1, 2])?;
     for (component, mean) in [("inspect", 2.), ("other", 6.)] {
         assert_eq!(
-            p.run(component, &state, &[("query", &q)])?["result"].to_vec_f32(),
+            p.run(component, &state, &[("query", &q)])?["result"]
+                .as_tensor()
+                .unwrap()
+                .to_vec_f32(),
             [mean; 4]
         );
     }
@@ -220,7 +328,7 @@ fn managed_cut_uses_per_slot_starts_and_one_ticket() -> anyhow::Result<()> {
 #[test]
 fn chained_successor_is_not_a_single_append() -> anyhow::Result<()> {
     let owner = KvOwner::dense(16.try_into()?);
-    let mut bound = two_writers(&owner, &owner, true)?.bind_slots(&PAIR)?;
+    let mut bound = two_writers(&owner, &owner, true, None)?.bind_slots(&PAIR)?;
     let head = StateSlots::start(&[
         ("first", bound.session().empty("a")?),
         ("second", bound.session().empty("b")?),
@@ -229,7 +337,7 @@ fn chained_successor_is_not_a_single_append() -> anyhow::Result<()> {
     let x = batch(&[1., 2.])?;
     let feeds = [("x", &x), ("y", &x)];
     let error = bound
-        .stage_kv_chunk(head.reserve(&base)?, &feeds)
+        .stage_append_chunk(head.reserve(&base)?, &feeds)
         .err()
         .unwrap();
     assert!(error.to_string().contains("direct append"), "{error}");

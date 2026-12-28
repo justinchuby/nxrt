@@ -1,0 +1,82 @@
+use super::*;
+use nxrt_ep_api::resources::ResourceDomain;
+use nxrt_memory_api::Tier;
+use nxrt_memory_governor::{LeaseLedger, LedgerGovernor, ProcessMemoryManager};
+
+pub(crate) struct Books {
+    manager: ProcessMemoryManager,
+    ledger: Arc<LeaseLedger>,
+    pub funding: ResourceFunding,
+}
+
+impl Books {
+    pub fn new(device: DeviceKey) -> Self {
+        let manager = ProcessMemoryManager::new().unwrap();
+        let ledger = LeaseLedger::new_for_device(device, 1 << 20, 1 << 20, 0);
+        let authority = manager
+            .register_authority(
+                device,
+                "feedback test",
+                Arc::new(()),
+                Arc::new(LedgerGovernor::new(ledger.clone())),
+            )
+            .unwrap();
+        let funding = ResourceDomain::new(&manager)
+            .register_funding(authority, "feedback surfaces")
+            .unwrap();
+        Self {
+            manager,
+            ledger,
+            funding,
+        }
+    }
+
+    pub fn limit(&self, bytes: usize) {
+        self.manager
+            .set_process_limit(Tier::Host, bytes as u64)
+            .unwrap();
+    }
+
+    pub fn check(&self, bytes: usize) {
+        assert_eq!(self.manager.process_used(Tier::Host), bytes as u64);
+        assert_eq!(self.ledger.used(Tier::Host), bytes as u64);
+    }
+}
+
+#[test]
+fn reject_device_funding_and_release_partial_host_capacity() {
+    let foreign = Books::new(DeviceKey::device(0));
+    let error = AneExecutionProvider::default()
+        .with_feedback_funding(foreign.funding)
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("Host funding"), "{error}");
+    let books = Books::new(DeviceKey::HOST);
+    let ep = AneExecutionProvider::default()
+        .with_feedback_funding(books.funding.clone())
+        .unwrap();
+    books.limit(63);
+    assert!(ep.reserve_feedback(0).unwrap().is_none());
+    let first = ep.reserve_feedback(32).unwrap().unwrap();
+    assert!(ep.reserve_feedback(32).is_err());
+    books.check(32);
+    drop(first);
+    books.check(0);
+}
+
+#[test]
+fn preflight_counts_the_last_partial_surface_page() {
+    let spec = TensorSpec::new("", &[1, 1, 1, 8224], ane::DataType::Float16).unwrap();
+    let requested = spec.requested_surface_bytes();
+    let physical = spec.allocate().unwrap().allocation_size();
+    assert!(physical > requested);
+    assert_eq!(physical, spec.surface_page_bytes());
+    let mut budget = Budget {
+        limit: physical - 1,
+        used: 0,
+    };
+    assert!(budget.charge(&spec, 1).is_err());
+    budget.limit = physical;
+    budget.charge(&spec, 1).unwrap();
+    assert_eq!(budget.used, physical);
+}

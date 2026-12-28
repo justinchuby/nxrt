@@ -88,10 +88,35 @@ steps:
     )?)
 }
 
+#[test]
+fn managed_package_session_requires_a_successor_to_continue() -> anyhow::Result<()> {
+    use nxrt_engine::pipeline::workflow_carries_session_state;
+    let mut spec = workflow()?;
+    spec.state.clear();
+    assert!(workflow_carries_session_state(&spec));
+    for group in spec.slot_groups.values_mut() {
+        for slot in group.binding.slots.values_mut() {
+            for binding in slot.bindings.values_mut() {
+                binding.successor = None;
+            }
+        }
+    }
+    assert!(!workflow_carries_session_state(&spec));
+    Ok(())
+}
+
 #[path = "workflow/package.rs"]
 mod package;
 
 fn bind(w: &WorkflowSpec, owner: &KvOwner) -> anyhow::Result<ManagedWorkflow> {
+    bind_reader(w, owner, reader_session(owner.clone())?)
+}
+
+fn bind_reader(
+    w: &WorkflowSpec,
+    owner: &KvOwner,
+    reader: InvocationSession,
+) -> anyhow::Result<ManagedWorkflow> {
     let add = InferenceSession::from_graph_with_provider(
         sum_graph()?,
         Arc::new(nxrt_loader::WeightStore::new()),
@@ -103,7 +128,7 @@ fn bind(w: &WorkflowSpec, owner: &KvOwner) -> anyhow::Result<ManagedWorkflow> {
         w.view(),
         BTreeMap::from([
             ("populate".into(), pair(owner)?),
-            ("inspect".into(), reader_session(owner.clone())?),
+            ("inspect".into(), reader),
         ]),
         BTreeMap::from([("sum".into(), add)]),
         HostTensorAllocator::standalone(),
@@ -121,6 +146,28 @@ fn request(delta: f32) -> anyhow::Result<PipelineGenerateRequest> {
             )
             .with_input("query", Value::from_slice_f32(&[0.; 4], &[1, 2, 1, 2])?),
     )
+}
+
+#[test]
+fn tensor_workflows_can_leave_a_collection_unbound_but_cannot_route_it_as_a_tensor()
+-> anyhow::Result<()> {
+    let owner = KvOwner::dense(16.try_into()?);
+    let mut spec = workflow()?;
+    let mut program = bind_reader(&spec, &owner, collections::collection_reader(&owner)?)?;
+    let mut state = program.start(&[])?;
+    let first = program.run_tensors(&mut state, request(1.)?.inputs)?;
+    assert_eq!(first["average"].to_vec_f32()?, [1.5; 4]);
+
+    let nxrt_metadata::WorkflowStep::Invoke { outputs, .. } = &mut spec.steps[1] else {
+        unreachable!()
+    };
+    let value = outputs.remove("result").unwrap();
+    outputs.insert("trace".into(), value);
+    let error = bind_reader(&spec, &owner, collections::collection_reader(&owner)?)
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("trace"), "{error:#}");
+    Ok(())
 }
 
 #[test]
@@ -257,6 +304,7 @@ fn managed_workflow_refuses_ambiguous_ownership_and_wrong_ports() -> anyhow::Res
             .contains("session tensor cell \"accumulator\"")
     );
     assert!(a.fork(&state).is_err());
+    assert!(a.fork_for_promotion(&state).is_err());
     assert!(
         a.attempt(&mut state, NonZeroUsize::MIN, GenerationControl::new())
             .is_err()

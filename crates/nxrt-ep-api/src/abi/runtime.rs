@@ -69,12 +69,12 @@ impl PluginRuntime {
         )
     }
 
-    fn load(
+    /// Registration selects and owns the hardware descriptor used both for
+    /// compiled model validation and for execution. It never creates an EP.
+    pub(super) fn registered_factory(
         library: &super::PluginLibrary,
         registration_name: Option<&CStr>,
-        purpose: PluginLoadPurpose,
     ) -> Result<Self> {
-        let library_path = &library.path;
         let mut runtime = Self::create_factory(library, registration_name)?;
         if !library.contract.host_accessible() {
             if unsafe { (*runtime.factory).ort_version_supported } < 23 {
@@ -102,10 +102,24 @@ impl PluginRuntime {
             }
             runtime.registered_device = Some(registration);
         }
-        let hardware = [runtime.registered_device.as_ref().map_or_else(
+        Ok(runtime)
+    }
+
+    pub(super) fn hardware(&self) -> *const ort::OrtHardwareDevice {
+        self.registered_device.as_ref().map_or_else(
             super::device::cpu_hardware_device,
             super::device::RegisteredDevice::hardware,
-        )];
+        )
+    }
+
+    fn load(
+        library: &super::PluginLibrary,
+        registration_name: Option<&CStr>,
+        purpose: PluginLoadPurpose,
+    ) -> Result<Self> {
+        let library_path = &library.path;
+        let mut runtime = Self::registered_factory(library, registration_name)?;
+        let hardware = [runtime.hardware()];
         let metadata = [ptr::null()];
         let factory_ep_name = unsafe { (*runtime.factory).GetName }.and_then(|get_name| {
             let ptr = unsafe { get_name(runtime.factory) };
@@ -240,13 +254,6 @@ impl PluginRuntime {
             )));
         }
         Ok(())
-    }
-
-    pub(super) fn create_factory_only(
-        library: &super::PluginLibrary,
-        registration_name: Option<&CStr>,
-    ) -> Result<Self> {
-        Self::create_factory(library, registration_name)
     }
 
     fn create_factory(
@@ -636,6 +643,18 @@ pub struct ResolvedDeviceInvocation<'a> {
 }
 
 impl ResolvedDeviceInvocation<'_> {
+    /// Check an immutable tensor against a compiled port before planning a
+    /// share or bridge. Ownership is checked on the issuing runtime. This
+    /// performs no transfer and does not reserve either stream.
+    pub fn check_input_source(
+        &self,
+        slot: usize,
+        source: &super::PluginDeviceStream,
+        tensor: &super::PluginDeviceTensor,
+    ) -> Result<()> {
+        source.check_input_source(tensor, &self.partition, slot)
+    }
+
     /// Exact output loan sizes in compiled port order.
     pub fn output_bytes(&self) -> impl ExactSizeIterator<Item = usize> + '_ {
         self.partition.output_bytes()
@@ -662,6 +681,24 @@ impl ResolvedDeviceInvocation<'_> {
             slot,
             bytes,
             storage,
+            Some(stream),
+        )
+    }
+
+    /// Upload a retained, aligned Host input using this runtime's reusable
+    /// allocator and synchronous transfer. A successful copy releases the
+    /// Host owner immediately. An uncertain copy quarantines both endpoints.
+    pub fn upload_retained_input(
+        &self,
+        stream: &super::PluginDeviceStream,
+        slot: usize,
+        bytes: crate::HostOutputBytes,
+    ) -> Result<super::PluginDeviceTensor> {
+        super::device::upload_retained_input(
+            self.shared,
+            &self.partition,
+            slot,
+            bytes,
             Some(stream),
         )
     }
@@ -1012,19 +1049,60 @@ impl PreparedDeviceInvocation {
         )
     }
 
-    /// Fill one exact, zero-initialized Host staging range and upload it
-    /// synchronously. The callback runs before taking the Device transaction
-    /// lock. A callback error submits nothing. An ambiguous transfer retains
-    /// both endpoints under the same quarantine as [Self::upload_input].
+    /// Upload immutable, owned native-endian Host bytes directly. The payload
+    /// must have the compiled input's exact size and element alignment. For
+    /// borrowed or unaligned data use [Self::upload_input] to stage a copy.
+    /// A failed transfer with uncertain completion retains both endpoints
+    /// in the issuing runtime's quarantine.
+    pub fn upload_retained_input(
+        &self,
+        slot: usize,
+        bytes: crate::HostOutputBytes,
+        extents: Option<&HashMap<nxrt_ir::SymbolId, usize>>,
+    ) -> Result<super::PluginDeviceTensor> {
+        let contract = self.geometry().invocation_partition(extents)?;
+        super::device::upload_retained_input(&self.kernel.shared, &contract, slot, bytes, None)
+    }
+
+    /// Fill one input-sized Host range and upload it synchronously. An
+    /// optional (issuing stream, completed tensor, prefix bytes) seeds the
+    /// range by synchronous readback. The prefix must be nonempty, cover
+    /// whole elements of the same dtype and fit both tensors. All other
+    /// bytes start at zero.
+    ///
+    /// The callback runs outside both transactions and may reshape the
+    /// contents in place. Failure skips upload. An ambiguous copy retains
+    /// both endpoints in the responsible runtime's quarantine.
     pub fn upload_input_with(
         &self,
         slot: usize,
         extents: Option<&HashMap<nxrt_ir::SymbolId, usize>>,
+        initial: Option<(
+            &super::PluginDeviceStream,
+            &super::PluginDeviceTensor,
+            usize,
+        )>,
         fill: impl FnOnce(&mut [u8]) -> Result<()>,
     ) -> Result<super::PluginDeviceTensor> {
-        let shared = &self.kernel.shared;
+        let mut staged = self.stage_input(slot, extents, initial)?;
+        fill(staged.bytes_mut())?;
+        staged.upload(None)
+    }
+
+    /// Prepare the same bytes as [Self::upload_input_with] but allow a
+    /// scheduling or cancellation decision between readback and upload.
+    pub fn stage_input(
+        &self,
+        slot: usize,
+        extents: Option<&HashMap<nxrt_ir::SymbolId, usize>>,
+        initial: Option<(
+            &super::PluginDeviceStream,
+            &super::PluginDeviceTensor,
+            usize,
+        )>,
+    ) -> Result<super::StagedDeviceInput<'_>> {
         let contract = self.geometry().invocation_partition(extents)?;
-        super::device::upload_filled_input(shared, &contract, slot, fill)
+        super::StagedDeviceInput::new(&self.kernel.shared, contract, slot, initial)
     }
 
     /// Synchronously upload an input into exact caller-owned Device

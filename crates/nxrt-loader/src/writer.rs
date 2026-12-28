@@ -6,7 +6,7 @@
 //! result here. This module:
 //!
 //! 1. builds one `com.microsoft::EPContext` [`Node`] per compiled partition,
-//!    carrying the EPContext attributes (`source`, `ep_sdk_version`,
+//!    carrying the EPContext attributes (`source`, `ep_sdk_version`, `hardware_architecture`,
 //!    `partition_name`, `main_context`, `embed_mode`, `ep_cache_context`);
 //! 2. handles `embed_mode`: inline the compiled blob into the `ep_cache_context`
 //!    STRING attribute (byte-exact, via the byte-preserving IR string attr), or
@@ -92,6 +92,8 @@ pub struct EpContextPartition<'a> {
     /// `ep_sdk_version` attribute — the SDK/toolchain version (from the runtime
     /// context's `ep_version`). Empty ⇒ the attribute is omitted.
     pub ep_sdk_version: &'a str,
+    /// Provider-defined target fingerprint. Empty omits `hardware_architecture`.
+    pub hardware_architecture: &'a str,
     /// `partition_name` attribute — the ORT-partitioned graph name. Empty ⇒ the
     /// attribute is omitted.
     pub partition_name: &'a str,
@@ -256,17 +258,17 @@ fn prepare_partition<'a>(
         attr::SOURCE.to_string(),
         Attribute::String(part.source.as_bytes().to_vec()),
     );
-    if !part.ep_sdk_version.is_empty() {
-        attrs.insert(
-            attr::EP_SDK_VERSION.to_string(),
-            Attribute::String(part.ep_sdk_version.as_bytes().to_vec()),
-        );
-    }
-    if !part.partition_name.is_empty() {
-        attrs.insert(
-            attr::PARTITION_NAME.to_string(),
-            Attribute::String(part.partition_name.as_bytes().to_vec()),
-        );
+    for (key, value) in [
+        (attr::EP_SDK_VERSION, part.ep_sdk_version),
+        (attr::HARDWARE_ARCHITECTURE, part.hardware_architecture),
+        (attr::PARTITION_NAME, part.partition_name),
+    ] {
+        if !value.is_empty() {
+            attrs.insert(
+                key.to_string(),
+                Attribute::String(value.as_bytes().to_vec()),
+            );
+        }
     }
     attrs.insert(attr::EP_CACHE_CONTEXT.to_string(), ep_cache_context);
 

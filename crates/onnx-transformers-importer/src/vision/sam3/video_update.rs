@@ -31,7 +31,8 @@ pub struct Sam3VideoNewObject {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Sam3VideoReconditioningMask {
-    Track,
+    /// Keep the tracker mask in memory; the matching detection supplies frame output.
+    Track(usize),
     /// Threshold the detection's logits at 0.5 before using it as an override.
     Detection(usize),
 }
@@ -134,7 +135,7 @@ impl Sam3VideoUpdatePlanner {
                 );
                 if *score > self.high_confidence {
                     let source = if self.use_track_mask {
-                        Sam3VideoReconditioningMask::Track
+                        Sam3VideoReconditioningMask::Track(index)
                     } else {
                         Sam3VideoReconditioningMask::Detection(index)
                     };

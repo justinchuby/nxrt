@@ -37,6 +37,36 @@ pub fn import_sam3_vision_checkpoint(
 ) -> Result<ImportedSam3Vision> {
     let bytes = vision_config(directory, options)?;
     let config = PyramidConfig::read(&bytes)?;
+    import_pyramid(directory, admission, options, config, "sam3_vision")
+}
+
+/// Import the video parent's detector backbone and detector neck. Use the
+/// retained pyramid levels as inputs to the prepared image detector head.
+/// The separate tracker neck is not bound by this graph.
+pub fn import_sam3_video_detector_vision_checkpoint(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: ImportOptions,
+) -> Result<ImportedSam3Vision> {
+    let bytes = vision_config(directory, options)?;
+    let detector = super::image_head::parent_detector_config(&bytes)?;
+    let config = PyramidConfig::read_parent_detector(&detector)?;
+    import_pyramid(
+        directory,
+        admission,
+        options,
+        config,
+        "sam3_video_detector_vision",
+    )
+}
+
+fn import_pyramid(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: ImportOptions,
+    config: PyramidConfig,
+    graph_name: &str,
+) -> Result<ImportedSam3Vision> {
     let source = open_checkpoint_weights(directory, admission.clone())?;
     let pyramid = config.bind(&source)?;
     let graph = spatial_feature_pyramid::build(
@@ -47,7 +77,7 @@ pub fn import_sam3_vision_checkpoint(
     )
     .context("build the SAM3 vision feature pyramid")?;
     let (artifact, weights) = bind_component(
-        "sam3_vision",
+        graph_name,
         ComponentArtifact::from_graph(graph),
         &source,
         admission,
@@ -119,6 +149,10 @@ pub(super) struct PyramidConfig {
 }
 
 impl PyramidConfig {
+    pub(super) fn image_shape(&self) -> [usize; 3] {
+        self.stem.image_shape()
+    }
+
     pub(super) fn read_parent_detector(bytes: &[u8]) -> Result<Self> {
         let mut config = Self::read(bytes)?;
         ensure!(

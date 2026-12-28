@@ -609,6 +609,17 @@ impl<'a> Builder<'a> {
         grid: [i32; 3],
         source: &str,
     ) -> Result<Vec<Value>> {
+        self.multi_output_shader_workgroup(inputs, outputs, grid, [0; 3], source)
+    }
+
+    pub(crate) fn multi_output_shader_workgroup(
+        &mut self,
+        inputs: &[(&CStr, Value)],
+        outputs: &[(&CStr, Shape)],
+        grid: [i32; 3],
+        group: [u32; 3],
+        source: &str,
+    ) -> Result<Vec<Value>> {
         let descriptors: Vec<_> = outputs
             .iter()
             .map(|(name, shape)| ffi::NxrtDriftShaderOutputV1 {
@@ -619,7 +630,7 @@ impl<'a> Builder<'a> {
                 },
             })
             .collect();
-        self.shader(inputs, &descriptors, Some(grid), [0; 3], source)
+        self.shader(inputs, &descriptors, Some(grid), group, source)
     }
 
     pub(crate) fn named_shader<'name>(

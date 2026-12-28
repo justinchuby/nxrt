@@ -1,6 +1,6 @@
 //! Use graph-local names across sessions and one publication scope.
 use super::*;
-use nxrt_session::state::{SlotBinding, StateConflict, StateSlots, WriteOutcome};
+use nxrt_session::state::{SlotBinding, StateConflict, StateInputs, StateSlots, WriteOutcome};
 
 fn binding<'a>(slot: &'a str, input: &'a str, successor: Option<&'a str>) -> SlotBinding<'a> {
     SlotBinding {
@@ -38,6 +38,13 @@ fn pair_graph() -> anyhow::Result<Graph> {
 }
 
 fn pair(owner: &KvOwner) -> anyhow::Result<InvocationSession> {
+    pair_with(owner, cpu()?)
+}
+
+fn pair_with(
+    owner: &KvOwner,
+    providers: ExecutionProviderOrder,
+) -> anyhow::Result<InvocationSession> {
     let bytes = nxrt_loader::encode_model(&nxrt_loader::Model::new(&pair_graph()?))?;
     let (graph, weights) =
         nxrt_loader::load_model_ir_bytes_with_weights(&bytes, ".", &Default::default())?;
@@ -45,7 +52,7 @@ fn pair(owner: &KvOwner) -> anyhow::Result<InvocationSession> {
     Ok(InvocationSession::new(
         graph,
         weights,
-        cpu()?,
+        providers,
         &[("a", owner.clone()), ("b", owner.clone())],
     )?)
 }
@@ -133,7 +140,10 @@ fn partial_import_and_cancel_cannot_publish_any_slot() -> anyhow::Result<()> {
             drop(pending);
             assert_eq!(store.live_page_counts()?, (0, 0));
             let output = p.run(head.reserve(base.version())?, &[("x", &x)])?;
-            assert_eq!(output.outputs["z"].to_vec_f32(), [4., 6.]);
+            assert_eq!(
+                output.outputs["z"].as_tensor().unwrap().to_vec_f32(),
+                [4., 6.]
+            );
             assert_eq!(output.state.version().epoch(), 1);
             assert!(matches!(
                 head.reserve(base.version()),
@@ -183,14 +193,26 @@ fn renamed_ports_handoff_read_and_fork_at_one_committed_cut() -> anyhow::Result<
     let mut reader = reader_session(owner)?.bind_slots(&[binding("first", "bank", None)])?;
     let read = reader.read(&head.pin()?, &[("query", &q)])?;
     assert_eq!(read.state.version(), old.version());
-    assert_eq!(read.outputs["result"].to_vec_f32(), [1., 2., 1., 2.]);
+    assert_eq!(
+        read.outputs["result"].as_tensor().unwrap().to_vec_f32(),
+        [1., 2., 1., 2.]
+    );
     let committed = pending.publish()?;
-    assert_eq!(committed.outputs["context"].to_vec_f32(), [2., 3., 2., 3.]);
+    assert_eq!(
+        committed.outputs["context"]
+            .as_tensor()
+            .unwrap()
+            .to_vec_f32(),
+        [2., 3., 2., 3.]
+    );
     let current = &committed.state;
     assert_eq!(current.get().get("first")?.history()?.length, 2);
     assert_eq!(current.get().get("second")?.history()?.length, 1);
     let read = reader.read(current, &[("query", &q)])?;
-    assert_eq!(read.outputs["result"].to_vec_f32(), [2., 3., 2., 3.]);
+    assert_eq!(
+        read.outputs["result"].as_tensor().unwrap().to_vec_f32(),
+        [2., 3., 2., 3.]
+    );
     assert!(
         reader
             .run(head.reserve(current.version())?, &[("query", &q)])
@@ -205,7 +227,10 @@ fn renamed_ports_handoff_read_and_fork_at_one_committed_cut() -> anyhow::Result<
         fork.reserve(&fork.version()?)?,
         &[("q", &q), ("q2", &q), ("k", &x), ("v", &x)],
     )?;
-    assert_eq!(other.outputs["context"].to_vec_f32(), [1., 2., 1., 2.]);
+    assert_eq!(
+        other.outputs["context"].as_tensor().unwrap().to_vec_f32(),
+        [1., 2., 1., 2.]
+    );
     assert_eq!(old.get().get("first")?.history()?.length, 1);
     assert_eq!(
         current.get().get("first")?.export()?[1].to_vec_f32(),
@@ -237,10 +262,21 @@ fn only_the_selected_sibling_enters_the_head() -> anyhow::Result<()> {
         "kv_tensor_0",
         Some("right"),
     )])?;
+    assert!(bound.session().row_provider().is_some());
     let head = StateSlots::start(&[("history", bound.session().empty("kv_tensor_0")?)])?;
     let x = Tensor::from_f32(&[1, 1, 1, 2], &[1., 2.])?;
     let y = Tensor::from_f32(&[1, 1, 1, 2], &[3., 4.])?;
-    let results = bound.run(head.reserve(&head.version()?)?, &[("x", &x), ("y", &y)])?;
+    // Even an unobserved write must pass the input guards.
+    let base = head.version()?;
+    let wrong = Tensor::zeros(DataType::Float32, vec![1, 1, 2, 1])?;
+    assert!(
+        bound
+            .run(head.reserve(&base)?, &[("x", &wrong), ("y", &y)])
+            .is_err()
+    );
+    assert_eq!(head.version()?, base);
+    assert_eq!(store.live_page_counts()?, (0, 0));
+    let results = bound.run(head.reserve(&base)?, &[("x", &x), ("y", &y)])?;
     assert!(results.outputs.is_empty());
     assert_eq!(
         results.state.get().get("history")?.export()?[0].to_vec_f32(),
@@ -359,11 +395,17 @@ fn managed_components_share_only_authorized_cuts() -> anyhow::Result<()> {
     let inputs = [("q", &q), ("q2", &q), ("k", &row), ("v", &row)];
     components.run("advance", &fork, &inputs)?;
     assert_eq!(
-        components.run("inspect", &fork, &query)?["result"].to_vec_f32(),
+        components.run("inspect", &fork, &query)?["result"]
+            .as_tensor()
+            .unwrap()
+            .to_vec_f32(),
         [2., 3., 2., 3.]
     );
     assert_eq!(
-        components.run("inspect", &state, &query)?["result"].to_vec_f32(),
+        components.run("inspect", &state, &query)?["result"]
+            .as_tensor()
+            .unwrap()
+            .to_vec_f32(),
         [1., 2., 1., 2.]
     );
     assert_eq!(state.version()?, cut);
@@ -374,7 +416,10 @@ fn managed_components_share_only_authorized_cuts() -> anyhow::Result<()> {
         .branch_access = nxrt_metadata::BranchAccess::Denied;
     let mut other = ManagedComponents::bind(spec.view(), executors(&owner)?)?;
     assert!(other.run("inspect", &state, &query).is_err());
-    assert!(other.start(&[("second", seed)])?.fork().is_err());
+    let denied = other.start(&[("second", seed)])?;
+    assert!(denied.fork().is_err());
+    assert!(denied.snapshot()?.fork_for_promotion().is_err());
+    drop(denied);
     drop(fork);
     drop(state);
     assert_eq!(store.live_page_counts()?, (0, 0));
@@ -430,6 +475,9 @@ fn managed_admission_checks_actual_graph_type_lineage_and_owner() -> anyhow::Res
     Ok(())
 }
 
+#[path = "slots/collections.rs"]
+mod collections;
+
 #[path = "slots/recovery.rs"]
 mod recovery;
 
@@ -456,3 +504,9 @@ mod portable;
 
 #[path = "slots/coordinates.rs"]
 mod coordinates;
+
+#[path = "slots/latent.rs"]
+mod latent;
+
+#[path = "slots/segments.rs"]
+mod segments;

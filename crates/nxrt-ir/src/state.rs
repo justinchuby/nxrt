@@ -3,11 +3,15 @@
 use crate::{Attribute, DataType, Dim, Graph, Node, NodeId, TypeProto, ValueId, onnx::type_proto};
 use std::collections::{HashMap, HashSet};
 mod bundle;
-mod tensor_loop;
+mod tensor_control;
 pub use bundle::{BundleAppend, BundleField, BundleOp, BundleSpec, bundle_type};
-pub use tensor_loop::validate_tensor_loop_body;
+pub use tensor_control::{
+    tensor_scan_outputs, validate_tensor_if_branches, validate_tensor_loop_body,
+};
 mod conv;
 mod effects;
+mod feedback;
+pub use feedback::FixedBundleFeedback;
 mod visibility;
 pub use visibility::{KvAttentionOptions, KvScoreMode, KvVisibility};
 mod fixed_prefix;
@@ -23,19 +27,19 @@ mod paired;
 mod plan;
 mod projection;
 mod recognize;
-pub use paired::RecognizedKvGraph;
+pub use paired::{KvReplacement, KvReplacements, RecognizedKvGraph};
 mod rows;
 pub use conv::{ConvChainPlan, ConvChainRegion, ConvRegion, ConvSource};
 use effects::KvEffects;
 pub use effects::StateValueId;
 pub use fixed_prefix::lower_fixed_attention_prefix;
-pub use plan::{Binding, BoundKvTransitions, KvPlan, KvRowFeed};
+pub use plan::{Binding, BoundKvTransitions, KvPlan, KvRowCounts, KvRowFeed};
 pub use recognize::{KvBinding, recognize_kv};
 
 pub use rows::{
-    BoundKvRows, KvMaskKeys, KvPositionRule, KvQueryRow, KvReaderOptions, KvRowField, KvRowInputs,
-    KvRowMask, KvRowOperand, KvRowPartition, KvRowRegion, KvRowWave, KvRowWiring, KvScore,
-    KvScoreKind, KvTensorStage,
+    BoundKvRows, KvIndexRule, KvMaskKeys, KvPositionRule, KvQueryRow, KvReaderOptions, KvRowField,
+    KvRowInputs, KvRowMask, KvRowOperand, KvRowPartition, KvRowRegion, KvRowWave, KvRowWiring,
+    KvScore, KvScoreKind, KvScoreRows, KvTensorStage,
 };
 
 /// Align a score operand to [batch, head, query, key]. A scalar stores
@@ -124,6 +128,33 @@ impl KvWrite {
     }
 }
 
+/// Query positions for one Attention reader. Only an external frontier
+/// can shorten the valid prefix. No rule changes the stored history.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KvAlignment {
+    /// Last query at the last key of the observed version (native KVAttention).
+    End,
+    /// Last query at the end of a caller-supplied nonpad_kv_seqlen.
+    External(ValueId),
+    /// First query at key zero (standard Attention without a cache).
+    Start,
+    /// First query at the first appended key (standard Attention with past).
+    AfterPast,
+}
+
+impl KvAlignment {
+    fn lengths(self) -> Option<ValueId> {
+        match self {
+            Self::External(id) => Some(id),
+            _ => None,
+        }
+    }
+
+    pub fn end_aligned(self) -> bool {
+        matches!(self, Self::End | Self::External(_))
+    }
+}
+
 /// KV edges use the source representation during proof and plan-local
 /// StateValueId after resolution. Ordinary operands always reference the graph.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -147,6 +178,7 @@ pub enum KvOp<S> {
         state: S,
         query: ValueId,
         mask: Option<ValueId>,
+        alignment: KvAlignment,
         options: KvAttentionOptions,
         scores: Option<(ValueId, KvScoreMode)>,
         output: ValueId,
@@ -176,21 +208,41 @@ fn require_scope(g: &Graph) -> Result<(), String> {
     if !g.subgraphs().is_empty() {
         return Err("tensor recognition requires a flat graph".into());
     }
+    // Structural tensor recognition assumes only standard tensor operators.
+    if g.opset_import(crate::ml_maps::DOMAIN).is_some() {
+        return Err("tensor recognition requires the default tensor domain".into());
+    }
     require_revisions(g)
 }
 
 fn require_revisions(g: &Graph) -> Result<(), String> {
     if g.opset_import("") != Some(29)
-        || g.opset_imports()
-            .keys()
-            .any(|d| !d.is_empty() && d != DOMAIN)
-        || g.nodes()
-            .values()
-            .any(|n| !n.is_default_domain() && n.domain() != DOMAIN)
         || !g.model_functions.is_empty()
         || g.conflicting_opset().is_some()
     {
         return Err("expected a graph with default opset 29, no local functions and consistent node revisions".into());
+    }
+    // Native graphs may compose standard ONNX-ML operations with the
+    // tensor projection. Their operators cannot consume opaque values.
+    for (domain, &version) in g.opset_imports() {
+        match domain.as_str() {
+            "" | DOMAIN => {}
+            crate::ml_maps::DOMAIN if (1..=5).contains(&version) => {}
+            _ => {
+                return Err(format!(
+                    "unsupported import {domain:?} opset {version}, use standard opset 29, ai.onnx.ml 1 through 5 and {DOMAIN} opset {VERSION}"
+                ));
+            }
+        }
+    }
+    for (id, n) in g.nodes().iter() {
+        if g.opset_import(n.domain()).is_none() {
+            return Err(format!(
+                "node {id:?} {} requires an opset import for {:?}",
+                n.op_type,
+                n.domain()
+            ));
+        }
     }
     g.validate()
         .map_err(|e| format!("invalid source graph {e:?}"))

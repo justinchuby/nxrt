@@ -5,21 +5,33 @@ use super::{
     TensorStateSpec, VersionPin, WriteTicket, rejected,
 };
 use crate::{
-    HostTensorAllocator, IoMeta, PluginExecutionProvider,
+    HostTensorAllocator, IoMeta, PendingHostTensor, PluginExecutionProvider, Tensor,
     plugin_interop::{
         CompletedDeviceDispatch, PendingDeviceDispatch, PluginDeviceAllocation, PluginDeviceStream,
         PluginDeviceTensor, PluginOutputDisposition, PreparedDeviceInvocation,
     },
+    state::{PublicationGuard, StateHandle},
 };
-use std::{rc::Rc, sync::Arc};
+use nxrt_ep_api::abi::FixedFeedbackRun;
+use std::{ops::ControlFlow, rc::Rc, sync::Arc};
 
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 mod tests;
 
+mod transfer;
+pub use transfer::ResidentTransferStep;
+mod input;
+pub use input::{ResidentInput, StagedResidentInput};
 mod growth;
-pub use growth::{ResidentGrowth, ResidentGrowthCost, StagedResidentGrowth};
+pub use growth::{
+    ResidentGrowth, ResidentGrowthCost, ResidentGrowthPrefetch, StagedResidentGrowth,
+};
 mod handoff;
-pub use handoff::{ResidentHandoff, ResidentPrefetch, ResidentReplica, ResidentTransfer};
+pub use handoff::{
+    PendingHostCheckpoint, PendingResidentCheckpoint, PendingResidentStandby, ResidentHandoff,
+    ResidentPrefetch, ResidentReplica, ResidentTransfer, StagedResidentCheckpoint,
+    StagedResidentStandby,
+};
 
 /// Per-transfer payload ceilings in bytes. The default permits sharing
 /// existing buffers only. Provider-private storage is outside these counts.
@@ -61,6 +73,39 @@ pub struct ResidentState {
     values: Vec<PluginDeviceTensor>,
 }
 
+/// Device pins keep their publication checks across clones and forks.
+pub type ResidentPin = VersionPin<ResidentState, ResidentPublication>;
+/// A lineage with Device publication checks.
+pub type ResidentHandle = StateHandle<ResidentState, ResidentPublication>;
+/// Only this ticket can publish a step on a resident plan.
+///
+/// ```compile_fail
+/// use nxrt_session::state::{ResidentState, ResidentTicket, WriteTicket};
+/// fn bypass(ticket: WriteTicket<ResidentState>) -> ResidentTicket {
+///     ticket
+/// }
+/// ```
+pub type ResidentTicket = WriteTicket<ResidentState, ResidentPublication>;
+
+pub enum ResidentPublication {}
+
+impl PublicationGuard<ResidentState> for ResidentPublication {
+    type Error = crate::SessionError;
+
+    fn check(base: &ResidentState, candidate: &ResidentState) -> Result<()> {
+        if Rc::ptr_eq(&base.layout, &candidate.layout) {
+            // A fenced result can coexist with another reader of this plan.
+            candidate.layout.stream.ensure_not_quarantined()?;
+        } else {
+            if !Arc::ptr_eq(&base.layout.spec.0, &candidate.layout.spec.0) {
+                return Err(rejected("foreign resident state. Bind both plans with the same TensorStateSpec and weight group".into()));
+            }
+            candidate.layout.stream.ensure_idle()?;
+        }
+        Ok(())
+    }
+}
+
 impl ResidentState {
     pub fn get(&self, slot: &str) -> Option<&PluginDeviceTensor> {
         self.layout.spec.index(slot).ok().map(|i| &self.values[i])
@@ -68,27 +113,105 @@ impl ResidentState {
 
     /// Explicit full snapshot, preserving the Host spec and its isolation scope.
     pub fn download(&self, host: &HostTensorAllocator) -> Result<TensorState> {
-        let spec = &self.layout.spec;
-        let mut values = Vec::with_capacity(self.values.len());
-        for (i, value) in self.values.iter().enumerate() {
-            let slot = &spec.0.slots[i];
-            let dims = self.layout.slots[i].1.clone();
-            values.push(
-                self.layout
-                    .stream
-                    .with_readback(value, |bytes| host.from_raw(slot.dtype, dims, bytes))??,
-            );
+        self.download_checked(host, || Ok(()))
+    }
+
+    fn download_checked(
+        &self,
+        host: &HostTensorAllocator,
+        check: impl Fn() -> Result<()>,
+    ) -> Result<TensorState> {
+        let mut readback = self.readback(host);
+        loop {
+            match readback.advance(self, &check)? {
+                ControlFlow::Continue(next) => readback = next,
+                ControlFlow::Break(complete) => return Ok(self.finish_readback(complete)),
+            }
         }
-        Ok(TensorState {
-            spec: spec.clone(),
-            values,
-        })
+    }
+
+    fn readback<'a>(&self, host: &'a HostTensorAllocator) -> Readback<'a> {
+        Readback {
+            host,
+            pending: Vec::with_capacity(self.values.len()),
+        }
+    }
+
+    fn finish_readback(&self, slots: Vec<PendingHostTensor>) -> TensorState {
+        TensorState {
+            spec: self.layout.spec.clone(),
+            values: slots.into_iter().map(PendingHostTensor::publish).collect(),
+        }
     }
 
     /// Consume an exclusively retired bundle in schema order. Individual
     /// tensors may still have reader loans, checked by try_into_allocation.
     pub fn into_values(self) -> Vec<PluginDeviceTensor> {
         self.values
+    }
+}
+
+// Keep completed Host allocations provisional through the last authority
+// check. Dropping an incomplete readback refunds them without pooling.
+struct Readback<'a> {
+    host: &'a HostTensorAllocator,
+    pending: Vec<PendingHostTensor>,
+}
+
+impl Readback<'_> {
+    fn next_slot<'s>(&self, source: &'s ResidentState) -> (&'s str, usize) {
+        let i = self.pending.len();
+        (
+            &source.layout.spec.0.slots[i].name,
+            source.values[i].byte_len(),
+        )
+    }
+
+    fn advance(
+        mut self,
+        source: &ResidentState,
+        check: impl Fn() -> Result<()>,
+    ) -> Result<ControlFlow<Vec<PendingHostTensor>, Self>> {
+        check()?;
+        let spec = &source.layout.spec;
+        let owner = self.host.provider();
+        let i = self.pending.len();
+        let value = &source.values[i];
+        let slot = &spec.0.slots[i];
+        let dims = &source.layout.slots[i].1;
+        if nxrt_ir::checked_expected_bytes(slot.dtype, dims) != Some(value.byte_len()) {
+            return Err(rejected(format!(
+                "resident slot {:?} has {} bytes for {:?} {dims:?}. Bind a matching Device profile before download",
+                slot.name,
+                value.byte_len(),
+                slot.dtype
+            )));
+        }
+        let mut bytes = source
+            .layout
+            .stream
+            .readback_in(value, owner)
+            .map_err(|source| crate::SessionError::ResidentHandoff {
+                slot: slot.name.clone(),
+                source,
+            })?;
+        let buffer = bytes.take_allocation(owner).ok_or_else(|| rejected(format!(
+                "resident slot {:?} readback lost exclusive Host ownership. Use the same allocation provider throughout the transfer",
+                slot.name
+            )))?;
+        // SAFETY: readback_in returned a completed, initialized, exact
+        // nonempty Host allocation for this value. take_allocation
+        // proves exclusive ownership by the same provider. The static
+        // profile and checked byte count above establish its geometry.
+        let tensor =
+            unsafe { Tensor::from_owned_buffer(owner.clone(), slot.dtype, dims.clone(), buffer) };
+        self.pending.push(PendingHostTensor::new(tensor));
+        check()?;
+        if self.pending.len() < source.values.len() {
+            Ok(ControlFlow::Continue(self))
+        } else {
+            Ok(ControlFlow::Break(self.pending))
+        }
     }
 }
 
@@ -154,42 +277,72 @@ impl PluginExecutionProvider {
     }
 }
 
+impl VersionPin<TensorState> {
+    fn retained_slot(&self, index: usize) -> nxrt_ep_api::HostOutputBytes {
+        struct Slot(VersionPin<TensorState>, usize);
+        impl AsRef<[u8]> for Slot {
+            fn as_ref(&self) -> &[u8] {
+                // TensorState always owns validated contiguous Host tensors.
+                // Its private slots cannot change while the snapshot is live.
+                self.0.get().values[self.1].as_bytes()
+            }
+        }
+        nxrt_ep_api::HostOutputBytes::retain(Slot(self.clone(), index))
+    }
+}
+
 impl ResidentFeedbackSession {
     /// Explicit allocation and readback authority for this runtime.
     pub fn stream(&self) -> &PluginDeviceStream {
         &self.layout.stream
     }
 
-    /// Upload one ordinary input by compiled graph index.
-    pub fn upload_input(&self, input: usize, bytes: &[u8]) -> Result<PluginDeviceTensor> {
+    fn check_ordinary_input(&self, input: usize) -> Result<()> {
         if !matches!(self.layout.inputs.get(input), Some(None)) {
             return Err(rejected(format!(
-                "input {input} is missing or bound to feedback, upload only ordinary graph inputs"
+                "input {input} is missing or bound to feedback, supply only ordinary graph inputs"
             )));
         }
+        Ok(())
+    }
+
+    /// Upload one ordinary input by compiled graph index.
+    pub fn upload_input(&self, input: usize, bytes: &[u8]) -> Result<PluginDeviceTensor> {
+        self.check_ordinary_input(input)?;
         Ok(self.plan.upload_input(input, bytes, None)?)
     }
 
-    /// Seed a new device lineage or stage an explicit representation change.
-    pub fn upload(&self, source: &TensorState) -> Result<ResidentState> {
-        if !Arc::ptr_eq(&self.layout.spec.0, &source.spec.0) {
-            return Err(rejected(
-                "foreign Host state, use the spec that authorized this Device plan".into(),
-            ));
-        }
-        for (i, (_, dims)) in self.layout.slots.iter().enumerate() {
-            if source.values[i].shape.as_slice() != dims.as_slice() {
-                return Err(rejected(format!(
-                    "resident seed {:?} requires {dims:?}, got {:?}. Choose a matching profile",
-                    source.spec.0.slots[i].name, source.values[i].shape
-                )));
-            }
-        }
+    /// Upload a seed and bind publication checks for the new lineage.
+    pub fn start(&self, source: &TensorState) -> Result<ResidentHandle> {
+        Ok(ResidentHandle::with_guard(self.upload_seed(source)?))
+    }
+
+    fn upload_pinned_slot(
+        &self,
+        pin: &VersionPin<TensorState>,
+        index: usize,
+    ) -> nxrt_ep_api::Result<PluginDeviceTensor> {
+        let input = self.layout.slots[index].0.input;
+        self.plan.resolve_resident(None)?.upload_retained_input(
+            self.stream(),
+            input,
+            pin.retained_slot(index),
+        )
+    }
+
+    // Only the borrowed startup seed needs a synchronous upload from
+    // caller storage. Handoffs retain a pin through provider completion.
+    fn upload_seed(&self, source: &TensorState) -> Result<ResidentState> {
+        self.host_payload(source)?;
         let mut values = Vec::with_capacity(source.values.len());
-        for ((pair, _), tensor) in self.layout.slots.iter().zip(&source.values) {
+        for (i, ((pair, _), tensor)) in self.layout.slots.iter().zip(&source.values).enumerate() {
             values.push(
                 self.plan
-                    .upload_input(pair.input, tensor.try_as_host_bytes()?, None)?,
+                    .upload_input(pair.input, tensor.try_as_host_bytes()?, None)
+                    .map_err(|source| crate::SessionError::ResidentHandoff {
+                        slot: self.layout.spec.0.slots[i].name.clone(),
+                        source,
+                    })?,
             );
         }
         Ok(ResidentState {
@@ -272,7 +425,7 @@ impl ResidentFeedbackSession {
     /// this invocation. A later request exceeding its loans fails closed.
     pub fn warmup(
         &self,
-        ticket: WriteTicket<ResidentState>,
+        ticket: ResidentTicket,
         feeds: &[&PluginDeviceTensor],
         outputs: &mut Vec<PluginDeviceAllocation>,
         scratch_byte_limit: usize,
@@ -282,7 +435,7 @@ impl ResidentFeedbackSession {
 
     fn warmup_from(
         &self,
-        ticket: WriteTicket<ResidentState>,
+        ticket: ResidentTicket,
         grown: Option<&ResidentState>,
         feeds: &[&PluginDeviceTensor],
         outputs: &mut Vec<PluginDeviceAllocation>,
@@ -306,7 +459,7 @@ impl ResidentFeedbackSession {
     /// Successful binding transfers those loans to the dispatch.
     pub fn enqueue(
         &self,
-        ticket: WriteTicket<ResidentState>,
+        ticket: ResidentTicket,
         feeds: &[&PluginDeviceTensor],
         outputs: &mut Vec<PluginDeviceAllocation>,
         scratch: &mut Vec<PluginDeviceAllocation>,
@@ -316,7 +469,7 @@ impl ResidentFeedbackSession {
 
     fn enqueue_from(
         &self,
-        ticket: WriteTicket<ResidentState>,
+        ticket: ResidentTicket,
         grown: Option<&ResidentState>,
         feeds: &[&PluginDeviceTensor],
         outputs: &mut Vec<PluginDeviceAllocation>,
@@ -347,6 +500,19 @@ pub struct ResidentFeedbackCycle {
     cycle: nxrt_ep_api::abi::FixedDeviceFeedback,
 }
 
+/// A fenced candidate or the original reservation before any submission.
+#[must_use]
+pub enum ResidentCycleRun {
+    Ready(ReadyResidentStep),
+    /// Release readers and retry, or use independent output loans on the
+    /// originating plan. Dropping the ticket aborts this reservation.
+    Pinned {
+        /// First pinned output in compiled graph order, including feedback.
+        output: usize,
+        ticket: ResidentTicket,
+    },
+}
+
 impl ResidentFeedbackCycle {
     /// Each direction may independently accept or decline graph capture.
     pub fn captured_count(&self) -> usize {
@@ -365,8 +531,49 @@ impl ResidentFeedbackCycle {
         Ok(self.cycle.refill_input(input, bytes)?)
     }
 
+    /// Synchronously copy into a fixed ordinary input on the same runtime.
+    /// False leaves the old feed intact and permits explicit Host staging.
+    /// A transfer error must propagate without retrying via another route.
+    #[must_use = "check for a declined copy before replaying the cycle"]
+    pub fn try_refill_from_device(
+        &mut self,
+        input: usize,
+        source: &PluginDeviceStream,
+        value: &PluginDeviceTensor,
+    ) -> Result<bool> {
+        Ok(self.cycle.try_refill_from_device(input, source, value)?)
+    }
+
+    /// Copy a completed Device value to an ordinary, fixed-address input
+    /// through a bounded Host workspace. Drop before finish to cancel.
+    /// This borrows the cycle exclusively without reserving a state writer.
+    pub fn stage_refill_via_host(
+        &mut self,
+        input: usize,
+        source: &PluginDeviceStream,
+        value: &PluginDeviceTensor,
+        host_limit: usize,
+    ) -> Result<nxrt_ep_api::abi::StagedDeviceRefill<'_>> {
+        Ok(self
+            .cycle
+            .stage_refill_via_host(input, source, value, host_limit)?)
+    }
+
     /// Run and fence synchronously, leaving publication to the caller.
-    pub fn run(&mut self, ticket: WriteTicket<ResidentState>) -> Result<ReadyResidentStep> {
+    /// Abort the reservation if any destination is still pinned.
+    pub fn run(&mut self, ticket: ResidentTicket) -> Result<ReadyResidentStep> {
+        match self.try_run(ticket)? {
+            ResidentCycleRun::Ready(step) => Ok(step),
+            ResidentCycleRun::Pinned { output, .. } => Err(rejected(format!(
+                "fixed Device feedback output {output} is still pinned. Release snapshots, outputs and readers or use try_run with separate dispatch storage"
+            ))),
+        }
+    }
+
+    /// Like [Self::run], but return the original ticket on destination
+    /// contention. The same receipt and cancellation handle remain valid.
+    /// Invalid bindings and execution failures always consume the ticket.
+    pub fn try_run(&mut self, ticket: ResidentTicket) -> Result<ResidentCycleRun> {
         ticket.ensure_active()?;
         let base = ticket.base().get();
         if !Rc::ptr_eq(&self.layout, &base.layout) {
@@ -374,8 +581,16 @@ impl ResidentFeedbackCycle {
                 "foreign resident state. Prepare a cycle on its originating plan".into(),
             ));
         }
-        let completed = self.cycle.run(&base.values)?;
-        ReadyResidentStep::new(ticket, self.layout.clone(), completed)
+        match self.cycle.try_run(&base.values)? {
+            FixedFeedbackRun::Completed(completed) => {
+                ReadyResidentStep::new(ticket, self.layout.clone(), completed)
+                    .map(ResidentCycleRun::Ready)
+            }
+            FixedFeedbackRun::Pinned { output } => {
+                ticket.ensure_active()?;
+                Ok(ResidentCycleRun::Pinned { output, ticket })
+            }
+        }
     }
 }
 
@@ -387,7 +602,7 @@ pub struct PendingResidentStep {
     // A growth step runs on the destination, while the ticket still pins
     // the source profile until publication.
     layout: Rc<Layout>,
-    submitted: Option<(WriteTicket<ResidentState>, PendingDeviceDispatch)>,
+    submitted: Option<(ResidentTicket, PendingDeviceDispatch)>,
 }
 
 impl PendingResidentStep {
@@ -400,7 +615,7 @@ impl PendingResidentStep {
 
 impl ReadyResidentStep {
     fn new(
-        ticket: WriteTicket<ResidentState>,
+        ticket: ResidentTicket,
         layout: Rc<Layout>,
         completed: CompletedDeviceDispatch,
     ) -> Result<Self> {
@@ -451,7 +666,7 @@ impl Drop for PendingResidentStep {
 /// Dropping this value aborts without mutating the committed state.
 #[must_use = "publish or discard the completed step"]
 pub struct ReadyResidentStep {
-    ticket: WriteTicket<ResidentState>,
+    ticket: ResidentTicket,
     state: ResidentState,
     outputs: Vec<PluginDeviceTensor>,
     /// Exclusive scratch returned after completion.
@@ -461,7 +676,7 @@ pub struct ReadyResidentStep {
 /// Successful commit with the exact version, ordinary outputs in graph
 /// order and any scratch that was not already reclaimed after the fence.
 pub struct PublishedResidentStep {
-    pub state: VersionPin<ResidentState>,
+    pub state: ResidentPin,
     pub outputs: Vec<PluginDeviceTensor>,
     pub scratch: Vec<PluginDeviceAllocation>,
 }
@@ -513,18 +728,6 @@ impl ResidentCandidate<'_> {
 }
 
 impl ReadyResidentStep {
-    fn check_destination(&self) -> Result<()> {
-        self.ticket.ensure_active()?;
-        let stream = &self.state.layout.stream;
-        if Rc::ptr_eq(&self.ticket.base().get().layout, &self.state.layout) {
-            // Already fenced on the same plan. Independent work may be pending.
-            stream.ensure_not_quarantined()?;
-        } else {
-            stream.ensure_idle()?;
-        }
-        Ok(())
-    }
-
     /// Decide once outside coordinator locks. Returning Abort, an error or
     /// unwinding discards all candidate outputs. Do not perform external
     /// effects here. Only a successful publication authorizes delivery.
@@ -532,16 +735,23 @@ impl ReadyResidentStep {
         self,
         decide: impl FnOnce(ResidentCandidate<'_>) -> Result<StateDecision>,
     ) -> Result<Option<PublishedResidentStep>> {
-        self.check_destination()?;
+        self.accepted(decide)?.map(Self::publish).transpose()
+    }
+
+    fn accepted(
+        self,
+        decide: impl FnOnce(ResidentCandidate<'_>) -> Result<StateDecision>,
+    ) -> Result<Option<Self>> {
+        self.ticket.ensure_active()?;
+        ResidentPublication::check(self.ticket.base().get(), &self.state)?;
         match decide(ResidentCandidate(&self))? {
             StateDecision::Abort => Ok(None),
-            StateDecision::Publish => self.publish().map(Some),
+            StateDecision::Publish => Ok(Some(self)),
         }
     }
 
     pub fn publish(self) -> Result<PublishedResidentStep> {
-        // A later submission can quarantine the runtime even during a decision.
-        self.check_destination()?;
+        self.ticket.ensure_active()?;
         Ok(PublishedResidentStep {
             state: self.ticket.publish_pinned(self.state)?,
             outputs: self.outputs,

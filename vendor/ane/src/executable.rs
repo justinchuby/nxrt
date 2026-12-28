@@ -3,8 +3,6 @@
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
-use objc2_foundation::NSQualityOfService;
-
 use crate::ir::MilProgram;
 use crate::{
     BoundExecution, CompilationReport, Error, ExecutionDescriptor, LoadedProgram, Procedure,
@@ -25,17 +23,32 @@ pub struct Executable {
 }
 
 impl Executable {
+    /// Share a loaded, externally state-bound program without sharing
+    /// request mappings or the IOSurfaces they retain. Graph-owned variables
+    /// would still alias through the procedure and cannot be isolated here.
+    pub fn with_private_requests(&self) -> Result<Self, Error> {
+        if !self.variables.is_empty() {
+            return Err(Error::Metadata(
+                "cannot isolate graph-owned variables, expose state through input and output ports",
+            ));
+        }
+        Ok(Self {
+            requests: Arc::default(),
+            ..self.clone()
+        })
+    }
+
     /// Loads `functions` as one ANE model with one executable per function.
     pub fn compile(
         functions: &[Program],
         graph_states: &HashMap<Tensor, StateData>,
-        qos: NSQualityOfService,
+        descriptor: &crate::CompilationDescriptor,
     ) -> Result<Vec<Self>, Error> {
         let operations: Arc<[String]> = functions.iter().flat_map(Program::operations).collect();
         let mil = MilProgram::new(functions)?;
         let mil_bytes = mil.text.len() + mil.weights.len();
         let outputs = mil.outputs.clone();
-        let program = Arc::new(LoadedProgram::new(mil, qos).map_err(|source| {
+        let program = Arc::new(LoadedProgram::new(mil, descriptor).map_err(|source| {
             Error::Compilation {
                 operations: operations
                     .iter()
@@ -141,8 +154,13 @@ impl Executable {
         results: Option<&[&TensorData]>,
         descriptor: Option<&ExecutionDescriptor<'_>>,
     ) -> Result<Submission, Error> {
+        let mapped = results.is_some();
         let (request, results) = self.request(inputs, results)?;
-        Ok(Submission::new(request.submit(descriptor)?, results))
+        let mut submission = Submission::new(request.submit(descriptor)?, results);
+        if mapped {
+            submission.mapping = Some(request);
+        }
+        Ok(submission)
     }
 
     /// Binds reusable inputs and outputs; submissions lease their surfaces until completion.
@@ -183,3 +201,44 @@ const _: fn() = || {
     fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<Executable>();
 };
+
+#[test]
+#[ignore = "requires Apple Neural Engine and IOSurfaces"]
+fn private_requests_share_code_but_release_mappings() -> Result<(), Box<dyn std::error::Error>> {
+    use crate::{DataType, Graph};
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open("/tmp/onnx-genai-hostlock-darwin.flock")?;
+    lock.lock()?;
+    let graph = Graph::new();
+    let x = graph.placeholder([1, 16], DataType::Float16)?;
+    let y = graph.relu(&x)?;
+    let template = graph.compile(&[y], &[], None)?;
+    let first = template.with_private_requests()?;
+    let second = template.with_private_requests()?;
+    assert!(Arc::ptr_eq(&first.program, &second.program));
+    assert!(Arc::ptr_eq(&first.procedure, &second.procedure));
+    let input = first.input(x)?.allocate()?;
+    let output = first.output(y)?.allocate()?;
+    let map = |e: &Executable| e.request(&[&input], Some(&[&output])).map(|(r, _)| r);
+    let mapped = map(&first)?;
+    assert!(Arc::ptr_eq(&mapped, &map(&first)?));
+    assert!(!Arc::ptr_eq(&mapped, &map(&second)?));
+    let weak = Arc::downgrade(&mapped);
+    drop(mapped);
+    assert!(weak.upgrade().is_some());
+    drop(first);
+    assert!(weak.upgrade().is_none());
+    drop((second, template));
+
+    let graph = Graph::new();
+    let variable = graph.variable_with_data(&[1.; 16], [1, 16])?;
+    let stateful = graph.compile(&[graph.relu(&variable)?], &[], None)?;
+    assert!(stateful.variable_data(&variable).is_ok());
+    assert!(matches!(
+        stateful.with_private_requests(),
+        Err(Error::Metadata(_))
+    ));
+    Ok(())
+}

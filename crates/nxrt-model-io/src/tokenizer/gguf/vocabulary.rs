@@ -1233,7 +1233,7 @@ fn load_unigram(facts: &Facts<'_>, origin: &str) -> Result<super::LoadedGgufToke
         if !raw.is_empty() {
             normalizers.push(json!({
                 "type": "Precompiled",
-                "precompiled_charsmap": encode_base64(&raw),
+                "precompiled_charsmap": crate::tokenizer::base64::encode(&raw),
             }));
         }
     }
@@ -1328,30 +1328,6 @@ fn load_unigram(facts: &Facts<'_>, origin: &str) -> Result<super::LoadedGgufToke
         facts: token_facts,
         primary_eos_token_id,
     })
-}
-
-fn encode_base64(input: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    for chunk in input.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
-        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
-        let n = (b0 << 16) | (b1 << 8) | b2;
-        out.push(TABLE[((n >> 18) & 63) as usize] as char);
-        out.push(TABLE[((n >> 12) & 63) as usize] as char);
-        out.push(if chunk.len() > 1 {
-            TABLE[((n >> 6) & 63) as usize] as char
-        } else {
-            '='
-        });
-        out.push(if chunk.len() > 2 {
-            TABLE[(n & 63) as usize] as char
-        } else {
-            '='
-        });
-    }
-    out
 }
 
 #[cfg(test)]

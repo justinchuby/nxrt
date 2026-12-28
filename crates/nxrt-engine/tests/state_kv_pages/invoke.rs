@@ -43,7 +43,7 @@ fn pool(pages: usize) -> anyhow::Result<PagedKvStore> {
 
 fn session(
     graph: Graph,
-    providers: ExecutionProviderOrder,
+    providers: impl Into<nxrt_session::SessionResources>,
     owner: &KvOwner,
 ) -> anyhow::Result<InvocationSession> {
     Ok(InvocationSession::new(
@@ -52,6 +52,89 @@ fn session(
         providers,
         &[("kv_tensor_0", owner.clone())],
     )?)
+}
+
+fn staging_allocator(
+    budget: u64,
+) -> anyhow::Result<(
+    nxrt_session::HostTensorAllocator,
+    Arc<LedgerGovernor>,
+    nxrt_ep_cpu::CpuBufferMemory,
+)> {
+    use nxrt_ep_cpu::{CpuBufferMemory, CpuMemoryResources};
+    use nxrt_memory_governor::ProcessMemoryManager;
+    use nxrt_session::HostTensorAllocator;
+
+    let manager = ProcessMemoryManager::new()?;
+    let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        DeviceKey::HOST,
+        0,
+        budget,
+        0,
+    )));
+    let memory = CpuBufferMemory::governed(&manager, books.clone())?;
+    let allocator =
+        HostTensorAllocator::new(Arc::new(CpuExecutionProvider::initialized_with_resources(
+            CpuMemoryResources::default().with_buffer_memory(memory.clone())?,
+        )?))?;
+    Ok((allocator, books, memory))
+}
+
+#[test]
+fn kv_staging_reserves_both_fields_before_read_and_moves_dense_result() -> anyhow::Result<()> {
+    let (allocator, books, memory) = staging_allocator(32)?;
+    let capacity = 8.try_into()?;
+    let counts = StoreCounts::chunks();
+    let store = pool(4)?;
+    let owner = KvOwner::with_store(capacity, counts.observe(store.clone()));
+    let graph = native::reload()?.0;
+    let mut producer = session(graph.clone(), cpu()?, &owner)?;
+    let empty = producer.empty("kv_tensor_0")?;
+    let first = step(&mut producer, &empty, 1.)?;
+    let second = step(&mut producer, first.state("next")?, 2.)?;
+    let prefix = second.state("next")?;
+    assert_eq!(prefix.export_bytes()?, 32);
+    let tensor = ExecutionProviderOrder::new(Arc::new(CpuExecutionProvider::for_ort_plugin()?));
+    let mut projected = session(graph.clone(), tensor, &owner)?;
+    projected.set_state_allocator(allocator.clone());
+    let dense =
+        session(graph, cpu()?, &KvOwner::dense(capacity))?.shared_state_input("kv_tensor_0")?;
+
+    // Leave only enough for the key. All refusals happen before a store
+    // read. The failed pair must release its provisional allocation.
+    let held = allocator.zeros(DataType::Float32, vec![4])?;
+    assert_eq!(books.used(Tier::Host), 16);
+    assert!(prefix.export_in(&allocator).is_err());
+    assert!(
+        dense
+            .plan_migration(prefix)?
+            .unwrap()
+            .stage(&allocator)
+            .is_err()
+    );
+    assert!(step(&mut projected, prefix, 3.).is_err());
+    assert_eq!(counts.calls().1, 0);
+    assert_eq!(books.used(Tier::Host), 16);
+    drop(held);
+    memory.trim_idle(u64::MAX)?;
+
+    // A second full-sized staging pair cannot fit alongside the result.
+    let migrated = dense.plan_migration(prefix)?.unwrap().stage(&allocator)?;
+    assert_eq!(books.used(Tier::Host), 32);
+    assert_eq!(counts.calls().1, 1);
+    assert_eq!(migrated.history()?, prefix.history()?);
+    drop(migrated);
+    memory.trim_idle(u64::MAX)?;
+    let next = step(&mut projected, prefix, 3.)?;
+    assert_eq!(counts.calls().1, 2);
+    assert_eq!(
+        next.state("next")?.export()?[1].to_vec_f32(),
+        [1., 2., 2., 4., 3., 6.]
+    );
+    assert_eq!(prefix.export()?[1].to_vec_f32(), [1., 2., 2., 4.]);
+    memory.trim_idle(u64::MAX)?;
+    assert_eq!(books.used(Tier::Host), 0);
+    Ok(())
 }
 
 #[test]
@@ -143,7 +226,13 @@ fn a_tensor_arm_cannot_join_an_opaque_successor() -> anyhow::Result<()> {
     let paged = KvOwner::with_store(16.try_into()?, Arc::new(store.clone()));
     for owner in [paged, KvOwner::dense(16.try_into()?)] {
         let error = session(graph.clone(), cpu()?, &owner).err().unwrap();
-        assert!(format!("{error:#}").contains("flat graph"), "{error:#}");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("then_branch capture")
+                && message.contains("kv_tensor_0")
+                && message.contains("KVRead"),
+            "{message}"
+        );
     }
     assert_eq!(store.live_page_counts()?, (0, 0));
     Ok(())
@@ -432,7 +521,11 @@ fn contiguous_import_guards_shape_and_forks_exact_strided_prefixes() -> anyhow::
     let prefix = cuts.fork_prefix(1)?;
     drop(value);
     assert_eq!(books.used(Tier::Host), 96);
-    let [key, val] = prefix.export()?;
+    let [key, val] = nxrt_session::state::KvExport::read(
+        prefix.as_ref(),
+        KvHistory { length: 1, ..h },
+        &nxrt_session::HostTensorAllocator::standalone(),
+    )?;
     assert_eq!(
         key.as_bytes(),
         Tensor::from_f32(&[1, 2, 1, 1], &[-0., 2.])?.as_bytes()
@@ -603,6 +696,54 @@ fn a_singleton_provider_does_not_inherit_chunk_support_from_the_store() -> anyho
 }
 
 #[test]
+fn projected_chunks_keep_full_pages_and_rebuild_only_the_tail() -> anyhow::Result<()> {
+    for rows in [2, 3] {
+        // Two rows per page. With the original pinned, only one more page
+        // fits. A full reimport would need two, even on the successful retry.
+        let store = limited_pool(rows, nxrt_kv::LayerTensorConfig::with_widths(2, 2, 3))?;
+        let owner = KvOwner::with_store(8.try_into()?, Arc::new(store.clone()));
+        let tensor = ExecutionProviderOrder::new(Arc::new(CpuExecutionProvider::for_ort_plugin()?));
+        let mut projected = session(dynamic()?, tensor, &owner)?;
+        assert!(projected.row_provider().is_none());
+        let mut reference = session(dynamic()?, cpu()?, &KvOwner::dense(8.try_into()?))?;
+        let empty = projected.empty("kv_tensor_0")?;
+        let prefix = chunk(&mut projected, &empty, rows, 1.)?
+            .state("next")?
+            .clone();
+        let before = prefix.export()?;
+        let dense = reference.initial("kv_tensor_0", before.clone())?;
+        let error = chunk(&mut projected, &prefix, 5 - rows, 20.)
+            .err()
+            .expect("private tail ran out of pages");
+        assert!(format!("{error:#}").contains("page"), "{error:#}");
+        assert_eq!(store.live_page_counts()?, (rows - 1, 0));
+        let next = chunk(&mut projected, &prefix, 4 - rows, 10.)?;
+        let expected = chunk(&mut reference, &dense, 4 - rows, 10.)?;
+        assert_eq!(store.live_page_counts()?, (rows, 1));
+        assert_eq!(
+            next.tensor("y")?.to_vec_f32(),
+            expected.tensor("y")?.to_vec_f32()
+        );
+        for (a, b) in next
+            .state("next")?
+            .export()?
+            .iter()
+            .zip(expected.state("next")?.export()?)
+        {
+            assert_eq!(a.as_bytes(), b.as_bytes());
+        }
+        for (a, b) in prefix.export()?.iter().zip(before) {
+            assert_eq!(a.as_bytes(), b.as_bytes());
+        }
+        drop(prefix);
+        assert_eq!(store.live_page_counts()?, (2, 0));
+        drop(next);
+        assert_eq!(store.live_page_counts()?, (0, 0));
+    }
+    Ok(())
+}
+
+#[test]
 fn exhausted_chunk_discards_the_private_tail_before_retry() -> anyhow::Result<()> {
     let store = limited_pool(2, nxrt_kv::LayerTensorConfig::with_widths(2, 2, 3))?;
     let counts = StoreCounts::chunks();
@@ -648,33 +789,51 @@ fn row_selection_checks_each_query_and_write_length_separately() -> anyhow::Resu
     let context = next.attention(&mut g.ops(), &q, None)?;
     g.kv_state_output("next", &next)?;
     g.output("context", &context)?;
-    let counts = StoreCounts::chunks();
-    let owner = KvOwner::with_store(8.try_into()?, counts.observe(pool(8)?));
-    let mut s = session(g.finish()?, cpu()?, &owner)?;
-    assert!(s.row_provider().is_some());
-    let mut past = s.empty("kv_tensor_0")?;
-    for (writes, queries) in [(1, 2), (2, 1), (1, 1)] {
-        let q = Tensor::zeros(DataType::Float32, vec![1, 1, queries, 2])?;
-        let x = Tensor::zeros(DataType::Float32, vec![1, 1, writes, 2])?;
-        let (imports, exports, appends) = counts.calls();
-        let result = s.invoke(
-            &[("k", &x), ("v", &x), ("q", &q)],
-            &[("kv_tensor_0", &past)],
-        )?;
-        assert_eq!(result.tensor("context")?.shape, [1, 1, queries, 2]);
-        assert_eq!(
-            result.state("next")?.history()?.length,
-            past.history()?.length + writes
-        );
-        assert_eq!(
-            counts.calls(),
-            if writes == 1 && queries == 1 {
-                (imports, exports, appends + 1)
-            } else {
-                (imports + 1, exports + 1, appends)
+    let graph = g.finish()?;
+    for chunks in [true, false] {
+        let counts = if chunks {
+            StoreCounts::chunks()
+        } else {
+            Arc::new(StoreCounts::default())
+        };
+        let owner = KvOwner::with_store(8.try_into()?, counts.observe(pool(8)?));
+        let mut s = session(graph.clone(), cpu()?, &owner)?;
+        assert!(s.row_provider().is_some());
+        let mut past = s.empty("kv_tensor_0")?;
+        for (writes, queries) in [(1, 2), (2, 1), (1, 1)] {
+            let q = Tensor::zeros(DataType::Float32, vec![1, 1, queries, 2])?;
+            let k = Tensor::zeros(DataType::Float32, vec![1, 1, writes, 2])?;
+            let start = past.history()?.length;
+            let end = start + writes;
+            let values = (start + 1..=end)
+                .flat_map(|i| [i as f32, -(i as f32)])
+                .collect::<Vec<_>>();
+            let v = Tensor::from_f32(&[1, 1, writes, 2], &values)?;
+            let (imports, exports, appends) = counts.calls();
+            let result = s.invoke(
+                &[("k", &k), ("v", &v), ("q", &q)],
+                &[("kv_tensor_0", &past)],
+            )?;
+            let context = result.tensor("context")?;
+            assert_eq!(context.shape, [1, 1, queries, 2]);
+            let mean = (end + 1) as f32 / 2.;
+            for (actual, expected) in context
+                .to_vec_f32()
+                .into_iter()
+                .zip([mean, -mean].repeat(queries))
+            {
+                assert!((actual - expected).abs() < 2e-5);
             }
-        );
-        past = result.state("next")?.clone();
+            assert_eq!(result.state("next")?.history()?.length, end);
+            if chunks || (writes == 1 && queries == 1) {
+                assert_eq!(counts.calls(), (imports, exports, appends + 1));
+            } else {
+                // Check both directions before handing the store a writer.
+                assert_eq!(counts.calls(), (imports + 1, exports + 1, appends));
+            }
+            assert_eq!(s.has_tensor_projection(), !chunks);
+            past = result.state("next")?.clone();
+        }
     }
     Ok(())
 }
@@ -799,7 +958,7 @@ mod counts;
 use counts::StoreCounts;
 
 #[path = "../../../nxrt-ep-cpu/tests/support/allocation_observer.rs"]
-mod allocation_observer;
+pub(super) mod allocation_observer;
 
 #[path = "invoke/projected.rs"]
 mod projected;

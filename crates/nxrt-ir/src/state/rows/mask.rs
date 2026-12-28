@@ -2,12 +2,16 @@
 //! dimensions without expanding the mask to the whole score matrix.
 use super::*;
 
-/// Contiguous [1, H or 1, U or 1, L] in chronological key order.
+/// Borrowed score controls. Boolean and additive masks use contiguous
+/// [1, H or 1, U or 1, L] in chronological key order.
 /// Only a scalar or a reader with explicit key broadcasting permits a stored
 /// last extent of one when L exceeds one.
 /// Boolean values use canonical bytes (0 hidden, 1 visible).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum KvRowMask<'a> {
+    /// A single little-endian INT64 from nonpad_kv_seqlen [1].
+    /// Intersect with the score mask without materializing a key vector.
+    ValidLength(&'a [u8; 8]),
     Boolean([usize; 4], &'a [u8]),
     Additive([usize; 4], &'a [f32]),
     /// Little-endian INT32 [1,L] feedback borrowed as [1,1,1,L].
@@ -28,6 +32,8 @@ impl<'a> KvRowMask<'a> {
         may_repeat: impl FnOnce() -> bool,
     ) -> Result<(), String> {
         let (shape, len) = match self {
+            // The plan checks the value against this reader's version.
+            Self::ValidLength(_) => return Ok(()),
             Self::Coordinates(shape, data) => (shape, data.len()),
             Self::Boolean(shape, data) => (shape, data.len()),
             Self::Additive(shape, data) => (shape, data.len()),
@@ -50,6 +56,11 @@ impl<'a> KvRowMask<'a> {
 
     pub(super) fn binding(&self) -> Binding<'_> {
         match self {
+            Self::ValidLength(data) => Binding {
+                dtype: DataType::Int64,
+                shape: &[1],
+                data: Some(*data),
+            },
             Self::Coordinates(shape, _) => Binding {
                 dtype: DataType::Int32,
                 shape,
@@ -78,6 +89,16 @@ pub enum KvMaskKeys {
     FullOrSingleton,
 }
 
+/// Chronological predicates use the observed key count L and trailing
+/// query position q = L - U + i, independent of pages and position IDs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KvIndexRule {
+    /// Integer division truncates toward zero, including for negative queries.
+    SameChunk { size: NonZeroUsize },
+    /// Keep k < length or k <= q, then intersect with any other constraints.
+    BidirectionalPrefix { length: usize },
+}
+
 /// Required score capabilities in addition to scale, softcap and visibility.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KvScoreKind {
@@ -93,11 +114,9 @@ pub enum KvScoreKind {
     },
     /// Chronological key index times the query head's slope after capping.
     Linear { masked: bool, shared_heads: bool },
-    /// Chronological keys in the trailing query's own chunk.
-    SameChunk { size: NonZeroUsize },
-    /// Same-chunk membership intersected with Boolean visibility.
-    MaskedChunk {
-        size: NonZeroUsize,
+    Indices {
+        rule: KvIndexRule,
+        masked: bool,
         shared_heads: bool,
     },
     /// A coordinate rule, optionally intersected with compact key validity.
@@ -151,8 +170,8 @@ pub enum KvScore<'a> {
         rule: KvPositionRule<&'a [f32]>,
     },
     Mask(KvRowMask<'a>),
-    SameChunk {
-        size: NonZeroUsize,
+    Indices {
+        rule: KvIndexRule,
         visible: Option<([usize; 4], &'a [u8])>,
     },
     Linear {
@@ -163,7 +182,7 @@ pub enum KvScore<'a> {
 
 pub(super) enum RowTerm {
     Linear(Box<[f32]>),
-    SameChunk(NonZeroUsize),
+    Indices(KvIndexRule),
     Positions {
         name: String,
         rule: KvPositionRule<Box<[f32]>>,
@@ -205,11 +224,11 @@ impl ScoreSource {
                         masked,
                         shared_heads,
                     },
-                    RowTerm::SameChunk(size) if masked => KvScoreKind::MaskedChunk {
-                        size: *size,
+                    RowTerm::Indices(rule) => KvScoreKind::Indices {
+                        rule: *rule,
+                        masked,
                         shared_heads,
                     },
-                    RowTerm::SameChunk(size) => KvScoreKind::SameChunk { size: *size },
                 })
             }
         }
@@ -270,7 +289,14 @@ impl ScoreSource {
             projection::ScoreTerm::Broadcast(input, target) => {
                 return direct(input, plan.scalar_score(id) || target.repeats_keys());
             }
-            projection::ScoreTerm::SameChunk(size) => RowTerm::SameChunk(size.try_into().ok()?),
+            projection::ScoreTerm::SameChunk(size) => RowTerm::Indices(KvIndexRule::SameChunk {
+                size: size.try_into().ok()?,
+            }),
+            projection::ScoreTerm::BidirectionalPrefix(length) => {
+                RowTerm::Indices(KvIndexRule::BidirectionalPrefix {
+                    length: length.try_into().ok()?,
+                })
+            }
             projection::ScoreTerm::Positions(keys, rule) => {
                 if !inputs.contains(&keys) {
                     return None;

@@ -1,0 +1,377 @@
+//! Compile immutable schedule coefficients at import time. The loop uses
+//! the row index, while the denoiser sees the actual coordinate in column zero.
+use super::*;
+
+pub struct Schedule {
+    pub linear_multistep: bool,
+    pub initial_noise_sigma: f32,
+    /// Model time, input scale, current state gain and prediction gain.
+    pub rows: Vec<[f32; 4]>,
+    // Forward-process gains at each solver coordinate, before model input scaling.
+    source_noise: Vec<[f32; 2]>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Discrete {
+    _class_name: String,
+    _diffusers_version: Option<String>,
+    num_train_timesteps: usize,
+    beta_start: f64,
+    beta_end: f64,
+    beta_schedule: String,
+    trained_betas: Option<Vec<f32>>,
+    steps_offset: Option<usize>,
+    timestep_spacing: Option<String>,
+    prediction_type: Option<String>,
+    set_alpha_to_one: Option<bool>,
+    clip_sample: Option<bool>,
+    #[serde(rename = "clip_sample_range")]
+    _clip_sample_range: Option<f64>,
+    #[serde(rename = "dynamic_thresholding_ratio")]
+    _threshold_ratio: Option<f64>,
+    thresholding: Option<bool>,
+    rescale_betas_zero_snr: Option<bool>,
+    interpolation_type: Option<String>,
+    use_karras_sigmas: Option<bool>,
+    use_exponential_sigmas: Option<bool>,
+    use_beta_sigmas: Option<bool>,
+    final_sigmas_type: Option<String>,
+    // Inherited inert fields in the stock SDXL Euler config.
+    #[serde(rename = "sample_max_value")]
+    _sample_max_value: Option<f32>,
+    skip_prk_steps: Option<bool>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Flow {
+    _class_name: String,
+    _diffusers_version: Option<String>,
+    num_train_timesteps: usize,
+    shift: f64,
+    use_dynamic_shifting: bool,
+    base_image_seq_len: Option<usize>,
+    max_image_seq_len: Option<usize>,
+    base_shift: Option<f64>,
+    max_shift: Option<f64>,
+}
+
+impl Schedule {
+    pub(super) fn start_from_source(&mut self, strength: f64) -> Result<[f32; 2]> {
+        // Skipped-PRK PNDM adds one startup evaluation to the requested steps.
+        let steps = self.rows.len() - usize::from(self.linear_multistep);
+        let keep = (strength * steps as f64).floor() as usize;
+        ensure!(
+            strength <= 1. && keep > 0,
+            "edit strength {strength} must be positive, at most 1 and retain at least one of {steps} steps"
+        );
+        let skip = steps - keep;
+        let mix = self.source_noise[skip];
+        ensure!(
+            mix.iter().all(|v| v.is_finite()),
+            "nonfinite edit gains at row {skip}"
+        );
+        if self.linear_multistep && skip > 0 {
+            // At counter 0 the model advances from the actual retained coordinate.
+            // Counter 1 always retries from one training stride above its coordinate.
+            // When skipping exactly one row both coordinates are the duplicated t1.
+            let mut retry = if skip == 1 {
+                self.rows[skip] = self.rows[skip + 1];
+                self.rows[0]
+            } else {
+                self.rows[skip]
+            };
+            retry[0] = self.rows[skip + 1][0];
+            self.rows[skip + 1] = retry;
+        }
+        self.rows.drain(..skip);
+        self.source_noise.drain(..skip);
+        Ok(mix)
+    }
+}
+
+impl Inventory {
+    /// Deterministic DDIM, leading Euler, PNDM with skipped PRK, or FLUX flow matching.
+    /// For dynamic FLUX shifting pass the packed image sequence length.
+    pub fn schedule(&self, steps: usize, packed_tokens: Option<usize>) -> Result<Schedule> {
+        let s = self
+            .components
+            .get(&Role::Scheduler)
+            .context("missing scheduler")?;
+        s.schedule(steps, packed_tokens)
+    }
+}
+impl Component {
+    pub(super) fn schedule(&self, steps: usize, packed_tokens: Option<usize>) -> Result<Schedule> {
+        ensure!(
+            (1..=10000).contains(&steps),
+            "expected 1 to 10000 inference steps, got {steps}"
+        );
+        let s = self;
+        let result = match s.class.as_str() {
+            "PNDMScheduler" => {
+                let mut cfg: Discrete = serde_json::from_value(s.config.clone())
+                    .context("scheduler/scheduler_config.json")?;
+                ensure!(
+                    cfg.skip_prk_steps == Some(true) && steps >= 2,
+                    "PNDM requires skip_prk_steps and at least two steps"
+                );
+                cfg.set_alpha_to_one.get_or_insert(false);
+                cfg.clip_sample.get_or_insert(false);
+                // For epsilon prediction the PNDM update has the same affine gains
+                // as deterministic DDIM. The second evaluation reuses the first gains
+                // and initial sample with a prediction taken at the next coordinate.
+                let mut schedule = cfg.schedule(steps, false)?;
+                let mut correction = schedule.rows[0];
+                correction[0] = schedule.rows[1][0];
+                schedule.rows.insert(1, correction);
+                schedule.source_noise.insert(1, schedule.source_noise[1]);
+                schedule.linear_multistep = true;
+                schedule
+            }
+            "DDIMScheduler" | "EulerDiscreteScheduler" => {
+                let cfg: Discrete = serde_json::from_value(s.config.clone())
+                    .context("scheduler/scheduler_config.json")?;
+                cfg.schedule(steps, s.class == "EulerDiscreteScheduler")?
+            }
+            "FlowMatchEulerDiscreteScheduler" => {
+                let cfg: Flow = serde_json::from_value(s.config.clone())
+                    .context("scheduler/scheduler_config.json")?;
+                cfg.schedule(steps, packed_tokens)?
+            }
+            other => {
+                bail!("{other} is not a supported first-order schedule; select a matching solver")
+            }
+        };
+        ensure!(
+            result.initial_noise_sigma.is_finite()
+                && result.rows.iter().flatten().all(|v| v.is_finite()),
+            "nonfinite schedule, check scheduler_config.json"
+        );
+        Ok(result)
+    }
+}
+
+impl Discrete {
+    fn schedule(&self, steps: usize, euler: bool) -> Result<Schedule> {
+        let n = self.num_train_timesteps;
+        ensure!(
+            (steps..=100000).contains(&n)
+                && self.beta_start > 0.
+                && self.beta_start <= self.beta_end
+                && self.beta_end < 1.,
+            "invalid beta interval or training length {n}"
+        );
+        ensure!(
+            self.prediction_type.as_deref().unwrap_or("epsilon") == "epsilon"
+                && self.timestep_spacing.as_deref().unwrap_or(if euler {
+                    "linspace"
+                } else {
+                    "leading"
+                }) == "leading",
+            "expected leading epsilon prediction"
+        );
+        ensure!(
+            self.trained_betas.is_none()
+                && !self.rescale_betas_zero_snr.unwrap_or(false)
+                && !self.thresholding.unwrap_or(false)
+                && !self.clip_sample.unwrap_or(!euler),
+            "expected unclipped schedule without trained betas, thresholding or SNR rescaling"
+        );
+        ensure!(
+            !self.use_karras_sigmas.unwrap_or(false)
+                && !self.use_exponential_sigmas.unwrap_or(false)
+                && !self.use_beta_sigmas.unwrap_or(false)
+                && self.interpolation_type.as_deref().unwrap_or("linear") == "linear"
+                && self.final_sigmas_type.as_deref().unwrap_or("zero") == "zero",
+            "unsupported Euler interpolation or sigma schedule"
+        );
+        let offset = self.steps_offset.unwrap_or(0);
+        let stride = n / steps;
+        ensure!(
+            offset < n - (steps - 1) * stride,
+            "steps_offset {offset} exceeds the training table"
+        );
+        let scaled = match self.beta_schedule.as_str() {
+            "linear" => false,
+            "scaled_linear" => true,
+            other => bail!("unsupported beta_schedule {other}"),
+        };
+        let endpoint = |x: f64| if scaled { x.sqrt() } else { x };
+        let a = endpoint(self.beta_start);
+        let b = endpoint(self.beta_end);
+        let mut product = 1f64;
+        let alpha: Vec<f64> = (0..n)
+            .map(|i| {
+                let v = a + (b - a) * i as f64 / (n - 1).max(1) as f64;
+                let beta = if scaled { v * v } else { v };
+                product *= 1. - beta;
+                product
+            })
+            .collect();
+        let sigma = |t: usize| ((1. - alpha[t]) / alpha[t]).sqrt();
+        let top = (steps - 1) * stride + offset;
+        let initial_noise_sigma = if euler {
+            sigma(top).hypot(1.) as f32
+        } else {
+            1.
+        };
+        let mut rows = Vec::with_capacity(steps);
+        let mut source_noise = Vec::with_capacity(steps);
+        for i in (0..steps).rev() {
+            let t = i * stride + offset;
+            let row = if euler {
+                let s = sigma(t);
+                source_noise.push([1., s as f32]);
+                let next = if i == 0 { 0. } else { sigma(t - stride) };
+                [t as f32, s.hypot(1.).recip() as f32, 1., (next - s) as f32]
+            } else {
+                source_noise.push([alpha[t].sqrt() as f32, (1. - alpha[t]).sqrt() as f32]);
+                let prev = if t >= stride {
+                    alpha[t - stride]
+                } else if self.set_alpha_to_one.unwrap_or(true) {
+                    1.
+                } else {
+                    alpha[0]
+                };
+                let gain = (prev / alpha[t]).sqrt();
+                [
+                    t as f32,
+                    1.,
+                    gain as f32,
+                    ((1. - prev).sqrt() - gain * (1. - alpha[t]).sqrt()) as f32,
+                ]
+            };
+            rows.push(row);
+        }
+        Ok(Schedule {
+            linear_multistep: false,
+            initial_noise_sigma,
+            source_noise,
+            rows,
+        })
+    }
+}
+
+impl Flow {
+    fn schedule(&self, steps: usize, packed: Option<usize>) -> Result<Schedule> {
+        ensure!(
+            self.num_train_timesteps == 1000,
+            "expected 1000 FLUX training timesteps"
+        );
+        let shift = if self.use_dynamic_shifting {
+            let length = packed
+                .filter(|&n| n > 0)
+                .context("provide packed FLUX image token count")?;
+            let lo = self
+                .base_image_seq_len
+                .context("missing base_image_seq_len")?;
+            let hi = self
+                .max_image_seq_len
+                .context("missing max_image_seq_len")?;
+            ensure!(hi > lo, "expected increasing image sequence bounds");
+            let start = self.base_shift.context("missing base_shift")?;
+            let end = self.max_shift.context("missing max_shift")?;
+            (start + (end - start) * (length as f64 - lo as f64) / (hi - lo) as f64).exp()
+        } else {
+            self.shift
+        };
+        ensure!(
+            shift.is_finite() && shift > 0.,
+            "invalid FLUX shift {shift}"
+        );
+        // FluxPipeline passes linspace(1, 1 / steps, steps) explicitly and
+        // divides scheduler timesteps by 1000 before calling the transformer.
+        let sigma = |k: usize| {
+            let u = k as f64 / steps as f64;
+            (shift * u / (1. - u + shift * u)) as f32
+        };
+        let rows = (1..=steps)
+            .rev()
+            .map(|k| [sigma(k), 1., 1., sigma(k - 1) - sigma(k)])
+            .collect();
+        Ok(Schedule {
+            linear_multistep: false,
+            initial_noise_sigma: 1.,
+            source_noise: (1..=steps)
+                .rev()
+                .map(|k| {
+                    let s = sigma(k);
+                    [1. - s, s]
+                })
+                .collect(),
+            rows,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn leading_schedules_match_diffusers() {
+        // Diffusers 0.35.2, step on state [1,0] with prediction [0,1].
+        // The output gives the two gains independently.
+        for (euler, initial, expected) in [
+            (
+                false,
+                1.,
+                [
+                    [751., 1., 2.2215898, -1.3073404],
+                    [501., 1., 1.5633925, -0.758601],
+                    [251., 1., 1.2186983, -0.6565241],
+                    [1., 1., 1.0004276, -0.0121418],
+                ],
+            ),
+            (
+                true,
+                4.236414,
+                [
+                    [751., 0.2360487, 1., -2.4930053],
+                    [501., 0.5244033, 1., -0.9252944],
+                    [251., 0.8198483, 1., -0.6570841],
+                    [1., 0.9991477, 1., -0.0413145],
+                ],
+            ),
+        ] {
+            let mut cfg:Discrete=serde_json::from_value(json!({"_class_name":if euler{"EulerDiscreteScheduler"}else{"DDIMScheduler"},"num_train_timesteps":1000,"beta_start":0.00085,"beta_end":0.012,"beta_schedule":"scaled_linear","steps_offset":1,"set_alpha_to_one":false,"clip_sample":false,"timestep_spacing":"leading"})).unwrap();
+            let schedule = cfg.schedule(4, euler).unwrap();
+            assert!((schedule.initial_noise_sigma - initial).abs() < 1e-5);
+            assert_eq!(schedule.rows.len(), 4);
+            for (a, b) in schedule
+                .rows
+                .into_iter()
+                .flatten()
+                .zip(expected.into_iter().flatten())
+            {
+                assert!((a - b).abs() < 1e-5, "euler={euler}: {a} vs {b}");
+            }
+            assert!(cfg.schedule(1000, euler).is_err());
+            cfg.prediction_type = Some("v_prediction".into());
+            assert!(cfg.schedule(4, euler).is_err());
+        }
+    }
+
+    #[test]
+    fn flux_uses_explicit_pipeline_sigmas_and_model_time() {
+        let mut cfg:Flow=serde_json::from_value(json!({"_class_name":"FlowMatchEulerDiscreteScheduler","num_train_timesteps":1000,"shift":3.0,"use_dynamic_shifting":false,"base_image_seq_len":256,"max_image_seq_len":4096,"base_shift":0.5,"max_shift":1.15})).unwrap();
+        let schedule = cfg.schedule(4, None).unwrap();
+        for (row, (sigma, delta)) in
+            schedule
+                .rows
+                .iter()
+                .zip([(1., -0.1), (0.9, -0.15), (0.75, -0.25), (0.5, -0.5)])
+        {
+            assert_eq!(row[..3], [sigma, 1., 1.]);
+            assert!((row[3] - delta).abs() < 1e-6);
+        }
+        cfg.use_dynamic_shifting = true;
+        assert!(cfg.schedule(4, None).is_err());
+        let rows = cfg.schedule(2, Some(256)).unwrap().rows;
+        assert!((rows[1][0] - 0.62245935).abs() < 1e-6);
+        assert_eq!(rows[1][0], -rows[1][3]);
+    }
+}

@@ -81,6 +81,55 @@ fn verify(fields: Vec<(String, Tensor)>, sum: f32, last: f32, counter: u32) {
 }
 
 #[test]
+fn bundle_refusal_releases_earlier_fields_and_preserves_the_source() -> anyhow::Result<()> {
+    let bytes = source("example.step.v1")?;
+    let original = open(&bytes, &BundleOwner::new())?.initial_fields("prior", seed()?)?;
+    let target = open(&bytes, &BundleOwner::new())?.shared_state_input("prior")?;
+    let (allocator, _, memory) = staging_allocator(32)?;
+    // The two scalar fields fit, but their 24-byte RNG sibling cannot.
+    let held = allocator.zeros(DataType::Float32, vec![2])?;
+    assert!(original.export_fields_in(&allocator).is_err());
+    assert_eq!(memory.retained_bytes(), 0);
+    assert!(
+        target
+            .plan_migration(&original)?
+            .unwrap()
+            .stage(&allocator)
+            .is_err()
+    );
+    assert_eq!(memory.retained_bytes(), 0);
+    assert!(target.zeroed_fields(&allocator).is_err());
+    assert_eq!(memory.retained_bytes(), 0);
+    verify(original.export_fields()?, 2., 1., 0);
+    drop(held);
+    memory.trim_idle(u64::MAX)?;
+
+    verify(original.export_fields_in(&allocator)?, 2., 1., 0);
+    memory.trim_idle(u64::MAX)?;
+    let migrated = target
+        .plan_migration(&original)?
+        .unwrap()
+        .stage(&allocator)?;
+    target.validate(&migrated)?;
+    verify(
+        migrated.export_fields_in(&HostTensorAllocator::standalone())?,
+        2.,
+        1.,
+        0,
+    );
+    drop(migrated);
+    memory.trim_idle(u64::MAX)?;
+    let zero = target.zeroed_fields(&allocator)?;
+    verify(
+        zero.export_fields_in(&HostTensorAllocator::standalone())?,
+        0.,
+        0.,
+        0,
+    );
+    Ok(())
+}
+
+#[test]
 fn named_bundle_authority_survives_teardown_and_branches() -> anyhow::Result<()> {
     let bytes = source("example.step.v1")?;
     let owner = BundleOwner::new();
@@ -186,7 +235,7 @@ fn mixed_trajectory_retains_fixed_versions_at_whole_calls() -> anyhow::Result<()
     let feeds = [("x", &x)];
     let base = head.pin()?;
     let reserve = || head.reserve(base.version());
-    assert!(fixed.stage_kv_chunk(reserve()?, &feeds).is_err());
+    assert!(fixed.stage_append_chunk(reserve()?, &feeds).is_err());
     let pending = fixed.stage(reserve()?, &feeds)?.retain(2.try_into()?);
     assert_eq!(pending.cancellation().cancel(), WriteOutcome::Aborted);
     assert!(pending.publish(1.try_into()?).is_err());
@@ -208,7 +257,13 @@ fn mixed_trajectory_retains_fixed_versions_at_whole_calls() -> anyhow::Result<()
         attempt.recovery(2.try_into()?, "carry")?,
         SlotRecovery::Retained
     );
-    assert_eq!(attempt.inspect(3.try_into()?)?["score"].to_vec_f32(), [8.]);
+    assert_eq!(
+        attempt.inspect(3.try_into()?)?["score"]
+            .as_tensor()
+            .unwrap()
+            .to_vec_f32(),
+        [8.]
+    );
     let cut = attempt.publish(2.try_into()?)?;
     let state = cut.state.get();
     verify(state.get("carry")?.export_fields()?, 5., 3., 1);
@@ -220,13 +275,8 @@ fn mixed_trajectory_retains_fixed_versions_at_whole_calls() -> anyhow::Result<()
     Ok(())
 }
 
-#[test]
-fn moved_bundle_package_requires_a_seed_and_replays_the_selected_version() -> anyhow::Result<()> {
-    let source_dir = tempfile::tempdir()?;
-    let clean = tempfile::tempdir()?;
-    let bytes = source("example.step.v1")?;
-    fs::write(source_dir.path().join("step.onnx"), &bytes)?;
-    let doc: serde_json::Value = serde_yaml::from_str(
+fn bundle_document() -> anyhow::Result<serde_json::Value> {
+    Ok(serde_yaml::from_str(
         r#"
 schema_version: v2
 pipeline:
@@ -251,7 +301,106 @@ pipeline:
       - {kind: invoke, component: step, inputs: {x: x}, outputs: {score: result}}
       - {kind: emit, value: result, output: total, mode: replace}
 "#,
+    )?)
+}
+
+#[test]
+fn moved_scan_package_starts_from_declared_zeros_and_forks_after_a_chunk() -> anyhow::Result<()> {
+    use nxrt_mobius::builder::ScanAxis::Forward;
+    let limits = Limits {
+        max_nodes: 64,
+        max_inline_bytes: 4096,
+    };
+    let mut body = GraphBuilder::new(limits);
+    let h = body.input("h", DataType::Float32, vec![1.into()])?;
+    let frame = body.input("frame", DataType::Float32, vec![1.into()])?;
+    let sum = body.ops().add(&h, &frame)?;
+    body.output("updated", &sum)?;
+
+    let mut g = GraphBuilder::new(limits);
+    let carry = g.bundle_input(
+        "prior",
+        BundleSpec {
+            schema: "example.scan.v1".into(),
+            fields: vec![BundleField {
+                name: "sum".into(),
+                dtype: DataType::Float32,
+                shape: vec![1.into()],
+            }],
+        },
     )?;
+    let x = g.input("x", DataType::Float32, vec![3.into(), 1.into()])?;
+    let mut op = g.ops();
+    let old = carry.read(&mut op)?;
+    let scan = op.tensor_scan(&[&old[0]], &[(&x, Forward(0))], &[], body)?;
+    let total = &scan.carried[0];
+    let next = carry.replace(&mut op, &[("sum", total)])?;
+    g.output("score", total)?;
+    g.bundle_output("next", &next)?;
+    let bytes = nxrt_loader::encode_model(&nxrt_loader::Model::new(&g.finish()?))?;
+
+    let source_dir = tempfile::tempdir()?;
+    let clean = tempfile::tempdir()?;
+    fs::write(source_dir.path().join("step.onnx"), &bytes)?;
+    let mut doc = bundle_document()?;
+    let workflow = &mut doc["pipeline"]["workflow"];
+    workflow["inputs"]["x"]["contract"]["shape"] = json!([3, 1]);
+    workflow["slot_groups"]["history"]["binding"]["slots"]["carry"]["initializer"] = json!("zero");
+    save(source_dir.path(), &doc)?;
+    let zip = clean.path().join("scan.nxrtpackage");
+    pack(source_dir.path(), &zip)?;
+    source_dir.close()?;
+
+    let owner = BundleOwner::new();
+    let mut opts = options(Default::default())?;
+    opts.owners.insert("carry".into(), owner.clone().into());
+    let mut program = ManagedWorkflow::open_package(&zip, None, opts)?;
+    let seed = || -> anyhow::Result<_> { Ok(vec![("sum", Tensor::from_f32(&[1], &[7.])?)]) };
+    assert!(program.initial_fields("carry", seed()?).is_err());
+    let raw = open(&bytes, &owner)?;
+    let supplied = raw.initial_fields("prior", seed()?)?;
+    assert!(program.start(&[("carry", supplied)]).is_err());
+    let mut state = program.start(&[])?;
+    let feeds = |values: [f32; 3]| -> anyhow::Result<nxrt_engine::PipelineTensors> {
+        Ok([("x".into(), Value::from_slice_f32(&values, &[3, 1])?)]
+            .into_iter()
+            .collect())
+    };
+    let out = program.run_tensors(&mut state, feeds([1., 2., 3.])?)?;
+    assert_eq!(out["total"].to_vec_f32()?, [6.]);
+    let mut branch = program.fork(&state)?;
+    program.run_tensors(&mut state, feeds([2., 2., 2.])?)?;
+    program.run_tensors(&mut branch, feeds([-1., 0., -2.])?)?;
+    assert_eq!(state.export_fields("carry")?[0].1.to_vec_f32(), [12.]);
+    assert_eq!(branch.export_fields("carry")?[0].1.to_vec_f32(), [3.]);
+    assert_eq!(
+        program.start(&[])?.export_fields("carry")?[0]
+            .1
+            .to_vec_f32(),
+        [0.]
+    );
+
+    let mut engine = generation::open(&zip)?;
+    for (id, expected) in [("a", 6.), ("a", 12.), ("b", 6.)] {
+        let turn =
+            PipelineGenerateRequest::new(GenerateRequest::new(GeneratePrompt::TokenIds(vec![])))
+                .with_session_id(id)
+                .with_input("x", Value::from_slice_f32(&[1., 2., 3.], &[3, 1])?);
+        assert_eq!(
+            engine.run_pipeline(turn)?["total"].to_vec_f32()?,
+            [expected]
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn moved_bundle_package_requires_a_seed_and_replays_the_selected_version() -> anyhow::Result<()> {
+    let source_dir = tempfile::tempdir()?;
+    let clean = tempfile::tempdir()?;
+    let bytes = source("example.step.v1")?;
+    fs::write(source_dir.path().join("step.onnx"), &bytes)?;
+    let doc = bundle_document()?;
     save(source_dir.path(), &doc)?;
     let zip = clean.path().join("step.nxrtpackage");
     pack(source_dir.path(), &zip)?;
@@ -280,6 +429,10 @@ pipeline:
 
     let owner = BundleOwner::new();
     let mut raw = open(&bytes, &owner)?;
+    let zero = raw
+        .shared_state_input("prior")?
+        .zeroed_fields(&HostTensorAllocator::standalone())?;
+    verify(zero.export_fields()?, 0., 0., 0);
     let seed = raw.initial_fields("prior", seed()?)?;
     let x = Tensor::from_f32(&[1], &[3.])?;
     let out = raw.invoke(&[("x", &x)], &[("prior", &seed)])?;
@@ -287,9 +440,37 @@ pipeline:
     let handoff = out.state("next")?.clone();
     assert!(program.start(&[("carry", handoff.clone())]).is_err());
     let mut options = opts()?;
-    options.owners.insert("carry".into(), owner.into());
+    options.owners.insert("carry".into(), owner.clone().into());
     let mut joined = ManagedWorkflow::open_package(&zip, None, options)?;
     let mut resumed = joined.start(&[("carry", handoff)])?;
+
+    // Handoff needs no payload allocation. Only exports from that branch
+    // and its children must now fit the receiving workflow's budget.
+    let (receiving, _, memory) = staging_allocator(32)?;
+    let mut options = opts()?;
+    options.allocator = receiving.clone();
+    options.owners.insert("carry".into(), owner.into());
+    let destination = ManagedWorkflow::open_package(&zip, None, options)?;
+    let mut transferred = joined.fork(&resumed)?;
+    let held = receiving.zeros(DataType::Float32, vec![2])?;
+    let plan = destination.plan_handoff(&mut transferred)?;
+    assert_eq!(plan.host_copy_bytes(), 0);
+    plan.install()?;
+    assert!(transferred.export_fields("carry").is_err());
+    let child = destination.fork(&transferred)?;
+    assert!(child.export_fields("carry").is_err());
+    assert_eq!(transferred.turn(), 0);
+    verify(resumed.export_fields("carry")?, 5., 3., 1);
+    drop(held);
+    memory.trim_idle(u64::MAX)?;
+    let fields = child.export_fields("carry")?;
+    for (_, tensor) in &fields {
+        assert!(Arc::ptr_eq(
+            tensor.host_tensor_allocator()?.provider(),
+            receiving.provider()
+        ));
+    }
+    verify(fields, 5., 3., 1);
     joined.run_tensors(&mut resumed, feeds(2.)?)?;
     verify(resumed.export_fields("carry")?, 7., 2., 2);
     Ok(())

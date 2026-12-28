@@ -131,6 +131,8 @@ struct MockMemHandle {
 }
 
 struct MockSystemContext {
+    descriptors: Vec<Box<[crate::shared_context::OwnedQnnTensor]>>,
+    io: Vec<Box<[Qnn_Tensor_t]>>,
     owned_strings: Vec<CString>,
     owned_graphs: Vec<QnnSystemContext_GraphInfo_t>,
     owned_info: Option<Box<QnnSystemContext_BinaryInfo_t>>,
@@ -827,7 +829,7 @@ unsafe extern "C" fn mock_graph_retrieve(
     if context.is_null() || graph_name.is_null() || out_graph.is_null() {
         return MOCK_ERR_INVALID_ARG;
     }
-    let ctx = unsafe { &mut *context.cast::<MockContext>() };
+    let ctx = unsafe { &*context.cast::<MockContext>() };
     let name = unsafe { CStr::from_ptr(graph_name) }
         .to_string_lossy()
         .into_owned();
@@ -1382,6 +1384,7 @@ unsafe extern "C" fn mock_graph_execute(
                 shapes.insert(op.output_names[0].clone(), d);
             }
             "ElementWiseAbs"
+            | "ElementWiseNeg"
             | "ElementWiseExp"
             | "ElementWiseLog"
             | "ElementWiseSquareRoot"
@@ -1394,6 +1397,7 @@ unsafe extern "C" fn mock_graph_execute(
                     .map(|x| {
                         let value = match op.op_type.as_str() {
                             "ElementWiseAbs" => x.abs(),
+                            "ElementWiseNeg" => -*x,
                             "ElementWiseExp" => x.exp(),
                             "ElementWiseLog" => x.ln(),
                             "Tanh" => x.tanh(),
@@ -2411,12 +2415,58 @@ unsafe extern "C" fn mock_sys_ctx_create(
         return MOCK_ERR_INVALID_ARG;
     }
     let sc = Box::new(MockSystemContext {
+        descriptors: Vec::new(),
+        io: Vec::new(),
         owned_strings: Vec::new(),
         owned_graphs: Vec::new(),
         owned_info: None,
     });
     unsafe { *out_handle = Box::into_raw(sc).cast() };
     QNN_SUCCESS
+}
+
+impl MockSystemContext {
+    // QnnSystem owns the descriptors and their backing until contextFree.
+    fn io_metadata(
+        &mut self,
+        tensors: &HashMap<String, MockTensorRecord>,
+        kind: Option<Qnn_TensorType_t>,
+    ) -> Option<(u32, *mut Qnn_Tensor_t)> {
+        use crate::shared_context::{OwnedQnnTensor, QuantEncoding};
+        let mut ports: Vec<_> = tensors
+            .values()
+            .filter(|t| kind.is_none_or(|role| t.tensor_type == role))
+            .collect();
+        ports.sort_unstable_by_key(|t| t.id);
+        let mut owned = ports
+            .into_iter()
+            .map(|t| {
+                let quant = match t.scale_offset {
+                    Some((scale, offset)) => QuantEncoding::ScaleOffset { scale, offset },
+                    None => QuantEncoding::None,
+                };
+                OwnedQnnTensor::new(
+                    t.id,
+                    &t.name,
+                    t.tensor_type,
+                    t.data_type,
+                    &t.dims,
+                    &quant,
+                    None,
+                )
+            })
+            .collect::<crate::error::Result<Vec<_>>>()
+            .ok()?
+            .into_boxed_slice();
+        let mut raw: Box<[_]> = owned
+            .iter_mut()
+            .map(OwnedQnnTensor::to_raw_tensor)
+            .collect();
+        let result = (raw.len() as u32, raw.as_mut_ptr());
+        self.descriptors.push(owned);
+        self.io.push(raw);
+        Some(result)
+    }
 }
 
 unsafe extern "C" fn mock_sys_ctx_get_metadata(
@@ -2435,6 +2485,8 @@ unsafe extern "C" fn mock_sys_ctx_get_metadata(
     };
     sc.owned_strings.clear();
     sc.owned_graphs.clear();
+    sc.descriptors.clear();
+    sc.io.clear();
     sc.owned_strings
         .push(CString::new("qairt-mock-2.53.0").unwrap());
     sc.owned_strings
@@ -2444,20 +2496,29 @@ unsafe extern "C" fn mock_sys_ctx_get_metadata(
     }
     let build_ptr = sc.owned_strings[0].as_ptr();
     let soc_ptr = sc.owned_strings[1].as_ptr();
-    for idx in 0..graphs.len() {
+    for (idx, (_, tensors, _)) in graphs.iter().enumerate() {
+        let Some((ni, inputs)) = sc.io_metadata(tensors, Some(QNN_TENSOR_TYPE_APP_WRITE)) else {
+            return MOCK_ERR_INVALID_ARG;
+        };
+        let Some((no, outputs)) = sc.io_metadata(tensors, Some(QNN_TENSOR_TYPE_APP_READ)) else {
+            return MOCK_ERR_INVALID_ARG;
+        };
         sc.owned_graphs.push(QnnSystemContext_GraphInfo_t {
             version: QNN_SYSTEM_CONTEXT_GRAPH_INFO_VERSION_1,
             __bindgen_anon_1: QnnSystemContext_GraphInfo_t__bindgen_ty_1 {
                 graphInfoV1: QnnSystemContext_GraphInfoV1_t {
                     graphName: sc.owned_strings[2 + idx].as_ptr(),
-                    numGraphInputs: 0,
-                    graphInputs: std::ptr::null_mut(),
-                    numGraphOutputs: 0,
-                    graphOutputs: std::ptr::null_mut(),
+                    numGraphInputs: ni,
+                    graphInputs: inputs,
+                    numGraphOutputs: no,
+                    graphOutputs: outputs,
                 },
             },
         });
     }
+    let Some((num_context_tensors, context_tensors)) = sc.io_metadata(&ctx_tensors, None) else {
+        return MOCK_ERR_INVALID_ARG;
+    };
     let zero_ver = Qnn_Version_t {
         major: 0,
         minor: 0,
@@ -2485,8 +2546,8 @@ unsafe extern "C" fn mock_sys_ctx_get_metadata(
                 hwInfoBlobSize: 0,
                 hwInfoBlob: std::ptr::null_mut(),
                 contextBlobSize: buf_size,
-                numContextTensors: ctx_tensors.len() as u32,
-                contextTensors: std::ptr::null_mut(),
+                numContextTensors: num_context_tensors,
+                contextTensors: context_tensors,
                 numGraphs: sc.owned_graphs.len() as u32,
                 graphs: sc.owned_graphs.as_mut_ptr(),
             },
@@ -2625,6 +2686,9 @@ fn mock_runtime_with_policy(
 #[cfg(test)]
 #[path = "../tests/common/constant_ml.rs"]
 mod constant_ml;
+#[cfg(test)]
+#[path = "../tests/common/context_replay.rs"]
+mod context_replay;
 #[cfg(test)]
 #[path = "../tests/common/large_label_encoder.rs"]
 mod large_label_encoder;
@@ -3346,6 +3410,35 @@ mod tests {
             compile_partition(&shared, &graph, None, &parts[0], "strict_categories".into())
                 .unwrap();
         assert_eq!(kernel.output_specs().len(), 2);
+        // The binary contains two graphs. Restore the named one and run
+        // its private validation output before passing data to a new op.
+        let ep = Arc::new(QnnExecutionProvider::with_shared_context(
+            Arc::clone(&shared),
+            None,
+        ));
+        let mut replay =
+            context_replay::wrapper(&graph, kernel.graph_name(), &ep.save_context().unwrap());
+        let input = replay.outputs()[0];
+        let output = add_val(&mut replay, "negated", DataType::Float32, &[2, 3]);
+        add_op(&mut replay, "Neg", vec![Some(input)], vec![Some(output)]);
+        replay.set_outputs(vec![output]);
+        let mut restored_session = InferenceSession::builder()
+            .model_graph(replay, Default::default())
+            .execution_provider(ep)
+            .build()
+            .unwrap();
+        let err = restored_session
+            .run(&[("x", &bad)])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("unknown category"), "{err}");
+        let y = restored_session.run(&[("x", &ok)]).unwrap();
+        assert_eq!(y.len(), 1);
+        assert_eq!(
+            y[0].to_vec_f32(),
+            expected.iter().map(|v| -*v).collect::<Vec<_>>()
+        );
+
         let context = shared.serialize_binary().unwrap();
         let restored = QnnSharedContext::from_binary(runtime, &context).unwrap();
         let kernel = QnnCompiledGraphKernel::new(
@@ -7527,6 +7620,334 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "drives full InferenceSession")]
+    fn ep_context_sessions_replay_their_own_binary_without_recompiling() {
+        use nxrt_session::{CompiledPartition, InferenceSession, Tensor};
+        let (runtime, telemetry) = mock_runtime(QnnConfig::htp(), false, false, false);
+        let base = QnnSharedContext::new(Arc::clone(&runtime)).unwrap();
+        let consumer = Arc::new(QnnExecutionProvider::with_shared_context(
+            Arc::clone(&base),
+            None,
+        ));
+        let dir = std::env::temp_dir().join(format!("nxrt-qnn-replay-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut sessions = Vec::new();
+        for (mode, scale) in [("0", 2.0), ("1", 3.0)] {
+            let graph = build_linear_graph(1, 2, 2, &[scale, 0.0, 0.0, scale], &[1.0, 2.0]);
+            let ep = Arc::new(QnnExecutionProvider::with_shared_context(
+                QnnSharedContext::new(Arc::clone(&runtime)).unwrap(),
+                Some("same_name"),
+            ));
+            let session = InferenceSession::builder()
+                .model_graph(graph, Default::default())
+                .execution_provider(ep.clone())
+                .option("ep.context_enable", "1")
+                .option("ep.context_embed_mode", mode)
+                .build()
+                .unwrap();
+            let node = session.graph().nodes().values().next().unwrap();
+            assert!(crate::is_qnn_fused_node(node));
+            let path = session
+                .export_ep_context(
+                    &dir.join(format!("graph-{mode}.onnx")),
+                    &[CompiledPartition {
+                        ep: ep.as_ref(),
+                        partition_name: "same_name".into(),
+                        covered_nodes: vec![node.id()],
+                    }],
+                )
+                .unwrap();
+            drop(session);
+            drop(ep);
+            if mode == "1" {
+                let pristine = nxrt_loader::load_model(&path, &Default::default()).unwrap();
+                for field in ["partition_name", "input", "output"] {
+                    let mut bad = pristine.clone();
+                    let id = bad.nodes().values().next().unwrap().id();
+                    let x = bad.inputs()[0];
+                    let y = bad.outputs()[0];
+                    match field {
+                        "partition_name" => {
+                            bad.node_mut(id).attributes_mut().insert(
+                                "partition_name".into(),
+                                Attribute::String(b"missing_graph".to_vec()),
+                            );
+                        }
+                        "input" => bad.value_mut(x).set_shape(static_shape([1, 2, 1])),
+                        _ => bad.value_mut(y).set_dtype(DataType::Int32),
+                    }
+                    let err = InferenceSession::builder()
+                        .model_graph(bad, Default::default())
+                        .execution_provider(consumer.clone())
+                        .build()
+                        .err()
+                        .expect("reject a changed boundary")
+                        .to_string();
+                    assert!(err.contains(field) && err.contains("same_name"), "{err}");
+                    assert_eq!(telemetry.lock().unwrap().contexts_from_binary, 1);
+                }
+            }
+            let replay = InferenceSession::builder()
+                .model(&path)
+                .execution_provider(consumer.clone())
+                .build()
+                .unwrap();
+            assert!(
+                replay
+                    .graph()
+                    .nodes()
+                    .values()
+                    .all(crate::is_qnn_fused_node)
+            );
+            sessions.push((replay, scale));
+        }
+        assert!(Arc::ptr_eq(&base, &consumer.shared_context().unwrap()));
+        let x = Tensor::from_f32(&[1, 1, 2], &[4., 7.]).unwrap();
+        for _ in 0..2 {
+            for (session, scale) in &mut sessions {
+                let y = session.run(&[("x", &x)]).unwrap();
+                let expected =
+                    Tensor::from_f32(&[1, 1, 2], &[4. * *scale + 1., 7. * *scale + 2.]).unwrap();
+                assert_eq!(y[0].as_bytes(), expected.as_bytes());
+            }
+        }
+        // Export must follow the first graph's pin, even after the second
+        // model with the same partition name has run on the same provider.
+        let graph = sessions[0].0.graph();
+        let id = graph.nodes().values().next().unwrap().id();
+        let err = consumer
+            .save_partition_context(graph, &[id], "missing")
+            .unwrap_err();
+        assert!(err.to_string().contains("qnn_graph_name"));
+        let saved = consumer
+            .save_partition_context(graph, &[id], "same_name")
+            .unwrap();
+        let info = runtime.inspect_context_binary(&saved.data).unwrap();
+        assert_eq!(info.graph_names, ["same_name"]);
+        let shared = QnnSharedContext::from_binary(runtime, &saved.data).unwrap();
+        let info = info.graphs.into_iter().next().unwrap();
+        let kernel =
+            QnnCompiledGraphKernel::new(shared, info.name, info.inputs, info.outputs).unwrap();
+        let mut output = [0u8; 8];
+        kernel
+            .execute_raw(&[x.as_bytes()], &mut [&mut output])
+            .unwrap();
+        assert_eq!(
+            output.as_slice(),
+            [9f32, 16.].map(f32::to_le_bytes).concat()
+        );
+        let stats = telemetry.lock().unwrap();
+        assert_eq!(stats.graphs_finalized, 2);
+        assert_eq!(stats.contexts_from_binary, 3);
+        assert_eq!(stats.graphs_executed, 5);
+        drop(stats);
+        drop(sessions);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "drives full InferenceSession")]
+    fn shared_binary_feedback_keeps_publication_and_weights_separate() {
+        use nxrt_session::state::{
+            GraphStateBinding, StateConflict, StateExtent, TensorSlot, TensorStateSpec,
+            WriteOutcome,
+        };
+        use nxrt_session::{InferenceSession, SharedWeightGroup, Tensor};
+        let (runtime, telemetry) = mock_runtime(QnnConfig::htp(), false, false, false);
+        let stats = || telemetry.lock().unwrap().clone();
+        let compile = |scale| {
+            let ctx = QnnSharedContext::new(runtime.clone()).unwrap();
+            let graph = build_linear_graph(1, 2, 2, &[scale, 0., 0., scale], &[1., -1.]);
+            let parts = partition_graph(&ctx, &graph, None, false).unwrap();
+            for name in ["first", "next"] {
+                compile_partition(&ctx, &graph, None, &parts[0], name.into()).unwrap();
+            }
+            let ep = QnnExecutionProvider::with_shared_context(ctx, None);
+            let binary = ep.save_context().unwrap();
+            (
+                context_replay::wrapper(&graph, "first", &binary),
+                context_replay::wrapper(&graph, "next", &binary),
+                graph,
+            )
+        };
+        let (first, next, source) = compile(2.);
+        let (other, _, _) = compile(3.);
+        let compiled = stats().graphs_finalized;
+        let group = SharedWeightGroup::new("feedback");
+        let owner = Arc::new(QnnExecutionProvider::with_shared_context(
+            QnnSharedContext::new(runtime.clone()).unwrap(),
+            None,
+        ));
+        let spec = TensorStateSpec::new(
+            &group,
+            vec![TensorSlot {
+                name: "history".into(),
+                dtype: DataType::Float32,
+                shape: [1, 1, 2].map(StateExtent::Fixed).into(),
+            }],
+        )
+        .unwrap();
+        let bind = |wrapper: &Graph, ep: Arc<QnnExecutionProvider>, original: Option<&Graph>| {
+            let builder = InferenceSession::builder()
+                .execution_provider(ep)
+                .weight_sharing_group(&group);
+            match original {
+                Some(graph) => {
+                    let bytes =
+                        nxrt_loader::encode_model(&nxrt_loader::Model::new(wrapper)).unwrap();
+                    builder
+                        .model_graph(graph.clone(), Default::default())
+                        .build_with_embedded_ep_context(&bytes, None)
+                }
+                None => builder
+                    .model_graph(wrapper.clone(), Default::default())
+                    .build(),
+            }
+            .unwrap()
+            .bind_state(
+                &spec,
+                &[GraphStateBinding {
+                    slot: "history",
+                    input: "x",
+                    output: "y",
+                }],
+            )
+            .unwrap()
+        };
+        let mut a = bind(&first, owner.clone(), None);
+        let mut b = bind(
+            &next,
+            Arc::new(QnnExecutionProvider::new(QnnConfig::htp())),
+            Some(&source),
+        );
+        let mut c = bind(&first, owner.clone(), Some(&source));
+        assert_eq!(stats().graphs_finalized, compiled);
+        assert_eq!(stats().contexts_from_binary, 1);
+        assert_eq!(stats().graphs_retrieved, 2);
+        let mut different = bind(&other, owner.clone(), None);
+        assert_eq!(stats().contexts_from_binary, 2);
+        assert_eq!(group.stats().ep_shared_contexts, 3);
+
+        let head = spec
+            .start(vec![(
+                "history",
+                Tensor::from_f32(&[1, 1, 2], &[1., 4.]).unwrap(),
+            )])
+            .unwrap();
+        let initial = head.pin().unwrap();
+        let fork = initial.fork();
+        let first_step = a
+            .run(head.reserve(initial.version()).unwrap(), &[])
+            .unwrap();
+        assert_eq!(
+            first_step.state.get().get("history").unwrap().to_vec_f32(),
+            [3., 7.]
+        );
+        drop(a);
+        let ticket = head.reserve(first_step.state.version()).unwrap();
+        let candidate = b.stage(ticket.base().get(), &[]).unwrap();
+        assert_eq!(
+            candidate.state.get("history").unwrap().to_vec_f32(),
+            [7., 13.]
+        );
+        assert_eq!(ticket.cancellation().cancel(), WriteOutcome::Aborted);
+        assert_eq!(
+            ticket.publish(candidate.state),
+            Err(StateConflict::Cancelled)
+        );
+        assert_eq!(&head.version().unwrap(), first_step.state.version());
+        let retry = b
+            .run(head.reserve(first_step.state.version()).unwrap(), &[])
+            .unwrap();
+        assert_eq!(
+            retry.state.get().get("history").unwrap().to_vec_f32(),
+            [7., 13.]
+        );
+        let branch = c
+            .run(fork.reserve(&fork.version().unwrap()).unwrap(), &[])
+            .unwrap();
+        assert_eq!(
+            branch.state.get().get("history").unwrap().to_vec_f32(),
+            [3., 7.]
+        );
+        let last = different
+            .run(fork.reserve(branch.state.version()).unwrap(), &[])
+            .unwrap();
+        assert_eq!(
+            last.state.get().get("history").unwrap().to_vec_f32(),
+            [10., 20.]
+        );
+        assert_eq!(initial.get().get("history").unwrap().to_vec_f32(), [1., 4.]);
+        let freed = stats().context_freed;
+        drop((b, c));
+        assert_eq!(stats().context_freed, freed + 1);
+        assert_eq!(group.stats().ep_shared_contexts, 2);
+        drop(different);
+        assert_eq!(group.stats().ep_shared_contexts, 1);
+        // The provider stays attached but cannot keep a dead binary resident.
+        drop(bind(&first, owner.clone(), None));
+        assert_eq!(stats().contexts_from_binary, 3);
+    }
+
+    #[test]
+    fn shared_binary_feedback_requires_matching_owner_target_and_static_tensors() {
+        let (rt, telemetry) = mock_runtime(
+            QnnConfig::htp().with_htp(|h| h.weight_sharing_enabled = true),
+            false,
+            false,
+            false,
+        );
+        let loads = || telemetry.lock().unwrap().contexts_from_binary;
+        let shared = QnnSharedContext::new(rt.clone()).unwrap();
+        let graph = build_linear_graph(1, 2, 2, &[2., 0., 0., 2.], &[1., -1.]);
+        let parts = partition_graph(&shared, &graph, None, false).unwrap();
+        compile_partition(&shared, &graph, None, &parts[0], "step".into()).unwrap();
+        let ep = QnnExecutionProvider::with_shared_context(shared, None);
+        let mut binary = ep.save_context().unwrap();
+        let model = context_replay::wrapper(&graph, "step", &binary);
+        binary.covered_nodes = vec![model.nodes().values().next().unwrap().id()];
+        let group = nxrt_ep_api::SharedWeightGroup::new("same");
+        ep.attach_shared_weight_group(&group).unwrap();
+        let session = group.attach_session("live");
+        let foreign = nxrt_ep_api::SharedWeightGroup::new("same").attach_session("live");
+        let _live = ep.bind_context(&model, &binary, Some(&session)).unwrap();
+        assert!(ep.bind_context(&model, &binary, Some(&foreign)).is_err());
+        let version = std::mem::replace(&mut binary.ep_version, "wrong".into());
+        assert!(ep.bind_context(&model, &binary, Some(&session)).is_err());
+        binary.ep_version = version;
+        assert_eq!(loads(), 1);
+        ep.bind_context(&model, &binary, None).unwrap();
+        let target = std::mem::take(&mut binary.device_fingerprint);
+        ep.bind_context(&model, &binary, Some(&session)).unwrap();
+        binary.device_fingerprint = target;
+        assert_eq!(loads(), 3);
+
+        // Change only the first context tensor role in the mock wire format.
+        let mut cursor = Cursor {
+            buf: &binary.data,
+            pos: MOCK_BIN_MAGIC.len(),
+        };
+        cursor.read_u32().unwrap(); // backend
+        assert!(cursor.read_u32().unwrap() > 0);
+        cursor.read_u32().unwrap(); // tensor ID
+        cursor.read_str().unwrap(); // tensor name
+        let offset = cursor.pos;
+        assert_eq!(cursor.read_u32(), Some(QNN_TENSOR_TYPE_STATIC));
+        binary.data[offset..offset + 4]
+            .copy_from_slice(&QNN_TENSOR_TYPE_UPDATEABLE_STATIC.to_le_bytes());
+        assert!(
+            !rt.inspect_context_binary(&binary.data)
+                .unwrap()
+                .supports_shared_replay
+        );
+        for _ in 0..2 {
+            ep.bind_context(&model, &binary, Some(&session)).unwrap();
+        }
+        assert_eq!(loads(), 5);
+        assert_eq!(group.stats().ep_shared_contexts, 2);
+    }
+
+    #[test]
     fn provider_save_and_load_ep_context_round_trip() {
         let (rt, telemetry) = mock_runtime(
             QnnConfig::htp().with_htp(|h| h.performance_mode = HtpPerformanceMode::Disabled),
@@ -7550,6 +7971,34 @@ mod tests {
         let reloaded = ep.shared_context().unwrap();
         assert!(reloaded.retrieve_graph("ctx_g").is_ok());
 
+        for field in ["hardware_architecture", "ep_sdk_version"] {
+            let mut incompatible = saved.clone();
+            if field == "hardware_architecture" {
+                incompatible.device_fingerprint.push_str("-different-build");
+            } else {
+                incompatible.ep_version.push_str("-different-api");
+            }
+            let err = ep.load_context(&incompatible).unwrap_err().to_string();
+            assert!(err.contains(field) && err.contains("recompile"), "{err}");
+            assert_eq!(telemetry.lock().unwrap().contexts_from_binary, 1);
+            assert!(Arc::ptr_eq(&ep.shared_context().unwrap(), &reloaded));
+        }
+
+        // An external QAIRT release is not a core/backend API pair.
+        let external = QnnExecutionProvider::with_shared_context(Arc::clone(&reloaded), None);
+        let mut vendor = saved.clone();
+        vendor.device_fingerprint.clear();
+        vendor.ep_version = "2.53.0".into();
+        external.load_context(&vendor).unwrap();
+        assert!(
+            external
+                .shared_context()
+                .unwrap()
+                .retrieve_graph("ctx_g")
+                .is_ok()
+        );
+        assert!(Arc::ptr_eq(&ep.shared_context().unwrap(), &reloaded));
+
         let group = nxrt_ep_api::SharedWeightGroup::new("restored-qnn");
         ep.attach_shared_weight_group(&group).unwrap();
         let sibling = QnnExecutionProvider::new(QnnConfig::htp());
@@ -7558,7 +8007,7 @@ mod tests {
 
         let err = ep.load_context(&saved).unwrap_err().to_string();
         assert!(err.contains("restore the context before joining"), "{err}");
-        assert_eq!(telemetry.lock().unwrap().contexts_from_binary, 1);
+        assert_eq!(telemetry.lock().unwrap().contexts_from_binary, 2);
         ep.shutdown().unwrap();
         assert!(Arc::ptr_eq(&ep.shared_context().unwrap(), &reloaded));
     }

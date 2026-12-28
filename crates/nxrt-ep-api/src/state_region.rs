@@ -1,6 +1,11 @@
-//! Opt-in synchronous Rust EP extension. A profile fixes the entire access,
+//! Opt-in Rust EP extension. A profile fixes the entire access,
 //! guard, export and recovery contract. No partial region offers in v1.
 //! Ordinary tensor dispatch and the plugin ABI do not use this extension.
+mod feedback;
+pub use feedback::{
+    FeedbackCapacity, FeedbackDrain, FeedbackSnapshot, FeedbackStorage, FeedbackSubmission,
+    FixedBundleCompiler, FixedBundleFactory, FixedBundleKernel,
+};
 mod chain;
 mod conv;
 pub use chain::{ConvChainDispatch, ConvChainOutput, ConvOperands};
@@ -136,7 +141,7 @@ impl StateRegion for KvRowRegion {
                 .map(|s| s.into_iter().product::<usize>()))
         {
             return Err(EpError::KernelFailed(format!(
-                "{} requires {} and {} complete context rows of {} elements with requested log normalizers in output order, expected shapes {:?}, discard this candidate",
+                "{} requires {} and {} complete context tensors with requested log normalizers in output order, expected shapes {:?}, discard this candidate",
                 Self::PROFILE,
                 if invocation.rows.region().appends() {
                     "one successful append"
@@ -144,7 +149,6 @@ impl StateRegion for KvRowRegion {
                     "one history borrow"
                 },
                 queries.len(),
-                invocation.rows.context_len(),
                 invocation.rows.output_shapes().collect::<Vec<_>>()
             )));
         }

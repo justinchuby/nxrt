@@ -1,0 +1,1302 @@
+mod checker;
+mod traces;
+use super::*;
+use nxrt_engine::{
+    Engine, EngineConfig, EngineDecodeBackend, GeneratePrompt, GenerateRequest, NativeDecodeDevice,
+    PipelineGenerateRequest,
+};
+use nxrt_loader::{Model, encoder::encode_model_with_external_data};
+use nxrt_model_io::Value as Tensor;
+use std::sync::Arc;
+
+fn data(n: usize) -> Vec<f32> {
+    (0..n).map(|i| ((i % 17) as f32 - 8.) / 32.).collect()
+}
+
+fn snapshot(xl: bool) -> TempDir {
+    let root = unet::checkpoint(xl, "F32");
+    let p = root.path();
+    let decoder = vae::decoder_fixture(
+        if xl {
+            Pipeline::StableDiffusionXLPipeline
+        } else {
+            Pipeline::StableDiffusionPipeline
+        },
+        4,
+    );
+    for name in ["config.json", "diffusion_pytorch_model.safetensors"] {
+        let relative = Path::new("vae").join(name);
+        fs::rename(decoder.path().join(&relative), p.join(&relative)).unwrap();
+    }
+    let scheduler = if xl {
+        "EulerDiscreteScheduler"
+    } else {
+        "DDIMScheduler"
+    };
+    let mut index: Value = read_json(&p.join("model_index.json"), Limits::default()).unwrap();
+    index["scheduler"] = json!(["diffusers", scheduler]);
+    write(p, "model_index.json", index);
+    write(
+        p,
+        "scheduler/scheduler_config.json",
+        json!({"_class_name":scheduler,"num_train_timesteps":1000,"beta_start":0.00085,"beta_end":0.012,"beta_schedule":"scaled_linear","steps_offset":1,"set_alpha_to_one":false,"clip_sample":false,"timestep_spacing":"leading"}),
+    );
+    let layers = if xl { 2 } else { 1 };
+    for (folder, width, projected) in [("text_encoder", 8, false), ("text_encoder_2", 16, true)]
+        .into_iter()
+        .take(if xl { 2 } else { 1 })
+    {
+        let class = if projected {
+            "CLIPTextModelWithProjection"
+        } else {
+            "CLIPTextModel"
+        };
+        write(
+            p,
+            &format!("{folder}/config.json"),
+            json!({"model_type":"clip_text_model","architectures":[class],"dtype":"float32","vocab_size":16,"max_position_embeddings":3,"hidden_size":width,"num_attention_heads":2,"intermediate_size":width*2,"num_hidden_layers":layers,"projection_dim":width,"eos_token_id":2,"hidden_act":if projected{"gelu"}else{"quick_gelu"}}),
+        );
+        component_weights(
+            &p.join(folder).join("model.safetensors"),
+            "F32",
+            data,
+            |pair| {
+                pair("text_model.embeddings.token_embedding", &[16, width], false);
+                pair(
+                    "text_model.embeddings.position_embedding",
+                    &[3, width],
+                    false,
+                );
+                pair("text_model.final_layer_norm", &[width], true);
+                for j in 0..layers {
+                    let n = format!("text_model.encoder.layers.{j}");
+                    for key in ["layer_norm1", "layer_norm2"] {
+                        pair(&format!("{n}.{key}"), &[width], true);
+                    }
+                    for key in ["q_proj", "k_proj", "v_proj", "out_proj"] {
+                        pair(&format!("{n}.self_attn.{key}"), &[width, width], true);
+                    }
+                    pair(&format!("{n}.mlp.fc1"), &[width * 2, width], true);
+                    pair(&format!("{n}.mlp.fc2"), &[width, width * 2], true);
+                }
+                if projected {
+                    pair("text_projection", &[width, width], false);
+                }
+            },
+        );
+    }
+    root
+}
+
+#[test]
+fn native_token_pipeline() -> Result<()> {
+    // Diffusers 0.35.2 DDIM eta=0 and Transformers 4.56.2 CLIPTextModel,
+    // identical synthetic parameters and noise, two DDIM steps or five PNDM steps with six evaluations.
+    let references: [[f32; 180]; 4] = [
+        [
+            0.38386, 0.401976, 0.378911, 0.376963, 0.388933, 0.389135, 0.387089, 0.392742,
+            0.386293, 0.382908, 0.363457, 0.375241, 0.375651, 0.386602, 0.399986, 0.399231,
+            0.390462, 0.386593, 0.367839, 0.337521, 0.272336, 0.255865, 0.332616, 0.387646,
+            0.377243, 0.350823, 0.338882, 0.336283, 0.336966, 0.35888, 0.352385, 0.442314,
+            0.451592, 0.409198, 0.382029, 0.389891, 0.412517, 0.413738, 0.399818, 0.395281,
+            0.395649, 0.417334, 0.378224, 0.37862, 0.393803, 0.415756, 0.440946, 0.451339,
+            0.445211, 0.404895, 0.39382, 0.378423, 0.305052, 0.288493, 0.333557, 0.36342, 0.362535,
+            0.349578, 0.357559, 0.32985, 0.403828, 0.391333, 0.389965, 0.41238, 0.424055, 0.414312,
+            0.411653, 0.397332, 0.38191, 0.384678, 0.247369, 0.307824, 0.356045, 0.365492,
+            0.320651, 0.311812, 0.337369, 0.338743, 0.36876, 0.400822, 0.479317, 0.493114,
+            0.406708, 0.340315, 0.338377, 0.38021, 0.399203, 0.391188, 0.385787, 0.383518,
+            0.407177, 0.383086, 0.383661, 0.390025, 0.419958, 0.431094, 0.430414, 0.427234,
+            0.412678, 0.397601, 0.34116, 0.262918, 0.229741, 0.266939, 0.287522, 0.261618,
+            0.247183, 0.241203, 0.249012, 0.294263, 0.354768, 0.388974, 0.462495, 0.470793,
+            0.424061, 0.398748, 0.404602, 0.422398, 0.415236, 0.387371, 0.352989, 0.386125,
+            0.377021, 0.32705, 0.297137, 0.322751, 0.32319, 0.327363, 0.368062, 0.361505, 0.46785,
+            0.454196, 0.402077, 0.382077, 0.404384, 0.416572, 0.40546, 0.401054, 0.397986,
+            0.383742, 0.37365, 0.350274, 0.364921, 0.418513, 0.437399, 0.408238, 0.391122,
+            0.387974, 0.364552, 0.356101, 0.340262, 0.302604, 0.347408, 0.40848, 0.38302, 0.340157,
+            0.329371, 0.339518, 0.349899, 0.340158, 0.409077, 0.464111, 0.482537, 0.442808,
+            0.40209, 0.406855, 0.421028, 0.43038, 0.428635, 0.381025, 0.426316, 0.455136, 0.436216,
+            0.414054, 0.405898, 0.41745, 0.431243, 0.429915, 0.418537, 0.425162,
+        ],
+        [
+            0.383812, 0.401925, 0.378875, 0.376933, 0.388902, 0.389104, 0.387062, 0.392722,
+            0.386281, 0.382898, 0.363441, 0.375239, 0.375645, 0.386586, 0.399961, 0.399209,
+            0.390446, 0.386582, 0.367827, 0.337516, 0.272429, 0.256005, 0.332725, 0.387714,
+            0.377295, 0.350878, 0.338933, 0.336319, 0.336986, 0.358892, 0.352426, 0.442327,
+            0.451575, 0.40918, 0.382021, 0.389884, 0.412503, 0.413726, 0.399806, 0.395262,
+            0.395629, 0.417312, 0.37822, 0.378617, 0.393797, 0.415753, 0.440948, 0.451341, 0.4452,
+            0.404889, 0.393798, 0.37837, 0.304997, 0.288451, 0.333551, 0.363435, 0.362536,
+            0.349566, 0.357537, 0.329839, 0.403847, 0.391373, 0.390004, 0.412403, 0.424065,
+            0.414324, 0.411672, 0.397346, 0.381918, 0.384684, 0.247486, 0.3079, 0.356105, 0.36553,
+            0.320705, 0.311865, 0.337406, 0.338765, 0.368776, 0.400825, 0.47924, 0.492972, 0.40658,
+            0.340227, 0.338311, 0.380147, 0.399147, 0.39114, 0.385747, 0.383492, 0.407157, 0.38309,
+            0.383678, 0.390036, 0.419969, 0.431107, 0.430432, 0.427249, 0.412687, 0.397608,
+            0.341137, 0.262898, 0.229731, 0.266948, 0.287544, 0.261636, 0.247192, 0.241209,
+            0.24903, 0.294282, 0.354802, 0.389056, 0.462555, 0.470807, 0.424057, 0.398732,
+            0.404601, 0.422404, 0.415246, 0.387372, 0.352988, 0.386081, 0.376981, 0.327039,
+            0.297143, 0.322751, 0.323182, 0.327359, 0.36806, 0.361508, 0.46778, 0.454101, 0.40201,
+            0.382036, 0.404342, 0.416527, 0.405423, 0.401028, 0.39797, 0.383737, 0.37366, 0.350328,
+            0.364979, 0.418554, 0.437423, 0.408259, 0.391145, 0.387996, 0.364573, 0.356126,
+            0.340272, 0.302642, 0.347456, 0.408514, 0.383032, 0.340162, 0.329376, 0.339525,
+            0.349917, 0.340173, 0.409098, 0.464128, 0.482515, 0.442775, 0.402056, 0.406827,
+            0.421009, 0.430365, 0.428617, 0.381008, 0.426313, 0.455125, 0.436202, 0.414036,
+            0.405889, 0.417449, 0.431245, 0.429916, 0.418535, 0.42516,
+        ],
+        [
+            0.39844, 0.425101, 0.398235, 0.377027, 0.374094, 0.366188, 0.360619, 0.363241,
+            0.365113, 0.369716, 0.364736, 0.341475, 0.332714, 0.335054, 0.358796, 0.363605,
+            0.366655, 0.380172, 0.37522, 0.358568, 0.244391, 0.213264, 0.263194, 0.323836,
+            0.372253, 0.381441, 0.394977, 0.404438, 0.38669, 0.381841, 0.315643, 0.363541,
+            0.407795, 0.429923, 0.434268, 0.439265, 0.445845, 0.450464, 0.408512, 0.395673,
+            0.434547, 0.50981, 0.518678, 0.519631, 0.525394, 0.531314, 0.513759, 0.510928,
+            0.455128, 0.38869, 0.428768, 0.455979, 0.411213, 0.399158, 0.395819, 0.383894,
+            0.352339, 0.34292, 0.353844, 0.323842, 0.358873, 0.321032, 0.30122, 0.337619, 0.372535,
+            0.381551, 0.401831, 0.395808, 0.397153, 0.392176, 0.280559, 0.310817, 0.37155,
+            0.421883, 0.394907, 0.396447, 0.416173, 0.404033, 0.39762, 0.39203, 0.461667, 0.536986,
+            0.536841, 0.473602, 0.434372, 0.424197, 0.425214, 0.400075, 0.398042, 0.405171,
+            0.467785, 0.460453, 0.429917, 0.403518, 0.392856, 0.382012, 0.37821, 0.368319,
+            0.366126, 0.366791, 0.363435, 0.290425, 0.240051, 0.234333, 0.229684, 0.202507,
+            0.19707, 0.196581, 0.222719, 0.291459, 0.289607, 0.198637, 0.257682, 0.277615,
+            0.262081, 0.264537, 0.319032, 0.357266, 0.357715, 0.409881, 0.374303, 0.419874,
+            0.453569, 0.406554, 0.359194, 0.360697, 0.34593, 0.334139, 0.350619, 0.357288,
+            0.460003, 0.509405, 0.458411, 0.406323, 0.386495, 0.383019, 0.361737, 0.345431,
+            0.364206, 0.386761, 0.387119, 0.313715, 0.274274, 0.287558, 0.311944, 0.313777,
+            0.319328, 0.329427, 0.33048, 0.348607, 0.32883, 0.268494, 0.273696, 0.310239, 0.320744,
+            0.320309, 0.337733, 0.351463, 0.370305, 0.363561, 0.325697, 0.366679, 0.438911,
+            0.437221, 0.43283, 0.45864, 0.508102, 0.491076, 0.522459, 0.45368, 0.435143, 0.491487,
+            0.503507, 0.502677, 0.504675, 0.512426, 0.503739, 0.495213, 0.451811, 0.438751,
+        ],
+        [
+            0.407193, 0.427313, 0.392436, 0.377349, 0.384538, 0.383274, 0.379948, 0.386421,
+            0.383057, 0.380447, 0.360675, 0.347519, 0.344776, 0.357062, 0.379129, 0.382248,
+            0.375313, 0.377533, 0.362438, 0.336858, 0.22586, 0.187252, 0.277058, 0.359425,
+            0.384842, 0.375044, 0.375197, 0.373483, 0.356644, 0.368401, 0.333775, 0.416997,
+            0.453401, 0.434417, 0.410813, 0.411441, 0.424963, 0.424821, 0.392466, 0.39849,
+            0.431242, 0.4867, 0.460264, 0.459108, 0.463248, 0.475255, 0.483127, 0.494624, 0.467014,
+            0.408075, 0.417288, 0.428918, 0.348841, 0.324356, 0.350652, 0.366169, 0.352157,
+            0.334348, 0.341845, 0.312189, 0.374338, 0.346224, 0.337545, 0.377216, 0.404932,
+            0.396981, 0.40308, 0.388682, 0.379056, 0.384341, 0.223352, 0.300246, 0.378395, 0.40805,
+            0.360046, 0.354225, 0.378861, 0.370194, 0.381028, 0.397183, 0.500851, 0.554109,
+            0.476817, 0.385587, 0.354071, 0.372575, 0.382954, 0.371418, 0.379149, 0.390567,
+            0.438301, 0.417716, 0.404078, 0.392669, 0.404455, 0.41289, 0.420685, 0.41617, 0.405779,
+            0.388631, 0.356512, 0.26305, 0.206177, 0.232754, 0.266669, 0.236688, 0.222564,
+            0.210317, 0.219315, 0.280173, 0.294206, 0.262237, 0.379601, 0.426659, 0.366689,
+            0.346778, 0.378072, 0.417988, 0.418567, 0.409682, 0.359918, 0.421809, 0.42963,
+            0.361134, 0.313588, 0.331478, 0.325881, 0.323027, 0.360808, 0.360235, 0.491325,
+            0.498922, 0.426668, 0.383596, 0.390414, 0.398627, 0.38498, 0.378592, 0.39043, 0.389191,
+            0.381471, 0.325496, 0.31414, 0.362091, 0.392058, 0.380485, 0.37511, 0.376436, 0.356249,
+            0.348324, 0.334107, 0.27375, 0.301566, 0.373515, 0.370314, 0.338811, 0.336022,
+            0.345924, 0.358996, 0.344884, 0.351947, 0.421239, 0.505321, 0.457382, 0.405005,
+            0.418773, 0.45123, 0.459866, 0.471327, 0.409598, 0.439819, 0.485217, 0.469237,
+            0.446523, 0.435031, 0.448651, 0.458056, 0.453487, 0.427068, 0.425996,
+        ],
+    ];
+    for (((xl, guided, steps, count), expected), trace) in [
+        (false, true, 2, 13),
+        (false, false, 2, 11),
+        (false, true, 5, 35),
+        (true, true, 2, 15),
+    ]
+    .into_iter()
+    .zip(references)
+    .zip(traces::STEPS)
+    {
+        let root = snapshot(xl);
+        let path = root.path();
+        if steps == 5 {
+            let mut index: Value = read_json(&path.join("model_index.json"), Limits::default())?;
+            index["scheduler"] = json!(["diffusers", "PNDMScheduler"]);
+            write(path, "model_index.json", index);
+            write(
+                path,
+                "scheduler/scheduler_config.json",
+                json!({"_class_name":"PNDMScheduler","num_train_timesteps":1000,"beta_start":0.00085,"beta_end":0.012,"beta_schedule":"scaled_linear","steps_offset":1,"set_alpha_to_one":false,"clip_sample":false,"skip_prk_steps":true}),
+            );
+            let inventory = inspect_diffusers(path, Limits::default())?;
+            let schedule = inventory.schedule(steps, None)?;
+            assert_eq!(
+                schedule.rows.iter().map(|r| r[0]).collect::<Vec<_>>(),
+                [801., 601., 601., 401., 201., 1.]
+            );
+            assert_eq!(schedule.rows[0][2..], schedule.rows[1][2..]);
+            // Diffusers 0.35.2 PNDM add_noise and step, constant prediction 0.2.
+            for (strength, expected) in [
+                (
+                    0.8,
+                    &[
+                        -0.3583651, -0.7292095, -0.9765952, -1.4054929, -1.7256846, -1.728851,
+                    ][..],
+                ),
+                (
+                    0.6,
+                    &[-0.3583651, -0.7292095, -0.7292095, -0.946558, -0.9493911][..],
+                ),
+                (0.2, &[-0.0321107, -0.1434502, -0.1434502][..]),
+            ] {
+                let mut edit = inventory.schedule(steps, None)?;
+                let [a, b] = edit.start_from_source(strength)?;
+                let initial = 0.25 * a - 0.5 * b;
+                assert!((initial - expected[0]).abs() < 2e-5);
+                assert_eq!(edit.rows.len() + 1, expected.len());
+                let mut x = initial;
+                for (index, row) in edit.rows.iter().enumerate() {
+                    x = row[2] * (if index == 1 { initial } else { x }) + row[3] * 0.2;
+                    assert!(
+                        (x - expected[index + 1]).abs() < 2e-5,
+                        "strength {strength} row {index}: {x}"
+                    );
+                }
+            }
+        }
+        let model = import_token_pipeline(
+            path,
+            Arc::new(Admission),
+            TokenPipelineOptions {
+                noise: NoiseInput::Supplied,
+                t5_tokens: None,
+                config_limits: Limits::default(),
+                weight_limits: WeightLimits::default(),
+                graph_limits: nxrt_mobius::builder::Limits {
+                    max_nodes: 2048,
+                    max_inline_bytes: 65536,
+                },
+                max_output_pixels: 60,
+                batch: 1,
+                latent_height: 3,
+                latent_width: 5,
+                steps,
+                guidance_scale: guided.then_some(2.),
+            },
+        )?;
+        let mut engine = package_with_trace(
+            path,
+            model,
+            Some(if guided { "guided" } else { "prediction" }),
+        )?;
+        let request = PipelineGenerateRequest::new(GenerateRequest {
+            prompt: GeneratePrompt::TokenIds(Vec::new()),
+            options: Default::default(),
+        })
+        .with_input(
+            "input_ids",
+            if guided {
+                Tensor::from_slice_i64(&[1, 2, 2, 1, 7, 2], &[2, 3])?
+            } else {
+                Tensor::from_slice_i64(&[1, 7, 2], &[1, 3])?
+            },
+        )
+        .with_input("noise", Tensor::from_slice_f32(&data(60), &[1, 4, 3, 5])?);
+        let request = if xl {
+            request.with_input(
+                "input_ids_2",
+                Tensor::from_slice_i64(&[1, 3, 2, 1, 8, 2], &[2, 3])?,
+            )
+        } else {
+            request
+        };
+        let outputs = engine.run_pipeline_outputs(request)?;
+        let mut actual = Vec::new();
+        for publication in outputs.publications() {
+            if let nxrt_engine::pipeline::WorkflowOutputPublication::Materialized {
+                output,
+                payload,
+                ..
+            } = publication
+                && output != "image"
+            {
+                assert_eq!(
+                    output,
+                    if actual.len() % 2 == 0 {
+                        "estimate_trace"
+                    } else {
+                        "latent_trace"
+                    }
+                );
+                actual.push(payload.to_vec_f32()?);
+            }
+        }
+        assert_eq!(actual.len(), trace.len());
+        for (index, (row, target)) in actual.iter().zip(trace).enumerate() {
+            assert_eq!(row.len(), target.len());
+            for (j, (&v, &reference)) in row.iter().zip(target).enumerate() {
+                assert!(
+                    (v - reference).abs() <= 2e-5 + 2e-5 * reference.abs(),
+                    "steps={steps}, xl={xl}, guided={guided}, trace {index} at {j}: {v} vs {reference}"
+                );
+            }
+        }
+        let image = outputs.aggregate("image").unwrap();
+        assert_eq!(image.shape(), [1, 3, 6, 10]);
+        assert_eq!(engine.native_component_run_count(), Some(count));
+        assert!(image.to_vec_f32()?.iter().all(|v| (0.0..=1.).contains(v)));
+        for (j, (a, b)) in image.to_vec_f32()?.into_iter().zip(expected).enumerate() {
+            assert!(
+                (a - b).abs() < 2e-5,
+                "guided={guided} pixel {j}: {a} vs {b}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn over_budget_requests_fail_before_mapping() {
+    let root = snapshot(false);
+    fs::remove_file(root.path().join("text_encoder/model.safetensors")).unwrap();
+    let err = import_token_pipeline(
+        root.path(),
+        Arc::new(Admission),
+        TokenPipelineOptions {
+            noise: NoiseInput::Supplied,
+            t5_tokens: None,
+            config_limits: Limits::default(),
+            weight_limits: WeightLimits::default(),
+            graph_limits: nxrt_mobius::builder::Limits {
+                max_nodes: 2048,
+                max_inline_bytes: 65536,
+            },
+            max_output_pixels: 59,
+            batch: 1,
+            latent_height: 3,
+            latent_width: 5,
+            steps: 2,
+            guidance_scale: None,
+        },
+    )
+    .err()
+    .unwrap();
+    assert!(err.to_string().contains("60 output pixels"), "{err:#}");
+}
+
+fn package(
+    path: &Path,
+    model: nxrt_mobius::assembly::ModelArtifact<nxrt_loader::WeightStore>,
+) -> Result<Engine> {
+    package_with_trace(path, model, None)
+}
+
+fn package_with_trace(
+    path: &Path,
+    model: nxrt_mobius::assembly::ModelArtifact<nxrt_loader::WeightStore>,
+    estimate: Option<&str>,
+) -> Result<Engine> {
+    let primary = ["clip", "transformer", "unet"]
+        .into_iter()
+        .find(|name| model.component(name).is_some())
+        .unwrap();
+    let variant = path.join("portable");
+    fs::create_dir(&variant)?;
+    let mut locations = BTreeMap::new();
+    for (name, file) in [
+        ("clip", "text_encoder/model.safetensors"),
+        (
+            "transformer",
+            "transformer/diffusion_pytorch_model.safetensors",
+        ),
+        ("unet", "unet/diffusion_pytorch_model.safetensors"),
+        ("vae", "vae/diffusion_pytorch_model.safetensors"),
+        ("checker", "safety_checker/model.safetensors"),
+        ("clip2", "text_encoder_2/model.safetensors"),
+        ("t5", "text_encoder_2/model.safetensors"),
+    ] {
+        if model.component(name).is_none() {
+            continue;
+        }
+        let source = path.join(file).canonicalize()?;
+        let target = format!("{name}.safetensors");
+        fs::hard_link(&source, variant.join(&target))?;
+        locations.insert(source, target);
+    }
+    for (name, component) in model.components() {
+        let graph = Model::new(component.component().graph()).with_weights(component.weights());
+        fs::write(
+            variant.join(format!("{name}.onnx")),
+            encode_model_with_external_data(&graph, &locations)?,
+        )?;
+    }
+    let mut metadata = model.metadata().unwrap().clone();
+    if let Some(estimate) = estimate {
+        use nxrt_metadata::{WorkflowEmitMode, WorkflowStep};
+        let workflow = &mut metadata.pipeline.as_mut().unwrap().workflow;
+        let steps = workflow
+            .steps
+            .iter_mut()
+            .find_map(|step| match step {
+                WorkflowStep::Loop { steps, .. } => Some(steps),
+                _ => None,
+            })
+            .unwrap();
+        for (output, value) in [("estimate_trace", estimate), ("latent_trace", "updated")] {
+            let mut port = workflow.outputs["image"].clone();
+            port.contract = workflow.state["state"].contract.clone();
+            workflow.outputs.insert(output.into(), port);
+            steps.push(WorkflowStep::Emit {
+                output: output.into(),
+                value: value.into(),
+                when: None,
+                valid_length: None,
+                stream: None,
+                mode: WorkflowEmitMode::Replace,
+                axis: None,
+            });
+        }
+    }
+    fs::write(
+        variant.join("assembly.json"),
+        serde_json::to_vec(&metadata)?,
+    )?;
+    for (name, bytes) in model.assets() {
+        fs::write(variant.join(name), &bytes[..])?;
+    }
+    write(
+        path,
+        "manifest.json",
+        json!({"schema_version":"1.0","components":{"model":{"component_name":"model","variants":{"portable":{"variant_directory":"portable","executor_info":{"nxrt":{"model_file":format!("{primary}.onnx"),"inference_metadata":"assembly.json"}}}}}}}),
+    );
+    open_engine(path)
+}
+
+fn open_engine(path: &Path) -> Result<Engine> {
+    Engine::from_dir(
+        path,
+        EngineConfig {
+            decode_backend: EngineDecodeBackend::Native,
+            native_device: Some(NativeDecodeDevice::Cpu),
+            package_variant: Some("portable".into()),
+            ..Default::default()
+        },
+    )
+}
+
+#[test]
+fn native_flow_pipeline_matches_two_step_diffusers() -> Result<()> {
+    let root = flow::checkpoint(true);
+    let path = root.path();
+    let decoder = vae::decoder_fixture(Pipeline::FluxPipeline, 4);
+    let text = snapshot(false);
+    for (folder, src, file) in [
+        ("vae", decoder.path(), "diffusion_pytorch_model.safetensors"),
+        ("text_encoder", text.path(), "model.safetensors"),
+    ] {
+        for name in ["config.json", file] {
+            let relative = Path::new(folder).join(name);
+            fs::rename(src.join(&relative), path.join(&relative))?;
+        }
+    }
+    write(
+        path,
+        "scheduler/scheduler_config.json",
+        json!({"_class_name":"FlowMatchEulerDiscreteScheduler","num_train_timesteps":1000,"shift":1.0,"use_dynamic_shifting":false}),
+    );
+    write(
+        path,
+        "text_encoder_2/config.json",
+        json!({"architectures":["T5EncoderModel"],"model_type":"t5","d_model":32,"d_ff":48,"num_layers":1,"num_heads":4,"d_kv":8,"relative_attention_num_buckets":8,"layer_norm_epsilon":1e-6,"dtype":"float32","vocab_size":16}),
+    );
+    component_weights(
+        &path.join("text_encoder_2/model.safetensors"),
+        "F32",
+        data,
+        |pair| {
+            pair("shared", &[16, 32], false);
+            pair(
+                "encoder.block.0.layer.0.SelfAttention.relative_attention_bias",
+                &[8, 4],
+                false,
+            );
+            for name in ["q", "k", "v", "o"] {
+                pair(
+                    &format!("encoder.block.0.layer.0.SelfAttention.{name}"),
+                    &[32, 32],
+                    false,
+                );
+            }
+            for name in [
+                "encoder.block.0.layer.0.layer_norm",
+                "encoder.block.0.layer.1.layer_norm",
+                "encoder.final_layer_norm",
+            ] {
+                pair(name, &[32], false);
+            }
+            pair(
+                "encoder.block.0.layer.1.DenseReluDense.wi",
+                &[48, 32],
+                false,
+            );
+            pair(
+                "encoder.block.0.layer.1.DenseReluDense.wo",
+                &[32, 48],
+                false,
+            );
+        },
+    );
+    let model = import_token_pipeline(
+        path,
+        Arc::new(Admission),
+        TokenPipelineOptions {
+            noise: NoiseInput::Supplied,
+            config_limits: Limits::default(),
+            weight_limits: WeightLimits::default(),
+            graph_limits: nxrt_mobius::builder::Limits {
+                max_nodes: 2048,
+                max_inline_bytes: 65536,
+            },
+            max_output_pixels: 32,
+            batch: 1,
+            latent_height: 2,
+            latent_width: 4,
+            steps: 2,
+            guidance_scale: Some(3.5),
+            t5_tokens: std::num::NonZeroUsize::new(4),
+        },
+    )?;
+    let mut engine = package(path, model)?;
+    let expected: [f32; 96] = [
+        0.3878819, 0.4105275, 0.3994103, 0.4025663, 0.4046324, 0.4054267, 0.3888898, 0.3903219,
+        0.3698282, 0.3845214, 0.3889931, 0.3907103, 0.3807544, 0.3643329, 0.355327, 0.3245616,
+        0.2835999, 0.2663035, 0.3088635, 0.3317705, 0.3248267, 0.3175523, 0.3634885, 0.4042024,
+        0.3702661, 0.4139265, 0.4104465, 0.3959767, 0.4058473, 0.4172641, 0.4078598, 0.3753893,
+        0.3999073, 0.3918667, 0.3935023, 0.3942237, 0.3789355, 0.3595661, 0.3542612, 0.3562963,
+        0.2521858, 0.3166139, 0.3298314, 0.3238994, 0.3343133, 0.3690377, 0.4130539, 0.4411105,
+        0.437849, 0.4312598, 0.3697407, 0.3553972, 0.360528, 0.3606708, 0.3341542, 0.3309082,
+        0.3959609, 0.3561458, 0.3723729, 0.3787416, 0.3737831, 0.3753543, 0.3726355, 0.3573958,
+        0.3549862, 0.3752812, 0.3434728, 0.3279375, 0.3435471, 0.3639841, 0.3967913, 0.3531718,
+        0.4568039, 0.4531923, 0.4236006, 0.422683, 0.4246241, 0.4148884, 0.3948246, 0.3687102,
+        0.4050991, 0.3986859, 0.4142228, 0.4220225, 0.412488, 0.4004297, 0.3770786, 0.3494349,
+        0.3900799, 0.4032789, 0.4034608, 0.4093326, 0.4073046, 0.407195, 0.4136515, 0.4277472,
+    ];
+    for invocation in 1..=2 {
+        let request = PipelineGenerateRequest::new(GenerateRequest {
+            prompt: GeneratePrompt::TokenIds(Vec::new()),
+            options: Default::default(),
+        })
+        .with_input("input_ids", Tensor::from_slice_i64(&[1, 7, 2], &[1, 3])?)
+        .with_input(
+            "input_ids_2",
+            Tensor::from_slice_i64(&[1, 8, 2, 0], &[1, 4])?,
+        )
+        .with_input("noise", Tensor::from_slice_f32(&data(32), &[1, 4, 2, 4])?);
+        let outputs = engine.run_pipeline_outputs(request)?;
+        let image = outputs.aggregate("image").unwrap();
+        assert_eq!(image.shape(), [1, 3, 4, 8]);
+        assert_eq!(engine.native_component_run_count(), Some(13 * invocation));
+        for (j, (a, b)) in image.to_vec_f32()?.into_iter().zip(expected).enumerate() {
+            assert!((a - b).abs() < 2e-5, "flow pixel {j}: {a} vs {b}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn seeded_noise_is_request_local_and_replays_after_bad_input() -> Result<()> {
+    let root = snapshot(false);
+    let model = import_token_pipeline(
+        root.path(),
+        Arc::new(Admission),
+        TokenPipelineOptions {
+            noise: NoiseInput::Philox,
+            t5_tokens: None,
+            config_limits: Limits::default(),
+            weight_limits: WeightLimits::default(),
+            graph_limits: nxrt_mobius::builder::Limits {
+                max_nodes: 2048,
+                max_inline_bytes: 65536,
+            },
+            max_output_pixels: 60,
+            batch: 1,
+            latent_height: 3,
+            latent_width: 5,
+            steps: 2,
+            guidance_scale: None,
+        },
+    )?;
+    let mut engine = package(root.path(), model)?;
+    let request = |seed: u64, valid: bool| -> Result<PipelineGenerateRequest> {
+        let words = PhiloxSeed::new(seed).root();
+        let stream = if valid { &words[..] } else { &words[..5] };
+        let bytes = stream.iter().flat_map(|x| x.to_le_bytes()).collect();
+        let request = PipelineGenerateRequest::new(GenerateRequest {
+            prompt: GeneratePrompt::TokenIds(Vec::new()),
+            options: Default::default(),
+        })
+        .with_input("input_ids", Tensor::from_slice_i64(&[1, 7, 2], &[1, 3])?)
+        .with_input(
+            "stream",
+            Tensor::from_raw_bytes(
+                bytes,
+                &[stream.len() as i64],
+                nxrt_model_io::DataType::Uint32,
+            )?,
+        );
+        Ok(request)
+    };
+    let run = |engine: &mut Engine, request| -> Result<Vec<f32>> {
+        let result = engine.run_pipeline_outputs(request)?;
+        Ok(result.aggregate("image").unwrap().to_vec_f32()?)
+    };
+    let first = run(&mut engine, request(42, true)?)?;
+    assert!(first.iter().all(|v| v.is_finite()));
+    let other = (1 << 32) + 42;
+    let second = run(&mut engine, request(other, true)?)?;
+    assert_ne!(first, second);
+    assert!(run(&mut engine, request(42, false)?).is_err());
+
+    use nxrt_engine::{GenerationBoundary, GenerationCancelled, GenerationControl};
+    let authority = GenerationControl::new();
+    let cancel = authority.clone();
+    let control = authority.with_checkpoint(move |at| {
+        if at == GenerationBoundary::BeforeSemanticCommit {
+            assert!(cancel.cancel());
+        }
+        Ok(())
+    });
+    let cancelled = run(
+        &mut engine,
+        request(42, true)?.with_generation_control(control),
+    )
+    .unwrap_err();
+    assert!(cancelled.is::<GenerationCancelled>(), "{cancelled:#}");
+    assert_eq!(first, run(&mut engine, request(42, true)?)?);
+
+    // Two independent runtimes open the same immutable package. Neither
+    // request may observe the other's stream or carried latents.
+    let path = root.path();
+    std::thread::scope(|scope| -> Result<()> {
+        let worker = scope.spawn(|| -> Result<Vec<f32>> {
+            let mut peer = open_engine(path)?;
+            run(&mut peer, request(other, true)?)
+        });
+        assert_eq!(first, run(&mut engine, request(42, true)?)?);
+        assert_eq!(second, worker.join().unwrap()?);
+        Ok(())
+    })
+}
+
+#[test]
+fn packaged_text_assets_prepare_independent_clip_rows() -> Result<()> {
+    use nxrt_model_io::Tokenizer;
+    let root = snapshot(true);
+    let path = root.path();
+    for (dir, pad) in [("tokenizer", "<|endoftext|>"), ("tokenizer_2", "!")] {
+        write(
+            path,
+            &format!("{dir}/tokenizer_config.json"),
+            json!({
+                "tokenizer_class":"CLIPTokenizer","model_max_length":3,"do_lower_case":true,"add_prefix_space":false,
+                "bos_token":{"content":"<|startoftext|>"},"eos_token":"<|endoftext|>","unk_token":"<|endoftext|>","pad_token":pad
+            }),
+        );
+        write(
+            path,
+            &format!("{dir}/vocab.json"),
+            json!({"!":0,"<|startoftext|>":1,"<|endoftext|>":2,"a</w>":3,"b</w>":4,"a":5,"ab</w>":6}),
+        );
+        fs::write(
+            path.join(dir).join("merges.txt"),
+            "#version: 0.2\na b</w>\n",
+        )?;
+    }
+    let options = || TokenPipelineOptions {
+        noise: NoiseInput::Supplied,
+        t5_tokens: None,
+        config_limits: Limits::default(),
+        weight_limits: WeightLimits::default(),
+        graph_limits: nxrt_mobius::builder::Limits {
+            max_nodes: 2048,
+            max_inline_bytes: 65536,
+        },
+        max_output_pixels: 60,
+        batch: 1,
+        latent_height: 3,
+        latent_width: 5,
+        steps: 2,
+        guidance_scale: Some(2.),
+    };
+    let model = import_diffusers(path, Arc::new(Admission), options())?;
+    assert_eq!(model.assets().len(), 2);
+    let mut engine = package(path, model)?;
+    let mut request = PipelineGenerateRequest::new(GenerateRequest {
+        prompt: GeneratePrompt::TokenIds(Vec::new()),
+        options: Default::default(),
+    })
+    .with_input("noise", Tensor::from_slice_f32(&data(60), &[1, 4, 3, 5])?);
+    for (file, name, pad) in [
+        ("tokenizer.json", "input_ids", 2),
+        ("tokenizer_2.json", "input_ids_2", 0),
+    ] {
+        let tokenizer = Tokenizer::from_file(path.join("portable").join(file))?;
+        let mut batch = tokenizer.encode_i64("")?;
+        assert_eq!(batch, [1, 2, pad]);
+        let tokens = tokenizer.encode_i64("  AB   a ")?;
+        assert_eq!(tokens, [1, 6, 2]);
+        batch.extend(tokens);
+        request = request.with_input(name, Tensor::from_slice_i64(&batch, &[2, 3])?);
+    }
+    let outputs = engine.run_pipeline_outputs(request)?;
+    assert_eq!(outputs.aggregate("image").unwrap().shape(), [1, 3, 6, 10]);
+    fs::write(
+        path.join("tokenizer/merges.txt"),
+        "#version: 0.2\na missing\n",
+    )?;
+    assert!(import_diffusers(path, Arc::new(Admission), options()).is_err());
+    Ok(())
+}
+
+fn media_options(noise: NoiseInput, batch: usize, steps: usize) -> TokenPipelineOptions {
+    TokenPipelineOptions {
+        noise,
+        batch,
+        steps,
+        t5_tokens: None,
+        config_limits: Limits::default(),
+        weight_limits: WeightLimits::default(),
+        graph_limits: nxrt_mobius::builder::Limits {
+            max_nodes: 2048,
+            max_inline_bytes: 65536,
+        },
+        max_output_pixels: batch * 60,
+        latent_height: 3,
+        latent_width: 5,
+        guidance_scale: None,
+    }
+}
+
+fn media_request(batch: usize) -> Result<PipelineGenerateRequest> {
+    Ok(PipelineGenerateRequest::new(GenerateRequest {
+        prompt: GeneratePrompt::TokenIds(Vec::new()),
+        options: Default::default(),
+    })
+    .with_input(
+        "input_ids",
+        Tensor::from_slice_i64(&[1, 7, 2].repeat(batch), &[batch as i64, 3])?,
+    ))
+}
+
+#[test]
+fn latent_edits_match_independently_noised_one_step_inputs() -> Result<()> {
+    let source = data(60);
+    let noise: Vec<_> = source.iter().rev().copied().collect();
+    let tensor = |x: &[f32]| Tensor::from_slice_f32(x, &[1, 4, 3, 5]);
+    // Leading spacing with offset one. The final timestep is one for both schedules.
+    let a = 0.00085_f64.sqrt();
+    let beta1 = (a + (0.012_f64.sqrt() - a) / 999.).powi(2);
+    let alpha = ((1. - 0.00085) * (1. - beta1)) as f32;
+    for xl in [false, true] {
+        let run = |edit: bool| -> Result<Vec<f32>> {
+            let root = snapshot(xl);
+            let options = if edit {
+                media_options(NoiseInput::Edit { strength: 0.49 }, 1, 4)
+            } else {
+                media_options(NoiseInput::Supplied, 1, 1)
+            };
+            let model = import_token_pipeline(root.path(), Arc::new(Admission), options)?;
+            let mut engine = package(root.path(), model)?;
+            let mut req = media_request(1)?;
+            if xl {
+                req = req.with_input("input_ids_2", Tensor::from_slice_i64(&[1, 8, 2], &[1, 3])?);
+            }
+            let req = if edit {
+                req.with_input("noise", tensor(&noise)?)
+                    .with_input("source_latent", tensor(&source)?)
+            } else {
+                // Euler's ordinary initialization multiplies by sqrt(1+sigma^2).
+                let input: Vec<_> = source
+                    .iter()
+                    .zip(&noise)
+                    .map(|(x, z)| alpha.sqrt() * x + (1. - alpha).sqrt() * z)
+                    .collect();
+                req.with_input("noise", tensor(&input)?)
+            };
+            Ok(engine
+                .run_pipeline_outputs(req)?
+                .aggregate("image")
+                .unwrap()
+                .to_vec_f32()?)
+        };
+        let actual = run(true)?;
+        let expected = run(false)?;
+        assert_eq!(actual.len(), 180);
+        assert!(
+            actual
+                .iter()
+                .zip(expected)
+                .all(|(x, y)| (x - y).abs() < 2e-5)
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn invalid_edit_strength_fails_before_admission() {
+    let root = snapshot(false);
+    for strength in [0., 0.24, 1.01, f64::NAN] {
+        let err = import_token_pipeline(
+            root.path(),
+            Arc::new(Admission),
+            media_options(NoiseInput::Edit { strength }, 1, 4),
+        )
+        .err()
+        .unwrap();
+        assert!(err.to_string().contains("edit strength"), "{err}");
+    }
+}
+
+#[test]
+fn video_walk_preserves_endpoints_and_matches_independent_frame_renders() -> Result<()> {
+    let start = data(60);
+    let end: Vec<_> = start.iter().rev().copied().collect();
+    let tensor = |v: &[f32]| Tensor::from_slice_f32(v, &[1, 4, 3, 5]);
+    let build = |noise, frames| {
+        let root = snapshot(false);
+        let model = import_token_pipeline(
+            root.path(),
+            Arc::new(Admission),
+            media_options(noise, frames, 2),
+        )?;
+        package(root.path(), model)
+    };
+    assert!(build(NoiseInput::FrameWalk, 1).is_err());
+    let mut clip = build(NoiseInput::FrameWalk, 3)?;
+    let request = media_request(3)?
+        .with_input("start_noise", tensor(&start)?)
+        .with_input("end_noise", tensor(&end)?);
+    let frames = clip
+        .run_pipeline_outputs(request)?
+        .aggregate("image")
+        .unwrap()
+        .to_vec_f32()?;
+    assert_eq!(frames.len(), 3 * 180);
+    let mut single = build(NoiseInput::Supplied, 1)?;
+    let mid: Vec<_> = start
+        .iter()
+        .zip(&end)
+        .map(|(a, b)| (a + b) / 2f32.sqrt())
+        .collect();
+    for (actual, z) in frames.chunks_exact(180).zip([start, mid, end]) {
+        let req = media_request(1)?.with_input("noise", tensor(&z)?);
+        let expected = single
+            .run_pipeline_outputs(req)?
+            .aggregate("image")
+            .unwrap()
+            .to_vec_f32()?;
+        assert!(
+            actual
+                .iter()
+                .zip(expected)
+                .all(|(a, b)| (a - b).abs() < 2e-5)
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn native_audio_replays_five_ipndm_steps() -> Result<()> {
+    let root = dance::snapshot();
+    let d = inspect_dance_diffusion(root.path(), Limits::default())?;
+    let build = |n| {
+        d.import_pipeline(
+            n,
+            WeightLimits::default(),
+            dance::limits(),
+            Arc::new(Admission),
+        )
+    };
+    assert!(build(0).is_err());
+    let mut engine = package(root.path(), build(5)?)?;
+    let expected: [f32; 64] = [
+        -0.2900089, -0.2532775, -0.2653009, -0.2541113, -0.2444577, -0.2315181, -0.2198541,
+        -0.2088699, -0.197704, -0.1862045, -0.1737744, -0.1601023, -0.1449939, -0.1303826,
+        -0.1162659, -0.1026631, -0.0894044, -0.0759349, -0.0606845, -0.3289861, -0.3129963,
+        -0.2973874, -0.2834379, -0.2735646, -0.265846, -0.2558921, -0.2444687, -0.2323073,
+        -0.2103796, -0.200536, -0.1641448, -0.1630615, 0.4764406, 0.4754743, 0.4669063, 0.4800615,
+        0.4974857, 0.5173064, 0.2842455, 0.3031565, 0.3206611, 0.3366355, 0.3512523, 0.3653551,
+        0.3787746, 0.3919736, 0.4049319, 0.4161087, 0.42667, 0.4368865, 0.4464781, 0.4754699,
+        0.4845614, 0.4941395, 0.5058293, 0.5187612, 0.5323201, 0.2938209, 0.3076264, 0.3213396,
+        0.3309398, 0.3220196, 0.2637693, 0.2054281,
+    ];
+    for _ in 0..2 {
+        let request = PipelineGenerateRequest::new(GenerateRequest {
+            prompt: GeneratePrompt::TokenIds(vec![]),
+            options: Default::default(),
+        })
+        .with_input(
+            "noise",
+            Tensor::from_slice_f32(&dance::signal(64), &[1, 2, 32])?,
+        );
+        let actual = engine
+            .run_pipeline_outputs(request)?
+            .aggregate("audio")
+            .unwrap()
+            .to_vec_f32()?;
+        assert_eq!(actual.len(), expected.len());
+        for (i, (x, y)) in actual.iter().zip(expected).enumerate() {
+            assert!((x - y).abs() < 2e-5, "audio sample {i}: {x} vs {y}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn rgb_edit_matches_diffusers_posterior_mode() -> Result<()> {
+    // Diffusers 0.35.2 AutoencoderKL.encode(2*image-1).latent_dist.mode()*0.18215
+    let reference: [f32; 60] = [
+        -0.01233921,
+        -0.01511691,
+        -0.01070002,
+        -0.01101501,
+        -0.01501396,
+        -0.00815925,
+        -0.01435363,
+        -0.0202,
+        -0.02202366,
+        -0.02522887,
+        -0.01799776,
+        -0.02120723,
+        -0.02384343,
+        -0.02131775,
+        -0.01973352,
+        -0.07081194,
+        -0.06760641,
+        -0.07762854,
+        -0.0802334,
+        -0.07085904,
+        -0.07675079,
+        -0.08623834,
+        -0.08214762,
+        -0.0761519,
+        -0.061025,
+        -0.07540867,
+        -0.06668322,
+        -0.05616811,
+        -0.05429817,
+        -0.05441456,
+        -0.05731061,
+        -0.05805185,
+        -0.0692353,
+        -0.06902501,
+        -0.06544841,
+        -0.06787669,
+        -0.07261191,
+        -0.0662365,
+        -0.0572095,
+        -0.0575086,
+        -0.0526754,
+        -0.039823,
+        -0.03314342,
+        -0.03763912,
+        -0.04919083,
+        0.00426452,
+        0.00297351,
+        0.00760531,
+        0.00749228,
+        0.00255523,
+        0.00879285,
+        0.00472972,
+        0.00124387,
+        -0.00196172,
+        -0.00641054,
+        0.00025972,
+        -0.00372815,
+        -0.00838248,
+        -0.00568806,
+        -0.00266751,
+    ];
+    let render = |rgb: bool| -> Result<Vec<f32>> {
+        let root = snapshot(false);
+        let mode = if rgb {
+            NoiseInput::ImageEdit { strength: 0.5 }
+        } else {
+            NoiseInput::Edit { strength: 0.5 }
+        };
+        let model =
+            import_token_pipeline(root.path(), Arc::new(Admission), media_options(mode, 1, 4))?;
+        assert_eq!(model.components().any(|(n, _)| n == "encoder"), rgb);
+        let mut engine = package(root.path(), model)?;
+        let req = media_request(1)?
+            .with_input("noise", Tensor::from_slice_f32(&data(60), &[1, 4, 3, 5])?);
+        let req = if rgb {
+            let pixels: Vec<_> = (0..180).map(|i| (i % 17) as f32 / 16.).collect();
+            req.with_input(
+                "source_image",
+                Tensor::from_slice_f32(&pixels, &[1, 3, 6, 10])?,
+            )
+        } else {
+            req.with_input(
+                "source_latent",
+                Tensor::from_slice_f32(&reference, &[1, 4, 3, 5])?,
+            )
+        };
+        Ok(engine
+            .run_pipeline_outputs(req)?
+            .aggregate("image")
+            .unwrap()
+            .to_vec_f32()?)
+    };
+    let actual = render(true)?;
+    let expected = render(false)?;
+    assert_eq!(actual.len(), 180);
+    for (i, (a, b)) in actual.iter().zip(expected).enumerate() {
+        assert!((a - b).abs() < 2e-5, "pixel {i}: {a} vs {b}");
+    }
+    Ok(())
+}
+
+#[test]
+fn anchored_walk_only_uses_first_frame_as_reference() -> Result<()> {
+    let root = snapshot(false);
+    let mut options = media_options(NoiseInput::AnchoredFrameWalk, 2, 2);
+    options.guidance_scale = Some(2.);
+    let model = import_token_pipeline(root.path(), Arc::new(Admission), options)?;
+    let mut engine = package(root.path(), model)?;
+    let render = |engine: &mut Engine, first: &[f32], last: &[f32]| -> Result<Vec<f32>> {
+        let req = PipelineGenerateRequest::new(GenerateRequest {
+            prompt: GeneratePrompt::TokenIds(vec![]),
+            options: Default::default(),
+        })
+        .with_input(
+            "input_ids",
+            Tensor::from_slice_i64(&[1, 2, 2, 1, 2, 2, 1, 7, 2, 1, 7, 2], &[4, 3])?,
+        )
+        .with_input("start_noise", Tensor::from_slice_f32(first, &[1, 4, 3, 5])?)
+        .with_input("end_noise", Tensor::from_slice_f32(last, &[1, 4, 3, 5])?);
+        Ok(engine
+            .run_pipeline_outputs(req)?
+            .aggregate("image")
+            .unwrap()
+            .to_vec_f32()?)
+    };
+    let a = data(60);
+    let b: Vec<_> = a.iter().map(|x| -x).collect();
+    let ab = render(&mut engine, &a, &b)?;
+    let aa = render(&mut engine, &a, &a)?;
+    let bb = render(&mut engine, &b, &b)?;
+    assert_eq!(ab.len(), 360);
+    assert_eq!(ab[..180], aa[..180]);
+    assert!(
+        ab[180..]
+            .iter()
+            .zip(&bb[180..])
+            .any(|(x, y)| (x - y).abs() > 1e-6)
+    );
+    Ok(())
+}
+
+// Diffusers 0.35.2 UNet2DModel + DDIMScheduler with eta zero.
+// Parameters and initial noise use the same independent unet::data sequence.
+#[test]
+fn native_pixel_ddim_matches_three_steps() -> Result<()> {
+    let root = unet::pixel_checkpoint();
+    let build = |max_pixels| {
+        import_ddim(
+            root.path(),
+            Arc::new(Admission),
+            PixelOptions {
+                batch: 1,
+                steps: 3,
+                max_pixels,
+                config_limits: Limits::default(),
+                weight_limits: WeightLimits::default(),
+                graph_limits: dance::limits(),
+            },
+        )
+    };
+    assert!(build(15).err().unwrap().to_string().contains("16 pixels"));
+    let mut engine = package(root.path(), build(16)?)?;
+    let req = PipelineGenerateRequest::new(GenerateRequest {
+        prompt: GeneratePrompt::TokenIds(vec![]),
+        options: Default::default(),
+    })
+    .with_input(
+        "noise",
+        Tensor::from_slice_f32(&unet::data(48), &[1, 3, 4, 4])?,
+    );
+    let pixels = engine
+        .run_pipeline_outputs(req)?
+        .aggregate("image")
+        .unwrap()
+        .to_vec_f32()?;
+    let expected: [f32; 48] = [
+        0.4241205, 0.4326029, 0.4552293, 0.4709548, 0.4481823, 0.434053, 0.4513472, 0.4941622,
+        0.5108666, 0.4877875, 0.5032236, 0.5500063, 0.5882061, 0.5690123, 0.585703, 0.6361669,
+        0.6877962, 0.6765006, 0.6992031, 0.3626865, 0.3905492, 0.3918034, 0.4046992, 0.4691792,
+        0.4605827, 0.4576351, 0.4701819, 0.5418413, 0.5588345, 0.5728776, 0.5907669, 0.6524848,
+        0.5926533, 0.6169192, 0.639303, 0.6874529, 0.693655, 0.728619, 0.3672829, 0.4039911,
+        0.4039049, 0.4379884, 0.4487959, 0.489456, 0.5170358, 0.5760858, 0.5997909, 0.6239861,
+    ];
+    assert_eq!(pixels.len(), expected.len());
+    for (i, (x, y)) in pixels.into_iter().zip(expected).enumerate() {
+        assert!((x - y).abs() < 2e-5, "pixel {i}: {x} vs {y}");
+    }
+    let mut cfg: Value = read_json(&root.path().join("unet/config.json"), Limits::default())?;
+    cfg["attention_head_dim"] = json!(3);
+    write(root.path(), "unet/config.json", cfg);
+    assert!(format!("{:#}", build(16).err().unwrap()).contains("head"));
+    Ok(())
+}
+
+// Diffusers 0fe91f0, time and position IDs follow each pipeline convention.
+// Every parameter and each input tensor starts its own flow::weights sequence.
+#[test]
+fn native_packed_predictions_match_diffusers() -> Result<()> {
+    let expected: [[f32; 64]; 4] = [
+        [
+            0.5895895, -0.121873, -0.8312371, -0.4355498, -0.5506154, 0.5714911, 0.6968478,
+            0.2771024, -0.9436694, -0.4947966, -0.5422636, 0.3546053, 0.8041061, 0.6691214,
+            -0.3831551, -0.4296441, 0.5974754, 0.1184995, -0.8111763, -0.338498, -0.6011565,
+            0.4395692, 0.7014581, 0.3998289, -0.7056967, -0.5770535, -0.3547524, -0.0074889,
+            0.8054408, 0.4794185, -0.0568333, -0.6823061, 0.5962361, 0.0614133, -0.5905405,
+            -0.3479428, -0.4083802, 0.0963784, 0.6962942, 0.0791565, -0.4720112, -0.7664177,
+            -0.1637549, -0.1779191, 0.7963524, 0.3916034, 0.0628322, -0.5944468, 0.6241584,
+            -0.3824893, -0.5455084, -0.5813473, -0.1142738, 0.1438749, 0.7243475, -0.1354655,
+            -0.453961, -0.8590554, -0.0004178, 0.0194778, 0.8245366, 0.3264742, -0.0879739,
+            -0.5375813,
+        ],
+        [
+            0.5890865, -0.1224241, -0.8265439, -0.43754, -0.5564845, 0.5714743, 0.6964046,
+            0.2705771, -0.9403448, -0.4786842, -0.5453606, 0.3492539, 0.8037226, 0.6697667,
+            -0.3884445, -0.4253547, 0.5986016, 0.1184226, -0.8091721, -0.3407273, -0.6080483,
+            0.4409189, 0.7026765, 0.3943891, -0.704659, -0.5623379, -0.357744, -0.0121388,
+            0.8067514, 0.4806148, -0.0624508, -0.6805061, 0.5984845, 0.0613322, -0.5884557,
+            -0.3504927, -0.4142537, 0.0964631, 0.6986283, 0.0730005, -0.4710297, -0.7553199,
+            -0.1662208, -0.1829554, 0.7987721, 0.3928301, 0.0582848, -0.5934505, 0.6267916,
+            -0.3855644, -0.5429767, -0.5858397, -0.1187547, 0.1444245, 0.7270764, -0.1435767,
+            -0.4530321, -0.8476526, -0.0018778, 0.0152534, 0.8273611, 0.3275196, -0.0939215,
+            -0.5361073,
+        ],
+        [
+            0.5710784, -0.0841448, -0.9000173, -0.4841609, -0.5042262, 0.5633417, 0.6755567,
+            0.3448044, -1.0158801, -0.5018294, -0.4910781, 0.3395275, 0.7800349, 0.6641268,
+            -0.28749, -0.4641806, 0.5786477, 0.1440773, -0.8494179, -0.3551615, -0.5661197,
+            0.4157437, 0.6780202, 0.4470856, -0.7381024, -0.5712098, -0.3056199, -0.0478727,
+            0.7773927, 0.4489585, 0.0452156, -0.7049032, 0.6046547, 0.1136434, -0.6403921,
+            -0.4017071, -0.4077939, 0.1027054, 0.7041777, 0.1482732, -0.5082079, -0.7845234,
+            -0.1488735, -0.2005547, 0.8037007, 0.3870935, 0.1739458, -0.6457505, 0.6103315,
+            -0.3347356, -0.5759706, -0.6480402, -0.0911595, 0.1416513, 0.7108425, -0.0574311,
+            -0.4749193, -0.8667444, 0.027572, -0.0022282, 0.8113536, 0.323293, 0.0280661,
+            -0.5703754,
+        ],
+        [
+            0.6654764, -0.0812675, -0.9021298, -0.7458315, -0.6193128, 0.6459376, 0.7717831,
+            0.4934939, -0.8226115, -0.6822429, -0.6661995, 0.5065792, 0.8780897, 0.8007029,
+            -0.2211646, -0.5043315, 0.7218052, 0.1664467, -0.8733041, -0.5433002, -0.716342,
+            0.5095084, 0.8234838, 0.5733076, -0.5436574, -0.7495211, -0.524958, 0.0337556,
+            0.9251624, 0.5778341, 0.0712809, -0.7807292, 0.7331528, 0.1526936, -0.6909776,
+            -0.6335744, -0.5066186, 0.2095448, 0.8342823, 0.2328387, -0.3046474, -0.9541256,
+            -0.3140897, -0.1478112, 0.9354119, 0.4731272, 0.2443746, -0.7464795, 0.6992963,
+            -0.2671828, -0.5661914, -0.8940037, -0.2144074, 0.2419003, 0.8010602, 0.0622801,
+            -0.2574252, -0.9954584, -0.1478715, 0.0614329, 0.9028242, 0.4283323, 0.1151659,
+            -0.6223959,
+        ],
+    ];
+    use PackedImageModel::*;
+    for ((model, time), reference) in [(Bria, 731.), (Fibo, 731.), (LongCat, 0.731), (Ovis, 0.731)]
+        .into_iter()
+        .zip(expected)
+    {
+        let root = flow::packed_checkpoint(false, model);
+        let build = |kind: PackedImageModel| {
+            kind.import(
+                &root.path().join("transformer"),
+                FlowGeometry {
+                    batch: 1,
+                    text_tokens: 3,
+                    rows: 2,
+                    columns: 2,
+                },
+                Limits::default(),
+                WeightLimits::default(),
+                dance::limits(),
+                Arc::new(Admission),
+            )
+        };
+        let wrong = match model {
+            PackedImageModel::Bria => PackedImageModel::Fibo,
+            _ => PackedImageModel::Bria,
+        };
+        assert!(build(wrong).is_err());
+        let mut engine = package(root.path(), build(model)?.into_transformer()?)?;
+        let mut req = PipelineGenerateRequest::new(GenerateRequest {
+            prompt: GeneratePrompt::TokenIds(vec![]),
+            options: Default::default(),
+        })
+        .with_input(
+            "sample",
+            Tensor::from_slice_f32(&flow::weights(64), &[1, 4, 16])?,
+        )
+        .with_input(
+            "encoder_hidden_states",
+            Tensor::from_slice_f32(&flow::weights(96), &[1, 3, 32])?,
+        )
+        .with_input("timestep", Tensor::from_slice_f32(&[time], &[1])?);
+        if matches!(model, PackedImageModel::Fibo) {
+            req = req.with_input(
+                "text_encoder_layers",
+                Tensor::from_slice_f32(&flow::weights(72), &[2, 1, 3, 12])?,
+            );
+        }
+        let actual = engine
+            .run_pipeline_outputs(req)?
+            .aggregate("noise_pred")
+            .unwrap()
+            .to_vec_f32()?;
+        assert_eq!(actual.len(), reference.len());
+        for (i, (a, b)) in actual.iter().zip(reference).enumerate() {
+            assert!((a - b).abs() < 2e-5, "{i}: {a} vs {b}");
+        }
+    }
+    Ok(())
+}
+mod audio;
+mod patch;
+
+mod video;
+fn values(n: usize) -> Vec<f32> {
+    (0..n).map(|i| ((i % 19) as f32 - 9.) / 32.).collect()
+}
+pub(super) fn weight_values(name: &str, n: usize) -> Vec<f32> {
+    let mut v = values(n);
+    if name.starts_with("transformer_blocks.1.") || name.starts_with("blocks.1.") {
+        for f in &mut v {
+            *f *= -0.75;
+        }
+    }
+    v
+}
+mod qwen;
+
+mod sd3;
+pub(super) fn distinct_weights(key: &str, n: usize) -> Vec<f32> {
+    // Distinguish same-shaped projections, including SwiGLU gate and value.
+    let mut data = weight_values(key, n);
+    data.rotate_right((key.bytes().map(usize::from).sum::<usize>() % 13) % n);
+    data
+}
+
+mod aura;
+mod chroma;
+mod fibo2;
+mod flux2;
+
+mod conditioned_unet;
+mod cosmos;
+mod cosmos3;
+mod ernie;
+mod hidream;
+mod hunyuan_dit;
+mod ideogram;
+mod joint;
+mod joint_video;
+mod joy;
+mod kandinsky;
+mod krea;
+mod ltx;
+mod lumina;
+mod mochi;
+mod nucleus;
+mod omnigen;
+mod prior;
+mod prx;
+mod refiners;
+mod sana;
+mod view;
+mod world;
+mod zimage;

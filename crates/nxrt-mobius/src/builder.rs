@@ -3,8 +3,10 @@
 mod bundle;
 pub use bundle::{BundleField, BundleSpec, StateBundle};
 mod kv_state;
+mod tensor_if;
 mod tensor_loop;
-pub use kv_state::KvState;
+pub use kv_state::{KvAttentionInputs, KvState};
+pub use nxrt_ir::scan::ScanAxis;
 pub use tensor_loop::LoopOutputs;
 
 use crate::{
@@ -148,6 +150,8 @@ pub struct GraphBuilder {
     scope_counts: HashMap<String, usize>,
     node_names: HashSet<String>,
     dead_reshape_candidates: Vec<NodeId>,
+    // Lexical uses are invisible to ordinary consumer lists.
+    captured: HashSet<ValueId>,
     serial: usize,
     inline_bytes: usize,
     next_symbol: u32,
@@ -174,6 +178,7 @@ impl GraphBuilder {
             scope_counts: HashMap::new(),
             node_names: HashSet::new(),
             dead_reshape_candidates: Vec::new(),
+            captured: HashSet::new(),
             serial: 0,
             inline_bytes: 0,
             next_symbol: INFERENCE_FLOOR,
@@ -285,13 +290,12 @@ impl GraphBuilder {
     pub fn output(&mut self, name: &str, value: &Value) -> Result<()> {
         let id = self.check(value)?;
         self.vacant(name)?;
-        // A produced SSA edge can become the task port directly: names do not
-        // participate in wiring. Preserve source keys/input ports and allocate
-        // an alias edge only when a value already has another public ABI name.
+        // Preserve source keys, lexical bindings and existing public names.
         let rename = self.graph.value(id).producer().is_some()
             && !self.graph.inputs().contains(&id)
             && !self.graph.initializers().contains_key(&id)
-            && !self.graph.outputs().contains(&id);
+            && !self.graph.outputs().contains(&id)
+            && !self.captured.contains(&id);
         let out = if rename {
             id
         } else {
@@ -367,7 +371,9 @@ impl GraphBuilder {
                     .map(|vid| (vid, self.graph.value(vid).name.clone()))
                     .collect();
                 let is_dead = outputs.iter().all(|(vid, _)| {
-                    self.graph.consumers(*vid).is_empty() && !self.graph.outputs().contains(vid)
+                    self.graph.consumers(*vid).is_empty()
+                        && !self.graph.outputs().contains(vid)
+                        && !self.captured.contains(vid)
                 });
                 if !is_dead {
                     return true;
@@ -498,6 +504,65 @@ impl GraphBuilder {
 
 pub struct OpBuilder<'a> {
     pub(crate) builder: &'a mut GraphBuilder,
+}
+
+// Bodies have been checked by nxrt-ir before either traversal. Charge the
+// complete subtree even when its builder had a larger independent limit.
+fn body_nodes(g: &Graph) -> usize {
+    g.subgraphs().values().fold(g.num_nodes(), |n, child| {
+        n.saturating_add(body_nodes(child))
+    })
+}
+
+impl GraphBuilder {
+    // Each attached subtree already has unique local names. Rename the
+    // definitions and their lexical uses together when changing parent.
+    fn rename_body(&mut self, body: &mut Graph, bindings: &HashMap<ValueId, ValueId>) {
+        fn rename(
+            parent: &mut GraphBuilder,
+            body: &mut Graph,
+            names: &mut HashMap<String, String>,
+        ) {
+            let nested = !body.subgraphs().is_empty();
+            for mut v in body.values_mut() {
+                let name = match v.name.as_ref() {
+                    Some(old) if nested => names
+                        .entry(old.clone())
+                        .or_insert_with(|| parent.fresh_name())
+                        .clone(),
+                    old => old
+                        .and_then(|n| names.get(n))
+                        .cloned()
+                        .unwrap_or_else(|| parent.fresh_name()),
+                };
+                v.set_name(Some(name));
+            }
+            // Hash iteration must not choose the serialized names.
+            let mut children = body.subgraphs_mut().collect::<Vec<_>>();
+            children.sort_unstable_by_key(|(key, _)| *key);
+            for (_, child) in children {
+                rename(parent, child, names);
+            }
+        }
+        let mut names = HashMap::new();
+        for (&local, &actual) in bindings {
+            self.captured.insert(actual);
+            let name = body
+                .value(local)
+                .name
+                .clone()
+                .expect("named builder formal");
+            names.insert(
+                name,
+                self.graph
+                    .value(actual)
+                    .name
+                    .clone()
+                    .expect("named builder capture"),
+            );
+        }
+        rename(self, body, &mut names);
+    }
 }
 
 impl crate::functional::EmbeddingOps for OpBuilder<'_> {

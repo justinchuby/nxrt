@@ -4264,7 +4264,7 @@ mod tests {
         }
 
         let ctx = PassContext::new();
-        for pass in crate::optimizer::cpu_compute_optimization_passes() {
+        for pass in crate::optimizer::cpu_compute_optimization_passes(true) {
             pass.run(&mut graph, &ctx)
                 .unwrap_or_else(|e| panic!("{} failed: {e}", pass.name()));
         }

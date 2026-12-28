@@ -8,7 +8,11 @@ use nxrt_ir::{TensorData, WeightRef};
 
 mod circular;
 mod denoising;
+mod frontier;
+mod iteration;
+mod native_if;
 mod native_loop;
+mod native_scan;
 mod positions;
 mod readers;
 mod rng_loop;
@@ -58,37 +62,78 @@ fn constant(op: &mut OpBuilder<'_>, dims: &[usize], values: &[f32]) -> Value {
     .unwrap()
 }
 
-fn placed_session(builder: nxrt_session::SessionBuilder, metal: bool) -> InferenceSession {
+fn open_checkpoint(
+    graph: &Graph,
+    owner: &nxrt_session::state::BundleOwner,
+) -> std::result::Result<nxrt_session::state::InvocationSession, Box<dyn std::error::Error>> {
+    checkpoint_on(graph, owner, false)
+}
+
+fn checkpoint_on(
+    graph: &Graph,
+    owner: &nxrt_session::state::BundleOwner,
+    metal: bool,
+) -> std::result::Result<nxrt_session::state::InvocationSession, Box<dyn std::error::Error>> {
+    use nxrt_session::{ExecutionProviderOrder, state::InvocationSession};
+    let bytes = nxrt_loader::encode_model(&nxrt_loader::Model::new(graph))?;
+    let (graph, weights) =
+        nxrt_loader::load_model_ir_bytes_with_weights(&bytes, ".", &Default::default())?;
+    assert!(graph.model_metadata_props.is_empty());
+    let providers = if metal {
+        ExecutionProviderOrder::new(metal_provider())
+    } else {
+        ExecutionProviderOrder::new(Arc::new(nxrt_ep_cpu::CpuExecutionProvider::new()?))
+    };
+    let session =
+        InvocationSession::new(graph, weights, providers, &[("checkpoint", owner.clone())])?;
+    if metal {
+        assert_metal(
+            session
+                .tensor_projection_graph()
+                .expect("prepared tensor projection"),
+        );
+    }
+    Ok(session)
+}
+
+fn metal_provider() -> Arc<nxrt_session::PluginExecutionProvider> {
     use nxrt_session::{
         PluginExecutionProvider,
-        plugin_interop::{NativePluginSpec, PluginPlacement, is_plugin_fused_node},
+        plugin_interop::{NativePluginSpec, PluginPlacement},
     };
+    let path = std::env::var_os("NXRT_TEST_PLUGIN_PATH")
+        .expect("set NXRT_TEST_PLUGIN_PATH to the trusted Drift plugin");
+    let spec = NativePluginSpec::host(
+        path.into(),
+        Some("ml_drift:metal".into()),
+        "ml_drift",
+        "metal",
+        Default::default(),
+        PluginPlacement::Exclusive,
+    )
+    .unwrap();
+    let cpu = nxrt_ep_cpu::CpuExecutionProvider::new().unwrap();
+    Arc::new(PluginExecutionProvider::new(spec, Arc::new(cpu)).unwrap())
+}
+
+fn assert_metal(graph: &Graph) {
+    use nxrt_session::plugin_interop::is_plugin_fused_node;
+    let nodes = graph.nodes();
+    assert!(
+        !nodes.is_empty() && nodes.values().all(is_plugin_fused_node),
+        "expected the entire graph on the plugin, got {nodes:?}"
+    );
+}
+
+fn placed_session(builder: nxrt_session::SessionBuilder, metal: bool) -> InferenceSession {
     let builder = if metal {
-        let path = std::env::var_os("NXRT_TEST_PLUGIN_PATH")
-            .expect("set NXRT_TEST_PLUGIN_PATH to the trusted Drift plugin");
-        let spec = NativePluginSpec::host(
-            path.into(),
-            Some("ml_drift:metal".into()),
-            "ml_drift",
-            "metal",
-            Default::default(),
-            PluginPlacement::Exclusive,
-        )
-        .unwrap();
-        let cpu = nxrt_ep_cpu::CpuExecutionProvider::new().unwrap();
-        builder.execution_provider(Arc::new(
-            PluginExecutionProvider::new(spec, Arc::new(cpu)).unwrap(),
-        ))
+        builder.execution_provider(metal_provider())
     } else {
         builder.device(DevicePreference::Cpu)
     };
     let session = builder.build().unwrap();
     if metal {
-        let nodes = session.graph().nodes();
-        assert!(
-            !nodes.is_empty() && nodes.values().all(is_plugin_fused_node),
-            "expected the entire graph on the plugin, got {nodes:?}"
-        );
+        assert_metal(session.graph());
     }
     session
 }

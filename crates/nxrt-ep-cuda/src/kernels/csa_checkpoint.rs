@@ -13,7 +13,7 @@
 //! them back to the accepted prefix.
 //!
 //! Both operations are **stream-ordered**: the carry snapshot/restore are device
-//! `cuMemcpyDtoD` copies and the cursor rollback is a bounded scalar write, so
+//! copies on the compute stream and the cursor rollback is a bounded scalar write, so
 //! the physical inactive record tail may stay stale while every reader is
 //! length-masked. Checkpoint/restore run **between** captured decode steps (the
 //! draft/verify/correct boundary), never inside a captured region — so they add

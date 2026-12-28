@@ -63,6 +63,47 @@ fn classifier_state_admission_and_inventory_allocate_nothing() {
     }
 }
 
+#[test]
+fn container_predictions_need_no_state_scope_and_do_not_hide_mutable_nodes() {
+    let mut graph = classifier();
+    graph.set_opset_import("ai.onnx.ml", 5);
+    let scores = graph.outputs()[0];
+    let score_node = graph.value(scores).producer().unwrap();
+    let maps = graph.create_named_value("predictions", DataType::Undefined, vec![]);
+    let mut zip = Node::new(NodeId(0), "ZipMap", vec![Some(scores)], vec![maps]);
+    zip.set_domain("ai.onnx.ml");
+    zip.attributes.insert(
+        "classlabels_int64s".into(),
+        nxrt_ir::Attribute::Ints(vec![1, 2]),
+    );
+    graph.insert_node(zip);
+    graph.add_output(maps);
+
+    let cpu = auto_detect_cpu_ep().unwrap();
+    let (scope, count) = count_host_allocations(|| NodeStateScope::for_executor(&graph, &cpu));
+    assert!(scope.is_none());
+    assert_eq!(count, 0);
+    let mut executor = build_main_exec(graph.clone());
+    let x = Tensor::from_f32(&[1, 2], &[1., -1.]).unwrap();
+    let w = Tensor::from_f32(&[2, 2], &[1., 0., 0., 1.]).unwrap();
+    let outputs = executor.run_outputs(&[("x", &x), ("w", &w)]).unwrap();
+    let predictions = outputs[1].as_map_sequence().unwrap();
+    assert_eq!(
+        predictions.values_at(0).unwrap(),
+        outputs[0].as_tensor().unwrap().to_vec_f32()
+    );
+    assert!(executor.node_state_scope().is_none());
+    assert!(executor.cache.node_run_states.is_none());
+
+    graph.node_mut(score_node).set_op_type("RandomUniformLike");
+    let scope = NodeStateScope::for_executor(&graph, &cpu).unwrap();
+    scope.ensure_inventory(false).unwrap();
+    assert!(scope.ensure_inventory(true).is_err());
+    graph.remove_opset_import("ai.onnx.ml");
+    let incomplete = NodeStateScope::for_executor(&graph, &cpu).unwrap();
+    assert!(incomplete.ensure_inventory(false).is_err());
+}
+
 fn stream() -> Arc<dyn nxrt_ep_api::NodeRunState> {
     Arc::from(nxrt_ep_api::random::Generator::initial_node_run_state())
 }

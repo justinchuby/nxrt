@@ -20,7 +20,7 @@ use nxrt_memory_api::{MemoryRole, Tier};
 use nxrt_memory_governor::{HolderId, MemoryGovernor, MemoryLease};
 use nxrt_session::{
     SessionError, Tensor,
-    state::{ExactKvPrefixes, KvRowStore, RowAppend, RowRead, StoredKv},
+    state::{ExactKvPrefixes, KvExport, KvRowStore, RowAppend, RowRead, StoredKv},
 };
 
 type Result<T> = std::result::Result<T, SessionError>;
@@ -461,32 +461,32 @@ impl StoredKv for Version {
         Ok(bank.pin(writer.rows.history))
     }
 
-    fn export(&self) -> Result<[Tensor; 2]> {
+    fn export_into(&self, destination: KvExport<'_>) -> Result<()> {
         let h = self.h;
-        let shape = |width| vec![1, h.heads, h.length, width];
-        let mut pair = [
-            Tensor::zeros(DataType::Float32, shape(h.key_width))?,
-            Tensor::zeros(DataType::Float32, shape(h.value_width))?,
-        ];
+        if destination.history() != h {
+            return Err(invalid(format!(
+                "contiguous KV export expected {h:?}, got {:?}, use the pinned geometry",
+                destination.history()
+            )));
+        }
         if h.length == 0 {
-            return Ok(pair);
+            return Ok(());
         }
         let fields = loan(self.bank.data.try_read())?;
-        for ((tensor, field), width) in pair
-            .iter_mut()
+        for ((bytes, field), width) in destination
+            .fields()
+            .into_iter()
             .zip(fields.iter())
             .zip([h.key_width, h.value_width])
         {
-            let mut words = tensor
-                .unique_host_bytes_mut()?
-                .chunks_exact_mut(size_of::<f32>());
+            let mut words = bytes.chunks_exact_mut(size_of::<f32>());
             for head in field.chunks_exact(self.bank.store.0.capacity.get() * width) {
                 for (&v, dest) in head[..h.length * width].iter().zip(&mut words) {
                     dest.copy_from_slice(&v.to_le_bytes());
                 }
             }
         }
-        Ok(pair)
+        Ok(())
     }
 }
 
@@ -514,6 +514,13 @@ mod tests {
         };
         let bank = Arc::new(store.allocate(h).unwrap());
         let old = bank.pin(h);
+        let export = || {
+            KvExport::read(
+                old.as_ref(),
+                h,
+                &nxrt_session::HostTensorAllocator::standalone(),
+            )
+        };
         let open = || Writer {
             count: 1,
             rows: Rows {
@@ -527,7 +534,7 @@ mod tests {
             let mut writer = open();
             let private = writer.append([&[9.], &[1., 2.]]).unwrap();
             assert_eq!(private.key(0, 1).unwrap(), [9.]);
-            assert!(old.export().is_err());
+            assert!(export().is_err());
             panic!("provider failed after append");
         }))
         .unwrap_err();
@@ -545,6 +552,6 @@ mod tests {
         assert_eq!(updated.value(0, 1).unwrap(), [5., 6.]);
         assert!(retry.append([&[9.], &[1., 2.]]).is_err());
         drop(retry);
-        assert_eq!(old.export().unwrap()[0].to_vec_f32(), [0.]);
+        assert_eq!(export().unwrap()[0].to_vec_f32(), [0.]);
     }
 }

@@ -1,6 +1,6 @@
-//! Chunk membership uses logical key indices, independent of storage pages.
+//! Chronological membership uses logical key indices, independent of storage pages.
 use super::*;
-use nxrt_ir::state::{KvScoreKind, NativeKvInput, NativeStateGraph};
+use nxrt_ir::state::{KvIndexRule, KvMaskKeys, KvScoreKind, NativeKvInput, NativeStateGraph};
 use nxrt_mobius::nn::ChunkedAttentionMask;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -10,7 +10,7 @@ enum Visibility {
     Vector,
 }
 
-fn model(visibility: Visibility, causal: bool) -> anyhow::Result<Graph> {
+fn model(visibility: Visibility, causal: bool, rule: KvIndexRule) -> anyhow::Result<Graph> {
     let mut g = GraphBuilder::new(Limits {
         max_nodes: 40,
         max_inline_bytes: 512,
@@ -33,13 +33,14 @@ fn model(visibility: Visibility, causal: bool) -> anyhow::Result<Graph> {
     } else {
         None
     };
-    let chunks = ChunkedAttentionMask::new(3)?.same_chunk_for_history(
-        &mut g.ops(),
-        &q,
-        &past,
-        keep.as_ref(),
-    )?;
-    for (name, mask) in [("local", Some(&chunks)), ("global", None)] {
+    let predicate = match rule {
+        KvIndexRule::SameChunk { size } => ChunkedAttentionMask::new(size.get())?
+            .same_chunk_for_history(&mut g.ops(), &q, &past, keep.as_ref())?,
+        KvIndexRule::BidirectionalPrefix { length } => {
+            nxrt_mobius::nn::prefix_lm_mask(&mut g.ops(), &q, &past, length, keep.as_ref())?
+        }
+    };
+    for (name, mask) in [("local", Some(&predicate)), ("global", None)] {
         let options = KvAttentionOptions {
             visibility: KvVisibility {
                 causal,
@@ -59,12 +60,39 @@ fn model(visibility: Visibility, causal: bool) -> anyhow::Result<Graph> {
 
 #[test]
 fn chunked_and_global_readers_share_untrimmed_pages() -> anyhow::Result<()> {
+    compare(KvIndexRule::SameChunk {
+        size: 3.try_into()?,
+    })
+}
+
+#[test]
+fn bidirectional_prefix_and_global_readers_share_untrimmed_pages() -> anyhow::Result<()> {
+    for length in [0, 4, 15] {
+        compare(KvIndexRule::BidirectionalPrefix { length })?;
+    }
+    Ok(())
+}
+
+fn compare(rule: KvIndexRule) -> anyhow::Result<()> {
     let cap = 16.try_into()?;
     for (visibility, causal) in [Visibility::All, Visibility::Padding, Visibility::Vector]
         .into_iter()
         .flat_map(|v| [(v, true), (v, false)])
     {
-        let graph = model(visibility, causal)?;
+        let mut graph = model(visibility, causal, rule)?;
+        // Input order in commutative predicates can change during export.
+        if visibility == Visibility::Vector {
+            let nodes: Vec<_> = graph
+                .nodes()
+                .iter()
+                .filter(|(_, n)| matches!(n.op_type.as_str(), "And" | "Or" | "Equal"))
+                .map(|(id, n)| (id, n.inputs()[0], n.inputs()[1]))
+                .collect();
+            for (id, a, b) in nodes {
+                graph.replace_input(id, 0, b);
+                graph.replace_input(id, 1, a);
+            }
+        }
         let padding = visibility != Visibility::All;
         let root = NativeKvInput {
             input: graph.inputs()[0],
@@ -74,18 +102,21 @@ fn chunked_and_global_readers_share_untrimmed_pages() -> anyhow::Result<()> {
         let part = plan.partition_kv_rows().expect("compact chunk rule");
         let region = &part.regions[0].0;
         assert_eq!(region.mask_inputs(), usize::from(padding));
-        let size = 3.try_into()?;
-        let kind = if padding {
-            KvScoreKind::MaskedChunk {
-                size,
+        let kind = if causal && matches!(rule, KvIndexRule::BidirectionalPrefix { .. }) {
+            padding.then_some(KvScoreKind::Visibility {
                 shared_heads: true,
-            }
+                keys: KvMaskKeys::Full,
+            })
         } else {
-            KvScoreKind::SameChunk { size }
+            Some(KvScoreKind::Indices {
+                rule,
+                masked: padding,
+                shared_heads: true,
+            })
         };
         assert_eq!(
             region.reader_options().map(|r| r.score).collect::<Vec<_>>(),
-            [Some(kind), None]
+            [kind, None]
         );
         let counts = StoreCounts::chunks();
         let owner = KvOwner::with_store(cap, counts.observe(pool(16)?));
@@ -137,8 +168,15 @@ fn chunked_and_global_readers_share_untrimmed_pages() -> anyhow::Result<()> {
                     for (i, pair) in y.to_vec_f32().chunks_exact(2).enumerate() {
                         let q = len as i64 - rows as i64 + (i % rows) as i64;
                         let keys = (0..len).filter(|&j| {
-                            (!causal || j as i64 <= q)
-                                && (!local || (j as i64 / 3 == q / 3 && visible(j)))
+                            let selected = match rule {
+                                KvIndexRule::SameChunk { size } => {
+                                    j as i64 / size.get() as i64 == q / size.get() as i64
+                                }
+                                KvIndexRule::BidirectionalPrefix { length } => {
+                                    j < length || j as i64 <= q
+                                }
+                            };
+                            (!causal || j as i64 <= q) && (!local || (selected && visible(j)))
                         });
                         let mut n = 0;
                         let mut sum = 0;
@@ -167,7 +205,13 @@ fn chunked_and_global_readers_share_untrimmed_pages() -> anyhow::Result<()> {
 
 #[test]
 fn chunk_proof_requires_exact_lengths_and_equal_divisors() -> anyhow::Result<()> {
-    let g = model(Visibility::All, true)?;
+    let g = model(
+        Visibility::All,
+        true,
+        KvIndexRule::SameChunk {
+            size: 3.try_into()?,
+        },
+    )?;
     let root = NativeKvInput {
         input: g.inputs()[0],
         capacity: 16.try_into()?,
@@ -191,6 +235,84 @@ fn chunk_proof_requires_exact_lengths_and_equal_divisors() -> anyhow::Result<()>
         };
         bad.replace_input(id, index, input);
         assert!(NativeStateGraph::new(bad, &[root]).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn prefix_proof_requires_the_same_indices_and_exact_comparison() -> anyhow::Result<()> {
+    let g = model(
+        Visibility::All,
+        false,
+        KvIndexRule::BidirectionalPrefix { length: 4 },
+    )?;
+    let root = NativeKvInput {
+        input: g.inputs()[0],
+        capacity: 16.try_into()?,
+    };
+    for (op, slot) in [("Less", 0), ("LessOrEqual", 1), ("Or", 1), ("Sub", 1)] {
+        let mut bad = g.clone();
+        let id = bad.nodes().iter().find(|(_, n)| n.op_type == op).unwrap().0;
+        let input = bad.node(id).inputs()[1 - slot];
+        bad.replace_input(id, slot, input);
+        assert!(
+            NativeStateGraph::new(bad, &[root]).is_err(),
+            "{op} at {slot}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn prefix_boundary_uses_a_padding_row_without_allocating_a_32k_grid() -> anyhow::Result<()> {
+    const L: usize = 32768;
+    const U: usize = 32;
+    const P: usize = L - U / 2;
+    let graph = model(
+        Visibility::Vector,
+        false,
+        KvIndexRule::BidirectionalPrefix { length: P },
+    )?;
+    let pages = PagedKvStore::new(PagedKvCache::new_with_layer_tensor_configs(
+        128,
+        KvDType::F32,
+        vec![nxrt_kv::LayerTensorConfig::with_widths(1, 2, 2)],
+        L / 128,
+    ))?;
+    let owner = KvOwner::with_store(L.try_into()?, Arc::new(pages));
+    let mut s = session(graph, cpu()?, &owner)?;
+    let mut values = vec![0.; L * 2];
+    values[(P - 1) * 2] = 2.;
+    values[P * 2] = 6.;
+    let history = s.initial(
+        "kv_tensor_0",
+        [
+            Tensor::zeros(DataType::Float32, vec![1, 1, L, 2])?,
+            Tensor::from_f32(&[1, 1, L, 2], &values)?,
+        ],
+    )?;
+    let q = Tensor::zeros(DataType::Float32, vec![1, 2, U, 2])?;
+    let mut keep = vec![0; L];
+    keep[P - 1..=P].fill(1);
+    let valid = Tensor::from_raw(DataType::Bool, vec![L], &keep)?;
+    let (result, [total, largest]) = allocation_observer::requested_bytes(|| {
+        s.invoke(
+            &[("q", &q), ("valid", &valid)],
+            &[("kv_tensor_0", &history)],
+        )
+        .map_err(anyhow::Error::from)
+    });
+    let out = result?;
+    assert!(!s.has_tensor_projection());
+    assert!(total < U * L, "requested {total} bytes, largest {largest}");
+    for (row, pair) in out
+        .tensor("local")?
+        .to_vec_f32()
+        .chunks_exact(2)
+        .enumerate()
+    {
+        let expected = if row % U < U / 2 { 2. } else { 4. };
+        assert_eq!(pair, [expected, 0.]);
     }
     Ok(())
 }

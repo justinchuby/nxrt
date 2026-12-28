@@ -10,14 +10,14 @@ use crate::{
 use nxrt_ir::{Attribute, DataType};
 
 #[derive(Clone)]
-pub(crate) struct SplitExpert {
+pub struct SplitExpert {
     pub gate: Parameter,
     pub up: Parameter,
     pub down: Parameter,
 }
 
 #[derive(Clone)]
-pub(crate) struct SplitRoutedMlp {
+pub struct SplitRoutedMlp {
     router: Linear,
     experts: Vec<SplitExpert>,
     routing: Routing,
@@ -25,7 +25,7 @@ pub(crate) struct SplitRoutedMlp {
 }
 
 impl SplitRoutedMlp {
-    pub(crate) fn new(
+    pub fn new(
         router: Linear,
         experts: Vec<SplitExpert>,
         routing: Routing,

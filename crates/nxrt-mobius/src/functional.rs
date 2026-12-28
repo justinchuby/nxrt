@@ -5,7 +5,7 @@ mod attention;
 mod conv;
 
 pub use activation::{ActivationOps, GeluApproximation, gelu, silu};
-pub use attention::{SdpaLayout, SdpaOps, SdpaOptions, SdpaScale, sdpa};
+pub use attention::{SdpaLayout, SdpaOps, SdpaOptions, SdpaScale, sdpa, sdpa_with_window};
 pub use conv::{ConvGeometry, ConvOps, conv};
 
 use std::borrow::Cow;

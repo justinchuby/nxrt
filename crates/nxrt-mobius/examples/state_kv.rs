@@ -6,23 +6,24 @@ use nxrt_ir::{
 use nxrt_loader::{Model, encode_model};
 use nxrt_metadata::StateAliasing;
 use nxrt_mobius::{
-    builder::{GraphBuilder, Limits},
+    builder::{GraphBuilder, KvAttentionInputs, Limits},
     state::{IndexedKvRead, KvSpec},
 };
 use std::{error::Error, num::NonZeroUsize, path::PathBuf};
 
-fn model() -> Result<Graph, Box<dyn Error>> {
+fn model(with_local_reader: bool) -> Result<Graph, Box<dyn Error>> {
     let mut g = GraphBuilder::new(Limits {
         max_nodes: 32,
         max_inline_bytes: 1024,
     });
     let t = g.symbol("step")?;
+    let batch = if with_local_reader { 2 } else { 1 };
     let parent = g.kv_state_input("history")?;
     let mut input = |name, width: usize| {
         g.input(
             name,
             DataType::Float32,
-            vec![1.into(), 1.into(), t, width.into()],
+            vec![batch.into(), 1.into(), t, width.into()],
         )
     };
     let q = input("query", 2)?;
@@ -31,6 +32,26 @@ fn model() -> Result<Graph, Box<dyn Error>> {
     let next = parent.append(&mut g.ops(), &k, &v)?;
     let y = next.attention(&mut g.ops(), &q, None)?;
     g.output("context", &y)?;
+    if with_local_reader {
+        let valid = g.input("valid", DataType::Int64, vec![batch.into()])?;
+        let local = next.attention_with_options(
+            &mut g.ops(),
+            &q,
+            KvAttentionOptions {
+                visibility: KvVisibility {
+                    causal: true,
+                    left: Some(1),
+                    right: None,
+                },
+                ..Default::default()
+            },
+            KvAttentionInputs {
+                mask: None,
+                valid_lengths: Some(&valid),
+            },
+        )?;
+        g.output("local_context", &local)?;
+    }
     g.kv_state_output("next", &next)?;
     Ok(g.finish()?)
 }
@@ -38,7 +59,7 @@ fn model() -> Result<Graph, Box<dyn Error>> {
 fn tensor_export(native: Graph) -> Result<Graph, Box<dyn Error>> {
     use nxrt_ir::state::{NativeKvInput, lower_kv};
     let input = native.inputs()[0];
-    let output = native.outputs()[1];
+    let output = *native.outputs().last().ok_or("missing successor")?;
     let mut export = lower_kv(
         native,
         &[NativeKvInput {
@@ -164,9 +185,12 @@ fn main() -> Result<(), Box<dyn Error>> {
         std::fs::write(dir.join(name), encode_model(&Model::new(g))?)?;
         Ok(())
     };
-    let native = model()?;
+    let native = model(false)?;
     write("native.onnx", &native)?;
     write("portable.onnx", &tensor_export(native)?)?;
+    let readers = model(true)?;
+    write("readers_native.onnx", &readers)?;
+    write("readers.onnx", &tensor_export(readers)?)?;
     for (mode, address) in [
         ("linear", Address::Linear),
         ("circular", Address::Circular),

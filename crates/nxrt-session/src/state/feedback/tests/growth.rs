@@ -201,11 +201,17 @@ fn grow_stereo_recording_with_the_first_step_or_keep_the_original_bundle() {
     let next = reserve(&head);
     assert_eq!(ticket.publish(staged.state), Err(StateConflict::Cancelled));
     assert_eq!(head.version().unwrap(), *old.version());
-    let staged = large
-        .plan_growth(next.base().get(), &changes)
-        .unwrap()
-        .stage(&inputs, 80)
-        .unwrap();
+    let staged = {
+        let borrowed = frame(3);
+        large
+            .plan_growth(next.base().get(), &changes)
+            .unwrap()
+            .stage(
+                StateInputs::ScopedHost(&[("frame", borrowed.borrow_host().unwrap())]),
+                80,
+            )
+            .unwrap()
+    };
     let committed = next.publish_pinned(staged.state).unwrap();
     assert_eq!(committed.version().epoch(), old.version().epoch() + 1);
     let expected = large.run(reserve(&reference), &inputs).unwrap();
@@ -271,6 +277,7 @@ fn reject_missing_duplicate_foreign_and_incompatible_declarations() {
 
 #[test]
 fn physical_copy_matches_each_slice_including_empty_prefixes() {
+    use crate::state::feedback::growth::{PrefixFill, PrefixSource};
     let host = HostTensorAllocator::standalone();
     for axis in 0..3 {
         for capacity in 0..=4 {
@@ -299,7 +306,37 @@ fn physical_copy_matches_each_slice_including_empty_prefixes() {
                         }
                     }
                 }
-                assert_eq!(copy.materialize(&host).unwrap().to_vec_f32(), expected);
+                let result = copy.materialize(&host).unwrap();
+                assert_eq!(result.to_vec_f32(), expected);
+
+                // A Device readback starts densely packed in the destination.
+                // Exercise overlap within a span and across later source rows.
+                let bytes = source.try_as_host_bytes().unwrap();
+                let fill =
+                    PrefixFill::plan("slice", source.dtype, &old, bytes.len(), &seed, axis, live)
+                        .unwrap();
+                let mut staged = vec![0x55; fill.destination_bytes()];
+                let read = fill.readback_bytes();
+                let suffix = (capacity - live) * old[axis + 1..].iter().product::<usize>() * 4;
+                assert_eq!(read, if live == 0 { 0 } else { bytes.len() - suffix });
+                staged[..read].copy_from_slice(&bytes[..read]);
+                if read != 0 {
+                    assert!(
+                        fill.write(
+                            PrefixSource::Staged(read - 1),
+                            seed.try_as_host_bytes().unwrap(),
+                            &mut staged,
+                        )
+                        .is_err()
+                    );
+                }
+                fill.write(
+                    PrefixSource::Staged(read),
+                    seed.try_as_host_bytes().unwrap(),
+                    &mut staged,
+                )
+                .unwrap();
+                assert_eq!(staged, result.try_as_host_bytes().unwrap());
             }
         }
     }

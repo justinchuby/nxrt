@@ -855,7 +855,22 @@ capacity also counts as a placement budget.
 Assignments with EPContext cache or export configuration keep their existing
 placement and export path.
 Compiled EPContext artifacts are restored on the primary and do not participate
-in ordered selection. The loader still uses the primary EP to decide which
+in ordered selection. The disk cache keys the specialized graph, including
+declared types, rank presence and caller-declared varying axes. Before plugin
+preparation, a reload checks the ordered port names, ONNX types, concrete
+dimensions and shared symbolic dimensions across inputs and outputs. A mismatch
+falls back to compilation from the source. A hit reapplies the caller's varying
+axes and keeps the original model metadata. State contents and live device
+bindings stay with the caller.
+
+SessionBuilder holds a shared lock per cache key through reload. A writer
+needs exclusive access before it can replace the wrapper and sidecars.
+Contention falls back to local compilation without a cache write. If a plugin
+supplies compatibility data, the host commits it before publishing the wrapper.
+Unreadable or malformed data forces a miss. A plugin without a compatibility
+callback still validates the compiled context during its own load.
+
+The loader still uses the primary EP to decide which
 model-local calls to retain for fusion; secondary-only function retention is
 outside this slice.
 

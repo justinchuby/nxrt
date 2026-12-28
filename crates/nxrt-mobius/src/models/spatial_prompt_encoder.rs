@@ -25,9 +25,33 @@ impl PromptAttention {
         heads: i64,
         mask: Option<&Value>,
     ) -> Result<Value> {
+        self.with_positions(op, [q, k, v], heads, mask, |_, x| Ok(x))
+    }
+
+    /// Transform query and key projections in the same coordinate system.
+    pub(super) fn with_positions(
+        &self,
+        op: &mut OpBuilder<'_>,
+        [q, k, v]: [&Value; 3],
+        heads: i64,
+        mask: Option<&Value>,
+        position: impl Fn(&mut OpBuilder<'_>, Value) -> Result<Value>,
+    ) -> Result<Value> {
         let q = self.query.forward(op, q.clone())?;
         let k = self.key.forward(op, k.clone())?;
         let v = self.value.forward(op, v.clone())?;
+        let q = position(op, q)?;
+        let k = position(op, k)?;
+        self.attend_projected(op, [q, k, v], heads, mask)
+    }
+
+    pub(super) fn attend_projected(
+        &self,
+        op: &mut OpBuilder<'_>,
+        [q, k, v]: [Value; 3],
+        heads: i64,
+        mask: Option<&Value>,
+    ) -> Result<Value> {
         let y = sdpa(
             op,
             &q,

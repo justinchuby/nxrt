@@ -45,6 +45,160 @@ The CPU provider supplies host resources and runs a separate reference session.
 The test requires exactly one fused plugin node. `NXRT_ANE_PLUGIN` is a test
 variable pointing to trusted native code.
 
+## Reusing a warmed graph on the same host
+
+By default each new ANE partition attempts to load its compiled model from
+the macOS compiler cache. A miss permits compilation. If a cached entry
+fails to load, the binding purges that entry and attempts a fresh build.
+
+For a session that must avoid compiling ANE programs, set
+`ep.ane.require_cached_model=1` in `PluginSessionOptions` and use exclusive
+placement. Warm the exact partition and weights on this host first with
+the option omitted or set to `0`. On a miss or a load failure the strict
+path returns an error without staging MIL files, compiling or purging.
+The caller can choose to prepare again with the default policy. An OS
+update, eviction or changed specialization can invalidate a warmup.
+
+The plugin still lowers the source graph to MIL, supplies its constants to
+macOS and binds new IOSurfaces. The system owns the compiled program cache.
+Keep feedback in explicit ports and bind each request's current state.
+The [hardware test](../../docs/validation/state-kv/README.md#ane-system-compiler-cache)
+checks both reuse and isolation in fresh processes.
+
+## Fixed feedback on IOSurfaces
+
+The in-process Rust API can reuse one graph's state on the next invocation
+without copying it out of the ANE output surfaces. Ordinary graph inputs and
+outputs still use Host staging. The plugin path keeps its Host I/O contract.
+Choose this path explicitly when the state can stay at the same fixed shape
+for many steps. The graph must have inline constants. FP16 is the default.
+For FP32 ports, initialize the provider with `allow_fp16_compute=1` in its
+`EpConfig`. The usual FP16 compute and local compiler cache policies apply.
+
+For a native graph, opt into feedback for all fixed `TensorBundle` inputs.
+Each needs one exported terminal replacement. The IR traces its lineage
+even if the graph returns two identical schemas in reverse order.
+
+```rust,ignore
+use nxrt_ep_api::state_region::FeedbackCapacity;
+use nxrt_ir::state::NativeStateGraph;
+use nxrt_session::state::FixedBundleProgram;
+
+let source = NativeStateGraph::new(graph, &[])?;
+let capacity = FeedbackCapacity { banks: 2, lanes: 1, max_buffer_bytes: surface_limit };
+let choice = FixedBundleProgram::select(&source, &[&provider], capacity, &[])?;
+if let Some(mut plan) = choice.program {
+    // For a single bundle with fields [h, c] in that order.
+    let base = plan.seed(&[h, c])?;
+    let candidate = plan.stage(&base, &[x], &mut [y])?;
+    // Publish candidate or drop it to abort.
+}
+```
+
+Pass providers in placement order. Inspect `choice.declines` for misses.
+With no accepted program the source remains available for an explicit
+fallback. ANE checks live inputs and minimum IOSurface sizes during the
+probe. Compilation checks final layout and actual allocations. A failure
+at this point propagates to the caller.
+
+For [cross-session recovery](../../docs/architecture/STATE_OPERATORS.md#fixed-bundle-checkpoints),
+replace `&[]` with a `FixedBundleBinding` for each opaque input. ANE preserves
+the original FP16 or FP32 field bits on upload and readback even when the
+graph allows FP16 arithmetic. Save a Host checkpoint before losing the device.
+Dense Host outputs and checkpoint fields receive the logical bytes directly,
+including from padded surfaces. One read lease covers the copy. Strided Host
+outputs can require a dense temporary before scattering. See the
+[readback measurements](../../docs/validation/state-kv/README.md#ane-readback).
+
+Seed and read in opaque input order, then declared field order. State
+surfaces stay together in one immutable version. The caller chooses when
+to publish. Use a guarded state invocation for KV, changing shapes or
+explicit branch selection. Each native target needs a distinct computed
+result after identity folding.
+
+For an ordinary tensor graph, supply explicit port links.
+
+```rust,ignore
+use nxrt_ep_api::state_region::FeedbackCapacity;
+use nxrt_session::state::StateHandle;
+
+// Graph (x, prior) -> (y, next). Link input 1 to output 1.
+let capacity = FeedbackCapacity { banks: 3, lanes: 2, max_buffer_bytes: surface_limit };
+let mut plan = provider.compile_feedback(&graph, &[(1, 1)], capacity)?;
+let head = StateHandle::new(plan.seed(&[initial_history])?);
+let ticket = head.reserve(&head.version()?)?;
+let candidate = plan.stage(ticket.base().get(), &[x], &mut [y])?;
+ticket.publish(candidate)?;
+```
+
+Provide linked tensors in link order. Supply the remaining ports in graph
+order. Each output surface must also satisfy the input's physical layout.
+Use Host feedback if a link needs conversion. Reserve two banks for a
+linear sequence and enough extra banks for retained versions. A fork can
+share an immutable bank until its first write. The plan returns an error
+when all banks are pinned. Keep ordinary outputs private until publication
+succeeds. Dropping an unpublished candidate releases its pin.
+
+For asynchronous execution, replace the `stage` call with two operations.
+
+```rust,ignore
+let pending = plan.submit(ticket.base().get(), &[x])?;
+// The caller can now reuse x. Keep y private until ticket.publish succeeds.
+let candidate = pending.finish(&mut [y])?;
+```
+
+One lane holds ordinary I/O for one outstanding call. Start with one lane
+and two banks for serial use. The example reserves two lanes and three
+banks so a replacement can start from the same base while a cancelled
+request drains. A full pool rejects work immediately.
+
+Cancel the write ticket to revoke publication. The device can finish the
+whole forward pass. Use `pending.discard()?` outside coordinator locks to
+wait without reading outputs. Dropping a pending request also waits and
+ignores completion errors. A timeout on `wait_timeout` leaves the request
+intact. Even after completion, the request holds its input version, private
+bank and lane until consumed.
+
+For a session-level submission, `pending.try_into_drain()` can move
+retirement to a caller-owned worker after cancellation. The drain holds
+the same leases and exposes only polling and waiting. A timeout never
+releases the banks. See [fixed bundle cancellation](../../docs/architecture/STATE_OPERATORS.md#cancelling-a-fixed-bundle-without-blocking-the-caller).
+
+For [repeated requests](../../docs/architecture/STATE_OPERATORS.md#reusing-a-compiled-fixed-bundle),
+cache the session program's `prepared()` value and bind fresh instances.
+The loaded executable and original funding domain stay live. Each binding
+gets a fresh request cache and reserves its own banks and staging lanes.
+Changing bank and lane counts does not recompile the static projection.
+
+`storage()` separates logical state bytes from allocated bank and staging
+bytes. The limit covers these IOSurfaces. Model, driver and caller memory
+need their own budgets. To transfer a version to a different plan, check
+its semantics, call `read` on the state, then `seed` the destination.
+See the [replay and fork checks](../../docs/validation/state-kv/README.md#ane-feedback-banks).
+
+### Sharing the feedback budget across plans
+
+During handoff a new program can coexist with an old pinned state.
+To bound that overlap, supply the same registered Host funding source
+to each in-process ANE provider before selecting or compiling feedback.
+
+```rust,ignore
+let funding = domain.funding(nxrt_memory_api::DeviceKey::HOST)?;
+let provider = provider.with_feedback_funding(funding)?;
+```
+
+Each bank and staging lane reserves page-rounded workspace capacity
+before allocation. The provider checks the OS allocation sizes and
+keeps the grants with their buffers. Cloning a pin shares its charge.
+Dropping the plan releases unused banks and lanes. Pending work and
+readable snapshots retain their shares. If the shared budget is full,
+compilation returns an error. Release old pins, retry with less concurrency
+or resume on Host. An existing writer stays usable.
+
+The per-plan limit remains in force. Without an explicit funding source
+it is the only feedback budget. This covers feedback IOSurfaces only.
+Account for checkpoints, model and driver allocations separately.
+
 ## Admission and execution
 
 - One or more computed outputs, statically shaped FP16 tensors of rank 1–4 with

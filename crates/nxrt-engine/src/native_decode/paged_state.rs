@@ -19,11 +19,74 @@ pub use versions::{
     BoundPagedBatch, PagedBundle, PagedChunk, PagedChunkOutcome, PagedForkCost, PagedHistory,
     PagedKvSession, PagedKvStore, PagedLayerStep, PagedLayers, PagedReplica, PagedStepResult,
     PagedStoreBusy, PendingPagedChunk, PendingPagedLayers, PendingPagedStep, RecoveredPrefix,
-    ReplicaInput, ReplicaLayout, ReplicaRowSession, ReplicaView, ReplicaWrites, SparsePagedLayers,
+    ReplicaInput, ReplicaLayout, ReplicaRowGroup, ReplicaRowSession, ReplicaView, ReplicaWrites,
+    SparsePagedLayers,
 };
 
 pub struct PagedKvStep {
     program: StateProgram<KvRowRegion>,
+}
+
+/// Contexts and optional masked-score reductions in batch then reader order.
+#[derive(Debug, PartialEq)]
+pub struct PagedBatchOutputs {
+    pub contexts: Vec<Vec<Vec<f32>>>,
+    normalizers: Vec<RowNormalizers>,
+}
+
+impl PagedBatchOutputs {
+    /// Values follow [query head, query position] order within each lane.
+    pub fn log_normalizer(&self, lane: usize, reader: usize) -> Option<&[f32]> {
+        self.normalizers.get(lane)?.get(reader)
+    }
+}
+
+/// One token's results in reader order. A masked-score reduction has
+/// one FP32 value per query head and never occupies a context index.
+#[derive(Default)]
+pub struct PagedRowOutputs {
+    pub contexts: Vec<Vec<f32>>,
+    normalizers: RowNormalizers,
+}
+
+#[derive(Debug, Default, PartialEq)]
+struct RowNormalizers(Box<[Option<Vec<f32>>]>);
+
+impl RowNormalizers {
+    fn get(&self, reader: usize) -> Option<&[f32]> {
+        self.0.get(reader)?.as_deref()
+    }
+}
+
+impl PagedRowOutputs {
+    pub fn log_normalizer(&self, reader: usize) -> Option<&[f32]> {
+        self.normalizers.get(reader)
+    }
+
+    fn split(rows: &BoundKvRows<'_>, mut contexts: Vec<Vec<f32>>) -> Self {
+        let queries = rows.queries();
+        // Completion validation proved the interleaved order and sizes.
+        // Keep the original vector, moving only headers over vacated slots.
+        let normalizers = if contexts.len() == queries.len() {
+            Box::default()
+        } else {
+            let mut removed = 0;
+            let mut results = Vec::with_capacity(queries.len());
+            for (dst, query) in queries.iter().enumerate() {
+                contexts.swap(dst, dst + removed);
+                results.push(query.log_normalizer.then(|| {
+                    removed += 1;
+                    std::mem::take(&mut contexts[dst + removed])
+                }));
+            }
+            contexts.truncate(queries.len());
+            results.into_boxed_slice()
+        };
+        Self {
+            contexts,
+            normalizers: RowNormalizers(normalizers),
+        }
+    }
 }
 
 fn geometries(cache: &PagedKvCache) -> Result<&[LayerTensorConfig]> {
@@ -86,23 +149,20 @@ impl PagedKvStep {
             .map_err(anyhow::Error::msg)?;
         cache.validate_attention_cut(parent, p, 0, 0)?;
         let mut candidate = Candidate::fork(cache, parent, p)?;
-        let contexts = self.dispatch(&rows, &mut candidate)?;
-        Ok(StagedKvStep {
-            candidate,
-            contexts,
-        })
+        let outputs = self.dispatch(&rows, &mut candidate)?;
+        Ok(StagedKvStep { candidate, outputs })
     }
 
     fn dispatch(
         &self,
         rows: &BoundKvRows<'_>,
         candidate: &mut Candidate<'_>,
-    ) -> Result<Vec<Vec<f32>>> {
+    ) -> Result<PagedRowOutputs> {
         let seq = candidate.sequence();
         let mut token = candidate.cache.begin_token(seq)?;
-        let contexts = self.dispatch_layer(rows, &mut token, &candidate.bytes_read)?;
+        let outputs = self.dispatch_layer(rows, &mut token, &candidate.bytes_read)?;
         token.finish()?;
-        Ok(contexts)
+        Ok(outputs)
     }
 
     fn dispatch_layer(
@@ -110,10 +170,11 @@ impl PagedKvStep {
         rows: &BoundKvRows<'_>,
         token: &mut TokenAppend<'_>,
         bytes_read: &Cell<usize>,
-    ) -> Result<Vec<Vec<f32>>> {
+    ) -> Result<PagedRowOutputs> {
         let mut writer = LayerWriter { token, bytes_read };
         self.program
             .dispatch(KvRowDispatch::for_append(rows, &mut writer))
+            .map(|outputs| PagedRowOutputs::split(rows, outputs))
             .map_err(|e| match e {
                 // Keep the typed cache error available to pressure/retry policy.
                 SessionError::StateProvider {
@@ -225,11 +286,14 @@ impl Drop for Candidate<'_> {
 #[must_use]
 pub struct StagedKvStep<'a> {
     candidate: Candidate<'a>,
-    contexts: Vec<Vec<f32>>,
+    outputs: PagedRowOutputs,
 }
 impl StagedKvStep<'_> {
     pub fn contexts(&self) -> &[Vec<f32>] {
-        &self.contexts
+        &self.outputs.contexts
+    }
+    pub fn log_normalizer(&self, reader: usize) -> Option<&[f32]> {
+        self.outputs.log_normalizer(reader)
     }
     /// Logical bytes borrowed for attention. Excludes append, COW and export.
     pub fn bytes_read(&self) -> usize {

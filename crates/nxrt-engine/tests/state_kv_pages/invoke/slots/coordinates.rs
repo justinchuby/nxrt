@@ -79,6 +79,102 @@ fn coords(x: &[i32]) -> anyhow::Result<Tensor> {
     )?)
 }
 
+fn position_writer(
+    owner: &KvOwner,
+    bundle: &BundleOwner,
+    paged: bool,
+) -> anyhow::Result<nxrt_session::state::BoundInvocation> {
+    let session = InvocationSession::new(
+        model()?,
+        Arc::new(nxrt_loader::WeightStore::new()),
+        cpu()?,
+        &[
+            ("kv", StateOwner::Kv(owner.clone())),
+            ("coordinates", StateOwner::Bundle(bundle.clone())),
+        ],
+    )?;
+    assert_eq!(session.row_provider().is_some(), paged);
+    Ok(session.bind_slots(&[
+        binding("data", "kv", Some("next")),
+        binding("pos", "coordinates", Some("extended")),
+    ])?)
+}
+
+#[test]
+fn interior_cuts_keep_kv_and_positions_at_one_decision() -> anyhow::Result<()> {
+    let store = pool(24)?;
+    let cap = 8.try_into()?;
+    for (paged, owner) in [
+        (true, KvOwner::with_store(cap, Arc::new(store.clone()))),
+        (false, KvOwner::dense(cap)),
+    ] {
+        let bundle = BundleOwner::new();
+        let mut writer = position_writer(&owner, &bundle, paged)?;
+        let mut reader = position_writer(&owner, &bundle, paged)?;
+        let zeros = |n| Tensor::zeros(DataType::Float32, vec![1, 1, n, 2]);
+        let kv = writer.session().initial(
+            "kv",
+            [
+                zeros(2)?,
+                Tensor::from_f32(&[1, 1, 2, 2], &[1., 0., 3., 0.])?,
+            ],
+        )?;
+        let pos = writer
+            .session()
+            .initial_fields("coordinates", vec![("rows", coords(&[3, 1])?)])?;
+        let head = StateSlots::start(&[("pos", pos), ("data", kv)])?;
+        let initial = head.pin()?;
+        let q = zeros(3)?;
+        let v = Tensor::from_f32(&[1, 1, 3, 2], &[10., 0., 30., 0., 200., 0.])?;
+        let ids = coords(&[5, 9, 2])?;
+        let feeds = [("k", &q), ("v", &v), ("q", &q), ("ids", &ids)];
+        let short = coords(&[5, 9])?;
+        let bad = [("k", &q), ("v", &v), ("q", &q), ("ids", &short)];
+        let error = writer
+            .stage_append_chunk(head.reserve(initial.version())?, &bad)
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("synchronized"), "{error}");
+        for n in 0..=3usize {
+            let branch = initial.fork();
+            let base = branch.version()?;
+            let proposal = writer.stage_append_chunk(branch.reserve(&base)?, &feeds)?;
+            // The last row is visible to the first query despite being a
+            // later decision. Its contribution is provisional.
+            let output = proposal.inspect()?["y"].as_tensor().unwrap().to_vec_f32();
+            assert!((output[0] - 53.5).abs() < 1e-4);
+            if n == 0 {
+                assert_eq!(proposal.cancellation().cancel(), WriteOutcome::Aborted);
+                assert!(proposal.publish(NonZeroUsize::MIN).is_err());
+                assert_eq!(branch.version()?, base);
+                continue;
+            }
+            let cut = proposal.publish(n.try_into()?)?;
+            assert_eq!(cut.version().epoch(), base.epoch() + 1);
+            let saved = cut.get().get("pos")?.export_fields()?;
+            assert_eq!(
+                saved[0].1.as_bytes(),
+                coords(&[3, 1, 5, 9, 2][..2 + n])?.as_bytes()
+            );
+            assert_eq!(cut.get().get("data")?.history()?.length, 2 + n);
+            // A new query can see all accepted rows. Rejected rows must
+            // affect neither its denominator nor its weighted sum.
+            let q = zeros(1)?;
+            let ids = coords(&[10])?;
+            let out = reader.run(
+                branch.reserve(cut.version())?,
+                &[("k", &q), ("q", &q), ("v", &q), ("ids", &ids)],
+            )?;
+            let expected = [14., 44., 244.][n - 1] / (3 + n) as f32;
+            let y = out.outputs["y"].as_tensor().unwrap().to_vec_f32();
+            assert!((y[0] - expected).abs() < 1e-4, "{y:?} vs {expected}");
+        }
+        assert_eq!(head.version()?, *initial.version());
+    }
+    assert_eq!(store.live_page_counts()?, (0, 0));
+    Ok(())
+}
+
 #[test]
 fn one_cut_keeps_equal_length_forks_distinct_across_sessions() -> anyhow::Result<()> {
     let cap = 8.try_into()?;
@@ -88,22 +184,7 @@ fn one_cut_keeps_equal_length_forks_distinct_across_sessions() -> anyhow::Result
         (false, KvOwner::dense(cap)),
     ] {
         let bundle = BundleOwner::new();
-        let open = || -> anyhow::Result<_> {
-            let session = InvocationSession::new(
-                model()?,
-                Arc::new(nxrt_loader::WeightStore::new()),
-                cpu()?,
-                &[
-                    ("kv", StateOwner::Kv(owner.clone())),
-                    ("coordinates", StateOwner::Bundle(bundle.clone())),
-                ],
-            )?;
-            assert_eq!(session.row_provider().is_some(), paged);
-            Ok(session.bind_slots(&[
-                binding("data", "kv", Some("next")),
-                binding("pos", "coordinates", Some("extended")),
-            ])?)
-        };
+        let open = || position_writer(&owner, &bundle, paged);
         let mut prefill = open()?;
         let empty = prefill.session().empty_with(
             "kv",
@@ -134,7 +215,10 @@ fn one_cut_keeps_equal_length_forks_distinct_across_sessions() -> anyhow::Result
         assert!(prefill.run(wrong.reserve(&bad)?, &feeds).is_err());
         assert_eq!(wrong.version()?, bad);
         let base = prefill.run(head.reserve(&head.version()?)?, &feeds)?;
-        assert_eq!(base.outputs["y"].to_vec_f32(), [2., 0., 3., 0.]);
+        assert_eq!(
+            base.outputs["y"].as_tensor().unwrap().to_vec_f32(),
+            [2., 0., 3., 0.]
+        );
         assert_eq!(base.outputs.len(), 1);
         assert_eq!(prefill.session().has_tensor_projection(), !paged);
         drop(prefill);
@@ -147,7 +231,10 @@ fn one_cut_keeps_equal_length_forks_distinct_across_sessions() -> anyhow::Result
         let a = [("k", &q), ("q", &q), ("v", &v), ("ids", &high)];
         let b = [("k", &q), ("q", &q), ("v", &v), ("ids", &low)];
         let pending = decode.stage(head.reserve(base.state.version())?, &a)?;
-        assert_eq!(pending.inspect()?["y"].to_vec_f32(), [3., 0.]);
+        assert_eq!(
+            pending.inspect()?["y"].as_tensor().unwrap().to_vec_f32(),
+            [3., 0.]
+        );
         drop(pending);
         assert_eq!(head.version()?, *base.state.version());
         // Both histories must recover the same invocation, including when
@@ -163,7 +250,10 @@ fn one_cut_keeps_equal_length_forks_distinct_across_sessions() -> anyhow::Result
         );
         let left = chain.publish(first)?;
         let right = decode.run(branch.reserve(&branch.version()?)?, &a)?;
-        assert_eq!(left.outputs["y"].to_vec_f32(), [5., 0.]);
+        assert_eq!(
+            left.outputs["y"].as_tensor().unwrap().to_vec_f32(),
+            [5., 0.]
+        );
         for (state, want) in [
             (&left.state, &[3, 1, 0][..]),
             (&right.state, &[3, 1, 8][..]),
@@ -178,13 +268,13 @@ fn one_cut_keeps_equal_length_forks_distinct_across_sessions() -> anyhow::Result
         let follow = [("k", &q), ("q", &q), ("v", &v), ("ids", &middle)];
         let x = decode.run(head.reserve(left.state.version())?, &follow)?;
         let y = decode.run(branch.reserve(right.state.version())?, &follow)?;
-        assert!((x.outputs["y"].to_vec_f32()[0] - 13. / 3.).abs() < 1e-5);
-        assert_eq!(y.outputs["y"].to_vec_f32(), [4., 0.]);
+        assert!((x.outputs["y"].as_tensor().unwrap().to_vec_f32()[0] - 13. / 3.).abs() < 1e-5);
+        assert_eq!(y.outputs["y"].as_tensor().unwrap().to_vec_f32(), [4., 0.]);
         head.reserve(x.state.version())?.restore(&base.state)?;
         let retry = decode.run(head.reserve(&head.version()?)?, &a)?;
         assert_eq!(
-            retry.outputs["y"].to_vec_f32(),
-            right.outputs["y"].to_vec_f32()
+            retry.outputs["y"].as_tensor().unwrap().to_vec_f32(),
+            right.outputs["y"].as_tensor().unwrap().to_vec_f32()
         );
         assert_eq!(decode.session().has_tensor_projection(), !paged);
     }
@@ -301,7 +391,12 @@ fn empty_needs_an_append_and_fixed_remaining_axes_in_every_consumer() -> anyhow:
         fixed.intersect(growing)?,
         variable_width,
     ] {
-        assert!(needs_seed.requires_bundle_seed());
+        assert!(!needs_seed.supports_empty_bundle());
+        assert!(
+            needs_seed
+                .zeroed_fields(&nxrt_session::HostTensorAllocator::standalone())
+                .is_err()
+        );
         assert!(
             needs_seed
                 .empty()

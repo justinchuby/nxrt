@@ -31,6 +31,7 @@ pub(crate) mod attr {
     pub const MAIN_CONTEXT: &str = "main_context";
     pub const EP_CACHE_CONTEXT: &str = "ep_cache_context";
     pub const EMBED_MODE: &str = "embed_mode";
+    pub const HARDWARE_ARCHITECTURE: &str = "hardware_architecture";
     pub const EP_SDK_VERSION: &str = "ep_sdk_version";
     pub const SOURCE: &str = "source";
     pub const PARTITION_NAME: &str = "partition_name";
@@ -80,6 +81,15 @@ pub enum EpContextBlob {
 }
 
 impl EpContextBlob {
+    /// Move the embedded buffer or copy an external mapping once for
+    /// providers that require an owned context.
+    pub fn into_bytes(self) -> Vec<u8> {
+        match self {
+            Self::Embedded(bytes) => bytes,
+            Self::External { map, .. } => map.to_vec(),
+        }
+    }
+
     /// Borrow the raw blob bytes regardless of where they live.
     pub fn bytes(&self) -> &[u8] {
         match self {
@@ -107,8 +117,10 @@ pub struct EpContextNode<'g> {
     pub main_context: bool,
     /// Embedded vs. external payload (default [`EmbedMode::Embedded`]).
     pub embed_mode: EmbedMode,
-    /// `ep_sdk_version` attribute — SDK/toolchain version (diagnostics).
+    /// `ep_sdk_version` attribute — SDK/toolchain version.
     pub sdk_version: Option<&'g str>,
+    /// `hardware_architecture` attribute — opaque to the loader.
+    pub hardware_architecture: Option<&'g str>,
     /// `partition_name` attribute — the ORT-partitioned graph name.
     pub partition_name: Option<&'g str>,
     /// The backing node, used to reach the variadic i/o and the raw
@@ -140,10 +152,42 @@ impl<'g> EpContextNode<'g> {
             source: str_attr(node, attr::SOURCE),
             main_context,
             embed_mode,
+            hardware_architecture: str_attr(node, attr::HARDWARE_ARCHITECTURE),
             sdk_version: str_attr(node, attr::EP_SDK_VERSION),
             partition_name: str_attr(node, attr::PARTITION_NAME),
             inner: node,
         })
+    }
+
+    /// Reject malformed compatibility claims before native restore. Optional
+    /// attributes may be absent, but invalid encodings cannot opt out of checks.
+    pub fn validate_target(&self) -> Result<(), LoaderError> {
+        for name in [attr::EP_SDK_VERSION, attr::HARDWARE_ARCHITECTURE] {
+            if let Some(value) = self.inner.attributes.get(name)
+                && value.as_str().is_none()
+            {
+                return Err(LoaderError::EpContext(format!(
+                    "node {:?} requires a UTF-8 string for {name}; re-export the compiled context",
+                    self.node
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Check a self-contained wrapper strictly, including ill-typed modes
+    /// that the permissive interchange reader otherwise treats as absent.
+    pub fn require_embedded(&self) -> Result<(), LoaderError> {
+        self.validate_target()?;
+        if let Some(mode) = self.inner.attributes.get(attr::EMBED_MODE)
+            && mode.as_int() != Some(1)
+        {
+            return Err(LoaderError::EpContext(format!(
+                "EPContext node {:?} is not self-contained, re-export with embed_mode=1",
+                self.node
+            )));
+        }
+        Ok(())
     }
 
     /// The node's variadic input value slots (partition boundary inputs, in

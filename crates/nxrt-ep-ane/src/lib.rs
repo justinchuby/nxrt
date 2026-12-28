@@ -6,6 +6,8 @@ use nxrt_ep_api::{
     TensorMut, TensorView, tensor::host,
 };
 use nxrt_ir::{DataType, DeviceId, DeviceType, Graph, Node, Shape, TensorLayout};
+mod feedback;
+pub use feedback::{AneFeedback, AneFeedbackState, PendingAneFeedback};
 mod lower;
 mod replicas;
 pub use replicas::{AneProgramCache, AneReplicas, Invocation};
@@ -55,11 +57,13 @@ pub unsafe extern "C" fn nxrt_get_semantic_state_api(
     unsafe { API.publish(version, out_api, error, capacity) }
 }
 
-/// The host owns the boundary tensors. Each compiled partition exclusively
-/// owns its ANE program, request bindings and staging surfaces.
-#[derive(Default)]
+/// The host owns boundary tensors. Independent feedback instances may
+/// share loaded code while keeping request bindings and surfaces private.
+#[derive(Clone, Default)]
 pub struct AneExecutionProvider {
     allow_fp16_compute: bool,
+    require_cached_model: bool,
+    feedback_funding: Option<nxrt_ep_api::resources::ResourceFunding>,
 }
 
 fn error(message: impl std::fmt::Display) -> EpError {
@@ -87,6 +91,10 @@ pub fn engine_count() -> Result<std::num::NonZeroUsize> {
 const HOST_ONLY: &str = "ANE graph kernels require caller-provided host tensors; use the host allocator for partition I/O";
 
 impl ExecutionProvider for AneExecutionProvider {
+    fn fixed_bundle_compiler(&self) -> Option<&dyn nxrt_ep_api::state_region::FixedBundleCompiler> {
+        Some(self)
+    }
+
     fn name(&self) -> &str {
         "ane"
     }
@@ -98,16 +106,22 @@ impl ExecutionProvider for AneExecutionProvider {
         DeviceId::cpu()
     }
     fn plugin_session_option_keys(&self) -> &'static [&'static str] {
-        &["allow_fp16_compute"]
+        &["allow_fp16_compute", "require_cached_model"]
     }
     fn initialize(&mut self, config: &EpConfig) -> Result<()> {
-        self.allow_fp16_compute = match config.options.get("allow_fp16_compute").map(String::as_str)
-        {
-            None | Some("0") => false,
-            Some("1") => true,
-            _ => return Err(error("set ep.ane.allow_fp16_compute to 0 or 1")),
+        let flag = |key: &str| match config.options.get(key).map(String::as_str) {
+            None | Some("0") => Ok(false),
+            Some("1") => Ok(true),
+            Some(value) => Err(error(format!("set ep.ane.{key} to 0 or 1, got {value:?}"))),
         };
-        probe()
+        let settings = Self {
+            allow_fp16_compute: flag("allow_fp16_compute")?,
+            require_cached_model: flag("require_cached_model")?,
+            feedback_funding: self.feedback_funding.clone(),
+        };
+        probe()?;
+        *self = settings;
+        Ok(())
     }
     fn shutdown(&mut self) -> Result<()> {
         Ok(())
@@ -157,7 +171,12 @@ impl ExecutionProvider for AneExecutionProvider {
         probe()?;
         let g = &*current_opset(g)?;
         let (plan, dtype) = self.partition_plan(g, weights, true)?;
-        Ok(Some(Box::new(compile(g, &plan, dtype)?)))
+        Ok(Some(Box::new(compile(
+            g,
+            &plan,
+            dtype,
+            self.require_cached_model,
+        )?)))
     }
     fn allocate(&self, _: usize, _: usize) -> Result<DeviceBuffer> {
         Err(error(HOST_ONLY))
@@ -183,11 +202,22 @@ impl AneExecutionProvider {
         weights: &nxrt_ep_api::provider::PartitionWeights<'_>,
         materialize: bool,
     ) -> Result<(lower::Plan, DataType)> {
-        if self.borrow_partition_initializers(g) {
-            Ok((specialize::borrowed_plan(g, weights)?, DataType::Float32))
+        let (plan, dtype) = if self.borrow_partition_initializers(g) {
+            (specialize::borrowed_plan(g, weights)?, DataType::Float32)
         } else {
-            Ok((lower::plan(g, materialize)?, DataType::Float16))
+            (lower::plan(g, materialize)?, DataType::Float16)
+        };
+        // Identity edges can collapse distinct ONNX values onto one MIL
+        // tensor. Separate destination surfaces need distinct computed targets.
+        let mut seen = std::collections::HashSet::new();
+        for (i, &target) in plan.outputs.iter().enumerate() {
+            if plan.inputs.contains_key(&target) || !seen.insert(target) {
+                return Err(error(format!(
+                    "ANE output {i} aliases an input or another output after lowering. Bind distinct computed results or use host feedback"
+                )));
+            }
         }
+        Ok((plan, dtype))
     }
 
     /// Explicit FP16 compute with FP32 ports and optional singleton INT64
@@ -200,6 +230,7 @@ impl AneExecutionProvider {
             g,
             &specialize::plan(g)?,
             DataType::Float32,
+            self.require_cached_model,
         )?))
     }
 }
@@ -212,28 +243,57 @@ fn current_opset(g: &Graph) -> Result<std::borrow::Cow<'_, Graph>> {
         .map_err(|e| error(e.to_string()))
 }
 
-fn compile(g: &Graph, plan: &lower::Plan, dtype: DataType) -> Result<Partition> {
-    let surface_dtype = if dtype == DataType::Float32 {
+fn compile(
+    g: &Graph,
+    plan: &lower::Plan,
+    dtype: DataType,
+    require_cached_model: bool,
+) -> Result<Partition> {
+    let program = compile_program(g, plan, dtype, require_cached_model)?;
+    bind_partition(g, plan, dtype, program, InputStorage::Dedicated)
+}
+
+fn surface_dtype(dtype: DataType) -> ane::DataType {
+    if dtype == DataType::Float32 {
         ane::DataType::Float32
     } else {
         ane::DataType::Float16
-    };
+    }
+}
+
+fn compile_program(
+    g: &Graph,
+    plan: &lower::Plan,
+    dtype: DataType,
+    require_cached_model: bool,
+) -> Result<ane::Executable> {
+    let surface_dtype = surface_dtype(dtype);
     let descriptor = ane::CompilationDescriptor {
         output_types: Some(vec![surface_dtype; plan.outputs.len()]),
+        require_cached_model,
         ..Default::default()
     };
-    let program = plan.graph.compile(&plan.outputs, &[], Some(&descriptor)).map_err(|e| {
+    let program = plan
+        .graph
+        .compile(&plan.outputs, &[], Some(&descriptor))
+        .map_err(|e| {
+            let hint = if require_cached_model {
+                "warm this partition with ep.ane.require_cached_model=0 on the same host"
+            } else {
+                "verify ANE access and supported shapes"
+            };
             error(format!(
-                "compiling {} nodes for {} outputs failed: {e}; verify ANE access and supported shapes",
-                g.num_nodes(), plan.outputs.len()
+                "preparing {} nodes for {} outputs failed. {e}. {hint}",
+                g.num_nodes(),
+                plan.outputs.len()
             ))
         })?;
-    bind_partition(g, plan, dtype, program, InputStorage::Dedicated)
+    Ok(program)
 }
 
 enum InputStorage {
     Dedicated,
-    ShareWithinWave,
+    Deferred,
 }
 
 fn bind_partition(
@@ -243,34 +303,20 @@ fn bind_partition(
     program: ane::Executable,
     storage: InputStorage,
 ) -> Result<Partition> {
-    let mut feeds = Vec::new();
-    for &tensor in program.feed_tensors() {
-        let &(index, ref fourier) = plan
-            .inputs
-            .get(&tensor)
-            .ok_or_else(|| error("unbound ANE input; check partition input order"))?;
-        let spec = program
-            .input(tensor)
-            .map_err(|e| error(format!("input {index} layout {:?}: {e}", tensor.shape())))?;
-        let feed = Feed {
-            fourier: fourier.clone(),
-            tensor,
-            dtype: g.value(g.inputs()[index]).dtype(),
-            index,
-            shape: if dtype == DataType::Float32 {
-                specialize::dims(g, g.inputs()[index])?
-            } else {
-                tensor.shape().to_vec()
-            },
-            buffer: Default::default(),
-            spec: spec.clone(),
-            resident: None,
-        };
-        if matches!(storage, InputStorage::Dedicated) {
-            feed.surface()?;
-        }
-        feeds.push(feed);
-    }
+    let feeds = partition_feeds(g, plan, dtype, &program)?
+        .into_iter()
+        .map(|binding| {
+            let feed = Feed {
+                binding,
+                buffer: Default::default(),
+                resident: None,
+            };
+            if matches!(storage, InputStorage::Dedicated) {
+                feed.surface()?;
+            }
+            Ok(feed)
+        })
+        .collect::<Result<Vec<_>>>()?;
     let outputs: Vec<_> = plan
         .outputs
         .iter()
@@ -285,35 +331,69 @@ fn bind_partition(
         dtype,
         program,
         feeds,
-        restore_nan: g
-            .outputs()
-            .iter()
-            .map(|&id| {
-                g.value(id)
-                    .producer()
-                    .is_some_and(|node| lower::needs_nan_restore(g.node(node)))
-            })
-            .collect(),
+        restore_nan: (0..g.outputs().len()).map(|o| restore_nan(g, o)).collect(),
         output_shapes: plan.output_shapes.clone(),
         outputs,
         arity: g.inputs().len(),
     })
 }
 
-struct Feed {
+fn restore_nan(g: &Graph, output: usize) -> bool {
+    g.value(g.outputs()[output])
+        .producer()
+        .is_some_and(|node| lower::needs_nan_restore(g.node(node)))
+}
+
+fn partition_feeds(
+    g: &Graph,
+    plan: &lower::Plan,
+    dtype: DataType,
+    program: &ane::Executable,
+) -> Result<Vec<FeedSpec>> {
+    let mut feeds = Vec::new();
+    for &tensor in program.feed_tensors() {
+        let &(index, ref fourier) = plan
+            .inputs
+            .get(&tensor)
+            .ok_or_else(|| error("unbound ANE input; check partition input order"))?;
+        let spec = program
+            .input(tensor)
+            .map_err(|e| error(format!("input {index} layout {:?}: {e}", tensor.shape())))?;
+        let feed = FeedSpec {
+            fourier: fourier.clone(),
+            tensor,
+            dtype: g.value(g.inputs()[index]).dtype(),
+            index,
+            shape: if dtype == DataType::Float32 {
+                specialize::dims(g, g.inputs()[index])?
+            } else {
+                tensor.shape().to_vec()
+            },
+            spec: spec.clone(),
+        };
+        feeds.push(feed);
+    }
+    Ok(feeds)
+}
+
+struct FeedSpec {
     tensor: ane::Tensor,
     fourier: Option<specialize::Fourier>,
     dtype: DataType,
     shape: Vec<usize>,
     index: usize,
     spec: ane::TensorSpec,
+}
+
+struct Feed {
+    binding: FeedSpec,
     // A replica borrows the primary surface until its first distinct input.
     buffer: std::cell::OnceCell<ane::TensorData>,
     // Only trusted session constants can persist across executions.
     resident: Option<std::cell::Cell<bool>>,
 }
 
-impl Feed {
+impl FeedSpec {
     fn validate(&self, present: bool, dtype: DataType, shape: &[usize]) -> Result<()> {
         if !present || dtype != self.dtype || shape != self.shape {
             return Err(error(format!(
@@ -324,15 +404,50 @@ impl Feed {
         Ok(())
     }
 
+    fn write(&self, v: &TensorView, buf: &ane::TensorData) -> Result<()> {
+        let i = self.index;
+        let dense = host::dense_bytes(v)?;
+        let bytes = dense.as_ref();
+        let converted;
+        let bytes = if self.dtype == DataType::Int64 {
+            let value = i64::from_ne_bytes(
+                bytes
+                    .try_into()
+                    .map_err(|_| error(format!("input {i} requires a single INT64 value")))?,
+            );
+            converted = (value as f32).to_ne_bytes();
+            &converted[..]
+        } else {
+            bytes
+        };
+        if let Some(fourier) = &self.fourier {
+            let x = f32::from_ne_bytes(
+                bytes
+                    .try_into()
+                    .map_err(|_| error(format!("input {i} requires one Fourier coordinate")))?,
+            );
+            let mut dst = buf
+                .as_f32_slice_mut()
+                .map_err(|e| error(format!("mapping Fourier input {i}: {e}")))?;
+            fourier.write(x, &mut dst);
+        } else {
+            buf.write_bytes(bytes)
+                .map_err(|e| error(format!("writing input {i} to IOSurface: {e}")))?;
+        }
+        Ok(())
+    }
+}
+
+impl Feed {
     fn surface(&self) -> Result<&ane::TensorData> {
         if let Some(surface) = self.buffer.get() {
             return Ok(surface);
         }
-        let surface = self.spec.allocate().map_err(|e| {
+        let surface = self.binding.spec.allocate().map_err(|e| {
             error(format!(
                 "input {} IOSurface {:?}: {e}",
-                self.index,
-                self.tensor.shape()
+                self.binding.index,
+                self.binding.tensor.shape()
             ))
         })?;
         Ok(self.buffer.get_or_init(|| surface))
@@ -365,8 +480,8 @@ impl Kernel for Partition {
             )));
         }
         for feed in &self.feeds {
-            let v = &inputs[feed.index];
-            feed.validate(v.present, v.dtype, v.shape)?;
+            let v = &inputs[feed.binding.index];
+            feed.binding.validate(v.present, v.dtype, v.shape)?;
         }
         Ok(Some(self.output_shapes.clone()))
     }
@@ -374,7 +489,7 @@ impl Kernel for Partition {
     fn set_constant_inputs(&mut self, flags: &[bool]) {
         for feed in &mut self.feeds {
             feed.resident = flags
-                .get(feed.index)
+                .get(feed.binding.index)
                 .copied()
                 .unwrap_or(false)
                 .then(std::cell::Cell::default);
@@ -423,19 +538,13 @@ impl Partition {
             )));
         }
         for (out, shape) in outputs.iter().zip(&self.output_shapes) {
-            if out.is_absent() || out.dtype != self.dtype || out.shape != shape.as_slice() {
-                return Err(error(format!(
-                    "expected {:?} output {:?}, got {:?} {:?}",
-                    self.dtype, shape, out.dtype, out.shape
-                )));
-            }
-            host::validate_host_output("ANE", out)?;
+            validate_output(out, self.dtype, shape)?;
         }
         let mut feeds = Vec::with_capacity(self.feeds.len());
         for (slot, feed) in self.feeds.iter().enumerate() {
-            let i = feed.index;
+            let i = feed.binding.index;
             let v = &inputs[i];
-            feed.validate(!v.is_absent(), v.dtype, v.shape)?;
+            feed.binding.validate(!v.is_absent(), v.dtype, v.shape)?;
             // Share the first lane's staged surface only within this wave.
             // The next invocation can reuse the host address for different data.
             if let Some((views, first)) = shared
@@ -447,7 +556,7 @@ impl Partition {
                 && v.is_contiguous()
                 // Replicas share one executable and its feed order.
                 && let Some(src) = first.get(slot)
-                && src.tensor == feed.tensor && src.spec == feed.spec
+                && src.binding.tensor == feed.binding.tensor && src.binding.spec == feed.binding.spec
                 && let Some(surface) = src.buffer.get()
             {
                 v.validate()?;
@@ -459,41 +568,7 @@ impl Partition {
             if feed.resident.as_ref().is_some_and(std::cell::Cell::get) {
                 continue;
             }
-            let dense;
-            let bytes = if v.device.is_host_accessible() && v.is_contiguous() {
-                v.validate()?;
-                // SAFETY: the caller owns this readable host view through execute.
-                // Validation and the admitted shape bound its dense byte span.
-                unsafe { std::slice::from_raw_parts(v.data_ptr::<u8>(), v.byte_size()) }
-            } else {
-                dense = host::to_dense_bytes(v)?;
-                &dense
-            };
-            let converted;
-            let bytes = if feed.dtype == DataType::Int64 {
-                let value = i64::from_ne_bytes(
-                    bytes
-                        .try_into()
-                        .map_err(|_| error(format!("input {i} requires a single INT64 value")))?,
-                );
-                converted = (value as f32).to_ne_bytes();
-                &converted[..]
-            } else {
-                bytes
-            };
-            if let Some(fourier) = &feed.fourier {
-                let x =
-                    f32::from_ne_bytes(bytes.try_into().map_err(|_| {
-                        error(format!("input {i} requires one Fourier coordinate"))
-                    })?);
-                let mut dst = buf
-                    .as_f32_slice_mut()
-                    .map_err(|e| error(format!("mapping Fourier input {i}: {e}")))?;
-                fourier.write(x, &mut dst);
-            } else {
-                buf.write_bytes(bytes)
-                    .map_err(|e| error(format!("writing input {i} to IOSurface: {e}")))?;
-            }
+            feed.binding.write(v, buf)?;
             if let Some(loaded) = &feed.resident {
                 loaded.set(true);
             }
@@ -507,26 +582,73 @@ impl Partition {
     fn read(&self, outputs: &mut [TensorMut]) -> Result<()> {
         for ((out, buffer), restore) in outputs.iter_mut().zip(&self.outputs).zip(&self.restore_nan)
         {
-            if self.dtype == DataType::Float32 && buffer.spec().is_contiguous() {
-                let data = buffer.as_f32_slice().map_err(error)?;
-                host::write_dense_bytes(out, bytemuck::cast_slice(&data[..]))?;
-                continue;
-            }
-            let mut bytes = buffer
-                .read_bytes()
-                .map_err(|e| error(format!("reading output IOSurface: {e}")))?;
-            if *restore {
-                // Undo the reserved negative probability before publishing
-                // the already dense FP16 readback. No additional tensor copy.
-                for lane in bytes.as_chunks_mut::<2>().0 {
-                    if *lane == half::f16::NEG_ONE.to_ne_bytes() {
-                        *lane = half::f16::NAN.to_ne_bytes();
-                    }
-                }
-            }
-            host::write_dense_bytes(out, &bytes)?;
+            read_surface(out, buffer, *restore)?;
         }
         Ok(())
     }
 }
+fn validate_output(out: &TensorMut, dtype: DataType, shape: &[usize]) -> Result<()> {
+    if out.is_absent() || out.dtype != dtype || out.shape != shape {
+        return Err(error(format!(
+            "expected {:?} output {:?}, got {:?} {:?}",
+            dtype, shape, out.dtype, out.shape
+        )));
+    }
+    host::validate_host_output("ANE", out)?;
+    Ok(())
+}
+
+fn read_surface(out: &mut TensorMut, buffer: &ane::TensorData, restore: bool) -> Result<()> {
+    let restore = restore && out.dtype == DataType::Float16;
+    // All dispatch paths preflight every destination with validate_output.
+    // A dense Host destination can receive even a padded surface directly.
+    if out.is_contiguous() {
+        host::validate_host_output("ANE", out)?;
+        let len = out
+            .checked_byte_size()
+            .filter(|&size| size <= isize::MAX as usize)
+            .ok_or_else(|| {
+                error(format!(
+                    "output {:?} {:?} exceeds Host address limits, reduce the shape",
+                    out.dtype, out.shape
+                ))
+            })?;
+        // SAFETY: the validated, nonempty Host view exclusively owns this
+        // dense range from its logical origin. Output memory can be uninitialized.
+        let dst = unsafe { std::slice::from_raw_parts_mut(out.data_ptr_mut(), len) };
+        let bytes = buffer
+            .read_bytes_into(dst)
+            .map_err(|e| error(format!("reading output IOSurface: {e}")))?;
+        if restore {
+            restore_probabilities(bytes);
+        }
+        return Ok(());
+    }
+    if out.dtype == DataType::Float32 && buffer.spec().is_contiguous() {
+        let data = buffer.as_f32_slice().map_err(error)?;
+        host::write_dense_bytes(out, bytemuck::cast_slice(&data[..]))?;
+        return Ok(());
+    }
+    let mut bytes = buffer
+        .read_bytes()
+        .map_err(|e| error(format!("reading output IOSurface: {e}")))?;
+    if restore {
+        restore_probabilities(&mut bytes);
+    }
+    host::write_dense_bytes(out, &bytes)?;
+    Ok(())
+}
+
+fn restore_probabilities(bytes: &mut [u8]) {
+    // Only the FP16 tree lowering reserves a negative probability.
+    for lane in bytes.as_chunks_mut::<2>().0 {
+        if *lane == half::f16::NEG_ONE.to_ne_bytes() {
+            *lane = half::f16::NAN.to_ne_bytes();
+        }
+    }
+}
+
 pub mod prefill;
+
+#[cfg(test)]
+mod readback_tests;

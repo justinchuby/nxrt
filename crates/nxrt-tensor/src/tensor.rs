@@ -323,18 +323,10 @@ impl Drop for TensorBackingOwner {
             }
         }
         let _ = self.import_guard.take();
-        if let Some(mut retirement) = self.binding_retirement.take()
-            && let Err(error) = self
-                .allocator
-                .unregister_device_validation_owner(&mut retirement.registration)
+        if let Some(retirement) = self.binding_retirement.take()
+            && let Err(error) = retirement.registration.retire(&self.allocator)
         {
-            eprintln!(
-                "[nxrt-session] persistent backing final release could not unregister validation owner {}: {error}; retaining its registration and provider context because completion is unproven; recreate the provider process to clear this quarantine",
-                retirement.registration.owner().get()
-            );
-            // An unsuccessful unregister cannot authorize destruction of slot
-            // state or its provider/code context. Preserve both together.
-            std::mem::forget((retirement.registration, Arc::clone(&self.allocator)));
+            eprintln!("[nxrt-tensor] persistent backing final release failed: {error}");
         }
     }
 }
@@ -1692,20 +1684,10 @@ impl Drop for DeviceIoBinding {
                 drop(buffer);
             }
         }
-        if let Some(registration) = self.validation_registration.as_mut() {
-            let owner = registration.owner();
-            if let Err(error) = self
-                .allocator
-                .unregister_device_validation_owner(registration)
-            {
-                eprintln!(
-                    "[nxrt-session] device binding drop could not unregister validation \
-                     owner {}: {error}",
-                    owner.get()
-                );
-            } else {
-                self.validation_registration = None;
-            }
+        if let Some(registration) = self.validation_registration.take()
+            && let Err(error) = registration.retire(&self.allocator)
+        {
+            eprintln!("[nxrt-tensor] device binding final release failed: {error}");
         }
     }
 }
@@ -1742,6 +1724,12 @@ impl PendingHostTensor {
         }
     }
     #[doc(hidden)]
+    /// Fill a provisional Host allocation without replacing its owner or
+    /// publishing it before the other fields of a result are ready.
+    pub fn unique_host_bytes_mut(&mut self) -> Result<&mut [u8]> {
+        self.tensor_mut().unique_host_bytes_mut()
+    }
+
     pub(crate) fn tensor_mut(&mut self) -> &mut Tensor {
         self.0
             .as_mut()
@@ -1806,6 +1794,12 @@ impl HostTensorAllocator {
         }
         Ok(Self { allocator })
     }
+    /// The exact owner for transfers that allocate their final Host result
+    /// directly. Reuse this authority for both allocation and retirement.
+    pub fn provider(&self) -> &Arc<dyn ExecutionProvider> {
+        &self.allocator
+    }
+
     /// Wrap a completed plugin output while retaining its storage and funding.
     ///
     /// # Safety

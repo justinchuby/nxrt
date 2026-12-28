@@ -14,7 +14,81 @@ fn metal_ragged_cuts_match_sequential_attention() -> anyhow::Result<()> {
 fn exercise(ep: Option<Arc<PluginExecutionProvider>>) -> anyhow::Result<()> {
     for bound in [false, true] {
         check(ep.clone(), bound)?;
+        shared_tail(ep.clone(), bound)?;
     }
+    Ok(())
+}
+
+// Keep replacing a rejected suffix, then give two siblings the same
+// partial last page. Only one sibling can inherit that replica slot.
+fn shared_tail(ep: Option<Arc<PluginExecutionProvider>>, bound: bool) -> anyhow::Result<()> {
+    let (store, _, mut reader) = setup_reader(ep, bound, 2)?;
+    let head = store.start()?;
+    let visible = [1; 17];
+    let mut sum = 0.;
+    for n in 0..=15 {
+        let split = n == 15;
+        let values = [[(n + 1) as f32; 6], [-100.; 6]];
+        let inputs = values.each_ref().map(|v| {
+            [
+                ("q", &[0.; 8][..]),
+                ("q2", &[0.; 8][..]),
+                ("k", &[1.; 4][..]),
+                ("v", &v[..]),
+            ]
+        });
+        let masks = [n + 1, if split { n + 1 } else { n + 2 }]
+            .map(|len| [("visible", KvRowMask::padding(&visible[..len]))]);
+        let feeds: [_; 2] = std::array::from_fn(|i| KvRowInputs {
+            rows: &inputs[i],
+            masks: &masks[i],
+        });
+        let check_mean = |contexts: &[Vec<f32>], mean: f32| {
+            assert_eq!(contexts.len(), 2);
+            for ctx in contexts {
+                assert_eq!(ctx.len(), 12);
+                assert!(
+                    ctx.iter().all(|x| (x - mean).abs() < 3e-5),
+                    "step {n}, expected {mean}, got {ctx:?}"
+                );
+            }
+        };
+        let next = sum + values[0][0];
+        let mean = next / (n + 1) as f32;
+        if split {
+            let sibling = head.pin()?.fork();
+            let (steps, writes) = reader.stage(vec![
+                (reserve(&sibling), feeds[1]),
+                (reserve(&head), feeds[0]),
+            ])?;
+            assert_eq!(writes.kv_bytes, (1 + 16) * 40);
+            check_mean(steps[0].contexts(), (sum - 100.) / 16.);
+            check_mean(steps[1].contexts(), mean);
+            // Discard both candidates and reverse the proposed values.
+            // Each replica slot still holds the same 15 committed rows.
+            drop(steps);
+            let (steps, writes) = reader.stage(vec![
+                (reserve(&head), feeds[0]),
+                (reserve(&sibling), feeds[1]),
+            ])?;
+            assert_eq!(writes.kv_bytes, 2 * 40);
+            check_mean(steps[0].contexts(), mean);
+            check_mean(steps[1].contexts(), (sum - 100.) / 16.);
+            let mut steps = steps.into_iter();
+            steps.next().unwrap().publish()?;
+            drop(steps);
+            assert_eq!(sibling.pin()?.get().rows(), 15);
+        } else {
+            let (mut chunks, writes) = reader.stage_chunks([(reserve(&head), feeds)])?;
+            assert_eq!(writes.kv_bytes, 2 * 40, "step {n}");
+            let chunk = chunks.pop().unwrap();
+            check_mean(&chunk.contexts()[0], mean);
+            check_mean(&chunk.contexts()[1], (next - 100.) / (n + 2) as f32);
+            chunk.publish_prefix(NonZeroUsize::MIN)?;
+        }
+        sum = next;
+    }
+    assert_eq!(head.pin()?.get().rows(), 16);
     Ok(())
 }
 
@@ -100,7 +174,9 @@ fn check(ep: Option<Arc<PluginExecutionProvider>>, bound: bool) -> anyhow::Resul
     let expected = [serial(&b, retry[0])?, serial(&a, retry[1])?];
     let (chunks, writes) =
         reader.stage_chunks([(reserve(&b), retry[0]), (reserve(&a), retry[1])])?;
-    assert_eq!(writes.kv_bytes, (2 + 4) * 40);
+    // Only A's two accepted rows can be reused. Replace its rejected
+    // third row and refresh the cancelled sibling independently.
+    assert_eq!(writes.kv_bytes, (2 + 2) * 40);
     assert_eq!(writes.pages, 2);
     assert_eq!(chunks.len(), 2);
     drop((cpu, reader, store, prefix, committed));
@@ -215,8 +291,9 @@ fn reject_invalid_chunks_before_mutation_and_release_every_ticket() -> anyhow::R
         .host_replica(LAYOUT, &HostTensorAllocator::standalone())?
         .compile_rows(
             proof,
-            InferenceSession::builder()
-                .execution_provider(super::super::super::negotiation::fail_second_tensor_read()?),
+            InferenceSession::builder().execution_provider(
+                super::super::super::negotiation::fail_second_tensor_read("Attention")?,
+            ),
         )?;
     let head = store.start()?;
     let version = head.version()?;
