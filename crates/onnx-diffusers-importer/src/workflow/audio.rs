@@ -313,22 +313,15 @@ fn sample(
         (vec![], None, wf)
     };
     let (mut wf, draw) = noise::choice(wf, limits, &shape)?;
-    wf = step_control(wf, count)?
-        .application_input_with_default(
-            "guidance_scale",
-            "guidance_scale",
-            contract("float32", &[])?,
-            LiteralValue::Scalar(ScalarValue::Float(guidance.into())),
-        )
-        .step(invoke(
-            "sampling_grid",
-            [("steps", "steps"), ("noise", "initial_noise")],
-            [
-                ("rows", "schedule"),
-                ("evaluations", "count"),
-                ("initial", "initial"),
-            ],
-        ));
+    wf = guidance_control(step_control(wf, count)?, guidance)?.step(invoke(
+        "sampling_grid",
+        [("steps", "steps"), ("noise", "initial_noise")],
+        [
+            ("rows", "schedule"),
+            ("evaluations", "count"),
+            ("initial", "initial"),
+        ],
+    ));
     let mut carried = vec![];
     for (name, next) in [("latent", "updated"), ("previous", "current")] {
         wf = wf.state(name, state_cell(contract("float32", &shape)?, "initial"));
@@ -343,7 +336,7 @@ fn sample(
         sequence: channels,
         width: frames,
     };
-    let stages = [
+    let mut stages = vec![
         draw,
         Stage::policy("sampling_grid", schedule.grid(shape, limits)?),
         Stage::policy("coordinate", edm::coordinate(shape, limits, true)?),
@@ -351,48 +344,53 @@ fn sample(
         Stage::policy("update", edm::update(shape, limits)?),
         Stage::learned("vae", decoder.component)?,
     ];
-    let (wf, model) = register_stages(wf, transformer, prefix.into_iter().chain(stages))?;
-    let scale = if assets.is_some() {
-        "effective_guidance"
-    } else {
-        "guidance_scale"
-    };
-    let body = vec![
+    let coordinate = |component| {
         invoke(
-            "coordinate",
+            component,
             [
                 ("schedule", "schedule"),
                 ("step", "index"),
                 ("state", "latent"),
             ],
             [("timestep", "time"), ("sample", "sample"), ("row", "row")],
-        ),
-        invoke(
-            "transformer",
-            [
-                ("sample", "sample"),
-                ("timestep", "time"),
-                ("encoder_hidden_states", "encoder_hidden_states"),
-                ("global_hidden_states", "global_hidden_states"),
-            ],
-            [("noise_pred", "pair")],
-        ),
-        invoke(
-            "guidance",
-            [("prediction", "pair"), ("guidance_scale", scale)],
-            [("estimate", "prediction")],
-        ),
-        invoke(
-            "update",
-            [
-                ("state", "latent"),
-                ("previous", "previous"),
-                ("prediction", "prediction"),
-                ("row", "row"),
-            ],
-            [("next", "updated"), ("current", "current")],
-        ),
-    ];
+        )
+    };
+    let (single, row) = if assets.is_some() {
+        stages.push(Stage::policy(
+            "coordinate_positive",
+            edm::coordinate(shape, limits, false)?,
+        ));
+        (Some(coordinate("coordinate_positive")), "selected_row")
+    } else {
+        (None, "row")
+    };
+    let (wf, model) = register_stages(wf, transformer, prefix.into_iter().chain(stages))?;
+    let prediction = invoke(
+        "transformer",
+        [
+            ("sample", "sample"),
+            ("timestep", "time"),
+            ("encoder_hidden_states", "encoder_hidden_states"),
+            ("global_hidden_states", "global_hidden_states"),
+        ],
+        [("noise_pred", "prediction")],
+    );
+    let (mut body, estimate) = guided_prediction(
+        coordinate("coordinate"),
+        prediction,
+        single,
+        [("selected_row", "row", "row")],
+    );
+    body.push(invoke(
+        "update",
+        [
+            ("state", "latent"),
+            ("previous", "previous"),
+            ("prediction", estimate),
+            ("row", row),
+        ],
+        [("next", "updated"), ("current", "current")],
+    ));
     let wf = wf.step(sampling_loop(body, carried)?);
     finish_decoder(wf, model, decoder.channels, decoder.sample_rate, assets)
 }

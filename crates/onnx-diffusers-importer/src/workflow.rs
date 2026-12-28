@@ -682,7 +682,6 @@ fn assemble(
             [("sample", "sample"), ("timestep", "time")],
         )
     };
-    let mut body = vec![prepare("prepare")];
     // Only the request front end and latent initialization depend on the mode.
     // Build the learned stages and sampling loop once, even for edit packages.
     let mut text_request = None;
@@ -774,48 +773,17 @@ fn assemble(
                 ),
         ),
     );
-    body.push(prediction.clone());
-    let estimate = if guided {
+    let (mut body, estimate) = if guided {
         stages.push(Stage::policy("guidance", shape.guidance(limits, f)?));
-        body.push(invoke(
-            "guidance",
-            [
-                ("prediction", "prediction"),
-                ("guidance_scale", "guidance_scale"),
-            ],
-            [("estimate", "guided")],
-        ));
-        if dynamic_rows {
+        let single = if dynamic_rows {
             stages.push(Stage::policy("prepare_positive", prepare_graph(false)?));
-            body = vec![WorkflowStep::Branch {
-                predicate: "cfg_enabled".into(),
-                cases: BTreeMap::from([
-                    ("true".into(), WorkflowStep::Sequence { steps: body }),
-                    (
-                        "false".into(),
-                        WorkflowStep::Sequence {
-                            steps: vec![prepare("prepare_positive"), prediction],
-                        },
-                    ),
-                ]),
-                default: None,
-                outputs: BTreeMap::from([(
-                    "selected_estimate".into(),
-                    nxrt_metadata::WorkflowBranchOutput {
-                        cases: BTreeMap::from([
-                            ("true".into(), "guided".into()),
-                            ("false".into(), "prediction".into()),
-                        ]),
-                        default: None,
-                    },
-                )]),
-            }];
-            "selected_estimate"
+            Some(prepare("prepare_positive"))
         } else {
-            "guided"
-        }
+            None
+        };
+        guided_prediction(prepare("prepare"), prediction, single, [])
     } else {
-        "prediction"
+        (vec![prepare("prepare"), prediction], "prediction")
     };
     let (base, estimate) = if history {
         stages.push(Stage::policy("history", shape.linear_multistep(limits)?));
@@ -1231,13 +1199,7 @@ fn conditioning(
         );
     }
     if let Some(scale) = o.guidance_scale {
-        workflow = workflow.application_control(
-            "guidance_scale",
-            "guidance_scale",
-            contract("float32", &[])?,
-            nxrt_metadata::RuntimeInputRole::GuidanceScale,
-            LiteralValue::Scalar(ScalarValue::Float(scale.into())),
-        );
+        workflow = guidance_control(workflow, scale)?;
     }
     let (ids, mask, ids2, geometry) = if let Some(layout) = layout {
         let mut feeds = vec![("ids", "input_ids"), ("batch", "actual_batch")];
@@ -1536,6 +1498,78 @@ fn scheduled(
         }
     }
     Ok(step_control(wf, default_steps)?.step(invoke(component, inputs, outputs)))
+}
+
+// Keep intermediates local to each arm. Only the declared results cross
+// the branch, including schedule rows needed by multistep solvers.
+fn choose(
+    predicate: &str,
+    yes: Vec<WorkflowStep>,
+    no: Vec<WorkflowStep>,
+    results: impl IntoIterator<Item = (&'static str, &'static str, &'static str)>,
+) -> WorkflowStep {
+    WorkflowStep::Branch {
+        predicate: predicate.into(),
+        cases: BTreeMap::from([
+            ("true".into(), WorkflowStep::Sequence { steps: yes }),
+            ("false".into(), WorkflowStep::Sequence { steps: no }),
+        ]),
+        default: None,
+        outputs: results
+            .into_iter()
+            .map(|(out, a, b)| {
+                (
+                    out.into(),
+                    nxrt_metadata::WorkflowBranchOutput {
+                        cases: BTreeMap::from([
+                            ("true".into(), a.into()),
+                            ("false".into(), b.into()),
+                        ]),
+                        default: None,
+                    },
+                )
+            })
+            .collect(),
+    }
+}
+
+fn guidance_control(wf: WorkflowBuilder, scale: f32) -> Result<WorkflowBuilder> {
+    Ok(wf.application_control(
+        "guidance_scale",
+        "guidance_scale",
+        contract("float32", &[])?,
+        nxrt_metadata::RuntimeInputRole::GuidanceScale,
+        LiteralValue::Scalar(ScalarValue::Float(scale.into())),
+    ))
+}
+
+fn guided_prediction(
+    prepare: WorkflowStep,
+    prediction: WorkflowStep,
+    positive: Option<WorkflowStep>,
+    exports: impl IntoIterator<Item = (&'static str, &'static str, &'static str)>,
+) -> (Vec<WorkflowStep>, &'static str) {
+    let combine = invoke(
+        "guidance",
+        [
+            ("prediction", "prediction"),
+            ("guidance_scale", "guidance_scale"),
+        ],
+        [("estimate", "guided")],
+    );
+    let Some(single) = positive else {
+        return (vec![prepare, prediction, combine], "guided");
+    };
+    let results = std::iter::once(("selected_estimate", "guided", "prediction")).chain(exports);
+    (
+        vec![choose(
+            "cfg_enabled",
+            vec![prepare, prediction.clone(), combine],
+            vec![single, prediction],
+            results,
+        )],
+        "selected_estimate",
+    )
 }
 
 fn step_control(wf: WorkflowBuilder, default_steps: usize) -> Result<WorkflowBuilder> {
