@@ -85,11 +85,12 @@ impl PublicationGuard<ResidentState> for ResidentPublication {
         if Rc::ptr_eq(&base.layout, &candidate.layout) {
             // A fenced result can coexist with another reader of this plan.
             candidate.layout.stream.ensure_not_quarantined()?;
+            candidate.check_standby(PluginDeviceStream::ensure_idle)?;
         } else {
             if !Arc::ptr_eq(&base.layout.spec.0, &candidate.layout.spec.0) {
                 return Err(rejected("foreign resident state. Bind both plans with the same TensorStateSpec and weight group".into()));
             }
-            candidate.layout.stream.ensure_idle()?;
+            candidate.ensure_installable()?;
         }
         Ok(())
     }
@@ -106,6 +107,24 @@ impl ProfileSource for ResidentState {
 }
 
 impl ResidentState {
+    // Recheck the backing that will actually be retained. The source may
+    // already be lost and a previously valid replica may have lost a fence.
+    fn check_standby(
+        &self,
+        check: fn(&PluginDeviceStream) -> nxrt_ep_api::Result<()>,
+    ) -> Result<()> {
+        if let Some(Recovery::Device(copy)) = &self.recovery {
+            check(&copy.layout.stream)
+                .map_err(|source| crate::SessionError::ResidentStandby { source })?;
+        }
+        Ok(())
+    }
+
+    fn ensure_installable(&self) -> Result<()> {
+        self.layout.stream.ensure_idle()?;
+        self.check_standby(PluginDeviceStream::ensure_idle)
+    }
+
     pub fn get(&self, slot: &str) -> Option<&PluginDeviceTensor> {
         self.layout.spec.index(slot).ok().map(|i| &self.values[i])
     }

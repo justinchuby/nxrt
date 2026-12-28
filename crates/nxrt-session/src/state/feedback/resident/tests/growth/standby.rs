@@ -592,6 +592,177 @@ fn shared(
         .unwrap()
 }
 
+fn lose_fence(backup: &Fixture, spec: &TensorStateSpec) {
+    let other = start(&backup.plan, spec);
+    let error = backup
+        .plan
+        .warmup(reserve(&other), &[], &mut backup.outputs(), 65536)
+        .err()
+        .unwrap();
+    assert!(
+        error.to_string().contains("fixture replay fence failed"),
+        "{error}"
+    );
+    assert!(backup.plan.stream().is_quarantined().unwrap());
+}
+
+#[test]
+fn inherited_standby_loss_blocks_relocation_until_explicit_replacement() {
+    let (group, spec) = profiles();
+    let (_a, a) = fixture("keep-a", "growth-source", &group, &spec, 2);
+    let (_b, b) = fixture("keep-b", "growth-fence-failure", &group, &spec, 2);
+    let (_c, c) = fixture("keep-c", "growth-target", &group, &spec, 2);
+    let head = start(&a.plan, &spec);
+    let (step, _) = ready(&a, reserve(&head))
+        .publish_with_standby(&b.plan, COPY, |_| Ok(StateDecision::Publish))
+        .unwrap()
+        .unwrap();
+    let old = step.state;
+    let staged = c
+        .plan
+        .plan_handoff(&old)
+        .unwrap()
+        .stage(&head, COPY)
+        .unwrap();
+    let peer = shared(&a.plan, &head, &old);
+    lose_fence(&b, &spec);
+    let bytes = (a.bytes(), b.bytes(), c.bytes());
+    let error = staged.install(&head).unwrap_err();
+    assert!(error.to_string().contains("standby"), "{error}");
+    assert!(matches!(
+        peer.into_pin(),
+        Err(SessionError::ResidentStandby { .. })
+    ));
+    head.check_replica_source(&old).unwrap();
+    assert_eq!(c.live_allocations(), 0);
+    assert_eq!((a.bytes(), b.bytes(), c.bytes()), bytes);
+
+    let saved = old
+        .host_checkpoint(&HostTensorAllocator::standalone(), 20)
+        .unwrap();
+    shared(&a.plan, &head, &old)
+        .install_with_standby(&head, Some(ResidentStandby::Host(&saved)))
+        .unwrap();
+    let current = head.pin().unwrap();
+    assert_eq!(current.version(), old.version());
+    assert!(current.device_standby().is_none());
+    assert!(current.host_standby().is_some());
+    let next = ready(&a, reserve(&head)).publish().unwrap().state;
+    check_values(&next, &[7., 97., 5., 98.], 8.);
+}
+
+#[test]
+fn inherited_standby_loss_blocks_promotion_and_restore() {
+    let (group, spec) = profiles();
+    let (_a, a) = fixture("parent-a", "growth-source", &group, &spec, 2);
+    let (_b, b) = fixture("child-b", "growth-fence-failure", &group, &spec, 2);
+    let parent = start(&a.plan, &spec);
+    let base = parent.pin().unwrap();
+    let (branch, point) = base.fork_for_promotion();
+    let (step, _) = ready(&a, reserve(&branch))
+        .publish_with_standby(&b.plan, COPY, |_| Ok(StateDecision::Publish))
+        .unwrap()
+        .unwrap();
+    let selected = step.state;
+    let later = ready(&a, reserve(&branch)).publish().unwrap().state;
+    lose_fence(&b, &spec);
+    let ticket = reserve(&parent);
+    let receipt = ticket.receipt();
+    assert!(matches!(
+        ticket.promote(&point, &selected),
+        Err(SessionError::ResidentStandby { .. })
+    ));
+    assert_eq!(receipt.outcome(), Some(&WriteOutcome::Aborted));
+    assert!(matches!(
+        reserve(&branch).restore(&selected),
+        Err(SessionError::ResidentStandby { .. })
+    ));
+    parent.check_replica_source(&base).unwrap();
+    branch.check_replica_source(&later).unwrap();
+
+    // Strip only the lost backup from the historical selection. The
+    // existing branch stays live, and the parent receives no stale promise.
+    let bytes = (a.bytes(), b.bytes());
+    let primary = a
+        .plan
+        .plan_handoff(&selected)
+        .unwrap()
+        .without_standby()
+        .replicate(Default::default())
+        .unwrap();
+    let winner = reserve(&parent).promote(&point, &primary).unwrap();
+    reserve(&branch).restore(&primary).unwrap();
+    assert_eq!(winner.version().epoch(), 1);
+    assert_eq!(branch.version().unwrap().epoch(), 3);
+    assert!(selected.device_standby().is_some());
+    assert!(winner.device_standby().is_none());
+    assert_eq!((a.bytes(), b.bytes()), bytes);
+    check_values(&winner, &[3., 93., 1., 94.], 4.);
+    check_values(&branch.pin().unwrap(), &[3., 93., 1., 94.], 4.);
+}
+
+#[test]
+fn inherited_standby_loss_preserves_the_host_writer() {
+    let (group, spec) = profiles();
+    let (_a, a) = fixture("host-a", "growth-source", &group, &spec, 2);
+    let (_b, b) = fixture("host-b", "growth-fence-failure", &group, &spec, 2);
+    let mut cpu = host_profile(&group, &spec, 2);
+    let head = start(&a.plan, &spec);
+    let (step, _) = ready(&a, reserve(&head))
+        .publish_with_standby(&b.plan, COPY, |_| Ok(StateDecision::Publish))
+        .unwrap()
+        .unwrap();
+    let saved = step
+        .state
+        .host_checkpoint(&HostTensorAllocator::standalone(), 20)
+        .unwrap();
+    let host = cpu.take_over_checkpoint(&head, &saved).unwrap();
+    lose_fence(&b, &spec);
+    assert!(matches!(
+        a.plan.take_over_replica(&host, &step.state),
+        Err(SessionError::ResidentStandby { .. })
+    ));
+    let next = cpu
+        .run(host.reserve(saved.version()).unwrap(), &[])
+        .unwrap();
+    assert_eq!(next.state.get().get("v").unwrap().to_vec_f32(), [8.]);
+}
+
+#[test]
+fn busy_standby_allows_read_pins_but_defers_installation() {
+    let (group, spec) = profiles();
+    let (_a, a) = fixture("busy-a", "growth-source", &group, &spec, 2);
+    let (_b, b) = fixture("busy-b", "growth-target", &group, &spec, 2);
+    let head = start(&a.plan, &spec);
+    let (step, _) = ready(&a, reserve(&head))
+        .publish_with_standby(&b.plan, COPY, |_| Ok(StateDecision::Publish))
+        .unwrap()
+        .unwrap();
+    let old = step.state;
+    let other = start(&b.plan, &spec);
+    let pending = b
+        .plan
+        .enqueue(reserve(&other), &[], &mut b.outputs(), &mut vec![])
+        .unwrap();
+    assert!(!b.plan.stream().is_quarantined().unwrap());
+    let shared_primary = || shared(&a.plan, &head, &old);
+    let read = shared_primary().into_pin().unwrap();
+    assert!(read.device_standby().is_some());
+    assert!(matches!(
+        shared_primary().install(&head),
+        Err(SessionError::ResidentStandby { .. })
+    ));
+    head.check_replica_source(&old).unwrap();
+
+    pending.finish().unwrap().publish().unwrap();
+    let bytes = (a.bytes(), b.bytes());
+    shared_primary().install(&head).unwrap();
+    let current = head.pin().unwrap();
+    assert_eq!(current.version(), old.version());
+    assert_eq!((a.bytes(), b.bytes()), bytes);
+    check_values(&current.device_standby().unwrap(), &[3., 93., 1., 94.], 4.);
+}
+
 #[test]
 fn rotate_standbys_without_transfers_or_retaining_a_chain() {
     use crate::plugin_interop::PluginDeviceIo;

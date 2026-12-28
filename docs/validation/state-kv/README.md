@@ -607,6 +607,15 @@ after the final fork drops. Removing the checkpoint then frees it after
 the final pin drops. Foreign, stale, same-runtime and quarantined backup
 choices must leave the previous pair intact.
 
+Lose the backup fence on an independent dispatch after staging a move to
+a third runtime. Refuse installation and read pin creation, release the
+staged buffers and replace the failed backup with a Host checkpoint.
+Repeat for promotion, restore and Host writer takeover. Check that the
+Host writer can still advance, and that explicitly removing a failed
+backup from a historical pin permits promotion and restore without I/O.
+A busy but healthy backup allows read pins. Retry installation after the
+other dispatch finishes and verify the original values.
+
 #### Shrink a strided prefix without truncating live rows
 
 The [two-way tests](../../../crates/nxrt-session/src/state/feedback/resident/tests/growth/moves.rs)

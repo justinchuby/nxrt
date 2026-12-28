@@ -372,7 +372,7 @@ impl ReadyResidentStep<TensorState, ()> {
     /// Publish the first Device result and retire the Host writer together.
     pub fn publish_to_device(self) -> Result<(ResidentHandle, PublishedResidentStep)> {
         self.ticket.ensure_active()?;
-        self.state.layout.stream.ensure_idle()?;
+        self.state.ensure_installable()?;
         let (head, state) = self.ticket.move_into(self.state)?;
         Ok((
             head,
