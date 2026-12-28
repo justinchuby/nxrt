@@ -752,6 +752,70 @@ fn native_promotion_checks_live_versions_before_capture_and_shares_a_dormant_cut
 }
 
 #[test]
+fn native_restore_reuses_both_pinned_owners_only_after_commit() -> anyhow::Result<()> {
+    use super::super::super::native_session_snapshot::{NativeCheckpointBoundary, reserve};
+    fn same_snapshot(
+        a: &crate::NativeSessionCheckpoint,
+        b: &crate::NativeSessionCheckpoint,
+    ) -> bool {
+        let (NativeCheckpointBoundary::Host(a), NativeCheckpointBoundary::Host(b)) =
+            (&a.boundary, &b.boundary)
+        else {
+            panic!("expected Host checkpoints")
+        };
+        std::ptr::eq(a.snapshot(), b.snapshot())
+    }
+    for fixture in [
+        "tiny-native-scalar-gqa",
+        "tiny-native-random-state",
+        "tiny-mtp-full",
+    ] {
+        let mut host = engine(fixture)?;
+        let a = host.create_session()?;
+        let b = host.create_session()?;
+        host.generate_in_session(a, request([0], 2))?;
+        let saved = host.checkpoint_native_session(a)?;
+        extend(&mut host, a, 2)?;
+        host.generate_in_session(b, request([1], 2))?;
+        let live = host.checkpoint_native_session(b)?;
+        host.restore_native_session_checkpoint(&saved)?;
+        let pressure = reserve(
+            host.governor.memory(),
+            host.governor.snapshot().host_ram.headroom,
+        )?;
+        let parked = host.checkpoint_native_session(b)?;
+        assert_eq!(parked.version(), live.version());
+        assert!(
+            same_snapshot(&parked, &live),
+            "{fixture} duplicated the outgoing owner's pin"
+        );
+        let restored = host.checkpoint_native_session(a)?;
+        assert_ne!(restored.version(), saved.version());
+        assert!(
+            same_snapshot(&restored, &saved),
+            "{fixture} duplicated the installed pin"
+        );
+        drop(pressure);
+        let mut reference = engine(fixture)?;
+        let original = reference.create_session()?;
+        reference.generate_in_session(original, request([0], 2))?;
+        assert_eq!(
+            extend(&mut host, a, 2)?.token_ids,
+            extend(&mut reference, original, 2)?.token_ids,
+            "{fixture}"
+        );
+        let second = reference.create_session()?;
+        reference.generate_in_session(second, request([1], 2))?;
+        assert_eq!(
+            extend(&mut host, b, 2)?.token_ids,
+            extend(&mut reference, second, 2)?.token_ids,
+            "{fixture}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn native_promotion_rolls_back_live_install_and_can_retry() -> anyhow::Result<()> {
     let mut host = engine("tiny-native-scalar-gqa")?;
     let parent = host.create_session()?;
@@ -781,5 +845,13 @@ fn native_promotion_rolls_back_live_install_and_can_retry() -> anyhow::Result<()
     assert_eq!(before.host_contents(), restored.host_contents());
     let promoted = host.promote_native_session_checkpoint(base, &selected)?;
     assert_ne!(promoted, base);
+    let _pressure = super::super::super::native_session_snapshot::reserve(
+        host.governor.memory(),
+        host.governor.snapshot().host_ram.headroom,
+    )?;
+    let published = host.checkpoint_native_session(parent)?;
+    assert_eq!(published.version(), promoted);
+    assert!(published.fork_point.is_none());
+    assert!(selected.fork_point.is_some());
     Ok(())
 }

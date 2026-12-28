@@ -630,6 +630,13 @@ commit version, decoder identity, cursor, conditioning and proposer. A
 commit with identical tokens still changes the version. Fork permissions
 and ancestry checks apply independently to each request.
 
+When restoring A while B is active, keep a private undo for B until the
+decoder and proposer both succeed. If B already has a matching pin, park
+B on it and release the undo. Otherwise retain the undo as B's snapshot.
+A successful Host restore or promotion into an active parent lets the new
+version reuse the installed bytes. The version and branch ancestry still
+belong to the destination. A failed install publishes no new reference.
+
 The last reader releases the grant even if the decoder remains active.
 An owned `capture_native_session` still takes an independent copy. File
 metadata, target initialization and rollback can require separate grants.

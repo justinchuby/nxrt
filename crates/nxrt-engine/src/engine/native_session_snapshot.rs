@@ -347,6 +347,10 @@ impl Engine {
         logical.commit_version = next_revision;
         logical.last_access = stamp;
         self.native_active_session = Some(target);
+        if let NativeCheckpointBoundary::Host(boundary) = &checkpoint.boundary {
+            let version = NativeSessionVersion::capture(self.session_fork_origin, target, logical);
+            self.native_active_cut.remember(version, boundary);
+        }
         Ok(())
     }
 
@@ -446,11 +450,12 @@ impl Engine {
         parent.last_access = stamp;
         parent.commit_version = next;
         // Preserve the parent's own edge for a subsequent nested promotion.
-        Ok(NativeSessionVersion::capture(
-            self.session_fork_origin,
-            target,
-            parent,
-        ))
+        let version = NativeSessionVersion::capture(self.session_fork_origin, target, parent);
+        if self.native_active_session == Some(target) {
+            // Share only the bytes. The parent has its own version and ancestry.
+            self.native_active_cut.remember(version, boundary);
+        }
+        Ok(version)
     }
 
     /// Copy the committed executable state of the currently materialized
@@ -587,14 +592,18 @@ impl Engine {
         // Captures are opaque and engine-bound, so geometry and ports cannot
         // be supplied by a caller. Capacity only grows within this decoder.
         // Keep a full undo even when another conversation currently owns it.
-        let retain_previous_owner = previous_owner.is_some_and(|id| id != target);
-        if retain_previous_owner {
-            anyhow::ensure!(
-                previous_owner.is_some_and(|id| self.native_sessions.contains_key(&id)),
+        let outgoing = previous_owner.filter(|&id| id != target);
+        let pinned = if let Some(id) = outgoing {
+            let logical = self.native_sessions.get(&id).context(
                 "cannot retain the previous Native owner: its logical state is missing; reset or reload before restoring another conversation"
-            );
-        }
-        let undo = if !retain_previous_owner
+            )?;
+            let version = NativeSessionVersion::capture(self.session_fork_origin, id, logical);
+            self.native_active_cut
+                .get(version, native, self.native_proposer.as_ref())?
+        } else {
+            None
+        };
+        let undo = if outgoing.is_none()
             && native.current_len() == 0
             && !native.has_semantic_node_state()?
         {
@@ -663,22 +672,23 @@ impl Engine {
             }
             return Err(error.context(format!("restore native session {target}; previous state was restored; retry with a fresh capture")));
         }
-        // The already-admitted undo is the dormant owner's exact boundary on
-        // success. Retain it rather than replaying its stochastic history later.
-        if retain_previous_owner
-            && let Some(previous) = previous_owner
+        // Rollback consumes private state. After success, park the outgoing
+        // owner on its existing pin or keep the undo if there was no pin.
+        if let Some(previous) = outgoing
             && let Some((snapshot, lease)) = undo
         {
             let previous = self
                 .native_sessions
                 .get_mut(&previous)
                 .expect("exclusive restore admission retains the previous logical owner");
-            previous.retained_execution = Some(super::model::NativeRetainedExecution::new(
-                snapshot,
-                proposer_undo,
-                Some(lease),
-                native.physical_output_origin().clone(),
-            ));
+            previous.retained_execution = Some(pinned.unwrap_or_else(|| {
+                super::model::NativeRetainedExecution::new(
+                    snapshot,
+                    proposer_undo,
+                    Some(lease),
+                    native.physical_output_origin().clone(),
+                )
+            }));
         }
         Ok(())
     }
