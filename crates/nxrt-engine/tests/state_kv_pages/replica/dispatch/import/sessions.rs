@@ -1,12 +1,13 @@
 //! Alternate two independently compiled batch widths on a single committed history.
 use super::*;
 use nxrt_engine::{ProcessorAllocationRole, ProcessorAllocationScope};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 enum Readers {
     Private,
     Shared,
     ReplaceDecoder,
+    CancelWide,
 }
 
 #[test]
@@ -38,6 +39,59 @@ fn replacement_decoder_inherits_the_live_table() -> anyhow::Result<()> {
 #[ignore = "requires exclusive Drift Metal placement with shared FP32 and INT32 storage"]
 fn metal_replacement_decoder_inherits_the_live_table() -> anyhow::Result<()> {
     alternate(Some(metal()?), EDGE, Readers::ReplaceDecoder)
+}
+
+#[test]
+fn narrow_retry_displaces_cancelled_wide_rows() -> anyhow::Result<()> {
+    alternate(None, 4 * PAGE, Readers::CancelWide)
+}
+
+#[test]
+#[ignore = "requires exclusive Drift Metal placement with shared FP32 and INT32 storage"]
+fn metal_narrow_retry_displaces_cancelled_wide_rows() -> anyhow::Result<()> {
+    alternate(Some(metal()?), EDGE, Readers::CancelWide)
+}
+
+// Only the separate allocation diagnostic samples inside a call. A sampled
+// maximum is a lower bound. It is neither a residency nor a latency measure.
+fn stage<T>(metal: bool, run: impl FnOnce() -> T) -> (T, Duration) {
+    let timed = || {
+        let start = Instant::now();
+        (run(), start.elapsed())
+    };
+    #[cfg(target_os = "macos")]
+    if metal && std::env::var_os("NXRT_TEST_SAMPLE_METAL_BYTES").is_some() {
+        use std::sync::mpsc::{self, RecvTimeoutError};
+        return std::thread::scope(|scope| {
+            let (ready, start) = mpsc::sync_channel(0);
+            let (stop, done) = mpsc::channel::<()>();
+            let samples = scope.spawn(move || {
+                let before = metal_bytes();
+                let mut peak = before;
+                let mut count = 0;
+                ready.send(()).unwrap();
+                while let Err(RecvTimeoutError::Timeout) =
+                    done.recv_timeout(Duration::from_micros(100))
+                {
+                    peak = peak.max(metal_bytes());
+                    count += 1;
+                }
+                (before, peak, count)
+            });
+            start.recv().unwrap();
+            let result = timed();
+            drop(stop);
+            let (before, peak, count) = samples.join().unwrap();
+            let after = metal_bytes();
+            eprintln!(
+                "metal-sample before={before} max={} after={after} polls={count}",
+                peak.max(after)
+            );
+            result
+        });
+    }
+    let _ = metal;
+    timed()
 }
 
 fn alternate(
@@ -143,9 +197,10 @@ fn alternate(
             .iter()
             .map(|row| KvRowInputs::unmasked(row))
             .collect();
-        let start = Instant::now();
-        let (mut steps, writes) = reader.stage_chunks([(reserve(&head), feeds)])?;
-        let elapsed = start.elapsed();
+        let (result, elapsed) = stage(ep.is_some(), || {
+            reader.stage_chunks([(reserve(&head), feeds)])
+        });
+        let (mut steps, writes) = result?;
         assert_eq!(writes.kv_bytes, copied * ROW_BYTES);
         if replace && length > edge && count == 1 {
             // The first decoder already installed the same page map.
@@ -182,7 +237,57 @@ fn alternate(
         Ok(())
     };
     run(&mut wide, LANES, edge)?;
+    // Stage a distinct, deliberately wrong tail after the page boundary.
+    // Cancellation releases the writer but the late result still pins its
+    // own page. The narrow decoder must replace the replica's stale tail.
+    let late = if matches!(readers, Readers::CancelWide) {
+        let before = head.version()?;
+        let ticket = head.reserve(&before)?;
+        let stop = ticket.cancellation();
+        let poison = [-(edge as f32); WIDTH];
+        let inputs = [
+            ("q", &[0.; 2 * WIDTH][..]),
+            ("k", &[0.; WIDTH]),
+            ("v", &poison),
+        ];
+        let feeds = [KvRowInputs::unmasked(&inputs); LANES];
+        let (result, elapsed) = stage(ep.is_some(), || wide.stage_chunks([(ticket, feeds)]));
+        let (mut steps, writes) = result?;
+        if ep.is_some() {
+            eprintln!(
+                "cancelled rows={edge} ns={} kv={} indices={}",
+                elapsed.as_nanos(),
+                writes.kv_bytes,
+                writes.index_bytes
+            );
+        }
+        assert_eq!(writes.kv_bytes, LANES * ROW_BYTES);
+        let chunk = steps.pop().unwrap();
+        assert_eq!(chunk.contexts().len(), LANES);
+        // The first LANES values sum to edge * (1 + ... + LANES).
+        for (i, output) in chunk.contexts().iter().enumerate() {
+            let sum = rows + edge * (LANES * (LANES + 1) / 2 - (i + 1));
+            let mean = sum as f32 / (edge + i + 1) as f32;
+            assert_eq!(output[0].len(), 2 * WIDTH);
+            assert!(output[0].iter().all(|v| (*v - mean).abs() < 0.001));
+        }
+        assert_eq!(stop.cancel(), nxrt_session::state::WriteOutcome::Aborted);
+        assert_eq!(head.version()?, before);
+        Some(chunk)
+    } else {
+        None
+    };
     run(&mut single, 1, if shared { 1 } else { edge + 1 })?;
+    if let Some(late) = late {
+        let winner = head.version()?;
+        let error = late
+            .publish_prefix(LANES.try_into()?)
+            .err()
+            .expect("cancelled wide result");
+        assert_eq!(error.downcast_ref(), Some(&StateConflict::Cancelled));
+        assert_eq!(head.version()?, winner);
+        assert_eq!(head.pin()?.get().rows(), edge + 1);
+    }
     if let Some(next) = replacement {
         single = next;
     }
@@ -192,6 +297,8 @@ fn alternate(
     drop(single);
     if ep.is_some() {
         scope.reserve_external(budget as u64, role)?;
+        #[cfg(target_os = "macos")]
+        eprintln!("released grant={budget} metal={}", metal_bytes());
     }
     drop(head);
     assert_eq!(store.live_page_counts()?, (0, 0));

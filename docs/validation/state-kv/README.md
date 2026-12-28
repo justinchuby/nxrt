@@ -1199,8 +1199,9 @@ completed invocation from the caller's decision to publish it.
 The suite also checks 19 rows across a 16-row page boundary, misaligned
 recovery cuts, cancelled prefetch, import cleanup, migration racing a
 writer, growth with a standby and
-[serial and overlapping scratch](scratch.md). Physical device peaks, real
-driver faults and independent runtimes need separate runs.
+[serial and overlapping scratch](scratch.md). [Metal allocation sampling](fork.md#cancel-after-a-complete-wide-call)
+covers a late publish after cross-session retry. Physical residency and
+real driver failures need separate evidence.
 
 ### Workload evidence
 
@@ -1214,7 +1215,7 @@ driver faults and independent runtimes need separate runs.
 |Sensors|[Borrowed frames](../../../crates/nxrt-session/src/state/feedback/tests/sensors.rs) can be reused before publication. Late and cancelled updates leave independent streams intact.|Synchronous Host loans only.|
 |Recommendation|[Indexed reads](../../../crates/nxrt-session/src/state/publication/tests/indexed.rs) combine shared weights with pinned row corrections under a buffer budget.|The mutable corrections are independent of immutable expert caching.|
 |Mixture of experts|[Cached programs](../../../crates/nxrt-executor/src/selected/expert_dispatch_tests/cache_selection.rs) protect selected experts through eviction, split CPU misses and retry failed cold builds. [Mapped reload](#mapped-expert-weights) preserves placement with external shape constants.|The portable adapter tests the rewrite. The MLX run also checks actual target calls. Neither counts OS page faults.|
-|Transformer|[Projected decode](../../../crates/nxrt-engine/tests/state_kv_pages/invoke/projected/traffic.rs) checks traffic at 32K. [Forks](../../../crates/nxrt-engine/tests/state_kv_pages/batch/agents.rs) exercise tail copies, rewind and eviction. [Eight Metal branches](fork.md#direct-indexed-pool-inputs) compare fixed and shared pool storage. [Alternating sessions](fork.md#alternating-sessions) measure reuse across batch widths.|Device allocation snapshots exclude within-step peaks.|
+|Transformer|[Projected decode](../../../crates/nxrt-engine/tests/state_kv_pages/invoke/projected/traffic.rs) checks traffic at 32K. [Forks](../../../crates/nxrt-engine/tests/state_kv_pages/batch/agents.rs) exercise tail copies, rewind and eviction. [Eight Metal branches](fork.md#direct-indexed-pool-inputs) compare fixed and shared pool storage. [Alternating sessions](fork.md#alternating-sessions) measure reuse across batch widths.|Metal sampling can miss brief allocations.|
 |Multi-model pipelines|[Mixed workflows](../../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/attempt.rs) hand off committed values under budget. [Device tests](../../../crates/nxrt-session/src/state/feedback/resident/tests/handoff.rs) cover sharing, explicit copies and recovery after lost replay.|The default Device tests simulate transfers and completion.|
 |Fixed pipeline inputs|[Two recurrent plans](../../../crates/nxrt-session/src/state/feedback/resident/tests/input/fixed.rs) exchange eight frames at stable addresses. Excluding diagnostic reads, each frame takes one local Device copy or two Host transfers. A declined copy preserves the old feed. Uncertain completion blocks replay.|The C fixture counts plugin calls and allocations. [The CUDA case](../../architecture/STATE_OPERATORS.md#feed-a-running-cycle-from-another-device-plan) needs hardware.|
 
