@@ -806,7 +806,7 @@ impl Executor {
                 ) {
                     Ok(_) => {
                         cap.device_graph = None;
-                        cap.device_graph_executable = None;
+                        cap.installed = None;
                     }
                     Err(error) => {
                         graphs_reset = false;
@@ -815,8 +815,6 @@ impl Executor {
                     }
                 }
             }
-            cap.device_graph_signature = None;
-            cap.provider_artifact_requirement = None;
         }
         if graphs_reset
             && let Err(error) = cleanup_provider_call(

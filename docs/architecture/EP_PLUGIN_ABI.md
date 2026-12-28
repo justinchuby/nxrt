@@ -90,6 +90,13 @@ and release the handle. Size negotiation never writes a partial tail.
 If the tail is absent or incomplete, use the valid token prefix. If token
 negotiation also fails, execution remains available without graph capture.
 
+After recording, Native installs one replay target with the binding signature
+and provider artifact requirement. Both whole and segmented runs use that
+target. A token-only provider gets the whole-graph callback only when there
+are no eager seams. Even one captured segment next to a seam needs indexed
+replay. A failed liveness query propagates its error. Confirmed eviction
+retires the installation before any launch.
+
 The handle belongs to the factory and exact capture generation that sealed
 it. Resetting that token revokes all its handles; a revoked handle reports
 zero segments and cannot replay a later capture in the same slot. Releasing

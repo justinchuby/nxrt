@@ -3728,6 +3728,9 @@ fn segmented_replay_restores_captured_segment_views_for_eager_seam() {
         installation: Mutex<(u64, Option<DeviceGraphToken>)>,
         segments: Mutex<Vec<Vec<RecordedOp>>>,
         sealed: Mutex<Option<Arc<SealedGraph>>>,
+        token_only: Mutex<bool>,
+        fail_lookup: Mutex<bool>,
+        fail_reset: Mutex<bool>,
         report_extra_segment: Mutex<bool>,
         replay_calls: Mutex<usize>,
         fail_install: Mutex<bool>,
@@ -3742,6 +3745,9 @@ fn segmented_replay_restores_captured_segment_views_for_eager_seam() {
                 installation: Mutex::new((1, None)),
                 segments: Mutex::new(Vec::new()),
                 sealed: Mutex::new(None),
+                token_only: Mutex::new(false),
+                fail_lookup: Mutex::new(false),
+                fail_reset: Mutex::new(false),
                 report_extra_segment: Mutex::new(false),
                 replay_calls: Mutex::new(0),
                 fail_install: Mutex::new(false),
@@ -3966,12 +3972,8 @@ fn segmented_replay_restores_captured_segment_views_for_eager_seam() {
             }
             Ok(())
         }
-        fn replay_owned_device_graph(&self, token: DeviceGraphToken) -> EpResult<()> {
-            let count = self.0.segments.lock().unwrap().len();
-            for i in 0..count {
-                self.replay_owned_device_graph_segment(token, i)?;
-            }
-            Ok(())
+        fn replay_owned_device_graph(&self, _: DeviceGraphToken) -> EpResult<()> {
+            panic!("a single captured segment followed by a seam needs indexed replay")
         }
         fn replay_owned_device_graph_segment(
             &self,
@@ -3991,6 +3993,9 @@ fn segmented_replay_restores_captured_segment_views_for_eager_seam() {
             token: DeviceGraphToken,
         ) -> EpResult<Option<Arc<dyn nxrt_ep_api::DeviceGraphExecutable>>> {
             assert_eq!(self.0.installation.lock().unwrap().1, Some(token));
+            if *self.0.token_only.lock().unwrap() {
+                return Ok(None);
+            }
             let segments = std::mem::take(&mut *self.0.segments.lock().unwrap());
             let executable = Arc::new(SealedGraph {
                 segments: Mutex::new(Some(segments)),
@@ -4005,6 +4010,9 @@ fn segmented_replay_restores_captured_segment_views_for_eager_seam() {
                 self.0.sealed.lock().unwrap().is_none(),
                 "sealed replay must not look up its token"
             );
+            if std::mem::take(&mut *self.0.fail_lookup.lock().unwrap()) {
+                return Err(EpError::KernelFailed("injected graph lookup failure".into()));
+            }
             Ok(self.0.installation.lock().unwrap().1 == Some(token)
                 && !self.0.segments.lock().unwrap().is_empty())
         }
@@ -4012,6 +4020,9 @@ fn segmented_replay_restores_captured_segment_views_for_eager_seam() {
             let mut installation = self.0.installation.lock().unwrap();
             if installation.1 != Some(token) {
                 return Ok(false);
+            }
+            if std::mem::take(&mut *self.0.fail_reset.lock().unwrap()) {
+                return Err(EpError::KernelFailed("injected graph reset failure".into()));
             }
             assert!(!*self.0.capturing.lock().unwrap());
             let mut segs = self.0.segments.lock().unwrap();
@@ -4134,7 +4145,7 @@ fn segmented_replay_restores_captured_segment_views_for_eager_seam() {
     assert!(error.to_string().contains("retained graph has 2 live segments"));
     assert!(state.sealed.lock().unwrap().is_none());
     assert!(exec.cap().device_graph.is_none());
-    assert!(exec.cap().device_graph_executable.is_none());
+    assert!(exec.cap().installed.is_none());
 
     // Step 2: segmented capture (segment 0: AddOne + UnsqueezeView; seam: EagerDouble).
     write_f32(&mut bindings[1], &[f32::NAN, f32::NAN]);
@@ -4145,8 +4156,7 @@ fn segmented_replay_restores_captured_segment_views_for_eager_seam() {
     assert_eq!(exec.captured_segment_count(), 1);
     let executable = exec
         .cap()
-        .device_graph_executable
-        .clone()
+        .installed_graph().unwrap().sealed()
         .expect("sealed capture");
     assert_eq!(exec.capture_segmentation().len(), 1);
     assert_eq!(read_f32(&mut bindings[1]), vec![4.0, 6.0]);
@@ -4190,7 +4200,7 @@ fn segmented_replay_restores_captured_segment_views_for_eager_seam() {
         );
         assert_eq!(read_f32(&mut bindings[1]), vec![-1.0, -2.0]);
         assert!(exec.cap().device_graph.is_none());
-        assert!(exec.cap().device_graph_executable.is_none());
+        assert!(exec.cap().installed.is_none());
         assert!(!executable.is_live());
         exec.run_with_device_bindings(&[], &mut bindings).unwrap();
         assert_eq!(read_f32(&mut bindings[1]), vec![62.0, 82.0]);
@@ -4205,7 +4215,52 @@ fn segmented_replay_restores_captured_segment_views_for_eager_seam() {
     *sealed.fail_after_launch.lock().unwrap() = true;
     let error = exec.replay_device_graph(&mut bindings).unwrap_err();
     assert!(error.to_string().contains("injected post-launch failure"));
-    exec.reset_device_graph().unwrap();
+    assert!(exec.cap().installed.is_none());
+    assert!(sealed.segments.lock().unwrap().is_none());
+
+    assert!(matches!(
+        exec.try_capture_with_device_bindings(&[], &mut bindings).unwrap(),
+        DeviceGraphCaptureResult::Captured(_)
+    ));
+    let sealed = state.sealed.lock().unwrap().clone().unwrap();
+    *sealed.fail_after_launch.lock().unwrap() = true;
+    *state.fail_reset.lock().unwrap() = true;
+    let error = exec.replay_device_graph(&mut bindings).unwrap_err();
+    assert!(matches!(error, RuntimeError::DeviceGraphCleanupFailed { .. }));
+    assert!(error.to_string().contains("injected post-launch failure"));
+    assert!(error.to_string().contains("injected graph reset failure"));
+    assert!(exec.cap().device_graph.is_some());
+    assert!(exec.cap().capture_schedule.is_none());
+    assert!(sealed.segments.lock().unwrap().is_some());
+    assert!(exec.reset_device_graph().unwrap());
+    assert!(exec.cap().installed.is_none());
+    assert!(sealed.segments.lock().unwrap().is_none());
+
+    // A token-only plugin must run the same schedule, including the eager
+    // suffix. An unsuccessful lookup is not evidence of eviction.
+    *state.token_only.lock().unwrap() = true;
+    assert!(matches!(
+        exec.try_capture_with_device_bindings(&[], &mut bindings).unwrap(),
+        DeviceGraphCaptureResult::Captured(_)
+    ));
+    assert!(exec.cap().installed_graph().unwrap().sealed().is_none());
+    let before = *state.replay_calls.lock().unwrap();
+    write_f32(&mut bindings[0], &[5.0, 7.0]);
+    write_f32(&mut bindings[1], &[-1.0, -2.0]);
+    *state.fail_lookup.lock().unwrap() = true;
+    let error = exec.replay_device_graph(&mut bindings).unwrap_err();
+    assert!(error.to_string().contains("injected graph lookup failure"));
+    assert_eq!(read_f32(&mut bindings[1]), vec![-1.0, -2.0]);
+    assert_eq!(*state.replay_calls.lock().unwrap(), before);
+    assert_eq!(exec.replay_device_graph(&mut bindings).unwrap(), DeviceGraphReplayResult::Replayed);
+    assert_eq!(read_f32(&mut bindings[1]), vec![12.0, 16.0]);
+    assert_eq!(*state.replay_calls.lock().unwrap(), before + 1);
+    state.segments.lock().unwrap().clear();
+    assert_eq!(exec.replay_device_graph(&mut bindings).unwrap(), DeviceGraphReplayResult::NotExecuted);
+    assert!(exec.cap().installed.is_none());
+    assert!(exec.cap().device_graph.is_none());
+    assert_eq!(*state.replay_calls.lock().unwrap(), before + 1);
+    *state.token_only.lock().unwrap() = false;
 
     *state.fail_install.lock().unwrap() = true;
     *state.fail_abort.lock().unwrap() = true;
@@ -4223,6 +4278,9 @@ fn segmented_replay_restores_captured_segment_views_for_eager_seam() {
         "the guard retries abort on drop"
     );
     let token = exec.cap().device_graph_token().unwrap();
+    assert!(exec.cap().installed.is_none());
+    let error = exec.replay_device_graph(&mut bindings).unwrap_err();
+    assert!(error.to_string().contains("requires a successful capture"));
     assert_eq!(state.installation.lock().unwrap().1, Some(token));
     drop(bindings);
     assert!(state.installation.lock().unwrap().1.is_none());

@@ -56,14 +56,8 @@ impl<T> ParkedViewVec<T> {
 pub(crate) struct SlotCaptureState {
     /// Shared retirement of one provider installation and its bound addresses.
     pub(super) device_graph: Option<Arc<DeviceGraphRegistration>>,
-    /// Direct replay of a sealed installation; the token remains its retirement key.
-    pub(super) device_graph_executable: Option<Arc<dyn nxrt_ep_api::DeviceGraphExecutable>>,
-    /// Exact provider-artifact requirement captured with this graph.
-    pub(super) provider_artifact_requirement: Option<CapturedProviderArtifactRequirement>,
-    /// Binding signature (I/O name + dtype + physical shape + device ptr) the
-    /// installed graph for this slot was captured under; a replay whose bindings
-    /// differ retires the graph. `None` when no device graph is installed.
-    pub(super) device_graph_signature: Option<Vec<DeviceBindingSignature>>,
+    /// Published only after recording, specialization and sealing succeed.
+    pub(super) installed: Option<InstalledGraph>,
     /// The captured-segment schedule from the most recent successful capture,
     /// reused to interleave segment replays with eager seam nodes on each
     /// subsequent step. `None` when no device graph is installed.
@@ -109,6 +103,12 @@ pub(crate) struct SlotCaptureState {
 }
 
 impl SlotCaptureState {
+    pub(super) fn installed_graph(&self) -> Result<&InstalledGraph> {
+        self.installed.as_ref().ok_or_else(|| RuntimeError::Internal(
+            "device graph replay requires a successful capture in the selected slot; warm and recapture the graph".into(),
+        ))
+    }
+
     pub(super) fn device_graph_token(&self) -> Option<DeviceGraphToken> {
         self.device_graph.as_ref().map(|graph| graph.token())
     }
