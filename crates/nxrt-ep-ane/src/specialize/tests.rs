@@ -4233,3 +4233,106 @@ fn native_video_results_preserve_frame_and_channel_order() {
     }
     assert_eq!(run_native(video_output_view(true), &[&data])[0], expected);
 }
+
+fn video_patch_graph(kt: usize, frames_first: bool) -> Graph {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let shape = if frames_first {
+        [2, 4, 3, 4, 6]
+    } else {
+        [2, 3, 4, 4, 6]
+    };
+    let x = g.create_value(DataType::Float32, static_shape(shape));
+    g.add_input(x);
+    let data = if frames_first {
+        op(
+            &mut g,
+            "Transpose",
+            &[x],
+            &[2, 3, 4, 4, 6],
+            &[("perm", Attribute::Ints(vec![0, 2, 1, 3, 4]))],
+        )
+    } else {
+        x
+    };
+    // Select distinct channel, temporal and spatial taps for each output.
+    let mut filters = vec![0f32; 3 * 3 * kt * 4];
+    for o in 0..3 {
+        filters[((o * 3 + o) * kt + o % kt) * 4 + o] = 1.;
+    }
+    let w = weight(&mut g, DataType::Float32, &[3, 3, kt, 2, 2], &filters);
+    let bias = weight(&mut g, DataType::Float32, &[3], &[0f32, 1., 2.]);
+    let y = op(
+        &mut g,
+        "Conv",
+        &[data, w, bias],
+        &[2, 3, 4 / kt, 2, 3],
+        &[("strides", Attribute::Ints(vec![kt as i64, 2, 2]))],
+    );
+    let dims = weight(&mut g, DataType::Int64, &[3], &[2i64, 3, -1]);
+    let out = op(&mut g, "Reshape", &[y, dims], &[2, 3, 24 / kt], &[]);
+    g.add_output(out);
+    g
+}
+
+#[test]
+fn video_patch_requires_complete_immutable_nonoverlapping_blocks() {
+    for kt in [1, 2, 4] {
+        for frames_first in [false, true] {
+            let g = video_patch_graph(kt, frames_first);
+            assert!(build(&g).is_ok());
+        }
+    }
+    for (key, attr) in [
+        ("strides", Attribute::Ints(vec![1, 2, 2])),
+        ("pads", Attribute::Ints(vec![1; 6])),
+        ("group", Attribute::Int(2)),
+    ] {
+        let mut g = video_patch_graph(2, false);
+        let conv = g
+            .nodes()
+            .values()
+            .find(|n| n.op_type == "Conv")
+            .unwrap()
+            .id();
+        g.node_mut(conv).attributes_mut().insert(key.into(), attr);
+        assert!(build(&g).is_err());
+    }
+    let mut g = video_patch_graph(2, false);
+    let conv = g.nodes().values().find(|n| n.op_type == "Conv").unwrap();
+    let filter = conv.inputs()[1].unwrap();
+    g.add_input(filter);
+    assert!(build(&g).is_err());
+}
+
+#[test]
+#[ignore = "requires Apple Neural Engine"]
+fn native_video_patch_preserves_filter_and_frame_order() {
+    let data: Vec<_> = (0..2 * 3 * 4 * 4 * 6).map(|i| i as f32).collect();
+    for kt in [1, 2, 4] {
+        for frames_first in [false, true] {
+            let mut expected = Vec::new();
+            for n in 0..2 {
+                for c in 0..3 {
+                    for t in 0..4 / kt {
+                        let frame = t * kt + c % kt;
+                        let plane = n * 12
+                            + if frames_first {
+                                frame * 3 + c
+                            } else {
+                                c * 4 + frame
+                            };
+                        for h in 0..2 {
+                            for w in 0..3 {
+                                let at = (plane * 4 + 2 * h + c / 2) * 6 + 2 * w + c % 2;
+                                expected.push(data[at] + c as f32);
+                            }
+                        }
+                    }
+                }
+            }
+            let actual = run_native(video_patch_graph(kt, frames_first), &[&data]);
+            assert_eq!(actual[0], expected, "kt={kt} frames_first={frames_first}");
+        }
+    }
+}

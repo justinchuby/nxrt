@@ -927,7 +927,7 @@ fn build_source(g: &Source) -> Result<lower::Plan> {
                         let op = g.node(consumer);
                         slot == 0
                             && (op.op_type == "Reshape"
-                                || (op.op_type == "Transpose"
+                                || (matches!(op.op_type.as_str(), "Transpose" | "Conv")
                                     && op.output_values().all(|v| !live.contains(&v))))
                     }) =>
             {
