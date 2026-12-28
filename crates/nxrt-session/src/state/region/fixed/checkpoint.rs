@@ -876,7 +876,14 @@ impl FixedBundleProgram {
         base: &FixedBundleVersion,
     ) -> Result<Option<FixedBundleVersion>> {
         let order = self.field_order(base)?;
-        Ok(self.origin.import_bank(&*self.kernel, base, &order))
+        let Some(mut replica) =
+            self.origin
+                .import_bank(&*self.kernel, &base.origin, &*base.value, &order)
+        else {
+            return Ok(None);
+        };
+        replica.standby = base.standby.clone();
+        Ok(Some(replica))
     }
 
     /// Upload a read-only replica of the exact pin, without reserving,
@@ -1038,16 +1045,14 @@ impl Origin {
     fn import_bank(
         self: &Arc<Self>,
         kernel: &dyn FixedBundleKernel,
-        base: &FixedBundleVersion,
+        source: &Origin,
+        bank: &dyn FeedbackSnapshot,
         order: &FeedbackFieldOrder,
     ) -> Option<FixedBundleVersion> {
-        if self.device != base.origin.device {
+        if self.device != source.device {
             return None;
         }
-        let shared = kernel.share_snapshot(&*base.value, order)?;
-        let mut replica = self.version(shared);
-        replica.standby = base.standby.clone();
-        Some(replica)
+        Some(self.version(kernel.share_snapshot(bank, order)?))
     }
 
     fn upload(

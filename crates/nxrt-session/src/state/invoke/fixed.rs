@@ -15,7 +15,7 @@ struct Link {
 }
 
 pub(super) struct Fixed {
-    program: FixedInvocation,
+    pub(super) program: FixedInvocation,
     links: Vec<Link>,
 }
 
@@ -94,15 +94,6 @@ impl Fixed {
         self.program.bind_slots(&names);
     }
 
-    pub(super) fn try_share(
-        &self,
-        step: &mut FixedStep,
-        from: &HostTensorAllocator,
-        to: &HostTensorAllocator,
-    ) -> Result<bool> {
-        self.program.try_share(step, from, to)
-    }
-
     pub(super) fn placement(&self) -> (&str, nxrt_ep_api::state_region::FeedbackStorage) {
         self.program.placement()
     }
@@ -113,27 +104,12 @@ impl Fixed {
         tensors: StateInputs<'_>,
         values: &HashMap<ValueId, &StateValue>,
     ) -> Result<InvocationOutputs> {
-        let (outputs, step) = self.stage(host, tensors, FixedBase::Roots(values))?;
+        let roots = self.links.iter().map(|link| values[&link.root]);
+        let (outputs, step) = self
+            .program
+            .stage(host, feeds(tensors), FixedBase::Roots(roots))?;
         let states = self.finish(step)?;
         Ok(InvocationOutputs { outputs, states })
-    }
-
-    pub(super) fn stage(
-        &mut self,
-        host: &HostTensorAllocator,
-        tensors: StateInputs<'_>,
-        source: FixedBase<&HashMap<ValueId, &StateValue>>,
-    ) -> Result<(HashMap<String, SessionOutput>, FixedStep)> {
-        let feeds = tensors
-            .iter()
-            .map(|(name, input)| Ok((name, input.host()?)));
-        let base = match source {
-            FixedBase::Step(step) => FixedBase::Step(step),
-            FixedBase::Roots(values) => {
-                FixedBase::Roots(self.links.iter().map(|link| values[&link.root]))
-            }
-        };
-        self.program.stage(host, feeds, base)
     }
 
     pub(super) fn finish(&mut self, step: FixedStep) -> Result<HashMap<String, StateValue>> {
@@ -144,4 +120,12 @@ impl Fixed {
             .map(|(link, slot)| Ok((link.output.clone(), next.get(slot)?.clone())))
             .collect()
     }
+}
+
+pub(super) fn feeds<'a>(
+    tensors: StateInputs<'a>,
+) -> impl Iterator<Item = Result<(&'a str, crate::HostTensorRef<'a>)>> {
+    tensors
+        .iter()
+        .map(|(name, input)| Ok((name, input.host()?)))
 }

@@ -7569,8 +7569,27 @@ fn fixed_invocation_reuses_only_exact_snapshots_across_private_frames() -> Resul
     }
     let cross_cut = cross.finish()?;
     assert_eq!(take_traffic().read, 64);
-    let abandoned = SlotFrame::new(&mut calls, cross_cut);
-    drop(abandoned.apply("cell", &[(input, &x)])?);
+    // Start each new frame on the other program. The old local bank
+    // on cell is still alive but is not the input to the second frame.
+    let delta = tensor(-18.)?;
+    let (peer_frame, result) =
+        SlotFrame::new(&mut calls, cross_cut).apply("peer", &[(input, &delta)])?;
+    assert_eq!(
+        result[output].as_tensor().unwrap().try_as_host_bytes()?,
+        bytemuck::cast_slice::<_, u8>(&fill(1140.))
+    );
+    let peer_cut = peer_frame.finish()?;
+    let traffic = take_traffic();
+    assert_eq!(
+        (traffic.seed, traffic.input, traffic.output, traffic.read),
+        (0, 32, 32, 64)
+    );
+    let (abandoned, result) = SlotFrame::new(&mut calls, peer_cut).apply("cell", &[(input, &x)])?;
+    assert_eq!(
+        result[output].as_tensor().unwrap().try_as_host_bytes()?,
+        bytemuck::cast_slice::<_, u8>(&fill(1163.))
+    );
+    drop(abandoned);
     let traffic = take_traffic();
     assert_eq!((traffic.seed, traffic.read), (0, 0));
     drop(calls);
