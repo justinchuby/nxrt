@@ -293,10 +293,16 @@ struct PendingCalls<C: AsRef<[BoundCall]>> {
     edges: Vec<QueueEdge>,
 }
 
-struct AdmittedCalls<'a> {
-    calls: Vec<BoundCall>,
+struct AdmittedCalls<'a, C = Vec<BoundCall>> {
+    calls: C,
     edges: Vec<QueueEdge>,
     reservation: DispatchReservation<'a>,
+}
+
+impl<C: AsRef<[BoundCall]> + AsMut<[BoundCall]>> AdmittedCalls<'_, C> {
+    fn submit(self) -> PendingCalls<C> {
+        PendingCalls::submit(self.calls, self.reservation, self.edges)
+    }
 }
 
 /// A budgeted invocation on the caller's Device stream. It may
@@ -728,6 +734,25 @@ impl PluginDeviceStream {
         self.run_dispatches_impl(dispatches, SequenceAdmission::PluginCertified, independent)
     }
 
+    /// Admit one ordered call under the same stream and dependency checks
+    /// as a longer sequence. Keep both the pending call and its completion
+    /// inline. Rejection leaves the prepared call intact.
+    pub fn run_certified_dispatch_during(
+        &self,
+        dispatch: &mut PreparedDeviceDispatch,
+        independent: impl FnOnce(),
+    ) -> Result<CompletedDeviceDispatch> {
+        let admitted = self.admit_into(
+            std::slice::from_mut(dispatch),
+            SequenceAdmission::PluginCertified,
+            |calls| [calls[0].take_admitted()],
+        )?;
+        let pending = PendingDeviceDispatch {
+            pending: admitted.submit(),
+        };
+        pending.finish_during(independent)
+    }
+
     /// Retain the certified compiled calls, their state, and their fixed
     /// bindings across runs. Certified queue transitions use new notifications
     /// each run and preclude single-stream graph capture.
@@ -763,7 +788,8 @@ impl PluginDeviceStream {
         independent: impl FnOnce(),
     ) -> Result<Vec<CompletedDeviceDispatch>> {
         let admitted = self.admit_dispatches(dispatches, admission)?;
-        PendingCalls::submit(admitted.calls, admitted.reservation, admitted.edges)
+        admitted
+            .submit()
             .during(independent)
             .finish(|calls| calls.into_iter().map(BoundCall::publish).collect())
     }
@@ -773,6 +799,22 @@ impl PluginDeviceStream {
         dispatches: &mut [PreparedDeviceDispatch],
         admission: SequenceAdmission,
     ) -> Result<AdmittedCalls<'_>> {
+        self.admit_into(dispatches, admission, |calls| {
+            calls
+                .iter_mut()
+                .map(PreparedDeviceDispatch::take_admitted)
+                .collect()
+        })
+    }
+
+    // Validate the entire batch before moving any calls into their pending
+    // storage. Single submissions use the same inline array as enqueue().
+    fn admit_into<C: AsMut<[BoundCall]>>(
+        &self,
+        dispatches: &mut [PreparedDeviceDispatch],
+        admission: SequenceAdmission,
+        take: impl FnOnce(&mut [PreparedDeviceDispatch]) -> C,
+    ) -> Result<AdmittedCalls<'_, C>> {
         if dispatches.is_empty() {
             return Err(kernel_error(
                 "Device dispatch sequence is empty; provide at least one prepared call",
@@ -884,12 +926,9 @@ impl PluginDeviceStream {
                 forwarding.push((index, link.input, buffer.token, input));
             }
         }
-        let mut calls: Vec<_> = dispatches
-            .iter_mut()
-            .map(|dispatch| dispatch.call.take().expect("checked Device dispatch"))
-            .collect();
+        let mut calls = take(dispatches);
         for (call, slot, token, input) in forwarding {
-            let context = &mut calls[call].context;
+            let context = &mut calls.as_mut()[call].context;
             context.device_inputs_mut()[slot] = Some(input);
             context
                 .device_scratch()
@@ -1972,6 +2011,10 @@ fn bind_call(
 }
 
 impl PreparedDeviceDispatch {
+    fn take_admitted(&mut self) -> BoundCall {
+        self.call.take().expect("checked Device dispatch")
+    }
+
     /// Call the compiled Compute using the bound stream. This bridge does not
     /// flush it. A Compute error still needs an explicit completion fence.
     /// A busy runtime leaves this preparation intact for a later enqueue.
@@ -1990,11 +2033,7 @@ impl PreparedDeviceDispatch {
         let reservation =
             DispatchReservation::acquire(boundary, DeviceTransaction::PendingDispatch)?;
         Ok(PendingDeviceDispatch {
-            pending: PendingCalls::submit(
-                [self.call.take().expect("checked Device dispatch")],
-                reservation,
-                Vec::new(),
-            ),
+            pending: PendingCalls::submit([self.take_admitted()], reservation, Vec::new()),
         })
     }
 }

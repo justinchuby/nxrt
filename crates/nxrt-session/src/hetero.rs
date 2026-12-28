@@ -9313,7 +9313,16 @@ impl RegionRouting {
                 }
             }
         }
-        let workspace = lane.workspace.as_deref_mut();
+        self.run_eager_device_regions(index, run, stream, lane.workspace.as_deref_mut())
+    }
+
+    fn run_eager_device_regions(
+        &mut self,
+        index: usize,
+        run: &mut DeviceRun<'_, '_>,
+        stream: &nxrt_ep_api::abi::PluginDeviceStream,
+        workspace: Option<&mut DeviceWorkspace>,
+    ) -> Result<CompletedBatch> {
         let part = &self.program.steps[index];
         let RegionTarget::Device(call) = &part.runner else {
             unreachable!("selected Device partition runner");
@@ -9327,38 +9336,64 @@ impl RegionRouting {
                 RegionTarget::Native(_) => false,
             })
             .count();
-        if count != 0 {
-            self.run_device_sequence(index, count, run, stream, workspace)?;
+        let mut cold = DeviceBindings::default();
+        let mut batch = Vec::new();
+        let (bindings, table, mut scratch) = match workspace {
+            Some(cache) => (
+                &mut cache.bindings,
+                &mut cache.dispatches,
+                (count == 0).then(|| cache.region_scratch.entry(index)),
+            ),
+            None => (&mut cold, &mut batch, None),
+        };
+        // Only a batch can have dependencies on unpublished earlier outputs.
+        // Single calls share inline submission, overlap and publication, with
+        // dynamic scratch available only outside ordered execution.
+        if count > 1 {
+            let mut dispatches = std::mem::take(table);
+            self.prepare_device_sequence(index, count, run, stream, bindings, &mut dispatches)?;
+            let _span = Self::sequence_span(count);
+            let completed = stream.run_certified_dispatches_during(&mut dispatches, || {
+                run.advance(self, index + count);
+            })?;
+            dispatches.clear();
+            *table = dispatches;
+            for (offset, result) in completed.into_iter().enumerate() {
+                Self::publish_device_outputs(
+                    &self.program.steps[index + offset],
+                    result.outputs,
+                    run.residents,
+                )?;
+            }
             return Ok(CompletedBatch::Ordinary(count));
         }
-
-        // One lookup for a retained scratch list. A scratch-free call never
-        // populates the table and a one-shot call needs no table at all.
-        let mut cold = DeviceBindings::default();
-        let (bindings, mut scratch) = match workspace {
-            Some(cache) => (&mut cache.bindings, Some(cache.region_scratch.entry(index))),
-            None => (&mut cold, None),
+        let completed = if count == 1 {
+            let mut dispatch = self.prepare_ordered_call(index, index, run, stream, bindings)?;
+            let _span = Self::sequence_span(1);
+            stream.run_certified_dispatch_during(&mut dispatch, || run.advance(self, index + 1))?
+        } else {
+            let mut empty = Vec::new();
+            let loans = match &mut scratch {
+                Some(std::collections::hash_map::Entry::Occupied(entry)) => entry.get_mut(),
+                _ => &mut empty,
+            };
+            let limit = self.program.device_scratch_bytes;
+            let mut dispatch = self.bind_device_call(
+                index,
+                run,
+                stream,
+                bindings,
+                |resolved, _, feeds, residents, outputs| {
+                    let inputs = feeds
+                        .iter()
+                        .map(|input| input.device_tensor(residents))
+                        .collect::<Result<smallvec::SmallVec<_, 4>>>()?;
+                    Ok(resolved
+                        .prepare_budgeted_dispatch(stream, &inputs, outputs, loans, limit)?)
+                },
+            )?;
+            dispatch.run_during(|| run.advance(self, index + 1))?
         };
-        let mut empty = Vec::new();
-        let loans = match &mut scratch {
-            Some(std::collections::hash_map::Entry::Occupied(entry)) => entry.get_mut(),
-            _ => &mut empty,
-        };
-        let limit = self.program.device_scratch_bytes;
-        let mut dispatch = self.bind_device_call(
-            index,
-            run,
-            stream,
-            bindings,
-            |resolved, _, feeds, residents, outputs| {
-                let inputs = feeds
-                    .iter()
-                    .map(|input| input.device_tensor(residents))
-                    .collect::<Result<smallvec::SmallVec<_, 4>>>()?;
-                Ok(resolved.prepare_budgeted_dispatch(stream, &inputs, outputs, loans, limit)?)
-            },
-        )?;
-        let completed = dispatch.run_during(|| run.advance(self, index + 1))?;
         if let Some(entry) = scratch {
             if completed.scratch.is_empty() {
                 if let std::collections::hash_map::Entry::Occupied(old) = entry {
@@ -9372,43 +9407,14 @@ impl RegionRouting {
         Ok(CompletedBatch::Ordinary(1))
     }
 
-    fn run_device_sequence(
-        &mut self,
-        first: usize,
-        count: usize,
-        run: &mut DeviceRun<'_, '_>,
-        stream: &nxrt_ep_api::abi::PluginDeviceStream,
-        workspace: Option<&mut DeviceWorkspace>,
-    ) -> Result<()> {
-        let mut cold = DeviceBindings::default();
-        let (bindings, mut table) = match workspace {
-            Some(cache) => (&mut cache.bindings, Some(&mut cache.dispatches)),
-            None => (&mut cold, None),
-        };
-        let mut dispatches = table.as_deref_mut().map(std::mem::take).unwrap_or_default();
-        self.prepare_device_sequence(first, count, run, stream, bindings, &mut dispatches)?;
-        let _span = nxrt_tracer::current_context()
+    fn sequence_span(count: usize) -> Option<nxrt_tracer::SpanGuard> {
+        nxrt_tracer::current_context()
             .or_else(nxrt_tracer::global_context)
             .map(|trace| {
                 let mut span = trace.span("session.device_sequence", "session");
                 span.set_args(nxrt_tracer::Args::new().with("calls", count as u64));
                 span
-            });
-        let completed = stream.run_certified_dispatches_during(&mut dispatches, || {
-            run.advance(self, first + count);
-        })?;
-        if let Some(table) = table {
-            dispatches.clear();
-            *table = dispatches;
-        }
-        for (offset, completed) in completed.into_iter().enumerate() {
-            Self::publish_device_outputs(
-                &self.program.steps[first + offset],
-                completed.outputs,
-                run.residents,
-            )?;
-        }
-        Ok(())
+            })
     }
 
     fn prepare_device_sequence(
@@ -9420,38 +9426,50 @@ impl RegionRouting {
         bindings: &mut DeviceBindings,
         dispatches: &mut Vec<nxrt_ep_api::abi::PreparedDeviceDispatch>,
     ) -> Result<()> {
-        use nxrt_ep_api::abi::DeviceDispatchInput;
-
         dispatches.reserve(count);
         for index in first..first + count {
-            dispatches.push(self.bind_device_call(
-                index,
-                run,
-                stream,
-                bindings,
-                |resolved, ports, feeds, residents, outputs| {
-                    let inputs = feeds
-                        .iter()
-                        .enumerate()
-                        .map(|(slot, input)| {
-                            if let Some((call, output)) = ports.forwarded(slot, first) {
-                                return Ok(DeviceDispatchInput::EarlierOutput { call, output });
-                            }
-                            input
-                                .device_tensor(residents)
-                                .map(DeviceDispatchInput::Resident)
-                        })
-                        .collect::<Result<smallvec::SmallVec<_, 4>>>()?;
-                    Ok(resolved.prepare_sequence_dispatch(
+            dispatches.push(self.prepare_ordered_call(first, index, run, stream, bindings)?);
+        }
+        Ok(())
+    }
+
+    fn prepare_ordered_call(
+        &mut self,
+        first: usize,
+        index: usize,
+        run: &mut DeviceRun<'_, '_>,
+        stream: &nxrt_ep_api::abi::PluginDeviceStream,
+        bindings: &mut DeviceBindings,
+    ) -> Result<nxrt_ep_api::abi::PreparedDeviceDispatch> {
+        use nxrt_ep_api::abi::DeviceDispatchInput;
+        self.bind_device_call(
+            index,
+            run,
+            stream,
+            bindings,
+            |resolved, ports, feeds, residents, outputs| {
+                let inputs = feeds
+                    .iter()
+                    .enumerate()
+                    .map(|(slot, input)| {
+                        if let Some((call, output)) = ports.forwarded(slot, first) {
+                            return Ok(DeviceDispatchInput::EarlierOutput { call, output });
+                        }
+                        input
+                            .device_tensor(residents)
+                            .map(DeviceDispatchInput::Resident)
+                    })
+                    .collect::<Result<smallvec::SmallVec<_, 4>>>()?;
+                Ok(
+                    resolved.prepare_sequence_dispatch(
                         stream,
                         &inputs,
                         outputs,
                         &mut Vec::new(),
-                    )?)
-                },
-            )?);
-        }
-        Ok(())
+                    )?,
+                )
+            },
+        )
     }
 
     fn plan_fixed_sequence(

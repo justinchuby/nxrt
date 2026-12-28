@@ -1827,8 +1827,10 @@ the copy path. Caller inputs and initializers retain their original owners.
   sequence. Each submission binds prior
   results as residents and uses precomputed producer ports for results within
   the sequence, including non-adjacent producers. Admission checks all links
-  before enqueue. Certified single calls follow the same path. Other calls
-  retain per-call scratch budgets and fences. The `session.device_sequence`
+  before enqueue. A single certified call uses the same admission checks
+  and the same inline pending storage and completion as a single call with
+  dynamic scratch. Only longer eager batches need a dispatch table. Dynamic
+  calls retain per-call scratch budgets and fences. The `session.device_sequence`
   trace records the number of certified calls in `calls`. Ordinary `run` stays eager.
 - After a successful stream submission (including a single call with
   dynamic scratch) or any fixed-sequence replay, the calling thread
