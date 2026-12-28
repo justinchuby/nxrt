@@ -352,11 +352,10 @@ fn verify_hit(
     let trusted = expected.to_owned();
     let local = target.clone();
     let staged = replay.join(&target.profile.device);
-    let destination = staged.clone();
-    let resolve = nxrt_engine::StagePreparation::file(
+    let resolve = nxrt_engine::StagePreparation::immutable_file(
         target.profile.clone(),
         MAX_PIPELINES,
-        replay.clone(),
+        staged.clone(),
         move |actual, input| {
             ensure!(
                 actual == &local && digest(input)? == trusted,
@@ -364,17 +363,17 @@ fn verify_hit(
             );
             Ok(())
         },
-        move |_, file| {
-            file.persist_noclobber(&destination)?;
-            Ok(())
-        },
-    )
+    )?
     .resolver(stage.artifacts);
-    let resolved = resolve(&stage.graph, &stage.weights).map_err(anyhow::Error::from_boxed)?;
-    ensure!(
-        resolved.is_none(),
-        "pipeline archives must preserve source planning"
-    );
+    // Two independent preparations use the same local archive. The second
+    // verifies the winner before any model can compile against the cache.
+    for _ in 0..2 {
+        let resolved = resolve(&stage.graph, &stage.weights).map_err(anyhow::Error::from_boxed)?;
+        ensure!(
+            resolved.is_none(),
+            "pipeline archives must preserve source planning"
+        );
+    }
     let admitted = File::open(&staged).context("expected an exact Metal pipeline hit")?;
     let limit = admitted.metadata()?.len();
     assert_eq!(digest(admitted)?, expected);

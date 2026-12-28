@@ -1082,6 +1082,113 @@ fn managed_files_authorize_before_install_and_retry_from_source() -> anyhow::Res
 }
 
 #[test]
+fn managed_immutable_file_checks_every_worker_and_preserves_conflicts() -> anyhow::Result<()> {
+    use nxrt_engine::{StagePreparation, managed::ManagedPreparation};
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("source");
+    with_consumer(&root)?;
+    let target = stage_artifact(&root, "sum", "sum.onnx", "immutable-v1")?;
+    let payload = vec![42u8; 16_385];
+    fs::write(root.join("sum.plan"), &payload)?;
+    let zip = temp.path().join("stages.nxrtpackage");
+    pack(&root, &zip)?;
+    let cache = tempfile::tempdir()?;
+    let entry = cache.path().canonicalize()?.join("host.plan");
+    let attempts = Arc::new(AtomicUsize::default());
+    let seen = attempts.clone();
+    let expected = target.clone();
+    let trusted = payload.clone();
+    let policy = StagePreparation::immutable_file(
+        target.profile.clone(),
+        payload.len() as u64,
+        entry.clone(),
+        move |actual, input| {
+            assert_eq!(actual, &expected);
+            let mut bytes = Vec::new();
+            input.read_to_end(&mut bytes)?;
+            anyhow::ensure!(bytes == trusted, "host denied payload");
+            seen.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        },
+    )?;
+    let load = |path: &Path, stage: &StagePreparation| -> anyhow::Result<()> {
+        let mut program = ManagedEntrypoint::default();
+        program.prepared.insert(
+            "sum",
+            ManagedPreparation {
+                selection: onnx_model_package::SelectionRequest::named("cpu"),
+                stage: stage.clone(),
+            },
+        );
+        let mut programs = ManagedWorkflow::open_package_group(
+            path,
+            &[program],
+            options(Arc::new(Mappings::default()))?,
+        )?;
+        let mut state = programs[0].start(&[])?;
+        programs[0].run_tensors(&mut state, inputs(1.)?)?;
+        Ok(())
+    };
+    // An incompatible profile leaves the destination untouched.
+    let mut miss = policy.clone();
+    miss.profile.device = "different".into();
+    load(&root, &miss)?;
+    assert_eq!(attempts.load(Ordering::Relaxed), 0);
+    assert_eq!(fs::read_dir(cache.path())?.count(), 0);
+    let start = std::sync::Barrier::new(2);
+    let open = |path: &Path| {
+        start.wait();
+        load(path, &policy)
+    };
+    std::thread::scope(|scope| -> anyhow::Result<()> {
+        let worker = scope.spawn(|| open(&zip));
+        open(&root)?;
+        worker.join().unwrap()
+    })?;
+    assert_eq!(fs::read(&entry)?, payload);
+    assert_eq!(fs::read_dir(cache.path())?.count(), 1);
+    load(&zip, &policy)?;
+    assert_eq!(attempts.load(Ordering::Relaxed), 3);
+    // A local hit never bypasses independent authorization of a new package.
+    let denied = StagePreparation::immutable_file(
+        target.profile.clone(),
+        payload.len() as u64,
+        entry.clone(),
+        |_, _| anyhow::bail!("receiver denied the new package"),
+    )?;
+    let err = load(&zip, &denied).unwrap_err();
+    assert!(format!("{err:#}").contains("receiver denied"), "{err:#}");
+    assert_eq!(fs::read(&entry)?, payload);
+    // Keep the winner even on a same-length conflict in the final chunk.
+    let mut different = payload.clone();
+    *different.last_mut().unwrap() ^= 1;
+    for conflict in [different, vec![42u8; 3]] {
+        fs::write(&entry, &conflict)?;
+        let err = load(&root, &policy).unwrap_err();
+        let message = format!("{err:#}");
+        assert!(
+            message.contains("host.plan") && message.contains("existing cache"),
+            "{message}"
+        );
+        assert_eq!(fs::read(&entry)?, conflict);
+        assert_eq!(fs::read_dir(cache.path())?.count(), 1);
+    }
+    #[cfg(unix)]
+    {
+        fs::remove_file(&entry)?;
+        std::os::unix::fs::symlink(root.join("sum.plan"), &entry)?;
+        let err = load(&zip, &policy).unwrap_err();
+        assert!(format!("{err:#}").contains("regular file"), "{err:#}");
+        assert!(entry.is_symlink());
+    }
+    assert!(
+        StagePreparation::immutable_file(target.profile, 4, "relative.plan".into(), |_, _| Ok(()),)
+            .is_err()
+    );
+    Ok(())
+}
+
+#[test]
 fn managed_tensor_context_respects_bounds_and_releases_rejected_mappings() -> anyhow::Result<()> {
     use nxrt_engine::managed::ManagedPreparation;
     let temp = tempfile::tempdir()?;

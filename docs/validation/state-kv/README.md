@@ -406,6 +406,13 @@ full stream verification and successful installation. Check cleanup on
 denial, partial verification and install failure, then retry and verify the
 two-step KV history. The installer runs once for that successful build.
 
+`managed_immutable_file_checks_every_worker_and_preserves_conflicts`
+opens a directory and a ZIP concurrently against the same private cache
+file. Both workers and a later retry must authenticate the full payload.
+Check that a different profile touches no cache and that denied approval,
+a short file, a final-byte mismatch after 16 KiB and a Unix symlink
+cannot replace the winner. Confirm that only the selected file remains.
+
 #### Compiled feedback reuse
 
 When a cached wrapper includes a compatibility sidecar, a Device plugin
@@ -783,9 +790,11 @@ bazel-bin/_nxrt-engine-test-state_kv_pages --ignored --exact \
 Run three processes with independent cache directories. Start cold from
 a portable graph, then stream the Metal archive from its file into a new
 `.nxrtpackage`. Request a deliberately mismatched device identity and
-run the same package from source. Finally use `StagePreparation::file` to stream the matched archive into a
+run the same package from source. Finally use `StagePreparation::immutable_file` to stream the match into a
 private temporary file, verify its SHA-256 against the local cold run and
 publish that file under the host's cache filename without overwriting.
+Repeat preparation in the same directory and require byte-identical
+reuse before allowing the child to load the archive.
 Each child rebuilds the graph and runs four FP32 forks from a shared
 19-row prefix. Check both attention readers against the scalar oracle,
 all K/V values and the unchanged parent. Require one Metal dispatch per
@@ -866,6 +875,13 @@ the first import skipped cold execution and recorded four hits and zero
 misses. The second plugin above missed all four pipelines, then extended
 the package. Both independent receivers skipped cold execution and hit
 all four pipelines. Wrong package and pipeline digests were rejected.
+
+With repeated immutable installation enabled on this host, the Drift
+build at `14bb2d284` missed the profile from `cbef05eda` and compiled
+four pipelines from source. After extension the shared ZIP held one
+68,288-byte archive for both builds. Each receiver verified the same
+entry twice before dispatch, skipped the cold run and reported four
+hits with zero misses. This exercises separate processes on one host.
 
 The [assembly test](../../../crates/nxrt-engine/tests/mobius_assembly_package.rs)
 also moves external SafeTensors weights from a directory into a ZIP.
