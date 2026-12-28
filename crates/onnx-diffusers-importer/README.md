@@ -83,6 +83,21 @@ editing and explicit stream profiles still require their exported dimensions.
 `--exclude-weights` to supply SafeTensors by name per graph when loading.
 The two text encoders may have overlapping names, so bind each to its
 own checkpoint. This package needs the caller's bindings to run.
+For example, place the original CLIP SafeTensors file in the portable
+variant directory and add the following entry to `graph_weights` in
+`inference_metadata.json` for binary graphs.
+
+```json
+{
+  "clip.onnx": [{"path": "clip.safetensors", "format": "safetensors"}]
+}
+```
+
+Repeat for each learned graph using its exported filename. Policy graphs
+such as the sampler do not require checkpoint bindings. For concurrent
+Native CPU requests, call `Engine::invocation_worker_factory()` on the
+loaded workflow and `build_worker()` on each additional owner thread.
+Each worker has its own sessions and shares immutable initializer stores.
 
 ## Inspect a snapshot
 

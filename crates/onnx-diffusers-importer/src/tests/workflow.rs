@@ -1,4 +1,5 @@
 mod checker;
+mod isolation;
 mod traces;
 use super::*;
 use nxrt_engine::{
