@@ -12,6 +12,15 @@ fn integer_positions(g: &Source, id: ValueId) -> Option<std::sync::Arc<[i64]>> {
     )
 }
 
+fn bool_source(g: &Source, id: ValueId) -> Option<ValueId> {
+    let n = producer(g, id, "Cast").ok()?;
+    let v = input(n, 0).ok()?;
+    (casts_to_fp32(n)
+        && g.value(v).dtype() == DataType::Bool
+        && dims(g, id).ok()? == dims(g, v).ok()?)
+    .then_some(v)
+}
+
 #[derive(Clone)]
 pub(crate) enum Visibility {
     Lengths {
@@ -33,6 +42,7 @@ pub(crate) enum Visibility {
         threshold: f32,
     },
     Nonzero {
+        dtype: DataType,
         shape: [usize; 2],
         width: usize,
         left: usize,
@@ -44,6 +54,7 @@ impl Visibility {
     pub(crate) fn dtype(&self) -> DataType {
         match self {
             Self::SameGroup { .. } | Self::Lengths { .. } => DataType::Int64,
+            Self::Nonzero { dtype, .. } => *dtype,
             _ => DataType::Float32,
         }
     }
@@ -277,7 +288,8 @@ impl Visibility {
         } else {
             (x, 0, 0, false)
         };
-        let slot = g.inputs().iter().position(|&v| v == src)?;
+        let feed = bool_source(g, src).unwrap_or(src);
+        let slot = g.inputs().iter().position(|&v| v == feed)?;
         let width = total.checked_sub(left)?.checked_sub(right)?;
         if width == 0
             || g.value(src).dtype() != DataType::Float32
@@ -290,6 +302,7 @@ impl Visibility {
             (
                 slot,
                 Self::Nonzero {
+                    dtype: g.value(feed).dtype(),
                     shape: [rows, total],
                     width,
                     left,
@@ -396,21 +409,27 @@ impl Visibility {
                 width,
                 left,
                 fill,
+                ..
             } => (shape, width, left, fill),
         };
-        if dst.len() != rows * total || bytes.len() != rows * width * 4 {
+        let size = self.dtype().byte_size();
+        if dst.len() != rows * total || bytes.len() != rows * width * size {
             return Err(error("mask surface size mismatch"));
         }
         for (out, row) in dst
             .chunks_exact_mut(total)
-            .zip(bytes.chunks_exact(width * 4))
+            .zip(bytes.chunks_exact(width * size))
         {
             let (prefix, rest) = out.split_at_mut(left);
             let (data, suffix) = rest.split_at_mut(width);
             prefix.fill(f32::from(fill));
             suffix.fill(f32::from(fill));
-            for (lane, b) in data.iter_mut().zip(row.chunks_exact(4)) {
-                *lane = f32::from(f32::from_ne_bytes(b.try_into().unwrap()) != 0.);
+            for (lane, b) in data.iter_mut().zip(row.chunks_exact(size)) {
+                *lane = f32::from(if size == 1 {
+                    b[0] != 0
+                } else {
+                    f32::from_ne_bytes(b.try_into().unwrap()) != 0.
+                });
             }
         }
         Ok(())
@@ -551,5 +570,222 @@ impl Offsets {
             return Err(error("invalid mask sum or offset outside Gather table"));
         }
         Ok(())
+    }
+}
+
+// Cast -> exclusive CumSum -> insert singleton -> add batch offsets.
+// Keep integer arithmetic on the original feed. Only normalized destinations
+// cross the surface, so no update tensor has to leave the device.
+#[derive(Clone)]
+pub(crate) struct PrefixRows {
+    width: usize,
+    batch: usize,
+}
+
+impl PrefixRows {
+    pub(super) fn detect(
+        g: &Source,
+        n: &Node,
+        captured: &mut HashSet<ValueId>,
+    ) -> Option<(ValueId, (usize, Self))> {
+        if n.op_type != "ScatterND"
+            || n.attributes.len() != 1
+            || n.attr("reduction")?.as_str() != Some("add")
+        {
+            return None;
+        }
+        let ([Some(base), Some(ids), Some(updates)], [Some(out)]) = (n.inputs(), n.outputs())
+        else {
+            return None;
+        };
+        let [rows, channels] = dims(g, *out).ok()?[..] else {
+            return None;
+        };
+
+        // Include the extra zero row in the native Gather domain.
+        if rows == 0
+            || rows >= movement::MAX_GATHER_ROWS
+            || dims(g, *updates).ok()? != [rows, channels]
+            || !(1..=16384).contains(&channels)
+            || !private_index(g, *ids, [rows, 1])
+            || dims(g, *base).ok()? != [rows, channels]
+            || [*out, *base, *updates]
+                .iter()
+                .any(|&id| g.value(id).dtype() != DataType::Float32)
+        {
+            return None;
+        }
+        let zero = producer(g, *base, "ConstantOfShape").ok()?;
+        if !zero.attributes.is_empty()
+            || zero.inputs().len() != 1
+            || ints(g, input(zero, 0).ok()?).ok()? != [rows as i64, channels as i64]
+        {
+            return None;
+        }
+        let view = producer(g, *ids, "Reshape").ok()?;
+        let index = input(view, 0).ok()?;
+        let add = producer(g, index, "Add").ok()?;
+        let [Some(mut sums), Some(mut offsets)] = *add.inputs() else {
+            return None;
+        };
+        if producer(g, sums, "Unsqueeze").is_err() {
+            std::mem::swap(&mut sums, &mut offsets);
+        }
+        let prefix = unsqueezed_source(g, sums)?;
+        let sum = producer(g, prefix, "CumSum").ok()?;
+        let [Some(cast), Some(axis)] = *sum.inputs() else {
+            return None;
+        };
+        let conv = producer(g, cast, "Cast").ok()?;
+        let src = input(conv, 0).ok()?;
+        let feed = bool_source(g, src)?;
+        let slot = g.inputs().iter().position(|&x| x == feed)?;
+        let [batch, width] = dims(g, src).ok()?[..] else {
+            return None;
+        };
+        if batch.checked_mul(width)? != rows
+            || !casts_to(conv, DataType::Int64)
+            || g.value(src).dtype() != DataType::Float32
+            || !private_index(g, cast, [batch, width])
+            || !private_index(g, prefix, [batch, width])
+            || sum.attributes.len() != 1
+            || sum.attr("exclusive")?.as_int() != Some(1)
+            || !dims(g, axis).ok()?.is_empty()
+            || !matches!(ints(g, axis).ok()?.as_slice(), [1] | [-1])
+            || !add.attributes.is_empty()
+            || dims(g, index).ok()? != [batch, 1, width]
+            || dims(g, sums).ok()? != [batch, 1, width]
+            || dims(g, offsets).ok()? != [batch, 1, 1]
+            || !view.attributes.is_empty()
+            || view.inputs().len() != 2
+        {
+            return None;
+        }
+        let base_view = producer(g, offsets, "Reshape").ok()?;
+        let starts = input(base_view, 0).ok()?;
+        let private = [index, sums, offsets, starts];
+        if !base_view.attributes.is_empty()
+            || base_view.inputs().len() != 2
+            || dims(g, starts).ok()? != [batch]
+            || !private.iter().all(|&id| {
+                g.value(id).dtype() == DataType::Int64
+                    && !g.value(id).is_graph_output()
+                    && g.uses(id).len() == 1
+            })
+        {
+            return None;
+        }
+        if let Ok(range) = producer(g, starts, "Range") {
+            if range.inputs().len() != 3 || !range.attributes.is_empty() {
+                return None;
+            }
+            let scalar = |i| {
+                let v = input(range, i).ok()?;
+                if !dims(g, v).ok()?.is_empty() {
+                    return None;
+                }
+                ints(g, v).ok()?.first().copied()
+            };
+            let (start, end, step) = (scalar(0)?, scalar(1)?, scalar(2)?);
+            if (start, end, step) != (0, rows as i64, width as i64) {
+                return None;
+            }
+        } else if !integer_positions(g, starts)?
+            .iter()
+            .copied()
+            .eq((0..batch).map(|i| (i * width) as i64))
+        {
+            return None;
+        }
+        captured.extend(private);
+        captured.extend([cast, prefix, *ids]);
+        Some((*out, (slot, Self { width, batch })))
+    }
+
+    pub(super) fn levels(&self) -> usize {
+        self.width.next_power_of_two().ilog2() as usize
+    }
+
+    // Equal destinations form contiguous segments. Each level doubles the
+    // suffix summed at each position. The final gather takes segment ends.
+    pub(crate) fn write(
+        &self,
+        level: usize,
+        bytes: &[u8],
+        buf: &ane::TensorData,
+    ) -> nxrt_ep_api::Result<()> {
+        let rows = self.batch * self.width;
+        if bytes.len() != rows {
+            return Err(error("invalid prefix row surface"));
+        }
+        buf.write_u16_from(bytes, self.selector(level, bytes))
+            .map_err(error)
+    }
+
+    // write_u16_from visits the logical lanes in order, skipping surface padding.
+    pub(super) fn selector<'a>(
+        &'a self,
+        level: usize,
+        bytes: &'a [u8],
+    ) -> impl FnMut(&u8) -> u16 + 'a {
+        let rows = bytes.len();
+        let mut cursor = 0;
+        let mut row = 0;
+        let stride = 1 << level;
+        let final_level = level == self.levels();
+        move |&mark| {
+            let i = row;
+            row += 1;
+            if i % self.width == 0 {
+                cursor = i;
+            }
+            if final_level {
+                let end = i - i % self.width + self.width;
+                if cursor == end {
+                    return rows as u16;
+                }
+                while cursor + 1 < end && bytes[cursor] == 0 {
+                    cursor += 1;
+                }
+                cursor += 1;
+                (cursor - 1) as u16
+            } else {
+                let index = if i - cursor >= stride {
+                    i - stride
+                } else {
+                    rows
+                };
+                if mark != 0 {
+                    cursor = row;
+                }
+                index as u16
+            }
+        }
+    }
+
+    pub(super) fn bind(&self, b: &Builder, updates: &Tensor) -> Result<(Vec<Tensor>, Tensor)> {
+        let [rows, channels] = updates.shape()[..] else {
+            return Err("expected matrix updates".into());
+        };
+        if rows != self.batch * self.width {
+            return Err("inconsistent ScatterND row count".into());
+        }
+        // Slicing a single UInt16 surface before Gather can silently return
+        // zero on device. Give each level its own compact index surface.
+        let mut ports = Vec::with_capacity(self.levels() + 1);
+        let zero = b.constant(&vec![0f32; channels], [channels, 1])?;
+        let mut x = b.transpose(updates, [1, 0])?;
+        for level in 0..=self.levels() {
+            let ids = b.placeholder([rows], ane::DataType::UInt16)?;
+            ports.push(ids);
+            let padded = b.concat(&[&x, &zero], 1, false)?;
+            let add = b.gather(&padded, &ids, 1)?;
+            x = if level == self.levels() {
+                add
+            } else {
+                b.addition(&x, &add)?
+            };
+        }
+        Ok((ports, b.transpose(&x, [1, 0])?))
     }
 }

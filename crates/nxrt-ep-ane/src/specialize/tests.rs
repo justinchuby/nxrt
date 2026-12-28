@@ -4478,19 +4478,23 @@ fn native_widened_gemm_preserves_weight_order() {
     for i in 0..8 {
         weights[8 * (i + 2) + i] = f16::ONE.to_bits();
     }
-    let raw = weight(&mut g, DataType::Float16, &[16, 8], &weights);
+    let raw = weight(&mut g, DataType::Float16, &[16, 2, 4], &weights);
     let w = op(
         &mut g,
         "Cast",
         &[raw],
-        &[16, 8],
+        &[16, 2, 4],
         &[("to", Attribute::Int(1))],
     );
+    let shape = weight(&mut g, DataType::Int64, &[2], &[16i64, 8]);
+    let w = op(&mut g, "Reshape", &[w, shape], &[16, 8], &[]);
     let y = op(&mut g, "Gemm", &[x, w], &[1, 8], &[]);
     g.set_outputs(vec![y]);
     let data = (0..16).map(|i| i as f32).collect::<Vec<_>>();
-    let out = run_native(g, &[&data]);
+    let out = run_native(g.clone(), &[&data]);
     assert_eq!(out[0], data[2..10]);
+    g.add_input(shape);
+    assert!(build(&g).is_err());
 }
 
 #[test]
@@ -7023,4 +7027,153 @@ fn native_private_batch_views_remap_split_and_concat_axes() {
         let b = x[7 + 2 * row] - x[2 * row + 1];
         assert_eq!(y, [a, b, -a, -b]);
     }
+}
+
+fn prefix_scatter(width: usize, channels: usize) -> (Graph, ValueId) {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let count = 2 * width;
+    let updates = g.create_value(DataType::Float32, static_shape([count, channels]));
+    let mask = g.create_value(DataType::Bool, static_shape([2, width]));
+    g.set_inputs(vec![updates, mask]);
+    let src = g.create_value(DataType::Float32, static_shape([2, width]));
+    feed_cast(&mut g, mask, src);
+    let cast = g.create_value(DataType::Int64, static_shape([2, width]));
+    feed_cast(&mut g, src, cast);
+    let axis = weight(&mut g, DataType::Int64, &[], &[1i64]);
+    let axis_vec = weight(&mut g, DataType::Int64, &[1], &[1i64]);
+    let batch = weight(&mut g, DataType::Int64, &[2], &[0i64, width as i64]);
+    let shape = weight(&mut g, DataType::Int64, &[3], &[2i64, 1, 1]);
+    let flat = weight(&mut g, DataType::Int64, &[2], &[count as i64, 1]);
+    let size = weight(
+        &mut g,
+        DataType::Int64,
+        &[2],
+        &[count as i64, channels as i64],
+    );
+    let mut integer = |kind: &str, args: &[ValueId], dims: &[usize]| {
+        let y = g.create_value(DataType::Int64, static_shape(dims.iter().copied()));
+        let mut n = Node::new(
+            NodeId(0),
+            kind,
+            args.iter().copied().map(Some).collect(),
+            vec![y],
+        );
+        if kind == "CumSum" {
+            n.attributes.insert("exclusive".into(), Attribute::Int(1));
+        }
+        g.insert_node(n);
+        y
+    };
+    let sum = integer("CumSum", &[cast, axis], &[2, width]);
+    let lifted = integer("Unsqueeze", &[sum, axis_vec], &[2, 1, width]);
+    let offsets = integer("Reshape", &[batch, shape], &[2, 1, 1]);
+    let dest = integer("Add", &[lifted, offsets], &[2, 1, width]);
+    let ids = integer("Reshape", &[dest, flat], &[count, 1]);
+    let zero = op(&mut g, "ConstantOfShape", &[size], &[count, channels], &[]);
+    let y = op(
+        &mut g,
+        "ScatterND",
+        &[zero, ids, updates],
+        &[count, channels],
+        &[("reduction", Attribute::String(b"add".to_vec()))],
+    );
+    g.add_output(y);
+    (g, batch)
+}
+
+#[test]
+fn prefix_scatter_requires_fixed_batch_offsets() {
+    assert!(build(&prefix_scatter(1024, 1).0).is_err());
+    let (mut g, offsets) = prefix_scatter(4, 3);
+    assert!(build(&g).is_ok());
+    g.add_input(offsets);
+    assert!(build(&g).is_err());
+}
+
+#[test]
+#[ignore = "requires Apple Neural Engine"]
+fn native_prefix_scatter_sums_repeated_rows() {
+    for (width, channels) in [(4, 3), (4, 16), (7, 5), (1, 4), (16, 32), (256, 64)] {
+        let (g, _) = prefix_scatter(width, channels);
+        let mut mask = vec![0u8; width * 2];
+        for i in (1..width).step_by(2) {
+            mask[i] = 1;
+        }
+        let x: Vec<_> = (0..width * 2 * channels)
+            .map(|i| (i % 7 + 1) as f32)
+            .collect();
+        let mut expected = vec![0.; x.len()];
+        for b in 0..2 {
+            let mut row = b * width;
+            for i in b * width..(b + 1) * width {
+                for j in 0..channels {
+                    expected[row * channels + j] += x[i * channels + j];
+                }
+                row += mask[i] as usize;
+            }
+        }
+        let out = run_native_inputs(g, &[&x], Some(&mask));
+        assert_eq!(out[0], expected, "{width}x{channels}");
+    }
+}
+
+#[test]
+fn prefix_scatter_matches_all_short_masks_without_hardware() {
+    let (g, _) = prefix_scatter(4, 1);
+    let plan = build(&g).unwrap();
+    let rows = plan
+        .inputs
+        .values()
+        .find_map(|(_, transform)| match transform {
+            Some(Transform::PrefixRows(rows, _)) => Some(rows),
+            _ => None,
+        })
+        .unwrap();
+    for bits in 0..256 {
+        let mask = (0..8).map(|i| ((bits >> i) & 1) as u8).collect::<Vec<_>>();
+        let mut expected = [0; 8];
+        let mut values = [1, 2, 3, 4, 5, 6, 7, 8, 0];
+        for base in [0, 4] {
+            let mut dst = base;
+            for i in base..base + 4 {
+                expected[dst] += values[i];
+                dst += mask[i] as usize;
+            }
+        }
+        for level in 0..=rows.levels() {
+            let before = values;
+            for (i, id) in mask.iter().map(rows.selector(level, &mask)).enumerate() {
+                let v = before[id as usize];
+                values[i] = if level == rows.levels() {
+                    v
+                } else {
+                    values[i] + v
+                };
+            }
+        }
+        assert_eq!(values[..8], expected, "{bits:08b}");
+    }
+}
+
+#[test]
+fn boolean_mask_can_be_padded_after_widening() {
+    let mut g = cast_visibility();
+    let value = g.inputs()[0];
+    let feed = g.create_value(DataType::Bool, static_shape([2, 2]));
+    g.set_inputs(vec![feed]);
+    feed_cast(&mut g, feed, value);
+    let p = build(&g).unwrap();
+    let visibility = p
+        .inputs
+        .values()
+        .find_map(|(_, t)| match t {
+            Some(Transform::Mask(m)) => Some(m),
+            _ => None,
+        })
+        .unwrap();
+    let mut out = [0.; 10];
+    assert_eq!(visibility.dtype(), DataType::Bool);
+    visibility.write(&[0, 1, 1, 0], &mut out).unwrap();
+    assert_eq!(out, [1., 0., 1., 1., 1., 1., 1., 0., 1., 1.]);
 }

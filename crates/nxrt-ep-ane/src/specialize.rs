@@ -12,6 +12,7 @@ mod mask;
 pub(super) enum Transform {
     Fourier(Fourier),
     Truncate,
+    PrefixRows(mask::PrefixRows, usize),
     Coordinates(fourier::Coordinates),
     Indices(usize),
     RowSelector { last: bool },
@@ -1197,6 +1198,10 @@ fn build_source(g: &Source) -> Result<lower::Plan> {
         .iter()
         .filter_map(|&id| mask::Offsets::detect(g, g.node(id), &mut captured))
         .collect::<HashMap<_, _>>();
+    let scatters = order
+        .iter()
+        .filter_map(|&id| mask::PrefixRows::detect(g, g.node(id), &mut captured))
+        .collect::<HashMap<_, _>>();
     let promoted = promoted_inputs(g, &order, &masks, &indices, &offsets)?;
     let mut live: HashSet<_> = g.outputs().iter().copied().collect();
     let mut regions = HashMap::new();
@@ -1266,6 +1271,10 @@ fn build_source(g: &Source) -> Result<lower::Plan> {
         }
         if masks.contains_key(&out) || offsets.contains_key(&out) || truncated.contains_key(&out) {
             // Only the transformed branch skips the original feed.
+            continue;
+        }
+        if scatters.contains_key(&out) {
+            live.insert(input(n, 2)?);
             continue;
         }
         if let Some(r) =
@@ -1387,6 +1396,18 @@ fn build_source(g: &Source) -> Result<lower::Plan> {
         }
         let out = n.outputs()[0].unwrap();
         if !live.contains(&out) {
+            continue;
+        }
+        if let Some((slot, rows)) = scatters.get(&out) {
+            let updates = c.value(input(n, 2)?)?;
+            let (ports, y) = rows.bind(&c.b, &updates)?;
+            for (level, ids) in ports.into_iter().enumerate() {
+                inputs.insert(
+                    ids,
+                    (*slot, Some(Transform::PrefixRows(rows.clone(), level))),
+                );
+            }
+            c.values.insert(out, y);
             continue;
         }
         if let Some(&slot) = truncated.get(&out) {
