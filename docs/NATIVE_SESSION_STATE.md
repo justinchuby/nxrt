@@ -675,6 +675,13 @@ preserves it. A pinned checkpoint retains its own evidence. Restoring an
 eligible checkpoint within its original reset epoch restores that evidence.
 Rebuilding matching tokens or importing a state file cannot recreate it.
 
+A promotable branch extends the inherited state even if an unrelated
+conversation cached a longer matching prefix. Radix, connector and tiered
+cache keys cannot prove descent from the parent version. The branch can
+still publish a new checkpoint for other readers at commit. An edit that
+replaces the inherited prefix can reuse an external hit because committing
+the edit also gives up promotion rights.
+
 ### Selecting a live branch on a serving worker
 
 For a live decision, keep both observations. The parent version identifies
