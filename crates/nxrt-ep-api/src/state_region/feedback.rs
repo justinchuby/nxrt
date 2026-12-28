@@ -86,6 +86,57 @@ pub trait FixedBundleCompiler: Send + Sync {
     ) -> Result<Box<dyn FixedBundleKernel>>;
 }
 
+/// For each destination field, the index to borrow in the source snapshot.
+/// The default identity works at any width and needs no mapping allocation.
+/// A nonidentity order always covers the entire tuple exactly once.
+#[derive(Clone, Debug, Default)]
+pub struct FeedbackFieldOrder(Option<Arc<[usize]>>);
+
+impl FeedbackFieldOrder {
+    pub fn new(indices: Vec<usize>) -> Result<Self> {
+        if indices.iter().copied().eq(0..indices.len()) {
+            return Ok(Self::default());
+        }
+        let mut seen = vec![false; indices.len()];
+        for &i in &indices {
+            if i >= seen.len() || std::mem::replace(&mut seen[i], true) {
+                return Err(EpError::KernelFailed(format!(
+                    "invalid feedback field {i}, supply each source field in 0..{} exactly once",
+                    indices.len()
+                )));
+            }
+        }
+        Ok(Self(Some(indices.into())))
+    }
+
+    /// None means identity. Providers unable to reorder must decline Some.
+    pub fn indices(&self) -> Option<&[usize]> {
+        self.0.as_deref()
+    }
+
+    /// Resolve a chain directly against the original allocation. Reject
+    /// mismatched widths even when the destination would use a valid subset.
+    pub fn through(&self, source: &Self, fields: usize) -> Option<Self> {
+        if [self, source]
+            .iter()
+            .any(|map| map.indices().is_some_and(|v| v.len() != fields))
+        {
+            return None;
+        }
+        match (self.indices(), source.indices()) {
+            (None, _) => Some(source.clone()),
+            (_, None) => Some(self.clone()),
+            (Some(to), Some(from)) => {
+                // Composing bijections of the same width preserves bijectivity.
+                if to.iter().map(|&i| from[i]).eq(0..fields) {
+                    return Some(Self::default());
+                }
+                Some(Self(Some(to.iter().map(|&i| from[i]).collect())))
+            }
+        }
+    }
+}
+
 /// An immutable, pinned tuple. Read fields in source input order, then
 /// schema order. The version must remain readable after kernel destruction.
 pub trait FeedbackSnapshot: Any {
@@ -127,7 +178,13 @@ pub trait FixedBundleKernel {
     /// last reader or submission, even after the source kernel is dropped.
     /// Never copy payloads, reserve a bank or submit work here. Return None
     /// when unsupported. Logical slot authorization belongs to the caller.
-    fn share_snapshot(&self, _source: &dyn FeedbackSnapshot) -> Option<Box<dyn FeedbackSnapshot>> {
+    /// Apply the complete field order to the source's logical fields on
+    /// both readback and dispatch. Decline unsupported permutations.
+    fn share_snapshot(
+        &self,
+        _source: &dyn FeedbackSnapshot,
+        _order: &FeedbackFieldOrder,
+    ) -> Option<Box<dyn FeedbackSnapshot>> {
         None
     }
 
@@ -157,4 +214,32 @@ pub trait FixedBundleKernel {
         base: &dyn FeedbackSnapshot,
         inputs: &[TensorView],
     ) -> Result<Box<dyn FeedbackSubmission>>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn field_order_composes_only_complete_bijections() {
+        for bad in [vec![0, 0], vec![2, 0]] {
+            assert!(
+                FeedbackFieldOrder::new(bad)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("exactly once")
+            );
+        }
+        let direct = FeedbackFieldOrder::new(vec![0, 1, 2]).unwrap();
+        assert!(direct.indices().is_none());
+        let rotate = FeedbackFieldOrder::new(vec![1, 2, 0]).unwrap();
+        let reverse = FeedbackFieldOrder::new(vec![2, 1, 0]).unwrap();
+        assert_eq!(
+            reverse.through(&rotate, 3).unwrap().indices().unwrap(),
+            [0, 2, 1]
+        );
+        assert!(reverse.through(&reverse, 3).unwrap().indices().is_none());
+        assert!(direct.through(&rotate, 2).is_none());
+        assert!(rotate.through(&direct, 4).is_none());
+    }
 }

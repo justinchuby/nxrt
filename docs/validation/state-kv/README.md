@@ -505,6 +505,7 @@ export NXRT_ORT_LIB=/nonexistent/nxrt-no-ort RUST_MIN_STACK=16777216
 bazelisk build //:_nxrt-ep-ane-test //:_nxrt-ep-ane-test-transformer
 bazel-bin/_nxrt-ep-ane-test --ignored --exact --test-threads=1 --nocapture \
   specialize::tests::resident_history_and_linear_attention_match_host_feedback \
+  specialize::tests::reordered_slots_borrow_original_surfaces_with_one_free_bank \
   specialize::tests::fixed_banks_cross_compiled_transitions_under_one_authority \
   specialize::tests::opaque_fp16_fields_share_one_publication \
   feedback::pending::tests::delayed_completion_holds_both_banks
@@ -535,6 +536,17 @@ All values matched exactly. The resident path binds the state surfaces
 directly across seven intermediate boundaries. This removes 1,792 and
 14,336 logical bytes of explicit state copies respectively (seven reads
 and seven writes). Physical bus traffic and latency were not measured.
+
+On M5 Ultra, `reordered_slots_borrow_original_surfaces_with_one_free_bank`
+binds two same-schema FP16 slots to opposite inputs on sibling instances.
+A shared read returns (7, 3) for source (3, 7). Sharing back restores the
+original order. With one free destination bank, the asynchronous step adds
+2 to the first input and multiplies the second by 2. It finishes after the
+target program is dropped. The committed state is (9, 6). In the original
+slot order a synchronous step then produces (8, 18). Both handoffs report
+64 shared bytes and run with zero staging and upload allowances. Explicit
+test readbacks check the values. The original pin remains (3, 7), and
+releasing the last pins returns both funding counters to zero.
 
 For the cross-program test, two independently compiled FP16 graphs share
 an ordered pair of fields and a single physical funding authority. Each

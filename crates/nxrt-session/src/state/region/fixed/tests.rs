@@ -144,7 +144,15 @@ impl FeedbackSnapshot for Snapshot {
     }
 }
 impl FixedBundleKernel for Driver {
-    fn share_snapshot(&self, source: &dyn FeedbackSnapshot) -> Option<Box<dyn FeedbackSnapshot>> {
+    fn share_snapshot(
+        &self,
+        source: &dyn FeedbackSnapshot,
+        order: &FeedbackFieldOrder,
+    ) -> Option<Box<dyn FeedbackSnapshot>> {
+        // This provider needs a Host bridge for any change in order.
+        if order.indices().is_some() {
+            return None;
+        }
         let snapshot = (source as &dyn std::any::Any).downcast_ref::<Snapshot>()?;
         Some(Box::new(snapshot.clone()))
     }
@@ -175,7 +183,9 @@ impl FixedBundleKernel for Driver {
     ) -> EpResult<Box<dyn FeedbackSnapshot>> {
         assert!(!outputs.is_empty(), "unexpected forward reached the kernel");
         base.read(outputs)?;
-        Ok(self.share_snapshot(base).expect("driver input"))
+        Ok(self
+            .share_snapshot(base, &FeedbackFieldOrder::default())
+            .expect("driver input"))
     }
     fn submit(
         &mut self,
@@ -183,7 +193,8 @@ impl FixedBundleKernel for Driver {
         _: &[TensorView],
     ) -> EpResult<Box<dyn FeedbackSubmission>> {
         Ok(Box::new(transition::Submitted(
-            self.share_snapshot(base).expect("driver input"),
+            self.share_snapshot(base, &FeedbackFieldOrder::default())
+                .expect("driver input"),
         )))
     }
 }

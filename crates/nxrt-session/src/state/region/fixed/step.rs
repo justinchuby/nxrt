@@ -68,7 +68,7 @@ impl FixedBundleProgram {
         checkpoint.version().check(ticket.base().version())?;
         // Exact replicas retain the same logical schema. A permutation is
         // valid because the checkpoint binds fields by slot name.
-        self.matches_slot_order(ticket.base().get())?;
+        self.field_order(ticket.base().get())?;
         Ok(FixedBundleStep {
             target: self,
             ticket,

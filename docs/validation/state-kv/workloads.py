@@ -32,6 +32,7 @@ CASES = {
         "epcontext_cache::tests::device_cache_validates_registered_hardware_before_creating_an_ep",
         "epcontext_cache::tests::reload_restores_varying_axes_and_requires_the_ordered_feedback_interface",
         "plugin_interop::cuda::tests::runtime_api_table_validation_rejects_incomplete_or_mismatched_tables",
+        "state::region::fixed::checkpoint::tests::sharing_moves_complete_slot_ranges_in_consumer_order",
         "state::region::fixed::tests::availability_distinguishes_unknown_from_busy_and_checks_every_report",
         "state::region::fixed::tests::prepared_replica_moves_only_the_matching_idle_writer",
         "state::region::fixed::tests::shared_bank_pins_storage_and_standby_without_moving_the_writer",

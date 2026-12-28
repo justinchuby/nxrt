@@ -2895,6 +2895,141 @@ mod fp16_pair {
 
 #[test]
 #[ignore = "requires Apple Neural Engine and IOSurfaces"]
+fn reordered_slots_borrow_original_surfaces_with_one_free_bank() -> Result<()> {
+    use crate::feedback::funding_tests::Books;
+    use fp16_pair::{fill, out, view};
+    use nxrt_ep_api::state_region::FeedbackCapacity;
+    use nxrt_ir::state::{self, BundleField, BundleSpec};
+    use nxrt_memory_api::DeviceKey;
+    use nxrt_session::state::{
+        BundleOwner, FixedBundleBinding, FixedBundleProgram, ResidentTransfer, StateHandle,
+    };
+
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open("/tmp/onnx-genai-hostlock-darwin.flock")?;
+    lock.lock()?;
+    let mut g = Graph::new();
+    g.ir_version = Some(14);
+    g.set_opset_import("", 29);
+    g.set_opset_import(state::DOMAIN, state::VERSION);
+    let dtype = DataType::Float16;
+    let shape = static_shape([1, 16]);
+    let spec = BundleSpec {
+        schema: "accumulator.v1".into(),
+        fields: vec![BundleField {
+            name: "x".into(),
+            dtype,
+            shape: shape.clone(),
+        }],
+    };
+    let delta = g.create_named_value("delta", dtype, shape.clone());
+    g.add_input(delta);
+    for (input, op) in [("first", "Add"), ("second", "Mul")] {
+        let [prior, next] = [input.to_owned(), format!("{input}_next")].map(|name| {
+            let id = g.create_named_value(name, dtype, vec![]);
+            g.value_mut(id)
+                .set_declared_type(Some(state::bundle_type()));
+            id
+        });
+        g.add_input(prior);
+        g.add_output(next);
+        let [x, y] = std::array::from_fn(|_| g.create_value(dtype, shape.clone()));
+        g.insert_node(Node::new(
+            NodeId(0),
+            op,
+            vec![Some(x), Some(delta)],
+            vec![y],
+        ));
+        for node in [
+            Node::new(NodeId(0), "StateRead", vec![Some(prior)], vec![x]),
+            Node::new(
+                NodeId(0),
+                "StateReplace",
+                vec![Some(prior), Some(y)],
+                vec![next],
+            ),
+        ] {
+            let mut node = node.with_domain(state::DOMAIN);
+            node.attributes.extend(spec.attributes());
+            g.insert_node(node);
+        }
+    }
+    let graph = state::NativeStateGraph::new(g, &[])?;
+    let books = Books::new(DeviceKey::HOST);
+    let mut ep =
+        crate::AneExecutionProvider::default().with_feedback_funding(books.funding.clone())?;
+    nxrt_ep_api::ExecutionProvider::initialize(&mut ep, &Default::default())?;
+    let capacity = FeedbackCapacity {
+        banks: 2,
+        lanes: 1,
+        max_buffer_bytes: 1 << 20,
+    };
+    let owners = [BundleOwner::new(), BundleOwner::new()];
+    let a = FixedBundleBinding {
+        input: "first",
+        slot: "left",
+        owner: &owners[0],
+    };
+    let b = FixedBundleBinding {
+        input: "second",
+        slot: "right",
+        owner: &owners[1],
+    };
+    let mut source = FixedBundleProgram::select(&graph, &[&ep], capacity, &[a, b])?
+        .program
+        .unwrap();
+    let prepared = source.prepared().unwrap();
+    let mut target = prepared.bind(
+        capacity,
+        &[
+            FixedBundleBinding {
+                input: "first",
+                ..b
+            },
+            FixedBundleBinding {
+                input: "second",
+                ..a
+            },
+        ],
+    )?;
+    let head = StateHandle::new(source.seed(&[view(&fill(3.)), view(&fill(7.))])?);
+    let old = head.pin()?;
+    let shared = target.try_share(&old)?.expect("two reordered slots");
+    let read = |pin: &nxrt_session::state::VersionPin<nxrt_session::state::FixedBundleVersion>| -> Result<_> {
+        let (mut x, mut y) = (fill(0.), fill(0.));
+        pin.get().read(&mut [out(&mut x), out(&mut y)])?;
+        Ok((x, y))
+    };
+    assert_eq!(read(&shared)?, (fill(7.), fill(3.)));
+    let back = source.try_share(&shared)?.unwrap();
+    assert_eq!(read(&back)?, (fill(3.), fill(7.)));
+    drop((shared, back, source));
+    let neighbor = target.seed(&[view(&fill(0.)), view(&fill(0.))])?;
+    assert_eq!(target.availability()?.unwrap().free_banks, 1);
+    let host = nxrt_session::HostTensorAllocator::standalone();
+    let step = target.plan_step(head.reserve(old.version())?)?;
+    assert_eq!(step.transfer(), ResidentTransfer::Shared { bytes: 64 });
+    let pending = step.submit(&host, Default::default(), &[view(&fill(2.))])?;
+    drop(target);
+    let committed = pending.finish(&mut [])?.publish()?;
+    assert_eq!(read(&committed)?, (fill(9.), fill(6.)));
+    assert_eq!(read(&old)?, (fill(3.), fill(7.)));
+    let mut resumed = prepared.bind(capacity, &[a, b])?;
+    let step = resumed.plan_step(head.reserve(committed.version())?)?;
+    assert_eq!(step.transfer(), ResidentTransfer::Shared { bytes: 64 });
+    let next = step
+        .stage(&host, Default::default(), &[view(&fill(2.))], &mut [])?
+        .publish()?;
+    assert_eq!(read(&next)?, (fill(8.), fill(18.)));
+    drop((next, committed, head, old, neighbor, resumed));
+    books.check(0);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Apple Neural Engine and IOSurfaces"]
 fn fixed_banks_cross_compiled_transitions_under_one_authority() -> Result<()> {
     use crate::feedback::funding_tests::Books;
     use fp16_pair::{fill, graph, out, view};

@@ -42,6 +42,7 @@ impl AneFeedback {
             request: Fence(Some(request)),
             _base: base.clone(),
             candidate: AneFeedbackState {
+                order: Default::default(),
                 layout: base.layout.clone(),
                 bank: dispatch.bank.clone(),
             },
@@ -138,10 +139,12 @@ mod tests {
         let pending = PendingAneFeedback {
             request: Fence(Some(request)),
             _base: AneFeedbackState {
+                order: Default::default(),
                 layout: layout.clone(),
                 bank: banks[0].clone(),
             },
             candidate: AneFeedbackState {
+                order: Default::default(),
                 layout,
                 bank: banks[1].clone(),
             },

@@ -123,7 +123,12 @@ impl FixedBundleFactory for PreparedFeedback {
 }
 
 impl Layout {
-    fn accepts_bank(&self, bank: &Bank, funding: Option<&ResourceFunding>) -> bool {
+    fn accepts_bank(
+        &self,
+        bank: &Bank,
+        order: &FeedbackFieldOrder,
+        funding: Option<&ResourceFunding>,
+    ) -> bool {
         // Always prove compatibility against the original allocation.
         // A previous importer may have needed less trailing padding.
         match (&bank.grant, funding) {
@@ -131,33 +136,39 @@ impl Layout {
             (None, None) => {}
             _ => return false,
         }
-        // Allocation already checked these exact specs for siblings.
-        if Arc::ptr_eq(&self.native_inputs, &bank.home.native_inputs) {
+        // The allocation-time proof is positional. A permutation can
+        // change both shape and padding even between sibling instances.
+        if order.indices().is_none() && Arc::ptr_eq(&self.native_inputs, &bank.home.native_inputs) {
             return true;
         }
         self.dtype == bank.home.dtype
-            && self.shapes == bank.home.shapes
             && self.native_inputs.len() == bank.fields.len()
-            && self
-                .native_inputs
-                .iter()
-                .zip(&bank.fields)
-                .all(|(spec, field)| spec.validate(field).is_ok())
+            && self.native_inputs.iter().enumerate().all(|(i, spec)| {
+                let src = bank_index(order, i);
+                self.shapes[i] == bank.home.shapes[src] && spec.validate(&bank.fields[src]).is_ok()
+            })
     }
 }
 
 impl FixedBundleKernel for AneFeedback {
-    fn share_snapshot(&self, source: &dyn FeedbackSnapshot) -> Option<Box<dyn FeedbackSnapshot>> {
+    fn share_snapshot(
+        &self,
+        source: &dyn FeedbackSnapshot,
+        order: &FeedbackFieldOrder,
+    ) -> Option<Box<dyn FeedbackSnapshot>> {
         let source = (source as &dyn Any).downcast_ref::<AneFeedbackState>()?;
+        let order = order.through(&source.order, source.bank.fields.len())?;
         self.layout
             .accepts_bank(
                 &source.bank,
+                &order,
                 self.prepared.provider.feedback_funding.as_ref(),
             )
             .then(|| {
                 Box::new(AneFeedbackState {
                     layout: self.layout.clone(),
                     bank: source.bank.clone(),
+                    order,
                 }) as Box<dyn FeedbackSnapshot>
             })
     }
@@ -230,29 +241,46 @@ mod tests {
             grant: None,
         };
         let target = layout(spec.clone());
-        assert!(target.accepts_bank(&bank, None));
+        let identity = FeedbackFieldOrder::default();
+        assert!(target.accepts_bank(&bank, &identity, None));
         let strided = spec.clone().with_row_stride(32).unwrap();
-        assert!(!layout(strided).accepts_bank(&bank, None));
+        assert!(!layout(strided.clone()).accepts_bank(&bank, &identity, None));
+        // Even sibling instances must check remapped fields against the
+        // backing. Here only field 1 satisfies the wider row stride.
+        let sibling = layout(strided.clone());
+        let mixed = Bank {
+            home: Arc::new(sibling.clone()),
+            fields: vec![spec.allocate().unwrap(), strided.allocate().unwrap()],
+            grant: None,
+        };
+        let flipped = FeedbackFieldOrder::new(vec![1, 0]).unwrap();
+        assert!(sibling.accepts_bank(&mixed, &identity, None));
+        assert!(!sibling.accepts_bank(&mixed, &flipped, None));
+        let reordered = Layout {
+            native_inputs: Arc::from([strided, spec.clone()]),
+            ..sibling
+        };
+        assert!(reordered.accepts_bank(&mixed, &flipped, None));
         let bytes = bank.fields[1].allocation_size();
         let padded = spec
             .clone()
             .with_layout(*spec.strides(), bytes + 1)
             .unwrap();
-        assert!(!layout(padded).accepts_bank(&bank, None));
+        assert!(!layout(padded).accepts_bank(&bank, &identity, None));
         // The physical allocation may exceed the output's logical extent.
         let fits = spec.clone().with_layout(*spec.strides(), bytes).unwrap();
-        assert!(layout(fits).accepts_bank(&bank, None));
+        assert!(layout(fits).accepts_bank(&bank, &identity, None));
 
         let books = funding_tests::Books::new(DeviceKey::HOST);
-        assert!(!target.accepts_bank(&bank, Some(&books.funding)));
+        assert!(!target.accepts_bank(&bank, &identity, Some(&books.funding)));
         bank.grant = Some(
             books
                 .funding
                 .reserve(ResourceClass::SessionWorkspace, (2 * bytes) as u64)
                 .unwrap(),
         );
-        assert!(!target.accepts_bank(&bank, None));
-        assert!(target.accepts_bank(&bank, Some(&books.funding)));
+        assert!(!target.accepts_bank(&bank, &identity, None));
+        assert!(target.accepts_bank(&bank, &identity, Some(&books.funding)));
         drop(bank);
         books.check(0);
     }
