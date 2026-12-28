@@ -4336,3 +4336,62 @@ fn native_video_patch_preserves_filter_and_frame_order() {
         }
     }
 }
+
+fn head_projection(trans_b: bool) -> Graph {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let x = g.create_value(DataType::Float32, static_shape([1, 2, 8, 8]));
+    let d = g.create_value(DataType::Float32, static_shape([1, 2, 8, 1]));
+    g.add_input(x);
+    g.add_input(d);
+    let y = op(&mut g, "Div", &[x, d], &[1, 2, 8, 8], &[]);
+    let y = op(
+        &mut g,
+        "Transpose",
+        &[y],
+        &[1, 8, 2, 8],
+        &[("perm", Attribute::Ints(vec![0, 2, 1, 3]))],
+    );
+    let shape = weight(&mut g, DataType::Int64, &[3], &[1i64, 8, 16]);
+    let y = op(&mut g, "Reshape", &[y, shape], &[1, 8, 16], &[]);
+    let mut data = [0f32; 256];
+    for i in 0..16 {
+        let j = (i + 3) % 16;
+        data[if trans_b { i * 16 + j } else { j * 16 + i }] = 0.5;
+    }
+    let w = weight(&mut g, DataType::Float32, &[16, 16], &data);
+    let y = op(
+        &mut g,
+        "Gemm",
+        &[y, w],
+        &[1, 8, 16],
+        &[("transB", Attribute::Int(i64::from(trans_b)))],
+    );
+    let bias = weight(&mut g, DataType::Float32, &[16], &[0.25f32; 16]);
+    let y = op(&mut g, "Add", &[y, bias], &[1, 8, 16], &[]);
+    g.add_output(y);
+    g
+}
+
+#[test]
+fn projected_heads_accept_both_weight_orders() {
+    for trans_b in [false, true] {
+        plan(&head_projection(trans_b)).unwrap();
+    }
+}
+
+#[test]
+#[ignore = "requires Apple Neural Engine"]
+fn native_head_projection_preserves_each_lane() {
+    let x = (0..128).map(|i| i as f32 / 32.).collect::<Vec<_>>();
+    let d = (0..16).map(|i| (1 << (i % 4)) as f32).collect::<Vec<_>>();
+    for trans_b in [false, true] {
+        let y = run_native(head_projection(trans_b), &[&x, &d]);
+        for (i, &actual) in y[0].iter().enumerate() {
+            let c = (i + 3) % 16;
+            let row = c / 8 * 8 + i / 16;
+            let expected = x[row * 8 + c % 8] * 0.5 / d[row] + 0.25;
+            assert_eq!(actual, expected, "lane {i}");
+        }
+    }
+}
