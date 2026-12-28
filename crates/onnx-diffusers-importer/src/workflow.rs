@@ -249,8 +249,8 @@ pub fn import_with_audio_limit(
         max_audio_samples.is_none() || class == "DanceDiffusionPipeline",
         "an audio sample limit requires DanceDiffusionPipeline"
     );
-    if matches!(class, "StableDiffusion3Pipeline" | "AuraFlowPipeline") {
-        return image_flow::assemble(root, None, admission, options, false);
+    if image_flow::Profile::parse(class).is_some() {
+        return image_flow::assemble(root, image_flow::Captions::Prompt, admission, options);
     }
     if class == "StableAudioPipeline" {
         return audio::import_text_audio(root, options, admission);

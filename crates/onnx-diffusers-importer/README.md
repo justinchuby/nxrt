@@ -12,7 +12,7 @@ controls and `NoiseInput::Supplied`. Use `--motion-dir` and `--frames` to
 select `import_animatediff` with checkpoint precision. See the
 [CLI examples](../nxrt-cli/README.md#video-frames-and-audio).
 
-The CLI calls `import_diffusers` for supported SD, SDXL, SD3, SD3.5, AuraFlow, FLUX and Stable Audio snapshots
+The CLI calls `import_diffusers` for supported SD, SDXL, SD3, SD3.5, AuraFlow, FLUX, PixArt, Latte and Stable Audio snapshots
 with tokenizer assets and a choice of seed or explicit noise.
 For SD and SDXL still images, omit either or both
 latent dimensions to use the corresponding UNet `sample_size` defaults
@@ -579,6 +579,30 @@ rows for denoising. The graph derives the target layout from the grid and
 runs separate causal prefix and full target attention. It does not cache
 prefix state between calls. Condition images, layered positions and extra
 time conditions are outside these single-target profiles.
+
+### Text to images and video with PixArt and Latte
+
+```sh
+nxrt import ./latte --package-dir latte-video --guidance-scale 4 --steps 30
+nxrt generate ./latte-video "A boat sailing past a lighthouse" --negative-prompt "fog" --steps 20 --seed 42 --output clip.mp4 --fps 8
+nxrt import ./pixart --package-dir still --guidance-scale 4
+nxrt generate ./still "An island at dawn" --seed 42 --output island.png
+```
+
+The DDIM profiles below also accept raw prompts through `import_diffusers`
+when the snapshot includes a T5EncoderModel and T5 Unigram tokenizer JSON.
+Import fixes the square grid, guidance layout and token capacity. Default
+capacities are 120 for Latte and PixArt Alpha and 300 for PixArt Sigma.
+Use `--t5-tokens` to set a capacity from 2 to 512 within the tokenizer
+limit. The packaged tokenizer lowercases and trims like the Diffusers
+`clean_caption=False` path. No resolution binning or HTML cleanup runs.
+
+The workflow encodes each prompt once. PixArt masks the padding of each
+row independently. For one Latte clip both rows use the positive prompt
+length in cross-attention after independent T5 encoding. On paired
+exports a guidance scale at or below one selects the positive prediction.
+Latte keeps the configured frame count. Use a directory as `--output`
+to save individual PNG frames.
 
 ### Caption states to images or video with DDIM
 

@@ -95,7 +95,7 @@ pub(in crate::workflow) fn import_text_audio(
         config,
         vocab,
         length,
-        true,
+        crate::tokenizer::TokenizerMode::T5,
     )?;
     let t5 = onnx_transformers_importer::import_t5_encoder_checkpoint(
         &root.join("text_encoder"),

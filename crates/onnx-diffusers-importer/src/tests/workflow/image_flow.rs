@@ -387,7 +387,7 @@ fn fixed_variance_patch_workflows_match_framewise_reference() -> Result<()> {
             1,
         ),
     ] {
-        let dir = patch::snapshot(kind);
+        let dir = patch::snapshot_width(kind, 32);
         let root = dir.path();
         let decoder = super::super::vae::decoder_fixture(Pipeline::StableDiffusionPipeline, 2);
         let mut inventory = inspect_diffusers(decoder.path(), Limits::default())?;
@@ -424,7 +424,7 @@ fn fixed_variance_patch_workflows_match_framewise_reference() -> Result<()> {
             vec![1, 2, 4, 4]
         };
         let noise = data(32 * frames);
-        let captions = data(72);
+        let captions = data(192);
         let req = || -> Result<_> {
             Ok(
                 PipelineGenerateRequest::new(GenerateRequest::new(GeneratePrompt::TokenIds(
@@ -439,7 +439,7 @@ fn fixed_variance_patch_workflows_match_framewise_reference() -> Result<()> {
                 )
                 .with_input(
                     "encoder_hidden_states",
-                    Tensor::from_slice_f32(&captions, &[2, 3, 12])?,
+                    Tensor::from_slice_f32(&captions, &[2, 3, 32])?,
                 ),
             )
         };
@@ -477,13 +477,13 @@ fn fixed_variance_patch_workflows_match_framewise_reference() -> Result<()> {
                 ("timestep", &CpuTensor::from_f32(&[1], &[0.])?),
                 (
                     "encoder_hidden_states",
-                    &CpuTensor::from_f32(&[1, 3, 12], ctx)?,
+                    &CpuTensor::from_f32(&[1, 3, 32], ctx)?,
                 ),
             ])?[0]
                 .to_vec_f32())
         };
-        let neg = predict(&mut dit, &captions[..36])?;
-        let pos = predict(&mut dit, &captions[36..])?;
+        let neg = predict(&mut dit, &captions[..96])?;
+        let pos = predict(&mut dit, &captions[96..])?;
         assert_eq!(neg.len(), 2 * noise.len());
         let actual = image.to_vec_f32()?;
         for frame in 0..frames {
@@ -507,6 +507,53 @@ fn fixed_variance_patch_workflows_match_framewise_reference() -> Result<()> {
         assert_eq!(engine.component_invocations()["transformer"], 1);
         engine.run_pipeline_outputs(req()?)?;
         assert_eq!(engine.component_invocations()["transformer"], 2);
+        let flow = flow_text_snapshot()?;
+        for folder in ["tokenizer", "text_encoder"] {
+            fs::rename(flow.path().join(format!("{folder}_2")), root.join(folder))?;
+        }
+        let mut index: Value = read_json(&root.join("model_index.json"), Limits::default())?;
+        index["text_encoder"] = json!(["transformers", "T5EncoderModel"]);
+        index["tokenizer"] = json!(["transformers", "T5Tokenizer"]);
+        write(root, "model_index.json", index);
+        let raw = |tokens| -> Result<Engine> {
+            let mut o = media_options(NoiseInput::Supplied, 1, 2);
+            o.max_output_pixels = frames * 64;
+            o.guidance_scale = Some(3.);
+            o.latent_width = None;
+            o.latent_height = None;
+            o.t5_tokens = std::num::NonZeroUsize::new(tokens);
+            // Keep the package alive for lazy component loads.
+            let path = dst.path().join(format!("text-{tokens}"));
+            fs::create_dir(&path)?;
+            package(&path, import_diffusers(root, Arc::new(Admission), o)?)
+        };
+        let generate = |engine: &mut Engine, text: &str| -> Result<Vec<f32>> {
+            let r = PipelineGenerateRequest::new(GenerateRequest::new(GeneratePrompt::Text(
+                text.into(),
+            )))
+            .with_negative_prompt("b")
+            .with_input(
+                "noise",
+                Tensor::from_slice_f32(
+                    &noise,
+                    &shape.iter().map(|&n| n as i64).collect::<Vec<_>>(),
+                )?,
+            );
+            let out = engine.run_pipeline_outputs(r)?;
+            let calls = engine.component_invocations();
+            for stage in ["t5", "join_text", "vae"] {
+                assert_eq!(calls[stage], 1);
+            }
+            assert_eq!(calls["transformer"], 2);
+            Ok(out.aggregate("image").unwrap().to_vec_f32()?)
+        };
+        let mut padded = raw(7)?;
+        let a = generate(&mut padded, " AB ")?;
+        let b = generate(&mut raw(3)?, "ab")?;
+        for (x, y) in a.iter().zip(b) {
+            assert!((x - y).abs() < 3e-5, "{name}: {x} vs {y}");
+        }
+        assert_ne!(a, generate(&mut padded, "ba")?);
     }
     Ok(())
 }
