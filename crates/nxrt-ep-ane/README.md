@@ -302,7 +302,17 @@ RotaryEmbedding supports packed and head-major inputs with per-token
 sine and cosine tables, including partial and interleaved rotation. Static
 vector or matrix Gather indices select slices of immutable FP32 tensors
 at compile time. A following filter-only Reshape or Unsqueeze folds into
-the same constant, including repeated or negative kernel indices. Grouped Attention accepts explicit zero softcap and internal
+the same constant, including repeated or negative kernel indices. Static OIHW filters can
+fold a scalar scale or replicate a single FP32 kernel across output channels
+(up to 2 MiB packed). Widened half-precision temporal filters keep NCW layout.
+Constant and edge Pad can extend the last three axes of untiled tensors.
+
+With FP16 compute enabled, ordered float comparisons can supply private
+conditions for FP32 Where branches. Values that round to the same half may
+compare equal. ReduceL2 and ReduceSumSquare also accept omitted axes with
+the default full reduction.
+
+Grouped Attention accepts explicit zero softcap and internal
 FP16 or BF16 projections with matching operand types. Positive softcap and
 runtime position IDs remain unsupported.
 

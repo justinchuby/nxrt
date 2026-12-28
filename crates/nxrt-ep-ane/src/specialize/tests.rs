@@ -4958,7 +4958,7 @@ fn constant_pad_checks_logical_axes_and_rank() {
         plan(&g).unwrap();
     }
     for g in [
-        sequence_pad(&[2, 3, 4], &[1, 0, 0, 0, 0, 0], &[3, 3, 4]),
+        sequence_pad(&[2, 2, 3, 4], &[1, 0, 0, 0, 0, 0, 0, 0], &[3, 2, 3, 4]),
         sequence_pad(&[2, 3, 4], &[0, 0, 0, 0, 0, 1], &[2, 3, 4]),
         sequence_pad(&[2, 3, 4], &[0, 0, 0, 1], &[2, 3, 5]),
         sequence_pad(&[2, 3, 4], &[0, 0, -1, 0, 0, 1], &[2, 3, 4]),
@@ -7559,4 +7559,135 @@ fn fixed_invocation_reuses_only_exact_snapshots_across_private_frames() -> Resul
         bytemuck::cast_slice::<_, u8>(&fill(69.))
     );
     Ok(())
+}
+
+fn transformed_filters(reverse: bool) -> (Graph, ValueId, ValueId) {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let x = g.create_value(DataType::Float32, static_shape([1, 1, 2, 2]));
+    g.add_input(x);
+    let raw = weight(&mut g, DataType::Float16, &[1; 4], &[0x3800u16]);
+    let w = op(
+        &mut g,
+        "Cast",
+        &[raw],
+        &[1; 4],
+        &[("to", Attribute::Int(1))],
+    );
+    let scale = weight(&mut g, DataType::Float32, &[], &[4f32]);
+    let args = if reverse { [scale, w] } else { [w, scale] };
+    let scaled = op(&mut g, "Mul", &args, &[1; 4], &[]);
+    let a = op(&mut g, "Conv", &[x, scaled], &[1, 1, 2, 2], &[]);
+    let row = weight(&mut g, DataType::Float32, &[1; 4], &[-1f32]);
+    let shape = weight(&mut g, DataType::Int64, &[4], &[2i64, 1, 1, 1]);
+    let expanded = op(&mut g, "Expand", &[row, shape], &[2, 1, 1, 1], &[]);
+    let y = op(&mut g, "Conv", &[a, expanded], &[1, 2, 2, 2], &[]);
+    g.add_output(y);
+    (g, scale, row)
+}
+
+fn widened_temporal_filter() -> Graph {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let x = g.create_value(DataType::Float32, static_shape([1, 1, 4]));
+    g.add_input(x);
+    let raw = weight(&mut g, DataType::Float16, &[1, 1, 2], &[0x3c00u16, 0x3800]);
+    let w = op(
+        &mut g,
+        "Cast",
+        &[raw],
+        &[1, 1, 2],
+        &[("to", Attribute::Int(1))],
+    );
+    let y = op(&mut g, "Conv", &[x, w], &[1, 1, 3], &[]);
+    g.add_output(y);
+    g
+}
+
+#[test]
+fn filter_transforms_require_immutable_sources() {
+    plan(&widened_temporal_filter()).unwrap();
+    for reverse in [true, false] {
+        let (mut g, scale, row) = transformed_filters(reverse);
+        plan(&g).unwrap();
+        g.add_input(if reverse { scale } else { row });
+        assert!(plan(&g).is_err());
+    }
+}
+
+#[test]
+#[ignore = "requires Apple Neural Engine"]
+fn native_filter_transforms_preserve_rows_and_taps() {
+    let input = &[1., 2., 3., 4.];
+    assert_eq!(
+        run_native(widened_temporal_filter(), &[input])[0],
+        [2., 3.5, 5.]
+    );
+    assert_eq!(
+        run_native(transformed_filters(true).0, &[input])[0],
+        [-2., -4., -6., -8., -2., -4., -6., -8.]
+    );
+    let g = sequence_pad(&[1, 2, 1, 2], &[0, 1, 0, 0, 0, 1, 0, 0], &[1, 4, 1, 2]);
+    assert_eq!(
+        run_native(g, &[input])[0],
+        [-1., -1., 1., 2., 3., 4., -1., -1.]
+    );
+}
+
+fn norm_selector(kind: &str, reverse: bool) -> (Graph, ValueId) {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let x = g.create_value(DataType::Float32, static_shape([1, 2]));
+    g.add_input(x);
+    let norm = op(&mut g, "ReduceL2", &[x], &[1, 1], &[]);
+    let threshold = weight(&mut g, DataType::Float32, &[1, 1], &[5f32]);
+    let pred = g.create_value(DataType::Bool, static_shape([1, 1]));
+    g.insert_node(Node::new(
+        NodeId(0),
+        kind,
+        if reverse {
+            vec![Some(threshold), Some(norm)]
+        } else {
+            vec![Some(norm), Some(threshold)]
+        },
+        vec![pred],
+    ));
+    let square = op(&mut g, "ReduceSumSquare", &[x], &[1, 1], &[]);
+    let y = op(&mut g, "Where", &[pred, square, norm], &[1, 1], &[]);
+    g.add_output(y);
+    (g, pred)
+}
+
+#[test]
+fn norm_comparisons_stay_private() {
+    for kind in ["Less", "LessOrEqual", "Greater", "GreaterOrEqual"] {
+        let (mut g, pred) = norm_selector(kind, false);
+        plan(&g).unwrap();
+        g.add_output(pred);
+        assert!(plan(&g).is_err());
+    }
+}
+
+#[test]
+#[ignore = "requires Apple Neural Engine"]
+fn native_norm_comparisons_preserve_ties() {
+    for (kind, tie, above, below) in [
+        ("Less", 5., 10., 100.),
+        ("Greater", 5., 100., 10.),
+        ("LessOrEqual", 25., 10., 100.),
+        ("GreaterOrEqual", 25., 100., 10.),
+    ] {
+        for reverse in [false, true] {
+            for (input, expected) in [
+                ([3., 4.], tie),
+                ([6., 8.], if reverse { below } else { above }),
+            ] {
+                assert_eq!(
+                    run_native(norm_selector(kind, reverse).0, &[&input])[0],
+                    [expected],
+                    "{kind} {reverse} {input:?}"
+                );
+            }
+        }
+    }
 }

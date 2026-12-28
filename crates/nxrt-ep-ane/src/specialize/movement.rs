@@ -92,8 +92,37 @@ pub(super) fn pad(g: &Source, b: &Builder, n: &Node, x: &Tensor) -> Result<Tenso
     if !(1..=4).contains(&x.shape().len()) || x.shape() != dims(g, input(n, 0)?)? {
         return Err("Pad requires untiled rank 1..4 input".into());
     }
-    let (padding, mode, fill) = mil_padding(g, n)?;
-    Ok(b.pad(x, padding, mode, fill)?)
+    let ([front, back, top, bottom, left, right], mode, fill) = mil_padding(g, n)?;
+    let spatial = b.pad(x, [top, bottom, left, right], mode, fill)?;
+    if front == 0 && back == 0 {
+        return Ok(spatial);
+    }
+    let [outer @ .., d, h, w] = spatial.shape() else {
+        return Err("expected planes for leading Pad".into());
+    };
+    let padded = pad_planes(
+        b,
+        &spatial,
+        [outer.iter().product(), 1, *d, h * w],
+        [front, back],
+        mode,
+        fill,
+    )?;
+    reshape(b, &padded, &dims(g, n.outputs()[0].unwrap())?)
+}
+
+// Treat a complete inner plane as one row so edge padding repeats
+// whole planes without moving or reordering individual channels.
+fn pad_planes(
+    b: &Builder,
+    x: &Tensor,
+    shape: [usize; 4],
+    [front, back]: [usize; 2],
+    mode: ane::PadFillMode,
+    fill: f32,
+) -> Result<Tensor> {
+    let planes = b.reshape(x, shape)?;
+    Ok(b.pad(&planes, [front, back, 0, 0], mode, fill)?)
 }
 
 // Pad H and W independently per frame before extending D. Padding the
@@ -114,8 +143,14 @@ pub(super) fn video_pad(g: &Source, b: &Builder, pad: &Node, x: &Tensor) -> Resu
     if front == 0 && back == 0 {
         return Ok(b.reshape(&spatial, [n, c, d * height, width])?);
     }
-    let temporal = b.reshape(&spatial, [n, c, d, height * width])?;
-    let padded = b.pad(&temporal, [front, back, 0, 0], mode, fill)?;
+    let padded = pad_planes(
+        b,
+        &spatial,
+        [n, c, d, height * width],
+        [front, back],
+        mode,
+        fill,
+    )?;
     Ok(b.reshape(&padded, [n, c, (d + front + back) * height, width])?)
 }
 

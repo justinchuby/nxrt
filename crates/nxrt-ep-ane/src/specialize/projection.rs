@@ -29,7 +29,7 @@ pub(super) fn projection_constant(
     }
     let count = nxrt_ir::checked_numel(shape).ok_or("projection constant size overflow")?;
     let indices = transpose.then(|| (0..count).map(|i| (i % shape[1]) * shape[0] + i / shape[1]));
-    pack(g, b, id, shape, indices)
+    pack(g, b, id, shape, indices, 1.)
 }
 
 // build_source validates the target of every Reshape, including folded views.
@@ -50,9 +50,13 @@ pub(super) fn filter_source(g: &Source, view: ValueId) -> Option<ValueId> {
 
 // A filter-only view can be packed directly from its checkpoint rows.
 // build_source validates every Reshape target even when the view is skipped.
-pub(super) struct FilterView {
-    raw: ValueId,
-    channels_last: Option<bool>,
+pub(super) enum FilterView {
+    View {
+        raw: ValueId,
+        channels_last: Option<bool>,
+    },
+    Scaled(ValueId, f32),
+    Expanded(ValueId),
 }
 
 impl FilterView {
@@ -70,6 +74,38 @@ impl FilterView {
         {
             return None;
         }
+        let target = dims(g, out).ok()?;
+        let n = g.node(g.value(out).producer()?);
+        if let [Some(a), Some(b)] = *n.inputs()
+            && n.attributes.is_empty()
+        {
+            if n.op_type == "Mul" {
+                for (id, factor) in [(a, b), (b, a)] {
+                    if g.value(id).dtype() == DataType::Float32
+                        && dims(g, id).ok()? == target
+                        && (g.is_constant_initializer(id) || widened_weight(g, id).is_some())
+                        && let Ok(scale) = scalar_float(g, factor)
+                        && scale.is_finite()
+                    {
+                        return Some(Self::Scaled(id, scale));
+                    }
+                }
+            }
+            if n.op_type == "Expand"
+                && g.is_constant_initializer(a)
+                && g.value(a).dtype() == DataType::Float32
+                && dims(g, b).ok()? == [4]
+                && ints(g, b)
+                    .ok()?
+                    .into_iter()
+                    .eq(target.iter().map(|&d| d as i64))
+                && dims(g, a).ok()? == [1, target[1], target[2], target[3]]
+                // Bound replication of one kernel to 2 MiB of packed FP16.
+                && target.iter().product::<usize>() <= 1 << 20
+            {
+                return Some(Self::Expanded(a));
+            }
+        }
         let (view, channels_last) = match nxrt_ir::conv::channels_last_filter(g, conv) {
             Some((_, v)) => (v, Some(conv.op_type == "ConvTranspose")),
             None => (out, None),
@@ -83,23 +119,39 @@ impl FilterView {
                 .is_ok_and(|n| n.input_values().all(|v| g.is_constant_initializer(v)));
         (g.value(raw).dtype() == DataType::Float32
             && (gathered || g.is_constant_initializer(raw) || widened_weight(g, raw).is_some()))
-        .then_some(Self { raw, channels_last })
+        .then_some(Self::View { raw, channels_last })
     }
 
     pub(super) fn bind(&self, g: &Source, b: &Builder, out: ValueId) -> Result<Tensor> {
         let shape: [usize; 4] = dims(g, out)?
             .try_into()
             .map_err(|_| "expected rank-four filter")?;
-        if let Ok(n) = producer(g, self.raw, "Gather") {
-            return movement::gather(g, b, n, &shape);
+        match *self {
+            Self::Expanded(raw) => {
+                let w = constant(g, raw, DataType::Float32)?;
+                let row = w
+                    .data
+                    .chunks_exact(4)
+                    .map(|v| f32::from_le_bytes(v.try_into().unwrap()));
+                embed(b, &shape, (0..shape[0]).flat_map(|_| row.clone()))
+            }
+            Self::Scaled(raw, scale) => {
+                pack(g, b, raw, &shape, None::<std::ops::Range<usize>>, scale)
+            }
+            Self::View { raw, channels_last } => {
+                if let Ok(n) = producer(g, raw, "Gather") {
+                    return movement::gather(g, b, n, &shape);
+                }
+                pack(
+                    g,
+                    b,
+                    raw,
+                    &shape,
+                    channels_last.map(|t| lower::filter_indices(shape, t)),
+                    1.,
+                )
+            }
         }
-        pack(
-            g,
-            b,
-            self.raw,
-            &shape,
-            self.channels_last.map(|t| lower::filter_indices(shape, t)),
-        )
     }
 }
 
@@ -109,6 +161,7 @@ fn pack(
     id: ValueId,
     shape: &[usize],
     indices: Option<impl Iterator<Item = usize>>,
+    scale: f32,
 ) -> Result<Tensor> {
     let id = widened_weight(g, id).unwrap_or(id);
     let dtype = g.value(id).dtype();
@@ -131,7 +184,7 @@ fn pack(
                 shape,
                 source.map(|i| {
                     let start = 4 * i;
-                    f32::from_le_bytes(data[start..start + 4].try_into().unwrap())
+                    f32::from_le_bytes(data[start..start + 4].try_into().unwrap()) * scale
                 }),
             )
         }
@@ -140,7 +193,7 @@ fn pack(
                 let offset = 2 * i;
                 u16::from_le_bytes([data[offset], data[offset + 1]])
             };
-            if dtype == DataType::Float16 && direct {
+            if dtype == DataType::Float16 && direct && scale == 1. {
                 if (0..count).any(|i| !f16::from_bits(bits(i)).is_finite()) {
                     return Err(
                         format!("projection constant {id:?} requires finite FP16 values").into(),
@@ -152,11 +205,12 @@ fn pack(
                 b,
                 shape,
                 source.map(|i| {
-                    if dtype == DataType::BFloat16 {
-                        half::bf16::from_bits(bits(i)).to_f32()
-                    } else {
-                        f16::from_bits(bits(i)).to_f32()
-                    }
+                    scale
+                        * if dtype == DataType::BFloat16 {
+                            half::bf16::from_bits(bits(i)).to_f32()
+                        } else {
+                            f16::from_bits(bits(i)).to_f32()
+                        }
                 }),
             )
         }
