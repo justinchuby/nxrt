@@ -488,7 +488,14 @@ fn tensor_convolution_needs_complete_spatial_and_channel_tiles() {
                 assert!(
                     program
                         .code
-                        .contains(&format!("matmul2d_descriptor(32, {pixels}, 32,"))
+                        .contains(&format!("matmul2d_descriptor(32, {pixels}, 96,"))
+                );
+                assert!(program.code.contains("W[r][fx][lane]"));
+                assert!(program.code.contains("dextents<int32_t, 2>(96, 32)"));
+                assert!(
+                    program
+                        .code
+                        .contains(&format!("dextents<int32_t, 2>({pixels}, 96)"))
                 );
                 assert_eq!(
                     program.workgroup,
@@ -1039,12 +1046,14 @@ MAIN_FUNCTION($0) {{
   device const ushort* w_ptr = reinterpret_cast<device const ushort*>(args.weights.GetHandle());
   device const {sram_ty}4* x_ptr = reinterpret_cast<device const {sram_ty}4*>(args.src.GetHandle());
   alignas(16) threadgroup {sram_ty}4 X[3][32][{slices}];
-  threadgroup {sram_ty} W[3][32][32];
+  // Flatten (horizontal tap, input channel) into the shared reduction
+  // dimension of both tiles. Keep the original tap order and footprint.
+  threadgroup {sram_ty} W[32][3][32];
 
   using Matrix = tensor<threadgroup {sram_ty}, dextents<int32_t, 2>, tensor_inline>;
   auto shape = dextents<int32_t, 2>({pixels}, 32);
   mpp::tensor_ops::matmul2d<
-      mpp::tensor_ops::matmul2d_descriptor(32, {pixels}, 32, false, false, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
+      mpp::tensor_ops::matmul2d_descriptor(32, {pixels}, 96, false, false, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
       execution_simdgroups<4>> mm;
   auto acc = mm.get_destination_cooperative_tensor<Matrix, Matrix, float>();
   for (int i = 0; i < acc.get_capacity(); ++i) {{
@@ -1079,15 +1088,12 @@ MAIN_FUNCTION($0) {{
         int r = tid / 32 + i * 4;
         int w_base = ((oc0 + r) * {ic} + ic0 + lane) * 9 + fy * 3;
         #pragma unroll
-        for (int fx = 0; fx < 3; ++fx) W[fx][r][lane] = {w_load_sram};
+        for (int fx = 0; fx < 3; ++fx) W[r][fx][lane] = {w_load_sram};
       }}
       ucl::SyncThreads<WorkGroup, Local>();
-      #pragma unroll
-      for (int fx = 0; fx < 3; ++fx) {{
-        auto weights = Matrix(&W[fx][0][0], dextents<int32_t, 2>(32, 32));
-        auto pixels = Matrix(reinterpret_cast<threadgroup {sram_ty}*>(&X[fx][0][0]), shape);
-        mm.run(weights, pixels, acc);
-      }}
+      auto weights = Matrix(&W[0][0][0], dextents<int32_t, 2>(96, 32));
+      auto pixels = Matrix(reinterpret_cast<threadgroup {sram_ty}*>(&X[0][0][0]), dextents<int32_t, 2>({pixels}, 96));
+      mm.run(weights, pixels, acc);
       ucl::SyncThreads<WorkGroup, Local>();
     }}
   }}
