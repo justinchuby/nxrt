@@ -7584,7 +7584,8 @@ fn fixed_invocation_reuses_only_exact_snapshots_across_private_frames() -> Resul
         (traffic.seed, traffic.input, traffic.output, traffic.read),
         (0, 32, 32, 64)
     );
-    let (abandoned, result) = SlotFrame::new(&mut calls, peer_cut).apply("cell", &[(input, &x)])?;
+    let (abandoned, result) =
+        SlotFrame::new(&mut calls, peer_cut.clone()).apply("cell", &[(input, &x)])?;
     assert_eq!(
         result[output].as_tensor().unwrap().try_as_host_bytes()?,
         bytemuck::cast_slice::<_, u8>(&fill(1163.))
@@ -7592,6 +7593,60 @@ fn fixed_invocation_reuses_only_exact_snapshots_across_private_frames() -> Resul
     drop(abandoned);
     let traffic = take_traffic();
     assert_eq!((traffic.seed, traffic.read), (0, 0));
+
+    // Release the execution instances and their grants, keeping only
+    // compiled programs. The last Host cut needs no further readback.
+    let size = |name: &str| {
+        let pool = calls[name].session().fixed_feedback().unwrap().1;
+        pool.bank_bytes + pool.staging_bytes
+    };
+    let one = size("cell");
+    let both = one + size("peer");
+    books.check(both);
+    for call in calls.values_mut() {
+        assert!(call.park_fixed_feedback().is_some());
+        assert!(call.park_fixed_feedback().is_none());
+    }
+    books.check(0);
+    books.limit(one - 1);
+    let err = SlotFrame::new(&mut calls, peer_cut.clone())
+        .apply("cell", &[(input, &x)])
+        .err()
+        .unwrap();
+    assert!(err.to_string().contains("resume fixed feedback"), "{err}");
+    books.check(0);
+    let traffic = take_traffic();
+    assert_eq!(
+        (traffic.seed, traffic.input, traffic.output, traffic.read),
+        (0, 0, 0, 0)
+    );
+
+    books.limit(one);
+    let (resumed, result) = SlotFrame::new(&mut calls, peer_cut).apply("cell", &[(input, &x)])?;
+    let cut = resumed.finish()?;
+    assert_eq!(
+        result[output].as_tensor().unwrap().try_as_host_bytes()?,
+        bytemuck::cast_slice::<_, u8>(&fill(1163.))
+    );
+    let traffic = take_traffic();
+    assert_eq!(
+        (traffic.seed, traffic.input, traffic.output, traffic.read),
+        (64, 32, 32, 64)
+    );
+    books.check(one);
+    // The restored peer can still borrow the exact bank.
+    books.limit(both);
+    let delta = tensor(-2.)?;
+    let (resumed, result) = SlotFrame::new(&mut calls, cut).apply("peer", &[(input, &delta)])?;
+    resumed.finish()?;
+    assert_eq!(
+        result[output].as_tensor().unwrap().try_as_host_bytes()?,
+        bytemuck::cast_slice::<_, u8>(&fill(1159.))
+    );
+    let traffic = take_traffic();
+    assert_eq!((traffic.seed, traffic.read), (0, 64));
+    books.check(both);
+    eprintln!("fixed feedback grants: both={both}, parked=0, one={one}");
     drop(calls);
     books.check(0);
     let mut sibling = open(ExecutionProviderOrder::new(cpu).into())?.bind_slots(&binding)?;
