@@ -394,9 +394,11 @@ reason.
   for interpreted ones, plus `workflow_session_ids: SharedSessionIds` — the
   atomic allocator those worker-local ids are minted from
   (`engine/model.rs:55-72`, `engine/ids.rs`). The native backend holds a third map,
-  `native_sessions: HashMap<SessionId, NativeSessionState>`, with LRU eviction
-  bounded by `native_max_sessions` (`engine/model.rs:78-100`,
-  `engine/runtime.rs:621-640`).
+  `native_sessions: HashMap<SessionId, NativeSessionState>`. A standalone
+  engine uses `native_max_sessions` for local LRU eviction. Serving workers
+  require explicit close so only the registry, which sees leases and
+  placement, can choose an eviction victim. See
+  [worker capacity](../NATIVE_SESSION_STATE.md#serving-worker-capacity).
 - **`SessionId` is not its own type.** `pub type SessionId = SequenceId`
   (`crates/nxrt-engine/src/config.rs:389`) and
   `pub type SequenceId = u64` (`crates/nxrt-kv/src/lib.rs:61`). On the ORT

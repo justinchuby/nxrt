@@ -286,6 +286,9 @@ fn prepare_engine_worker<DropProbe>(
         worker_count,
         observation,
     } = config;
+    // Only the registry can see outstanding leases. An independent LRU
+    // could retire a committed owner during export or a pending turn.
+    engine.require_explicit_session_close();
     let embedding_service = engine.embedding_adapter_service()?;
     let adapters = engine
         .adapter_service()

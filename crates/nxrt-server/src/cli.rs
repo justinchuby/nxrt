@@ -453,6 +453,8 @@ fn startup_output_mode(args: &ServeArgs) -> crate::startup_source::StartupOutput
 
 fn server_config_from_args(args: &ServeArgs) -> anyhow::Result<ServerConfig> {
     let mut engine_config = args.engine.to_config()?;
+    // The server registry enforces --max-sessions across all workers.
+    engine_config.native_max_sessions = 0;
     engine_config.context_limit = args.ctx_size.and_then(std::num::NonZeroUsize::new);
     engine_config.startup_lora_init_without_apply = args.lora_init_without_apply;
     engine_config.startup_lora = match &args.ordered_lora {
@@ -2528,6 +2530,14 @@ mod tests {
     fn a_second_model_path_is_refused_rather_than_ignored() {
         TestCli::try_parse_from(["test", "one", "two"])
             .expect_err("two different models were named");
+    }
+
+    #[test]
+    fn session_limit_belongs_to_the_server_registry() {
+        let cli = TestCli::parse_from(["test", "model-dir", "--max-sessions", "19"]);
+        let config = server_config_from_args(&cli.serve).unwrap();
+        assert_eq!(config.max_sessions, 19);
+        assert_eq!(config.engine_config.native_max_sessions, 0);
     }
 
     #[test]

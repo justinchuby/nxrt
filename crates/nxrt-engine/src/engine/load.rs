@@ -2404,7 +2404,9 @@ impl Engine {
             native_session_ids: SharedSessionIds::new(),
             native_access_counter: 0,
             native_default_session: None,
-            native_max_sessions: config.native_max_sessions,
+            native_retention: crate::engine::NativeSessionRetention::Lru(
+                config.native_max_sessions,
+            ),
             native_recurrent_prefix_stats: RecurrentPrefixCacheStats::default(),
             tiered_prefix_store,
             tiered_prefix_model_hint,

@@ -99,8 +99,7 @@ pub struct Engine {
     /// Implicit "default" native session used by the stateless `generate()` path
     /// for transparent KV reuse.
     pub(crate) native_default_session: Option<SessionId>,
-    /// Maximum retained native session token histories before LRU eviction.
-    pub(crate) native_max_sessions: usize,
+    pub(super) native_retention: NativeSessionRetention,
     /// Native shared-KV proposer loaded from the same metadata contract.
     /// Native recurrent/past snapshots keyed by semantic token prefixes.
     pub(crate) native_recurrent_prefix_stats: RecurrentPrefixCacheStats,
@@ -195,7 +194,7 @@ impl Engine {
             native_session_ids: SharedSessionIds::new(),
             native_access_counter: 0,
             native_default_session: None,
-            native_max_sessions: 0,
+            native_retention: crate::engine::NativeSessionRetention::Lru(0),
             native_recurrent_prefix_stats: RecurrentPrefixCacheStats::default(),
             tiered_prefix_store: None,
             tiered_prefix_model_hint: Vec::new(),
@@ -223,6 +222,22 @@ pub(super) struct NativeForkPoint {
     pub(super) position: SessionPosition,
     pub(super) materialized: usize,
     pub(super) conditioning: Option<crate::native_decode::NativeConditioningIdentity>,
+}
+
+/// Exactly one authority may choose victims. A registry can see caller
+/// leases and placement changes that an Engine cannot infer from recency.
+#[derive(Clone, Copy)]
+pub(super) enum NativeSessionRetention {
+    Lru(usize),
+    ExplicitClose(usize),
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "Native engine session limit {maximum} is full. Opening another session would evict a live conversation. Close an unused session or choose another worker"
+)]
+pub struct NativeSessionLimit {
+    pub maximum: usize,
 }
 
 /// Per-conversation state for native session-persistent KV reuse.

@@ -108,7 +108,7 @@ mod tool_catalog;
 pub mod transcription;
 
 pub use engine::{
-    InvalidNativeSessionPrompt, NativeSessionCheckpoint, NativeSessionConflict,
+    InvalidNativeSessionPrompt, NativeSessionCheckpoint, NativeSessionConflict, NativeSessionLimit,
     NativeSessionSnapshot, NativeSessionVersion, NativeSlotState, NativeStateFileReadError,
     NativeStateFileSummary,
 };

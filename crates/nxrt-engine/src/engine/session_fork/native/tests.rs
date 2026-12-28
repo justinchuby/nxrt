@@ -242,7 +242,8 @@ fn native_core_fork_capacity_and_position_are_nonmutating() -> anyhow::Result<()
         Err(SessionForkError::PositionNotCommitted { .. })
     ));
     let plan = engine.prepare_session_fork(source, SessionPosition::new(len))?;
-    engine.native_max_sessions = engine.native_sessions.len();
+    engine.native_retention =
+        crate::engine::NativeSessionRetention::Lru(engine.native_sessions.len());
     let count = engine.native_sessions.len();
     let active = engine.native_active_session;
     assert!(matches!(
@@ -252,7 +253,7 @@ fn native_core_fork_capacity_and_position_are_nonmutating() -> anyhow::Result<()
     assert_eq!(engine.native_sessions.len(), count);
     assert_eq!(engine.native_active_session, active);
     assert_eq!(engine.native_sessions[&source].tokens.len(), len);
-    engine.native_max_sessions = 0;
+    engine.native_retention = crate::engine::NativeSessionRetention::Lru(0);
     let plan = engine.prepare_session_fork(source, SessionPosition::new(len))?;
     engine.fork_session(plan)?;
     Ok(())

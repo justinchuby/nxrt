@@ -290,6 +290,55 @@ fn long_fixture(
 }
 
 #[test]
+fn explicit_close_keeps_named_cuts_across_anonymous_work_and_fork() -> anyhow::Result<()> {
+    let dir = long_fixture(causal_graph)?;
+    let mut engine = cpu_engine(dir.path())?;
+    engine.native_retention = crate::engine::NativeSessionRetention::Lru(2);
+    engine.require_explicit_session_close();
+    let parent = engine.create_session()?;
+    let prompt = vec![1, 0, 0];
+    engine.generate_in_session(parent, request(prompt.clone(), SessionPromptMode::Full))?;
+    let version = engine.native_session_version(parent)?;
+    let revision = engine.observe_native_session_revision(parent)?;
+    let anonymous = || request(vec![0, 0], SessionPromptMode::Full);
+    engine.generate(anonymous())?;
+    let position = engine.session_position(parent)?;
+    let plan = engine.prepare_session_fork(parent, position)?;
+    let child = engine.fork_session(plan)?;
+    engine.generate(anonymous())?;
+    let plan = engine.prepare_session_fork(parent, position)?;
+    assert!(matches!(
+        engine.fork_session(plan),
+        Err(crate::SessionForkError::SessionLimit { maximum: 2, .. })
+    ));
+    assert!(
+        engine
+            .create_session()
+            .unwrap_err()
+            .is::<crate::NativeSessionLimit>()
+    );
+    assert!(
+        engine
+            .create_native_session_for_restore(None)
+            .unwrap_err()
+            .is::<crate::NativeSessionLimit>()
+    );
+    assert_eq!(engine.session_position(child)?, position);
+    assert!(revision.is_current());
+    engine.close_session(child)?;
+    let replacement = engine.create_native_session_for_restore(None)?;
+    engine.close_session(replacement)?;
+    let result = engine.generate_native_at_version(
+        version,
+        request(vec![1], SessionPromptMode::Append),
+        None,
+    )?;
+    assert_eq!(result.prefix_cache_hit_len, prompt.len());
+    assert_causal_state(&engine, parent, &[1, 0, 0, 0, 1], 1);
+    Ok(())
+}
+
+#[test]
 fn portable_decoder_cut_preserves_scope_and_refuses_destination_eviction() -> anyhow::Result<()> {
     let dir = long_fixture(causal_graph)?;
     let new = || cpu_engine_with_files(dir.path(), crate::NativeStateFilePolicy::Required);
@@ -306,7 +355,7 @@ fn portable_decoder_cut_preserves_scope_and_refuses_destination_eviction() -> an
     assert!(revision.is_current());
 
     let mut target = new()?;
-    target.native_max_sessions = 1;
+    target.native_retention = crate::engine::NativeSessionRetention::Lru(1);
     let peer = target.create_session()?;
     let live = target.observe_native_session_revision(peer)?;
     let err = target
@@ -343,7 +392,7 @@ fn eight_forks_share_one_32k_active_cut_until_the_last_owner_drops() -> anyhow::
     const BRANCHES: usize = 8;
     let dir = long_fixture(causal_graph)?;
     let mut engine = cpu_engine_with_files(dir.path(), crate::NativeStateFilePolicy::Required)?;
-    engine.native_max_sessions = BRANCHES + 1;
+    engine.native_retention = crate::engine::NativeSessionRetention::Lru(BRANCHES + 1);
     let source = engine.create_session()?;
     let mut prompt = vec![0; INITIAL];
     prompt[0] = 1;

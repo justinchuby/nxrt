@@ -117,8 +117,8 @@ pub(crate) use load::{
 pub(crate) use memory_plan::Holder;
 pub(crate) use memory_strategy::*;
 pub(crate) use metadata::*;
-pub use model::Engine;
 pub(crate) use model::*;
+pub use model::{Engine, NativeSessionLimit};
 pub use native_session_snapshot::{
     NativeSessionCheckpoint, NativeSessionSnapshot, NativeStateFileReadError,
     NativeStateFileSummary,
@@ -271,7 +271,7 @@ mod tests {
             native_session_ids: SharedSessionIds::new(),
             native_access_counter: 0,
             native_default_session: None,
-            native_max_sessions: 8,
+            native_retention: crate::engine::NativeSessionRetention::Lru(8),
             native_recurrent_prefix_stats: RecurrentPrefixCacheStats::default(),
             tiered_prefix_store: None,
             tiered_prefix_model_hint: Vec::new(),

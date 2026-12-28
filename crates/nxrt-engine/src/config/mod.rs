@@ -922,15 +922,10 @@ pub struct EngineConfig {
     /// Only declared deterministic components are eligible. The prefill
     /// policy additionally requires an empty input. `0` disables both policies.
     pub pipeline_cache_bytes: u64,
-    /// Maximum number of native session token histories to retain before the
-    /// least-recently-used one is dropped. Defaults to 8. `0` disables the
-    /// limit.
-    ///
-    /// This bounds retained *history*, not KV memory. Native sessions do not
-    /// hold KV memory of their own: one KV cache exists and switching sessions
-    /// resets it. Bounding KV bytes belongs to `EngineResourceGovernor` once
-    /// native sessions hold real leases on the central KV manager, so that it
-    /// applies to both backends rather than being a native-only knob.
+    /// Native session count limit. The standalone Engine evicts the least
+    /// recently used history (default 8). With explicit close, a full worker
+    /// refuses new named sessions and keeps its one anonymous cache separate.
+    /// Zero removes this count limit. Memory admission still applies.
     pub native_max_sessions: usize,
 }
 

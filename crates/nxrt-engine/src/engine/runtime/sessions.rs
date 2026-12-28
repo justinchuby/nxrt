@@ -138,6 +138,37 @@ impl Engine {
         self.open_native_session(None)
     }
 
+    /// Give a host registry sole authority over named session lifetime.
+    /// This one-way change retains the configured Native count limit but
+    /// excludes the one private anonymous cache. Workflow sessions already
+    /// require explicit close. The registry must retire every session it opens.
+    pub fn require_explicit_session_close(&mut self) {
+        if let NativeSessionRetention::Lru(maximum) = self.native_retention {
+            self.native_retention = NativeSessionRetention::ExplicitClose(maximum);
+        }
+    }
+
+    /// All non-evicting opens, including fork and restore, use the same
+    /// capacity check under exclusive access before minting a destination.
+    pub(in crate::engine) fn check_native_session_capacity(
+        &self,
+    ) -> Result<(), NativeSessionLimit> {
+        let count = self.native_sessions.len();
+        let (used, maximum) = match self.native_retention {
+            NativeSessionRetention::Lru(maximum) => (count, maximum),
+            NativeSessionRetention::ExplicitClose(maximum) => {
+                let private = self
+                    .native_default_session
+                    .is_some_and(|id| self.native_sessions.contains_key(&id));
+                (count - usize::from(private), maximum)
+            }
+        };
+        if maximum != 0 && used >= maximum {
+            return Err(NativeSessionLimit { maximum });
+        }
+        Ok(())
+    }
+
     /// Reserve a fresh destination without evicting another conversation
     /// if the subsequent file read or placement change fails.
     pub fn create_native_session_for_restore(
@@ -148,12 +179,8 @@ impl Engine {
             self.holds_decode_core(),
             "Native restore requires a decoder worker. Use a workflow checkpoint for an interpreted workflow"
         );
-        anyhow::ensure!(
-            self.native_max_sessions == 0 || self.native_sessions.len() < self.native_max_sessions,
-            "Native restore would evict a live conversation at the {} session limit. Close a session or choose another worker",
-            self.native_max_sessions
-        );
-        self.open_native_session(scope)
+        self.check_native_session_capacity()?;
+        self.create_native_session_state(scope)
     }
 
     /// Observe the current named decoder revision after a private restore.
@@ -190,6 +217,12 @@ impl Engine {
         &mut self,
         scope: Option<crate::PrefixCacheScope>,
     ) -> anyhow::Result<SessionId> {
+        if matches!(
+            self.native_retention,
+            NativeSessionRetention::ExplicitClose(_)
+        ) {
+            self.check_native_session_capacity()?;
+        }
         let id = self.create_native_session_state(scope)?;
         self.evict_native_sessions(id);
         Ok(id)

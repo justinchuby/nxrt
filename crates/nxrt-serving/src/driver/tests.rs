@@ -857,13 +857,22 @@ mod admission_tests {
         workers: usize,
         files: nxrt_engine::NativeStateFilePolicy,
     ) -> anyhow::Result<EngineDriver> {
+        decoder_workers_with_config(
+            workers,
+            nxrt_engine::EngineConfig {
+                native_state_files: files,
+                ..Default::default()
+            },
+        )
+    }
+
+    fn decoder_workers_with_config(
+        workers: usize,
+        mut config: nxrt_engine::EngineConfig,
+    ) -> anyhow::Result<EngineDriver> {
         let model = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests/fixtures/tiny-llm");
-        let config = nxrt_engine::EngineConfig {
-            native_device: Some(nxrt_engine::NativeDecodeDevice::Cpu),
-            native_state_files: files,
-            ..Default::default()
-        };
+        config.native_device = Some(nxrt_engine::NativeDecodeDevice::Cpu);
         let (driver, ()) = EngineDriver::start_workers(
             move || {
                 let (engine, factory) = native_worker_pool(model, config)?;
@@ -876,6 +885,95 @@ mod admission_tests {
         )?;
         assert!(driver.has_native_decode_session);
         Ok(driver)
+    }
+
+    #[tokio::test]
+    async fn portable_decoder_pressure_keeps_leased_owner_and_retries_recovery()
+    -> anyhow::Result<()> {
+        let driver = decoder_workers_with_config(
+            2,
+            nxrt_engine::EngineConfig {
+                native_state_files: nxrt_engine::NativeStateFilePolicy::Required,
+                native_max_sessions: 1,
+                ..Default::default()
+            },
+        )?;
+        let registry = crate::session::SessionRegistry::new(3);
+        let source = driver.create_session_on(Some(WorkerId::PRIMARY)).await?;
+        let target = WorkerId::new(1);
+        let peer = driver.create_session_on(Some(target)).await?;
+        registry.insert("source".into(), driver.binding(source))?;
+        registry.insert("peer".into(), driver.binding(peer))?;
+        let mut prompt = vec![1];
+        let prefix = session_turn(&driver, &registry, "source", prompt.clone()).await?;
+        assert_eq!(
+            session_turn(&driver, &registry, "peer", prompt.clone()).await?,
+            prefix
+        );
+        prompt.extend(prefix);
+        prompt.push(1);
+        let point = driver
+            .checkpoint_session(registry.clone(), "source".into(), Default::default())
+            .await?;
+        let lease = registry.acquire(driver.binding(source), "source")?;
+        let before = driver.native_session_version(&lease).await?;
+        for attempt in [
+            driver.create_session_on(Some(source.worker)).await,
+            driver
+                .create_native_session_in_scope(
+                    Some(source.worker),
+                    nxrt_engine::PrefixCacheScope::new([1; 32]),
+                )
+                .await,
+        ] {
+            let error = attempt.unwrap_err();
+            assert_eq!(
+                error
+                    .downcast_ref::<nxrt_engine::NativeSessionLimit>()
+                    .unwrap()
+                    .maximum,
+                1
+            );
+        }
+        // Anonymous work has one private cache and may not reclaim a named owner.
+        let anonymous = driver
+            .generate_on(
+                None,
+                warmup_request(),
+                ToolCallPolicy::Disabled,
+                None,
+                GenerationDelivery::Buffered,
+                None,
+            )
+            .await?;
+        finish(anonymous).await?;
+        assert_eq!(driver.native_session_version(&lease).await?, before);
+        assert!(point.0.owner()?.revision.is_current());
+        assert_eq!(driver.worker_statuses()[0].worker.live_sessions, 1);
+        drop(lease);
+        fail_owner(&driver, source.worker).await?;
+        let refusal = driver.recover_session(&point, target).await.unwrap_err();
+        assert!(
+            matches!(refusal, SessionMigrationError::Refused(ref err) if err.is::<nxrt_engine::NativeSessionLimit>())
+        );
+        assert_eq!(
+            registry.inspect_placement("source")?.unwrap().placement(),
+            source
+        );
+        assert_eq!(driver.worker_statuses()[1].worker.live_sessions, 1);
+        let expected = session_turn(&driver, &registry, "peer", prompt.clone()).await?;
+        driver
+            .close_session(registry.take_for_close("peer")?)
+            .await?;
+        let moved = driver.recover_session(&point, target).await?;
+        assert_eq!(moved.worker, target);
+        assert_eq!(
+            session_turn(&driver, &registry, "source", prompt).await?,
+            expected
+        );
+        assert_eq!(driver.worker_statuses()[1].worker.live_sessions, 1);
+        driver.shutdown();
+        Ok(())
     }
 
     #[tokio::test]

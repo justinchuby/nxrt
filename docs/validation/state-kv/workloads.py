@@ -163,7 +163,15 @@ CASES = {
     "nxrt-engine-test-mobius_assembly_package": [
         "ordinary_and_guarded_sessions_share_packaged_projection_and_bias",
     ],
+    "nxrt-engine-test-native_engine": [
+        "native_session_lru_eviction_keeps_remaining_session_correct",
+    ],
+    "nxrt-server-test-http": [
+        "native_core_fork_http_engine_session_limit_is_retryable_without_source_eviction",
+        "sessions_are_lru_evicted_at_configured_cap",
+    ],
     "nxrt-server-test": [
+        "cli::tests::session_limit_belongs_to_the_server_registry",
         "tests::managed_package::loopback_uses_the_same_generation_after_relocation_and_restart",
     ],
     "nxrt-serving-test": [
@@ -173,6 +181,7 @@ CASES = {
         "driver::tests::admission_tests::versioned_native_turns_validate_the_leased_owner_before_admission",
         "driver::tests::native_fork_publication_tests::driver_fork_retains_source_lease_until_registry_publication_or_cleanup",
         "driver::tests::admission_tests::portable_decoder_moves_between_live_workers",
+        "driver::tests::admission_tests::portable_decoder_pressure_keeps_leased_owner_and_retries_recovery",
         "driver::tests::admission_tests::portable_decoder_move_rekeys_deltas_and_preserves_prefix_scope",
         "driver::tests::admission_tests::portable_decoder_recovers_only_the_last_cut_after_owner_failure",
         "driver::tests::admission_tests::portable_decoder_rearms_across_two_owner_failures",
@@ -297,6 +306,7 @@ CASES = {
         "engine::runtime::native_stream::tests::named_stream_callback_cancel_preserves_committed_prefix_and_continuation",
         "engine::runtime::native_stream::tests::named_stream_callback_error_preserves_committed_prefix_and_continuation",
         "engine::runtime::tests::native_delta::portable_decoder_cut_preserves_scope_and_refuses_destination_eviction",
+        "engine::runtime::tests::native_delta::explicit_close_keeps_named_cuts_across_anonymous_work_and_fork",
         "engine::runtime::tests::native_delta::stamp_rejects_foreign_reset_rewind_restore_replacement_and_close",
         "engine::runtime::tests::native_delta::an_aborted_turn_and_a_peer_commit_leave_the_original_stamp_current",
         "engine::runtime::tests::native_delta::eight_forks_share_one_32k_active_cut_until_the_last_owner_drops",
