@@ -3429,7 +3429,7 @@ fn exclusive_host_placement_uses_declared_regions_without_leaf_admission() {
             PartitionExecution::CompiledHost(_)
         ));
     }
-    assert_eq!(executed.node_placement, saved.heterogeneous.node_placement);
+    assert!(std::ptr::eq(executed, &saved.heterogeneous));
     let source = saved.heterogeneous.legalized_graph.as_deref().unwrap();
     assert_eq!(
         *chosen
@@ -7924,7 +7924,7 @@ fn assigned_host_root_prepares_the_expanded_plan_without_changing_it() {
         &limits,
         None,
         None,
-        Some(plan.heterogeneous.clone()),
+        Some(&plan.heterogeneous),
         true,
     )
     .unwrap();
@@ -25268,7 +25268,10 @@ fn region_node_state_rejects_reused_slots_without_source_results() {
     let graph = build_chain(&["RandomUniformLike", "RandomUniformLike"]);
     let mut split = two_region_session(&graph, [cpu_slot(0), cpu_slot(1)]);
     let (routes, _) = split.exec.routed_mut().unwrap();
-    Arc::get_mut(&mut routes.program).unwrap().plan.partitions[1].nodes[0] = NodeId(0);
+    let ProgramPlan::Execution(plan) = &mut Arc::get_mut(&mut routes.program).unwrap().plan else {
+        panic!("expected an unpriced two-region fixture");
+    };
+    plan.partitions[1].nodes[0] = NodeId(0);
     for error in [
         split.visit_initial_node_execution_states(|_, _| panic!("partial initial inventory")),
         split.visit_node_execution_states(|_, _| panic!("partial live inventory")),
@@ -27855,7 +27858,7 @@ fn assigned_device_region_owns_slot_zero_and_cannot_advance() {
             &Default::default(),
             None,
             None,
-            Some(plan),
+            Some(&plan),
             true, // Explicit placement must win even when Host root probing is enabled.
         )
     };
@@ -28159,9 +28162,32 @@ fn check_fixed_device_policy_defers_admission() {
         let report = session.placement_plan().unwrap();
         assert!(report.total_estimated_time.is_none());
         assert!(!report.has_lower_bound_estimates);
-        assert_eq!(report.partitions.len(), 1);
-        assert_eq!(report.partitions[0].device, device);
-        assert_eq!(report.partitions[0].rationale, rationale);
+        let compiled = session.heterogeneous_plan().unwrap();
+        assert_eq!(report.partitions.len(), compiled.partitions.len());
+        assert!(std::ptr::eq(&report.heterogeneous, compiled));
+        for (index, (record, region)) in report
+            .partitions
+            .iter()
+            .zip(&compiled.partitions)
+            .enumerate()
+        {
+            assert_eq!(record.partition_index, index);
+            assert_eq!(record.device, device);
+            assert_eq!(record.ep, slot);
+            assert_eq!(record.nodes, region.nodes);
+            assert_eq!(record.rationale, rationale);
+            assert_eq!(record.activation_bytes, 8);
+            assert_eq!(record.weight_bytes, 0);
+            assert_eq!(record.estimated_compute_cost, None);
+        }
+        assert_eq!(report.ep_summaries[1].partition_count, 2);
+        assert_eq!(report.ep_summaries[1].assigned_activation_bytes, 8);
+        let second_graph = report.isolate_partition(session.graph(), 1).unwrap();
+        assert_eq!(second_graph.num_nodes(), 1);
+        assert_eq!(
+            second_graph.value(second_graph.inputs()[0]).name.as_deref(),
+            graph.value(intermediate).name.as_deref()
+        );
         assert_eq!(
             report
                 .ep_summaries
@@ -28207,6 +28233,15 @@ fn check_fixed_device_policy_defers_admission() {
         // One pinned Device fixes ownership of both calls when splitting is disabled.
         let before = stats()[3];
         let mut session = build(graph, partial).unwrap();
+        let report = session.placement_plan().unwrap();
+        assert!(matches!(
+            report.partitions[0].rationale,
+            PlacementRationale::PinnedByCaller { .. }
+        ));
+        assert_eq!(
+            report.partitions[1].rationale,
+            PlacementRationale::HomogeneousPinRequirement
+        );
         let cover = session.heterogeneous_plan().unwrap();
         assert_eq!(cover.partitions.len(), 2);
         assert!(
@@ -34905,8 +34940,7 @@ fn check_one_sided_split_recovery(requires_retained: bool) {
     assert_eq!(crate::placement::SCORED_SOURCE_LEAF_PROBES.get(), before);
     let report = &session.placement_plan().unwrap().heterogeneous;
     let plan = session.heterogeneous_plan().unwrap();
-    assert_eq!(plan.node_placement, report.node_placement);
-    assert_eq!(plan.transfers, report.transfers);
+    assert!(std::ptr::eq(plan, report));
     assert_eq!(plan.transfers.len(), 3);
     assert_eq!(
         plan.partitions
@@ -36568,7 +36602,7 @@ fn selected_device_cover_prices_only_reported_lowered_work() {
                     preparation,
                 }),
             )
-            .map(|(plan, _)| plan);
+            .map(|(plan, _)| plan.report);
         if crate::session_build::hetero_placement_env_enabled(true) {
             let report = report.unwrap();
             let [device, host] = report.partitions.as_slice() else {
@@ -36594,7 +36628,7 @@ fn selected_device_cover_prices_physical_transfers_without_inventing_work() {
     );
     let (session, _, stats) = deferred_region_session(path, "ordered", true);
     let routing = session.exec.routing().unwrap();
-    let plan = &routing.program.plan;
+    let plan = session.heterogeneous_plan().unwrap();
     let graph = &routing.program.graph;
     let [edge] = plan.transfers.as_slice() else {
         panic!("one Device-to-Host copy should appear in the cover");

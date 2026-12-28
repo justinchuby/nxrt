@@ -765,6 +765,13 @@ checked, and unreported lowered work stays unknown. An already
 governed Device registration can satisfy that assignment with a complete
 Device-only cover on its original ordinal and provider slot. Assignment
 does not authorize a new factory, Host completion, or another provider.
+A standalone plan records the assignment before compilation. When the
+session compiles that source into regions, `placement_plan().heterogeneous`
+and `heterogeneous_plan()` refer to the same execution plan. Each compiled
+region has its own source nodes, pin rationale and footprint. The provider
+still pays once for each distinct initializer and for peak activation across
+its regions. A restored EPContext keeps the caller's source assignment
+separate from the cached wrapper's graph.
 A fixed, compile-only governed Device owner can also accept a modeled
 ceiling for a flat, statically sized source with an unconstrained Host
 allocator. The planner checks the fixed assignment before requesting cuts, without

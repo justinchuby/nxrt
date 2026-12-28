@@ -351,7 +351,7 @@ pub(crate) fn build_ordered(
     limits: &nxrt_loader::OnnxLoadLimits,
     model_path: Option<std::path::PathBuf>,
     shared_weights: Option<Arc<nxrt_ep_api::SharedWeightSessionGuard>>,
-    explicit_plan: Option<crate::hetero::HeterogeneousPlan>,
+    explicit_plan: Option<&crate::hetero::HeterogeneousPlan>,
     try_host_root: bool,
 ) -> Result<SessionPlan> {
     build_ordered_with_policy(
@@ -422,7 +422,7 @@ fn build_ordered_with_policy(
     limits: &nxrt_loader::OnnxLoadLimits,
     model_path: Option<std::path::PathBuf>,
     shared_weights: Option<Arc<nxrt_ep_api::SharedWeightSessionGuard>>,
-    explicit_plan: Option<crate::hetero::HeterogeneousPlan>,
+    explicit_plan: Option<&crate::hetero::HeterogeneousPlan>,
     try_host_root: bool,
 ) -> Result<SessionPlan> {
     use crate::hetero::{OrderedMixedPlacement, PlacementDecision};
@@ -506,7 +506,7 @@ fn build_ordered_with_policy(
                 ));
             }
             return SessionPlan::compile_pinned_device_host_cover(
-                plan,
+                plan.clone(),
                 &weights,
                 &slots,
                 &DeviceBuild {
@@ -519,10 +519,11 @@ fn build_ordered_with_policy(
                 },
             );
         }
-        let distinct: std::collections::BTreeSet<EpId> =
-            plan.node_placement.values().copied().collect();
-        if distinct.len() <= 1 {
-            let assigned = distinct.into_iter().next();
+        // A whole owner needs only the assignment. Its Device compiler
+        // establishes the cuts, so avoid copying the provisional regions.
+        let mut owners = plan.node_placement.values().copied();
+        let assigned = owners.next();
+        if owners.all(|ep| Some(ep) == assigned) {
             let target_ep = assigned.unwrap_or(EpId(0));
             let chosen = slots
                 .iter()
@@ -536,7 +537,7 @@ fn build_ordered_with_policy(
                 })?;
             if assigned.is_some() && plan.is_compiled_host_cover() {
                 return mixed::build_host_candidate(
-                    plan,
+                    plan.clone(),
                     &graph,
                     &weights,
                     &slots,
@@ -549,10 +550,7 @@ fn build_ordered_with_policy(
                     "an accepted compiled Host assignment unexpectedly declined; rebuild its source offers before compiling".into(),
                 ));
             }
-            let mut effective_graph = plan
-                .legalized_graph
-                .map(Arc::unwrap_or_clone)
-                .unwrap_or(graph);
+            let mut effective_graph = plan.legalized_graph.as_deref().cloned().unwrap_or(graph);
             mixed::prepare_for_placement(&mut effective_graph, selected.fallback_ep.as_ref())?;
             if assigned.is_some()
                 && let Some(exec) = probe_requested_host_root(&effective_graph, &chosen)?
@@ -579,7 +577,7 @@ fn build_ordered_with_policy(
             None => resolve_cpu_fallback(selected.fallback_ep.as_ref())?,
         };
         return mixed::build(
-            plan,
+            plan.clone(),
             &Arc::new(graph),
             &weights,
             &slots,

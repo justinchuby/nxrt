@@ -1703,7 +1703,7 @@ impl crate::InferenceSession {
     /// Source placement for a region plan, including a full Device cover.
     /// A selected executor without a source cover returns `None`.
     pub fn heterogeneous_plan(&self) -> Option<&HeterogeneousPlan> {
-        self.exec.routing().map(|routes| &routes.program.plan)
+        self.exec.routing().map(|routes| &*routes.program.plan)
     }
 
     /// Compile a complete cover on a governed strict Device plugin and
@@ -8102,7 +8102,7 @@ struct RegionProgram {
     inputs: TensorInputPlan,
     boundary_ports: std::sync::OnceLock<BoundaryPorts>,
     weights: Arc<WeightStore>,
-    plan: HeterogeneousPlan,
+    plan: ProgramPlan,
     primary: Option<EpId>,
     providers: HashMap<EpId, Arc<dyn ExecutionProvider>>,
     steps: Vec<RegionStep>,
@@ -8112,6 +8112,24 @@ struct RegionProgram {
     device_scratch_bytes: usize,
     build: NativeRegionBuild,
     shared: SharedBoundaryPlan,
+}
+
+/// A priced session and its verification sibling share the same immutable
+/// cuts. The report owns the compiled plan once placement is published.
+enum ProgramPlan {
+    Execution(HeterogeneousPlan),
+    Reported(crate::PlacementPlan),
+}
+
+impl std::ops::Deref for ProgramPlan {
+    type Target = HeterogeneousPlan;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Execution(plan) => plan,
+            Self::Reported(report) => &report.heterogeneous,
+        }
+    }
 }
 
 impl RegionProgram {
@@ -8278,24 +8296,29 @@ impl NativeRegionBuild {
 }
 
 impl RegionRouting {
-    pub(crate) fn record_whole_device(&self, report: &mut crate::PlacementPlan) -> Result<()> {
-        let plan = &self.program.plan;
-        // A report with the hardware already bound needs no reconciliation.
-        if report
-            .heterogeneous
-            .partitions
-            .iter()
-            .all(|region| region.device == DeviceId::cpu())
-            && let Some(first) = plan.partitions.first()
-            && plan.partitions.iter().all(|region| {
-                region.ep == first.ep
-                    && region.device == first.device
-                    && region.is_compiled_device()
-            })
-        {
-            report.record_whole_device(first.ep, first.device, &plan.node_placement)?;
-        }
+    pub(crate) fn publish_placement(
+        &mut self,
+        prepared: crate::placement::PreparedPlacement,
+    ) -> Result<()> {
+        let Some(program) = Arc::get_mut(&mut self.program) else {
+            return Err(SessionError::Internal(
+                "region program was shared before placement publication. Publish the plan before creating verification contexts".into(),
+            ));
+        };
+        let ProgramPlan::Execution(plan) = &mut program.plan else {
+            return Err(SessionError::Internal(
+                "region program already has a placement report. Publish placement only once".into(),
+            ));
+        };
+        program.plan = ProgramPlan::Reported(prepared.bind(plan)?);
         Ok(())
+    }
+
+    pub(crate) fn placement_plan(&self) -> Option<&crate::PlacementPlan> {
+        match &self.program.plan {
+            ProgramPlan::Execution(_) => None,
+            ProgramPlan::Reported(report) => Some(report),
+        }
     }
 
     /// Device invocation admission already proved an empty inventory.
@@ -8743,7 +8766,7 @@ impl SessionPlan {
             placement_report: placement_summary(&plan, &graph, providers),
             graph,
             weights: Arc::clone(weights),
-            plan,
+            plan: ProgramPlan::Execution(plan),
             // A Device cover keeps the session-facing allocator on Host.
             primary: providers.first().map(|slot| slot.ep),
             providers: provider_by_ep,
