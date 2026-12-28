@@ -195,6 +195,12 @@ Fixed dimension overrides are applied to the source before the root compiler
 sees it. Runtime inputs must match the resulting fixed input dimensions.
 Adopted roots retain caller-declared varying boundary axes, resolved against
 the final graph after shape inference.
+
+The plan retains the selected provider for session allocations and residency
+accounting, even when a Host compiler supplies a private executor. Verify and
+decode-inline contexts retain that allocation authority while preparing their
+own workspaces. This also applies when the terminal fallback compiles the root.
+
 A root decline keeps that candidate's existing coverage check; an accepted
 root that fails compilation is terminal. If no whole-provider probe wins,
 ordered placement can also accept a single closed Host offer covering the

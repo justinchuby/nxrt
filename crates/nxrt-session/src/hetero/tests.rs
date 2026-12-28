@@ -2962,6 +2962,41 @@ fn compile_only_cpu_declines_incomplete_or_serializable_covers_without_replacing
 }
 
 #[test]
+fn compiled_root_keeps_the_selected_allocator_through_verify_and_teardown() {
+    let audit = Arc::new(RegionAudit::default());
+    let mut wrapper = AcceleratorEp::new(vec!["Relu"]);
+    wrapper.device = DeviceId::cpu();
+    wrapper.audit = Some(audit.clone());
+    wrapper.host_root_probes = Some(Arc::new(AtomicUsize::new(0)));
+    let wrapper = Arc::new(wrapper);
+    let owner: Arc<dyn ExecutionProvider> = wrapper.clone();
+    let mut session = crate::InferenceSession::builder()
+        .model_graph(build_chain(&["Relu"]), weights())
+        .execution_provider(owner.clone())
+        .build()
+        .unwrap();
+    assert!(session.exec.adopted_native_host_program());
+    let allocator = session.host_tensor_allocator().unwrap();
+    let before = audit.allocations.load(Ordering::Relaxed);
+    let input = allocator.from_f32(&[4], &[-2., 3., -4., 1.]).unwrap();
+    assert_eq!(audit.allocations.load(Ordering::Relaxed), before + 1);
+    assert!(Arc::ptr_eq(allocator.provider(), &owner));
+    session.enable_verify_sibling().unwrap();
+    let verify = session.verify_exec.as_mut().unwrap();
+    assert!(Arc::ptr_eq(verify.allocation_provider(), &owner));
+    assert_ne!(verify.instance_id(), session.exec.instance_id());
+    assert_eq!(
+        verify.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
+        [0., 3., 0., 1.]
+    );
+    drop(session);
+    drop(allocator);
+    let before = wrapper.frees.load(Ordering::Relaxed);
+    drop(input);
+    assert_eq!(wrapper.frees.load(Ordering::Relaxed), before + 1);
+}
+
+#[test]
 fn selected_host_root_uses_provider_offer_without_concrete_type_dispatch() {
     let graph = build_chain(&["Relu"]);
     let probes = Arc::new(AtomicUsize::new(0));
@@ -3039,6 +3074,11 @@ fn ordered_terminal_fallback_uses_closed_host_root_without_reopening_placement()
             .unwrap();
         assert!(session.exec.adopted_native_host_program());
         assert!(Arc::ptr_eq(session.exec.allocation_provider(), &configured));
+        session.enable_verify_sibling().unwrap();
+        assert!(Arc::ptr_eq(
+            session.verify_exec.as_ref().unwrap().allocation_provider(),
+            &configured
+        ));
         assert_eq!(
             session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
             [0., 2., 0., 4.]
@@ -7521,6 +7561,8 @@ fn assigned_host_root_prepares_the_expanded_plan_without_changing_it() {
     )
     .unwrap();
     assert!(session.adopted_native_host_program());
+    let owner: Arc<dyn ExecutionProvider> = provider.clone();
+    assert!(Arc::ptr_eq(session.allocation_provider(), &owner));
     assert_eq!(
         *provider.host_root_output_arities.lock().unwrap(),
         [vec![1]]
@@ -7697,6 +7739,7 @@ fn ordered_host_root_uses_next_candidate_after_decline_but_not_after_failure() {
         second.host_root_probes = Some(probes[1].clone());
         second.host_root_failure = failure;
         second.must_not_probe.push("Relu");
+        let second: Arc<dyn ExecutionProvider> = Arc::new(second);
         let mut last = AcceleratorEp::new(vec!["Relu"]);
         last.host_root_probes = Some(probes[2].clone());
         last.must_not_probe.push("Relu");
@@ -7704,7 +7747,7 @@ fn ordered_host_root_uses_next_candidate_after_decline_but_not_after_failure() {
             .model_graph(graph.clone(), weights())
             .execution_providers(
                 crate::ExecutionProviderOrder::new(Arc::new(first))
-                    .then(Arc::new(second))
+                    .then(second.clone())
                     .then(Arc::new(last)),
             )
             .build();
@@ -7716,6 +7759,10 @@ fn ordered_host_root_uses_next_candidate_after_decline_but_not_after_failure() {
         } else {
             let mut session = result.unwrap();
             assert_eq!(session.exec.adopted_native_host_program(), !legacy_wins);
+            assert_eq!(
+                Arc::ptr_eq(session.exec.allocation_provider(), &second),
+                !legacy_wins
+            );
             assert_eq!(
                 session.device_id(),
                 if legacy_wins {
@@ -9943,7 +9990,7 @@ fn linked_cpu_keeps_tensor_sequences_and_optionals_private() {
         crate::session_build::try_compile_host_root(
             graph,
             &weights,
-            cpu.as_ref(),
+            &cpu,
             crate::PreparationOptions::default(),
             &OnnxLoadLimits::default(),
             None,
@@ -26122,6 +26169,10 @@ fn routed_verify_shares_device_program_and_isolates_execution_resources() {
     assert!(session.enable_verify_sibling().unwrap());
     let verify = session.verify_exec.as_deref().unwrap();
     assert_ne!(verify.instance_id(), session.exec.instance_id());
+    assert!(Arc::ptr_eq(
+        verify.allocation_provider(),
+        session.exec.allocation_provider()
+    ));
     let instance = verify.instance_id();
     assert!(std::ptr::eq(
         session.exec.routing().unwrap().boundary_ports(),

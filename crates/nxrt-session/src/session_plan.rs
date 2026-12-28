@@ -16,34 +16,42 @@ use std::sync::Arc;
 pub(crate) struct SessionPlan {
     routes: Option<Box<RegionRouting>>,
     native: smallvec::SmallVec<Executor, 1>,
-    direct_memory_owner: Option<Arc<dyn ExecutionProvider>>,
+    // The session owns this authority even when a compiler supplies a
+    // private executor or the cover contains only opaque Device calls.
+    memory_owner: Arc<dyn ExecutionProvider>,
 }
 
 impl SessionPlan {
     pub(crate) fn direct(exec: Executor) -> Self {
-        Self {
-            native: smallvec::SmallVec::from([exec]),
-            routes: None,
-            direct_memory_owner: None,
-        }
+        let owner = exec.provider().clone();
+        Self::direct_with_memory_owner(exec, owner)
     }
 
     pub(crate) fn direct_with_memory_owner(
         exec: Executor,
-        owner: Arc<dyn ExecutionProvider>,
+        memory_owner: Arc<dyn ExecutionProvider>,
     ) -> Self {
         Self {
-            direct_memory_owner: (!Arc::ptr_eq(exec.provider(), &owner)).then_some(owner),
-            ..Self::direct(exec)
+            memory_owner,
+            native: smallvec::SmallVec::from([exec]),
+            routes: None,
         }
     }
 
-    pub(crate) fn routed(native: smallvec::SmallVec<Executor, 1>, routes: RegionRouting) -> Self {
+    pub(crate) fn routed(
+        native: smallvec::SmallVec<Executor, 1>,
+        routes: RegionRouting,
+        memory_owner: Arc<dyn ExecutionProvider>,
+    ) -> Self {
         Self {
             native,
             routes: Some(Box::new(routes)),
-            direct_memory_owner: None,
+            memory_owner,
         }
+    }
+
+    pub(crate) fn inherit_root_owner(&mut self, parent: &Self) {
+        self.memory_owner = parent.memory_owner.clone();
     }
 
     pub(crate) fn routing(&self) -> Option<&RegionRouting> {
@@ -71,11 +79,7 @@ impl SessionPlan {
     // Session grants belong to the selected owner even when a region or
     // whole Host program executes through the provider's private leaf.
     pub(crate) fn allocation_provider(&self) -> &Arc<dyn ExecutionProvider> {
-        self.direct_memory_owner.as_ref().unwrap_or_else(|| {
-            self.routes
-                .as_ref()
-                .map_or_else(|| self.native[0].provider(), |r| &r.memory_owner)
-        })
+        &self.memory_owner
     }
 
     pub(crate) fn memory_owner(&self) -> &dyn ExecutionProvider {
@@ -167,10 +171,14 @@ impl SessionPlan {
         mut self,
         error: impl FnOnce() -> SessionError,
     ) -> Result<Executor> {
-        if self.routes.is_some() || self.direct_memory_owner.is_some() {
+        if self.routes.is_some() {
             return Err(error());
         }
-        self.native.pop().ok_or_else(error)
+        // An executor alone cannot carry a different allocation authority.
+        self.native
+            .pop()
+            .filter(|exec| Arc::ptr_eq(exec.provider(), &self.memory_owner))
+            .ok_or_else(error)
     }
 
     pub(crate) fn into_control_flow_child(self) -> Result<Executor> {

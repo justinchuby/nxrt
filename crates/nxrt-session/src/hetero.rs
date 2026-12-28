@@ -7454,7 +7454,6 @@ struct NativeRegionBuild {
 pub(crate) struct RegionRouting {
     program: Arc<RegionProgram>,
     pub(crate) instance: nxrt_ep_api::executor_artifacts::ExecutorInstanceId,
-    pub(crate) memory_owner: Arc<dyn ExecutionProvider>,
     pub(crate) workspace_locations: std::sync::OnceLock<Box<[String]>>,
     workspaces: nxrt_executor::selected::RegionWorkspaces,
     transfers: TransferRecovery,
@@ -8003,12 +8002,12 @@ impl SessionPlan {
             steps,
             device_scratch_bytes,
         });
-        let routes = RegionRouting::new(program, &native, memory_owner.clone(), None)?;
+        let routes = RegionRouting::new(program, &native, None)?;
         eprintln!(
             "[onnx-genai-info] heterogeneous placement: {}",
             routes.placement_report()
         );
-        Ok(Self::routed(native, routes))
+        Ok(Self::routed(native, routes, memory_owner.clone()))
     }
 }
 
@@ -8016,12 +8015,10 @@ impl RegionRouting {
     fn new(
         program: Arc<RegionProgram>,
         native: &[Executor],
-        memory_owner: Arc<dyn ExecutionProvider>,
         host_output_allocator: Option<crate::HostTensorAllocator>,
     ) -> Result<Self> {
         Ok(Self {
             instance: nxrt_executor::issue_executor_instance_id()?,
-            memory_owner,
             workspace_locations: Default::default(),
             workspaces: nxrt_executor::selected::RegionWorkspaces::plan(native),
             leases: BoundaryLeases::default(),
@@ -8055,6 +8052,7 @@ impl RegionRouting {
     pub(crate) fn verify_context(
         &self,
         native_count: usize,
+        memory_owner: Arc<dyn ExecutionProvider>,
         header: crate::sibling_storage::SiblingHeaderCredit,
     ) -> Result<crate::sibling_storage::OwnedSibling> {
         let program = &self.program;
@@ -8086,14 +8084,9 @@ impl RegionRouting {
             }
             native.push(built.executor);
         }
-        let routes = Self::new(
-            program.clone(),
-            &native,
-            self.memory_owner.clone(),
-            self.host_output_allocator.clone(),
-        )?;
+        let routes = Self::new(program.clone(), &native, self.host_output_allocator.clone())?;
         let mut sibling = crate::sibling_storage::OwnedSibling::try_new(
-            SessionPlan::routed(native, routes),
+            SessionPlan::routed(native, routes, memory_owner),
             header,
         )?;
         if self.leases.warmed() {

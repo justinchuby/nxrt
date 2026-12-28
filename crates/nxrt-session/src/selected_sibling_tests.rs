@@ -237,6 +237,21 @@ fn build_main_exec(graph: Graph) -> crate::session_plan::SessionPlan {
 }
 
 #[test]
+fn decode_inline_retains_the_compiling_providers_allocator() {
+    let owner = session_build::auto_detect_cpu_ep().unwrap();
+    let mut session = InferenceSession::builder()
+        .model_graph(recurrent_state_graph(), Arc::new(WeightStore::new()))
+        .execution_provider(owner.clone())
+        .build()
+        .unwrap();
+    assert!(session.exec.adopted_native_host_program());
+    assert!(session.enable_decode_inline().unwrap());
+    let sibling = session.decode_inline_exec.as_ref().unwrap();
+    assert!(Arc::ptr_eq(sibling.allocation_provider(), &owner));
+    assert_ne!(session.exec.instance_id(), sibling.instance_id());
+}
+
+#[test]
 fn decode_inline_refuses_to_fork_the_scan_body_random_stream() {
     let mut graph = recurrent_state_graph();
     let (_, body) = graph.subgraphs_mut().next().unwrap();
