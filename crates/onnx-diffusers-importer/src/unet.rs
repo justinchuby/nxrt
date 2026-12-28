@@ -393,7 +393,8 @@ impl VideoUnet {
             ]
         };
         let sample = g.input("sample", DataType::Float32, dims)?;
-        let step = g.input("timestep", DataType::Float32, vec![rows])?;
+        let times = if dynamic { g.symbol("frames")? } else { rows };
+        let step = g.input("timestep", DataType::Float32, vec![times])?;
         let contexts = if flat || svd {
             rows
         } else {
@@ -406,9 +407,7 @@ impl VideoUnet {
         )?;
         let mut model = bindings.model()?;
         if dynamic {
-            model.clips = Some(ClipLayout::SharedStep {
-                frames: g.input("frames", DataType::Int64, vec![])?,
-            });
+            model.clips = Some(ClipLayout::SharedStep);
         }
         let extra = if let Some(time) = &c.temporal {
             Some(bindings.time_ids(&mut g, "added_time_ids", batch, time.dim, time.ids)?)

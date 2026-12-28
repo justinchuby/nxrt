@@ -492,7 +492,14 @@ fn assemble(
         grid.edit_steps(o.steps, strength)?;
     }
 
-    let prep = Stage::policy("prepare", shape.prepare(limits, guided, f)?);
+    let prepare_graph = |cfg| {
+        if dynamic && motion.is_some() {
+            shape.prepare_clip(limits, cfg, f)
+        } else {
+            shape.prepare(limits, cfg, f)
+        }
+    };
+    let prep = Stage::policy("prepare", prepare_graph(guided)?);
     let mut initial = None;
     let mut frame_limit = None;
     let denoiser = if let Some((dir, compute)) = motion {
@@ -720,7 +727,6 @@ fn assemble(
         &o,
         admission,
         TextConditioning {
-            frame_input: dynamic && motion.is_some(),
             layout,
             rows,
             image: (!dynamic).then_some(image),
@@ -766,10 +772,7 @@ fn assemble(
             [("estimate", "guided")],
         ));
         if dynamic_rows {
-            stages.push(Stage::policy(
-                "prepare_positive",
-                shape.prepare(limits, false, f)?,
-            ));
+            stages.push(Stage::policy("prepare_positive", prepare_graph(false)?));
             body = vec![WorkflowStep::Branch {
                 predicate: "cfg_enabled".into(),
                 cases: BTreeMap::from([
@@ -1095,7 +1098,6 @@ fn flow_text_inputs(
 }
 
 struct TextConditioning {
-    frame_input: bool,
     layout: Option<PromptLayout>,
     rows: usize,
     image: Option<[usize; 4]>,
@@ -1109,7 +1111,6 @@ fn conditioning(
     o: &TokenPipelineOptions,
     admission: Arc<dyn ExternalMappingAdmission>,
     TextConditioning {
-        frame_input,
         layout,
         rows,
         image,
@@ -1345,9 +1346,6 @@ fn conditioning(
                 ("pooler_output", "pooled"),
             ],
         ));
-    }
-    if frame_input {
-        inputs.insert("frames".into(), "actual_batch".into());
     }
     let prediction = WorkflowStep::Invoke {
         component: if o.t5_tokens.is_some() {

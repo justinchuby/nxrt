@@ -218,6 +218,21 @@ impl LatentShape {
 
     /// Scale and optionally duplicate the batch. A training timestep can be fractional.
     pub fn prepare(self, limits: Limits, guided: bool, dtype: DataType) -> Result<Graph> {
+        self.prepare_rows(limits, guided, dtype, false)
+    }
+
+    /// Keep one timestep per physical frame, shared by both guidance branches.
+    pub fn prepare_clip(self, limits: Limits, guided: bool, dtype: DataType) -> Result<Graph> {
+        self.prepare_rows(limits, guided, dtype, true)
+    }
+
+    fn prepare_rows(
+        self,
+        limits: Limits,
+        guided: bool,
+        dtype: DataType,
+        shared: bool,
+    ) -> Result<Graph> {
         let mut g = GraphBuilder::new(limits);
         let dims = self.dims(&mut g, guided)?;
         let state = g.input("state", F, dims)?;
@@ -236,7 +251,8 @@ impl LatentShape {
         } else {
             sample
         };
-        let rows = op.onnx("Shape", &[(&x).into()], &[("end", Attribute::Int(1))])?;
+        let timeline = if shared { &state } else { &x };
+        let rows = op.onnx("Shape", &[timeline.into()], &[("end", Attribute::Int(1))])?;
         let time = op.onnx("Expand", &[(&t).into(), (&rows).into()], &[])?;
         g.output("sample", &x)?;
         g.output("timestep", &time)?;
@@ -700,6 +716,11 @@ mod tests {
         assert_eq!(out[0].shape, [4, 1, 1, 2]);
         assert_eq!(out[0].to_vec_f32(), [1., 2., 3., 4., 1., 2., 3., 4.]);
         assert_eq!(out[1].to_vec_f32(), [23.5; 4]);
+        let clip = session(profile.prepare_clip(LIMITS, true, F).unwrap())
+            .run(&[("state", &state), ("step", &step), ("schedule", &table)])
+            .unwrap();
+        assert_eq!(clip[0].to_vec_f32(), out[0].to_vec_f32());
+        assert_eq!(clip[1].to_vec_f32(), [23.5; 2]);
         let p = Tensor::from_f32(&[4, 1, 1, 2], &[0., 1., 2., 3., 2., 3., 6., 7.]).unwrap();
         let scale = Tensor::from_f32(&[], &[2.]).unwrap();
         let estimate = cfg
