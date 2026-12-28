@@ -217,7 +217,7 @@ if let Some(shared) = second.try_share(&current)? {
 Sharing across programs requires the complete ordered slot list, identical
 owners and compatible schemas. Local input names may differ. A missing
 binding or logical mismatch is an error. Reordered slots need a named
-checkpoint. If devices differ or the EP declines physical sharing,
+checkpoint. If orders or devices differ or the EP declines physical sharing,
 `try_share` returns `None` without transferring anything. The caller can
 budget a checkpoint transfer. A shared pin keeps any existing Host standby.
 
@@ -230,6 +230,44 @@ both be unmanaged. Bindings of a single prepared projection reuse the
 allocation-time layout check. The destination maps borrowed surfaces
 only for that dispatch. Its own banks keep using cached requests.
 Distribution of target-specific files requires a separate artifact format.
+
+### Changing programs on the next committed forward
+
+Use `plan_step` when the new program must execute successfully before it
+replaces the current state. Both programs use the same head and the
+original reservation covers the transfer and forward. The old program
+can still run if the destination fails. Use `take_over_replica` when
+moving an idle writer without advancing it.
+
+```rust,ignore
+let ticket = head.reserve(&expected)?;
+let step = destination.plan_step(&ticket)?;
+let limits = choose_limits(step.transfer())?;
+let pending = step.submit(&host, limits, &inputs)?;
+let candidate = pending.finish(&mut private_outputs)?;
+ticket.publish(candidate)?;
+// The caller may now deliver the outputs.
+```
+
+|Selected input for B logical bytes|Host staging|New device input payload|Free target banks including successor|
+|---|---:|---:|---:|
+|Compatible completed bank|0|0|1|
+|Host standby committed with the source|0|B|2|
+|Fresh Host checkpoint|B|B|2|
+
+The first eligible route wins. All need one execution lane. The default
+limits permit only sharing. Fixed banks already have physical funding.
+The limits apply to transfer payloads. An EP reporting insufficient
+capacity stops work before readback. Actual acquisition remains authoritative.
+Reordering uses slot names after checking the complete owner and schema
+set. No provider failure triggers another route.
+
+`step.stage` offers the same contract synchronously. A failed or discarded
+attempt leaves the head unchanged. The caller can retry with an active
+ticket or drop it. Check cancellation at transfer boundaries and at
+publication. A late device result still needs retirement. To retain a Host
+standby for the new version, call `candidate.with_host_standby` before
+publishing. Subsequent local steps can use the program directly.
 
 ### Cancelling a fixed bundle without blocking the caller
 

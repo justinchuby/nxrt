@@ -1,4 +1,5 @@
 use super::*;
+mod transition;
 use nxrt_ep_api::Result as EpResult;
 use nxrt_ep_cpu::CpuExecutionProvider;
 use nxrt_ir::{
@@ -167,11 +168,13 @@ impl FixedBundleKernel for Driver {
     }
     fn stage(
         &mut self,
-        _: &dyn FeedbackSnapshot,
+        base: &dyn FeedbackSnapshot,
         _: &[TensorView],
-        _: &mut [TensorMut],
+        outputs: &mut [TensorMut],
     ) -> EpResult<Box<dyn FeedbackSnapshot>> {
-        panic!("foreign program reached the kernel")
+        assert!(!outputs.is_empty(), "unexpected forward reached the kernel");
+        base.read(outputs)?;
+        Ok(self.share_snapshot(base).expect("driver input"))
     }
     fn submit(
         &mut self,
@@ -686,6 +689,14 @@ fn checkpoint_reorders_by_slot_and_requires_the_entire_authorized_set() -> Resul
     let wrong = BundleOwner::new();
     let mut foreign = bound(&["a", "b"], &[a, FixedBundleBinding { owner: &wrong, ..b }])?;
     assert!(foreign.try_share(&pin).is_err());
+    let mut reordered = bound(&["b", "a"], &[FixedBundleBinding { owner: &wrong, ..a }, b])?;
+    let ticket = head.reserve(pin.version())?;
+    let err = reordered.plan_step(&ticket).err().unwrap();
+    assert!(
+        err.to_string().contains("left") && err.to_string().contains("foreign TensorBundle"),
+        "{err}"
+    );
+    drop(ticket);
     let reason = foreign
         .take_over_checkpoint(&head, &checkpoint, upload)
         .err()
@@ -702,7 +713,7 @@ fn checkpoint_reorders_by_slot_and_requires_the_entire_authorized_set() -> Resul
             .is_err()
     );
     let mut second = bound(&["z", "a"], &[a, FixedBundleBinding { input: "z", ..b }])?;
-    assert!(second.try_share(&pin).is_err());
+    assert!(second.try_share(&pin)?.is_none());
     let writer = head.reserve(pin.version())?;
     assert!(matches!(
         second.take_over_checkpoint(&head, &checkpoint, upload),
