@@ -239,15 +239,22 @@ Account for checkpoints, model and driver allocations separately.
 ## FP32 graphs with FP16 compute
 
 Set `ep.ane.allow_fp16_compute=1` in `PluginSessionOptions` to allow FP16
-computation on supported static graphs with FP32 ports. Omitting the option
+computation on supported graphs with FP32 ports. Omitting the option
 or setting it to `0` keeps the default FP16-only plugin contract. Each new
-session reads its own value. Bind fixed input dimensions on the session. The
-plugin folds shape expressions on its private graph and reports inferred
-output dimensions before allocation. Unresolved or conflicting dimensions
-decline the claim. The source graph retains its symbolic declarations.
+session reads its own value.
+For symbolic inputs, discovery checks a private graph at unit extents. Graphs
+that cannot be specialized at those extents need fixed session dimensions.
+The plugin binds actual positive input extents and validates shared symbols
+before allocation. It folds shape expressions on a private graph and reports
+the inferred output dimensions. The first execution at each new shape compiles
+an ANE program. Unsupported concrete shapes return an error. Each kernel keeps
+the two most recently requested shapes, including their compiled programs and
+surfaces. Cache-only compilation requires fixed dimensions.
+
 For large filters and projections the plugin borrows host-certified immutable
-bytes during discovery and compilation. It keeps no host pointer after either
-callback. The ANE program still owns its packed constants. Overridable inputs
+bytes during discovery and compilation. Dynamic kernels borrow them again
+from certified constant slots when compiling a new shape. They keep no host
+pointers after the call. The ANE program owns its packed constants. Overridable inputs
 are never borrowed as weights.
 
 Call `AneExecutionProvider::compile_fp32_with_fp16_compute` explicitly on a

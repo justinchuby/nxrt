@@ -6,6 +6,7 @@ use nxrt_ep_api::{
     TensorMut, TensorView, tensor::host,
 };
 use nxrt_ir::{DataType, DeviceId, DeviceType, Graph, Node, Shape, TensorLayout};
+mod dynamic;
 mod feedback;
 pub use feedback::{AneFeedback, AneFeedbackState, PendingAneFeedback};
 mod lower;
@@ -143,13 +144,12 @@ impl ExecutionProvider for AneExecutionProvider {
         )))
     }
     fn borrow_partition_initializers(&self, g: &Graph) -> bool {
-        // Decline symbolic inputs before requesting host payloads.
         self.allow_fp16_compute
             && !g.outputs().is_empty()
             && g.inputs().iter().all(|&v| {
                 g.value(v)
                     .tensor_shape()
-                    .is_some_and(|s| nxrt_ir::is_fully_static(s))
+                    .is_some_and(|s| !self.require_cached_model || nxrt_ir::is_fully_static(s))
             })
             && g.outputs()
                 .iter()
@@ -170,6 +170,10 @@ impl ExecutionProvider for AneExecutionProvider {
     ) -> Result<Option<Box<dyn Kernel>>> {
         probe()?;
         let g = &*current_opset(g)?;
+        if self.borrow_partition_initializers(g) && dynamic::needed(g) {
+            self.partition_plan(g, weights, false)?;
+            return Ok(Some(Box::new(dynamic::Dynamic::new(g, weights))));
+        }
         let (plan, dtype) = self.partition_plan(g, weights, true)?;
         Ok(Some(Box::new(compile(
             g,
@@ -203,20 +207,21 @@ impl AneExecutionProvider {
         materialize: bool,
     ) -> Result<(lower::Plan, DataType)> {
         let (plan, dtype) = if self.borrow_partition_initializers(g) {
-            (specialize::borrowed_plan(g, weights)?, DataType::Float32)
+            let probe;
+            let graph = if dynamic::needed(g) {
+                probe = dynamic::probe_shape(g)?;
+                &probe
+            } else {
+                g
+            };
+            (
+                specialize::borrowed_plan(graph, weights)?,
+                DataType::Float32,
+            )
         } else {
             (lower::plan(g, materialize)?, DataType::Float16)
         };
-        // Identity edges can collapse distinct ONNX values onto one MIL
-        // tensor. Separate destination surfaces need distinct computed targets.
-        let mut seen = std::collections::HashSet::new();
-        for (i, &target) in plan.outputs.iter().enumerate() {
-            if plan.inputs.contains_key(&target) || !seen.insert(target) {
-                return Err(error(format!(
-                    "ANE output {i} aliases an input or another output after lowering. Bind distinct computed results or use host feedback"
-                )));
-            }
-        }
+        validate_targets(&plan)?;
         Ok((plan, dtype))
     }
 
@@ -241,6 +246,20 @@ fn current_opset(g: &Graph) -> Result<std::borrow::Cow<'_, Graph>> {
     nxrt_ep_ops::optimize::current_opset(g, "ane")
         .map(nxrt_ep_ops::optimize::CurrentOpset::into_graph)
         .map_err(|e| error(e.to_string()))
+}
+
+fn validate_targets(plan: &lower::Plan) -> Result<()> {
+    // Identity edges can collapse distinct ONNX values onto one MIL
+    // tensor. Separate destination surfaces need distinct computed targets.
+    let mut seen = std::collections::HashSet::new();
+    for (i, &target) in plan.outputs.iter().enumerate() {
+        if plan.inputs.contains_key(&target) || !seen.insert(target) {
+            return Err(error(format!(
+                "ANE output {i} aliases an input or another output after lowering. Bind distinct computed results or use host feedback"
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn compile(
