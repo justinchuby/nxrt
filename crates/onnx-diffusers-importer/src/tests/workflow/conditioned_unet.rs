@@ -382,7 +382,14 @@ fn render_clip(guidance: Option<f32>) -> Result<()> {
                 Tensor::from_slice_f32(&[scale.unwrap_or(1.)], &[])?,
             );
         let outputs = engine.run_pipeline_outputs(request)?;
+        // Keep temporal attention joint and bound spatial working memory
+        // independently of the requested clip length.
+        let calls = engine.component_invocations();
+        assert_eq!(calls["latent_row"], frames as u64);
+        assert_eq!(calls["vae"], frames as u64);
+        assert_eq!(calls["pixels"], frames as u64);
         if guidance.is_some() {
+            assert_eq!(calls["checker"], frames as u64);
             assert_eq!(
                 outputs.aggregate("flagged").unwrap().to_vec_bool()?,
                 vec![false; frames as usize]
