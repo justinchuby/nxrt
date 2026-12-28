@@ -181,6 +181,8 @@ CASES = {
         "invoke::slots::workflow::package::generation::placement::generation_keeps_component_reservations_until_drop",
         "invoke::slots::workflow::package::generation::placement::generation_rejects_invalid_routes_before_publication",
         "invoke::slots::workflow::package::generation::generation_storage_policy_charges_on_use_and_honors_slot_overrides",
+        "invoke::slots::workflow::package::generation::managed_session_file_rebinds_history_without_publishing_failed_imports",
+        "invoke::slots::workflow::package::generation::managed_session_migration_preserves_carries_and_rejects_foreign_weights",
         "invoke::slots::workflow::package::generation::managed_workers_share_admitted_sources_and_isolate_equal_session_names",
         "invoke::slots::workflow::package::generation::generation_storage_policy_follows_live_branches",
         "invoke::slots::workflow::package::generation::generation_storage_policy_rejects_invalid_pages_at_load",

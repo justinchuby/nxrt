@@ -66,7 +66,7 @@ impl BundlePolicy {
                 "slot_groups.{group} requires an unavailable extension or retention service, supply a plain slot group"
             );
             if let Some(c) = &g.checkpoint {
-                let scope = "explicit managed workflow slots";
+                let scope = "managed workflow slots";
                 let support = if c.adapter == SLOT_CHECKPOINT_V1.identity
                     && c.version == SLOT_CHECKPOINT_V1.version
                 {
@@ -105,6 +105,16 @@ impl BundlePolicy {
             ensure!(
                 group.checkpoint.is_none(),
                 "slot_groups.{name}.checkpoint requires an explicit ManagedWorkflow, omit checkpoint for private execution"
+            );
+        }
+        Ok(())
+    }
+
+    fn require_portable(&self) -> Result<()> {
+        self.require_branch()?;
+        if let Some(group) = &self.private_group {
+            anyhow::bail!(
+                "{group} is private, declare pkg.nxrt.state.slots@1 on every opaque group and use only workflow-owned tensor carries"
             );
         }
         Ok(())

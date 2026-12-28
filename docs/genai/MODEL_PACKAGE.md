@@ -485,6 +485,13 @@ In Rust, call `PreparedWorkflowPackage::into_worker_factory` once and call
 no further workers are needed. For a single owner, `into_engine` avoids
 retaining the full set of source graphs.
 
+For an idle session on a live owner, a serving host can use
+`EngineDriver::migrate_workflow_session` to move the session and its routing
+entry to another worker. Enable [managed workflow files](../NATIVE_SESSION_STATE.md#managed-packages-with-opaque-slots)
+in the deployment and authorize every slot group in the package. Migration
+uses a bounded private file. The source must remain available for export.
+Keep a separate completed checkpoint if recovery after owner loss is required.
+
 Send `X-Session-Id` to reuse a committed history. For plain session chat,
 send the additional content in the last message. The response reports
 `session_token_count`, the logical position used for branching. This

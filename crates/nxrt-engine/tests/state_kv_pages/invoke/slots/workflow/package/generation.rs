@@ -337,6 +337,191 @@ fn managed_workers_share_admitted_sources_and_isolate_equal_session_names() -> a
 }
 
 #[test]
+fn managed_session_file_rebinds_history_without_publishing_failed_imports() -> anyhow::Result<()> {
+    use nxrt_engine::{NativeStateFilePolicy, managed::ManagedKvStorage};
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("export");
+    let mut doc = fixture(&root)?;
+    let load = |path: &Path, storage, policy, rows: usize| {
+        let config = EngineConfig {
+            native_state_files: policy,
+            managed_kv: storage,
+            page_size: 2,
+            ..Default::default()
+        };
+        Engine::from_workflow_package(path, None, &config, rows.try_into()?, None)
+    };
+    let required =
+        |path: &Path, storage, rows| load(path, storage, NativeStateFilePolicy::Required, rows);
+    let error = required(&root, ManagedKvStorage::Paged, 32).err().unwrap();
+    assert!(
+        format!("{error:#}").contains("slot_groups.history is private"),
+        "{error:#}"
+    );
+    doc["pipeline"]["workflow"]["slot_groups"]["history"]["checkpoint"] =
+        json!({"adapter":"pkg.nxrt.state.slots","version":"1"});
+    save(&root, &doc)?;
+    let mut disabled = open(&root)?;
+    let id = disabled.create_session()?;
+    disabled.generate_in_session(id, input("x").request)?;
+    let error = disabled
+        .write_workflow_session_state(id, &mut vec![], Default::default())
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("native_state_files=Required"),
+        "{error:#}"
+    );
+    let mut source = required(&root, ManagedKvStorage::Paged, 32)?;
+    let from = source.create_session()?;
+    let mut file = vec![];
+    assert!(
+        source
+            .write_workflow_session_state(from, &mut file, Default::default())
+            .is_err()
+    );
+    assert!(file.is_empty());
+    source.generate_in_session(from, input("x").request)?;
+    let summary = source.write_workflow_session_state(from, &mut file, Default::default())?;
+    assert_eq!(summary.logical_tokens, 2);
+    assert_eq!(summary.bytes as usize, file.len());
+    let history = |e: &Engine, id: String| -> anyhow::Result<_> {
+        Ok(e.export_workflow_kv(&id, "left")?.map(|t| t.to_vec_f32()))
+    };
+    let expected = history(&source, from.to_string())?;
+    assert_eq!(expected[0].len(), 10);
+    let archive = temp.path().join("moved.nxrtpackage");
+    pack(&root, &archive)?;
+    let mut short = required(&archive, ManagedKvStorage::Contiguous, 4)?;
+    let small = short.create_session()?;
+    assert!(
+        short
+            .restore_workflow_session_state(small, &mut file.as_slice(), Default::default())
+            .is_err()
+    );
+    assert_eq!(short.session_token_count(small)?, 0);
+    let mut peer = load(
+        &archive,
+        ManagedKvStorage::Contiguous,
+        NativeStateFilePolicy::WhenSupported,
+        32,
+    )?;
+    let to = peer.create_session()?;
+    let mut biased = input("y").request;
+    biased
+        .options
+        .logit_bias
+        .insert(5, nxrt_engine::logits::LogitBias::Add(20.));
+    peer.generate_in_session(to, biased)?;
+    let old = history(&peer, to.to_string())?;
+    assert_ne!(old, expected);
+    let mut damaged = file.clone();
+    *damaged.last_mut().unwrap() ^= 1;
+    for mut bad in [damaged.as_slice(), &file[..file.len() - 1]] {
+        assert!(
+            peer.restore_workflow_session_state(to, &mut bad, Default::default())
+                .is_err()
+        );
+        assert_eq!(peer.session_token_count(to)?, 1);
+        assert_eq!(history(&peer, to.to_string())?, old);
+    }
+    let stale = peer.prepare_session_fork(to, peer.session_position(to)?)?;
+    let restored =
+        peer.restore_workflow_session_state(to, &mut file.as_slice(), Default::default())?;
+    assert_eq!(restored.logical_tokens, 2);
+    assert!(peer.fork_session(stale).is_err());
+    assert_eq!(history(&peer, to.to_string())?, expected);
+    assert_eq!(peer.session_position(to)?, source.session_position(from)?);
+    let reference = source.generate_in_session(from, input("x").request)?;
+    let resumed = peer.generate_in_session(to, input("y").request)?;
+    assert_eq!(reference.token_ids.as_slice(), resumed.token_ids.as_slice());
+    assert_eq!(
+        history(&peer, to.to_string())?,
+        history(&source, from.to_string())?
+    );
+    Ok(())
+}
+
+#[test]
+fn managed_session_migration_preserves_carries_and_rejects_foreign_weights() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("mixed");
+    let mut doc = write_package(&root)?;
+    let workflow = &mut doc["pipeline"]["workflow"];
+    workflow["slot_groups"]["history"]["checkpoint"] =
+        json!({"adapter":"pkg.nxrt.state.slots","version":"1"});
+    let cell = &mut workflow["state"]["accumulator"];
+    cell["management"] = json!("workflow");
+    cell.as_object_mut().unwrap().remove("release_boundary");
+    save(&root, &doc)?;
+    let load = |path: &Path| {
+        Engine::from_workflow_package(
+            path,
+            None,
+            &EngineConfig {
+                native_state_files: nxrt_engine::NativeStateFilePolicy::Required,
+                ..Default::default()
+            },
+            32.try_into()?,
+            None,
+        )
+    };
+    let archive = temp.path().join("original.nxrtpackage");
+    pack(&root, &archive)?;
+    let mut source = load(&archive)?;
+    let mut peer = load(&archive)?;
+    fs::write(
+        root.join("bias.bin"),
+        [2.0f32, 3.]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect::<Vec<_>>(),
+    )?;
+    let mut foreign = load(&root)?;
+    let from = source.create_session()?;
+    let target = peer.create_session()?;
+    let other = foreign.create_session()?;
+    let turn = |id: String, delta| -> anyhow::Result<_> {
+        let mut turn = request(delta)?.with_session_id(id);
+        turn.inputs.remove("seed");
+        Ok(turn)
+    };
+    source.run_pipeline(turn(from.to_string(), 1.)?)?;
+    peer.run_pipeline(turn(target.to_string(), 4.)?)?;
+    let stale = peer.prepare_session_fork(target, peer.session_position(target)?)?;
+    let limits = Default::default();
+    let mut file = vec![];
+    source.write_workflow_session_state(from, &mut file, limits)?;
+    let mut unread = file.as_slice();
+    assert!(
+        foreign
+            .restore_workflow_session_state(other, &mut unread, limits)
+            .is_err()
+    );
+    assert_eq!(file.len() - unread.len(), 40);
+    assert!(
+        foreign
+            .export_workflow_kv(&other.to_string(), "left")
+            .is_err()
+    );
+    let result = source.migrate_workflow_session_state(from, &mut peer, target, limits)?;
+    assert_eq!(result.logical_tokens, 0);
+    assert!(source.session_position(from).is_err());
+    // Both cuts have zero tokens. Only the local incarnation distinguishes them.
+    assert!(matches!(
+        peer.fork_session(stale),
+        Err(nxrt_engine::SessionForkError::StalePlan { .. })
+    ));
+    peer.run_pipeline(turn(target.to_string(), 2.)?)?;
+    for slot in ["left", "right"] {
+        assert_eq!(
+            peer.export_workflow_kv(&target.to_string(), slot)?[1].to_vec_f32(),
+            [5., 7., 6.5, 9., 9., 12., 11.5, 15.]
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn generation_storage_policy_follows_live_branches() -> anyhow::Result<()> {
     use nxrt_engine::managed::ManagedKvStorage;
     let temp = tempfile::tempdir()?;

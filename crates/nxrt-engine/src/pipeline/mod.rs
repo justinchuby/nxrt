@@ -64,7 +64,7 @@ mod session_state_tensor;
 pub use session_state_tensor::WorkflowStateValue;
 mod session_tables;
 mod state_file;
-pub(crate) use state_file::SlotFile;
+pub(crate) use state_file::{SlotFile, SlotFileSource};
 pub use state_file::{WorkflowStateFileLimits, WorkflowStateFileSummary};
 pub mod speculative;
 mod stream_control;

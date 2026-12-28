@@ -102,11 +102,10 @@ impl ManagedLoadOptions {
             config.package_variant.is_none()
                 && config.startup_lora.is_empty()
                 && config.mmproj.is_none()
-                && config.native_state_files != crate::NativeStateFilePolicy::Required
                 && matches!(config.speculative_mode, crate::SpeculativeMode::None)
                 && config.draft_model.is_none()
                 && matches!(config.kv_connector.backend, crate::KvConnectorBackend::Null),
-            "managed Host execution requires a self-contained default workflow without adapters, state files, draft models or external KV, remove these deployment options"
+            "managed Host execution requires a self-contained default workflow without adapters, draft models or external KV, remove these deployment options"
         );
         let domain = DeviceCompatibilityDomain::Host;
         crate::engine::validate_shared_authority_limit(
@@ -252,7 +251,10 @@ impl PreparedWorkflowPackage {
         capacity: NonZeroUsize,
         authority: Option<Arc<dyn crate::MemoryAuthorityProvider>>,
     ) -> Result<ManagedWorkerFactory> {
-        let (declaration, files) = ManagedWorkflow::prepare_package(&self.assets, Driver::Engine)?;
+        let (declaration, files) = ManagedWorkflow::prepare_package(
+            &self.assets,
+            Driver::Engine(self.config.native_state_files),
+        )?;
         let governor = ManagedLoadOptions::host_governor(&self.config, authority)?;
         let mut loader =
             PackageGraphs::new(self.source.graph_root(), Some(governor.mapping_admission()));
@@ -322,6 +324,7 @@ impl ManagedWorkerFactory {
 /// Engine-only defaults. Explicit entrypoints already supply their own
 /// per-component resources and state authorities.
 struct EngineDefaults<'a> {
+    state_files: crate::NativeStateFilePolicy,
     placement: Option<&'a dyn HostPlacement>,
     weights: Option<&'a nxrt_session::SharedWeightGroup>,
     kv: Option<Arc<dyn nxrt_session::state::KvRowStore>>,
@@ -475,7 +478,10 @@ impl PreparedWorkflowPackage {
     /// the configured context limit. Graph signatures, placement, concrete
     /// request inputs and resource availability are checked at load or run.
     pub fn check_text_generation(&self) -> Result<()> {
-        let (plan, _) = ManagedWorkflow::prepare_package(&self.assets, Driver::Engine)?;
+        let (plan, _) = ManagedWorkflow::prepare_package(
+            &self.assets,
+            Driver::Engine(self.config.native_state_files),
+        )?;
         pipeline::generation_token_output(&plan.workflow, &plan.compiled)?;
         self.generation_capacity()?;
         ensure!(
@@ -537,6 +543,7 @@ impl PreparedWorkflowPackage {
             self.source,
             options,
             Some(EngineDefaults {
+                state_files: self.config.native_state_files,
                 placement: self.config.host_placement.as_deref(),
                 weights: bindings.weights,
                 kv,
@@ -562,6 +569,11 @@ impl ManagedWorkflow {
             program: self,
             histories: Default::default(),
         });
+        if config.native_state_files == crate::NativeStateFilePolicy::Required {
+            runtime
+                .portable_identity()
+                .context("admit managed state files for this deployment")?;
+        }
         let engine = crate::Engine::from_workflow(runtime, governor, limit)?;
         #[cfg(feature = "workflow-test-support")]
         let engine = {
@@ -659,7 +671,7 @@ impl ManagedWorkflow {
             !slots.groups().is_empty(),
             "managed execution requires slot_groups, use the tensor workflow runner for a tensor-only program"
         );
-        if matches!(driver, Driver::Engine) {
+        if matches!(driver, Driver::Engine(_)) {
             for group in slots.groups().values() {
                 for (id, slot) in &group.binding.slots {
                     ensure!(
@@ -695,11 +707,9 @@ impl ManagedWorkflow {
         mut options: ManagedLoadOptions,
         engine: Option<EngineDefaults<'_>>,
     ) -> Result<Vec<Self>> {
-        let driver = if engine.is_some() {
-            Driver::Engine
-        } else {
-            Driver::Explicit
-        };
+        let driver = engine.as_ref().map_or(Driver::Explicit, |binding| {
+            Driver::Engine(binding.state_files)
+        });
         let plans = programs
             .into_iter()
             .map(|(assets, entry)| {

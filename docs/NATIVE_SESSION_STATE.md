@@ -336,6 +336,44 @@ and `Engine::restore_workflow_session_state(destination, reader, limits)` APIs.
 logical conversation length does not declare a physical cache cursor. This API
 does not enable server slots or change `endpoint_slots`.
 
+### Managed packages with opaque slots
+
+The same Engine APIs can move a committed managed workflow between
+compatible owners. Declare `checkpoint: {adapter: pkg.nxrt.state.slots,
+version: '1'}` and permit branching on every opaque slot group. Keep all
+tensor carries workflow-owned. Set `native_state_files` to `Required` to
+check permission at load or `WhenSupported` to allow private programs too.
+The default `Disabled` skips computing the file identity. Complete the
+first turn before exporting.
+
+```rust
+let limits = nxrt_engine::WorkflowStateFileLimits::default();
+let mut cut = Vec::new();
+let saved = source.write_workflow_session_state(session, &mut cut, limits)?;
+let target = destination.create_session()?;
+let restored = destination.restore_workflow_session_state(
+    target, &mut cut.as_slice(), limits,
+)?;
+assert_eq!(saved.logical_tokens, restored.logical_tokens);
+```
+
+The `NXRTWS02` slot inventory carries all logical fields, interpreter
+cells and output cursors. The generation file binds the admitted workflow,
+graph and weight fingerprints, tokenizers and input artifacts. Its identity
+is separate from the explicit `ManagedWorkflow` checkpoint API with a
+caller-supplied digest. Authenticate the storage separately. The checksum
+detects accidental damage.
+
+The destination checks each field and KV capacity, then rebuilds the
+slots under local owners. A paged history can resume on a contiguous
+store. The new head receives a local incarnation even if the old and
+restored token counts match. Failed reads, checksums or reservations
+preserve the previous session. Generation accounting travels separately
+from KV row counts. For a move that closes the source after successful
+restore use `Engine::migrate_workflow_session_state`.
+
+### Ordinary Native component files
+
 The finite `NXRTWF02` format contains every required committed semantic cell,
 all declared effect domains, output stream heads/cursors/lineage/closure and
 payloads, and the complete Native component semantic-node inventory. Lexical
