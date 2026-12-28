@@ -31,6 +31,13 @@ impl Books {
         }
     }
 
+    pub fn checkpoint_memory(&self) -> Result<nxrt_ep_cpu::CpuBufferMemory> {
+        nxrt_ep_cpu::CpuBufferMemory::governed(
+            &self.manager,
+            Arc::new(LedgerGovernor::new(self.ledger.clone())),
+        )
+    }
+
     pub fn limit(&self, bytes: usize) {
         self.manager
             .set_process_limit(Tier::Host, bytes as u64)

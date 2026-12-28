@@ -94,7 +94,7 @@ impl PreparedFixedBundle {
             .clone()
             .bind(capacity)
             .map_err(|e| origin.error("bind", e))?;
-        FixedBundleProgram::checked(origin, kernel, capacity, Some(self.state_bytes))
+        FixedBundleProgram::checked(origin, kernel, capacity, self.state_bytes)
     }
 }
 
@@ -146,7 +146,7 @@ impl FixedBundleProgram {
                 .expect("validated graph input");
             Some((input, spec))
         });
-        let slots = checkpoint::Slots::bind(schema, bindings)?;
+        let slots = checkpoint::Slots::bind(schema.clone(), bindings)?;
         let mut declines = Vec::new();
         let mut projected = None;
         for (ep, compiler) in offers {
@@ -174,7 +174,12 @@ impl FixedBundleProgram {
                 declines.push(decline(reason));
                 continue;
             }
-            let state_bytes = slots.as_ref().map(|s| s.bytes);
+            // A local program has the same logical schema, even when the
+            // caller did not authorize Host transfers. Size it only on acceptance.
+            let state_bytes = match &slots {
+                Some(layout) => layout.bytes,
+                None => checkpoint::local_bytes(schema)?,
+            };
             let origin = Arc::new(Origin {
                 provider: ep.name().to_owned(),
                 device: ep.device_id(),
@@ -198,12 +203,10 @@ impl FixedBundleProgram {
         origin: Arc<Origin>,
         kernel: Box<dyn FixedBundleKernel>,
         capacity: FeedbackCapacity,
-        state_bytes: Option<usize>,
+        expected: usize,
     ) -> Result<Self> {
         let storage = kernel.storage();
-        if let Some(expected) = state_bytes
-            && expected != storage.state_bytes
-        {
+        if expected != storage.state_bytes {
             return Err(rejected(format!(
                 "{} reported {} state bytes, expected {expected}. Recompile with the original fixed bundle schema",
                 origin.provider, storage.state_bytes

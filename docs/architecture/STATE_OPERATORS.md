@@ -119,6 +119,10 @@ a `fixed_bundle_compiler` triggers a single shared projection. Probe in
 caller order. A decline permits another offer. If none accepts, inspect
 the declines and reuse the source for an explicit fallback. A compile
 error or a buffer limit violation after acceptance ends the attempt.
+The session verifies the logical bytes of one state against all the
+graph's fixed input fields, even for local execution without checkpoint
+bindings. The EP reports physical storage for banks and staging separately.
+A size mismatch fails selection before the program can seed or dispatch.
 
 The selected program owns execution resources. The caller owns each
 immutable version and publishes through a separate write ticket. Even
@@ -253,6 +257,13 @@ The entire slot set, owner identities and ordered field schemas must
 match. Only providers promising bit-exact reads and uploads qualify.
 Each transfer limit covers the logical field bytes in that direction.
 Budget allocator padding, staging and device banks separately.
+
+The session allocates every destination through the supplied Host allocator
+before calling the EP. A refusal identifies the zero-based field index
+in input and schema order and the complete logical payload. If allocation
+or readback fails, all provisional tensors release their backing, including
+any fields already written. The caller can retry the same pinned version.
+This applies to explicit checkpoints and to preparation of a Host standby.
 
 Exporting a checkpoint leaves the original writer live. To move directly
 to another program, call `other.take_over_checkpoint(&head, &cut, upload)?`

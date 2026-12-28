@@ -487,6 +487,21 @@ the plan before releasing the device. Both banks stay charged until
 completion. Finishing keeps only the readable successor. Discarding on
 the worker releases both banks.
 
+For a separate checkpoint test within `opaque_fp16_fields_share_one_publication`,
+charge both IOSurfaces and CPU checkpoint buffers to the same process and
+Host ledger. The two banks and staging lane use 98,304 bytes. A process
+limit of 98,367 bytes refuses the second 32-byte field and both counters
+return to 98,304. At 98,368 bytes the same version exports and restores
+bit for bit. After dropping the program and the source checkpoint,
+the restored version retains one 32 KiB bank and its 64-byte Host standby.
+Release it and trim idle CPU storage to return both counters to zero.
+
+The [session tests](../../../crates/nxrt-session/src/state/region/fixed/tests.rs)
+also inject an EP failure after writing the first of two slots. Check that
+no failed destination enters the idle cache, retry from the same pin and
+verify both fields. Reject incorrect logical byte counts even for a
+device-only program with no checkpoint bindings.
+
 #### ANE readback
 
 On Apple Silicon macOS, run the following in isolation. The test takes the

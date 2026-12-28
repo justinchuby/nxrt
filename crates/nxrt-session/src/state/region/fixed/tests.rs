@@ -291,6 +291,22 @@ fn lying_or_overflowing_storage_is_rejected_before_dispatch() {
 }
 
 #[test]
+fn local_program_must_report_the_graph_payload_even_without_transfer() {
+    for state_bytes in [0, 15, 17, usize::MAX] {
+        let err = select(&[
+            Offer::Bind(FeedbackStorage {
+                state_bytes,
+                ..STORAGE
+            }),
+            Offer::Unreachable,
+        ])
+        .err()
+        .expect("wrong logical state size");
+        assert!(err.to_string().contains("expected 16"), "{err}");
+    }
+}
+
+#[test]
 fn same_provider_and_shape_never_authorize_foreign_versions() {
     let plan = || {
         let s = select(&[Offer::Decline, Offer::Bind(STORAGE), Offer::Unreachable]).unwrap();
@@ -450,6 +466,76 @@ fn prepared_code_rechecks_capacity_and_never_inherits_slot_authority() -> Result
     restored.get().read(&mut [output(&mut values)])?;
     assert_eq!(values, [42; 4]);
     assert_eq!(head.version()?, *cut.version());
+    Ok(())
+}
+
+#[test]
+fn checkpoint_allocates_all_fields_before_read_and_releases_partial_writes() -> Result<()> {
+    use std::cell::Cell;
+    struct FailOnce(Cell<usize>);
+    impl FeedbackSnapshot for FailOnce {
+        fn read(&self, out: &mut [TensorMut]) -> EpResult<()> {
+            let attempt = self.0.get();
+            self.0.set(attempt + 1);
+            nxrt_ep_api::tensor::host::write_dense_bytes(&mut out[0], &[1; 16])?;
+            if attempt == 0 {
+                return Err(EpError::KernelFailed("failure after first field".into()));
+            }
+            nxrt_ep_api::tensor::host::write_dense_bytes(&mut out[1], &[2; 16])
+        }
+    }
+
+    let owner = BundleOwner::new();
+    let names = ["a", "b"];
+    let bindings = names.map(|input| FixedBundleBinding {
+        input,
+        slot: input,
+        owner: &owner,
+    });
+    let plan = bound(&names, &bindings)?;
+    let head = StateHandle::new(plan.origin.version(Box::new(FailOnce(Cell::new(0)))));
+    let pin = head.pin()?;
+    let (cpu, _, _, memory) = crate::host_tensor_tests::fixture(32);
+    let host = HostTensorAllocator::new(cpu)?;
+    let held = host.zeros(Float32, vec![1])?;
+    let refused = pin
+        .host_checkpoint(&host, 32)
+        .err()
+        .expect("second allocation");
+    assert!(
+        matches!(
+            refused,
+            SessionError::CheckpointAllocation {
+                index: 1,
+                bytes: 32,
+                ..
+            }
+        ),
+        "{refused}"
+    );
+    assert!(std::error::Error::source(&refused).is_some());
+    assert_eq!(memory.retained_bytes(), 0);
+    drop(held);
+    memory.trim_idle(u64::MAX)?;
+
+    // Only now can the provider see the destinations. It dirties the
+    // first field before failing. Retry from the same device pin.
+    let failed = pin.host_checkpoint(&host, 32).err().expect("provider read");
+    assert!(
+        failed.to_string().contains("failure after first field"),
+        "{failed}"
+    );
+    assert_eq!(memory.retained_bytes(), 0);
+    assert_eq!(head.version()?, *pin.version());
+    let cut = pin.host_checkpoint(&host, 32)?;
+    assert_eq!(cut.version(), pin.version());
+    for (name, byte) in [("a", 1), ("b", 2)] {
+        let fields = cut
+            .get()
+            .get(name)?
+            .export_fields_in(&HostTensorAllocator::standalone())?;
+        assert_eq!(fields[0].1.as_bytes(), &[byte; 16]);
+    }
     Ok(())
 }
 
