@@ -1,6 +1,7 @@
 //! Immutable values retain their own store or dense Host backing across
 //! session teardown. Sharing an owner authorizes handoff, never publication.
 use super::*;
+use crate::{HostTensorAllocator, PendingHostTensor};
 use nxrt_ep_api::state_region::{KvRowDispatch, KvRowReader, KvRowWriter};
 use nxrt_ir::state::BoundKvRows;
 use std::num::NonZeroUsize;
@@ -41,10 +42,54 @@ pub trait KvRowStore: Send + Sync {
     }
 }
 
+/// Two provisional, contiguous Host destinations. The session supplies the
+/// allocation authority and publishes neither field until both are complete.
+pub struct KvExport<'a> {
+    history: KvHistory,
+    fields: [&'a mut [u8]; 2],
+}
+
+impl<'a> KvExport<'a> {
+    /// Read a stored version into independent Host tensors. The store must
+    /// validate its snapshot against the requested geometry before writing.
+    pub fn read(
+        value: &dyn StoredKv,
+        history: KvHistory,
+        allocator: &HostTensorAllocator,
+    ) -> Result<[Tensor; 2]> {
+        kv_export_bytes(history)?;
+        let allocate = |width| {
+            allocator
+                .zeros(
+                    DataType::Float32,
+                    vec![history.batch, history.heads, history.length, width],
+                )
+                .map(PendingHostTensor::new)
+        };
+        let mut key = allocate(history.key_width)?;
+        let mut val = allocate(history.value_width)?;
+        value.export_into(KvExport {
+            history,
+            fields: [key.unique_host_bytes_mut()?, val.unique_host_bytes_mut()?],
+        })?;
+        Ok([key.publish(), val.publish()])
+    }
+
+    pub fn history(&self) -> KvHistory {
+        self.history
+    }
+
+    /// Writable K and V bytes in [batch, heads, length, width] order,
+    /// encoded as little-endian FP32. Fill every element before returning.
+    pub fn fields(self) -> [&'a mut [u8]; 2] {
+        self.fields
+    }
+}
+
 /// Trusted store implementation. No mutation of an observable version.
 /// Host projection is explicit even on a unified-memory device.
 pub trait StoredKv: Send + Sync {
-    fn export(&self) -> Result<[Tensor; 2]>;
+    fn export_into(&self, destination: KvExport<'_>) -> Result<()>;
     /// Opt in when export reconstructs this complete logical history
     /// exactly. This does not require support for interior prefix cuts.
     fn supports_exact_export(&self) -> bool {
@@ -250,24 +295,19 @@ impl KvOwner {
         // A store may have become unavailable since planning.
         self.check_migration(source)?;
         let kv = source.kv()?;
-        let staging;
-        let pair = match &kv.backing {
-            Backing::Dense(pair) => pair.as_ref(),
-            Backing::Stored { .. } => {
-                staging = source.export()?;
-                &staging
-            }
-        };
         if let Some(store) = &self.0.store {
+            let staging;
+            let pair = match &kv.backing {
+                Backing::Dense(pair) => pair.as_ref(),
+                Backing::Stored { value, .. } => {
+                    staging = KvExport::read(value.as_ref(), kv.history, allocator)?;
+                    &staging
+                }
+            };
             return Ok(self.imported(kv.history, store.import(kv.history, pair)?));
         }
-        self.create(
-            kv.history,
-            [
-                allocator.copy_tensor(&pair[0])?,
-                allocator.copy_tensor(&pair[1])?,
-            ],
-        )
+        // The export already owns the destination's final dense allocation.
+        self.create(kv.history, source.export_in(allocator)?)
     }
 
     // Sharing physical storage alone cannot prove a direct append trajectory.
@@ -467,21 +507,37 @@ impl StateValue {
     pub fn history(&self) -> Result<KvHistory> {
         Ok(self.kv()?.history)
     }
-    /// Independent, writable Host tensors. Does not expose an alias of the state.
+    /// Independent, writable Host tensors. Dense fields retain their original
+    /// allocator. Stored values use standalone Host memory for this explicit
+    /// caller export. Use export_in to select a specific allocation authority.
     pub fn export(&self) -> Result<[Tensor; 2]> {
+        self.export_with(None)
+    }
+
+    /// Allocate both independent fields through the supplied Host allocator.
+    pub fn export_in(&self, allocator: &HostTensorAllocator) -> Result<[Tensor; 2]> {
+        self.export_with(Some(allocator))
+    }
+
+    fn export_with(&self, allocator: Option<&HostTensorAllocator>) -> Result<[Tensor; 2]> {
         let kv = self.kv()?;
-        let pair = match &kv.backing {
+        match &kv.backing {
             Backing::Dense(pair) => {
-                let [k, v] = pair.as_ref();
-                [
-                    k.host_tensor_allocator()?.copy_tensor(k)?,
-                    v.host_tensor_allocator()?.copy_tensor(v)?,
-                ]
+                let copy = |field: &Tensor| match allocator {
+                    Some(a) => a.copy_tensor(field),
+                    None => field.host_tensor_allocator()?.copy_tensor(field),
+                };
+                let key = PendingHostTensor::new(copy(&pair[0])?);
+                let val = copy(&pair[1])?;
+                Ok([key.publish(), val])
             }
-            Backing::Stored { value, .. } => value.export()?,
-        };
-        check_pair(kv.history, &pair)?;
-        Ok(pair)
+            Backing::Stored { value, .. } => {
+                let allocator = allocator
+                    .cloned()
+                    .unwrap_or_else(HostTensorAllocator::standalone);
+                KvExport::read(value.as_ref(), kv.history, &allocator)
+            }
+        }
     }
 
     pub(super) fn dense(&self) -> Option<&[Tensor]> {

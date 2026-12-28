@@ -101,6 +101,7 @@ impl Projection {
         states: &HashMap<ValueId, &StateValue>,
         expected: &HashMap<ValueId, KvHistory>,
         selected: Option<&HashSet<ValueId>>,
+        staging: Option<&crate::HostTensorAllocator>,
     ) -> Result<InvocationOutputs> {
         let mut exported = HashMap::new();
         // Two inputs can pin one immutable parent and still produce
@@ -110,7 +111,10 @@ impl Projection {
                 && let std::collections::hash_map::Entry::Vacant(entry) =
                     exported.entry(state.snapshot_key())
             {
-                entry.insert(state.export()?);
+                let allocator = staging.ok_or_else(|| rejected(
+                    "stored KV projection requires Host staging, supply InvocationSession::set_state_allocator or a Host-accessible provider".into()
+                ))?;
+                entry.insert(state.export_in(allocator)?);
             }
         }
         let mut args = tensors

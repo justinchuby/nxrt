@@ -149,14 +149,17 @@ impl StateValue {
         }
     }
 
-    pub(in super::super) fn projected_bundle(&self) -> Result<Self> {
+    pub(in super::super) fn projected_bundle(
+        &self,
+        allocator: Option<&HostTensorAllocator>,
+    ) -> Result<Self> {
         let Snapshot::Segments(parts) = self.0.as_ref() else {
             unreachable!("segmented bundle")
         };
         let binding = parts.base.bundle().expect("bundle base").clone();
         Ok(Self::from_bundle(
             binding,
-            Box::new([parts.materialize(None)?]),
+            Box::new([parts.materialize(allocator)?]),
         ))
     }
 

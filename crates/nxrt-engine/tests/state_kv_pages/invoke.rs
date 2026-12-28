@@ -55,6 +55,78 @@ fn session(
 }
 
 #[test]
+fn kv_staging_reserves_both_fields_before_read_and_moves_dense_result() -> anyhow::Result<()> {
+    use nxrt_ep_cpu::{CpuBufferMemory, CpuMemoryResources};
+    use nxrt_memory_governor::ProcessMemoryManager;
+    use nxrt_session::HostTensorAllocator;
+
+    let manager = ProcessMemoryManager::new()?;
+    let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        DeviceKey::HOST,
+        0,
+        32,
+        0,
+    )));
+    let memory = CpuBufferMemory::governed(&manager, books.clone())?;
+    let allocator =
+        HostTensorAllocator::new(Arc::new(CpuExecutionProvider::initialized_with_resources(
+            CpuMemoryResources::default().with_buffer_memory(memory.clone())?,
+        )?))?;
+    let capacity = 8.try_into()?;
+    let counts = StoreCounts::chunks();
+    let store = pool(4)?;
+    let owner = KvOwner::with_store(capacity, counts.observe(store.clone()));
+    let graph = native::reload()?.0;
+    let mut producer = session(graph.clone(), cpu()?, &owner)?;
+    let empty = producer.empty("kv_tensor_0")?;
+    let first = step(&mut producer, &empty, 1.)?;
+    let second = step(&mut producer, first.state("next")?, 2.)?;
+    let prefix = second.state("next")?;
+    assert_eq!(prefix.export_bytes()?, 32);
+    let tensor = ExecutionProviderOrder::new(Arc::new(CpuExecutionProvider::for_ort_plugin()?));
+    let mut projected = session(graph.clone(), tensor, &owner)?;
+    projected.set_state_allocator(allocator.clone());
+    let dense =
+        session(graph, cpu()?, &KvOwner::dense(capacity))?.shared_state_input("kv_tensor_0")?;
+
+    // Leave only enough for the key. All refusals happen before a store
+    // read. The failed pair must release its provisional allocation.
+    let held = allocator.zeros(DataType::Float32, vec![4])?;
+    assert_eq!(books.used(Tier::Host), 16);
+    assert!(prefix.export_in(&allocator).is_err());
+    assert!(
+        dense
+            .plan_migration(prefix)?
+            .unwrap()
+            .stage(&allocator)
+            .is_err()
+    );
+    assert!(step(&mut projected, prefix, 3.).is_err());
+    assert_eq!(counts.calls().1, 0);
+    assert_eq!(books.used(Tier::Host), 16);
+    drop(held);
+    memory.trim_idle(u64::MAX)?;
+
+    // A second full-sized staging pair cannot fit alongside the result.
+    let migrated = dense.plan_migration(prefix)?.unwrap().stage(&allocator)?;
+    assert_eq!(books.used(Tier::Host), 32);
+    assert_eq!(counts.calls().1, 1);
+    assert_eq!(migrated.history()?, prefix.history()?);
+    drop(migrated);
+    memory.trim_idle(u64::MAX)?;
+    let next = step(&mut projected, prefix, 3.)?;
+    assert_eq!(counts.calls().1, 2);
+    assert_eq!(
+        next.state("next")?.export()?[1].to_vec_f32(),
+        [1., 2., 2., 4., 3., 6.]
+    );
+    assert_eq!(prefix.export()?[1].to_vec_f32(), [1., 2., 2., 4.]);
+    memory.trim_idle(u64::MAX)?;
+    assert_eq!(books.used(Tier::Host), 0);
+    Ok(())
+}
+
+#[test]
 fn empty_migration_still_checks_geometry_and_changes_authority() -> anyhow::Result<()> {
     let capacity = 8.try_into()?;
     let input = |owner: KvOwner| -> anyhow::Result<_> {
@@ -438,7 +510,11 @@ fn contiguous_import_guards_shape_and_forks_exact_strided_prefixes() -> anyhow::
     let prefix = cuts.fork_prefix(1)?;
     drop(value);
     assert_eq!(books.used(Tier::Host), 96);
-    let [key, val] = prefix.export()?;
+    let [key, val] = nxrt_session::state::KvExport::read(
+        prefix.as_ref(),
+        KvHistory { length: 1, ..h },
+        &nxrt_session::HostTensorAllocator::standalone(),
+    )?;
     assert_eq!(
         key.as_bytes(),
         Tensor::from_f32(&[1, 2, 1, 1], &[-0., 2.])?.as_bytes()

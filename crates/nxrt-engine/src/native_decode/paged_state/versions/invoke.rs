@@ -7,7 +7,8 @@ use nxrt_kv::{KvKind, LayerKv, PagedKvCache, SequenceId};
 use nxrt_session::{
     SessionError, Tensor,
     state::{
-        ExactKvPrefixes, KvRowStore, ProjectedKv, RowAppend, RowRead, RowReplacement, StoredKv,
+        ExactKvPrefixes, KvExport, KvRowStore, ProjectedKv, RowAppend, RowRead, RowReplacement,
+        StoredKv,
     },
 };
 
@@ -229,29 +230,62 @@ impl StoredKv for PagedHistory {
         Some(self)
     }
 
-    fn export(&self) -> Result<[Tensor; 2]> {
-        let snapshot = PagedHistory::export(self).map_err(failure)?;
-        let [layer] = snapshot.layers.as_slice() else {
-            return Err(SessionError::UnsupportedExecutionState {
-                reason: "raw KV export requires a single-layer pool".into(),
-            });
-        };
-        if snapshot.sequence_len != self.length
-            || snapshot.start_position != 0
-            || snapshot.sink_len != 0
+    fn export_into(&self, destination: KvExport<'_>) -> Result<()> {
+        let loan = self.store.read().map_err(failure)?;
+        let cache = loan.cache();
+        let h = destination.history();
+        check(cache, h).map_err(failure)?;
+        let table = &cache.page_table;
+        if h.length != self.length
+            || table.sequence_len(self.sequence) != Some(self.length)
+            || table.sequence_start(self.sequence) != Some(0)
+            || table.sequence_sink_len(self.sequence) != Some(0)
         {
             return Err(SessionError::UnsupportedExecutionState {
-                reason:
-                    "KV export requires a complete untrimmed prefix, restore it before projection"
-                        .into(),
+                reason: format!(
+                    "KV export requires a complete untrimmed prefix of {} rows, got {h:?}, restore the full history before projection",
+                    self.length
+                ),
             });
         }
-        let g = &layer.geometry;
-        let shape = |width| [1, g.num_kv_heads, self.length, width];
-        Ok([
-            Tensor::from_f32(&shape(g.key_width), &layer.key)?,
-            Tensor::from_f32(&shape(g.value_width), &layer.value)?,
-        ])
+        let pages = table.get_sequence(self.sequence).ok_or_else(|| {
+            failure(anyhow::anyhow!(
+                "missing page table for {:?}, restore KV before export",
+                self.sequence
+            ))
+        })?;
+        // Each page is head-major, but the destination stride is the full
+        // logical length. Never expose padding or a sibling's longer tail.
+        let mut fields = destination.fields();
+        for (index, start) in (0..h.length).step_by(table.page_size).enumerate() {
+            let page = pages
+                .get(index)
+                .and_then(|id| table.pages.get(id))
+                .ok_or_else(|| {
+                    failure(anyhow::anyhow!(
+                        "missing KV page {index}, restore the complete history before export"
+                    ))
+                })?;
+            let rows = table.page_size.min(h.length - start);
+            for (component, width) in [h.key_width, h.value_width].into_iter().enumerate() {
+                let stride = width * size_of::<f32>();
+                let field = &mut fields[component];
+                for head in 0..h.heads {
+                    let offset = (head * h.length + start) * stride;
+                    for (row, target) in field[offset..offset + rows * stride]
+                        .chunks_exact_mut(stride)
+                        .enumerate()
+                    {
+                        let source = page.head_token_f32(table.page_size, component, head, row)
+                            .ok_or_else(|| failure(anyhow::anyhow!("KV page {index} component {component} needs Host FP32 storage, materialize it before export")))?;
+                        for (word, value) in target.chunks_exact_mut(size_of::<f32>()).zip(source) {
+                            word.copy_from_slice(&value.to_le_bytes());
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     fn try_extend(&self, projection: ProjectedKv<'_>) -> Result<Option<Box<dyn StoredKv>>> {

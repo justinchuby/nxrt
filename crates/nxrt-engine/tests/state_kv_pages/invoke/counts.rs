@@ -1,6 +1,6 @@
 //! Observe the actual storage boundary without production instrumentation.
 use super::*;
-use nxrt_session::state::{KvRowStore, RowAppend, RowRead, RowReplacement, StoredKv};
+use nxrt_session::state::{KvExport, KvRowStore, RowAppend, RowRead, RowReplacement, StoredKv};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[derive(Default)]
@@ -98,15 +98,15 @@ impl StoredKv for CountOperations<Box<dyn StoredKv>> {
         }
         Ok(())
     }
-    fn export(&self) -> StoreResult<[Tensor; 2]> {
+    fn export_into(&self, destination: KvExport<'_>) -> StoreResult<()> {
         self.counts.exports.fetch_add(1, Ordering::Relaxed);
-        let pair = self.inner.export()?;
-        for field in &pair {
-            self.counts
-                .exported_bytes
-                .fetch_add(field.try_as_host_bytes()?.len(), Ordering::Relaxed);
-        }
-        Ok(pair)
+        let h = destination.history();
+        self.inner.export_into(destination)?;
+        self.counts.exported_bytes.fetch_add(
+            h.batch * h.heads * h.length * (h.key_width + h.value_width) * size_of::<f32>(),
+            Ordering::Relaxed,
+        );
+        Ok(())
     }
 
     fn replace(&self, request: RowReplacement<'_>) -> StoreResult<Box<dyn StoredKv>> {

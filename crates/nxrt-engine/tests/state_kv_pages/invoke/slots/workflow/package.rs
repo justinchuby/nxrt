@@ -226,8 +226,12 @@ fn migration_charges_foreign_slots_and_carries_before_reading_pages() -> anyhow:
     let shared = KvOwner::dense(16.try_into()?);
     let counts = Arc::new(StoreCounts::default());
     let pages = pool(8)?;
-    let open = |entry, left: KvOwner, right: KvOwner| -> anyhow::Result<_> {
+    let receiving = HostTensorAllocator::new(Arc::new(CpuExecutionProvider::new()?))?;
+    let open = |entry: Option<&str>, left: KvOwner, right: KvOwner| -> anyhow::Result<_> {
         let mut opts = options(Arc::default())?;
+        if entry.is_some() {
+            opts.allocator = receiving.clone();
+        }
         opts.owners.insert("left".into(), left.into());
         opts.owners.insert("right".into(), right.into());
         ManagedWorkflow::open_package(&root, entry, opts)
@@ -269,6 +273,22 @@ fn migration_charges_foreign_slots_and_carries_before_reading_pages() -> anyhow:
     assert_eq!(counts.exported_bytes(), before);
     consumer.plan_migration(&mut state, 40)?.install()?;
     assert_eq!(counts.exported_bytes() - before, 32);
+    // A handoff also transfers responsibility for future caller exports,
+    // even for the right slot that never changed its physical owner.
+    for slot in ["left", "right"] {
+        for tensor in state.export_kv(slot)? {
+            assert!(Arc::ptr_eq(
+                tensor.host_tensor_allocator()?.provider(),
+                receiving.provider()
+            ));
+        }
+    }
+    assert!(!Arc::ptr_eq(
+        sibling.export_kv("right")?[0]
+            .host_tensor_allocator()?
+            .provider(),
+        receiving.provider()
+    ));
     assert_eq!(state.turn(), 0);
     assert!(producer.run_tensors(&mut state, inputs(2.)?).is_err());
     let expected = producer.run_tensors(&mut sibling, inputs(2.)?)?;

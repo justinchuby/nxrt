@@ -40,7 +40,8 @@ mod replacement;
 pub use replacement::RowReplacement;
 mod value;
 pub use value::{
-    ExactKvPrefixes, KvOwner, KvRowStore, ProjectedKv, RowAppend, RowRead, StateValue, StoredKv,
+    ExactKvPrefixes, KvExport, KvOwner, KvRowStore, ProjectedKv, RowAppend, RowRead, StateValue,
+    StoredKv,
 };
 
 #[derive(Debug, Clone)]
@@ -111,7 +112,7 @@ impl InvocationOutputs {
 }
 
 enum Execution {
-    Appends(crate::HostTensorAllocator),
+    Appends,
     Replacements {
         plan: Arc<KvPlan>,
         writes: Vec<state::KvReplacement>,
@@ -129,6 +130,7 @@ pub struct InvocationSession {
     outputs: Vec<InvocationPort>,
     bindings: HashMap<ValueId, SharedStateInput>,
     execution: Execution,
+    state_allocator: Option<crate::HostTensorAllocator>,
 }
 
 mod admission;
@@ -146,9 +148,16 @@ impl KvOwner {
 }
 
 impl InvocationSession {
+    /// Select the Host allocator for future state staging and bundle appends.
+    /// Defaults to the first Host-accessible provider in the execution order.
+    /// Does not change existing snapshots, graph placement or row dispatch.
+    pub fn set_state_allocator(&mut self, allocator: crate::HostTensorAllocator) {
+        self.state_allocator = Some(allocator);
+    }
+
     fn kv_plan(&self) -> Option<&KvPlan> {
         match &self.execution {
-            Execution::Appends(_) => None,
+            Execution::Appends => None,
             Execution::Replacements { plan, .. } => Some(plan),
             Execution::Rows { rows, .. } => Some(&rows.plan),
             Execution::Tensor(p) => p.kv_plan.as_deref(),
@@ -165,7 +174,7 @@ impl InvocationSession {
         match &self.execution {
             Execution::Rows { rows, .. } => Some(rows.provider()),
             Execution::Replacements { readers, .. } => readers.as_ref().map(|r| r.rows.provider()),
-            Execution::Tensor(_) | Execution::Appends(_) => None,
+            Execution::Tensor(_) | Execution::Appends => None,
         }
     }
     /// Whether full-history tensor execution has been prepared.
@@ -178,7 +187,7 @@ impl InvocationSession {
     /// lowering. Node IDs belong to this graph and can differ from the source.
     pub fn tensor_projection_graph(&self) -> Option<&Graph> {
         match &self.execution {
-            Execution::Appends(_) => None,
+            Execution::Appends => None,
             Execution::Rows { wider, .. } => wider.as_ref()?.graph(),
             Execution::Replacements { readers, .. } => readers.as_ref()?.wider.graph(),
             Execution::Tensor(p) => Some(p.graph()),
@@ -282,7 +291,7 @@ impl InvocationSession {
                 .map_err(|e| rejected(format!("input {name:?}: {e}")))?;
             if let Some(spec) = binding.bundle_spec() {
                 value.bind_fields(spec, &mut symbols)?;
-                if value.dense().is_none() && !matches!(self.execution, Execution::Appends(_)) {
+                if value.dense().is_none() && !matches!(self.execution, Execution::Appends) {
                     segmented.push((port.id, value));
                 }
             }
@@ -341,7 +350,7 @@ impl InvocationSession {
                 if let std::collections::hash_map::Entry::Vacant(entry) =
                     projected.entry(source.snapshot_key())
                 {
-                    entry.insert(source.projected_bundle()?);
+                    entry.insert(source.projected_bundle(self.state_allocator.as_ref())?);
                 }
             }
             for (id, source) in segmented {
@@ -386,7 +395,11 @@ impl InvocationSession {
             state::BoundKvTransitions::default()
         };
         match &mut self.execution {
-            Execution::Appends(allocator) => {
+            Execution::Appends => {
+                let allocator = self
+                    .state_allocator
+                    .as_ref()
+                    .expect("append admission requires Host storage");
                 let mut result = InvocationOutputs::default();
                 for port in &self.outputs {
                     let root = port.lineage.expect("proven bundle output").root;
@@ -431,6 +444,7 @@ impl InvocationSession {
                             &values,
                             &expected,
                             selected,
+                            self.state_allocator.as_ref(),
                         );
                     };
                     Some((&mut r.rows, count))
@@ -457,12 +471,24 @@ impl InvocationSession {
                                 .into(),
                         )
                     })?;
-                    fallback
-                        .prepare()?
-                        .invoke(&self.outputs, tensors, &values, &expected, selected)
+                    fallback.prepare()?.invoke(
+                        &self.outputs,
+                        tensors,
+                        &values,
+                        &expected,
+                        selected,
+                        self.state_allocator.as_ref(),
+                    )
                 }
             }
-            Execution::Tensor(p) => p.invoke(&self.outputs, tensors, &values, &expected, selected),
+            Execution::Tensor(p) => p.invoke(
+                &self.outputs,
+                tensors,
+                &values,
+                &expected,
+                selected,
+                self.state_allocator.as_ref(),
+            ),
         }
     }
 }

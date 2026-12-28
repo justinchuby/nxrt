@@ -140,7 +140,11 @@ fn projected_decode_borrows_rows_without_flat_history_allocations() -> anyhow::R
             past.export().map_err(anyhow::Error::from)
         });
         let pair = pair?;
-        assert!(hits[1] >= 2, "expected both flat payloads, saw {hits:?}");
+        assert_eq!(
+            hits,
+            [0, 2],
+            "only the final K and V payloads should be allocated"
+        );
         for ((got, expected), contiguous) in
             pair.iter().zip(control.export()?).zip(linear.export()?)
         {
