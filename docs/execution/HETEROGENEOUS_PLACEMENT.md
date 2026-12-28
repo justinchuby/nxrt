@@ -1192,6 +1192,20 @@ to displace a priced priority cover; missing work, lower bounds, and ties
 preserve priority. An explicit placement report sets `selected_by_region_cost`
 only when a complete calibrated cover displaces the first admitted one.
 Direct pins still explain ownership in the partition rationale.
+
+Independently movable kernels use the same cover accounting for dispatch,
+transfers and public Device copies. Their work estimates come from admitted
+source kernels. Compiled regions use only provider-reported lowered work.
+Each final cut pays one dispatch. A missing dispatch measurement makes the
+estimate a lower bound, while a measured zero is exact.
+
+With a pure latency objective and automatic KV placement, the planner also
+compares the independent assignment after budget enforcement with complete
+single-provider alternatives. It reuses the admitted kernels, respects pins
+and credits resident weights against each provider's budget. A candidate
+must be strictly faster after pricing the actual cuts. Incomplete estimates
+and ties preserve the initial assignment.
+
 `HostRegionOffers::search` can enumerate alternatives from
 the same snapshot, using provider order at each uncovered source node. It
 bounds the additional trials, skips unschedulable covers, and checks memory

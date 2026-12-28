@@ -502,6 +502,8 @@ pub struct PartitionPlacementRecord {
     pub device: DeviceId,
     pub nodes: Vec<NodeId>,
     pub workload_class: WorkloadClass,
+    /// Includes one dispatch for the selected region. For independent
+    /// assignments this estimates source work, not private compiler output.
     pub estimated_compute_cost: Option<Cost>,
     /// Cost of the incoming realizations first materialized by this
     /// partition. Later consumers are not charged for reusing them.
@@ -550,7 +552,7 @@ pub struct PlacementPlan {
     /// `true` if any partition, transfer, or public Device copy estimate was
     /// an optimistic lower bound ([`Cost::is_lower_bound`]).
     pub has_lower_bound_estimates: bool,
-    /// A complete calibrated cover replaced the highest-priority admitted cover.
+    /// A complete calibrated cover replaced the initial admitted cover.
     pub selected_by_region_cost: bool,
     /// Execution phase this plan was generated for.
     pub phase: ExecutionPhase,
@@ -2866,9 +2868,7 @@ impl PlacementPlanner {
         let work_is_priced = cover
             .host_preparation
             .is_none_or(|preparation| preparation == crate::PreparationOptions::Fixed);
-        let mut regions = Vec::with_capacity(cover.partitions.len());
-        let mut selected_devices = HashMap::new();
-        for partition in &cover.partitions {
+        self.price_cover(graph, cover, |partition| {
             let missing_candidate = || {
                 SessionError::Internal(format!(
                     "no calibrated candidate matches EpId({}) on {:?}; replan against the current providers before pricing the cover",
@@ -2886,16 +2886,6 @@ impl PlacementPlanner {
             if offer.is_none() && candidate.provider.device_id() != partition.device {
                 return Err(missing_candidate());
             }
-            let binding = (partition.device, partition.is_compiled_device());
-            if selected_devices
-                .insert(partition.ep, binding)
-                .is_some_and(|previous| previous != binding)
-            {
-                return Err(SessionError::Internal(format!(
-                    "EpId({}) has inconsistent execution devices or region kinds; rebuild the placement cover before pricing it",
-                    partition.ep.0,
-                )));
-            }
             let kernels = offer
                 .filter(|_| work_is_priced)
                 .and_then(|offer| offer.lowered_work.as_deref());
@@ -2907,7 +2897,32 @@ impl PlacementPlanner {
                     self.region_dispatch_overhead(candidate, partition.device),
                 )
             });
-            regions.push(price);
+            Ok(price)
+        })
+    }
+
+    /// Region work comes from either a private offer or an independent
+    /// assignment. Both pay for exactly the edges in the finalized cover.
+    fn price_cover(
+        &self,
+        graph: &Graph,
+        cover: &HeterogeneousPlan,
+        mut price_region: impl FnMut(&crate::hetero::Partition) -> Result<Option<Cost>>,
+    ) -> Result<LoweredCoverCost> {
+        let mut regions = Vec::with_capacity(cover.partitions.len());
+        let mut selected_devices = HashMap::new();
+        for partition in &cover.partitions {
+            let binding = (partition.device, partition.is_compiled_device());
+            if selected_devices
+                .insert(partition.ep, binding)
+                .is_some_and(|previous| previous != binding)
+            {
+                return Err(SessionError::Internal(format!(
+                    "EpId({}) has inconsistent execution devices or region kinds; rebuild the placement cover before pricing it",
+                    partition.ep.0,
+                )));
+            }
+            regions.push(price_region(partition)?);
         }
         let mut transfers = Vec::with_capacity(cover.transfers.len());
         for transfer in &cover.transfers {
@@ -3424,26 +3439,29 @@ impl PlacementPlanner {
         // Precompute whole-graph structural workload analysis ONCE via shared
         // MatchSession + declarative IR patterns + AffineMatMul recognition,
         // and content WeightIds (when WeightStore + SharedWeightGroup are supplied).
-        let (selected_cost, analyses, resolved_pins, cover_selection) = match priced_analysis {
-            Some((cost, analyses, selection)) => (Some(cost), analyses, None, selection),
-            None => match source_pin_analysis.filter(|_| !legalized && declared_cover.is_none()) {
-                Some((analyses, pinned)) => (
-                    None,
-                    analyses,
-                    Some(pinned),
-                    RegionCoverSelection::default(),
-                ),
-                None => (
-                    None,
-                    exclusive_host_analyses
-                        .filter(|_| declared_cover.is_some())
-                        .or(fixed_device_analyses)
-                        .unwrap_or_else(|| analyze_graph(&planned_graph, phase).nodes),
-                    None,
-                    RegionCoverSelection::default(),
-                ),
-            },
-        };
+        let (mut selected_cost, analyses, resolved_pins, mut cover_selection) =
+            match priced_analysis {
+                Some((cost, analyses, selection)) => (Some(cost), analyses, None, selection),
+                None => {
+                    match source_pin_analysis.filter(|_| !legalized && declared_cover.is_none()) {
+                        Some((analyses, pinned)) => (
+                            None,
+                            analyses,
+                            Some(pinned),
+                            RegionCoverSelection::default(),
+                        ),
+                        None => (
+                            None,
+                            exclusive_host_analyses
+                                .filter(|_| declared_cover.is_some())
+                                .or(fixed_device_analyses)
+                                .unwrap_or_else(|| analyze_graph(&planned_graph, phase).nodes),
+                            None,
+                            RegionCoverSelection::default(),
+                        ),
+                    }
+                }
+            };
         // Canonical initializer backing is shared by all paths. A closed
         // claim does not promise to consume a sibling's packed leaf artifact,
         // so only leaf selection may pin it or discount its bytes.
@@ -3549,7 +3567,8 @@ impl PlacementPlanner {
             let order = planned_graph.topological_order()?;
             let regions =
                 self.independent_candidates(&planned_graph, &order, &constraints.hard, &analyses);
-            let decisions = self.rank_independent_regions(
+            let chosen = self.select_independent_cover(
+                &provider_slots,
                 regions,
                 &order,
                 independent::RankingInputs {
@@ -3563,10 +3582,13 @@ impl PlacementPlanner {
                     held: &held,
                 },
             )?;
-            let cover = plan_assigned(planned_graph, legalized, &provider_slots, |node| {
-                decisions.get(&node).map(|decision| decision.selected.ep)
-            })?;
-            (cover, PlacementEvidence::Independent(decisions))
+            let mut cover = chosen.plan;
+            if legalized {
+                cover.legalized_graph = Some(Arc::new(planned_graph.into_owned()));
+            }
+            selected_cost = Some(chosen.cost);
+            cover_selection.by_cost = chosen.by_cost;
+            (cover, PlacementEvidence::Independent(chosen.decisions))
         };
         if let Some((_, Some(device))) = assigned_device {
             for partition in &mut heterogeneous.partitions {
@@ -3574,17 +3596,16 @@ impl PlacementPlanner {
             }
         }
         let final_graph = heterogeneous.legalized_graph.as_deref().unwrap_or(graph);
-        let lowered_cost = match selected_cost {
-            Some(cost) => Some(cost),
-            None if declared => Some(self.lowered_cover_cost(final_graph, &heterogeneous)?),
-            None => None,
+        let candidates: HashMap<_, _> =
+            self.candidates.iter().map(|cand| (cand.ep, cand)).collect();
+        let cost = match selected_cost {
+            Some(cost) => cost,
+            None if declared => self.lowered_cover_cost(final_graph, &heterogeneous)?,
+            // A deferred Device owner has not compiled its actual cuts yet.
+            None => self.price_cover(final_graph, &heterogeneous, |_| Ok(None))?,
         };
 
-        // Report and check resources from the final cover in a single walk.
         let mut partition_records = Vec::with_capacity(heterogeneous.partitions.len());
-        let mut total_time = Duration::ZERO;
-        let mut all_partitions_timed = !heterogeneous.partitions.is_empty();
-        let mut has_lower_bound = false;
         let mut pending_transfers: HashMap<_, _> = heterogeneous
             .transfers
             .iter()
@@ -3593,9 +3614,6 @@ impl PlacementPlanner {
             .collect();
 
         let mut usage = HashMap::<EpId, ProviderUsage>::new();
-        let candidates: HashMap<_, _> =
-            self.candidates.iter().map(|cand| (cand.ep, cand)).collect();
-
         for (p_idx, part) in heterogeneous.partitions.iter().enumerate() {
             let cand = candidates.get(&part.ep).ok_or_else(|| SessionError::Internal(format!(
                 "placement region #{p_idx} has unregistered EpId({}). Rebuild the provider list", part.ep.0
@@ -3609,10 +3627,6 @@ impl PlacementPlanner {
             let mut part_flops = 0u64;
             let mut has_flops = false;
             let mut part_traffic = 0u64;
-            let mut part_comp_time = Duration::ZERO;
-            let mut part_comp_bytes = 0u64;
-            let mut part_comp_known = !part.nodes.is_empty();
-            let mut part_comp_lb = false;
             let mut partition_rationale = match &evidence {
                 PlacementEvidence::Regions {
                     constraints,
@@ -3667,13 +3681,6 @@ impl PlacementPlanner {
                     part_flops = part_flops.saturating_add(f);
                     has_flops = true;
                 }
-                if let Some(c) = decision.and_then(|dec| dec.selected.compute_cost) {
-                    part_comp_time += c.time;
-                    part_comp_bytes = part_comp_bytes.saturating_add(c.memory_bytes);
-                    part_comp_lb |= c.is_lower_bound;
-                } else {
-                    part_comp_known = false;
-                }
                 if let Some(dec) = decision {
                     let spilled =
                         matches!(dec.rationale, PlacementRationale::BudgetFallback { .. });
@@ -3692,22 +3699,7 @@ impl PlacementPlanner {
                 &metrics.footprint.initializers,
             );
 
-            let estimated_compute_cost = if let Some(cost) = &lowered_cost {
-                cost.regions[p_idx]
-            } else if part_comp_known {
-                let cost = if part_comp_lb {
-                    Cost::lower_bound(part_comp_time, part_comp_bytes)
-                } else {
-                    Cost::estimate(part_comp_time, part_comp_bytes)
-                };
-                total_time += cost.time;
-                Some(cost)
-            } else {
-                all_partitions_timed = false;
-                None
-            };
-            has_lower_bound |= estimated_compute_cost.is_some_and(|cost| cost.is_lower_bound);
-
+            let estimated_compute_cost = cost.regions[p_idx];
             // The first consumer pays for the shared device realization.
             // The finalized transfer DAG retains it for later consumers.
             let mut estimated_transfer_in_cost = Some(Cost::zero());
@@ -3717,27 +3709,8 @@ impl PlacementPlanner {
                 .filter_map(|value| pending_transfers.remove(&(*value, part.ep)))
             {
                 // Drain every realization even if an earlier cost is unknown.
-                estimated_transfer_in_cost = estimated_transfer_in_cost.and_then(|total| {
-                    let price = if let Some(cost) = &lowered_cost {
-                        cost.transfers[index]
-                    } else {
-                        let transfer = &heterogeneous.transfers[index];
-                        self.estimate_boundary_copy(
-                            final_graph.value(transfer.value),
-                            transfer,
-                            false,
-                        )
-                    };
-                    total.checked_add(price?)
-                });
-            }
-            if let Some(cost) = estimated_transfer_in_cost {
-                if lowered_cost.is_none() {
-                    total_time += cost.time;
-                }
-                has_lower_bound |= cost.is_lower_bound;
-            } else {
-                all_partitions_timed = false;
+                estimated_transfer_in_cost = estimated_transfer_in_cost
+                    .and_then(|total| total.checked_add(cost.transfers[index]?));
             }
 
             let arithmetic_intensity =
@@ -3808,16 +3781,15 @@ impl PlacementPlanner {
             })
             .collect::<Result<Vec<_>>>()?;
 
-        let (total_estimated_time, public_device_copies) = match lowered_cost {
-            Some(cost) => (
-                cost.total.map(|total| total.time),
-                cost.public_device_copies,
-            ),
-            None => (all_partitions_timed.then_some(total_time), Vec::new()),
-        };
-        has_lower_bound |= public_device_copies
+        let has_lower_bound = cost
+            .regions
             .iter()
-            .any(|copy| copy.cost.is_some_and(|cost| cost.is_lower_bound));
+            .chain(&cost.transfers)
+            .chain(cost.public_device_copies.iter().map(|copy| &copy.cost))
+            .flatten()
+            .any(|price| price.is_lower_bound);
+        let total_estimated_time = cost.total.map(|total| total.time);
+        let public_device_copies = cost.public_device_copies;
         // Release candidates absent from the chosen plan before compilation.
         held.retain(|ep, _| {
             partition_records
@@ -4160,6 +4132,104 @@ mod tests {
         ));
         g.add_output(y);
         (g, n1, n2)
+    }
+
+    #[test]
+    fn standalone_region_prices_one_dispatch_per_final_cut() {
+        let (graph, _, _) = make_two_matmul_graph(128, 512, 512);
+        let (mut candidates, _) = calibrated_accel_and_cpu();
+        candidates.truncate(1);
+        let plan = |dispatch| {
+            let mut slots = candidates.clone();
+            slots[0].hardware_profile.dispatch_overhead = dispatch;
+            PlacementPlanner::new(slots)
+                .plan(&graph, None, &OnnxLoadLimits::default())
+                .unwrap()
+        };
+        let baseline = plan(Some(Duration::ZERO));
+        assert_eq!(baseline.partitions.len(), 1);
+        assert_eq!(baseline.partitions[0].nodes.len(), 2);
+        let kernels = baseline.partitions[0].estimated_compute_cost.unwrap();
+        assert!(!kernels.is_lower_bound);
+        let latency = Duration::from_micros(700);
+        let priced = plan(Some(latency));
+        assert_eq!(priced.total_estimated_time, Some(kernels.time + latency));
+        assert_eq!(
+            priced.partitions[0].estimated_compute_cost,
+            Some(Cost::estimate(kernels.time + latency, kernels.memory_bytes))
+        );
+        let unmeasured = plan(None);
+        assert!(unmeasured.has_lower_bound_estimates);
+        assert_eq!(
+            unmeasured.partitions[0].estimated_compute_cost,
+            Some(Cost::lower_bound(kernels.time, kernels.memory_bytes))
+        );
+        let overflow = plan(Some(Duration::MAX));
+        assert_eq!(overflow.partitions[0].estimated_compute_cost, None);
+        assert_eq!(overflow.total_estimated_time, None);
+    }
+
+    #[test]
+    fn standalone_region_amortizes_dispatch_across_the_complete_cover() {
+        let (graph, first, _) = make_two_matmul_graph(128, 512, 512);
+        let latency = PlacementControl::new().latency_vs_memory_bias(1.0);
+        let plan = |dispatch, control| {
+            let (mut candidates, model) = calibrated_accel_and_cpu();
+            // Same compute and bandwidth. Each launch saves 7 us on the accelerator.
+            candidates[1].hardware_profile.device_profile =
+                candidates[0].hardware_profile.device_profile.clone();
+            candidates[1]
+                .hardware_profile
+                .device_profile
+                .launch_overhead = Some(Duration::from_micros(12));
+            candidates[0].hardware_profile.dispatch_overhead =
+                Some(Duration::from_micros(dispatch));
+            PlacementPlanner::new(candidates)
+                .with_cost_model(model)
+                .with_control(control)
+                .plan(&graph, None, &OnnxLoadLimits::default())
+                .unwrap()
+        };
+        let cheaper = plan(10, latency.clone());
+        assert_eq!(cheaper.partitions.len(), 1);
+        assert_eq!(cheaper.partitions[0].ep, EpId(0));
+        assert!(cheaper.selected_by_region_cost);
+        for keep in [
+            plan(14, latency.clone()),
+            plan(20, latency.clone()),
+            plan(10, latency.clone().max_device_bytes(EpId(0), 1)),
+            plan(
+                10,
+                latency.pin_region(RegionSelector::Nodes([first].into()), EpId(1)),
+            ),
+        ] {
+            assert_eq!(keep.partitions.len(), 1);
+            assert_eq!(keep.partitions[0].ep, EpId(1));
+            assert!(!keep.selected_by_region_cost);
+        }
+    }
+
+    #[test]
+    fn standalone_region_uses_model_dispatch_at_graph_entry() {
+        let (graph, _, _) = make_two_matmul_graph(128, 512, 512);
+        let (mut candidates, mut model) = calibrated_accel_and_cpu();
+        candidates[0].hardware_profile.dispatch_overhead = None;
+        candidates[1].hardware_profile.dispatch_overhead = Some(Duration::ZERO);
+        let device = DeviceKey::from(candidates[0].provider.device_id());
+        model.set_hardware_profile(
+            device,
+            candidates[0]
+                .hardware_profile
+                .clone()
+                .with_dispatch_overhead(Duration::from_millis(20)),
+        );
+        let plan = PlacementPlanner::new(candidates)
+            .with_cost_model(model)
+            .with_control(PlacementControl::new().latency_vs_memory_bias(1.0))
+            .plan(&graph, None, &OnnxLoadLimits::default())
+            .unwrap();
+        assert_eq!(plan.partitions[0].ep, EpId(1));
+        assert_eq!(plan.partitions.len(), 1);
     }
 
     #[test]
@@ -4518,6 +4588,7 @@ mod tests {
         cpu_rates.compute_throughput.set(DataType::Float16, 0.5e12);
         cpu_rates.launch_overhead = Some(Duration::from_micros(2));
         let cpu_hw = EpHardwareProfile::from_device_profile(cpu_rates)
+            .with_dispatch_overhead(Duration::ZERO)
             .with_dynamic_shape_support(DynamicShapeSupport::Full)
             .with_memory_topology(MemoryTopology::UnifiedHost);
 
@@ -4815,7 +4886,9 @@ mod tests {
             .expect_err("padding must not cover the second weight");
         assert!(err.to_string().contains("exceeds its budget"), "{err}");
 
-        let (candidates, model) = calibrated_accel_and_cpu();
+        let (mut candidates, model) = calibrated_accel_and_cpu();
+        // Only the complete two-launch region amortizes this entry cost.
+        candidates[0].hardware_profile.dispatch_overhead = Some(Duration::from_micros(5));
         let plan = PlacementPlanner::new(candidates)
             .with_cost_model(model)
             .with_control(control.max_device_bytes(EpId(0), 140 * 1024))
@@ -4825,6 +4898,7 @@ mod tests {
 
         assert_eq!(plan.heterogeneous.node_placement[&n1], EpId(0));
         assert_eq!(plan.heterogeneous.node_placement[&n2], EpId(0));
+        assert!(plan.selected_by_region_cost);
         assert_eq!(plan.ep_summaries[0].shared_weight_bytes_saved, 64 * 64 * 2);
         assert_eq!(
             plan.partitions
@@ -4970,12 +5044,14 @@ mod tests {
             EpCandidate::new(
                 EpId(0),
                 MockEp::new("slow_cpu", DeviceId::cpu(), &["MatMul"]),
-                EpHardwareProfile::from_device_profile(slow_dp),
+                EpHardwareProfile::from_device_profile(slow_dp)
+                    .with_dispatch_overhead(Duration::ZERO),
             ),
             EpCandidate::new(
                 EpId(1),
                 MockEp::new("fast_cpu", DeviceId::cpu(), &["MatMul"]),
-                EpHardwareProfile::from_device_profile(fast_dp),
+                EpHardwareProfile::from_device_profile(fast_dp)
+                    .with_dispatch_overhead(Duration::ZERO),
             ),
         ];
         let (g, n1, n2) = make_two_matmul_graph(64, 128, 128);

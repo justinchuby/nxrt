@@ -187,9 +187,7 @@ impl PlacementCostModel {
         parallelism: u32,
         dispatch_overhead: Option<Duration>,
     ) -> Option<Cost> {
-        let dispatch = dispatch_overhead.map_or(Cost::lower_bound(Duration::ZERO, 0), |latency| {
-            Cost::estimate(latency, 0)
-        });
+        let dispatch = Cost::region_dispatch(dispatch_overhead);
         kernels.iter().try_fold(dispatch, |total, kernel| {
             let cost = Self::kernel_cost_with_launches(
                 kernel,

@@ -293,6 +293,15 @@ pub struct Cost {
 }
 
 impl Cost {
+    /// One region dispatch. Missing calibration leaves an optimistic bound,
+    /// while a measured zero is exact.
+    pub fn region_dispatch(overhead: Option<Duration>) -> Self {
+        match overhead {
+            Some(time) => Self::estimate(time, 0),
+            None => Self::lower_bound(Duration::ZERO, 0),
+        }
+    }
+
     /// Compose two sequential costs without turning a lower bound into a point estimate.
     pub fn checked_add(self, other: Self) -> Option<Self> {
         Some(Self {

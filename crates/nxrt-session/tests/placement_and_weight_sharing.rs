@@ -432,6 +432,7 @@ fn placement_planner_handles_sparse_gather_kv_policy_phase_overrides_and_governo
     accel_dp.compute_throughput.set(DataType::Float16, 20.0e12);
     accel_dp.launch_overhead = Some(Duration::from_micros(15));
     let accel_hw = EpHardwareProfile::from_device_profile(accel_dp)
+        .with_dispatch_overhead(Duration::ZERO)
         .with_dynamic_shape_support(DynamicShapeSupport::FixedOnly)
         .with_memory_topology(MemoryTopology::DiscreteDevice)
         .with_preferred_quantization([QuantizationFormat::Int4Block, QuantizationFormat::Float16]);
@@ -441,6 +442,7 @@ fn placement_planner_handles_sparse_gather_kv_policy_phase_overrides_and_governo
     cpu_dp.compute_throughput.set(DataType::Float16, 0.5e12);
     cpu_dp.launch_overhead = Some(Duration::from_micros(2));
     let cpu_hw = EpHardwareProfile::from_device_profile(cpu_dp)
+        .with_dispatch_overhead(Duration::ZERO)
         .with_dynamic_shape_support(DynamicShapeSupport::Full)
         .with_memory_topology(MemoryTopology::UnifiedHost);
 
