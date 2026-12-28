@@ -81,7 +81,7 @@ pub mod native_decode_device;
 mod native_model_source;
 pub(crate) mod native_speculative;
 mod packaged_context;
-pub use packaged_context::{EpContextApproval, packaged_ep_context};
+pub use packaged_context::{EpContextApproval, StagePreparation};
 pub mod pipeline;
 pub use pipeline::{WorkflowStateFileLimits, WorkflowStateFileSummary};
 pub mod pipeline_cache;

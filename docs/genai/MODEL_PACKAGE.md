@@ -805,19 +805,19 @@ read. Neither host callback holds the archive lock.
 
 #### Binding embedded EPContext wrappers
 
-Opt in with `nxrt_engine::packaged_ep_context` when the prepared member is
+Opt in with `nxrt_engine::StagePreparation::embedded` when the prepared member is
 an ONNX wrapper containing its own EPContext data. Include the artifact kind
 and version in the host profile. The resolver owns the pinned source and
 can outlive the loading call.
 
 ```rust,ignore
-let resolve = nxrt_engine::packaged_ep_context(
-    artifacts, host.execution_profile()?, max_bytes,
+let resolve = nxrt_engine::StagePreparation::embedded(
+    host.execution_profile()?, max_bytes,
     move |target, bytes| {
         host.verify_native_wrapper(target, bytes)?;
         Ok(nxrt_engine::EpContextApproval::Native)
     },
-);
+).resolver(artifacts);
 let resources = SessionResources::from(providers)
     .weight_sharing_group(&group)
     .ep_context_resolver(resolve);
@@ -854,6 +854,34 @@ For stages with different policies, supply a custom
 `Ok(None)` for unrelated graphs. Hosts using only the session and package
 crates can pass admitted bytes to `build_with_embedded_ep_context` directly.
 
+#### Seeding a provider file cache
+
+A pipeline archive can accelerate compilation while the session still plans
+the source graph. Use the same live stage matching as embedded wrappers.
+Choose a distinct format in the profile and a private directory on a trusted
+volume. Configure the provider to see that cache before its first compile.
+
+```rust,ignore
+let stage = nxrt_engine::StagePreparation::file(
+    host.pipeline_profile()?, max_bytes, private_directory,
+    move |target, stream| verifier.authenticate_entire_stream(target, stream),
+    move |target, file| cache.install_verified(target, file),
+);
+let resources = SessionResources::from(providers)
+    .ep_context_resolver(stage.resolver(artifacts));
+```
+
+A miss touches no cache files. On a match, the engine streams the member
+into a fresh file and requires the verifier to consume it through EOF.
+Read errors, refusal, incomplete verification or failed installation abort
+the build. The installer takes ownership of the rewound `NamedTempFile`.
+It can read the handle directly or persist it under a host-selected name.
+Choose an isolated destination or coordinate concurrent installs and
+verify existing entries before reuse. Never use package paths for installation.
+Unpublished temporary files are removed on drop. A successful install
+returns `Ok(None)` to the session so normal source planning continues.
+The cache may survive a later compile failure. Never store live state in it.
+
 #### Managed workflow components
 
 A workflow may ship both `inference_metadata.json` (or YAML) and
@@ -864,22 +892,23 @@ variant whose `model_file` resolves to the same `step.onnx` that the
 workflow invokes. Put its wrappers in that variant's `prepared_v1` index.
 
 ```rust,ignore
-use nxrt_engine::managed::{ManagedEntrypoint, ManagedEpContext, ManagedWorkflow};
+use nxrt_engine::{StagePreparation, managed::{ManagedEntrypoint, ManagedPreparation, ManagedWorkflow}};
 use onnx_model_package::SelectionRequest;
-use std::sync::Arc;
 
 let mut entry = ManagedEntrypoint::new(Some("next"));
-entry.prepared.insert("step", ManagedEpContext {
+entry.prepared.insert("step", ManagedPreparation {
     selection: SelectionRequest::named("source"),
-    profile: host.execution_profile()?,
-    byte_limit: max_bytes,
-    authorize: Arc::new(move |target, bytes| host.authenticate(target, bytes)),
+    stage: StagePreparation::embedded(
+        host.execution_profile()?, max_bytes,
+        move |target, bytes| host.authenticate(target, bytes),
+    ),
 });
 let programs = ManagedWorkflow::open_package_group(root, &[entry], options)?;
 ```
 
-The host returns [explicit approval](#binding-embedded-epcontext-wrappers)
-or an error. The policy applies only to that entry and component. Provider
+Supply either [embedded approval](#binding-embedded-epcontext-wrappers)
+or a [file policy](#seeding-a-provider-file-cache) in `stage`.
+The policy applies only to that entry and component. Provider
 order and weight sharing come from the effective session resources. Remove
 any existing resolver on those resources before adding a package policy.
 

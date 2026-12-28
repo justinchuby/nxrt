@@ -581,7 +581,9 @@ The [package resolver](../genai/MODEL_PACKAGE.md#binding-embedded-epcontext-wrap
 checks the host's `PreparedProfile`, including state semantics and capacity.
 It uses `compute_stage_fingerprint_if` to reject unrelated graphs before
 reading initializer contents. A candidate still needs the exact weight
-identity from the same ordered slots as warmup. Install the stage only
+identity from the same ordered slots as warmup. A host can also
+[seed a provider file cache](../genai/MODEL_PACKAGE.md#seeding-a-provider-file-cache)
+at this point and retain source planning. Install the stage only
 after all signature and state checks.
 Failure leaves the row path and its original graph available for retry.
 

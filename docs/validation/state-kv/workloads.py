@@ -93,6 +93,7 @@ CASES = {
         "invoke::slots::recovery::every_retained_boundary_matches_serial_on_rows_and_tensor_lowering",
         "invoke::slots::workflow::attempt::mixed_handoff_moves_only_committed_state_under_the_target_budget",
         "invoke::slots::workflow::package::failed_second_page_import_releases_the_first_and_preserves_the_source",
+        "invoke::slots::workflow::package::managed_files_authorize_before_install_and_retry_from_source",
         "invoke::slots::workflow::package::mixed::moved_archive_replays_a_mixed_graph_from_a_shared_cut",
         "layers::cancellation_after_twenty_layers_keeps_all_thirty_two_at_one_cut",
         "layers::receipts::delayed_tool_result_needs_its_original_cut_even_after_slot_reuse",
