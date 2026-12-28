@@ -7,15 +7,14 @@
 //! by ~10x while keeping recurrent GDN/Conv/PLE states in an exact-boundary
 //! paired sidecar (`_recurrent_sidecars/<sig>/<hash>.nxrec`).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use anyhow::{Context, bail};
 use nxrt_ir::DataType;
 use nxrt_kv::{TieredPrefixBlock, compute_prefix_block_chain};
-use nxrt_session::Tensor;
 use sha2::{Digest, Sha256};
 
-use super::NativeDecodeSession;
+use super::{HostPastCheckpointState, NativeDecodeSession, NativeHostPastCheckpoint};
 
 const KV_CODEC_MAGIC: &[u8; 4] = b"NKV1";
 const REC_CODEC_MAGIC: &[u8; 4] = b"NRC1";
@@ -426,10 +425,13 @@ impl NativeDecodeSession {
 
     /// Validate and atomically install a cached [`TieredPrefixBlock`] into
     /// live decoder state. Reuses existing uniquely-owned UMA shared buffers in
-    /// place when shapes match so restored Metal states stay zero-copy.
+    /// place when shapes match and the committed rows need no protection.
+    /// Pass the admitted Host append checkpoint when a turn relies on it
+    /// for rollback. Empty slots and turns with independent undo pass None.
     pub(crate) fn import_tiered_prefix_block(
         &mut self,
         block: &TieredPrefixBlock,
+        append_undo: Option<&mut NativeHostPastCheckpoint>,
     ) -> anyhow::Result<()> {
         anyhow::ensure!(
             self.supports_tiered_prefix_blocks(),
@@ -573,9 +575,23 @@ impl NativeDecodeSession {
             );
         }
 
+        // An append checkpoint may retain only the addresses of writable
+        // KV rows. A block replaces those rows, so keep the original map
+        // intact and transfer it to the checkpoint only on successful import.
+        let upgrade = append_undo.filter(|undo| undo.full_past().is_none());
+        if let Some(undo) = &upgrade {
+            anyhow::ensure!(
+                std::sync::Arc::ptr_eq(&undo.origin, &self.physical_output_origin)
+                    && undo.len == self.current_len
+                    && undo.len <= block.token_len,
+                "tiered prefix replacement requires the original append boundary and a covering block; retry from the committed decoder state"
+            );
+        }
+
         // Preflight in-place writability across ALL existing tensors before
         // touching a single byte so a failure can never leave mixed state.
-        let mut can_overwrite_in_place = self.past.has_exclusive_entries()
+        let mut can_overwrite_in_place = upgrade.is_none()
+            && self.past.has_exclusive_entries()
             && self.past.len() == kv_entries.len() + rec_entries.len()
             && kv_entries.iter().chain(rec_entries.iter()).all(|entry| {
                 self.past.get(&entry.name).is_some_and(|t| {
@@ -640,32 +656,32 @@ impl NativeDecodeSession {
             return Ok(());
         }
 
-        let mut restored: HashMap<String, Tensor> =
-            HashMap::with_capacity(kv_entries.len() + rec_entries.len());
+        // Admit the map before materializing any replacement payload. Keep
+        // each tensor private until the entire block is ready to publish.
+        let mut pending = super::past_state::PendingPastMap::new(
+            self.semantic_payload_scope.as_ref(),
+            kv_entries
+                .iter()
+                .chain(&rec_entries)
+                .map(|entry| Ok((entry.name.as_str(), entry.full_shape.len(), true))),
+        )?;
+        let host = super::host_tensors_for_session(&self.session)?;
         for entry in kv_entries.into_iter().chain(rec_entries) {
-            let mut tensor = Tensor::zeros(entry.dtype, entry.full_shape.clone())
+            let mut tensor = host
+                .zeros(entry.dtype, entry.full_shape.clone())
                 .context("allocate tensor for tiered prefix restore")?;
             let dst = tensor
                 .unique_host_bytes_mut()
                 .context("restored tiered prefix tensor must be uniquely writable")?;
             write_entry_into(&entry, dst);
-            restored.insert(entry.name, tensor);
-        }
-
-        // Build a memory-governed `NativePastMap` and publish atomically.
-        let mut pending = super::past_state::PendingPastMap::new(
-            self.semantic_payload_scope.as_ref(),
-            restored
-                .iter()
-                .map(|(name, tensor)| Ok((name.as_str(), tensor.shape.len(), true))),
-        )?;
-        for (name, tensor) in restored {
-            let rank = tensor.shape.len();
-            pending.insert_owned(&name, tensor, rank)?;
+            pending.insert_owned(&entry.name, tensor, entry.full_shape.len())?;
         }
         let next_past = pending.finish()?;
         self.release_step_transient_buffers();
-        self.past = next_past;
+        let previous = std::mem::replace(&mut self.past, next_past);
+        if let Some(undo) = upgrade {
+            undo.state = HostPastCheckpointState::Full(previous);
+        }
         self.current_len = block.token_len;
         self.kv_dirty_rows = usize::MAX;
         self.last_conditioning = None;

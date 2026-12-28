@@ -202,6 +202,22 @@ RNG, proposer draws, hidden state and retry against an independent run.
 Changing request bindings during a cancelled edit must restore the
 original conditioning identity and map, leaving prepared forks valid.
 
+## Cancelling a tiered restore
+
+A named session can append three rows by restoring a six-row checkpoint.
+A fixed-slot kernel might normally undo an append by clearing the tail of
+its own KV buffer. A tiered import can replace that buffer. For such an
+append the decoder builds a separate candidate and moves the original map
+into the turn's undo checkpoint only when the candidate is complete.
+An allocation refusal leaves the original append checkpoint usable. Empty
+batch slots and disposable requests can still reuse exclusive buffers.
+
+The Native CPU test `tiered_import_cancel_restores_live_prefix_then_retries_from_ram`
+cancels after an SSD hit, verifies the three-row version and bytes, and
+retries from RAM. The Unix plugin fixture `tiered_import_preserves_in_place_append_undo`
+sets the fixed-slot alias facts after the forwards and checks owner mismatch,
+memory refusal, and the original KV address and recurrent bytes on rollback.
+
 ## Extending a saved recurrent prefix
 
 A caller can set `semantic_prefix_len` to request a checkpoint before the
