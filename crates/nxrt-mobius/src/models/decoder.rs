@@ -65,6 +65,32 @@ impl BuiltModel {
     pub fn decoder_abi(&self) -> nxrt_metadata::DecoderAbi {
         self.decoder.clone()
     }
+    /// Publish the ONNX workflow for a single portable decoder with resolved stop IDs.
+    pub fn export_metadata(
+        &self,
+        artifact: &str,
+        facts: &nxrt_metadata::TokenFacts,
+    ) -> Result<nxrt_metadata::InferenceMetadata> {
+        let metadata = crate::metadata::declare_decoder_metadata(
+            self.decoder_abi(),
+            0,
+            &self.graph_info()?,
+            nxrt_metadata::ComponentImplementation::Onnx {
+                artifact: artifact.into(),
+            },
+            self.metadata_facts(),
+            facts,
+        )?;
+        crate::assembly::finalize_metadata(
+            metadata,
+            [(
+                nxrt_metadata::decoder_workflow::DECODER_COMPONENT,
+                &self.graph,
+            )],
+            |_| false,
+        )
+    }
+
     /// Tokenizer artifacts, actual resolved special tokens and source labels are
     /// supplied separately by the Engine's prepared tokenizer/source product.
     pub fn metadata_facts(&self) -> nxrt_metadata::InferenceMetadata {

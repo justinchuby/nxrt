@@ -529,24 +529,7 @@ pub fn decoder_export_metadata(
             .all(|&id| (id as usize) < model.output_vocab),
         "config.json eos_token_id must be within the decoder output vocabulary"
     );
-    let metadata = nxrt_mobius::metadata::declare_decoder_metadata(
-        model.decoder_abi(),
-        0,
-        &model.graph_info()?,
-        nxrt_metadata::ComponentImplementation::Onnx {
-            artifact: artifact.into(),
-        },
-        model.metadata_facts(),
-        &facts,
-    )?;
-    Ok(nxrt_mobius::assembly::finalize_metadata(
-        metadata,
-        [(
-            nxrt_metadata::decoder_workflow::DECODER_COMPONENT,
-            &model.graph,
-        )],
-        |_| false,
-    )?)
+    Ok(model.export_metadata(artifact, &facts)?)
 }
 
 struct DecoderDefinition {

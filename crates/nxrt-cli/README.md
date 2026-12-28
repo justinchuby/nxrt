@@ -12,6 +12,7 @@ nxrt serve ./model                # OpenAI-compatible HTTP server
 nxrt serve --models-dir ./models   # ... or serve every model under a directory
 nxrt generate ./model "Hello"      # one-shot generation
 nxrt import model.pt2 -o model.onnx.json
+nxrt import model.gguf -o decoder.onnx
 nxrt import ./checkpoint -o ./checkpoint/decoder.onnx
 nxrt import ./checkpoint --package-dir exported --model-format textproto
 nxrt show ./model                  # resolved files + metadata
@@ -25,7 +26,9 @@ a manifest and matching workflow. Package formats are `binary` (default),
 `textproto` and `json`. A local Transformers decoder graph references its
 immutable SafeTensors by relative path. The package hard-links the original
 shards on the same volume and reads EOS IDs from `config.json`. Tokenizer
-assets are separate. Use `nxrt import --help` for PT2-specific options.
+assets are separate. A GGUF decoder can be a single file or any member of a
+complete numbered split set. Its workflow uses embedded tokenizer facts.
+The same external weight and hard-link rules apply. Use `nxrt import --help` for PT2-specific options.
 
 `generate` and `show` accept a model directory, a config file inside it or
 a standalone `.nxpkg` or `.nxrtpackage` archive. For example, a package can

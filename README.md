@@ -64,12 +64,14 @@ limits still apply. For larger models use binary ONNX with external data.
 
 ## Importing a model
 
-Import a local PyTorch Export archive or a supported Transformers decoder directory. A file destination
-selects its encoding. A new package directory defaults to binary.
+Import a PyTorch Export archive, a local Transformers decoder directory or
+a standalone GGUF decoder. A file destination selects its encoding. A new package directory defaults to binary.
 
 ```sh
 nxrt import ./checkpoint -o ./checkpoint/decoder.onnx.json
 nxrt import ./checkpoint --package-dir decoder-package --model-format textproto
+nxrt import model.gguf -o decoder.onnx
+nxrt import model.gguf --package-dir gguf-package --model-format json
 nxrt import model.pt2 -o decoder.onnx
 nxrt import model.pt2 -o decoder.onnx.textproto
 nxrt import model.pt2 -o decoder.onnx.json --metadata-out inference_metadata.json
@@ -78,9 +80,16 @@ nxrt import model.pt2 --package-dir exported --model-format json
 
 For [Transformers decoders](crates/onnx-transformers-importer/README.md), save
 a new graph beside the checkpoint to reference the original SafeTensors.
+For [GGUF decoders](crates/onnx-gguf-importer/README.md), pass a `.gguf` file
+or any canonically numbered member of a complete split set. Save a loose graph
+beside the source. Packed weights retain their original byte ranges. The writer
+includes ONNX function bodies for supported GGUF operators. Other operators
+still require runtime support.
+
 A directory package hard-links the immutable shards and requires a filesystem
 supporting hard links on the same volume. Changes to either link affect both.
-Package and metadata export require an explicit `eos_token_id` in `config.json`.
+Package and metadata export use `eos_token_id` in `config.json` for Transformers
+and the embedded tokenizer facts for GGUF.
 Graph-only export needs no tokenizer facts. The command exports the model,
 without bundling tokenizer files or chat templates. Imports admit up to 1 TiB
 of aggregate mapped checkpoint files per job.

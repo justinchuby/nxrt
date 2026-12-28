@@ -235,7 +235,14 @@ def crate_tests(name, spec, library):
         attrs = dict(attrs)
         attrs.pop("version")
         attrs["rustc_env"] = {k: v for k, v in dict(attrs["rustc_env"], **env).items() if k != "CARGO" or name not in _WITHOUT_CARGO}
-        attrs["deps"] = deps + _platform_deps(test.get("dev", {}), config) + external_dev
+        # Cargo unifies a dev dependency with the optional normal edge
+        # when the suite enables it. Bazel rejects duplicate labels.
+        enabled = TEST_CONFIGS[config].get("deps", {}).get(name, {}) if config else {}
+        dev = {
+            platform: [d for d in items if d not in enabled.get("common", []) and d not in enabled.get(platform, [])]
+            for platform, items in test.get("dev", {}).items()
+        }
+        attrs["deps"] = deps + _platform_deps(dev, config) + external_dev
         attrs["proc_macro_deps"] = attrs["proc_macro_deps"] + macros
         attrs["aliases"] = attrs["aliases"] | renamed
         attrs["compile_data"] = [f for f in files + shared if f not in attrs["srcs"]]

@@ -3,6 +3,7 @@
 Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
+- Include supported GGUF model-local functions when externalizing packed weights.
 - Write named ONNX artifacts with the same classifier and descriptor as file loading. Preserve external ranges for all representations.
 - Classify named ONNX files and package members. Bound TextFormat and optional ProtoJSON input before shared wire admission. Keep untagged byte APIs binary.
 - Keep verified external weight digests with the live mapping. Share one computation per typed span and release the index with its backing.

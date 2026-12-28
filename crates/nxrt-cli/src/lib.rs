@@ -89,7 +89,7 @@ enum Commands {
     Serve(Box<ServeArgs>),
     /// Generate text from a single prompt and exit.
     Generate(Box<GenerateArgs>),
-    /// Import a PT2 archive or local Transformers decoder into ONNX.
+    /// Import a PT2 archive, GGUF decoder or local Transformers decoder into ONNX.
     Import(import::ImportArgs),
     /// Show a model's resolved files and metadata.
     Show(ShowArgs),

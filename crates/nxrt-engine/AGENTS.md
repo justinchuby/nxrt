@@ -3,6 +3,7 @@
 Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
+- Share complete GGUF group admission, embedded tokenizer resolution and source-bound decoder construction with file export.
 - Use the loader format classification for metadata and state identity so textual sources follow the same admitted model path.
 
 - Bind admitted tensor assets through the ordinary workflow input path. Apply declared substitution rights at request binding and prepared-plan updates.

@@ -16,7 +16,7 @@ fn model_format(value: &str) -> Result<ModelFormat, String> {
 
 #[derive(Debug, clap::Args)]
 pub struct ImportArgs {
-    /// PT2 archive or local Transformers decoder directory with SafeTensors.
+    /// PT2 archive, .gguf decoder or local Transformers directory with SafeTensors.
     #[arg(value_name = "SOURCE")]
     archive: PathBuf,
     /// Output .onnx, .onnx.textproto or .onnx.json file.
@@ -49,8 +49,8 @@ pub struct ImportArgs {
 
 impl ImportArgs {
     pub fn convert_pt2(self) -> Result<(), String> {
-        if self.archive.is_dir() {
-            return Err("expected a PT2 file, use nxrt import for Transformers directories".into());
+        if self.archive.is_dir() || is_gguf(&self.archive) {
+            return Err("expected a PT2 file, use nxrt import for other sources".into());
         }
         self.run()
     }
@@ -101,7 +101,7 @@ impl ImportArgs {
                 model_format.unwrap_or(ModelFormat::Binary).extension()
             )),
         };
-        if archive.is_dir() {
+        if archive.is_dir() || is_gguf(&archive) {
             if model.is_some() || no_optimize {
                 return Err("--model and --no-optimize apply to PT2 archives only".into());
             }
@@ -172,6 +172,11 @@ impl nxrt_memory_api::source_mapping::ExternalMappingAdmission for MappingBudget
     }
 }
 
+fn is_gguf(path: &std::path::Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("gguf"))
+}
+
 fn checkpoint(
     source: &std::path::Path,
     name: &str,
@@ -188,11 +193,22 @@ fn checkpoint(
     };
     // A coarse one-TiB ceiling on aggregate mapped file extents, not resident memory.
     let budget = Arc::new(MappingBudget(AtomicU64::new(1 << 40)));
-    let imported = import_checkpoint(source, budget, Default::default())
-        .context("import local Transformers decoder")?;
-    let mut model = nxrt_loader::Model::new(&imported.model.graph).with_weights(&imported.weights);
-    if always || sidecar.is_some() || package.is_some() {
-        let metadata = decoder_export_metadata(source, &imported.model, name)?;
+    let workflow = always || sidecar.is_some() || package.is_some();
+    let (graph, weights, metadata) = if source.is_dir() {
+        let imported = import_checkpoint(source, budget, Default::default())
+            .context("import local Transformers decoder")?;
+        let metadata = workflow
+            .then(|| decoder_export_metadata(source, &imported.model, name))
+            .transpose()?;
+        (imported.model.graph, imported.weights, metadata)
+    } else {
+        let imported =
+            nxrt_engine::engine::import_gguf_decoder(source, budget, workflow.then_some(name))
+                .with_context(|| format!("import GGUF decoder {}", source.display()))?;
+        (imported.graph, imported.weights, imported.metadata)
+    };
+    let mut model = nxrt_loader::Model::new(&graph).with_weights(&weights);
+    if let Some(metadata) = metadata {
         model.metadata.metadata_props.push((
             "nxrt.inference_metadata".into(),
             serde_json::to_string_pretty(&metadata)?,

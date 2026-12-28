@@ -3,6 +3,7 @@
 Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
+- Route named GGUF sources to the same decoder admission as native generation.
 - Route local decoder directories to the Transformers frontend and use shared external-data export.
 - Map nxrt import and the PT2 convert command to shared file and package writers. Derive file format from the named destination.
 - Unified CLI and interactive REPL (`serve`, `generate`, `import`, `show`, `list`, `transcribe`, `profile`) mapping CLI arguments to engine/server APIs.

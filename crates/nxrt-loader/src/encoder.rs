@@ -310,7 +310,16 @@ impl crate::ModelFormat {
         model: &Model,
         locations: &std::collections::BTreeMap<PathBuf, String>,
     ) -> Result<Vec<u8>, LoaderError> {
-        self.encode(&external_proto(model, locations)?)
+        let mut proto = external_proto(model, locations)?;
+        if model
+            .graph
+            .nodes()
+            .values()
+            .any(|node| node.domain() == nxrt_ir::ai_ggml::DOMAIN)
+        {
+            add_gguf_functions(model, &mut proto)?;
+        }
+        self.encode(&proto)
     }
 }
 
@@ -343,9 +352,13 @@ fn external_proto(
 /// Serialize a graph with portable GGUF model-local functions for supported
 /// wire operators. Other operators retain their original wire representation.
 pub fn encode_gguf_model(model: &Model) -> Result<Vec<u8>, LoaderError> {
-    use nxrt_ir::{ai_ggml, dequantize_packed::Format, gguf_functions};
-
     let mut proto = encode_model_proto(model)?;
+    add_gguf_functions(model, &mut proto)?;
+    Ok(proto.encode_to_vec())
+}
+
+fn add_gguf_functions(model: &Model, proto: &mut ModelProto) -> Result<(), LoaderError> {
+    use nxrt_ir::{ai_ggml, dequantize_packed::Format, gguf_functions};
     let mut existing = proto
         .functions
         .iter()
@@ -357,7 +370,7 @@ pub fn encode_gguf_model(model: &Model) -> Result<Vec<u8>, LoaderError> {
         })
         .collect::<std::collections::HashMap<_, _>>();
     let Some(graph) = proto.graph.as_mut() else {
-        return Ok(proto.encode_to_vec());
+        return Ok(());
     };
     let ranks: HashMap<_, _> = graph
         .input
@@ -634,7 +647,7 @@ pub fn encode_gguf_model(model: &Model) -> Result<Vec<u8>, LoaderError> {
         }
         proto.ir_version = proto.ir_version.max(10);
     }
-    Ok(proto.encode_to_vec())
+    Ok(())
 }
 
 /// Materialize existing standard lowerings as call-local functions. The body

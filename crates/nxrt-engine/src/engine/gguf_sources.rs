@@ -5,6 +5,99 @@ use nxrt_memory_api::source_mapping::ExternalMappingAdmission;
 use nxrt_model_io::gguf_source::GgufSourceSelection;
 use std::{path::Path, sync::Arc};
 
+pub(super) fn tokenizer_asset(
+    group: &nxrt_loader::AdmittedGgufGroup<'_>,
+) -> nxrt_model_io::TokenizerAsset {
+    use nxrt_metadata::TokenizerArtifactFormat;
+    let source = &group.sources()[group.index().source_order[0]];
+    let format = if group
+        .index()
+        .index
+        .metadata
+        .contains_key("tokenizer.huggingface.json")
+    {
+        TokenizerArtifactFormat::GgufHuggingFaceJson
+    } else {
+        TokenizerArtifactFormat::GgufVocabulary
+    };
+    nxrt_model_io::TokenizerAsset {
+        path: source.source().path().to_owned(),
+        format,
+    }
+}
+
+/// A source-bound decoder ready for file export, without a session or runtime rewrites.
+pub struct GgufExport {
+    pub graph: nxrt_ir::Graph,
+    pub weights: Arc<nxrt_loader::WeightStore>,
+    pub metadata: Option<nxrt_metadata::InferenceMetadata>,
+}
+
+/// Admit the same complete split set as Native generation. A graph-only export
+/// needs no tokenizer. A named workflow derives its stop IDs from member zero.
+pub fn import_gguf_decoder(
+    path: &Path,
+    mapping: Arc<dyn ExternalMappingAdmission>,
+    workflow_artifact: Option<&str>,
+) -> anyhow::Result<GgufExport> {
+    let policy = super::GgufImportPolicy::default();
+    let limits = nxrt_loader::OnnxLoadLimits::default();
+    let selection = GgufSourceSelection::Discover(path.to_owned());
+    let sources = admit(
+        &selection,
+        &mapping,
+        &policy,
+        &crate::ModelLoadControl::uncancelled(),
+        "source.gguf",
+    )?;
+    let group = nxrt_loader::AdmittedGgufGroup::from_sources(
+        &sources,
+        policy.max_shards.get(),
+        policy.header_bytes.get(),
+        || Ok(()),
+    )?;
+    validate_source_order(&selection, &group)?;
+    let decoder = onnx_gguf_importer::build(
+        &group,
+        onnx_gguf_importer::BuildOptions {
+            sequence_source: nxrt_metadata::SequenceInputKind::TokenIds,
+            context_limit: None,
+            max_layers: limits.expanded_nodes.get(),
+            max_tensors: policy.max_fact_values.get(),
+            max_nodes: limits.expanded_nodes.get(),
+            max_inline_bytes: policy.graph_bytes.get(),
+        },
+    )
+    .context("build a standalone GGUF decoder for ONNX export")?;
+    let metadata = if let Some(name) = workflow_artifact {
+        let source = &sources[group.index().source_order[0]];
+        let tokenizer = tokenizer_asset(&group)
+            .load_from_gguf_source(source)
+            .context(
+                "workflow export needs embedded GGUF tokenizer facts, or use -o for a graph alone",
+            )?;
+        let declaration = decoder.export_metadata(name, &tokenizer.facts)?;
+        nxrt_mobius::metadata::check_json_size(&declaration, policy.metadata_bytes.get())?;
+        Some(declaration)
+    } else {
+        None
+    };
+    let (graph, weights) = nxrt_loader::bind_graph_keyed_weights(
+        decoder.graph,
+        &group.keyed_files(),
+        Some(mapping),
+        &limits,
+    )?;
+    for source in &sources {
+        source.verify_unchanged()?;
+    }
+    Ok(GgufExport {
+        graph,
+        weights,
+        metadata,
+    })
+}
+
 /// Resolve the container and model-family pairing at ingress. Execution only
 /// consumes the graph, decoder ABI and admitted backing files.
 pub(crate) fn build_mtp_sidecar(
