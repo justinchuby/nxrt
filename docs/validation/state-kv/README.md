@@ -924,6 +924,19 @@ four pipelines from source. After extension the shared ZIP held one
 entry twice before dispatch, skipped the cold run and reported four
 hits with zero misses. This exercises separate processes on one host.
 
+`ordered_profiles_select_one_verified_stage_without_downgrade` exercises
+directory and ZIP packages with reversed host preferences. An incompatible
+weight set points to an absent file. Each exact hit must install just one
+file. Denial and byte limits must stop the search. The opaque branch test
+also offers a second embedded wrapper and rejects any attempt to use it
+after selecting the preferred profile.
+
+The Metal replay probe now places an unavailable profile before the exact
+immutable file policy. On M5 Ultra with Drift plugin SHA-256
+`9b89e20318702fc72df0f88f8355bf04cd25f023e5852e278a7e3ff689878edc`,
+source fallback compiled four pipelines. Replay from the 68,288-byte
+archive reported four hits and zero misses on the same machine.
+
 The [assembly test](../../../crates/nxrt-engine/tests/mobius_assembly_package.rs)
 also moves external SafeTensors weights from a directory into a ZIP.
 With the same deployment profile, changing only the graph revision must

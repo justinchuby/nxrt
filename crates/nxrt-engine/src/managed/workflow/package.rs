@@ -12,7 +12,8 @@ use std::path::Path;
 /// host-controlled policy for its tensor stages.
 pub struct ManagedPreparation {
     pub selection: SelectionRequest,
-    pub stage: crate::StagePreparation,
+    /// Host-authorized profiles in preference order, one delivery policy per profile.
+    pub stages: Vec<crate::StagePreparation>,
 }
 
 impl ManagedPreparation {
@@ -28,7 +29,7 @@ impl ManagedPreparation {
             "two context resolvers, choose either a package policy or a session resolver"
         );
         let artifacts = source.component_artifacts(assets, id, &self.selection)?;
-        let resolve = self.stage.clone().resolver(artifacts);
+        let resolve = crate::StagePreparation::ordered_resolver(self.stages.clone(), artifacts)?;
         Ok(resources.clone().ep_context_resolver(resolve))
     }
 }

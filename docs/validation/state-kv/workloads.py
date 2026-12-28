@@ -133,6 +133,7 @@ CASES = {
         "invoke::slots::workflow::package::generation::generation_pool_pressure_reclaims_private_pages_and_retries_the_same_turn",
         "invoke::slots::workflow::package::generation::generation_rejects_invalid_pool_and_unknown_slot_before_execution",
         "invoke::slots::workflow::package::managed_files_authorize_before_install_and_retry_from_source",
+        "invoke::slots::workflow::package::ordered_profiles_select_one_verified_stage_without_downgrade",
         "invoke::slots::workflow::package::managed_immutable_file_checks_every_worker_and_preserves_conflicts",
         "invoke::slots::workflow::package::mixed::moved_archive_replays_a_mixed_graph_from_a_shared_cut",
         "layers::cancellation_after_twenty_layers_keeps_all_thirty_two_at_one_cut",

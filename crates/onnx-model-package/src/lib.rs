@@ -6,7 +6,8 @@ mod graph;
 pub use graph::ArchiveGraphIndex;
 mod prepared;
 pub use prepared::{
-    PreparedArtifact, PreparedExport, PreparedProfile, PreparedSelection, PreparedTarget,
+    PreparedArtifact, PreparedCandidates, PreparedExport, PreparedProfile, PreparedSelection,
+    PreparedTarget,
 };
 
 use std::collections::BTreeMap;
@@ -398,6 +399,7 @@ pub struct SelectedVariant {
 /// Keep the admitted root, path policy and parsed manifest for deferred reads.
 #[derive(Debug)]
 pub struct SelectedVariantIndex {
+    prepared: prepared::PreparedCache,
     package: ModelPackage,
     component_name: String,
     variant_name: String,
@@ -642,6 +644,7 @@ impl ModelPackage {
             read_json(&path, self.json_limit)
         })?;
         Ok(SelectedVariantIndex {
+            prepared: Default::default(),
             package: self.clone(),
             component_name: component_name.to_owned(),
             variant_name: variant_name.to_owned(),

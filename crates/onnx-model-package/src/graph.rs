@@ -88,6 +88,7 @@ impl<R: Read + Seek> PackageArchive<R> {
             )));
         }
         Ok(ArchiveGraphIndex {
+            prepared: Default::default(),
             model: graph,
             variant: name.to_owned(),
             base,
@@ -245,6 +246,7 @@ impl<R: Read + Seek> PackageArchive<R> {
 /// One archive variant. Use the same immutable member source for the model,
 /// external data and any prepared payload.
 pub struct ArchiveGraphIndex {
+    prepared: prepared::PreparedCache,
     model: String,
     base: String,
     variant: String,
@@ -259,11 +261,15 @@ impl ArchiveGraphIndex {
 
     /// Candidate graphs for this profile, without opening payloads.
     /// A candidate still requires an exact target and host approval.
-    pub fn prepared_graphs(
+    pub fn prepared_candidates(
         &self,
         profile: &PreparedProfile,
-    ) -> Result<std::collections::BTreeSet<String>, PackageError> {
-        self.executor.prepared_graphs(&self.variant, profile)
+    ) -> Result<PreparedCandidates<'_>, PackageError> {
+        self.prepared_index()?.candidates(profile)
+    }
+
+    fn prepared_index(&self) -> Result<&prepared::PreparedIndex, PackageError> {
+        self.prepared.get(&self.executor, &self.variant)
     }
 
     /// Read at most one matched member. Supply the original archive's checked
@@ -275,7 +281,7 @@ impl ArchiveGraphIndex {
         read: impl FnOnce(&str, u64) -> Result<Vec<u8>, PackageError>,
         approve: impl FnOnce(&PreparedTarget, &[u8]) -> bool,
     ) -> Result<PreparedSelection, PackageError> {
-        self.executor.load_prepared(
+        self.prepared_index()?.load_prepared(
             &self.variant,
             target,
             byte_limit,
@@ -295,7 +301,7 @@ impl ArchiveGraphIndex {
         copy: impl FnOnce(&str, u64, &mut File) -> Result<u64, PackageError>,
         approve: impl FnOnce(&PreparedTarget, &mut dyn Read) -> io::Result<bool>,
     ) -> Result<PreparedSelection<File>, PackageError> {
-        self.executor.stage_prepared(
+        self.prepared_index()?.stage_prepared(
             &self.variant,
             target,
             byte_limit,

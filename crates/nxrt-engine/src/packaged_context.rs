@@ -56,7 +56,7 @@ impl StagePreparation {
                 .transpose()
                 .context("authorize prepared EPContext")?;
             let PreparedSelection::Admitted(wrapper) = selected? else {
-                return Ok(None);
+                anyhow::bail!("selected prepared EPContext missing from the bound index");
             };
             let compatibility =
                 match approval.context("missing host approval for prepared EPContext")? {
@@ -115,21 +115,23 @@ impl StagePreparation {
             verdict
                 .transpose()
                 .context("authorize prepared cache file")?;
-            if let PreparedSelection::Admitted(handle) = selected.with_context(|| {
+            let PreparedSelection::Admitted(handle) = selected.with_context(|| {
                 format!(
                     "stage prepared cache file in private directory {}",
                     directory.display()
                 )
-            })? {
-                drop(handle);
-                let file = staging.context("missing admitted cache file")?;
-                install(target, file).with_context(|| {
-                    format!(
-                        "install verified cache file for stage {:?} on {:?}",
-                        target.graph, target.profile.device
-                    )
-                })?;
-            }
+            })?
+            else {
+                anyhow::bail!("selected prepared cache file missing from the bound index");
+            };
+            drop(handle);
+            let file = staging.context("missing admitted cache file")?;
+            install(target, file).with_context(|| {
+                format!(
+                    "install verified cache file for stage {:?} on {:?}",
+                    target.graph, target.profile.device
+                )
+            })?;
             Ok(None)
         };
         Self {
@@ -182,23 +184,67 @@ impl StagePreparation {
         self,
         artifacts: GraphArtifacts,
     ) -> impl Fn(&Graph, &WeightStore) -> ContextResolution + Send + Sync + 'static {
+        Self::bind(vec![self], artifacts)
+    }
+
+    /// Try only profiles independently authorized for this component, in
+    /// host order. The first exact match owns delivery, including any error.
+    /// A file installation selects source planning and ends this search.
+    pub fn ordered_resolver(
+        stages: Vec<Self>,
+        artifacts: GraphArtifacts,
+    ) -> Result<impl Fn(&Graph, &WeightStore) -> ContextResolution + Send + Sync + 'static> {
+        anyhow::ensure!(
+            !stages.is_empty(),
+            "empty prepared policy list, omit preparation for ordinary source planning"
+        );
+        let mut seen = std::collections::BTreeSet::new();
+        for stage in &stages {
+            anyhow::ensure!(
+                seen.insert(&stage.profile),
+                "duplicate prepared profile {:?}, choose one verifier and delivery method per profile",
+                stage.profile
+            );
+        }
+        Ok(Self::bind(stages, artifacts))
+    }
+
+    fn bind(
+        stages: Vec<Self>,
+        artifacts: GraphArtifacts,
+    ) -> impl Fn(&Graph, &WeightStore) -> ContextResolution + Send + Sync + 'static {
         move |graph, weights| {
-            // A foreign device or ABI must never fault in a model's weights.
-            let candidates = artifacts.prepared_graphs(&self.profile)?;
-            if candidates.is_empty() {
+            // Reject a foreign deployment before inspecting any model data.
+            let mut possible = Vec::new();
+            for stage in &stages {
+                let candidates = artifacts.prepared_candidates(&stage.profile)?;
+                if !candidates.is_empty() {
+                    possible.push((stage, candidates));
+                }
+            }
+            if possible.is_empty() {
                 return Ok(None);
             }
-            let Some(live) =
-                compute_stage_fingerprint_if(graph, weights, |id| candidates.contains(id))?
+            // Inspect the graph once, and touch initializer payloads only
+            // when at least one allowed profile matches its structure.
+            let Some(live) = compute_stage_fingerprint_if(graph, weights, |id| {
+                possible.iter().any(|(_, c)| c.contains_graph(id))
+            })?
+            else {
+                return Ok(None);
+            };
+            let Some((stage, _)) = possible
+                .into_iter()
+                .find(|(_, c)| c.contains_stage(&live.graph, &live.weights))
             else {
                 return Ok(None);
             };
             let target = PreparedTarget {
                 graph: live.graph,
                 weights: live.weights,
-                profile: self.profile.clone(),
+                profile: stage.profile.clone(),
             };
-            Ok((self.deliver)(&artifacts, &target, self.byte_limit)?)
+            Ok((stage.deliver)(&artifacts, &target, stage.byte_limit)?)
         }
     }
 }
