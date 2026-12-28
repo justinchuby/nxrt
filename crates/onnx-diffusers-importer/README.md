@@ -69,13 +69,14 @@ projection. Every other weight must be used. The decoder accepts either the comp
 Call `import_diffusers(root, admission, options)` with `TokenPipelineOptions`
 to include fixed-length tokenizer assets in the model artifact. CLIP needs
 `vocab.json` and `merges.txt`. T5 needs a Unigram `tokenizer.json` with
-the standard trailing EOS template. At the application boundary, load
-`tokenizer.json` from the artifact with `nxrt_model_io::Tokenizer::from_json_bytes`
-and call `encode_i64` on each prompt to prepare `input_ids`. For SDXL and
-FLUX, repeat with `tokenizer_2.json` and the same prompts for `input_ids_2`.
-Each tower applies its own padding and truncation. Pass the resulting
-tensors to the workflow. Use `import_token_pipeline` when supplying your own
-tokenizers.
+the standard trailing EOS template. The importer binds each application input
+to its tower and packaged tokenizer in `preprocessing.text`. Pass
+`GeneratePrompt::Text` to `run_pipeline_outputs` along with the noise input
+described below. Each tower applies its own padding and truncation.
+The workflow repeats one prompt across the batch. With guidance, the
+first half contains tokenized empty strings. Supply explicit token tensors
+to override those rows for custom negatives or different prompts per image.
+Use `import_token_pipeline` for packages without tokenizer assets.
 
 ## Token-conditioned reference workflow
 

@@ -175,7 +175,7 @@ pub fn import_token_pipeline(
     assemble(root, admission, o, false)
 }
 
-/// Include bounded tokenizer assets for application-side prompt preparation.
+/// Bind the packaged tokenizers to the workflow for direct text requests.
 /// The numerical workflow receives padded IDs in negative-first batch order.
 pub fn import_diffusers(
     root: &Path,
@@ -612,26 +612,45 @@ fn assemble(
     };
     let mut builder = MetadataBuilder::new().workflow(workflow.build()?);
     if let Some(assets) = assets {
+        use nxrt_metadata::schema::{PreprocessingSpec, TextRow, TextTokenization};
+        let mut preprocessing = PreprocessingSpec::default();
         let mut artifacts = Vec::new();
         for (name, bytes) in assets {
+            let (input, component) = match name {
+                "tokenizer.json" => ("input_ids", "clip"),
+                "tokenizer_2.json" => ("input_ids_2", if flow { "t5" } else { "clip2" }),
+                _ => anyhow::bail!("unknown text tokenizer {name}"),
+            };
+            let mut rows = vec![TextRow::Empty; if guided { o.batch } else { 0 }];
+            rows.extend(std::iter::repeat_n(TextRow::Prompt, o.batch));
+            preprocessing.text.insert(
+                input.into(),
+                TextTokenization {
+                    component: component.into(),
+                    tokenizer: name.into(),
+                    rows,
+                },
+            );
             model = model.asset(name, bytes.into())?;
             artifacts.push(nxrt_metadata::schema::TokenizerArtifact {
                 location: name.into(),
                 format: nxrt_metadata::TokenizerArtifactFormat::HuggingFaceJson,
             });
         }
-        builder = builder.package(nxrt_metadata::PackageFacts {
-            tokenizer: Some(nxrt_metadata::TokenizerFacts {
-                algorithm: Some("bpe".into()),
-                byte_level: true,
-                vocab_size: Some(usize::try_from(
-                    i.components[&Role::TextEncoder].dimension("vocab_size")?,
-                )?),
-                artifacts,
-                special_tokens: None,
-            }),
-            ..Default::default()
-        });
+        builder = builder
+            .preprocessing(preprocessing)
+            .package(nxrt_metadata::PackageFacts {
+                tokenizer: Some(nxrt_metadata::TokenizerFacts {
+                    algorithm: Some("bpe".into()),
+                    byte_level: true,
+                    vocab_size: Some(usize::try_from(
+                        i.components[&Role::TextEncoder].dimension("vocab_size")?,
+                    )?),
+                    artifacts,
+                    special_tokens: None,
+                }),
+                ..Default::default()
+            });
     }
     let metadata = builder.build()?;
     Ok(model.metadata(metadata)?.finish()?)
