@@ -190,7 +190,7 @@ mod state_file;
 mod stream_cursor;
 pub(crate) use state_file::NativePastPortableLayout;
 pub use state_file::NativeStateFileLimits;
-pub(crate) use stream_cursor::{NativeGenerationCursor, NativeQuantumContinuation};
+pub(crate) use stream_cursor::{NativeGenerationCursor, NativeQuantumContinuation, StreamPrompt};
 mod tensor;
 pub use csa::{
     CompressedStateLoadRefusal, CompressedStateTensorPhase, CompressedStateTransitionRefusal,
@@ -4168,12 +4168,12 @@ impl NativeDecodeSession {
             self.device_token_loop_k()
         };
         let mut continuation = NativeLoopState {
-            prompt_tokens: prompt_tokens.to_vec(),
             pending_tokens: prompt_tokens.to_vec(),
             device_loop_k,
             lookahead: std::collections::VecDeque::new(),
         };
         let mut backend = NativeLoopAdapter {
+            prompt_tokens,
             session: self,
             state: &mut continuation,
             resident: None,
@@ -4355,12 +4355,12 @@ impl NativeDecodeSession {
             self.device_token_loop_k()
         };
         let mut continuation = NativeLoopState {
-            prompt_tokens: prompt_tokens.to_vec(),
             pending_tokens: new_tokens.to_vec(),
             device_loop_k,
             lookahead: std::collections::VecDeque::new(),
         };
         let mut backend = NativeLoopAdapter {
+            prompt_tokens,
             session: self,
             state: &mut continuation,
             resident,

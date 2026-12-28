@@ -1,7 +1,7 @@
 # Returning 100 tool results to a 32K conversation
 
 The [Native CPU test](../../../crates/nxrt-engine/src/engine/runtime/tests/native_delta.rs)
-executes a named decoder with three input strategies. Each starts with
+executes a named decoder with four input strategies. Each starts with
 32,768 alternating token IDs and one greedy sample. A deterministic mock
 tool returns the turn number as eight binary token IDs, least significant
 bit first. Each response adds one sample. No compaction occurs. The last
@@ -10,29 +10,38 @@ logical position is 33,669 and the materialized position is 33,668.
 The table totals the 100 returns after the shared setup. Input bytes count
 the supplied u32 payload at the Rust API. Evaluated and reused rows come
 from Native generation counters, checked on each turn. The last column
-counts token bytes written while assembling the buffered prompt and preparing
+counts token bytes written while assembling the prompt and preparing
 the new logical history. Test-only counters run at the copy sites.
 
 |Strategy|Input bytes|Evaluated rows|Reused rows|History writes, B|
 |---|---:|---:|---:|---:|
 |Reset and run the full prompt|13,289,000|3,322,250|0|13,289,400|
 |Full prompt with prefix reuse|13,289,000|900|3,321,350|13,289,400|
-|Versioned token delta|3,200|900|3,321,350|134,676|
+|Buffered versioned delta|3,200|900|3,321,350|134,676|
+|Streamed delta|3,200|900|3,321,350|134,676|
 
-Both reuse paths evaluate nine rows per turn. The previously selected
+All three reuse paths evaluate nine rows per turn. The previously selected
 token is already in the conversation but has yet to enter KV. The caller
-sends only the eight new IDs on the delta path. Supplying the full prompt
+sends only the eight new IDs on either delta path. Supplying the full prompt
 with reuse saves the same amount of decoder work.
 
 At [the original delta implementation](https://github.com/justinchuby/nxrt/commit/13ae8b82c6f5e1c7c86d57e19aec454a73450144),
 instrumenting the same two copy sites counted 26,578,400 bytes on the delta
 path. Prompt assembly copied 13,289,000 bytes and publication copied
-13,289,400. The [buffered append](../../../crates/nxrt-engine/src/generation_payload/history.rs)
+13,289,400. The [shared append implementation](../../../crates/nxrt-engine/src/generation_payload/history.rs)
 now copies the initial 32,769 IDs once when growing the buffer. Across 100
 returns it writes 800 input IDs and 100 samples. The resulting 33,669 writes
 at four bytes each fit one 33,792-slot allocation. This case keeps no
 external snapshots. Pins, longer responses and tight grants can require
 another copy.
+
+[Before streaming used the same staging path](https://github.com/justinchuby/nxrt/commit/11712282dd00f7356601bc39578c5c5f6c82a59f),
+the streamed arm also wrote 26,578,400 bytes. It now compares 33,669 IDs
+across the 100 commits, including a full check when the first append grows
+the allocation. The independent request delta stays live until validation.
+A separate test rejects the first batch before commit, retries on the same
+allocation and checks that a three-token response leaves a pinned sibling
+and its checkpoint unchanged.
 
 The decoder uses the tiny Native fixture with a 33,792-token ceiling and
 content-dependent ONNX Concat updates. Its logits are constant, so output
@@ -45,7 +54,9 @@ engine identity, aborted publication and a peer's intervening commit.
 The figures exclude allocator initialization, request descriptors, rendering,
 tokenization, processor scratch and validation exports. The fixture writes
 dense present tensors separately. This trace measures neither total Host
-traffic nor interactive latency or model quality.
+traffic nor interactive latency or model quality. The workflow still builds
+an owned request and the declared prompt tensor. Neither is counted as
+logical history staging.
 
 ## Streaming one response after a 32K prompt
 
@@ -62,7 +73,7 @@ write beyond its visible end only on an exclusive, compatible allocation.
 Capacity growth is bounded by the response and context limits. A pin or
 insufficient space can force a copy.
 
-The first commit and detached copies compare the entire candidate with
+The initial Full commit and detached copies compare the entire candidate with
 the cursor. An extension of the same live span checks only the new IDs.
 The engine holds exclusive access across uninterrupted batches. A parked
 priority cursor must match the published session version before resuming,

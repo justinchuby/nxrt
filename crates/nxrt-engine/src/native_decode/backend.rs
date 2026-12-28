@@ -478,7 +478,6 @@ impl Drop for NativeDecodeSession {
 /// shared DecodeLoopState and ProcessorChain; reborrowing this adapter does not
 /// reconstruct any of those response-scoped owners.
 pub(crate) struct NativeLoopState {
-    pub(crate) prompt_tokens: Vec<TokenId>,
     pub(crate) pending_tokens: Vec<TokenId>,
     /// Device-token-loop chain depth (`0` = disabled). When `>= 2`, a greedy
     /// step runs a device-resident chained replay that returns several tokens at
@@ -489,6 +488,7 @@ pub(crate) struct NativeLoopState {
 }
 
 pub(crate) struct NativeLoopAdapter<'a> {
+    pub(crate) prompt_tokens: &'a [TokenId],
     pub(crate) session: &'a mut NativeDecodeSession,
     pub(crate) state: &'a mut NativeLoopState,
     pub(crate) resident: Option<&'a mut super::resident::ResidentCandidate>,
@@ -634,7 +634,7 @@ impl DecodeLoopBackend for NativeLoopAdapter<'_> {
     }
 
     fn processor_prompt_tokens(&self) -> &[TokenId] {
-        &self.state.prompt_tokens
+        self.prompt_tokens
     }
 
     fn next_logits(&mut self) -> anyhow::Result<LogitsRow> {

@@ -1,6 +1,7 @@
 //! A turn may write beyond a committed view, never through it.
 //! The only publication is the owner's ordinary history replacement.
 use super::*;
+use std::borrow::Cow;
 
 #[cfg(test)]
 std::thread_local! {
@@ -30,7 +31,7 @@ impl std::ops::Deref for PromptView {
 
 pub(crate) struct HistoryPrompt<'a> {
     base: TokenIds,
-    supplied: &'a [TokenId],
+    supplied: Cow<'a, [TokenId]>,
     view: PromptView,
     limit: Option<usize>,
 }
@@ -38,7 +39,7 @@ pub(crate) struct HistoryPrompt<'a> {
 impl<'a> HistoryPrompt<'a> {
     /// Prefer a geometrically grown allocation. Slack is optional and charged
     /// to the same authority. A tight grant can admit just the requested rows.
-    fn copy(
+    pub(crate) fn copy(
         scope: &ProcessorAllocationScope,
         parts: &[&[TokenId]],
         limit: Option<usize>,
@@ -101,40 +102,32 @@ impl<'a> HistoryPrompt<'a> {
         Some(view)
     }
 
-    /// A stream replaces the prompt on its first commit. Later commits
-    /// extend that same prompt with only this quantum's new selections.
-    /// Keep the old view valid until the physical commit succeeds.
-    pub(crate) fn stream_candidate(
+    /// The published history is immutable through the previous quantum.
+    /// Only the newly selected suffix may extend its visible end.
+    pub(crate) fn continue_stream(
         owner: &mut TokenIds,
         scope: &ProcessorAllocationScope,
-        prompt: &[TokenId],
-        generated: &[TokenId],
-        previous: usize,
+        selected: &[TokenId],
         limit: usize,
     ) -> anyhow::Result<TokenIds> {
-        if previous > 0 {
-            anyhow::ensure!(
-                owner.len().checked_sub(prompt.len()) == Some(previous),
-                "Native streaming history no longer matches its published length, resume from the current session"
-            );
-            if let Some(view) = Self::extend(owner, scope, owner.len(), &generated[previous..]) {
-                return Ok(view);
-            }
+        if let Some(view) = Self::extend(owner, scope, owner.len(), selected) {
+            return Ok(view);
         }
-        Self::copy(scope, &[prompt, generated], Some(limit))
+        Self::copy(scope, &[owner, selected], Some(limit))
     }
 
     pub(crate) fn stage(
         owner: &mut TokenIds,
         scope: &ProcessorAllocationScope,
-        supplied: &'a [TokenId],
+        supplied: impl Into<Cow<'a, [TokenId]>>,
         limit: Option<usize>,
     ) -> anyhow::Result<Self> {
-        let view = match Self::extend(owner, scope, owner.len(), supplied) {
+        let supplied = supplied.into();
+        let view = match Self::extend(owner, scope, owner.len(), &supplied) {
             Some(view) => PromptView::Tail(view),
             None => PromptView::Private(PendingTokenIds::new(Self::copy(
                 scope,
-                &[owner, supplied],
+                &[owner, &supplied],
                 limit,
             )?)),
         };
@@ -159,6 +152,16 @@ impl<'a> HistoryPrompt<'a> {
         scope: &ProcessorAllocationScope,
         generated: &[TokenId],
     ) -> anyhow::Result<TokenIds> {
+        Ok(self.finish_with_input(owner, scope, generated)?.0)
+    }
+
+    // Streaming also verifies the candidate against the independent delta.
+    pub(crate) fn finish_with_input(
+        self,
+        owner: &mut TokenIds,
+        scope: &ProcessorAllocationScope,
+        generated: &[TokenId],
+    ) -> anyhow::Result<(TokenIds, Cow<'a, [TokenId]>)> {
         let Self {
             base,
             supplied,
@@ -177,13 +180,13 @@ impl<'a> HistoryPrompt<'a> {
             PromptView::Tail(alias) => {
                 drop(alias);
                 if let Some(complete) = Self::extend(owner, scope, len, generated) {
-                    return Ok(complete);
+                    return Ok((complete, supplied));
                 }
             }
             PromptView::Private(pending) => {
                 let mut candidate = pending.publish();
                 if let Some(complete) = Self::extend(&mut candidate, scope, len, generated) {
-                    return Ok(complete);
+                    return Ok((complete, supplied));
                 }
                 // Retire temporary storage before asking for a larger result.
                 // Only the committed owner and its replacement need to fit.
@@ -191,7 +194,10 @@ impl<'a> HistoryPrompt<'a> {
                 drop(candidate);
             }
         }
-        Self::copy(scope, &[owner, supplied, generated], limit)
+        Ok((
+            Self::copy(scope, &[owner, &supplied, generated], limit)?,
+            supplied,
+        ))
     }
 }
 
@@ -229,7 +235,7 @@ mod tests {
         let scope = ProcessorAllocationScope::standalone(64);
         let mut owner = seeded(&scope)?;
         let stage = |owner: &mut TokenIds, output: &[TokenId]| {
-            HistoryPrompt::stream_candidate(owner, &scope, &[1, 2], output, 2, 8)
+            HistoryPrompt::continue_stream(owner, &scope, &output[2..], 8)
         };
         let pin = owner.clone();
         let private = stage(&mut owner, &[3, 4, 5, 6])?;

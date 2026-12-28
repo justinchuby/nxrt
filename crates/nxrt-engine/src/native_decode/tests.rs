@@ -2468,7 +2468,6 @@ fn cuda_routed_embeddings_use_physical_rows_and_positions() -> anyhow::Result<()
     assert_eq!(decoder.current_len, 3);
     decoder.reset()?;
     let mut state = NativeLoopState {
-        prompt_tokens: vec![7],
         pending_tokens: vec![7],
         device_loop_k: 0,
         lookahead: Default::default(),
@@ -2488,6 +2487,7 @@ fn cuda_routed_embeddings_use_physical_rows_and_positions() -> anyhow::Result<()
         ),
     ]);
     let mut loop_adapter = NativeLoopAdapter {
+        prompt_tokens: &[7],
         session: &mut decoder,
         state: &mut state,
         resident: None,
@@ -2495,8 +2495,8 @@ fn cuda_routed_embeddings_use_physical_rows_and_positions() -> anyhow::Result<()
     assert!(loop_adapter.needs_workflow_inputs(&bindings, &values));
     let result = loop_adapter.next_logits_with_workflow_inputs("decoder", &bindings, &values)?;
     assert_eq!(result.as_slice(), &[33.0]);
+    assert_eq!(loop_adapter.processor_prompt_tokens(), [7]);
     assert_eq!(decoder.current_len, 3);
-    assert_eq!(state.prompt_tokens, [7]);
     Ok(())
 }
 

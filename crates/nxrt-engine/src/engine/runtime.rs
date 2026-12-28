@@ -2943,7 +2943,7 @@ impl Engine {
 }
 
 mod sessions;
-use sessions::normalize_session_prompt;
+use sessions::stage_stream_prompt;
 
 // ─── Native session shims and implementation ────────────────────────────────
 

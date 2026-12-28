@@ -297,34 +297,53 @@ impl Engine {
         self.apply_eos_defaults(&mut options)?;
         options.max_context = self.max_context_for_request(&options);
         let supplied = self.tokenize_owned_prompt(request.prompt)?;
-        let prompt = match session_id {
+        let prompt_len = match session_id {
             Some(id) => {
                 let history = &self
                     .native_sessions
                     .get(&id)
                     .with_context(|| format!("session {id} not found"))?
                     .tokens;
-                let prompt =
-                    normalize_session_prompt(history, supplied, options.session_prompt_mode)?;
                 anyhow::ensure!(
-                    !resident_stream || prompt.starts_with(history),
+                    !resident_stream
+                        || options.session_prompt_mode == SessionPromptMode::Append
+                        || history.is_prefix_of(&supplied),
                     "named CUDA plugin streaming cannot replace committed tokens; append to the published conversation or close this session"
                 );
-                prompt
+                sessions::session_prompt_len(
+                    history.len(),
+                    supplied.len(),
+                    options.session_prompt_mode,
+                )?
             }
-            None => supplied,
+            None => supplied.len(),
         };
         anyhow::ensure!(
-            !prompt.is_empty(),
+            prompt_len != 0,
             "Native streaming requires a nonempty prompt; send text or at least one token ID"
         );
-        self.apply_generation_context_limit(prompt.len(), &mut options)?;
+        self.apply_generation_context_limit(prompt_len, &mut options)?;
         let chain = self.build_governed_processor_chain(
             &mut options,
             false,
             crate::text_execution::TextExecutionDemand::IfProjected,
             &tool_call_policy,
         )?;
+        let prompt = match session_id {
+            Some(id) => {
+                let owner = self.native_sessions.get_mut(&id).context(
+                    "Native streaming lost its session before prompt preparation, reopen the session",
+                )?;
+                stage_stream_prompt(
+                    &mut owner.tokens,
+                    supplied,
+                    options.session_prompt_mode,
+                    chain.allocation_scope(),
+                    options.max_context,
+                )?
+            }
+            None => crate::native_decode::StreamPrompt::Full(supplied),
+        };
         let observer =
             self.tool_call_observer(&tool_call_policy, &options, chain.text_execution())?;
         let executable_plan = native_speculation_plan(&options, &chain).filter(|_| {
