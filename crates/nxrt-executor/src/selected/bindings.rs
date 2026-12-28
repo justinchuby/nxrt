@@ -2062,30 +2062,7 @@ impl Executor {
         self.release_workspaces()?;
         match result? {
             ScopedRunResult::Executed => {
-                let installation = (|| {
-                    let token = self.cap().device_graph_token().ok_or_else(|| {
-                        RuntimeError::Internal(
-                            "device graph capture completed without an installation token".into(),
-                        )
-                    })?;
-                    let requirement = self.provider_artifacts.captured_requirement()?;
-                    let executable = self.ep.retain_owned_device_graph_executable(token)?;
-                    if let Some(executable) = &executable {
-                        let expected = self
-                            .cap()
-                            .capture_schedule
-                            .as_ref()
-                            .map(CaptureSchedule::captured_segments);
-                        let actual = executable.segment_count();
-                        if !executable.is_live() || expected != Some(actual) {
-                            return Err(RuntimeError::Internal(format!(
-                                "retained graph has {actual} live segments for capture schedule {expected:?}; retire the installation before replay",
-                            )));
-                        }
-                    }
-                    Ok((requirement, executable))
-                })();
-                let (requirement, executable) = match installation {
+                let installed = match InstalledGraph::install(self, bindings) {
                     Ok(installed) => installed,
                     Err(error) => {
                         return match self.reset_device_graph() {
@@ -2096,9 +2073,7 @@ impl Executor {
                         };
                     }
                 };
-                self.cap_mut().device_graph_executable = executable;
-                self.cap_mut().provider_artifact_requirement = Some(requirement);
-                self.cap_mut().device_graph_signature = Some(Self::binding_signature(bindings));
+                self.cap_mut().installed = Some(installed);
                 Ok(DeviceGraphCaptureResult::Captured(outputs.into_vec()))
             }
             ScopedRunResult::NotCapturable(reason) => {
@@ -2124,7 +2099,8 @@ impl Executor {
         self.provider_artifacts
             .finalize_if_needed(&self.graph, &self.finalized_expert_banks)?;
         let route_residency = self.provider_artifacts.route_residency()?;
-        if !self.bindings_match_graph_signature(bindings) {
+        let installed = self.cap().installed_graph()?;
+        if !self.bindings_match_graph_signature(&installed.signature, bindings) {
             self.reset_device_graph()?;
             return Err(RuntimeError::Internal(
                 "device graph replay bindings changed logical/physical shape, logical-exposure \
@@ -2132,52 +2108,20 @@ impl Executor {
                     .into(),
             ));
         }
-        let token = self.cap().device_graph_token().ok_or_else(|| {
-            RuntimeError::Internal("device graph replay has no installation token".into())
-        })?;
-        // Eviction can remove the provider installation independently
-        // of our signature. Neither that loss nor a missing schedule can
-        // produce outputs. Retire before authorizing a fresh submission.
-        let live = match &self.cap().device_graph_executable {
-            Some(executable) => executable.is_live(),
-            None => self.ep.has_owned_device_graph(token)?,
-        };
+        // Provider eviction and a lost schedule both retire before submission.
+        let live = installed.is_live(self.ep.as_ref())?;
         let Some(schedule) = self.cap().capture_schedule.as_ref().filter(|_| live) else {
             self.reset_device_graph()?;
             return Ok(DeviceGraphReplayResult::NotExecuted);
         };
-        let single_graph = schedule.is_single_graph();
-        let exact_requirement = self.cap().provider_artifact_requirement.as_ref().ok_or_else(
-            || RuntimeError::Internal(
-                "device graph has no captured provider-artifact requirement; retire and recapture the graph".into(),
-            ),
-        )?;
-        if single_graph {
+        let exact_requirement = &installed.requirement;
+        if schedule.is_single_graph() {
             let artifact_use = self
                 .provider_artifacts
                 .acquire_use(Some(exact_requirement))?;
             let mut validation_submission =
                 self.begin_device_validation_submission_for_bindings(bindings, &mut [])?;
-            let replay = match &self.cap().device_graph_executable {
-                Some(executable) => executable.replay_segment(0),
-                None => self.ep.replay_owned_device_graph(token),
-            };
-            if let Err(replay_error) = replay {
-                let sync = self.ep.sync();
-                drop(artifact_use);
-                let validation = match sync {
-                    Ok(()) => self.finish_device_validation_boundary_after_sync(route_residency),
-                    Err(error) => Err(error.into()),
-                };
-                validation_submission.disarm();
-                return match validation {
-                    Ok(()) => Err(replay_error.into()),
-                    Err(validation_error) => Err(RuntimeError::Internal(format!(
-                        "device graph replay failed: {replay_error}; deferred validation cleanup \
-                         also failed: {validation_error}"
-                    ))),
-                };
-            }
+            let replay = self.launch_installed_segment(0);
             let sync = self.ep.sync();
             drop(artifact_use);
             let validation = match sync {
@@ -2185,8 +2129,13 @@ impl Executor {
                 Err(error) => Err(error.into()),
             };
             validation_submission.disarm();
-            validation?;
-            return Ok(DeviceGraphReplayResult::Replayed);
+            return match (replay, validation) {
+                (Ok(()), Ok(())) => Ok(DeviceGraphReplayResult::Replayed),
+                (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
+                (Err(replay), Err(validation)) => Err(RuntimeError::Internal(format!(
+                    "device graph replay failed: {replay}; deferred validation cleanup also failed: {validation}"
+                ))),
+            };
         }
         let artifact_requirement = exact_requirement.clone();
         let validation_submission =
@@ -2246,9 +2195,7 @@ impl Executor {
             reset = graph.retire()?;
             let cap = self.cap_mut();
             cap.device_graph = None;
-            cap.device_graph_executable = None;
-            cap.provider_artifact_requirement = None;
-            cap.device_graph_signature = None;
+            cap.installed = None;
             cap.capture_schedule = None;
             cap.capture_cf_shapes.clear();
             cap.capture_warm_seeded.clear();
@@ -2458,31 +2405,28 @@ impl Executor {
         })
     }
 
-    fn bindings_match_graph_signature(&self, bindings: &[DeviceIoBinding]) -> bool {
-        self.cap()
-            .device_graph_signature
-            .as_deref()
-            .is_some_and(|signature| {
-                signature.len() == bindings.len()
-                    && signature.iter().zip(bindings).all(|(expected, binding)| {
-                        expected.input_name == binding.input_name()
-                            && expected.binds_input == binding.binds_input()
-                            && expected.output_name.as_deref() == binding.output_name()
-                            && expected.dtype == binding.dtype
-                            && expected.physical_shape == binding.physical_shape()
-                            && (expected.fixed_physical_strides
-                                || self.segmented_binding_keeps_dynamic_input_eager(binding)
-                                || (expected.kernel_input_shape == binding.kernel_input_shape()
-                                    && expected.accepts_output_subshape
-                                        == (binding.output_name().is_some()
-                                            && binding.logical_shape()
-                                                != binding.physical_shape())))
-                            && expected.exposes_logical_input_shape
-                                == binding.exposes_logical_input_shape()
-                            && expected.mask_decode_freeze_safe == binding.mask_decode_freeze_safe()
-                            && expected.fixed_physical_strides == binding.fixed_physical_strides()
-                            && expected.device_ptr == binding.device_ptr() as usize
-                    })
+    fn bindings_match_graph_signature(
+        &self,
+        signature: &[DeviceBindingSignature],
+        bindings: &[DeviceIoBinding],
+    ) -> bool {
+        signature.len() == bindings.len()
+            && signature.iter().zip(bindings).all(|(expected, binding)| {
+                expected.input_name == binding.input_name()
+                    && expected.binds_input == binding.binds_input()
+                    && expected.output_name.as_deref() == binding.output_name()
+                    && expected.dtype == binding.dtype
+                    && expected.physical_shape == binding.physical_shape()
+                    && (expected.fixed_physical_strides
+                        || self.segmented_binding_keeps_dynamic_input_eager(binding)
+                        || (expected.kernel_input_shape == binding.kernel_input_shape()
+                            && expected.accepts_output_subshape
+                                == (binding.output_name().is_some()
+                                    && binding.logical_shape() != binding.physical_shape())))
+                    && expected.exposes_logical_input_shape == binding.exposes_logical_input_shape()
+                    && expected.mask_decode_freeze_safe == binding.mask_decode_freeze_safe()
+                    && expected.fixed_physical_strides == binding.fixed_physical_strides()
+                    && expected.device_ptr == binding.device_ptr() as usize
             })
     }
 

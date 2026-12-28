@@ -2269,8 +2269,7 @@ fn shared_provider_graphs_are_owner_scoped_repeatable_and_logical_shape_safe() {
     let first_token = first.cap().device_graph_token().unwrap();
     let first_executable = first
         .cap()
-        .device_graph_executable
-        .clone()
+        .installed_graph().unwrap().sealed()
         .expect("Native CUDA capture must publish a direct replay executable");
     assert!(matches!(
         second
@@ -2281,8 +2280,7 @@ fn shared_provider_graphs_are_owner_scoped_repeatable_and_logical_shape_safe() {
     let second_token = second.cap().device_graph_token().unwrap();
     let second_executable = second
         .cap()
-        .device_graph_executable
-        .clone()
+        .installed_graph().unwrap().sealed()
         .expect("independent capture must publish a direct replay executable");
     assert_ne!(first_token.owner(), second_token.owner());
 
@@ -2370,8 +2368,7 @@ fn cuda_dropping_one_shared_port_retires_only_the_graphs_that_recorded_it() {
         bindings[2].read_bytes_range(0, 4).unwrap();
         executor
             .cap()
-            .device_graph_executable
-            .clone()
+            .installed_graph().unwrap().sealed()
             .expect("sealed CUDA graph")
     };
     let first = capture(&mut primary, &mut shared);

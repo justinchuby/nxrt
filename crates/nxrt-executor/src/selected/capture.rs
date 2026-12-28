@@ -517,6 +517,74 @@ impl CaptureSchedule {
     }
 }
 
+/// The registration also exists during recording and failed cleanup. Only
+/// this value authorizes replay with the exact captured artifacts and ports.
+pub(super) struct InstalledGraph {
+    pub(super) requirement: CapturedProviderArtifactRequirement,
+    pub(super) signature: Vec<DeviceBindingSignature>,
+    target: ReplayTarget,
+}
+
+enum ReplayTarget {
+    Sealed(Arc<dyn nxrt_ep_api::DeviceGraphExecutable>),
+    Whole(DeviceGraphToken),
+    Segmented(DeviceGraphToken),
+}
+
+impl InstalledGraph {
+    pub(super) fn install(exec: &Executor, bindings: &[DeviceIoBinding]) -> Result<Self> {
+        let capture = exec.cap();
+        let token = capture.device_graph_token().ok_or_else(|| RuntimeError::Internal(
+            "device graph capture completed without an installation token; retire and recapture the graph".into(),
+        ))?;
+        let schedule = capture.capture_schedule.as_ref().ok_or_else(|| {
+            RuntimeError::Internal(
+                "device graph capture completed without a schedule; retire and recapture the graph"
+                    .into(),
+            )
+        })?;
+        // One captured segment plus an eager seam still requires indexed
+        // replay. Only a seam-free schedule can use the whole-token callback.
+        let requirement = exec.provider_artifacts.captured_requirement()?;
+        let target = match exec.ep.retain_owned_device_graph_executable(token)? {
+            Some(executable) => {
+                let expected = schedule.captured_segments();
+                let actual = executable.segment_count();
+                if !executable.is_live() || actual != expected {
+                    return Err(RuntimeError::Internal(format!(
+                        "retained graph has {actual} live segments for capture schedule {expected}; retire the installation before replay",
+                    )));
+                }
+                ReplayTarget::Sealed(executable)
+            }
+            None if schedule.is_single_graph() => ReplayTarget::Whole(token),
+            None => ReplayTarget::Segmented(token),
+        };
+        Ok(Self {
+            requirement,
+            signature: Executor::binding_signature(bindings),
+            target,
+        })
+    }
+
+    pub(super) fn is_live(&self, ep: &dyn ExecutionProvider) -> nxrt_ep_api::Result<bool> {
+        match &self.target {
+            ReplayTarget::Sealed(executable) => Ok(executable.is_live()),
+            ReplayTarget::Whole(token) | ReplayTarget::Segmented(token) => {
+                ep.has_owned_device_graph(*token)
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn sealed(&self) -> Option<Arc<dyn nxrt_ep_api::DeviceGraphExecutable>> {
+        match &self.target {
+            ReplayTarget::Sealed(executable) => Some(Arc::clone(executable)),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct DeviceBindingSignature {
     pub(super) input_name: String,
@@ -535,6 +603,26 @@ pub(super) struct DeviceBindingSignature {
 }
 
 impl Executor {
+    /// The schedule decides when to launch. The installation determines
+    /// which provider operation can launch the captured work.
+    pub(super) fn launch_installed_segment(&self, index: usize) -> Result<()> {
+        match &self.cap().installed_graph()?.target {
+            ReplayTarget::Sealed(executable) => executable.replay_segment(index)?,
+            ReplayTarget::Whole(token) if index == 0 => {
+                self.ep.replay_owned_device_graph(*token)?
+            }
+            ReplayTarget::Whole(_) => {
+                return Err(RuntimeError::Internal(format!(
+                    "whole device graph has no segment {index}; retire and recapture the graph"
+                )));
+            }
+            ReplayTarget::Segmented(token) => {
+                self.ep.replay_owned_device_graph_segment(*token, index)?
+            }
+        }
+        Ok(())
+    }
+
     /// Pin the fixed-capacity KV sequence-axis symbols CONSTANT so the capture
     /// classifier ADMITS the attention nodes (`GroupQueryAttention`, capacity
     /// `Attention`, `IndexShare`) into device-graph capture instead of vetoing

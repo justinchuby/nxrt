@@ -1500,8 +1500,10 @@ impl Executor {
                     Err(error) => {
                         // Retire the installed graph on replay failure so the
                         // missing schedule can never leave a stale token active.
-                        let _ = self.reset_device_graph();
-                        return Err(error);
+                        return Err(match self.reset_device_graph() {
+                            Ok(_) => error,
+                            Err(reset) => RuntimeError::device_graph_cleanup_failed(error, reset),
+                        });
                     }
                 }
             }
