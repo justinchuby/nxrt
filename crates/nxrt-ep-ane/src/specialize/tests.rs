@@ -4108,6 +4108,52 @@ fn sequence_pad(shape: &[usize], pads: &[i64], target: &[usize]) -> Graph {
     g
 }
 
+fn with_pad_axes(mut g: Graph, axes: &[i64], default_fill: bool) -> Graph {
+    let id = g
+        .nodes()
+        .values()
+        .find(|n| n.op_type == "Pad")
+        .unwrap()
+        .id();
+    let mut ports = g.node(id).inputs().to_vec();
+    if default_fill {
+        ports[2] = None;
+    }
+    let axes = weight(&mut g, DataType::Int64, &[axes.len()], axes);
+    ports.push(Some(axes));
+    g.replace_node(id, g.node(id).clone().with_inputs(ports));
+    g
+}
+
+#[test]
+fn pad_selected_axes_validate_metadata_and_mask_layout() {
+    let g = sequence_pad(&[2, 3, 4], &[1, 3], &[2, 7, 4]);
+    plan(&with_pad_axes(g.clone(), &[-2], true)).unwrap();
+    let mut narrow = g.clone();
+    let axis = weight(&mut narrow, DataType::Int32, &[1], &[-2_i32]);
+    let node = narrow.node(NodeId(0)).clone();
+    let mut inputs = node.inputs().to_vec();
+    inputs.push(Some(axis));
+    narrow.replace_node(NodeId(0), node.with_inputs(inputs));
+    plan(&narrow).unwrap();
+    for axes in [vec![0], vec![3], vec![1, -2], vec![-1]] {
+        assert!(plan(&with_pad_axes(g.clone(), &axes, false)).is_err());
+    }
+    let mut mask = cast_visibility();
+    let pads = weight(&mut mask, DataType::Int64, &[2], &[1_i64, 2]);
+    let n = mask.node(NodeId(0)).clone();
+    let mut args = n.inputs().to_vec();
+    args[1] = Some(pads);
+    mask.replace_node(NodeId(0), n.with_inputs(args));
+    let mask = with_pad_axes(mask, &[-1], false);
+    let plan = plan(&mask).unwrap();
+    assert!(
+        plan.inputs
+            .values()
+            .any(|input| matches!(input, (0, Some(Transform::Mask(_)))))
+    );
+}
+
 #[test]
 fn constant_pad_checks_logical_axes_and_rank() {
     for g in [
@@ -4138,6 +4184,19 @@ fn native_sequence_pad_preserves_batch_and_nonzero_fill() {
     }
     let g = sequence_pad(&[2, 3, 4], &[0, 1, 2, 0, 0, 1], &[2, 4, 7]);
     assert_eq!(run_native(g, &[&data])[0], expected);
+    let g = sequence_pad(&[2, 3, 4], &[2, 1, 1, 0], &[2, 4, 7]);
+    assert_eq!(
+        run_native(with_pad_axes(g, &[-1, 1], false), &[&data])[0],
+        expected
+    );
+    let g = sequence_pad(&[2, 3, 4], &[1, 0], &[2, 4, 4]);
+    let mut padded = vec![0.; 32];
+    padded[4..16].copy_from_slice(&data[..12]);
+    padded[20..].copy_from_slice(&data[12..]);
+    assert_eq!(
+        run_native(with_pad_axes(g, &[1], true), &[&data])[0],
+        padded
+    );
 }
 
 fn scaled_rms(shape: &[usize], scale: f32) -> Graph {

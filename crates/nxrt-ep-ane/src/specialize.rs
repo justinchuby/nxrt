@@ -901,7 +901,7 @@ fn build_source(g: &Source) -> Result<lower::Plan> {
             })
             || (!matches!(
                 n.op_type.as_str(),
-                "Resize" | "Slice" | "Clip" | "CausalConvWithState" | "LinearAttention"
+                "Resize" | "Slice" | "Clip" | "Pad" | "CausalConvWithState" | "LinearAttention"
             ) && n.inputs().iter().any(Option::is_none))
         {
             return Err(format!(
