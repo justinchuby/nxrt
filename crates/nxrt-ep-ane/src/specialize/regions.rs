@@ -4,6 +4,11 @@ use super::*;
 // A region replaces only the requested result. Shared intermediate values
 // stay live when another consumer (or a graph output) needs them.
 pub(super) enum Region {
+    BiasedProjection {
+        source: ValueId,
+        product: ValueId,
+        bias: ValueId,
+    },
     OverlapAdd(ValueId),
     WidthUpsample(ValueId),
     TiledConvTranspose {
@@ -67,7 +72,8 @@ impl Region {
             Self::QueryTiles { inputs, .. } => return inputs,
             Self::Stack(values) => return values,
             Self::Framed { signal, .. } | Self::Spectrum { signal, .. } => signal,
-            Self::OverlapAdd(source)
+            Self::BiasedProjection { source, .. }
+            | Self::OverlapAdd(source)
             | Self::WidthUpsample(source)
             | Self::TiledConvTranspose { source, .. }
             | Self::SpatialMax { source, .. }
@@ -85,6 +91,34 @@ impl Region {
     pub(super) fn detect(g: &Source, n: &Node) -> Result<Option<Self>> {
         let id = input(n, 0)?;
         let prev = |v, op| producer(g, v, op);
+        // Keep a private channel bias on the MIL linear op. Leaving it
+        // as a separate broadcast can corrupt projected values on ANE.
+        if n.op_type == "Add"
+            && n.attributes.is_empty()
+            && let [Some(a), Some(b)] = *n.inputs()
+            && let [Some(out)] = *n.outputs()
+        {
+            for (product, bias) in [(a, b), (b, a)] {
+                if let Ok(gemm) = prev(product, "Gemm")
+                    && gemm.inputs().len() == 2
+                    && !g.value(product).is_graph_output()
+                    && g.uses(product).len() == 1
+                    && g.is_constant_initializer(bias)
+                    && [product, bias, out]
+                        .iter()
+                        .all(|&v| g.value(v).dtype() == DataType::Float32)
+                    && let [width] = dims(g, bias)?[..]
+                    && dims(g, product)?.last() == Some(&width)
+                    && dims(g, product)? == dims(g, out)?
+                {
+                    return Ok(Some(Self::BiasedProjection {
+                        source: input(gemm, 0)?,
+                        product,
+                        bias,
+                    }));
+                }
+            }
+        }
         match n.op_type.as_str() {
             "Slice"
                 if let Ok(conv) = prev(id, "ConvTranspose")
@@ -621,6 +655,11 @@ impl Compiler<'_> {
         let g = self.g;
         let shape = dims(g, out)?;
         match r {
+            Region::BiasedProjection { product, bias, .. } => {
+                let mut gemm = producer(g, product, "Gemm")?.clone();
+                gemm.push_input(Some(bias));
+                projection::gemm(g, b, &gemm, &x)
+            }
             Region::OverlapAdd(_) => vision::overlap_add(g, b, producer(g, out, "Slice")?, &x),
             Region::WidthUpsample(_) => {
                 vision::width_upsample(g, b, producer(g, out, "ConvTranspose")?, &x)
