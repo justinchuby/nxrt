@@ -487,10 +487,22 @@ source expansion limit without constructing an implicit CPU for placement.
 That CPU cannot form a split on its own.
 With mixed placement enabled, a caller-configured CPU can complete an
 eligible graph's closed Host cover after a compile-only primary declines
-whole preparation. On flat source without live calls, a compile-only CPU
-fallback can also finish a cover from a standalone-capable non-CPU Host compiler:
-it cannot join a standalone split. Neither path overrides a provider-selected
-fallback or authorizes the CPU to take the whole graph.
+whole preparation. On flat source without live calls a non-CPU Host
+compiler can also use a caller-configured CPU. If only the CPU requires
+closed offers, whole preparation still runs first. When both support
+standalone execution, the pair uses the same region search and cost
+checks as a provider-selected pair before standalone discovery.
+Neither path overrides a provider-selected fallback or authorizes
+the CPU to take the whole graph.
+
+When the completion compiler cannot cover the remainder, automatic
+placement exhausts alternative closed covers first. If the original CPU
+permits standalone work, it can then offer regions just for the remainder.
+The primary keeps its selected offers. A partial CPU compiler tail is
+discarded together so a fork and its original never share a provider
+slot. For example, a compiled projection can feed an ordinary CPU random
+operator without querying the projection again. A selected Compile
+failure remains terminal.
 Outputs, inputs that a region reads or uses to constrain shapes, and cuts
 must prove fixed geometry. Symbolic values may stay private to a compiled
 region.

@@ -1211,9 +1211,14 @@ fn discover_host_cover_with_fallback(
         mode,
         compile_fallback.map(|_| HostCandidatePreparation::Terminal(&prepare)),
     );
-    // Keep the fork on a discovery decline so the automatic caller can
-    // distinguish it from a decline by the original fallback.
-    if let Some(slot) = prepared.into_inner() {
+    // Only an accepted compiled offer belongs to the fork. A standalone
+    // completion must keep its original issuer for binding and execution.
+    if let Some(slot) = prepared.into_inner()
+        && let Ok(Some(cover)) = &regions
+        && cover.iter().any(|part| {
+            part.ep == slot.ep && matches!(part.execution, PartitionExecution::CompiledHost(_))
+        })
+    {
         *providers.last_mut().expect("validated provider list") = slot;
     }
     regions
@@ -5503,6 +5508,29 @@ pub(super) fn check_whole_completion(
     Ok(())
 }
 
+fn standalone_region_offers(
+    view: &OrtGraphView<'_, '_>,
+    slot: &ProviderPlacement,
+    retained: &[Partition],
+    sole_provider: bool,
+    decline: impl FnMut(NodeId, Cow<'static, str>),
+) -> Result<NativeLeafRegionOffers> {
+    #[cfg(test)]
+    SOURCE_LEAF_DISCOVERY_CALLS.set(SOURCE_LEAF_DISCOVERY_CALLS.get() + 1);
+    Ok(view.offer_native_leaf_regions(
+        slot.provider.as_ref(),
+        retained.iter().map(|region| region.nodes.as_slice()),
+        |node| {
+            if sole_provider && executor_owns_node(node) {
+                NativeLeafNodePolicy::ExecutorOwned
+            } else {
+                NativeLeafNodePolicy::ProbeProvider
+            }
+        },
+        decline,
+    )?)
+}
+
 fn select_priority_regions<'a>(
     graph: &Graph,
     cache: &GraphViewCache,
@@ -5792,18 +5820,11 @@ fn select_priority_regions<'a>(
             check_whole_completion(graph, &providers[..index], slot)?;
             return Ok(PriorityRegionSelection::Whole(slot));
         }
-        #[cfg(test)]
-        SOURCE_LEAF_DISCOVERY_CALLS.set(SOURCE_LEAF_DISCOVERY_CALLS.get() + 1);
-        let offers = offer_view.offer_native_leaf_regions(
-            slot.provider.as_ref(),
-            regions.iter().map(|region| region.nodes.as_slice()),
-            |node| {
-                if providers.len() == 1 && executor_owns_node(node) {
-                    NativeLeafNodePolicy::ExecutorOwned
-                } else {
-                    NativeLeafNodePolicy::ProbeProvider
-                }
-            },
+        let offers = standalone_region_offers(
+            &offer_view,
+            slot,
+            &regions,
+            providers.len() == 1,
             |node, reason| {
                 declines.entry(node).or_default().push(LeafDecline {
                     slot_index: index,
@@ -5827,17 +5848,44 @@ fn select_priority_regions<'a>(
     if covered.len() != graph.num_nodes()
         && let Some((id, node)) = graph.nodes().iter().find(|(id, _)| !covered.contains(id))
     {
-        if let (Some(mut batches), Some(discovery)) = (recovery_batches, host_discovery.as_ref())
-            && let Some(recovered) = recover_priority_host_cover(
+        if let (Some(mut batches), Some(discovery)) = (recovery_batches, host_discovery.as_ref()) {
+            if let Some(recovered) = recover_priority_host_cover(
                 graph,
                 &offer_view,
                 shape_cuts.get_or_init(|| HostShapeCuts::new(graph)),
                 discovery,
                 &mut batches,
                 &regions,
-            )?
-        {
-            return Ok(PriorityRegionSelection::Cover(recovered));
+            )? {
+                return Ok(PriorityRegionSelection::Cover(recovered));
+            }
+            // A CPU compiler can decline stateful work that its original
+            // provider executes directly. Exhaust closed alternatives first.
+            // Discard the compiler's partial tail as a unit: the original and
+            // its fork cannot both own a single provider slot.
+            if let [primary, cpu] = providers
+                && matches!(prepare, Some(HostCandidatePreparation::Terminal(_)))
+                && matches!(discovery.mode, HostOfferMode::Automatic)
+                && regions.first().is_some_and(|part| part.ep == primary.ep)
+                && !cpu.provider.requires_closed_source_regions()
+                && !cpu.provider.requires_exclusive_graph_claim()
+                && !primary.provider.requires_exclusive_graph_claim()
+            {
+                regions.retain(|part| part.ep == primary.ep);
+                let mut complete = true;
+                let offers =
+                    standalone_region_offers(&offer_view, cpu, &regions, false, |_, _| {
+                        complete = false
+                    })?;
+                if complete && let NativeLeafRegionOffers::Partial(offers) = offers {
+                    regions.extend(
+                        offers
+                            .into_iter()
+                            .map(|offer| partition_from_offer(cpu, offer)),
+                    );
+                    return Ok(PriorityRegionSelection::Cover(regions));
+                }
+            }
         }
         if let [owner] = providers
             && let Some(detail) = rejected_host_boundaries.remove(&id)
