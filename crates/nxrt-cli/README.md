@@ -30,9 +30,12 @@ independent file and reads EOS IDs from `config.json`. Tokenizer
 assets are separate. A GGUF decoder can be a single file or any member of a
 complete numbered split set. Its workflow uses embedded tokenizer facts.
 A Diffusers directory with `model_index.json` exports multiple graphs and
-tokenizer assets. Specify a package, latent grid dimensions and step count.
-Batch, geometry and FLUX `--t5-tokens` are fixed at export.
-`--steps` sets the default for the request's scalar `steps` input.
+tokenizer assets. For SD and SDXL still images without a safety checker,
+`nxrt import ./pipeline --package-dir exported` reads default latent dimensions
+from UNet `sample_size`. Override either axis in latent cells at import or
+use `--height` and `--width` in pixels at generation. Fixed grids require
+both latent dimensions at import. Batch and FLUX `--t5-tokens` remain fixed.
+`--steps` sets the default for the request's scalar `steps` input (20 if omitted).
 For guided pipelines, `--guidance-scale` sets the default for the scalar
 `guidance_scale` input on each pipeline request. See the [pipeline contract](../onnx-diffusers-importer/README.md).
 Use `--exclude-weights` with Transformers, Diffusers or GGUF to keep only external

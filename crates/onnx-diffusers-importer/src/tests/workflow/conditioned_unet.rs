@@ -253,8 +253,8 @@ fn render_clip(guidance: Option<f32>) -> Result<()> {
     fs::remove_file(path.join("unet").join(file))?;
     let build = |frames| {
         let mut options = media_options(NoiseInput::Supplied, frames, 2);
-        options.latent_height = 2;
-        options.latent_width = 4;
+        options.latent_height = Some(2);
+        options.latent_width = Some(4);
         options.guidance_scale = guidance;
         import_animatediff(
             path,

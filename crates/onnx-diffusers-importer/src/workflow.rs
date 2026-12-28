@@ -42,8 +42,10 @@ pub struct TokenPipelineOptions {
     /// Upper bound across every decoded image in the request.
     pub max_output_pixels: usize,
     pub batch: usize,
-    pub latent_height: usize,
-    pub latent_width: usize,
+    /// Optional override of the dynamic UNet default, required for fixed grids.
+    pub latent_height: Option<usize>,
+    /// Same units and default policy as latent_height.
+    pub latent_width: Option<usize>,
     /// Default for the scalar steps input. The grid derives the evaluation count.
     pub steps: usize,
     /// Required for FLUX only. Includes all padding tokens.
@@ -273,12 +275,28 @@ fn assemble(
             "use None for unguided generation or a finite scale greater than one"
         );
     }
-    let (b, h, w, c) = (
-        o.batch,
-        o.latent_height,
-        o.latent_width,
-        usize::try_from(i.latent_channels)?,
-    );
+    let dynamic = !flow && motion.is_none() && !checked && matches!(o.noise, NoiseInput::Supplied);
+    let default_axis = |axis: usize| {
+        ensure!(
+            dynamic,
+            "fixed grids require --latent-height and --latent-width"
+        );
+        let size = &i.components[&Role::Denoiser].config["sample_size"];
+        let value = match size.as_array().map(Vec::as_slice) {
+            Some(pair @ [_, _]) => &pair[axis],
+            _ => size,
+        };
+        value
+            .as_u64()
+            .and_then(|v| usize::try_from(v).ok())
+            .filter(|&v| v > 0)
+            .context(
+                "missing or invalid UNet sample_size, supply --latent-height and --latent-width",
+            )
+    };
+    let h = o.latent_height.map_or_else(|| default_axis(0), Ok)?;
+    let w = o.latent_width.map_or_else(|| default_axis(1), Ok)?;
+    let (b, c) = (o.batch, usize::try_from(i.latent_channels)?);
     let levels = i.components[&Role::Autoencoder].config["block_out_channels"]
         .as_array()
         .context("missing VAE resolutions")?
@@ -422,7 +440,6 @@ fn assemble(
             && vae.graph.value(vae.graph.inputs()[0]).tensor_dtype() == Some(f),
         "this reference workflow requires FP32 graph inputs"
     );
-    let dynamic = !flow && motion.is_none() && !checked && matches!(o.noise, NoiseInput::Supplied);
     let profile = dynamic.then_some(ImageGeometry {
         batch: b,
         channels: c,
