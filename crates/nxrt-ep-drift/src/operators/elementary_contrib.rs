@@ -474,6 +474,37 @@ fn compile(api: &Api, geometry: &Geometry) -> Result<crate::drift::HostExecutabl
         return compile_finite(builder, &geometry.counts, storage, parameter);
     }
     let count = geometry.counts[0];
+    // Swish and QuickGelu round alpha, the scaled input and the sigmoid
+    // to storage precision. Keep these intermediates in registers.
+    if op == 0
+        && builder.supports_subgroup()
+        && (storage == 1 || (storage == 2 && builder.supports_tensor_ops()))
+    {
+        let ty = if storage == 1 { "half" } else { "bfloat" };
+        let words = (count + 1) / 2;
+        let shape = [1, 1, 1, words];
+        let grid = word_grid(words as usize);
+        let input = builder.word_input(shape)?;
+        let bits = parameter as u32;
+        let body = format!(
+            r#"
+  float alpha = float({ty}(as_type<float>({bits}u)));
+  int4 data = args.src.Read(0, 0, slice);
+  for (int i=0; i<4; ++i) {{
+    float2 v = float2(as_type<{ty}2>(data[i]));
+    float2 z = float2({ty}2(alpha * v));
+    float2 e = exp(-abs(z));
+    float2 gate = select(float2(1.0f), e, z < 0.0f) / (1.0f + e);
+    data[i] = as_type<int>({ty}2(v * float2({ty}2(gate))));
+  }}
+  args.output.Write(data, 0, 0, slice);
+}}
+"#
+        );
+        let code = flat_program(grid, &[&body]);
+        let output = builder.named_word_shader([(c"src", input)], shape, Some(grid), &code)?;
+        return builder.finish(&[output]);
+    }
     let x = builder.flat_float_input(count, word_format(storage))?;
     let output = if op == 1 {
         let bias = builder.flat_float_input(channels, word_format(storage))?;
