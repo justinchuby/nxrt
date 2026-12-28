@@ -642,19 +642,9 @@ impl RegionRouting {
     ) -> Result<(DeviceBindingOutputs, Vec<DeviceBindingTransferStats>)> {
         self.with_host_bindings(|routes, plan| {
             for (index, binding) in external.iter_mut().enumerate() {
-                let (input, output) = binding.host_ports().ok_or_else(|| {
-                    unsupported(format!(
-                        "'{}' requires an allocation with certified Host access for mixed execution",
-                        binding.name()
-                    ))
-                })?;
-                let (route, child) = routes.host_route(
-                    native,
-                    input,
-                    output,
-                    binding.dtype(),
-                    binding.shape(),
-                )?;
+                let (input, output) = binding.ports();
+                let (route, child) =
+                    routes.host_route(native, input, output, binding.dtype(), binding.shape())?;
                 route.claim(&mut plan.bound, &routes.program.graph)?;
                 let group = plan.group(route.region);
                 let regional = (
@@ -664,16 +654,21 @@ impl RegionRouting {
                 // SAFETY: the mapped ports are exclusive to this region, and the
                 // caller keeps each allocation borrowed until all loans retire.
                 let loan = unsafe { binding.loan(child, Some(regional)) }?;
-                loan.require_usable()?;
                 group.loans.push(loan);
                 group.order.push(index);
             }
-            let outputs = routes.dispatch_bindings(native, inputs, plan, DeviceSubmission::Ordinary(lane))?;
+            let outputs =
+                routes.dispatch_bindings(native, inputs, plan, DeviceSubmission::Ordinary(lane))?;
             let mut stats = vec![DeviceBindingTransferStats::default(); external.len()];
-            for group in &plan.groups {
-                for (&index, loan) in group.order.iter().zip(&group.loans) {
-                    stats[index] = loan.transfer_stats();
-                }
+            for group in &mut plan.groups {
+                // SAFETY: successful dispatch completed every Host region synchronously.
+                unsafe {
+                    crate::external_tensor_binding::retire_external_loans(
+                        &mut group.loans,
+                        group.order.iter().copied(),
+                        &mut stats,
+                    )
+                }?;
             }
             Ok((outputs, stats))
         })

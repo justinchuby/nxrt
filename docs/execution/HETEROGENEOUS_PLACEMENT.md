@@ -9,10 +9,20 @@
 
 ## What exists today
 
-`nxrt-session::hetero` plans a mixed-provider graph and executes its
-topologically ordered convex partitions. Each partition owns a Native
-`Executor` or an opaque Device invocation. `HeterogeneousPlan` determines
-node assignment, partition boundaries, and cross-provider transfers.
+Native sessions use one `SessionPlan`. Its `NativeRegions::drive` loop
+activates Native workspaces, advances batches and retires completed steps.
+A single Native executor can bind the caller's ports directly through
+`IdentityPorts` without allocating a routing table. `RoutedPorts` maps
+ports and tracks intermediate values for multiple regions or even one
+opaque Device invocation. Both implement `RegionSchedule`.
+
+`nxrt-session::hetero` plans topologically ordered convex partitions.
+`HeterogeneousPlan` determines node assignment, partition boundaries and
+cross-provider transfers. Each program step references a Native executor
+or carries a prepared Device invocation. The shared loop preserves the
+provider's submission strategy. Binding a direct port, projecting a port
+into a region and recording a Device sequence still require different
+ownership proofs.
 
 Ordered Device probes share the session's immutable graph. A selected whole
 or mixed Device cover keeps that same source through compilation and execution.
@@ -1426,19 +1436,28 @@ the private Device ports can enter a recording, and a failed transfer can
 quarantine its staging without keeping a caller pointer. These uploads
 still count as transfers.
 
-A caller can loan a dense external allocation to a routed Host port with
-`run_with_external_tensor_bindings`. The allocation must certify direct CPU
-access through `ExternalDeviceAllocation::is_host_accessible`. The default
-is false. Plugin tensors and pooled buffers preserve the allocator's answer
-from the shared tensor ABI. This grants no import rights on a Device stream.
-The caller keeps the allocation valid and synchronized for the loan.
+A caller can loan a dense external allocation with
+`run_with_external_tensor_bindings`. Both single and routed Host ports
+require explicit CPU access through `ExternalDeviceAllocation::is_host_accessible`.
+The default is false. All Host access declarations are checked before
+requesting the first address. Plugin tensors and pooled buffers preserve
+the allocator's answer from the shared tensor ABI. This grants no import
+rights on a Device stream. A direct private Device port retains its own
+device access contract.
 
-The input must belong to a single synchronous Host region. An output must
-be terminal across regions. The scheduler checks the port, static shape,
-dtype and Host access before borrowing the address. The executor checks
-capacity before dispatch. Each call maps the current pointers to local
-ports and reports transfers in caller order. Only the caller can publish a
-written buffer after the full run succeeds.
+In a routed plan the input must belong to a single synchronous Host region
+and the output must be terminal across regions. The scheduler checks each
+port, static shape and dtype before borrowing its address. The executor
+checks capacity before dispatch. The caller keeps the allocation valid and
+synchronized for the loan.
+
+Both plans bind the current addresses on each call and report transfers
+in caller order. After successful synchronous execution each temporary
+descriptor retires its own validation registration without waiting again.
+A retained owner keeps its independent registration. Failure or unwind
+still runs conservative cleanup and a lost completion invalidates the
+retained backing. Only the caller can publish a written buffer after the
+full run succeeds.
 
 The ignored Metal test
 `mlx_mixed_borrows_drift_external_tensors_in_both_directions` exercises
