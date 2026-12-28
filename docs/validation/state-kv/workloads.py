@@ -78,6 +78,7 @@ CASES = {
         "state::feedback::resident::tests::growth::moves::direct_host_growth_reads_only_live_spans_and_keeps_the_writer_until_publish",
         "state::feedback::resident::tests::growth::moves::direct_host_growth_funds_final_buffers_and_quarantines_the_whole_destination",
         "state::feedback::resident::tests::growth::moves::direct_host_growth_uses_a_committed_standby_after_primary_loss",
+        "state::feedback::resident::tests::growth::moves::direct_host_growth_from_an_independent_replica_checks_the_exact_version",
         "state::feedback::resident::tests::growth::moves::grow_and_move_on_first_forward_then_recover_after_device_loss",
         "state::feedback::resident::tests::growth::takeover_rejects_a_shared_symbol_conflict_before_retiring_device_access",
         "state::feedback::resident::tests::growth::moves::upload_fence_and_backup_failures_leave_host_authoritative",

@@ -3488,6 +3488,12 @@ Choose the source when planning the first Host forward.
   already been quarantined. The choice is fixed for the attempt. A failed
   transfer requires a new plan. Without a readable copy, restore or replay
   from a known checkpoint.
+- If a different session holds a verified Device copy, use
+  `cpu.plan_from_resident_replica(ticket, &replica, &host_changes)`.
+  For example, keep the pin returned by `plan_handoff(&pin)?.replicate(limits)?`
+  while the primary is healthy. Recovery reads that copy directly, without
+  installing it as the writer or creating a Host checkpoint. A different
+  branch or a stale epoch fails before any transfer.
 
 Check shared symbolic dimensions against the resulting shapes before
 allocating. Budget `copied_bytes + initialized_bytes` for new Host inputs.
