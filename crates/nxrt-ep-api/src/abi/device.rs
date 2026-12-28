@@ -2982,7 +2982,9 @@ mod tests {
                     ort_version_supported: ort::ORT_API_VERSION,
                     Release: Some(release_notification),
                     Activate: Some(activate),
-                    WaitOnDevice: if QUEUE_FAULT.get() == QueueFault::Incomplete {
+                    WaitOnDevice: if QUEUE_FAULT.get() == QueueFault::Incomplete
+                        && stream.addr() == OTHER_QUEUE.get()
+                    {
                         None
                     } else {
                         Some(wait)
@@ -4952,18 +4954,73 @@ mod tests {
                         )
                         .unwrap()
                 };
-                let mut sequence = [
-                    prepare(&a, DeviceDispatchInput::Resident(&seed)),
-                    prepare(
-                        &b,
-                        DeviceDispatchInput::EarlierOutput { call: 0, output: 0 },
-                    ),
-                    prepare(
-                        &a,
-                        DeviceDispatchInput::EarlierOutput { call: 1, output: 0 },
-                    ),
-                ];
-                assert!(a.prepare_fixed_sequence(&mut sequence).is_err());
+                let prepare_sequence = || {
+                    [
+                        prepare(&a, DeviceDispatchInput::Resident(&seed)),
+                        prepare(
+                            &b,
+                            DeviceDispatchInput::EarlierOutput { call: 0, output: 0 },
+                        ),
+                        prepare(
+                            &a,
+                            DeviceDispatchInput::EarlierOutput { call: 1, output: 0 },
+                        ),
+                    ]
+                };
+                let mut sequence = prepare_sequence();
+                // No implicit stream switch, even for a certified pair.
+                assert!(b.prepare_fixed_sequence(&mut sequence).is_err());
+                if matches!(fault, QueueFault::Decline | QueueFault::Incomplete) {
+                    QUEUE_FAULT.set(fault);
+                    assert!(a.prepare_fixed_sequence(&mut sequence).is_err());
+                    assert_eq!(NOTIFICATIONS.get(), 0);
+                    QUEUE_FAULT.set(QueueFault::None);
+                }
+                if fault == QueueFault::None {
+                    let mut fixed = a.prepare_fixed_sequence(&mut prepare_sequence()).unwrap();
+                    let allocations = DEVICE_ALLOCS.load(Relaxed);
+                    let flushes = FLUSHES.load(Relaxed);
+                    WAITS.set(0);
+                    fixed
+                        .try_capture_and_run_during(|| panic!("multi-queue replay"))
+                        .unwrap();
+                    assert!(!fixed.is_captured());
+                    assert_eq!(fixed.readback(2, 0).unwrap(), 10u32.to_ne_bytes());
+                    assert_eq!(NOTIFICATIONS.get(), 0);
+                    assert_eq!(WAITS.get(), 2);
+                    assert_eq!(FLUSHES.load(Relaxed), flushes + 2);
+                    // Fail the return edge while renewing notifications.
+                    // No work may be issued and the bindings remain reusable.
+                    let computes = COMPUTES.load(Relaxed);
+                    QUEUE_FAULT.set(QueueFault::Incomplete);
+                    let error = fixed.run().unwrap_err().to_string();
+                    QUEUE_FAULT.set(QueueFault::None);
+                    assert!(error.contains("WaitOnDevice"), "{error}");
+                    assert_eq!(COMPUTES.load(Relaxed), computes);
+                    assert_eq!(NOTIFICATIONS.get(), 0);
+                    assert_eq!(fixed.readback(2, 0).unwrap(), 10u32.to_ne_bytes());
+
+                    fixed
+                        .run_during(|| {
+                            assert_eq!(NOTIFICATIONS.get(), 2);
+                            assert_eq!(WAITS.get(), 4);
+                            assert_eq!(FLUSHES.load(Relaxed), flushes + 2);
+                        })
+                        .unwrap();
+                    assert_eq!(fixed.readback(2, 0).unwrap(), 10u32.to_ne_bytes());
+                    assert_eq!(FLUSHES.load(Relaxed), flushes + 4);
+                    assert_eq!(DEVICE_ALLOCS.load(Relaxed), allocations);
+                    assert_eq!(NOTIFICATIONS.get(), 0);
+                    QUEUE_FAULT.set(QueueFault::Wait);
+                    let error = fixed.run().unwrap_err().to_string();
+                    QUEUE_FAULT.set(QueueFault::None);
+                    assert!(error.contains("failed after enqueueing wait"), "{error}");
+                    assert_eq!(FLUSHES.load(Relaxed), flushes + 6);
+                    assert_eq!(NOTIFICATIONS.get(), 0);
+                    assert!(fixed.readback(2, 0).is_err());
+                    assert!(fixed.run().is_err());
+                    a.ensure_idle().unwrap();
+                }
                 let computes = COMPUTES.load(Relaxed);
                 let flushes = FLUSHES.load(Relaxed);
                 let allocations = DEVICE_ALLOCS.load(Relaxed);

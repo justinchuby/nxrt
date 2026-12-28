@@ -121,8 +121,8 @@ impl PluginDeviceStream {
         );
         Ok(FixedDeviceFeedback {
             directions: [
-                self.fixed_sequence(admitted.calls),
-                self.fixed_sequence(vec![reverse]),
+                self.fixed_sequence(admitted.calls, admitted.edges),
+                self.fixed_sequence(vec![reverse], Vec::new()),
             ],
             inputs: pairs.iter().map(|&(i, _)| i).collect(),
             record: [try_capture; 2],
