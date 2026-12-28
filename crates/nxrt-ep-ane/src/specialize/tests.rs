@@ -1264,6 +1264,39 @@ fn fourier_rows(runtime_weight: bool, scaled: Option<bool>, rows: usize, delta: 
 }
 
 #[test]
+fn borrowed_fourier_restores_both_coordinate_slots() {
+    let mut g = fourier_rows(true, Some(false), 2, true);
+    let [left, right, bank] = *g.inputs() else {
+        panic!("expected two coordinates and a frequency bank")
+    };
+    g.set_initializer(
+        bank,
+        WeightRef::Unresolved {
+            dtype: DataType::Float32,
+            dims: vec![1, 3],
+        },
+    );
+    let data = [0.94537f32, 0.5002, -0.24433];
+    let weights = HashMap::from([(bank, bytemuck::cast_slice(&data))]);
+    for (inputs, expected) in [
+        ([left, bank, right], (0, Some(2))),
+        ([bank, right, left], (2, Some(1))),
+    ] {
+        g.set_inputs(inputs.to_vec());
+        let plan = borrowed_plan(&g, &weights).unwrap();
+        let bindings = plan
+            .inputs
+            .values()
+            .filter_map(|(slot, t)| match t {
+                Some(Transform::Fourier(f)) => Some((*slot, f.subtract)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(bindings, vec![expected; 2]);
+    }
+}
+
+#[test]
 fn batched_fourier_tracks_both_coordinate_inputs() {
     for delta in [false, true] {
         let g = fourier_rows(false, Some(false), 2, delta);
