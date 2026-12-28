@@ -1116,6 +1116,17 @@ pub(super) fn handle_driver_command(
                     );
                     branch.clone()?;
                 }
+                let instance = reservation.instance();
+                if instance != source.placement().instance() {
+                    // A live placement never crosses pools. A detached cut
+                    // can change pools only within the original budget. The
+                    // file reader checks content identity before publication.
+                    anyhow::ensure!(
+                        matches!(action, SessionImport::Move) && point.is_parked()?,
+                        "live sessions cannot cross model instances, park the current checkpoint first"
+                    );
+                    point.0.payload.check_funding(engine)?;
+                }
                 // The exact source lease serializes retries on a Disk cursor.
                 let mut file = point.0.payload.reader()?;
                 let worker = reservation.worker();
@@ -1127,8 +1138,7 @@ pub(super) fn handle_driver_command(
                         engine.create_session()
                     }
                 }.context("create private session on the destination worker")?;
-                let placement =
-                    SessionPlacement::new(worker, session, source.placement().instance());
+                let placement = SessionPlacement::new(worker, session, instance);
                 let binding = ModelSessionPlacement::new(source.model().clone(), placement);
                 let publication = (|| {
                     match point.0.archive {

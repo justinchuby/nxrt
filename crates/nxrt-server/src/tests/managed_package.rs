@@ -299,6 +299,87 @@ async fn loopback_uses_the_same_generation_after_relocation_and_restart() -> any
     Ok(())
 }
 
+#[tokio::test]
+async fn parked_package_rejects_replacement_then_resumes_after_reload() -> anyhow::Result<()> {
+    let source = tempfile::tempdir()?;
+    let mut metadata = fixture(source.path())?;
+    metadata["pipeline"]["workflow"]["slot_groups"]["history"]["checkpoint"] =
+        json!({"adapter":"pkg.nxrt.state.slots","version":"1"});
+    metadata["generation"] = json!({"defaults":{"do_sample":false}});
+    save(source.path(), &metadata)?;
+    let expected = local(source.path())?;
+    let files = tempfile::tempdir()?;
+    let archive = files.path().join("model.nxrtpackage");
+    let backup = files.path().join("original.nxrtpackage");
+    let different = files.path().join("different.nxrtpackage");
+    pack(source.path(), &archive)?;
+    // Leave all tensor shapes and routes intact, change a workflow literal.
+    metadata["pipeline"]["workflow"]["inputs"]["query"]["default"] = json!([1.0, 0.0]);
+    save(source.path(), &metadata)?;
+    pack(source.path(), &different)?;
+    source.close()?;
+
+    let mut config = ServerConfig::default();
+    config.engine_config.native_state_files = nxrt_engine::NativeStateFilePolicy::Required;
+    let state = AppState::load_with_config(&archive, Some("served".into()), config)?;
+    let registry = state.registry.clone();
+    let sessions = state.sessions.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let chat = format!("http://{}/v1/chat/completions", listener.local_addr()?);
+    let server = tokio::spawn(async move { axum::serve(listener, app(state)).await });
+    let mut turn = json!({"model":"served","messages":[{"role":"user","content":"user user assistant"}],"max_tokens":3});
+    let first: Value = serde_json::from_str(&post_turn(&chat, turn.clone(), Some("idle")).await?)?;
+    assert_eq!(session_tokens(&first), 1);
+    let old = sessions.inspect_placement("idle")?.unwrap();
+    let handle = registry.lookup_loaded("served")?.unwrap();
+    let exits = handle.engine.test_workers().exit_witnesses();
+    let point = handle
+        .engine
+        .checkpoint_session(sessions.clone(), "idle".into(), Default::default())
+        .await?;
+    handle.engine.park_checkpoint(&point).await?;
+    drop(handle);
+    registry.unload("served")?;
+    assert!(exits.iter().all(|exit| exit.is_complete()));
+
+    fs::rename(&archive, &backup)?;
+    fs::rename(&different, &archive)?;
+    let worker = crate::worker::WorkerId::PRIMARY;
+    let changed = registry.load("served").await?;
+    let refusal = changed
+        .engine
+        .resume_checkpoint(&point, worker)
+        .await
+        .unwrap_err();
+    assert!(refusal.to_string().contains("identity"), "{refusal:#}");
+    assert!(point.is_parked()?);
+    assert!(sessions.inspect_placement("idle")?.is_none());
+    assert_eq!(changed.engine.worker_statuses()[0].worker.live_sessions, 0);
+    drop(changed);
+    registry.unload("served")?;
+
+    fs::rename(&archive, &different)?;
+    fs::rename(&backup, &archive)?;
+    let reloaded = registry.load("served").await?;
+    let restored = reloaded.engine.resume_checkpoint(&point, worker).await?;
+    assert_eq!(restored.instance(), reloaded.engine.model_instance());
+    assert_ne!(restored.instance(), old.placement().instance());
+    assert_eq!(
+        sessions.inspect_placement("idle")?.unwrap().placement(),
+        restored
+    );
+    turn["messages"][0]["content"] = json!("user hello assistant");
+    let next: Value = serde_json::from_str(&post_turn(&chat, turn.clone(), Some("idle")).await?)?;
+    let fresh: Value = serde_json::from_str(&post_turn(&chat, turn, Some("fresh")).await?)?;
+    server.abort();
+    let _ = server.await;
+    assert_eq!(session_tokens(&next), 2);
+    assert_eq!(next["usage"]["completion_tokens"], 1, "{next}");
+    assert_ne!(next["choices"][0]["message"]["content"], expected);
+    assert_eq!(fresh["choices"][0]["message"]["content"], expected);
+    Ok(())
+}
+
 #[test]
 fn malformed_packages_fail_before_publication() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;

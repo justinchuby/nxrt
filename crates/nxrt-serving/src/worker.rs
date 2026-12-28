@@ -486,6 +486,7 @@ impl WorkerState {
 
     fn reserve_session(
         self: &Arc<Self>,
+        instance: ModelInstanceId,
         worker: WorkerId,
     ) -> Result<SessionPlacementReservation, WorkerUnavailable> {
         let mut lifecycle = lock(&self.lifecycle);
@@ -496,6 +497,7 @@ impl WorkerState {
                 }
                 lifecycle.pending_sessions += 1;
                 Ok(SessionPlacementReservation {
+                    instance,
                     worker,
                     state: Arc::clone(self),
                     committed: false,
@@ -725,6 +727,7 @@ impl Drop for WorkerRealtimeGuard {
 /// back; committing moves it into the live-session count atomically with
 /// respect to the placement policy.
 pub struct SessionPlacementReservation {
+    instance: ModelInstanceId,
     worker: WorkerId,
     state: Arc<WorkerState>,
     committed: bool,
@@ -764,6 +767,10 @@ impl SessionCloseAccounting {
 }
 
 impl SessionPlacementReservation {
+    pub(crate) fn instance(&self) -> ModelInstanceId {
+        self.instance
+    }
+
     pub fn worker(&self) -> WorkerId {
         self.worker
     }
@@ -950,10 +957,6 @@ impl WorkerHandle {
         self.status().active_turns
     }
 
-    fn reserve_session(&self) -> Result<SessionPlacementReservation, WorkerUnavailable> {
-        self.state.reserve_session(self.id)
-    }
-
     fn reserve_turn(&self) -> Result<WorkerTurnGuard, WorkerUnavailable> {
         self.state.reserve_turn(self.id)
     }
@@ -1128,19 +1131,21 @@ impl WorkerPool {
                 .filter(|worker| worker.is_running() && worker.state.accepts_turns())
                 .min_by_key(|worker| (worker.placement_load(), worker.id()))
                 .ok_or_else(|| self.no_running_worker_error())?;
-            if let Ok(reservation) = worker.reserve_session() {
+            if let Ok(reservation) = worker.state.reserve_session(self.instance, worker.id()) {
                 return Ok(reservation);
             }
         }
     }
 
-    /// Reserve a child session on the worker that owns its fork source.
+    /// Reserve a session on a specific worker in this loaded instance.
     pub fn reserve_session_on(
         &self,
         worker: WorkerId,
     ) -> Result<SessionPlacementReservation, WorkerUnavailable> {
         let _selection = self.admission()?;
-        self.worker(worker)?.reserve_session()
+        self.worker(worker)?
+            .state
+            .reserve_session(self.instance, worker)
     }
 
     /// Reserve one stateless turn on the least-loaded healthy worker.

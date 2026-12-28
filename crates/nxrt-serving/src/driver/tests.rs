@@ -998,6 +998,201 @@ mod admission_tests {
     }
 
     #[tokio::test]
+    async fn parked_decoder_reloads_only_under_matching_authority_and_content() -> anyhow::Result<()>
+    {
+        use crate::state::{Runtime, RuntimeConfig};
+        let original = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/tiny-llm");
+        let root = tempfile::tempdir()?;
+        for file in [
+            "model.onnx.textproto",
+            "tokenizer.json",
+            "inference_metadata.yaml",
+        ] {
+            std::fs::copy(original.join(file), root.path().join(file))?;
+        }
+        let mut config = RuntimeConfig::default();
+        config.engine_config.native_state_files = nxrt_engine::NativeStateFilePolicy::Required;
+        config.engine_config.limits.disk_spill_limit = Some(ResourceLimit::Bytes(1024 * 1024));
+        let spec = |id: &str, path: std::path::PathBuf| crate::ModelSpec {
+            id: id.into(),
+            path: path.into(),
+            eager: id == "decoder",
+            package_variant: None,
+            preset: None,
+            warmup: false,
+            pinned: false,
+        };
+        // The peer is a self-contained text workflow with a fixed-width
+        // prompt, a tokenizer and an explicit portable slot group.
+        use nxrt_engine::test_support::workflow_package::{fixture, save};
+        let package = tempfile::tempdir()?;
+        let mut metadata = fixture(package.path())?;
+        metadata["pipeline"]["workflow"]["slot_groups"]["history"]["checkpoint"] =
+            serde_json::json!({"adapter":"pkg.nxrt.state.slots","version":"1"});
+        save(package.path(), &metadata)?;
+        let runtime = Runtime::load_from_specs(
+            vec![
+                spec("decoder", root.path().into()),
+                spec("workflow", package.path().into()),
+            ],
+            config.clone(),
+        )?;
+        let sessions = &runtime.sessions;
+        let pool = &runtime.registry;
+        let source = pool.lookup_loaded("decoder")?.unwrap();
+        let driver = &source.engine;
+        let worker = WorkerId::PRIMARY;
+        let scope = Some(nxrt_engine::PrefixCacheScope::new([7; 32]));
+        let original = driver
+            .register_session(sessions, "idle".into(), Some(worker), scope)
+            .await?
+            .binding;
+        let mut prompt = vec![1];
+        prompt.extend(session_turn(driver, sessions, "idle", vec![1]).await?);
+        prompt.push(1);
+        let point = driver
+            .checkpoint_session(
+                sessions.clone(),
+                "idle".into(),
+                SessionTransferLimits {
+                    storage: SessionTransferStorage::Disk,
+                    ..Default::default()
+                },
+            )
+            .await?;
+        let retained = point.retained_bytes();
+        driver.park_checkpoint(&point).await?;
+        let old = Arc::clone(driver.workers.primary());
+        drop(source);
+        pool.unload("decoder")?;
+        assert!(old.is_joined());
+
+        // Run another model on the same budgets during the gap. Its
+        // different routing key cannot consume the detached state.
+        let other = pool.load("workflow").await?;
+        let err = other
+            .engine
+            .resume_checkpoint(&point, worker)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("belongs to model"), "{err:#}");
+        let peer = other
+            .engine
+            .register_session(sessions, "peer".into(), Some(worker), None)
+            .await?;
+        assert!(peer.evicted.is_none());
+        let tokens = session_turn(&other.engine, sessions, "peer", vec![1, 2, 3]).await?;
+        assert_eq!(tokens, [4, 5]);
+        other
+            .engine
+            .close_session(sessions.take_for_close("peer")?)
+            .await?;
+        assert_eq!(
+            other
+                .engine
+                .resource_snapshot()
+                .await?
+                .disk_spill
+                .unwrap()
+                .used,
+            retained
+        );
+        drop(other);
+        pool.unload("workflow")?;
+
+        // A matching artifact and name cannot transfer outstanding
+        // charges into a different server's budget.
+        {
+            let foreign = Runtime::load_with_config(root.path(), Some("decoder".into()), config)?;
+            let wrong = foreign.registry.lookup_loaded("decoder")?.unwrap();
+            let err = wrong
+                .engine
+                .resume_checkpoint(&point, worker)
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("memory authority"), "{err:#}");
+            assert!(point.is_parked()?);
+            assert!(sessions.is_empty());
+            assert!(foreign.sessions.is_empty());
+            assert_eq!(wrong.engine.worker_statuses()[0].worker.live_sessions, 0);
+        }
+
+        // Same key and server, different authored contract.
+        let path = root.path().join("inference_metadata.yaml");
+        let yaml = std::fs::read_to_string(&path)?;
+        assert!(yaml.contains("max_sequence_length: 16"));
+        std::fs::write(
+            &path,
+            yaml.replace("max_sequence_length: 16", "max_sequence_length: 17"),
+        )?;
+        let changed = pool.load("decoder").await?;
+        let err = changed
+            .engine
+            .resume_checkpoint(&point, worker)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("model identity"), "{err:#}");
+        assert!(point.is_parked()?);
+        assert!(sessions.is_empty());
+        assert_eq!(sessions.leases().held(), 0);
+        assert_eq!(changed.engine.worker_statuses()[0].worker.live_sessions, 0);
+        drop(changed);
+        pool.unload("decoder")?;
+
+        std::fs::write(path, yaml)?;
+        let replacement = pool.load("decoder").await?;
+        let driver = &replacement.engine;
+        let restored = driver.resume_checkpoint(&point, worker).await?;
+        assert_eq!(
+            restored.engine_session_id,
+            original.placement().engine_session_id
+        );
+        assert_ne!(restored.instance(), original.placement().instance());
+        assert_eq!(restored.instance(), driver.model_instance());
+        assert!(driver.validate_session_binding(&original).is_err());
+        assert!(sessions.acquire(original, "idle").is_err());
+        assert_eq!(
+            sessions.inspect_placement("idle")?,
+            Some(driver.binding(restored))
+        );
+        assert_eq!(
+            driver.session_token_count(restored).await?,
+            prompt.len() - 1
+        );
+        let saved = driver
+            .checkpoint_session(sessions.clone(), "idle".into(), Default::default())
+            .await?;
+        assert!(matches!(saved.0.archive, SessionArchive::Native {scope: s, ..} if s == scope));
+        assert_eq!(
+            driver.resource_snapshot().await?.disk_spill.unwrap().used,
+            retained
+        );
+        let fresh = driver
+            .register_session(sessions, "fresh".into(), Some(worker), scope)
+            .await?;
+        assert!(fresh.evicted.is_none());
+        assert_eq!(
+            session_turn(driver, sessions, "idle", prompt.clone()).await?,
+            session_turn(driver, sessions, "fresh", prompt).await?
+        );
+        assert!(
+            driver
+                .park_checkpoint(&point)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("stale")
+        );
+        drop(point);
+        assert_eq!(
+            driver.resource_snapshot().await?.disk_spill.unwrap().used,
+            0
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     #[ignore = "explicit 60-second idle trace"]
     async fn portable_park_during_tool_wait() -> anyhow::Result<()> {
         let mut config = nxrt_engine::EngineConfig {
