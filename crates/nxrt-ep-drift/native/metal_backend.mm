@@ -11,6 +11,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <deque>
 #include <limits>
 #include <map>
@@ -28,10 +29,34 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
+#include "ml_drift/metal/common.h"
 #include "ml_drift/metal/environment.h"
 #include "ml_drift/metal/gpu_object.h"
 #include "ml_drift/metal/inference_context.h"
 #include "ml_drift/metal/metal_spatial_tensor.h"
+
+// Match MetalDevice's default device without constructing the execution
+// environment, opening an archive or compiling a model.
+extern "C" size_t nxrt_drift_metal_pipeline_cache_name_v1(char *out,
+                                                           size_t capacity) {
+  @autoreleasepool {
+    try {
+      if (@available(macOS 11.0, iOS 14.0, tvOS 14.0, *)) {
+        const auto name = ml_drift::metal::BinaryPipelineCacheName(
+            MTLCreateSystemDefaultDevice());
+        if (name.empty()) return 0;
+        const size_t required = name.size() + 1;
+        if (out && capacity >= required) {
+          std::memcpy(out, name.c_str(), required);
+        }
+        return required;
+      }
+    } catch (...) {
+      // Optional capability. Keep allocation failures inside the bridge.
+    }
+    return 0;
+  }
+}
 
 namespace nxrt_drift {
 namespace {

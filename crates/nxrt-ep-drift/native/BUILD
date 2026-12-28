@@ -42,6 +42,7 @@ objc_library(
     features = ["-layering_check"],
     deps = [
         ":drift_backend",
+        "//ml_drift/metal:common",
         "//ml_drift/metal:environment",
         "//ml_drift/metal:gpu_object",
         "//ml_drift/metal:inference_context",

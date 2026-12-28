@@ -617,7 +617,8 @@ remain unverified.
 #### Distributing Metal pipeline archives
 
 On macOS, set `NXRT_ML_DRIFT_BACKEND_LIBRARY` to the absolute path of a
-trusted Drift Metal bridge with binary cache diagnostics. Use a private
+trusted [Drift Metal bridge](../../../crates/nxrt-ep-drift/README.md#selecting-a-packaged-metal-pipeline-archive)
+with binary cache diagnostics and the cache name query. Use a private
 workspace under trusted ancestors. The probe takes the Darwin host lock.
 
 ```sh
@@ -683,11 +684,18 @@ NXRT_TEST_METAL_EXPORT="$PWD/target/ab.nxrtpackage" \
 Repeat the hit command on both receivers with `ab.nxrtpackage`, its **new**
 package digest, and each receiver's expected pipeline digest. The probe
 checks a bounded private copy and the exact locally generated graph before
-dispatch. It uses a separate cold control for counters and the local Metal
-cache name, including the device registry ID. It never imports the sender's
-cache name. A changed plugin, bridge or device identity must miss. A denied
-matched payload fails the test. The control is test setup, so these runs
-do not measure application startup latency.
+dispatch. It derives the graph and weight identities from that snapshot.
+The local bridge supplies the cache basename, including the device registry
+ID, OS build and Metal language version. No sender path is used.
+
+On a hit, the first model execution must load one archive, record hits
+and have zero pipeline misses. `cold_misses=skipped` means no control graph
+ran on the receiver. A changed plugin, bridge or device identity must
+miss. A miss runs the packaged source once and can reuse that run's archive
+for export. Export also tests a deliberate mismatch and verifies replay
+before publishing. A denied matched payload fails the test. The query may
+probe language features and the child still constructs the graph. These
+checks establish pipeline reuse without measuring startup latency.
 
 On the M5 Ultra above, a second plugin built with
 `--@rules_rust//rust/settings:per_crate_rustc_flag=crates/nxrt-ep-drift/src/lib.rs@-Copt-level=1`
@@ -701,13 +709,17 @@ retained two targets with one 68,288-byte member. The ZIP went from
 This verifies selection across builds on one machine. Repeat on separate
 hosts before claiming cross-machine compatibility.
 
-The probe now derives both stage identities from the loaded portable
-graph and its weights. Regenerate packages from earlier probe revisions.
-On the same M5 Ultra with Drift plugin SHA-256
-`5fa61a8b4d16c7f29589c536893ffbc32c9108bfd16b7308e1320fc8419d3b10`
-and the bridge above, separate export and import runs each verified
-four replay hits and zero misses. The incompatible control rebuilt all
-four pipelines. The [assembly test](../../../crates/nxrt-engine/tests/mobius_assembly_package.rs)
+Regenerate packages from earlier bridge revisions. On the same M5 Ultra
+with Drift plugin SHA-256
+`5548952fe46769e095efc772a76ac83ccd0c7c118e3f7875faf97c44991e3ee3`
+and bridge SHA-256
+`a9d75ae59cce8648a59cec4bc8d302a5ca9b8becc56184413d6a61d7aab4b143`,
+the first import skipped cold execution and recorded four hits and zero
+misses. The second plugin above missed all four pipelines, then extended
+the package. Both independent receivers skipped cold execution and hit
+all four pipelines. Wrong package and pipeline digests were rejected.
+
+The [assembly test](../../../crates/nxrt-engine/tests/mobius_assembly_package.rs)
 also moves external SafeTensors weights from a directory into a ZIP.
 With the same deployment profile, changing only the graph revision must
 leave the external weight digest cache empty. A matching graph must

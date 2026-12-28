@@ -495,10 +495,13 @@
    /// will be used separate
 --- a/ml_drift/metal/common.h
 +++ b/ml_drift/metal/common.h
-@@ -30,6 +30,10 @@
+@@ -30,6 +30,13 @@
  MetalLanguageVersion ToMetalLanguageVersion(MTLLanguageVersion version);
  MTLLanguageVersion GetMaxSupportedMTLLanguageVersion(id<MTLDevice> device);
  
++// The caller supplies its own directory. An empty name disables reuse.
++std::string BinaryPipelineCacheName(id<MTLDevice> device);
++
 +// Flushes any newly compiled Metal compute pipelines for `device` to the
 +// persistent on-disk MTLBinaryArchive cache (no-op when disabled or clean).
 +void FlushBinaryPipelineCache(id<MTLDevice> device);
@@ -581,7 +584,7 @@
    if (@available(macOS 15.0, iOS 18.0, tvOS 18.0, *)) {
      if (version == MTLLanguageVersion3_2) {
        return MetalLanguageVersion::kMetal3_2;
-@@ -268,9 +301,656 @@
+@@ -268,9 +301,667 @@
      }
    }
  #endif
@@ -988,6 +991,21 @@
 +  }
 +};
 +
++std::string BinaryPipelineCacheName(id<MTLDevice> device) {
++  if (!device || !device.registryID) return {};
++  const char* raw_name = device.name.UTF8String;
++  const std::string dev_tag = SanitizeTag(raw_name ? raw_name : "", 32);
++  const std::string os_tag = GetOsBuildVersion();
++  if (dev_tag == "unknown" || os_tag == "unknown") return {};
++  const unsigned long lang_ver =
++      static_cast<unsigned long>(GetMaxSupportedMTLLanguageVersion(device));
++  char filename[256];
++  std::snprintf(filename, sizeof(filename), "v1-%s-%llx-%s-%lx.metallib",
++                dev_tag.c_str(), static_cast<unsigned long long>(device.registryID),
++                os_tag.c_str(), lang_ver);
++  return filename;
++}
++
 +std::shared_ptr<BinaryArchiveEntry> GetBinaryArchiveEntry(id<MTLDevice> device) {
 +  if (@available(macOS 11.0, iOS 14.0, tvOS 14.0, *)) {
 +    static std::mutex registry_mutex;
@@ -1006,15 +1024,11 @@
 +                           ? -1
 +                           : OpenVerifiedPrivateCacheDir(requested_dir, &canonical_dir);
 +    if (dir_fd >= 0) {
-+      const char* raw_name = device.name ? device.name.UTF8String : "metal";
-+      const std::string dev_tag = SanitizeTag(raw_name ? raw_name : "metal", 32);
-+      const std::string os_tag = GetOsBuildVersion();
-+      const unsigned long lang_ver =
-+          static_cast<unsigned long>(GetMaxSupportedMTLLanguageVersion(device));
-+      char filename[256];
-+      std::snprintf(filename, sizeof(filename), "v1-%s-%llx-%s-%lx.metallib",
-+                    dev_tag.c_str(), static_cast<unsigned long long>(dev_id),
-+                    os_tag.c_str(), lang_ver);
++      const std::string filename = BinaryPipelineCacheName(device);
++      if (filename.empty()) {
++        close(dir_fd);
++        return nullptr;
++      }
 +      const std::string archive_path = canonical_dir + "/" + filename;
 +
 +      MTLBinaryArchiveDescriptor* empty = [[MTLBinaryArchiveDescriptor alloc] init];
@@ -1238,7 +1252,7 @@
  absl::Status CreateComputeProgram(id<MTLDevice> device, const std::string& code,
                                    const std::string& function_name,
                                    const std::map<std::string, std::string>& macros,
-@@ -278,15 +958,9 @@
+@@ -278,15 +969,9 @@
    id<MTLFunction> function;
    ABSL_RETURN_IF_ERROR(CreateFunction(device, code, function_name, macros, &function));
  
@@ -1257,7 +1271,7 @@
  }
  
  absl::Status CreateComputeProgramWithArgumentBuffer(
-@@ -302,18 +976,7 @@
+@@ -302,18 +987,7 @@
      }
      MTLComputePipelineDescriptor* pipeline_desc = [[MTLComputePipelineDescriptor alloc] init];
      pipeline_desc.computeFunction = function;
@@ -1277,7 +1291,7 @@
    } else {
      return absl::InternalError("Metal argument buffers available since ios 11, tvos 11 or macos "
                                 "10.13.");
-@@ -335,18 +998,7 @@
+@@ -335,18 +1009,7 @@
      MTLComputePipelineDescriptor* pipeline_desc = [[MTLComputePipelineDescriptor alloc] init];
      pipeline_desc.computeFunction = function;
      pipeline_desc.supportIndirectCommandBuffers = TRUE;

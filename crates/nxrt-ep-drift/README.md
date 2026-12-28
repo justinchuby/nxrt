@@ -28,6 +28,24 @@ A registration without a backend name works if there is exactly one backend.
 Use `NXRT_ML_DRIFT_BACKEND_LIBRARY` only to override discovery or when building
 with `--no-default-features`. The backend must match the registration name.
 
+### Selecting a packaged Metal pipeline archive
+
+The optional bridge export `nxrt_drift_metal_pipeline_cache_name_v1`
+reports the default device's local archive basename before any model
+execution. Query with `(NULL, 0)` for the required size including the
+terminator, then supply a buffer of that size. A short buffer receives
+no writes. If the symbol is absent or the result is zero, skip the
+archive and use ordinary runtime compilation. The query may probe Metal
+language features. It opens no archive and compiles no model.
+
+Use the same bridge and feature options at query and execution time.
+Check the full prepared target and independently authorize the artifact
+before staging it under the local name in a private directory. The name
+alone cannot establish compatibility or trust. See the
+[distribution probe](../../docs/validation/state-kv/README.md#independent-producers-and-receivers).
+
+### Plugin packaging and placement
+
 The [native build command](../../docs/architecture/PLUGIN_DISTRIBUTION.md) also
 supports external runtimes. To build the [Python wheel](../../python/nxrt-ep-drift),
 run `python -m pip wheel --no-deps ./python/nxrt-ep-drift` from the workspace root

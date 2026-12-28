@@ -484,3 +484,9 @@ unsafe extern "C" {
         error: NxrtDriftError,
     ) -> NxrtDriftStatus;
 }
+unsafe extern "C" {
+    pub fn nxrt_drift_metal_pipeline_cache_name_v1(
+        out: *mut ::std::os::raw::c_char,
+        capacity: usize,
+    ) -> usize;
+}

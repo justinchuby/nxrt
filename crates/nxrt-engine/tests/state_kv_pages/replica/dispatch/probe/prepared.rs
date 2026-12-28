@@ -9,9 +9,10 @@ use onnx_model_package::{
 use sha2::{Digest, Sha256};
 use std::{
     env,
+    ffi::{CStr, CString},
     fs::{self, File, OpenOptions},
     io::{self, Read},
-    os::unix::fs::DirBuilderExt,
+    os::unix::{ffi::OsStrExt, fs::DirBuilderExt},
     path::{Path, PathBuf},
     process::Command,
 };
@@ -49,6 +50,10 @@ fn launch(path: &Path, cache: &Path) -> anyhow::Result<(usize, usize, usize)> {
     }
     for key in ["NXRT_TEST_PLUGIN_PATH", "NXRT_ML_DRIFT_BACKEND_LIBRARY"] {
         cmd.env(key, env::var_os(key).context(key)?);
+    }
+    // Language feature probing must see the same policy as the receiver.
+    if let Some(value) = env::var_os("NXRT_DRIFT_METAL_DISABLE_TENSOR") {
+        cmd.env("NXRT_DRIFT_METAL_DISABLE_TENSOR", value);
     }
     let output = cmd
         .args([
@@ -204,19 +209,67 @@ fn write_source(portable: &Path, graph: &[u8]) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn local_target(cold: &Path, source: &Path) -> anyhow::Result<PreparedTarget> {
-    let mut files = fs::read_dir(cold)?.collect::<std::io::Result<Vec<_>>>()?;
-    files.retain(|f| f.path().extension().is_some_and(|e| e == "metallib"));
+fn cache_name(bytes: &[u8]) -> anyhow::Result<String> {
+    let name = CStr::from_bytes_with_nul(bytes)?.to_str()?;
+    let tag = name
+        .strip_suffix(".metallib")
+        .context("expected a Metal archive basename")?;
     ensure!(
-        files.len() == 1,
-        "expected one freshly checkpointed pipeline archive in {cold:?}"
+        !tag.is_empty()
+            && tag
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')),
+        "invalid Metal archive basename {name:?}, check the trusted local bridge"
     );
-    let name = files[0].file_name();
-    // Only the local cold control supplies the device/OS/language cache name.
+    Ok(name.to_owned())
+}
+
+fn local_cache_name() -> anyhow::Result<String> {
+    let path = PathBuf::from(
+        env::var_os("NXRT_ML_DRIFT_BACKEND_LIBRARY")
+            .context("set NXRT_ML_DRIFT_BACKEND_LIBRARY to the trusted Metal bridge")?,
+    );
+    ensure!(
+        path.is_absolute(),
+        "use an absolute Metal bridge path, got {path:?}"
+    );
+    let name = CString::new(path.as_os_str().as_bytes())?;
+    type Query = unsafe extern "C" fn(*mut libc::c_char, usize) -> usize;
+    // SAFETY: this ignored test requires a trusted, caller-selected local image.
+    // Query only its own export from mldrift.h and keep the image loaded while
+    // the function is in use. Neither path nor symbol comes from the package.
+    let mut bytes = [0xffu8; 256];
+    let required = unsafe {
+        let image = libc::dlopen(
+            name.as_ptr(),
+            libc::RTLD_NOW | libc::RTLD_LOCAL | libc::RTLD_FIRST,
+        );
+        ensure!(
+            !image.is_null(),
+            "cannot load trusted Metal bridge {path:?}"
+        );
+        let symbol = libc::dlsym(image, c"nxrt_drift_metal_pipeline_cache_name_v1".as_ptr());
+        if symbol.is_null() {
+            libc::dlclose(image);
+            anyhow::bail!("rebuild {path:?} with the Metal pipeline cache name query");
+        }
+        let query = std::mem::transmute::<*mut libc::c_void, Query>(symbol);
+        let required = query(bytes.as_mut_ptr().cast(), bytes.len());
+        libc::dlclose(image);
+        required
+    };
+    ensure!(
+        (2..=bytes.len()).contains(&required),
+        "no usable Metal archive identity from {path:?} (size {required})"
+    );
+    cache_name(&bytes[..required])
+}
+
+fn local_target(source: &Path) -> anyhow::Result<(PreparedTarget, nxrt_model_io::GraphArtifacts)> {
     let identify = |key| -> anyhow::Result<String> {
         Ok(digest(File::open(env::var_os(key).context(key)?)?)?)
     };
-    let (graph, weights) = nxrt_model_io::open_package_graph(
+    let (graph, weights, artifacts) = nxrt_model_io::open_package_graph_with_artifacts(
         source,
         None,
         &SelectionRequest::named("portable"),
@@ -232,34 +285,22 @@ fn local_target(cold: &Path, source: &Path) -> anyhow::Result<PreparedTarget> {
             provider_abi: identify("NXRT_TEST_PLUGIN_PATH")?,
             compiler_abi: identify("NXRT_ML_DRIFT_BACKEND_LIBRARY")?,
             runtime_abi: "drift-v5".into(),
-            device: name.to_str().context("Metal archive filename")?.into(),
+            device: local_cache_name()?,
             precision: "fp32".into(),
             shape: format!("prefix-{PREFIX}-row-1"),
             capacity: (PREFIX + 1).to_string(),
             options: "partition-1".into(),
         },
     };
-    Ok(target)
-}
-
-fn artifacts(path: &Path) -> anyhow::Result<nxrt_model_io::GraphArtifacts> {
-    let (_, _, artifacts) = nxrt_model_io::open_package_graph_with_artifacts(
-        path,
-        None,
-        &SelectionRequest::named("portable"),
-        &Default::default(),
-        None,
-    )?;
-    Ok(artifacts)
+    Ok((target, artifacts))
 }
 
 fn verify_miss(
     path: &Path,
+    artifacts: &nxrt_model_io::GraphArtifacts,
     cache: &Path,
     target: &PreparedTarget,
-    initial: (usize, usize, usize),
-) -> anyhow::Result<()> {
-    let artifacts = artifacts(path)?;
+) -> anyhow::Result<(usize, usize, usize)> {
     let selection = artifacts.stage_prepared(
         target,
         MAX_PIPELINES,
@@ -274,22 +315,26 @@ fn verify_miss(
         matches!(selection, PreparedSelection::Incompatible),
         "expected an indexed incompatible profile, check the distributed package"
     );
-    assert_eq!(launch(path, cache)?, initial);
+    let initial = launch(path, cache)?;
+    ensure!(
+        initial.0 == 0 && initial.2 > 0,
+        "expected source compilation on a miss, got {initial:?}"
+    );
     println!(
         "Metal source fallback verified incompatible_misses={}",
         initial.2
     );
-    Ok(())
+    Ok(initial)
 }
 
 fn verify_hit(
     path: &Path,
+    artifacts: &nxrt_model_io::GraphArtifacts,
     replay: PathBuf,
     target: &PreparedTarget,
     expected: &str,
-    misses: usize,
+    cold_misses: Option<usize>,
 ) -> anyhow::Result<()> {
-    let artifacts = artifacts(path)?;
     fs::DirBuilder::new().mode(0o700).create(&replay)?;
     let temp = tempfile::NamedTempFile::new_in(&replay)?;
     let PreparedSelection::Admitted(admitted) = artifacts.stage_prepared(
@@ -307,10 +352,17 @@ fn verify_hit(
     let staged = replay.join(&target.profile.device);
     drop(temp.persist_noclobber(&staged)?);
     let counters = launch(path, &replay)?;
-    assert_eq!(counters, (1, misses, 0));
+    ensure!(
+        counters.0 == 1 && counters.1 > 0 && counters.2 == 0,
+        "expected one loaded archive, pipeline hits and zero misses, got {counters:?}"
+    );
+    if let Some(misses) = cold_misses {
+        assert_eq!(counters.1, misses);
+    }
     assert_eq!(digest(File::open(staged)?)?, expected);
+    let cold = cold_misses.map_or_else(|| "skipped".into(), |n| n.to_string());
     println!(
-        "Metal pipelines cold_misses={misses} replay_hits={} replay_misses={} bytes={limit}",
+        "Metal pipelines cold_misses={cold} replay_hits={} replay_misses={} bytes={limit}",
         counters.1, counters.2
     );
     Ok(())
@@ -339,45 +391,60 @@ fn metal_pipeline_distribution() -> anyhow::Result<()> {
     let cold = dir.path().join("cold");
     let replay = dir.path().join("replay");
     let graph = nxrt_loader::encode_model(&nxrt_loader::Model::new(&dense_graph(PREFIX)))?;
-    if let Some(input) = &incoming {
+    let base = if let Some(input) = &incoming {
         ensure!(
             export.is_none() || matches!(input.expect, Expect::Miss),
             "only export another profile after an expected miss, unset NXRT_TEST_METAL_EXPORT for a hit"
         );
         receive(&input.path, &input.package, &snapshot, &graph)?;
-    }
-    write_source(&portable, &graph)?;
-    let initial = launch(&portable, &cold)?;
-    let (loaded, _, misses) = initial;
-    ensure!(loaded == 0 && misses > 0, "expected cold Metal compilation");
-    let target = local_target(&cold, &portable)?;
+        snapshot.path()
+    } else {
+        write_source(&portable, &graph)?;
+        &portable
+    };
+    let (target, artifacts) = local_target(base)?;
     println!(
         "Metal receiver device={} plugin={} bridge={}",
         target.profile.device, target.profile.provider_abi, target.profile.compiler_abi
     );
-    let base = if let Some(input) = incoming {
+    // A receiver's first model execution must use the admitted archive or
+    // the actual portable fallback. Never build a throwaway control first.
+    let initial = if let Some(input) = incoming {
         match input.expect {
             Expect::Hit(expected) => {
-                return verify_hit(snapshot.path(), replay, &target, &expected, misses);
+                return verify_hit(base, &artifacts, replay, &target, &expected, None);
             }
             Expect::Miss => {
-                verify_miss(snapshot.path(), &dir.path().join("miss"), &target, initial)?
+                let fallback = verify_miss(base, &artifacts, &cold, &target)?;
+                if export.is_none() {
+                    return Ok(());
+                }
+                fallback
             }
         }
-        if export.is_none() {
-            return Ok(());
-        }
-        snapshot.path()
     } else {
-        &portable
+        launch(base, &cold)?
     };
+    let (loaded, _, misses) = initial;
+    ensure!(loaded == 0 && misses > 0, "expected cold Metal compilation");
+    let files = fs::read_dir(&cold)?.collect::<std::io::Result<Vec<_>>>()?;
+    let archives: Vec<_> = files
+        .iter()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|e| e == "metallib"))
+        .collect();
+    let archive = cold.join(&target.profile.device);
+    assert_eq!(
+        archives.as_slice(),
+        std::slice::from_ref(&archive),
+        "local preflight must predict the only emitted archive"
+    );
 
     // Extend the verified distribution on a real miss. Keep the original
     // profile and graph, and publish only after replaying the new profile.
     let warmed = tempfile::Builder::new()
         .suffix(".nxrtpackage")
         .tempfile_in(dir.path())?;
-    let archive = cold.join(&target.profile.device);
     let source = File::open(&archive)?;
     let expected = digest(File::open(&archive)?)?;
     PackageArchive::open(File::open(base)?, Default::default())?.repack_with_prepared(
@@ -397,6 +464,11 @@ fn metal_pipeline_distribution() -> anyhow::Result<()> {
         warmed.as_file().metadata()?.len() <= MAX_PACKAGE,
         "export exceeds the probe's {MAX_PACKAGE}-byte package limit"
     );
+    let (reloaded, artifacts) = local_target(warmed.path())?;
+    ensure!(
+        target == reloaded,
+        "local target changed during repack, retry with stable binaries and model"
+    );
     let wrong = PreparedTarget {
         profile: onnx_model_package::PreparedProfile {
             device: "unmatched".into(),
@@ -404,8 +476,23 @@ fn metal_pipeline_distribution() -> anyhow::Result<()> {
         },
         ..target.clone()
     };
-    verify_miss(warmed.path(), &dir.path().join("control"), &wrong, initial)?;
-    verify_hit(warmed.path(), replay, &target, &expected, misses)?;
+    assert_eq!(
+        verify_miss(
+            warmed.path(),
+            &artifacts,
+            &dir.path().join("control"),
+            &wrong
+        )?,
+        initial
+    );
+    verify_hit(
+        warmed.path(),
+        &artifacts,
+        replay,
+        &target,
+        &expected,
+        Some(misses),
+    )?;
     if let Some(path) = export {
         let package = digest(warmed.reopen()?)?;
         warmed.persist_noclobber(&path).with_context(|| {
@@ -416,6 +503,25 @@ fn metal_pipeline_distribution() -> anyhow::Result<()> {
         println!("NXRT_TEST_METAL_EXPECT={expected}");
     }
     Ok(())
+}
+
+#[test]
+fn local_archive_name_requires_one_terminated_basename() {
+    assert_eq!(
+        cache_name(b"v1-Apple-123.metallib\0").unwrap(),
+        "v1-Apple-123.metallib"
+    );
+    for name in [
+        &b"../file.metallib\0"[..],
+        b"/tmp/file.metallib\0",
+        b"file.metallib",
+        b"file.metallib\0suffix\0",
+        b".metallib\0",
+        b"file.other\0",
+        b"\xff.metallib\0",
+    ] {
+        assert!(cache_name(name).is_err(), "{name:?}");
+    }
 }
 
 #[test]
