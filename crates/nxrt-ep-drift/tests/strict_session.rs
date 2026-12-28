@@ -20541,6 +20541,46 @@ fn check_pad(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyho
     Ok(())
 }
 
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
+fn strict_dynamic_transposed_convolution() -> anyhow::Result<()> {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let n = Dim::Symbolic(g.intern_symbol("batch"));
+    let t = Dim::Symbolic(g.intern_symbol("samples"));
+    let out = Dim::Symbolic(g.intern_symbol("out_samples"));
+    let x = g.create_named_value("x", DataType::Float32, vec![n, Dim::Static(1), t]);
+    let w = g.create_named_value("w", DataType::Float32, static_shape([1, 1, 2]));
+    let bias = g.create_named_value("bias", DataType::Float32, static_shape([1]));
+    let y = g.create_named_value("y", DataType::Float32, vec![n, Dim::Static(1), out]);
+    g.set_inputs(vec![x, w, bias]);
+    g.set_outputs(vec![y]);
+    let mut node = Node::new(
+        NodeId(0),
+        "ConvTranspose",
+        vec![Some(x), Some(w), Some(bias)],
+        vec![y],
+    );
+    node.attributes
+        .insert("strides".into(), Attribute::Ints(vec![2]));
+    g.insert_node(node);
+    let mut session = strict_test_builder()?(g)?;
+    let bias = Tensor::from_f32(&[1], &[0.5])?;
+    for (batch, width, sign) in [(1, 3, 1.), (2, 5, -1.), (2, 5, 1.), (1, 1, -1.)] {
+        let values: Vec<_> = (0..batch * width).map(|i| i as f32 + 1.).collect();
+        let x = Tensor::from_f32(&[batch, 1, width], &values)?;
+        let w = Tensor::from_f32(&[1, 1, 2], &[sign, -sign])?;
+        let out = session.run(&[("x", &x), ("w", &w), ("bias", &bias)])?;
+        assert_eq!(out[0].shape, [batch, 1, width * 2]);
+        let expected: Vec<_> = values
+            .iter()
+            .flat_map(|v| [0.5 + sign * v, 0.5 - sign * v])
+            .collect();
+        assert_eq!(out[0].to_vec_f32(), expected);
+    }
+    Ok(())
+}
+
 fn check_conv_transpose(
     build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
 ) -> anyhow::Result<()> {

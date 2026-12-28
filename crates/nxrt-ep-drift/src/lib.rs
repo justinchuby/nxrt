@@ -1148,16 +1148,16 @@ fn direct_port_conversion(node: &Node, opset: u64) -> bool {
         || dropout::Dropout::legacy_identity(node, opset)
 }
 
-fn channel_normalization(node: &Node) -> bool {
+fn fixed_channel_geometry(node: &Node) -> bool {
     matches!(
         node.op_type.as_str(),
-        "BatchNormalization" | "GroupNormalization" | "InstanceNormalization"
+        "BatchNormalization" | "GroupNormalization" | "InstanceNormalization" | "ConvTranspose"
     )
 }
 
 fn batch_specializable(node: &Node, opset: u64) -> bool {
     node.is_default_domain()
-        && (channel_normalization(node)
+        && (fixed_channel_geometry(node)
             || matches!(
                 node.op_type.as_str(),
                 "MaxPool" | "AveragePool" | "LpPool" | "Gemm"
@@ -1173,7 +1173,7 @@ fn admission_input_shape(node: &Node, opset: u64, shapes: &[Shape]) -> Option<Ve
     if !batch_specializable(node, opset) || shape.iter().all(|d| d.as_static().is_some()) {
         return as_static_shape(shape);
     }
-    if channel_normalization(node) {
+    if fixed_channel_geometry(node) {
         return shape
             .iter()
             .enumerate()
@@ -2428,6 +2428,11 @@ impl ExecutionProvider for DriftProvider {
                     if let Some(gemm) = region::Gemm::new(&node, opset, shapes) {
                         return gemm.compile(&backend, shapes);
                     }
+                    if node.op_type == "ConvTranspose"
+                        && let Some(deconv) = region::Deconvolution::new(&node, shapes)
+                    {
+                        return deconv.compile(&backend, shapes);
+                    }
                     if let Some(norm) = region::Normalization::new(&node, opset, shapes) {
                         return norm.compile(&backend, shapes);
                     }
@@ -3366,13 +3371,14 @@ mod tests {
     }
 
     #[test]
-    fn channel_normalization_specializes_batch_and_spatial_axes_only() {
+    fn fixed_channels_specialize_batch_and_spatial_axes_only() {
         use nxrt_ir::{Dim, SymbolId};
         let sym = Dim::Symbolic(SymbolId(0));
         for op in [
             "BatchNormalization",
             "GroupNormalization",
             "InstanceNormalization",
+            "ConvTranspose",
         ] {
             let node = Node::new(NodeId(0), op, vec![], vec![]);
             let mut shapes = [vec![sym, Dim::Static(4), sym, Dim::Static(8)]];
