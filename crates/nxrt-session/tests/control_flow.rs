@@ -114,7 +114,7 @@ fn new_parent_at_opset(opset: u64) -> Graph {
     g
 }
 
-fn run_exclusive_host_region(graph: Graph, inputs: &[(&str, &Tensor)]) -> Vec<Tensor> {
+fn exclusive_host_region(graph: Graph) -> InferenceSession {
     let weights = Arc::new(WeightStore::new());
     let provider =
         nxrt_ep_cpu::CpuExecutionProvider::initialized_with_resources(Default::default())
@@ -124,7 +124,7 @@ fn run_exclusive_host_region(graph: Graph, inputs: &[(&str, &Tensor)]) -> Vec<Te
                 Default::default(),
             )));
     let num_nodes = graph.num_nodes();
-    let mut session = InferenceSession::builder()
+    let session = InferenceSession::builder()
         .model_graph(graph, weights)
         .execution_provider(Arc::new(provider))
         .placement_control(PlacementControl::new().require_exclusive(EpId(0)))
@@ -134,7 +134,20 @@ fn run_exclusive_host_region(graph: Graph, inputs: &[(&str, &Tensor)]) -> Vec<Te
     assert_eq!(plan.partitions.len(), 1);
     assert_eq!(plan.partitions[0].nodes.len(), num_nodes);
     assert!(plan.transfers.is_empty());
-    session.run(inputs).expect("run caller-bound Host region")
+    session
+}
+
+fn run_exclusive_host_region(
+    graph: Graph,
+    inputs: &[(&str, &Tensor)],
+    expected_runs: u64,
+) -> Vec<Tensor> {
+    let mut session = exclusive_host_region(graph);
+    let outputs = session.run(inputs).expect("run caller-bound Host region");
+    let stats = session.control_flow_stats();
+    assert_eq!(stats.subgraph_builds, 1);
+    assert_eq!(stats.subgraph_runs, expected_runs);
+    outputs
 }
 
 // --- If ---------------------------------------------------------------------
@@ -705,10 +718,29 @@ fn loop_fixed_trip_count_accumulates_and_stacks_scan_outputs() {
     assert_eq!(session.control_flow_stats().subgraph_builds, 1);
     assert_eq!(session.control_flow_stats().subgraph_runs, n as u64);
 
-    let compiled = run_exclusive_host_region(g, &[]);
+    let compiled = run_exclusive_host_region(g.clone(), &[], n as u64);
     assert_eq!(compiled[0].to_vec_f32(), vec![6.0]);
     assert_eq!(compiled[1].shape, vec![n as usize]);
     assert_eq!(compiled[1].to_vec_f32(), vec![0.0, 1.0, 3.0, 6.0]);
+
+    // A shorter trip count produces a scan result that cannot fit the
+    // fixed contract. The carried result must not escape a failed call.
+    g.remove_initializer(m);
+    g.add_input(m);
+    let mut routed = exclusive_host_region(g);
+    let full = Tensor::from_i64(&[], &[n]).unwrap();
+    let short = Tensor::from_i64(&[], &[2]).unwrap();
+    let first = routed.run(&[("M", &full)]).unwrap();
+    let error = routed.run(&[("M", &short)]).unwrap_err().to_string();
+    assert!(
+        error.contains("external output 'scan'") && error.contains("[2]"),
+        "{error}"
+    );
+    let next = routed.run(&[("M", &full)]).unwrap();
+    for result in [first, next] {
+        assert_eq!(result[0].to_vec_f32(), [6.0]);
+        assert_eq!(result[1].to_vec_f32(), [0., 1., 3., 6.]);
+    }
 }
 
 /// Loop body decrementing a counter and driving `cond_out` from it via a
@@ -1158,7 +1190,7 @@ fn scan_cumulative_sum_supports_opsets_9_11_16() {
         assert_eq!(session.control_flow_stats().subgraph_builds, 1);
         assert_eq!(session.control_flow_stats().subgraph_runs, 4);
 
-        let compiled = run_exclusive_host_region(g, &[("X", &x)]);
+        let compiled = run_exclusive_host_region(g, &[("X", &x)], 4);
         assert_eq!(compiled[0].to_vec_f32(), vec![10.0], "opset {opset}");
         assert_eq!(compiled[1].shape, [4]);
         assert_eq!(compiled[1].to_vec_f32(), vec![1.0, 3.0, 6.0, 10.0]);

@@ -939,12 +939,11 @@ fn fixed_host_child_compiler(tensor_only_children: bool) -> ChildCompiler {
 /// needs a constant-weight subgraph and no Host provider was configured.
 pub type DefaultHostProvider = fn() -> Result<Arc<dyn ExecutionProvider>>;
 
-/// Only a flat synchronous Host body can resolve private extents at dispatch.
+/// A synchronous Host body can resolve private extents at dispatch.
 /// The parent's bindings must remain concrete across every invocation.
 pub(super) fn fixed_host_boundary(graph: &Graph, provider: &dyn ExecutionProvider) -> bool {
     provider.device_id().is_host_accessible()
         && provider.synchronous_host_workspace().is_some()
-        && graph.subgraphs().is_empty()
         && graph.inputs().iter().chain(graph.outputs()).all(|&id| {
             graph
                 .value(id)
@@ -1195,18 +1194,15 @@ impl Executor {
         }
     }
 
-    /// A verified, flat Host program can lend the selected source to a
+    /// A verified Host program can lend the selected source to a
     /// second lane. All mutable resources belong to the new transaction.
     /// A decline happens before the transaction starts. Never retry an error
     /// by rediscovering placement on a graph that already passed admission.
     #[doc(hidden)]
-    pub fn try_build_verify_context(
-        &self,
-        storage: nxrt_ep_api::TensorBodyOutputStorage,
-    ) -> Result<Option<Self>> {
+    pub fn try_build_verify_context(&self) -> Result<Option<Self>> {
+        let preallocated = self.cache.has_preallocated_outputs();
         if !self.ep.device_id().is_host_accessible()
             || self.execution_provider_fallback_report.is_some()
-            || !self.graph.subgraphs().is_empty()
             || !self.ep.can_share_prepared_host_graph()
             || self
                 .graph
@@ -1216,11 +1212,22 @@ impl Executor {
         {
             return Ok(None);
         }
+        // Only fixed Host compilers supply an immutable child selection.
+        // An injected child compiler may carry placement state of its own.
+        if !self.graph.subgraphs().is_empty()
+            && ((!preallocated && !self.adopted_host_program)
+                || NativeGraphCompiler::validate_tensor_program(
+                    &self.graph,
+                    super::native_graph::TensorProgramPolicy::ControlFlow,
+                )
+                .is_err())
+        {
+            return Ok(None);
+        }
         self.require_stateless_inventory()?;
         if let Some(resources) = &self.execution_resources {
             resources.validate_provider(self.ep.as_ref())?;
         }
-        let preallocated = storage == nxrt_ep_api::TensorBodyOutputStorage::CallerProvided;
         let mut context = Self::build_transaction(self.ep.clone(), preallocated, |ep, _| {
             Ok(PreparedProviderGraph {
                 graph: self.graph.share_source(),
@@ -1231,7 +1238,9 @@ impl Executor {
                 load_limits: self.load_limits,
                 node_state_scope: None,
                 log_growing_symbols: self.log_growing_symbols,
-                child_context: None,
+                // ChildBuildContext holds selection and resource owners.
+                // Child executors and their state scopes belong to each lane.
+                child_context: self.child_context.clone(),
             })
         })
         .map_err(SelectedBuildFailure::into_error)?;
@@ -1694,7 +1703,7 @@ impl Executor {
                 if !fixed_host_boundary(&exec.graph, exec.ep.as_ref()) {
                     return Err(RuntimeError::UnsupportedRegionBoundary {
                         reason: format!(
-                            "provider '{}' left unresolved shapes in a preallocated region; keep dynamic values private to a flat synchronous Host region with fixed ports",
+                            "provider '{}' left unresolved shapes in a preallocated region; keep dynamic values private to a synchronous Host region with fixed ports",
                             exec.ep.name()
                         ),
                     });
@@ -1740,11 +1749,19 @@ impl Executor {
     /// Every fixed producer must have passed cache admission during build.
     fn validate_preallocated_outputs(&self) -> Result<()> {
         for (step, binding) in self.plan.iter().zip(&self.kernel_bindings) {
+            let node = self.graph.node(step.node_id);
+            // Executor-owned children validate each result against the
+            // bound output before copying. They have no leaf kernel.
+            if self.child_context.is_some()
+                && !step.graph_kernel
+                && is_control_flow_op(&node.op_type, node.domain())
+            {
+                continue;
+            }
             if !binding
                 .as_ref()
                 .is_some_and(|key| self.cache.entries.contains_key(key))
             {
-                let node = self.graph.node(step.node_id);
                 return Err(RuntimeError::UnsupportedRegionBoundary {
                     reason: format!(
                         "node {} ({}::{}@{}) assigned to provider '{}' has no compiled static kernel; select a whole graph or compile each preallocated producer",

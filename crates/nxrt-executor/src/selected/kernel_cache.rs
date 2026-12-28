@@ -1225,6 +1225,10 @@ impl KernelCache {
         }
     }
 
+    pub(super) fn has_preallocated_outputs(&self) -> bool {
+        self.preallocated.is_some()
+    }
+
     pub(super) fn empty_for_same_plan(&self) -> Self {
         Self::for_plan(self.node_run_states.clone(), self.preallocated.as_ref())
     }

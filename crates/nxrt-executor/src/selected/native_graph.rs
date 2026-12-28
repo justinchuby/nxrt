@@ -541,7 +541,6 @@ impl GraphKernelCompiler for NativeGraphCompiler {
         if request.scope != GraphKernelScope::Unscoped
             || request.output_storage != TensorBodyOutputStorage::CallerProvided
             || !leaf.can_share_prepared_host_graph()
-            || request.inputs.is_empty()
         {
             return Ok(None);
         }
@@ -552,6 +551,8 @@ impl GraphKernelCompiler for NativeGraphCompiler {
             return Ok(None);
         };
         if !super::build::fixed_host_boundary(&graph, leaf)
+            || (!graph.subgraphs().is_empty()
+                && (!output.whole_caller_bound_region || request.graph.subgraphs().is_empty()))
             || graph
                 .nodes()
                 .values()
@@ -1524,10 +1525,9 @@ impl Executor {
             (None, None) => true,
             (Some(actual), Some(expected)) => Arc::ptr_eq(actual, expected),
             _ => false,
-        } || !self.graph.subgraphs().is_empty()
-        {
+        } {
             return Err(EpError::KernelFailed(
-                "compiled Native region changed the prepared resources or added control flow. Preserve the original envelope and the flat region contract".into(),
+                "compiled Native region changed the prepared resources. Preserve the original envelope for the entire Host program".into(),
             ));
         }
         NativeGraphCompiler::validate_scoped_host_body(
@@ -1537,7 +1537,7 @@ impl Executor {
                 storage: TensorBodyOutputStorage::CallerProvided,
                 selected_host_region: true,
                 owns_random: false,
-                whole_caller_bound_region: false,
+                whole_caller_bound_region: !self.graph.subgraphs().is_empty(),
             },
             true,
             "routed Host region",

@@ -700,8 +700,8 @@ impl Executor {
             if !value.accepts_output(dtype, &dims, need) {
                 let name = self.graph.value(vid).name.as_deref().unwrap_or("<unnamed>");
                 return Err(RuntimeError::Internal(format!(
-                    "external output '{name}' has {:?} {:?} ({} bytes), sequence op requires {:?} {:?} ({need} bytes)",
-                    value.dtype, value.shape, value.len, dtype, dims
+                    "external output '{name}' has {:?} {:?} ({} bytes), but its producer returned {dtype:?} {dims:?} ({need} bytes). Bind the actual result geometry or use a dynamic output",
+                    value.dtype, value.shape, value.len
                 )));
             }
         } else {

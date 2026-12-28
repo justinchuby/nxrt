@@ -154,6 +154,12 @@ when the graph cannot split; all effective pins must agree. Explicit resource
 admission can compare such offers across providers without splitting the
 graph. The provider compiles the bodies under the same Host resource scope.
 A partial offer cannot turn a control-flow body into a region boundary.
+A Native CPU leaf executes an eligible whole offer directly in the region
+executor. It preserves the names that nested bodies use for lexical
+captures. Child compilation stays on the selected leaf and inherits its
+resource envelope. The executor checks each If, Loop and Scan result
+against the caller's port before copying. A rejected result prevents
+publication, and a later invocation can use the same program.
 The native graph compiler treats a single control-flow owner and its nested
 bodies as one closed tensor region. Discovery and compilation use the same
 private lowering before checking leaf support. Newly introduced literals
@@ -1226,7 +1232,7 @@ Host offers compiled before that transaction still require unscoped artifacts.
 
 For a region with parent-supplied output buffers, the executor checks
 resolved kernels during construction and skips eager allocation of the
-parent's output buffers. A flat synchronous Host region can resolve a
+parent's output buffers. A synchronous Host region can resolve a
 private tensor at run time. For example, NonZero can produce a varying
 number of coordinates when only their fixed-length Shape crosses the cut.
 Every specialization, including one compiled after a private extent becomes
@@ -1265,7 +1271,7 @@ An explicit mixed plan rejects the following at placement or at the
 first kernel specialization that exposes the incompatibility:
 
 - symbolic or runtime-sized boundary outputs and shape relations across cuts;
-- `If`, `Loop`, `Scan`, subgraph bodies, and sequence operators/values;
+- control-flow bodies split across regions and sequence operators/values;
 - view-producing boundary kernels or strided partition boundaries;
 - EPContext repartitioning;
 - persistent external bindings and aliases that span regions;
@@ -1649,14 +1655,17 @@ as a routed Native region, with the original weight group and resource
 envelope. A failure leaves the primary usable and verification unpublished.
 
 Routed verification applies the same proof to each selected Native region.
-A compiled CPU offer can return a privately lowered, flat graph with
-fixed ports and its execution provider. The region executor binds the caller's buffers
-directly. It checks the ordered source ports before and after optimization
+A compiled CPU offer can return a privately lowered graph with fixed
+ports and its execution provider. The region executor binds the caller's
+buffers directly. It checks the ordered source ports before and after optimization
 and keeps immutable weights inside the region. A folded output consumed
 by another node is copied into its disjoint binding before dispatch.
 Verification shares the finalized graph while keeping separate mutable
-execution resources, including shape-dependent kernels. Nested bodies
-and compilers that decline this contract retain their scoped artifacts.
+execution resources, including shape-dependent kernels. Both a directly
+adopted Host root and a routed whole Host offer can share an immutable
+child compiler context for a stateless tensor tree.
+Each lane builds its own child executors, workspace and state scopes.
+Compilers that decline direct execution retain their scoped artifacts.
 
 Temporary Host replay checks its funding before replacing workspace and
 keeps the original output allocator. Exhausting its budget fails the call
