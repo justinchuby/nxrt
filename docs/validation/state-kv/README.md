@@ -320,6 +320,13 @@ histories, LSTM state, Philox counter and pending draw. A relocated
 rows and recurrent fields under three placements. A sibling at the same
 turn must lose its publication rights.
 
+The [nested choices](../../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/attempt.rs)
+include a replay that changes only the number of Philox draws. Promote the
+winner one level at a time. The old sibling has the same turn, KV and LSTM
+history but must lose publication rights. Read the pending draw before
+sampling again. Compare the readout and next append to fresh dense execution.
+Check that promotion leaves page counts and store traffic unchanged.
+
 The cold restart test saves an authorized cut, drops the program, moves
 the archive and starts a separate process with a paged owner. Check the
 next output and both slot histories. Reject a wrong deployment, slot,
