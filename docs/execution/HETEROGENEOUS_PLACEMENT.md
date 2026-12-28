@@ -1507,8 +1507,15 @@ Retaining the owner grants lifetime only. A failed completion revokes reuse
 before another producer write. Ordinary runs without warmup and partial
 granules keep invocation-local bindings.
 
-Each invocation stores values by source value and owning EP. The plan
-records the last consumer of each realization independently. When a region
+The planner assigns each (source value, owning EP) pair a slot. Shared
+readers use the producer's slot. Transfers name separate source and
+destination slots. Ordinary submissions and fixed replay use the same
+indices for binding, release and publication. Each execution context
+retains a position table and storage sized to peak live values. Only
+empty storage survives a call, including a failed call. Unfinished
+transfers keep their owners in recovery until completion.
+
+The plan records the last consumer of each realization independently. When a region
 completes, the owner can release a source even if a copy still has readers.
 Graph outputs and their Host mirrors stay live through publication. The
 compiled output list records the owning region, a materialized Host mirror

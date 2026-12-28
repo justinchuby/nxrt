@@ -78,6 +78,8 @@ use crate::plugin_provider::{StrictDeviceAdmission, StrictDeviceRegionOffer};
 use crate::session_plan::SessionPlan;
 use crate::tensor::{DeviceIoBinding, Tensor};
 
+mod residents;
+use residents::{RegionSlot, RegionSlots, RegionValues};
 mod transfers;
 use transfers::{TransferBatch, TransferRecovery};
 mod fixed_append;
@@ -6714,6 +6716,7 @@ impl Drop for ResidentValue {
 }
 
 struct RegionInput {
+    slot: RegionSlot,
     value: ValueId,
     name: String,
     owner: EpId,
@@ -6724,7 +6727,7 @@ struct RegionInput {
 enum InputSource {
     External,
     Resident,
-    Materialize(Transfer),
+    Materialize(Transfer, RegionSlot),
 }
 
 impl RegionInput {
@@ -6733,7 +6736,7 @@ impl RegionInput {
     fn can_refill_from_host(&self) -> bool {
         match self.source {
             InputSource::External => true,
-            InputSource::Materialize(edge) => edge.from.is_host_accessible(),
+            InputSource::Materialize(edge, _) => edge.from.is_host_accessible(),
             InputSource::Resident => false,
         }
     }
@@ -6742,7 +6745,7 @@ impl RegionInput {
         &self,
         residents: &'a RegionValues,
     ) -> Result<&'a nxrt_ep_api::abi::PluginDeviceTensor> {
-        match residents.get(&(self.value, self.owner)) {
+        match residents.get(self.slot) {
             Some(RegionValue::Opaque(tensor)) => Ok(tensor),
             _ => Err(SessionError::Internal(format!(
                 "Device input '{}' has no resident tensor on planned EpId({})",
@@ -6756,22 +6759,19 @@ impl RegionInput {
     fn plan(
         graph: &Graph,
         plan: &HeterogeneousPlan,
-        copies: &mut HashSet<(ValueId, EpId)>,
+        slots: &mut RegionSlots,
         partition: &Partition,
         value: ValueId,
         name: String,
     ) -> Result<Self> {
         let destination = partition.ep;
         let Some(node) = graph.value(value).producer() else {
-            let source = if partition.is_compiled_device() && !copies.insert((value, destination)) {
-                InputSource::Resident
-            } else {
-                InputSource::External
-            };
+            let (slot, source) = slots.external(value, destination, partition.is_compiled_device());
             return Ok(Self {
                 value,
                 name,
                 owner: destination,
+                slot,
                 source,
             });
         };
@@ -6790,7 +6790,8 @@ impl RegionInput {
         } else {
             destination
         };
-        let source = if producer == owner || !copies.insert((value, owner)) {
+        let (slot, fresh) = slots.bind(value, owner);
+        let source = if producer == owner || !fresh {
             InputSource::Resident
         } else {
             let transfer = plan
@@ -6807,12 +6808,13 @@ impl RegionInput {
                         value.0, producer.0, owner.0
                     ))
                 })?;
-            InputSource::Materialize(*transfer)
+            InputSource::Materialize(*transfer, slots.bind(value, producer).0)
         };
         Ok(Self {
             value,
             name,
             owner,
+            slot,
             source,
         })
     }
@@ -6833,7 +6835,7 @@ fn synchronous_device_cut_resident_input(
 ) -> Result<Option<ValueId>> {
     let inputs_by_region: HashMap<_, _> =
         bindings.iter().map(|(id, inputs)| (*id, inputs)).collect();
-    let mut copies = HashSet::new();
+    let mut slots = RegionSlots::default();
     // Host consumers cannot reserve an upload on the Device slot.
     for partition in plan
         .partitions
@@ -6850,7 +6852,7 @@ fn synchronous_device_cut_resident_input(
             let input = RegionInput::plan(
                 graph,
                 plan,
-                &mut copies,
+                &mut slots,
                 partition,
                 value,
                 subgraph_value_name(value),
@@ -6866,6 +6868,7 @@ fn synchronous_device_cut_resident_input(
 /// One step per source partition in the same order. Keep the hot owner
 /// key here. Node lists and Host offers live only in the selected plan.
 struct RegionStep {
+    output_slots: Box<[RegionSlot]>,
     ep: EpId,
     input_feeds: Vec<RegionInput>,
     output_values: Vec<ValueId>,
@@ -6877,14 +6880,19 @@ struct RegionStep {
 // Device reader. A later Host transfer always needs a resident entry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RegionRelease {
-    Resident(ValueId, EpId),
-    DevicePort(ValueId, EpId),
+    Resident(ValueId, EpId, RegionSlot),
+    DevicePort(ValueId, EpId, RegionSlot),
 }
 
 impl RegionRelease {
+    fn slot(self) -> RegionSlot {
+        match self {
+            Self::Resident(_, _, slot) | Self::DevicePort(_, _, slot) => slot,
+        }
+    }
     fn key(self) -> (ValueId, EpId) {
         match self {
-            Self::Resident(value, ep) | Self::DevicePort(value, ep) => (value, ep),
+            Self::Resident(value, ep, _) | Self::DevicePort(value, ep, _) => (value, ep),
         }
     }
 }
@@ -7138,10 +7146,6 @@ impl FixedRecording {
     }
 }
 
-/// The key is the source value and the provider that owns this realization.
-/// Shared edges use the producer's key. An upload has its own destination key.
-type RegionValues = HashMap<(ValueId, EpId), RegionValue>;
-
 enum RegionValue {
     Buffer(ResidentValue),
     Opaque(nxrt_ep_api::abi::PluginDeviceTensor),
@@ -7190,7 +7194,7 @@ fn can_share_fence(ep: EpId, release_after: &[RegionRelease], next: &[RegionInpu
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum OutputSlot {
     Forward(ValueId),
-    Resident(ValueId, EpId),
+    Resident(ValueId, EpId, RegionSlot),
     Repeat(usize),
 }
 
@@ -7216,14 +7220,18 @@ fn public_output_host_mirrors(
     mirrors
 }
 
-fn plan_outputs(graph: &Graph, parts: &[RegionStep]) -> Result<Box<[OutputSlot]>> {
+fn plan_outputs(
+    graph: &Graph,
+    parts: &[RegionStep],
+    slots: &RegionSlots,
+) -> Result<Box<[OutputSlot]>> {
     let mirrors = public_output_host_mirrors(
         graph,
         parts.iter().flat_map(|part| {
             part.input_feeds
                 .iter()
                 .filter_map(|input| match input.source {
-                    InputSource::Materialize(transfer) => Some(transfer),
+                    InputSource::Materialize(transfer, _) => Some(transfer),
                     _ => None,
                 })
         }),
@@ -7259,7 +7267,11 @@ fn plan_outputs(graph: &Graph, parts: &[RegionStep]) -> Result<Box<[OutputSlot]>
                     value.0
                 ))
             })?;
-            Ok(OutputSlot::Resident(value, *owner))
+            Ok(OutputSlot::Resident(
+                value,
+                *owner,
+                slots.get(value, *owner)?,
+            ))
         })
         .collect()
 }
@@ -7384,8 +7396,8 @@ fn plan_releases(outputs: &[OutputSlot], parts: &mut [RegionStep]) {
                 InputSource::External if matches!(part.runner, RegionTarget::Native(_)) => {
                     continue;
                 }
-                InputSource::Materialize(transfer) => {
-                    last.insert((input.value, transfer.from_ep), (index, false));
+                InputSource::Materialize(transfer, source_slot) => {
+                    last.insert((input.value, transfer.from_ep), (index, false, source_slot));
                 }
                 InputSource::External | InputSource::Resident => {}
             }
@@ -7394,12 +7406,12 @@ fn plan_releases(outputs: &[OutputSlot], parts: &mut [RegionStep]) {
             if !staged {
                 let device_port =
                     matches!(part.runner, RegionTarget::Device(_)) && input.owner == part.ep;
-                last.insert((input.value, input.owner), (index, device_port));
+                last.insert((input.value, input.owner), (index, device_port, input.slot));
             }
         }
     }
     for &slot in outputs {
-        if let OutputSlot::Resident(value, owner) = slot {
+        if let OutputSlot::Resident(value, owner, _) = slot {
             last.remove(&(value, owner));
         }
     }
@@ -7414,16 +7426,16 @@ fn plan_releases(outputs: &[OutputSlot], parts: &mut [RegionStep]) {
                 .iter()
                 .enumerate()
                 .filter_map(|(slot, &value)| {
-                    (!matches!(last.get(&(value, part.ep)), Some((_, true)))).then_some(slot)
+                    (!matches!(last.get(&(value, part.ep)), Some((_, true, _)))).then_some(slot)
                 })
                 .collect();
         }
     }
-    for ((value, ep), (index, device_port)) in last {
+    for ((value, ep), (index, device_port, slot)) in last {
         parts[index].release_after.push(if device_port {
-            RegionRelease::DevicePort(value, ep)
+            RegionRelease::DevicePort(value, ep, slot)
         } else {
-            RegionRelease::Resident(value, ep)
+            RegionRelease::Resident(value, ep, slot)
         });
     }
     for part in parts {
@@ -7438,6 +7450,9 @@ fn plan_releases(outputs: &[OutputSlot], parts: &mut [RegionStep]) {
 /// invocation is stateless and owns its compiled runtime. Each execution
 /// context supplies its own stream, storage, validation and publication.
 struct RegionProgram {
+    resident_count: usize,
+    #[cfg(test)]
+    slots: RegionSlots,
     graph: Arc<Graph>,
     inputs: TensorInputPlan,
     boundary_ports: std::sync::OnceLock<BoundaryPorts>,
@@ -7494,6 +7509,7 @@ pub(crate) struct RegionRouting {
     persistent_aliases: HashSet<(ValueId, ValueId)>,
     // Only port identities and empty binding capacity survive a call.
     scratch_bindings: HostBindings<'static>,
+    scratch_values: residents::ResidentScratch,
     // The session-facing owner can differ from every private compiler.
     pub(crate) host_output_allocator: crate::HostTensorAllocator,
     leases: BoundaryLeases,
@@ -7501,7 +7517,7 @@ pub(crate) struct RegionRouting {
     pub(crate) private_arena: bool,
     last_transfer_count: usize,
     #[cfg(test)]
-    last_release_counts: HashMap<(ValueId, EpId), usize>,
+    last_release_counts: Vec<usize>,
 }
 
 struct BuiltRegion {
@@ -7925,7 +7941,7 @@ impl SessionPlan {
             }
         }
 
-        let mut copies = HashSet::new();
+        let mut slots = RegionSlots::default();
         let mut native = smallvec::SmallVec::<Executor, 1>::with_capacity(
             plan.partitions.len().saturating_sub(device_kernels.len()),
         );
@@ -7965,7 +7981,7 @@ impl SessionPlan {
                         RegionInput::plan(
                             &graph,
                             &plan,
-                            &mut copies,
+                            &mut slots,
                             partition,
                             value,
                             subgraph_value_name(value),
@@ -7987,6 +8003,7 @@ impl SessionPlan {
                 steps.push(RegionStep {
                     ep: partition.ep,
                     input_feeds,
+                    output_slots: slots.outputs(&partition.outputs, partition.ep),
                     output_values: partition.outputs.clone(),
                     release_after: Vec::new(),
                     runner: RegionTarget::Device(DeviceCall {
@@ -8011,9 +8028,10 @@ impl SessionPlan {
                 input_feeds: input_feeds
                     .into_iter()
                     .map(|(value, name)| {
-                        RegionInput::plan(&graph, &plan, &mut copies, partition, value, name)
+                        RegionInput::plan(&graph, &plan, &mut slots, partition, value, name)
                     })
                     .collect::<Result<_>>()?,
+                output_slots: slots.outputs(&output_values, partition.ep),
                 output_values,
                 runner: {
                     let index = NativeRegionId(native.len());
@@ -8024,13 +8042,16 @@ impl SessionPlan {
             });
         }
 
-        let outputs = plan_outputs(&graph, &steps)?;
+        let outputs = plan_outputs(&graph, &steps, &slots)?;
         plan_releases(&outputs, &mut steps);
         if device_disposition == Some(PluginOutputDisposition::Resident) {
             plan_fixed_spans(&mut steps, &device_ports, &provider_by_ep);
             plan_device_submissions(&plan, &mut steps, &native);
         }
         let program = Arc::new(RegionProgram {
+            resident_count: slots.len(),
+            #[cfg(test)]
+            slots,
             inputs: TensorInputPlan::new(&graph),
             boundary_ports: Default::default(),
             shared: SharedBoundaryPlan::plan(&graph, &plan, &provider_by_ep, &steps)?,
@@ -8086,11 +8107,12 @@ impl RegionRouting {
             }),
             persistent_aliases: Default::default(),
             scratch_bindings: Default::default(),
+            scratch_values: Default::default(),
             host_output_allocator,
             program,
             last_transfer_count: 0,
             #[cfg(test)]
-            last_release_counts: HashMap::new(),
+            last_release_counts: Vec::new(),
         })
     }
 
@@ -8291,8 +8313,11 @@ impl RegionRouting {
 
     #[cfg(test)]
     pub(crate) fn last_release_count(&self, value: ValueId, ep: EpId) -> usize {
-        self.last_release_counts
-            .get(&(value, ep))
+        self.program
+            .slots
+            .get(value, ep)
+            .ok()
+            .and_then(|slot| self.last_release_counts.get(slot.0))
             .copied()
             .unwrap_or(0)
     }
@@ -8375,19 +8400,19 @@ impl RegionRouting {
         graph: &Graph,
         owner: &Arc<dyn ExecutionProvider>,
         transfer: Transfer,
+        source_slot: RegionSlot,
+        target_slot: RegionSlot,
         batch: &mut TransferBatch<'_>,
         lane: &DeviceLane,
     ) -> Result<()> {
-        let Transfer { value, to_ep, .. } = transfer;
+        let value = transfer.value;
         let residents = &mut *batch.residents;
-        let source = residents
-            .get_mut(&(value, transfer.from_ep))
-            .ok_or_else(|| {
-                SessionError::Internal(format!(
-                    "authoritative value {} on EpId({}) is not resident",
-                    value.0, transfer.from_ep.0
-                ))
-            })?;
+        let source = residents.get_mut(source_slot).ok_or_else(|| {
+            SessionError::Internal(format!(
+                "authoritative value {} on EpId({}) is not resident",
+                value.0, transfer.from_ep.0
+            ))
+        })?;
         let source = match source {
             RegionValue::Buffer(source) => source,
             RegionValue::Readback(_) | RegionValue::Opaque(_) | RegionValue::FixedOutput { .. } => {
@@ -8401,7 +8426,7 @@ impl RegionRouting {
                 let shape = as_static_shape(metadata.shape()).expect("validated static shape");
                 let destination =
                     Self::device_readback(source, lane, owner, metadata.dtype(), shape)?;
-                residents.insert((value, to_ep), RegionValue::Buffer(destination));
+                residents.insert(target_slot, RegionValue::Buffer(destination))?;
                 return Ok(());
             }
             RegionValue::Strings(_) => {
@@ -8448,9 +8473,15 @@ impl RegionRouting {
             let host = unsafe { std::slice::from_raw_parts_mut(ptr, logical_bytes) };
             source.owner.copy_to_host_uninit(source.buffer(), host)?;
         } else {
-            return batch.submit(transfer, destination, logical_bytes);
+            return batch.submit(
+                transfer,
+                source_slot,
+                target_slot,
+                destination,
+                logical_bytes,
+            );
         }
-        residents.insert((value, to_ep), RegionValue::Buffer(destination));
+        residents.insert(target_slot, RegionValue::Buffer(destination))?;
         Ok(())
     }
 
@@ -8478,11 +8509,19 @@ impl RegionRouting {
         let consumer = Arc::clone(child.provider());
         let mut batch = TransferBatch::new(residents, owner, &mut self.transfers);
         for input in input_feeds {
-            if let InputSource::Materialize(transfer) = input.source {
+            if let InputSource::Materialize(transfer, source_slot) = input.source {
                 let lane = lane.ok_or_else(|| SessionError::Internal(format!(
                     "region {partition_index} cannot materialize value #{} while a Device submission is pending. Fence the producer first.", transfer.value.0
                 )))?;
-                Self::materialize_on(&self.program.graph, owner, transfer, &mut batch, lane)?;
+                Self::materialize_on(
+                    &self.program.graph,
+                    owner,
+                    transfer,
+                    source_slot,
+                    input.slot,
+                    &mut batch,
+                    lane,
+                )?;
                 self.last_transfer_count += 1;
             }
         }
@@ -8493,8 +8532,9 @@ impl RegionRouting {
         for RegionInput {
             value,
             name,
-            owner,
+            slot,
             source,
+            ..
         } in input_feeds
         {
             if caller
@@ -8525,7 +8565,7 @@ impl RegionRouting {
             } else if self.program.graph.value(*value).dtype() == DataType::String {
                 let tensor = batch
                     .residents
-                    .get(&(*value, *owner))
+                    .get(*slot)
                     .and_then(|r| match r {
                         RegionValue::Strings(t) => Some(t),
                         _ => None,
@@ -8574,6 +8614,7 @@ impl RegionRouting {
             value,
             name,
             owner: resident_ep,
+            slot,
             source,
         } in input_feeds
         {
@@ -8584,7 +8625,7 @@ impl RegionRouting {
             }
             let resident = batch
                 .residents
-                .get(&(*value, *resident_ep))
+                .get(*slot)
                 .and_then(RegionValue::buffer_owner)
                 .ok_or_else(|| {
                     SessionError::Internal(format!(
@@ -8632,10 +8673,10 @@ impl RegionRouting {
                 "heterogeneous partition returned the wrong number of outputs".into(),
             ));
         }
-        for (value, output) in output_values.iter().copied().zip(returned) {
+        for (slot, (value, output)) in output_values.iter().copied().zip(returned).enumerate() {
             match (self.program.graph.value(value).dtype(), output) {
                 (DataType::String, Some(tensor)) if tensor.dtype == DataType::String => {
-                    residents.insert((value, ep), RegionValue::Strings(tensor));
+                    residents.insert(part.output_slots[slot], RegionValue::Strings(tensor))?;
                 }
                 (dtype, None) if dtype != DataType::String => {}
                 _ => {
@@ -8646,8 +8687,8 @@ impl RegionRouting {
                 }
             }
         }
-        for (_, value, resident) in output_residents {
-            residents.insert((value, ep), RegionValue::Buffer(resident));
+        for (slot, _, resident) in output_residents {
+            residents.insert(part.output_slots[slot], RegionValue::Buffer(resident))?;
         }
 
         Ok(())
@@ -8682,10 +8723,8 @@ impl RegionRouting {
                 // for this feed before resolving the compiled boundary.
                 Ok(tensor.host_bytes()?)
             }
-            InputSource::Materialize(transfer) => {
-                let Some(RegionValue::Buffer(resident)) =
-                    residents.get(&(*value, transfer.from_ep))
-                else {
+            InputSource::Materialize(transfer, source_slot) => {
+                let Some(RegionValue::Buffer(resident)) = residents.get(*source_slot) else {
                     return Err(SessionError::Internal(format!(
                         "Device input '{name}' has no completed Host buffer on planned EpId({})",
                         transfer.from_ep.0,
@@ -8743,7 +8782,7 @@ impl RegionRouting {
             let mut port = bindings.ports.take(bytes.len());
             let tensor = resolved.upload_input(stream, slot, bytes, &mut port)?;
             run.residents
-                .insert((input.value, part.ep), RegionValue::Opaque(tensor));
+                .insert(input.slot, RegionValue::Opaque(tensor))?;
         }
         // Keep partial loans local so an allocation or binding failure drops
         // them immediately. No in-flight storage can return via this table.
@@ -8779,7 +8818,7 @@ impl RegionRouting {
         if let Some(binding) = append {
             let part = &self.program.steps[index];
             let mut transfers = 0;
-            let (value, bytes) = binding.run(
+            let (slot, bytes) = binding.run(
                 index,
                 &part.input_feeds,
                 run.extents,
@@ -8788,7 +8827,7 @@ impl RegionRouting {
             )?;
             self.last_transfer_count += transfers;
             run.residents
-                .insert((value, part.ep), RegionValue::Readback(bytes));
+                .insert(part.output_slots[slot], RegionValue::Readback(bytes))?;
             return Ok(CompletedBatch::PrivatePorts(1));
         }
         let Some(stream) = &lane.stream else {
@@ -8825,7 +8864,7 @@ impl RegionRouting {
                     part.output_values.len()
                 )));
             }
-            for (&value, output) in part.output_values.iter().zip(outputs) {
+            for (slot, (&value, output)) in part.output_values.iter().zip(outputs).enumerate() {
                 let PluginDeviceOutput::Host(bytes) = output else {
                     return Err(SessionError::Internal(format!(
                         "synchronous Device region {index} returned a resident output #{}. Request all outputs on Host",
@@ -8833,7 +8872,7 @@ impl RegionRouting {
                     )));
                 };
                 run.residents
-                    .insert((value, part.ep), RegionValue::Readback(bytes));
+                    .insert(part.output_slots[slot], RegionValue::Readback(bytes))?;
             }
             self.last_transfer_count += transfers;
             return Ok(CompletedBatch::Ordinary(1));
@@ -9090,7 +9129,7 @@ impl RegionRouting {
                 // sources keep their normal last uses, including publication.
                 for refill in &plan.refills {
                     let input = &parts[refill.call].input_feeds[refill.slot];
-                    run.residents.remove(&(input.value, input.owner));
+                    run.residents.remove(input.slot);
                 }
                 let attempt = (sequences.policy == FixedSequencePolicy::Capture
                     && !already_attempted)
@@ -9145,15 +9184,14 @@ impl RegionRouting {
                 unreachable!("admitted fixed Device sequence")
             };
             for &output in &region.ports.fixed_readbacks {
-                let value = part.output_values[output];
                 run.residents.insert(
-                    (value, part.ep),
+                    part.output_slots[output],
                     RegionValue::FixedOutput {
                         sequence_start: first,
                         call,
                         output,
                     },
-                );
+                )?;
             }
         }
         Ok(count)
@@ -9204,8 +9242,8 @@ impl RegionRouting {
                 "selected Device region did not produce its full output boundary".into(),
             ));
         }
-        for (&value, output) in part.output_values.iter().zip(outputs) {
-            residents.insert((value, part.ep), RegionValue::Opaque(output));
+        for (&slot, output) in part.output_slots.iter().zip(outputs) {
+            residents.insert(slot, RegionValue::Opaque(output))?;
         }
         Ok(())
     }
@@ -9388,8 +9426,8 @@ impl RegionRouting {
                 {
                     continue;
                 }
-                let key @ (value, owner) = release.key();
-                let resident = residents.remove(&key).ok_or_else(|| {
+                let (value, owner) = release.key();
+                let resident = residents.remove(release.slot()).ok_or_else(|| {
                     SessionError::Internal(format!(
                         "region {index} completed without planned value #{} on EpId({})",
                         value.0, owner.0
@@ -9398,7 +9436,7 @@ impl RegionRouting {
                 resident.release(workspace.as_deref_mut())?;
                 #[cfg(test)]
                 {
-                    *self.last_release_counts.entry(key).or_default() += 1;
+                    self.last_release_counts[release.slot().0] += 1;
                 }
             }
         }
@@ -9411,8 +9449,8 @@ impl RegionRouting {
         inputs: RegionInputs<'_>,
         extents: &HashMap<nxrt_ir::SymbolId, usize>,
         lane: &mut DeviceLane,
-        mut publication: Publication<'_, '_>,
-        mut append: Option<fixed_append::Submission<'_, '_>>,
+        publication: Publication<'_, '_>,
+        append: Option<fixed_append::Submission<'_, '_>>,
     ) -> Result<()> {
         // Only a successful ticket entry can open the common permit.
         // If even one retirement failed, refuse before any writer runs.
@@ -9436,10 +9474,43 @@ impl RegionRouting {
             self.ensure_device_stream(lane)?;
         }
 
-        let mut residents = RegionValues::new();
+        // Return only empty storage to this context. On unwind the entire
+        // invocation drops locally, leaving a fresh table for the next run.
+        let mut residents = self.scratch_values.take(self.program.resident_count);
+        let result = self.execute_regions(
+            native,
+            inputs,
+            extents,
+            lane,
+            publication,
+            append,
+            &mut residents,
+        );
+        self.scratch_values.park(residents);
+        result
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "keep invocation-local residents separate from the execution context and its lane"
+    )]
+    fn execute_regions(
+        &mut self,
+        native: &mut [Executor],
+        inputs: RegionInputs<'_>,
+        extents: &HashMap<nxrt_ir::SymbolId, usize>,
+        lane: &mut DeviceLane,
+        mut publication: Publication<'_, '_>,
+        mut append: Option<fixed_append::Submission<'_, '_>>,
+        residents: &mut RegionValues,
+    ) -> Result<()> {
         self.last_transfer_count = 0;
         #[cfg(test)]
-        self.last_release_counts.clear();
+        {
+            self.last_release_counts.clear();
+            self.last_release_counts
+                .resize(self.program.resident_count, 0);
+        }
         let mut next = 0;
         while next < self.program.steps.len() {
             let start = next;
@@ -9449,7 +9520,7 @@ impl RegionRouting {
                         native,
                         extents,
                         inputs,
-                        residents: &mut residents,
+                        residents,
                         bound: publication.bindings.as_deref(),
                         cpu: Ok(0),
                     };
@@ -9461,19 +9532,14 @@ impl RegionRouting {
                         native,
                         start,
                         inputs,
-                        &mut residents,
+                        residents,
                         Some(lane),
                         publication.bindings.as_deref_mut(),
                     )?;
                     (CompletedBatch::Ordinary(1), 0)
                 }
             };
-            self.retire_regions(
-                start,
-                submitted,
-                &mut residents,
-                lane.workspace.as_deref_mut(),
-            )?;
+            self.retire_regions(start, submitted, residents, lane.workspace.as_deref_mut())?;
             next += submitted.len();
             // CPU regions executed during the Device submission retired
             // their own last uses immediately, including on long Host tails.
@@ -9538,7 +9604,7 @@ impl RegionRouting {
                         }
                     }
                 }
-                OutputSlot::Resident(value, ep) => {
+                OutputSlot::Resident(value, ep, slot) => {
                     if publication
                         .bindings
                         .as_ref()
@@ -9547,7 +9613,7 @@ impl RegionRouting {
                         publication.outputs.push_bound()?;
                         continue;
                     }
-                    let resident = residents.remove(&(value, ep)).ok_or_else(|| {
+                    let resident = residents.remove(slot).ok_or_else(|| {
                         SessionError::Internal(format!(
                             "graph output value {} was never produced on EpId({})",
                             value.0, ep.0
@@ -9555,7 +9621,7 @@ impl RegionRouting {
                     })?;
                     #[cfg(test)]
                     {
-                        *self.last_release_counts.entry((value, ep)).or_default() += 1;
+                        self.last_release_counts[slot.0] += 1;
                     }
                     match resident {
                         mut source @ (RegionValue::Readback(_)
@@ -9589,11 +9655,11 @@ impl RegionRouting {
             };
             publication.outputs.push_tensor(mark_output(tensor))?;
         }
-        for (_key, resident) in residents {
+        for (_slot, resident) in residents.drain() {
             resident.release(lane.workspace.as_deref_mut())?;
             #[cfg(test)]
             {
-                *self.last_release_counts.entry(_key).or_default() += 1;
+                self.last_release_counts[_slot.0] += 1;
             }
         }
         Ok(())

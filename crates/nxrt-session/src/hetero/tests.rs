@@ -15752,13 +15752,22 @@ fn fan_out_boundary_transfer_is_deduplicated() {
         &OnnxLoadLimits::default(),
     )
     .unwrap();
+    let slots = &executor.routing().unwrap().program.slots;
     assert_eq!(
         executor.routing().unwrap().program.steps[1].release_after,
-        [RegionRelease::Resident(y, EpId(0))]
+        [RegionRelease::Resident(
+            y,
+            EpId(0),
+            slots.get(y, EpId(0)).unwrap()
+        )]
     );
     assert_eq!(
         executor.routing().unwrap().program.steps[2].release_after,
-        [RegionRelease::Resident(y, EpId(1))]
+        [RegionRelease::Resident(
+            y,
+            EpId(1),
+            slots.get(y, EpId(1)).unwrap()
+        )]
     );
     for data in [[-1., 2., -3., 4.], [7., -5., 3., 0.]] {
         let x_val = Tensor::from_f32(&[4], &data).unwrap();
@@ -15799,6 +15808,7 @@ fn device_ports_forward_only_same_owner_outputs_in_the_submitted_prefix() {
 fn ordered_dispatch_requires_ready_inputs_and_no_early_device_release() {
     let device = EpId(1);
     let mut input = RegionInput {
+        slot: RegionSlot(0),
         name: "x".into(),
         owner: device,
         value: ValueId(0),
@@ -15810,13 +15820,13 @@ fn ordered_dispatch_requires_ready_inputs_and_no_early_device_release() {
     assert!(check(&input, &[]));
     assert!(check(
         &input,
-        &[RegionRelease::Resident(ValueId(1), EpId(0))]
+        &[RegionRelease::Resident(ValueId(1), EpId(0), RegionSlot(0))]
     ));
     assert!(!check(
         &input,
-        &[RegionRelease::DevicePort(ValueId(1), device)]
+        &[RegionRelease::DevicePort(ValueId(1), device, RegionSlot(1))]
     ));
-    let private = RegionRelease::DevicePort(ValueId(1), device);
+    let private = RegionRelease::DevicePort(ValueId(1), device, RegionSlot(1));
     input.source = InputSource::External;
     assert!(check(&input, &[]));
     assert!(!check(&input, &[private]));
@@ -16629,10 +16639,11 @@ fn repeated_results_are_independent_and_keep_the_first_output_position() {
         &limits,
     )
     .unwrap();
+    let slots = &executor.routing().unwrap().program.slots;
     assert_eq!(
         &*executor.routing().unwrap().program.outputs,
         &[
-            OutputSlot::Resident(y, EpId(1)),
+            OutputSlot::Resident(y, EpId(1), slots.get(y, EpId(1)).unwrap()),
             OutputSlot::Forward(x),
             OutputSlot::Repeat(0),
             OutputSlot::Repeat(0),
@@ -16675,6 +16686,7 @@ fn returned_boundary_survives_its_last_consumer_and_failed_invocations() {
         &limits,
     )
     .unwrap();
+    let slots = &executor.routing().unwrap().program.slots;
     // Only the original result is published. Its CPU copy can be
     // released as soon as the consuming region has completed.
     assert!(
@@ -16683,7 +16695,11 @@ fn returned_boundary_survives_its_last_consumer_and_failed_invocations() {
             .unwrap()
             .program
             .outputs
-            .contains(&OutputSlot::Resident(y, EpId(0)))
+            .contains(&OutputSlot::Resident(
+                y,
+                EpId(0),
+                slots.get(y, EpId(0)).unwrap()
+            ))
     );
     assert!(
         executor.routing().unwrap().program.steps[0]
@@ -16692,7 +16708,11 @@ fn returned_boundary_survives_its_last_consumer_and_failed_invocations() {
     );
     assert_eq!(
         executor.routing().unwrap().program.steps[1].release_after,
-        [RegionRelease::Resident(y, EpId(1))]
+        [RegionRelease::Resident(
+            y,
+            EpId(1),
+            slots.get(y, EpId(1)).unwrap()
+        )]
     );
     for data in [[-1., 2., -3., 4.], [7., -5., 3., 0.]] {
         let missing = executor.run(&[]).unwrap_err();
@@ -23072,6 +23092,10 @@ fn region_buffer_loans_complete_once_and_recover_both_sides_of_a_failed_kernel()
         )
     };
     let _ = executor.run(&[("x", &x)]).unwrap();
+    let empty_capacity =
+        |plan: &SessionPlan| plan.routing().unwrap().scratch_values.empty_capacity();
+    let warmed = empty_capacity(&executor);
+    assert!(warmed.0 > 0 && warmed.1 > 0);
     let before = syncs();
     let output = executor.run(&[("x", &x)]).unwrap();
     assert_eq!(output[0].to_vec_f32(), [-1., 0., -3., 0.]);
@@ -23085,12 +23109,14 @@ fn region_buffer_loans_complete_once_and_recover_both_sides_of_a_failed_kernel()
     assert!(error.to_string().contains("consumer completion"), "{error}");
     assert!(dest.pending.lock().unwrap().is_empty());
     assert_eq!(frees(), baseline);
+    assert_eq!(empty_capacity(&executor), warmed);
     let blocked = executor.run(&[("x", &retry)]).unwrap_err();
     assert!(blocked.to_string().contains("quarantined"), "{blocked}");
     assert_eq!(frees(), baseline);
     *dest.fault.lock().unwrap() = None;
     let result = executor.run(&[("x", &retry)]).unwrap();
     assert_eq!(result[0].to_vec_f32(), [0., -6., 0., -8.]);
+    assert_eq!(empty_capacity(&executor), warmed);
     assert!(frees() >= baseline + 2);
     assert_eq!(output[0].to_vec_f32(), [-1., 0., -3., 0.]);
 }
@@ -23275,14 +23301,17 @@ fn async_transfer_only_the_submitting_provider_inherits_stream_order() {
         let mut source = ResidentValue::allocate(DataType::Uint8, vec![4], cpu.clone()).unwrap();
         cpu.copy_from_host(&[1, 2, 3, 4], source.buffer_mut())
             .unwrap();
-        let mut values = RegionValues::from([(
-            (transfer.value, transfer.from_ep),
-            RegionValue::Buffer(source),
-        )]);
+        let mut values = RegionValues::default();
+        values.start(2);
+        values
+            .insert(RegionSlot(0), RegionValue::Buffer(source))
+            .unwrap();
         let mut recovery = TransferRecovery::default();
         let mut batch = TransferBatch::new(&mut values, &owner, &mut recovery);
         let target = ResidentValue::allocate(DataType::Uint8, vec![4], owner.clone()).unwrap();
-        batch.submit(transfer, target, 4).unwrap();
+        batch
+            .submit(transfer, RegionSlot(0), RegionSlot(1), target, 4)
+            .unwrap();
         let initial = dest.drains.load(Ordering::Relaxed);
         batch.before_consumer(consumer).unwrap();
         assert_eq!(
@@ -24650,18 +24679,30 @@ fn deferred_region_session(
     }
     assert_eq!(
         execution.program.outputs[1],
-        OutputSlot::Resident(y, published)
+        OutputSlot::Resident(
+            y,
+            published,
+            execution.program.slots.get(y, published).unwrap()
+        )
     );
     assert_eq!(
         execution.program.steps[0].release_after,
-        [RegionRelease::DevicePort(x, device)]
+        [RegionRelease::DevicePort(
+            x,
+            device,
+            execution.program.slots.get(x, device).unwrap()
+        )]
     );
     assert!(execution.program.steps[1].release_after.is_empty());
     if host_reads_y {
         // The Host mirror serves both the Add and publication.
         assert_eq!(
             execution.program.steps[2].release_after,
-            [RegionRelease::Resident(y, device)]
+            [RegionRelease::Resident(
+                y,
+                device,
+                execution.program.slots.get(y, device).unwrap()
+            )]
         );
     } else {
         assert!(execution.program.steps[2].release_after.is_empty());
