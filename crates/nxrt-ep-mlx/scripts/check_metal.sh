@@ -53,6 +53,7 @@ session_test() {
 }
 ONNXRUNTIME_EP_MLX_DEVICE_TENSORS=1 session_test state::feedback::resident::tests::mlx_opaque_whole_program_keeps_host_io_explicit
 ONNXRUNTIME_EP_MLX_DEVICE_TENSORS=1 session_test hetero::tests::mlx_governed_device_cuts_survive_pressure_and_session_teardown
+ONNXRUNTIME_EP_MLX_DEVICE_TENSORS=1 session_test hetero::tests::region_resources_tests::mlx_shared_workspace_funds_whole_and_mixed_device_regions
 ONNXRUNTIME_EP_MLX_DEVICE_TENSORS=1 session_test state::feedback::resident::tests::mlx_resident_history_without_intermediate_readback
 ONNXRUNTIME_EP_MLX_DEVICE_TENSORS=1 session_test state::feedback::resident::tests::growth::mlx_resident_restart_with_no_spare_host_payload
 ONNXRUNTIME_EP_MLX_DEVICE_TENSORS=1 session_test state::feedback::resident::tests::growth::moves::mlx_resident_shrink_strided_profiles

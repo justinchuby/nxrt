@@ -940,7 +940,7 @@ impl PluginExecutionPlan {
         model_path: Option<&Path>,
         expected_stream_aware: bool,
     ) -> Result<Vec<PluginCompiledKernel>> {
-        Self::validate_host_provider(host_provider.as_ref())?;
+        Self::validate_host_provider(library, host_provider.as_ref())?;
         if library.contract.resident_binding().is_none() {
             return Err(device::kernel_error(
                 "selected Device regions need a strict Device plugin registration; staged and Host profiles cannot share this runtime",
@@ -1280,7 +1280,7 @@ impl PluginExecutionPlan {
         model_path: Option<&Path>,
         select_host_claims: Option<&mut HostClaimSelector<'_>>,
     ) -> Result<(Vec<SubgraphClaim>, Self)> {
-        Self::validate_host_provider(host_provider.as_ref())?;
+        Self::validate_host_provider(library, host_provider.as_ref())?;
         if geometry == PluginDeviceGeometry::Symbolic
             && library.contract.resident_binding().is_none()
         {
@@ -1309,14 +1309,19 @@ impl PluginExecutionPlan {
         )
     }
 
-    fn validate_host_provider(host_provider: &dyn ExecutionProvider) -> Result<()> {
+    fn validate_host_provider(
+        library: &PluginLibrary,
+        host_provider: &dyn ExecutionProvider,
+    ) -> Result<()> {
         if host_provider.device_type() != nxrt_ir::DeviceType::Cpu {
             return Err(EpError::KernelFailed(format!(
                 "plugin Host scratch source must be a CPU execution provider, got {:?}; pass this session’s configured Host provider",
                 host_provider.device_id()
             )));
         }
-        Ok(())
+        library
+            .contract
+            .validate_workspace_domain(host_provider.resource_domain())
     }
 
     #[allow(clippy::too_many_arguments)]

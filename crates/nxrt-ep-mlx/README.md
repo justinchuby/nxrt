@@ -82,6 +82,17 @@ reserves its address range once until free, including while a fence is
 pending. This admission limit excludes MLX internal arrays and caches.
 The existing scoped allocator still owns allocations made in Native scopes.
 
+To reserve both from one Host budget, use the CPU provider's resource
+domain to prepare the MLX scopes and reserve a separate nonempty Host
+`SessionWorkspace` grant for ports. Pass the grant to
+`GovernedDeviceMemory::from_shared_workspace(0, grant)` and pass the scopes
+to the session's `execution_resources`. The port pool shares one hard limit
+across clones. It retains the reservation until the last owner or outstanding
+binding drops. For an explicit split, list the same CPU compiler instance
+used to construct the plugin and pin every source node to one of the two
+providers. The Metal check runs whole and split plans with three 8 MiB
+scopes and a 1 MiB port pool under a 32 MiB Host limit and zero Device budget.
+
 The [Metal check](scripts/check_metal.sh) compares the same three-node graph
 on CPU, as a single MLX program and with the middle node pinned to CPU.
 It exercises a refused allocation, retries on the same session, interleaves

@@ -35828,6 +35828,7 @@ fn selected_device_cover_prices_only_reported_lowered_work() {
                 Some(&weights),
                 &limits,
                 Some(crate::placement::SessionRegionPlanning {
+                    resources: None,
                     model_path: None,
                     preparation,
                 }),

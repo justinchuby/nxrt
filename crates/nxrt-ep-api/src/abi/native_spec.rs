@@ -107,6 +107,23 @@ impl PluginContract {
         )
     }
 
+    /// Validate a delegated binding budget before discovery or compilation.
+    pub fn validate_workspace_domain(
+        &self,
+        domain: Option<&crate::resources::ResourceDomain>,
+    ) -> Result<()> {
+        if let Some(memory) = self.governed_memory() {
+            memory.validate_domain(domain)?;
+        }
+        Ok(())
+    }
+
+    /// Free capacity within an explicitly delegated shared workspace.
+    /// The original physical reservation is already charged to the parent.
+    pub fn shared_workspace_available(&self) -> Option<u64> {
+        self.governed_memory()?.shared_workspace_available()
+    }
+
     pub(super) fn governed_memory(&self) -> Option<&GovernedDeviceMemory> {
         match &self.device {
             Some((PluginDeviceFactory::Governed(memory), _)) => Some(memory),

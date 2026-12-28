@@ -114,19 +114,23 @@ impl EpCandidate {
         self
     }
 
-    /// Clamp the remaining budget against live capacity. Opaque resident
-    /// bindings use `Tier::Device` even on unified hardware. Native Host
-    /// buffers use `Tier::Host`.
+    /// Clamp the budget against live capacity. A delegated workspace
+    /// provides its own headroom within an existing reservation. Otherwise
+    /// opaque resident bindings use `Tier::Device` and Native Host buffers
+    /// use `Tier::Host`.
     #[must_use]
     pub fn with_memory_governor(mut self, governor: &dyn MemoryGovernor) -> Self {
-        let tier = if resident_device_plugin(self.provider.as_ref()).is_some()
-            || !self.provider.device_id().is_host_accessible()
-        {
-            Tier::Device
+        let avail = if let Some(plugin) = resident_device_plugin(self.provider.as_ref()) {
+            plugin
+                .spec()
+                .contract()
+                .shared_workspace_available()
+                .unwrap_or_else(|| governor.available(Tier::Device))
+        } else if self.provider.device_id().is_host_accessible() {
+            governor.available(Tier::Host)
         } else {
-            Tier::Host
+            governor.available(Tier::Device)
         };
-        let avail = governor.available(tier);
         self.remaining_device_bytes = Some(
             self.remaining_device_bytes
                 .map_or(avail, |prev| prev.min(avail)),
@@ -760,6 +764,7 @@ pub struct PlacementPlanner {
 type PlacementPins = HashMap<EpId, nxrt_ep_api::SharedWeightResidency>;
 
 pub(crate) struct SessionRegionPlanning<'a> {
+    pub(crate) resources: Option<&'a Arc<nxrt_ep_api::resources::ExecutionResources>>,
     pub(crate) model_path: Option<&'a std::path::Path>,
     pub(crate) preparation: crate::PreparationOptions,
 }
@@ -1614,6 +1619,20 @@ impl PlacementPlanner {
                         && compile_only_host_compiler(candidate.provider.as_ref())
                 }));
         let fully_pinned = pinned.len() == source.num_nodes();
+        let scoped_pair = context.resources.is_some();
+        // The Host context must be the exact allocation owner of the Device.
+        // Do not let a prepared envelope bypass modeled ceilings, substitute
+        // a different allocator or participate in speculative owner selection.
+        if scoped_pair
+            && (!hetero_enabled
+                || !unprepared_source
+                || !fully_pinned
+                || pinned_owners.len() != 2
+                || caller_byte_ceilings
+                || effective_budgets.values().any(Option::is_some))
+        {
+            return Ok(None);
+        }
         let needs_owner_scoring = self.needs_owner_scoring(hard, fully_pinned);
         let fixed_device_ceiling = fully_pinned
             && (caller_byte_ceilings
@@ -1632,7 +1651,7 @@ impl PlacementPlanner {
             && *fixed_budget_geometry;
         let fits_pins = |host, device| pinned_owners.iter().all(|&ep| ep == host || ep == device);
         if (!caller_byte_ceilings || budgeted_device_cover)
-            && (can_compete || allow_homogeneous_comparison)
+            && (can_compete || allow_homogeneous_comparison || scoped_pair)
             && !source.nodes().is_empty()
         {
             // Unpinned work may choose an owner only if none of the
@@ -1671,15 +1690,16 @@ impl PlacementPlanner {
             let defer_device_certification = unpinned && self.cost_model.is_none();
             if (region_only || fully_pinned)
                 && let Some(host) = governed_device_cohort_host(assigned.iter().copied())
-                && assigned.iter().all(|slot| {
-                    if budgeted_device_cover && slot.ep != host.ep {
-                        // The modeled ceiling can only reject offers. Actual
-                        // Device backing still requires governed admission.
-                        region_only && !has_governed_host_resources(slot.provider.as_ref())
-                    } else {
-                        !restricted_resources(slot.ep, slot.provider.as_ref())
-                    }
-                })
+                && (scoped_pair
+                    || assigned.iter().all(|slot| {
+                        if budgeted_device_cover && slot.ep != host.ep {
+                            // The modeled ceiling can only reject offers. Actual
+                            // Device backing still requires governed admission.
+                            region_only && !has_governed_host_resources(slot.provider.as_ref())
+                        } else {
+                            !restricted_resources(slot.ep, slot.provider.as_ref())
+                        }
+                    }))
                 && let devices = assigned
                     .iter()
                     .copied()
@@ -1767,6 +1787,9 @@ impl PlacementPlanner {
                 } else {
                     ModeledCoverBudgets::default()
                 };
+                if let Some(resources) = context.resources {
+                    resources.validate_provider(host.provider.as_ref())?;
+                }
                 let mut budget_decline = None;
                 let build = DeviceBuild {
                     shared_weights: None,
@@ -1774,7 +1797,7 @@ impl PlacementPlanner {
                     model_path: context.model_path,
                     preparation: context.preparation,
                     log_growing_symbols: false,
-                    resources: None,
+                    resources: context.resources.cloned(),
                 };
                 let check_hardware = |node: NodeId, ep: EpId| {
                     let candidate = self
@@ -2041,6 +2064,9 @@ impl PlacementPlanner {
                     });
                 }
             }
+        }
+        if scoped_pair {
+            return Ok(None);
         }
         let pinned_exclusive = self
             .candidates
@@ -2725,6 +2751,7 @@ impl PlacementPlanner {
             weights,
             limits,
             Some(SessionRegionPlanning {
+                resources: None,
                 preparation,
                 model_path: None,
             }),
@@ -2777,7 +2804,20 @@ impl PlacementPlanner {
             })
             .collect();
 
-        let region_planning = region_planning.filter(|_| {
+        let region_planning = region_planning.filter(|context| {
+            // Only the Device/Host planner can bind prepared scopes across
+            // explicit region owners. Exclusive and single-owner sessions
+            // retain the normal scoped build path.
+            if context.resources.is_some()
+                && (hard.exclusive.is_some()
+                    || !hard.excluded.is_empty()
+                    || hard.pins.is_empty()
+                    || !hard.pins_use_source_node_ids()
+                    || provider_slots.len() != 2
+                    || !supports_closed_device_cohort(provider_slots.iter()))
+            {
+                return false;
+            }
             // With a group, retain leaf preparation (and its residency
             // credits) whenever a selectable provider can use it. Closed
             // owners already joined the group before source discovery.
@@ -2806,7 +2846,9 @@ impl PlacementPlanner {
                 && crate::hetero::has_fixed_source_budget_geometry(graph)
         });
         let mut source_pin_analysis = None;
-        let fixed_slot = if region_planning.is_some()
+        let fixed_slot = if region_planning
+            .as_ref()
+            .is_some_and(|context| context.resources.is_none())
             && provider_slots.iter().any(fixed_device_candidate)
             && (!caller_byte_ceilings || *budgetable_fixed_source)
             && !graph.nodes().is_empty()

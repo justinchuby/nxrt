@@ -1895,7 +1895,6 @@ impl SessionBuilder {
             && self.sibling_storage.is_none()
             && capture.is_none()
             && self.cpu_fallback_provider.is_none()
-            && self.execution_resources.is_none()
             && self.varying_boundary_extents.is_empty()
             && self.ep_context_cache_dir.is_none()
             && admitted.is_none();
@@ -2003,6 +2002,7 @@ impl SessionBuilder {
                 planner = planner.with_cost_model(cost_model);
             }
             let region_planning = placement::SessionRegionPlanning {
+                resources: self.execution_resources.as_ref(),
                 model_path: model_path.as_deref(),
                 preparation,
             };
