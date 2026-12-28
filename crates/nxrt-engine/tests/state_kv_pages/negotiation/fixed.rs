@@ -12,6 +12,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 pub(crate) struct Counter {
     pub seeds: Arc<AtomicUsize>,
     pub fail: Arc<AtomicBool>,
+    pub reads: Arc<AtomicUsize>,
+    pub stages: Arc<AtomicUsize>,
 }
 
 impl Counter {
@@ -37,14 +39,15 @@ impl FixedBundleCompiler for Counter {
     }
 }
 
-struct Pair([f32; 2], Arc<AtomicBool>);
+struct Pair([f32; 2], Counter);
 impl FeedbackSnapshot for Pair {
     fn into_movable(self: Box<Self>) -> Option<Box<dyn FeedbackSnapshot + Send>> {
         Some(self)
     }
     fn read(&self, fields: &mut [TensorMut]) -> EpResult<()> {
         write_dense_bytes(&mut fields[0], &self.0[0].to_ne_bytes())?;
-        if self.1.swap(false, Relaxed) {
+        self.1.reads.fetch_add(1, Relaxed);
+        if self.1.fail.swap(false, Relaxed) {
             return Err(EpError::KernelFailed("second field transfer failed".into()));
         }
         write_dense_bytes(&mut fields[1], &self.0[1].to_ne_bytes())
@@ -71,7 +74,7 @@ impl FixedBundleKernel for Counter {
         self.seeds.fetch_add(1, Relaxed);
         Ok(Box::new(Pair(
             [scalar(&fields[0])?, scalar(&fields[1])?],
-            self.fail.clone(),
+            self.clone(),
         )))
     }
     fn stage(
@@ -81,10 +84,11 @@ impl FixedBundleKernel for Counter {
         outputs: &mut [TensorMut],
     ) -> EpResult<Box<dyn FeedbackSnapshot>> {
         let pair = (base as &dyn std::any::Any).downcast_ref::<Pair>().unwrap();
+        self.stages.fetch_add(1, Relaxed);
         let delta = scalar(&inputs[0])?;
         let next = pair.0.map(|n| n + delta);
         write_dense_bytes(&mut outputs[0], &next[0].to_ne_bytes())?;
-        Ok(Box::new(Pair(next, self.fail.clone())))
+        Ok(Box::new(Pair(next, self.clone())))
     }
     fn submit(
         &mut self,

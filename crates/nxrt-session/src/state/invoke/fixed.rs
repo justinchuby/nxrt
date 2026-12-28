@@ -3,7 +3,10 @@
 use super::*;
 use crate::{
     FixedFeedbackOptions, HostTensorAllocator,
-    state::{FixedBundleBinding, FixedBundleProgram, region::FixedInvocation},
+    state::{
+        FixedBundleBinding, FixedBundleProgram,
+        region::{FixedBase, FixedInvocation, FixedStep},
+    },
 };
 
 struct Link {
@@ -98,16 +101,34 @@ impl Fixed {
         tensors: StateInputs<'_>,
         values: &HashMap<ValueId, &StateValue>,
     ) -> Result<InvocationOutputs> {
+        let (outputs, step) = self.stage(host, tensors, FixedBase::Roots(values))?;
+        let states = self.finish(step)?;
+        Ok(InvocationOutputs { outputs, states })
+    }
+
+    pub(super) fn stage(
+        &mut self,
+        host: &HostTensorAllocator,
+        tensors: StateInputs<'_>,
+        source: FixedBase<&HashMap<ValueId, &StateValue>>,
+    ) -> Result<(HashMap<String, SessionOutput>, FixedStep)> {
         let feeds = tensors
             .iter()
             .map(|(name, input)| Ok((name, input.host()?)));
-        let roots = self.links.iter().map(|link| values[&link.root]);
-        let (outputs, next) = self.program.run(host, feeds, roots)?;
-        let states = self
-            .links
+        let base = match source {
+            FixedBase::Step(step) => FixedBase::Step(step),
+            FixedBase::Roots(values) => {
+                FixedBase::Roots(self.links.iter().map(|link| values[&link.root]))
+            }
+        };
+        self.program.stage(host, feeds, base)
+    }
+
+    pub(super) fn finish(&mut self, step: FixedStep) -> Result<HashMap<String, StateValue>> {
+        let next = self.program.finish(step)?;
+        self.links
             .iter()
             .map(|link| Ok((link.output.clone(), next.get(&link.input)?.clone())))
-            .collect::<Result<_>>()?;
-        Ok(InvocationOutputs { outputs, states })
+            .collect()
     }
 }

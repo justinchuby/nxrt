@@ -12,7 +12,7 @@ use nxrt_metadata::{
     ComponentImplementation, PipelineSpec, StateManagement, WorkflowInputSource,
     WorkflowPublicationMode, WorkflowStep,
 };
-use nxrt_session::InferenceSession;
+use nxrt_session::{InferenceSession, state::SlotFrame};
 pub use package::{
     ManagedEngineBindings, ManagedEntrypoint, ManagedLoadOptions, ManagedPreparation,
     ManagedWorkerFactory, PreparedWorkflowPackage,
@@ -857,10 +857,12 @@ impl ManagedWorkflow {
             "a managed workflow state already owns its session, omit session_id"
         );
         let mut host = Host {
-            graphs: &mut self.graphs,
+            frame: TurnFrame::Active(SlotFrame::new(
+                &mut self.graphs.components,
+                state.slots.clone(),
+            )),
             tensors: &mut self.tensors,
             allocator: &self.allocator,
-            frame: state.slots.clone(),
             committed: Publication::Direct(&mut state.slots),
         };
         state
@@ -1024,10 +1026,9 @@ impl ManagedBackend {
             None
         };
         Ok(Host {
-            graphs: &mut self.program.graphs,
+            frame: TurnFrame::Active(SlotFrame::new(&mut self.program.graphs.components, frame)),
             tensors: &mut self.program.tensors,
             allocator: &self.program.allocator,
-            frame,
             committed: Publication::Session(entry),
         })
     }
@@ -1044,11 +1045,30 @@ impl ManagedBackend {
     }
 }
 
+// Consuming a failed step leaves no frame that could later be published.
+enum TurnFrame<'a> {
+    Active(SlotFrame<'a>),
+    Prepared(Arc<StateSlots>),
+    Aborted,
+}
+
+impl<'a> TurnFrame<'a> {
+    fn contains(&self, name: &str) -> bool {
+        matches!(self, Self::Active(frame) if frame.contains(name))
+    }
+
+    fn take(&mut self) -> Result<SlotFrame<'a>> {
+        match std::mem::replace(self, Self::Aborted) {
+            Self::Active(frame) => Ok(frame),
+            _ => anyhow::bail!("managed turn already finished or failed, start a new turn"),
+        }
+    }
+}
+
 struct Host<'a> {
-    graphs: &'a mut ManagedComponents,
+    frame: TurnFrame<'a>,
     tensors: &'a mut BTreeMap<String, InferenceSession>,
     allocator: &'a HostTensorAllocator,
-    frame: Arc<StateSlots>,
     committed: Publication<'a>,
 }
 
@@ -1063,7 +1083,7 @@ impl WorkflowNodeHost for Host<'_> {
         _: &BTreeMap<String, String>,
         _: &BTreeMap<String, String>,
     ) -> bool {
-        self.graphs.components.contains_key(component) || self.tensors.contains_key(component)
+        self.frame.contains(component) || self.tensors.contains_key(component)
     }
 
     fn execute_contract_node(&mut self, request: WorkflowNodeRequest<'_>) -> Result<bool> {
@@ -1073,7 +1093,7 @@ impl WorkflowNodeHost for Host<'_> {
                 format!("component {component} input {port} requires SSA value {name}")
             })
         };
-        let mut outputs = if let Some(graph) = self.graphs.components.get_mut(component) {
+        let mut outputs = if self.frame.contains(component) {
             let inputs = request
                 .inputs
                 .iter()
@@ -1093,9 +1113,13 @@ impl WorkflowNodeHost for Host<'_> {
                 .iter()
                 .map(|(name, tensor)| (*name, tensor))
                 .collect::<Vec<_>>();
-            graph
-                .apply(&mut self.frame, &feeds)
-                .with_context(|| format!("invoke managed graph {component}"))?
+            let (frame, outputs) = self
+                .frame
+                .take()?
+                .apply(component, &feeds)
+                .with_context(|| format!("invoke managed graph {component}"))?;
+            self.frame = TurnFrame::Active(frame);
+            outputs
         } else {
             let session = self
                 .tensors
@@ -1137,12 +1161,25 @@ impl WorkflowNodeHost for Host<'_> {
         Ok(true)
     }
 
+    fn before_turn_commit(&mut self, _: &pipeline::TurnTransaction) -> Result<()> {
+        let slots = self
+            .frame
+            .take()?
+            .finish()
+            .context("read final managed state before publication")?;
+        self.frame = TurnFrame::Prepared(slots);
+        Ok(())
+    }
+
     fn commit_participants(&mut self) {
+        let TurnFrame::Prepared(ready) = &mut self.frame else {
+            unreachable!("commit follows successful turn preparation");
+        };
         match &mut self.committed {
-            Publication::Direct(head) => std::mem::swap(*head, &mut self.frame),
+            Publication::Direct(head) => std::mem::swap(*head, ready),
             Publication::Session(entry) => {
                 if let Some(entry) = entry.take() {
-                    entry.insert_entry(self.frame.clone());
+                    entry.insert_entry(ready.clone());
                 }
             }
         }

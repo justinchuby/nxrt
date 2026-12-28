@@ -1054,4 +1054,4 @@ impl Origin {
 }
 
 mod invocation;
-pub(in crate::state) use invocation::FixedInvocation;
+pub(in crate::state) use invocation::{FixedBase, FixedInvocation, FixedStep};

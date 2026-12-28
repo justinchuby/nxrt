@@ -1,7 +1,7 @@
 //! Ordered selection of a whole fixed-bank program. The session owns the
 //! identity check. Only the provider understands the state representation.
 mod checkpoint;
-pub(in crate::state) use checkpoint::FixedInvocation;
+pub(in crate::state) use checkpoint::{FixedBase, FixedInvocation, FixedStep};
 mod step;
 use super::*;
 use crate::state::StateSlots;
