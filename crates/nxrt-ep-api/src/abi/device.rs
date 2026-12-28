@@ -1714,6 +1714,14 @@ impl ReadbackTarget for WorkspaceReadback<'_> {
     }
 }
 
+/// Download a nonempty prefix into a larger, zero-initialized Host
+/// allocation. Only the prefix is visible to the plugin.
+#[derive(Clone, Copy, Debug)]
+pub struct ReadbackPrefix {
+    pub bytes: usize,
+    pub destination_bytes: usize,
+}
+
 /// Exclusive Host backing for a series of synchronous input transfers.
 /// Move it into each staged input. Only a completed upload can return it.
 pub struct DeviceInputWorkspace(HostStaging);
@@ -4374,6 +4382,47 @@ mod tests {
             };
             let input_token = token_of(&prepared);
             let stream = invocation.open_device_stream().unwrap();
+            let provider = staging_provider();
+            let before = (
+                SYNCHRONOUS_COPIES.load(Relaxed),
+                STAGING_ALLOCS.with(Cell::get),
+            );
+            for (bytes, destination_bytes) in [(0, 8), (3, 8), (8, 8), (4, 2), (4, 7)] {
+                let error = stream
+                    .reserve_readback_in(
+                        &prepared,
+                        &provider,
+                        Some(ReadbackPrefix {
+                            bytes,
+                            destination_bytes,
+                        }),
+                    )
+                    .err()
+                    .unwrap();
+                assert!(error.to_string().contains("prefix"), "{error}");
+            }
+            assert_eq!(
+                before,
+                (
+                    SYNCHRONOUS_COPIES.load(Relaxed),
+                    STAGING_ALLOCS.with(Cell::get)
+                )
+            );
+            let read = stream
+                .reserve_readback_in(
+                    &prepared,
+                    &provider,
+                    Some(ReadbackPrefix {
+                        bytes: 4,
+                        destination_bytes: 16,
+                    }),
+                )
+                .unwrap();
+            assert_eq!(SYNCHRONOUS_COPIES.load(Relaxed), before.0);
+            let expanded = read().unwrap();
+            assert_eq!(&expanded[..4], &seed);
+            assert_eq!(&expanded[4..], &[0; 12]);
+            drop(expanded);
             let foreign = other
                 .prepare_device_invocation(&resident_only[..1])
                 .unwrap()

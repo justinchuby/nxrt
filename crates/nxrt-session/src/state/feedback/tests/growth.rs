@@ -173,6 +173,7 @@ fn grow_stereo_recording_with_the_first_step_or_keep_the_original_bundle() {
     assert_eq!(
         plan.cost(),
         GrowthCost {
+            readback_bytes: 0,
             copied_bytes: 32,
             initialized_bytes: 48,
             borrowed_bytes: 16

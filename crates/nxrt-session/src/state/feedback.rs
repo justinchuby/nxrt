@@ -64,16 +64,16 @@ impl TensorSlot {
         Ok(())
     }
 
-    fn check_profile(&self, port: &IoMeta, tensor: &Tensor) -> Result<()> {
+    fn check_profile(&self, port: &IoMeta, shape: &[usize]) -> Result<()> {
         if !port
             .shape
             .iter()
-            .zip(&tensor.shape)
+            .zip(shape)
             .all(|(dim, &n)| dim.as_static().is_none_or(|k| k == n))
         {
             return Err(rejected(format!(
                 "state slot {:?} has shape {:?}, select a profile matching port {:?} {:?}",
-                self.name, tensor.shape, port.name, port.shape
+                self.name, shape, port.name, port.shape
             )));
         }
         Ok(())
@@ -376,14 +376,14 @@ impl FeedbackSession {
         })
     }
 
-    fn check_slot_profiles<'a>(&self, value_at: impl Fn(usize) -> &'a Tensor) -> Result<()> {
+    fn check_slot_profiles<'a>(&self, shape_at: impl Fn(usize) -> &'a [usize]) -> Result<()> {
         // A slot can fit its own bounds but contradict a symbolic
         // extent shared with another slot in this particular graph.
         let mut symbols = std::collections::HashMap::new();
         for (port, slot) in &self.inputs {
-            let value = value_at(*slot);
-            self.spec.0.slots[*slot].check_profile(port, value)?;
-            for (axis, (dim, &actual)) in port.shape.iter().zip(&value.shape).enumerate() {
+            let shape = shape_at(*slot);
+            self.spec.0.slots[*slot].check_profile(port, shape)?;
+            for (axis, (dim, &actual)) in port.shape.iter().zip(shape).enumerate() {
                 if let nxrt_ir::Dim::Symbolic(symbol) = dim {
                     let expected = *symbols.entry(symbol).or_insert(actual);
                     if actual != expected {
@@ -491,7 +491,7 @@ impl FeedbackSession {
         }
         for (port, slot) in &self.inputs {
             let value = value_at(*slot);
-            self.spec.0.slots[*slot].check_profile(port, value)?;
+            self.spec.0.slots[*slot].check_profile(port, &value.shape)?;
             feeds.push((port.name.as_str(), I::slot(value)?));
         }
         let result = match &mut self.program {
@@ -512,7 +512,7 @@ impl FeedbackSession {
         {
             if let Some(i) = *slot {
                 self.spec.0.slots[i].check(value)?;
-                self.spec.0.slots[i].check_profile(port, value)?;
+                self.spec.0.slots[i].check_profile(port, &value.shape)?;
             }
         }
         Ok(result)

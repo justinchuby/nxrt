@@ -55,22 +55,22 @@ fn first_forward_moves_the_writer_in_both_directions() {
     let before = gpu.bytes();
     let accept = |_: &[Tensor]| Ok(StateDecision::Publish);
     assert!(matches!(
-        cpu.plan_from_resident(reserve(&device), &initial, &[]),
+        cpu.plan_from_resident(reserve(&device), Some(&initial), &[]),
         Err(SessionError::StateConflict(StateConflict::Stale { .. }))
     ));
     assert!(matches!(
-        cpu.plan_from_resident(reserve(&step.state.fork()), &saved, &[]),
+        cpu.plan_from_resident(reserve(&step.state.fork()), Some(&saved), &[]),
         Err(SessionError::StateConflict(StateConflict::Foreign))
     ));
     assert!(
         host_profile(&group, &spec, 4)
-            .plan_from_resident(reserve(&device), &saved, &[])
+            .plan_from_resident(reserve(&device), Some(&saved), &[])
             .is_err()
     );
     let ticket = reserve(&device);
     let cancel = ticket.cancellation();
     assert!(matches!(
-        cpu.plan_from_resident(ticket, &saved, &[])
+        cpu.plan_from_resident(ticket, Some(&saved), &[])
             .unwrap()
             .run(&[], 0, |results| {
                 assert_eq!(results[0].to_vec_f32(), [7., 97., 5., 98.]);
@@ -80,7 +80,7 @@ fn first_forward_moves_the_writer_in_both_directions() {
         Err(SessionError::StateConflict(StateConflict::Cancelled))
     ));
     assert!(
-        cpu.plan_from_resident(reserve(&device), &saved, &[])
+        cpu.plan_from_resident(reserve(&device), Some(&saved), &[])
             .unwrap()
             .run(&[], 0, |_| Ok(StateDecision::Abort))
             .unwrap()
@@ -90,7 +90,7 @@ fn first_forward_moves_the_writer_in_both_directions() {
     let ticket = reserve(&device);
     let receipt = ticket.receipt();
     let (resumed, second) = cpu
-        .plan_from_resident(ticket, &saved, &[])
+        .plan_from_resident(ticket, None, &[])
         .unwrap()
         .run(&[], 0, accept)
         .unwrap()
@@ -111,6 +111,175 @@ fn first_forward_moves_the_writer_in_both_directions() {
     assert_eq!(third.state.get().get("v").unwrap().to_vec_f32(), [16.]);
     assert_eq!(gpu.bytes(), before);
     assert_eq!(initial.get().get("v").unwrap().to_vec_f32(), [2.]);
+}
+
+fn grow_directly_on_host(
+    group: &SharedWeightGroup,
+    spec: &TensorStateSpec,
+    device: &ResidentHandle,
+    live: usize,
+    expected: &[f32],
+) {
+    let mut cpu = host_profile(group, spec, 4);
+    let seed = initializer();
+    let changes = [PrefixGrowth {
+        live,
+        ..change(&seed)
+    }];
+    let plan = cpu
+        .plan_from_resident(reserve(device), None, &changes)
+        .unwrap();
+    let cost = plan.cost();
+    assert_eq!(cost.borrowed_bytes, 0);
+    assert_eq!(cost.copied_bytes, 4 + 8 * live);
+    assert_eq!(cost.initialized_bytes, 32 - 8 * live);
+    assert_eq!(cost.readback_bytes, if live == 0 { 4 } else { 16 });
+    let epoch = device.version().unwrap().epoch();
+    let (host, step) = plan
+        .run(&[], 36, |_| Ok(StateDecision::Publish))
+        .unwrap()
+        .unwrap();
+    assert_eq!(host.version().unwrap().epoch(), epoch + 1);
+    assert_eq!(device.version(), Err(StateConflict::Revoked));
+    assert_eq!(step.state.get().get("x").unwrap().to_vec_f32(), expected);
+}
+
+#[test]
+fn direct_host_growth_reads_only_live_spans_and_keeps_the_writer_until_publish() {
+    let (group, spec) = profiles();
+    let (_dir, gpu) = fixture("direct-host", "growth-source", &group, &spec, 2);
+    let device = start(&gpu.plan, &spec);
+    let pin = device.pin().unwrap();
+    let before = gpu.bytes();
+    let mut cpu = host_profile(&group, &spec, 4);
+    let seed = initializer();
+    let changes = [change(&seed)];
+    let plan = cpu
+        .plan_from_resident(reserve(&device), None, &changes)
+        .unwrap();
+    let err = plan.run(&[], 35, |_| panic!("short budget")).err().unwrap();
+    assert!(err.to_string().contains("36 destination bytes"), "{err}");
+    assert_eq!(gpu.bytes(), before);
+
+    let ticket = reserve(&device);
+    let cancel = ticket.cancellation();
+    let attempt = cpu.plan_from_resident(ticket, None, &changes).unwrap();
+    let expected = [3., 13., 14., 15., 1., 23., 24., 25.];
+    assert!(matches!(
+        attempt.run(&[], 36, |values| {
+            assert_eq!(values[1].to_vec_f32(), expected);
+            assert_eq!(cancel.cancel(), WriteOutcome::Aborted);
+            Ok(StateDecision::Publish)
+        }),
+        Err(SessionError::StateConflict(StateConflict::Cancelled))
+    ));
+    device.check_replica_source(&pin).unwrap();
+    assert_eq!(gpu.bytes() - before, 16);
+    grow_directly_on_host(&group, &spec, &device, 1, &expected);
+    assert_eq!(gpu.bytes() - before, 32);
+    grow_directly_on_host(
+        &group,
+        &spec,
+        &pin.fork(),
+        0,
+        &[2., 13., 14., 15., 2., 23., 24., 25.],
+    );
+    assert_eq!(gpu.bytes() - before, 36);
+    let mut exact = host_profile(&group, &spec, 2);
+    let sibling = pin.fork();
+    let plan = exact
+        .plan_from_resident(reserve(&sibling), None, &[])
+        .unwrap();
+    assert_eq!(plan.cost().readback_bytes, 20);
+    let (_, step) = plan
+        .run(&[], 20, |_| Ok(StateDecision::Publish))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        step.state.get().get("x").unwrap().to_vec_f32(),
+        [3., 93., 1., 94.]
+    );
+    assert_eq!(gpu.bytes() - before, 56);
+}
+
+#[test]
+fn direct_host_growth_funds_final_buffers_and_quarantines_the_whole_destination() {
+    let (group, spec) = profiles();
+    let (_dir, gpu) = fixture(
+        "direct-read-failure",
+        "growth-read-failure",
+        &group,
+        &spec,
+        2,
+    );
+    let device = start(&gpu.plan, &spec);
+    let pin = device.pin().unwrap();
+    let before = gpu.bytes();
+    let seed = initializer();
+    for (limit, retained) in [(35, 0), (36, 32)] {
+        let (cpu, manager, governor, memory) = crate::host_tensor_tests::fixture(4096);
+        let mut target = bind_host_on(&group, &spec, profile_graph(4), cpu.clone());
+        // The graph owns its output buffers already. Leave precisely the
+        // requested grant free for inputs, independent of that baseline.
+        let spare = 4096 - governor.used(Tier::Host) - limit;
+        let _pressure = HostTensorAllocator::new(cpu)
+            .unwrap()
+            .zeros(DataType::Int8, vec![spare as usize])
+            .unwrap();
+        let baseline = 4096 - limit;
+        assert_eq!(governor.used(Tier::Host), baseline);
+        let error = target
+            .plan_from_resident(reserve(&device), None, &[change(&seed)])
+            .unwrap()
+            .run(&[], 36, |_| panic!("incomplete read"))
+            .err()
+            .unwrap();
+        assert!(
+            matches!(&error, SessionError::ResidentHandoff {slot,..} if slot == "x"),
+            "{error}"
+        );
+        if limit == 35 {
+            assert_eq!(gpu.bytes(), before);
+            gpu.plan.stream().ensure_idle().unwrap();
+        } else {
+            assert!(error.to_string().contains("quarantined"), "{error}");
+            assert!(gpu.plan.stream().is_quarantined().unwrap());
+        }
+        assert_eq!(governor.used(Tier::Host), baseline + retained);
+        assert_eq!(manager.process_used(Tier::Host), baseline + retained);
+        assert_eq!(memory.retained_bytes(), 0);
+        device.check_replica_source(&pin).unwrap();
+        drop(reserve(&device));
+    }
+}
+
+#[test]
+fn direct_host_growth_uses_a_committed_standby_after_primary_loss() {
+    let (group, spec) = profiles();
+    let (_a, a) = fixture("direct-primary", "growth-late-failure", &group, &spec, 2);
+    let (_b, b) = fixture("direct-standby", "growth-target", &group, &spec, 2);
+    let head = start(&a.plan, &spec);
+    a.plan
+        .warmup(reserve(&head), &[], &mut a.outputs(), 65536)
+        .unwrap()
+        .publish_with_standby(&b.plan, LIMITS, |_| Ok(StateDecision::Publish))
+        .unwrap()
+        .unwrap();
+    assert!(
+        a.plan
+            .warmup(reserve(&head), &[], &mut a.outputs(), 65536)
+            .is_err()
+    );
+    assert!(a.plan.stream().is_quarantined().unwrap());
+    let before = (a.bytes(), b.bytes());
+    grow_directly_on_host(
+        &group,
+        &spec,
+        &head,
+        1,
+        &[7., 15., 16., 17., 5., 25., 26., 27.],
+    );
+    assert_eq!((a.bytes(), b.bytes()), (before.0, before.1 + 16));
 }
 
 #[test]
@@ -297,14 +466,14 @@ fn first_device_outputs_stay_scoped_until_commit() {
         .unwrap();
     let v = Tensor::from_f32(&[1], &[2.]).unwrap();
     assert!(
-        cpu.plan_from_resident(reserve(&head), &saved, &[])
+        cpu.plan_from_resident(reserve(&head), Some(&saved), &[])
             .unwrap()
             .run(&[], 0, |_| panic!("missing feed"))
             .is_err()
     );
     head.check_replica_source(&step.state).unwrap();
     let (_, result) = cpu
-        .plan_from_resident(reserve(&head), &saved, &[])
+        .plan_from_resident(reserve(&head), Some(&saved), &[])
         .unwrap()
         .run(&[("v", &v)], 0, |values| {
             assert_eq!(values[0].to_vec_f32(), [6.]);
@@ -438,7 +607,7 @@ fn growing_round_trip(
     let seed = initializer();
     let changes = [change(&seed)];
     let prepare = cpu
-        .plan_from_resident(reserve(&device), &checkpoint, &changes)
+        .plan_from_resident(reserve(&device), Some(&checkpoint), &changes)
         .unwrap();
     let cost = prepare.cost();
     assert_eq!(
@@ -460,7 +629,7 @@ fn growing_round_trip(
     let ticket = reserve(&device);
     let cancel = ticket.cancellation();
     let trial = cpu
-        .plan_from_resident(ticket, &checkpoint, &changes)
+        .plan_from_resident(ticket, Some(&checkpoint), &changes)
         .unwrap();
     let expected = [7., 15., 16., 17., 5., 25., 26., 27.];
     assert!(matches!(
@@ -473,7 +642,7 @@ fn growing_round_trip(
     ));
     device.check_replica_source(&step.state).unwrap();
     let (resumed, result) = cpu
-        .plan_from_resident(reserve(&device), &checkpoint, &changes)
+        .plan_from_resident(reserve(&device), Some(&checkpoint), &changes)
         .unwrap()
         .run(&[], 32, |_| Ok(StateDecision::Publish))
         .unwrap()
@@ -514,6 +683,29 @@ fn mlx_resident_growth_on_both_writer_moves() {
     let (cpu, manager, governor, _) = crate::host_tensor_tests::fixture(16);
     let target = build_plan(mlx_plugin(), &group, &spec, 2, cpu);
     growing_round_trip(&group, &spec, &target, |_| {});
+    let fresh = start(&target, &spec);
+    grow_directly_on_host(
+        &group,
+        &spec,
+        &fresh,
+        1,
+        &[3., 13., 14., 15., 1., 23., 24., 25.],
+    );
+    // Read the producer's actual Device output without a Host checkpoint.
+    let head = start(&target, &spec);
+    let step = target
+        .warmup(reserve(&head), &[], &mut outputs(&target), 65536)
+        .unwrap()
+        .publish()
+        .unwrap();
+    assert!(step.state.host_standby().is_none());
+    grow_directly_on_host(
+        &group,
+        &spec,
+        &head,
+        1,
+        &[7., 15., 16., 17., 5., 25., 26., 27.],
+    );
     assert_eq!(manager.process_used(Tier::Host), 0);
     assert_eq!(governor.used(Tier::Host), 0);
 }
@@ -605,7 +797,7 @@ fn mlx_resident_writer_round_trip() {
     drop((a, b));
     let mut cpu = host_profile(&group, &spec, 4);
     let (resumed, last) = cpu
-        .plan_from_resident(reserve(&device), &backup, &[])
+        .plan_from_resident(reserve(&device), Some(&backup), &[])
         .unwrap()
         .run(&[], 0, |_| Ok(StateDecision::Publish))
         .unwrap()

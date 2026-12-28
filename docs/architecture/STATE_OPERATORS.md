@@ -3458,7 +3458,7 @@ let (device, committed) =
     ready.publish_to_device_with_checkpoint(&allocator, checkpoint_limit)?;
 let saved = committed.state.host_standby().unwrap();
 let recovery = cpu.plan_from_resident(
-    device.reserve(saved.version())?, &saved, &host_changes,
+    device.reserve(saved.version())?, Some(&saved), &host_changes,
 )?;
 let cost = recovery.cost();
 let result = recovery.run(host_feeds, host_input_limit, |_outputs| Ok(StateDecision::Publish))?;
@@ -3479,12 +3479,27 @@ Unchanged Host slots upload from the pin. Use `prefetch(limits)` instead of
 **new** epoch. A short grant or a lost fence aborts the move. The original
 Host state remains usable.
 
-For Host recovery, budget the sum of copied and initialized bytes. Unchanged
-slots borrow the checkpoint. Check shared symbolic dimensions against the
-resulting shapes before allocating. No matching intermediate session or
-extra committed epoch is needed.
+Choose the source when planning the first Host forward.
 
-The reverse call reads only the exact Host pin, even after Device loss.
+- Pass `Some(&saved)` for a specific Host checkpoint at the ticket's version.
+  This works after Device loss. A stale pin fails before allocation.
+- Pass `None` to use the committed Host standby if present. Otherwise read
+  the primary Device, or its committed Device standby if the primary has
+  already been quarantined. The choice is fixed for the attempt. A failed
+  transfer requires a new plan. Without a readable copy, restore or replay
+  from a known checkpoint.
+
+Check shared symbolic dimensions against the resulting shapes before
+allocating. Budget `copied_bytes + initialized_bytes` for new Host inputs.
+Unchanged slots borrow Host backing or require a full Device read. For
+Device inputs, reserve every final buffer before the first transfer. Read
+through the last live element, expand rows backwards in place and fill
+padding from the initializer. A zero live prefix skips that transfer.
+`readback_bytes` counts the contiguous spans, including gaps between rows.
+Those bytes land in the final buffers, so the budget excludes a second
+snapshot. Graph outputs and provider workspace have separate costs.
+No intermediate session or extra committed epoch is needed.
+
 The decision sees all graph outputs in order. Abort returns `None`.
 Success returns the new Host handle and a `PublishedStep` containing
 the committed pin and ordinary outputs. In either direction, the old

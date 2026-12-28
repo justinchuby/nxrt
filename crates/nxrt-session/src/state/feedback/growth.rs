@@ -227,6 +227,10 @@ pub struct PrefixGrowth<'a> {
 /// workspace and the already existing initializers.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct GrowthCost {
+    /// Contiguous Device traffic, including any gaps between live rows.
+    /// It lands in the destination, so it does not add to the allocation.
+    pub readback_bytes: usize,
+    /// Source payload retained in the new allocation, excluding padding.
     pub copied_bytes: usize,
     pub initialized_bytes: usize,
     pub borrowed_bytes: usize,
@@ -237,8 +241,31 @@ pub struct GrowthCost {
 pub struct FeedbackGrowth<'a> {
     session: &'a mut FeedbackSession,
     base: &'a TensorState,
-    changes: Vec<Option<HostPrefixCopy<'a>>>,
-    cost: GrowthCost,
+    profile: InputProfile<'a>,
+}
+
+pub(super) struct InputProfile<'a> {
+    pub(super) changes: Vec<Option<PrefixFill<'a>>>,
+    pub(super) cost: GrowthCost,
+}
+
+// Planning needs only validated geometry. The selected source determines
+// whether an unchanged field can be borrowed or needs a final Host input.
+pub(super) trait ProfileSource {
+    const DEVICE: bool;
+    fn spec(&self) -> &super::TensorStateSpec;
+    fn geometry(&self, index: usize) -> (&[usize], usize);
+}
+
+impl ProfileSource for TensorState {
+    const DEVICE: bool = false;
+    fn spec(&self) -> &super::TensorStateSpec {
+        &self.spec
+    }
+    fn geometry(&self, index: usize) -> (&[usize], usize) {
+        let value = &self.values[index];
+        (&value.shape, value.as_bytes().len())
+    }
 }
 
 impl FeedbackSession {
@@ -256,16 +283,21 @@ impl FeedbackSession {
                     .into(),
             ));
         }
-        self.plan_profile(base, prefixes)
+        let profile = self.plan_profile(base, prefixes)?;
+        Ok(FeedbackGrowth {
+            session: self,
+            base,
+            profile,
+        })
     }
 
     // Moving a writer can also use the existing profile with no new storage.
-    pub(super) fn plan_profile<'a>(
-        &'a mut self,
-        base: &'a TensorState,
+    pub(super) fn plan_profile<'a, S: ProfileSource>(
+        &self,
+        base: &S,
         prefixes: &[PrefixGrowth<'a>],
-    ) -> Result<FeedbackGrowth<'a>> {
-        if !Arc::ptr_eq(&self.spec.0, &base.spec.0) {
+    ) -> Result<InputProfile<'a>> {
+        if !Arc::ptr_eq(&self.spec.0, &base.spec().0) {
             return Err(rejected(
                 "foreign feedback source, bind both executors with the same TensorStateSpec".into(),
             ));
@@ -291,9 +323,12 @@ impl FeedbackSession {
                 )));
             }
             self.spec.0.slots[i].check(prefix.initializer)?;
-            changes[i] = Some(HostPrefixCopy::plan(
+            let (shape, bytes) = base.geometry(i);
+            changes[i] = Some(PrefixFill::plan(
                 prefix.slot,
-                &base.values[i],
+                self.spec.0.slots[i].dtype,
+                shape,
+                bytes,
                 prefix.initializer,
                 prefix.axis,
                 prefix.live,
@@ -307,32 +342,36 @@ impl FeedbackSession {
             Ok(())
         };
         self.check_slot_profiles(|i| match changes.get(i).and_then(Option::as_ref) {
-            Some(copy) => copy.fill.seed,
-            None => &base.values[i],
+            Some(fill) => &fill.seed.shape,
+            None => base.geometry(i).0,
         })?;
-        for (i, value) in base.values.iter().enumerate() {
-            if let Some(copy) = changes.get(i).and_then(Option::as_ref) {
-                add(&mut cost.copied_bytes, copy.copied_bytes())?;
+        for i in 0..self.inputs.len() {
+            if let Some(fill) = changes.get(i).and_then(Option::as_ref) {
+                add(&mut cost.copied_bytes, fill.copied_bytes())?;
                 add(
                     &mut cost.initialized_bytes,
-                    copy.destination_bytes() - copy.copied_bytes(),
+                    fill.destination_bytes() - fill.copied_bytes(),
                 )?;
+                if S::DEVICE {
+                    add(&mut cost.readback_bytes, fill.readback_bytes())?;
+                }
             } else {
-                add(&mut cost.borrowed_bytes, value.try_as_host_bytes()?.len())?;
+                let bytes = base.geometry(i).1;
+                if S::DEVICE {
+                    add(&mut cost.copied_bytes, bytes)?;
+                    add(&mut cost.readback_bytes, bytes)?;
+                } else {
+                    add(&mut cost.borrowed_bytes, bytes)?;
+                }
             }
         }
-        Ok(FeedbackGrowth {
-            session: self,
-            base,
-            changes,
-            cost,
-        })
+        Ok(InputProfile { changes, cost })
     }
 }
 
-impl<'s> FeedbackGrowth<'s> {
+impl FeedbackGrowth<'_> {
     pub fn cost(&self) -> GrowthCost {
-        self.cost
+        self.profile.cost
     }
 
     /// Run the first destination step with private inputs. Publish its
@@ -343,40 +382,54 @@ impl<'s> FeedbackGrowth<'s> {
         inputs: impl Into<StateInputs<'a>>,
         destination_byte_limit: usize,
     ) -> Result<StagedFeedback> {
-        let (session, result) = self.evaluate(inputs.into(), destination_byte_limit)?;
-        session.collect_feedback(result)
+        self.profile.admit(destination_byte_limit)?;
+        let result = self
+            .profile
+            .evaluate_host(self.session, self.base, inputs.into())?;
+        self.session.collect_feedback(result)
     }
+}
 
-    pub(super) fn evaluate(
-        self,
-        inputs: StateInputs<'_>,
-        destination_byte_limit: usize,
-    ) -> Result<(&'s FeedbackSession, Vec<Tensor>)> {
-        if self.changes.is_empty() {
-            let result = self.session.evaluate(self.base, inputs)?;
-            return Ok((self.session, result));
-        }
-        let required = self
-            .cost
+impl InputProfile<'_> {
+    pub(super) fn destination_bytes(&self) -> Result<usize> {
+        self.cost
             .copied_bytes
             .checked_add(self.cost.initialized_bytes)
             .ok_or_else(|| {
                 rejected("growth payload overflow, reduce the destination profile".into())
-            })?;
+            })
+    }
+
+    pub(super) fn admit(&self, destination_byte_limit: usize) -> Result<()> {
+        let required = self.destination_bytes()?;
         if required > destination_byte_limit {
             return Err(rejected(format!(
-                "feedback growth needs {required} destination bytes, raise the limit from {destination_byte_limit} or select a smaller profile"
+                "feedback transition needs {required} destination bytes, raise the limit from {destination_byte_limit} or select a smaller profile"
             )));
         }
-        let allocator = self.session.program.session().host_tensor_allocator()?;
+        Ok(())
+    }
+
+    pub(super) fn evaluate_host(
+        self,
+        session: &mut FeedbackSession,
+        base: &TensorState,
+        inputs: StateInputs<'_>,
+    ) -> Result<Vec<Tensor>> {
+        if self.changes.is_empty() {
+            return session.evaluate(base, inputs);
+        }
+        let allocator = session.program.session().host_tensor_allocator()?;
         let grown = self
             .changes
             .into_iter()
-            .map(|change| change.map(|p| p.materialize(&allocator)).transpose())
+            .zip(&base.values)
+            .map(|(change, source)| {
+                change
+                    .map(|fill| HostPrefixCopy { source, fill }.materialize(&allocator))
+                    .transpose()
+            })
             .collect::<Result<Vec<_>>>()?;
-        let result = self.session.evaluate_slots(inputs, |i| {
-            grown[i].as_ref().unwrap_or(&self.base.values[i])
-        })?;
-        Ok((self.session, result))
+        session.evaluate_slots(inputs, |i| grown[i].as_ref().unwrap_or(&base.values[i]))
     }
 }

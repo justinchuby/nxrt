@@ -502,6 +502,16 @@ grow on CPU from the checkpoint with 8 B copied, 24 B initialized and
 commit epoch 2 under a 32 B limit. No further Device bytes move. Reject
 a separate graph whose shared dimension disagrees after growth.
 
+Repeat Device → CPU without a Host checkpoint. Widen a [2, 2] FP32
+slot to [2, 4] with one live column and keep a 4 B scalar. The plugin
+reads 4 + 12 B, including the gap between rows. The final inputs hold
+12 B of live values and 24 B of seed values. A 35 B input limit or
+physical grant causes zero reads. At 36 B, fail the second transfer and
+check that only its entire 32 B destination stays charged. Separately,
+cancel after the forward and retry from the same pin. Check 4 B read for
+empty prefixes, 20 B for the original shape and 16 B from a committed
+Device standby after quarantining the primary.
+
 #### Reuse recovery copies during Device handoff
 
 The [resident standby tests](../../../crates/nxrt-session/src/state/feedback/resident/tests/growth/standby.rs)
@@ -578,7 +588,9 @@ measure physical traffic or latency.
 `mlx_resident_growth_on_both_writer_moves` passed the same width 1 → 2 → 4
 round trip on M5 Ultra with a 16 B managed Host transfer budget and ORT
 disabled. Check both pinned versions and zero remaining staging charges.
-The C fixture supplies the lost fence and transfer byte counter.
+The same test also recovers directly from both uploaded and computed
+MLX arrays without a Host checkpoint. The CPU session funds its own
+36 B inputs. The C fixture supplies the lost fence and transfer byte counter.
 
 Also run eight recurrent forwards without intermediate Host readback.
 At each commit, a fork prevents reclamation of the previous input pair.

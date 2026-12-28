@@ -1,6 +1,6 @@
 //! Switch resident programs and run the first step in one transaction.
 //! The intermediate inputs never become a published representation.
-use super::super::growth::{FeedbackGrowth, GrowthCost, PrefixFill, PrefixGrowth};
+use super::super::growth::{GrowthCost, InputProfile, PrefixFill, PrefixGrowth, ProfileSource};
 use super::handoff::HandoffInput;
 use super::transfer::{ResidentTransferStep, Transfers};
 use super::{
@@ -57,8 +57,8 @@ impl TransitionSource {
 impl HandoffInput<'_> {
     fn geometry(&self, i: usize) -> (&[usize], usize) {
         match self {
-            Self::Device(state) => (&state.layout.slots[i].1, state.values[i].byte_len()),
-            Self::Host(pin) => (&pin.values[i].shape, pin.values[i].as_bytes().len()),
+            Self::Device(state) => state.geometry(i),
+            Self::Host(pin) => pin.geometry(i),
         }
     }
 }
@@ -403,34 +403,58 @@ impl ReadyResidentStep<TensorState, ()> {
     }
 }
 
-/// An authorized Device checkpoint and its first Host forward. The
-/// checkpoint stays immutable and the Device writer lives until commit.
+/// One frozen source for the first Host forward. No intermediate
+/// checkpoint or resized input is published.
 #[must_use = "run the Host transition or drop it to abort the move"]
 pub struct HostTransition<'a> {
     ticket: ResidentTicket,
-    profile: FeedbackGrowth<'a>,
+    session: &'a mut FeedbackSession,
+    source: HostSource,
+    profile: InputProfile<'a>,
+}
+
+enum HostSource {
+    Host(VersionPin<TensorState>),
+    Device(ResidentPin),
 }
 
 impl FeedbackSession {
-    /// Plan from an exact Host copy under the original Device ticket.
-    /// A larger Host profile needs explicit live prefixes and seed values.
-    /// The Device can be inaccessible throughout planning and execution.
+    /// Prefer a committed Host standby, otherwise read the primary or,
+    /// after quarantine, its Device standby. Inspect the plan's readback
+    /// cost before running. An explicit checkpoint never needs a Device.
     pub fn plan_from_resident<'a>(
         &'a mut self,
         ticket: ResidentTicket,
-        checkpoint: &'a VersionPin<TensorState>,
+        checkpoint: Option<&VersionPin<TensorState>>,
         prefixes: &[PrefixGrowth<'a>],
     ) -> Result<HostTransition<'a>> {
         ticket.ensure_active()?;
-        checkpoint.version().check(ticket.base().version())?;
-        let profile = self.plan_profile(checkpoint.get(), prefixes)?;
-        Ok(HostTransition { ticket, profile })
+        let base = ticket.base();
+        let (source, profile) =
+            if let Some(saved) = checkpoint.cloned().or_else(|| base.host_standby()) {
+                saved.version().check(base.version())?;
+                let profile = self.plan_profile(saved.get(), prefixes)?;
+                (HostSource::Host(saved), profile)
+            } else {
+                let pin = match base.get().preferred_standby(None) {
+                    Some(saved) => base.verified_replica(saved.clone()),
+                    None => base.clone(),
+                };
+                let profile = self.plan_profile(pin.get(), prefixes)?;
+                (HostSource::Device(pin), profile)
+            };
+        Ok(HostTransition {
+            ticket,
+            session: self,
+            source,
+            profile,
+        })
     }
 }
 
 impl HostTransition<'_> {
     pub fn cost(&self) -> GrowthCost {
-        self.profile.cost()
+        self.profile.cost
     }
 
     /// Budget only new Host inputs. Decide on the complete graph outputs
@@ -441,9 +465,29 @@ impl HostTransition<'_> {
         destination_byte_limit: usize,
         decide: impl FnOnce(&[crate::Tensor]) -> Result<StateDecision>,
     ) -> Result<Option<(StateHandle<TensorState>, PublishedStep)>> {
-        let Self { ticket, profile } = self;
+        let Self {
+            ticket,
+            session,
+            source,
+            profile,
+        } = self;
         ticket.ensure_active()?;
-        let (session, result) = profile.evaluate(inputs.into(), destination_byte_limit)?;
+        profile.admit(destination_byte_limit)?;
+        let result = match source {
+            HostSource::Host(saved) => {
+                profile.evaluate_host(session, saved.get(), inputs.into())?
+            }
+            HostSource::Device(pin) => {
+                let host = session.program.session().host_tensor_allocator()?;
+                let mut reads = pin.get().readback(&host);
+                reads.plan = super::ReadbackPlan::Profile(&profile);
+                let slots = reads.complete(pin.get(), || {
+                    ticket.ensure_active()?;
+                    Ok(())
+                })?;
+                session.evaluate_slots(inputs.into(), |i| slots[i].tensor())?
+            }
+        };
         let Some(staged) = session.accept_step(&ticket, result, decide)? else {
             return Ok(None);
         };

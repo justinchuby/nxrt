@@ -961,19 +961,47 @@ impl PluginDeviceStream {
     /// an unclaimed destination requests backing release. No stream transaction
     /// spans the reservation. Execution rechecks the runtime and quarantines
     /// both ends on ambiguous completion, just like [Self::readback_in].
+    /// Pass `None` for an exact tensor. A prefix reserves the entire
+    /// destination up front and returns the untouched suffix as zeroes.
     pub fn reserve_readback_in<'a>(
         &'a self,
         tensor: &'a PluginDeviceTensor,
         owner: &'a Arc<dyn crate::ExecutionProvider>,
+        prefix: Option<ReadbackPrefix>,
     ) -> Result<impl FnOnce() -> Result<crate::HostOutputBytes> + 'a> {
         self.ensure_idle()?;
         let buffer = self.source_buffer(tensor)?;
-        let allocation = crate::host_output::HostAllocation::reserve(owner, buffer.len)?;
+        let destination = if let Some(ReadbackPrefix {
+            bytes,
+            destination_bytes,
+        }) = prefix
+        {
+            let dtype = bound_dtype(&tensor.0)?;
+            check_prefix(dtype, buffer.len, bytes)?;
+            if destination_bytes < bytes || !destination_bytes.is_multiple_of(dtype.byte_size()) {
+                return Err(kernel_error(format!(
+                    "cannot read {bytes} bytes into a {destination_bytes}-byte Host destination. Reserve enough whole {dtype:?} elements for the prefix"
+                )));
+            }
+            let mut staging = HostStaging::allocate(owner, destination_bytes, dtype.byte_size())?;
+            staging.len = bytes;
+            HostOrtValueStorage::Staging(staging)
+        } else {
+            HostOrtValueStorage::Output(crate::host_output::HostAllocation::reserve(
+                owner, buffer.len,
+            )?)
+        };
         Ok(move || {
-            let host = self.readback_region(&tensor.0, None, |spec| {
-                spec.value(HostOrtValueStorage::Output(allocation))
+            let host = self.readback_region(&tensor.0, prefix.map(|p| p.bytes), |spec| {
+                spec.value(destination)
             })?;
-            Ok(owner.finish(host))
+            if prefix.is_some() {
+                Ok(crate::HostOutputBytes::from_allocation(
+                    HostStaging::reclaim(host).owner,
+                ))
+            } else {
+                Ok(owner.finish(host))
+            }
         })
     }
 
@@ -1025,17 +1053,11 @@ impl PluginDeviceStream {
         }
         let mut spec = bound_tensor_spec(value, buffer.len)?;
         if let Some(bytes) = prefix {
-            let element = spec.dtype.byte_size();
-            if bytes == 0 || bytes > spec.len || element == 0 || !bytes.is_multiple_of(element) {
-                return Err(kernel_error(format!(
-                    "invalid readback prefix of {bytes} bytes for {:?} ({} bytes), request a nonempty prefix of whole elements within the completed tensor",
-                    spec.dtype, spec.len
-                )));
-            }
+            check_prefix(spec.dtype, spec.len, bytes)?;
             if bytes < spec.len {
                 spec.len = bytes;
                 spec.shape.clear();
-                spec.shape.push(bytes / element);
+                spec.shape.push(bytes / spec.dtype.byte_size());
             }
         }
         let mut host = prepare(&spec)?;
@@ -1060,10 +1082,24 @@ impl PluginDeviceStream {
     }
 }
 
-fn bound_tensor_spec(value: &HostOrtValue, len: usize) -> Result<TensorSpec> {
-    let dtype = DataType::from_onnx(value.tensor.dtype as _).ok_or_else(|| {
+fn check_prefix(dtype: DataType, len: usize, bytes: usize) -> Result<()> {
+    let element = dtype.byte_size();
+    if bytes == 0 || bytes > len || element == 0 || !bytes.is_multiple_of(element) {
+        return Err(kernel_error(format!(
+            "invalid readback prefix of {bytes} bytes for {dtype:?} ({len} bytes), request a nonempty prefix of whole elements within the completed tensor"
+        )));
+    }
+    Ok(())
+}
+
+fn bound_dtype(value: &HostOrtValue) -> Result<DataType> {
+    DataType::from_onnx(value.tensor.dtype as _).ok_or_else(|| {
         kernel_error("bound tensor has an unknown dtype; use a compiled numeric Device port")
-    })?;
+    })
+}
+
+fn bound_tensor_spec(value: &HostOrtValue, len: usize) -> Result<TensorSpec> {
+    let dtype = bound_dtype(value)?;
     let shape = value
         .tensor
         .dims
