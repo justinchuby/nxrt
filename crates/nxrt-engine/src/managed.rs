@@ -24,7 +24,7 @@ pub(crate) use workflow::{ManagedBackend, ManagedFork};
 pub use workflow::{
     ManagedEngineBindings, ManagedEntrypoint, ManagedLoadOptions, ManagedPreparation,
     ManagedWorkflow, ManagedWorkflowState, PreparedWorkflowPackage, ProvisionalTensor,
-    WorkflowAttempt, WorkflowHandoff,
+    WorkflowAttempt, WorkflowCheckpoint, WorkflowHandoff,
 };
 
 struct BundlePolicy {
@@ -99,6 +99,25 @@ impl ManagedState {
         snapshot: &ManagedSnapshot,
     ) -> Result<StateVersion> {
         Ok(self.head.reserve(expected)?.restore(&snapshot.pin)?)
+    }
+
+    /// Recompute a suffix from a complete earlier snapshot of this state.
+    /// Keep the original bundle live until [Self::promote] succeeds against
+    /// `expected`. The caller is responsible for matching the input prefix.
+    pub fn fork_for_replay(
+        &self,
+        expected: &StateVersion,
+        checkpoint: &ManagedSnapshot,
+    ) -> Result<(Self, ForkPoint)> {
+        self.policy.require_branch()?;
+        let (head, point) = self.head.fork_for_replay(expected, &checkpoint.pin)?;
+        Ok((
+            Self {
+                policy: self.policy.clone(),
+                head,
+            },
+            point,
+        ))
     }
 
     /// Publish one complete child snapshot if this parent still matches

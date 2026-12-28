@@ -360,8 +360,15 @@ fn mixed_handoff_moves_only_committed_state_under_the_target_budget() -> anyhow:
     // Even a round trip at turn zero breaks both sides of the old lineage.
     let mut returning = shared.fork_for_promotion(&state)?;
     let descendant = shared.fork_for_promotion(&returning)?;
+    let before_transfer = shared.checkpoint(&returning)?;
     target.plan_handoff(&mut returning)?.install()?;
     shared.plan_handoff(&mut returning)?.install()?;
+    assert!(
+        shared
+            .fork_for_replay(&returning, &before_transfer)
+            .is_err()
+    );
+    drop(before_transfer);
     assert_eq!(returning.turn(), 0);
     assert!(shared.promote(&mut state, &returning).is_err());
     assert!(shared.promote(&mut returning, &descendant).is_err());
@@ -385,6 +392,52 @@ fn mixed_handoff_moves_only_committed_state_under_the_target_budget() -> anyhow:
     )?;
     history(&state, &[1., 3., 6.])?;
     drop(state);
+    assert_eq!(store.live_page_counts()?, (0, 0));
+    Ok(())
+}
+
+#[test]
+fn replay_restores_the_whole_mixed_turn_and_rejects_stale_attempts() -> anyhow::Result<()> {
+    let store = pool(32)?;
+    let owner = KvOwner::with_store(12.try_into()?, Arc::new(store.clone()));
+    let mut p = program(&owner)?;
+    let mut parent = p.start(&[])?;
+    p.run_tensors(&mut parent, step_inputs(Some(1.), 1)?)?;
+    let checkpoint = p.checkpoint(&parent)?;
+    let unrelated = p.fork(&parent)?;
+    assert!(p.fork_for_replay(&unrelated, &checkpoint).is_err());
+    drop(unrelated);
+    p.attempt(&mut parent, NonZeroUsize::MIN, GenerationControl::new())?
+        .advance(&mut p, step_inputs(Some(5.), 2)?)?
+        .publish(NonZeroUsize::MIN)?;
+    let live = store.live_page_counts()?;
+    {
+        let mut failed = p.fork_for_replay(&parent, &checkpoint)?;
+        p.run_tensors(&mut failed, step_inputs(Some(3.), 1)?)?;
+        assert!(p.run_tensors(&mut failed, PipelineTensors::new()).is_err());
+    }
+    assert_eq!(store.live_page_counts()?, live);
+    history(&parent, &[1., 6.])?;
+    let mut stale = p.fork_for_replay(&parent, &checkpoint)?;
+    p.run_tensors(&mut stale, step_inputs(Some(-1.), 1)?)?;
+    p.run_tensors(&mut parent, step_inputs(Some(4.), 1)?)?;
+    assert!(p.promote(&mut parent, &stale).is_err());
+    history(&parent, &[1., 6., 10.])?;
+    let mut retry = p.fork_for_replay(&parent, &checkpoint)?;
+    check_output(
+        &p.run_tensors(&mut retry, step_inputs(Some(2.), 1)?)?,
+        &[1., 2.],
+        2,
+    )?;
+    p.promote(&mut parent, &retry)?;
+    assert_eq!(parent.turn(), 2);
+    check_output(
+        &p.run_tensors(&mut parent, step_inputs(Some(3.), 1)?)?,
+        &[1., 2., 3.],
+        3,
+    )?;
+    history(&parent, &[1., 3., 6.])?;
+    drop((parent, checkpoint, retry, stale));
     assert_eq!(store.live_page_counts()?, (0, 0));
     Ok(())
 }

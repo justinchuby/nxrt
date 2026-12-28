@@ -377,6 +377,7 @@ fn replay_archive(
     let seed = program.initial_fields("carry", initial()?)?;
     let mut state = program.start(&[("carry", seed)])?;
     program.run_tensors(&mut state, feeds([1., 2.])?)?;
+    let checkpoint = program.checkpoint(&state)?;
     let mut first = program.fork_for_promotion(&state)?;
     let mut second_choice = program.fork_for_promotion(&state)?;
     for (s, x) in [(&mut first, [3., 4.]), (&mut second_choice, [-4., 6.])] {
@@ -403,6 +404,26 @@ fn replay_archive(
         state.export_kv("history")?[1].to_vec_f32(),
         [1., 2., -4., 6.]
     );
+    // At capacity, replace only the last input. Both saved fields and
+    // the original KV row must come from turn one, even after promotion.
+    assert_eq!(checkpoint.turn(), 1);
+    let mut replay = program.fork_for_replay(&state, &checkpoint)?;
+    let stale = program.fork_for_replay(&state, &checkpoint)?;
+    let x = [7., -3.];
+    let result = program.run_tensors(&mut replay, feeds(x)?)?;
+    close(&result["result"].to_vec_f32()?, second(x));
+    assert_eq!(
+        state.export_kv("history")?[1].to_vec_f32(),
+        [1., 2., -4., 6.]
+    );
+    program.promote(&mut state, &replay)?;
+    assert_eq!(state.turn(), 2);
+    assert!(program.promote(&mut state, &stale).is_err());
+    assert_eq!(
+        state.export_kv("history")?[1].to_vec_f32(),
+        [1., 2., 7., -3.]
+    );
+    close(&state.export_fields("carry")?[0].1.to_vec_f32(), second(x));
     Ok(())
 }
 

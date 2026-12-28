@@ -419,6 +419,11 @@ fn managed_components_share_only_authorized_cuts() -> anyhow::Result<()> {
     let denied = other.start(&[("second", seed)])?;
     assert!(denied.fork().is_err());
     assert!(denied.snapshot()?.fork_for_promotion().is_err());
+    let error = denied
+        .fork_for_replay(&denied.version()?, &denied.snapshot()?)
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("branch_access"), "{error}");
     drop(denied);
     drop(fork);
     drop(state);

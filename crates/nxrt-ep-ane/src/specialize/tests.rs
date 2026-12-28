@@ -3421,6 +3421,46 @@ fn opaque_fp16_fields_share_one_publication() -> Result<()> {
     assert_eq!(pin.host_standby().unwrap().version(), pin.version());
     pin.get().read(&mut [out(&mut a), out(&mut b)])?;
     assert_eq!((a, b, y), (fill(15.), fill(67.), fill(69.)));
+    // Recompute from Host epoch 2 while an outstanding device operation
+    // holds both banks and the lane. Never publish the intermediate rewind.
+    let pending = next.submit(pin.get(), &[view(&fill(9.))])?;
+    let drain = pending
+        .try_into_drain()
+        .unwrap_or_else(|_| panic!("expected movable ANE drain"));
+    assert_eq!(next.availability()?, slots(0, 0));
+    assert!(cut.take_over_fixed(&device).is_err());
+    let (replay, point) = device.fork_for_replay(pin.version(), &cut)?;
+    assert_eq!(point.source_epoch(), 2);
+    assert_eq!(point.parent().epoch(), 7);
+    let first = invocation.run(replay.reserve(&replay.version()?)?, &[(input, &x)])?;
+    let second = invocation.run(replay.reserve(first.state.version())?, &[(input, &x)])?;
+    for (step, expected) in [(&first, 21.), (&second, 30.)] {
+        assert_eq!(
+            step.outputs[output]
+                .as_tensor()
+                .unwrap()
+                .try_as_host_bytes()?,
+            bytemuck::cast_slice::<_, u8>(&fill(expected))
+        );
+    }
+    assert_eq!(device.version()?, *pin.version());
+    let (recovered, selected) = device
+        .reserve(point.parent())?
+        .promote_to_host(&point, &second.state)?;
+    assert_eq!(device.version(), Err(StateConflict::Revoked));
+    assert_eq!(selected.version().epoch(), 8);
+    assert!(std::ptr::eq(selected.get(), second.state.get()));
+    let resumed = invocation.run(recovered.reserve(selected.version())?, &[(input, &x)])?;
+    assert_eq!(
+        resumed.outputs[output]
+            .as_tensor()
+            .unwrap()
+            .try_as_host_bytes()?,
+        bytemuck::cast_slice::<_, u8>(&fill(41.))
+    );
+    assert_eq!(next.availability()?, slots(0, 0));
+    drain.wait()?;
+    assert_eq!(next.availability()?, slots(1, 1));
     drop((device, pin));
     // Only the in-flight reader now pins the original instance's bank.
     // Cancellation releases no funding until the drain retires.

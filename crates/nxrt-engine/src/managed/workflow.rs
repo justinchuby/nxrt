@@ -17,7 +17,7 @@ pub use package::{
     ManagedEngineBindings, ManagedEntrypoint, ManagedLoadOptions, ManagedPreparation,
     PreparedWorkflowPackage,
 };
-use std::collections::BTreeSet;
+use std::{cell::OnceCell, collections::BTreeSet};
 
 // Each private worker owns exactly one session. This key never crosses
 // workers and the caller cannot substitute a different session ID.
@@ -43,6 +43,22 @@ pub struct ManagedWorkflowState {
     // Only an explicit candidate records its immediate parent's fork point.
     // The interpreter stamp pins an identity, never a worker or its state.
     parent: Option<pipeline::SessionTurnVersion>,
+    // Stable across commits that replace the worker, fresh on handoff or
+    // fork. Only a run retaining checkpoints needs a lineage allocation.
+    lineage: OnceCell<Arc<()>>,
+}
+
+/// An immutable in-process cut of tensor carries, cursors and opaque slots.
+/// Keep it only while replay is useful. It owns a fork's storage grants.
+pub struct WorkflowCheckpoint {
+    lineage: Arc<()>,
+    saved: ManagedWorkflowState,
+}
+
+impl WorkflowCheckpoint {
+    pub fn turn(&self) -> u64 {
+        self.saved.turn()
+    }
 }
 
 /// An exclusive, checked handoff of one committed workflow boundary.
@@ -98,6 +114,7 @@ impl WorkflowHandoff<'_> {
             slots,
             runtime,
             parent: None,
+            lineage: OnceCell::new(),
         };
         Ok(())
     }
@@ -108,6 +125,7 @@ impl ManagedWorkflowState {
     // Preserve our right to compete one level up, never the child's right.
     fn replace_committed(&mut self, mut next: Self) -> Self {
         next.parent = self.parent.take();
+        next.lineage = std::mem::take(&mut self.lineage);
         std::mem::replace(self, next)
     }
 
@@ -405,6 +423,7 @@ impl ManagedWorkflow {
             slots: Arc::new(self.graphs.initial_slots(initial, &self.allocator)?),
             runtime: self.plan.worker(),
             parent: None,
+            lineage: OnceCell::new(),
         })
     }
 
@@ -516,7 +535,37 @@ impl ManagedWorkflow {
             slots: source.slots.clone(),
             runtime: self.plan.fork(&source.runtime, SESSION)?,
             parent: None,
+            lineage: OnceCell::new(),
         })
+    }
+
+    /// Retain an independent worker at the committed turn for later replay.
+    /// This has the same authorization and storage requirements as [Self::fork].
+    pub fn checkpoint(&self, state: &ManagedWorkflowState) -> Result<WorkflowCheckpoint> {
+        let saved = self.fork(state)?;
+        Ok(WorkflowCheckpoint {
+            lineage: state.lineage.get_or_init(|| Arc::new(())).clone(),
+            saved,
+        })
+    }
+
+    /// Recompute from an earlier cut of this run. Only [Self::promote] can
+    /// replace the parent, and only if it still matches the current turn.
+    pub fn fork_for_replay(
+        &self,
+        parent: &ManagedWorkflowState,
+        checkpoint: &WorkflowCheckpoint,
+    ) -> Result<ManagedWorkflowState> {
+        self.check(parent)?;
+        ensure!(
+            parent
+                .lineage
+                .get()
+                .is_some_and(|id| Arc::ptr_eq(id, &checkpoint.lineage)),
+            "foreign workflow checkpoint from turn {}, use a checkpoint of this run taken after the last handoff",
+            checkpoint.turn()
+        );
+        self.candidate(parent, &checkpoint.saved)
     }
 
     /// Fork a candidate that can later replace this exact committed parent.
@@ -525,7 +574,15 @@ impl ManagedWorkflow {
         &self,
         parent: &ManagedWorkflowState,
     ) -> Result<ManagedWorkflowState> {
-        let mut child = self.fork(parent)?;
+        self.candidate(parent, parent)
+    }
+
+    fn candidate(
+        &self,
+        parent: &ManagedWorkflowState,
+        source: &ManagedWorkflowState,
+    ) -> Result<ManagedWorkflowState> {
+        let mut child = self.fork(source)?;
         child.parent = Some(parent.runtime.bind_session_turn_version(SESSION)?);
         Ok(child)
     }

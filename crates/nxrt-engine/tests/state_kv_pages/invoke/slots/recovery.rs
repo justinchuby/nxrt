@@ -297,6 +297,70 @@ fn recovery_budget_refuses_unproven_prefixes_without_publishing() -> anyhow::Res
 mod prefix;
 
 #[test]
+fn replay_replaces_two_slot_suffix_only_after_a_complete_retry() -> anyhow::Result<()> {
+    for mode in [Execution::Paged, Execution::Mixed] {
+        let store = pool(32)?;
+        let owner = KvOwner::with_store(5.try_into()?, Arc::new(store.clone()));
+        let (mut graph, head) = setup(&owner, mode, 1)?;
+        let (mut serial, reference) = setup(&KvOwner::dense(5.try_into()?), Execution::Dense, 1)?;
+        let append = |g: &mut ManagedComponents, state: &ManagedState, x| -> anyhow::Result<()> {
+            g.run("populate", state, &[("x", &row(x)?)])?;
+            Ok(())
+        };
+        let cut = head.snapshot()?;
+        append(&mut graph, &head, -7.)?;
+        append(&mut graph, &head, -8.)?;
+        let expected = head.version()?;
+        let old = read(&mut graph, &head)?;
+        let live = store.live_page_counts()?;
+        {
+            let (trial, _) = head.fork_for_replay(&expected, &cut)?;
+            assert_eq!(store.live_page_counts()?, live);
+            // The second slot starts one row ahead. Only it overflows.
+            for x in [7., 8., 9.] {
+                append(&mut graph, &trial, x)?;
+            }
+            let error = append(&mut graph, &trial, 10.).unwrap_err();
+            assert!(format!("{error:#}").contains("capacity"), "{error:#}");
+        }
+        assert_eq!(store.live_page_counts()?, live);
+        assert_eq!(head.version()?, expected);
+        assert_eq!(read(&mut graph, &head)?, old);
+        let (retry, point) = head.fork_for_replay(&expected, &cut)?;
+        for x in [7., 8.] {
+            append(&mut graph, &retry, x)?;
+            append(&mut serial, &reference, x)?;
+        }
+        assert_eq!(read(&mut graph, &head)?, old);
+        let before = store.live_page_counts()?;
+        let held = head.snapshot()?;
+        let accepted = head.promote(&point, &retry.snapshot()?)?;
+        assert_eq!(accepted.version().epoch(), expected.epoch() + 1);
+        assert_eq!(store.live_page_counts()?, before);
+        assert_eq!(read(&mut graph, &held.fork()?)?, old);
+        assert_ne!(read(&mut graph, &head)?, old);
+        for next in [None, Some(9.)] {
+            if let Some(x) = next {
+                append(&mut graph, &head, x)?;
+                append(&mut serial, &reference, x)?;
+            }
+            for (actual, expected) in read(&mut graph, &head)?
+                .into_iter()
+                .zip(read(&mut serial, &reference)?)
+            {
+                assert_eq!(actual.len(), expected.len());
+                for (a, b) in actual.into_iter().zip(expected) {
+                    assert!((a - b).abs() < 2e-5, "{a} vs {b}");
+                }
+            }
+        }
+        drop((retry, cut, held, accepted, head));
+        assert_eq!(store.live_page_counts()?, (0, 0));
+    }
+    Ok(())
+}
+
+#[test]
 fn nested_winner_promotes_both_slots_at_one_pinned_boundary() -> anyhow::Result<()> {
     // P = 2. The second slot starts one row ahead of the first.
     for length in [0usize, 1, 2, 3, 6] {
