@@ -235,7 +235,10 @@ impl Compiler<'_> {
         let v = embed(
             &self.b,
             &lower::constant_shape(self.g, id, dims(self.g, id)?),
-            floats(self.g, id)?.iter().copied(),
+            constant(self.g, id, DataType::Float32)?
+                .data
+                .chunks_exact(4)
+                .map(|bytes| f32::from_le_bytes(bytes.try_into().unwrap())),
         )?;
         self.values.insert(id, v);
         Ok(v)
@@ -256,13 +259,8 @@ impl Compiler<'_> {
                 return projection::projection_constant(g, &self.b, id, &dims(g, id)?, false);
             }
         }
-        if n.op_type == "Cast"
-            && casts_to_fp32(n)
-            && g.is_constant_initializer(id)
-            && matches!(g.value(id).dtype(), DataType::Float16 | DataType::BFloat16)
-        {
-            let shape = dims(g, id)?;
-            return projection::projection_constant(g, &self.b, id, &shape, false);
+        if n.op_type == "Cast" && projection::widened_weight(g, out).is_some() {
+            return projection::projection_constant(g, &self.b, out, &dims(g, out)?, false);
         }
         if (n.op_type == "Attention" && n.inputs().len() == 3)
             || (n.op_type == "Add"
@@ -414,10 +412,16 @@ impl Compiler<'_> {
                 let scale = self.value(scale)?;
                 projection::rms_norm(&self.b, n, &x, &scale)
             }
-            "Conv" | "ConvTranspose" if !lower::static_convolution(g, n) => Err(format!(
-                "{op} requires immutable filters matching input rank and optional constant bias"
-            )
-            .into()),
+            "Conv" | "ConvTranspose"
+                if !lower::static_convolution_with(g, n, |v| {
+                    g.is_constant_initializer(v) || projection::widened_weight(g, v).is_some()
+                }) =>
+            {
+                Err(format!(
+                    "{op} requires immutable filters matching input rank and optional constant bias"
+                )
+                .into())
+            }
             "MatMul"
                 if n.inputs().len() == 2
                     && n.attributes.is_empty()
@@ -782,6 +786,10 @@ fn build_source(g: &Source) -> Result<lower::Plan> {
         {
             live.extend(r.sources());
             regions.insert(out, r);
+        } else if n.op_type == "Gemm" {
+            // Gemm packs its parameters directly from their initializers.
+            // Other consumers and graph outputs keep shared casts live.
+            live.insert(input(n, 0)?);
         } else {
             live.extend(n.input_values());
         }

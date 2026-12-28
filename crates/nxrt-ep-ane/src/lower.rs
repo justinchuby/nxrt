@@ -144,15 +144,21 @@ pub(super) fn filter_indices(
 }
 
 pub(super) fn static_convolution(g: &Graph, n: &Node) -> bool {
+    static_convolution_with(g, n, |id| g.is_constant_initializer(id))
+}
+
+pub(super) fn static_convolution_with(
+    g: &Graph,
+    n: &Node,
+    immutable: impl Fn(ValueId) -> bool,
+) -> bool {
     let [Some(x), Some(w), rest @ ..] = n.inputs() else {
         return false;
     };
     let rank = |id| g.value(id).tensor_shape().map(Vec::len);
     rank(*x) == rank(*w)
-        && (g.is_constant_initializer(*w) || filter_source(g, *w).is_some())
-        && rest
-            .iter()
-            .all(|v| v.is_some_and(|id| g.is_constant_initializer(id)))
+        && (immutable(*w) || filter_source(g, *w).is_some())
+        && rest.iter().all(|v| v.is_some_and(&immutable))
 }
 
 // A reshape of the weight in MIL would lose its compile-time constant status.
