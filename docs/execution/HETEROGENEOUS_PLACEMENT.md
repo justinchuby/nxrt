@@ -1655,17 +1655,19 @@ as a routed Native region, with the original weight group and resource
 envelope. A failure leaves the primary usable and verification unpublished.
 
 Routed verification applies the same proof to each selected Native region.
-A compiled CPU offer can return a privately lowered graph with fixed
-ports and its execution provider. The region executor binds the caller's
-buffers directly. It checks the ordered source ports before and after optimization
-and keeps immutable weights inside the region. A folded output consumed
-by another node is copied into its disjoint binding before dispatch.
+Each selected Host offer has one compilation call. The provider returns
+a privately lowered graph with its exact execution leaf or an unscoped
+artifact node. Both use the region executor's caller-bound buffers. A
+failed compilation cannot trigger a second attempt through another
+representation. For a Native graph, the executor checks the ordered
+source ports before and after optimization and keeps immutable weights
+inside the region. A folded output consumed by another node is copied
+into its disjoint binding before dispatch.
 Verification shares the finalized graph while keeping separate mutable
 execution resources, including shape-dependent kernels. Both a directly
 adopted Host root and a routed whole Host offer can share an immutable
 child compiler context for a stateless tensor tree.
 Each lane builds its own child executors, workspace and state scopes.
-Compilers that decline direct execution retain their scoped artifacts.
 
 Temporary Host replay checks its funding before replacing workspace and
 keeps the original output allocator. Exhausting its budget fails the call

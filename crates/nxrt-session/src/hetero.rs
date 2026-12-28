@@ -6540,14 +6540,12 @@ fn extract_subgraph(parent: &Graph, partition: &Partition) -> SubgraphExtraction
     }
 }
 
-fn compile_host_artifact(
+fn host_artifact_graph(
     source: &Graph,
     partition: &Partition,
     claim: &SourceRegionClaim,
     provider: &dyn ExecutionProvider,
-    context: &nxrt_ir::graph_rewrite::PassContext,
-    execution_resources: Option<&Arc<nxrt_ep_api::resources::ExecutionResources>>,
-    compiler: &dyn nxrt_ep_api::HostRegionCompiler,
+    node: Node,
 ) -> Result<Graph> {
     let mut graph = source
         .isolate_region(&claim.node_ids, &claim.input_values, &claim.output_values)
@@ -6557,8 +6555,6 @@ fn compile_host_artifact(
                 provider.name()
             ))
         })?;
-    let node =
-        compiler.compile_selected_host_region(source, claim, context, execution_resources)?;
     if !node.has_runtime_artifact()
         || !node
             .inputs()
@@ -6629,55 +6625,44 @@ fn extract_compiled_host_region(
             provider.name()
         ))
     })?;
-    let (mut graph, leaf) = if let Some(prepared) =
-        compiler.prepare_native_region(source, claim, context, execution_resources)?
-    {
-        let leaf = prepared.leaf;
-        let graph = prepared.graph;
-        if leaf.device_id() != provider.device_id()
-            || !leaf.device_id().is_host_accessible()
-            || leaf.synchronous_host_workspace().is_none()
-            || leaf.shared_weight_namespace() != provider.shared_weight_namespace()
-            || !preserves_host_ports(source, claim, &graph)
-        {
-            return Err(SessionError::Internal(format!(
-                "provider '{}' changed the selected Host device, weight namespace or ordered boundary. Return a compatible execution leaf and preserve the source ports",
-                provider.name()
-            )));
+    let prepared =
+        compiler.compile_selected_host_region(source, claim, context, execution_resources)?;
+    let (mut graph, leaf) = match prepared {
+        nxrt_ep_api::PreparedHostRegion::Native { graph, leaf } => {
+            if leaf.device_id() != provider.device_id()
+                || !leaf.device_id().is_host_accessible()
+                || leaf.synchronous_host_workspace().is_none()
+                || leaf.shared_weight_namespace() != provider.shared_weight_namespace()
+                || !preserves_host_ports(source, claim, &graph)
+            {
+                return Err(SessionError::Internal(format!(
+                    "provider '{}' changed the selected Host device, weight namespace or ordered boundary. Return a compatible execution leaf and preserve the source ports",
+                    provider.name()
+                )));
+            }
+            if !graph.subgraphs().is_empty()
+                && (source.subgraphs().is_empty() || claim.node_ids.len() != source.num_nodes())
+            {
+                return Err(SessionError::Internal(format!(
+                    "provider '{}' returned child bodies outside a whole Host offer. Select all original control-flow owners together",
+                    provider.name()
+                )));
+            }
+            (*graph, Some(leaf))
         }
-        if !graph.subgraphs().is_empty()
-            && (source.subgraphs().is_empty() || claim.node_ids.len() != source.num_nodes())
-        {
-            return Err(SessionError::Internal(format!(
-                "provider '{}' returned child bodies outside a whole Host offer. Select all original control-flow owners together",
-                provider.name()
-            )));
+        nxrt_ep_api::PreparedHostRegion::Artifact(node) => {
+            let mut graph = host_artifact_graph(source, partition, claim, provider, *node)?;
+            graph.set_inputs(
+                partition
+                    .inputs
+                    .iter()
+                    .copied()
+                    .filter(|&id| !source.is_initializer(id))
+                    .collect(),
+            );
+            (graph, None)
         }
-        (graph, Some(leaf))
-    } else {
-        (
-            compile_host_artifact(
-                source,
-                partition,
-                claim,
-                provider,
-                context,
-                execution_resources,
-                compiler,
-            )?,
-            None,
-        )
     };
-    if leaf.is_none() {
-        graph.set_inputs(
-            partition
-                .inputs
-                .iter()
-                .copied()
-                .filter(|&id| !source.is_initializer(id))
-                .collect(),
-        );
-    }
     // Children resolve lexical captures by name, including ancestors that
     // are neither inputs nor outputs of the selected graph. Only flat bodies
     // may replace names with generated IDs to avoid lowering collisions.

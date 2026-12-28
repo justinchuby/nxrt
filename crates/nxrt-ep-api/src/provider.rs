@@ -1423,10 +1423,8 @@ pub struct SourceRegionClaim {
 }
 
 /// Compile an already selected Host offer without claiming unrelated nodes.
-/// The returned node stays in source value coordinates and must carry the
-/// provider's runtime artifact and a local opset if it introduces a new domain.
-/// The existing partition executor owns I/O. Implementations must support
-/// caller-sized outputs with independent storage, not borrowed output views.
+/// Return one executable representation in source value coordinates.
+/// The selected executor owns I/O and binds independent caller-sized outputs.
 pub trait HostRegionCompiler: Send + Sync {
     /// Opt in to automatic mixed placement with this exact Host fallback.
     /// Accepted static, typed offers must compile to unscoped artifacts with
@@ -1470,20 +1468,8 @@ pub trait HostRegionCompiler: Send + Sync {
         Ok(None)
     }
 
-    /// Offer a privately lowered graph for direct execution in the selected
-    /// caller-bound region. The leaf must retain this registration's device,
-    /// allocation and weight authorities. A decline keeps the artifact
-    /// protocol. An error after selection must never reopen placement.
-    fn prepare_native_region(
-        &self,
-        _graph: &Graph,
-        _claim: &SourceRegionClaim,
-        _context: &nxrt_ir::graph_rewrite::PassContext,
-        _resources: Option<&Arc<crate::resources::ExecutionResources>>,
-    ) -> Result<Option<PreparedHostRegion>> {
-        Ok(None)
-    }
-
+    /// Compile exactly once after selection. The provider chooses the
+    /// representation. A failure cannot reopen placement or trigger a retry.
     /// Preserve the prepared caller resource envelope exactly, or decline if
     /// this compiler cannot use it. Do not prepare replacement scopes for a
     /// partition inside an already admitted execution. The context carries the
@@ -1494,14 +1480,21 @@ pub trait HostRegionCompiler: Send + Sync {
         claim: &SourceRegionClaim,
         context: &nxrt_ir::graph_rewrite::PassContext,
         execution_resources: Option<&Arc<crate::resources::ExecutionResources>>,
-    ) -> Result<Node>;
+    ) -> Result<PreparedHostRegion>;
 }
 
-/// A private graph with its exact execution leaf and source-coordinate
-/// boundary. The selected executor owns all mutable compiler products.
-pub struct PreparedHostRegion {
-    pub graph: Graph,
-    pub leaf: Arc<dyn ExecutionProvider>,
+/// The result of compiling one selected Host offer, with its original
+/// ordered boundary. Both representations use the same region executor.
+pub enum PreparedHostRegion {
+    /// A privately lowered graph. The leaf retains this registration's
+    /// device, allocation and weight authorities.
+    Native {
+        graph: Box<Graph>,
+        leaf: Arc<dyn ExecutionProvider>,
+    },
+    /// A node with an unscoped runtime artifact and a local opset if it
+    /// introduces a new domain. The offering provider executes the node.
+    Artifact(Box<Node>),
 }
 
 impl SourceRegionClaim {

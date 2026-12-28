@@ -2145,7 +2145,7 @@ impl nxrt_ep_api::HostRegionCompiler for PluginExecutionProvider {
         claim: &nxrt_ep_api::SourceRegionClaim,
         context: &PassContext,
         execution_resources: Option<&Arc<nxrt_ep_api::resources::ExecutionResources>>,
-    ) -> nxrt_ep_api::Result<Node> {
+    ) -> nxrt_ep_api::Result<nxrt_ep_api::PreparedHostRegion> {
         use nxrt_ep_api::Kernel;
         use nxrt_ep_api::abi::PluginClaimRequirement;
 
@@ -2228,7 +2228,7 @@ impl nxrt_ep_api::HostRegionCompiler for PluginExecutionProvider {
         let mut node =
             compiled_partition_node(&compilation.claims()[0], artifact, spec.device_type(), 0);
         node.version = Some(1);
-        Ok(node)
+        Ok(nxrt_ep_api::PreparedHostRegion::Artifact(Box::new(node)))
     }
 }
 
