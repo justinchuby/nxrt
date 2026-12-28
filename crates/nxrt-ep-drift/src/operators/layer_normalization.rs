@@ -15,6 +15,52 @@ use super::{
     word_buffer::{WordInput, with_word_output},
 };
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Swish {
+    alpha: u32,
+    add: Option<Residual>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Residual {
+    Dense,
+    Channel,
+}
+
+impl Residual {
+    fn matches<T: PartialEq>(self, x: &[T], rhs: &[T], one: T) -> bool {
+        x.len() >= 2
+            && rhs.len() == x.len()
+            && match self {
+                Self::Dense => x == rhs,
+                Self::Channel => x[..2] == rhs[..2] && rhs[2..].iter().all(|v| *v == one),
+            }
+    }
+    fn elements(self, g: &Descriptor) -> i32 {
+        match self {
+            Self::Dense => g.rows * g.columns,
+            Self::Channel => g.input[1] * g.input[2],
+        }
+    }
+
+    fn private<'a>(g: &'a Graph, norm: &Node) -> Option<(&'a Node, Self)> {
+        let x = norm.inputs()[0]?;
+        if g.value(x).is_graph_output() || g.uses(x).len() != 1 {
+            return None;
+        }
+        let add = g.node(g.value(x).producer()?);
+        let [left, right, out] =
+            crate::elementwise::narrow_add_ports(add, g, g.effective_opset(add)?)?;
+        if left.tensor_shape()? != out.tensor_shape()? {
+            return None;
+        }
+        let mode = [Self::Dense, Self::Channel]
+            .into_iter()
+            .find(|mode| mode.matches(left.shape(), right.shape(), nxrt_ir::Dim::Static(1)))?;
+        Some((add, mode))
+    }
+}
+
 #[derive(PartialEq, Eq)]
 struct Descriptor {
     input: [i32; 4],
@@ -28,7 +74,7 @@ struct Descriptor {
     stash: i32,
     scale_storage: i32,
     stat_storage: i32,
-    swish: Option<u32>,
+    swish: Option<Swish>,
 }
 
 fn failure(reason: impl std::fmt::Display) -> EpError {
@@ -72,7 +118,7 @@ struct RmsAttributes {
 
 #[derive(Clone)]
 pub(super) struct Spec {
-    swish: Option<u32>,
+    swish: Option<Swish>,
     kind: Kind,
     axis: usize,
     epsilon: f32,
@@ -119,17 +165,31 @@ impl nxrt_ir::graph_rewrite::OptimizationPass for FuseSwish {
                 }
                 crate::elementary_contrib::Spec::claim(gate, g, version)?;
                 let mut spec = Spec::claim_channel(norm, g, g.effective_opset(norm)?)?;
-                spec.swish = Some(alpha.to_bits());
-                let mut fused = Node::new(
-                    gate.id(),
-                    GROUP_SWISH,
-                    norm.inputs().to_vec(),
-                    vec![gate.outputs()[0]?],
-                );
+                let mut ids = vec![norm.id(), gate.id()];
+                let mut inputs = norm.inputs().to_vec();
+                let add = if matches!(
+                    spec.kind,
+                    Kind::Group {
+                        per_channel: true,
+                        ..
+                    }
+                ) && let Some((add, mode)) = Residual::private(g, norm)
+                {
+                    ids.insert(0, add.id());
+                    inputs.splice(0..1, add.inputs().iter().copied());
+                    Some(mode)
+                } else {
+                    None
+                };
+                spec.swish = Some(Swish {
+                    alpha: alpha.to_bits(),
+                    add,
+                });
+                let mut fused = Node::new(gate.id(), GROUP_SWISH, inputs, vec![gate.outputs()[0]?]);
                 fused.set_domain(crate::drift::DRIFT_DOMAIN);
                 fused.version = Some(1);
                 fused.set_required_runtime_artifact(Arc::new(spec));
-                Some((vec![norm.id(), gate.id()], fused))
+                Some((ids, fused))
             })
             .collect();
         if !groups.is_empty() {
@@ -705,21 +765,30 @@ MAIN_FUNCTION($0) {{
             && node.domain() == crate::drift::DRIFT_DOMAIN
             && graph.owns_required_runtime_artifact(node)
         {
-            let [Some(x), Some(scale), Some(bias)] = *node.inputs() else {
+            let spec = node.runtime_artifact::<Self>()?;
+            let add = spec.swish?.add;
+            let [Some(x), rest @ ..] = node.inputs() else {
                 return None;
             };
+            if rest.len() != 2 + usize::from(add.is_some()) || rest.iter().any(Option::is_none) {
+                return None;
+            }
+            let x = *x;
             let [Some(y)] = *node.outputs() else {
                 return None;
             };
             let dtype = graph.value(x).dtype();
             if !matches!(dtype, DataType::Float16 | DataType::BFloat16)
-                || [scale, bias, y]
+                || rest
                     .iter()
-                    .any(|&id| graph.value(id).dtype() != dtype)
+                    .flatten()
+                    .copied()
+                    .chain([y])
+                    .any(|id| graph.value(id).dtype() != dtype)
             {
                 return None;
             }
-            return node.runtime_artifact::<Self>().cloned();
+            return Some(spec.clone());
         }
         let spec = Self::channel(node, graph, opset)?;
         let dtype = graph.value(node.inputs()[0]?).dtype();
@@ -994,7 +1063,24 @@ impl Kernel for Normalization {
     }
 
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
-        let [x, scale, tail @ ..] = inputs else {
+        let add = self.spec.swish.and_then(|v| v.add);
+        let [x, rest @ ..] = inputs else {
+            return Err(self.spec.failure("bind X"));
+        };
+        let (residual, rest) = if let Some(mode) = add {
+            let [rhs, tail @ ..] = rest else {
+                return Err(self.spec.failure("bind residual"));
+            };
+            if !mode.matches(x.shape, rhs.shape, 1) {
+                return Err(self
+                    .spec
+                    .failure("residual must match X or its batch and channel axes"));
+            }
+            (Some(rhs), tail)
+        } else {
+            (None, rest)
+        };
+        let [scale, tail @ ..] = rest else {
             return Err(self.spec.failure("bind X and Scale"));
         };
         let bias = tail.first().filter(|input| !input.is_absent());
@@ -1040,7 +1126,7 @@ impl Kernel for Normalization {
                 .spec
                 .failure("bind the requested Y and statistic slots"));
         }
-        let data_inputs = [Some(x), Some(scale), bias];
+        let data_inputs = [Some(x), residual, Some(scale), bias];
         for input in data_inputs.into_iter().flatten() {
             if (!rms && input.dtype != x.dtype)
                 || input.is_absent()
@@ -1375,10 +1461,14 @@ fn packed_layer(
 ) -> Result<crate::drift::HostExecutable> {
     let words = [1, 1, 1, g.rows * g.columns / 2];
     let params = [1, 1, 1, params / 2];
-    let mut ports = vec![
-        (c"source", builder.word_input(words)?),
-        (c"scale", builder.word_input(params)?),
-    ];
+    let mut ports = vec![(c"source", builder.word_input(words)?)];
+    if let Some(add) = g.swish.and_then(|v| v.add) {
+        ports.push((
+            c"residual",
+            builder.word_input([1, 1, 1, add.elements(g) / 2])?,
+        ));
+    }
+    ports.push((c"scale", builder.word_input(params)?));
     let bias = g.flags & 1 != 0;
     if bias {
         ports.push((c"bias", builder.word_input(params)?));
@@ -1410,7 +1500,7 @@ pub(crate) fn packed_source(
     bias: bool,
     threads: u32,
     group: Option<[i32; 4]>,
-    swish: Option<u32>,
+    swish: Option<Swish>,
 ) -> String {
     let reduce = if threads == 1 { "" } else { "simd_sum" };
     let bias = if bias {
@@ -1420,13 +1510,26 @@ pub(crate) fn packed_source(
     } else {
         String::new()
     };
+    // Preserve the Add output rounding before both reads of the activation.
+    let load = match (swish.and_then(|v| v.add), group) {
+        (Some(mode), Some(input)) => {
+            let offset = match mode {
+                Residual::Dense => "(start+col)".to_owned(),
+                Residual::Channel => format!("((start+col)/{})", input[3]),
+            };
+            format!(
+                "float({ty}(float(x[col])+float(reinterpret_cast<device const {ty}*>(args.residual.GetHandle())[{offset}])))"
+            )
+        }
+        _ => "float(x[col])".to_owned(),
+    };
     let (stats, index, normalized) = if let Some(input) = group {
         (
             format!(
                 r#"
   float2 moments = float2(0.0f);
   for (int col=lane; col<{width}; col+={threads}) {{
-    float v = float(x[col]);
+    float v = {load};
     moments += float2(v, v*v);
   }}
   threadgroup float2 sums[8];
@@ -1440,7 +1543,7 @@ pub(crate) fn packed_source(
 "#
             ),
             format!("((start + col) / {}) % {}", input[3], input[2]),
-            "(float(x[col])-mean)/stddev",
+            format!("({load}-mean)/stddev"),
         )
     } else {
         (
@@ -1457,10 +1560,10 @@ pub(crate) fn packed_source(
 "#
             ),
             "col".to_string(),
-            "(float(x[col])-mean)*inv",
+            "(float(x[col])-mean)*inv".to_owned(),
         )
     };
-    let store = if let Some(bits) = swish {
+    let store = if let Some(Swish { alpha: bits, .. }) = swish {
         let gate = crate::elementary_contrib::swish_body(ty, bits, "");
         format!("float v = float({ty}(y));{gate}\n    out[col] = {ty}(v);")
     } else {
@@ -1513,7 +1616,18 @@ fn compile(api: &Api, kind: &Kind, g: &Descriptor) -> Result<crate::drift::HostE
         }
     );
     let count = g.rows * g.columns;
-    let x = builder.flat_float_input(count, format(g.storage))?;
+    let mut x = builder.flat_float_input(count, format(g.storage))?;
+    if let Some(add) = g.swish.and_then(|v| v.add) {
+        let rhs = builder.flat_float_input(add.elements(g), format(g.storage))?;
+        let shape = match add {
+            Residual::Dense => g.input,
+            Residual::Channel => [1, g.input[1], g.input[2], 1],
+        };
+        let lhs = builder.reshape(x, g.input)?;
+        let rhs = builder.reshape(rhs, shape)?;
+        let sum = broadcast(&mut builder, Binary::Add, lhs, rhs)?;
+        x = round(&mut builder, sum, g.storage)?;
+    }
     let x = builder.reshape(x, [1, 1, g.rows, g.columns])?;
     let compute = if (group || rms) && g.stash != g.storage {
         round(&mut builder, x, g.stash)?
@@ -1616,7 +1730,7 @@ fn compile(api: &Api, kind: &Kind, g: &Descriptor) -> Result<crate::drift::HostE
             g.scale_storage
         },
     )?;
-    let y = if let Some(bits) = g.swish {
+    let y = if let Some(Swish { alpha: bits, .. }) = g.swish {
         crate::elementary_contrib::packed_swish(&mut builder, y, g.storage, bits)?
     } else {
         y
@@ -1729,7 +1843,10 @@ fn group_swish_only_replaces_private_supported_edges() {
                 let n = candidate.nodes().values().next().unwrap();
                 assert_eq!(n.inputs(), &[Some(x), Some(gamma), Some(beta)]);
                 assert_eq!(
-                    Spec::claim_channel(n, &candidate, 1).unwrap().swish,
+                    Spec::claim_channel(n, &candidate, 1)
+                        .unwrap()
+                        .swish
+                        .map(|s| s.alpha),
                     Some(1f32.to_bits())
                 );
             }
@@ -1744,5 +1861,59 @@ fn group_swish_only_replaces_private_supported_edges() {
         g.add_output(z);
         pass.run(&mut g, &PassContext::new()).unwrap();
         assert_eq!(g.nodes().len(), 3);
+    }
+}
+
+#[test]
+fn residual_requires_private_add_and_proven_channel_geometry() {
+    use nxrt_ir::{
+        NodeId,
+        graph_rewrite::{OptimizationPass, PassContext},
+        static_shape,
+    };
+    for (rhs, visible, fused) in [
+        ([2, 4, 1, 1], false, true),
+        ([2, 4, 9, 17], false, true),
+        ([2, 4, 1, 1], true, false),
+        ([1, 4, 1, 1], false, false),
+        ([2, 4, 9, 1], false, false),
+    ] {
+        let mut g = Graph::new();
+        g.set_opset_import("", 29);
+        let dtype = DataType::Float16;
+        let [x, sum, mid, y] =
+            std::array::from_fn(|_| g.create_value(dtype, static_shape([2, 4, 9, 17])));
+        let [scale, bias] = std::array::from_fn(|_| g.create_value(dtype, static_shape([4])));
+        let r = g.create_value(dtype, static_shape(rhs));
+        g.set_inputs(vec![x, r, scale, bias]);
+        g.insert_node(Node::new(
+            NodeId(0),
+            "Add",
+            vec![Some(x), Some(r)],
+            vec![sum],
+        ));
+        let mut norm = Node::new(
+            NodeId(1),
+            "GroupNormalization",
+            vec![Some(sum), Some(scale), Some(bias)],
+            vec![mid],
+        );
+        norm.attributes
+            .insert("num_groups".into(), Attribute::Int(2));
+        g.insert_node(norm);
+        g.insert_node(Node::new(NodeId(2), "Swish", vec![Some(mid)], vec![y]));
+        g.add_output(y);
+        if visible {
+            g.add_output(sum);
+        }
+        FuseSwish { tensor_ops: true }
+            .run(&mut g, &PassContext::new())
+            .unwrap();
+        g.validate().unwrap();
+        let n = g.node(g.value(y).producer().unwrap());
+        let spec = Spec::claim_channel(n, &g, 1).unwrap();
+        assert_eq!(spec.swish.unwrap().add.is_some(), fused);
+        assert_eq!(g.num_nodes(), if fused { 1 } else { 2 });
+        assert_eq!(n.inputs()[0], Some(if fused { x } else { sum }));
     }
 }
