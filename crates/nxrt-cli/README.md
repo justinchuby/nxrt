@@ -67,13 +67,13 @@ to use the default root. Selecting a key locally creates no HTTP endpoint.
 
 ### Generate a PNG from an exported workflow
 
-For a local SDXL pipeline with an 8× VAE expansion, export a fixed
+For a local SDXL pipeline with an 8× VAE expansion, export a default
 128 × 128 profile and reuse the same package for each request.
 
 ```sh
 nxrt import ./pipeline --package-dir exported --latent-height 16 --latent-width 16 --steps 20 --guidance-scale 5
 nxrt generate ./exported "A mountain at sunset" --seed 42 --output sunset.png
-nxrt generate ./exported "A mountain at sunset" --width 128 --height 128 --steps 30 --guidance-scale 7.5 --negative-prompt "fog" --seed 42 --output sunset-30.png
+nxrt generate ./exported "A mountain at sunset" --width 192 --height 128 --steps 30 --guidance-scale 7.5 --negative-prompt "fog" --seed 42 --output sunset-30.png
 ```
 
 `--output` selects the root image workflow and writes one PNG to a new file.

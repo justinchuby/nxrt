@@ -739,6 +739,28 @@ impl WorkflowBuilder {
         )
     }
 
+    /// Expose a typed application control whose absence is handled by workflow branches.
+    pub fn optional_application_control(
+        self,
+        name: impl Into<String>,
+        app_name: impl Into<String>,
+        contract: TensorContract,
+        role: RuntimeInputRole,
+        present_as: impl Into<String>,
+    ) -> Self {
+        self.application_binding(
+            name,
+            app_name,
+            contract,
+            SemanticInputRole::Runtime {
+                version: "1.0".into(),
+                role,
+            },
+            None,
+            Some(present_as.into()),
+        )
+    }
+
     /// Keep the application alias while exposing a versioned control to serving clients.
     pub fn application_control(
         self,

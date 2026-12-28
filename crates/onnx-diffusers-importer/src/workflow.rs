@@ -11,7 +11,7 @@ use nxrt_mobius::{
     assembly::{ModelArtifact, ModelAssembly, tensor_contract},
     builder::{GraphBuilder, Limits as GraphLimits},
     component::ComponentArtifact,
-    models::diffusion::policy::LatentShape,
+    models::diffusion::policy::{LatentShape, geometry::ImageGeometry},
 };
 use onnx_transformers_importer::{
     ImportOptions, import_clip_text_checkpoint, import_clip_text_conditioning,
@@ -143,6 +143,13 @@ fn contract(dtype: &str, dims: &[usize]) -> Result<TensorContract> {
     })
 }
 
+fn spatial_contract(shape: &[usize; 4], prefix: &str) -> Result<TensorContract> {
+    let mut port = contract("float32", shape)?;
+    port.shape[2] = TensorDimension::Symbol(format!("{prefix}_height"));
+    port.shape[3] = TensorDimension::Symbol(format!("{prefix}_width"));
+    Ok(port)
+}
+
 // Both frame sequences and stills publish normalized, channel-first RGB.
 fn rgb_output(contract: TensorContract, sequence: bool) -> nxrt_metadata::WorkflowOutput {
     nxrt_metadata::WorkflowOutput {
@@ -162,17 +169,19 @@ fn rgb_output(contract: TensorContract, sequence: bool) -> nxrt_metadata::Workfl
 fn transform(
     name: &'static str,
     limits: GraphLimits,
-    shape: &[usize],
+    shape: &[usize; 4],
     scale: f32,
     shift: f32,
     clip: bool,
 ) -> Result<Stage> {
     let mut g = GraphBuilder::new(limits);
-    let input = g.input(
-        "x",
-        DataType::Float32,
-        shape.iter().copied().map(Into::into).collect(),
-    )?;
+    let dims = vec![
+        g.symbol("batch")?,
+        shape[1].into(),
+        g.symbol("height")?,
+        g.symbol("width")?,
+    ];
+    let input = g.input("x", DataType::Float32, dims)?;
     let mut op = g.ops();
     let scalar = |v: f32| TensorData::from_raw(DataType::Float32, vec![], v.to_le_bytes().to_vec());
     let factor = op.constant(&scalar(scale))?;
@@ -413,7 +422,23 @@ fn assemble(
             && vae.graph.value(vae.graph.inputs()[0]).tensor_dtype() == Some(f),
         "this reference workflow requires FP32 graph inputs"
     );
-    let cell = state_cell(contract("float32", &state_shape)?, "initial");
+    let dynamic = !flow && motion.is_none() && !checked && matches!(o.noise, NoiseInput::Supplied);
+    let profile = dynamic.then_some(ImageGeometry {
+        batch: b,
+        channels: c,
+        expansion: factor,
+        max_pixels: o.max_output_pixels,
+        time_id_rows: (i.pipeline == Pipeline::StableDiffusionXLPipeline)
+            .then_some(b * if guided { 2 } else { 1 }),
+    });
+    let cell = state_cell(
+        if dynamic {
+            spatial_contract(&latent, "latent")?
+        } else {
+            contract("float32", &state_shape)?
+        },
+        "initial",
+    );
     let mut carried = vec![WorkflowCarry {
         cell: "state".into(),
         initial: Some("initial".into()),
@@ -449,7 +474,11 @@ fn assemble(
         ],
         [("sample", "sample"), ("timestep", "time")],
     )];
-    let (request, noise_stage) = noise::latents(o.noise, limits, latent)?;
+    let (request, noise_stage) = if let Some(profile) = profile {
+        noise::spatial(limits, latent, profile)?
+    } else {
+        noise::latents(o.noise, limits, latent)?
+    };
     stages.push(noise_stage);
     let (conditioned, clip, prediction) = conditioning(
         root,
@@ -457,19 +486,26 @@ fn assemble(
         &o,
         admission,
         TextConditioning {
-            image,
+            image: (!dynamic).then_some(image),
             zero_omitted: with_assets && guided && i.force_zeros_for_empty_prompt == Some(true),
         },
-        scheduled(request, o.steps, &grid)?,
+        scheduled(request, o.steps, &grid, profile)?,
         &mut stages,
     )?;
     let wf = conditioned.state("state", cell.clone());
     let history = grid.uses_history();
-    stages.push(Stage::policy("sampling_grid", grid.build(limits, edit)?));
+    stages.push(Stage::policy(
+        "sampling_grid",
+        grid.build_with_geometry(limits, edit, profile)?,
+    ));
     let mut workflow = wf.output_raw(
         "image",
         rgb_output(
-            contract("float32", &image)?,
+            if dynamic {
+                spatial_contract(&image, "image")?
+            } else {
+                contract("float32", &image)?
+            },
             motion.is_some()
                 || matches!(
                     o.noise,
@@ -697,7 +733,7 @@ fn assemble(
 }
 
 struct TextConditioning {
-    image: [usize; 4],
+    image: Option<[usize; 4]>,
     zero_omitted: bool,
 }
 
@@ -901,14 +937,9 @@ fn conditioning(
             weights: second.weights,
         });
         stages.push(Stage::policy("join_text", join.finish()?));
-        let size = [image[2], image[3], 0, 0, image[2], image[3]];
-        workflow = workflow
-            .application_input(
-                "input_ids_2",
-                "input_ids_2",
-                contract("int64", &[rows, seq])?,
-            )
-            .literal_input(
+        if let Some(image) = image {
+            let size = [image[2], image[3], 0, 0, image[2], image[3]];
+            workflow = workflow.literal_input(
                 "geometry",
                 contract("float32", &[rows, 6])?,
                 LiteralValue::Elements(
@@ -916,6 +947,13 @@ fn conditioning(
                         .flat_map(|_| size.map(|n| ScalarValue::Float(n as f64)))
                         .collect(),
                 ),
+            );
+        }
+        workflow = workflow
+            .application_input(
+                "input_ids_2",
+                "input_ids_2",
+                contract("int64", &[rows, seq])?,
             )
             .step(invoke("clip", first_ids, [("hidden_states", "first_rows")]))
             .step(invoke(
@@ -988,10 +1026,29 @@ fn scheduled(
     wf: WorkflowBuilder,
     default_steps: usize,
     grid: &nxrt_mobius::models::diffusion::policy::schedule::Grid,
+    profile: Option<ImageGeometry>,
 ) -> Result<WorkflowBuilder> {
     let mut inputs = vec![("steps", "steps")];
-    if grid.uses_latent_shape() {
+    if grid.uses_latent_shape() || profile.is_some() {
         inputs.push(("latent", "initial_noise"));
+    }
+    let mut outputs = vec![
+        ("rows", "schedule"),
+        ("evaluations", "count"),
+        ("sigma", "sigma"),
+        ("source_gain", "source_gain"),
+        ("noise_gain", "noise_gain"),
+    ];
+    if let Some(image) = profile {
+        inputs.extend([
+            ("height", "requested_height"),
+            ("width", "requested_width"),
+            ("height_present", "height_present"),
+            ("width_present", "width_present"),
+        ]);
+        if image.time_id_rows.is_some() {
+            outputs.push(("time_ids", "geometry"));
+        }
     }
     Ok(wf
         .application_control(
@@ -1006,17 +1063,7 @@ fn scheduled(
             contract("bool", &[])?,
             LiteralValue::Scalar(ScalarValue::Bool(true)),
         )
-        .step(invoke(
-            "sampling_grid",
-            inputs,
-            [
-                ("rows", "schedule"),
-                ("evaluations", "count"),
-                ("sigma", "sigma"),
-                ("source_gain", "source_gain"),
-                ("noise_gain", "noise_gain"),
-            ],
-        )))
+        .step(invoke("sampling_grid", inputs, outputs)))
 }
 fn state_cell(contract: TensorContract, initial: &str) -> nxrt_metadata::WorkflowStateCell {
     nxrt_metadata::WorkflowStateCell {

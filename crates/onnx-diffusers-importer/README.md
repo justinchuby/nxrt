@@ -44,9 +44,18 @@ let outputs = engine.run_pipeline_outputs(request)?;
 Supply a finite value. This override preserves the exported conditioning
 layout. Guided SD and SDXL still require negative and positive rows.
 FLUX expands the scalar once per request to one value per batch row.
-Unguided profiles have no guidance input. Batch, latent dimensions
-and T5 length remain fixed for this export profile. See
-[#6102](https://github.com/justinchuby/nxrt/issues/6102) for dynamic profiles.
+Unguided profiles have no guidance input.
+
+SD and SDXL still-image text workflows without a safety checker accept
+optional scalar INT64 `width` and `height` in pixels. With a seed, omitted
+axes default to the exported grid times the VAE expansion. With explicit
+noise, omitted axes follow the tensor and supplied axes must agree with it.
+Both dimensions must be positive multiples of the VAE expansion. The
+exported pixel limit covers the whole batch. SDXL derives original and
+target sizes from the request and uses a zero crop.
+
+Batch and T5 length remain fixed. FLUX, checked images, frame sequences,
+editing and explicit stream profiles still require their exported dimensions.
 
 `--model-format binary|textproto|json` applies to every graph. Use
 `--exclude-weights` to supply SafeTensors by name per graph when loading.
@@ -155,7 +164,7 @@ All components use the unsuffixed checkpoint. The caller supplies pretokenized p
   The workflow initializes it once, reads actual timesteps from the schedule
   and carries only the original batch between iterations.
 - Read `image` as FP32 NCHW RGB in [0, 1]. The output declares the image role and pixel range. Set `max_output_pixels` for the
-  whole decoded batch. Image geometry is fixed and the step count is a request default.
+  whole decoded batch. The step count is a request default.
 
 The offline Native Engine regression serializes the assembled components,
 copies each backing file once through the shared package writer, loads a temporary package
