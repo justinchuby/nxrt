@@ -914,6 +914,64 @@ struct BroadcastShape {
     output: Vec<usize>,
 }
 
+type BroadcastViews = (Vec<usize>, Vec<[i32; 4]>, [i32; 4]);
+
+// Fold adjacent dense axes only when every operand repeats on both or
+// varies on both. Unit output axes are immaterial. Preserve logical shapes
+// for validation and metadata, and bind the same buffers without expansion.
+fn folded_broadcast(shapes: &[impl AsRef<[usize]>]) -> Option<BroadcastViews> {
+    let output = shapes.iter().try_fold(Vec::new(), |out, shape| {
+        nxrt_ir::broadcast_shapes(&out, shape.as_ref()).ok()
+    })?;
+    let dims = checked_dims(&output)?;
+    let mut ports = vec![[1; 4]; shapes.len()];
+    let mut view = [1; 4];
+    let mut slot = 3usize;
+    for (offset, &extent) in dims.iter().rev().enumerate() {
+        if extent == 1 {
+            continue;
+        }
+        let varies = |shape: &[usize]| shape.iter().rev().nth(offset).is_some_and(|&d| d != 1);
+        if view[slot] != 1
+            && shapes
+                .iter()
+                .zip(&ports)
+                .any(|(s, p)| varies(s.as_ref()) != (p[slot] != 1))
+        {
+            slot = slot.checked_sub(1)?;
+        }
+        view[slot] *= extent;
+        for (s, p) in shapes.iter().zip(&mut ports) {
+            if varies(s.as_ref()) {
+                p[slot] *= extent;
+            }
+        }
+    }
+    Some((output, ports, view))
+}
+
+fn static_broadcast_supported(shapes: &[impl AsRef<[nxrt_ir::Dim]>]) -> bool {
+    shapes
+        .iter()
+        .map(|s| as_static_shape(s.as_ref()))
+        .collect::<Option<Vec<_>>>()
+        .is_some_and(|s| folded_broadcast(&s).is_some())
+}
+
+#[test]
+fn folded_broadcast_respects_each_operand_stride() {
+    let x = [2, 3, 4, 5, 8];
+    let b = [1, 3, 1, 1, 8];
+    let (logical, ports, view) = folded_broadcast(&[x, b]).unwrap();
+    assert_eq!(logical, x);
+    assert_eq!(view, [2, 3, 20, 8]);
+    assert_eq!(ports, [view, [1, 3, 1, 8]]);
+    assert!(folded_broadcast(&[x, b, [2, 3, 4, 1, 8]]).is_none());
+    assert!(folded_broadcast(&[x, [1, 3, 1, 5, 1]]).is_none());
+    assert!(folded_broadcast(&[x, [1, 1, 4, 6, 1]]).is_none());
+    assert!(folded_broadcast(&[[65536, 1, 1, 1, 1], [1, 1, 1, 1, 65536]]).is_none());
+}
+
 fn broadcast_shape(shapes: &[impl AsRef<[usize]>]) -> Option<BroadcastShape> {
     let [lhs, rhs] = shapes else { return None };
     let (lhs, rhs) = (lhs.as_ref(), rhs.as_ref());
@@ -931,7 +989,13 @@ fn broadcast_shape(shapes: &[impl AsRef<[usize]>]) -> Option<BroadcastShape> {
     }
     let rank = lhs.len().max(rhs.len());
     if rank > 4 {
-        return None;
+        let (output, ports, output_bhwc) = folded_broadcast(shapes)?;
+        return Some(BroadcastShape {
+            left: ports[0],
+            right: ports[1],
+            output,
+            output_bhwc,
+        });
     }
     let left = bhwc(lhs)?;
     let right = bhwc(rhs)?;
