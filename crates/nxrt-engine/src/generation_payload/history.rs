@@ -1,4 +1,4 @@
-//! A buffered turn may write beyond a committed view, never through it.
+//! A turn may write beyond a committed view, never through it.
 //! The only publication is the owner's ordinary history replacement.
 use super::*;
 
@@ -100,6 +100,29 @@ impl<'a> HistoryPrompt<'a> {
         Some(view)
     }
 
+    /// A stream replaces the prompt on its first commit. Later commits
+    /// extend that same prompt with only this quantum's new selections.
+    /// Keep the old view valid until the physical commit succeeds.
+    pub(crate) fn stream_candidate(
+        owner: &mut TokenIds,
+        scope: &ProcessorAllocationScope,
+        prompt: &[TokenId],
+        generated: &[TokenId],
+        previous: usize,
+        limit: usize,
+    ) -> anyhow::Result<TokenIds> {
+        if previous > 0 {
+            anyhow::ensure!(
+                owner.len().checked_sub(prompt.len()) == Some(previous),
+                "Native streaming history no longer matches its published length, resume from the current session"
+            );
+            if let Some(view) = Self::extend(owner, scope, owner.len(), &generated[previous..]) {
+                return Ok(view);
+            }
+        }
+        Self::copy(scope, &[prompt, generated], Some(limit))
+    }
+
     pub(crate) fn stage(
         owner: &mut TokenIds,
         scope: &ProcessorAllocationScope,
@@ -196,6 +219,31 @@ mod tests {
         let complete = retry.finish(&mut owner, &scope, &[6])?;
         assert!(complete.shares_backing(&owner));
         assert_eq!(&*complete, [1, 2, 3, 4, 5, 6]);
+        assert_eq!(&*owner, [1, 2, 3, 4]);
+        Ok(())
+    }
+
+    #[test]
+    fn streamed_batch_preserves_pins_and_dropped_candidates() -> anyhow::Result<()> {
+        let scope = ProcessorAllocationScope::standalone(64);
+        let mut owner = seeded(&scope)?;
+        let stage = |owner: &mut TokenIds, output: &[TokenId]| {
+            HistoryPrompt::stream_candidate(owner, &scope, &[1, 2], output, 2, 8)
+        };
+        let pin = owner.clone();
+        let private = stage(&mut owner, &[3, 4, 5, 6])?;
+        assert!(!private.shares_backing(&pin));
+        assert_eq!(&*private, [1, 2, 3, 4, 5, 6]);
+        assert_eq!(&*pin, [1, 2, 3, 4]);
+        drop((pin, private));
+
+        let abandoned = stage(&mut owner, &[3, 4, 7, 8])?;
+        assert!(abandoned.shares_backing(&owner));
+        drop(abandoned);
+        assert_eq!(&*owner, [1, 2, 3, 4]);
+        let retry = stage(&mut owner, &[3, 4, 9])?;
+        assert!(retry.shares_backing(&owner));
+        assert_eq!(&*retry, [1, 2, 3, 4, 9]);
         assert_eq!(&*owner, [1, 2, 3, 4]);
         Ok(())
     }

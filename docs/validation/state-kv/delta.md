@@ -45,8 +45,24 @@ engine identity, aborted publication and a peer's intervening commit.
 The figures exclude allocator initialization, request descriptors, rendering,
 tokenization, processor scratch and validation exports. The fixture writes
 dense present tensors separately. This trace measures neither total Host
-traffic nor interactive latency or model quality. Streaming publication has
-its own history lifecycle.
+traffic nor interactive latency or model quality.
+
+## Streaming one response after a 32K prompt
+
+A separate Native CPU case submits a full 32,768-token prompt, commits 32
+greedy selections individually and checks every logical token, materialized
+key and causal value. The last selection is still pending. The same history
+write counter measured 1,049,104 token IDs (4,196,416 bytes) on
+[the previous implementation](https://github.com/justinchuby/nxrt/commit/83bb679a22f39d2d1362b51121481cc5c72a7261).
+Writing the first history once and extending it for the next 31 commits
+takes 32,800 IDs (131,200 bytes).
+
+The first commit can replace the whole conversation. Later commits can
+write beyond its visible end only on an exclusive, compatible allocation.
+Capacity growth is bounded by the response and context limits. A pin or
+insufficient space can force a copy. The full comparison with the cursor
+still runs before each physical commit. The counter excludes those reads,
+cursor construction and KV traffic.
 
 ```sh
 bazelisk test //:nxrt-engine-test \

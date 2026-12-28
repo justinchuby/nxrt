@@ -388,6 +388,34 @@ fn a_hundred_tool_results_match_fresh_kv_after_a_32k_prompt() -> anyhow::Result<
 }
 
 #[test]
+fn streaming_writes_the_32k_history_once_across_committed_tokens() -> anyhow::Result<()> {
+    use crate::generation_payload::history::HISTORY_WRITES;
+    const OUTPUT: usize = 32;
+    let dir = long_fixture(causal_graph)?;
+    let mut engine = cpu_engine(dir.path())?;
+    let id = engine.create_session()?;
+    let mut history: Vec<TokenId> = (0..INITIAL).map(|i| (i % 2) as TokenId).collect();
+    let mut stream = request(history.clone(), SessionPromptMode::Full);
+    stream.options.max_new_tokens = OUTPUT;
+    HISTORY_WRITES.set(0);
+    let result = engine.generate_committed_stream_with_tool_policy_callbacks(
+        Some(id),
+        stream,
+        ToolCallPolicy::Disabled,
+        crate::pipeline::StreamingGenerationControl::new(),
+        None,
+        None,
+    )?;
+    let writes = HISTORY_WRITES.get();
+    assert_eq!(result.token_ids.len(), OUTPUT);
+    history.extend_from_slice(&result.token_ids);
+    let pending = history.pop().unwrap();
+    assert_causal_state(&engine, id, &history, pending);
+    assert_eq!(writes, INITIAL + OUTPUT);
+    Ok(())
+}
+
+#[test]
 fn eight_forks_share_one_32k_active_cut_until_the_last_owner_drops() -> anyhow::Result<()> {
     const BRANCHES: usize = 8;
     let dir = long_fixture(causal_graph)?;
