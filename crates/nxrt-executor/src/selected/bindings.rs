@@ -1716,12 +1716,13 @@ impl Executor {
     ) -> Result<HashMap<SymbolId, usize>> {
         self.supplied_host_inputs.clear();
         let result = (|| {
-            let mut bindings = self.input_ports.collect(
+            self.input_ports.collect(
                 &self.graph,
                 &mut self.supplied_host_inputs,
                 inputs,
                 |id| (self.value_dtypes[&id], self.value_shapes[&id].as_ref()),
             )?;
+            let mut bindings = self.supplied_host_inputs.take_extents();
             for (&vid, value) in &external.inputs {
                 let name = self.graph.value(vid).name.as_deref().unwrap_or("<unnamed>");
                 self.bind_input_shape(name, vid, value.dtype, &value.shape, &mut bindings)?;

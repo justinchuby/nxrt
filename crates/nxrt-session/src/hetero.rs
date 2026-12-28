@@ -6941,7 +6941,6 @@ struct DeviceCall {
 /// neither abandon an unfenced stream nor invalidate a healthy capture.
 struct DeviceRun<'a, 'input> {
     native: &'a mut [Executor],
-    extents: &'a HashMap<nxrt_ir::SymbolId, usize>,
     inputs: RegionInputs<'input>,
     residents: &'a mut RegionValues,
     bound: Option<&'a HostBindings<'a>>,
@@ -8777,9 +8776,11 @@ impl RegionRouting {
         let RegionTarget::Device(call) = &part.runner else {
             unreachable!("selected Device partition runner");
         };
-        let resolved = call
-            .invocation
-            .resolve_resident(call.invocation.requires_extents().then_some(run.extents))?;
+        let resolved = call.invocation.resolve_resident(
+            call.invocation
+                .requires_extents()
+                .then_some(self.inputs.extents()),
+        )?;
         let mut transfers = 0;
         for (slot, input) in part.input_feeds.iter().enumerate() {
             if matches!(input.source, InputSource::Resident) {
@@ -8829,7 +8830,7 @@ impl RegionRouting {
             let (slot, bytes) = binding.run(
                 index,
                 &part.input_feeds,
-                run.extents,
+                self.inputs.extents(),
                 self.host_output_allocator.provider(),
                 |input| self.device_input_bytes(input, run.inputs, run.residents, &mut transfers),
             )?;
@@ -8861,7 +8862,9 @@ impl RegionRouting {
                 .map_or(&mut temporary, |workspace| &mut workspace.bindings.ports);
             let outputs = invocation.run_in(
                 inputs,
-                invocation.requires_extents().then_some(run.extents),
+                invocation
+                    .requires_extents()
+                    .then_some(self.inputs.extents()),
                 self.host_output_allocator.provider(),
                 ports,
             )?;
@@ -9323,7 +9326,7 @@ impl RegionRouting {
         &mut self,
         inputs: RegionInputs<'_>,
         external: impl Fn(ValueId) -> bool,
-    ) -> Result<HashMap<nxrt_ir::SymbolId, usize>> {
+    ) -> Result<()> {
         if matches!(inputs, RegionInputs::ScopedHost(_))
             && let Some((region, value)) = self.private_feed
         {
@@ -9344,7 +9347,7 @@ impl RegionRouting {
         Ok(self
             .program
             .inputs
-            .bind_extents(&mut self.inputs, inputs, external)?)
+            .bind(&mut self.inputs, inputs, external)?)
     }
 
     pub(crate) fn execute_inputs(
@@ -9354,11 +9357,10 @@ impl RegionRouting {
         lane: Option<&mut DeviceLane>,
         outputs: RegionOutputs<'_>,
     ) -> Result<()> {
-        let extents = self.bind_inputs(inputs, |_| false)?;
+        self.bind_inputs(inputs, |_| false)?;
         self.dispatch(
             native,
             inputs,
-            &extents,
             lane,
             Publication {
                 bindings: None,
@@ -9371,7 +9373,6 @@ impl RegionRouting {
         &mut self,
         native: &mut [Executor],
         inputs: RegionInputs<'_>,
-        extents: &HashMap<nxrt_ir::SymbolId, usize>,
         lane: Option<&mut DeviceLane>,
         target: Publication<'_, '_>,
     ) -> Result<()> {
@@ -9379,7 +9380,6 @@ impl RegionRouting {
             return self.execute_bound_plan(
                 native,
                 inputs,
-                extents,
                 &mut DeviceLane::default(),
                 target,
                 None,
@@ -9388,7 +9388,7 @@ impl RegionRouting {
         if self.program.first_device.is_some() {
             lane.workspace.get_or_insert_default();
         }
-        let result = self.execute_bound_plan(native, inputs, extents, lane, target, None);
+        let result = self.execute_bound_plan(native, inputs, lane, target, None);
         if result.is_err() {
             // Submitted, unfenced loans belong to runtime quarantine.
             // Only previously completed loans can still be here.
@@ -9455,7 +9455,6 @@ impl RegionRouting {
         &mut self,
         native: &mut [Executor],
         inputs: RegionInputs<'_>,
-        extents: &HashMap<nxrt_ir::SymbolId, usize>,
         lane: &mut DeviceLane,
         publication: Publication<'_, '_>,
         append: Option<fixed_append::Submission<'_, '_>>,
@@ -9485,28 +9484,16 @@ impl RegionRouting {
         // Return only empty storage to this context. On unwind the entire
         // invocation drops locally, leaving a fresh table for the next run.
         let mut residents = self.scratch_values.take(self.program.resident_count);
-        let result = self.execute_regions(
-            native,
-            inputs,
-            extents,
-            lane,
-            publication,
-            append,
-            &mut residents,
-        );
+        let result =
+            self.execute_regions(native, inputs, lane, publication, append, &mut residents);
         self.scratch_values.park(residents);
         result
     }
 
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "keep invocation-local residents separate from the execution context and its lane"
-    )]
     fn execute_regions(
         &mut self,
         native: &mut [Executor],
         inputs: RegionInputs<'_>,
-        extents: &HashMap<nxrt_ir::SymbolId, usize>,
         lane: &mut DeviceLane,
         mut publication: Publication<'_, '_>,
         mut append: Option<fixed_append::Submission<'_, '_>>,
@@ -9526,7 +9513,6 @@ impl RegionRouting {
                 RegionTarget::Device(_) => {
                     let mut run = DeviceRun {
                         native,
-                        extents,
                         inputs,
                         residents,
                         bound: publication.bindings.as_deref(),
@@ -9638,7 +9624,7 @@ impl RegionRouting {
                             let metadata = self.program.graph.value(value);
                             let shape = metadata.shape().iter().map(|dim| match dim {
                                 nxrt_ir::Dim::Static(n) => Ok(*n),
-                                nxrt_ir::Dim::Symbolic(s) => extents.get(s).copied().ok_or_else(|| SessionError::Internal(format!(
+                                nxrt_ir::Dim::Symbolic(s) => self.inputs.extents().get(s).copied().ok_or_else(|| SessionError::Internal(format!(
                                     "Device output #{} requires an unbound extent {s:?}. Supply all output dimensions through a prepared resident program", value.0
                                 ))),
                             }).collect::<Result<Vec<_>>>()?;

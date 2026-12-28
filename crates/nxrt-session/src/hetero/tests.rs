@@ -26187,6 +26187,12 @@ fn ordinary_symbolic_device_binds_current_rows_before_upload() {
     let x = Tensor::from_f32(&[0], &[]).unwrap();
     assert!(lane.run(&[("x", &x)]).is_err());
     assert_eq!(stats(), after);
+    let retry = Tensor::from_f32(&[2], &[5., 7.]).unwrap();
+    let y = lane.run(&[("x", &retry)]).unwrap();
+    assert_eq!(y[0].shape, [2]);
+    assert_eq!(y[0].to_vec_f32(), [6., 7.]);
+    let retried = stats();
+    assert_eq!((retried[1] - after[1], retried[2] - after[2]), (8, 8));
     drop(lane);
     assert_eq!(ledger.used(Tier::Device), 0);
 }

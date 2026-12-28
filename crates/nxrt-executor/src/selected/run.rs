@@ -361,6 +361,7 @@ impl Executor {
                 self.ep.workspace_preparation_context().read(),
             );
         }
+        self.supplied_host_inputs.restore_extents(bindings);
         let route_residency = self.provider_artifacts.route_residency()?;
         let artifact_use = self
             .provider_artifacts
@@ -872,7 +873,7 @@ impl Executor {
                 // rebuild and are byte-identical (guarded by the buffer-identity
                 // signature above); the compute path still self-heals any output
                 // whose length unexpectedly differs.
-                if let Some(memo) = self.decode_memo.as_ref() {
+                if let Some(memo) = self.decode_history.plan.as_ref() {
                     excluded = Some(memo.invariant_shapes.keys().copied().collect());
                 }
                 stage2_plan = Some(plan);

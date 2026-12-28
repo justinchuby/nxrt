@@ -230,6 +230,73 @@ fn decode_memo_run(exec: &mut Executor, batch: usize, seq: usize) -> Vec<Vec<f32
         .collect()
 }
 
+#[test]
+fn warm_symbolic_input_binding_reuses_storage() {
+    let (graph, ids) = decode_memo_test_graph();
+    let plan = TensorInputPlan::new(&Arc::new(graph.clone()));
+    let mut arguments = plan.arguments();
+    let mut exec = crate::session_build::build(
+        graph,
+        Arc::new(WeightStore::new()),
+        auto_detect_cpu_ep().unwrap(),
+        None,
+        None,
+        &Default::default(),
+    )
+    .unwrap();
+    let a = Tensor::from_f32(&[1, 2], &[1., 2.]).unwrap();
+    let b = Tensor::from_f32(&[2, 1], &[3., 4.]).unwrap();
+    let y = Tensor::from_f32(&[4], &[1.; 4]).unwrap();
+    let first = [("x", &a), ("y", &y)];
+    let next = [("y", &y), ("x", &b)];
+    plan.bind(&mut arguments, RegionInputs::Tensors(&first), |_| false).unwrap();
+    let ((), routed) = count_host_allocations(|| {
+        for feeds in [next, first, next, first] {
+            plan.bind(&mut arguments, RegionInputs::Tensors(&feeds), |_| false).unwrap();
+            let sizes = arguments.extents();
+            let x = feeds.iter().find(|(name, _)| *name == "x").unwrap().1;
+            assert_eq!([sizes[&ids.batch], sizes[&ids.seq]], x.shape.as_slice());
+        }
+    });
+    exec.run(&first).unwrap();
+    let external = ExternalBindings::default();
+    let (sizes, direct) = count_host_allocations(|| exec.bind_symbols(&next, &external).unwrap());
+    assert_eq!([sizes[&ids.batch], sizes[&ids.seq]], [2, 1]);
+    assert_eq!((routed, direct), (0, 0));
+}
+
+#[test]
+fn warm_symbolic_input_binding_reuses_decode_history() {
+    let (graph, ids) = decode_memo_test_graph();
+    let mut exec = crate::session_build::build(
+        graph,
+        Arc::new(WeightStore::new()),
+        auto_detect_cpu_ep().unwrap(),
+        None,
+        None,
+        &Default::default(),
+    )
+    .unwrap();
+    exec.set_decode_memo_enabled(true);
+    exec.decode_memo_verify = false;
+    for seq in 4..=6 {
+        decode_memo_run(&mut exec, 1, seq);
+    }
+    let external = ExternalBindings::default();
+    let mut symbols = HashMap::from([(ids.batch, 1), (ids.seq, 6)]);
+    let ((), allocations) = count_host_allocations(|| {
+        for seq in 7..=10 {
+            symbols.insert(ids.seq, seq);
+            let resolved = exec.resolve_soft_decode_memo(&symbols, &external);
+            assert_eq!(exec.decode_memo_action(), DecodeMemoAction::Replayed);
+            assert_eq!(resolved[&ids.x2], [1, seq]);
+            assert_eq!(exec.decode_history.bindings, symbols);
+            exec.decode_memo_resolved = resolved;
+        }
+    });
+    assert_eq!(allocations, 0);
+}
+
 /// Plan-invalidation unit test (F5 Stage 1 merge gate #2): prefill→decode
 /// rebuilds (signature changed), pure length growth replays (signature
 /// stable), and a batch change rebuilds.
@@ -250,13 +317,13 @@ fn decode_plan_memo_rebuilds_and_replays() {
     // "Prefill" step [1, 4]: first observation, nothing to diff yet.
     decode_memo_run(&mut exec, 1, 4);
     assert_eq!(exec.decode_memo_action(), DecodeMemoAction::Primed);
-    assert!(exec.decode_memo.is_none());
+    assert!(exec.decode_history.plan.is_none());
 
     // First decode step [1, 5]: diffs against the prefill step and (re)builds
     // the memo — the prefill→decode transition changed the plan signature.
     decode_memo_run(&mut exec, 1, 5);
     assert_eq!(exec.decode_memo_action(), DecodeMemoAction::Rebuilt);
-    let memo = exec.decode_memo.as_ref().expect("memo built");
+    let memo = exec.decode_history.plan.as_ref().expect("memo built");
     // `seq` grew (4→5) so it is varying; `batch` stayed 1 so it is invariant.
     assert!(memo.decode_varying.contains(&ids.seq));
     assert!(!memo.decode_varying.contains(&ids.batch));
@@ -278,8 +345,10 @@ fn decode_plan_memo_rebuilds_and_replays() {
     // binding, so the change fails the replay guard and forces a rebuild.
     decode_memo_run(&mut exec, 2, 7);
     assert_eq!(exec.decode_memo_action(), DecodeMemoAction::Rebuilt);
-    let memo = exec.decode_memo.as_ref().expect("memo rebuilt");
-    assert_eq!(memo.reference_bindings.get(&ids.batch), Some(&2));
+    let memo = exec.decode_history.plan.as_ref().expect("memo rebuilt");
+    // Growth is relative to the last replay, where seq already reached 7.
+    assert_eq!(memo.decode_varying, HashSet::from([ids.batch]));
+    assert_eq!(exec.decode_history.bindings.get(&ids.batch), Some(&2));
 }
 
 /// Token-exact lock (F5 Stage 1 merge gate #1): over ≥128 growing-length CPU
@@ -450,6 +519,34 @@ fn decode_plan_memo_fires_on_persistent_kv_bindings() {
              (primed={primed} rebuilt={rebuilt} replayed={replayed})"
     );
     assert_eq!(replays as u64, replayed);
+
+    // Count only shape resolution with a real input/output alias. The debug
+    // cross-check deliberately builds a second shape table, so exclude it.
+    exec.decode_memo_verify = false;
+    let scope = BindingScope::persistent(
+        &mut exec,
+        std::slice::from_mut(&mut kv_binding),
+        PortGeometry::Current,
+    ).unwrap();
+    let executor = &mut *scope.executor;
+    let feeds = [("y", &y_tensor)];
+    let ((), allocations) = count_host_allocations(|| {
+        let dimensions = executor.bind_symbols(&feeds, &scope.bindings).unwrap();
+        let resolved = executor.resolve_soft_decode_memo(&dimensions, &scope.bindings);
+        assert_eq!(executor.decode_memo_action(), DecodeMemoAction::Replayed);
+        assert_eq!(resolved[&kvout], [11]);
+        executor.decode_memo_resolved = resolved;
+    });
+    assert_eq!(allocations, 0);
+
+    // Same number of ports, different directions. No dispatch is attempted.
+    let reversed = ExternalBindings {
+        inputs: scope.bindings.outputs.clone(),
+        outputs: scope.bindings.inputs.clone(),
+        ..Default::default()
+    };
+    let history = &executor.decode_history;
+    assert!(!history.plan.as_ref().unwrap().matches(executor, &history.bindings, &reversed));
 }
 
 /// F5 Stage 2 test graph. The persistent-KV spine (`kv[L] -> Relu -> kvout[L]`)
