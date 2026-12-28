@@ -3358,6 +3358,63 @@ mod tests {
     }
 
     #[test]
+    fn scaled_kv_keeps_finite_extremes_through_fork_and_restore() {
+        let tiny = f32::from_bits(1);
+        let small = [0., tiny, -tiny, 0.];
+        let large = [0., f32::MAX, -f32::MAX, 0.];
+        for dtype in [KvDType::Int8, KvDType::Fp8E4M3Fn, KvDType::Fp8E5M2] {
+            let config = PageTensorConfig {
+                page_size: 2,
+                ..small_config(dtype)
+            };
+            let mut cache = PagedKvCache::new_with_tensor_config(config, 3);
+            let seq = cache.create_sequence();
+            let row = LayerKv {
+                key: &small,
+                value: &large,
+            };
+            cache.append_token_kv(seq, &[row]).unwrap();
+            let child = cache.fork(seq, 1).unwrap();
+            cache
+                .append_token_kv(
+                    child,
+                    &[LayerKv {
+                        key: &large,
+                        value: &small,
+                    }],
+                )
+                .unwrap();
+            assert_eq!(cache.preempt_sequence(child).unwrap(), 1);
+            assert_eq!(cache.restore_sequence(child).unwrap(), 1);
+            let page = cache.page_table.get_sequence(child).unwrap()[0];
+            let view = cache.page_table.pages()[&page].host_view().unwrap();
+            assert!(
+                view.quant_scales.iter().all(|s| s.is_finite() && *s > 0.),
+                "{dtype:?}: {:?}",
+                view.quant_scales
+            );
+            let parent = cache.materialize_sequence(seq).unwrap();
+            let restored = cache.materialize_sequence(child).unwrap();
+            let before = &parent.layers[0];
+            let after = &restored.layers[0];
+            assert_eq!(before.key, small, "{dtype:?}");
+            assert_eq!(after.key[..4], before.key);
+            assert_eq!(after.value[..4], before.value);
+            assert_eq!(after.value[4..], small);
+            assert_eq!(after.key[4..], before.value);
+            // At the largest finite input a scale can round up. Moving it
+            // down one representable step must still preserve the peak.
+            for (&actual, expected) in before.value.iter().zip(large) {
+                assert!(
+                    actual.is_finite()
+                        && (actual - expected).abs() <= expected.abs() * f32::EPSILON,
+                    "{dtype:?} reconstructed {expected} as {actual}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn precision_floors_preserve_range_and_mantissa_across_page_moves() {
         let config = small_config(KvDType::F16);
         let policy = KvQuantPolicy {

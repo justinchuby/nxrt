@@ -290,6 +290,7 @@ CASES = {
         "resident_window_pipeline_matches_serial_render_and_resets",
     ],
     "nxrt-kv-test": [
+        "paged_cache::tests::scaled_kv_keeps_finite_extremes_through_fork_and_restore",
         "paged_cache::tests::precision_floors_preserve_range_and_mantissa_across_page_moves",
         "paged_cache::tests::precision_floors_preserve_mixed_sources_unless_explicitly_replaced",
         "paged_cache::tests::precision_floors_are_independent_of_order_and_scale_convention",

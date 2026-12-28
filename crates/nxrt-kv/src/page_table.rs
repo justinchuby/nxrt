@@ -1022,7 +1022,16 @@ fn quant_scale(values: &[f32], denominator: f32) -> f32 {
     if max_abs == 0.0 {
         1.0
     } else {
-        max_abs / denominator
+        // The encoded peak is at most denominator. Keep its inverse
+        // transform finite even if division rounds the scale upward at
+        // f32::MAX. At the other end a nonzero row must never divide by
+        // zero, including rows consisting entirely of subnormals.
+        let scale = (max_abs / denominator).max(f32::from_bits(1));
+        if (scale * denominator).is_infinite() {
+            scale.next_down()
+        } else {
+            scale
+        }
     }
 }
 
