@@ -486,8 +486,10 @@ many points to retain. Ordinary sessions never write these files.
 
 ```rust,ignore
 let point = driver.checkpoint_session(registry.clone(), id.clone(), limits).await?;
-// After the source thread fails and exits, choose a healthy peer.
-let placement = driver.recover_session(&point, peer).await?;
+// Move an idle session off a busy worker using the existing file.
+let moved = driver.migrate_checkpoint(&point, peer).await?;
+// If that peer fails and exits before the next commit, reuse the same point.
+let restored = driver.recover_session(&point, survivor).await?;
 ```
 
 The driver checks the current registry binding, model instance and exclusive
@@ -498,9 +500,22 @@ Clones share the file and follow recovery even if the caller disconnects.
 Other checkpoints, including independent exports of the same turn, stay
 bound to the previous owner.
 
-Refresh protection after a committed turn, reset, replacement (even at the
-same length) or live migration via `migrate_session`. Explicit close or
-eviction invalidates the point. Aborting before commit preserves it. A
+Choose the operation by source status and whether a current point exists.
+
+| Source | Operation | Protection after publication |
+|---|---|---|
+| Live, with a point | `migrate_checkpoint` imports that file under its original limits. | The same point follows the move. |
+| Live, without a point | `migrate_session` exports and imports under one lease. | Save a new point on the destination if needed. |
+| Failed and exited | `recover_session` requires the latest committed point. | The same point follows recovery. |
+
+A live move publishes before closing the old session. A retirement error
+identifies the committed destination. Keep using it. Retrying the move
+could transfer the session again. A stale or damaged point fails without
+exporting a replacement or changing the binding.
+
+Refresh protection after a committed turn, reset or replacement (even at
+the same length). Explicit close or eviction invalidates the point.
+Aborting before commit preserves it. A
 streaming commit invalidates it even if delivering the token later fails.
 A refused import leaves the binding and point intact.
 After a lost acknowledgement, inspect placement before retrying. Recovery

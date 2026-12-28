@@ -888,6 +888,114 @@ mod admission_tests {
     }
 
     #[tokio::test]
+    async fn portable_decoder_live_checkpoint_survives_disconnect_and_failover()
+    -> anyhow::Result<()> {
+        verify_live_checkpoint(portable_decoder(2)?).await
+    }
+
+    #[tokio::test]
+    async fn portable_workflow_live_checkpoint_survives_disconnect_and_failover()
+    -> anyhow::Result<()> {
+        verify_live_checkpoint(portable_driver(2)?).await
+    }
+
+    async fn verify_live_checkpoint(driver: EngineDriver) -> anyhow::Result<()> {
+        let registry = crate::session::SessionRegistry::new(2);
+        let source = WorkerId::PRIMARY;
+        let target = WorkerId::new(1);
+        let first = driver.create_session_on(Some(source)).await?;
+        let control = driver.create_session_on(Some(source)).await?;
+        let binding = driver.binding(first);
+        registry.insert("moving".into(), binding.clone())?;
+        registry.insert("control".into(), driver.binding(control))?;
+        let save =
+            || driver.checkpoint_session(registry.clone(), "moving".into(), Default::default());
+        let mut prompt = vec![1];
+        let prefix = session_turn(&driver, &registry, "moving", prompt.clone()).await?;
+        assert_eq!(
+            session_turn(&driver, &registry, "control", prompt.clone()).await?,
+            prefix
+        );
+        prompt.extend(prefix);
+        prompt.push(1);
+        let point = save().await?;
+        let retained = point.clone();
+        let unrelated = save().await?;
+        let damaged = save().await?;
+        damaged.0.file.set_len(1)?;
+        assert!(matches!(
+            driver.migrate_checkpoint(&damaged, target).await,
+            Err(SessionMigrationError::Refused(_))
+        ));
+        assert_eq!(driver.worker_statuses()[1].worker.live_sessions, 0);
+        assert_eq!(registry.inspect_placement("moving")?, Some(binding.clone()));
+        assert!(driver.migrate_checkpoint(&point, source).await.is_err());
+        let busy = registry.acquire(binding.clone(), "moving")?;
+        assert!(driver.migrate_checkpoint(&point, target).await.is_err());
+        drop(busy);
+
+        // Block the old owner. A fresh export would stall here. The saved
+        // point must publish before the source can process retirement.
+        let release = block_worker(&driver).await;
+        tokio::select! {
+            result = driver.migrate_checkpoint(&point, target) => {
+                panic!("blocked source cannot have retired: {result:?}")
+            }
+            () = async {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while registry.inspect_placement("moving").unwrap() == Some(binding.clone()) {
+                    assert!(Instant::now() < deadline, "move waited on the source for a new export");
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            } => {}
+        }
+        drop(point);
+        let moved = registry.inspect_placement("moving")?.unwrap();
+        assert_eq!(moved.placement().worker, target);
+        assert_eq!(retained.0.owner()?.binding, moved);
+        assert!(registry.leases().is_held(&binding));
+        release.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while registry.leases().is_held(&binding) {
+            assert!(
+                Instant::now() < deadline,
+                "disconnect abandoned source retirement"
+            );
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert_eq!(driver.worker_statuses()[0].worker.live_sessions, 1);
+        assert_eq!(driver.worker_statuses()[1].worker.live_sessions, 1);
+
+        fail_owner(&driver, target).await?;
+        assert!(
+            driver
+                .migrate_checkpoint(&retained, source)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("recover_session")
+        );
+        assert!(driver.recover_session(&unrelated, source).await.is_err());
+        let restored = driver.recover_session(&retained, source).await?;
+        assert_eq!(restored.worker, source);
+        assert_eq!(
+            session_turn(&driver, &registry, "moving", prompt.clone()).await?,
+            session_turn(&driver, &registry, "control", prompt).await?
+        );
+        let stale = driver
+            .migrate_checkpoint(&retained, target)
+            .await
+            .unwrap_err();
+        assert!(stale.to_string().contains("checkpoint is stale"));
+        assert_eq!(
+            registry.inspect_placement("moving")?,
+            Some(driver.binding(restored))
+        );
+        driver.shutdown();
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn portable_decoder_pressure_keeps_leased_owner_and_retries_recovery()
     -> anyhow::Result<()> {
         let driver = decoder_workers_with_config(
@@ -950,6 +1058,14 @@ mod admission_tests {
         assert_eq!(driver.native_session_version(&lease).await?, before);
         assert!(point.0.owner()?.revision.is_current());
         assert_eq!(driver.worker_statuses()[0].worker.live_sessions, 1);
+        drop(lease);
+        let refusal = driver.migrate_checkpoint(&point, target).await.unwrap_err();
+        assert!(
+            matches!(refusal, SessionMigrationError::Refused(ref err) if err.is::<nxrt_engine::NativeSessionLimit>())
+        );
+        let lease = registry.acquire(driver.binding(source), "source")?;
+        assert_eq!(driver.native_session_version(&lease).await?, before);
+        assert!(point.0.owner()?.revision.is_current());
         drop(lease);
         fail_owner(&driver, source.worker).await?;
         let refusal = driver.recover_session(&point, target).await.unwrap_err();
@@ -1194,10 +1310,12 @@ mod admission_tests {
         let moved = if fail_retirement {
             let error = driver
                 .migrate_session_with_retirement(
-                    registry.clone(),
-                    "moving".into(),
+                    LiveMigration::Export {
+                        registry: registry.clone(),
+                        client_id: "moving".into(),
+                        limits: Default::default(),
+                    },
                     second.worker,
-                    Default::default(),
                     move |_, lease| async move {
                         assert_eq!(lease.placement(), first);
                         anyhow::bail!("injected source retirement failure")

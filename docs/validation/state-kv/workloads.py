@@ -181,6 +181,8 @@ CASES = {
         "driver::tests::admission_tests::versioned_native_turns_validate_the_leased_owner_before_admission",
         "driver::tests::native_fork_publication_tests::driver_fork_retains_source_lease_until_registry_publication_or_cleanup",
         "driver::tests::admission_tests::portable_decoder_moves_between_live_workers",
+        "driver::tests::admission_tests::portable_decoder_live_checkpoint_survives_disconnect_and_failover",
+        "driver::tests::admission_tests::portable_workflow_live_checkpoint_survives_disconnect_and_failover",
         "driver::tests::admission_tests::portable_decoder_pressure_keeps_leased_owner_and_retries_recovery",
         "driver::tests::admission_tests::portable_decoder_move_rekeys_deltas_and_preserves_prefix_scope",
         "driver::tests::admission_tests::portable_decoder_recovers_only_the_last_cut_after_owner_failure",
