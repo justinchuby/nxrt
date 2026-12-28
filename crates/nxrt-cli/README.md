@@ -65,6 +65,26 @@ context limit. An eligible declaration still needs compatible graph contents,
 providers, resources and request values at execution time. The server continues
 to use the default root. Selecting a key locally creates no HTTP endpoint.
 
+### Generate a PNG from an exported workflow
+
+For a local SDXL pipeline with an 8× VAE expansion, export a fixed
+128 × 128 profile and reuse the same package for each request.
+
+```sh
+nxrt import ./pipeline --package-dir exported --latent-height 16 --latent-width 16 --steps 20 --guidance-scale 5
+nxrt generate ./exported "A mountain at sunset" --seed 42 --output sunset.png
+nxrt generate ./exported "A mountain at sunset" --width 128 --height 128 --steps 30 --guidance-scale 7.5 --seed 42 --output sunset-30.png
+```
+
+`--output` selects the root image workflow and writes one PNG to a new file.
+The package supplies the tokenizer bindings, sampling defaults and pixel
+range. Supply a UINT64 seed for these exports. The programmatic API also
+accepts explicit noise. Width and height use pixels and must match fixed
+dimensions. An unsupported override fails. This path accepts text input
+only and does not apply chat templates.
+
+### Text prompts
+
 For `generate`, `MODEL PROMPT` is the canonical invocation. `--prompt PROMPT`
 is also supported; supply exactly one prompt, not both forms.
 
