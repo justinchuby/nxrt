@@ -780,7 +780,7 @@ fn check_configured_fixed_pair_replay(
     ];
     let mut dispositions = [PluginOutputDisposition::Resident; 3];
     dispositions[out_slot("y")] = PluginOutputDisposition::Host;
-    let invocation = gpu.prepare_resident_invocation(&dispositions)?;
+    let invocation = gpu.resident_program()?.prepare(&dispositions)?;
     let query_symbol = if transition {
         let [_, nxrt_ir::Dim::Symbolic(symbol)] = source.value(source.inputs()[5]).shape() else {
             panic!("transition positions must share the declared width symbol");
@@ -1108,7 +1108,7 @@ fn check_configured_fixed_pair_replay(
         for (_, carry) in pairs {
             dispositions[carry] = PluginOutputDisposition::Resident;
         }
-        let invocation = ordinary.prepare_resident_invocation(&dispositions)?;
+        let invocation = ordinary.resident_program()?.prepare(&dispositions)?;
         let error = invocation
             .prepare_fixed_pair_replay(&HashMap::new(), &pairs, storage, None)
             .err()
@@ -4897,7 +4897,9 @@ fn check_governed_cuda_region_against_cpu(
     );
     assert_whole_cuda(&session);
     assert!(ledger.used(Tier::Device) > 0, "shape operands are governed");
-    let invocation = session.prepare_resident_invocation(&[PluginOutputDisposition::Host])?;
+    let invocation = session
+        .resident_program()?
+        .prepare(&[PluginOutputDisposition::Host])?;
     let resident = invocation.upload_input(0, input.as_bytes(), None)?;
     let output = invocation.run(vec![PluginDeviceInput::Resident(&resident)], None)?;
     let [PluginDeviceOutput::Host(bytes)] = output.as_slice() else {

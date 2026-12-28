@@ -57,8 +57,9 @@ fn strict_rocm_fuses_closed_swish_mul_with_owned_projection()
     assert_eq!(plan.partitions[0].nodes.len(), 3);
     assert!(plan.transfers.is_empty());
     assert_eq!(amd.inputs().len(), 2);
-    let resident = amd.prepare_resident_invocation(&[PluginOutputDisposition::Resident])?;
-    let readback = amd.prepare_resident_invocation(&[PluginOutputDisposition::Host])?;
+    let program = amd.resident_program()?;
+    let resident = program.prepare(&[PluginOutputDisposition::Resident])?;
+    let readback = program.prepare(&[PluginOutputDisposition::Host])?;
     let x = Tensor::from_f32(&[3, 3], &[-1., 0.5, 0.25, 1., 2., 3., -2., -4., 7.])?;
     let up = Tensor::from_f32(&[3, 3], &[0.25, -2., 5., -4., 1., -1., 2., 8., -3.])?;
     let expected = cpu.run(&[("x", &x), ("up", &up)])?[0].to_vec_f32();

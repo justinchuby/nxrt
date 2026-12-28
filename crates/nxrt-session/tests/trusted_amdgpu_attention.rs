@@ -982,12 +982,9 @@ fn symbolic_rocm_retained_flash_uses_distinct_typed_scratch_for_two_masks()
         .execution_provider(provider.clone())
         .build()?;
     assert!(gpu.execution_provider_fallback_report().is_none());
-    assert_eq!(
-        provider.resident_program_source(&gpu)?.num_nodes(),
-        graph.num_nodes()
-    );
-    let invocation =
-        provider.prepare_resident_invocation(&gpu, &[PluginOutputDisposition::Host; 12])?;
+    let program = gpu.resident_program()?.require_owner(&provider)?;
+    assert_eq!(program.source().num_nodes(), graph.num_nodes());
+    let invocation = program.prepare(&[PluginOutputDisposition::Host; 12])?;
     let ceiling = HashMap::from_iter(
         symbols[0]
             .into_iter()
@@ -1303,13 +1300,10 @@ fn symbolic_rocm_retained_q4_k_token_rows_feed_masked_flash()
     let gpu = build(graph.clone())
         .execution_provider(provider.clone())
         .build()?;
-    assert_eq!(
-        provider.resident_program_source(&gpu)?.num_nodes(),
-        graph.num_nodes()
-    );
+    let program = gpu.resident_program()?.require_owner(&provider)?;
+    assert_eq!(program.source().num_nodes(), graph.num_nodes());
     assert!(gpu.execution_provider_fallback_report().is_none());
-    let invocation =
-        provider.prepare_resident_invocation(&gpu, &[PluginOutputDisposition::Host; 6])?;
+    let invocation = program.prepare(&[PluginOutputDisposition::Host; 6])?;
     let mut replay =
         invocation.prepare_replay(&HashMap::from([(seq, 4), (past, 7), (present, 11)]), &pairs)?;
     let names = gpu
@@ -1674,18 +1668,16 @@ fn run_retained_logical_gather(project_logits: bool) -> Result<(), Box<dyn std::
         .execution_provider(provider.clone())
         .build()?;
     assert!(gpu.execution_provider_fallback_report().is_none());
-    assert_eq!(
-        provider.resident_program_source(&gpu)?.num_nodes(),
-        graph.num_nodes()
-    );
+    let program = gpu.resident_program()?.require_owner(&provider)?;
+    assert_eq!(program.source().num_nodes(), graph.num_nodes());
     let dispositions = vec![PluginOutputDisposition::Host; 7 + usize::from(project_logits)];
-    let invocation = provider.prepare_resident_invocation(&gpu, &dispositions)?;
+    let invocation = program.prepare(&dispositions)?;
     let ceilings = HashMap::from([(hidden_seq, 4), (past, 4), (present, 5)]);
     if project_logits {
         assert_eq!(gpu.outputs()[7].name, "logits");
         let mut wrong = dispositions;
         wrong[7] = PluginOutputDisposition::Resident;
-        let wrong = provider.prepare_resident_invocation(&gpu, &wrong)?;
+        let wrong = program.prepare(&wrong)?;
         let error = wrong
             .prepare_replay(&ceilings, &pairs)
             .err()
@@ -2584,8 +2576,9 @@ fn run_masked_flash_with_growing_cache(
             .execution_provider(provider.clone())
             .build()?;
         assert!(gpu.execution_provider_fallback_report().is_none());
+        let program = gpu.resident_program()?.require_owner(&provider)?;
         assert_eq!(
-            provider.resident_program_source(&gpu)?.num_nodes(),
+            program.source().num_nodes(),
             graph.num_nodes(),
             "the entire source is one strict Device partition"
         );
@@ -2596,10 +2589,7 @@ fn run_masked_flash_with_growing_cache(
         } else {
             [(3, 1), (4, 2), (8, 4), (9, 5)]
         };
-        let invoke = provider.prepare_resident_invocation(
-            &gpu,
-            &vec![PluginOutputDisposition::Host; output_count],
-        )?;
+        let invoke = program.prepare(&vec![PluginOutputDisposition::Host; output_count])?;
         let steps = if packed {
             5
         } else if retained {
@@ -2658,10 +2648,10 @@ fn run_masked_flash_with_growing_cache(
                 let terminal = build(terminal)
                     .execution_provider(provider.clone())
                     .build()?;
-                let terminal = provider.prepare_resident_invocation(
-                    &terminal,
-                    &vec![PluginOutputDisposition::Host; output_count],
-                )?;
+                let terminal = terminal
+                    .resident_program()?
+                    .require_owner(&provider)?
+                    .prepare(&vec![PluginOutputDisposition::Host; output_count])?;
                 let error = terminal
                     .prepare_replay(&ceilings, &carry_pairs)
                     .err()
@@ -2675,7 +2665,7 @@ fn run_masked_flash_with_growing_cache(
                 let hidden_slot = output_count - 1;
                 let mut outputs = vec![PluginOutputDisposition::Host; output_count];
                 outputs[hidden_slot] = PluginOutputDisposition::Resident;
-                let resident = provider.prepare_resident_invocation(&gpu, &outputs)?;
+                let resident = program.prepare(&outputs)?;
                 let error = resident
                     .prepare_replay(&ceilings, &carry_pairs)
                     .err()
@@ -2700,7 +2690,7 @@ fn run_masked_flash_with_growing_cache(
             if flash_context && !residual_path {
                 let mut outputs = vec![PluginOutputDisposition::Host; output_count];
                 outputs[0] = PluginOutputDisposition::Resident;
-                let resident = provider.prepare_resident_invocation(&gpu, &outputs)?;
+                let resident = program.prepare(&outputs)?;
                 let error = resident
                     .prepare_replay(&ceilings, &[(3, 1), (4, 2), (8, 4), (9, 5)])
                     .err()
@@ -3140,8 +3130,10 @@ fn symbolic_rocm_fp16_cache_attention_matches_explicit_casts()
             assert!(sorted.into_iter().eq(0..names.len()));
             slots
         }
-        let fused_graph = provider.resident_program_source(&fused)?;
-        let explicit_graph = provider.resident_program_source(&explicit)?;
+        let fused_program = fused.resident_program()?.require_owner(&provider)?;
+        let fused_graph = fused_program.source();
+        let explicit_program = explicit.resident_program()?.require_owner(&provider)?;
+        let explicit_graph = explicit_program.source();
         let input_names = ["q", "k", "v", "half_past_k", "half_past_v"];
         let fused_slots = slots(fused_graph, fused_graph.inputs(), &input_names);
         let explicit_slots = slots(explicit_graph, explicit_graph.inputs(), &input_names);
@@ -3164,7 +3156,7 @@ fn symbolic_rocm_fp16_cache_attention_matches_explicit_casts()
             named.sort_unstable_by_key(|&(slot, _)| slot);
             named.into_iter().map(|(_, output)| output).collect()
         }
-        let read = fused.prepare_resident_invocation(&[PluginOutputDisposition::Host; 3])?;
+        let read = fused_program.prepare(&[PluginOutputDisposition::Host; 3])?;
         let dispositions = fused_outputs
             .iter()
             .map(|&slot| {
@@ -3175,8 +3167,8 @@ fn symbolic_rocm_fp16_cache_attention_matches_explicit_casts()
                 }
             })
             .collect::<Vec<_>>();
-        let chain = fused.prepare_resident_invocation(&dispositions)?;
-        let control = explicit.prepare_resident_invocation(&[PluginOutputDisposition::Host; 4])?;
+        let chain = fused_program.prepare(&dispositions)?;
+        let control = explicit_program.prepare(&[PluginOutputDisposition::Host; 4])?;
         let mut resident = None;
         let mut history = [Vec::new(), Vec::new()];
         for (p, s, edge) in [(0, 3, false), (3, 1, false), (0, 1, true), (1, 1, true)] {
@@ -3292,24 +3284,16 @@ fn symbolic_rocm_attention_reuses_present_kv_across_prefill_and_decode()
         let provider = Arc::new(PluginExecutionProvider::new(spec.clone(), cpu_provider)?);
         let session = builder().execution_provider(provider.clone()).build()?;
         assert!(session.execution_provider_fallback_report().is_none());
-        let source = provider
-            .resident_program_source(&session)?
-            .nodes()
-            .values()
-            .next()
-            .unwrap();
+        let program = session.resident_program()?.require_owner(&provider)?;
+        let source = program.source().nodes().values().next().unwrap();
         assert!(source.inputs()[3].is_none());
-        let execution = provider.prepare_resident_invocation(
-            &session,
-            &[
-                PluginOutputDisposition::Host,
-                PluginOutputDisposition::Resident,
-                PluginOutputDisposition::Resident,
-            ],
-        )?;
+        let execution = program.prepare(&[
+            PluginOutputDisposition::Host,
+            PluginOutputDisposition::Resident,
+            PluginOutputDisposition::Resident,
+        ])?;
         assert_eq!(execution.kernel().registered_device_ordinal(), Some(0));
-        let readback =
-            provider.prepare_resident_invocation(&session, &[PluginOutputDisposition::Host; 3])?;
+        let readback = program.prepare(&[PluginOutputDisposition::Host; 3])?;
         let mut pk = Tensor::zeros(DataType::Float32, vec![batch, kh, 0, kd])?;
         let mut pv = Tensor::zeros(DataType::Float32, vec![batch, kh, 0, vd])?;
         let mut resident = None;
@@ -3445,8 +3429,10 @@ fn symbolic_rocm_attention_keeps_large_finite_values_finite()
     )?);
     let session = builder().execution_provider(provider.clone()).build()?;
     assert!(session.execution_provider_fallback_report().is_none());
-    let invoke =
-        provider.prepare_resident_invocation(&session, &[PluginOutputDisposition::Host; 3])?;
+    let invoke = session
+        .resident_program()?
+        .require_owner(&provider)?
+        .prepare(&[PluginOutputDisposition::Host; 3])?;
     let large = f32::from_bits(0x7f00_0000); // 2^127; its FP32 sum with itself overflows.
     let q = Tensor::from_f32(&[1, 2, 2], &[0.; 4])?;
     let k = Tensor::from_f32(&[1, 2, 1], &[0.; 2])?;
@@ -3486,8 +3472,10 @@ fn symbolic_rocm_attention_matches_native_cpu_for_nonfinite_scores()
     )?);
     let session = builder().execution_provider(provider.clone()).build()?;
     assert!(session.execution_provider_fallback_report().is_none());
-    let invoke =
-        provider.prepare_resident_invocation(&session, &[PluginOutputDisposition::Host; 3])?;
+    let invoke = session
+        .resident_program()?
+        .require_owner(&provider)?
+        .prepare(&[PluginOutputDisposition::Host; 3])?;
     let extents = HashMap::from([(sequence, 1), (past, 1), (present, 2)]);
     let large = f32::from_bits(0x7180_0000); // 2^100, with an overflowing FP32 product.
     let q = Tensor::from_f32(&[1, 1, 1], &[large])?;
@@ -3550,8 +3538,10 @@ fn symbolic_rocm_attention_applies_additive_causal_bias_to_future_scores()
     )?);
     let session = builder().execution_provider(provider.clone()).build()?;
     assert!(session.execution_provider_fallback_report().is_none());
-    let invoke =
-        provider.prepare_resident_invocation(&session, &[PluginOutputDisposition::Host; 3])?;
+    let invoke = session
+        .resident_program()?
+        .require_owner(&provider)?
+        .prepare(&[PluginOutputDisposition::Host; 3])?;
     let extents = HashMap::from([(sequence, 2), (past, 0), (present, 2)]);
     let large = f32::from_bits(0x7180_0000); // 2^100; squaring overflows FP32.
     let empty = Tensor::zeros(DataType::Float32, vec![1, 1, 0, 1])?;

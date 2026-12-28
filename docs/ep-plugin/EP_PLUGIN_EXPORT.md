@@ -78,13 +78,20 @@ The profile does not expose resident tensors,
 selective output dispositions, or external producer bindings; those remain
 exclusive to the strict whole-session Device constructor.
 
-For explicit resident dispatch, call
-`PluginExecutionProvider::prepare_resident_invocation` once on a Session
-lowered to one complete strict Device partition owned by that provider.
-Specify one fixed `Host` or `Resident` disposition per `session.outputs()`
-port. The resulting `PreparedDeviceInvocation` retains the exact compiled
-artifact without borrowing the Session. Call `run` with inputs in
-`session.inputs()` order; inputs can be Host bytes or borrowed resident
+For explicit resident dispatch, resolve the complete Device region once.
+When a specific provider is required, check its identity before inspecting
+the source or preparing output policies.
+
+```rust
+let program = session.resident_program()?.require_owner(&provider)?;
+let source = program.source();
+let readback = program.prepare(&vec![PluginOutputDisposition::Host; source.outputs().len()])?;
+let resident = program.prepare(&vec![PluginOutputDisposition::Resident; source.outputs().len()])?;
+```
+
+Each `PreparedDeviceInvocation` retains the compiled artifact without
+borrowing the Session. Specify one fixed disposition per session output.
+Call `run` in session input order with Host bytes or borrowed resident
 tensors from the same compiled runtime with matching geometry.
 
 The plugin fences each invocation, then copies back only `Host` outputs.
@@ -665,7 +672,7 @@ and rejects nested submissions that would reuse the reserved stream. The produce
 ordering its writes and retains its backing and deleter image until the
 invocation fences. An acquisition error still fences; if completion cannot be
 proved, the submission quarantines the producer and stream.
-Rust callers can opt in through `PluginExecutionProvider::prepare_external_device_invocation`
+Rust callers can opt in through `ResidentProgram::prepare_external`
 for a named input of a trusted, stateless Device partition covering a complete
 one-input, one-output session. The returned plan retains the compiled runtime
 and can run outside the Session lock. The restricted Python Session path uses

@@ -246,7 +246,9 @@ fn device_resources_stay_with_the_program_through_replay_and_session_drop() {
         .unwrap();
     assert_eq!(session.heterogeneous_plan().unwrap().partitions.len(), 1);
     let direct = session
-        .prepare_resident_invocation(&[PluginOutputDisposition::Host])
+        .resident_program()
+        .unwrap()
+        .prepare(&[PluginOutputDisposition::Host])
         .unwrap();
     let mut lane = session.execution_lane();
     lane.enable_fixed_sequence_capture().unwrap();
@@ -366,7 +368,9 @@ fn device_resources_reject_foreign_scopes_and_unused_mappings_before_discovery()
     unsafe { counts(calls.as_mut_ptr()) };
     assert_eq!(calls, [1, 1, 1]);
     let direct = session
-        .prepare_resident_invocation(&[PluginOutputDisposition::Host])
+        .resident_program()
+        .unwrap()
+        .prepare(&[PluginOutputDisposition::Host])
         .unwrap();
     drop(session);
     assert!(manager.process_used(Tier::Host) >= 64 + 128);

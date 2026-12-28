@@ -75,11 +75,12 @@ fn strict_residual_rms_preserves_rounded_sum_and_reversed_output_ports()
     let mut cpu = build().device(DevicePreference::Cpu).build()?;
     let gpu = build().execution_provider(ep.clone()).build()?;
     assert!(gpu.execution_provider_fallback_report().is_none());
-    let source = ep.resident_program_source(&gpu)?;
+    let program = gpu.resident_program()?.require_owner(&ep)?;
+    let source = program.source();
     assert_eq!(source.inputs().len(), 2);
     assert_eq!(source.num_nodes(), 2);
-    let resident = ep.prepare_resident_invocation(&gpu, &[PluginOutputDisposition::Resident; 2])?;
-    let readback = ep.prepare_resident_invocation(&gpu, &[PluginOutputDisposition::Host; 2])?;
+    let resident = program.prepare(&[PluginOutputDisposition::Resident; 2])?;
+    let readback = program.prepare(&[PluginOutputDisposition::Host; 2])?;
     for (b, s) in [(1, 1), (2, 5)] {
         let mut lhs: Vec<_> = (0..b * s * width)
             .map(|i| ((i % 17) as f32 - 8.) / 64.)

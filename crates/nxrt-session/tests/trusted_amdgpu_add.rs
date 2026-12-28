@@ -48,8 +48,10 @@ fn strict_rocm_cast_binary16_preserves_rounding_and_values()
             .build()?;
         assert!(session.execution_provider_fallback_report().is_none());
         assert_eq!(session.heterogeneous_plan().unwrap().partitions.len(), 1);
-        let read =
-            provider.prepare_resident_invocation(&session, &[PluginOutputDisposition::Host])?;
+        let read = session
+            .resident_program()?
+            .require_owner(&provider)?
+            .prepare(&[PluginOutputDisposition::Host])?;
         let extents = HashMap::from([(count, len)]);
         let input = read.upload_input(0, bytes, Some(&extents))?;
         let results = read.run(vec![PluginDeviceInput::Resident(&input)], Some(&extents))?;
@@ -192,8 +194,10 @@ fn strict_rocm_pointwise_device_math_preserves_domains() -> Result<(), Box<dyn s
                 .build()?;
             assert!(session.execution_provider_fallback_report().is_none());
             assert_eq!(session.heterogeneous_plan().unwrap().partitions.len(), 1);
-            let read =
-                provider.prepare_resident_invocation(&session, &[PluginOutputDisposition::Host])?;
+            let read = session
+                .resident_program()?
+                .require_owner(&provider)?
+                .prepare(&[PluginOutputDisposition::Host])?;
             let (bytes, expected, epsilon, least_nonzero) = if dtype == DataType::Float32 {
                 let values = values.map(|x| x as f32);
                 (
@@ -303,9 +307,9 @@ fn check_resident_add(vector_on_left: Option<bool>) -> Result<(), Box<dyn std::e
         .build()?;
     assert!(session.execution_provider_fallback_report().is_none());
     assert_eq!(session.heterogeneous_plan().unwrap().partitions.len(), 1);
-    let resident =
-        provider.prepare_resident_invocation(&session, &[PluginOutputDisposition::Resident])?;
-    let read = provider.prepare_resident_invocation(&session, &[PluginOutputDisposition::Host])?;
+    let program = session.resident_program()?.require_owner(&provider)?;
+    let resident = program.prepare(&[PluginOutputDisposition::Resident])?;
+    let read = program.prepare(&[PluginOutputDisposition::Host])?;
     assert_eq!(read.kernel().registered_device_ordinal(), Some(0));
     for (b, s) in [(1, 1), (2, 5)] {
         let shape = [b, s, WIDTH];

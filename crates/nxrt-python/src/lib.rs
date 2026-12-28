@@ -738,8 +738,11 @@ impl InferenceSession {
                 .inner
                 .lock()
                 .map_err(|_| PyRuntimeError::new_err("nxrt session mutex poisoned"))?;
-            provider
-                .prepare_external_device_invocation(&session, input_name)
+            session
+                .resident_program()
+                .and_then(|program| program.require_owner(provider))
+                .map_err(|error| run_error(error.into()))?
+                .prepare_external(input_name)
                 .map_err(run_error)?
         };
         // The caller selected both the trusted native plugin and producer.

@@ -31,23 +31,104 @@ enum EpContextOverride {
     SuppressDump,
 }
 
+/// A borrowed, complete Device region with the session's ordered ports.
+/// Source inspection and all output policies use the same compiled kernel.
+pub struct ResidentProgram<'a> {
+    session: &'a crate::InferenceSession,
+    owner: &'a PluginExecutionProvider,
+    kernel: &'a PluginCompiledKernel,
+    source: &'a Graph,
+}
+
 impl crate::InferenceSession {
-    /// Prepare direct Device calls for a complete plugin program in session
-    /// port order. Routed inputs and multi-region programs require a session lane.
-    /// This creates an independent handle. Invoking it does not publish logical
-    /// state or expose any pending outputs from the session.
-    pub fn prepare_resident_invocation(
+    /// Resolve the session's complete Device program once. Partial claims,
+    /// remapped ports and forwarded outputs need the execution lane.
+    pub fn resident_program(&self) -> nxrt_ep_api::Result<ResidentProgram<'_>> {
+        let incomplete = || {
+            EpError::KernelFailed(
+                "resident invocation requires one complete Device region in session port order. \
+                 Use the session execution lane for routed ports or multiple regions"
+                    .into(),
+            )
+        };
+        let (owner, kernel, source) = match self.exec.routing() {
+            Some(routes) => {
+                let (owner, kernel) = routes.whole_device_kernel().ok_or_else(incomplete)?;
+                (owner, kernel, self.graph())
+            }
+            None => {
+                let owner = self
+                    .exec
+                    .allocation_provider()
+                    .as_any()
+                    .and_then(|provider| provider.downcast_ref::<PluginExecutionProvider>())
+                    .ok_or_else(incomplete)?;
+                let artifact = owner.resident_partition_artifact(self.graph())?;
+                (owner, artifact.kernel(), artifact.shape_graph())
+            }
+        };
+        let names_match = |values: &[ValueId], ports: &[crate::IoMeta]| {
+            values
+                .iter()
+                .map(|&value| source.value(value).name.as_deref())
+                .eq(ports.iter().map(|port| Some(port.name.as_str())))
+        };
+        if !names_match(source.inputs(), self.inputs())
+            || !names_match(source.outputs(), self.outputs())
+        {
+            return Err(EpError::KernelFailed(
+                "resident invocation requires Session ports in compiled partition order; rebuild the Session without remapping the compiled boundary".into(),
+            ));
+        }
+        Ok(ResidentProgram {
+            session: self,
+            owner,
+            kernel,
+            source,
+        })
+    }
+}
+
+impl<'a> ResidentProgram<'a> {
+    pub(crate) fn session(&self) -> &'a crate::InferenceSession {
+        self.session
+    }
+
+    /// Require the exact instance when the caller selected a trusted provider.
+    pub fn require_owner(self, expected: &PluginExecutionProvider) -> nxrt_ep_api::Result<Self> {
+        if !Arc::ptr_eq(&self.owner.identity, &expected.identity) {
+            return Err(EpError::KernelFailed(
+                "compiled Device region belongs to a different provider instance. Prepare the invocation with the provider that compiled the session".into(),
+            ));
+        }
+        Ok(self)
+    }
+
+    /// Ordered source graph before private plugin lowering.
+    pub fn source(&self) -> &'a Graph {
+        self.source
+    }
+
+    /// Prepare an independent invocation with one disposition per output.
+    /// Keep prior state until the enclosing transaction commits. Invoking the
+    /// handle alone does not publish session state.
+    pub fn prepare(
         &self,
         dispositions: &[PluginOutputDisposition],
     ) -> nxrt_ep_api::Result<PreparedDeviceInvocation> {
-        let owner = match self.exec.routing() {
-            Some(routes) => routes.whole_device_kernel().map(|(owner, _)| owner),
-            None => self.exec.allocation_provider().as_any()
-                .and_then(|provider| provider.downcast_ref::<PluginExecutionProvider>()),
-        }.ok_or_else(|| EpError::KernelFailed(
-            "resident invocation requires one complete Device plugin region. Use the session execution lane for routed ports or multiple regions".into(),
-        ))?;
-        owner.prepare_resident_invocation(self, dispositions)
+        self.kernel.prepare_device_invocation(dispositions)
+    }
+
+    /// Prepare a named external producer binding. Release the session lock
+    /// before acquiring the producer or running this independent invocation.
+    pub fn prepare_external(&self, input: &str) -> crate::Result<ExternalDeviceInvocation> {
+        if !self.session.inputs().iter().any(|port| port.name == input) {
+            return Err(crate::SessionError::InputNotFound { name: input.into() });
+        }
+        self.kernel.require_external_device_invocation()?;
+        Ok(ExternalDeviceInvocation {
+            kernel: self.kernel.clone(),
+        })
     }
 }
 
@@ -1467,85 +1548,7 @@ impl PluginExecutionProvider {
         self.identity.spec.contract().allows_cpu_fallback()
     }
 
-    /// Prepare an independent invocation for the named input of this provider's
-    /// trusted Device session. Release the Session lock before running the plan.
-    pub fn prepare_external_device_invocation(
-        &self,
-        session: &crate::InferenceSession,
-        input: &str,
-    ) -> crate::Result<ExternalDeviceInvocation> {
-        if !session.inputs().iter().any(|meta| meta.name == input) {
-            return Err(crate::SessionError::InputNotFound { name: input.into() });
-        }
-        let (kernel, _) = self.resident_program(session)?;
-        kernel.require_external_device_invocation()?;
-        Ok(ExternalDeviceInvocation {
-            kernel: kernel.clone(),
-        })
-    }
-
-    /// Bind this Session's complete strict Device partition to a fixed output
-    /// policy. `dispositions` follows `session.outputs()`; the prepared handle
-    /// accepts inputs in `session.inputs()` order and does not borrow the Session.
-    ///
-    /// Invoking the handle does not publish logical state. Preserve prior
-    /// resident bindings until the enclosing state transaction commits.
-    pub fn prepare_resident_invocation(
-        &self,
-        session: &crate::InferenceSession,
-        dispositions: &[PluginOutputDisposition],
-    ) -> nxrt_ep_api::Result<PreparedDeviceInvocation> {
-        let (kernel, _) = self.resident_program(session)?;
-        kernel.prepare_device_invocation(dispositions)
-    }
-
-    /// Inspect the source of this provider's complete Device program in
-    /// session port order, before any private lowering by the plugin.
-    pub fn resident_program_source<'a>(
-        &self,
-        session: &'a crate::InferenceSession,
-    ) -> nxrt_ep_api::Result<&'a Graph> {
-        self.resident_program(session).map(|(_, source)| source)
-    }
-
-    fn resident_program<'a>(
-        &self,
-        session: &'a crate::InferenceSession,
-    ) -> nxrt_ep_api::Result<(&'a PluginCompiledKernel, &'a Graph)> {
-        let (kernel, compiled) = match session.exec.routing() {
-            None => {
-                let artifact = self.resident_partition_artifact(session.graph())?;
-                (artifact.kernel(), artifact.shape_graph())
-            }
-            Some(execution) => {
-                let (owner, kernel) = execution.whole_device_kernel().ok_or_else(|| {
-                    EpError::KernelFailed("resident invocation requires one complete Device region in session port order. Use the session execution lane for routed ports or multiple regions".into())
-                })?;
-                if !Arc::ptr_eq(&self.identity, &owner.identity) {
-                    return Err(EpError::KernelFailed(
-                        "compiled Device region belongs to a different provider instance. Prepare the invocation with the provider that compiled the session".into(),
-                    ));
-                }
-                (kernel, session.graph())
-            }
-        };
-        let names_match = |values: &[nxrt_ir::ValueId], ports: &[crate::IoMeta]| {
-            values
-                .iter()
-                .map(|&value| compiled.value(value).name.as_deref())
-                .eq(ports.iter().map(|port| Some(port.name.as_str())))
-        };
-        if !names_match(compiled.inputs(), session.inputs())
-            || !names_match(compiled.outputs(), session.outputs())
-        {
-            return Err(EpError::KernelFailed(
-                "resident invocation requires Session ports in compiled partition order; rebuild the Session without remapping the compiled boundary".into(),
-            ));
-        }
-        Ok((kernel, compiled))
-    }
-
-    pub(crate) fn resident_partition_artifact<'a>(
+    fn resident_partition_artifact<'a>(
         &self,
         graph: &'a Graph,
     ) -> nxrt_ep_api::Result<&'a PluginPartitionArtifact> {
@@ -4243,14 +4246,21 @@ pub(crate) mod domain_tests {
             let err = session.run(&[("past", &empty)]).unwrap_err();
             assert!(err.to_string().contains("unresolved symbol"), "{err}");
             let other = build();
-            let resident = provider
-                .prepare_resident_invocation(&session, &[PluginOutputDisposition::Resident])
+            let program = session
+                .resident_program()
+                .unwrap()
+                .require_owner(&provider)
                 .unwrap();
-            let readback = provider
-                .prepare_resident_invocation(&session, &[PluginOutputDisposition::Host])
+            let resident = program
+                .prepare(&[PluginOutputDisposition::Resident])
                 .unwrap();
-            let foreign = provider
-                .prepare_resident_invocation(&other, &[PluginOutputDisposition::Resident])
+            let readback = program.prepare(&[PluginOutputDisposition::Host]).unwrap();
+            let foreign = other
+                .resident_program()
+                .unwrap()
+                .require_owner(&provider)
+                .unwrap()
+                .prepare(&[PluginOutputDisposition::Resident])
                 .unwrap();
             drop((session, other));
             // SAFETY: this test built the fixture and reads its counter only
@@ -4365,15 +4375,21 @@ pub(crate) mod domain_tests {
         let seed = 7_f32.to_ne_bytes();
         let dispositions = [PluginOutputDisposition::Resident];
         assert!(
-            resident_provider()
-                .prepare_resident_invocation(&session, &dispositions)
+            session
+                .resident_program()
+                .unwrap()
+                .require_owner(&resident_provider())
                 .err()
                 .unwrap()
                 .to_string()
                 .contains("different provider instance")
         );
-        let plan = provider
-            .prepare_resident_invocation(&session, &dispositions)
+        let plan = session
+            .resident_program()
+            .unwrap()
+            .require_owner(&provider)
+            .unwrap()
+            .prepare(&dispositions)
             .unwrap();
         let outputs = plan
             .run(vec![PluginDeviceInput::Host(&seed)], None)
@@ -4507,16 +4523,15 @@ pub(crate) mod domain_tests {
         let region = &session.heterogeneous_plan().unwrap().partitions[0];
         assert_eq!(region.nodes.len(), 2);
         assert_eq!(region.device, DeviceId::new(DeviceType::Custom(42), 7));
-        assert_eq!(
-            provider
-                .resident_program_source(&session)
-                .unwrap()
-                .num_nodes(),
-            2
-        );
+        let program = session
+            .resident_program()
+            .unwrap()
+            .require_owner(&provider)
+            .unwrap();
+        assert_eq!(program.source().num_nodes(), 2);
         assert_eq!(stats(), before.map(|value| value + 1));
-        let invocation = session
-            .prepare_resident_invocation(&[PluginOutputDisposition::Resident])
+        let invocation = program
+            .prepare(&[PluginOutputDisposition::Resident])
             .unwrap();
         assert!(invocation.try_open_device_stream().unwrap().is_none());
         assert!(invocation.open_device_stream().is_err());
@@ -4532,11 +4547,7 @@ pub(crate) mod domain_tests {
                 .is_err()
         );
         assert_eq!(session.device_id(), DeviceId::cpu());
-        assert!(
-            provider
-                .prepare_external_device_invocation(&session, "x")
-                .is_err()
-        );
+        assert!(program.prepare_external("x").is_err());
         let x = crate::Tensor::from_f32(&[1], &[5.]).unwrap();
         let y = crate::Tensor::from_f32(&[1], &[2.]).unwrap();
         let outputs = session.run(&[("x", &x), ("y", &y)]).unwrap();
@@ -4554,21 +4565,23 @@ pub(crate) mod domain_tests {
         let plan = {
             let locked = session.lock().unwrap();
             assert!(
-                provider
-                    .prepare_external_device_invocation(&locked, "missing")
-                    .is_err()
-            );
-            assert!(
-                resident_provider()
-                    .prepare_external_device_invocation(&locked, "x")
+                locked
+                    .resident_program()
+                    .unwrap()
+                    .require_owner(&resident_provider())
                     .err()
                     .unwrap()
                     .to_string()
                     .contains("different provider instance")
             );
-            provider
-                .prepare_external_device_invocation(&locked, "x")
+            let program = locked
+                .resident_program()
                 .unwrap()
+                .require_owner(&provider)
+                .unwrap();
+            assert!(matches!(program.prepare_external("missing"),
+                Err(crate::SessionError::InputNotFound { name }) if name == "missing"));
+            program.prepare_external("x").unwrap()
         };
         let payload = Box::new([5.0_f32, 2.0]);
         unsafe {

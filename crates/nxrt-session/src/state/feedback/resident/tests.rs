@@ -1,6 +1,7 @@
 use super::*;
 use crate::{
-    DevicePreference, SessionError, SharedWeightGroup, Tensor,
+    DevicePreference, InferenceSession, PluginExecutionProvider, SessionError, SharedWeightGroup,
+    Tensor,
     plugin_interop::{
         PluginDeviceEnumeration, PluginDeviceFactory, PluginDeviceGeometry, StrictDevicePluginSpec,
     },
@@ -189,8 +190,12 @@ fn fixture(label: &str) -> (impl Drop, ResidentFeedbackSession, ResidentHandle) 
     let group = SharedWeightGroup::new("filter");
     let (provider, session) = build(&path, &group);
     let spec = schema(&group);
-    let plan = provider
-        .prepare_resident_feedback(&session, &spec, &[PORT])
+    let plan = session
+        .resident_program()
+        .unwrap()
+        .require_owner(&provider)
+        .unwrap()
+        .prepare_feedback(&spec, &[PORT])
         .unwrap();
     let head = plan.start(&seed(&spec)).unwrap();
     (dir, plan, head)
@@ -291,6 +296,11 @@ fn resident_bindings_check_authority_before_consuming_loans() {
     let (provider, session) = build(&path, &group);
     let spec = schema(&group);
     let foreign = schema(&SharedWeightGroup::new("filter"));
+    let program = session
+        .resident_program()
+        .unwrap()
+        .require_owner(&provider)
+        .unwrap();
     for ports in [
         &[][..],
         &[PORT, PORT],
@@ -299,22 +309,10 @@ fn resident_bindings_check_authority_before_consuming_loans() {
             ..PORT
         }],
     ] {
-        assert!(
-            provider
-                .prepare_resident_feedback(&session, &spec, ports)
-                .is_err()
-        );
+        assert!(program.prepare_feedback(&spec, ports).is_err());
     }
-    assert!(
-        provider
-            .prepare_resident_feedback(&session, &foreign, &[PORT])
-            .is_err()
-    );
-    let bind = || {
-        provider
-            .prepare_resident_feedback(&session, &spec, &[PORT])
-            .unwrap()
-    };
+    assert!(program.prepare_feedback(&foreign, &[PORT]).is_err());
+    let bind = || program.prepare_feedback(&spec, &[PORT]).unwrap();
     let plan = bind();
     let other = bind();
     assert!(plan.start(&seed(&foreign)).is_err());
@@ -329,9 +327,7 @@ fn resident_bindings_check_authority_before_consuming_loans() {
     let head = plan.start(&seed(&spec)).unwrap();
     let pin = head.pin().unwrap();
     let unrelated = schema(&group);
-    let outside = provider
-        .prepare_resident_feedback(&session, &unrelated, &[PORT])
-        .unwrap();
+    let outside = program.prepare_feedback(&unrelated, &[PORT]).unwrap();
     let reset = outside.upload_seed(&seed(&unrelated)).unwrap();
     let error = reserve(&head).publish(reset).unwrap_err();
     assert!(
@@ -456,9 +452,12 @@ fn bind_pair(
     spec: &TensorStateSpec,
     feed: bool,
 ) -> ResidentFeedbackSession {
-    provider
-        .prepare_resident_feedback(
-            session,
+    session
+        .resident_program()
+        .unwrap()
+        .require_owner(provider)
+        .unwrap()
+        .prepare_feedback(
             spec,
             &[
                 GraphStateBinding {
