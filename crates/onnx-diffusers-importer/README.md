@@ -83,8 +83,7 @@ case both must agree. Seeded requests default to the exported batch size.
 The batch times the package T5 capacity must fit 1,048,576 tokens.
 
 AnimateDiff uses the same batch control for ordered frames.
-Other profiles retain fixed batch. Frame walks,
-editing and explicit stream profiles still require their exported dimensions.
+Frame walks and explicit stream profiles retain their exported dimensions.
 
 `--model-format binary|textproto|json` applies to every graph. Use
 `--exclude-weights` to supply SafeTensors by name per graph when loading.
@@ -301,16 +300,22 @@ when comparing implementations with different RNG algorithms.
 
 ## Editing RGB or an existing latent
 
+Each request derives the batch and image dimensions from its source.
+The VAE expansion converts latent sizes to pixels. The optional `batch`,
+`width` and `height` inputs must agree with the source, as must the shape
+of any explicit noise. Sources are never broadcast, resized or cropped.
+The same pixel, token and patch alignment limits apply as for generation.
+
 Use `NoiseInput::ImageEdit { strength: 0.6 }` for an FP32 `source_image`
 in [0,1] with shape [batch,3,height,width] at the decoded resolution.
-Supply independent `noise` at latent resolution. The workflow normalizes
+Supply a `seed` or independent `noise` at latent resolution. The workflow normalizes
 the input and uses the deterministic VAE posterior mean. Both directions
 share the admitted original VAE files. Text-only generation omits the encoder.
 
 
 Use `NoiseInput::Edit { strength: 0.6 }` with DDIM, skipped-PRK PNDM, leading Euler or flow
-matching. Supply FP32 `source_latent` and independent standard normal `noise`,
-both NCHW at latent resolution. The source is already in scheduler coordinates
+matching. Supply an FP32 NCHW `source_latent` at latent resolution with a `seed` or
+independent standard normal `noise` of the same shape. The source is already in scheduler coordinates
 after applying the VAE shift and scale. The workflow keeps the final
 `floor(steps * strength)` evaluations and adds noise at the first retained
 coordinate before any packing. The strength must be at most one and retain

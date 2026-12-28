@@ -13,7 +13,7 @@ use nxrt_mobius::{
     component::ComponentArtifact,
     models::diffusion::policy::{
         LatentShape,
-        geometry::{ImageBatch, ImageGeometry, PromptLayout},
+        geometry::{EditSource, ImageBatch, ImageGeometry, PromptLayout},
     },
 };
 use onnx_transformers_importer::{
@@ -29,9 +29,9 @@ pub enum NoiseInput {
     FrameWalk,
     /// Frame walk with first-frame self-attention within each independent CFG group.
     AnchoredFrameWalk,
-    /// Supplied noise and a clean, scaled NCHW source_latent in scheduler space.
+    /// Seed or supplied noise and a clean, scaled NCHW source_latent in scheduler space.
     Edit { strength: f64 },
-    /// FP32 source_image in [0,1] and supplied noise. Use the VAE posterior mode.
+    /// FP32 source_image in [0,1] and a seed or supplied noise. Use the VAE posterior mode.
     ImageEdit { strength: f64 },
     /// A request-local UINT32[6] Philox stream. One normal draw covers the batch.
     Philox,
@@ -324,7 +324,12 @@ fn assemble(
         "unsupported pipeline or required output processing: {:?}",
         i.requirements
     );
-    let dynamic = matches!(o.noise, NoiseInput::Supplied);
+    let edit = match o.noise {
+        NoiseInput::Edit { strength } => Some((EditSource::Latent, strength)),
+        NoiseInput::ImageEdit { strength } => Some((EditSource::Rgb, strength)),
+        _ => None,
+    };
+    let dynamic = edit.is_some() || matches!(o.noise, NoiseInput::Supplied);
     let text_default = if dynamic && flow {
         let encoder = &i.components[&Role::SecondTextEncoder].config;
         let mut capacity = 512;
@@ -479,16 +484,12 @@ fn assemble(
         shift.at(geometry.map(|grid| grid.rows * grid.columns))
             .with_context(||format!("invalid flow schedule at latent grid {h} by {w}, check the scheduler shift and set --latent-height and --latent-width within its range"))?;
     }
-    let edit = match o.noise {
-        NoiseInput::Edit { strength } | NoiseInput::ImageEdit { strength } => {
-            ensure!(
-                strength <= 1. && strength * o.steps as f64 >= 1.,
-                "edit strength {strength} must be positive, at most 1 and retain at least one step"
-            );
-            Some(strength)
-        }
-        _ => None,
-    };
+    if let Some((_, strength)) = edit {
+        ensure!(
+            strength <= 1. && strength * o.steps as f64 >= 1.,
+            "edit strength {strength} must be positive, at most 1 and retain at least one step"
+        );
+    }
 
     let prep = Stage::policy("prepare", shape.prepare(limits, guided, f)?);
     let mut initial = None;
@@ -668,7 +669,14 @@ fn assemble(
             text_default,
             &mut stages,
         )?;
-        noise::spatial(wf, limits, latent, profile)?
+        noise::spatial(
+            wf,
+            limits,
+            latent,
+            profile,
+            edit.map(|(source, _)| source),
+            &mut stages,
+        )?
     } else {
         let (wf, noise) = noise::latents(o.noise, limits, latent)?;
         (
@@ -696,7 +704,7 @@ fn assemble(
     let history = grid.uses_history();
     stages.push(Stage::policy(
         "sampling_grid",
-        grid.build_with_geometry(limits, edit, profile)?,
+        grid.build_with_geometry(limits, edit.map(|(_, strength)| strength), profile)?,
     ));
     let mut workflow = wf.output_raw(
         "image",
@@ -809,7 +817,7 @@ fn assemble(
             "add_noise",
             nxrt_mobius::models::diffusion::policy::schedule::initialize(limits, latent, true)?,
         ));
-        workflow = if let Some(encoder) = encoder {
+        if let Some(encoder) = encoder {
             let scale = decoder.scaling_factor;
             stages.extend([
                 transform("scale_rgb", limits, &image, 2., -1., false)?,
@@ -823,8 +831,7 @@ fn assemble(
                     false,
                 )?,
             ]);
-            workflow
-                .application_input("source_image", "source_image", contract("float32", &image)?)
+            workflow = workflow
                 .step(invoke(
                     "scale_rgb",
                     [("x", "source_image")],
@@ -839,15 +846,9 @@ fn assemble(
                     "scale_source",
                     [("x", "posterior_mean")],
                     [("y", "source_latent")],
-                ))
-        } else {
-            workflow.application_input(
-                "source_latent",
-                "source_latent",
-                contract("float32", &latent)?,
-            )
+                ));
         }
-        .step(invoke(
+        workflow = workflow.step(invoke(
             "add_noise",
             [
                 ("source", "source_latent"),

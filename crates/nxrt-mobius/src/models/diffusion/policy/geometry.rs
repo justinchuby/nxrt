@@ -52,7 +52,56 @@ pub struct ImageGeometry {
     pub time_id_rows: Option<usize>,
 }
 
+/// Spatial units of the source tensor for a diffusion edit.
+#[derive(Clone, Copy)]
+pub enum EditSource {
+    Rgb,
+    Latent,
+}
+
+fn requested_axis(g: &mut GraphBuilder, name: &str, side: &Value, factor: i64) -> Result<Value> {
+    let pixels = g.input(name, DataType::Int64, vec![])?;
+    let supplied = g.input(&format!("{name}_present"), DataType::Bool, vec![])?;
+    let mut op = g.ops();
+    let actual = op.onnx("Mul", &[side.into(), Input::I64(factor)], &[])?;
+    let requested = op.onnx(
+        "Where",
+        &[(&supplied).into(), (&pixels).into(), (&actual).into()],
+        &[],
+    )?;
+    let equal = op.onnx("Equal", &[(&actual).into(), (&requested).into()], &[])?;
+    let guard = valid_index(&mut op, &equal)?;
+    op.add(&actual, &guard)
+}
+
 impl ImageGeometry {
+    /// Resolve the request from the source before drawing noise. No source
+    /// pixels leave this graph, only three scalar shape values.
+    pub fn source_geometry(self, limits: Limits, source: EditSource) -> Result<Graph> {
+        let mut g = GraphBuilder::new(limits);
+        let (channels, factor) = match source {
+            EditSource::Rgb => (3, 1),
+            EditSource::Latent => (
+                self.channels,
+                i64::try_from(self.expansion).map_err(|_| invalid("VAE expansion overflow"))?,
+            ),
+        };
+        let dims = vec![
+            g.symbol("batch")?,
+            channels.into(),
+            g.symbol("height")?,
+            g.symbol("width")?,
+        ];
+        let input = g.input("source", F, dims)?;
+        let shape = g.ops().shape(&input)?;
+        for (name, axis, scale) in [("batch", 0, 1), ("height", 2, factor), ("width", 3, factor)] {
+            let side = column(&mut g.ops(), &shape, axis)?;
+            let actual = requested_axis(&mut g, name, &side, scale)?;
+            g.output(&format!("resolved_{name}"), &actual)?;
+        }
+        g.finish()
+    }
+
     // Check each divisor before use. Bounding the product through division
     // avoids overflow even for INT64_MAX requests and zero-sized noise.
     fn checked(
@@ -176,24 +225,10 @@ impl ImageGeometry {
         let h = column(&mut g.ops(), &shape, 2)?;
         let w = column(&mut g.ops(), &shape, 3)?;
         let (b, h, w) = self.checked(&mut g.ops(), &b, &h, &w)?;
-        let mut axis = |name: &str, side: &Value, factor: i64| -> Result<Value> {
-            let pixels = g.input(name, DataType::Int64, vec![])?;
-            let supplied = g.input(&format!("{name}_present"), DataType::Bool, vec![])?;
-            let mut op = g.ops();
-            let actual = op.onnx("Mul", &[side.into(), Input::I64(factor)], &[])?;
-            let requested = op.onnx(
-                "Where",
-                &[(&supplied).into(), (&pixels).into(), (&actual).into()],
-                &[],
-            )?;
-            let equal = op.onnx("Equal", &[(&actual).into(), (&requested).into()], &[])?;
-            let guard = valid_index(&mut op, &equal)?;
-            op.add(&actual, &guard)
-        };
-        let height = axis("height", &h, f)?;
-        let width = axis("width", &w, f)?;
+        let height = requested_axis(g, "height", &h, f)?;
+        let width = requested_axis(g, "width", &w, f)?;
         if self.batch.dynamic() {
-            let actual = axis("batch", &b, 1)?;
+            let actual = requested_axis(g, "batch", &b, 1)?;
             g.output("actual_batch", &actual)?;
         }
         let mut op = g.ops();

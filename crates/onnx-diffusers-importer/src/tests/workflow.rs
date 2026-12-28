@@ -1318,6 +1318,108 @@ fn latent_edits_match_independently_noised_one_step_inputs() -> Result<()> {
 }
 
 #[test]
+fn edits_resolve_source_geometry_before_noise_and_reject_broadcasts() -> Result<()> {
+    for (xl, flow, rgb) in [
+        (false, false, true),
+        (true, false, false),
+        (false, true, false),
+    ] {
+        let root = if flow { flow_snapshot()? } else { snapshot(xl) };
+        let mut options = if flow {
+            flow_options()
+        } else {
+            media_options(NoiseInput::Supplied, 1, 2)
+        };
+        options.noise = if rgb {
+            NoiseInput::ImageEdit { strength: 0.5 }
+        } else {
+            NoiseInput::Edit { strength: 0.5 }
+        };
+        options.max_output_pixels = 128;
+        let mut engine = package(
+            root.path(),
+            import_token_pipeline(root.path(), Arc::new(Admission), options)?,
+        )?;
+        let source = |b: i64, h: i64, w: i64| -> Result<_> {
+            let mut req = media_request(1)?;
+            if xl || flow {
+                req = req.with_input(
+                    "input_ids_2",
+                    if flow {
+                        Tensor::from_slice_i64(&[1, 8, 2, 0], &[1, 4])?
+                    } else {
+                        Tensor::from_slice_i64(&[1, 8, 2], &[1, 3])?
+                    },
+                );
+            }
+            let (name, c) = if rgb {
+                ("source_image", 3)
+            } else {
+                ("source_latent", 4)
+            };
+            let values = data((b * c * h * w) as usize)
+                .into_iter()
+                .map(|v| v + 0.5)
+                .collect::<Vec<_>>();
+            Ok(req.with_input(name, Tensor::from_slice_f32(&values, &[b, c, h, w])?))
+        };
+        let factor = if rgb { 2 } else { 1 };
+        let seeded = |b, h, w| -> Result<_> {
+            Ok(source(b, h * factor, w * factor)?.with_input(
+                "seed",
+                Tensor::from_raw_bytes(
+                    42u64.to_le_bytes().to_vec(),
+                    &[],
+                    nxrt_model_io::DataType::Uint64,
+                )?,
+            ))
+        };
+        let render = |engine: &mut Engine, req, b: i64, h: i64, w: i64| -> Result<_> {
+            let outputs = engine.run_pipeline_outputs(req)?;
+            let image = outputs.aggregate("image").unwrap();
+            assert_eq!(image.shape(), [b, 3, 2 * h, 2 * w]);
+            let pixels = image.to_vec_f32()?;
+            assert!(pixels.iter().all(|x| (0.0..=1.).contains(x)));
+            Ok(pixels)
+        };
+        let scalar = |n| Tensor::from_slice_i64(&[n], &[]);
+        let baseline = render(&mut engine, seeded(1, 2, 4)?, 1, 2, 4)?;
+        let inferred = render(&mut engine, seeded(2, 4, 2)?, 2, 4, 2)?;
+        let explicit = seeded(2, 4, 2)?
+            .with_input("batch", scalar(2)?)
+            .with_input("height", scalar(8)?)
+            .with_input("width", scalar(4)?);
+        assert_eq!(inferred, render(&mut engine, explicit, 2, 4, 2)?);
+        for (name, n) in [("batch", 1), ("height", 4), ("width", 8)] {
+            assert!(
+                engine
+                    .run_pipeline_outputs(seeded(2, 4, 2)?.with_input(name, scalar(n)?))
+                    .is_err()
+            );
+        }
+        for dims in [[1, 4, 4, 2], [2, 4, 2, 4]] {
+            let noise =
+                Tensor::from_slice_f32(&data(dims.iter().product::<i64>() as usize), &dims)?;
+            assert!(
+                engine
+                    .run_pipeline_outputs(
+                        source(2, 4 * factor, 2 * factor)?.with_input("noise", noise)
+                    )
+                    .is_err()
+            );
+        }
+        assert!(engine.run_pipeline_outputs(seeded(2, 6, 4)?).is_err());
+        if rgb {
+            let odd = source(1, 5, 8)?
+                .with_input("noise", Tensor::from_slice_f32(&data(32), &[1, 4, 2, 4])?);
+            assert!(engine.run_pipeline_outputs(odd).is_err());
+        }
+        assert_eq!(baseline, render(&mut engine, seeded(1, 2, 4)?, 1, 2, 4)?);
+    }
+    Ok(())
+}
+
+#[test]
 fn invalid_edit_strength_fails_before_admission() {
     let root = snapshot(false);
     for strength in [0., 0.24, 1.01, f64::NAN] {
