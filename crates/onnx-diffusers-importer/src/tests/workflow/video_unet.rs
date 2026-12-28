@@ -20,7 +20,9 @@ fn attention(t: &mut TensorWriter<'_>, n: &str, motion: bool, affine: bool) {
             },
         );
     }
-    let b = format!("{n}.transformer_blocks.0");
+    block(t, &format!("{n}.transformer_blocks.0"), motion);
+}
+fn block(t: &mut TensorWriter<'_>, b: &str, motion: bool) {
     if motion {
         t(&format!("{b}.pos_embed.pe"), &[1, 5, 32]);
     }
@@ -38,8 +40,12 @@ fn attention(t: &mut TensorWriter<'_>, n: &str, motion: bool, affine: bool) {
     linear(t, &format!("{b}.ff.net.0.proj"), 32, 256);
     linear(t, &format!("{b}.ff.net.2"), 128, 32);
 }
-fn weights(t: &mut TensorWriter<'_>, affine: bool) {
-    pair(t, "conv_in", &[32, 2, 3, 3]);
+fn weights(t: &mut TensorWriter<'_>, affine: bool, svd: bool) {
+    if svd {
+        linear(t, "add_embedding.linear_1", 24, 128);
+        linear(t, "add_embedding.linear_2", 128, 128);
+    }
+    pair(t, "conv_in", &[32, if svd { 4 } else { 2 }, 3, 3]);
     pair(t, "conv_norm_out", &[32]);
     pair(t, "conv_out", &[2, 32, 3, 3]);
     linear(t, "time_embedding.linear_1", 32, 128);
@@ -62,6 +68,18 @@ fn weights(t: &mut TensorWriter<'_>, affine: bool) {
         let d = if up { 64 } else { 32 };
         for k in 0..if n.starts_with("down") { 1 } else { 2 } {
             let r = format!("{n}.resnets.{k}");
+            let r = if svd {
+                t(&format!("{r}.time_mixer.mix_factor"), &[1]);
+                let u = format!("{r}.temporal_res_block");
+                for j in 1..=2 {
+                    pair(t, &format!("{u}.norm{j}"), &[32]);
+                    pair(t, &format!("{u}.conv{j}"), &[32, 32, 3, 1, 1]);
+                }
+                linear(t, &format!("{u}.time_emb_proj"), 128, 32);
+                format!("{r}.spatial_res_block")
+            } else {
+                r
+            };
             pair(t, &format!("{r}.norm1"), &[d]);
             pair(t, &format!("{r}.norm2"), &[32]);
             pair(t, &format!("{r}.conv1"), &[32, d, 3, 3]);
@@ -76,7 +94,18 @@ fn weights(t: &mut TensorWriter<'_>, affine: bool) {
             if cross {
                 attention(t, &format!("{n}.attentions.{k}"), false, affine);
             }
-            if n != "mid_block" || !affine {
+            if svd && cross {
+                let a = format!("{n}.attentions.{k}");
+                t(&format!("{a}.time_mixer.mix_factor"), &[1]);
+                linear(t, &format!("{a}.time_pos_embed.linear_1"), 32, 128);
+                linear(t, &format!("{a}.time_pos_embed.linear_2"), 128, 32);
+                let b = format!("{a}.temporal_transformer_blocks.0");
+                pair(t, &format!("{b}.norm_in"), &[32]);
+                linear(t, &format!("{b}.ff_in.net.0.proj"), 32, 256);
+                linear(t, &format!("{b}.ff_in.net.2"), 128, 32);
+                block(t, &b, false);
+            }
+            if !svd && (n != "mid_block" || !affine) {
                 attention(t, &format!("{n}.motion_modules.{k}"), true, affine);
             }
         }
@@ -158,7 +187,7 @@ fn motion_prediction() -> Result<()> {
             &dir.join("diffusion_pytorch_model.safetensors"),
             ["F16", "BF16"][case],
             distinct_weights,
-            |t| weights(t, affine),
+            |t| weights(t, affine, false),
         );
         let build = |frames| {
             VideoUnet {
@@ -210,6 +239,133 @@ fn motion_prediction() -> Result<()> {
             bad[key] = json!(value);
             write(&dir, "config.json", bad);
             assert!(build(3).is_err(), "{key}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn spatio_temporal_prediction() -> Result<()> {
+    let references: [&[f32]; 2] = [
+        &[
+            -0.151975, -0.224028, -0.212574, -0.31978, -0.788849, -0.980384, -0.85298, -0.577334,
+            -0.010834, 0.431367, 0.578573, 0.404118, -0.136587, -0.212004, -0.20055, -0.29526,
+            -0.151133, -0.169045, -0.219371, -0.40621, -0.741039, -0.948073, -0.797687, -0.496243,
+            0.019437, 0.509459, 0.510121, 0.310239, -0.135745, -0.157021, -0.207347, -0.381689,
+            -0.050335, -0.184634, -0.362403, -0.516152, -0.487612, -0.59144, -0.500934, -0.389153,
+            -0.029948, 0.450369, 0.523794, 0.276095, -0.034946, -0.17261, -0.350379, -0.491631,
+        ],
+        &[
+            -0.151975, -0.224028, -0.212574, -0.319781, -0.788849, -0.980384, -0.85298, -0.577334,
+            -0.010834, 0.431367, 0.578573, 0.404118, -0.136587, -0.212004, -0.20055, -0.29526,
+            -0.151133, -0.169045, -0.219371, -0.406211, -0.741039, -0.948072, -0.797685, -0.496243,
+            0.019437, 0.50946, 0.510121, 0.310238, -0.135745, -0.157021, -0.207347, -0.38169,
+            -0.050334, -0.184634, -0.362403, -0.516152, -0.487611, -0.59144, -0.500933, -0.389152,
+            -0.029947, 0.450369, 0.523794, 0.276095, -0.034946, -0.17261, -0.350379, -0.491631,
+            -0.122472, -0.203562, -0.241715, -0.330468, -0.739872, -0.933117, -0.820133, -0.539968,
+            0.021849, 0.505824, 0.592043, 0.402627, -0.107084, -0.191538, -0.229691, -0.305947,
+            -0.144264, -0.159327, -0.316626, -0.496957, -0.595486, -0.744352, -0.610561, -0.390608,
+            0.069176, 0.566774, 0.435143, 0.230719, -0.128875, -0.147303, -0.304602, -0.472436,
+            -0.009159, -0.096568, -0.333988, -0.562775, -0.416776, -0.519542, -0.470325, -0.424389,
+            0.002058, 0.505048, 0.521672, 0.232528, 0.006229, -0.084544, -0.321964, -0.538254,
+        ],
+    ];
+    for (case, expected) in references.into_iter().enumerate() {
+        let batch = case + 1;
+        let b = batch as i64;
+        let root = tempdir()?;
+        let dir = root.path().join("transformer");
+        let config = json!({
+            "_class_name": "UNetSpatioTemporalConditionModel",
+            "_diffusers_version": "0.44.0.dev0",
+            "addition_time_embed_dim": 8,
+            "block_out_channels": [32, 32],
+            "cross_attention_dim": 6,
+            "down_block_types": ["CrossAttnDownBlockSpatioTemporal", "DownBlockSpatioTemporal"],
+            "in_channels": 4,
+            "layers_per_block": 1,
+            "num_attention_heads": 4,
+            "num_frames": 3,
+            "out_channels": 2,
+            "projection_class_embeddings_input_dim": 24,
+            "sample_size": null,
+            "transformer_layers_per_block": 1,
+            "up_block_types": ["UpBlockSpatioTemporal", "CrossAttnUpBlockSpatioTemporal"]
+        });
+        write(&dir, "config.json", config.clone());
+        named_weights(
+            &dir.join("diffusion_pytorch_model.safetensors"),
+            ["F16", "BF16"][case],
+            distinct_weights,
+            |t| weights(t, true, true),
+        );
+        let build = || {
+            VideoUnet {
+                frames: 3,
+                batch,
+                tokens: 2,
+                height: 2,
+                width: 4,
+            }
+            .import_spatio_temporal(
+                &dir,
+                Limits::default(),
+                WeightLimits::default(),
+                dance::limits(),
+                Arc::new(Admission),
+            )
+        };
+        let graph = build()?;
+        // Only the batched time embedding needs broadcasting. Both spatial
+        // and temporal attention consume one context sequence per clip.
+        let count = |kind: &str| {
+            graph
+                .graph
+                .nodes()
+                .values()
+                .filter(|n| n.op_type == kind)
+                .count()
+        };
+        assert_eq!(count("Expand"), batch - 1);
+        assert_eq!(count("Tile"), 0);
+        assert_eq!(count("Attention"), 16);
+        let mut engine = package(root.path(), graph.into_transformer()?)?;
+        let req = PipelineGenerateRequest::new(GenerateRequest {
+            prompt: GeneratePrompt::TokenIds(vec![]),
+            options: Default::default(),
+        })
+        .with_input(
+            "sample",
+            Tensor::from_slice_f32(&values(96 * batch), &[b, 3, 4, 2, 4])?,
+        )
+        .with_input(
+            "timestep",
+            Tensor::from_slice_f32(&[12., 50.][..batch], &[b])?,
+        )
+        .with_input(
+            "added_time_ids",
+            Tensor::from_slice_f32(&[6., 127., 0.02, 8., 50., 0.1][..3 * batch], &[b, 3])?,
+        )
+        .with_input(
+            "encoder_hidden_states",
+            Tensor::from_slice_f32(&values(12 * batch), &[b, 2, 6])?,
+        );
+        let output = engine.run_pipeline_outputs(req)?;
+        let y = output.aggregate("noise_pred").unwrap();
+        assert_eq!(y.shape(), &[b, 3, 2, 2, 4]);
+        for (i, (a, e)) in y.to_vec_f32()?.iter().zip(expected).enumerate() {
+            assert!((a - e).abs() < 5e-5, "{case} {i}: {a} vs {e}");
+        }
+        for (key, value) in [
+            ("addition_time_embed_dim", 5),
+            ("projection_class_embeddings_input_dim", 16),
+            ("out_channels", 4),
+            ("transformer_layers_per_block", 2),
+        ] {
+            let mut bad = config.clone();
+            bad[key] = json!(value);
+            write(&dir, "config.json", bad);
+            assert!(build().is_err(), "{key}");
         }
     }
     Ok(())

@@ -325,6 +325,7 @@ fn raster_projection_matches_both_transformer2d_layouts() {
             RasterProjection::Pointwise(names.map(|n| conv(n, 1)))
         };
         let transformer = SpatialTransformer {
+            temporal: None,
             norm: GroupNorm {
                 epsilon: 1e-6,
                 ..norm("norm")
@@ -403,6 +404,7 @@ fn unet_resizes_to_odd_skip_extents_and_consumes_each_skip_once() {
         .unwrap()
     };
     let layer = |up: bool| ConditionedLayer {
+        temporal: None,
         motion: None,
         residual: ResidualBlock {
             norms: [norm(if up { "wide" } else { "n" }), norm("n")],
@@ -425,6 +427,8 @@ fn unet_resizes_to_odd_skip_extents_and_consumes_each_skip_once() {
             .collect()
     };
     let mut model = ConditionalUnet {
+        clips: None,
+        output_channels: 4,
         channels: 4,
         input: conv("c", 3),
         time: TimeEmbedding {

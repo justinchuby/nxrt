@@ -210,6 +210,17 @@ and the saved position buffers, with FP32 computation. Choose F up to
 optional middle motion and affine or pointwise spatial projections.
 Separate adapters, additional embeddings and asymmetric depths are unsupported.
 
+For Stable Video Diffusion call `VideoUnet::import_spatio_temporal` on
+a `UNetSpatioTemporalConditionModel` directory. Use the same packaging
+and precision conventions. Supply `sample` [B,F,in_channels,H,W] including
+the conditioning latents, `timestep` [B], `encoder_hidden_states`
+[B,tokens,cross_attention_dim] and `added_time_ids` [B,N]. N is the
+projection input width divided by the additional time embedding width.
+Typical IDs encode adjusted frame rate, motion bucket and noise strength.
+The prediction is [B,F,out_channels,H,W]. This fixed video profile uses
+one context per clip, uniform residual block counts and a scalar context
+width. Image encoding, the sampler and video decoding are separate stages.
+
 ## Unconditional pixel diffusion
 
 Use `import_ddim(root, admission, PixelOptions { .. })` for a local
