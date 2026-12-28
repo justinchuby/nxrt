@@ -2738,9 +2738,10 @@ fn strict_dynamic_channel_normalization() -> anyhow::Result<()> {
 fn check_group_normalization(
     build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
 ) -> anyhow::Result<()> {
+    // The first group has variance one, lost by raw FP32 moments.
     let data = [
-        1., 2., 3., 4., 5., 6., -2., 4., 1., 7., 2., 1., 8., 8., 8., 8., 8., 8., 3., 6., -4., 0.,
-        2., -1.,
+        8191., 8191., 8191., 8193., 8193., 8193., -2., 4., 1., 7., 2., 1., 8., 8., 8., 8., 8., 8.,
+        3., 6., -4., 0., 2., -1.,
     ];
     let shape = [2, 4, 1, 3];
     let input = Tensor::from_f32(&shape, &data)?;
