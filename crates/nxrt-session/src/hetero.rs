@@ -6341,18 +6341,9 @@ pub fn placement_summary(
     )
 }
 
-/// Guard the default session build path when per-op heterogeneous *planning* is
-/// available but integrated stateful *execution* is not yet wired (Thread-3
-/// Phase 3, deferred parts tracked under #603).
-///
-/// When `enabled`, classify `graph` over `providers`. A genuinely homogeneous
-/// graph returns `Ok(())`, leaving the caller's single-EP / whole-session
-/// fallback path untouched (byte-identical). A graph that genuinely needs
-/// per-node placement across providers **fails closed** with an actionable
-/// [`SessionError::HeterogeneousExecutionUnsupported`] naming the offending ops,
-/// rather than letting the caller silently drop the whole session onto one
-/// fallback provider. When `!enabled` this is a no-op, so the default path is
-/// unchanged.
+/// Guard a whole-provider fallback when a caller requires mixed placement.
+/// Report the selected split before the caller replaces the entire graph
+/// with a fallback provider. Disabled guards skip discovery.
 pub fn guard_heterogeneous_fallback(
     graph: &Graph,
     providers: &[ProviderPlacement],
@@ -6366,7 +6357,10 @@ pub fn guard_heterogeneous_fallback(
         PlacementDecision::SingleProvider(_) => Ok(()),
         PlacementDecision::Heterogeneous(plan) => {
             Err(SessionError::HeterogeneousExecutionUnsupported {
-                placement_summary: placement_summary(&plan, graph, providers),
+                placement_summary: format!(
+                    "whole-provider fallback would discard the selected split. Select a provider that covers the whole graph or allow whole-provider fallback with NXRT_HETERO=0. {}",
+                    placement_summary(&plan, graph, providers)
+                ),
             })
         }
     }

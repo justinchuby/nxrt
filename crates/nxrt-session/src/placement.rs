@@ -277,6 +277,12 @@ impl Default for PlacementControl {
 }
 
 impl PlacementControl {
+    pub(crate) fn fixes_source(&self) -> bool {
+        !self.pinned_regions.is_empty()
+            || !self.excluded_eps.is_empty()
+            || self.require_exclusive.is_some()
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -708,7 +714,9 @@ impl PlacementPlan {
 pub struct PlacementPlanner {
     shared_weight_group: Option<SharedWeightGroup>,
     candidates: Vec<EpCandidate>,
-    cost_model: PlacementCostModel,
+    // A caller-supplied model requests comparison of unpinned covers,
+    // including when only the candidates carry calibration.
+    cost_model: Option<PlacementCostModel>,
     control: PlacementControl,
 }
 
@@ -717,8 +725,6 @@ type PlacementPins = HashMap<EpId, nxrt_ep_api::SharedWeightResidency>;
 pub(crate) struct SessionRegionPlanning<'a> {
     pub(crate) model_path: Option<&'a std::path::Path>,
     pub(crate) preparation: crate::PreparationOptions,
-    pub(crate) weights: &'a Arc<WeightStore>,
-    pub(crate) compare_unpinned_covers: bool,
 }
 
 struct PricedRegionCover {
@@ -1174,7 +1180,7 @@ impl PlacementPlanner {
     pub fn new(candidates: Vec<EpCandidate>) -> Self {
         Self {
             candidates,
-            cost_model: PlacementCostModel::new(),
+            cost_model: None,
             control: PlacementControl::default(),
             shared_weight_group: None,
         }
@@ -1207,7 +1213,7 @@ impl PlacementPlanner {
     /// precedence over device-wide defaults when both are present.
     #[must_use]
     pub fn with_cost_model(mut self, model: PlacementCostModel) -> Self {
-        self.cost_model = model;
+        self.cost_model = Some(model);
         self
     }
 
@@ -1230,7 +1236,11 @@ impl PlacementPlanner {
                 .is_known()
         {
             &cand.hardware_profile.device_profile
-        } else if let Some(dev_prof) = self.cost_model.device_profile(&DeviceKey::from(device)) {
+        } else if let Some(dev_prof) = self
+            .cost_model
+            .as_ref()
+            .and_then(|model| model.device_profile(&DeviceKey::from(device)))
+        {
             dev_prof
         } else {
             &cand.hardware_profile.device_profile
@@ -1240,6 +1250,7 @@ impl PlacementPlanner {
     fn region_dispatch_overhead(&self, cand: &EpCandidate, device: DeviceId) -> Option<Duration> {
         cand.hardware_profile.dispatch_overhead.or_else(|| {
             self.cost_model
+                .as_ref()?
                 .hardware_profile(&DeviceKey::from(device))
                 .and_then(|profile| profile.dispatch_overhead)
         })
@@ -1430,6 +1441,7 @@ impl PlacementPlanner {
         effective_budgets: &HashMap<EpId, Option<u64>>,
         providers: &[ProviderPlacement],
         context: SessionRegionPlanning<'_>,
+        weights: &Arc<WeightStore>,
     ) -> Result<Option<PricedRegionCover>> {
         let caller_byte_ceilings = self.has_caller_byte_ceilings();
         if !self.has_supported_region_cover_preferences() {
@@ -1597,7 +1609,7 @@ impl PlacementPlanner {
             let region_only = !whole_only
                 && closed_cohort
                 && (unprepared_source || pinned_calls.is_some() || unpinned_portable_source);
-            let defer_device_certification = unpinned && !context.compare_unpinned_covers;
+            let defer_device_certification = unpinned && self.cost_model.is_none();
             if (region_only || fully_pinned)
                 && let Some(host) = governed_device_cohort_host(assigned.iter().copied())
                 && assigned.iter().all(|slot| {
@@ -1779,7 +1791,7 @@ impl PlacementPlanner {
                     .clone()
                     .filter(|_| can_compete)
                     .map(|device| (None, device, DeviceHostTrialOrder::HostFirst));
-                let compare = context.compare_unpinned_covers && !unassigned.is_empty();
+                let compare = self.cost_model.is_some() && !unassigned.is_empty();
                 // Preserve priority over all existing Host-first covers, not
                 // just the current Device's alternatives.
                 let recover_priority = can_compete && !unassigned.is_empty() && !compare;
@@ -1882,7 +1894,7 @@ impl PlacementPlanner {
                     };
                     let keep_searching = SessionPlan::visit_pinned_device_host_covers(
                         &source,
-                        context.weights,
+                        weights,
                         [host, device],
                         attempt,
                         &build,
@@ -2103,7 +2115,7 @@ impl PlacementPlanner {
         // the compile-only cohort already checks its region boundaries.
         let compare_whole_programs = whole_only
             || (unpinned
-                && context.compare_unpinned_covers
+                && self.cost_model.is_some()
                 && !restricted_allocator
                 && !(search_host_regions && region_only_comparison)
                 && !nxrt_executor::contains_model_function_calls(&source)
@@ -2120,17 +2132,16 @@ impl PlacementPlanner {
             && (!can_compare_covers
                 || (unpinned
                     && (owners.len() < 2
-                        || (!context.compare_unpinned_covers && !region_only_comparison))))
+                        || (self.cost_model.is_none() && !region_only_comparison))))
         {
             return Ok(None);
         }
-        let priority_only =
-            (region_only_cohort || pin_requires_cover) && !context.compare_unpinned_covers;
+        let priority_only = (region_only_cohort || pin_requires_cover) && self.cost_model.is_none();
         let optional_priced_fork = plain_source
             && !compare_whole_programs
             && !pin_requires_cover
             && !ownership_pinned
-            && context.compare_unpinned_covers;
+            && self.cost_model.is_some();
         let can_fork_host_compiler = pin_requires_cover || optional_priced_fork;
         let mut whole_program_owners = BTreeSet::new();
         let mut fork_candidates = Vec::new();
@@ -2252,7 +2263,7 @@ impl PlacementPlanner {
             } else {
                 crate::session_build::compiled_host_fallback
             };
-            let compiler = fork(&candidate.provider, context.weights, limits)?;
+            let compiler = fork(&candidate.provider, weights, limits)?;
             let Some(compiler) = compiler else {
                 if optional_fork
                     && (!function_pin_requires_cover
@@ -2303,7 +2314,7 @@ impl PlacementPlanner {
         }
         let result = HostRegionOffers::query_for_providers(
             Arc::new(source),
-            Arc::clone(context.weights),
+            Arc::clone(weights),
             context.model_path,
             offer_candidates,
             limits,
@@ -2608,25 +2619,30 @@ impl PlacementPlanner {
         })
     }
 
-    /// Compute an explicit, inspectable [`PlacementPlan`] for `graph`.
+    /// Compute an inspectable [`PlacementPlan`] using the same region admission
+    /// as an in-memory session. Supply the shared store for mapped initializers.
+    /// With no store, only initializer bytes carried by the graph are available.
     pub fn plan(
         &self,
         graph: &Graph,
-        weights: Option<&WeightStore>,
+        weights: Option<&Arc<WeightStore>>,
         limits: &OnnxLoadLimits,
     ) -> Result<PlacementPlan> {
-        self.plan_for_session(graph, weights, limits, None)
-    }
-
-    pub(crate) fn plan_for_session(
-        &self,
-        graph: &Graph,
-        weights: Option<&WeightStore>,
-        limits: &OnnxLoadLimits,
-        region_planning: Option<SessionRegionPlanning<'_>>,
-    ) -> Result<PlacementPlan> {
-        self.plan_for_build(graph, weights, limits, region_planning)
-            .map(|(plan, _)| plan)
+        let preparation = if self.cost_model.is_some() || self.control.fixes_source() {
+            crate::PreparationOptions::Fixed
+        } else {
+            crate::PreparationOptions::Provider
+        };
+        self.plan_for_build(
+            graph,
+            weights,
+            limits,
+            Some(SessionRegionPlanning {
+                preparation,
+                model_path: None,
+            }),
+        )
+        .map(|(plan, _)| plan)
     }
 
     // A report describes an estimate. A session build must additionally
@@ -2634,7 +2650,7 @@ impl PlacementPlanner {
     pub(crate) fn plan_for_build(
         &self,
         graph: &Graph,
-        weights: Option<&WeightStore>,
+        weights: Option<&Arc<WeightStore>>,
         limits: &OnnxLoadLimits,
         region_planning: Option<SessionRegionPlanning<'_>>,
     ) -> Result<(PlacementPlan, PlacementPins)> {
@@ -2848,9 +2864,17 @@ impl PlacementPlanner {
             && (hard.exclusive.is_some()
                 || !hard.pins.is_empty()
                 || !hard.excluded.is_empty()
-                || context.compare_unpinned_covers
+                || self.cost_model.is_some()
                 || supports_closed_cover_priority(&provider_slots))
         {
+            let inline;
+            let weights = match weights {
+                Some(store) => store,
+                None => {
+                    inline = Arc::new(WeightStore::new());
+                    &inline
+                }
+            };
             if let Some(ep) = hard.exclusive {
                 let eligible = provider_slots.iter().find(|slot| {
                     if slot.ep != ep {
@@ -2917,7 +2941,7 @@ impl PlacementPlanner {
                     let cover = match crate::hetero::plan_ordered_host_cover(
                         &Arc::new(source),
                         &mut candidates,
-                        context.weights,
+                        weights,
                         limits,
                         context.model_path,
                         context.preparation,
@@ -2967,6 +2991,7 @@ impl PlacementPlanner {
                 &effective_budgets,
                 &provider_slots,
                 context,
+                weights,
             )? {
                 (
                     Some(cover.plan),
@@ -4115,7 +4140,7 @@ impl PlacementPlanner {
         {
             return Some(Cost::zero());
         }
-        self.cost_model.transfer_cost(
+        self.cost_model.as_ref()?.transfer_cost(
             Self::transfer_bytes(value)?,
             &DeviceKey::from(src_device),
             &DeviceKey::from(dst_device),
@@ -4142,7 +4167,7 @@ impl PlacementPlanner {
         if bytes == 0 {
             return Some(Cost::zero());
         }
-        self.cost_model.copy_cost(
+        self.cost_model.as_ref()?.copy_cost(
             bytes,
             &DeviceKey::from(src_device),
             &DeviceKey::from(dst_device),
@@ -4303,7 +4328,7 @@ mod tests {
     }
 
     #[test]
-    fn legacy_scoring_excludes_compile_only_candidates_without_leaf_probes() {
+    fn public_placement_admits_closed_offers_without_granting_standalone_kernels() {
         let (mut graph, first, second) = make_two_matmul_graph(1, 16, 16);
         let limits = OnnxLoadLimits::default();
         let weights = Arc::new(WeightStore::new());
@@ -4331,17 +4356,21 @@ mod tests {
         let pinned = PlacementPlanner::new(candidates.to_vec()).with_control(
             PlacementControl::new().pin_region(RegionSelector::Nodes([first].into()), EpId(3)),
         );
-        let error = pinned.plan(&graph, None, &limits).unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("cannot satisfy PlacementControl::pin_region")
-        );
-        assert!(
-            error
-                .to_string()
-                .contains("requires a closed source region")
-        );
+        // The pinned node can run as part of the complete CPU claim.
+        // Supplying no store still allows inline initializers.
+        let assert_cpu_cover = |planner: &PlacementPlanner| {
+            let before = SCORED_SOURCE_LEAF_PROBES.get();
+            let report = planner.plan(&graph, None, &limits).unwrap();
+            assert!(report.heterogeneous.is_compiled_host_cover());
+            let [region] = report.heterogeneous.partitions.as_slice() else {
+                panic!("expected one closed MatMul region")
+            };
+            assert_eq!(region.ep, EpId(3));
+            assert_eq!(region.nodes, [first, second]);
+            assert_eq!(region.outputs, graph.outputs());
+            assert_eq!(SCORED_SOURCE_LEAF_PROBES.get(), before);
+        };
+        assert_cpu_cover(&pinned);
 
         let excluded = PlacementPlanner::new(candidates.to_vec())
             .with_control(PlacementControl::new().exclude_ep(EpId(3)))
@@ -4351,14 +4380,8 @@ mod tests {
         assert!(summary.contains("EpId(3) excluded by caller"));
         assert!(!summary.contains("requires a closed source region"));
 
-        let before = SCORED_SOURCE_LEAF_PROBES.get();
         let single = PlacementPlanner::new(vec![candidates[0].clone()]);
-        assert!(matches!(
-            single.plan(&graph, None, &limits),
-            Err(SessionError::UnsupportedOp { reason, .. })
-                if reason.contains("requires a closed source region")
-        ));
-        assert_eq!(SCORED_SOURCE_LEAF_PROBES.get(), before);
+        assert_cpu_cover(&single);
 
         graph.set_opset_import("fixture", 1);
         graph.node_mut(first).set_domain("fixture");
@@ -4369,17 +4392,16 @@ mod tests {
             assert_eq!(plan.heterogeneous.node_placement[&node], EpId(1));
         }
         assert!(plan.summary().contains("requires a closed source region"));
+        let before = SCORED_SOURCE_LEAF_PROBES.get();
         let error = pinned.plan(&graph, None, &limits).unwrap_err();
+        let message = error.to_string();
         assert!(
-            error
-                .to_string()
-                .contains("cannot satisfy PlacementControl::pin_region")
+            message.contains("no compatible closed Host offer"),
+            "{message}"
         );
-        assert!(
-            error
-                .to_string()
-                .contains("requires a closed source region")
-        );
+        assert!(message.contains("fixture::MatMul"), "{message}");
+        assert!(message.contains("pinned to EpId(3)"), "{message}");
+        assert_eq!(SCORED_SOURCE_LEAF_PROBES.get(), before);
     }
 
     fn zero_weight(dtype: DataType, dims: Vec<usize>) -> WeightRef {
@@ -4824,7 +4846,7 @@ mod tests {
         // Without sharing: 2 MatMuls = 16 KiB weights + 128 KiB act = 144 KiB > 140 KiB budget.
         // With w1 (8 KiB) already shared & resident: net = 8 KiB + 128 KiB = 136 KiB <= 140 KiB!
         let (mut g, n1, n2) = make_two_matmul_graph(512, 64, 64);
-        let store = WeightStore::new();
+        let store = Arc::new(WeightStore::new());
 
         // Make w2 distinct. Even if packing doubles w1's storage it must
         // never pay for an unrelated weight in the same partition.

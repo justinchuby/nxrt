@@ -925,6 +925,15 @@ kernels, so it cannot interrupt search across alternate Host cuts. A Device
 registration that can still offer cuts interrupts alternate Host recovery
 even if it requires exclusive graph ownership in the ordinary whole-graph path.
 
+`PlacementPlanner::plan` and in-memory sessions use the same region discovery
+for eligible source graphs. Pass `Some(&weights)` with an `Arc<WeightStore>`
+to use the original mapped initializers. `None` gives an estimate using
+only inline graph data. Use the session's own report for file-backed
+discovery that requires a model path or a session-specific resource policy.
+A supplied cost model requests comparison of unpinned covers, even when the
+calibration lives on the individual candidates. Without a model the planner
+preserves provider order for closed covers.
+
 Mixed placement is not a speed guarantee: numeric splitting needs
 transfer-cost and end-to-end measurements across representative graphs and devices.
 `PlacementPlanner::estimate_lowered_cover` prices a finalized cover from
