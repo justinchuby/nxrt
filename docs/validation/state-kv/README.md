@@ -330,6 +330,13 @@ stores remain live. A failed copy or reservation leaves residency and LRU
 order unchanged and releases temporary grants. Under pressure, request a
 smaller range or free capacity before retrying.
 
+The local tiered connector can also satisfy a fetch from its host payload.
+It returns `FetchedKv.pages` only for a complete mirror on the requested
+local GPU tier. If a chunk exceeds capacity or would displace a pinned or
+higher-priority peer, the payload is still usable and the page list is empty.
+A backend allocation or transfer error fails the fetch and preserves the
+prior residency. Prefetch hints use the same placement rules.
+
 The [agent traces](delta.md) cover a 32K prompt with 100 tool returns,
 a simulated wait with peer traffic and a middle edit. A separate recurrent
 case extends a shorter saved prefix after cancellation and compares the

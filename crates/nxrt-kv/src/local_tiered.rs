@@ -9,10 +9,9 @@
 //!
 //! - [`PageTable`](crate::PageTable) owns the physical pages and the hot/cold
 //!   tiering. `Device::Gpu(0)` is the hot tier and `Device::Cpu` is the cold
-//!   tier. When the hot pool fills, [`PageTable::allocate`] transparently
-//!   offloads the LRU hot page to the cold tier, and [`fetch`](LocalTieredConnector::fetch)
-//!   promotes a cold page back to hot. Each stored chunk holds exactly one
-//!   page-table reference, released on [`evict`](LocalTieredConnector::evict).
+//!   tier. Placement protects pinned and higher-priority pages. A chunk
+//!   that cannot fit as a unit remains available through its host payload.
+//!   Device page IDs are returned only for a complete hot mirror.
 //! - [`PrefixCache`](crate::PrefixCache) is the content-addressed prefix index:
 //!   every stored chunk is registered under a deterministic token path derived
 //!   from its [`KvCacheKey`], so chunks with identical content resolve to the
@@ -290,61 +289,70 @@ impl Interior {
         self.chunks.values().map(|e| e.page_ids.len()).sum()
     }
 
-    /// Allocate one hot page, making priority-aware room first so the page
-    /// table's own LRU auto-eviction never has to demote a pinned page.
-    fn allocate_hot(
-        &mut self,
-        priority: CachePriority,
-        policy: RuntimeTieringPolicy,
-    ) -> ConnectorResult<PageId> {
-        if policy.needs_cold_migration(self.page_table.hot_used_count(), 1) {
-            self.demote_one(priority)?;
+    /// The strictest owner of a shared page decides if it may move.
+    fn warm(&mut self, pages: &[PageId], incoming: CachePriority) -> ConnectorResult<bool> {
+        if pages.len() > self.page_table.hot_capacity() {
+            return Ok(false);
         }
+        let mut ranks = None;
+        let chunks = &self.chunks;
+        let pinned = &self.pinned;
         self.page_table
-            .allocate(Device::Gpu(0))
-            .ok_or_else(|| ConnectorError::Backend("hot-tier allocation failed".into()))
+            .restore_pages_to_hot_by(pages, |id| {
+                let ranks = ranks.get_or_insert_with(|| {
+                    let mut ranks = HashMap::new();
+                    for (key, entry) in chunks {
+                        let rank = (!pinned.contains(key)).then_some(evict_rank(entry.priority));
+                        for &page in &entry.page_ids {
+                            let owner = ranks.entry(page).or_insert(rank);
+                            *owner = (*owner).min(rank);
+                        }
+                    }
+                    ranks
+                });
+                ranks
+                    .get(&id)
+                    .copied()
+                    .flatten()
+                    .filter(|rank| *rank >= evict_rank(incoming))
+            })
+            .map(|placed| placed.is_some())
+            .map_err(|err| ConnectorError::Backend(err.to_string()))
     }
 
-    /// Demote the lowest-priority, least-recently-used unpinned hot page to the
-    /// cold CPU tier. `incoming` is the priority of the chunk needing room; a
-    /// victim is only chosen if it is no higher priority than `incoming`.
-    fn demote_one(&mut self, incoming: CachePriority) -> ConnectorResult<()> {
-        let pinned_pages: HashSet<PageId> = self
-            .chunks
-            .iter()
-            .filter(|(k, _)| self.pinned.contains(k))
-            .flat_map(|(_, e)| e.page_ids.iter().copied())
-            .collect();
-        let page_priority: HashMap<PageId, CachePriority> = self
-            .chunks
-            .values()
-            .flat_map(|e| e.page_ids.iter().map(move |&p| (p, e.priority)))
-            .collect();
-
-        let victim = self
-            .page_table
-            .pages
-            .values()
-            .filter(|p| {
-                p.ref_count > 0
-                    && matches!(p.residency(), Device::Gpu(_))
-                    && !pinned_pages.contains(&p.id)
-            })
-            .filter_map(|p| page_priority.get(&p.id).map(|prio| (p, *prio)))
-            .filter(|(_, prio)| evict_rank(*prio) >= evict_rank(incoming))
-            .min_by(|(a, pa), (b, pb)| {
-                evict_rank(*pb)
-                    .cmp(&evict_rank(*pa))
-                    .then(a.last_access.cmp(&b.last_access))
-            })
-            .map(|(p, _)| p.id);
-
-        if let Some(pid) = victim {
-            self.page_table
-                .migrate_page(pid, Device::Cpu)
-                .map_err(|err| ConnectorError::Backend(err.to_string()))?;
+    fn allocate_chunk(
+        &mut self,
+        count: usize,
+        priority: CachePriority,
+        policy: RuntimeTieringPolicy,
+    ) -> ConnectorResult<Vec<PageId>> {
+        let direct = !policy.needs_cold_migration(self.page_table.hot_used_count(), count);
+        let mut pages = Vec::with_capacity(count);
+        let result = (|| {
+            for _ in 0..count {
+                let id = if direct {
+                    self.page_table.allocate(Device::Gpu(0)).ok_or_else(|| {
+                        ConnectorError::Backend("hot-tier allocation failed".into())
+                    })?
+                } else {
+                    self.page_table
+                        .allocate_cold()
+                        .map_err(|err| ConnectorError::Backend(err.to_string()))?
+                };
+                pages.push(id);
+            }
+            if !direct {
+                self.warm(&pages, priority)?;
+            }
+            Ok(())
+        })();
+        if let Err(error) = result {
+            for id in pages {
+                self.page_table.free(id);
+            }
+            return Err(error);
         }
-        Ok(())
+        Ok(pages)
     }
 
     /// Persist fully cold payloads and release their host-RAM copies.
@@ -564,18 +572,7 @@ impl KvCacheConnector for LocalTieredConnector {
             }
             shared_pages
         } else {
-            let mut pages = Vec::with_capacity(num_pages);
-            for _ in 0..num_pages {
-                match inner.allocate_hot(entry.priority, policy) {
-                    Ok(pid) => pages.push(pid),
-                    Err(err) => {
-                        for pid in pages {
-                            inner.page_table.free(pid);
-                        }
-                        return Err(err);
-                    }
-                }
-            }
+            let pages = inner.allocate_chunk(num_pages, entry.priority, policy)?;
             // Wire FP8: exercise the codec so the compression path is real, not
             // merely a size adjustment. (Compressing the real payload bytes is
             // deferred; see the TODO(K4-fp8) above.)
@@ -607,7 +604,6 @@ impl KvCacheConnector for LocalTieredConnector {
 
     async fn fetch(&self, key: &KvCacheKey, target: Device) -> ConnectorResult<FetchedKv> {
         let start = Instant::now();
-        let policy = self.config.runtime_policy();
         let mut inner = self.inner.lock().map_err(poisoned_lock_error)?;
         if inner
             .chunks
@@ -628,31 +624,10 @@ impl KvCacheConnector for LocalTieredConnector {
                 .read(key)
                 .map_err(ConnectorError::Backend)?,
         };
-        if let Device::Gpu(_) = target {
-            let priority = entry.priority;
-            for &pid in &entry.page_ids {
-                let already_hot = matches!(
-                    inner.page_table.pages.get(&pid).map(|p| p.residency()),
-                    Some(Device::Gpu(_))
-                );
-                if already_hot {
-                    inner.page_table.touch(pid);
-                    continue;
-                }
-                // Promote respecting pins: make room ourselves, then move tier.
-                if policy.needs_cold_migration(inner.page_table.hot_used_count(), 1) {
-                    inner.demote_one(priority)?;
-                }
-                inner
-                    .page_table
-                    .migrate_page(pid, Device::Gpu(0))
-                    .map_err(|err| ConnectorError::Backend(err.to_string()))?;
-                inner.page_table.touch(pid);
-            }
-        }
+        let mirrored = target == Device::Gpu(0) && inner.warm(&entry.page_ids, entry.priority)?;
         Ok(FetchedKv {
             key: key.clone(),
-            pages: entry.page_ids,
+            pages: if mirrored { entry.page_ids } else { Vec::new() },
             payload,
             transfer_time: start.elapsed(),
         })
@@ -666,31 +641,19 @@ impl KvCacheConnector for LocalTieredConnector {
         let Ok(mut inner) = self.inner.try_lock() else {
             return;
         };
-        let policy = self.config.runtime_policy();
-        if let Device::Gpu(_) = target {
-            let Some(entry) = inner.chunks.get(key).cloned() else {
-                return;
-            };
-            let priority = entry.priority;
-            for &pid in &entry.page_ids {
-                let already_hot = matches!(
-                    inner.page_table.pages.get(&pid).map(|p| p.residency()),
-                    Some(Device::Gpu(_))
-                );
-                if already_hot {
-                    continue;
-                }
-                if policy.needs_cold_migration(inner.page_table.hot_used_count(), 1)
-                    && inner.demote_one(priority).is_err()
-                {
-                    break;
-                }
-                if policy.needs_cold_migration(inner.page_table.hot_used_count(), 1) {
-                    break;
-                }
-                let _ = inner.page_table.migrate_page(pid, Device::Gpu(0));
-            }
-            let _ = inner.spill_cold_payloads(policy);
+        if target != Device::Gpu(0) {
+            return;
+        }
+        let Some(entry) = inner.chunks.get(key) else {
+            return;
+        };
+        if entry.is_expired(Instant::now()) {
+            return;
+        }
+        let priority = entry.priority;
+        let pages = entry.page_ids.clone();
+        if let Ok(true) = inner.warm(&pages, priority) {
+            let _ = inner.spill_cold_payloads(self.config.runtime_policy());
         }
     }
 
@@ -756,9 +719,9 @@ mod tests {
     use std::sync::Arc;
 
     #[derive(Debug)]
-    struct CpuFailureFactory;
+    struct FailureFactory(Device);
 
-    impl KvPageStoreFactory for CpuFailureFactory {
+    impl KvPageStoreFactory for FailureFactory {
         fn allocation_bytes(&self, _residency: Device, layout: PageStoreLayout) -> u64 {
             layout.host_allocated_bytes()
         }
@@ -768,10 +731,11 @@ mod tests {
             residency: Device,
             layout: PageStoreLayout,
         ) -> Result<Box<dyn KvPageStore>, KvError> {
-            if residency == Device::Cpu {
-                return Err(KvError::PageStoreAllocationFailed(
-                    "injected CPU target failure".into(),
-                ));
+            if residency == self.0 {
+                return Err(KvError::OutOfMemory {
+                    needed: 1,
+                    available: 0,
+                });
             }
             HostPageStoreFactory.create(residency, layout)
         }
@@ -914,10 +878,13 @@ mod tests {
 
             // These are the exact bytes the decode path consumes; equality here
             // catches skipped/reordered/replaced disk reloads.
-            assert_eq!(
-                conn.fetch(&first, Device::Gpu(0)).await.unwrap().payload,
-                expected_first
-            );
+            let first_fetch = conn.fetch(&first, Device::Gpu(0)).await.unwrap();
+            assert_eq!(first_fetch.payload, expected_first);
+            assert!(first_fetch.pages.is_empty());
+            assert!(matches!(
+                conn.lookup(&third).await.unwrap(),
+                KvCacheLocation::LocalGpu { .. }
+            ));
             assert_eq!(
                 conn.fetch(&second, Device::Gpu(0)).await.unwrap().payload,
                 expected_second
@@ -1393,6 +1360,161 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn protected_peer_blocks_whole_chunk_until_unpinned() {
+        let conn = LocalTieredConnector::new(small_config()).unwrap();
+        let wanted = key("m", 0, 1, 8);
+        let peer = key("m", 1, 2, 4);
+        let pinned = key("m", 2, 3, 4);
+        for k in [&wanted, &peer, &pinned] {
+            conn.store(store_entry(k.clone(), CachePriority::Session))
+                .await
+                .unwrap();
+        }
+        conn.pin(&pinned).await.unwrap();
+        let before = conn
+            .lookup_batch(&[wanted.clone(), peer.clone(), pinned.clone()])
+            .await
+            .unwrap();
+        conn.prefetch(&wanted, Device::Gpu(0));
+        assert_eq!(
+            conn.lookup_batch(&[wanted.clone(), peer.clone(), pinned.clone()])
+                .await
+                .unwrap(),
+            before
+        );
+        let fetched = conn.fetch(&wanted, Device::Gpu(0)).await.unwrap();
+        assert!(fetched.pages.is_empty());
+        assert_eq!(fetched.payload, payload_for(&wanted, 2, 4));
+        assert_eq!(
+            conn.lookup_batch(&[wanted.clone(), peer, pinned.clone()])
+                .await
+                .unwrap(),
+            before
+        );
+        conn.unpin(&pinned).await.unwrap();
+        let fetched = conn.fetch(&wanted, Device::Gpu(0)).await.unwrap();
+        assert_eq!(fetched.pages.len(), 2);
+        assert_eq!(
+            conn.lookup(&wanted).await.unwrap(),
+            KvCacheLocation::LocalGpu {
+                page_ids: fetched.pages
+            }
+        );
+        assert_eq!(conn.inner.lock().unwrap().page_table.hot_used_count(), 2);
+    }
+
+    #[tokio::test]
+    async fn store_and_restore_keep_higher_priority_pages_hot() {
+        let conn = LocalTieredConnector::new(small_config()).unwrap();
+        let high = key("m", 0, 1, 8);
+        let low = key("m", 1, 2, 4);
+        conn.store(store_entry(high.clone(), CachePriority::SystemPrompt))
+            .await
+            .unwrap();
+        conn.store(store_entry(low.clone(), CachePriority::Opportunistic))
+            .await
+            .unwrap();
+        assert!(matches!(
+            conn.lookup(&high).await.unwrap(),
+            KvCacheLocation::LocalGpu { .. }
+        ));
+        conn.prefetch(&low, Device::Gpu(0));
+        assert!(
+            conn.fetch(&low, Device::Gpu(0))
+                .await
+                .unwrap()
+                .pages
+                .is_empty()
+        );
+        assert!(matches!(
+            conn.lookup(&high).await.unwrap(),
+            KvCacheLocation::LocalGpu { .. }
+        ));
+        conn.store(store_entry(low.clone(), CachePriority::SystemPrompt))
+            .await
+            .unwrap();
+        assert_eq!(
+            conn.fetch(&low, Device::Gpu(0)).await.unwrap().pages.len(),
+            1
+        );
+        assert_eq!(conn.inner.lock().unwrap().page_table.hot_used_count(), 2);
+    }
+
+    #[tokio::test]
+    async fn host_and_other_devices_never_receive_local_gpu_ids() {
+        let conn = LocalTieredConnector::new(small_config()).unwrap();
+        let chunk = key("m", 0, 1, 4);
+        conn.store(store_entry(chunk.clone(), CachePriority::Session))
+            .await
+            .unwrap();
+        for target in [Device::Cpu, Device::Gpu(1)] {
+            let fetched = conn.fetch(&chunk, target).await.unwrap();
+            assert!(fetched.pages.is_empty());
+            assert_eq!(fetched.payload, payload_for(&chunk, 2, 4));
+        }
+        assert_eq!(
+            conn.fetch(&chunk, Device::Gpu(0))
+                .await
+                .unwrap()
+                .pages
+                .len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_upload_keeps_peer_and_payload_for_retry() {
+        let conn = LocalTieredConnector::new(small_config()).unwrap();
+        let wanted = key("m", 0, 1, 8);
+        let peer = key("m", 1, 2, 8);
+        for k in [&wanted, &peer] {
+            conn.store(store_entry(k.clone(), CachePriority::Session))
+                .await
+                .unwrap();
+        }
+        conn.inner
+            .lock()
+            .unwrap()
+            .page_table
+            .set_migration_factory(Arc::new(FailureFactory(Device::Gpu(0))));
+        let new_chunk = key("m", 2, 3, 8);
+        assert!(
+            conn.store(store_entry(new_chunk.clone(), CachePriority::Session))
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            conn.lookup(&new_chunk).await.unwrap(),
+            KvCacheLocation::NotFound
+        );
+        assert_eq!(
+            conn.inner.lock().unwrap().page_table.live_page_counts(),
+            (4, 0)
+        );
+        conn.prefetch(&wanted, Device::Gpu(0));
+        assert!(matches!(
+            conn.lookup(&peer).await.unwrap(),
+            KvCacheLocation::LocalGpu { .. }
+        ));
+        assert!(matches!(
+            conn.fetch(&wanted, Device::Gpu(0)).await,
+            Err(ConnectorError::Backend(_))
+        ));
+        assert!(matches!(
+            conn.lookup(&peer).await.unwrap(),
+            KvCacheLocation::LocalGpu { .. }
+        ));
+        conn.inner
+            .lock()
+            .unwrap()
+            .page_table
+            .set_migration_factory(Arc::new(HostPageStoreFactory));
+        let fetched = conn.fetch(&wanted, Device::Gpu(0)).await.unwrap();
+        assert_eq!(fetched.pages.len(), 2);
+        assert_eq!(fetched.payload, payload_for(&wanted, 2, 4));
+    }
+
+    #[tokio::test]
     async fn prefetch_is_non_blocking_and_promotes_when_possible() {
         let conn = LocalTieredConnector::new(small_config()).unwrap();
         let k0 = key("m", 0, 1, 4);
@@ -1431,7 +1553,7 @@ mod tests {
             assert_eq!(inner.page_table.hot_used_count(), 2);
             inner
                 .page_table
-                .set_migration_factory(Arc::new(CpuFailureFactory));
+                .set_migration_factory(Arc::new(FailureFactory(Device::Cpu)));
         }
 
         conn.prefetch(&k0, Device::Gpu(0));
