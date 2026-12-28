@@ -216,6 +216,7 @@ impl<'a> Transfers<'a> {
         Ok(ControlFlow::Break(ResidentState {
             layout: target.layout.clone(),
             values: self.values,
+            recovery: None,
         }))
     }
 }

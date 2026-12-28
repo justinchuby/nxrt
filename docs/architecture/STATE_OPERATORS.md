@@ -2739,7 +2739,7 @@ let result = ready.publish_with_checkpoint(&host, 20, |candidate| {
 })?;
 if let Some((step, saved)) = result {
     assert_eq!(step.state.version(), saved.version());
-    // Retain saved before discarding the previous checkpoint.
+    // Keep saved separately if it needs to outlive this version.
 }
 ```
 
@@ -2796,6 +2796,25 @@ writer and Device health. A late cancellation or failed Device fence cannot
 turn the private copy into a recovery pin. Keep the prior pin through this
 decision.
 
+The primary owns the same checkpoint as the returned pin. Losing the
+return value after commit cannot lose that copy while the version is
+current. If the primary later fails, recover from the head without a
+second readback. For example, after confirming the attempt committed,
+
+```rust
+let current = head.pin()?;
+if let Some(saved) = current.host_standby() {
+    let resumed = cpu.take_over_checkpoint(&head, &saved)?;
+    assert_eq!(resumed.version()?, *current.version());
+}
+```
+
+Check the receipt against the current version if the caller needs a
+particular commit. Another writer may have advanced it. A fork, promotion
+or restore shares the immutable backup under the new pin's version.
+A plain forward starts with no backup. Budget for the backup until the
+last primary snapshot and independent recovery pin release it.
+
 This is opt-in, in-process recovery. Repair and takeover reject an older
 checkpoint. Explicitly restoring older data through a write ticket commits
 a fresh epoch. A caller that needs every committed version recoverable must
@@ -2807,7 +2826,7 @@ state does not replay a response or decide whether to retry an operation.
 Making a replica after publication leaves a gap. If the primary fails in
 that gap, the newest committed version may be unreadable. When a second
 runtime needs to take over immediately, prepare its copy before advancing
-the head. The caller selects the standby and retains the last good pin.
+the head. The caller selects the standby.
 
 ```text
 head n + saved n
@@ -2835,6 +2854,22 @@ The standby must match the candidate's shared spec and concrete shapes,
 including the new capacity after growth. Two plans on one runtime share
 quarantine and cannot protect each other. Separate runtimes may still
 share hardware or a process. Choose the fault boundary accordingly.
+
+If the reply was lost, `head.pin()?.device_standby()` retrieves the same
+standby without a copy. Use the primary pin for the installation check
+even if its runtime was quarantined.
+
+```rust
+let current = head.pin()?;
+if let Some(saved) = current.device_standby() {
+    standby.plan_handoff(&current)?.with_replica(&saved)?
+        .stage(&head, Default::default())?.install(&head)?;
+}
+```
+
+An exact relocation retains the backup unless it makes the standby
+runtime primary. In that case a new independent standby is needed.
+The standby never retains its primary or a chain of older backups.
 
 For explicit pacing, use the same steps as `publish_with_standby`.
 The decision runs once. A veto returns `None` before any copy. The

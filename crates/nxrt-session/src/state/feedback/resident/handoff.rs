@@ -1,9 +1,9 @@
 //! Transfer immutable fixed Device feedback independently of a graph step.
 use super::transfer::{ResidentTransferStep, Transfers};
 use super::{
-    PublishedResidentStep, Readback, ReadyResidentStep, ResidentCandidate, ResidentFeedbackSession,
-    ResidentHandle, ResidentPin, ResidentPublication, ResidentState, ResidentTransferLimits,
-    Result, StateDecision, VersionPin, rejected,
+    PublishedResidentStep, Readback, ReadyResidentStep, Recovery, ResidentCandidate,
+    ResidentFeedbackSession, ResidentHandle, ResidentPin, ResidentPublication, ResidentState,
+    ResidentTransferLimits, Result, StateDecision, VersionPin, rejected,
 };
 use crate::{
     HostTensorAllocator, PendingHostTensor,
@@ -92,6 +92,24 @@ impl Payload {
 }
 
 impl ResidentPin {
+    /// Recover a committed Host checkpoint even after losing the reply or
+    /// quarantining the primary. No readback or primary allocation is needed.
+    pub fn host_standby(&self) -> Option<VersionPin<TensorState>> {
+        match &self.get().recovery {
+            Some(Recovery::Host(copy)) => Some(self.verified_replica(copy.clone())),
+            _ => None,
+        }
+    }
+
+    /// Recover the standby that committed with this version. Its own runtime
+    /// can fail independently. Normal handoff checks still apply before use.
+    pub fn device_standby(&self) -> Option<ResidentPin> {
+        match &self.get().recovery {
+            Some(Recovery::Device(copy)) => Some(self.verified_replica(copy.clone())),
+            _ => None,
+        }
+    }
+
     /// Check the byte limit and reserve every final Host tensor before
     /// reading any state. The resulting pin retains neither
     /// the source allocations nor the Device plan.
@@ -242,6 +260,7 @@ impl ReadyResidentStep {
     }
 
     /// Publish only after a full, fenced copy exists on the standby.
+    /// The primary pin retains the same copy via [ResidentPin::device_standby].
     /// A veto skips all state copies. Keep the previous recovery pin until
     /// success in case the primary loses its fence during readback.
     pub fn publish_with_standby(
@@ -287,7 +306,8 @@ impl ReadyResidentStep {
         }))
     }
 
-    /// Require an independent Host checkpoint for this commit. Decide first
+    /// Require an independent Host checkpoint for this commit. The primary
+    /// pin retains it via [ResidentPin::host_standby]. Decide first
     /// so a veto copies no state. Budget the new checkpoint independently
     /// of any previous one the caller keeps until this method succeeds.
     ///
@@ -313,15 +333,6 @@ impl ReadyResidentStep {
         StagedResidentCheckpoint { ready, slots }
             .publish()
             .map(Some)
-    }
-
-    fn publish_backed<T, G>(self, backup: T) -> Result<(PublishedResidentStep, VersionPin<T, G>)> {
-        let backup = Arc::new(backup);
-        // Only the successful commit supplies a version. Never predict
-        // an epoch or sample the latest head after releasing the ticket.
-        let step = self.publish()?;
-        let checkpoint = step.state.verified_replica(backup);
-        Ok((step, checkpoint))
     }
 }
 
@@ -367,17 +378,17 @@ pub struct StagedResidentCheckpoint {
 impl StagedResidentCheckpoint {
     /// Revalidate the writer and Device health at the actual commit.
     pub fn publish(self) -> Result<(PublishedResidentStep, VersionPin<TensorState>)> {
-        // Reserve descriptors before commit. Afterwards only move already
-        // owned tensors and stamp the pin with this exact publication.
-        let mut backup = Arc::new(TensorState {
-            spec: self.ready.state.layout.spec.clone(),
-            values: Vec::with_capacity(self.slots.len()),
-        });
-        let unique = Arc::get_mut(&mut backup).expect("private checkpoint");
-        let step = self.ready.publish()?;
-        unique
-            .values
-            .extend(self.slots.into_iter().map(PendingHostTensor::publish));
+        let mut ready = self.ready;
+        let mut backup = Arc::new(ready.state.finish_readback(self.slots));
+        ready.state.recovery = Some(Recovery::Host(backup.clone()));
+        let step = ready.publish().inspect_err(|_| {
+            // The rejected candidate has dropped its reference. Retire
+            // private allocations just as dropping unfinished reads would.
+            let private = Arc::get_mut(&mut backup).expect("unpublished checkpoint");
+            for tensor in &mut private.values {
+                tensor.require_backing_release();
+            }
+        })?;
         let checkpoint = step.state.verified_replica(backup);
         Ok((step, checkpoint))
     }
@@ -426,7 +437,13 @@ impl StagedResidentStandby {
     pub fn publish(self) -> Result<(PublishedResidentStep, ResidentPin)> {
         self.ready.ticket.ensure_active()?;
         self.backup.layout.stream.ensure_idle()?;
-        self.ready.publish_backed(self.backup)
+        let mut ready = self.ready;
+        // Share the VersionPin backing even for thread-affine device state.
+        let backup: Arc<ResidentState> = self.backup.into();
+        ready.state.recovery = Some(Recovery::Device(backup.clone()));
+        let step = ready.publish()?;
+        let standby = step.state.verified_replica(backup);
+        Ok((step, standby))
     }
 }
 
@@ -762,9 +779,21 @@ impl ResidentReplica<TensorState, ()> {
 impl ResidentReplica {
     /// Keep the semantic epoch and existing readers. A writer that already
     /// reserved this version retains its base and may still commit.
-    pub fn install(self, head: &ResidentHandle) -> Result<()> {
+    pub fn install(mut self, head: &ResidentHandle) -> Result<()> {
         // A later, independent submission may have lost its fence after staging.
         self.state.layout.stream.ensure_idle()?;
+        // An exact relocation preserves the same recovery cut. If the
+        // standby itself became primary it no longer offers isolation.
+        self.state.recovery = self
+            .expected
+            .get()
+            .recovery
+            .as_ref()
+            .filter(|copy| {
+                !matches!(copy, Recovery::Device(other)
+                if self.state.layout.stream.shares_runtime_with(&other.layout.stream))
+            })
+            .cloned();
         Ok(head.install_verified_replica(&self.expected, self.state)?)
     }
 }

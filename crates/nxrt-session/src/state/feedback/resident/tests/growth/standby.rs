@@ -13,6 +13,144 @@ fn ready(primary: &Fixture, ticket: ResidentTicket) -> ReadyResidentStep {
 }
 
 #[test]
+fn lost_publish_result_keeps_host_checkpoint_through_primary_failure() {
+    let (group, spec) = profiles();
+    let (_a, a) = fixture("lost-result-host", "growth-late-failure", &group, &spec, 2);
+    let head = start(&a.plan, &spec);
+    let host = HostTensorAllocator::standalone();
+    let ticket = reserve(&head);
+    let receipt = ticket.receipt();
+    let (published, saved) = ready(&a, ticket)
+        .publish_with_checkpoint(&host, 20, |_| Ok(StateDecision::Publish))
+        .unwrap()
+        .unwrap();
+    let copy = Arc::downgrade(&saved.shared_value());
+    drop((published, saved));
+    let version = head.version().unwrap();
+    assert_eq!(
+        receipt.outcome(),
+        Some(&WriteOutcome::Published(version.clone()))
+    );
+    assert!(
+        a.plan
+            .warmup(reserve(&head), &[], &mut a.outputs(), 65536)
+            .is_err()
+    );
+    assert!(a.plan.stream().ensure_idle().is_err());
+    assert!(copy.upgrade().is_some(), "lost committed Host checkpoint");
+    let before = a.bytes();
+    let current = head.pin().unwrap();
+    assert!(current.device_standby().is_none());
+    let checkpoint = current.host_standby().unwrap();
+    assert_eq!(checkpoint.version(), &version);
+    assert!(Arc::ptr_eq(
+        &copy.upgrade().unwrap(),
+        &checkpoint.shared_value()
+    ));
+    let mut cpu = host_profile(&group, &spec, 2);
+    let recovered = cpu.take_over_checkpoint(&head, &checkpoint).unwrap();
+    drop((current, checkpoint));
+    let next = cpu
+        .run(recovered.reserve(&version).unwrap(), &[])
+        .unwrap()
+        .state;
+    assert_eq!(next.version().epoch(), 2);
+    assert_eq!(
+        next.get().get("x").unwrap().to_vec_f32(),
+        [7., 97., 5., 98.]
+    );
+    assert_eq!(a.bytes(), before);
+    assert!(copy.upgrade().is_none());
+}
+
+#[test]
+fn lost_publish_result_keeps_standby_through_primary_failure() {
+    let (group, spec) = profiles();
+    let (_a, a) = fixture(
+        "lost-result-primary",
+        "growth-late-failure",
+        &group,
+        &spec,
+        2,
+    );
+    let (_b, b) = fixture("lost-result-standby", "growth-target", &group, &spec, 2);
+    let head = start(&a.plan, &spec);
+    let (published, saved) = ready(&a, reserve(&head))
+        .publish_with_standby(&b.plan, COPY, |_| Ok(StateDecision::Publish))
+        .unwrap()
+        .unwrap();
+    drop((published, saved));
+    assert!(
+        a.plan
+            .warmup(reserve(&head), &[], &mut a.outputs(), 65536)
+            .is_err()
+    );
+    assert!(a.plan.stream().ensure_idle().is_err());
+    assert_eq!(b.live_allocations(), 2, "lost committed standby");
+    let before = (a.bytes(), b.bytes());
+    let primary = head.pin().unwrap();
+    let standby = primary.device_standby().unwrap();
+    assert!(primary.host_standby().is_none());
+    assert!(standby.device_standby().is_none());
+    assert_eq!(standby.version(), primary.version());
+    b.plan
+        .plan_handoff(&primary)
+        .unwrap()
+        .with_replica(&standby)
+        .unwrap()
+        .stage(&head, Default::default())
+        .unwrap()
+        .install(&head)
+        .unwrap();
+    assert!(head.pin().unwrap().device_standby().is_none());
+    assert_eq!(head.version().unwrap(), *primary.version());
+    drop((primary, standby));
+    let next = ready(&b, reserve(&head)).publish().unwrap().state;
+    assert_eq!((a.bytes(), b.bytes()), before);
+    assert_eq!(next.version().epoch(), 2);
+    check_values(&next, &[7., 97., 5., 98.], 8.);
+}
+
+#[test]
+fn retained_checkpoint_follows_the_pin_across_forks_promotion_and_relocation() {
+    let (group, spec) = profiles();
+    let (_a, a) = fixture("retain-primary", "growth-source", &group, &spec, 2);
+    let (_b, b) = fixture("retain-target", "growth-target", &group, &spec, 2);
+    let head = start(&a.plan, &spec);
+    assert!(head.pin().unwrap().host_standby().is_none());
+    let (step, saved) = ready(&a, reserve(&head))
+        .publish_with_checkpoint(&HostTensorAllocator::standalone(), 20, |_| {
+            Ok(StateDecision::Publish)
+        })
+        .unwrap()
+        .unwrap();
+    let (child, point) = step.state.fork_for_promotion();
+    let child_pin = child.pin().unwrap();
+    let child_copy = child_pin.host_standby().unwrap();
+    assert_eq!(child_copy.version(), child_pin.version());
+    assert_ne!(child_copy.version(), saved.version());
+    let parent = reserve(&head).promote(&point, &child_pin).unwrap();
+    assert_eq!(parent.version().epoch(), 2);
+    b.plan
+        .plan_handoff(&parent)
+        .unwrap()
+        .stage(&head, COPY)
+        .unwrap()
+        .install(&head)
+        .unwrap();
+    let relocated = head.pin().unwrap().host_standby().unwrap();
+    assert_eq!(relocated.version(), parent.version());
+    assert!(std::ptr::eq(relocated.get(), saved.get()));
+    assert!(std::ptr::eq(child_copy.get(), saved.get()));
+    let old = Arc::downgrade(&saved.shared_value());
+    drop((saved, step, parent, child, child_pin, child_copy, relocated));
+    assert!(old.upgrade().is_some());
+    let next = ready(&b, reserve(&head)).publish().unwrap().state;
+    assert!(next.host_standby().is_none());
+    assert!(old.upgrade().is_none());
+}
+
+#[test]
 fn synchronous_device_copies_reserve_every_input_before_io() {
     let (group, spec) = profiles();
     let (_primary, primary) = fixture("fund-source", "growth-source", &group, &spec, 2);
