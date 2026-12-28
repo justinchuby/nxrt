@@ -92,6 +92,17 @@ fn immutable_segments_cross_writers_and_materialize_in_lane_order() -> anyhow::R
     let base = out.state("next")?.clone();
     chunk.overwrite_bytes(&[0; 16])?;
     drop(first);
+    let (allocator, _, memory) = staging_allocator(24)?;
+    let held = allocator.zeros(DataType::Float32, vec![1])?;
+    assert!(base.export_fields_in(&allocator).is_err());
+    drop(held);
+    memory.trim_idle(u64::MAX)?;
+    let exported = base.export_fields_in(&allocator)?;
+    assert!(Arc::ptr_eq(
+        exported[0].1.host_tensor_allocator()?.provider(),
+        allocator.provider()
+    ));
+    assert_eq!(exported[0].1.to_vec_f32(), [1., 2., 3., 10., 20., 30.]);
     let mut next = writer(&owner, false)?;
     let mut projected = writer(&owner, true)?;
     assert!(projected.has_tensor_projection());

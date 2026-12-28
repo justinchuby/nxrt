@@ -118,9 +118,9 @@ impl ManagedWorkflowState {
         Ok(self.slots.get(slot)?.export_in(&self.allocator)?)
     }
 
-    /// Copy a complete committed fixed bundle in schema order.
+    /// Copy a committed bundle in schema order through the workflow allocator.
     pub fn export_fields(&self, slot: &str) -> Result<Vec<(String, Tensor)>> {
-        Ok(self.slots.get(slot)?.export_fields()?)
+        Ok(self.slots.get(slot)?.export_fields_in(&self.allocator)?)
     }
 
     /// Counts committed turns of the current workflow, including read-only turns.

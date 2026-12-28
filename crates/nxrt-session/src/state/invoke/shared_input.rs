@@ -64,16 +64,7 @@ impl StateMigration<'_> {
         match &self.target.0 {
             Input::Kv(owner, _) => owner.migrate(&self.source, allocator),
             Input::Bundle(binding, _) => {
-                if let Some(field) = self.source.join_segments(allocator)? {
-                    return binding.retain(vec![field], None);
-                }
-                let fields = self
-                    .source
-                    .dense()
-                    .expect("checked TensorBundle")
-                    .iter()
-                    .map(|field| allocator.copy_tensor(field))
-                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                let (_, fields) = self.source.copy_bundle_fields(Some(allocator))?;
                 binding.retain(fields, None)
             }
         }
@@ -215,10 +206,14 @@ impl SharedStateInput {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        let mut fields = Vec::with_capacity(shapes.len());
-        for (field, shape) in binding.spec.fields.iter().zip(shapes) {
-            fields.push(allocator.zeros(field.dtype, shape)?);
-        }
+        let fields = bundle::allocate_fields(
+            binding
+                .spec
+                .fields
+                .iter()
+                .zip(shapes)
+                .map(|(field, shape)| allocator.zeros(field.dtype, shape)),
+        )?;
         binding.retain(fields, None)
     }
 

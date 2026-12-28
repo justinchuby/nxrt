@@ -618,10 +618,18 @@ Set `session.set_state_allocator(allocator)` to override that choice or
 to provide Host staging for a device-only order. Direct row execution
 needs no Host projection.
 
+For a TensorBundle, `StateValue::export_fields_in` copies every field
+through the supplied allocator. A segmented history is assembled directly
+in its final tensor. Plain `export_fields` uses each dense field's original
+allocator or the last segment's allocator. If a later allocation fails
+during export, migration or zero initialization, earlier fields of that
+bundle release their backing immediately.
+
 Managed workflows bind their Host allocator to every opaque session.
 Forks keep the original export authority. Installing a handoff switches
-future KV exports to the destination allocator even when both workflows
-share the same physical pages.
+future KV and bundle exports to the destination allocator even when both
+workflows share the same backing. A refused export leaves the committed
+version available for retry.
 
 For a stored value the session allocates both fields before asking
 `StoredKv::export_into` to fill a `KvExport`. A store checks the pinned

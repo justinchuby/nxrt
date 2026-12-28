@@ -451,29 +451,55 @@ impl StateValue {
         }
     }
 
-    /// Explicitly copy independent writable Host tensors in schema order.
+    /// Independent writable Host copies in schema order. Dense fields use
+    /// their original allocators. A segmented history uses its tail allocator.
     pub fn export_fields(&self) -> Result<Vec<(String, Tensor)>> {
-        if let Snapshot::Segments(parts) = self.0.as_ref() {
-            let field = &parts.base.bundle().expect("bundle base").spec.fields[0];
-            return Ok(vec![(field.name.clone(), parts.materialize(None)?)]);
-        }
-        let Snapshot::Bundle(binding, fields) = self.0.as_ref() else {
-            return Err(rejected(
-                "expected TensorBundle, use export for KVCache".into(),
-            ));
-        };
-        binding
+        self.export_fields_with(None)
+    }
+
+    /// Copy every field through the supplied Host allocator, including
+    /// materialization of a segmented history.
+    pub fn export_fields_in(
+        &self,
+        allocator: &HostTensorAllocator,
+    ) -> Result<Vec<(String, Tensor)>> {
+        self.export_fields_with(Some(allocator))
+    }
+
+    fn export_fields_with(
+        &self,
+        allocator: Option<&HostTensorAllocator>,
+    ) -> Result<Vec<(String, Tensor)>> {
+        let (binding, fields) = self.copy_bundle_fields(allocator)?;
+        Ok(binding
             .spec
             .fields
             .iter()
+            .map(|f| f.name.clone())
             .zip(fields)
-            .map(|(field, tensor)| {
-                Ok((
-                    field.name.clone(),
-                    tensor.host_tensor_allocator()?.copy_tensor(tensor)?,
-                ))
-            })
-            .collect()
+            .collect())
+    }
+
+    pub(super) fn copy_bundle_fields(
+        &self,
+        allocator: Option<&HostTensorAllocator>,
+    ) -> Result<(&BundleBinding, Vec<Tensor>)> {
+        match self.0.as_ref() {
+            Snapshot::Segments(parts) => Ok((
+                parts.base.bundle().expect("bundle base"),
+                vec![parts.materialize(allocator)?],
+            )),
+            Snapshot::Bundle(binding, fields) => {
+                let copies = bundle::allocate_fields(fields.iter().map(|field| match allocator {
+                    Some(a) => a.copy_tensor(field),
+                    None => field.host_tensor_allocator()?.copy_tensor(field),
+                }))?;
+                Ok((binding, copies))
+            }
+            Snapshot::Kv(_) => Err(rejected(
+                "expected TensorBundle, use export for KVCache".into(),
+            )),
+        }
     }
 
     pub(super) fn projected_result(
