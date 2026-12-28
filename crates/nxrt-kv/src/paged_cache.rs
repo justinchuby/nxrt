@@ -1399,24 +1399,26 @@ mod tests {
             None
         }
 
-        fn copy_to(&self, target: &mut dyn KvPageStore) -> Result<u64, KvError> {
+        fn copy_to(&self, target: &mut dyn KvPageStore) -> Result<PageStoreLayout, KvError> {
             if self.fail_copy.load(Ordering::Relaxed) {
                 return Err(KvError::PageStoreCopyUnsupported {
                     from: self.residency,
                     to: target.residency(),
                 });
             }
-            target.copy_from_host(self.host_view().unwrap())?;
-            Ok(self.allocated_bytes() - self.padding.len() as u64)
+            target.copy_from_host(self.host_view().unwrap())
         }
 
-        fn copy_from_host(&mut self, source: HostPageStoreView<'_>) -> Result<(), KvError> {
+        fn copy_from_host(
+            &mut self,
+            source: HostPageStoreView<'_>,
+        ) -> Result<PageStoreLayout, KvError> {
             self.data.copy_from_slice(source.data);
             self.quantized_data.copy_from_slice(source.quantized_data);
             self.f16_data.copy_from_slice(source.f16_data);
             self.fp8_data.copy_from_slice(source.fp8_data);
             self.quant_scales.copy_from_slice(source.quant_scales);
-            Ok(())
+            Ok(source.layout())
         }
 
         fn clone_store(&self) -> Box<dyn KvPageStore> {
@@ -1529,29 +1531,32 @@ mod tests {
             None
         }
 
-        fn copy_to(&self, target: &mut dyn KvPageStore) -> Result<u64, KvError> {
+        fn copy_to(&self, target: &mut dyn KvPageStore) -> Result<PageStoreLayout, KvError> {
             self.observed_copy_used.store(
                 self.ledger.used(nxrt_memory_api::Tier::Host),
                 Ordering::Relaxed,
             );
             // Simulate a backend that reports failure after writing the bytes.
-            target.copy_from_host(self.host_view().unwrap())?;
+            let receipt = target.copy_from_host(self.host_view().unwrap())?;
             if self.fail_copy.load(Ordering::Relaxed) {
                 return Err(KvError::PageStoreCopyUnsupported {
                     from: self.residency,
                     to: target.residency(),
                 });
             }
-            Ok(self.allocated_bytes())
+            Ok(receipt)
         }
 
-        fn copy_from_host(&mut self, source: HostPageStoreView<'_>) -> Result<(), KvError> {
+        fn copy_from_host(
+            &mut self,
+            source: HostPageStoreView<'_>,
+        ) -> Result<PageStoreLayout, KvError> {
             self.data.copy_from_slice(source.data);
             self.quantized_data.copy_from_slice(source.quantized_data);
             self.f16_data.copy_from_slice(source.f16_data);
             self.fp8_data.copy_from_slice(source.fp8_data);
             self.quant_scales.copy_from_slice(source.quant_scales);
-            Ok(())
+            Ok(source.layout())
         }
 
         fn clone_store(&self) -> Box<dyn KvPageStore> {
