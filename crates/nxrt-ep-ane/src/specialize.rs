@@ -1105,7 +1105,7 @@ fn build_source(g: &Source) -> Result<lower::Plan> {
         let t = if let Some(table) = fourier::fixed(g, &c.b, n, out) {
             table?
         } else if let Some((slot, fourier)) = Fourier::detect(g, n, out) {
-            let port = c.b.placeholder([1, shape[1]], Float32)?;
+            let port = c.b.placeholder([shape[0], shape[1]], Float32)?;
             inputs.insert(port, (slot, Some(Transform::Fourier(fourier))));
             port
         } else {

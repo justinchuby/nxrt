@@ -352,6 +352,14 @@ impl AneExecutionProvider {
         // and import. Reject pruned or converted state before provisioning.
         let mut state_inputs = vec![None; links.len()];
         for feed in &feeds {
+            if feed
+                .subtract()
+                .is_some_and(|j| matches!(inputs[j], Port::State(_)))
+            {
+                return Err(error(
+                    "Fourier coordinate differences require two host inputs",
+                ));
+            }
             if let Port::State(slot) = inputs[feed.index]
                 && (feed.transform.is_some()
                     || feed.dtype != dtype
@@ -567,7 +575,7 @@ impl AneFeedback {
             if let Port::State(i) = self.prepared.inputs[feed.index] {
                 let value = &values[i];
                 feed.validate(!value.is_absent(), value.dtype, value.shape)?;
-                feed.write(value, &bank.fields[i])?;
+                feed.write(value, &bank.fields[i], None)?;
             }
         }
         Ok(AneFeedbackState {
@@ -629,7 +637,11 @@ impl AneFeedback {
                     let v = &inputs[i];
                     feed.validate(!v.is_absent(), v.dtype, v.shape)?;
                     let buf = staging.as_ref().expect("preallocated host feed");
-                    feed.write(v, buf)?;
+                    let rhs = feed.subtract().and_then(|j| match self.prepared.inputs[j] {
+                        Port::Host(k) => Some(&inputs[k]),
+                        Port::State(_) => None,
+                    });
+                    feed.write(v, buf, rhs)?;
                     buf
                 }
             });

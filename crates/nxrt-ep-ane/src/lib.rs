@@ -434,6 +434,19 @@ fn checked_indices(bytes: &[u8], rows: usize) -> Result<&[[u8; 8]]> {
     Ok(lanes)
 }
 
+// Map compact surfaces directly. Only padded layouts require a staging row bank.
+fn write_features(
+    buf: &ane::TensorData,
+    fill: impl FnOnce(&mut [f32]) -> Result<()>,
+) -> Result<()> {
+    if !buf.spec().is_contiguous() {
+        let mut tmp = vec![0.; buf.spec().element_count()];
+        fill(&mut tmp)?;
+        return buf.write(&tmp).map_err(error);
+    }
+    fill(&mut buf.as_f32_slice_mut().map_err(error)?)
+}
+
 impl FeedSpec {
     fn validate(&self, present: bool, dtype: DataType, shape: &[usize]) -> Result<()> {
         if !present || dtype != self.dtype || shape != self.shape {
@@ -445,7 +458,14 @@ impl FeedSpec {
         Ok(())
     }
 
-    fn write(&self, v: &TensorView, buf: &ane::TensorData) -> Result<()> {
+    fn subtract(&self) -> Option<usize> {
+        match &self.transform {
+            Some(specialize::Transform::Fourier(f)) => f.subtract,
+            _ => None,
+        }
+    }
+
+    fn write(&self, v: &TensorView, buf: &ane::TensorData, rhs: Option<&TensorView>) -> Result<()> {
         let i = self.index;
         let dense = host::dense_bytes(v)?;
         let bytes = dense.as_ref();
@@ -453,12 +473,7 @@ impl FeedSpec {
             if self.dtype != DataType::Float32 {
                 return Err(error("invalid mask binding"));
             }
-            if !buf.spec().is_contiguous() {
-                let mut tmp = vec![0.; buf.spec().element_count()];
-                mask.write(bytes, &mut tmp)?;
-                return buf.write(&tmp).map_err(error);
-            }
-            return mask.write(bytes, &mut buf.as_f32_slice_mut().map_err(error)?);
+            return write_features(buf, |dst| mask.write(bytes, dst));
         }
         if let Some(specialize::Transform::Indices(rows)) = self.transform {
             if self.dtype != DataType::Int64 {
@@ -493,19 +508,51 @@ impl FeedSpec {
             }
         }
         if let Some(specialize::Transform::Fourier(transform)) = &self.transform {
-            let invalid = || error(format!("input {i} requires one Fourier coordinate"));
-            let x = match self.dtype {
-                DataType::Int64 => {
-                    i64::from_ne_bytes(bytes.try_into().map_err(|_| invalid())?) as f32
+            let invalid = || error(format!("input {i} requires one Fourier coordinate per row"));
+            let rows = self.tensor.shape()[0];
+            let width = self.tensor.shape()[1];
+            let rhs = rhs
+                .map(|r| {
+                    self.validate(!r.is_absent(), r.dtype, r.shape)?;
+                    host::dense_bytes(r)
+                })
+                .transpose()?;
+            let stride = self.dtype.byte_size();
+            if transform.subtract.is_some() != rhs.is_some()
+                || stride == 0
+                || bytes.len() != rows * stride
+                || rhs.as_ref().is_some_and(|r| r.len() != bytes.len())
+            {
+                return Err(invalid());
+            }
+            let fill = |dst: &mut [f32]| -> Result<()> {
+                for (row, (lane, out)) in bytes
+                    .chunks_exact(stride)
+                    .zip(dst.chunks_exact_mut(width))
+                    .enumerate()
+                {
+                    let mut x = match self.dtype {
+                        DataType::Int64 => {
+                            i64::from_ne_bytes(lane.try_into().map_err(|_| invalid())?) as f32
+                        }
+                        DataType::Float32 => {
+                            f32::from_ne_bytes(lane.try_into().map_err(|_| invalid())?)
+                        }
+                        DataType::Bool => f32::from(lane[0] != 0),
+                        _ => return Err(invalid()),
+                    };
+                    if let Some(rhs) = &rhs {
+                        x -= f32::from_ne_bytes(
+                            rhs[row * stride..(row + 1) * stride]
+                                .try_into()
+                                .map_err(|_| invalid())?,
+                        );
+                    }
+                    transform.write(x, out);
                 }
-                DataType::Float32 => f32::from_ne_bytes(bytes.try_into().map_err(|_| invalid())?),
-                DataType::Bool if bytes.len() == 1 => f32::from(bytes[0] != 0),
-                _ => return Err(invalid()),
+                Ok(())
             };
-            let mut dst = buf
-                .as_f32_slice_mut()
-                .map_err(|e| error(format!("mapping Fourier input {i}: {e}")))?;
-            transform.write(x, &mut dst);
+            return write_features(buf, fill);
         } else {
             buf.write_bytes(bytes)
                 .map_err(|e| error(format!("writing input {i} to IOSurface: {e}")))?;
@@ -558,6 +605,10 @@ impl Kernel for Partition {
         for feed in &self.feeds {
             let v = &inputs[feed.binding.index];
             feed.binding.validate(v.present, v.dtype, v.shape)?;
+            if let Some(i) = feed.binding.subtract() {
+                let r = &inputs[i];
+                feed.binding.validate(r.present, r.dtype, r.shape)?;
+            }
         }
         Ok(Some(self.output_shapes.clone()))
     }
@@ -568,7 +619,8 @@ impl Kernel for Partition {
                 .get(feed.binding.index)
                 .copied()
                 .unwrap_or(false)
-                .then(std::cell::Cell::default);
+                .then(std::cell::Cell::default)
+                .filter(|_| feed.binding.subtract().is_none());
         }
     }
 
@@ -624,6 +676,7 @@ impl Partition {
             // Share the first lane's staged surface only within this wave.
             // The next invocation can reuse the host address for different data.
             if let Some((views, first)) = shared
+                && feed.binding.subtract().is_none()
                 && v.device.is_host_accessible()
                 && v.device == views[i].device
                 && v.data.0 == views[i].data.0
@@ -644,7 +697,8 @@ impl Partition {
             if feed.resident.as_ref().is_some_and(std::cell::Cell::get) {
                 continue;
             }
-            feed.binding.write(v, buf)?;
+            feed.binding
+                .write(v, buf, feed.binding.subtract().map(|j| &inputs[j]))?;
             if let Some(loaded) = &feed.resident {
                 loaded.set(true);
             }
