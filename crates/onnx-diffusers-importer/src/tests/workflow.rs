@@ -427,6 +427,8 @@ fn package_with_trace(
             .unwrap();
         for (output, value) in [("estimate_trace", estimate), ("latent_trace", "updated")] {
             let mut port = workflow.outputs["image"].clone();
+            port.role = nxrt_metadata::WorkflowOutputRole::Tensor;
+            port.value_range = None;
             port.contract = workflow.state["state"].contract.clone();
             workflow.outputs.insert(output.into(), port);
             steps.push(WorkflowStep::Emit {
@@ -887,6 +889,24 @@ fn video_walk_preserves_endpoints_and_matches_independent_frame_renders() -> Res
             Arc::new(Admission),
             media_options(noise, frames, 2),
         )?;
+        use nxrt_metadata::{PixelValueRange, WorkflowOutputRole};
+        let output = &model
+            .metadata()
+            .unwrap()
+            .pipeline
+            .as_ref()
+            .unwrap()
+            .workflow
+            .outputs["image"];
+        assert_eq!(
+            output.role,
+            if frames == 1 {
+                WorkflowOutputRole::Image
+            } else {
+                WorkflowOutputRole::Video
+            }
+        );
+        assert_eq!(output.value_range, Some(PixelValueRange::ZeroToOne));
         package(root.path(), model)
     };
     assert!(build(NoiseInput::FrameWalk, 1).is_err());
@@ -936,7 +956,25 @@ fn native_audio_replays_five_ipndm_steps() -> Result<()> {
         )
     };
     assert!(build(0).is_err());
-    let mut engine = package(root.path(), build(5)?)?;
+    let model = build(5)?;
+    let output = &model
+        .metadata()
+        .unwrap()
+        .pipeline
+        .as_ref()
+        .unwrap()
+        .workflow
+        .outputs["audio"];
+    assert_eq!(output.role, nxrt_metadata::WorkflowOutputRole::Audio);
+    let media = output.media.as_ref().unwrap();
+    assert_eq!(media.channels, Some(d.channels().try_into()?));
+    assert_eq!(media.sample_rate_hz, Some(d.sample_rate().try_into()?));
+    assert_eq!(media.container, nxrt_metadata::schema::MediaContainer::Wav);
+    assert_eq!(
+        media.encoding,
+        nxrt_metadata::schema::MediaEncoding::PcmS16Le
+    );
+    let mut engine = package(root.path(), model)?;
     let expected: [f32; 64] = [
         -0.2900089, -0.2532775, -0.2653009, -0.2541113, -0.2444577, -0.2315181, -0.2198541,
         -0.2088699, -0.197704, -0.1862045, -0.1737744, -0.1601023, -0.1449939, -0.1303826,
@@ -957,11 +995,15 @@ fn native_audio_replays_five_ipndm_steps() -> Result<()> {
             "noise",
             Tensor::from_slice_f32(&dance::signal(64), &[1, 2, 32])?,
         );
-        let actual = engine
-            .run_pipeline_outputs(request)?
-            .aggregate("audio")
-            .unwrap()
-            .to_vec_f32()?;
+        let outputs = engine.run_pipeline_outputs(request)?;
+        let wav =
+            engine.encode_audio_output(&outputs, "audio", nxrt_engine::AudioOutputFormat::Wav)?;
+        assert_eq!(wav.channels, 2);
+        assert_eq!(wav.sample_rate_hz, u32::try_from(d.sample_rate())?);
+        assert_eq!(&wav.bytes[..4], b"RIFF");
+        assert_eq!(&wav.bytes[8..12], b"WAVE");
+        assert_eq!(wav.bytes.len(), 44 + 2 * expected.len());
+        let actual = outputs.aggregate("audio").unwrap().to_vec_f32()?;
         assert_eq!(actual.len(), expected.len());
         for (i, (x, y)) in actual.iter().zip(expected).enumerate() {
             assert!((x - y).abs() < 2e-5, "audio sample {i}: {x} vs {y}");

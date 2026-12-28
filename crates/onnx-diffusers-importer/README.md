@@ -92,7 +92,7 @@ All components use the unsuffixed checkpoint. The caller supplies pretokenized p
 - With `NoiseInput::Supplied`, provide `noise` as FP32 NCHW for the original batch at latent resolution.
   The workflow initializes it once, reads actual timesteps from the schedule
   and carries only the original batch between iterations.
-- Read `image` as FP32 NCHW RGB in [0, 1]. Set `max_output_pixels` for the
+- Read `image` as FP32 NCHW RGB in [0, 1]. The output declares the image role and pixel range. Set `max_output_pixels` for the
   whole decoded batch. Image geometry and the step count are import options.
 
 The offline Native Engine regression serializes the assembled components,
@@ -174,7 +174,8 @@ normal `start_noise` and `end_noise` tensors of shape [1,C,H,W] and one
 prompt row per frame, repeated for a fixed prompt. CFG still groups all
 negative rows first. An ONNX stage mixes the endpoints with cosine and
 sine gains over a quarter turn, preserving unit variance for independent
-inputs. Read `image` as [frames,3,height,width] at an application-selected
+inputs. The `image` output declares the video role and [0, 1] range.
+Read it as [frames,3,height,width] at an application-selected
 frame rate. This is an image model animation technique. It adds no temporal
 attention, optical flow or container encoding.
 
@@ -194,7 +195,10 @@ analytic `IPNDMScheduler`. Use the resulting inventory's `sample_rate()`,
 `import_pipeline(steps, weight_limits, graph_limits, admission)` to assemble
 the Native workflow. It takes standard normal FP32 `noise` and returns
 clipped FP32 `audio` in [-1, 1], both [1,channels,samples]. Each invocation
-starts fresh. The model generates an unconditional clip at the checkpoint
+starts fresh. The audio contract carries the checkpoint rate and channel
+count. Use `engine.encode_audio_output(&outputs, "audio", AudioOutputFormat::Wav)`
+to obtain a buffered PCM16 WAV from the emitted waveform.
+The model generates an unconditional clip at the checkpoint
 length. There is no text encoder. Use original FP32 SafeTensors weights.
 PyTorch pickle files, custom betas and variable-length cropping are unsupported.
 

@@ -58,7 +58,7 @@ pub fn import_ddim(
     let wf = scheduled(WorkflowBuilder::new(), schedule.rows)?
         .application_input("noise", "noise", port.clone())
         .state("state", state_cell(port.clone(), "noise"))
-        .output("image", WorkflowOutputRole::Tensor, port);
+        .output_raw("image", rgb_output(port, false));
     let (wf, model) = register_stages(wf, primary, stages)?;
     let body = vec![
         invoke(
