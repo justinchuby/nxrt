@@ -67,20 +67,9 @@ impl FlowShift {
         if !(base as f32).is_finite() || !(slope as f32).is_finite() {
             return Err(invalid("nonfinite dynamic shift parameters"));
         }
-        // Each 2x2 patch contributes one token, independent of batch and channels.
-        let shape = op.shape(latent.ok_or_else(|| invalid("missing latent shape"))?)?;
-        let mut patches = |axis| -> Result<Value> {
-            let side = column(op, &shape, axis)?;
-            let half = op.onnx("Div", &[(&side).into(), Input::I64(2)], &[])?;
-            let doubled = op.add(&half, &half)?;
-            let aligned = op.onnx("Equal", &[(&doubled).into(), (&side).into()], &[])?;
-            let positive = op.onnx("Greater", &[(&half).into(), Input::I64(0)], &[])?;
-            let valid = op.onnx("And", &[(&positive).into(), (&aligned).into()], &[])?;
-            let guard = valid_index(op, &valid)?;
-            op.add(&half, &guard)
-        };
-        let h = patches(2)?;
-        let w = patches(3)?;
+        let grid = patch_grid(op, latent.ok_or_else(|| invalid("missing latent shape"))?)?;
+        let h = column(op, &grid, 0)?;
+        let w = column(op, &grid, 1)?;
         let tokens = op.mul(&h, &w)?;
         let n = op.cast(&tokens, F)?;
         let delta = op.onnx("Sub", &[(&n).into(), Input::F32(base_tokens as f32)], &[])?;
@@ -98,13 +87,6 @@ impl FlowShift {
         let guard = op.cast(&guard, F)?;
         op.add(&scale, &guard)
     }
-}
-
-// A false predicate indexes past a singleton rather than silently clipping.
-fn valid_index(op: &mut OpBuilder<'_>, valid: &Value) -> Result<Value> {
-    let idx = op.cast(valid, DataType::Int64)?;
-    let bad = op.onnx("Sub", &[Input::I64(1), (&idx).into()], &[])?;
-    op.onnx("Gather", &[Input::Ints(&[0]), (&bad).into()], &[])
 }
 
 fn table(op: &mut OpBuilder<'_>, values: impl Iterator<Item = f32>) -> Result<Value> {
