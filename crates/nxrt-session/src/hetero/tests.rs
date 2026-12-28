@@ -8306,7 +8306,15 @@ fn automatic_file_cpu_preserves_nested_portable_state() {
             .run(&[("x", &x), ("condition", &condition)])
             .unwrap()
     };
-    assert_eq!(snapshot(&mut adopted), snapshot(&mut ordinary));
+    let initial = snapshot(&mut ordinary);
+    for session in [&mut adopted, &mut ordinary] {
+        let Err(error) = session.execution_lanes_with_verify() else {
+            panic!("nested random state must prevent speculative verification");
+        };
+        assert!(error.to_string().contains("implicit node state"), "{error}");
+        assert!(!session.verify_sibling_ready());
+        assert_eq!(snapshot(session), initial);
+    }
     assert_byte_identical(&run(&mut adopted, true, 2), &run(&mut ordinary, true, 2));
     let saved = snapshot(&mut ordinary);
     assert_eq!(snapshot(&mut adopted), saved);
@@ -23926,9 +23934,14 @@ fn region_node_state_restores_colliding_local_ids_in_source_order() {
             .to_string()
             .contains("implicit node state")
     );
-    let error = split.enable_verify_sibling().unwrap_err();
-    assert!(error.to_string().contains("implicit node state"), "{error}");
-    assert!(!split.verify_sibling_ready());
+    for session in [&mut split, &mut direct] {
+        // No Scan means no specialization and no new state owner.
+        assert!(!session.enable_decode_inline().unwrap());
+        let error = session.enable_verify_sibling().unwrap_err();
+        assert!(error.to_string().contains("implicit node state"), "{error}");
+        assert!(!session.verify_sibling_ready());
+        assert_eq!(capture(session, false), initial);
+    }
     let crate::DeviceGraphCaptureResult::NotCapturable(report) = split
         .try_capture_with_device_bindings(&[("x", &input)], &mut [])
         .unwrap()

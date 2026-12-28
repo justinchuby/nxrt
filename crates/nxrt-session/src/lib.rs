@@ -3308,22 +3308,14 @@ impl InferenceSession {
         self.exec.workspace_node_locations()
     }
 
-    /// Lazily build the decode-specialized inlined-body sibling executor
-    /// (Inc-1b PR-2). Idempotent: a second
-    /// call is a no-op. Returns `true` when a decode-inline plan is now
-    /// available (the model is on the hybrid single-trip recurrent `Scan`
-    /// path), or `false` when the model has no such `Scan` and the caller must
-    /// keep today's Scan child-session path. The main/prefill executor is left
-    /// byte-identical either way.
-    ///
-    /// The caller probes this automatically at the first decode step; the
-    /// session itself reads no env and takes no user knob — the graph property
-    /// (an inlineable single-trip recurrent `Scan`) is the only gate.
+    /// Prepare a sibling that inlines single-trip recurrent Scan bodies.
+    /// Returns false when no eligible Scan exists. The original and rebuilt
+    /// plans must both prove all mutable state travels through explicit ports.
+    /// A hidden generator or unknown inventory leaves the original plan intact.
     pub fn enable_decode_inline(&mut self) -> Result<bool> {
-        let selected = self.exec.require_persistent("decode-inline sibling")?;
         if self.decode_inline_exec.is_none() {
             self.decode_inline_exec = session_build::build_decode_inline_sibling(
-                selected,
+                &self.exec,
                 self.runtime_policy,
                 self.sibling_storage.as_ref(),
             )?;
@@ -3454,11 +3446,11 @@ impl InferenceSession {
     }
 
     /// Prepare private execution resources for speculative verification.
-    /// Direct executors use the Verify graph slot. Routed plans share the
-    /// selected region schedule and stateless Device calls. They rebuild
-    /// Native regions with the original providers and require an empty
-    /// implicit state inventory. Use distinct input and output bindings
-    /// for updates, since in-place approvals belong to the original writer.
+    /// Both the primary and rebuilt plans must prove that all mutable
+    /// state is explicit. Direct executors use the Verify graph slot.
+    /// Routed plans share the selected region schedule and stateless Device
+    /// calls. Use distinct input and output bindings for updates, since
+    /// in-place approvals belong to the original writer.
     /// Repeated calls reuse the same prepared context.
     pub fn enable_verify_sibling(&mut self) -> Result<bool> {
         if self.verify_exec.is_none() {

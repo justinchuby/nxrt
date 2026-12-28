@@ -285,22 +285,31 @@ impl SessionPlan {
         Ok(())
     }
 
-    pub(crate) fn warmup(&mut self, verify: Option<&mut Self>) -> Result<()> {
+    // Rebuilding or warming compiler products must not overtake a
+    // previous step's validation, even for a single direct region.
+    pub(crate) fn prepare_context(&mut self) -> Result<()> {
         self.ensure_original_host_arena()?;
-        let mut sibling = None;
         if let Some(routes) = &mut self.routes {
             routes.finish_graph_boundary(&mut self.native)?;
-            if let Some(verify) = verify {
-                verify.ensure_original_host_arena()?;
-                let (other, regions) = verify.routed_mut().ok_or_else(|| {
-                    SessionError::Internal(
-                        "a routed session requires a routed verification context".into(),
-                    )
-                })?;
-                other.finish_graph_boundary(regions)?;
-                sibling = Some(other);
-            }
+        } else {
+            self.native[0].finish_pending_device_validation()?;
         }
+        Ok(())
+    }
+
+    pub(crate) fn warmup(&mut self, verify: Option<&mut Self>) -> Result<()> {
+        self.prepare_context()?;
+        let sibling = if let Some(verify) = verify {
+            verify.prepare_context()?;
+            if self.routes.is_some() != verify.routes.is_some() {
+                return Err(SessionError::Internal(
+                    "the session and verification context must use the same region schedule".into(),
+                ));
+            }
+            verify.routes.as_deref_mut()
+        } else {
+            None
+        };
         for region in self.native_regions_mut() {
             region.warmup()?;
         }

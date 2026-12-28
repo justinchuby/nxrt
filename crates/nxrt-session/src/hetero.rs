@@ -7914,7 +7914,11 @@ impl RegionRouting {
 
     /// Reuse validated Device calls and routing. Each Native executor owns a
     /// fresh generation, its private compiler products and its own workspace.
-    pub(crate) fn verify_context(&self, native_count: usize) -> Result<SessionPlan> {
+    pub(crate) fn verify_context(
+        &self,
+        native_count: usize,
+        header: crate::sibling_storage::SiblingHeaderCredit,
+    ) -> Result<crate::sibling_storage::OwnedSibling> {
         let program = &self.program;
         let mut native = smallvec::SmallVec::<Executor, 1>::with_capacity(native_count);
         let mut host_preparation = None;
@@ -7950,15 +7954,17 @@ impl RegionRouting {
             self.memory_owner.clone(),
             self.host_output_allocator.clone(),
         )?;
-        let mut plan = SessionPlan::routed(native, routes);
-        // Revalidate the new compiler products before using a schedule
-        // that can overlap independent Host regions with pending Device work.
-        plan.require_stateless_regions()?;
+        let mut sibling = crate::sibling_storage::OwnedSibling::try_new(
+            SessionPlan::routed(native, routes),
+            header,
+        )?;
         if self.leases.warmed() {
-            let (routes, _) = plan.routed_mut().expect("just constructed a routed plan");
+            let (routes, _) = sibling
+                .routed_mut()
+                .expect("just constructed a routed plan");
             routes.warmup_boundaries(None)?;
         }
-        Ok(plan)
+        Ok(sibling)
     }
 
     pub(crate) fn private_output_allocator(

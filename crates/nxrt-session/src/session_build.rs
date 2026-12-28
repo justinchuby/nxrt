@@ -1302,30 +1302,18 @@ fn selected_options(
     }
 }
 
-/// Build the decode-specialized *inlined-body* sibling of this executor
-/// (Inc-1b PR-2). Runs
-/// [`inline_single_trip_scan_bodies`](nxrt_ir::inline_single_trip_scan_bodies)
-/// over this executor's graph, re-resolves interior shapes with Permissive
-/// inference (exactly as `ChildExecutor::compile` does), and builds a second
-/// [`Executor`] that **shares this executor's `Arc<WeightStore>` and
-/// `Arc<dyn ExecutionProvider>`** — the multi-plan/shared-weights pattern.
-///
-/// Returns `Ok(None)` when the graph has no single-trip-eligible recurrent
-/// `Scan` (a dense / non-hybrid decoder), so the caller keeps today's Scan
-/// child-session path unchanged. The prefill/main executor is left
-/// **byte-identical** — this is a separate, additive plan.
-///
-/// The returned sibling runs **eager** (capture is out of scope for PR-2);
-/// letting the inlined body fold into the captured graph is PR-3.
+/// Specialize a private graph only when a recurrent Scan was actually
+/// lowered. A routed plan with no Scan needs no direct executor to decline.
 pub(crate) fn build_decode_inline_sibling(
-    selected: &Executor,
+    plan: &SessionPlan,
     runtime_policy: crate::SessionRuntimePolicy,
     storage: Option<&crate::SiblingStoragePolicy>,
 ) -> Result<Option<crate::sibling_storage::OwnedSibling>> {
-    let scans_before = default_domain_scan_count(selected.graph());
+    let scans_before = default_domain_scan_count(plan.graph());
     if scans_before == 0 {
         return Ok(None);
     }
+    let selected = plan.require_persistent("decode-inline sibling")?;
     let graph = nxrt_ir::inline_single_trip_scan_bodies(selected.graph());
     // The transform is a structural no-op unless it actually lowered an
     // eligible Scan; if nothing changed there is no decode-inline plan to
@@ -1334,6 +1322,8 @@ pub(crate) fn build_decode_inline_sibling(
         return Ok(None);
     }
 
+    plan.ensure_original_host_arena()?;
+    plan.require_stateless_regions()?;
     build_funded_sibling(selected, graph, runtime_policy, storage).map(Some)
 }
 
@@ -1345,7 +1335,10 @@ pub(crate) fn build_verify_sibling(
     runtime_policy: crate::SessionRuntimePolicy,
     storage: Option<&crate::SiblingStoragePolicy>,
 ) -> Result<crate::sibling_storage::OwnedSibling> {
-    plan.ensure_original_host_arena()?;
+    // Verification can reject the whole step. Never fork an implicit
+    // cursor, even when the original plan consists of one Native region.
+    plan.prepare_context()?;
+    plan.require_stateless_regions()?;
     if let Some(selected) = plan.single() {
         let mut sibling =
             build_funded_sibling(selected, selected.graph().clone(), runtime_policy, storage)?;
@@ -1354,18 +1347,10 @@ pub(crate) fn build_verify_sibling(
         exec.set_pin_workspace_lane(true);
         return Ok(sibling);
     }
-
-    // A verify request may be rejected. Only explicitly bound state
-    // can cross this boundary, never a hidden per-node cursor.
-    plan.require_stateless_regions()?;
     let policy = crate::SiblingStoragePolicy::resolve(storage, plan.memory_owner(), None)?;
     let (routes, native) = plan.routed_mut().expect("routed plan");
-    routes.finish_graph_boundary(native)?;
     let header = policy.reserve(Some(native))?;
-    Ok(crate::sibling_storage::OwnedSibling::new(
-        routes.verify_context(native.len())?,
-        header,
-    ))
+    routes.verify_context(native.len(), header)
 }
 
 fn build_funded_sibling(
@@ -1394,5 +1379,5 @@ fn build_funded_sibling(
         selected.execution_resources().cloned(),
         &selected.load_limits(),
     )?;
-    Ok(crate::sibling_storage::OwnedSibling::new(sibling, header))
+    crate::sibling_storage::OwnedSibling::try_new(sibling, header)
 }
