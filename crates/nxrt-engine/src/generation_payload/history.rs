@@ -2,6 +2,27 @@
 //! The only publication is the owner's ordinary history replacement.
 use super::*;
 use std::borrow::Cow;
+use std::cell::{OnceCell, RefCell};
+use std::rc::{Rc, Weak};
+
+/// A workflow may observe the original prompt on a later iteration. While
+/// parked, its immutable prefix follows the cursor's verified publication.
+#[derive(Default)]
+pub(crate) struct PromptReader(Weak<RefCell<TokenIds>>);
+
+impl PromptReader {
+    pub(crate) fn release(&self) {
+        if let Some(pin) = self.0.upgrade() {
+            drop(pin.take());
+        }
+    }
+
+    pub(crate) fn resume(&self, prefix: &TokenIds) {
+        if let Some(pin) = self.0.upgrade() {
+            pin.replace(prefix.clone());
+        }
+    }
+}
 
 #[cfg(test)]
 std::thread_local! {
@@ -33,6 +54,7 @@ pub(crate) struct HistoryPrompt<'a> {
     base: TokenIds,
     supplied: Cow<'a, [TokenId]>,
     view: PromptView,
+    reader: OnceCell<Rc<RefCell<TokenIds>>>,
     limit: Option<usize>,
 }
 
@@ -135,12 +157,30 @@ impl<'a> HistoryPrompt<'a> {
             base: owner.clone(),
             supplied,
             view,
+            reader: OnceCell::new(),
             limit,
         })
     }
 
     pub(crate) fn tokens(&self) -> &[TokenId] {
         &self.view
+    }
+
+    /// Only the reader can rebind the view. A consumer gets read access
+    /// to the exact prompt, without access to the mutable pin or its tail.
+    pub(crate) fn defer<T, F: FnOnce(&[TokenId]) -> T>(
+        &self,
+        read: F,
+    ) -> impl FnOnce() -> T + use<T, F> {
+        let pin = Rc::clone(
+            self.reader
+                .get_or_init(|| Rc::new(RefCell::new((*self.view).clone()))),
+        );
+        move || read(&pin.borrow())
+    }
+
+    pub(crate) fn reader(&self) -> PromptReader {
+        PromptReader(self.reader.get().map(Rc::downgrade).unwrap_or_default())
     }
 
     /// Complete the candidate after sampling. The prompt may still share its
@@ -166,8 +206,10 @@ impl<'a> HistoryPrompt<'a> {
             base,
             supplied,
             view,
+            reader,
             limit,
         } = self;
+        drop(reader);
         anyhow::ensure!(
             base.shares_backing(owner)
                 && base.0.start == owner.0.start

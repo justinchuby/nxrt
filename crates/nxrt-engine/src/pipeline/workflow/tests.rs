@@ -723,6 +723,45 @@ mod workflow_sampling_binding_tests {
     }
 
     #[test]
+    fn deferred_prompt_carry_reads_the_verified_prefix_once_after_a_yield() -> anyhow::Result<()> {
+        use crate::generation_payload::history::HistoryPrompt;
+        let scope = crate::ProcessorAllocationScope::standalone(4096);
+        let mut base = HistoryPrompt::copy(&scope, &[&[2, 3, 4, 5]], Some(32))?;
+        let staged = HistoryPrompt::stage(&mut base, &scope, &[6, 7], Some(32))?;
+        let contract = TensorContract {
+            dtype: "int64".to_string(),
+            shape: vec![TensorDimension::Any; 2],
+            optional: false,
+            batch_layout: BatchLayout::default(),
+            padding: Vec::new(),
+        };
+        WORKFLOW_PROMPT_IDS.set(0);
+        let input = workflow_request_value(
+            &RuntimeInputRole::PromptTokens,
+            RequestView {
+                prompt: PromptView::TokenIds(DecoderPrompt::History(&staged)),
+                options: &GenerateOptions::default(),
+            },
+            &contract,
+        )?
+        .unwrap();
+        let carry = clone_value(&input)?;
+        assert_eq!(carry.shape(), &[1, 6]);
+        let reader = staged.reader();
+        reader.release();
+        let mut published = staged.finish(&mut base, &scope, &[8])?;
+        assert_eq!(base.as_ptr(), published.as_ptr());
+        published.truncate(6);
+        reader.resume(&published);
+        assert_eq!(WORKFLOW_PROMPT_IDS.get(), 0);
+        assert_eq!(carry.to_vec_i64()?, [2, 3, 4, 5, 6, 7]);
+        reader.release();
+        assert_eq!(input.to_vec_i64()?, [2, 3, 4, 5, 6, 7]);
+        assert_eq!(WORKFLOW_PROMPT_IDS.get(), 6);
+        Ok(())
+    }
+
+    #[test]
     fn multi_row_prompt_tokens_bind_as_rank_two() {
         let mut request = request(|_| {});
         request.prompt = GeneratePrompt::TokenRows(vec![vec![1, 2, 3], vec![4, 5, 6]]);

@@ -1589,7 +1589,7 @@ pub(crate) fn generate_with_decode_core<B: DecodeLoopBackend + ?Sized>(
         runtime,
         backend,
         state,
-        prompt_tokens,
+        super::DecoderPrompt::Slice(prompt_tokens),
         request,
         None,
         callback,
@@ -1607,7 +1607,7 @@ pub(crate) fn generate_with_decode_core_and_staged_observer<B: DecodeLoopBackend
     runtime: &WorkflowRuntime,
     backend: &mut B,
     state: &mut DecodeLoopState,
-    prompt_tokens: &[crate::TokenId],
+    prompt_tokens: super::DecoderPrompt<'_>,
     request: GenerationRequest<'_>,
     mut staged_output_observer: Option<&mut ToolCallStagedOutputObserver>,
     callback: Option<&mut GenerateTokenCallback<'_>>,
@@ -1655,7 +1655,7 @@ pub(crate) fn generate_with_decode_core_and_staged_observer<B: DecodeLoopBackend
     let pipeline_request = match pipeline_request {
         Some(request) => request.into(),
         None => super::WorkflowRequest::Decoder {
-            tokens: prompt_tokens,
+            prompt: prompt_tokens,
             options: request.options,
         },
     };

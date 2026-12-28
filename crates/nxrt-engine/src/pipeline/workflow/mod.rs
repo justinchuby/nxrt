@@ -680,11 +680,11 @@ impl<'a> WorkflowExecutionPlan<'a> {
         let mut continued_prompt = None;
         let owned;
         let request = match request {
-            WorkflowRequest::Decoder { tokens, options } => {
+            WorkflowRequest::Decoder { prompt, options } => {
                 #[cfg(test)]
-                WORKFLOW_BORROWED_IDS.set(WORKFLOW_BORROWED_IDS.get() + tokens.len());
+                WORKFLOW_BORROWED_IDS.set(WORKFLOW_BORROWED_IDS.get() + prompt.tokens().len());
                 RequestView {
-                    prompt: PromptView::TokenIds(tokens),
+                    prompt: PromptView::TokenIds(prompt),
                     options,
                 }
             }

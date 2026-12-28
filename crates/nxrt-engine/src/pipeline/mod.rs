@@ -579,6 +579,22 @@ pub struct WorkflowSessionCheckpoint {
 use committed_state::CommittedWorkflowSessionState;
 pub(crate) use session_snapshot::WorkflowSessionSnapshot;
 
+/// A session lease can outlive binding. Plain caller slices cannot.
+#[derive(Clone, Copy)]
+pub(crate) enum DecoderPrompt<'a> {
+    Slice(&'a [TokenId]),
+    History(&'a crate::generation_payload::history::HistoryPrompt<'a>),
+}
+
+impl<'a> DecoderPrompt<'a> {
+    pub(crate) fn tokens(self) -> &'a [TokenId] {
+        match self {
+            Self::Slice(tokens) => tokens,
+            Self::History(staged) => staged.tokens(),
+        }
+    }
+}
+
 /// A decoder already holds the full prompt. Borrow it until the workflow
 /// has bound its declared inputs. Only a pipeline call can supply a workflow
 /// session, application inputs, or component overrides.
@@ -586,7 +602,7 @@ pub(crate) use session_snapshot::WorkflowSessionSnapshot;
 pub(crate) enum WorkflowRequest<'a> {
     Pipeline(PipelineGenerateRequest),
     Decoder {
-        tokens: &'a [TokenId],
+        prompt: DecoderPrompt<'a>,
         options: &'a crate::GenerateOptions,
     },
 }

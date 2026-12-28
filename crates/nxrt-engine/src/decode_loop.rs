@@ -2390,7 +2390,7 @@ mod tests {
                     &canonical_runtime(),
                     &mut backend,
                     &mut state,
-                    &[],
+                    crate::pipeline::DecoderPrompt::Slice(&[]),
                     crate::pipeline::generation::GenerationRequest {
                         control: None,
                         options: &options,
@@ -2464,7 +2464,7 @@ mod tests {
             &canonical_runtime(),
             &mut backend,
             &mut state,
-            &[],
+            crate::pipeline::DecoderPrompt::Slice(&[]),
             crate::pipeline::generation::GenerationRequest {
                 control: None,
                 options: &options,
@@ -2524,7 +2524,7 @@ mod tests {
             &canonical_runtime(),
             &mut backend,
             &mut state,
-            &[],
+            crate::pipeline::DecoderPrompt::Slice(&[]),
             crate::pipeline::generation::GenerationRequest {
                 control: None,
                 options: &options,

@@ -2080,7 +2080,7 @@ impl Engine {
             &self.workflow,
             &mut backend,
             &mut state,
-            &prompt,
+            crate::pipeline::DecoderPrompt::Slice(&prompt),
             crate::pipeline::generation::GenerationRequest {
                 control,
                 options: &options,
