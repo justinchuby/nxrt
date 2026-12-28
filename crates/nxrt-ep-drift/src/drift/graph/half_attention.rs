@@ -68,7 +68,13 @@ fn can_tile(geometry: [i32; 16]) -> bool {
         && d % 8 == 0
 }
 
-// 4 KiB probabilities, 32 FP32 output rows and 32 FP32 rescale factors.
+// Keep small tiles independent. Reuse the score slab when separate
+// allocations for 32x32 probabilities, output rows and 32 scale factors
+// would exceed 16 KiB. The final pv barrier precedes acc.store.
+fn reuse_scores(width: i32) -> bool {
+    width >= 96
+}
+
 // Require four full tiles before paying for up to three spare SIMD
 // groups. Eight query tiles also supply enough work to share V across
 // four SIMD groups for short key sequences. can_tile requires a full
@@ -79,7 +85,7 @@ fn cooperative_pv(geometry: [i32; 16], bytes: u32) -> bool {
         && width % 8 == 0
         && (queries % 32 == 0 || queries >= 128)
         && (keys >= 512 || queries >= 256)
-        && bytes >= (32 * 32 + 32 * width as u32 + 32) * 4
+        && bytes >= (32 * width as u32 + 32) * 4 + if reuse_scores(width) { 0 } else { 4096 }
 }
 
 // A SIMD group owns eight queries for one head. Reuse each K/V block
@@ -92,6 +98,8 @@ fn tiled_source(geometry: [i32; 16], scale: f32, elem: &str, cooperative: bool) 
     let ratio = heads / kv_heads;
     let blocks = width / 8;
     let tile = if cooperative { 32 } else { 8 };
+    let reuse = cooperative && reuse_scores(width);
+    let columns = if reuse { width } else { 32 };
     let tiles = 1 + (queries - 1) / tile;
     let q_base = if seq {
         format!("(b * {queries} + pos) * {heads} + h")
@@ -108,6 +116,11 @@ fn tiled_source(geometry: [i32; 16], scale: f32, elem: &str, cooperative: bool) 
         // times value product spans the workgroup. Read V in its original
         // precision with FP32 probabilities and accumulators. In sequence-first
         // layout the bank starts at the batch boundary, not the selected head.
+        let rows = if reuse {
+            "threadgroup float* rows = slab;".to_owned()
+        } else {
+            format!("alignas(16) threadgroup float rows[32*{width}];")
+        };
         let column = if seq {
             format!("(h / {ratio}) * {width}")
         } else {
@@ -142,7 +155,7 @@ fn tiled_source(geometry: [i32; 16], scale: f32, elem: &str, cooperative: bool) 
             format!(
                 r#"
   // Normalize the FP32 output rows before narrowing.
-  alignas(16) threadgroup float rows[32*{width}];
+  {rows}
   auto result = tensor<threadgroup float, dextents<int32_t,2>, tensor_inline>(rows, dextents<int32_t,2>({width},32));
   acc.store(result);
   ucl::SyncThreads<WorkGroup, Local>();
@@ -245,7 +258,7 @@ MAIN_FUNCTION($0) {{
   device const {elem}* k = reinterpret_cast<device const {elem}*>(args.key.GetHandle()) + ki;
   device {elem}* v = reinterpret_cast<device {elem}*>(args.value.GetHandle()) + ki;
   device {elem}* out = reinterpret_cast<device {elem}*>(args.output.GetHandle()) + qi;
-  alignas(16) threadgroup float slab[{tile}*32];
+  alignas(16) threadgroup float slab[{tile}*{columns}];
   threadgroup float* scores = slab + sg * 8 * 32;
   simdgroup_{elem}8x8 query_tile[{blocks}];
   #pragma unroll
@@ -824,12 +837,18 @@ mod tests {
             );
         }
         for width in (40..=128).step_by(8) {
-            let bytes = 4096 + 128 + 128 * width as u32;
+            let shared = width >= 96;
+            let bytes = 128 + 128 * width as u32 + if shared { 0 } else { 4096 };
             let mut shape = geom;
             shape[6] = width;
             shape[7] = width;
             assert!(can_tile(shape) && cooperative_pv(shape, bytes));
             assert!(!cooperative_pv(shape, bytes - 1));
+            let (source, _) = tiled_source(shape, 0.125, "half", true);
+            let columns = if shared { width } else { 32 };
+            assert!(source.contains(&format!("threadgroup float slab[32*{columns}]")));
+            assert_eq!(source.contains("threadgroup float* rows = slab;"), shared);
+            assert_eq!(source.contains("threadgroup float rows["), !shared);
         }
         for wide in [false, true] {
             let (source, _) = tiled_source(geom, 0.125, "half", wide);
@@ -934,6 +953,9 @@ mod tests {
                 ([1, 1, 1, 256, 32, 128, 128], false),
                 ([1, 1, 1, 257, 33, 40, 40], false),
                 ([2, 4, 2, 259, 77, 64, 64], false),
+                // Minimum shared slab, several reuses and a partial
+                // final workgroup with three overlapping SIMD groups.
+                ([2, 2, 1, 257, 129, 96, 96], false),
                 ([2, 2, 1, 144, 527, 40, 40], false),
                 ([1, 1, 1, 152, 543, 64, 64], false),
                 // The last block overlaps 31 and 19 keys respectively.

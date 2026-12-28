@@ -141,8 +141,10 @@ widths divisible by eight up to 128. Partial tiles overlap their
 predecessors and suppress duplicate keys and output writes.
 
 For widths of at least 40, four SIMD groups can share the value matrix
-across 32 queries when the device has enough workgroup memory. This
-requires at least 512 keys or 256 queries. Below 128 queries, the query
+across 32 queries when the device has enough workgroup memory. For head
+widths of 96–128 the FP32 output tile reuses the 32×32 probability buffer
+after the last value product, saving 4 KiB per workgroup. The cooperative
+path requires at least 512 keys or 256 queries. Below 128 queries, the query
 count must also be a multiple of 32 for the cooperative path. Masking,
 windows, soft caps and cache updates retain their existing kernels.
 
