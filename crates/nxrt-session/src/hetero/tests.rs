@@ -27503,7 +27503,12 @@ fn routed_verify_lost_fence_blocks_sibling_recording_changes() {
     let stopped = stats();
     let charged = ledger.used(Tier::Device);
     assert!(charged > 0);
+    let x = Tensor::from_f32(&[1], &[1.]).unwrap();
     for error in [
+        primary
+            .prepare_with_device_bindings(&[("x", &x), ("a", &a), ("idx", &idx)], &mut [])
+            .unwrap_err(),
+        step(&mut primary, 1.).unwrap_err(),
         primary.request_fixed_sequence_recapture(0).unwrap_err(),
         primary.retire_fixed_sequence_capture(0).unwrap_err(),
         primary.reset_device_graph().unwrap_err(),
@@ -39543,11 +39548,9 @@ fn fixed_sequence_refills_late_ingress_and_forwards_private_outputs() {
         )
     }
     .unwrap();
-    let readbacks: Vec<_> = session
-        .exec
-        .routing()
-        .unwrap()
-        .program
+    let program = &session.exec.routing().unwrap().program;
+    assert_eq!(program.device_runtimes.as_slice(), &[0]);
+    let readbacks: Vec<_> = program
         .steps
         .iter()
         .map(|step| match &step.runner {
@@ -40183,10 +40186,18 @@ fn check_terminal_host_writers(profile: &str) {
     let error = step(-2., &state, &mut other).unwrap_err().to_string();
     assert!(error.contains("fixture replay fence failed"), "{error}");
     assert_eq!(other.to_vec_f32(), [16.]);
+    let before = stats();
+    let error = lane
+        .prepare_with_device_bindings(&inputs, &mut [])
+        .unwrap_err();
+    assert!(error.to_string().contains("Quarantined"), "{error}");
     let error = lane.reset_device_graph().unwrap_err();
     assert!(error.to_string().contains("Quarantined"), "{error}");
     drop(lane);
-    let before = stats();
+    let error = session
+        .prepare_with_device_bindings(&inputs, &mut [])
+        .unwrap_err();
+    assert!(error.to_string().contains("Quarantined"), "{error}");
     let error = session.warmup(&[]).unwrap_err();
     assert!(error.to_string().contains("Quarantined"), "{error}");
     let error = session.enable_verify_sibling().unwrap_err();
@@ -40202,6 +40213,122 @@ fn check_terminal_host_writers(profile: &str) {
     assert!(error.to_string().contains("Quarantined"), "{error}");
     assert_eq!(stats(), before);
     assert!(ledger.used(Tier::Device) >= 8);
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn mixed_lane_rejects_quarantine_before_an_earlier_host_write() {
+    use nxrt_memory_api::Tier;
+    let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+        "host-before-fence-failure",
+        "plugin_ordered_regions.c",
+    );
+    let (provider, ledger, stats) = deferred_region_provider(path, "ordered");
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    graph.set_opset_import("fixture", 1);
+    let [x, a, early, y] = ["x", "a", "early", "y"]
+        .map(|name| graph.create_named_value(name, DataType::Float32, static_shape([1])));
+    graph.add_input(x);
+    let head = graph.insert_node(Node::new(NodeId(0), "Neg", vec![Some(x)], vec![a]));
+    let output = graph.insert_node(Node::new(NodeId(0), "Abs", vec![Some(a)], vec![early]));
+    let mut node = Node::new(NodeId(0), "Deferred", vec![Some(a)], vec![y]);
+    node.set_domain("fixture");
+    let device = graph.insert_node(node);
+    graph.set_outputs(vec![early, y]);
+    let limits = OnnxLoadLimits::default();
+    let weights = weights();
+    let host = linked_compile_only_cpu(&weights, limits);
+    let offer = SourceRegionClaim {
+        node_ids: vec![head, output],
+        input_values: vec![x],
+        output_values: vec![a, early],
+        lowered_work: None,
+    };
+    // SAFETY: the fixture retains independent immutable ComputeInfos across
+    // compilations on the same registration, device and budget.
+    let mut separate = unsafe {
+        crate::InferenceSession::try_from_device_regions(
+            &deferred_device_graph().0,
+            &weights,
+            provider.host_context().clone(),
+            provider.clone(),
+            0,
+            &limits,
+        )
+    }
+    .unwrap()
+    .unwrap();
+    // SAFETY: the fixture owns one compute info for this Deferred node.
+    let mut session = unsafe {
+        crate::InferenceSession::from_selected_device_regions(
+            &graph,
+            &weights,
+            host,
+            vec![offer],
+            provider,
+            Some(&[&[device]]),
+            64 << 10,
+            &limits,
+        )
+    }
+    .unwrap();
+    assert_eq!(
+        session.heterogeneous_plan().unwrap().partitions[0].nodes,
+        [head, output]
+    );
+    let runtime = &session.exec.routing().unwrap().program.steps[1]
+        .device_call()
+        .invocation;
+    let other = &separate.exec.routing().unwrap().program.steps[0]
+        .device_call()
+        .invocation;
+    assert!(!runtime.shares_runtime_with(other));
+    let mut bound = [session
+        .allocate_device_output_binding("early", DataType::Float32, vec![1], vec![1])
+        .unwrap()];
+    let good = Tensor::from_f32(&[1], &[-4.]).unwrap();
+    let feeds = [("x", &good)];
+    let fail = Tensor::from_f32(&[1], &[2.]).unwrap();
+    let mut lane = session.execution_lane();
+    let outputs = lane
+        .run_with_device_bindings(RegionInputs::Tensors(&feeds), &mut bound)
+        .unwrap();
+    assert!(outputs[0].is_none());
+    assert_eq!(bound[0].read_bytes().unwrap(), 4f32.to_ne_bytes());
+    assert_eq!(outputs[1].as_ref().unwrap().to_vec_f32(), [5.]);
+    let error = lane.run(&[("x", &fail)]).unwrap_err();
+    assert!(
+        error.to_string().contains("fixture replay fence failed"),
+        "{error}"
+    );
+    let retained = ledger.used(Tier::Device);
+    assert!(retained >= 8);
+    let before = stats();
+    let sentinel = 91f32.to_ne_bytes();
+    bound[0].write_bytes(0, &sentinel).unwrap();
+    let error = lane
+        .run_with_device_bindings(RegionInputs::Tensors(&feeds), &mut bound)
+        .unwrap_err();
+    assert!(error.to_string().contains("Quarantined"), "{error}");
+    assert_eq!(bound[0].read_bytes().unwrap(), sentinel);
+    drop(lane);
+    let error = session
+        .run_with_device_bindings(&feeds, &mut bound)
+        .unwrap_err();
+    assert!(error.to_string().contains("Quarantined"), "{error}");
+    assert_eq!(bound[0].read_bytes().unwrap(), sentinel);
+    assert_eq!(stats(), before);
+    assert_eq!(ledger.used(Tier::Device), retained);
+    let mut healthy = separate.execution_lane();
+    healthy
+        .prepare_with_device_bindings(&feeds, &mut [])
+        .unwrap()
+        .require_complete()
+        .unwrap();
+    assert_eq!(healthy.run(&feeds).unwrap()[0].to_vec_f32(), [-3.]);
+    drop(healthy);
+    assert_eq!(ledger.used(Tier::Device), retained);
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]

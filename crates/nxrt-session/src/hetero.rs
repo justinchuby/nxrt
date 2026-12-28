@@ -1399,7 +1399,7 @@ impl<'a> SessionExecutionLane<'a> {
     fn new(plan: &'a mut SessionPlan) -> Self {
         let fixed_sequences = plan
             .routing()
-            .and_then(|routes| routes.program.first_device)
+            .and_then(|routes| routes.program.first_device())
             .map(|_| FixedSequences::new(FixedSequencePolicy::Automatic));
         Self {
             plan,
@@ -1439,7 +1439,7 @@ impl<'a> SessionExecutionLane<'a> {
 
     fn enable_fixed_sequences(&mut self, policy: FixedSequencePolicy) -> Result<()> {
         if !matches!(self.plan.recording_owner()?,
-            RecordingOwner::Lane(routes) if routes.program.first_device.is_some()
+            RecordingOwner::Lane(routes) if routes.program.first_device().is_some()
         ) {
             return Err(SessionError::HeterogeneousExecutionUnsupported {
                 placement_summary: "fixed sequences require a Device region on an execution lane. Use try_capture_with_device_bindings for session-owned recordings".into(),
@@ -7294,6 +7294,16 @@ struct RegionStep {
     release_after: Vec<RegionRelease>,
 }
 
+impl RegionStep {
+    // Used only for indices admitted as Device calls by the region program.
+    fn device_call(&self) -> &DeviceCall {
+        let RegionTarget::Device(call) = &self.runner else {
+            unreachable!("expected a planned Device call");
+        };
+        call
+    }
+}
+
 // A fixed submission owns uploads and internal outputs through their last
 // Device reader. A later Host transfer always needs a resident entry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -8107,7 +8117,9 @@ struct RegionProgram {
     providers: HashMap<EpId, Arc<dyn ExecutionProvider>>,
     steps: Vec<RegionStep>,
     outputs: Box<[OutputSlot]>,
-    first_device: Option<usize>,
+    // First call per distinct runtime, in execution order. Sibling contexts
+    // share these indices but never a cached health result.
+    device_runtimes: smallvec::SmallVec<usize, 1>,
     placement_report: String,
     device_scratch_bytes: usize,
     build: NativeRegionBuild,
@@ -8133,6 +8145,26 @@ impl std::ops::Deref for ProgramPlan {
 }
 
 impl RegionProgram {
+    fn index_device_runtimes(steps: &[RegionStep]) -> smallvec::SmallVec<usize, 1> {
+        let mut first = smallvec::SmallVec::<usize, 1>::new();
+        for (index, step) in steps.iter().enumerate() {
+            let RegionTarget::Device(call) = &step.runner else {
+                continue;
+            };
+            if !first.iter().any(|&prior| {
+                call.invocation
+                    .shares_runtime_with(&steps[prior].device_call().invocation)
+            }) {
+                first.push(index);
+            }
+        }
+        first
+    }
+
+    fn first_device(&self) -> Option<usize> {
+        self.device_runtimes.first().copied()
+    }
+
     fn native_steps(&self) -> impl Iterator<Item = (&Partition, &RegionStep, NativeRegionId)> {
         self.plan
             .partitions
@@ -8760,9 +8792,7 @@ impl SessionPlan {
             layouts,
             build,
             outputs,
-            first_device: steps
-                .iter()
-                .position(|part| matches!(part.runner, RegionTarget::Device(_))),
+            device_runtimes: RegionProgram::index_device_runtimes(&steps),
             placement_report: placement_summary(&plan, &graph, providers),
             graph,
             weights: Arc::clone(weights),
@@ -8889,7 +8919,7 @@ impl RegionRouting {
         if native.is_empty() {
             return Err(SessionError::UnsupportedModel { reason: "private Host replay needs an owning Native region. Use ordinary execution for a forwarding-only graph".into() });
         }
-        if self.program.first_device.is_some()
+        if self.program.first_device().is_some()
             || !self.program.plan.transfers.is_empty()
             || self
                 .program
@@ -8925,24 +8955,33 @@ impl RegionRouting {
         Ok(())
     }
 
+    // A previous failure may belong to a later region or a sibling lane.
+    // Reject it before reserving scratch or letting an earlier writer run.
+    // This snapshot never substitutes for admission at actual submission.
+    fn settle_submissions(&mut self) -> Result<()> {
+        self.transfers.settle()?;
+        for &index in &self.program.device_runtimes {
+            self.program.steps[index]
+                .device_call()
+                .invocation
+                .ensure_not_quarantined()?;
+        }
+        Ok(())
+    }
+
     // Routed recordings belong to an exclusive execution lane. A session
     // boundary cannot retire those recordings or assume a dropped lane
-    // proved completion. Check the runtime even for a single opaque call.
+    // proved completion. Also drain deferred Native region validation here.
     pub(crate) fn finish_graph_boundary(&mut self, native: &mut [Executor]) -> Result<()> {
-        self.transfers.settle()?;
+        self.settle_submissions()?;
         for region in native {
             region.finish_pending_device_validation()?;
-        }
-        for part in &self.program.steps {
-            if let RegionTarget::Device(call) = &part.runner {
-                call.invocation.ensure_not_quarantined()?;
-            }
         }
         Ok(())
     }
 
     pub(crate) fn capture_decline(&self) -> crate::CaptureDeclineReport {
-        crate::CaptureDeclineReport::graph(if self.program.first_device.is_some() {
+        crate::CaptureDeclineReport::graph(if self.program.first_device().is_some() {
             "Device regions require a retained execution_lane for replay. Run with current feeds and bindings on the lane or run eagerly"
         } else {
             "Routed Native regions require per-call binding and publication. Run this plan eagerly with the same bindings"
@@ -8986,7 +9025,7 @@ impl RegionRouting {
     }
 
     fn ensure_device_stream(&self, lane: &mut DeviceLane) -> Result<()> {
-        if self.program.first_device.is_some() && lane.stream.is_none() {
+        if self.program.first_device().is_some() && lane.stream.is_none() {
             lane.stream = self.open_device_stream()?;
         }
         Ok(())
@@ -8995,11 +9034,9 @@ impl RegionRouting {
     fn open_device_stream(&self) -> Result<Option<nxrt_ep_api::abi::PluginDeviceStream>> {
         let partition = &self.program.steps[self
             .program
-            .first_device
+            .first_device()
             .expect("selected Device cover has a Device partition")];
-        let RegionTarget::Device(call) = &partition.runner else {
-            unreachable!("selected Device partition");
-        };
+        let call = partition.device_call();
         if !call.invocation.kernel().supports_device_stream() {
             return Ok(None);
         }
@@ -9477,9 +9514,7 @@ impl RegionRouting {
         ) -> Result<T>,
     ) -> Result<T> {
         let part = &self.program.steps[index];
-        let RegionTarget::Device(call) = &part.runner else {
-            unreachable!("selected Device partition runner");
-        };
+        let call = part.device_call();
         let resolved = call.invocation.resolve_resident(
             call.invocation
                 .requires_extents()
@@ -9546,9 +9581,7 @@ impl RegionRouting {
         let Some(stream) = &lane.stream else {
             use nxrt_ep_api::abi::PluginDeviceInput;
             let part = &self.program.steps[index];
-            let RegionTarget::Device(call) = &part.runner else {
-                unreachable!("selected Device region");
-            };
+            let call = part.device_call();
             let mut transfers = 0;
             let inputs = part
                 .input_feeds
@@ -9597,7 +9630,7 @@ impl RegionRouting {
         };
         if let Some(sequences) = &mut lane.fixed_sequences
             && (sequences.policy != FixedSequencePolicy::Automatic
-                || self.program.first_device == Some(index))
+                || self.program.first_device() == Some(index))
         {
             match self.try_run_fixed_sequence(
                 index,
@@ -9627,9 +9660,7 @@ impl RegionRouting {
         workspace: Option<&mut DeviceWorkspace>,
     ) -> Result<CompletedBatch> {
         let part = &self.program.steps[index];
-        let RegionTarget::Device(call) = &part.runner else {
-            unreachable!("selected Device partition runner");
-        };
+        let call = part.device_call();
         // The exact stream is invocation-local. Recheck the certificate at
         // every boundary and stop at the first non-certified call.
         let count = self.program.steps[index..index + call.max_calls]
@@ -9916,9 +9947,7 @@ impl RegionRouting {
             }
         };
         for (call, part) in self.program.steps[first..first + count].iter().enumerate() {
-            let RegionTarget::Device(region) = &part.runner else {
-                unreachable!("admitted fixed Device sequence")
-            };
+            let region = part.device_call();
             for &output in &region.ports.fixed_readbacks {
                 run.residents.insert(
                     part.output_slots[output],
@@ -10101,10 +10130,18 @@ impl RegionRouting {
         submission: DeviceSubmission<'_, '_>,
         target: Publication<'_, '_>,
     ) -> Result<()> {
+        // Only a successful ticket entry can open the common permit.
+        // If even one retirement failed, refuse before any writer runs.
+        if self.private_arena && !native.first().is_some_and(Executor::in_private_host_arena) {
+            return Err(SessionError::Internal(
+                "private Host storage is active or unsettled. Use the issuing ticket or reload after failed cleanup".into()
+            ));
+        }
+        self.settle_submissions()?;
         let mut local = DeviceLane::default();
         let (lane, append) = match submission {
             DeviceSubmission::Ordinary(Some(lane)) => {
-                if self.program.first_device.is_some() {
+                if self.program.first_device().is_some() {
                     lane.workspace.get_or_insert_default();
                 }
                 (lane, None)
@@ -10183,14 +10220,6 @@ impl RegionRouting {
         publication: Publication<'_, '_>,
         append: Option<fixed_append::Submission<'_, '_>>,
     ) -> Result<()> {
-        // Only a successful ticket entry can open the common permit.
-        // If even one retirement failed, refuse before any writer runs.
-        if self.private_arena && !native.first().is_some_and(Executor::in_private_host_arena) {
-            return Err(SessionError::Internal(
-                "private Host storage is active or unsettled. Use the issuing ticket or reload after failed cleanup".into()
-            ));
-        }
-        self.transfers.settle()?;
         if append.is_none() {
             self.ensure_device_stream(lane)?;
         }

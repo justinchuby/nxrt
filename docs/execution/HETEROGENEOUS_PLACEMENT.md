@@ -68,6 +68,15 @@ lane records on its own stream. Retiring a recording or dropping a lane
 releases only its resources. A failed fence still quarantines the shared
 runtime.
 
+Workspace preparation, dispatch and recording operations settle outstanding
+transfers and check each distinct Device runtime before reserving scratch
+or executing any region. A previously lost fence on a later Device region
+therefore blocks even the first Host writer on retry. Separate runtimes on
+the same registration and ordinal remain independent. This check opens no
+stream and grants no submission rights. Each actual submission still checks
+its runtime. A failure during the current run can leave earlier writes
+visible, so publish candidate state only after the entire run succeeds.
+
 The program indexes input names, required arguments and exclusive boundary
 ports once. Persistent bindings reuse the region-local port names. Each
 context owns its argument positions and symbolic dimensions. Each invocation
