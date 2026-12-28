@@ -92,8 +92,8 @@ impl Payload {
 }
 
 impl ResidentPin {
-    /// Download directly into the final Host tensors. Admit the complete
-    /// retained payload before readback. The resulting pin retains neither
+    /// Check the byte limit and reserve every final Host tensor before
+    /// reading any state. The resulting pin retains neither
     /// the source allocations nor the Device plan.
     pub fn host_checkpoint(
         &self,
@@ -261,8 +261,8 @@ impl ReadyResidentStep {
         }
     }
 
-    /// Decide once and admit the whole checkpoint before any state read.
-    /// Advance one slot per call, then publish the candidate and the Host
+    /// Decide once and check the total byte limit before any state read.
+    /// Allocate and read one slot per advance, then publish the candidate and the Host
     /// recovery pin together. Dropping either stage aborts the write.
     pub fn prefetch_checkpoint(
         self,
@@ -285,7 +285,8 @@ impl ReadyResidentStep {
     /// so a veto copies no state. Budget the new checkpoint independently
     /// of any previous one the caller keeps until this method succeeds.
     ///
-    /// Copy only fenced, private slots. Failure or cancellation releases
+    /// Reserve all Host destinations before reading any fenced, private
+    /// slots. Failure or cancellation releases
     /// the attempt without advancing the head. A lost fence may still
     /// require the previous checkpoint to repair the original device.
     pub fn publish_with_checkpoint(
@@ -294,15 +295,18 @@ impl ReadyResidentStep {
         host_limit: usize,
         decide: impl FnOnce(ResidentCandidate<'_>) -> Result<StateDecision>,
     ) -> Result<Option<(PublishedResidentStep, VersionPin<TensorState>)>> {
-        let Some(mut pending) = self.prefetch_checkpoint(host, host_limit, decide)? else {
+        let Some(PendingResidentCheckpoint { ready, readback }) =
+            self.prefetch_checkpoint(host, host_limit, decide)?
+        else {
             return Ok(None);
         };
-        loop {
-            match pending.advance()? {
-                ControlFlow::Continue(next) => pending = next,
-                ControlFlow::Break(staged) => return staged.publish().map(Some),
-            }
-        }
+        let slots = readback.complete(&ready.state, || {
+            ready.ticket.ensure_active()?;
+            Ok(())
+        })?;
+        StagedResidentCheckpoint { ready, slots }
+            .publish()
+            .map(Some)
     }
 
     fn publish_backed<T, G>(self, backup: T) -> Result<(PublishedResidentStep, VersionPin<T, G>)> {

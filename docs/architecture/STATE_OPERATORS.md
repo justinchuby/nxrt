@@ -2581,6 +2581,12 @@ repair.install(&head)?;
 assert_eq!(&head.version()?, saved.version());
 ```
 
+For a synchronous snapshot, `ResidentState::download` and
+`ResidentPin::host_checkpoint` reserve every destination before the first
+Device read. The byte limit on the pin checks logical size. Actual Host
+funding can still fail if other allocations are live. In that case the
+runtime releases all reservations without transferring state.
+
 For a scheduled backup, first inspect the complete retained cost with
 `source.get().checkpoint_bytes()?`. To keep interactive work moving, yield
 between slots without reserving a writer. Each advance synchronously
@@ -2689,8 +2695,10 @@ if let Some((step, saved)) = result {
 ```
 
 A veto skips the state copy. On acceptance the caller pays for the new
-checkpoint while the old checkpoint is still live. Check cancellation
-between slots and after the last readback. Only the successful publication supplies
+checkpoint while the old checkpoint is still live. The synchronous
+`publish_with_checkpoint` funds the complete destination before reading
+state. It checks cancellation during reservation, before each transfer
+and after the last readback. Only the successful publication supplies
 the version for the completed copy. A failed copy returns no output handles
 and leaves the old epoch current. A lost fence on the original runtime can
 still require its previous checkpoint. Ordinary publication adds no copy.
@@ -2729,7 +2737,10 @@ if let Some(mut pending) = ready.prefetch_checkpoint(&host, limit, decide)? {
 }
 ```
 
-Each advance reads one slot synchronously into its final Host allocation.
+Both prefetch cursors check the complete logical limit up front and
+allocate only the next slot on each advance. This avoids holding capacity
+for unread slots across a pause. A later allocation can still fail after a
+partial transfer. Use synchronous capture to avoid that tradeoff.
 Dropping the cursor or the fully staged checkpoint aborts the attempt and
 refunds those allocations without pooling. The final commit rechecks the
 writer and Device health. A late cancellation or failed Device fence cannot

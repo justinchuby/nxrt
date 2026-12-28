@@ -32,6 +32,8 @@ impl<T> AsRef<[u8]> for RetainedBytes<T> {
 pub(crate) struct HostAllocation {
     ep: Arc<dyn crate::ExecutionProvider>,
     buffer: Option<crate::DeviceBuffer>,
+    // A reservation is provisional until the caller adopts the allocation.
+    release_unclaimed: bool,
 }
 
 #[cfg(feature = "ort-bridge")]
@@ -62,7 +64,17 @@ impl HostAllocation {
         Ok(Self {
             ep: ep.clone(),
             buffer: Some(buffer),
+            release_unclaimed: false,
         })
+    }
+
+    pub(crate) fn reserve(
+        ep: &Arc<dyn crate::ExecutionProvider>,
+        len: usize,
+    ) -> crate::Result<Self> {
+        let mut allocation = Self::new(ep, len)?;
+        allocation.release_unclaimed = true;
+        Ok(allocation)
     }
 
     pub(crate) fn buffer(&self) -> &crate::DeviceBuffer {
@@ -86,7 +98,10 @@ impl AsRef<[u8]> for HostAllocation {
 #[cfg(feature = "ort-bridge")]
 impl Drop for HostAllocation {
     fn drop(&mut self) {
-        if let Some(buffer) = self.buffer.take() {
+        if let Some(mut buffer) = self.buffer.take() {
+            if self.release_unclaimed {
+                buffer.require_backing_release();
+            }
             let _ = self.ep.deallocate(buffer);
         }
     }

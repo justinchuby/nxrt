@@ -923,6 +923,27 @@ impl PluginDeviceStream {
         Ok(owner.finish(self.readback_staging(&tensor.0, owner)?))
     }
 
+    /// Fund the final Host destination now and return a single-use synchronous
+    /// read. Reserve a whole set before issuing any of its transfers. Dropping
+    /// an unclaimed destination requests backing release. No stream transaction
+    /// spans the reservation. Execution rechecks the runtime and quarantines
+    /// both ends on ambiguous completion, just like [Self::readback_in].
+    pub fn reserve_readback_in<'a>(
+        &'a self,
+        tensor: &'a PluginDeviceTensor,
+        owner: &'a Arc<dyn crate::ExecutionProvider>,
+    ) -> Result<impl FnOnce() -> Result<crate::HostOutputBytes> + 'a> {
+        self.ensure_idle()?;
+        let buffer = self.source_buffer(tensor)?;
+        let allocation = crate::host_output::HostAllocation::reserve(owner, buffer.len)?;
+        Ok(move || {
+            let host = self.readback_region(&tensor.0, None, |spec| {
+                spec.value(HostOrtValueStorage::Output(allocation))
+            })?;
+            Ok(owner.finish(host))
+        })
+    }
+
     fn readback_value<T>(
         &self,
         value: &HostOrtValue,
@@ -944,14 +965,14 @@ impl PluginDeviceStream {
         value: &HostOrtValue,
         target: impl ReadbackTarget,
     ) -> Result<HostOrtValue> {
-        self.readback_region(value, None, target)
+        self.readback_region(value, None, |spec| target.prepare_readback(spec))
     }
 
     pub(super) fn readback_region(
         &self,
         value: &HostOrtValue,
         prefix: Option<usize>,
-        target: impl ReadbackTarget,
+        prepare: impl FnOnce(&TensorSpec) -> Result<HostOrtValue>,
     ) -> Result<HostOrtValue> {
         let runtime = &self.stream.runtime;
         let boundary = runtime.device.as_ref().expect("Device stream");
@@ -982,7 +1003,7 @@ impl PluginDeviceStream {
                 spec.shape.push(bytes / element);
             }
         }
-        let mut host = target.prepare_readback(&spec)?;
+        let mut host = prepare(&spec)?;
         let action = "explicit Device readback";
         let transfer = self.transfers.take_readback(runtime, action)?;
         // Like replay, lend a bounded view while retaining the allocation

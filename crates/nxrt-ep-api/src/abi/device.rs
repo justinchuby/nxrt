@@ -2222,7 +2222,9 @@ impl<'a> StagedDeviceInput<'a> {
         }
         let staging = if let Some((stream, tensor, bytes)) = initial {
             let target = UploadReadback(spec);
-            target.finish(stream.readback_region(&tensor.0, Some(bytes), target)?)
+            target.finish(stream.readback_region(&tensor.0, Some(bytes), |source| {
+                target.prepare_readback(source)
+            })?)
         } else {
             HostStaging::new(spec)?
         };
