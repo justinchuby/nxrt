@@ -78,8 +78,8 @@ impl OptimizationPass for Fuse {
     }
 }
 
-// Walk backwards from each result. Taking only private, single-use
-// producers makes the group convex even across residual branches.
+// Walk backwards from each result. A producer can join once all of its
+// consumers are inside, including a normalization shared by Q, K and V.
 fn projection_regions(
     g: &Graph,
     order: &[NodeId],
@@ -94,6 +94,7 @@ fn projection_regions(
             && n.outputs().len() == 1
             && (half_projection::is_product(g, n)
                 || half_attention::is_half(g, n)
+                || half_layer::epsilon(g, n).is_some()
                 || (n.op_type == "Add"
                     && crate::elementwise::narrow_add_ports(
                         n,
@@ -112,8 +113,8 @@ fn projection_regions(
         while let Some(id) = stack.pop() {
             for v in g.node(id).input_values() {
                 if !g.value(v).is_graph_output()
-                    && g.uses(v).len() == 1
                     && let Some(p) = g.value(v).producer()
+                    && g.uses(v).iter().all(|(user, _)| members.contains(user))
                     && !visited.contains(&p)
                     && eligible(p)
                     && members.insert(p)
@@ -122,7 +123,7 @@ fn projection_regions(
                 }
             }
         }
-        // A private producer has no second consumer to join. Visit it
+        // Private producers have no consumers outside this group. Visit them
         // only once even if the extracted graph fails admission.
         visited.extend(members.iter().copied());
         if members.len() < 2
@@ -489,16 +490,18 @@ mod tests {
             ] {
                 let mut g = Graph::new();
                 g.set_opset_import("", 29);
-                let [x, q, k, v, attn, proj, y, side] =
+                let [x, norm, q, k, v, attn, proj, y, side] =
                     std::array::from_fn(|_| g.create_value(dtype, static_shape([1, 16, 32])));
                 let [wq, wk, wv, wo] =
                     std::array::from_fn(|_| g.create_value(dtype, static_shape([32, 32])));
                 let bias = g.create_value(dtype, static_shape([32]));
-                g.set_inputs(vec![x, wq, wk, wv, wo, bias]);
+                let scale = g.create_value(dtype, static_shape([32]));
+                g.set_inputs(vec![x, wq, wk, wv, wo, bias, scale]);
                 for (i, op, inputs, out) in [
-                    (0, "Gemm", vec![x, wq], q),
-                    (1, "Gemm", vec![x, wk], k),
-                    (2, "Gemm", vec![x, wv], v),
+                    (7, "LayerNormalization", vec![x, scale], norm),
+                    (0, "Gemm", vec![norm, wq], q),
+                    (1, "Gemm", vec![norm, wk], k),
+                    (2, "Gemm", vec![norm, wv], v),
                     (3, "Attention", vec![q, k, v], attn),
                     (4, "Gemm", vec![attn, wo], proj),
                     (5, "Add", vec![proj, bias], y),
@@ -544,7 +547,8 @@ mod tests {
                 assert!(regions.next().is_none());
                 assert_eq!(inner.outputs(), &[y]);
                 assert_eq!(inner.inputs().contains(&q), visible || shared);
-                assert_eq!(inner.num_nodes(), if visible || shared { 5 } else { 6 });
+                assert_eq!(inner.inputs().contains(&norm), visible || shared);
+                assert_eq!(inner.num_nodes(), if visible || shared { 5 } else { 7 });
             }
         }
     }

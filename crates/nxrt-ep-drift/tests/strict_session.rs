@@ -16004,6 +16004,56 @@ fn strict_narrow_add() -> anyhow::Result<()> {
 
 #[test]
 #[ignore = "requires built Drift plugin and native backend libraries"]
+fn strict_layer_projection_rounding() -> anyhow::Result<()> {
+    let build = strict_test_builder()?;
+    for dtype in [DataType::Float16, DataType::BFloat16] {
+        let mut g = Graph::new();
+        g.set_opset_import("", 29);
+        let shape = [3, 32];
+        let x = g.create_named_value("x", dtype, static_shape(shape));
+        let scale = g.create_named_value("scale", dtype, static_shape([32]));
+        let bias = g.create_named_value("bias", dtype, static_shape([32]));
+        let w = g.create_named_value("w", dtype, static_shape([32, 32]));
+        let h = g.create_value(dtype, static_shape(shape));
+        let y = g.create_named_value("y", dtype, static_shape(shape));
+        g.set_inputs(vec![x, scale, bias, w]);
+        g.set_outputs(vec![y]);
+        let mut norm = Node::new(
+            NodeId(0),
+            "LayerNormalization",
+            vec![Some(x), Some(scale), Some(bias)],
+            vec![h],
+        );
+        norm.attributes
+            .insert("epsilon".into(), Attribute::Float(0.0));
+        g.insert_node(norm);
+        g.insert_node(Node::new(
+            NodeId(1),
+            "Gemm",
+            vec![Some(h), Some(w)],
+            vec![y],
+        ));
+        let mut session = build(g)?;
+        let values: Vec<_> = (0..96)
+            .map(|i| (i / 32) as f32 + if i % 2 == 0 { 1. } else { -1. })
+            .collect();
+        let x = elementary_contrib_tensor(dtype, &shape, &values)?;
+        let scale = elementary_contrib_tensor(dtype, &[32], &[2.; 32])?;
+        let bias = elementary_contrib_tensor(dtype, &[32], &[0.25; 32])?;
+        let mut identity = [0.; 1024];
+        for i in 0..32 {
+            identity[i * 33] = 1.;
+        }
+        let w = elementary_contrib_tensor(dtype, &[32, 32], &identity)?;
+        let out = session.run(&[("x", &x), ("scale", &scale), ("bias", &bias), ("w", &w)])?;
+        let expected = elementary_contrib_tensor(dtype, &shape, &[2.25, -1.75].repeat(48))?;
+        assert_eq!(out[0].as_bytes(), expected.as_bytes());
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
 fn strict_dynamic_half_attention() -> anyhow::Result<()> {
     let build = strict_test_builder()?;
     for dtype in [DataType::Float16, DataType::BFloat16] {

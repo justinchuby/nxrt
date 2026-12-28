@@ -38,6 +38,7 @@ mod append;
 mod flat_swiglu;
 mod half_attention;
 mod half_causal;
+mod half_layer;
 mod half_layout;
 mod half_projection;
 mod half_rms;
@@ -698,6 +699,14 @@ fn admits_source_node<'g>(
                     &[x.dtype()],
                 )
             });
+    }
+    if effective.op_type == "LayerNormalization"
+        && effective
+            .input_values()
+            .chain(effective.output_values())
+            .any(|id| is_flat_packed_float(graph.value(id).dtype()))
+    {
+        return half_layer::epsilon(graph, effective).is_some();
     }
     if effective.op_type == "RMSNormalization" {
         return half_rms::epsilon(graph, effective).is_some()
@@ -10809,6 +10818,9 @@ fn emit(
             node.is_default_domain() && node.overload.is_empty() && !node.has_runtime_artifact()
         })
         .ok_or_else(|| unsupported(node, "requires a standard ONNX operator"))?;
+    if let Some(epsilon) = half_layer::epsilon(graph, node) {
+        return half_layer::emit(graph, node, inputs, builder, subgroup, epsilon);
+    }
     if node.op_type == "RMSNormalization"
         && let Some(epsilon) = half_rms::epsilon(graph, node)
     {

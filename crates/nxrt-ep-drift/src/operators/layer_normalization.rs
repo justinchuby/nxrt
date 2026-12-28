@@ -170,6 +170,11 @@ impl Spec {
         self.epsilon
     }
 
+    pub(crate) fn last_axis_layer_epsilon(node: &Node, opset: u64, rank: usize) -> Option<f32> {
+        let spec = Self::new(node, opset, rank).ok()?;
+        (spec.axis + 1 == rank).then_some(spec.epsilon)
+    }
+
     fn new(node: &Node, opset: u64, rank: usize) -> Result<Self> {
         if opset < 17
             || !matches!(node.inputs(), [Some(_), Some(_)] | [Some(_), Some(_), _])
@@ -1374,18 +1379,48 @@ fn packed_layer(
         (c"source", builder.word_input(words)?),
         (c"scale", builder.word_input(params)?),
     ];
-    let ty = if g.storage == 1 { "half" } else { "bfloat" };
-    let bias = if g.flags & 1 != 0 {
+    let bias = g.flags & 1 != 0;
+    if bias {
         ports.push((c"bias", builder.word_input(params)?));
+    }
+    let ty = if g.storage == 1 { "half" } else { "bfloat" };
+    let source = packed_source(
+        ty,
+        g.columns,
+        f32::from_bits(g.epsilon_bits),
+        bias,
+        threads,
+        group.then_some(g.input),
+        g.swish,
+    );
+    let out = builder.named_word_shader_workgroup(
+        &ports,
+        words,
+        [threads as i32, g.rows, 1],
+        [threads, 1, 1],
+        &source,
+    )?;
+    builder.finish(&[out])
+}
+
+pub(crate) fn packed_source(
+    ty: &str,
+    width: i32,
+    epsilon: f32,
+    bias: bool,
+    threads: u32,
+    group: Option<[i32; 4]>,
+    swish: Option<u32>,
+) -> String {
+    let reduce = if threads == 1 { "" } else { "simd_sum" };
+    let bias = if bias {
         format!(
             "y = float({ty}(y)) + float(reinterpret_cast<device const {ty}*>(args.bias.GetHandle())[index]);"
         )
     } else {
         String::new()
     };
-    let width = g.columns;
-    let epsilon = f32::from_bits(g.epsilon_bits);
-    let (stats, index, normalized) = if group {
+    let (stats, index, normalized) = if let Some(input) = group {
         (
             format!(
                 r#"
@@ -1404,34 +1439,34 @@ fn packed_layer(
   float stddev = sqrt((averages.y - mean*mean) + {epsilon:e}f);
 "#
             ),
-            format!("((start + col) / {}) % {}", g.input[3], g.input[2]),
+            format!("((start + col) / {}) % {}", input[3], input[2]),
             "(float(x[col])-mean)/stddev",
         )
     } else {
         (
             format!(
                 r#"  float sum = 0.0f;
-  for (int col=lane; col<{width}; col+=32) sum += float(x[col]);
-  float mean = simd_sum(sum) / float({width});
+  for (int col=lane; col<{width}; col+={threads}) sum += float(x[col]);
+  float mean = {reduce}(sum) / float({width});
   float ss = 0.0f;
-  for (int col=lane; col<{width}; col+=32) {{
+  for (int col=lane; col<{width}; col+={threads}) {{
     float v = float(x[col])-mean;
     ss = fma(v,v,ss);
   }}
-  float inv = 1.0f / sqrt(simd_sum(ss) / float({width}) + {epsilon:e}f);
+  float inv = 1.0f / sqrt({reduce}(ss) / float({width}) + {epsilon:e}f);
 "#
             ),
             "col".to_string(),
             "(float(x[col])-mean)*inv",
         )
     };
-    let store = if let Some(bits) = g.swish {
+    let store = if let Some(bits) = swish {
         let gate = crate::elementary_contrib::swish_body(ty, bits, "");
         format!("float v = float({ty}(y));{gate}\n    out[col] = {ty}(v);")
     } else {
         format!("out[col] = {ty}(y);")
     };
-    let source = format!(
+    format!(
         r#"
 MAIN_FUNCTION($0) {{
   // Keep mean rounding separate from centering and the variance difference.
@@ -1451,15 +1486,7 @@ MAIN_FUNCTION($0) {{
   }}
 }}
 "#
-    );
-    let out = builder.named_word_shader_workgroup(
-        &ports,
-        words,
-        [threads as i32, g.rows, 1],
-        [threads, 1, 1],
-        &source,
-    )?;
-    builder.finish(&[out])
+    )
 }
 
 fn compile(api: &Api, kind: &Kind, g: &Descriptor) -> Result<crate::drift::HostExecutable> {
