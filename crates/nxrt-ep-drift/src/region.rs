@@ -2624,6 +2624,50 @@ impl nxrt_ir::graph_rewrite::OptimizationPass for HalfConvFusion {
     }
 }
 
+// Normalize lower-rank spatial convolutions to depth one. The shader
+// addresses dense NCHW storage directly, including the original half filters.
+fn packed_conv(c: &Conv2d, shapes: &[Vec<usize>]) -> Option<Conv3d> {
+    let [batch, ic, h, w] = c.inputs[0];
+    let [oc, wic, kh, kw] = c.inputs[1];
+    let [_, _, oh, ow] = c.output_bhwc;
+    let [sh, sw, dh, dw, pt, pl, _, _] = c.geometry;
+    if ic != wic
+        || sw != 1
+        || dw != 1
+        || !(1..=8).contains(&kw)
+        || ic > i32::MAX - 31
+        || oc > i32::MAX - 31
+        || pl > i32::MAX - 32
+        || ow > i32::MAX - 31
+    {
+        return None;
+    }
+    for dims in shapes.iter().chain([&c.output]) {
+        let n = nxrt_ir::checked_numel(dims)?;
+        if n == 0 || n % 2 != 0 || n > (i32::MAX - 3) as usize {
+            return None;
+        }
+    }
+    if !nxrt_ir::checked_numel(&shapes[1])?.is_multiple_of(8) {
+        return None;
+    }
+    Some(Conv3d {
+        batch,
+        ic,
+        oc,
+        ic_g: ic,
+        groups: 1,
+        in_dhw: [1, h, w],
+        k_dhw: [1, kh, kw],
+        out_dhw: [1, oh, ow],
+        strides: [1, sh, sw],
+        dilations: [1, dh, dw],
+        pads: [0, pt, pl],
+        output: c.output.clone(),
+        has_bias: shapes.len() == 3,
+    })
+}
+
 pub(super) fn supports_half_conv(
     node: &Node,
     shapes: &[nxrt_ir::Shape],
@@ -2751,6 +2795,7 @@ pub(super) fn compile_half_conv3d(
         )));
     }
     Ok(Box::new(HalfConv3dKernel {
+        packed: false,
         spec,
         backend: Arc::clone(backend),
         input_shapes: shapes.to_vec(),
@@ -2760,6 +2805,7 @@ pub(super) fn compile_half_conv3d(
 }
 
 struct HalfConv3dKernel {
+    packed: bool,
     spec: Conv3d,
     backend: Arc<Backend>,
     input_shapes: Vec<Vec<usize>>,
@@ -2777,8 +2823,13 @@ impl Kernel for HalfConv3dKernel {
     }
 
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
+        let packed = self.packed;
         if inputs.len() != self.input_shapes.len()
-            || inputs[0].dtype != DataType::Float32
+            || if packed {
+                inputs.iter().any(|v| v.dtype != inputs[1].dtype)
+            } else {
+                inputs[0].dtype != DataType::Float32
+            }
             || !matches!(inputs[1].dtype, DataType::BFloat16 | DataType::Float16)
             || inputs.iter().zip(&self.input_shapes).any(|(input, shape)| {
                 input.shape != shape
@@ -2787,14 +2838,14 @@ impl Kernel for HalfConv3dKernel {
                     || input.is_absent()
             })
             || outputs.len() != 1
-            || outputs[0].dtype != DataType::Float32
+            || outputs[0].dtype != inputs[0].dtype
             || outputs[0].shape != self.spec.output
             || !outputs[0].device.device_type.is_host_accessible()
             || !outputs[0].is_contiguous()
             || outputs[0].is_absent()
         {
             return Err(EpError::KernelFailed(format!(
-                "ML Drift HalfConv3d requires dense FP32 input, BF16/FP16 weights {:?}, and FP32 output {:?}",
+                "ML Drift HalfConv3d requires matching dense activation ports, BF16/FP16 weights {:?}, and output {:?}",
                 self.input_shapes, self.spec.output
             )));
         }
@@ -2847,12 +2898,23 @@ impl Kernel for HalfConv3dKernel {
             }
             _ => {
                 let mut b = builder::Builder::new(&self.backend.builder_api)?;
-                let src = b.float_input([
+                let src_shape = [
                     self.spec.batch,
                     self.spec.ic,
                     self.spec.in_dhw[0] * self.spec.in_dhw[1],
                     self.spec.in_dhw[2],
-                ])?;
+                ];
+                let format = packed.then_some(if w_dtype == DataType::Float16 {
+                    builder::WordFormat::Float16
+                } else {
+                    builder::WordFormat::BFloat16
+                });
+                let src = if format.is_some() {
+                    let flat = b.flat_float_input(src_shape.iter().product(), format)?;
+                    b.reshape(flat, src_shape)?
+                } else {
+                    b.float_input(src_shape)?
+                };
                 let weights = b.word_input([1, 1, 1, self.w_words])?;
                 let bias = match bias_dtype {
                     Some(DataType::Float32) => {
@@ -2874,6 +2936,7 @@ impl Kernel for HalfConv3dKernel {
                     weights,
                     bias,
                     w_dtype,
+                    packed,
                     self.spec.in_dhw,
                     self.spec.k_dhw,
                     self.spec.out_dhw,
@@ -2882,7 +2945,13 @@ impl Kernel for HalfConv3dKernel {
                     self.spec.pads,
                     self.spec.oc,
                 )?;
-                let handle = b.finish(&[result])?;
+                let handle = if format.is_some() {
+                    let count = self.spec.output.iter().product::<usize>() as i32;
+                    let flat = b.reshape(result, [1, 1, 1, count])?;
+                    b.finish_flat_float(flat, count, format)?
+                } else {
+                    b.finish(&[result])?
+                };
                 &guard
                     .insert((
                         w_dtype,
@@ -2920,6 +2989,72 @@ impl Kernel for HalfConv3dKernel {
     }
 }
 
+pub(super) fn supports_packed_conv(
+    node: &Node,
+    opset: u64,
+    shapes: &[nxrt_ir::Shape],
+    dtypes: &[DataType],
+) -> bool {
+    if !cfg!(target_endian = "little")
+        || !matches!(dtypes.first(), Some(DataType::Float16 | DataType::BFloat16))
+        || (opset < 22 && dtypes[0] == DataType::BFloat16)
+        || dtypes.len() != shapes.len()
+        || !dtypes.iter().all(|d| *d == dtypes[0])
+    {
+        return false;
+    }
+    let Some((x, params)) = shapes.split_first() else {
+        return false;
+    };
+    let Some(mut dims) = params
+        .iter()
+        .map(|s| as_static_shape(s))
+        .collect::<Option<Vec<_>>>()
+    else {
+        return false;
+    };
+    let Some(w) = dims.first() else {
+        return false;
+    };
+    if !(3..=4).contains(&x.len()) || x.len() != w.len() {
+        return false;
+    }
+    // With even input and output channel counts the packed word boundary
+    // is independent of symbolic batch and spatial extents. Recheck concrete
+    // geometry before compiling a runtime shape.
+    if !nxrt_ir::is_fully_static(x) && (!w[0].is_multiple_of(2) || !w[1].is_multiple_of(2)) {
+        return false;
+    }
+    let mut input = Vec::new();
+    for (axis, d) in x.iter().enumerate() {
+        input.push(d.as_static().unwrap_or(if axis == 0 { 1 } else { w[axis] }));
+    }
+    dims.insert(0, input);
+    Conv2d::new(node, opset, &dims)
+        .and_then(|c| packed_conv(&c, &dims))
+        .is_some()
+}
+
+// Kernel construction receives concrete shapes but no element types.
+struct SpatialKernel {
+    float: Box<dyn Kernel>,
+    packed: HalfConv3dKernel,
+}
+impl Kernel for SpatialKernel {
+    fn mapped_input_slots(&self) -> &[usize] {
+        self.packed.mapped_input_slots()
+    }
+    fn set_constant_inputs(&mut self, constants: &[bool]) {
+        self.float.set_constant_inputs(constants)
+    }
+    fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
+        if inputs.first().is_some_and(|x| x.dtype == DataType::Float32) {
+            self.float.execute(inputs, outputs)
+        } else {
+            self.packed.execute(inputs, outputs)
+        }
+    }
+}
 pub(super) fn supports_conv(
     node: &Node,
     opset: u64,
@@ -3138,6 +3273,11 @@ impl Conv2d {
         backend: &Arc<Backend>,
         shapes: &[Vec<usize>],
     ) -> Result<Box<dyn Kernel>> {
+        let packed = if backend.builder_api.supports_subgroup() && cfg!(target_endian = "little") {
+            packed_conv(&self, shapes)
+        } else {
+            None
+        };
         let output = self.output_bhwc;
         let mut program = RegionProgram::new(self.inputs);
         let conv = program.emit(42, 0, 1, output, self.geometry);
@@ -3147,7 +3287,20 @@ impl Conv2d {
         } else {
             conv
         };
-        Ok(program.compile_resident(backend, shapes, self.output, result))
+        let float = program.compile_resident(backend, shapes, self.output, result);
+        if let Some(spec) = packed {
+            let packed = HalfConv3dKernel {
+                packed: true,
+                spec,
+                backend: Arc::clone(backend),
+                input_shapes: shapes.to_vec(),
+                w_words: (shapes[1].iter().product::<usize>() / 2) as i32,
+                compiled: Mutex::new(None),
+            };
+            Ok(Box::new(SpatialKernel { float, packed }))
+        } else {
+            Ok(float)
+        }
     }
 }
 
@@ -4273,6 +4426,59 @@ mod reduction_tests {
 mod world_model_spatial_tests {
     use super::*;
     use nxrt_ir::ValueId;
+
+    #[test]
+    #[cfg(target_endian = "little")]
+    fn packed_conv_checks_geometry_and_word_boundaries() {
+        use nxrt_ir::{Dim, SymbolId, static_shape};
+        let mut node = Node::new(
+            NodeId(0),
+            "Conv",
+            vec![Some(ValueId(0)), Some(ValueId(1))],
+            vec![ValueId(2)],
+        );
+        let half = [DataType::Float16; 2];
+        let audio = [static_shape([2, 8, 35]), static_shape([4, 8, 3])];
+        assert!(supports_packed_conv(&node, 29, &audio, &half));
+        let mut image = [
+            static_shape([1, 320, 64, 64]),
+            static_shape([320, 320, 3, 3]),
+        ];
+        image[0][2] = Dim::Symbolic(SymbolId(0));
+        assert!(supports_packed_conv(
+            &node,
+            29,
+            &image,
+            &[DataType::BFloat16; 2]
+        ));
+        assert!(!supports_packed_conv(
+            &node,
+            29,
+            &image,
+            &[half[0], DataType::Float32]
+        ));
+        image[1][0] = Dim::Symbolic(SymbolId(1));
+        assert!(!supports_packed_conv(&node, 29, &image, &half));
+        for shapes in [
+            [static_shape([1, 1, 35]), static_shape([8, 1, 3])],
+            [static_shape([1, 1, 2]), static_shape([(1 << 31) - 8, 1, 2])],
+            [static_shape([1, 8, 35]), static_shape([3, 8, 3])],
+            [static_shape([1, 8, 1 << 29]), static_shape([4, 8, 3])],
+        ] {
+            assert!(!supports_packed_conv(&node, 29, &shapes, &half));
+        }
+        node.attributes
+            .insert("strides".into(), Attribute::Ints(vec![2]));
+        assert!(!supports_packed_conv(&node, 29, &audio, &half));
+        node.attributes.clear();
+        node.attributes.insert("group".into(), Attribute::Int(2));
+        assert!(!supports_packed_conv(
+            &node,
+            29,
+            &[static_shape([2, 16, 35]), audio[1].clone()],
+            &half
+        ));
+    }
 
     #[test]
     fn conv_1d_and_3d_admit_audio_and_video_vae_geometries() {

@@ -20876,6 +20876,97 @@ fn strict_dft_projection_and_high_rank_reduction() -> anyhow::Result<()> {
 
 #[test]
 #[ignore = "requires built Drift plugin and native backend libraries"]
+fn strict_packed_spatial_convolutions() -> anyhow::Result<()> {
+    let build = strict_test_builder()?;
+    for dtype in [DataType::Float16, DataType::BFloat16] {
+        let encode = |values: &[f32]| {
+            values
+                .iter()
+                .flat_map(|&v| {
+                    if dtype == DataType::Float16 {
+                        half::f16::from_f32(v).to_le_bytes()
+                    } else {
+                        half::bf16::from_f32(v).to_le_bytes()
+                    }
+                })
+                .collect::<Vec<_>>()
+        };
+        for height in [1usize, 3] {
+            let shape = |n, c, w| {
+                if height == 1 {
+                    vec![n, c, w]
+                } else {
+                    vec![n, c, height, w]
+                }
+            };
+            let xs = shape(2, 8, 35);
+            let ws = shape(6, 8, 3);
+            let ys = shape(2, 6, 35);
+            let mut g = Graph::new();
+            g.set_opset_import(String::new(), 29);
+            let x = g.create_named_value("x", dtype, static_shape(xs.clone()));
+            let w = g.create_named_value("w", dtype, static_shape(ws.clone()));
+            let b = g.create_named_value("b", dtype, static_shape([6]));
+            let y = g.create_named_value("y", dtype, static_shape(ys.clone()));
+            for id in [x, w, b] {
+                g.add_input(id);
+            }
+            g.add_output(y);
+            let mut conv = Node::new(NodeId(0), "Conv", vec![Some(x), Some(w), Some(b)], vec![y]);
+            conv.attributes
+                .insert("pads".into(), Attribute::Ints(vec![1; 2 * (xs.len() - 2)]));
+            g.insert_node(conv);
+            let mut session = build(g)?;
+            // Dyadic operands keep the reference exact across accumulation orders.
+            let values: Vec<_> = (0..xs.iter().product())
+                .map(|i: usize| ((i % 7) as f32 - 3.) / 8.)
+                .collect();
+            let input = Tensor::from_raw(dtype, xs, &encode(&values))?;
+            let bias = [0., 1., -1., 0.5, -0.5, 0.25];
+            let bt = Tensor::from_raw(dtype, vec![6], &encode(&bias))?;
+            for sign in [1., -1.] {
+                let weights: Vec<_> = (0..ws.iter().product())
+                    .map(|i: usize| sign * ((i % 5) as f32 - 2.) / 8.)
+                    .collect();
+                let wt = Tensor::from_raw(dtype, ws.clone(), &encode(&weights))?;
+                let actual = session.run(&[("x", &input), ("w", &wt), ("b", &bt)])?;
+                let mut expected = Vec::new();
+                for n in 0..2 {
+                    for (oc, &offset) in bias.iter().enumerate() {
+                        for row in 0..height {
+                            for col in 0usize..35 {
+                                let mut sum = offset;
+                                for ic in 0..8 {
+                                    for ky in 0..height {
+                                        for kx in 0..3 {
+                                            let r = (row + ky).wrapping_sub(height / 2);
+                                            let c = (col + kx).wrapping_sub(1usize);
+                                            if r < height && c < 35 {
+                                                sum += values[((n * 8 + ic) * height + r) * 35 + c]
+                                                    * weights
+                                                        [((oc * 8 + ic) * height + ky) * 3 + kx];
+                                            }
+                                        }
+                                    }
+                                }
+                                expected.push(sum);
+                            }
+                        }
+                    }
+                }
+                assert_eq!(actual[0].shape, ys);
+                anyhow::ensure!(
+                    actual[0].as_bytes() == encode(&expected),
+                    "{dtype:?} height={height} sign={sign}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
 fn strict_padded_convolution_preserves_border_and_runtime_weights() -> anyhow::Result<()> {
     let build = strict_test_builder()?;
     // Odd padding, partial vector lanes, more than one channel block

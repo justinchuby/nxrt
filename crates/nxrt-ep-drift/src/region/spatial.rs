@@ -344,6 +344,30 @@ macro_rules! conv3d_window {
 }
 
 #[test]
+fn half_mma_requires_half_activations_for_fp16_weights() {
+    for packed in [true, false] {
+        let source = build_conv3d_half_program(
+            true,
+            true,
+            1,
+            32,
+            None,
+            nxrt_ir::DataType::Float16,
+            packed,
+            [1, 32, 32],
+            [1, 3, 3],
+            [1, 32, 32],
+            [1, 1, 1],
+            [1, 1, 1],
+            [0, 1, 1],
+            32,
+        )
+        .code;
+        assert_eq!(source.contains("simdgroup_half8x8"), packed);
+    }
+}
+
+#[test]
 fn conv3d_window_distinguishes_depth_and_height() {
     let source = build_conv3d_half_program(
         false,
@@ -352,6 +376,7 @@ fn conv3d_window_distinguishes_depth_and_height() {
         1,
         None,
         nxrt_ir::DataType::Float16,
+        false,
         [17, 23, 29],
         [2, 3, 5],
         [7, 7, 7],
@@ -377,6 +402,7 @@ fn build_conv3d_half_program(
     ic: i32,
     bias_dtype: Option<nxrt_ir::DataType>,
     weight_dtype: nxrt_ir::DataType,
+    packed_input: bool,
     in_dhw: [i32; 3],
     k_dhw: [i32; 3],
     out_dhw: [i32; 3],
@@ -499,32 +525,36 @@ fn build_conv3d_half_program(
     let valid_in_row_w = if pair_rows { ow + kw - 1 } else { 32 + kw - 1 };
     let row_stride = 48; // bank-conflict-free >= 24 + 23
     let src_slices = (iw + 3) / 4;
-    // When Metal 3.1+/4.0 is available (`supports_tensor_ops`), `kw <= 3`, and
-    // weights are BFloat16 (same 8-bit exponent range as FP32, so narrowing
-    // FP32 activations to `bfloat` never overflows finite values like `70000.0`
-    // to `inf`), stage activations and all `kw` horizontal weight taps directly
-    // in `bfloat` SRAM (`Ws[kw][32][36]`), eliminating 5 of 6 barriers per
-    // `ic0` step and executing mixed-precision `simdgroup_bfloat8x8` ->
-    // `simdgroup_float8x8` FMAs at 2x throughput. Keep FP32 activations for
-    // Float16 weights to preserve full FP32 dynamic range.
-    let use_native_half_mma = supports_tensor_ops && kw <= 3 && weight_dtype == DataType::BFloat16;
-    let (sram_ty, mma_ty, zero_sram, cast_in, w_load_sram) = if use_native_half_mma {
-        (
-            "bfloat",
-            "simdgroup_bfloat8x8",
-            "bfloat(0.0bf)",
-            "bfloat",
-            "as_type<bfloat>(w_ptr[w_base + fx])",
-        )
-    } else {
-        (
-            "float",
-            "simdgroup_float8x8",
-            "0.0f",
-            "float",
-            w_load_fx.as_str(),
-        )
-    };
+    // Float16 MMA is lossless at the input only when the activation
+    // already came from a half port. Keep full range for FP32 activations.
+    let use_native_half_mma =
+        supports_tensor_ops && kw <= 3 && (weight_dtype == DataType::BFloat16 || packed_input);
+    let (sram_ty, mma_ty, zero_sram, cast_in, w_load_sram) =
+        if use_native_half_mma && weight_dtype == DataType::Float16 {
+            (
+                "half",
+                "simdgroup_half8x8",
+                "half(0.0f)",
+                "half",
+                "as_type<half>(w_ptr[w_base + fx])",
+            )
+        } else if use_native_half_mma {
+            (
+                "bfloat",
+                "simdgroup_bfloat8x8",
+                "bfloat(0.0bf)",
+                "bfloat",
+                "as_type<bfloat>(w_ptr[w_base + fx])",
+            )
+        } else {
+            (
+                "float",
+                "simdgroup_float8x8",
+                "0.0f",
+                "float",
+                w_load_fx.as_str(),
+            )
+        };
     // Padded-border IEEE-754 repair: zero-clamped `InRow` staging lets the fast
     // MMA loop run unbranched, but a padded border tap can multiply `0.0 * Inf`
     // (-> NaN) or overflow intermediate BF16/pre-bias terms (-> ±Inf) where the
@@ -975,6 +1005,7 @@ pub(super) fn convolution_3d_half(
     weights: Value,
     bias: Option<(Value, nxrt_ir::DataType)>,
     weight_dtype: nxrt_ir::DataType,
+    packed_input: bool,
     in_dhw: [i32; 3],
     k_dhw: [i32; 3],
     out_dhw: [i32; 3],
@@ -991,6 +1022,7 @@ pub(super) fn convolution_3d_half(
         ic,
         bias.map(|(_, dt)| dt),
         weight_dtype,
+        packed_input,
         in_dhw,
         k_dhw,
         out_dhw,
@@ -1056,6 +1088,7 @@ pub(crate) fn emit_graph_conv3d_half(
         ic,
         bias.map(|(_, dt)| dt),
         weight_dtype,
+        false,
         in_dhw,
         k_dhw,
         out_dhw,

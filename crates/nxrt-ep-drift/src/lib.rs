@@ -1958,8 +1958,10 @@ impl ExecutionProvider for DriftProvider {
             ))
         } else if node.is_default_domain() && node.op_type == "Conv" {
             Some((
-                region::supports_conv(node, opset, shapes, dtypes),
-                "ML Drift Conv requires rank 3–5 FP32 data, matching weights, and supported padding/stride/dilation attributes",
+                region::supports_conv(node, opset, shapes, dtypes)
+                    || (self.backend.builder_api.supports_subgroup()
+                        && region::supports_packed_conv(node, opset, shapes, dtypes)),
+                "ML Drift Conv requires supported FP32 or packed FP16/BF16 geometry and matching weights",
             ))
         } else if node.is_default_domain() && node.op_type == "Pad" {
             Some((
@@ -2672,18 +2674,28 @@ impl ExecutionProvider for DriftProvider {
         if node.is_default_domain() && node.op_type == "Conv" {
             let backend = Arc::clone(&self.backend);
             let node = node.clone();
-            return Ok(runtime_geometry::prepare("Conv", move |shapes| {
-                if let Some(convolution) = region::Conv2d::new(&node, opset, shapes) {
-                    return convolution.compile(&backend, shapes);
-                }
-                if let Some(convolution) = region::Conv3d::new(&node, opset, shapes) {
-                    return convolution.compile(&backend, shapes);
-                }
-                Err(EpError::KernelFailed(format!(
-                    "ML Drift Conv does not support concrete shapes {shapes:?} and attributes {:?}",
-                    node.attributes
-                )))
-            }));
+            let mapped: &'static [usize] =
+                if backend.supports_mapped_run() && backend.builder_api.supports_subgroup() {
+                    &[1]
+                } else {
+                    &[]
+                };
+            return Ok(runtime_geometry::prepare_mapped(
+                "Conv",
+                mapped,
+                move |shapes| {
+                    if let Some(convolution) = region::Conv2d::new(&node, opset, shapes) {
+                        return convolution.compile(&backend, shapes);
+                    }
+                    if let Some(convolution) = region::Conv3d::new(&node, opset, shapes) {
+                        return convolution.compile(&backend, shapes);
+                    }
+                    Err(EpError::KernelFailed(format!(
+                        "ML Drift Conv does not support concrete shapes {shapes:?} and attributes {:?}",
+                        node.attributes
+                    )))
+                },
+            ));
         }
         if let Some(permutation) = transpose::FlatTranspose::space_depth(node, opset, shapes) {
             return Ok(permutation.prepare(Arc::clone(&self.backend)));
