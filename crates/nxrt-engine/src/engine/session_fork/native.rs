@@ -92,7 +92,8 @@ impl Engine {
         let boundary = if let Some(shared) = shared {
             shared
         } else if active {
-            let bytes = native.snapshot_reservation_bytes().map_err(|error| {
+            let purpose = crate::native_decode::NativeSnapshotPurpose::Retained;
+            let bytes = native.snapshot_reservation_for(purpose).map_err(|error| {
                 snapshot_error(source, format!("inventory capture funding: {error:#}"))
             })?;
             let lease =
@@ -103,10 +104,10 @@ impl Engine {
                             format!("admit complete source capsule before capture: {error:#}"),
                         )
                     })?;
-            let state = native.snapshot_past().map_err(|error| {
+            let state = native.snapshot_past_with_purpose(purpose).map_err(|error| {
                 snapshot_error(
                     source,
-                    format!("capture actual executable source without token replay: {error:#}"),
+                    format!("admit complete source capsule and capture executable state without token replay: {error:#}"),
                 )
             })?;
             let proposer = super::super::native_proposer_state::NativeProposerState::capture(

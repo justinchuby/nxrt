@@ -341,12 +341,29 @@ fn eight_forks_share_one_32k_active_cut_until_the_last_owner_drops() -> anyhow::
     let shared = used() - baseline;
     eprintln!("32K x {BRANCHES} Host bytes: independent={independent}, forks={shared}");
     assert!(shared > 0);
-    assert_eq!(independent, BRANCHES as u64 * shared);
-    // Both exports fund the same manifest and exactly one boundary.
+    let payload = (INITIAL * 2 * std::mem::size_of::<f32>()) as u64;
+    assert!(independent >= BRANCHES as u64 * payload);
     assert!(
-        export(&mut engine)? == standalone,
-        "shared export bytes or Host usage differ"
+        shared < independent / BRANCHES as u64,
+        "an independent copy must fund extra map descriptors"
     );
+    let cut = engine.native_sessions[&children[0]]
+        .retained_execution
+        .as_ref()
+        .unwrap();
+    assert!(
+        cut.snapshot()
+            .shares_past_with(engine.native_session.as_ref().unwrap())
+    );
+    // The pinned export keeps the long-lived quota. Both exports need
+    // the same manifest and snapshot header, with no duplicate map.
+    let native = engine.native_session.as_mut().unwrap();
+    use crate::native_decode::NativeSnapshotPurpose::{Retained, Temporary};
+    let quota =
+        native.snapshot_reservation_for(Retained)? - native.snapshot_reservation_for(Temporary)?;
+    let pinned = export(&mut engine)?;
+    assert!(pinned.1 == standalone.1, "shared export bytes differ");
+    assert_eq!(pinned.0, standalone.0 + quota);
     // A checkpoint needs no second grant even when an owned copy cannot fit.
     let pressure = crate::engine::native_session_snapshot::reserve(
         &memory,
@@ -368,6 +385,12 @@ fn eight_forks_share_one_32k_active_cut_until_the_last_owner_drops() -> anyhow::
         children.push(engine.fork_session(plan)?);
     }
     assert_eq!(used() - baseline, shared);
+    let original = engine.checkpoint_native_session(source)?;
+    let crate::engine::native_session_snapshot::NativeCheckpointBoundary::Host(cut) =
+        &original.boundary
+    else {
+        panic!("expected a Host checkpoint")
+    };
     for (i, child) in children.into_iter().enumerate() {
         let suffix = (0..3)
             .map(|bit| ((i >> bit) & 1) as TokenId)
@@ -380,6 +403,10 @@ fn eight_forks_share_one_32k_active_cut_until_the_last_owner_drops() -> anyhow::
         let expected = u32::from(i != 0);
         assert_eq!(result.token_ids.as_slice(), [expected]);
         assert_causal_state(&engine, child, &history, expected);
+        assert!(
+            !cut.snapshot()
+                .shares_past_with(engine.native_session.as_ref().unwrap())
+        );
         engine.close_session(child)?;
     }
     assert_eq!(engine.native_session_version(source)?, base);

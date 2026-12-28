@@ -630,6 +630,19 @@ commit version, decoder identity, cursor, conditioning and proposer. A
 commit with identical tokens still changes the version. Fork permissions
 and ancestry checks apply independently to each request.
 
+The first reader can share the active decoder's completed Host tensor map.
+Its immutable owner keeps the map and tensors alive. A later writer needs
+exclusive ownership for in-place changes. CPU bindings, mutable kernels
+and proposer state still use their own snapshot protocols. A dense append
+may produce a new full tensor. Only a paged implementation promises
+page-granular copying.
+
+A file write can borrow the live tensors for the duration of the call.
+A retained checkpoint or parked owner can outlive that version. Keep a
+Host reservation for each retained payload unless the allocator proves
+it already charges the same Host authority and process manager. Sharing
+storage and releasing a budget reservation are separate decisions.
+
 When restoring A while B is active, keep a private undo for B until the
 decoder and proposer both succeed. If B already has a matching pin, park
 B on it and release the undo. Otherwise retain the undo as B's snapshot.

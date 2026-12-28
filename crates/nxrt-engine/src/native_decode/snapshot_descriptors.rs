@@ -244,6 +244,58 @@ mod tests {
     }
 
     #[test]
+    fn retained_host_cut_discounts_only_matching_tensor_owners() -> anyhow::Result<()> {
+        use NativeSnapshotPurpose::{Independent, Retained, Temporary};
+        let mut engine = engine("tiny-native-engine")?;
+        let memory = nxrt_ep_cpu::CpuBufferMemory::governed(
+            &engine.governor().process_memory_manager(),
+            Arc::new(engine.governor().memory().clone()),
+        )?;
+        let governed = crate::processor_memory::tests::allocator_in_memory(memory);
+        let external = nxrt_session::HostTensorAllocator::standalone();
+        let native = engine.native_session.as_mut().unwrap();
+        native.decode(&[0], 0)?;
+        let mut mixed = PendingPastMap::new(
+            Some(native.semantic_payload_scope()?),
+            native
+                .past
+                .iter()
+                .map(|(name, t)| Ok((name.as_str(), t.shape.len(), true))),
+        )?;
+        let mut funded = 0;
+        let mut unfunded = 0;
+        for (i, (name, tensor)) in native.past.iter().enumerate() {
+            let bytes = tensor.as_bytes();
+            let allocator = if i == 0 {
+                funded += bytes.len() as u64;
+                &governed
+            } else {
+                unfunded += bytes.len() as u64;
+                &external
+            };
+            mixed.insert_owned(
+                name,
+                allocator.from_raw(tensor.dtype, tensor.shape.clone(), bytes)?,
+                tensor.shape.len(),
+            )?;
+        }
+        assert!(funded > 0 && unfunded > 0);
+        native.past = mixed.finish()?;
+        let owned = native.snapshot_reservation_for(Independent)?;
+        let retained = native.snapshot_reservation_for(Retained)?;
+        let temporary = native.snapshot_reservation_for(Temporary)?;
+        assert_eq!(owned - retained, funded);
+        assert_eq!(retained - temporary, unfunded);
+        let pin = native.snapshot_past_with_purpose(Retained)?;
+        let copy = native.snapshot_past()?;
+        for (name, tensor) in &native.past {
+            assert!(Arc::ptr_eq(tensor, &pin.past[name]));
+            assert!(!Arc::ptr_eq(tensor, &copy.past[name]));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn intrinsic_snapshot_descriptors_borrowed_restore_copies_and_owned_restore_transfers()
     -> anyhow::Result<()> {
         let mut engine = engine("tiny-native-engine")?;

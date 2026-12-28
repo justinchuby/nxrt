@@ -538,13 +538,19 @@ pub struct CompressedStatePathStats {
     pub environment_reads: u64,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum NativeSnapshotPurpose {
+    /// An owned capture can be installed independently of the original tensors.
     Independent,
-    InstallationUndo,
+    /// Share the live past only within this operation (file write or rollback).
+    Temporary,
+    /// A same-decoder checkpoint can outlive the currently active history.
+    Retained,
 }
 
-/// Deep-copy of host-owned native state at a prefix or transaction boundary.
+/// Complete Host state at a prefix or transaction boundary. Same-decoder
+/// readers share completed, immutable tensors. Mutable bindings and node
+/// state always have independent snapshots.
 ///
 /// Host-native state includes the `past` tensor map and optional in-place CPU
 /// KV bindings. The snapshot retains both, together with hidden conditioning,
@@ -568,8 +574,8 @@ pub(crate) struct NativePastSnapshot {
 
 /// Complete same-decoder historical boundary. Its immutable Host past shares
 /// the original map, tensor and funding owners; mutable CPU bindings and typed
-/// kernel/RNG state remain independently captured. Only this factory can select
-/// shared capture, and restoration still validates the complete state contract.
+/// kernel/RNG state remain independently captured. Restoration still validates
+/// the complete state contract.
 pub(crate) struct NativeReplayBoundary {
     state: NativePastSnapshot,
     // Inline references are funded by the complete enclosing anchor's actual
@@ -674,6 +680,13 @@ impl NativePastSnapshot {
     pub(crate) fn conditioning_identity(&self) -> Option<NativeConditioningIdentity> {
         self.conditioning_identity
     }
+    #[cfg(test)]
+    pub(crate) fn shares_past_with(&self, decoder: &NativeDecodeSession) -> bool {
+        self.past
+            .version()
+            .is_some_and(|v| v.matches(&decoder.past))
+    }
+
     #[cfg(test)]
     pub(crate) fn host_contents(
         &self,
@@ -1605,28 +1618,34 @@ impl NativeDecodeSession {
     }
     pub(crate) fn capture_replay_boundary(&mut self) -> anyhow::Result<NativeReplayBoundary> {
         Ok(NativeReplayBoundary {
-            state: self.snapshot_past_with_purpose(NativeSnapshotPurpose::InstallationUndo)?,
+            state: self.snapshot_past_with_purpose(NativeSnapshotPurpose::Retained)?,
             physical_origin: Arc::clone(self.physical_output_origin()),
             loaded_identity: self.state_identity,
         })
     }
 
-    /// Private installation retains immutable owners from this same borrowed
-    /// decoder. The existing descriptor admission funds the complete snapshot
-    /// header; no additional replay wrapper or unfunded capsule is created.
-    pub(crate) fn snapshot_installation_undo(&mut self) -> anyhow::Result<NativePastSnapshot> {
-        self.snapshot_past_with_purpose(NativeSnapshotPurpose::InstallationUndo)
+    /// Same-decoder readers share immutable completed tensors. A temporary
+    /// borrow cannot outlive the current operation. Longer-lived cuts still
+    /// need a quota for any bytes without matching Host and process funding.
+    pub(crate) fn snapshot_reservation_for(
+        &mut self,
+        purpose: NativeSnapshotPurpose,
+    ) -> anyhow::Result<u64> {
+        let total = self.snapshot_reservation_bytes()?;
+        if purpose == NativeSnapshotPurpose::Independent {
+            return Ok(total);
+        }
+        let scope = self.semantic_payload_scope()?;
+        let mut bytes = total;
+        for tensor in self.past.values() {
+            if purpose == NativeSnapshotPurpose::Temporary || scope.funds_host_tensor(tensor)? {
+                bytes = bytes.checked_sub(u64::try_from(tensor.as_bytes().len())?)
+                    .context("shared Native Host past exceeds snapshot inventory; check the retained tensor sizes")?;
+            }
+        }
+        Ok(bytes)
     }
-    pub(crate) fn installation_undo_reservation_bytes(&mut self) -> anyhow::Result<u64> {
-        self.past.require_host_completion()?;
-        let shared_past = self.past.values().try_fold(0u64, |sum, tensor| {
-            sum.checked_add(u64::try_from(tensor.as_bytes().len())?)
-                .context("private Native installation past payload count overflows")
-        })?;
-        self.snapshot_reservation_bytes()?.checked_sub(shared_past)
-            .context("shared Native installation past exceeds the legacy non-semantic snapshot inventory")
-    }
-    fn snapshot_past_with_purpose(
+    pub(crate) fn snapshot_past_with_purpose(
         &mut self,
         purpose: NativeSnapshotPurpose,
     ) -> anyhow::Result<NativePastSnapshot> {
@@ -1656,7 +1675,7 @@ impl NativeDecodeSession {
             NativeSnapshotPurpose::Independent => self
                 .past
                 .clone_admitted(Some(self.semantic_payload_scope()?))?,
-            NativeSnapshotPurpose::InstallationUndo => self.past.clone(),
+            NativeSnapshotPurpose::Temporary | NativeSnapshotPurpose::Retained => self.past.clone(),
         };
         let node_states = self.capture_node_states(purpose)?;
         descriptors.audit_parts(&node_states, node_states.capacity(), cpu_kv.as_ref())?;

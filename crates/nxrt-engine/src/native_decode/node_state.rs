@@ -271,7 +271,7 @@ fn capture_with_purpose(
                 state.portable_len(),
                 crate::ProcessorAllocationRole::SemanticState,
             )?;
-            if matches!(purpose, super::NativeSnapshotPurpose::InstallationUndo) {
+            if purpose != super::NativeSnapshotPurpose::Independent {
                 // This is a newly allocated private serialized copy, never the
                 // old kernel/live owner. Preserve its strong retirement on success too.
                 payload.require_backing_release();

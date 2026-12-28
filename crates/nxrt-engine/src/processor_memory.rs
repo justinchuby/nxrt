@@ -130,6 +130,16 @@ enum ScopeStorage {
     },
 }
 impl ProcessorAllocationScope {
+    pub(crate) fn funds_host_tensor(&self, tensor: &nxrt_session::Tensor) -> anyhow::Result<bool> {
+        let Some(manager) = self.inner.manager.as_ref() else {
+            return Ok(false);
+        };
+        Ok(tensor
+            .host_tensor_allocator()?
+            .host_payload_funding()
+            .is_some_and(|proof| proof.matches(self.host_authority_id(), manager)))
+    }
+
     pub(crate) fn ensure_matching_host_allocator(
         &self,
         allocator: &nxrt_session::HostTensorAllocator,
@@ -1211,6 +1221,8 @@ pipeline:
             )))
         };
         let local = books();
+        let tensor =
+            allocator(&manager, local.clone()).zeros(nxrt_ir::DataType::Float32, vec![4])?;
         let a = ProcessorAllocationScope::external_host(local.clone(), &manager)?;
         let b = ProcessorAllocationScope::external_host(local.clone(), &manager)?;
         let other_books = ProcessorAllocationScope::external_host(books(), &manager)?;
@@ -1222,6 +1234,14 @@ pipeline:
         assert!(!a.shares_host_funding(&other_manager));
         let standalone = ProcessorAllocationScope::standalone(4096);
         assert!(!standalone.shares_host_funding(&standalone));
+        assert!(a.funds_host_tensor(&tensor)?);
+        assert!(b.funds_host_tensor(&tensor)?);
+        assert!(!other_books.funds_host_tensor(&tensor)?);
+        assert!(!other_manager.funds_host_tensor(&tensor)?);
+        assert!(!standalone.funds_host_tensor(&tensor)?);
+        let ungoverned = nxrt_session::HostTensorAllocator::standalone()
+            .zeros(nxrt_ir::DataType::Float32, vec![4])?;
+        assert!(!a.funds_host_tensor(&ungoverned)?);
         Ok(())
     }
 
