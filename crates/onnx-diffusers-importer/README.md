@@ -608,6 +608,23 @@ with one for retained tokens and zero for padding. The output is a single
 `noise_pred` tensor in NCTHW order. Spatial masks, custom crops, text
 encoding, sampling and video decoding are outside this prediction profile.
 
+### Stable Audio from projected conditioning
+
+Call `import_conditioned_stable_audio` on a snapshot containing `transformer/`,
+`scheduler/` and `vae/`. Supply FP32 `encoder_hidden_states` of shape
+`[2, tokens, context_width]` and `global_hidden_states` of shape
+`[2, 1, global_width]`, in negative then positive order. These are the
+projected text and timing inputs to the transformer. Supply either a UINT64
+`seed` or FP32 `noise` of shape `[1, in_channels, sample_size]`.
+
+The workflow takes optional scalar `steps` (INT64, 1 to 10000) and
+`guidance_scale` (FP32, default 7). It computes both guidance branches,
+uses deterministic second-order EDM DPM-Solver++ midpoint with a zero
+endpoint and decodes the full latent into `audio` with a WAV output contract.
+Karras and exponential grids support epsilon and velocity predictions.
+Text encoding, timing projection and trimming to a requested interval
+are still the caller's responsibility for this entry point.
+
 ### Stable Audio waveform decoder
 
 Call `import_oobleck_decoder(dir, config_limits, weight_limits, graph_limits, admission)`

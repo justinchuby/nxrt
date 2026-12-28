@@ -8,6 +8,7 @@ use crate::{
 };
 use nxrt_ir::{Attribute, DataType, Dim, Graph};
 
+pub mod edm;
 pub mod geometry;
 pub mod ipndm;
 pub mod schedule;
@@ -237,25 +238,7 @@ impl LatentShape {
         let dims = self.dims(&mut g, guided)?;
         let state = g.input("state", F, dims)?;
         let row = schedule_row(&mut g, 4)?;
-        let mut op = g.ops();
-        let t = column(&mut op, &row, 0)?;
-        let scale = column(&mut op, &row, 1)?;
-        let scaled = op.mul(&state, &scale)?;
-        let sample = op.cast(&scaled, check_dtype(dtype)?)?;
-        let x = if guided {
-            op.onnx(
-                "Concat",
-                &[(&sample).into(), (&sample).into()],
-                &[("axis", Attribute::Int(0))],
-            )?
-        } else {
-            sample
-        };
-        let timeline = if shared { &state } else { &x };
-        let rows = op.onnx("Shape", &[timeline.into()], &[("end", Attribute::Int(1))])?;
-        let time = op.onnx("Expand", &[(&t).into(), (&rows).into()], &[])?;
-        g.output("sample", &x)?;
-        g.output("timestep", &time)?;
+        prepare_inputs(&mut g, &state, &row, guided, dtype, shared)?;
         g.finish()
     }
 
@@ -656,6 +639,36 @@ pub fn latent_row(limits: Limits, channels: usize) -> Result<Graph> {
     g.finish()
 }
 
+fn prepare_inputs(
+    g: &mut GraphBuilder,
+    state: &Value,
+    row: &Value,
+    guided: bool,
+    dtype: DataType,
+    shared: bool,
+) -> Result<()> {
+    let mut op = g.ops();
+    let t = column(&mut op, row, 0)?;
+    let scale = column(&mut op, row, 1)?;
+    let scaled = op.mul(state, &scale)?;
+    let sample = op.cast(&scaled, check_dtype(dtype)?)?;
+    let x = if guided {
+        op.onnx(
+            "Concat",
+            &[(&sample).into(), (&sample).into()],
+            &[("axis", Attribute::Int(0))],
+        )?
+    } else {
+        sample
+    };
+    let timeline = if shared { state } else { &x };
+    let rows = op.onnx("Shape", &[timeline.into()], &[("end", Attribute::Int(1))])?;
+    let time = op.onnx("Expand", &[(&t).into(), (&rows).into()], &[])?;
+    g.output("sample", &x)?;
+    g.output("timestep", &time)?;
+    Ok(())
+}
+
 fn schedule_row(g: &mut GraphBuilder, width: usize) -> Result<Value> {
     let n = g.symbol("steps")?;
     let step = g.input("step", DataType::Int64, vec![])?;
@@ -682,6 +695,80 @@ mod tests {
             .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused().unwrap())
             .build()
             .unwrap()
+    }
+    #[test]
+    fn edm_midpoint_matches_diffusers_across_requests() {
+        use edm::{Schedule, Spacing};
+        let limits = Limits {
+            max_nodes: 128,
+            max_inline_bytes: 1024,
+        };
+        let shape = [1, 1, 1];
+        let mut coordinate = session(edm::coordinate(shape, limits, false).unwrap());
+        let mut update = session(edm::update(shape, limits).unwrap());
+        let sample = |x| Tensor::from_f32(&shape, &[x]).unwrap();
+        // Diffusers 0.35.2 EDMDPMSolverMultistepScheduler with noise 0.23
+        // and a synthetic model returning 0.31 * scaled_sample + 0.12 * t.
+        for (schedule, expected) in [
+            (
+                Schedule {
+                    min: 0.002,
+                    max: 80.,
+                    data: 0.5,
+                    spacing: Spacing::Karras(7.),
+                    velocity: false,
+                },
+                [0.10209929, 0.10230944, 0.169526, 0.17638206],
+            ),
+            (
+                Schedule {
+                    min: 0.3,
+                    max: 500.,
+                    data: 1.,
+                    spacing: Spacing::Exponential,
+                    velocity: true,
+                },
+                [95.70323, -0.14616042, 0.13019107, 0.13581896],
+            ),
+        ] {
+            let mut grid = session(schedule.grid(shape, limits).unwrap());
+            let noise = sample(0.23);
+            for (n, target) in [1, 2, 7, 20].into_iter().zip(expected) {
+                let steps = Tensor::from_i64(&[], &[n]).unwrap();
+                let [rows, count, mut state]: [_; 3] = grid
+                    .run(&[("steps", &steps), ("noise", &noise)])
+                    .unwrap()
+                    .try_into()
+                    .ok()
+                    .unwrap();
+                assert_eq!(count.to_vec_i64(), [n]);
+                let mut previous = sample(0.);
+                for i in 0..n {
+                    let step = Tensor::from_i64(&[], &[i]).unwrap();
+                    let point = coordinate
+                        .run(&[("step", &step), ("schedule", &rows), ("state", &state)])
+                        .unwrap();
+                    let prediction =
+                        sample(point[0].to_vec_f32()[0] * 0.31 + point[1].to_vec_f32()[0] * 0.12);
+                    [state, previous] = update
+                        .run(&[
+                            ("row", &point[2]),
+                            ("state", &state),
+                            ("previous", &previous),
+                            ("prediction", &prediction),
+                        ])
+                        .unwrap()
+                        .try_into()
+                        .ok()
+                        .unwrap();
+                }
+                let actual = state.to_vec_f32()[0];
+                assert!(
+                    (actual - target).abs() < 2e-5 * (1. + target.abs()),
+                    "{n}: {actual} vs {target}"
+                );
+            }
+        }
     }
     #[test]
     fn ipndm_grid_bounds_requests_and_preserves_adjacent_endpoints() {

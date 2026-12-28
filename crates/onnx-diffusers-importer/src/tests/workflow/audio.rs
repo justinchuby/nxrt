@@ -360,6 +360,120 @@ fn adaptive_audio_rejects_inconsistent_projections() -> Result<()> {
 mod ace;
 mod longcat;
 
+fn oobleck(dir: &Path, dtype: &str, modern: bool, channels: usize) -> serde_json::Value {
+    let cfg = json!({"_class_name":"AutoencoderOobleck","decoder_channels":4,"channel_multiples":[1,2],"downsampling_ratios":[2,3],"decoder_input_channels":channels,"encoder_hidden_size":4,"audio_channels":2,"sampling_rate":16000});
+    write(dir, "config.json", cfg.clone());
+    named_weights(
+        &dir.join("diffusion_pytorch_model.safetensors"),
+        dtype,
+        |name, n| {
+            let canonical = name
+                .replace("parametrizations.weight.original0", "weight_g")
+                .replace("parametrizations.weight.original1", "weight_v");
+            distinct_weights(&canonical, n)
+        },
+        |t| {
+            t("encoder.conv1.bias", &[4]);
+            let mut filter = |n: &str, shape: [usize; 3], bias: Option<usize>| {
+                let (g, v) = if modern {
+                    (
+                        "parametrizations.weight.original0",
+                        "parametrizations.weight.original1",
+                    )
+                } else {
+                    ("weight_g", "weight_v")
+                };
+                t(&format!("{n}.{g}"), &[shape[0], 1, 1]);
+                t(&format!("{n}.{v}"), &shape);
+                if let Some(d) = bias {
+                    t(&format!("{n}.bias"), &[d]);
+                }
+            };
+            filter("decoder.conv1", [8, channels, 7], Some(8));
+            for (i, shape) in [[8, 4, 6], [4, 4, 4]].into_iter().enumerate() {
+                let n = format!("decoder.block.{i}");
+                filter(&format!("{n}.conv_t1"), shape, Some(4));
+                for j in 1..=3 {
+                    filter(&format!("{n}.res_unit{j}.conv1"), [4, 4, 7], Some(4));
+                    filter(&format!("{n}.res_unit{j}.conv2"), [4, 4, 1], Some(4));
+                }
+            }
+            filter("decoder.conv2", [2, 4, 7], None);
+            for k in ["alpha", "beta"] {
+                t(&format!("decoder.snake1.{k}"), &[1, 4, 1]);
+                for (i, d) in [8, 4].into_iter().enumerate() {
+                    t(&format!("decoder.block.{i}.snake1.{k}"), &[1, d, 1]);
+                    for j in 1..=3 {
+                        for s in 1..=2 {
+                            t(
+                                &format!("decoder.block.{i}.res_unit{j}.snake{s}.{k}"),
+                                &[1, 4, 1],
+                            );
+                        }
+                    }
+                }
+            }
+        },
+    );
+    cfg
+}
+
+#[test]
+fn stable_audio_sampling_replays_after_step_overrides() -> Result<()> {
+    let root = snapshot();
+    oobleck(&root.path().join("vae"), "F16", true, 4);
+    let mut cfg = json!({"_class_name":"EDMDPMSolverMultistepScheduler","sigma_min":0.3,"sigma_max":500.0,"sigma_schedule":"exponential","sigma_data":1.0,"prediction_type":"v_prediction"});
+    let file = "scheduler/scheduler_config.json";
+    write(root.path(), file, cfg.clone());
+    let build = || {
+        import_conditioned_stable_audio(
+            root.path(),
+            3,
+            Limits::default(),
+            WeightLimits::default(),
+            dance::limits(),
+            Arc::new(Admission),
+        )
+    };
+    let mut engine = package(root.path(), build()?)?;
+    let request = |steps: Option<i64>| -> Result<_> {
+        let mut req =
+            PipelineGenerateRequest::new(GenerateRequest::new(GeneratePrompt::TokenIds(vec![])))
+                .with_input("noise", Tensor::from_slice_f32(&values(32), &[1, 4, 8])?)
+                .with_input(
+                    "global_hidden_states",
+                    Tensor::from_slice_f32(&values(12), &[2, 1, 6])?,
+                )
+                .with_input(
+                    "encoder_hidden_states",
+                    Tensor::from_slice_f32(&values(60), &[2, 3, 10])?,
+                );
+        if let Some(n) = steps {
+            req = req.with_input("steps", Tensor::from_slice_i64(&[n], &[])?);
+        }
+        Ok(req)
+    };
+    let mut render = |steps| -> Result<_> {
+        let outputs = engine.run_pipeline_outputs(request(steps)?)?;
+        let wave = outputs.aggregate("audio").unwrap();
+        assert_eq!(wave.shape(), [1, 2, 46]);
+        let pcm = wave.to_vec_f32()?;
+        assert!(pcm.iter().all(|x| x.is_finite()));
+        let wav =
+            engine.encode_audio_output(&outputs, "audio", nxrt_engine::AudioOutputFormat::Wav)?;
+        assert_eq!(&wav.bytes[..4], b"RIFF");
+        Ok(pcm)
+    };
+    let first = render(None)?;
+    assert_ne!(first, render(Some(1))?);
+    assert!(render(Some(0)).is_err());
+    assert_eq!(first, render(Some(3))?);
+    cfg["algorithm_type"] = json!("sde-dpmsolver++");
+    write(root.path(), file, cfg);
+    assert!(build().is_err());
+    Ok(())
+}
+
 // Diffusers 0.35.2 AutoencoderOobleck.decode with distinct_weights.
 // The odd first stride drops one sample before the even stride doubles it.
 #[test]
@@ -367,60 +481,7 @@ fn oobleck_decodes_dynamic_stereo_and_exports_wav() -> Result<()> {
     for (dtype, modern) in [("F32", false), ("F16", true), ("BF16", false)] {
         let root = tempdir()?;
         let dir = root.path().join("vae");
-        let mut cfg = json!({"_class_name":"AutoencoderOobleck","decoder_channels":4,"channel_multiples":[1,2],"downsampling_ratios":[2,3],"decoder_input_channels":2,"encoder_hidden_size":4,"audio_channels":2,"sampling_rate":16000});
-        write(&dir, "config.json", cfg.clone());
-        named_weights(
-            &dir.join("diffusion_pytorch_model.safetensors"),
-            dtype,
-            |name, n| {
-                let canonical = name
-                    .replace("parametrizations.weight.original0", "weight_g")
-                    .replace("parametrizations.weight.original1", "weight_v");
-                distinct_weights(&canonical, n)
-            },
-            |t| {
-                t("encoder.conv1.bias", &[4]);
-                let mut filter = |n: &str, shape: [usize; 3], bias: Option<usize>| {
-                    let (g, v) = if modern {
-                        (
-                            "parametrizations.weight.original0",
-                            "parametrizations.weight.original1",
-                        )
-                    } else {
-                        ("weight_g", "weight_v")
-                    };
-                    t(&format!("{n}.{g}"), &[shape[0], 1, 1]);
-                    t(&format!("{n}.{v}"), &shape);
-                    if let Some(d) = bias {
-                        t(&format!("{n}.bias"), &[d]);
-                    }
-                };
-                filter("decoder.conv1", [8, 2, 7], Some(8));
-                for (i, shape) in [[8, 4, 6], [4, 4, 4]].into_iter().enumerate() {
-                    let n = format!("decoder.block.{i}");
-                    filter(&format!("{n}.conv_t1"), shape, Some(4));
-                    for j in 1..=3 {
-                        filter(&format!("{n}.res_unit{j}.conv1"), [4, 4, 7], Some(4));
-                        filter(&format!("{n}.res_unit{j}.conv2"), [4, 4, 1], Some(4));
-                    }
-                }
-                filter("decoder.conv2", [2, 4, 7], None);
-                for k in ["alpha", "beta"] {
-                    t(&format!("decoder.snake1.{k}"), &[1, 4, 1]);
-                    for (i, d) in [8, 4].into_iter().enumerate() {
-                        t(&format!("decoder.block.{i}.snake1.{k}"), &[1, d, 1]);
-                        for j in 1..=3 {
-                            for s in 1..=2 {
-                                t(
-                                    &format!("decoder.block.{i}.res_unit{j}.snake{s}.{k}"),
-                                    &[1, 4, 1],
-                                );
-                            }
-                        }
-                    }
-                }
-            },
-        );
+        let mut cfg = oobleck(&dir, dtype, modern, 2);
         let build = || {
             import_oobleck_decoder(
                 &dir,

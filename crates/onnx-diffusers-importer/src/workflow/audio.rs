@@ -1,4 +1,4 @@
-//! Improved pseudo-numerical diffusion for unconditional waveform models.
+//! Waveform and latent audio sampling workflows.
 use super::*;
 use nxrt_mobius::models::diffusion::policy::{geometry::WaveGeometry, ipndm};
 
@@ -153,17 +153,194 @@ pub fn import_oobleck_decoder(
     let decoder = crate::audio::oobleck::decode(dir, config, weights, limits, admission)?;
     let stage = Stage::learned("vae", decoder.component)?;
     let ports = stage.ports()?;
-    let mut output = contract("float32", &[1, decoder.channels, 1])?;
-    output.shape[2] = TensorDimension::Symbol("samples".into());
     let wf = WorkflowBuilder::new().application_input(
         "latent",
         "latent",
         ports.inputs["latent"].clone(),
     );
     let (wf, model) = register_stages(wf, stage, [])?;
-    let wf = waveform_output(wf, output, decoder.sample_rate, decoder.channels)?
+    finish_decoder(wf, model, decoder.channels, decoder.sample_rate)
+}
+
+fn finish_decoder(
+    wf: WorkflowBuilder,
+    model: ModelAssembly<WeightStore>,
+    channels: usize,
+    rate: usize,
+) -> Result<ModelArtifact<WeightStore>> {
+    let mut output = contract("float32", &[1, channels, 1])?;
+    output.shape[2] = TensorDimension::Symbol("samples".into());
+    let wf = waveform_output(wf, output, rate, channels)?
         .step(invoke("vae", [("latent", "latent")], [("audio", "pcm")]))
         .emit("audio", "pcm", WorkflowEmitMode::Replace);
     let metadata = MetadataBuilder::new().workflow(wf.build()?).build()?;
     Ok(model.metadata(metadata)?.finish()?)
+}
+use nxrt_mobius::models::diffusion::policy::edm;
+
+fn edm_schedule(root: &Path, limits: Limits) -> Result<edm::Schedule> {
+    let source = Component::read(
+        root.join("scheduler"),
+        Role::Scheduler,
+        "EDMDPMSolverMultistepScheduler".into(),
+        limits,
+    )?;
+    let c = &source.config;
+    let option = |key: &str, expected: serde_json::Value| -> Result<()> {
+        ensure!(
+            c.get(key).is_none_or(|v| *v == expected),
+            "unsupported EDM {key}, expected {expected}"
+        );
+        Ok(())
+    };
+    option("algorithm_type", "dpmsolver++".into())?;
+    option("solver_type", "midpoint".into())?;
+    option("solver_order", 2.into())?;
+    option("thresholding", false.into())?;
+    option("final_sigmas_type", "zero".into())?;
+    let number =
+        |key: &str, default: f32| -> Result<f32> {
+            match c.get(key) {
+                None => Ok(default),
+                Some(v) => Ok(serde_json::from_value(v.clone())
+                    .with_context(|| format!("invalid EDM {key}"))?),
+            }
+        };
+    let spacing = if c["sigma_schedule"] == "exponential" {
+        edm::Spacing::Exponential
+    } else {
+        option("sigma_schedule", "karras".into())?;
+        edm::Spacing::Karras(number("rho", 7.)?)
+    };
+    let velocity = c["prediction_type"] == "v_prediction";
+    if !velocity {
+        option("prediction_type", "epsilon".into())?;
+    }
+    Ok(edm::Schedule {
+        min: number("sigma_min", 0.002)?,
+        max: number("sigma_max", 80.)?,
+        data: number("sigma_data", 0.5)?,
+        spacing,
+        velocity,
+    })
+}
+
+/// Denoise one full clip from projected context and duration embeddings.
+/// Both conditioning inputs take two rows, negative then positive.
+pub fn import_conditioned_stable_audio(
+    root: &Path,
+    count: usize,
+    config: Limits,
+    weights: WeightLimits,
+    limits: GraphLimits,
+    admission: Arc<dyn ExternalMappingAdmission>,
+) -> Result<ModelArtifact<WeightStore>> {
+    ensure!(
+        (1..=edm::MAX_STEPS).contains(&count),
+        "invalid EDM step count {count}"
+    );
+    let schedule = edm_schedule(root, config)?;
+    let (dit, shape) = crate::audio::stable_audio(
+        &root.join("transformer"),
+        config,
+        weights,
+        limits,
+        admission.clone(),
+    )?;
+    let decoder =
+        crate::audio::oobleck::decode(&root.join("vae"), config, weights, limits, admission)?;
+    let [_, channels, frames] = shape;
+    ensure!(
+        channels == decoder.latent_channels,
+        "audio transformer and decoder latent channels differ"
+    );
+    let transformer = Stage::learned("transformer", dit)?;
+    let ports = transformer.ports()?;
+    ensure!(
+        ports.outputs["noise_pred"].shape[1] == ports.inputs["sample"].shape[1],
+        "EDM requires matching input and output channels"
+    );
+    let (mut wf, draw) = noise::choice(limits, &shape)?;
+    for name in ["encoder_hidden_states", "global_hidden_states"] {
+        let mut input = ports.inputs[name].clone();
+        input.shape[0] = TensorDimension::Fixed(2);
+        wf = wf.application_input(name, name, input);
+    }
+    wf = step_control(wf, count)?
+        .application_input_with_default(
+            "guidance_scale",
+            "guidance_scale",
+            contract("float32", &[])?,
+            LiteralValue::Scalar(ScalarValue::Float(7.)),
+        )
+        .step(invoke(
+            "sampling_grid",
+            [("steps", "steps"), ("noise", "initial_noise")],
+            [
+                ("rows", "schedule"),
+                ("evaluations", "count"),
+                ("initial", "initial"),
+            ],
+        ));
+    let mut carried = vec![];
+    for (name, next) in [("latent", "updated"), ("previous", "current")] {
+        wf = wf.state(name, state_cell(contract("float32", &shape)?, "initial"));
+        carried.push(WorkflowCarry {
+            cell: name.into(),
+            initial: Some("initial".into()),
+            next: next.into(),
+        });
+    }
+    let layout = LatentShape::Packed {
+        batch: 1,
+        sequence: channels,
+        width: frames,
+    };
+    let stages = [
+        draw,
+        Stage::policy("sampling_grid", schedule.grid(shape, limits)?),
+        Stage::policy("coordinate", edm::coordinate(shape, limits, true)?),
+        Stage::policy("guidance", layout.guidance(limits, DataType::Float32)?),
+        Stage::policy("update", edm::update(shape, limits)?),
+        Stage::learned("vae", decoder.component)?,
+    ];
+    let (wf, model) = register_stages(wf, transformer, stages)?;
+    let body = vec![
+        invoke(
+            "coordinate",
+            [
+                ("schedule", "schedule"),
+                ("step", "index"),
+                ("state", "latent"),
+            ],
+            [("timestep", "time"), ("sample", "sample"), ("row", "row")],
+        ),
+        invoke(
+            "transformer",
+            [
+                ("sample", "sample"),
+                ("timestep", "time"),
+                ("encoder_hidden_states", "encoder_hidden_states"),
+                ("global_hidden_states", "global_hidden_states"),
+            ],
+            [("noise_pred", "pair")],
+        ),
+        invoke(
+            "guidance",
+            [("prediction", "pair"), ("guidance_scale", "guidance_scale")],
+            [("estimate", "prediction")],
+        ),
+        invoke(
+            "update",
+            [
+                ("state", "latent"),
+                ("previous", "previous"),
+                ("prediction", "prediction"),
+                ("row", "row"),
+            ],
+            [("next", "updated"), ("current", "current")],
+        ),
+    ];
+    let wf = wf.step(sampling_loop(body, carried)?);
+    finish_decoder(wf, model, decoder.channels, decoder.sample_rate)
 }

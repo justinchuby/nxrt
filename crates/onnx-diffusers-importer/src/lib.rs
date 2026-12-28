@@ -147,8 +147,8 @@ mod tokenizer;
 mod workflow;
 pub use nxrt_mobius::state::PhiloxSeed;
 pub use workflow::{
-    NoiseInput, TokenPipelineOptions, import_animatediff, import_diffusers, import_oobleck_decoder,
-    import_token_pipeline, import_with_audio_limit,
+    NoiseInput, TokenPipelineOptions, import_animatediff, import_conditioned_stable_audio,
+    import_diffusers, import_oobleck_decoder, import_token_pipeline, import_with_audio_limit,
 };
 mod flow;
 pub use flow::aura::import_auraflow;

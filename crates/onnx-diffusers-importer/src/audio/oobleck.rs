@@ -27,6 +27,7 @@ impl SourceProfile for Config {
 
 pub(crate) struct Synthesis {
     pub component: ComponentGraph,
+    pub latent_channels: usize,
     pub channels: usize,
     pub sample_rate: usize,
 }
@@ -112,6 +113,7 @@ pub(crate) fn decode(
         output: b.filter("decoder.conv2", [c.audio_channels, widths[0], 7], None)?,
     };
     Ok(Synthesis {
+        latent_channels: c.decoder_input_channels,
         component: b.finish(model.build(limits)?, inspected, admission)?,
         channels: c.audio_channels,
         sample_rate: c.sampling_rate,
