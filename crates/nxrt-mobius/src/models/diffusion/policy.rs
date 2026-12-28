@@ -458,19 +458,94 @@ pub fn mask_negative_conditioning(
     Ok((mask(context, &[-1, 1, 1])?, mask(pooled, &[-1, 1])?))
 }
 
-/// Broadcast one request scalar for a denoiser with a per-sample input.
-/// Run once before sampling. Derive the batch from the conditioning tensor.
-pub fn batch_guidance(limits: Limits) -> Result<Graph> {
+/// Prepare an unmasked text tower and optional per-row distilled guidance.
+/// Explicit token matrices determine their own width. For a right-padded
+/// tokenizer, truncate to the requested width while keeping the trailing EOS.
+pub fn flow_text(
+    limits: Limits,
+    capacity: usize,
+    terminal: Option<i64>,
+    guidance: bool,
+) -> Result<Graph> {
     let mut g = GraphBuilder::new(limits);
-    let scale = g.input("guidance_scale", F, vec![])?;
     let batch = g.symbol("batch")?;
     let tokens = g.symbol("tokens")?;
     let ids = g.input("input_ids", DataType::Int64, vec![batch, tokens])?;
+    let shape = g.ops().shape(&ids)?;
+    let width = column(&mut g.ops(), &shape, 1)?;
+    let length = if terminal.is_some() {
+        g.input("length", DataType::Int64, vec![])?
+    } else {
+        width.clone()
+    };
     let mut op = g.ops();
-    let shape = op.onnx("Shape", &[(&ids).into()], &[("end", Attribute::Int(1))])?;
-    let values = op.onnx("Expand", &[(&scale).into(), (&shape).into()], &[])?;
-    g.output("guidance", &values)?;
+    let cap = i64::try_from(capacity).map_err(|_| invalid("text capacity overflow"))?;
+    let positive = op.onnx("Greater", &[(&length).into(), Input::I64(0)], &[])?;
+    let within = op.onnx("LessOrEqual", &[(&length).into(), Input::I64(cap)], &[])?;
+    let fits = op.onnx("LessOrEqual", &[(&length).into(), (&width).into()], &[])?;
+    let valid = op.onnx("And", &[(&positive).into(), (&within).into()], &[])?;
+    let valid = op.onnx("And", &[(&valid).into(), (&fits).into()], &[])?;
+    let guard = valid_index(&mut op, &valid)?;
+    let length = op.add(&length, &guard)?;
+    let end = op.reshape_to(&length, &[1])?;
+    let selected = op.onnx(
+        "Slice",
+        &[
+            (&ids).into(),
+            Input::Ints(&[0]),
+            (&end).into(),
+            Input::Ints(&[1]),
+        ],
+        &[],
+    )?;
+    let selected = if let Some(eos) = terminal {
+        let last = op.onnx("Sub", &[(&end).into(), Input::I64(1)], &[])?;
+        let suffix = op.onnx(
+            "Slice",
+            &[
+                (&ids).into(),
+                (&last).into(),
+                Input::Ints(&[i64::MAX]),
+                Input::Ints(&[1]),
+            ],
+            &[],
+        )?;
+        let terminal = op.onnx("Equal", &[(&suffix).into(), Input::I64(eos)], &[])?;
+        let terminal = op.cast(&terminal, DataType::Int64)?;
+        let clipped = op.onnx("ReduceMax", &[(&terminal).into(), Input::Ints(&[1])], &[])?;
+        let clipped = op.cast(&clipped, DataType::Bool)?;
+        let positions = op.onnx(
+            "Range",
+            &[Input::I64(0), (&length).into(), Input::I64(1)],
+            &[],
+        )?;
+        let boundary = op.onnx("Equal", &[(&positions).into(), (&last).into()], &[])?;
+        let replace = op.onnx("And", &[(&boundary).into(), (&clipped).into()], &[])?;
+        op.onnx(
+            "Where",
+            &[(&replace).into(), Input::I64(eos), (&selected).into()],
+            &[],
+        )?
+    } else {
+        selected
+    };
+    let dims = op.shape(&selected)?;
+    let mask = op.onnx("Expand", &[Input::I64(1), (&dims).into()], &[])?;
+    if guidance {
+        expand_guidance(&mut g, &ids)?;
+    }
+    g.output("tokens", &selected)?;
+    g.output("mask", &mask)?;
+    g.output("text_length", &length)?;
     g.finish()
+}
+
+fn expand_guidance(g: &mut GraphBuilder, ids: &Value) -> Result<()> {
+    let scale = g.input("guidance_scale", F, vec![])?;
+    let mut op = g.ops();
+    let shape = op.onnx("Shape", &[ids.into()], &[("end", Attribute::Int(1))])?;
+    let values = op.onnx("Expand", &[(&scale).into(), (&shape).into()], &[])?;
+    g.output("guidance", &values)
 }
 
 fn schedule_row(g: &mut GraphBuilder) -> Result<Value> {
@@ -502,7 +577,7 @@ mod tests {
     }
     #[test]
     fn guidance_follows_the_request_batch() {
-        let mut graph = session(batch_guidance(LIMITS).unwrap());
+        let mut graph = session(flow_text(LIMITS, 512, None, true).unwrap());
         for (batch, tokens, scale) in [(2, 4, 1.25), (1, 3, 2.0), (3, 2, 3.5)] {
             let ids = Tensor::from_i64(&[batch, tokens], &vec![0; batch * tokens]).unwrap();
             let value = Tensor::from_f32(&[], &[scale]).unwrap();

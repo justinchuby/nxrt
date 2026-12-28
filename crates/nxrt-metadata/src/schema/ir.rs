@@ -983,6 +983,7 @@ pub enum RuntimeInputRole {
     Seed,
     GuidanceScale,
     BatchSize,
+    TextSequenceLength,
     Width,
     Height,
     DenoisingStrength,

@@ -20,11 +20,11 @@ pub(super) fn choice(limits: GraphLimits, shape: &[usize]) -> Result<(WorkflowBu
 }
 
 pub(super) fn spatial(
+    mut wf: WorkflowBuilder,
     limits: GraphLimits,
     latent: [usize; 4],
     profile: ImageGeometry,
 ) -> Result<(WorkflowBuilder, Stage)> {
-    let mut wf = WorkflowBuilder::new();
     let mut axes = vec![
         (
             "height",

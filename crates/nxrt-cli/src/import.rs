@@ -70,7 +70,7 @@ struct DiffusionArgs {
     /// Enable guidance and set the default for the request input guidance_scale.
     #[arg(long, allow_negative_numbers = true)]
     guidance_scale: Option<f32>,
-    /// Padded T5 sequence length for FLUX.
+    /// Default padded T5 length for dynamic FLUX (up to 512). Required for fixed FLUX.
     #[arg(long)]
     t5_tokens: Option<std::num::NonZeroUsize>,
 }

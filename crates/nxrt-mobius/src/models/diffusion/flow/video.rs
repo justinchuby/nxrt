@@ -438,7 +438,7 @@ impl<const N: usize> JointVideo<N> {
                 &attention,
                 [text, image],
                 [a, b],
-                (split, caption),
+                (split.into(), caption),
                 &activation,
             )?;
         }

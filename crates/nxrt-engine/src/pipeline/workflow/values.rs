@@ -106,6 +106,7 @@ pub(super) fn workflow_request_value(
         | RuntimeInputRole::NegativePromptTokens
         | RuntimeInputRole::GuidanceScale
         | RuntimeInputRole::BatchSize
+        | RuntimeInputRole::TextSequenceLength
         | RuntimeInputRole::Width
         | RuntimeInputRole::Height
         | RuntimeInputRole::DenoisingStrength
