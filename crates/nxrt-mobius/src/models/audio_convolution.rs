@@ -2,7 +2,7 @@
 
 use crate::{
     MobiusError, Result,
-    builder::{OpBuilder, Parameter, Value},
+    builder::{Input, OpBuilder, Parameter, Value},
     functional::{ConvGeometry, conv},
     nn::read_parameter,
 };
@@ -123,4 +123,29 @@ impl AudioConvolution {
             ],
         )
     }
+}
+
+pub(super) fn snake(
+    op: &mut OpBuilder<'_>,
+    x: &Value,
+    alpha: &Value,
+    beta: &Value,
+) -> Result<Value> {
+    let angle = op.mul(alpha, x)?;
+    let sine = op.unary("Sin", &angle)?;
+    let square = op.mul(&sine, &sine)?;
+    let denominator = op.onnx("Add", &[beta.into(), Input::F32(1e-9)], &[])?;
+    let inverse = op.unary("Reciprocal", &denominator)?;
+    let scaled = op.mul(&inverse, &square)?;
+    op.add(x, &scaled)
+}
+
+pub(super) fn normalized_kernel(
+    op: &mut OpBuilder<'_>,
+    weight: &Value,
+    magnitude: &Value,
+) -> Result<Value> {
+    let l2 = op.onnx("ReduceL2", &[weight.into(), Input::Ints(&[1, 2])], &[])?;
+    let scale = op.div(magnitude, &l2)?;
+    op.mul(weight, &scale)
 }

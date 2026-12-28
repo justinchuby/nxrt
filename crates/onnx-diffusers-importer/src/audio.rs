@@ -169,3 +169,5 @@ pub fn import_stable_audio(
 pub mod ace;
 pub mod adaptive;
 pub mod longcat;
+
+pub(super) mod oobleck;

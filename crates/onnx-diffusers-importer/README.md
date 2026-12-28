@@ -608,6 +608,22 @@ with one for retained tokens and zero for padding. The output is a single
 `noise_pred` tensor in NCTHW order. Spatial masks, custom crops, text
 encoding, sampling and video decoding are outside this prediction profile.
 
+### Stable Audio waveform decoder
+
+Call `import_oobleck_decoder(dir, config_limits, weight_limits, graph_limits, admission)`
+on a local Diffusers `AutoencoderOobleck` VAE directory. The returned
+workflow takes a FP32 `latent` tensor of shape
+`[1, decoder_input_channels, frames]`. It returns raw FP32 `audio` with
+shape `[1, audio_channels, samples]`. Use
+`engine.encode_audio_output(&outputs, "audio", AudioOutputFormat::Wav)`
+for PCM16 at the checkpoint sample rate.
+
+Vary the number of frames between requests. Each upsampling stage of
+stride S maps length L to L × S − (S mod 2). The workflow binds original
+F16, BF16 or F32 parameters and evaluates weight normalization and log-scale
+Snake in FP32. Encoder weights are unused. This decoder expects final
+audio latents from a sampler. It does not process prompts or denoise.
+
 ### Stable Audio latent predictions
 
 Call `import_stable_audio` on a StableAudioDiTModel transformer directory,
