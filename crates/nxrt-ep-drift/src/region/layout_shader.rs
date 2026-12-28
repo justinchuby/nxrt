@@ -161,16 +161,28 @@ MAIN_FUNCTION($0) {{
     )
 }
 
-// Flatten high-rank constant padding into a single pass over dense storage.
+// Flatten high-rank padding into a single pass over dense storage.
 // Compute indices only for interior coordinates, including after cropping.
-pub(super) fn flat_constant_pad(
+pub(super) fn flat_pad(
     input: &[usize],
     plan: &[nxrt_ir::pad::PackedAxis],
+    mode: nxrt_ir::pad::Mode,
     bits: u32,
 ) -> String {
     use std::fmt::Write;
     let mut index = String::new();
     let mut stride = 1;
+    use nxrt_ir::pad::Mode;
+    // The shared plan checks that nonconstant modes have a source,
+    // and that reflection never needs to cross a boundary twice.
+    let adjust = match mode {
+        Mode::Constant => "if (pos < 0 || pos >= size) { valid = false; break; }",
+        Mode::Edge => "pos = min(max(pos, 0), size - 1);",
+        Mode::Wrap => "pos %= size; if (pos < 0) pos += size;",
+        Mode::Reflect => {
+            "if (pos < 0) pos = -pos; else if (pos >= size) pos = (size - 1) - (pos - (size - 1));"
+        }
+    };
     for (axis, &extent) in plan.iter().zip(input).rev() {
         writeln!(
             index,
@@ -178,7 +190,8 @@ pub(super) fn flat_constant_pad(
     {{
       int pos = rem % {} - {};
       rem /= {};
-      if (pos < 0 || pos >= {}) {{ valid = false; break; }}
+      int size = {};
+      {adjust}
       src_idx += (pos + {}) * {};
     }}"#,
             axis.output, axis.pad_begin, axis.output, axis.cropped, axis.crop_start, stride

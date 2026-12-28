@@ -3843,12 +3843,11 @@ struct PadGeometry {
 }
 
 impl PadKernel {
-    fn accepts_input(spec: &nxrt_ir::pad::Parameters, shape: &[usize]) -> bool {
+    fn accepts_input(shape: &[usize]) -> bool {
         if shape.len() <= 4 {
             return shape.contains(&0) || bhwc(shape).is_some();
         }
-        spec.mode == nxrt_ir::pad::Mode::Constant
-            && (shape.contains(&0) || Self::flat(shape).is_some())
+        shape.contains(&0) || Self::flat(shape).is_some()
     }
 
     fn flat(shape: &[usize]) -> Option<[i32; 4]> {
@@ -3891,10 +3890,7 @@ impl PadKernel {
         if types.first() != Some(&DataType::Float32) {
             return false;
         }
-        let Some(input) = shapes
-            .first()
-            .filter(|shape| Self::accepts_input(spec, shape))
-        else {
+        let Some(input) = shapes.first().filter(|shape| Self::accepts_input(shape)) else {
             return false;
         };
         if spec.pads.is_some() {
@@ -3930,12 +3926,9 @@ impl PadKernel {
     ) -> Result<Box<dyn Kernel>> {
         let input = shapes
             .first()
-            .filter(|shape| Self::accepts_input(&spec, shape))
+            .filter(|shape| Self::accepts_input(shape))
             .ok_or_else(|| {
-                EpError::KernelFailed(
-                    "ML Drift Pad needs a representable input and constant mode above rank four"
-                        .into(),
-                )
+                EpError::KernelFailed("ML Drift Pad needs a representable input".into())
             })?;
         Ok(Box::new(Self {
             backend,
@@ -4140,7 +4133,7 @@ impl PadKernel {
             let mut b = builder::Builder::new(&self.backend.builder_api)?;
             let input = b.float_input(Self::flat(&self.input).ok_or_else(invalid_geometry)?)?;
             let output = Self::flat(expected).ok_or_else(invalid_geometry)?;
-            let code = layout_shader::flat_constant_pad(&self.input, plan, fill.to_bits());
+            let code = layout_shader::flat_pad(&self.input, plan, self.spec.mode, fill.to_bits());
             let result = b.named_shader([(c"src", input)], output, &code)?;
             return b.finish(&[result]);
         }

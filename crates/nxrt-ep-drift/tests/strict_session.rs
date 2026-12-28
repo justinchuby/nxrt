@@ -20320,6 +20320,35 @@ fn strict_high_rank_constant_pad() -> anyhow::Result<()> {
             .collect();
         assert_eq!(result[0].to_vec_f32(), expected);
     }
+    for (mode, left, right, indices) in [
+        ("edge", 1, -1, vec![0, 0, 1]),
+        ("wrap", 4, 0, vec![2, 0, 1, 2, 0, 1, 2]),
+        ("reflect", 1, 1, vec![1, 0, 1, 2, 1]),
+    ] {
+        let mut g = Graph::new();
+        g.set_opset_import("", 29);
+        let x = g.create_named_value("x", DataType::Float32, static_shape(shape));
+        let pads = g.create_named_value("pads", DataType::Int64, static_shape([10]));
+        let y = g.create_named_value(
+            "y",
+            DataType::Float32,
+            static_shape([2, 2, 2, 2, indices.len()]),
+        );
+        g.set_inputs(vec![x, pads]);
+        g.set_outputs(vec![y]);
+        let mut node = Node::new(NodeId(0), "Pad", vec![Some(x), Some(pads)], vec![y]);
+        node.attributes
+            .insert("mode".into(), Attribute::String(mode.into()));
+        g.insert_node(node);
+        let mut session = build(g)?;
+        let pads = Tensor::from_i64(&[10], &[0, 0, 0, 0, left, 0, 0, 0, 0, right])?;
+        let result = session.run(&[("x", &input), ("pads", &pads)])?;
+        let expected: Vec<_> = values
+            .chunks_exact(3)
+            .flat_map(|v| indices.iter().map(move |&i| v[i]))
+            .collect();
+        assert_eq!(result[0].to_vec_f32(), expected, "{mode}");
+    }
     Ok(())
 }
 
@@ -27023,35 +27052,44 @@ fn strict_multi_row_attention_append() -> anyhow::Result<()> {
 #[ignore = "requires built Drift plugin and native backend libraries"]
 fn strict_packed_slice_reverse_odd_rows() -> anyhow::Result<()> {
     let build = strict_test_builder()?;
-    for dtype in [DataType::Float16, DataType::BFloat16] {
-        let mut g = Graph::new();
-        g.set_opset_import("", 29);
-        let x = g.create_named_value("x", dtype, static_shape([3, 5]));
-        let y = g.create_named_value("y", dtype, static_shape([3, 3]));
-        g.set_inputs(vec![x]);
-        g.set_outputs(vec![y]);
-        let mut inputs = vec![Some(x)];
-        for v in [4i64, -6, 1, -2] {
-            let id = g.create_value(DataType::Int64, static_shape([1]));
-            g.set_initializer(
-                id,
-                WeightRef::Inline(
-                    TensorData::from_raw(DataType::Int64, vec![1], v.to_le_bytes().to_vec()).into(),
-                ),
-            );
-            inputs.push(Some(id));
+    for (input, output) in [
+        (vec![3, 5], vec![3, 3]),
+        (vec![1, 1, 3, 1, 5], vec![1, 1, 3, 1, 3]),
+    ] {
+        for dtype in [DataType::Float16, DataType::BFloat16, DataType::Float32] {
+            let mut g = Graph::new();
+            g.set_opset_import("", 29);
+            let x = g.create_named_value("x", dtype, static_shape(input.clone()));
+            let y = g.create_named_value("y", dtype, static_shape(output.clone()));
+            g.set_inputs(vec![x]);
+            g.set_outputs(vec![y]);
+            let mut inputs = vec![Some(x)];
+            for v in [4i64, -6, -1, -2] {
+                let id = g.create_value(DataType::Int64, static_shape([1]));
+                g.set_initializer(
+                    id,
+                    WeightRef::Inline(
+                        TensorData::from_raw(DataType::Int64, vec![1], v.to_le_bytes().to_vec())
+                            .into(),
+                    ),
+                );
+                inputs.push(Some(id));
+            }
+            g.insert_node(Node::new(NodeId(0), "Slice", inputs, vec![y]));
+            let mut session = build(g)?;
+            let x = elementary_contrib_tensor(
+                dtype,
+                &input,
+                &std::array::from_fn::<_, 15, _>(|i| i as f32),
+            )?;
+            let result = session.run(&[("x", &x)])?;
+            let expected = elementary_contrib_tensor(
+                dtype,
+                &output,
+                &[4., 2., 0., 9., 7., 5., 14., 12., 10.],
+            )?;
+            assert_eq!(result[0].as_bytes(), expected.as_bytes());
         }
-        g.insert_node(Node::new(NodeId(0), "Slice", inputs, vec![y]));
-        let mut session = build(g)?;
-        let x = elementary_contrib_tensor(
-            dtype,
-            &[3, 5],
-            &std::array::from_fn::<_, 15, _>(|i| i as f32),
-        )?;
-        let result = session.run(&[("x", &x)])?;
-        let expected =
-            elementary_contrib_tensor(dtype, &[3, 3], &[4., 2., 0., 9., 7., 5., 14., 12., 10.])?;
-        assert_eq!(result[0].as_bytes(), expected.as_bytes());
     }
     Ok(())
 }

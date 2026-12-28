@@ -1896,7 +1896,7 @@ impl ExecutionProvider for DriftProvider {
         } else if slice::is_slice(node, opset) {
             Some((
                 slice::supports(node, shapes, dtypes),
-                "ML Drift Slice needs rank 1–4 FP16, BF16, FP32 or INT64 data and equally sized INT64 bound vectors",
+                "ML Drift Slice needs nonscalar FP16, BF16, FP32 or INT64 data and equally sized INT64 bound vectors",
             ))
         } else if gather_elements::is_gather_elements(node, opset) {
             Some((
@@ -2002,7 +2002,7 @@ impl ExecutionProvider for DriftProvider {
                 nxrt_ir::pad::Parameters::parse(node, opset)
                     .ok()
                     .is_some_and(|spec| region::PadKernel::supports(&spec, shapes, dtypes)),
-                "ML Drift Pad needs FP32 data, valid padding inputs and constant mode above rank four",
+                "ML Drift Pad needs FP32 data and valid padding inputs",
             ))
         } else if is_cast_like(node, opset) {
             // Only the type of the second operand matters. Its dimensions
