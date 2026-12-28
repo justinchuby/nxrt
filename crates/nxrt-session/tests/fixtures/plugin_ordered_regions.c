@@ -71,7 +71,11 @@ static OrtStatus *create_signal(OrtSyncStreamImpl *stream, OrtSyncNotificationIm
     return NULL;
 }
 
+static size_t queue_flushes;
+size_t fixture_queue_flushes(void) { return queue_flushes; }
+
 static OrtStatus *flush_queue(OrtSyncStreamImpl *stream) {
+    ++queue_flushes;
     struct ResidentStream *queue = (struct ResidentStream *)stream;
     // A wait can already have consumed this queue's pending increment.
     if (!queue->pending) return NULL;

@@ -702,6 +702,23 @@ impl ResolvedDeviceInvocation<'_> {
         )
     }
 
+    /// Bind an ordered call using the same geometry as its uploads and
+    /// output loans. The sequence checks earlier-output links at admission.
+    pub fn prepare_sequence_dispatch(
+        &self,
+        stream: &super::PluginDeviceStream,
+        inputs: &[super::DeviceDispatchInput<'_>],
+        outputs: &mut Vec<super::PluginDeviceAllocation>,
+        scratch: &mut Vec<super::PluginDeviceAllocation>,
+    ) -> Result<super::PreparedDeviceDispatch> {
+        self.prepare(
+            stream,
+            inputs.iter().copied(),
+            outputs,
+            super::device::DispatchWorkspace::Loans(scratch),
+        )
+    }
+
     /// Prepare one fenced invocation with dynamic scratch outside capture.
     /// Supply exclusive loans from an earlier completed run, or an empty Vec.
     /// Every request is rechecked against the current byte limit. Only the
@@ -807,14 +824,13 @@ impl PreparedDeviceInvocation {
         scratch: &mut Vec<super::PluginDeviceAllocation>,
         extents: Option<&HashMap<nxrt_ir::SymbolId, usize>>,
     ) -> Result<super::PreparedDeviceDispatch> {
-        self.prepare_dispatch_with_workspace(
+        self.resolve_resident(extents)?.prepare(
             stream,
             inputs
                 .iter()
                 .map(|&input| super::DeviceDispatchInput::Resident(input)),
             outputs,
             super::device::DispatchWorkspace::Loans(scratch),
-            extents,
         )
     }
 
@@ -829,13 +845,8 @@ impl PreparedDeviceInvocation {
         scratch: &mut Vec<super::PluginDeviceAllocation>,
         extents: Option<&HashMap<nxrt_ir::SymbolId, usize>>,
     ) -> Result<super::PreparedDeviceDispatch> {
-        self.prepare_dispatch_with_workspace(
-            stream,
-            inputs.iter().copied(),
-            outputs,
-            super::device::DispatchWorkspace::Loans(scratch),
-            extents,
-        )
+        self.resolve_resident(extents)?
+            .prepare_sequence_dispatch(stream, inputs, outputs, scratch)
     }
 
     /// Prepare one fenced invocation with dynamic scratch outside capture.
@@ -859,18 +870,6 @@ impl PreparedDeviceInvocation {
             scratch,
             scratch_byte_limit,
         )
-    }
-
-    fn prepare_dispatch_with_workspace<'a>(
-        &self,
-        stream: &super::PluginDeviceStream,
-        inputs: impl ExactSizeIterator<Item = super::DeviceDispatchInput<'a>>,
-        outputs: &mut Vec<super::PluginDeviceAllocation>,
-        workspace: super::device::DispatchWorkspace<'_>,
-        extents: Option<&HashMap<nxrt_ir::SymbolId, usize>>,
-    ) -> Result<super::PreparedDeviceDispatch> {
-        self.resolve_resident(extents)?
-            .prepare(stream, inputs, outputs, workspace)
     }
 
     /// Whether each invocation requires a complete explicit boundary binding.

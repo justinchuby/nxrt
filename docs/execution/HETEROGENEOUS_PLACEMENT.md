@@ -1525,8 +1525,10 @@ the copy path. Caller inputs and initializers retain their original owners.
   completed readback. Publication can reuse this Host copy.
 - Managed strings stay in Host tensors and never use raw byte transfers.
 - Adjacent Device regions on one EP share a fence while each compiled
-  call certifies the exact stream. A new upload, a scheduled Device release
-  or a declined certificate ends the sequence. Each submission binds prior
+  call certifies the exact stream. Eager and fixed submissions stage external
+  inputs and completed Host results at their first reader before enqueue.
+  A scheduled Device release or a declined certificate ends the eager
+  sequence. Each submission binds prior
   results as residents and uses precomputed producer ports for results within
   the sequence, including non-adjacent producers. Admission checks all links
   before enqueue. Certified single calls follow the same path. Other calls
