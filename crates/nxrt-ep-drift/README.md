@@ -17,6 +17,13 @@ individual half elements from the original packed buffer.
 This changes reduction order, so results can differ from the scalar path.
 No transformed filter or full im2col buffer is required.
 
+For packed FP16 and BF16 pointwise convolutions on Metal, the SIMD
+kernel treats the dense spatial plane as one dimension. It needs at
+least eight pixels, input channels divisible by eight and output channels
+divisible by 16. The last partial matrix reads an overlapping window
+and writes only new pixels. It uses 128 bytes of local storage and
+requires no padding of individual rows.
+
 For compact Metal graphs, immediately recycling scratch buffers can
 force independent branches to wait for a previous read. The automatic
 scheduler delays reuse by up to 16 dispatches if all aligned scratch
