@@ -409,7 +409,7 @@ fn generation_binds_governed_kv_and_prepared_components() -> anyhow::Result<()> 
                 "project",
                 ManagedPreparation {
                     selection: onnx_model_package::SelectionRequest::named("cpu"),
-                    stage: nxrt_engine::StagePreparation::file(
+                    stages: vec![nxrt_engine::StagePreparation::file(
                         target.profile.clone(),
                         4,
                         temp.path().into(),
@@ -424,7 +424,7 @@ fn generation_binds_governed_kv_and_prepared_components() -> anyhow::Result<()> 
                             count.fetch_add(1, Ordering::Relaxed);
                             Ok(())
                         },
-                    ),
+                    )],
                 },
             );
             Ok(())

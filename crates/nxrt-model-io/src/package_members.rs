@@ -44,13 +44,13 @@ enum Source {
 
 impl GraphArtifacts {
     /// Candidate graph identities in the pinned index. No member reads.
-    pub fn prepared_graphs(
+    pub fn prepared_candidates(
         &self,
         profile: &PreparedProfile,
-    ) -> Result<std::collections::BTreeSet<String>> {
+    ) -> Result<onnx_model_package::PreparedCandidates<'_>> {
         match &self.0 {
-            Source::Directory(index) => index.prepared_graphs(profile),
-            Source::Archive(index, _) => index.prepared_graphs(profile),
+            Source::Directory(index) => index.prepared_candidates(profile),
+            Source::Archive(index, _) => index.prepared_candidates(profile),
         }
         .map_err(|e| ModelIoError::InvalidArgument(format!("check prepared graph profile: {e}")))
     }

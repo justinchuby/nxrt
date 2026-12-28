@@ -352,7 +352,7 @@ fn verify_hit(
     let trusted = expected.to_owned();
     let local = target.clone();
     let staged = replay.join(&target.profile.device);
-    let resolve = nxrt_engine::StagePreparation::immutable_file(
+    let matching = nxrt_engine::StagePreparation::immutable_file(
         target.profile.clone(),
         MAX_PIPELINES,
         staged.clone(),
@@ -363,8 +363,14 @@ fn verify_hit(
             );
             Ok(())
         },
-    )?
-    .resolver(stage.artifacts);
+    )?;
+    let mut other = target.profile.clone();
+    other.options.push_str("-unavailable");
+    let miss = nxrt_engine::StagePreparation::embedded(other, MAX_PIPELINES, |_, _| {
+        anyhow::bail!("delivered an incompatible archive")
+    });
+    let resolve =
+        nxrt_engine::StagePreparation::ordered_resolver(vec![miss, matching], stage.artifacts)?;
     // Two independent preparations use the same local archive. The second
     // verifies the winner before any model can compile against the cache.
     for _ in 0..2 {

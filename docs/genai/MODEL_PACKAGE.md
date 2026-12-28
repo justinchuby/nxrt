@@ -922,8 +922,9 @@ export and compiled Host covers disabled when using this resolver.
 
 Each tensor stage uses its actual graph and bound weights. A native row can
 complete before the first lookup. An absent index or a different deployment
-profile skips fingerprinting. For a matching profile, `prepared_graphs`
-lists candidate identities. The resolver checks the live graph before
+profile skips fingerprinting. Directory and ZIP selections lazily index
+`prepared_v1` once. A borrowed `prepared_candidates` view checks graph
+and weight identities without opening payloads. The resolver checks the live graph before
 hashing its initializer contents. Tensor attributes remain part of the
 graph identity. A graph miss skips weight digests and a weight miss skips
 the wrapper. Both cases keep ordinary runtime planning. Multiple weight
@@ -932,9 +933,14 @@ A malformed index, failed read, denial or failed restore surfaces an error.
 No lookup grants access to mutable state.
 
 Bind fresh resources when capacity, options or other profile facts change.
-For stages with different policies, supply a custom
-`SessionResources::ep_context_resolver` that routes by stage or returns
-`Ok(None)` for unrelated graphs. Hosts using only the session and package
+Use `StagePreparation::ordered_resolver` for multiple profiles accepted
+by this host. Derive each profile independently of the package. Each stage
+chooses the first exact profile, graph and weight match in host order.
+Manifest order has no effect. Only a miss can advance to another profile.
+Once selected, a delivery failure aborts preparation. Successful file
+installation ends the search even though it returns `Ok(None)` for source
+planning. Use a custom `SessionResources::ep_context_resolver` for other
+policies. Hosts using only the session and package
 crates can pass admitted bytes to `build_with_embedded_ep_context` directly.
 
 #### Seeding a provider file cache
@@ -991,16 +997,18 @@ use onnx_model_package::SelectionRequest;
 let mut entry = ManagedEntrypoint::new(Some("next"));
 entry.prepared.insert("step", ManagedPreparation {
     selection: SelectionRequest::named("source"),
-    stage: StagePreparation::embedded(
+    stages: vec![StagePreparation::embedded(
         host.execution_profile()?, max_bytes,
         move |target, bytes| host.authenticate(target, bytes),
-    ),
+    )],
 });
 let programs = ManagedWorkflow::open_package_group(root, &[entry], options)?;
 ```
 
-Supply either [embedded approval](#binding-embedded-epcontext-wrappers)
-or a [file policy](#seeding-a-provider-file-cache) in `stage`.
+List [embedded approvals](#binding-embedded-epcontext-wrappers)
+and [file policies](#seeding-a-provider-file-cache) in `stages` in preference
+order. Empty lists and duplicate profiles are errors. Omit the component
+from `prepared` to disable lookup.
 The policy applies only to that entry and component. Provider
 order and weight sharing come from the effective session resources. Remove
 any existing resolver on those resources before adding a package policy.

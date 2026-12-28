@@ -275,9 +275,14 @@ fn managed_package_context_matches_the_invoked_graph_and_restores_opaque_updates
     let (_, wrapper, mut target) = provenance::projected_context(graph.clone(), input.capacity)?;
     target.profile.shape = "one-row".into();
     fs::write(root.join("replay.onnx"), &wrapper)?;
+    let mut alternate = target.clone();
+    alternate.profile.options.push_str("-other");
     let variant = |model| {
         json!({"variant_directory": ".", "executor_info": {"nxrt": {
-            "model_file": model, "prepared_v1": [{"target": target, "file": "replay.onnx"}]
+            "model_file": model, "prepared_v1": [
+                {"target": alternate, "file": "replay.onnx"},
+                {"target": target, "file": "replay.onnx"}
+            ]
         }}})
     };
     fs::write(
@@ -298,19 +303,26 @@ fn managed_package_context_matches_the_invoked_graph_and_restores_opaque_updates
         let bytes = wrapper.clone();
         let policy = ManagedPreparation {
             selection: SelectionRequest::named("wrong"),
-            stage: nxrt_engine::StagePreparation::embedded(
-                target.profile.clone(),
-                wrapper.len() as u64,
-                move |actual, payload| {
-                    assert_eq!(actual, &expected);
-                    assert_eq!(payload, bytes);
-                    anyhow::ensure!(
-                        seen.fetch_add(1, Ordering::Relaxed) > 0,
-                        "blocked by test host"
-                    );
-                    Ok(EpContextApproval::Native)
-                },
-            ),
+            stages: vec![
+                nxrt_engine::StagePreparation::embedded(
+                    target.profile.clone(),
+                    wrapper.len() as u64,
+                    move |actual, payload| {
+                        assert_eq!(actual, &expected);
+                        assert_eq!(payload, bytes);
+                        anyhow::ensure!(
+                            seen.fetch_add(1, Ordering::Relaxed) > 0,
+                            "blocked by test host"
+                        );
+                        Ok(EpContextApproval::Native)
+                    },
+                ),
+                nxrt_engine::StagePreparation::embedded(
+                    alternate.profile.clone(),
+                    wrapper.len() as u64,
+                    |_, _| panic!("never switch profiles after selecting an exact target"),
+                ),
+            ],
         };
         let chosen = nxrt_session::SessionResources::from(negotiation::replay_concat()?);
         let conflicting = chosen

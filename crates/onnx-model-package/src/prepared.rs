@@ -104,20 +104,6 @@ pub enum PreparedSelection<T = Vec<u8>> {
 }
 
 impl ExecutorInfo {
-    pub(super) fn prepared_graphs(
-        &self,
-        variant: &str,
-        profile: &PreparedProfile,
-    ) -> Result<std::collections::BTreeSet<String>, PackageError> {
-        profile.validate()?;
-        Ok(self
-            .prepared_artifacts(variant)?
-            .into_iter()
-            .filter(|a| &a.target.profile == profile)
-            .map(|a| a.target.graph)
-            .collect())
-    }
-
     pub(super) fn prepared_artifacts(
         &self,
         variant: &str,
@@ -137,6 +123,82 @@ impl ExecutorInfo {
             }
         }
         Ok(candidates)
+    }
+}
+
+/// Lazily decode and sort the immutable selected variant once, even when
+/// several sibling sessions ask for different stages. No payloads are cached.
+#[derive(Debug, Default)]
+pub(super) struct PreparedCache(std::sync::OnceLock<Result<PreparedIndex, String>>);
+
+impl PreparedCache {
+    pub(super) fn get(
+        &self,
+        executor: &ExecutorInfo,
+        variant: &str,
+    ) -> Result<&PreparedIndex, PackageError> {
+        self.0
+            .get_or_init(|| {
+                let mut items = executor.prepared_artifacts(variant).map_err(|e| match e {
+                    PackageError::Invalid(message) => message,
+                    other => other.to_string(),
+                })?;
+                items.sort_unstable_by(|a, b| {
+                    fn key(t: &PreparedTarget) -> (&PreparedProfile, &str, &str) {
+                        (&t.profile, &t.graph, &t.weights)
+                    }
+                    key(&a.target).cmp(&key(&b.target))
+                });
+                Ok(PreparedIndex(items))
+            })
+            .as_ref()
+            .map_err(|e| PackageError::Invalid(e.clone()))
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct PreparedIndex(Vec<PreparedArtifact>);
+
+/// A borrowed slice of one validated profile. A candidate identifies a
+/// possible match, never permission to load or execute its bytes.
+#[derive(Clone, Copy)]
+pub struct PreparedCandidates<'a>(&'a [PreparedArtifact]);
+
+impl<'a> PreparedCandidates<'a> {
+    pub fn is_empty(self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn contains_graph(self, graph: &str) -> bool {
+        self.0
+            .binary_search_by(|a| a.target.graph.as_str().cmp(graph))
+            .is_ok()
+    }
+
+    pub fn contains_stage(self, graph: &str, weights: &str) -> bool {
+        self.member(graph, weights).is_some()
+    }
+
+    fn member(self, graph: &str, weights: &str) -> Option<&'a str> {
+        let i = self
+            .0
+            .binary_search_by(|a| {
+                (a.target.graph.as_str(), a.target.weights.as_str()).cmp(&(graph, weights))
+            })
+            .ok()?;
+        Some(&self.0[i].file)
+    }
+}
+
+impl PreparedIndex {
+    pub(super) fn candidates(
+        &self,
+        profile: &PreparedProfile,
+    ) -> Result<PreparedCandidates<'_>, PackageError> {
+        profile.validate()?;
+        let lo = self.0.partition_point(|a| &a.target.profile < profile);
+        let hi = self.0.partition_point(|a| &a.target.profile <= profile);
+        Ok(PreparedCandidates(&self.0[lo..hi]))
     }
 
     pub(super) fn load_prepared(
@@ -211,16 +273,16 @@ impl ExecutorInfo {
         approve: impl FnOnce(&mut T) -> Result<bool, PackageError>,
     ) -> Result<PreparedSelection<T>, PackageError> {
         target.validate()?;
-        let candidates = self.prepared_artifacts(variant)?;
-        if candidates.is_empty() {
+        if self.0.is_empty() {
             return Ok(PreparedSelection::Absent);
         }
-        let Some(PreparedArtifact { file, .. }) =
-            candidates.into_iter().find(|a| a.target == *target)
+        let Some(file) = self
+            .candidates(&target.profile)?
+            .member(&target.graph, &target.weights)
         else {
             return Ok(PreparedSelection::Incompatible);
         };
-        let (mut payload, length) = read(&file)?;
+        let (mut payload, length) = read(file)?;
         if length == 0 || length > byte_limit {
             return Err(PackageError::Invalid(format!(
                 "prepared artifact {file:?} requires 1..={byte_limit} bytes"
@@ -238,12 +300,15 @@ impl ExecutorInfo {
 impl SelectedVariantIndex {
     /// Candidate graphs for this profile, without opening payloads.
     /// A candidate still requires an exact target and host approval.
-    pub fn prepared_graphs(
+    pub fn prepared_candidates(
         &self,
         profile: &PreparedProfile,
-    ) -> Result<std::collections::BTreeSet<String>, PackageError> {
-        self.executor_info
-            .prepared_graphs(&self.variant_name, profile)
+    ) -> Result<PreparedCandidates<'_>, PackageError> {
+        self.prepared_index()?.candidates(profile)
+    }
+
+    fn prepared_index(&self) -> Result<&PreparedIndex, PackageError> {
+        self.prepared.get(&self.executor_info, &self.variant_name)
     }
 
     /// Resolve at most one exact candidate under the package path policy.
@@ -256,7 +321,7 @@ impl SelectedVariantIndex {
         byte_limit: u64,
         approve: impl FnOnce(&PreparedTarget, &[u8]) -> bool,
     ) -> Result<PreparedSelection, PackageError> {
-        self.executor_info.load_prepared(
+        self.prepared_index()?.load_prepared(
             &self.variant_name,
             target,
             byte_limit,
@@ -279,7 +344,7 @@ impl SelectedVariantIndex {
         create: impl FnOnce() -> io::Result<File>,
         approve: impl FnOnce(&PreparedTarget, &mut dyn Read) -> io::Result<bool>,
     ) -> Result<PreparedSelection<File>, PackageError> {
-        self.executor_info.stage_prepared(
+        self.prepared_index()?.stage_prepared(
             &self.variant_name,
             target,
             byte_limit,

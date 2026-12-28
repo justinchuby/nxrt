@@ -1847,7 +1847,10 @@ including any tensor stages prepared later.
 A caller can [bind a packaged wrapper](../genai/MODEL_PACKAGE.md#managed-workflow-components)
 through `ManagedEntrypoint::prepared` when the effective resources have
 no context resolver. That entry and component retain the selected index
-from the same package. A sibling can run the source graph directly.
+from the same package. Each actual tensor stage uses the first host-approved
+profile matching its graph and weights. A miss permits another profile.
+An authorization, installation or restore failure stops preparation.
+A sibling can run the source graph directly.
 The loader rejects conflicting resolvers, mismatched graph paths and
 overrides for unused or non-ONNX components before mapping weights. The package cannot authorize a provider or a weight group.
 Selection leaves the shared slot owners and the handoff checks unchanged.

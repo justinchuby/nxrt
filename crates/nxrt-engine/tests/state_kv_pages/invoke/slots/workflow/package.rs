@@ -985,6 +985,98 @@ fn stage_artifact(
 }
 
 #[test]
+fn ordered_profiles_select_one_verified_stage_without_downgrade() -> anyhow::Result<()> {
+    use nxrt_engine::{StagePreparation, managed::ManagedPreparation};
+    use onnx_model_package::{PreparedTarget, SelectionRequest};
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("source");
+    with_consumer(&root)?;
+    let first = stage_artifact(&root, "sum", "sum.onnx", "first")?;
+    let mut second = first.clone();
+    second.profile.options = "second".into();
+    let mut stale = first.clone();
+    stale.weights = "old-weights".into();
+    stale.profile.options = "stale".into();
+    let mut foreign = first.clone();
+    foreign.graph = "other-graph".into();
+    let manifest = root.join("manifest.json");
+    let mut data: serde_json::Value = serde_json::from_slice(&fs::read(&manifest)?)?;
+    data["components"]["sum"]["variants"]["cpu"]["executor_info"]["nxrt"]["prepared_v1"] = json!([
+        {"target": second, "file": "second.plan"},
+        {"target": stale, "file": "absent.plan"},
+        {"target": foreign, "file": "absent.plan"},
+        {"target": first, "file": "sum.plan"}
+    ]);
+    fs::write(&manifest, serde_json::to_vec(&data)?)?;
+    fs::write(root.join("second.plan"), b"next")?;
+    let zip = temp.path().join("ordered.nxrtpackage");
+    pack(&root, &zip)?;
+    for path in [&root, &zip] {
+        let run = |stages| -> anyhow::Result<()> {
+            let mut entry = ManagedEntrypoint::default();
+            entry.prepared.insert(
+                "sum",
+                ManagedPreparation {
+                    selection: SelectionRequest::named("cpu"),
+                    stages,
+                },
+            );
+            let mut programs =
+                ManagedWorkflow::open_package_group(path, &[entry], options(Arc::default())?)?;
+            let mut state = programs[0].start(&[])?;
+            programs[0].run_tensors(&mut state, inputs(1.)?)?;
+            Ok(())
+        };
+        let installed = Arc::new(AtomicUsize::new(0));
+        let file = |target: &PreparedTarget, bytes: &'static [u8], id| {
+            let expected = target.clone();
+            let chosen = installed.clone();
+            StagePreparation::file(
+                target.profile.clone(),
+                4,
+                temp.path().into(),
+                move |actual, reader| {
+                    assert_eq!(actual, &expected);
+                    let mut data = Vec::new();
+                    reader.read_to_end(&mut data)?;
+                    assert_eq!(data, bytes);
+                    Ok(())
+                },
+                move |_, _| {
+                    assert_eq!(chosen.swap(id, Ordering::Relaxed), 0, "installed twice");
+                    Ok(())
+                },
+            )
+        };
+        let a = file(&first, b"plan", 1);
+        let b = file(&second, b"next", 2);
+        let miss =
+            StagePreparation::embedded(stale.profile.clone(), 4, |_, _| panic!("stale weights"));
+        run(vec![miss.clone()])?;
+        assert_eq!(installed.load(Ordering::Relaxed), 0);
+        run(vec![a.clone(), b.clone()])?;
+        assert_eq!(installed.swap(0, Ordering::Relaxed), 1);
+        run(vec![miss, b.clone(), a.clone()])?;
+        assert_eq!(installed.swap(0, Ordering::Relaxed), 2);
+        let mut small = a.clone();
+        small.byte_limit = 3;
+        let denied =
+            StagePreparation::embedded(first.profile.clone(), 4, |_, _| anyhow::bail!("denied"));
+        for (policies, reason) in [
+            (vec![], "empty prepared"),
+            (vec![a.clone(), a], "duplicate prepared"),
+            (vec![denied, b.clone()], "denied"),
+            (vec![small, b], "limit"),
+        ] {
+            let err = run(policies).expect_err("must fail closed");
+            assert!(format!("{err:#}").contains(reason), "{err:#}");
+            assert_eq!(installed.load(Ordering::Relaxed), 0);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn managed_files_authorize_before_install_and_retry_from_source() -> anyhow::Result<()> {
     use nxrt_engine::{StagePreparation, managed::ManagedPreparation};
     use std::io::Read;
@@ -1039,7 +1131,7 @@ fn managed_files_authorize_before_install_and_retry_from_source() -> anyhow::Res
                 "sum",
                 ManagedPreparation {
                     selection: onnx_model_package::SelectionRequest::named("cpu"),
-                    stage: stage.clone(),
+                    stages: vec![stage.clone()],
                 },
             );
             ManagedWorkflow::open_package_group(path, &[entry], options(grants.clone())?)
@@ -1117,7 +1209,7 @@ fn managed_immutable_file_checks_every_worker_and_preserves_conflicts() -> anyho
             "sum",
             ManagedPreparation {
                 selection: onnx_model_package::SelectionRequest::named("cpu"),
-                stage: stage.clone(),
+                stages: vec![stage.clone()],
             },
         );
         let mut programs = ManagedWorkflow::open_package_group(
@@ -1201,7 +1293,7 @@ fn managed_tensor_context_respects_bounds_and_releases_rejected_mappings() -> an
     let mut entries = stages();
     let mut policy = ManagedPreparation {
         selection: onnx_model_package::SelectionRequest::named("cpu"),
-        stage: nxrt_engine::StagePreparation::embedded(
+        stages: vec![nxrt_engine::StagePreparation::embedded(
             target.profile.clone(),
             3,
             move |actual, bytes| {
@@ -1209,23 +1301,19 @@ fn managed_tensor_context_respects_bounds_and_releases_rejected_mappings() -> an
                 assert_eq!(bytes, b"plan");
                 anyhow::bail!("sum authorization refused")
             },
-        ),
+        )],
     };
     let load = |entries: &[ManagedEntrypoint<'_>]| {
         ManagedWorkflow::open_package_group(&zip, entries, options(grants.clone())?)
     };
     // A deployment miss keeps ordinary planning and shared mappings.
-    policy.stage.profile.device = "elsewhere".into();
+    policy.stages[0].profile.device = "elsewhere".into();
     entries[0].prepared.insert("sum", policy);
     let programs = load(&entries)?;
     assert_eq!(programs.len(), 2);
     assert_eq!(grants.0.load(Ordering::Relaxed), 1);
     drop(programs);
-    entries[0]
-        .prepared
-        .get_mut("sum")
-        .unwrap()
-        .stage
+    entries[0].prepared.get_mut("sum").unwrap().stages[0]
         .profile
         .device = "cpu".into();
     let err = load(&entries).err().expect("oversize");
@@ -1235,7 +1323,7 @@ fn managed_tensor_context_respects_bounds_and_releases_rejected_mappings() -> an
         "{msg}"
     );
     assert_eq!(Arc::strong_count(&grants.1), 1);
-    entries[0].prepared.get_mut("sum").unwrap().stage.byte_limit = 4;
+    entries[0].prepared.get_mut("sum").unwrap().stages[0].byte_limit = 4;
     let err = load(&entries).err().expect("denied");
     let msg = format!("{err:#}");
     assert!(
