@@ -6831,3 +6831,62 @@ fn native_gathered_filter_keeps_repeated_negative_taps() {
     );
     assert_eq!(out[0], [9., 13., 25., 29.]);
 }
+
+fn batch_views(perm: &[i64], join: i64) -> Graph {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let x = g.create_value(DataType::Float32, static_shape([2, 3, 2]));
+    g.add_input(x);
+    let axes = weight(&mut g, DataType::Int64, &[2], &[0i64, 4]);
+    let expanded = op(&mut g, "Unsqueeze", &[x, axes], &[1, 2, 3, 2, 1], &[]);
+    let t = op(
+        &mut g,
+        "Transpose",
+        &[expanded],
+        &[1, 3, 2, 2, 1],
+        &[("perm", Attribute::Ints(perm.to_vec()))],
+    );
+    let sizes = weight(&mut g, DataType::Int64, &[2], &[1i64, 1]);
+    let outputs = [0, 1].map(|_| g.create_value(DataType::Float32, static_shape([1, 3, 1, 2, 1])));
+    let mut split = Node::new(
+        NodeId(0),
+        "Split",
+        vec![Some(t), Some(sizes)],
+        outputs.to_vec(),
+    );
+    split.attributes.insert("axis".into(), Attribute::Int(-3));
+    g.insert_node(split);
+    let joined = op(
+        &mut g,
+        "Concat",
+        &[outputs[1], outputs[0]],
+        &[1, 3, 2, 2, 1],
+        &[("axis", Attribute::Int(join))],
+    );
+    let sum = op(&mut g, "Sub", &[joined, t], &[1, 3, 2, 2, 1], &[]);
+    let shape = weight(&mut g, DataType::Int64, &[2], &[3i64, 4]);
+    let y = op(&mut g, "Reshape", &[sum, shape], &[3, 4], &[]);
+    g.add_output(y);
+    g
+}
+
+#[test]
+fn private_batch_views_require_an_invariant_leading_axis() {
+    let valid = [0, 2, 1, 3, 4];
+    assert!(build(&batch_views(&valid, 2)).is_ok());
+    assert!(build(&batch_views(&valid, 0)).is_err());
+    assert!(build(&batch_views(&[4, 2, 1, 3, 0], 2)).is_err());
+    assert!(build(&batch_views(&[0, 2, 1, 1, 4], 2)).is_err());
+}
+
+#[test]
+#[ignore = "requires Apple Neural Engine"]
+fn native_private_batch_views_remap_split_and_concat_axes() {
+    let x = std::array::from_fn::<_, 12, _>(|i| (i * i) as f32);
+    let out = run_native(batch_views(&[0, 2, 1, 3, 4], -3), &[&x]);
+    for (row, y) in out[0].chunks_exact(4).enumerate() {
+        let a = x[6 + 2 * row] - x[2 * row];
+        let b = x[7 + 2 * row] - x[2 * row + 1];
+        assert_eq!(y, [a, b, -a, -b]);
+    }
+}

@@ -321,7 +321,12 @@ Training and non-spatial normalization are excluded.
 For static FP32 graphs the compiler can slice contiguous packed projection
 banks before a rank-five head reshape, transpose, singleton split and
 squeeze. It validates the complete layout and leaves any other live
-consumers intact. Expand, Tile and scalar INT64 Gather require immutable
+consumers intact. Private rank-five views with a leading unit batch can
+also use rank-four surfaces through elementwise arithmetic and MatMul.
+Transpose must preserve that batch axis. Split and Concat can address
+the remaining axes using positive or negative logical indices.
+
+Expand, Tile and scalar INT64 Gather require immutable
 metadata. Expand can prepend broadcast dimensions. One-sided Clip accepts
 finite bounds that survive FP16 conversion. The compiler recognizes
 last-axis L2 normalization with a positive floor at or below the smallest

@@ -245,7 +245,9 @@ impl Compiler<'_> {
         let id = input(n, 0)?;
         let x = self.value(id)?;
         let logical = dims(self.g, id)?;
-        if !packed && x.shape() != logical {
+        let implicit = implicit_batch(self.g, id, &logical);
+        let physical = &logical[usize::from(implicit)..];
+        if !packed && x.shape() != physical {
             return Err("expected an untiled Split input".into());
         }
         let spec = nxrt_ir::split::Split::parse(
@@ -261,6 +263,11 @@ impl Compiler<'_> {
             None
         };
         let (a, sizes) = spec.plan(&logical, sizes.as_deref())?;
+        let a = if implicit {
+            a.checked_sub(1).ok_or("cannot split implicit batch")?
+        } else {
+            a
+        };
         if packed && a >= 2 {
             return Err("cannot split tiled time axis".into());
         }
@@ -283,6 +290,8 @@ impl Compiler<'_> {
             let shape = dims(self.g, id)?;
             if !(if packed {
                 tiled_time(&shape, t.shape())
+            } else if implicit {
+                implicit_batch(self.g, id, &shape) && shape[1..] == *t.shape()
             } else {
                 shape == t.shape()
             }) {
