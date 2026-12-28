@@ -19845,6 +19845,85 @@ fn ordered_graph_claims_only_restrict_the_selected_extracted_regions() {
 }
 
 #[test]
+fn standalone_split_admits_the_same_graph_owners_at_every_entry() {
+    let graph = build_chain(&["Neg", "Relu"]);
+    let nodes = graph.topological_order().unwrap();
+    let limits = OnnxLoadLimits::default();
+    for (claim, exclusive, conflict) in [
+        ("Relu", false, None),
+        ("Neg", false, Some("graph-backed claim")),
+        ("Relu", true, Some("requires exclusive graph ownership")),
+    ] {
+        let mut primary = AcceleratorEp::new(vec!["Neg"]);
+        primary.graph_claims.push(claim);
+        primary.exclusive_host = exclusive;
+        primary.device = DeviceId::cpu();
+        let providers = [
+            ProviderPlacement {
+                ep: EpId(0),
+                provider: Arc::new(primary),
+            },
+            cpu_slot(1),
+        ];
+        let assigned = plan_assigned(Cow::Borrowed(&graph), false, &providers, |id| {
+            Some(EpId(u32::from(id != nodes[0])))
+        });
+        let selected = plan(&graph, &providers, &limits);
+        let classified = classify_placement(&graph, &providers, &limits).map(|decision| {
+            let PlacementDecision::Heterogeneous(split) = decision else {
+                panic!("two different owners require a split")
+            };
+            *split
+        });
+        for (entry, result) in [
+            ("assigned", assigned),
+            ("selected", selected),
+            ("classified", classified),
+        ] {
+            if let Some(reason) = conflict {
+                assert!(
+                    matches!(&result, Err(SessionError::HeterogeneousExecutionUnsupported { placement_summary })
+                    if placement_summary.contains(reason)),
+                    "{entry} should refuse {reason}: {result:?}"
+                );
+            } else {
+                let split = result.unwrap();
+                assert_eq!(split.node_placement[&nodes[0]], EpId(0));
+                assert_eq!(split.node_placement[&nodes[1]], EpId(1));
+            }
+        }
+    }
+}
+
+#[test]
+fn automatic_graph_claim_conflict_preserves_whole_fallback() {
+    let graph = build_chain(&["Neg", "Relu"]);
+    // A CPU-backed capability fixture exercises automatic replacement
+    // without requiring a device driver.
+    let mut primary = AcceleratorEp::new(vec!["Neg"]);
+    primary.device = DeviceId::new(DeviceType::Cuda, 0);
+    primary.graph_claims.push("Neg");
+    let mut session = crate::session_build::build_with_mode(
+        graph.clone(),
+        weights(),
+        Arc::new(primary),
+        false,
+        true,
+        Some(cpu_slot(1).provider),
+        None,
+        &OnnxLoadLimits::default(),
+    )
+    .unwrap();
+    assert!(session.heterogeneous_placement_report().is_none());
+    let tensor = Tensor::from_f32(&[4], &[-2., 1., -3., 4.]).unwrap();
+    let inputs = [("x", &tensor)];
+    assert_eq!(
+        session.run(&inputs).unwrap()[0].as_bytes(),
+        reference(&graph, &inputs)[0].as_bytes()
+    );
+}
+
+#[test]
 fn costed_split_rejects_graph_claims_only_on_its_assigned_extracted_nodes() {
     let graph = build_chain(&["Neg", "Relu"]);
     let order = graph.topological_order().unwrap();
@@ -37614,11 +37693,14 @@ fn ordered_unexecutable_legacy_splits_allow_a_closed_device_host_cover() {
             })
             .chain(std::iter::once(completion.clone()))
             .collect();
-        let PlacementDecision::Heterogeneous(legacy) =
-            classify_placement(&graph, &slots, &limits).unwrap()
-        else {
-            panic!("the legacy providers must cover the source");
-        };
+        // Inspect the proposed transfers before checking whether the
+        // selected providers actually permit extraction.
+        let cache = source_view_cache(&graph).unwrap();
+        let regions = select_priority_regions(&graph, &cache, &slots, Vec::new(), None, None)
+            .unwrap()
+            .into_cover(&graph, &cache);
+        let legacy =
+            select_placement_regions(Cow::Borrowed(&graph), false, regions, &slots).unwrap();
         assert_eq!(legacy.transfers.len(), 2);
         assert_eq!(
             legacy
