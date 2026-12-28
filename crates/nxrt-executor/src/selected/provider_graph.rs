@@ -13,6 +13,18 @@ pub enum RegionAdmission {
     Replacement(Box<CoverageDecline>),
 }
 
+impl RegionAdmission {
+    /// Only unassigned candidates can request speculative kernel creation.
+    /// The caller owns any decision to retain the source and retry.
+    pub fn candidate(ep: &dyn ExecutionProvider, require_cuda: bool) -> Self {
+        if ep.requires_candidate_kernel_probe() {
+            Self::ProbeFactories { require_cuda }
+        } else {
+            Self::Direct
+        }
+    }
+}
+
 fn candidate_preparation_error(
     error: crate::PreparationError,
     ordered_probe: bool,
