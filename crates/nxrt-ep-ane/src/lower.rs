@@ -634,6 +634,8 @@ pub(super) fn op_with_mask(
             if version >= 23
                 && only(&[
                     "is_causal",
+                    "left_window_size",
+                    "right_window_size",
                     "scale",
                     "q_num_heads",
                     "kv_num_heads",
@@ -650,10 +652,14 @@ pub(super) fn op_with_mask(
                 .attr("scale")
                 .map(|a| a.as_float().ok_or_else(unsupported))
                 .transpose()?;
-            let mask = match (causal, mask) {
-                (true, Mask::None) => Mask::Causal,
-                (true, _) => return Err(unsupported()),
-                (false, mask) => mask,
+            let mut window = nxrt_ep_api::attention_window::AttentionWindow::from_node(n, version)?;
+            if causal {
+                window.right = Some(0);
+            }
+            let mask = match mask {
+                Mask::None if window.is_active() => Mask::Window(window),
+                _ if window.is_active() => return Err(unsupported()),
+                other => other,
             };
             let heads = |key| {
                 n.attr(key)

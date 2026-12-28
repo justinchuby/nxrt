@@ -54,7 +54,7 @@ pub(super) fn swish(
 
 pub(crate) enum Mask<'a> {
     None,
-    Causal,
+    Window(nxrt_ep_api::attention_window::AttentionWindow),
     // Numeric visibility, one for an allowed key. The caller checks that
     // every query has a visible key before dispatching this specialization.
     Visible(&'a Tensor),
@@ -167,6 +167,19 @@ pub(crate) fn attention(
     {
         return Err(invalid());
     }
+    // A full window can use the unmasked query tiler.
+    let mask = match mask {
+        Mask::Window(w)
+            if s == t
+                && [w.left, w.right]
+                    .into_iter()
+                    .flatten()
+                    .all(|d| d >= (s - 1) as i64) =>
+        {
+            Mask::None
+        }
+        mask => mask,
+    };
     let rows = s
         .checked_mul(h / kh)
         .filter(|&x| x <= i32::MAX as usize)
@@ -190,15 +203,33 @@ pub(crate) fn attention(
         let scores = match mask {
             Mask::None => scores,
             Mask::Additive(bias) => b.addition(&scores, bias)?,
-            Mask::Causal => {
-                let positions: Vec<_> = (0..s).map(|i| i as f32).collect();
-                let x = b.constant(&positions, [s, 1])?;
-                let y = b.constant(&positions, [1, t])?;
-                b.select(
-                    &b.greater_than_or_equal_to(&x, &y)?,
-                    &scores,
-                    &b.constant(&[f32::NEG_INFINITY], [1])?,
-                )?
+            Mask::Window(window) => {
+                // Broadcast linear-size bounds across heads instead of embedding a
+                // dense visibility matrix. Every row includes its own key.
+                let positions: Vec<_> = (0..t).map(|i| i as f32).collect();
+                let keys = b.constant(&positions, [1, t])?;
+                let hidden = b.constant(&[f32::NEG_INFINITY], [1])?;
+                let mut masked = scores;
+                for left in [true, false] {
+                    let bound = if left { window.left } else { window.right };
+                    if bound.is_none_or(|d| d >= (s - 1) as i64) {
+                        continue;
+                    }
+                    let limits: Vec<_> = (0..s)
+                        .map(|i| {
+                            let (lo, hi) = window.key_range(i as i64, t, false);
+                            (if left { lo } else { hi - 1 }) as f32
+                        })
+                        .collect();
+                    let limits = b.constant(&limits, [s, 1])?;
+                    let allowed = if left {
+                        b.greater_than_or_equal_to(&keys, &limits)?
+                    } else {
+                        b.greater_than_or_equal_to(&limits, &keys)?
+                    };
+                    masked = b.select(&allowed, &masked, &hidden)?;
+                }
+                masked
             }
             Mask::Visible(m) | Mask::Boolean(m) => b.select(
                 &b.greater_than(m, &b.constant(&[0.], [1])?)?,
@@ -223,11 +254,11 @@ pub(crate) fn attention(
         let out = b.matrix_multiplication(&weights, v, false, false)?;
         b.reshape(&out, [batch, h, s, vd])
     };
-    // Square, cache-free causal attention has the same diagonal on all
+    // Square, cache-free windowed attention has the same diagonal on all
     // supported revisions. Integer positions must remain distinct in half.
-    if matches!(mask, Mask::Causal) && (s != t || s > 2049) {
+    if matches!(mask, Mask::Window(_)) && (s != t || s > 2049) {
         return Err(error(
-            "causal ANE Attention requires equal query and key lengths up to 2049. Use host attention for offset masks or longer sequences",
+            "windowed ANE Attention requires equal query and key lengths up to 2049. Use host attention for offset masks or longer sequences",
         ));
     }
     build().map_err(error)

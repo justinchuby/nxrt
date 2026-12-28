@@ -2241,6 +2241,69 @@ fn rotary_graph(adjacent: bool, packed: bool, first: i64) -> Graph {
     g
 }
 
+fn window_attention(
+    version: u64,
+    len: usize,
+    keys: usize,
+    left: i64,
+    right: i64,
+    causal: bool,
+) -> Graph {
+    let mut g = Graph::new();
+    g.set_opset_import("", version);
+    let args = [[1, len, 16], [1, keys, 8], [1, keys, 8]].map(|dims| {
+        let id = g.create_value(DataType::Float32, static_shape(dims));
+        g.add_input(id);
+        id
+    });
+    let mut attrs = vec![
+        ("q_num_heads", Attribute::Int(2)),
+        ("kv_num_heads", Attribute::Int(1)),
+        ("left_window_size", Attribute::Int(left)),
+        ("right_window_size", Attribute::Int(right)),
+    ];
+    if causal {
+        attrs.push(("is_causal", Attribute::Int(1)));
+    }
+    let y = op(&mut g, "Attention", &args, &[1, len, 16], &attrs);
+    g.add_output(y);
+    g
+}
+
+#[test]
+fn window_attention_checks_opset_geometry_and_half_positions() {
+    plan(&window_attention(25, 4, 4, 1, 2, false)).unwrap();
+    for graph in [
+        window_attention(24, 4, 4, 1, 2, false),
+        window_attention(29, 4, 4, -2, 2, false),
+        window_attention(29, 4, 5, 1, 2, false),
+        window_attention(29, 2050, 2050, 1, 2, false),
+    ] {
+        assert!(plan(&graph).is_err());
+    }
+}
+
+#[test]
+#[ignore = "requires Apple Neural Engine"]
+fn native_window_attention_clips_packed_grouped_heads() {
+    let values: Vec<_> = [1., 2., 4., 8.].into_iter().flat_map(|x| [x; 8]).collect();
+    for (right, causal, expected) in [
+        (2, false, [7. / 3., 3.75, 14. / 3., 6.]),
+        (-1, true, [1., 1.5, 3., 6.]),
+        (0, false, [1., 1.5, 3., 6.]),
+    ] {
+        let g = window_attention(29, 4, 4, 1, right, causal);
+        let out = run_native(g, &[&[0.; 64], &[0.; 32], &values]);
+        assert_eq!(out[0].len(), 64);
+        for (row, mean) in out[0].chunks_exact(16).zip(expected) {
+            assert!(
+                row.iter().all(|v| (v - mean).abs() < 0.01),
+                "{row:?} vs {mean}"
+            );
+        }
+    }
+}
+
 fn cross_attention(dtype: DataType) -> Graph {
     let mut g = Graph::new();
     g.set_opset_import("", 29);
