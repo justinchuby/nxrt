@@ -3455,6 +3455,8 @@ impl SelectedHostCover {
     /// regions keep their original source ports and discovery's rewrite policy.
     /// The session uses the graph's I/O metadata and default runtime settings;
     /// model-container metadata is not part of an offer snapshot.
+    /// The first selected provider in candidate order owns Host allocations.
+    /// Only a forwarding-only graph needs a separate CPU allocation owner.
     /// Use `InferenceSession::run` or `run_host_inputs`. Persistent bindings and
     /// capture remain unavailable on this path.
     pub fn into_session(self) -> Result<crate::InferenceSession> {
