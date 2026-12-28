@@ -431,9 +431,15 @@ fn bound_source(
     bindings: &[FixedBundleBinding<'_>],
 ) -> Result<FixedBundleProgram> {
     let ep = CpuExecutionProvider::new().unwrap();
+    let states = source
+        .graph()
+        .inputs()
+        .iter()
+        .filter(|&&id| source.plan().schema().bundle_spec(id).is_some())
+        .count();
     let storage = FeedbackStorage {
-        state_bytes: 16 * source.graph().inputs().len(),
-        bank_bytes: 32 * source.graph().inputs().len(),
+        state_bytes: 16 * states,
+        bank_bytes: 32 * states,
         ..STORAGE
     };
     let offers = [Offer::Unreachable, Offer::Copy(storage)];

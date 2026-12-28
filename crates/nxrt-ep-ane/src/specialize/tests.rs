@@ -3829,6 +3829,62 @@ fn opaque_fp16_fields_share_one_publication() -> Result<()> {
         assert_eq!(host_head.version()?, *cut.version());
         books.check(bank + total);
     }
+    // Link ordinary tensors both ways. The ANE submission must own every
+    // in-flight input after the CPU result and scoped views go away.
+    {
+        use nxrt_session::state::{ResidentTransfer, ResidentTransferLimits, TensorLink};
+        let branch = cut.fork();
+        let base = branch.pin()?;
+        let ticket = branch.reserve(base.version())?;
+        let receipt = ticket.receipt();
+        let links = [TensorLink { output, input }];
+        let first = invocation.stage(ticket, &[(input, &x)])?;
+        let pending = first.with_fixed(&mut next, &links, &[], |step, inputs| -> Result<_> {
+            assert_eq!(
+                step.transfer(),
+                ResidentTransfer::Checkpoint { upload_bytes: 96 }
+            );
+            Ok(step.submit_to_host(
+                &host,
+                ResidentTransferLimits {
+                    host_staging: 96,
+                    device_inputs: 96,
+                },
+                inputs,
+            )?)
+        })?;
+        assert_eq!(next.availability()?, slots(0, 0));
+        let encoded = pending.finish()?;
+        assert_eq!(next.availability()?, slots(2, 1));
+        assert_eq!(
+            encoded.inspect()?[output]
+                .as_tensor()
+                .unwrap()
+                .try_as_host_bytes()?,
+            bytemuck::cast_slice::<_, u8>(&fill(68.))
+        );
+        let final_step = encoded.then(&mut invocation, &links, &[])?;
+        assert!(receipt.outcome().is_none());
+        assert!(std::ptr::eq(base.get(), branch.pin()?.get()));
+        let result = final_step.publish()?;
+        assert_eq!(result.state.version().epoch(), 1);
+        assert_eq!(
+            result.outputs[output]
+                .as_tensor()
+                .unwrap()
+                .try_as_host_bytes()?,
+            bytemuck::cast_slice::<_, u8>(&fill(211.))
+        );
+        let fields = result.state.get().get("pair")?.export_fields()?;
+        assert_eq!(fields.len(), 2);
+        for ((_, tensor), expected) in fields.iter().zip([96., 143.]) {
+            assert_eq!(
+                tensor.try_as_host_bytes()?,
+                bytemuck::cast_slice::<_, u8>(&fill(expected))
+            );
+        }
+        books.check(bank + total);
+    }
     // A CPU → ANE → ANE → CPU chain on a fork uses a single Host
     // reservation. The upload and both device results remain private.
     {

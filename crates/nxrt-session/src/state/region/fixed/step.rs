@@ -27,7 +27,10 @@ impl<T> Backing<T> {
 
 enum Input {
     Shared(Backing<FixedBundleVersion>),
-    Checkpoint(Backing<StateSlots>),
+    Checkpoint {
+        slots: Backing<StateSlots>,
+        upload_bytes: usize,
+    },
     ViaHost(Backing<FixedBundleVersion>),
 }
 
@@ -61,28 +64,36 @@ impl FixedBundleProgram {
         ticket: WriteTicket<StateSlots>,
     ) -> Result<FixedBundleStep<'_, StateSlots>> {
         let base = ticket.base().shared_value().clone();
-        self.plan_host(ticket, Backing::Pinned(base))
+        self.plan_host(ticket, Backing::Pinned(base), 0)
     }
 
     pub(in crate::state) fn plan_private_host<T>(
         &mut self,
         ticket: WriteTicket<T>,
         slots: StateSlots,
+        ordinary_bytes: usize,
     ) -> Result<FixedBundleStep<'_, T>> {
-        self.plan_host(ticket, Backing::Private(slots))
+        self.plan_host(ticket, Backing::Private(slots), ordinary_bytes)
     }
 
     fn plan_host<T>(
         &mut self,
         ticket: WriteTicket<T>,
         slots: Backing<StateSlots>,
+        ordinary_bytes: usize,
     ) -> Result<FixedBundleStep<'_, T>> {
         ticket.ensure_active()?;
         self.origin
             .upload_layout(slots.get(), self.storage.state_bytes)?;
+        let upload_bytes = self.storage.state_bytes.checked_add(ordinary_bytes).ok_or_else(|| rejected(
+            "fixed Host inputs and state exceed the addressable range. Select a smaller profile".into()
+        ))?;
         Ok(FixedBundleStep {
             target: self,
-            input: Input::Checkpoint(slots),
+            input: Input::Checkpoint {
+                slots,
+                upload_bytes,
+            },
             ticket,
         })
     }
@@ -100,7 +111,11 @@ impl FixedBundleProgram {
         // Exact replicas retain the same logical schema. A permutation is
         // valid because the checkpoint binds fields by slot name.
         self.field_order(ticket.base().get())?;
-        self.plan_host(ticket, Backing::Pinned(checkpoint.shared_value().clone()))
+        self.plan_host(
+            ticket,
+            Backing::Pinned(checkpoint.shared_value().clone()),
+            0,
+        )
     }
 
     /// Select only the supplied replica for sharing, standby or readback.
@@ -127,7 +142,10 @@ impl FixedBundleProgram {
         } else if let Some(shared) = self.import_bank(source.get())? {
             Input::Shared(Backing::Private(shared))
         } else if let Some(saved) = &source.get().standby {
-            Input::Checkpoint(Backing::Pinned(saved.clone()))
+            Input::Checkpoint {
+                slots: Backing::Pinned(saved.clone()),
+                upload_bytes: self.storage.state_bytes,
+            }
         } else {
             Input::ViaHost(source)
         };
@@ -146,9 +164,7 @@ impl<'a, Source> FixedBundleStep<'a, Source> {
         let bytes = self.target.storage.state_bytes;
         match self.input {
             Input::Shared(_) => ResidentTransfer::Shared { bytes },
-            Input::Checkpoint(_) => ResidentTransfer::Checkpoint {
-                upload_bytes: bytes,
-            },
+            Input::Checkpoint { upload_bytes, .. } => ResidentTransfer::Checkpoint { upload_bytes },
             Input::ViaHost(_) => ResidentTransfer::ViaHost {
                 bytes_per_direction: bytes,
                 peak_staging_bytes: bytes,
@@ -252,7 +268,7 @@ impl<'a, Source> FixedBundleStep<'a, Source> {
         self.ticket.ensure_active()?;
         let base = match self.input {
             Input::Shared(bank) => bank,
-            Input::Checkpoint(slots) => {
+            Input::Checkpoint { slots, .. } => {
                 Backing::Private(self.target.upload(slots.get(), limits.device_inputs)?)
             }
             Input::ViaHost(source) => Backing::Private(match reuse {
