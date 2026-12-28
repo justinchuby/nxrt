@@ -3470,12 +3470,17 @@ completion fence. Use a [first-step move](../../crates/nxrt-session/src/state/fe
 when failure at any of those points must leave the old session in charge.
 
 ```text
-Host n ─ reserve ─ upload or share ─ Device forward ─ fence ─ optional Host backup
-   │                         all private                              │
-   ├─ failure, veto or cancellation → retry on Host n                  │
-   └────────────────────── one commit ──────────────────────────── Device n+1
-                                                                      │
-Host n+2 ◄── publish once ◄── accept Host forward ◄── checkpoint n+1 ───┘
+Host n ─ reserve ─ upload or share ─ Device forward ─ fence
+   │                                                  │
+   │                      choose recovery for the new profile
+   │                        ┌─────────────┼───────────────┐
+   │                       none     Host checkpoint   Device standby
+   │                        └─────────────┼───────────────┘
+   ├─ failure, veto or cancellation       │
+   │  → retry on Host n                   │
+   └────────────── one commit ─────── Device n+1
+                                          │
+                         next step on primary or recovery copy
 ```
 
 ```rust
@@ -3497,6 +3502,35 @@ let recovery = cpu.plan_from_resident(
 let cost = recovery.cost();
 let result = recovery.run(host_feeds, host_input_limit, |_outputs| Ok(StateDecision::Publish))?;
 ```
+
+If the next step must survive loss of the primary without another upload,
+back the **first result** on an independent Device runtime. Copying the
+Host input protects only epoch n. Starting replication after publication
+would leave epoch n+1 exposed. At the same decision point above, use
+
+```rust
+let transfer = ready.standby_transfer(&standby)?;
+let (device, committed) = ready.publish_to_device_with_standby(&standby, limits)?;
+let current = device.pin()?;
+let backup = current.device_standby().unwrap();
+assert_eq!(backup.version(), committed.state.version());
+let retry = standby.plan_transition(device.reserve(current.version())?, &[])?;
+let inputs = retry.stage(Default::default())?; // require sharing
+```
+
+Keep the returned Device handle. Its pin retains both copies even after
+dropping the step result. The receipt alone identifies the outcome and
+version, without retaining the new writer. The standby matches the
+successor's exact layout and shares its spec. Independent runtimes
+isolate quarantine. They may still use the same physical device.
+
+To yield between transfers, inspect `ready.candidate()?` first. Drop it
+and the step to veto. Otherwise call `ready.prefetch_standby(&standby, limits)`
+or `ready.prefetch_checkpoint(&allocator, checkpoint_limit)`. Drive
+`advance()` to `Break(staged)`, then call `staged.publish_to_device()`.
+Until this final check succeeds the Host writer remains authoritative.
+A failed copy, stale ticket or lost fence discards the entire attempt.
+Ordinary outputs and scratch stay on the primary.
 
 Both programs bind the same tensor spec and weight scope. The writer
 authorizes a commit. The selected pin supplies the bytes. For a Device
