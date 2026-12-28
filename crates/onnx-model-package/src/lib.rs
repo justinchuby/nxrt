@@ -253,6 +253,23 @@ impl Component {
             self.variants
                 .iter()
                 .find(|(_, variant)| variant_matches(variant, request))
+                .or_else(|| {
+                    // An explicit provider always wins, even when a portable
+                    // variant occurs earlier. Missing EP alone proves nothing.
+                    request.execution_provider.as_ref()?;
+                    let portable = SelectionRequest {
+                        precision: request.precision.clone(),
+                        ..Default::default()
+                    };
+                    self.variants.iter().find(|(_, variant)| {
+                        variant.ep.is_none()
+                            && variant.device.is_none()
+                            && variant.compatibility_string.is_none()
+                            && variant.additional_metadata.get("provider_independent")
+                                == Some(&Value::Bool(true))
+                            && variant_matches(variant, &portable)
+                    })
+                })
                 .ok_or_else(|| PackageError::NoMatchingVariant {
                     component: self.component_name.clone(),
                     request: describe_request(request),

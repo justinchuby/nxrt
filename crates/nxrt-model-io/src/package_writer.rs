@@ -225,7 +225,8 @@ fn publish<'a>(
     let manifest = serde_json::json!({
         "schema_version":"1.0",
         "components":{"model":{"component_name":"model","variants":{
-            "portable":{"variant_directory":"portable","executor_info":{"nxrt":{
+            "portable":{"variant_directory":"portable",
+                "additional_metadata":{"provider_independent":true},"executor_info":{"nxrt":{
                 "model_file":artifact,"inference_metadata":METADATA
             }}}
         }}}
