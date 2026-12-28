@@ -2487,6 +2487,14 @@ pub(super) fn compressed_native_engine(
     directory: &Path,
     prefix_reusable: bool,
 ) -> anyhow::Result<Engine> {
+    compressed_native_engine_with_batch(directory, prefix_reusable, None)
+}
+
+fn compressed_native_engine_with_batch(
+    directory: &Path,
+    prefix_reusable: bool,
+    batch: Option<usize>,
+) -> anyhow::Result<Engine> {
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tiny-deepseek-v4-csa");
     for name in ["inference_metadata.yaml", "model.onnx.textproto"] {
         std::fs::copy(source.join(name), directory.join(name))?;
@@ -2525,9 +2533,41 @@ pub(super) fn compressed_native_engine(
         EngineConfig {
             decode_backend: EngineDecodeBackend::Native,
             native_device: Some(crate::NativeDecodeDevice::Cpu),
+            native_decode_batch: batch,
             ..EngineConfig::default()
         },
     )
+}
+
+#[test]
+fn tiered_batch_compressed_state_respects_group_reuse_authority() -> anyhow::Result<()> {
+    for reusable in [false, true] {
+        let directory = tempfile::tempdir()?;
+        let mut engine = compressed_native_engine_with_batch(directory.path(), reusable, Some(2))?;
+        let store = std::sync::Arc::new(nxrt_kv::TieredPrefixStore::open(
+            nxrt_kv::TieredPrefixConfig {
+                block_tokens: 3,
+                cache_dir: Some(directory.path().join("cache")),
+                ..Default::default()
+            },
+        )?);
+        engine.tiered_prefix_store = Some(store.clone());
+        let mut req = GenerateRequest::new(GeneratePrompt::TokenIds((1..=7).collect()));
+        req.options.max_new_tokens = 2;
+        req.options.greedy = true;
+        req.options.stop_on_eos = false;
+        let mut manager = engine.continuous_batch_manager(2)?;
+        let first = crate::batched::finish_tiered_row(&mut manager, req.clone())?;
+        let retry = crate::batched::finish_tiered_row(&mut manager, req)?;
+        assert_eq!(first.prefix_cache_hit_len, 0);
+        assert_eq!(retry.prefix_cache_hit_len, if reusable { 6 } else { 0 });
+        assert_eq!(first.token_ids, retry.token_ids);
+        assert_eq!(store.stats().puts, u64::from(reusable));
+        if !reusable {
+            assert_eq!(store.stats().lookups, 0);
+        }
+    }
+    Ok(())
 }
 
 #[test]

@@ -16,6 +16,63 @@ use sha2::{Digest, Sha256};
 
 use super::{HostPastCheckpointState, NativeDecodeSession, NativeHostPastCheckpoint};
 
+pub(crate) struct StagedPrefixBlock {
+    store: std::sync::Arc<nxrt_kv::TieredPrefixStore>,
+    hash: nxrt_kv::PrefixBlockHash,
+    block: nxrt_kv::TieredPrefixBlock,
+    // The store's RAM and pending-write budgets take over at publication.
+    _lease: nxrt_memory_governor::MemoryLease,
+}
+
+impl StagedPrefixBlock {
+    /// Export an exact physical boundary after prefill. The owning turn
+    /// decides when to publish. Dropping it before commit queues no writes.
+    pub(crate) fn capture(
+        native: &mut NativeDecodeSession,
+        store: std::sync::Arc<nxrt_kv::TieredPrefixStore>,
+        hash: nxrt_kv::PrefixBlockHash,
+        sidecar_sig: Option<&str>,
+        memory: &dyn nxrt_memory_governor::MemoryGovernor,
+    ) -> Option<Self> {
+        use crate::engine::Holder;
+        let staged = native
+            .export_tiered_prefix_block(sidecar_sig)
+            .and_then(|block| {
+                let lease = memory
+                    .reserve(
+                        nxrt_memory_api::Tier::Host,
+                        block.total_bytes(),
+                        Holder::RecurrentPrefixSnapshot.role(),
+                        Holder::RecurrentPrefixSnapshot.id(),
+                    )
+                    .context("reserve Host bytes for a provisional tiered checkpoint")?;
+                Ok(Self {
+                    store,
+                    hash,
+                    block,
+                    _lease: lease,
+                })
+            });
+        match staged {
+            Ok(entry) => Some(entry),
+            Err(error) => {
+                tracing::warn!(boundary_tokens = native.current_len(), %error, "tiered prefix staging failed after prefill, continuing without caching");
+                None
+            }
+        }
+    }
+
+    pub(crate) fn publish(self) {
+        tracing::info!(
+            boundary_tokens = self.block.token_len,
+            block_bytes = self.block.total_bytes(),
+            has_recurrent_sidecar = self.block.recurrent_sidecar.is_some(),
+            "publishing committed tiered RAM+SSD prefix checkpoint"
+        );
+        self.store.put(self.hash, self.block);
+    }
+}
+
 const KV_CODEC_MAGIC: &[u8; 4] = b"NKV1";
 const REC_CODEC_MAGIC: &[u8; 4] = b"NRC1";
 const MAX_CODEC_TENSORS: usize = 8_192;

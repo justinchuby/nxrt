@@ -259,6 +259,19 @@ pub trait BatchedDecodeSession<'a> {
     fn try_restore_prefix_for_row(&mut self, _row: usize, _prompt_tokens: &[u32]) -> Result<usize> {
         Ok(0)
     }
+    /// Optional absolute row position at which to end a prefill forward.
+    /// The manager still applies its own pacing cap and requests logits only
+    /// at the end of the prompt. No extra forward runs inside a chunk.
+    fn prefill_boundary(&self, _row: usize) -> Option<usize> {
+        None
+    }
+    /// Detach an optional, infallible publication from a finishing row.
+    /// The manager calls it once after deactivation and successful commit.
+    /// Drop discards the candidate. On abort the backend releases any
+    /// attached candidate when restoring or deactivating the row.
+    fn take_row_publication(&mut self, _row: usize) -> Option<Box<dyn FnOnce()>> {
+        None
+    }
     /// Advance `row` by a multi-token prefill chunk `token_ids` starting at
     /// `start_pos`. When `want_logits` is true, returns the final token's
     /// `[vocab]` FP32 logits row; otherwise returns `Ok(None)`.

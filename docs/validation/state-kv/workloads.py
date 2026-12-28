@@ -297,6 +297,10 @@ CASES = {
         "value::reference_owner_tests::invalid_deferred_int64_cannot_expose_a_pointer_even_through_a_window",
     ],
     "nxrt-engine-test": [
+        "batched::tests::tiered_batch_publishes_committed_prefixes_across_slots_and_sessions",
+        "batched::tests::tiered_batch_drops_provisional_prefix_on_cancel_and_slot_reuse",
+        "batched::tests::tiered_batch_failed_suffix_discards_only_its_own_checkpoint",
+        "engine::runtime::tests::tiered_batch_compressed_state_respects_group_reuse_authority",
         "batched::tests::independent_row_failure_rolls_back_only_the_affected_slot",
         "batched::tests::coupled_row_failure_preserves_batch_wide_abort",
         "batched::tests::native_row_failure_keeps_siblings_and_recycles_the_bad_slot",
