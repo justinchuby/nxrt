@@ -2037,6 +2037,16 @@ exact export of the pinned history. A receiving store must guarantee exact
 FP32 import. Neither guarantee requires prefix recovery. Dense KV can feed
 a store directly. Dense destination tensors use the receiving allocator.
 
+For a nonempty stored KV, range export and block import are independent
+opt-ins. A paged destination requests one page at a time from an exact
+paged or contiguous source. The session reserves both Host fields once
+and reuses them through the short final block. Each export checks the
+full pinned version, fills only the requested rows and releases its read
+loan before the destination takes a write loan. This also works across
+owners in one pool. The page size stays local to the destination.
+A store can decline before copying to use full tensor staging. A failure
+during the transfer discards the partial sequence without retrying.
+
 Only installation touches payloads. All replacements stay private until
 the last import succeeds. A failed transfer releases the candidates and
 leaves the producer, its turn number and existing forks intact. Ordinary

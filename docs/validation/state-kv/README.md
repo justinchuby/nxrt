@@ -1385,6 +1385,15 @@ already held, explicit export, migration and tensor execution all fail
 before the store reads a row. Releasing those bytes allows migration
 and a tensor retry. The test also checks the pinned parent after retry.
 
+The [bank migration test](../../../crates/nxrt-engine/tests/state_kv_pages/invoke/paired/replacements.rs)
+moves eight rows with two heads and widths 1 and 2. A three-row destination
+page needs 72 bytes of provisional Host tensors for a 192-byte payload.
+Both a two-row paged source and a contiguous bank fit this budget and
+refuse 71 bytes. The destination pages and one reusable multi-head gather
+row are separate. Check signed zero and NaN payloads bitwise, a short last
+block, independent owners over one pool, cleanup after second-page refusal
+and full export for a source without range support.
+
 The [bundle tests](../../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/package/bundle.rs)
 leave room for two scalar fields but refuse their RNG field. Export,
 migration and zero initialization must leave no provisional buffers in

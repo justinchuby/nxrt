@@ -28,6 +28,13 @@ pub trait KvRowStore: Send + Sync {
         ))
     }
 
+    /// Import a nonempty exact migration in bounded blocks. Decline before
+    /// reading for ordinary tensor import. An error discards the candidate
+    /// and never triggers a retry with a larger allocation.
+    fn try_import_blocks(&self, _source: KvBlocks<'_>) -> Result<Option<Box<dyn StoredKv>>> {
+        Ok(None)
+    }
+
     /// Accept a whole head-major block in one private append, and support
     /// every query reading the resulting version. Default stores get one row.
     fn supports_chunks(&self) -> bool {
@@ -42,10 +49,81 @@ pub trait KvRowStore: Send + Sync {
     }
 }
 
+/// A pinned, exact, nonempty migration. The destination chooses the block
+/// size. Only the session can allocate staging or access the source store.
+pub struct KvBlocks<'a> {
+    history: KvHistory,
+    value: &'a dyn StoredKv,
+    allocator: &'a HostTensorAllocator,
+}
+
+impl KvBlocks<'_> {
+    pub fn history(&self) -> KvHistory {
+        self.history
+    }
+
+    /// Visit all rows in order, releasing the source borrow before each
+    /// callback. Each pair is compact [batch, heads, block length, width].
+    pub fn visit(
+        self,
+        rows: NonZeroUsize,
+        mut visit: impl FnMut(KvHistory, [&[f32]; 2]) -> nxrt_ep_api::Result<()>,
+    ) -> Result<()> {
+        let h = self.history;
+        kv_export_bytes(h)?;
+        let mut block = KvHistory {
+            length: h.length.min(rows.get()),
+            ..h
+        };
+        let [mut key, mut val] = export_pair(block, self.allocator)?;
+        for start in (0..h.length).step_by(rows.get()) {
+            block.length = rows.get().min(h.length - start);
+            // The complete history byte count above bounds both products.
+            let words = block.batch * block.heads * block.length;
+            let k = words * block.key_width;
+            let v = words * block.value_width;
+            self.value.export_into(KvExport {
+                history: h,
+                rows: start..start + block.length,
+                fields: [
+                    &mut key.unique_host_bytes_mut()?[..k * size_of::<f32>()],
+                    &mut val.unique_host_bytes_mut()?[..v * size_of::<f32>()],
+                ],
+            })?;
+            visit(block, [block_words(&key, k)?, block_words(&val, v)?])?;
+        }
+        Ok(())
+    }
+}
+
+fn block_words(field: &PendingHostTensor, count: usize) -> Result<&[f32]> {
+    field
+        .tensor()
+        .try_as_slice_f32()
+        .and_then(|words| words.get(..count))
+        .ok_or_else(|| rejected("KV block migration requires aligned Host FP32 staging".into()))
+}
+
+fn export_pair(
+    history: KvHistory,
+    allocator: &HostTensorAllocator,
+) -> Result<[PendingHostTensor; 2]> {
+    let allocate = |width| {
+        allocator
+            .zeros(
+                DataType::Float32,
+                vec![history.batch, history.heads, history.length, width],
+            )
+            .map(PendingHostTensor::new)
+    };
+    Ok([allocate(history.key_width)?, allocate(history.value_width)?])
+}
+
 /// Two provisional, contiguous Host destinations. The session supplies the
 /// allocation authority and publishes neither field until both are complete.
 pub struct KvExport<'a> {
     history: KvHistory,
+    rows: std::ops::Range<usize>,
     fields: [&'a mut [u8]; 2],
 }
 
@@ -58,28 +136,27 @@ impl<'a> KvExport<'a> {
         allocator: &HostTensorAllocator,
     ) -> Result<[Tensor; 2]> {
         kv_export_bytes(history)?;
-        let allocate = |width| {
-            allocator
-                .zeros(
-                    DataType::Float32,
-                    vec![history.batch, history.heads, history.length, width],
-                )
-                .map(PendingHostTensor::new)
-        };
-        let mut key = allocate(history.key_width)?;
-        let mut val = allocate(history.value_width)?;
+        let [mut key, mut val] = export_pair(history, allocator)?;
         value.export_into(KvExport {
             history,
+            rows: 0..history.length,
             fields: [key.unique_host_bytes_mut()?, val.unique_host_bytes_mut()?],
         })?;
         Ok([key.publish(), val.publish()])
     }
 
+    /// Geometry of the complete pinned version, even for a partial read.
     pub fn history(&self) -> KvHistory {
         self.history
     }
 
-    /// Writable K and V bytes in [batch, heads, length, width] order,
+    /// Logical interval to copy for every batch and head. Always the full
+    /// version unless the source explicitly supports range export.
+    pub fn rows(&self) -> std::ops::Range<usize> {
+        self.rows.clone()
+    }
+
+    /// Writable K and V bytes in [batch, heads, rows.len(), width] order,
     /// encoded as little-endian FP32. Fill every element before returning.
     pub fn fields(self) -> [&'a mut [u8]; 2] {
         self.fields
@@ -93,6 +170,11 @@ pub trait StoredKv: Send + Sync {
     /// Opt in when export reconstructs this complete logical history
     /// exactly. This does not require support for interior prefix cuts.
     fn supports_exact_export(&self) -> bool {
+        false
+    }
+
+    /// Opt in to compact exports of arbitrary row intervals from this pin.
+    fn supports_range_export(&self) -> bool {
         false
     }
 
@@ -306,6 +388,16 @@ impl KvOwner {
             let pair = match &kv.backing {
                 Backing::Dense(pair) => pair.as_ref(),
                 Backing::Stored { value, .. } => {
+                    if kv.history.length != 0
+                        && value.supports_range_export()
+                        && let Some(child) = store.try_import_blocks(KvBlocks {
+                            history: kv.history,
+                            value: value.as_ref(),
+                            allocator,
+                        })?
+                    {
+                        return Ok(self.imported(kv.history, child));
+                    }
                     staging = KvExport::read(value.as_ref(), kv.history, allocator)?;
                     &staging
                 }

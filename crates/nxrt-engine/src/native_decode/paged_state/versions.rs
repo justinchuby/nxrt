@@ -51,12 +51,15 @@ impl PagedKvStore {
     }
 
     fn empty_history(&self) -> Result<PagedHistory> {
-        let sequence = self.write()?.cache().create_sequence();
-        Ok(PagedHistory {
+        Ok(self.create_history(self.write()?.cache()))
+    }
+
+    fn create_history(&self, cache: &mut PagedKvCache) -> PagedHistory {
+        PagedHistory {
             store: self.clone(),
-            sequence,
+            sequence: cache.create_sequence(),
             length: 0,
-        })
+        }
     }
 
     pub fn bind(&self, program: StateProgram<KvRowRegion>) -> PagedKvSession {

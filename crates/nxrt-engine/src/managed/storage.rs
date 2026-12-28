@@ -5,7 +5,7 @@ use nxrt_ir::state::KvHistory;
 use nxrt_kv::LayerTensorConfig;
 use nxrt_session::{
     SessionError,
-    state::{KvRowStore, StoredKv},
+    state::{KvBlocks, KvRowStore, StoredKv},
 };
 
 /// Physical storage for unbound KV slots in a managed generation engine.
@@ -54,6 +54,18 @@ pub(super) struct HistoryPages {
 }
 
 impl HistoryPages {
+    fn pool(&self, history: KvHistory) -> nxrt_ep_api::Result<PagedKvStore> {
+        let layer = self.geometry(history)?;
+        let initial = NonZeroUsize::new(history.length.div_ceil(self.rows.get()))
+            .unwrap_or(NonZeroUsize::MIN);
+        paged_pool(&self.memory, layer, self.rows, initial).map_err(|error| {
+            nxrt_ep_api::EpError::Backend {
+                operation: "allocating managed paged KV history",
+                source: error.into_boxed_dyn_error(),
+            }
+        })
+    }
+
     fn geometry(&self, h: KvHistory) -> nxrt_ep_api::Result<LayerTensorConfig> {
         let layer = LayerTensorConfig::with_widths(h.heads, h.key_width, h.value_width);
         let quant = nxrt_kv::KvQuantConfig::homogeneous(nxrt_kv::KvDType::F32, 1);
@@ -90,15 +102,13 @@ impl KvRowStore for HistoryPages {
         history: KvHistory,
         tensors: &[Tensor; 2],
     ) -> Result<Box<dyn StoredKv>, SessionError> {
-        let layer = self.geometry(history)?;
-        let initial = NonZeroUsize::new(history.length.div_ceil(self.rows.get()))
-            .unwrap_or(NonZeroUsize::MIN);
-        let pool = paged_pool(&self.memory, layer, self.rows, initial).map_err(|error| {
-            SessionError::Ep(nxrt_ep_api::EpError::Backend {
-                operation: "allocating managed paged KV history",
-                source: error.into_boxed_dyn_error(),
-            })
-        })?;
-        pool.import(history, tensors)
+        self.pool(history)?.import(history, tensors)
+    }
+
+    fn try_import_blocks(
+        &self,
+        source: KvBlocks<'_>,
+    ) -> Result<Option<Box<dyn StoredKv>>, SessionError> {
+        self.pool(source.history())?.try_import_blocks(source)
     }
 }

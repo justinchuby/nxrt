@@ -121,6 +121,7 @@ CASES = {
         "native::old_version_read_and_read_only_export_preserve_source",
         "native::prepared_kv_and_runtime_lowering_share_history_from_one_archive",
         "batch::agents::eight_agents_share_full_pages_and_split_only_partial_tails",
+        "invoke::paired::replacements::exact_migration_reuses_one_page_across_misaligned_banks",
         "invoke::paired::replacements::unsupported_read_width_falls_back_before_writes_then_resumes_rows",
         "invoke::provenance::packaged_context_identity_and_restore_share_one_mapping",
         "invoke::provenance::projected_context_reads_the_pinned_package_only_after_row_decline",
