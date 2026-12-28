@@ -314,8 +314,14 @@ cover is admitted, the session reports the primary provider's whole-graph
 decline without retrying per-node discovery.
 An equivalent custom-domain source can try the Device cover before legacy
 discovery as well, including private symbolic shapes behind proved fixed cuts.
-If the cover declines, the session keeps the existing diagnostic without
-repeating the Device retry.
+After a decline, a symbolic interior cannot produce a standalone split.
+A static source keeps the first missing operator diagnostic. When all
+earlier slots require closed regions and no work is retained, only the
+last slot can cover ordinary source operators. The planner checks it up to
+the first gap in source order, without grouping a partial assignment.
+This check never authorizes an implicit CPU to run alone. Live functions
+still undergo expansion and shape validation when required. Runtime
+artifacts exposed by expansion retain their provider admission checks.
 For an unprepared custom-domain graph with known-rank tensors and without
 live function calls or a resident Device candidate, there is no such retry.
 Once all compile-only Host offers fail to cover the graph, the original
