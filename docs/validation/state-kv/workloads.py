@@ -56,6 +56,8 @@ CASES = {
         "state::region::fixed::tests::transition::recover_from_replica_uses_only_the_selected_backing",
         "state::region::fixed::tests::transition::reject_foreign_and_stale_recovery_pins_before_dispatch",
         "state::feedback::resident::tests::cached_feedback_runs_on_matching_hardware_and_rebuilds_on_mismatch",
+        "state::feedback::resident::tests::capture_stage_round_trips_only_accepted_device_compilation",
+        "state::feedback::resident::tests::requested_capture_propagates_missing_context_and_sink_failure",
         "state::feedback::resident::tests::embedded_feedback_requires_the_exact_target_and_source_before_publication",
         "state::feedback::resident::tests::captured_banks_follow_actual_base_and_wait_for_readers",
         "state::feedback::resident::tests::declined_and_disabled_capture_keep_fixed_feedback",

@@ -866,6 +866,113 @@ fn session_device_context_exports_serializable_source_from_a_whole_region() {
 }
 
 #[test]
+fn capture_stage_round_trips_only_accepted_device_compilation() {
+    let make_provider = |plugin: StrictDevicePluginSpec| {
+        Arc::new(
+            PluginExecutionProvider::new(
+                plugin,
+                Arc::new(nxrt_ep_cpu::CpuExecutionProvider::new().unwrap()),
+            )
+            .unwrap(),
+        )
+    };
+    let (_producer_dir, plugin) = pair_fixture("capture-source", "emit-pair");
+    let producer = make_provider(plugin);
+    let (group, spec) = paired_schema(false);
+    let (send, recv) = std::sync::mpsc::channel();
+    let configured =
+        crate::SessionResources::from(crate::ExecutionProviderOrder::new(producer.clone()))
+            .weight_sharing_group(&group)
+            .ep_context_resolver(|_, _| Ok(None))
+            .capture_ep_context(move |identity, artifact| {
+                send.send((identity, artifact)).unwrap();
+                Ok(())
+            });
+    let build = || {
+        configured
+            .builder()
+            .model_graph(paired_graph(), Default::default())
+    };
+    let error = build().ep_context_cache_dir(".").build().err().unwrap();
+    assert!(error.to_string().contains("disk caching"), "{error}");
+    let error = build()
+        .warmup(vec![crate::WarmupShape {
+            input_name: "unknown".into(),
+            shape: vec![1],
+        }])
+        .build()
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("unknown"), "{error}");
+    let error = build()
+        .load_limits(crate::OnnxLoadLimits {
+            binary_bytes: 1.try_into().unwrap(),
+            ..Default::default()
+        })
+        .build()
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("binary_bytes"), "{error}");
+    assert!(recv.try_recv().is_err());
+
+    let session = build().build().unwrap();
+    let (id, artifact) = recv.try_recv().unwrap();
+    assert_eq!(
+        id,
+        crate::compute_stage_fingerprint(&paired_graph(), &Default::default()).unwrap()
+    );
+    assert_eq!(artifact.compatibility.as_deref(), Some(" gpu:7 "));
+    check_paired_publication(&producer, &session, &spec, false);
+    assert!(recv.try_recv().is_err());
+    drop(session);
+
+    let (_consumer_dir, plugin) = pair_fixture("capture-restore", "validate-whole-pair");
+    let consumer = make_provider(plugin);
+    let (fresh_group, fresh_spec) = paired_schema(false);
+    let session =
+        crate::SessionResources::from(crate::ExecutionProviderOrder::new(consumer.clone()))
+            .weight_sharing_group(&fresh_group)
+            .ep_context_resolver(move |graph, weights| {
+                assert_eq!(crate::compute_stage_fingerprint(graph, weights)?, id);
+                Ok(Some(crate::EmbeddedEpContext {
+                    wrapper: artifact.wrapper.clone(),
+                    compatibility: artifact.compatibility.clone(),
+                }))
+            })
+            .capture_ep_context(|_, _| panic!("a restore must not emit another artifact"))
+            .builder()
+            .model_graph(paired_graph(), Default::default())
+            .build()
+            .unwrap();
+    check_paired_publication(&consumer, &session, &fresh_spec, true);
+}
+
+#[test]
+fn requested_capture_propagates_missing_context_and_sink_failure() {
+    for (name, reason) in [
+        ("feedback-pair", "did not produce"),
+        ("emit-pair", "rejected export"),
+    ] {
+        let (_dir, plugin) = pair_fixture(name, name);
+        let provider = Arc::new(
+            PluginExecutionProvider::new(
+                plugin,
+                Arc::new(nxrt_ep_cpu::CpuExecutionProvider::new().unwrap()),
+            )
+            .unwrap(),
+        );
+        let error = crate::SessionResources::from(crate::ExecutionProviderOrder::new(provider))
+            .capture_ep_context(|_, _| Err("rejected export".into()))
+            .builder()
+            .model_graph(paired_graph(), Default::default())
+            .build()
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains(reason), "{error}");
+    }
+}
+
+#[test]
 fn cold_device_region_publishes_the_accepted_context_and_exact_compatibility() {
     use crate::epcontext_cache::{EpContextDiskCache, restore_boundary};
     let (_dir, plugin) = pair_fixture("emit-context", "emit-pair");

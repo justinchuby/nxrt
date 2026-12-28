@@ -275,6 +275,18 @@ impl NativePluginSpec {
         &self.options
     }
 
+    /// Request a self-contained compiled context without a filesystem target.
+    /// Keep the trusted plugin contract and all unrelated options unchanged.
+    pub fn with_embedded_ep_context(&self) -> Result<Self> {
+        let mut next = self.with_ep_context_options(false, None)?;
+        next.options = next
+            .options
+            .without_entries(&["ep.context_embed_mode"])
+            .with_entry("ep.context_enable", "1")?
+            .with_entry("ep.context_embed_mode", "1")?;
+        Ok(next)
+    }
+
     /// Return a copy of this spec modifying only standard ORT `EPContext`
     /// cache-serialization entries (`ep.context_enable`,
     /// `ep.context_file_path`), preserving all trusted contract and FFI safety
@@ -531,6 +543,31 @@ mod tests {
             resident.resident_binding(),
             Some((&factory, PluginDeviceGeometry::Symbolic))
         );
+    }
+
+    #[test]
+    fn embedded_context_replaces_only_serialization_options() {
+        let disk = NativePluginSpec::host(
+            "fixture".into(),
+            None,
+            "fixture",
+            "metal",
+            Default::default(),
+            PluginPlacement::Exclusive,
+        )
+        .unwrap()
+        .with_ep_context_options(true, Some(Path::new("old.onnx")))
+        .unwrap();
+        let embedded = disk.with_embedded_ep_context().unwrap();
+        assert_eq!(embedded.options().get("ep.context_enable"), Some("1"));
+        assert_eq!(embedded.options().get("ep.context_embed_mode"), Some("1"));
+        assert_eq!(embedded.options().get("ep.context_file_path"), None);
+        assert_eq!(
+            embedded.options().get("session.disable_cpu_ep_fallback"),
+            Some("1")
+        );
+        assert_eq!(disk.options().get("ep.context_embed_mode"), Some("0"));
+        assert_eq!(disk.options().get("ep.context_file_path"), Some("old.onnx"));
     }
 
     #[test]

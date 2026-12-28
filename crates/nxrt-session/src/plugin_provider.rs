@@ -28,6 +28,7 @@ const FUSION_ID_ATTR: &str = "native_plugin_fusion_id";
 #[derive(Clone, Debug)]
 enum EpContextOverride {
     DumpTo(std::path::PathBuf),
+    Capture(std::sync::Weak<OnceLock<crate::EmbeddedEpContext>>),
     SuppressDump,
 }
 
@@ -184,6 +185,7 @@ pub(crate) struct PendingDeviceContext {
 
 enum ContextTarget {
     Cache(std::path::PathBuf),
+    Capture(Arc<OnceLock<crate::EmbeddedEpContext>>),
     Export(Option<std::path::PathBuf>),
 }
 
@@ -193,6 +195,7 @@ impl ContextTarget {
             return None;
         }
         Some(match context {
+            Some(EpContextOverride::Capture(slot)) => Self::Capture(slot.upgrade()?),
             Some(EpContextOverride::DumpTo(path)) => Self::Cache(path.clone()),
             Some(EpContextOverride::SuppressDump) => return None,
             None => Self::Export(
@@ -213,6 +216,16 @@ impl PendingDeviceContext {
         model_path: Option<&Path>,
     ) -> nxrt_ir::graph_rewrite::Result<()> {
         let path = match &self.target {
+            ContextTarget::Capture(slot) => {
+                let wrapper = encode_plugin_ep_context_model(graph, &self.partitions, initializers)
+                    .map_err(OptimizerError::Fusion)?;
+                return slot.set(crate::EmbeddedEpContext {
+                    wrapper,
+                    compatibility: self.compatibility.clone(),
+                }).map_err(|_| OptimizerError::Fusion(
+                    "multiple EPContexts for one stage, capture a single complete Device claim".into()
+                ));
+            }
             ContextTarget::Cache(path) => Some(path.as_path()),
             ContextTarget::Export(path) => path.as_deref(),
         };
@@ -624,10 +637,13 @@ impl PluginIdentity {
         let library = self.library()?;
         let spec = match context {
             None => return Ok((Cow::Borrowed(&self.spec), Cow::Borrowed(library))),
+            Some(EpContextOverride::Capture(slot)) if slot.strong_count() > 0 => {
+                self.spec.with_embedded_ep_context()?
+            }
             Some(EpContextOverride::DumpTo(path)) => {
                 self.spec.with_ep_context_options(true, Some(path))?
             }
-            Some(EpContextOverride::SuppressDump) => {
+            Some(EpContextOverride::SuppressDump | EpContextOverride::Capture(_)) => {
                 self.spec.with_ep_context_options(false, None)?
             }
         };
@@ -1849,14 +1865,15 @@ impl PluginExecutionProvider {
             .identity
             .spec
             .with_ep_context_options(true, Some(ctx_path))?;
-        Ok(Self {
-            cpu: self.cpu.clone(),
-            identity: self.identity.clone(),
-            function_matcher: std::sync::OnceLock::new(),
-            fusion_min_net_score: self.fusion_min_net_score,
-            ep_context_override: Some(EpContextOverride::DumpTo(ctx_path.to_path_buf())),
-            device_placement: self.device_placement,
-        })
+        Ok(self.with_context_override(EpContextOverride::DumpTo(ctx_path.to_owned())))
+    }
+
+    pub(super) fn with_ep_context_capture(
+        &self,
+        slot: &Arc<OnceLock<crate::EmbeddedEpContext>>,
+    ) -> Self {
+        // The retained provider cannot keep a stage or its compiled bytes alive.
+        self.with_context_override(EpContextOverride::Capture(Arc::downgrade(slot)))
     }
 
     /// Clone this provider with `ep.context_enable` and `ep.context_file_path`
@@ -1864,14 +1881,18 @@ impl PluginExecutionProvider {
     /// `*_ctx.onnx` never overwrites it or breaks resident invocation.
     pub(super) fn without_ep_context_dump(&self) -> nxrt_ep_api::Result<Self> {
         let _ = self.identity.spec.with_ep_context_options(false, None)?;
-        Ok(Self {
+        Ok(self.with_context_override(EpContextOverride::SuppressDump))
+    }
+
+    fn with_context_override(&self, mode: EpContextOverride) -> Self {
+        Self {
             cpu: self.cpu.clone(),
             identity: self.identity.clone(),
             function_matcher: std::sync::OnceLock::new(),
             fusion_min_net_score: self.fusion_min_net_score,
-            ep_context_override: Some(EpContextOverride::SuppressDump),
+            ep_context_override: Some(mode),
             device_placement: self.device_placement,
-        })
+        }
     }
 
     /// Discover the optional shared allocator attached to this provider's
@@ -3366,6 +3387,18 @@ fn write_plugin_ep_context_model(
         std::path::PathBuf::from("model_ctx.onnx")
     };
 
+    let bytes =
+        encode_plugin_ep_context_model(source_graph, accepted_ep_context, initializer_resolver)
+            .map_err(|e| format!("encode EPContext model '{}': {e}", out_path.display()))?;
+    crate::epcontext_cache::publish_context(&out_path, &bytes, compatibility_info)
+        .map_err(|e| e.to_string())
+}
+
+fn encode_plugin_ep_context_model(
+    source_graph: &Graph,
+    accepted_ep_context: &[(SubgraphClaim, nxrt_ep_api::abi::PluginEpContextNode)],
+    initializer_resolver: Option<&dyn InitializerResolver>,
+) -> std::result::Result<Vec<u8>, String> {
     let mut ctx_graph = source_graph.clone();
     // Map each value name to its live ValueId in ctx_graph so the plugin's
     // EPContext node binds to the exact boundary values.
@@ -3496,10 +3529,7 @@ fn write_plugin_ep_context_model(
         }
     }
 
-    let bytes = nxrt_loader::encode_model(&nxrt_loader::Model::new(&ctx_graph))
-        .map_err(|e| format!("encode EPContext model '{}': {e}", out_path.display()))?;
-    crate::epcontext_cache::publish_context(&out_path, &bytes, compatibility_info)
-        .map_err(|e| e.to_string())
+    nxrt_loader::encode_model(&nxrt_loader::Model::new(&ctx_graph)).map_err(|e| e.to_string())
 }
 
 fn annotate_plugin_fusion_decisions(

@@ -846,6 +846,13 @@ pub type ContextResolution =
 type ResolveContext =
     dyn Fn(&nxrt_ir::Graph, &nxrt_loader::WeightStore) -> ContextResolution + Send + Sync;
 
+type CaptureContext = dyn Fn(
+        StageFingerprint,
+        EmbeddedEpContext,
+    ) -> std::result::Result<(), Box<dyn std::error::Error + Send + Sync>>
+    + Send
+    + Sync;
+
 /// Reusable execution choices for sibling graphs and their tensor stages.
 /// A provider order alone selects independent sessions. Opting into a weight
 /// group shares immutable resources only, never a mutable state binding.
@@ -854,6 +861,7 @@ pub struct SessionResources {
     providers: ExecutionProviderOrder,
     weights: Option<SharedWeightGroup>,
     resolve_context: Option<std::sync::Arc<ResolveContext>>,
+    capture_context: Option<std::sync::Arc<CaptureContext>>,
 }
 
 impl From<ExecutionProviderOrder> for SessionResources {
@@ -862,6 +870,7 @@ impl From<ExecutionProviderOrder> for SessionResources {
             providers,
             weights: None,
             resolve_context: None,
+            capture_context: None,
         }
     }
 }
@@ -898,10 +907,35 @@ impl SessionResources {
         self
     }
 
+    /// Require a self-contained EPContext from each tensor stage compiled on
+    /// a resolver miss. Requires a whole primary Device plugin. Incompatible
+    /// with overlays, disk caching, file export and compiled Host covers.
+    ///
+    /// Called after successful stage preparation and configured warmup, never
+    /// on restore. Errors fail preparation. Stage callbacks can be concurrent.
+    /// Stage the bytes privately until the entire workload succeeds. Supply
+    /// the target profile and authenticate the wrapper and any compatibility
+    /// claim together before distribution.
+    #[must_use]
+    pub fn capture_ep_context(
+        mut self,
+        capture: impl Fn(
+            StageFingerprint,
+            EmbeddedEpContext,
+        ) -> std::result::Result<(), Box<dyn std::error::Error + Send + Sync>>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        self.capture_context = Some(std::sync::Arc::new(capture));
+        self
+    }
+
     /// Start a fresh builder. Only building a session attaches it to the group.
     pub fn builder(&self) -> SessionBuilder {
         let mut builder = InferenceSession::builder().execution_providers(self.providers.clone());
         builder.resolve_context = self.resolve_context.clone();
+        builder.capture_context = self.capture_context.clone();
         match &self.weights {
             Some(group) => builder.weight_sharing_group(group),
             None => builder,
@@ -1039,6 +1073,7 @@ pub struct SessionBuilder {
     decode_precision: DecodePrecision,
     ep_context_cache_dir: Option<PathBuf>,
     resolve_context: Option<std::sync::Arc<ResolveContext>>,
+    capture_context: Option<std::sync::Arc<CaptureContext>>,
     weight_sharing_group: Option<SharedWeightGroup>,
     weight_sharing_profile_name: Option<String>,
     placement_control: Option<PlacementControl>,
@@ -1775,17 +1810,31 @@ impl SessionBuilder {
             },
             None => context,
         };
-        if matches!(context, ContextBuild::Embedded { .. })
+        let capture = self
+            .capture_context
+            .take()
+            .filter(|_| matches!(context, ContextBuild::Source));
+        if (matches!(context, ContextBuild::Embedded { .. }) || capture.is_some())
             && (!parameter_inputs.is_empty()
                 || self.compiled_host_placement.is_some()
                 || ep_context_config.enable
                 || self.ep_context_cache_dir.is_some())
         {
             return Err(nxrt_loader::LoaderError::EpContext(
-                "embedded restore requires a single source, disable parameter overlays, compiled Host covers, context export and disk caching".into()
+                "embedded restore or capture requires a single source, disable parameter overlays, compiled Host covers, context export and disk caching".into()
             ).into());
         }
+        // Match the resolver's coordinates, before lowering or placement.
+        let capture = if let Some(sink) = capture {
+            Some(epcontext::StageCapture::new(
+                sink,
+                compute_stage_fingerprint(&graph, &weights)?,
+            ))
+        } else {
+            None
+        };
         let can_plan_controlled_regions = allows_compiled_placement
+            && capture.is_none()
             && self.cpu_fallback_provider.is_none()
             && self.execution_resources.is_none()
             && self.varying_boundary_extents.is_empty()
@@ -1952,6 +2001,25 @@ impl SessionBuilder {
             return Ok((restored, parameter_inputs));
         }
 
+        if let Some(capture) = &capture {
+            let Some(plugin) = providers
+                .primary
+                .as_any()
+                .and_then(|any| any.downcast_ref::<PluginExecutionProvider>())
+                .filter(|plugin| {
+                    plan_allows_primary_plugin_cache
+                        && !epcontext_cache::has_context(&graph)
+                        && plugin.spec().contract().resident_binding().is_some()
+                        && !plugin.has_ep_context_configuration()
+                })
+            else {
+                return Err(nxrt_loader::LoaderError::EpContext(
+                    "capture requires an ordinary source on one primary Device plugin with file export disabled".into()
+                ).into());
+            };
+            providers.primary = std::sync::Arc::new(plugin.with_ep_context_capture(&capture.slot));
+        }
+
         if let Some(cache_dir) = self.ep_context_cache_dir.as_deref()
             && plan_allows_primary_plugin_cache
             && parameter_inputs.is_empty()
@@ -2076,6 +2144,9 @@ impl SessionBuilder {
             }
         }
         warmup_configured_session(&mut session, &self.warmup_shapes)?;
+        if let Some(capture) = capture {
+            capture.finish(session.graph(), &self.load_limits)?;
+        }
         Ok((session, parameter_inputs))
     }
 

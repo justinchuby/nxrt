@@ -917,12 +917,12 @@ For plugin compatibility checks return `EpContextApproval::Plugin(claim)`
 after authenticating the claim as well. The primary plugin must accept it.
 Return an error to deny execution. A matching interface alone cannot prove
 equivalence. The session rejects external tensor data, external context
-blobs and incompatible ports. Keep direct wrappers, disk caching, context
+blobs and incompatible ports. Keep direct wrappers, disk caching, file
 export and compiled Host covers disabled when using this resolver.
 
 Each tensor stage uses its actual graph and bound weights. A native row can
 complete before the first lookup. An absent index or a different deployment
-profile skips fingerprinting. Directory and ZIP selections lazily index
+profile skips lookup fingerprinting. Directory and ZIP selections lazily index
 `prepared_v1` once. A borrowed `prepared_candidates` view checks graph
 and weight identities without opening payloads. The resolver checks the live graph before
 hashing its initializer contents. Tensor attributes remain part of the
@@ -1026,6 +1026,36 @@ Low-level callers of `PipelineAssets::load_entrypoints` receive a
 `component_artifacts` for selected indexes from the same immutable source.
 
 #### Repacking after warmup
+
+A host can collect an embedded wrapper directly from a whole primary
+Device plugin. Configure the resources for the component being warmed.
+Exercise the intended paths, including deferred tensor projections.
+A native row alone produces no tensor artifact.
+
+```rust,ignore
+let profile = host.execution_profile()?;
+let resources = resources.capture_ep_context(move |stage, context| {
+    let target = onnx_model_package::PreparedTarget {
+        graph: stage.graph, weights: stage.weights, profile: profile.clone(),
+    };
+    host.stage_privately(target, context.wrapper, context.compatibility)?;
+    Ok(())
+});
+```
+
+The callback receives the same graph and weight identities used for lookup.
+A restore hit skips capture. Source preparation requests embedded compilation
+without a file target and checks the encoded wrapper under the session load
+limits. Missing output, invalid wrappers, failed warmup and callback errors
+fail the stage. Use separate resources for components that cannot export.
+Keep disk caching, file export, parameter overlays and compiled Host covers
+disabled for capture.
+
+Callbacks can run concurrently and a later component can fail. Publish only
+after validating the workload. Bind the target, wrapper and exact optional
+compatibility claim in the host's authenticated distribution record. Restore
+a supplied claim via `EpContextApproval::Plugin`. The callback carries no
+mutable slots, device handles or permission to run on another machine.
 
 When a host chooses to distribute a warmed artifact, keep the source graph
 available for other targets. Give the host's export a variant-relative

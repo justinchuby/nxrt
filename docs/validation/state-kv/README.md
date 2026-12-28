@@ -470,6 +470,13 @@ before dispatch. Retry with the right device, drop the wrapper bytes and
 verify both slots publish together. The loader also rejects nested external
 tensor references before file resolution.
 
+Capture a cold whole Device stage and restore its bytes under a fresh
+plugin and weight group. Compare the resolver fingerprint and exact
+compatibility string. Check independent two-slot publication and no
+re-export on a hit. Disk cache conflicts, bad warmup and wrapper size
+limits must fail before delivery. Missing output and sink rejection
+must fail preparation.
+
 The [QNN mock](../../../crates/nxrt-ep-qnn/src/mock.rs) binds both a direct
 wrapper and authorized bytes to one group. Check one binary restore, two
 retrieved graphs, no extra graph compilation and independent fork, cancel
