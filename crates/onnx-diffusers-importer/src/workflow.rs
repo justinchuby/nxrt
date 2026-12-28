@@ -220,14 +220,55 @@ pub fn import_token_pipeline(
     assemble(root, admission, o, false, None)
 }
 
-/// Bind the packaged tokenizers to the workflow for direct text requests.
+/// Import a text pipeline or an unconditional waveform or pixel pipeline.
+/// Unconditional packages bind a seed or noise without tokenization.
 /// The numerical workflow receives padded IDs in negative-first batch order.
 pub fn import_diffusers(
     root: &Path,
     admission: Arc<dyn ExternalMappingAdmission>,
     options: TokenPipelineOptions,
 ) -> Result<ModelArtifact<WeightStore>> {
-    assemble(root, admission, options, true, None)
+    #[derive(Deserialize)]
+    struct Header {
+        _class_name: String,
+    }
+    let header: Header = read_json(&root.join("model_index.json"), options.config_limits)?;
+    let class = header._class_name.as_str();
+    if !matches!(class, "DanceDiffusionPipeline" | "DDIMPipeline") {
+        return assemble(root, admission, options, true, None);
+    }
+    ensure!(
+        matches!(options.noise, NoiseInput::Supplied)
+            && options.latent_height.is_none()
+            && options.latent_width.is_none()
+            && options.t5_tokens.is_none()
+            && options.guidance_scale.is_none(),
+        "{class} accepts only a seed or noise at checkpoint geometry without text or guidance"
+    );
+    if class == "DanceDiffusionPipeline" {
+        ensure!(
+            options.batch == 1,
+            "Dance Diffusion generates one clip per request"
+        );
+        return inspect_dance_diffusion(root, options.config_limits)?.import_pipeline(
+            options.steps,
+            options.weight_limits,
+            options.graph_limits,
+            admission,
+        );
+    }
+    import_ddim(
+        root,
+        admission,
+        PixelOptions {
+            steps: options.steps,
+            batch: options.batch,
+            max_pixels: options.max_output_pixels,
+            config_limits: options.config_limits,
+            weight_limits: options.weight_limits,
+            graph_limits: options.graph_limits,
+        },
+    )
 }
 
 /// Assemble one clip from a Stable Diffusion base directory and a complete

@@ -1,5 +1,5 @@
-mod image;
-pub(super) use image::ImageArgs;
+mod media;
+pub(super) use media::MediaArgs;
 
 use std::io::{self, IsTerminal};
 use std::path::Path;
@@ -22,18 +22,23 @@ use super::output::{
 use super::profile::{self, RunProfile};
 use super::{GenerateArgs, ProfileArgs, decode_backend_name, resolve_model_dir};
 
-pub(super) fn generate(
-    args: GenerateArgs,
-    prompt: String,
-    profiling: &ProfileArgs,
-) -> anyhow::Result<()> {
+pub(super) fn generate(mut args: GenerateArgs, profiling: &ProfileArgs) -> anyhow::Result<()> {
+    let prompt = if args.media_generation.output.is_some()
+        && args.prompt_flag.is_none()
+        && args.prompt_positional.is_none()
+    {
+        None
+    } else {
+        Some(args.take_prompt().map_err(anyhow::Error::msg)?)
+    };
     install_ctrlc_handler();
     args.cpu.apply().map_err(anyhow::Error::msg)?;
     let model_dir = resolve_model_dir(&args.model)?;
     let profile = RunProfile::new(model_dir.display().to_string());
-    if let Some(path) = &args.image_generation.output {
-        return image::render(&model_dir, &args, prompt, path, profiling, profile);
+    if let Some(path) = &args.media_generation.output {
+        return media::render(&model_dir, &args, prompt, path, profiling, profile);
     }
+    let prompt = prompt.expect("text generation requires a prompt");
     let output_kind = GenerateOutputKind::Text;
     let input_mode = input_mode(io::stdin().is_terminal(), io::stdout().is_terminal());
     let show_stats = initial_generate_show_stats(input_mode, args.no_stats, output_kind);

@@ -86,13 +86,37 @@ nxrt generate ./exported "A mountain at sunset" --seed 42 --output sunset.png
 nxrt generate ./exported "A mountain at sunset" --width 1024 --height 768 --steps 30 --guidance-scale 7.5 --negative-prompt "fog" --seed 42 --batch 2 --output sunsets
 ```
 
-`--output` selects the root image workflow and writes one PNG to a new file.
+`--output` selects the root workflow's single image, video or audio output by
+metadata role. The file extension does not select a codec. An image is written
+as a PNG to a new file.
 For multiple images, the path must be a new directory. Each image is
 written in batch order as `0000.png`, `0001.png` and so on.
 The package supplies the tokenizer bindings, sampling defaults and pixel
 range. Supply a UINT64 seed for these exports. The programmatic API also
-accepts explicit noise. Width and height use pixels. Fixed profiles require their exported dimensions. An unsupported override fails. This path accepts text input
-only and does not apply chat templates.
+accepts explicit noise. Width and height use pixels. Fixed profiles require their exported dimensions. An unsupported override fails. Text prompts use the package's preprocessing without a chat template.
+Omit the prompt for unconditional generation.
+
+### Video frames and audio
+
+```sh
+nxrt import ./sd-base --motion-dir ./motion-unet --frames 8 --latent-height 32 --latent-width 48 --steps 12 --package-dir motion
+nxrt generate ./motion "A paper boat drifting downstream" --seed 42 --output frames
+nxrt import ./dance-diffusion --steps 50 --package-dir waveform
+nxrt generate ./waveform --seed 42 --output clip.wav
+nxrt import ./ddim --steps 20 --package-dir pixels
+nxrt generate ./pixels --seed 42 --output sample.png
+```
+
+AnimateDiff needs a complete UNetMotionModel with the motion weights already
+combined. The SD base supplies configuration, tokenizer, CLIP and VAE.
+The fixed frame count is part of the exported clip. The output is a new
+directory of ordered PNGs starting at `0000.png`. Choose the frame rate
+and container when assembling the clip.
+
+Dance Diffusion produces one fixed-length clip at the checkpoint sample
+rate. The CLI uses the declared buffered PCM16 WAV contract. DDIM uses
+the checkpoint image geometry. Both unconditional profiles fix their
+sampling schedule at import.
 
 ### Text prompts
 

@@ -277,6 +277,24 @@ fn render_clip(guidance: Option<f32>) -> Result<()> {
         .outputs["image"];
     assert_eq!(output.role, nxrt_metadata::WorkflowOutputRole::Video);
     let mut engine = package(path, model)?;
+    let seeded = || -> Result<_> {
+        Ok(
+            PipelineGenerateRequest::new(GenerateRequest::new(GeneratePrompt::Text("ab".into())))
+                .with_input(
+                    "seed",
+                    Tensor::from_raw_bytes(
+                        42u64.to_le_bytes().to_vec(),
+                        &[],
+                        nxrt_model_io::DataType::Uint64,
+                    )?,
+                ),
+        )
+    };
+    let initial = engine
+        .run_pipeline_outputs(seeded()?)?
+        .aggregate("image")
+        .unwrap()
+        .to_vec_f32()?;
     let mut render = |noise: &[f32]| -> Result<Vec<f32>> {
         let request =
             PipelineGenerateRequest::new(GenerateRequest::new(GeneratePrompt::Text("ab".into())))
@@ -297,6 +315,14 @@ fn render_clip(guidance: Option<f32>) -> Result<()> {
         &first[..96],
         &changed[..96],
         "motion attention should couple frames"
+    );
+    assert_eq!(
+        initial,
+        engine
+            .run_pipeline_outputs(seeded()?)?
+            .aggregate("image")
+            .unwrap()
+            .to_vec_f32()?
     );
     Ok(())
 }

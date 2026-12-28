@@ -1,4 +1,4 @@
-//! Bind image requests to declared workflow controls and encode materialized RGB images.
+//! Bind media requests to declared workflow controls and encode the selected output.
 use super::{GenerateArgs, ProfileArgs, RunProfile, decode_backend_name, load_config};
 use anyhow::{Context, Result, ensure};
 use nxrt_engine::{Engine, GeneratePrompt, GenerateRequest, PipelineGenerateRequest};
@@ -14,8 +14,8 @@ use std::{
 };
 
 #[derive(Debug, clap::Args, Default)]
-pub(crate) struct ImageArgs {
-    /// Write one PNG or a new directory of numbered PNGs for a batch.
+pub(crate) struct MediaArgs {
+    /// Write one PNG, a directory of ordered PNGs for a batch or video, or a PCM16 WAV.
     #[arg(long, value_name="PATH", conflicts_with_all=["stream","workflow","images","videos","audio","max_new_tokens","max_context","temperature","top_p","top_k","greedy","no_greedy","stop","raw"])]
     pub(super) output: Option<PathBuf>,
     /// Negative text for workflows with negative prompt rows.
@@ -61,15 +61,14 @@ fn control<'a>(spec: &'a WorkflowSpec, role: Role, alias: &str) -> Result<Option
     Ok(found)
 }
 
-impl ImageArgs {
+impl MediaArgs {
     fn bind(
         &self,
         spec: &WorkflowSpec,
         shape: &[Dim],
-        prompt: String,
+        prompt: GeneratePrompt,
     ) -> Result<PipelineGenerateRequest> {
-        let mut request =
-            PipelineGenerateRequest::new(GenerateRequest::new(GeneratePrompt::Text(prompt)));
+        let mut request = PipelineGenerateRequest::new(GenerateRequest::new(prompt));
         if let Some(text) = &self.negative_prompt {
             request = request.with_negative_prompt(text);
         }
@@ -116,10 +115,36 @@ impl ImageArgs {
     }
 }
 
+fn media_output(spec: &WorkflowSpec) -> Result<(&str, &nxrt_metadata::WorkflowOutput)> {
+    let mut outputs = spec.outputs.iter().filter(|(_, port)| {
+        matches!(
+            port.role,
+            WorkflowOutputRole::Image | WorkflowOutputRole::Video | WorkflowOutputRole::Audio
+        )
+    });
+    let (name, port) = outputs
+        .next()
+        .context("workflow declares no image, video or audio output")?;
+    ensure!(
+        outputs.next().is_none(),
+        "workflow declares multiple media outputs"
+    );
+    Ok((name, port))
+}
+
+fn media_prompt(text: Option<String>, conditioned: bool) -> Result<GeneratePrompt> {
+    match (text, conditioned) {
+        (Some(text), true) => Ok(GeneratePrompt::Text(text)),
+        (None, false) => Ok(GeneratePrompt::TokenIds(Vec::new())),
+        (None, true) => anyhow::bail!("workflow requires a prompt, supply PROMPT or --prompt"),
+        (Some(_), false) => anyhow::bail!("workflow has no text conditioning, omit the prompt"),
+    }
+}
+
 pub(super) fn render(
     model: &Path,
     args: &GenerateArgs,
-    prompt: String,
+    prompt: Option<String>,
     path: &Path,
     profiling: &ProfileArgs,
     mut profile: RunProfile,
@@ -136,35 +161,76 @@ pub(super) fn render(
     profile.phase("model load", start.elapsed());
     let spec = engine
         .package_workflow()
-        .context("image generation requires a workflow package")?;
-    let mut images = spec
-        .outputs
-        .iter()
-        .filter(|(_, port)| port.role == WorkflowOutputRole::Image);
-    let (name, port) = images.next().context("workflow declares no image output")?;
+        .context("media generation requires a workflow package")?;
+    let (name, port) = media_output(spec)?;
+    let name = name.to_owned();
+    let video = port.role == WorkflowOutputRole::Video;
+    let range = if port.role == WorkflowOutputRole::Audio {
+        ensure!(
+            nxrt_engine::pipeline::buffered_pcm16_wav_output_names(spec).contains(&name),
+            "--output requires a buffered PCM16 WAV audio contract"
+        );
+        None
+    } else {
+        Some(
+            port.value_range
+                .context("visual output lacks a pixel range")?,
+        )
+    };
+    let assets = engine.models()?;
+    let conditioned = assets
+        .directory
+        .preprocessing
+        .as_ref()
+        .is_some_and(|p| !p.text.is_empty());
     ensure!(
-        images.next().is_none(),
-        "workflow declares multiple image outputs"
+        !spec
+            .inputs
+            .values()
+            .any(|input| matches!(input.source, WorkflowInputSource::Request)
+                && matches!(
+                    input.role,
+                    SemanticInputRole::Runtime {
+                        role: Role::PromptTokens | Role::PromptText,
+                        ..
+                    }
+                )),
+        "media generation requires packaged text preprocessing for prompt inputs"
     );
-    let name = name.clone();
-    let range = port
-        .value_range
-        .context("image output lacks a pixel range")?;
-    let request = args
-        .image_generation
-        .bind(spec, &port.contract.shape, prompt)?;
+    let prompt = media_prompt(prompt, conditioned)?;
+    let options = &args.media_generation;
+    ensure!(
+        !video || options.batch.is_none(),
+        "a video contains ordered frames, omit --batch"
+    );
+    ensure!(
+        options.negative_prompt.is_none() || assets.negative_prompt_inputs().next().is_some(),
+        "workflow does not accept --negative-prompt"
+    );
+    let request = options.bind(spec, &port.contract.shape, prompt)?;
     let start = Instant::now();
     let outputs = engine.run_pipeline_outputs(request)?;
     profile.phase("workflow", start.elapsed());
-    let image = outputs
-        .aggregate(&name)
-        .context("workflow returned no materialized image")?;
-    write_images(path, image, range)?;
+    if let Some(range) = range {
+        let image = outputs
+            .aggregate(&name)
+            .context("workflow returned no materialized pixels")?;
+        write_images(path, image, range, video)?;
+    } else {
+        let wav =
+            engine.encode_audio_output(&outputs, &name, nxrt_engine::AudioOutputFormat::Wav)?;
+        std::fs::File::create_new(path)?.write_all(&wav.bytes)?;
+    }
     profiling.emit(&mut profile)?;
     Ok(())
 }
 
-fn write_images(path: &Path, image: &Value, range: nxrt_metadata::PixelValueRange) -> Result<()> {
+fn write_images(
+    path: &Path,
+    image: &Value,
+    range: nxrt_metadata::PixelValueRange,
+    video: bool,
+) -> Result<()> {
     let mut shape = image.shape().to_vec();
     let count = usize::try_from(*shape.first().context("missing image batch axis")?)?;
     let values = image.as_slice_f32()?;
@@ -173,12 +239,13 @@ fn write_images(path: &Path, image: &Value, range: nxrt_metadata::PixelValueRang
         "invalid image batch {shape:?}"
     );
     shape[0] = 1;
-    if count > 1 {
+    let directory = video || count > 1;
+    if directory {
         std::fs::create_dir(path)?;
     }
     for (index, row) in values.chunks_exact(values.len() / count).enumerate() {
         let png = nxrt_preprocess::video::encode_rgb_tensor_png(row, &shape, range)?;
-        let file = if count == 1 {
+        let file = if !directory {
             path.to_owned()
         } else {
             path.join(format!("{index:04}.png"))
@@ -194,17 +261,60 @@ mod tests {
     use nxrt_metadata::{LiteralValue, ScalarValue, TensorContract, WorkflowBuilder};
 
     #[test]
+    fn media_role_and_prompt_are_independent_of_output_names() -> Result<()> {
+        let mut spec = WorkflowBuilder::new()
+            .output(
+                "image",
+                WorkflowOutputRole::Video,
+                TensorContract::new("float32", []),
+            )
+            .build_unexpanded();
+        assert_eq!(media_output(&spec)?.1.role, WorkflowOutputRole::Video);
+        let mut audio = spec.outputs["image"].clone();
+        audio.role = WorkflowOutputRole::Audio;
+        spec.outputs.insert("samples".into(), audio);
+        assert!(media_output(&spec).is_err());
+        spec.outputs.remove("image");
+        assert_eq!(media_output(&spec)?.0, "samples");
+        assert!(media_prompt(None, true).is_err());
+        assert!(media_prompt(Some(String::new()), false).is_err());
+        assert!(
+            matches!(media_prompt(None,false)?,GeneratePrompt::TokenIds(ids) if ids.is_empty())
+        );
+        assert!(matches!(
+            media_prompt(Some(String::new()), true)?,
+            GeneratePrompt::Text(_)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn video_always_writes_an_ordered_frame_directory() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("frames");
+        let pixels = Value::from_slice_f32(&[0., 1., 0.], &[1, 3, 1, 1])?;
+        write_images(
+            &path,
+            &pixels,
+            nxrt_metadata::PixelValueRange::ZeroToOne,
+            true,
+        )?;
+        assert!(path.join("0000.png").is_file());
+        Ok(())
+    }
+
+    #[test]
     fn writes_separate_batch_images_without_overwriting() -> Result<()> {
         let root = tempfile::tempdir()?;
         let path = root.path().join("images");
         let pixels = Value::from_slice_f32(&[0., 0., 0., 1., 1., 1.], &[2, 3, 1, 1])?;
         let range = nxrt_metadata::PixelValueRange::ZeroToOne;
-        write_images(&path, &pixels, range)?;
+        write_images(&path, &pixels, range, false)?;
         let first = std::fs::read(path.join("0000.png"))?;
         let second = std::fs::read(path.join("0001.png"))?;
         assert!(first.starts_with(b"\x89PNG") && second.starts_with(b"\x89PNG"));
         assert_ne!(first, second);
-        assert!(write_images(&path, &pixels, range).is_err());
+        assert!(write_images(&path, &pixels, range, false).is_err());
         Ok(())
     }
 
@@ -235,39 +345,40 @@ mod tests {
             .application_input("key", "seed", TensorContract::new("uint64", []))
             .build_unexpanded();
         let shape = [1, 3, 128, 192].map(Dim::Fixed);
-        let mut args = ImageArgs {
+        let mut args = MediaArgs {
             width: Some(192),
             height: Some(128),
             steps: Some(2),
             seed: Some(u64::MAX),
             ..Default::default()
         };
-        let req = args.bind(&workflow, &shape, "prompt".into())?;
+        let text = || GeneratePrompt::Text(String::new());
+        let req = args.bind(&workflow, &shape, text())?;
         assert_eq!(req.inputs.len(), 2);
         assert_eq!(req.inputs["iterations"].to_vec_i64()?, [2]);
         assert_eq!(req.inputs["key"].as_raw_bytes()?, &u64::MAX.to_le_bytes());
         args.t5_tokens = Some(32);
         assert_eq!(
-            args.bind(&workflow, &shape, String::new())?.inputs["context_width"].to_vec_i64()?,
+            args.bind(&workflow, &shape, text())?.inputs["context_width"].to_vec_i64()?,
             [32]
         );
         args.batch = Some(2);
-        assert!(args.bind(&workflow, &shape, String::new()).is_err());
+        assert!(args.bind(&workflow, &shape, text()).is_err());
         let mut variable = shape.clone();
         variable[0] = Dim::Symbol("images".into());
-        let request = args.bind(&workflow, &variable, String::new())?;
+        let request = args.bind(&workflow, &variable, text())?;
         assert_eq!(request.inputs["count"].to_vec_i64()?, [2]);
         args.batch = None;
         args.width = Some(128);
-        assert!(args.bind(&workflow, &shape, String::new()).is_err());
+        assert!(args.bind(&workflow, &shape, text()).is_err());
         args.width = None;
         args.guidance_scale = Some(2.);
-        assert!(args.bind(&workflow, &shape, String::new()).is_err());
+        assert!(args.bind(&workflow, &shape, text()).is_err());
         args.guidance_scale = Some(f32::NAN);
-        assert!(args.bind(&workflow, &shape, String::new()).is_err());
+        assert!(args.bind(&workflow, &shape, text()).is_err());
         assert!(
-            ImageArgs::default()
-                .bind(&workflow, &shape, String::new())?
+            MediaArgs::default()
+                .bind(&workflow, &shape, text())?
                 .inputs
                 .is_empty()
         );

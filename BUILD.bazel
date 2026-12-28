@@ -120,6 +120,13 @@ rust_test(
             "CARGO_MANIFEST_DIR": "crates/nxrt-cli",
         },
     }),
+    deps = [
+        ":nxrt-metadata",
+        "@crates//:anyhow",
+        "@crates//:image",
+        "@crates//:serde_json",
+        "@crates//:tempfile",
+    ],
     tags = ["manual"],
 )
 

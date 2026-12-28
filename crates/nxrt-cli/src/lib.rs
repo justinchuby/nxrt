@@ -344,7 +344,7 @@ struct AttachmentArgs {
 #[derive(Debug, Args)]
 struct GenerateArgs {
     #[command(flatten)]
-    image_generation: generate::ImageArgs,
+    media_generation: generate::MediaArgs,
 
     /// Maximum raw decoded PCM work and resident PCM bytes per audio attachment.
     #[arg(long, default_value_t = nxrt_preprocess::audio::AudioDecodeLimits::APPLICATION_POLICY.max_decoded_bytes)]
@@ -682,12 +682,7 @@ fn run_command(args: Vec<String>) -> anyhow::Result<()> {
                     .expect("parsed serve command retains its matches"),
             )?))
         }
-        Commands::Generate(mut generate_args) => {
-            let prompt = generate_args
-                .take_prompt()
-                .map_err(|message| anyhow::anyhow!(message))?;
-            generate(*generate_args, prompt, &profiling)
-        }
+        Commands::Generate(generate_args) => generate(*generate_args, &profiling),
         Commands::Transcribe(transcribe_args) => transcribe(*transcribe_args, &profiling),
         Commands::Import(args) => args.run().map_err(anyhow::Error::msg),
         Commands::Show(show_args) => show(&show_args.model, show_args.workflow.as_deref()),
@@ -878,6 +873,22 @@ mod tests {
             !execution::GENERATING.load(Ordering::SeqCst),
             "FlushGuard left the streaming flag set after an early return"
         );
+    }
+
+    #[test]
+    fn motion_export_requires_a_frame_count_instead_of_image_batch() {
+        let parse = |flags: &[&str]| {
+            Cli::try_parse_from(
+                ["nxrt", "import", "base", "--package-dir", "pkg"]
+                    .into_iter()
+                    .chain(flags.iter().copied()),
+            )
+        };
+        assert!(parse(&["--motion-dir", "motion", "--frames", "3"]).is_ok());
+        assert!(parse(&["--motion-dir", "motion"]).is_err());
+        assert!(parse(&["--frames", "3"]).is_err());
+        assert!(parse(&["--motion-dir", "motion", "--frames", "1"]).is_err());
+        assert!(parse(&["--motion-dir", "motion", "--frames", "3", "--batch", "2"]).is_err());
     }
 
     #[test]
