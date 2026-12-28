@@ -780,6 +780,67 @@ fn unit_vector_fusion_requires_same_source_and_exact_l2_geometry() {
     }
 }
 
+fn channel_bias_graph(second_start: i64) -> (Graph, ValueId) {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let x = g.create_value(DataType::Float32, static_shape([2, 12, 5]));
+    g.add_input(x);
+    let size = weight(&mut g, DataType::Int64, &[5], &[2i64, 2, 2, 3, 5]);
+    let view = op(&mut g, "Reshape", &[x, size], &[2, 2, 2, 3, 5], &[]);
+    let axis = weight(&mut g, DataType::Int64, &[1], &[-1i64]);
+    let mut parts = Vec::new();
+    for (start, end, width, dim) in [(0, 2, 2, 1), (second_start, 5, 3, 3)] {
+        let [a, b] = [start, end].map(|k| weight(&mut g, DataType::Int64, &[1], &[k]));
+        let shape = [2, 2, 2, 3, width];
+        let data = op(&mut g, "Slice", &[view, a, b, axis], &shape, &[]);
+        let mut bias_shape = [1, 1, 1, 1, width];
+        bias_shape[dim] = shape[dim];
+        let values: Vec<_> = (0..shape[dim] * width).map(|k| k as f32 + 1.).collect();
+        let bias = weight(&mut g, DataType::Float32, &bias_shape, &values);
+        let pair = if dim == 1 { [data, bias] } else { [bias, data] };
+        parts.push(op(&mut g, "Add", &pair, &shape, &[]));
+    }
+    let cat = op(
+        &mut g,
+        "Concat",
+        &parts,
+        &[2, 2, 2, 3, 5],
+        &[("axis", Attribute::Int(-1))],
+    );
+    let flat = weight(&mut g, DataType::Int64, &[3], &[2i64, 12, 5]);
+    let y = op(&mut g, "Reshape", &[cat, flat], &[2, 12, 5], &[]);
+    g.add_output(y);
+    (g, parts[0])
+}
+#[test]
+fn channel_bias_requires_complete_ordered_slices() {
+    let (mut g, part) = channel_bias_graph(2);
+    build(&g).unwrap();
+    let bias = g.node(g.value(part).producer().unwrap()).inputs()[1].unwrap();
+    g.add_input(bias);
+    assert!(build(&g).is_err());
+    for start in [1, 3] {
+        assert!(build(&channel_bias_graph(start).0).is_err());
+    }
+}
+#[test]
+#[ignore = "requires Apple Neural Engine"]
+fn native_channel_bias_keeps_each_axis_and_batch() {
+    let (g, _) = channel_bias_graph(2);
+    let x: Vec<_> = (0..120).map(|v| v as f32).collect();
+    let y = run_native(g, &[&x]);
+    for (i, &v) in y[0].iter().enumerate() {
+        let token = i / 5 % 12;
+        let c = i % 5;
+        let k = if c < 2 {
+            token / 6 * 2 + c
+        } else {
+            token % 3 * 3 + c - 2
+        };
+        assert_eq!(v, x[i] + (k + 1) as f32, "element {i}");
+    }
+}
+
 #[test]
 fn stack_keeps_both_trigonometric_sources_live() {
     let mut g = Graph::new();
@@ -4046,27 +4107,29 @@ fn gemm_packs_widened_immutable_weights_only() {
 }
 
 #[test]
-fn borrowed_gemm_packs_unaligned_fp32_without_skipping_validation() {
-    let mut g = Graph::new();
-    g.set_opset_import("", 29);
-    let f = DataType::Float32;
-    let x = g.create_value(f, static_shape([1, 16]));
-    g.add_input(x);
-    let w = g.create_value(f, static_shape([16, 8]));
-    g.set_initializer(
-        w,
-        WeightRef::Unresolved {
-            dtype: f,
-            dims: vec![16, 8],
-        },
-    );
-    let y = op(&mut g, "Gemm", &[x, w], &[1, 8], &[]);
-    g.set_outputs(vec![y]);
-    let mut data = vec![0u8];
-    data.extend_from_slice(bytemuck::cast_slice(&[0.125f32; 128]));
-    borrowed_plan(&g, &HashMap::from([(w, &data[1..])])).unwrap();
-    data[1..5].copy_from_slice(&f32::INFINITY.to_le_bytes());
-    assert!(borrowed_plan(&g, &HashMap::from([(w, &data[1..])])).is_err());
+fn borrowed_projections_pack_unaligned_fp32_without_skipping_validation() {
+    for kind in ["Gemm", "MatMul"] {
+        let mut g = Graph::new();
+        g.set_opset_import("", 29);
+        let f = DataType::Float32;
+        let x = g.create_value(f, static_shape([1, 16]));
+        g.add_input(x);
+        let w = g.create_value(f, static_shape([16, 8]));
+        g.set_initializer(
+            w,
+            WeightRef::Unresolved {
+                dtype: f,
+                dims: vec![16, 8],
+            },
+        );
+        let y = op(&mut g, kind, &[x, w], &[1, 8], &[]);
+        g.set_outputs(vec![y]);
+        let mut data = vec![0u8];
+        data.extend_from_slice(bytemuck::cast_slice(&[0.125f32; 128]));
+        borrowed_plan(&g, &HashMap::from([(w, &data[1..])])).unwrap();
+        data[1..5].copy_from_slice(&f32::INFINITY.to_le_bytes());
+        assert!(borrowed_plan(&g, &HashMap::from([(w, &data[1..])])).is_err());
+    }
 }
 
 #[test]
@@ -4562,7 +4625,13 @@ fn video_patch_graph(kt: usize, frames_first: bool) -> Graph {
     for o in 0..3 {
         filters[((o * 3 + o) * kt + o % kt) * 4 + o] = 1.;
     }
-    let w = weight(&mut g, DataType::Float32, &[3, 3, kt, 2, 2], &filters);
+    let w = if frames_first && kt == 1 {
+        let raw = weight(&mut g, DataType::Float32, &[3, 3, 2, 2], &filters);
+        let shape = weight(&mut g, DataType::Int64, &[5], &[3i64, 3, 1, 2, 2]);
+        op(&mut g, "Reshape", &[raw, shape], &[3, 3, 1, 2, 2], &[])
+    } else {
+        weight(&mut g, DataType::Float32, &[3, 3, kt, 2, 2], &filters)
+    };
     let bias = weight(&mut g, DataType::Float32, &[3], &[0f32, 1., 2.]);
     let y = op(
         &mut g,
@@ -4598,6 +4667,23 @@ fn video_patch_requires_complete_immutable_nonoverlapping_blocks() {
             .unwrap()
             .id();
         g.node_mut(conv).attributes_mut().insert(key.into(), attr);
+        assert!(build(&g).is_err());
+    }
+    for slot in [0, 1] {
+        let mut g = video_patch_graph(1, true);
+        let view = g
+            .nodes()
+            .values()
+            .find(|n| {
+                n.op_type == "Reshape"
+                    && g.value(n.outputs()[0].unwrap())
+                        .tensor_shape()
+                        .unwrap()
+                        .len()
+                        == 5
+            })
+            .unwrap();
+        g.add_input(view.inputs()[slot].unwrap());
         assert!(build(&g).is_err());
     }
     let mut g = video_patch_graph(2, false);

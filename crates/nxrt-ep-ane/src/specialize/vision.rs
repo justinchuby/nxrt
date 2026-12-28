@@ -582,7 +582,11 @@ pub(super) fn video_patch(
         data = b.transpose(&b.reshape(&data, [n * c, d / kt, kt, h * w])?, [0, 2, 1, 3])?;
     }
     let data = b.reshape(&data, [n, c * kt, (d / kt) * h, w])?;
-    let weight = projection::projection_constant(g, b, *filter, &[o, c * kt, kh, kw], false)?;
+    let raw = projection::filter_source(g, *filter).ok_or("invalid patch filter view")?;
+    if g.value(raw).dtype() != DataType::Float32 {
+        return Err("patch filter view must preserve FP32".into());
+    }
+    let weight = projection::projection_constant(g, b, raw, &[o, c * kt, kh, kw], false)?;
     let bias = match rest {
         [] => None,
         [Some(id)] if g.value(*id).dtype() == DataType::Float32 && dims(g, *id)? == [o] => {
