@@ -69,15 +69,15 @@ fn can_tile(geometry: [i32; 16]) -> bool {
         && d % 8 == 0
 }
 
-// 4 KiB probabilities, 8 KiB values and 32 FP32 rescale factors.
+// 4 KiB probabilities, 32 FP32 output rows and 32 FP32 rescale factors.
 // Short and ragged attention keeps the single-SIMD implementation.
 fn cooperative_pv(geometry: [i32; 16], bytes: u32) -> bool {
     let [_, _, _, queries, keys, _, width, ..] = geometry;
-    width == 64
+    matches!(width, 40 | 64 | 80)
         && queries % 32 == 0
         && keys >= 512
         && keys % 32 == 0
-        && bytes >= (32 * 32 + 32 * 64 + 32) * 4
+        && bytes >= (32 * 32 + 32 * width as u32 + 32) * 4
 }
 
 // A SIMD group owns eight queries for one head. Reuse each K/V block
@@ -100,46 +100,54 @@ fn tiled_source(geometry: [i32; 16], scale: f32, elem: &str, cooperative: bool) 
     } else {
         format!("(bh / {ratio}) * {keys}")
     };
-    let (init, stage, update, finish) = if cooperative {
+    let (init, update, finish) = if cooperative {
         // Each SIMD group keeps its eight query rows. Only the probability
-        // times value product spans the workgroup. Keep probabilities and
-        // values in FP32, including the online rescaling of each output row.
+        // times value product spans the workgroup. Read V in its original
+        // precision with FP32 probabilities and accumulators. In sequence-first
+        // layout the bank starts at the batch boundary, not the selected head.
+        let column = if seq {
+            format!("(h / {ratio}) * {width}")
+        } else {
+            "0".to_owned()
+        };
         (
-            r#"
-  alignas(16) threadgroup float values[32*64];
+            format!(
+                r#"
   threadgroup float factor[32];
+  int column = {column};
+  auto bank = tensor<device {elem}, dextents<int32_t,2>, tensor_inline>(
+      v - column, dextents<int32_t,2>({kv_stride} * {width}, {keys}));
   auto probs = tensor<threadgroup float, dextents<int32_t,2>, tensor_inline>(slab, dextents<int32_t,2>(32,32));
-  auto tv = tensor<threadgroup float, dextents<int32_t,2>, tensor_inline>(values, dextents<int32_t,2>(64,32));
   mpp::tensor_ops::matmul2d<
-      mpp::tensor_ops::matmul2d_descriptor(32,64,32,false,false,false,mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
+      mpp::tensor_ops::matmul2d_descriptor(32,{width},32,false,false,false,mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
       execution_simdgroups<4>> pv;
-  auto acc = pv.get_destination_cooperative_tensor<decltype(probs),decltype(tv),float>();
-  for (int i=0; i<acc.get_capacity(); ++i) {
+  auto acc = pv.get_destination_cooperative_tensor<decltype(probs),decltype(bank),float>();
+  for (int i=0; i<acc.get_capacity(); ++i) {{
     if (acc.is_valid_element(i)) acc[i] = 0.0f;
-  }"#.to_owned(),
-            format!(r#"
-    #pragma unroll
-    for (int i=tid; i<512; i+=128) {{
-      int src = (start + i/16)*{kv_stride}*64 + (i%16)*4;
-      *reinterpret_cast<threadgroup float4*>(values+i*4) = float4(*reinterpret_cast<device const {elem}4*>(v+src));
-    }}
-    ucl::SyncThreads<WorkGroup, Local>();"#),
+  }}"#
+            ),
             r#"
     if (col == 0) factor[tid/4] = decay;
     ucl::SyncThreads<WorkGroup, Local>();
     for (int i=0; i<acc.get_capacity(); ++i) {
       if (acc.is_valid_element(i)) acc[i] *= factor[acc.get_multidimensional_index(i)[1]];
     }
-    pv.run(probs, tv, acc);
-    ucl::SyncThreads<WorkGroup, Local>();"#.to_owned(),
-            format!(r#"
-  // The last value block is retired. Reuse its storage for the FP32 result.
-  acc.store(tv);
+    auto values = bank.slice(column, start);
+    pv.run(probs, values, acc);
+    ucl::SyncThreads<WorkGroup, Local>();"#
+                .to_owned(),
+            format!(
+                r#"
+  // Normalize the FP32 output rows before narrowing.
+  alignas(16) threadgroup float rows[32*{width}];
+  auto result = tensor<threadgroup float, dextents<int32_t,2>, tensor_inline>(rows, dextents<int32_t,2>({width},32));
+  acc.store(result);
   ucl::SyncThreads<WorkGroup, Local>();
-  for (int i=0; i<16; i+=4) {{
-    float4 a = *reinterpret_cast<threadgroup float4*>(values+tid*16+i);
-    *reinterpret_cast<device {elem}4*>(out+row*{q_stride}*64+2*col+i) = {elem}4(a/norm);
-  }}"#),
+  for (int i=0; i<{width}/4; i+=2) {{
+    float2 a = *reinterpret_cast<threadgroup float2*>(rows+tid*({width}/4)+i);
+    *reinterpret_cast<device {elem}2*>(out+row*{q_stride}*{width}+(lane%4)*({width}/4)+i) = {elem}2(a/norm);
+  }}"#
+            ),
         )
     } else {
         (
@@ -159,7 +167,6 @@ fn tiled_source(geometry: [i32; 16], scale: f32, elem: &str, cooperative: bool) 
   for (int d=0; d<{blocks}; ++d) acc[d] = simdgroup_float8x8(0.0f);
 "#
             ),
-            "    simdgroup_barrier(mem_flags::mem_threadgroup);".to_owned(),
             format!(
                 r#"    // The four lanes for each row now agree. Broadcast the row's
     // decay directly to the two accumulator elements owned by this lane.
@@ -216,7 +223,7 @@ MAIN_FUNCTION($0) {{
   int ki = ({kv_base}) * {width};
   device const {elem}* q = reinterpret_cast<device const {elem}*>(args.query.GetHandle()) + qi;
   device const {elem}* k = reinterpret_cast<device const {elem}*>(args.key.GetHandle()) + ki;
-  device const {elem}* v = reinterpret_cast<device const {elem}*>(args.value.GetHandle()) + ki;
+  device {elem}* v = reinterpret_cast<device {elem}*>(args.value.GetHandle()) + ki;
   device {elem}* out = reinterpret_cast<device {elem}*>(args.output.GetHandle()) + qi;
   alignas(16) threadgroup float slab[{tile}*32];
   threadgroup float* scores = slab + sg * 8 * 32;
@@ -242,7 +249,7 @@ MAIN_FUNCTION($0) {{
       }}
       simdgroup_store(dot,scores+j,32);
     }}
-{stage}
+    simdgroup_barrier(mem_flags::mem_threadgroup);
     // Each lane owns eight consecutive scores. Vectorize the transfers
     // but keep the scalar maximum and sum in their original order.
     threadgroup float4* score4 = reinterpret_cast<threadgroup float4*>(scores + row*32 + col);
@@ -742,16 +749,23 @@ mod tests {
     #[test]
     fn cooperative_attention_respects_tiles_and_scratch() {
         let geom = [1, 4, 2, 32, 512, 0, 64, 64, 4, 0, 0, 0, 0, 0, 0, 0];
-        assert!(can_tile(geom) && cooperative_pv(geom, 12416));
-        assert!(!cooperative_pv(geom, 12415));
-        for (index, value) in [(3, 24), (4, 480), (4, 513), (6, 80)] {
+        for (index, value) in [(3, 24), (4, 480), (4, 513), (6, 128)] {
             let mut other = geom;
             other[index] = value;
             assert!(!cooperative_pv(other, 16384));
         }
+        for (width, bytes) in [(40, 9344), (64, 12416), (80, 14464)] {
+            let mut shape = geom;
+            shape[6] = width;
+            shape[7] = width;
+            assert!(can_tile(shape) && cooperative_pv(shape, bytes));
+            assert!(!cooperative_pv(shape, bytes - 1));
+        }
         for wide in [false, true] {
             let source = tiled_source(geom, 0.125, "half", wide);
             assert_eq!(source.contains("pv.run("), wide);
+            assert_eq!(source.contains("bank.slice(column, start)"), wide);
+            assert!(!source.contains("threadgroup float values["));
             assert!(source.contains("simdgroup_multiply_accumulate(dot,"));
         }
     }
@@ -836,7 +850,9 @@ mod tests {
             for (dims, causal, right, sequence_first) in [
                 // Four SIMD groups, grouped KV and separate batches. Also
                 // exercise more than one workgroup along the query axis.
-                ([2, 2, 1, 32, 512, 64, 64], false),
+                ([2, 4, 2, 32, 512, 64, 64], false),
+                ([1, 1, 1, 32, 512, 40, 40], false),
+                ([1, 1, 1, 32, 512, 80, 80], false),
                 ([1, 1, 1, 64, 544, 64, 64], false),
                 // The last block overlaps 31 and 19 keys respectively.
                 ([1, 2, 1, 8, 33, 8, 8], false),
@@ -916,9 +932,9 @@ mod tests {
                     )],
                 )?;
                 assert_eq!(out.pop(), Some(0xdead));
-                if dims == [1, 1, 1, 64, 544, 64, 64] {
+                if b == 1 && h == 1 && s >= 32 && t >= 512 {
                     // Eight queries force the original single-SIMD path. The
-                    // same rows must round identically across both wide tiles.
+                    // same rows must round identically across all wide tiles.
                     let small = graph(dtype, [b, h, kv, 8, t, d, v], false, sequence_first);
                     for (q, y) in data[0].chunks_exact(8 * d).zip(out.chunks_exact(8 * v)) {
                         let reference =
