@@ -233,6 +233,11 @@ jobs:
             cargo test --locked --release -p nxrt-ep-drift --lib --
           unset NXRT_ML_DRIFT_BACKEND_LIBRARY
           export NXRT_ML_DRIFT_TEST_PLUGIN="$(python -c 'import nxrt_ep_drift as ep; print(ep.get_library_path())')"
+          for test in strict_rms_admission strict_half_filter_keeps_fp32_activation_bits strict_high_rank_constant_pad strict_packed_spatial_convolutions; do
+            cargo test --locked --release -p nxrt-ep-drift --test strict_session -- \
+              "$test" --exact --ignored --nocapture | tee "drift-artifacts/$test.log"
+            grep -F '1 passed; 0 failed' "drift-artifacts/$test.log"
+          done
           cargo test --locked --release -p nxrt-ep-drift --test strict_session -- \
             packed_matrix_projection --exact --ignored --nocapture \
             | tee drift-artifacts/packed-matrix-projection.log

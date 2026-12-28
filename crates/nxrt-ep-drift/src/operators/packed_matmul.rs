@@ -181,6 +181,7 @@ pub(crate) fn emit_graph(
     weight_info: (DataType, &[usize]),
     output_shape: &[usize],
     subgroup: bool,
+    activation_matches_weights: bool,
     head_view: Option<[i32; 3]>,
 ) -> Result<crate::drift::builder::Value> {
     emit_graph_with_gate(
@@ -192,6 +193,7 @@ pub(crate) fn emit_graph(
         weight_info,
         output_shape,
         subgroup,
+        activation_matches_weights,
         head_view,
         None,
         None,
@@ -208,6 +210,7 @@ pub(crate) fn emit_graph_with_gate(
     (weight_dtype, weight_shape): (DataType, &[usize]),
     output_shape: &[usize],
     subgroup: bool,
+    activation_matches_weights: bool,
     head_view: Option<[i32; 3]>,
     scalar_sigmoid_gate: Option<&crate::drift::builder::Value>,
     input_gate: Option<&crate::drift::builder::Value>,
@@ -459,7 +462,9 @@ pub(crate) fn emit_graph_with_gate(
             && columns >= 8
             && builder.supports_x_workgroup(128)?
         {
-            let tensor_ops = builder.supports_tensor_ops()?;
+            // Both tensor paths stage the activation in the filter dtype.
+            // An FP32 input may only take this path after a matching widening cast.
+            let tensor_ops = activation_matches_weights && builder.supports_tensor_ops()?;
             if tensor_ops
                 && let Some(x_packed) =
                     builder.pack_half_rowmajor(&activation, matrix.weights, rows, depth)?
