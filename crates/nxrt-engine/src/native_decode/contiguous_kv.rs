@@ -20,7 +20,10 @@ use nxrt_memory_api::{MemoryRole, Tier};
 use nxrt_memory_governor::{HolderId, MemoryGovernor, MemoryLease};
 use nxrt_session::{
     SessionError, Tensor,
-    state::{ExactKvPrefixes, KvExport, KvImport, KvRowStore, RowAppend, RowRead, StoredKv},
+    state::{
+        ExactKvPrefixes, KvDirect, KvExport, KvImport, KvRowStore, ProjectedKv, RowAppend, RowRead,
+        StoredKv,
+    },
 };
 
 type Result<T> = std::result::Result<T, SessionError>;
@@ -232,7 +235,20 @@ impl KvRowStore for ContiguousKvStore {
     }
     fn check_exact_import(&self, h: KvHistory) -> Result<KvImport> {
         self.bank_bytes(h)?;
-        Ok(KvImport::Pair)
+        Ok(KvImport::Direct)
+    }
+
+    fn import_direct(&self, source: KvDirect<'_>) -> Result<Box<dyn StoredKv>> {
+        let h = source.history();
+        let mut bank = self.allocate(h)?;
+        // The new bank has no pins. Never take a shared pool lock while
+        // reading the source, which may use this same store.
+        let [key, value] = bank
+            .data
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        source.fill(self.0.capacity.get(), [key, value])?;
+        Ok(Arc::new(bank).pin(h))
     }
 
     fn import(&self, h: KvHistory, pair: &[Tensor; 2]) -> Result<Box<dyn StoredKv>> {
@@ -359,6 +375,15 @@ impl KvRowWriter for Writer<'_> {
 }
 
 impl Version {
+    // Check under the bank's write loan. Only an exclusive writer can
+    // raise the largest pinned extent. A prefix fork cannot raise it.
+    fn has_longer_pin(&self) -> bool {
+        self.bank
+            .pins()
+            .last_key_value()
+            .is_some_and(|(&end, _)| end > self.h.length)
+    }
+
     fn copy_prefix(&self) -> nxrt_ep_api::Result<Arc<Bank>> {
         let store = &self.bank.store;
         let capacity = store.0.capacity.get();
@@ -396,6 +421,51 @@ impl StoredKv for Version {
         Some(self)
     }
 
+    fn try_extend(&self, projection: ProjectedKv<'_>) -> Result<Option<Box<dyn StoredKv>>> {
+        let prefix = self.h.length;
+        let Some((next, pair)) = projection.verified_prefix(prefix)? else {
+            return Ok(None);
+        };
+        let capacity = self.bank.store.0.capacity.get();
+        if next.length > capacity
+            || next.length <= prefix
+            || (KvHistory {
+                length: prefix,
+                ..next
+            }) != self.h
+        {
+            return Ok(None);
+        }
+        let (Some(k), Some(v)) = (pair[0].try_as_slice_f32(), pair[1].try_as_slice_f32()) else {
+            return Ok(None);
+        };
+        // The complete result is already available. A competing reader or
+        // longer branch can keep this bank while ordinary import builds a new one.
+        let mut fields = match self.bank.data.try_write() {
+            Err(std::sync::TryLockError::WouldBlock) => return Ok(None),
+            attempt => loan(attempt)?,
+        };
+        if self.has_longer_pin() {
+            return Ok(None);
+        }
+        write(
+            &mut fields,
+            capacity,
+            KvHistory {
+                length: next.length - prefix,
+                ..next
+            },
+            prefix,
+            [
+                &k[prefix * next.key_width..],
+                &v[prefix * next.value_width..],
+            ],
+            next.length,
+        );
+        // Pin before releasing the write loan, just like a row append.
+        Ok(Some(self.bank.pin(next)))
+    }
+
     fn read(&self, request: RowRead<'_>) -> Result<()> {
         if request.history() != self.h {
             return Err(invalid(
@@ -426,14 +496,7 @@ impl StoredKv for Version {
         }
         let private;
         let mut fields = loan(self.bank.data.try_write())?;
-        // Only this exclusive loan can extend a bank. A prefix fork
-        // can never raise the largest extent already pinned.
-        let diverges = self
-            .bank
-            .pins()
-            .last_key_value()
-            .is_some_and(|(&end, _)| end > self.h.length);
-        let bank = if diverges {
+        let bank = if self.has_longer_pin() {
             drop(fields);
             private = self.copy_prefix()?;
             fields = loan(private.data.try_write())?;
@@ -465,7 +528,7 @@ impl StoredKv for Version {
         true
     }
 
-    fn export_into(&self, destination: KvExport<'_>) -> Result<()> {
+    fn export_into(&self, mut destination: KvExport<'_>) -> Result<()> {
         let h = self.h;
         if destination.history() != h {
             return Err(invalid(format!(
@@ -478,18 +541,16 @@ impl StoredKv for Version {
         }
         let fields = loan(self.bank.data.try_read())?;
         let rows = destination.rows();
-        for ((bytes, field), width) in destination
-            .fields()
-            .into_iter()
-            .zip(fields.iter())
-            .zip([h.key_width, h.value_width])
-        {
-            let mut words = bytes.chunks_exact_mut(size_of::<f32>());
-            for head in field.chunks_exact(self.bank.store.0.capacity.get() * width) {
-                for (&v, dest) in head[rows.start * width..rows.end * width]
-                    .iter()
-                    .zip(&mut words)
-                {
+        for head in 0..h.heads {
+            let start = head * self.bank.store.0.capacity.get() + rows.start;
+            for ((bytes, field), width) in destination
+                .head_mut(0, head)?
+                .into_iter()
+                .zip(fields.iter())
+                .zip([h.key_width, h.value_width])
+            {
+                let src = &field[start * width..(start + rows.len()) * width];
+                for (&v, dest) in src.iter().zip(bytes.chunks_exact_mut(size_of::<f32>())) {
                     dest.copy_from_slice(&v.to_le_bytes());
                 }
             }

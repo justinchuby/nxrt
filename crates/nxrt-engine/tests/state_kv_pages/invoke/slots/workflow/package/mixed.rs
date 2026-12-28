@@ -1103,6 +1103,83 @@ fn committed_mixed_package(
 }
 
 #[test]
+fn resume_paged_package_into_one_contiguous_bank_preserves_the_committed_cut() -> anyhow::Result<()>
+{
+    resume_contiguous(cpu()?)
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires the Drift Metal plugin and bridge"]
+fn resume_paged_package_on_metal_with_contiguous_history() -> anyhow::Result<()> {
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open("/tmp/onnx-genai-hostlock-darwin.flock")?;
+    lock.lock()?;
+    resume_contiguous(ExecutionProviderOrder::new(crate::replica::metal()?))
+}
+
+fn resume_contiguous(providers: ExecutionProviderOrder) -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let archive = dir.path().join("direct.nxrtpackage");
+    pack_resumable(tempfile::tempdir()?.path(), &archive)?;
+    let pages = pool(4)?;
+    let mut opts = options(Arc::default())?;
+    opts.owners.insert(
+        "history".into(),
+        KvOwner::with_store(opts.capacity, Arc::new(pages.clone())).into(),
+    );
+    let mut source = ManagedWorkflow::open_package(&archive, None, opts)?;
+    let mut oracle = ManagedWorkflow::open_package(&archive, None, options(Arc::default())?)?;
+    let start = |p: &ManagedWorkflow| p.start(&[("carry", p.initial_fields("carry", initial()?)?)]);
+    let mut state = start(&source)?;
+    let mut reference = start(&oracle)?;
+    for x in [[1., 2.], [3., 4.], [-4., 6.]] {
+        source.run_tensors(&mut state, feeds(x)?)?;
+        oracle.run_tensors(&mut reference, feeds(x)?)?;
+    }
+    compare_mixed_cut(&state, &reference, 3)?;
+    let (bank, ledger) = contiguous(16, 256);
+    let mut opts = options(Arc::default())?;
+    opts.resources = providers.into();
+    opts.owners.insert("history".into(), bank.owner().into());
+    let mut dest = ManagedWorkflow::open_package(&archive, None, opts)?;
+    // Three rows, two carry fields and the retained output still count.
+    assert!(dest.plan_resume(&mut state, 71).is_err());
+    let plan = dest.plan_resume(&mut state, 72)?;
+    assert_eq!((plan.host_copy_bytes(), plan.kv_staging_bytes()), (72, 0));
+    assert_eq!(ledger.used(Tier::Host), 0);
+    drop(plan);
+
+    let next = [2., -1.];
+    let one = NonZeroUsize::MIN;
+    let pending = source
+        .attempt(&mut state, one, GenerationControl::new())?
+        .advance_resumed(&mut dest, feeds(next)?, 72)?;
+    assert_eq!(ledger.used(Tier::Host), 256);
+    drop(pending);
+    assert_eq!(ledger.used(Tier::Host), 0);
+    compare_mixed_cut(&state, &reference, 3)?;
+    let outputs = source
+        .attempt(&mut state, one, GenerationControl::new())?
+        .advance_resumed(&mut dest, feeds(next)?, 72)?
+        .publish(one)?;
+    let expected = oracle.run_tensors(&mut reference, feeds(next)?)?;
+    close(
+        &outputs[0]["result"].to_vec_f32()?,
+        expected["result"].to_vec_f32()?.try_into().unwrap(),
+    );
+    compare_mixed_cut(&state, &reference, 4)?;
+    assert_eq!(pages.live_page_counts()?, (0, 0));
+    assert!(source.fork(&state).is_err());
+    drop(dest.fork(&state)?);
+    drop(state);
+    assert_eq!(ledger.used(Tier::Host), 0);
+    Ok(())
+}
+
+#[test]
 fn live_resume_shares_a_cut_and_retries_owner_migration() -> anyhow::Result<()> {
     live_resume(cpu()?)
 }

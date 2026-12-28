@@ -271,7 +271,7 @@ impl StoredKv for PagedHistory {
         true
     }
 
-    fn export_into(&self, destination: KvExport<'_>) -> Result<()> {
+    fn export_into(&self, mut destination: KvExport<'_>) -> Result<()> {
         let loan = self.store.read().map_err(failure)?;
         let cache = loan.cache();
         let h = destination.history();
@@ -298,7 +298,6 @@ impl StoredKv for PagedHistory {
         // The compact destination stride can span part of either end page.
         // Never expose padding or a sibling's longer tail.
         let range = destination.rows();
-        let mut fields = destination.fields();
         let mut start = range.start;
         while start < range.end {
             let index = start / table.page_size;
@@ -312,11 +311,15 @@ impl StoredKv for PagedHistory {
                     ))
                 })?;
             let rows = (table.page_size - within).min(range.end - start);
-            for (component, width) in [h.key_width, h.value_width].into_iter().enumerate() {
-                let stride = width * size_of::<f32>();
-                let field = &mut fields[component];
-                for head in 0..h.heads {
-                    let offset = (head * range.len() + (start - range.start)) * stride;
+            for head in 0..h.heads {
+                for (component, (field, width)) in destination
+                    .head_mut(0, head)?
+                    .into_iter()
+                    .zip([h.key_width, h.value_width])
+                    .enumerate()
+                {
+                    let stride = width * size_of::<f32>();
+                    let offset = (start - range.start) * stride;
                     for (row, target) in field[offset..offset + rows * stride]
                         .chunks_exact_mut(stride)
                         .enumerate()
@@ -359,7 +362,7 @@ impl StoredKv for PagedHistory {
         let Some(prefix) = std::num::NonZeroUsize::new(self.length - self.length % size) else {
             return Ok(None);
         };
-        let Some((h, pair)) = projection.verified_prefix(prefix)? else {
+        let Some((h, pair)) = projection.verified_prefix(prefix.get())? else {
             return Ok(None);
         };
         let (Some(k), Some(v)) = (pair[0].try_as_slice_f32(), pair[1].try_as_slice_f32()) else {

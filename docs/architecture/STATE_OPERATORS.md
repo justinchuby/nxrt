@@ -939,13 +939,13 @@ future KV and bundle exports to the destination allocator even when both
 workflows share the same backing. A refused export leaves the committed
 version available for retry.
 
-For a stored value the session allocates both fields before asking
-`StoredKv::export_into` to fill a `KvExport`. A store checks the pinned
-geometry and writes contiguous little-endian FP32 K and V in
-`[batch, heads, length, width]` order. Neither field escapes on error.
-Paged and contiguous stores write directly into these buffers. Migration
-to dense Host storage takes ownership of this same pair. Migration to
-another store uses it as staging for import.
+For a tensor export the session allocates both fields before calling
+`StoredKv::export_into`. Check the pinned geometry, then use
+`KvExport::head_mut(batch, head)` to fill each head in little-endian FP32.
+The returned K and V slices cover only `rows()`, starting at offset zero.
+Never assume adjacent heads are packed together. A dense Host destination
+takes ownership of the completed tensors. A store may instead lend its
+own private backing for the duration of the export.
 
 Cloning a value pins its immutable contents. A tensor projection borrows
 dense fields and exports each distinct stored snapshot once per call.
@@ -968,17 +968,21 @@ still validates the result, reserves storage and can fail atomically.
 Unchanged inputs and discarded siblings need no new backing.
 
 When a tensor result grows a stored FP32 history, the store may reuse
-complete pages. `StoredKv::try_extend` gets a `ProjectedKv` for the exact
+unchanged rows. `StoredKv::try_extend` gets a `ProjectedKv` for the exact
 source snapshot. Its `verified_prefix` compares the original Host feed
 and the returned K and V bit for bit across all heads and lanes, using
 each tensor's own stride. Only stores with exact export qualify.
 
 The paged store forks at the last complete page and writes the rest
-from the result, including any previous partial page. A mismatch or a
-declined optimization uses ordinary import. A failed private write rolls
-back without retry. Physical sharing grants no additional recovery cuts.
-This saves page capacity and writes. Tensor execution still materializes
-the history, and verification reads the proposed shared prefix.
+from the result, including any previous partial page. The contiguous
+store verifies the entire old length and takes an exclusive write loan.
+If no pin extends past that length, copy just the suffix of each head
+and pin the new length before unlocking. An empty parent needs no comparison
+and receives the whole result. A longer pinned sibling, a busy bank or a
+prefix mismatch requires an independent import. A failed private write
+rolls back without retry. Physical sharing grants no extra recovery cuts.
+Tensor execution still materializes the history, and verification reads
+the proposed shared prefix.
 
 The [external weight examples](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/weights.rs)
 load only an ONNX file and its relative weight file. One graph uses
@@ -2040,22 +2044,33 @@ exact export of the pinned history. A receiving store must guarantee exact
 FP32 import. Neither guarantee requires prefix recovery. Dense KV can feed
 a store directly. Dense destination tensors use the receiving allocator.
 
-For a nonempty stored KV, range export and block import are independent
-opt-ins. A paged destination requests one page at a time from an exact
-paged or contiguous source. The session reserves both Host fields once
-and reuses them through the short final block. Each export checks the
-full pinned version, fills only the requested rows and releases its read
-loan before the destination takes a write loan. This also works across
-owners in one pool. The page size stays local to the destination.
-During planning, `KvRowStore::check_exact_import` offers `KvImport::Pair`
-or `KvImport::Blocks(rows)`. The session selects a route using the pinned
-source's range support. A changed route requires a new plan. A failure
-during the transfer discards the partial sequence without retrying.
+For two stored endpoints the destination offers an exact import through
+`KvRowStore::check_exact_import`. The session selects a route from that
+offer and the pinned source's capabilities.
+
+| Destination offer | Source requirement | Temporary Host tensor payload |
+| --- | --- | --- |
+| `KvImport::Direct` | Exact full export | None |
+| `KvImport::Blocks(rows)` | Exact range export of a nonempty history | One block capped by the live length |
+| `KvImport::Pair` or unavailable ranges for a block offer | Exact full export | Full live K and V |
+
+For direct import the receiver funds both final FP32 fields and passes
+their exclusive slices to `KvDirect::fill` with the physical capacity per
+head. The session checks both buffers before calling the source. For
+example, a contiguous bank can place eight live rows in an eleven-row
+stride without exposing the three spare rows. A failed export discards
+the entire private bank. This saves staging while still copying every live
+element. Sharing an owner can avoid that copy too.
+
+A paged receiver requests one page at a time. The session reuses both Host
+fields through the short final block. Release the source loan before each
+destination write loan so two owners can use the same pool. Direct receivers
+must likewise hold no shared store lock during export. A changed route
+requires a new plan. Never retry an uncertain transfer.
 
 Inspect `kv_staging_bytes()` on a `StateMigration` or `WorkflowHandoff`
 before installation. Dense input or output needs no temporary KV pair.
-Two stored endpoints need either one block or the full pair. The workflow
-uses the maximum across serial imports. For example, two independent
+The workflow uses the maximum across serial imports. For example, two independent
 16-byte KV slots can move 32 bytes using 16 bytes of staging. Destination
 storage, private gather rows and allocator overhead are separate. This
 estimate reserves no memory and does not replace the logical copy limit.
