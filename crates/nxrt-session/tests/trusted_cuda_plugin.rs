@@ -2736,7 +2736,7 @@ fn mixed_cuda_replay_refills_from_published_host_output() -> Result<(), Box<dyn 
     {
         if round == 3 {
             assert!(device_bytes() > baseline);
-            lane.disable_fixed_sequences();
+            lane.disable_fixed_sequences()?;
             assert_eq!(lane.captured_device_sequence_count(), 0);
             verify_release();
         } else if round == 4 {
@@ -2834,7 +2834,7 @@ fn mixed_cuda_independent_host_runs_before_eager_and_replay_fences()
     trace.set_enabled(true);
     let _span = trace.span("test.independent_host", "test");
     let mut lane = session.execution_lane();
-    lane.disable_fixed_sequences();
+    lane.disable_fixed_sequences()?;
     for (step, input) in [
         [-1f32, 2.],
         [3., -2.],
@@ -3009,8 +3009,8 @@ fn mixed_cuda_capture_cost_probe() -> Result<(), Box<dyn std::error::Error>> {
             captured.execution_lane(),
             eager_null.execution_lane(),
         ];
-        lanes[0].disable_fixed_sequences();
-        lanes[3].disable_fixed_sequences();
+        lanes[0].disable_fixed_sequences()?;
+        lanes[3].disable_fixed_sequences()?;
         let values = [-0.25_f32, 0.25].map(|bias| {
             (0..width)
                 .map(|i| (i % 17) as f32 * 0.125 - 1.0 + bias)

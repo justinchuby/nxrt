@@ -2031,11 +2031,17 @@ the copy path. Caller inputs and initializers retain their original owners.
   as on subsequent replays. A recording decline keeps the warmup result
   and leaves CPU work in its ordinary schedule.
   Other plans keep liveness-scheduled eager dispatch. A one-shot session run
-  doesn't retain these bindings. Use `disable_fixed_sequences` on a lane to
-  force ordinary eager dispatch. Switching between ordinary and bound Host
+  doesn't retain these bindings. Use `lane.disable_fixed_sequences()?` to
+  return to ordinary eager dispatch. Reset and disable both check pending
+  completion and runtime quarantine before retiring lane recordings. Reset
+  keeps the bindings. Disable releases them only after retirement succeeds.
+  A failed completion check leaves the recordings, bindings and policy intact.
+  Disabling fixed sequences never removes a direct session recording.
+  Switching between ordinary and bound Host
   ports preserves the fixed Device sequence. Only private Device addresses
   enter its capture. A fixed append owns separate Device ports and ends
-  automatic reuse on that lane.
+  automatic reuse on that lane. The consumed lane releases its bindings
+  before the new private ports draw on the same device budget.
   The `built_in_cuda_batches_only_liveness_safe_device_sequences` fixture
   checks default recording and replay on real CUDA, and verifies that a plan
   split into multiple Device batches stays eager by default. It also checks

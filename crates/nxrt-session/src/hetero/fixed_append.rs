@@ -41,11 +41,15 @@ impl<'a> SessionExecutionLane<'a> {
     /// A symbolic query axis may use up to maximum_rows per call.
     /// A static writer requires its exact row count.
     pub fn bind_fixed_append(
-        self,
+        mut self,
         writers: &[[(&str, &str); 2]],
         maximum_rows: usize,
     ) -> Result<FixedAppendLane<'a>> {
         self.plan.prepare_stateless_context()?;
+        // The previous submission has settled. Retire recordings and release
+        // the consumed lane's bindings before charging private append ports.
+        self.device.retire_captures()?;
+        drop(self.device);
         let Some((execution, native)) = self.plan.routed_mut() else {
             return Err(rejected("this session has no Device region plan"));
         };
@@ -751,6 +755,48 @@ mod tests {
         drop(other);
         drop(foreign);
         assert_eq!(sibling_ledger.used(Tier::Device), 0);
+    }
+
+    #[test]
+    fn fixed_append_releases_previous_bindings_before_reserving_private_ports() {
+        let (_dir, path) = crate::plugin_provider::domain_tests::device_fixture("append-rebind");
+        let ledger = LeaseLedger::new_for_device(DeviceKey::device(7), 64 << 20, 0, 0);
+        let mut session = build(&path, Cover::HostTail, ledger.clone());
+        let fresh = session
+            .execution_lane()
+            .bind_fixed_append(&[PAIRS], 1)
+            .unwrap();
+        let bytes = ledger.used(Tier::Device);
+        assert!(bytes > 0);
+        drop(fresh);
+        assert_eq!(ledger.used(Tier::Device), 0);
+
+        let mut lane = session.execution_lane();
+        lane.enable_fixed_sequence_reuse().unwrap();
+        let past = Tensor::from_raw(DataType::Float16, vec![1, 1, 4, 1], &[0; 8]).unwrap();
+        let row =
+            Tensor::from_raw(DataType::Float16, vec![1, 1, 1, 1], &97u16.to_ne_bytes()).unwrap();
+        let q = Tensor::from_f32(&[1, 1, 1, 1], &[0.]).unwrap();
+        let pos = Tensor::from_i64(&[1, 1], &[0]).unwrap();
+        let idx = Tensor::from_i64(&[1], &[0]).unwrap();
+        lane.run(&[
+            ("pk", &past),
+            ("pv", &past),
+            ("dk", &row),
+            ("dv", &row),
+            ("q", &q),
+            ("pos", &pos),
+            ("idx", &idx),
+        ])
+        .unwrap();
+        assert!(ledger.used(Tier::Device) > 0);
+
+        // A fresh binding fits, but retaining both layouts would exceed the budget.
+        ledger.set_limit(Tier::Device, bytes);
+        let append = lane.bind_fixed_append(&[PAIRS], 1).unwrap();
+        assert_eq!(ledger.used(Tier::Device), bytes);
+        drop(append);
+        assert_eq!(ledger.used(Tier::Device), 0);
     }
 
     #[test]

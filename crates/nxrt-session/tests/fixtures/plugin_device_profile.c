@@ -559,8 +559,14 @@ static OrtStatus *compute(OrtNodeComputeInfo *info, void *state, OrtKernelContex
         const int64_t *positions = src[5];
         append_positions[1] = append_positions[0];
         append_positions[0] = (uintptr_t)positions;
-        if (!stream || src[0] != dst[0] || src[1] != dst[1])
+        // Tag 97 opts into an ordinary run before binding private state.
+        if (stream && ((const uint16_t *)src[2])[0] == 97 &&
+            src[0] != dst[0] && src[1] != dst[1]) {
+            memcpy(dst[0], src[0], bytes[0]);
+            memcpy(dst[1], src[1], bytes[1]);
+        } else if (!stream || src[0] != dst[0] || src[1] != dst[1]) {
             return api->CreateStatus(ORT_FAIL, "fixture expected private in-place append");
+        }
         // Treat fp16 payloads as tags to detect stale rows.
         for (size_t r = 0; r < rows; r++) {
             int64_t pos = positions[r];

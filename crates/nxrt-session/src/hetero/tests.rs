@@ -28412,11 +28412,18 @@ fn whole_device_and_mixed_sessions_retire_independent_recordings_on_one_provider
     step(&mut second, 9., 10.);
     step(&mut first, 2., 3.);
     assert_eq!(fixture_recording_stats(&image), [0, 3]);
+    assert!(first.request_fixed_sequence_recapture(0).unwrap());
+    step(&mut first, 5., 6.);
+    assert_eq!(first.captured_device_sequence_count(), 1);
+    first.disable_fixed_sequences().unwrap();
+    assert_eq!(first.captured_device_sequence_count(), 0);
+    assert_eq!(second.captured_device_sequence_count(), 1);
+    assert_eq!(ledger.used(Tier::Device), 8);
     drop(first);
     drop(full);
     assert_eq!(ledger.used(Tier::Device), 8);
     step(&mut second, 3., 4.);
-    assert_eq!(fixture_recording_stats(&image), [0, 4]);
+    assert_eq!(fixture_recording_stats(&image), [0, 5]);
     assert_eq!(stats()[0], warm[0]);
     assert_eq!(stats()[3], warm[3]);
     drop(second);
@@ -28465,6 +28472,10 @@ fn routed_verify_retiring_one_recording_keeps_the_other_lane_replaying() {
     assert_eq!(ledger.used(Tier::Device), 8);
     step(&mut primary, 7.);
     assert_eq!(primary.captured_device_sequence_count(), 1);
+    primary.disable_fixed_sequences().unwrap();
+    primary.disable_fixed_sequences().unwrap();
+    assert_eq!(primary.captured_device_sequence_count(), 0);
+    assert_eq!(ledger.used(Tier::Device), 0);
     drop(primary);
     assert_eq!(ledger.used(Tier::Device), 0);
     let after = stats();
@@ -28597,6 +28608,13 @@ fn declined_verify_recording_keeps_primary_replay_and_allows_explicit_retry() {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn routed_verify_lost_fence_blocks_sibling_recording_changes() {
+    for retired in [false, true] {
+        check_lost_fence_recording_changes(retired);
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn check_lost_fence_recording_changes(retired: bool) {
     use nxrt_memory_api::Tier;
     let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
         "verify-lost-fence",
@@ -28615,7 +28633,9 @@ fn routed_verify_lost_fence_blocks_sibling_recording_changes() {
         step(lane, 1.).unwrap();
         assert_eq!(lane.captured_device_sequence_count(), 1);
     }
-    assert!(primary.retire_fixed_sequence_capture(0).unwrap());
+    if retired {
+        assert!(primary.retire_fixed_sequence_capture(0).unwrap());
+    }
     let error = step(&mut verify, -2.).unwrap_err();
     assert!(
         error.to_string().contains("fixture replay fence failed"),
@@ -28635,6 +28655,7 @@ fn routed_verify_lost_fence_blocks_sibling_recording_changes() {
         primary.reset_device_graph().unwrap_err(),
         primary.enable_fixed_sequence_capture().unwrap_err(),
         primary.enable_fixed_sequence_reuse().unwrap_err(),
+        primary.disable_fixed_sequences().unwrap_err(),
     ] {
         assert!(
             error.to_string().to_lowercase().contains("quarantin"),
@@ -28654,6 +28675,10 @@ fn routed_verify_lost_fence_blocks_sibling_recording_changes() {
             ..
         })
     ));
+    assert_eq!(
+        primary.captured_device_sequence_count(),
+        usize::from(!retired)
+    );
     assert_eq!(stats(), stopped);
     assert_eq!(ledger.used(Tier::Device), charged);
 }
@@ -40517,7 +40542,7 @@ fn ordered_sequence_stages_ready_inputs_until_the_first_device_release() {
         // An ordered pair followed by an inline singleton must keep
         // the drained batch storage available across lane invocations.
         let mut lane = session.execution_lane();
-        lane.disable_fixed_sequences();
+        lane.disable_fixed_sequences().unwrap();
         let mut table = None;
         for x in [3., 7.] {
             let a = Tensor::from_f32(&[1], &[x]).unwrap();
@@ -40878,7 +40903,7 @@ fn check_private_host_readback(profile: &str) {
     for capture in [false, true] {
         let mut lane = session.execution_lane();
         if !capture {
-            lane.disable_fixed_sequences();
+            lane.disable_fixed_sequences().unwrap();
         }
         let mut snapshots = Vec::new();
         for (i, value) in [3., -5., 7.].into_iter().enumerate() {
@@ -41107,7 +41132,7 @@ fn mixed_lane_reclaims_direct_outputs_only_after_readback() {
     assert_eq!(ledger.used(Tier::Device), 0);
 
     let mut lane = session.execution_lane();
-    lane.disable_fixed_sequences();
+    lane.disable_fixed_sequences().unwrap();
     let snapshot = lane.run(&inputs).unwrap();
     let cache = lane.device.workspace.as_ref().unwrap();
     assert!(cache.bindings.output_slots.is_empty());
@@ -41574,7 +41599,7 @@ fn check_device_fence(profile: &str, automatic: bool) {
     assert!(!native_ids.is_empty());
     let mut lane = session.execution_lane();
     if !automatic {
-        lane.disable_fixed_sequences();
+        lane.disable_fixed_sequences().unwrap();
     }
     let mut run = |x: f32, idx: i64| {
         let x = Tensor::from_f32(&[1], &[x]).unwrap();

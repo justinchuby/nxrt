@@ -60,6 +60,17 @@ pub(super) enum RecordingOwner<'a> {
     Lane(&'a RegionRouting),
 }
 
+impl RecordingOwner<'_> {
+    /// Reset exactly one owner. A routed session without a retained lane
+    /// cannot reach a recording on a different thread.
+    pub(super) fn reset(self, lane: Option<&mut DeviceLane>) -> Result<bool> {
+        match self {
+            Self::Session(native) => Ok(native[0].reset_device_graph()?),
+            Self::Lane(_) => lane.map_or(Ok(false), DeviceLane::retire_captures),
+        }
+    }
+}
+
 /// One store for every Native region, in execution order. Direct ports need
 /// neither a routing table nor a second allocation for the sole executor.
 /// A routed cover may have zero Native regions when all calls are opaque.
@@ -618,10 +629,7 @@ impl SessionPlan {
     }
 
     pub(crate) fn reset_device_graph(&mut self) -> Result<bool> {
-        match self.recording_owner()? {
-            RecordingOwner::Session(native) => Ok(native[0].reset_device_graph()?),
-            RecordingOwner::Lane(_) => Ok(false),
-        }
+        self.recording_owner()?.reset(None)
     }
 }
 

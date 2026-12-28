@@ -4322,6 +4322,8 @@ mod device_binding_tests {
         assert_eq!(read_bound_f32(&mut bindings[1]), 11.0);
 
         let before = session.device_allocation_counts().unwrap();
+        // Fixed lane policy cannot retire the direct session recording.
+        session.execution_lane().disable_fixed_sequences().unwrap();
         input_write(&mut bindings[0], 23);
         assert_eq!(
             session.replay_device_graph(&mut bindings).unwrap(),
