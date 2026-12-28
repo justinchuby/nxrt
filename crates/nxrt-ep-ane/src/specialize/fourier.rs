@@ -114,9 +114,9 @@ impl Fourier {
                 return Some((slot, result));
             }
             let node = producer(x)?;
-            // An intervening nonzero test changes the coordinate, even
+            // An intervening nonzero test or narrowing changes the coordinate, even
             // when a later Cast restores its original floating type.
-            if node.op_type == "Cast" && casts_to(node, DataType::Bool) {
+            if node.op_type == "Cast" && !casts_to_fp32(node) {
                 return None;
             }
             // Appended reference coordinates bypass the scale on the live

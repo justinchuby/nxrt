@@ -409,3 +409,61 @@ impl Compiler<'_> {
         Ok(())
     }
 }
+
+// Only computed activations already in FP16 compute may take this path.
+// Never lower a checkpoint or external FP32 feed through a second narrowing.
+pub(super) fn bf16_round_trip(g: &Graph, n: &Node, out: ValueId) -> bool {
+    n.op_type == "Cast"
+        && casts_to(n, DataType::BFloat16)
+        && g.value(out).dtype() == DataType::BFloat16
+        && !g.value(out).is_graph_output()
+        && n.input_values().next().is_some_and(|x| {
+            g.value(x).dtype() == DataType::Float32 && g.value(x).producer().is_some()
+        })
+        && !g.uses(out).is_empty()
+        && g.uses(out).iter().all(|&(id, slot)| {
+            let next = g.node(id);
+            slot == 0
+                && next.op_type == "Cast"
+                && casts_to_fp32(next)
+                && matches!(next.outputs(), [Some(y)] if g.value(*y).dtype() == DataType::Float32)
+        })
+}
+
+// Round an FP16 activation to the BF16 significand without leaving ANE.
+// Normalize by exact powers of two, keeping the inverse scale for each
+// element. The final step maps [0.5, 2) to [1, 2).
+pub(super) fn round_bf16(b: &Builder, x: &Tensor) -> Result<Tensor> {
+    let one = scalar(b, 1.)?;
+    let zero = scalar(b, 0.)?;
+    let mut m = b.absolute(x)?;
+    let mut scale = one;
+    for (up, down) in [(8, 8), (4, 4), (2, 2), (1, 1), (1, 0)] {
+        let below = b.less_than(&m, &one)?;
+        let factor = |a, c| -> Result<Tensor> {
+            Ok(b.select(&below, &scalar(b, 2f32.powi(a))?, &scalar(b, 2f32.powi(c))?)?)
+        };
+        m = b.multiplication(&m, &factor(up, -down)?)?;
+        scale = b.multiplication(&scale, &factor(-up, down)?)?;
+    }
+    // Count pairs of adjacent BF16 steps. Quarter and three-quarter
+    // positions are ties and must round to the even endpoint.
+    let pairs = b.multiplication(&m, &scalar(b, 64.)?)?;
+    let base = b.floor(&pairs)?;
+    let rem = b.subtraction(&pairs, &base)?;
+    let plus = b.select(
+        &b.greater_than(&rem, &scalar(b, 0.25)?)?,
+        &scalar(b, 0.5)?,
+        &zero,
+    )?;
+    let offset = b.select(
+        &b.greater_than_or_equal_to(&rem, &scalar(b, 0.75)?)?,
+        &one,
+        &plus,
+    )?;
+    let rounded = b.multiplication(&b.addition(&base, &offset)?, &scalar(b, 1. / 64.)?)?;
+    let y = b.multiplication(&rounded, &scale)?;
+    let signed = b.select(&b.less_than(x, &zero)?, &b.subtraction(&zero, &y)?, &y)?;
+    // Below 2^-16 every FP16 subnormal already fits in eight bits.
+    Ok(b.select(&b.less_than(&m, &one)?, x, &signed)?)
+}

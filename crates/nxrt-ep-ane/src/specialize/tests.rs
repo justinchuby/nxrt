@@ -2122,6 +2122,14 @@ fn native_overlap_add_preserves_logical_output() {
     assert_eq!(actual, expected[6..70]);
 }
 
+fn half_bits(dtype: DataType, value: f32) -> u16 {
+    match dtype {
+        DataType::Float16 => f16::from_f32(value).to_bits(),
+        DataType::BFloat16 => half::bf16::from_f32(value).to_bits(),
+        _ => panic!("expected FP16 or BF16"),
+    }
+}
+
 fn mixed_projection(dtype: DataType, coefficient: f32) -> Graph {
     let mut g = Graph::new();
     g.set_opset_import("", 29);
@@ -2141,13 +2149,7 @@ fn mixed_projection(dtype: DataType, coefficient: f32) -> Graph {
     cast.attributes
         .insert("to".into(), Attribute::Int(dtype.to_onnx().into()));
     g.insert_node(cast);
-    let encode = |v| {
-        if dtype == DataType::Float16 {
-            f16::from_f32(v).to_bits()
-        } else {
-            half::bf16::from_f32(v).to_bits()
-        }
-    };
+    let encode = |v| half_bits(dtype, v);
     for (k, out, trans) in [(8, 16, false), (16, 8, true)] {
         let mut data = vec![0u16; out * k];
         for j in 0..out {
@@ -2553,13 +2555,7 @@ fn cross_attention(dtype: DataType) -> Graph {
     cast.attributes
         .insert("to".into(), Attribute::Int(dtype.to_onnx().into()));
     g.insert_node(cast);
-    let encode = |v| {
-        if dtype == DataType::Float16 {
-            f16::from_f32(v).to_bits()
-        } else {
-            half::bf16::from_f32(v).to_bits()
-        }
-    };
+    let encode = |v| half_bits(dtype, v);
     let k = weight(&mut g, dtype, &[1, 8, 32], &[0u16; 256]);
     let values = (0..256)
         .map(|j| encode((j % 32) as f32 / 32. + (j / 32) as f32 / 8.))
@@ -4374,7 +4370,13 @@ fn native_layer_norm_broadcasts_one_scale_across_rows() {
     }
 }
 
-fn biased_projection(reverse: bool, channels: usize) -> (Graph, ValueId, ValueId) {
+fn bias_cases() -> impl Iterator<Item = (bool, DataType)> {
+    [false, true]
+        .into_iter()
+        .flat_map(|r| [DataType::Float32, DataType::Float16, DataType::BFloat16].map(|d| (r, d)))
+}
+
+fn biased_projection(reverse: bool, channels: usize, dtype: DataType) -> (Graph, ValueId, ValueId) {
     let mut g = Graph::new();
     g.set_opset_import("", 29);
     let x = g.create_value(DataType::Float32, static_shape([1, 3, 16]));
@@ -4392,7 +4394,24 @@ fn biased_projection(reverse: bool, channels: usize) -> (Graph, ValueId, ValueId
         &[("transB", Attribute::Int(1))],
     );
     let offsets = (0..channels).map(|i| i as f32 / 32.).collect::<Vec<_>>();
-    let bias = weight(&mut g, DataType::Float32, &[channels], &offsets);
+    let (raw, bias) = if dtype == DataType::Float32 {
+        let raw = weight(&mut g, dtype, &[channels], &offsets);
+        (raw, raw)
+    } else {
+        let data = offsets
+            .into_iter()
+            .map(|v| half_bits(dtype, v))
+            .collect::<Vec<_>>();
+        let raw = weight(&mut g, dtype, &[channels], &data);
+        let bias = op(
+            &mut g,
+            "Cast",
+            &[raw],
+            &[channels],
+            &[("to", Attribute::Int(1))],
+        );
+        (raw, bias)
+    };
     let args = if reverse {
         [bias, product]
     } else {
@@ -4400,7 +4419,7 @@ fn biased_projection(reverse: bool, channels: usize) -> (Graph, ValueId, ValueId
     };
     let out = op(&mut g, "Add", &args, &[1, 3, 16], &[]);
     g.set_outputs(vec![out]);
-    (g, product, bias)
+    (g, product, raw)
 }
 
 #[test]
@@ -4412,8 +4431,8 @@ fn channel_bias_requires_private_product_and_immutable_vector() {
             Some(Region::BiasedProjection { .. })
         )
     };
-    for reverse in [false, true] {
-        let (mut g, p, bias) = biased_projection(reverse, 16);
+    for (reverse, dtype) in bias_cases() {
+        let (mut g, p, bias) = biased_projection(reverse, 16, dtype);
         assert!(matched(&g));
         plan(&g).unwrap();
         assert_eq!(producer(&g, p, "Gemm").unwrap().inputs().len(), 2);
@@ -4423,8 +4442,8 @@ fn channel_bias_requires_private_product_and_immutable_vector() {
         g.add_input(bias);
         assert!(!matched(&g));
     }
-    assert!(!matched(&biased_projection(false, 1).0));
-    let (mut g, p, _) = biased_projection(false, 16);
+    assert!(!matched(&biased_projection(false, 1, DataType::Float32).0));
+    let (mut g, p, _) = biased_projection(false, 16, DataType::Float32);
     let y = op(&mut g, "Identity", &[p], &[1, 3, 16], &[]);
     g.add_output(y);
     assert!(!matched(&g));
@@ -4437,8 +4456,8 @@ fn native_channel_bias_preserves_each_projection_lane() {
     let expected = (0..48)
         .map(|i| x[i / 16 * 16 + (i + 3) % 16] * 0.5 + (i % 16) as f32 / 32.)
         .collect::<Vec<_>>();
-    for reverse in [false, true] {
-        let y = run_native(biased_projection(reverse, 16).0, &[&x]);
+    for (reverse, dtype) in bias_cases() {
+        let y = run_native(biased_projection(reverse, 16, dtype).0, &[&x]);
         assert_eq!(y[0], expected);
     }
 }
@@ -6563,4 +6582,78 @@ fn native_length_visibility_separates_predicates_and_positions() {
         y[1],
         [rounded, 0., 2048., rounded, 7., 0., 0., 2048., 0., 8.]
     );
+}
+
+fn round_trip_cast(rows: usize) -> Graph {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let x = g.create_value(DataType::Float32, static_shape([rows, 1024]));
+    g.add_input(x);
+    let x = op(&mut g, "Identity", &[x], &[rows, 1024], &[]);
+    let t = op(
+        &mut g,
+        "Cast",
+        &[x],
+        &[rows, 1024],
+        &[("to", Attribute::Int(16))],
+    );
+    g.value_mut(t).set_dtype(DataType::BFloat16);
+    let y = op(
+        &mut g,
+        "Cast",
+        &[t],
+        &[rows, 1024],
+        &[("to", Attribute::Int(1))],
+    );
+    g.add_output(y);
+    g
+}
+
+#[test]
+fn bf16_round_trip_requires_private_computed_activations() {
+    let mut g = round_trip_cast(1);
+    let p = build(&g).unwrap();
+    let mil = p
+        .graph
+        .program(&p.outputs, &[Float32])
+        .unwrap()
+        .mil()
+        .unwrap();
+    assert!(mil.text.contains("floor("));
+    let mid = g.node(NodeId(1)).outputs()[0].unwrap();
+    g.add_output(mid);
+    assert!(build(&g).is_err());
+
+    let mut g = round_trip_cast(1);
+    let x = g.inputs()[0];
+    let cast = g.node(NodeId(1)).clone();
+    g.replace_node(NodeId(1), cast.with_inputs(vec![Some(x)]));
+    assert!(build(&g).is_err());
+
+    let mut g = fourier_pair(false);
+    let coord = g.inputs()[0];
+    let input = g.create_value(DataType::Float32, static_shape([1]));
+    g.set_inputs(vec![input]);
+    let computed = op(&mut g, "Identity", &[input], &[1], &[]);
+    let narrow = g.create_value(DataType::BFloat16, static_shape([1]));
+    for (x, y, to) in [(computed, narrow, 16), (narrow, coord, 1)] {
+        let mut cast = Node::new(NodeId(0), "Cast", vec![Some(x)], vec![y]);
+        cast.attributes.insert("to".into(), Attribute::Int(to));
+        g.insert_node(cast);
+    }
+    let plan = build(&g).unwrap();
+    assert!(plan.inputs.values().all(|(_, t)| t.is_none()));
+}
+
+#[test]
+#[ignore = "requires Apple Neural Engine"]
+fn native_bf16_round_trip() {
+    let data = (0..0x7c00)
+        .flat_map(|i| [-1., 1.].map(|sign| sign * half::f16::from_bits(i).to_f32()))
+        .collect::<Vec<_>>();
+    let y = run_native(round_trip_cast(data.len() / 1024), &[&data]);
+    for (&a, &v) in data.iter().zip(&y[0]) {
+        let wanted = half::f16::from_f32(half::bf16::from_f32(a).to_f32()).to_f32();
+        assert_eq!(v, wanted, "{a}");
+    }
 }
