@@ -6,6 +6,12 @@
 nxrt import ./pipeline --package-dir image-pipeline --latent-height 64 --latent-width 64 --steps 20 --guidance-scale 7.5
 ```
 
+The CLI routes unconditional `DDIMPipeline` and `DanceDiffusionPipeline`
+snapshots through `import_diffusers` with checkpoint geometry, no text
+controls and `NoiseInput::Supplied`. Use `--motion-dir` and `--frames` to
+select `import_animatediff` with checkpoint precision. See the
+[CLI examples](../nxrt-cli/README.md#video-frames-and-audio).
+
 The CLI calls `import_diffusers` for supported SD, SDXL and FLUX snapshots
 with tokenizer assets and a choice of seed or explicit noise.
 For SD and SDXL still images without a safety checker, omit either or both
@@ -327,8 +333,8 @@ Call `inspect_dance_diffusion(root, limits)` on a local
 analytic `IPNDMScheduler`. Use the resulting inventory's `sample_rate()`,
 `sample_size()` and `channels()` for the audio contract. Call
 `import_pipeline(steps, weight_limits, graph_limits, admission)` to assemble
-the Native workflow. It takes standard normal FP32 `noise` and returns
-clipped FP32 `audio` in [-1, 1], both [1,channels,samples]. Each invocation
+the Native workflow. It takes a UINT64 `seed` or standard normal FP32 `noise` and returns
+clipped FP32 `audio` in [-1, 1]. Noise and audio have shape [1,channels,samples]. Each invocation
 starts fresh. The audio contract carries the checkpoint rate and channel
 count. Use `engine.encode_audio_output(&outputs, "audio", AudioOutputFormat::Wav)`
 to obtain a buffered PCM16 WAV from the emitted waveform.

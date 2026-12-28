@@ -55,6 +55,12 @@ pub struct ImportArgs {
 #[derive(Debug, clap::Args, Default, PartialEq)]
 #[command(next_help_heading = "Diffusers pipeline")]
 struct DiffusionArgs {
+    /// Complete AnimateDiff UNetMotionModel directory for a Stable Diffusion base.
+    #[arg(long, requires="frames", conflicts_with_all=["t5_tokens","batch"])]
+    motion_dir: Option<PathBuf>,
+    /// Fixed frames in the generated clip, within the motion checkpoint's capacity.
+    #[arg(long, requires="motion_dir", value_parser=clap::value_parser!(u16).range(2..=4096))]
+    frames: Option<u16>,
     /// Height of the latent grid, before VAE decoding. Dynamic defaults use UNet sample_size or 128 for FLUX.
     #[arg(long)]
     latent_height: Option<std::num::NonZeroUsize>,
@@ -327,14 +333,28 @@ impl DiffusionArgs {
                 max_inline_bytes: 64 * 1024 * 1024,
             },
             max_output_pixels: 64 * 1024 * 1024,
-            batch: self.batch.map_or(1, Into::into),
+            batch: self
+                .frames
+                .map(usize::from)
+                .or_else(|| self.batch.map(Into::into))
+                .unwrap_or(1),
             latent_height: self.latent_height.map(Into::into),
             latent_width: self.latent_width.map(Into::into),
             steps: self.steps.map_or(20, Into::into),
             t5_tokens: self.t5_tokens,
             guidance_scale: self.guidance_scale,
         };
-        let model = import_diffusers(source, mapping_budget(), options)?;
+        let model = if let Some(motion) = self.motion_dir {
+            onnx_diffusers_importer::import_animatediff(
+                source,
+                &motion,
+                onnx_diffusers_importer::VideoCompute::Checkpoint,
+                mapping_budget(),
+                options,
+            )?
+        } else {
+            import_diffusers(source, mapping_budget(), options)?
+        };
         nxrt_model_io::WorkflowPackage::from_assembly(&model)?.write(dir, format, mode)
     }
 }

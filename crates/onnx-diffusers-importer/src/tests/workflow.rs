@@ -1382,16 +1382,17 @@ fn video_walk_preserves_endpoints_and_matches_independent_frame_renders() -> Res
 fn native_audio_replays_five_ipndm_steps() -> Result<()> {
     let root = dance::snapshot();
     let d = inspect_dance_diffusion(root.path(), Limits::default())?;
-    let build = |n| {
-        d.import_pipeline(
-            n,
-            WeightLimits::default(),
-            dance::limits(),
-            Arc::new(Admission),
-        )
+    let build = |batch, steps, guidance| {
+        let mut o = media_options(NoiseInput::Supplied, batch, steps);
+        o.latent_height = None;
+        o.latent_width = None;
+        o.guidance_scale = guidance;
+        import_diffusers(root.path(), Arc::new(Admission), o)
     };
-    assert!(build(0).is_err());
-    let model = build(5)?;
+    assert!(build(1, 0, None).is_err());
+    assert!(build(2, 5, None).is_err());
+    assert!(build(1, 5, Some(2.)).is_err());
+    let model = build(1, 5, None)?;
     let output = &model
         .metadata()
         .unwrap()
@@ -1608,18 +1609,11 @@ fn anchored_walk_only_uses_first_frame_as_reference() -> Result<()> {
 fn native_pixel_ddim_matches_three_steps() -> Result<()> {
     let root = unet::pixel_checkpoint();
     let build = |max_pixels| {
-        import_ddim(
-            root.path(),
-            Arc::new(Admission),
-            PixelOptions {
-                batch: 1,
-                steps: 3,
-                max_pixels,
-                config_limits: Limits::default(),
-                weight_limits: WeightLimits::default(),
-                graph_limits: dance::limits(),
-            },
-        )
+        let mut o = media_options(NoiseInput::Supplied, 1, 3);
+        o.max_output_pixels = max_pixels;
+        o.latent_height = None;
+        o.latent_width = None;
+        import_diffusers(root.path(), Arc::new(Admission), o)
     };
     assert!(build(15).err().unwrap().to_string().contains("16 pixels"));
     let mut engine = package(root.path(), build(16)?)?;
