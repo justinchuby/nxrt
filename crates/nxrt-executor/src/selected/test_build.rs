@@ -127,25 +127,23 @@ fn build_selected(
         default_host_provider: Some(auto_detect_cpu_ep),
         child_compiler: child_policy(require_cuda, log_growing_symbols),
     };
-    let probe_factories = ep.device_type() == DeviceType::Cuda;
-    let retry = (!require_cuda && probe_factories)
-        .then(|| (graph.clone(), weights.clone(), environment.clone()));
-    let result = Executor::build_selected(
-        graph,
-        weights,
-        ep,
-        environment,
-        options(),
-        if probe_factories {
-            RegionAdmission::ProbeFactories { require_cuda }
-        } else {
-            RegionAdmission::Direct
-        },
-    );
+    let admission = RegionAdmission::candidate(ep.as_ref(), require_cuda);
+    let retry = (matches!(
+        admission,
+        RegionAdmission::ProbeFactories {
+            require_cuda: false
+        }
+    ) && !ep.requires_exclusive_graph_claim()
+        && (environment.fallback_ep.is_some() || ep.allows_implicit_cpu_retry()))
+    .then(|| (graph.clone(), weights.clone(), environment.clone()));
+    let result = Executor::build_selected(graph, weights, ep, environment, options(), admission);
     let Err(RuntimeError::CoverageDeclined(report)) = result else {
         return result;
     };
     let Some((graph, weights, environment)) = retry else {
+        if !require_cuda {
+            return Err(RuntimeError::CoverageDeclined(report));
+        }
         return Err(RuntimeError::Composition(Box::new(
             nxrt_session::SessionError::HeterogeneousPlacementRequired {
                 unsupported_nodes: report.to_string(),

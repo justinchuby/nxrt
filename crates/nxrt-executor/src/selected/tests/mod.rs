@@ -7372,6 +7372,7 @@ impl MappedGraphKernel {
 }
 
 struct WeightDeliveryEp {
+    probe_kernels: bool,
     cpu: CpuExecutionProvider,
     lazy: bool,
     // Some runs real CPU kernels; bool controls only cold metadata observation.
@@ -7396,6 +7397,11 @@ struct WeightDeliveryEp {
 }
 
 impl WeightDeliveryEp {
+    fn with_candidate_recovery(mut self) -> Self {
+        self.probe_kernels = true;
+        self
+    }
+
     fn new(lazy: bool, deliveries: Arc<std::sync::Mutex<Vec<&'static str>>>) -> Self {
         Self::with_device(
             lazy,
@@ -7433,6 +7439,7 @@ impl WeightDeliveryEp {
         Self {
             cpu,
             lazy,
+            probe_kernels: false,
             native_metadata_observer: None,
             graph_mapping: None,
             native_delivery_queries: Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -7462,6 +7469,14 @@ impl WeightDeliveryEp {
 }
 
 impl ExecutionProvider for WeightDeliveryEp {
+    fn requires_candidate_kernel_probe(&self) -> bool {
+        self.probe_kernels
+    }
+
+    fn allows_implicit_cpu_retry(&self) -> bool {
+        self.probe_kernels
+    }
+
     fn expert_bank_metadata(
         &self,
         graph: &Graph,

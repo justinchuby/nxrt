@@ -211,7 +211,7 @@ impl std::fmt::Display for CoverageDecline {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "GPU EP {} did not claim {} node(s): {}",
+            "EP {} did not claim {} node(s): {}",
             self.requested_provider,
             self.declines.len(),
             format_coverage_issues(&self.declines),
@@ -256,8 +256,8 @@ impl std::fmt::Display for ExecutionProviderFallbackReport {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "{} nodes assigned to CPU (ops: {}) — GPU EP {} did not claim {} node(s): {}. \
-             Heterogeneous CUDA+CPU placement is unavailable, so the whole session uses {}",
+            "{} nodes assigned to CPU (ops: {}) — EP {} did not claim {} node(s): {}. \
+             After placement the whole session uses {}",
             self.assigned_node_count,
             self.assigned_ops.join(", "),
             self.requested_provider,

@@ -3548,6 +3548,27 @@ pub trait ExecutionProvider: Send + Sync {
             .is_supported()
     }
 
+    /// Request scoped kernel creation while evaluating a whole Native
+    /// candidate. Capability metadata alone may not prove that concrete
+    /// kernels can be constructed. A decline can then be reported before
+    /// selection, and matching static root kernels can be adopted on success.
+    ///
+    /// This is a cold, stable property of the provider, independent of its
+    /// device and tensor storage. It does not grant permission to switch
+    /// providers. Assigned regions always go straight to compilation.
+    fn requires_candidate_kernel_probe(&self) -> bool {
+        false
+    }
+
+    /// Permit an automatic search to nominate the default CPU when no
+    /// completion provider was configured. Applies to recovery from a clean
+    /// candidate decline, including a Host cut for managed strings. It
+    /// never overrides an assignment, an exclusive claim or strict policy.
+    /// Requesting a kernel probe alone cannot authorize that recovery.
+    fn allows_implicit_cpu_retry(&self) -> bool {
+        false
+    }
+
     fn requires_exclusive_graph_claim(&self) -> bool {
         false
     }

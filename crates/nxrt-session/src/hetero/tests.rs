@@ -112,6 +112,8 @@ struct AcceleratorEp {
     missing_leaf_handler: bool,
     device: DeviceId,
     reported_device_type: Option<DeviceType>,
+    probe_kernels: bool,
+    implicit_cpu_retry: bool,
     resident_plugin: Option<crate::PluginExecutionProvider>,
     legacy_default_domain: Option<&'static str>,
     compiled_host_source_domain: Option<&'static str>,
@@ -179,6 +181,8 @@ impl AcceleratorEp {
             // the device id differs from CPU:0 for transfer planning.
             device: DeviceId::new(DeviceType::Mlx, 0),
             reported_device_type: None,
+            probe_kernels: false,
+            implicit_cpu_retry: false,
             resident_plugin: None,
             legacy_default_domain: None,
             compiled_host_source_domain: None,
@@ -193,6 +197,11 @@ impl AcceleratorEp {
         let mut ep = Self::new(Vec::new());
         ep.claim_only = allowed;
         ep
+    }
+
+    fn enable_candidate_recovery(&mut self) {
+        self.probe_kernels = true;
+        self.implicit_cpu_retry = true;
     }
 
     fn device_sized(allowed: Vec<&'static str>) -> Self {
@@ -306,6 +315,14 @@ impl ExecutionProvider for AcceleratorEp {
 
     fn handles_ep_context_in_custom_passes(&self) -> bool {
         self.handles_ep_context
+    }
+
+    fn allows_implicit_cpu_retry(&self) -> bool {
+        self.implicit_cpu_retry
+    }
+
+    fn requires_candidate_kernel_probe(&self) -> bool {
+        self.probe_kernels
     }
 
     fn requires_exclusive_graph_claim(&self) -> bool {
@@ -722,6 +739,14 @@ impl AsyncAcceleratorEp {
 impl ExecutionProvider for AsyncAcceleratorEp {
     fn name(&self) -> &str {
         "async_accel_ep"
+    }
+
+    fn allows_implicit_cpu_retry(&self) -> bool {
+        self.inner.allows_implicit_cpu_retry()
+    }
+
+    fn requires_candidate_kernel_probe(&self) -> bool {
+        self.inner.requires_candidate_kernel_probe()
     }
 
     fn device_type(&self) -> DeviceType {
@@ -18211,6 +18236,7 @@ fn ordered_executor_keeps_automatic_cuda_string_split_but_not_in_strict_mode() {
     let order = || {
         let mut cuda = AcceleratorEp::new(vec!["Neg"]);
         cuda.device = DeviceId::new(DeviceType::Cuda, 0);
+        cuda.enable_candidate_recovery();
         crate::ExecutionProviderOrder::new(Arc::new(cuda))
             .then(accel_slot(1, vec!["StringConcat"]).provider)
     };
@@ -19902,6 +19928,7 @@ fn automatic_graph_claim_conflict_preserves_whole_fallback() {
     // without requiring a device driver.
     let mut primary = AcceleratorEp::new(vec!["Neg"]);
     primary.device = DeviceId::new(DeviceType::Cuda, 0);
+    primary.enable_candidate_recovery();
     primary.graph_claims.push("Neg");
     let mut session = crate::session_build::build_with_mode(
         graph.clone(),
@@ -20639,6 +20666,7 @@ fn automatic_host_cover_keeps_whole_cpu_preparation_after_no_region_is_retained(
 
         let mut primary = AcceleratorEp::new(if unseen_source { vec![] } else { vec!["Neg"] });
         primary.reported_device_type = Some(DeviceType::Cuda);
+        primary.enable_candidate_recovery();
         primary.device = DeviceId::cpu();
         primary.host_model_paths = Some(ModelPathLog::default());
         primary.host_offers = Some(vec![]);
@@ -23307,6 +23335,7 @@ fn ordered_terminal_fallback_prepares_an_operator_without_a_raw_source_offer() {
         if cuda_primary {
             primary.device = DeviceId::cpu();
             primary.reported_device_type = Some(DeviceType::Cuda);
+            primary.enable_candidate_recovery();
             primary.legacy_optimizer_decline = Some("CUDA cannot prepare the whole source");
         }
         let ordered = crate::ExecutionProviderOrder::new(Arc::new(primary))
@@ -24027,6 +24056,7 @@ fn automatic_numeric_split_child() {
         (mutable, AcceleratorEp::new(vec!["Relu"])),
     ] {
         cuda.device = DeviceId::cuda(0);
+        cuda.enable_candidate_recovery();
         let mut session = crate::InferenceSession::from_graph_with_provider(
             graph,
             weights(),
@@ -24309,6 +24339,7 @@ fn strict_cuda_declines_text_before_partition_execution() {
     let graph = string_then_numeric_graph();
     let mut cuda = AcceleratorEp::new(vec!["Neg"]);
     cuda.device = DeviceId::new(DeviceType::Cuda, 0);
+    cuda.enable_candidate_recovery();
     let error = crate::session_build::build_with_mode(
         graph,
         weights(),
@@ -24361,6 +24392,7 @@ fn equal_string_strict_cuda_declines_and_hetero_transfers_only_bool() {
     // A CUDA-labelled capability oracle: plan only, no driver or GPU needed.
     let mut cuda = AcceleratorEp::new(vec!["Equal", "Not"]);
     cuda.device = DeviceId::new(DeviceType::Cuda, 0);
+    cuda.enable_candidate_recovery();
     let cuda: Arc<dyn ExecutionProvider> = Arc::new(cuda);
     let error = crate::session_build::build_with_mode(
         graph.clone(),
@@ -24399,6 +24431,99 @@ fn equal_string_strict_cuda_declines_and_hetero_transfers_only_bool() {
     assert_eq!(placed.transfers[0].to_ep, EpId(0));
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn host_plugin_cuda_label_does_not_request_native_candidate_factories() {
+    let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+        "host-candidate-kernel-probe",
+        "plugin_device_profile.c",
+    );
+    let spec = crate::plugin_interop::NativePluginSpec::host(
+        path,
+        Some("host-add".into()),
+        "fixture",
+        "cuda",
+        Default::default(),
+        crate::plugin_interop::PluginPlacement::AllowCpuFallback,
+    )
+    .unwrap();
+    let provider: Arc<dyn ExecutionProvider> =
+        Arc::new(crate::PluginExecutionProvider::new(spec, cpu_slot(1).provider).unwrap());
+    assert_eq!(provider.device_type(), DeviceType::Cuda);
+    assert_eq!(provider.device_id(), DeviceId::cpu());
+    assert!(matches!(
+        crate::executor::RegionAdmission::candidate(provider.as_ref(), false),
+        crate::executor::RegionAdmission::Direct
+    ));
+    // The fixture's host-add entry accepts two Float32 vectors of length two.
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    let [x, bias, sum, output] = ["x", "bias", "sum", "y"]
+        .map(|name| graph.create_named_value(name, DataType::Float32, static_shape([2])));
+    graph.add_input(x);
+    graph.set_initializer(bias, inline_f32(&[2], &[1., -3.]));
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "Add",
+        vec![Some(x), Some(bias)],
+        vec![sum],
+    ));
+    graph.insert_node(Node::new(NodeId(0), "Relu", vec![Some(sum)], vec![output]));
+    graph.add_output(output);
+    let mut session = crate::session_build::build_with_mode(
+        graph,
+        weights(),
+        provider,
+        false,
+        false,
+        None,
+        None,
+        &OnnxLoadLimits::default(),
+    )
+    .unwrap();
+    assert!(
+        session
+            .graph()
+            .nodes()
+            .values()
+            .any(Node::has_runtime_artifact)
+    );
+    for (values, expected) in [([-2., 5.], [0., 2.]), ([8., -3.], [9., 0.])] {
+        let input = Tensor::from_f32(&[2], &values).unwrap();
+        assert_eq!(
+            session.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
+            expected
+        );
+    }
+}
+
+#[test]
+fn host_bound_candidate_probe_preserves_managed_output_even_with_accelerator_identity() {
+    let mut graph = build_chain(&["Neg"]);
+    let text = graph.create_named_value("passthrough", DataType::String, static_shape([4]));
+    graph.add_input(text);
+    graph.add_output(text);
+    let mut provider = AcceleratorEp::new(vec!["Neg"]);
+    provider.device = DeviceId::cpu();
+    provider.reported_device_type = Some(DeviceType::Cuda);
+    provider.enable_candidate_recovery();
+    let provider: Arc<dyn ExecutionProvider> = Arc::new(provider);
+    let session = crate::session_build::build_with_mode(
+        graph,
+        weights(),
+        provider.clone(),
+        false,
+        false,
+        None,
+        None,
+        &OnnxLoadLimits::default(),
+    )
+    .unwrap();
+    let exec = session.single().expect("host ports need no string split");
+    assert!(Arc::ptr_eq(exec.provider(), &provider));
+    assert!(exec.execution_provider_fallback_report().is_none());
+}
+
 #[test]
 fn producerless_string_output_keeps_cuda_nodes_and_declines_strict_cuda() {
     let mut graph = build_chain(&["Neg"]);
@@ -24407,6 +24532,7 @@ fn producerless_string_output_keeps_cuda_nodes_and_declines_strict_cuda() {
     graph.add_output(text);
     let mut cuda = AcceleratorEp::new(vec!["Neg"]);
     cuda.device = DeviceId::new(DeviceType::Cuda, 0);
+    cuda.enable_candidate_recovery();
     let cuda: Arc<dyn ExecutionProvider> = Arc::new(cuda);
     let providers = [
         ProviderPlacement {
@@ -24484,6 +24610,7 @@ fn planner_declines_device_string_claims_and_rejects_cross_provider_string_trans
     // claim it on a device with no representation for the operand.
     let mut device = AcceleratorEp::new(vec!["RegexFullMatch", "Neg"]);
     device.device = DeviceId::new(DeviceType::Cuda, 0);
+    device.enable_candidate_recovery();
     let providers = [
         ProviderPlacement {
             ep: EpId(0),
@@ -24820,6 +24947,7 @@ fn async_transfer_only_the_submitting_provider_inherits_stream_order() {
     let private = || {
         let mut ep = AsyncAcceleratorEp::new(vec![], Arc::default());
         ep.inner.device = DeviceId::new(DeviceType::Cuda, 0);
+        ep.inner.enable_candidate_recovery();
         Arc::new(ep)
     };
     let dest = private();
@@ -24989,6 +25117,7 @@ fn ordered_coverage_decline_builds_only_the_terminal_candidate_after_rollback() 
         let audit = Arc::new(RegionAudit::default());
         let mut first = AcceleratorEp::new(vec!["Relu"]);
         first.device = DeviceId::cuda(0);
+        first.enable_candidate_recovery();
         first.audit = Some(audit.clone());
         // A symbolic output prevents the compatibility split. Both
         // requested providers decline the whole graph.
@@ -25042,6 +25171,7 @@ fn coverage_rollback_failure_blocks_both_next_provider_and_fallback() {
     for ordered in [false, true] {
         let mut first = AcceleratorEp::new(vec!["Relu"]);
         first.device = DeviceId::cuda(0);
+        first.enable_candidate_recovery();
         first.host_rollback_failure = true;
         let first_audit = Arc::new(RegionAudit::default());
         first.audit = Some(first_audit.clone());
@@ -25081,11 +25211,97 @@ fn coverage_rollback_failure_blocks_both_next_provider_and_fallback() {
 }
 
 #[test]
+fn candidate_kernel_probe_is_independent_of_device_and_cannot_override_exclusivity() {
+    for (device, probe, exclusive) in [
+        (DeviceId::cuda(0), false, false),
+        (DeviceId::cuda(0), true, false),
+        (DeviceId::new(DeviceType::Mlx, 0), true, false),
+        (DeviceId::new(DeviceType::Mlx, 0), true, true),
+    ] {
+        let mut primary = AcceleratorEp::new(vec!["Relu"]);
+        primary.device = device;
+        primary.probe_kernels = probe;
+        primary.exclusive_host = exclusive;
+        let audit = Arc::new(RegionAudit::default());
+        primary.audit = Some(audit.clone());
+        let result = crate::session_build::build_ordered_with_mode(
+            build_chain(&["Relu", "Abs"]),
+            weights(),
+            crate::ExecutionProviderOrder::new(Arc::new(primary)),
+            false,
+            false,
+            Some(cpu_slot(1).provider),
+            None,
+            &OnnxLoadLimits::default(),
+        );
+        let compiled = audit.compiled.lock().unwrap().clone();
+        let context = format!("device={device:?}, probe={probe}, exclusive={exclusive}");
+        assert_eq!(compiled.len(), usize::from(probe), "{context}");
+        let drained = audit.drained.lock().unwrap().clone();
+        assert_eq!(drained.len(), 1, "{context}");
+        if probe {
+            assert_eq!(drained, compiled, "{context}");
+        }
+        if probe && !exclusive {
+            let session = result.unwrap();
+            assert_eq!(session.device_id(), DeviceId::cpu(), "{context}");
+            let report = session
+                .single()
+                .unwrap()
+                .execution_provider_fallback_report()
+                .unwrap();
+            assert_eq!(report.declines.len(), 1);
+            assert_eq!(report.declines[0].op_type, "Abs");
+        } else {
+            let error = result.err().expect("no authorized whole retry");
+            assert!(error.to_string().contains("Abs"), "{context}: {error}");
+        }
+    }
+}
+
+#[test]
+fn candidate_kernel_probe_alone_never_synthesizes_a_cpu() {
+    for implicit in [false, true] {
+        let mut provider = AcceleratorEp::new(vec!["Relu"]);
+        provider.probe_kernels = true;
+        provider.implicit_cpu_retry = implicit;
+        let before = crate::session_build::IMPLICIT_CPU_FALLBACK_BUILDS.get();
+        let result = crate::session_build::build_with_mode(
+            build_chain(&["Relu", "Abs"]),
+            weights(),
+            Arc::new(provider),
+            false,
+            false,
+            None,
+            None,
+            &OnnxLoadLimits::default(),
+        );
+        let builds = crate::session_build::IMPLICIT_CPU_FALLBACK_BUILDS.get() - before;
+        assert_eq!(builds, usize::from(implicit));
+        if implicit {
+            let session = result.unwrap();
+            assert_eq!(session.device_id(), DeviceId::cpu());
+            assert!(
+                session
+                    .single()
+                    .unwrap()
+                    .execution_provider_fallback_report()
+                    .is_some()
+            );
+        } else {
+            let error = result.err().expect("a probe is not fallback consent");
+            assert!(error.to_string().contains("Abs"), "{error}");
+        }
+    }
+}
+
+#[test]
 fn whole_candidate_adopts_each_scoped_factory_once() {
     for (ordered, strict) in [(false, false), (false, true), (true, false)] {
         let audit = Arc::new(RegionAudit::default());
         let mut provider = AcceleratorEp::new(vec!["Relu", "Neg"]);
         provider.device = DeviceId::cuda(0);
+        provider.enable_candidate_recovery();
         provider.audit = Some(audit.clone());
         let mut order = crate::ExecutionProviderOrder::new(Arc::new(provider));
         if ordered {
@@ -25141,6 +25357,7 @@ fn assigned_whole_region_uses_one_scoped_kernel_factory() {
     let audit = Arc::new(RegionAudit::default());
     let mut provider = AcceleratorEp::new(vec!["Relu"]);
     provider.device = DeviceId::cuda(0);
+    provider.enable_candidate_recovery();
     provider.audit = Some(audit.clone());
     let session = assigned_whole_cuda(build_chain(&["Relu"]), provider).unwrap();
     assert_eq!(session.device_id(), DeviceId::cuda(0));
@@ -25156,6 +25373,7 @@ fn assigned_whole_region_uses_one_scoped_kernel_factory() {
 fn assigned_whole_region_cannot_reopen_placement_after_a_factory_miss() {
     let mut provider = AcceleratorEp::new(vec!["Relu"]);
     provider.device = DeviceId::cuda(0);
+    provider.enable_candidate_recovery();
     provider.missing_leaf_handler = true;
     let error = assigned_whole_cuda(build_chain(&["Relu"]), provider)
         .err()
@@ -25172,6 +25390,7 @@ fn assigned_whole_region_checks_unproduced_device_outputs_without_a_factory_prob
     let audit = Arc::new(RegionAudit::default());
     let mut provider = AcceleratorEp::new(vec!["Relu"]);
     provider.device = DeviceId::cuda(0);
+    provider.enable_candidate_recovery();
     provider.audit = Some(audit.clone());
     let error = assigned_whole_cuda(graph, provider)
         .err()
@@ -25189,6 +25408,7 @@ fn assigned_region_does_not_probe_a_second_cuda_factory_before_compilation() {
     let audit = Arc::new(RegionAudit::default());
     let mut provider = AcceleratorEp::new(vec!["Relu"]);
     provider.device = DeviceId::new(DeviceType::Cuda, 0);
+    provider.enable_candidate_recovery();
     provider.audit = Some(audit.clone());
     let providers = vec![
         ProviderPlacement {
@@ -25846,6 +26066,7 @@ fn scoped_device_admission_checks_direct_readers_before_a_host_prefix() {
         // execute a kernel on the private destination.
         let mut device = AsyncAcceleratorEp::new(vec![op], Arc::default());
         device.inner.device = DeviceId::new(DeviceType::Cuda, 0);
+        device.inner.enable_candidate_recovery();
         *device.fault.lock().unwrap() = Some(CopyFault::Submission);
         let device = Arc::new(device);
         let slot = ProviderPlacement {

@@ -48,6 +48,14 @@ struct CudaDecliningAbs {
 }
 
 impl ExecutionProvider for CudaDecliningAbs {
+    fn allows_implicit_cpu_retry(&self) -> bool {
+        self.inner.allows_implicit_cpu_retry()
+    }
+
+    fn requires_candidate_kernel_probe(&self) -> bool {
+        self.inner.requires_candidate_kernel_probe()
+    }
+
     fn consume_route_residency_at_boundary_for_executor(
         &self,
         executor: nxrt_ep_api::executor_artifacts::ExecutorInstanceId,

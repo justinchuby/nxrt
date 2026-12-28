@@ -1403,7 +1403,17 @@ generation. Its input layout, constant specialization and output policy
 come from the actual compiled kernel after private preparation.
 Host offers compiled before that transaction still require unscoped artifacts.
 
-For a static CUDA candidate, coverage can create concrete leaf kernels before
+A provider requests concrete kernel checks with
+`requires_candidate_kernel_probe`. The default skips speculative creation.
+The native CUDA provider opts in. A Host plugin carrying the CUDA label
+still owns its compiled artifacts and uses Host ports. Only the binding
+determines whether managed strings need Host storage. An automatic search
+can retain a private retry copy for a configured CPU or when the provider
+also permits an implicit CPU retry. An exclusive claim, a pinned assignment
+or strict CUDA policy cannot use that retry. Ordered search retains its
+own source and controls the next candidate.
+
+For a static candidate, probing can create concrete leaf kernels before
 selection finishes. The build transaction hands each kernel to the ordinary
 cache exactly once on a matching executor, artifact generation, node, opset
 and ordered input shapes. Constant preparation, state binding and readiness

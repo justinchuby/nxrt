@@ -567,7 +567,9 @@ pub(super) fn probe_ordinary_host_candidate(
         Err(failure) => return Err(failure.into_error().into()),
     };
     let reserved = matches!(preparation, HostPreparation::ReservedOffer);
-    if reserved && provider.device_type() == DeviceType::Cuda {
+    // A factory-probed candidate already handled its own complete coverage
+    // report. A later preparation error cannot reopen a reserved offer.
+    if reserved && provider.requires_candidate_kernel_probe() {
         return Err(decline);
     }
     match &decline {
@@ -1481,7 +1483,7 @@ fn automatic_host_fallback(
     }
     let cpu = configured?;
     if !matches!(environment.placement_mode.selection, Selection::Automatic)
-        || ep.device_type() == DeviceType::Cuda
+        || ep.allows_implicit_cpu_retry()
         || Arc::ptr_eq(ep, cpu)
         || !graph.subgraphs().is_empty()
         || !crate::placement::allows_implicit_host_compiler(ep.as_ref())
@@ -1540,7 +1542,7 @@ fn try_build(
     if ep.device_type() == DeviceType::Cpu && !discover_host {
         return Ok(None);
     }
-    let managed_strings = needs_cuda_host_strings(graph, ep.as_ref());
+    let managed_strings = needs_host_string_split(graph, ep.as_ref());
     if !(hetero_enabled || managed_strings) {
         return Ok(None);
     }
@@ -1562,7 +1564,7 @@ fn try_build(
     }
     let sole_closed_host = !discover_host
         && environment.selected.fallback_ep.is_none()
-        && ep.device_type() != DeviceType::Cuda
+        && !ep.allows_implicit_cpu_retry()
         && crate::placement::compile_only_host_compiler(ep.as_ref())
         && crate::hetero::is_unprepared_region_source(graph);
     if sole_closed_host && !nxrt_executor::contains_model_function_calls(graph) {

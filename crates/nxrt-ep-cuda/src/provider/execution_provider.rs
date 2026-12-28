@@ -244,6 +244,14 @@ impl ExecutionProvider for CudaExecutionProvider {
         nxrt_ep_ops::optimize::fold_and_fuse(graph, ctx)
     }
 
+    fn allows_implicit_cpu_retry(&self) -> bool {
+        true
+    }
+
+    fn requires_candidate_kernel_probe(&self) -> bool {
+        true
+    }
+
     fn lower_capacity_appends(
         &self,
         graph: &mut Graph,

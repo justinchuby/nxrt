@@ -239,9 +239,9 @@ impl Coverage {
         mut admitted: Option<&mut crate::kernel::AdmittedLeaves>,
     ) -> Result<()> {
         let factories = matches!(self, Self::Factories { .. });
+        let device_only = !ep.device_id().is_host_accessible();
         let graph_claims = nxrt_ep_api::GraphKernelClaims::query(ep, graph)?;
-        if !ordered_probe && matches!(self, Self::Prepared) && !ep.device_id().is_host_accessible()
-        {
+        if !ordered_probe && matches!(self, Self::Prepared) && device_only {
             reject_managed_device_strings(graph, opset_graph, ep, Some(&graph_claims))?;
         }
         for (node_id, node) in graph.nodes().iter() {
@@ -251,7 +251,8 @@ impl Coverage {
                 op_type: node.op_type.clone(),
                 reason,
             };
-            if (factories || (ordered_probe && !ep.device_id().is_host_accessible()))
+            if device_only
+                && (factories || ordered_probe)
                 && super::host_strings::uses_managed_strings(graph, node)
             {
                 if let Self::Factories { issues, .. } = self {
@@ -389,7 +390,7 @@ impl Coverage {
         }
         if ordered_probe || factories {
             if !factories
-                && !ep.device_id().is_host_accessible()
+                && device_only
                 && let Some(id) = super::host_strings::producerless_string_outputs(graph).next()
             {
                 return Err(RuntimeError::OrderedProviderDeclined {
@@ -418,7 +419,7 @@ impl Coverage {
                 }
             }
         }
-        if let Self::Factories { issues, .. } = self {
+        if device_only && let Self::Factories { issues, .. } = self {
             for value_id in super::host_strings::producerless_string_outputs(graph) {
                 let value = graph.value(value_id);
                 issues.push(ExecutionProviderDecline {

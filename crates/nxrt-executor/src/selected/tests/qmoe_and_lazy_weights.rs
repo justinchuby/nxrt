@@ -4002,7 +4002,7 @@ fn cuda_coverage_report_groups_all_distinct_failure_classes_deterministically() 
 
     assert_eq!(first, second);
     assert!(first.contains("13 nodes assigned to CPU"));
-    assert!(first.contains("GPU EP stock_test_ep did not claim 13 node(s)"));
+    assert!(first.contains("EP stock_test_ep did not claim 13 node(s)"));
     assert!(first.contains("the whole session uses cpu_ep"));
     assert_eq!(first.matches("ai.onnx::RepeatedMissing:").count(), 1);
     assert!(first.contains("ai.onnx::RepeatedMissing: no handler"));
@@ -4636,13 +4636,16 @@ fn configured_cpu_fallback_is_used_and_non_cpu_fallback_is_rejected() {
         graph.insert_node(Node::new(NodeId(0), "Relu", vec![Some(x)], vec![y]));
         graph
     };
-    let cuda: Arc<dyn ExecutionProvider> = Arc::new(WeightDeliveryEp::with_device(
-        false,
-        Arc::new(std::sync::Mutex::new(Vec::new())),
-        nxrt_ir::DeviceId::cuda(0),
-        Arc::new(AtomicUsize::new(0)),
-        Arc::new(AtomicUsize::new(0)),
-    ));
+    let cuda: Arc<dyn ExecutionProvider> = Arc::new(
+        WeightDeliveryEp::with_device(
+            false,
+            Arc::new(std::sync::Mutex::new(Vec::new())),
+            nxrt_ir::DeviceId::cuda(0),
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+        )
+        .with_candidate_recovery(),
+    );
     let cpu: Arc<dyn ExecutionProvider> = Arc::new(
         CpuExecutionProvider::initialized_with_resources(
             nxrt_ep_cpu::CpuMemoryResources::default()
@@ -4725,13 +4728,16 @@ fn cuda_decline_warns_and_falls_back_to_cpu_unless_strict() {
         graph
     };
     let cuda_ep = || {
-        Arc::new(WeightDeliveryEp::with_device(
-            false,
-            Arc::new(std::sync::Mutex::new(Vec::new())),
-            nxrt_ir::DeviceId::cuda(0),
-            Arc::new(AtomicUsize::new(0)),
-            Arc::new(AtomicUsize::new(0)),
-        )) as Arc<dyn ExecutionProvider>
+        Arc::new(
+            WeightDeliveryEp::with_device(
+                false,
+                Arc::new(std::sync::Mutex::new(Vec::new())),
+                nxrt_ir::DeviceId::cuda(0),
+                Arc::new(AtomicUsize::new(0)),
+                Arc::new(AtomicUsize::new(0)),
+            )
+            .with_candidate_recovery(),
+        ) as Arc<dyn ExecutionProvider>
     };
 
     let exec = crate::session_build::build_with_cuda_requirement(
@@ -4791,6 +4797,14 @@ impl StrictCudaBuildRollbackProbeEp {
 
 #[cfg(feature = "gpu-tests")]
 impl ExecutionProvider for StrictCudaBuildRollbackProbeEp {
+    fn allows_implicit_cpu_retry(&self) -> bool {
+        self.inner.allows_implicit_cpu_retry()
+    }
+
+    fn requires_candidate_kernel_probe(&self) -> bool {
+        self.inner.requires_candidate_kernel_probe()
+    }
+
     fn name(&self) -> &str {
         "strict_cuda_build_rollback_probe"
     }
@@ -5284,6 +5298,14 @@ impl BuildTransactionProbeEp {
 }
 
 impl ExecutionProvider for BuildTransactionProbeEp {
+    fn allows_implicit_cpu_retry(&self) -> bool {
+        true
+    }
+
+    fn requires_candidate_kernel_probe(&self) -> bool {
+        true
+    }
+
     fn name(&self) -> &str {
         "build_transaction_probe"
     }

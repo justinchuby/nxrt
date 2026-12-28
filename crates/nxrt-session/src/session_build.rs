@@ -290,8 +290,12 @@ pub(super) fn hetero_placement_env_enabled(default_enabled: bool) -> bool {
     }
 }
 
-fn needs_cuda_host_strings(graph: &Graph, ep: &dyn ExecutionProvider) -> bool {
-    ep.device_type() == DeviceType::Cuda
+// Automatic candidate recovery may preserve numeric work on the primary
+// while routing managed strings to the Host even without numeric splitting.
+// A Host binding (including a plugin facade) already represents strings.
+fn needs_host_string_split(graph: &Graph, ep: &dyn ExecutionProvider) -> bool {
+    !ep.device_id().is_host_accessible()
+        && ep.allows_implicit_cpu_retry()
         && (graph
             .nodes()
             .iter()
@@ -682,7 +686,7 @@ fn build_ordered_with_policy(
         Err(SessionError::HeterogeneousExecutionUnsupported { .. }) => false,
         Err(error) => return Err(error),
     };
-    if split_eligible && needs_cuda_host_strings(&graph, primary.as_ref()) {
+    if split_eligible && needs_host_string_split(&graph, primary.as_ref()) {
         return mixed::build_with_placement(
             Arc::unwrap_or_clone(graph),
             weights,
@@ -1203,28 +1207,31 @@ fn build_selected_for_session_with_failure_phase(
     environment: BuildEnvironment,
 ) -> std::result::Result<Executor, SelectedBuildFailure> {
     let options = selected_options(placement, &weights, &environment, false);
-    let probe_factories = !matches!(placement.selection, Selection::Assigned(_))
-        && ep.device_type() == DeviceType::Cuda;
-    let admission = if probe_factories {
-        RegionAdmission::ProbeFactories {
-            require_cuda: placement.require_cuda,
+    let admission = match placement.selection {
+        Selection::Assigned(_) => RegionAdmission::Direct,
+        Selection::Automatic | Selection::Ordered(_) => {
+            RegionAdmission::candidate(ep.as_ref(), placement.require_cuda)
         }
-    } else {
-        RegionAdmission::Direct
     };
-    // An ordered search already owns the source. Only an automatic
-    // candidate that can switch providers needs a private retry copy.
+    // An ordered search owns its source. An exclusive claim, even one
+    // requesting speculative factories, cannot implicitly switch to CPU.
     let retry = (matches!(placement.selection, Selection::Automatic)
-        && !placement.require_cuda
-        && probe_factories)
-        .then(|| {
-            (
-                graph.clone(),
-                weights.clone(),
-                ep.clone(),
-                environment.clone(),
-            )
-        });
+        && matches!(
+            admission,
+            RegionAdmission::ProbeFactories {
+                require_cuda: false
+            }
+        )
+        && !ep.requires_exclusive_graph_claim()
+        && (environment.fallback_ep.is_some() || ep.allows_implicit_cpu_retry()))
+    .then(|| {
+        (
+            graph.clone(),
+            weights.clone(),
+            ep.clone(),
+            environment.clone(),
+        )
+    });
     let result = Executor::build_selected_with_failure_phase(
         graph,
         weights,
@@ -1279,7 +1286,7 @@ fn build_replacement(
     .map_err(SelectedBuildFailure::Build)?;
     if let Some(report) = exec.execution_provider_fallback_report() {
         eprintln!(
-            "[nxrt-warning] {report}. Enable SessionRuntimePolicy::require_cuda to reject this fallback"
+            "[nxrt-warning] {report}. Pin the requested provider to reject whole-graph fallback"
         );
     }
     Ok(exec)
