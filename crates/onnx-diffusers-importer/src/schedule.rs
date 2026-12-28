@@ -163,13 +163,13 @@ impl Discrete {
             self.timestep_spacing
                 .as_deref()
                 .unwrap_or(if euler { "linspace" } else { "leading" });
-        let linspace = euler && spacing == "linspace";
+        let linspace = !retry && spacing == "linspace";
         let trailing = euler && spacing == "trailing";
         ensure!(
             self.prediction_type.as_deref().unwrap_or("epsilon") == "epsilon"
                 && self.timestep_type.as_deref().unwrap_or("discrete") == "discrete"
                 && (spacing == "leading" || trailing || linspace),
-            "expected leading epsilon prediction or discrete Euler"
+            "expected leading PNDM, leading or linspace DDIM, or discrete Euler with epsilon prediction"
         );
         ensure!(
             self.trained_betas.is_none()
@@ -221,7 +221,12 @@ impl Discrete {
                 .all(|&a| a > 0. && (a.sqrt().recip() as f32).is_finite()),
             "nonfinite training coefficients, check scheduler_config.json"
         );
-        Ok(if linspace {
+        Ok(if linspace && !euler {
+            Grid::DdimLinspace {
+                alpha,
+                terminal_one: self.set_alpha_to_one.unwrap_or(true),
+            }
+        } else if linspace {
             Grid::EulerLinspace { alpha }
         } else if trailing {
             Grid::EulerTrailing { alpha }
@@ -293,12 +298,17 @@ impl Schedule {
 
     fn discrete(grid: &Grid, steps: usize) -> Self {
         let (alpha, offset) = match grid {
-            Grid::EulerLinspace { alpha } | Grid::EulerTrailing { alpha } => (alpha, 0),
+            Grid::DdimLinspace { alpha, .. }
+            | Grid::EulerLinspace { alpha }
+            | Grid::EulerTrailing { alpha } => (alpha, 0),
             Grid::Euler { alpha, offset } | Grid::Epsilon { alpha, offset, .. } => (alpha, *offset),
             Grid::Flow { .. } => unreachable!(),
         };
         let stride = alpha.len() / steps;
         let time = |i: usize| match grid {
+            Grid::DdimLinspace { .. } => ((i * (alpha.len() - 1)) as f64
+                / (steps - 1).max(1) as f64)
+                .round_ties_even() as usize,
             Grid::EulerTrailing { .. } => {
                 (((i + 1) * alpha.len()) as f64 / steps as f64).round_ties_even() as usize - 1
             }
@@ -325,7 +335,7 @@ impl Schedule {
         let mut rows = Vec::with_capacity(steps);
         let mut source_noise = Vec::with_capacity(steps);
         for i in (0..steps).rev() {
-            let row = if !matches!(grid, Grid::Epsilon { .. }) {
+            let row = if !matches!(grid, Grid::Epsilon { .. } | Grid::DdimLinspace { .. }) {
                 let (t, s) = euler_point(i);
                 source_noise.push([1., s as f32]);
                 let next = if i == 0 { 0. } else { euler_point(i - 1).1 };
@@ -337,7 +347,10 @@ impl Schedule {
                     alpha[t - stride]
                 } else if matches!(
                     grid,
-                    Grid::Epsilon {
+                    Grid::DdimLinspace {
+                        terminal_one: true,
+                        ..
+                    } | Grid::Epsilon {
                         terminal_one: true,
                         ..
                     }
@@ -437,6 +450,36 @@ mod tests {
             cfg.prediction_type = Some("v_prediction".into());
             assert!(cfg.grid(4, euler, false).is_err());
         }
+    }
+
+    #[test]
+    fn ddim_linspace_uses_rounded_times_and_fixed_previous_stride() -> Result<()> {
+        // Diffusers 0.35.2 DDIMScheduler.step on the two basis vectors,
+        // using the SDXL motion adapter's linear betas.
+        let cfg: Discrete = serde_json::from_value(json!({
+            "_class_name":"DDIMScheduler","num_train_timesteps":1000,
+            "beta_start":0.00085,"beta_end":0.012,"beta_schedule":"linear",
+            "steps_offset":1,"clip_sample":false,"set_alpha_to_one":false,
+            "timestep_spacing":"linspace"
+        }))?;
+        assert!(cfg.grid(7, false, true).is_err());
+        let result = Schedule::inspect(cfg.grid(7, false, false)?, 7, None)?;
+        let expected = [
+            (999., 2.2269604, -1.2291245),
+            (832., 1.9482371, -0.9577662),
+            (666., 1.7061887, -0.73663765),
+            (500., 1.494582, -0.5686328),
+            (333., 1.3085009, -0.45503932),
+            (166., 1.1458724, -0.42488724),
+            (0., 1., 0.),
+        ];
+        assert_eq!(result.rows.len(), expected.len());
+        for (row, (t, state, estimate)) in result.rows.iter().zip(expected) {
+            assert_eq!(row[..2], [t, 1.]);
+            assert!((row[2] - state).abs() < 2e-6);
+            assert!((row[3] - estimate).abs() < 2e-6);
+        }
+        Ok(())
     }
 
     #[test]
@@ -565,6 +608,7 @@ mod request_tests {
         for (name, spacing) in [
             ("PNDMScheduler", "leading"),
             ("DDIMScheduler", "leading"),
+            ("DDIMScheduler", "linspace"),
             ("EulerDiscreteScheduler", "leading"),
             ("EulerDiscreteScheduler", "trailing"),
             ("EulerDiscreteScheduler", "linspace"),
