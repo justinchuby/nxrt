@@ -4,9 +4,14 @@ use super::super::growth::{PrefixFill, PrefixGrowth};
 use super::handoff::HandoffInput;
 use super::transfer::{ResidentTransferStep, Transfers};
 use super::{
-    PendingResidentStep, PluginDeviceAllocation, PluginDeviceTensor, ReadyResidentStep,
-    ResidentFeedbackSession, ResidentPin, ResidentState, ResidentTicket, ResidentTransferLimits,
-    Result, TensorState, VersionPin, rejected,
+    PendingResidentStep, PluginDeviceAllocation, PluginDeviceTensor, PublishedResidentStep,
+    ReadyResidentStep, ResidentCandidate, ResidentFeedbackSession, ResidentHandle, ResidentPin,
+    ResidentPublication, ResidentState, ResidentTicket, ResidentTransferLimits, Result,
+    StateDecision, TensorState, VersionPin, WriteTicket, rejected,
+};
+use crate::{
+    HostTensorAllocator,
+    state::{FeedbackSession, PublishedStep, StateHandle, StateInputs},
 };
 use std::{ops::ControlFlow, sync::Arc};
 
@@ -55,9 +60,9 @@ impl TransitionSource {
 }
 
 #[must_use = "run the first destination step or drop it to abort the transition"]
-pub struct StagedResidentTransition<'a> {
+pub struct StagedResidentTransition<'a, T = ResidentState, G = ResidentPublication> {
     target: &'a ResidentFeedbackSession,
-    ticket: ResidentTicket,
+    ticket: WriteTicket<T, G>,
     inputs: ResidentState,
 }
 
@@ -297,7 +302,7 @@ impl<'a> ResidentTransitionPrefetch<'a> {
     }
 }
 
-impl StagedResidentTransition<'_> {
+impl<T, G> StagedResidentTransition<'_, T, G> {
     /// Discover destination scratch and fence the first step. The caller
     /// must still publish the returned successor.
     pub fn warmup(
@@ -305,14 +310,15 @@ impl StagedResidentTransition<'_> {
         feeds: &[&PluginDeviceTensor],
         outputs: &mut Vec<PluginDeviceAllocation>,
         scratch_byte_limit: usize,
-    ) -> Result<ReadyResidentStep> {
-        self.target.warmup_from(
-            self.ticket,
-            Some(&self.inputs),
+    ) -> Result<ReadyResidentStep<T, G>> {
+        let done = self.target.warmup_from(
+            &self.ticket,
+            &self.inputs,
             feeds,
             outputs,
             scratch_byte_limit,
-        )
+        )?;
+        ReadyResidentStep::new(self.ticket, self.target.layout.clone(), done)
     }
 
     /// Use known destination loans. Submitted reads retain their allocations
@@ -322,8 +328,131 @@ impl StagedResidentTransition<'_> {
         feeds: &[&PluginDeviceTensor],
         outputs: &mut Vec<PluginDeviceAllocation>,
         scratch: &mut Vec<PluginDeviceAllocation>,
-    ) -> Result<PendingResidentStep> {
-        self.target
-            .enqueue_from(self.ticket, Some(&self.inputs), feeds, outputs, scratch)
+    ) -> Result<PendingResidentStep<T, G>> {
+        let dispatch =
+            self.target
+                .enqueue_from(&self.ticket, &self.inputs, feeds, outputs, scratch)?;
+        Ok(PendingResidentStep::new(
+            self.ticket,
+            self.target.layout.clone(),
+            dispatch,
+        ))
+    }
+}
+
+impl ResidentFeedbackSession {
+    /// Upload an exact Host base privately. Inspect the cost in advance
+    /// with plan_upload. Only the first committed forward moves the writer.
+    pub fn stage_from_host(
+        &self,
+        ticket: WriteTicket<TensorState>,
+        limits: ResidentTransferLimits,
+    ) -> Result<StagedResidentTransition<'_, TensorState, ()>> {
+        ticket.ensure_active()?;
+        let inputs = self
+            .plan_upload(ticket.base())?
+            .copy_checked(limits, || {
+                ticket.ensure_active()?;
+                Ok(())
+            })?
+            .state;
+        Ok(StagedResidentTransition {
+            target: self,
+            ticket,
+            inputs,
+        })
+    }
+
+    /// Use an already uploaded copy of this exact Host cut. Reject a
+    /// different runtime instead of silently funding another transfer.
+    pub fn stage_from_host_replica(
+        &self,
+        ticket: WriteTicket<TensorState>,
+        replica: &ResidentPin,
+    ) -> Result<StagedResidentTransition<'_, TensorState, ()>> {
+        ticket.ensure_active()?;
+        replica.version().check(ticket.base().version())?;
+        let inputs = self
+            .shared_replica(replica)?
+            .copy_checked(ResidentTransferLimits::default(), || {
+                ticket.ensure_active()?;
+                Ok(())
+            })?
+            .state;
+        Ok(StagedResidentTransition {
+            target: self,
+            ticket,
+            inputs,
+        })
+    }
+}
+
+impl ReadyResidentStep<TensorState, ()> {
+    /// Inspect ordinary outputs privately. Drop the step to veto the move.
+    pub fn candidate(&self) -> Result<ResidentCandidate<'_, TensorState, ()>> {
+        self.ticket.ensure_active()?;
+        self.state.layout.stream.ensure_idle()?;
+        Ok(ResidentCandidate(self))
+    }
+
+    /// Publish the first Device result and retire the Host writer together.
+    pub fn publish_to_device(self) -> Result<(ResidentHandle, PublishedResidentStep)> {
+        self.ticket.ensure_active()?;
+        self.state.layout.stream.ensure_idle()?;
+        let (head, state) = self.ticket.move_into(self.state)?;
+        Ok((
+            head,
+            PublishedResidentStep {
+                state,
+                outputs: self.outputs,
+                scratch: self.scratch,
+            },
+        ))
+    }
+
+    /// Require a recovery copy of the new epoch before releasing the Host
+    /// writer. Retrieve it from the committed pin with host_standby().
+    pub fn publish_to_device_with_checkpoint(
+        self,
+        host: &HostTensorAllocator,
+        limit: usize,
+    ) -> Result<(ResidentHandle, PublishedResidentStep)> {
+        self.ticket.ensure_active()?;
+        self.state.admit_checkpoint(limit)?;
+        let slots = self.state.readback(host).complete(&self.state, || {
+            self.ticket.ensure_active()?;
+            Ok(())
+        })?;
+        self.commit_with_backup(slots, Self::publish_to_device)
+            .map(|(moved, _)| moved)
+    }
+}
+
+impl FeedbackSession {
+    /// Execute from an exact Host copy under the original Device ticket.
+    /// The device can be inaccessible. Decide on all graph outputs in order,
+    /// as in run_with_decision. A veto leaves the Device head untouched.
+    pub fn run_from_resident<'a>(
+        &mut self,
+        ticket: ResidentTicket,
+        checkpoint: &VersionPin<TensorState>,
+        inputs: impl Into<StateInputs<'a>>,
+        decide: impl FnOnce(&[crate::Tensor]) -> Result<StateDecision>,
+    ) -> Result<Option<(StateHandle<TensorState>, PublishedStep)>> {
+        ticket.ensure_active()?;
+        checkpoint.version().check(ticket.base().version())?;
+        self.check_checkpoint(checkpoint.get())?;
+        let Some(staged) = self.decide_step(&ticket, checkpoint.get(), inputs.into(), decide)?
+        else {
+            return Ok(None);
+        };
+        let (head, state) = ticket.move_into(staged.state)?;
+        Ok(Some((
+            head,
+            PublishedStep {
+                state,
+                outputs: staged.outputs,
+            },
+        )))
     }
 }

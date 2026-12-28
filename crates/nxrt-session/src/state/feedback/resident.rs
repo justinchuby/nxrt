@@ -493,28 +493,35 @@ impl ResidentFeedbackSession {
         outputs: &mut Vec<PluginDeviceAllocation>,
         scratch_byte_limit: usize,
     ) -> Result<ReadyResidentStep> {
-        self.warmup_from(ticket, None, feeds, outputs, scratch_byte_limit)
+        let done = self.warmup_from(
+            &ticket,
+            ticket.base().get(),
+            feeds,
+            outputs,
+            scratch_byte_limit,
+        )?;
+        ReadyResidentStep::new(ticket, self.layout.clone(), done)
     }
 
-    fn warmup_from(
+    fn warmup_from<T, G>(
         &self,
-        ticket: ResidentTicket,
-        staged: Option<&ResidentState>,
+        ticket: &WriteTicket<T, G>,
+        base: &ResidentState,
         feeds: &[&PluginDeviceTensor],
         outputs: &mut Vec<PluginDeviceAllocation>,
         scratch_byte_limit: usize,
-    ) -> Result<ReadyResidentStep> {
+    ) -> Result<CompletedDeviceDispatch> {
         ticket.ensure_active()?;
         let mut bound = self.plan.prepare_budgeted_dispatch(
             &self.layout.stream,
-            &self.inputs(staged.unwrap_or_else(|| ticket.base().get()), feeds)?,
+            &self.inputs(base, feeds)?,
             outputs,
             &mut Vec::new(),
             scratch_byte_limit,
             None,
         )?;
         ticket.ensure_active()?;
-        ReadyResidentStep::new(ticket, self.layout.clone(), bound.run()?)
+        Ok(bound.run()?)
     }
 
     /// Supply only non-feedback inputs, in graph order. Supply a separate
@@ -527,31 +534,32 @@ impl ResidentFeedbackSession {
         outputs: &mut Vec<PluginDeviceAllocation>,
         scratch: &mut Vec<PluginDeviceAllocation>,
     ) -> Result<PendingResidentStep> {
-        self.enqueue_from(ticket, None, feeds, outputs, scratch)
+        let dispatch = self.enqueue_from(&ticket, ticket.base().get(), feeds, outputs, scratch)?;
+        Ok(PendingResidentStep::new(
+            ticket,
+            self.layout.clone(),
+            dispatch,
+        ))
     }
 
-    fn enqueue_from(
+    fn enqueue_from<T, G>(
         &self,
-        ticket: ResidentTicket,
-        staged: Option<&ResidentState>,
+        ticket: &WriteTicket<T, G>,
+        base: &ResidentState,
         feeds: &[&PluginDeviceTensor],
         outputs: &mut Vec<PluginDeviceAllocation>,
         scratch: &mut Vec<PluginDeviceAllocation>,
-    ) -> Result<PendingResidentStep> {
+    ) -> Result<PendingDeviceDispatch> {
         ticket.ensure_active()?;
         let mut bound = self.plan.prepare_bound_dispatch(
             &self.layout.stream,
-            &self.inputs(staged.unwrap_or_else(|| ticket.base().get()), feeds)?,
+            &self.inputs(base, feeds)?,
             outputs,
             scratch,
             None,
         )?;
         ticket.ensure_active()?;
-        let dispatch = bound.enqueue()?;
-        Ok(PendingResidentStep {
-            layout: self.layout.clone(),
-            submitted: Some((ticket, dispatch)),
-        })
+        Ok(bound.enqueue()?)
     }
 }
 
@@ -661,24 +669,31 @@ impl ResidentFeedbackCycle {
 /// Explicitly finish even after cancellation to surface provider failures.
 /// Dropping an unfinished step cancels and synchronously drains its stream.
 #[must_use = "finish the dispatch to check completion and release loans"]
-pub struct PendingResidentStep {
+pub struct PendingResidentStep<T = ResidentState, G = ResidentPublication> {
     // A transition runs on the destination, while the ticket still pins
     // the source profile until publication.
     layout: Rc<Layout>,
-    submitted: Option<(ResidentTicket, PendingDeviceDispatch)>,
+    submitted: Option<(WriteTicket<T, G>, PendingDeviceDispatch)>,
 }
 
-impl PendingResidentStep {
-    pub fn finish(mut self) -> Result<ReadyResidentStep> {
+impl<T, G> PendingResidentStep<T, G> {
+    fn new(ticket: WriteTicket<T, G>, layout: Rc<Layout>, dispatch: PendingDeviceDispatch) -> Self {
+        Self {
+            layout,
+            submitted: Some((ticket, dispatch)),
+        }
+    }
+
+    pub fn finish(mut self) -> Result<ReadyResidentStep<T, G>> {
         let (ticket, dispatch) = self.submitted.take().expect("pending dispatch");
         // Always settle Compute and Flush first, even after losing the ticket.
         ReadyResidentStep::new(ticket, self.layout.clone(), dispatch.finish_with_scratch()?)
     }
 }
 
-impl ReadyResidentStep {
+impl<T, G> ReadyResidentStep<T, G> {
     fn new(
-        ticket: ResidentTicket,
+        ticket: WriteTicket<T, G>,
         layout: Rc<Layout>,
         completed: CompletedDeviceDispatch,
     ) -> Result<Self> {
@@ -716,7 +731,7 @@ impl ReadyResidentStep {
     }
 }
 
-impl Drop for PendingResidentStep {
+impl<T, G> Drop for PendingResidentStep<T, G> {
     fn drop(&mut self) {
         if let Some((ticket, dispatch)) = self.submitted.take() {
             ticket.cancellation().cancel();
@@ -732,8 +747,8 @@ impl Drop for PendingResidentStep {
 /// A fenced, private replacement. Only publication releases output handles.
 /// Dropping this value aborts without mutating the committed state.
 #[must_use = "publish or discard the completed step"]
-pub struct ReadyResidentStep {
-    ticket: ResidentTicket,
+pub struct ReadyResidentStep<T = ResidentState, G = ResidentPublication> {
+    ticket: WriteTicket<T, G>,
     state: ResidentState,
     outputs: Vec<PluginDeviceTensor>,
     /// Exclusive scratch returned after completion.
@@ -757,9 +772,11 @@ pub struct PublishedResidentStep {
 ///     view.with_readback(0, 4, |bytes| bytes).unwrap()
 /// }
 /// ```
-pub struct ResidentCandidate<'a>(&'a ReadyResidentStep);
+pub struct ResidentCandidate<'a, T = ResidentState, G = ResidentPublication>(
+    &'a ReadyResidentStep<T, G>,
+);
 
-impl ResidentCandidate<'_> {
+impl<T, G> ResidentCandidate<'_, T, G> {
     pub fn output_count(&self) -> usize {
         self.0.outputs.len()
     }

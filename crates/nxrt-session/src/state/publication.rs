@@ -605,8 +605,8 @@ impl<T, G: PublicationGuard<T>> WriteTicket<T, G> {
 }
 
 // A differently typed head must be ready and private before retiring
-// the old one. Only storage adapters with no extra publication guard may
-// switch types. The adapter validates the conversion and all successors.
+// the old one. These unguarded adapters validate the conversion and all
+// successors. Guarded adapters must also check destination availability.
 impl<T> WriteTicket<T> {
     pub(super) fn publish_into<U>(
         self,
@@ -625,11 +625,21 @@ impl<T> WriteTicket<T> {
         point.check(self.base.version(), selected.version())?;
         self.move_into(selected.value.clone())
     }
+}
 
-    fn move_into<U>(self, value: Arc<U>) -> Result<(StateHandle<U>, VersionPin<U>), StateConflict> {
+type MovedHead<T, G> = (StateHandle<T, G>, VersionPin<T, G>);
+
+impl<T, G> WriteTicket<T, G> {
+    // Like transfer_to, only the storage adapter can prove that the
+    // destination is valid. It must check the new representation's guard
+    // before calling this method. The old device may already be lost.
+    pub(super) fn move_into<U, H>(
+        self,
+        value: impl Into<Arc<U>>,
+    ) -> Result<MovedHead<U, H>, StateConflict> {
         let committed = VersionPin {
             version: self.successor_version(),
-            value,
+            value: value.into(),
             guard: PhantomData,
         };
         let destination = StateHandle::from_pin(committed.clone());

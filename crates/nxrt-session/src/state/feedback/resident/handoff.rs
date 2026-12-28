@@ -60,7 +60,7 @@ impl ResidentState {
         Ok(payload.bytes)
     }
 
-    fn admit_checkpoint(&self, host_limit: usize) -> Result<()> {
+    pub(super) fn admit_checkpoint(&self, host_limit: usize) -> Result<()> {
         let bytes = self.checkpoint_bytes()?;
         if bytes > host_limit {
             return Err(rejected(format!(
@@ -191,7 +191,11 @@ impl FeedbackSession {
     ) -> Result<StateHandle<TensorState>> {
         let source = head.pin()?;
         checkpoint.version().check(source.version())?;
-        let host = checkpoint.get();
+        self.check_checkpoint(checkpoint.get())?;
+        Ok(head.transfer_to(&source, checkpoint.clone())?)
+    }
+
+    pub(super) fn check_checkpoint(&self, host: &TensorState) -> Result<()> {
         if !Arc::ptr_eq(&self.spec.0, &host.spec.0) {
             return Err(rejected("foreign checkpoint spec. Bind the Host session with the source TensorStateSpec and weight group".into()));
         }
@@ -213,7 +217,7 @@ impl FeedbackSession {
                 }
             }
         }
-        Ok(head.transfer_to(&source, checkpoint.clone())?)
+        Ok(())
     }
 }
 
@@ -376,10 +380,23 @@ pub struct StagedResidentCheckpoint {
 impl StagedResidentCheckpoint {
     /// Revalidate the writer and Device health at the actual commit.
     pub fn publish(self) -> Result<(PublishedResidentStep, VersionPin<TensorState>)> {
-        let mut ready = self.ready;
-        let mut backup = Arc::new(ready.state.finish_readback(self.slots));
-        ready.state.recovery = Some(Recovery::Host(backup.clone()));
-        let step = ready.publish().inspect_err(|_| {
+        let (step, backup) = self
+            .ready
+            .commit_with_backup(self.slots, ReadyResidentStep::publish)?;
+        let checkpoint = step.state.verified_replica(backup);
+        Ok((step, checkpoint))
+    }
+}
+
+impl<T, G> ReadyResidentStep<T, G> {
+    pub(super) fn commit_with_backup<R>(
+        mut self,
+        slots: Vec<PendingHostTensor>,
+        commit: impl FnOnce(Self) -> Result<R>,
+    ) -> Result<(R, Arc<TensorState>)> {
+        let mut backup = Arc::new(self.state.finish_readback(slots));
+        self.state.recovery = Some(Recovery::Host(backup.clone()));
+        let result = commit(self).inspect_err(|_| {
             // The rejected candidate has dropped its reference. Retire
             // private allocations just as dropping unfinished reads would.
             let private = Arc::get_mut(&mut backup).expect("unpublished checkpoint");
@@ -387,8 +404,7 @@ impl StagedResidentCheckpoint {
                 tensor.require_backing_release();
             }
         })?;
-        let checkpoint = step.state.verified_replica(backup);
-        Ok((step, checkpoint))
+        Ok((result, backup))
     }
 }
 
@@ -505,7 +521,7 @@ impl<'a> HandoffInput<'a> {
 #[must_use = "install the replica, keep a read pin or discard the transfer"]
 pub struct ResidentReplica<T = ResidentState, G = ResidentPublication> {
     expected: VersionPin<T, G>,
-    state: ResidentState,
+    pub(super) state: ResidentState,
 }
 
 impl ResidentFeedbackSession {
@@ -533,13 +549,7 @@ impl ResidentFeedbackSession {
     ) -> Result<ResidentHandle> {
         let source = head.pin()?;
         replica.version().check(source.version())?;
-        // Takeover authorizes this exact replica, never its standby.
-        let route = self.direct_handoff(replica)?;
-        if !route.input.shares_with(self) {
-            return Err(rejected(
-                "resident replica belongs to a different runtime. Use a plan on its runtime or take_over_host with an upload budget".into(),
-            ));
-        }
+        let route = self.shared_replica(replica)?;
         let ready = route.copy_checked(Default::default(), || {
             head.check_transfer(&source)?;
             Ok(())
@@ -605,6 +615,20 @@ impl ResidentFeedbackSession {
             Some(saved) => HandoffInput::Device(saved),
             None => HandoffInput::primary_or_host(state, self, false),
         };
+        Ok(route)
+    }
+
+    // The caller authorizes this exact replica, never its standby.
+    pub(super) fn shared_replica<'a>(
+        &'a self,
+        replica: &'a ResidentPin,
+    ) -> Result<ResidentHandoff<'a>> {
+        let route = self.direct_handoff(replica)?;
+        if !route.input.shares_with(self) {
+            return Err(rejected(
+                "resident replica belongs to a different runtime. Use a plan on its runtime or upload from Host with an explicit budget".into(),
+            ));
+        }
         Ok(route)
     }
 
@@ -740,7 +764,7 @@ impl<'a, T, G> ResidentHandoff<'a, T, G> {
         })
     }
 
-    fn copy_checked(
+    pub(super) fn copy_checked(
         self,
         limits: ResidentTransferLimits,
         check: impl Fn() -> Result<()>,
