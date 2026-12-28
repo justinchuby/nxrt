@@ -335,9 +335,16 @@ fn ordinary_and_guarded_sessions_share_packaged_projection_and_bias() -> anyhow:
     fs::copy(&original, shared.join(WEIGHTS))?;
     source.close()?;
     use onnx_model_package::{PreparedArtifact, PreparedSelection, PreparedTarget};
+    let warm = {
+        let (g, weights) = nxrt_loader::load_model_ir_with_weights(
+            shared.join("portable.onnx"),
+            &Default::default(),
+        )?;
+        nxrt_session::compute_stage_fingerprint(&g, &weights)?
+    };
     let target = PreparedTarget {
-        graph: "fixture-graph".into(),
-        weights: "fixture-projection-and-bias".into(),
+        graph: warm.graph,
+        weights: warm.weights,
         semantics: "full-attention-v1".into(),
         provider_abi: "cpu-1".into(),
         compiler_abi: "compiler-1".into(),
@@ -356,18 +363,16 @@ fn ordinary_and_guarded_sessions_share_packaged_projection_and_bias() -> anyhow:
         },
         file: "other.plan".into(),
     };
-    let variant = |file: &str, plans: Vec<PreparedArtifact>| {
-        serde_json::json!({
-            "variant_directory":"shared","executor_info":{"nxrt":{"model_file":file,"prepared_v1":plans}}
-        })
-    };
-    fs::write(
-        dir.path().join("manifest.json"),
+    let manifest = |plan: PreparedArtifact| {
+        let variant = serde_json::json!({
+            "variant_directory":"shared","executor_info":{"nxrt":{"model_file":"portable.onnx","prepared_v1":[plan]}}
+        });
         serde_json::to_vec(&serde_json::json!({
             "schema_version":"1.0","components":{"model":{"component_name":"model",
-                "variants":{"portable":variant("portable.onnx",vec![other])}}}
-        }))?,
-    )?;
+                "variants":{"portable":variant}}}
+        }))
+    };
+    fs::write(dir.path().join("manifest.json"), manifest(other)?)?;
     let package = ModelPackage::open(dir.path())?;
     let cpu = || InferenceSession::builder().device(DevicePreference::Cpu);
     let selected = package
@@ -395,6 +400,57 @@ fn ordinary_and_guarded_sessions_share_packaged_projection_and_bias() -> anyhow:
         assert_ne!(keys[0].1, keys[1].1);
         Ok(keys)
     };
+    // A receiver can rebind the model from a different root and mapped
+    // range. Keep an old profile in both packages, changing only a bias byte.
+    for changed in [false, true] {
+        use onnx_model_package::archive::PackageWriter;
+        let path = dir.path().join(format!("receiver-{changed}.nxrtpackage"));
+        let mut data = fs::read(shared.join(WEIGHTS))?;
+        if changed {
+            *data.last_mut().unwrap() ^= 1;
+        }
+        let manifest = manifest(PreparedArtifact {
+            target: target.clone(),
+            file: "warm.plan".into(),
+        })?;
+        let model = fs::read(shared.join("portable.onnx"))?;
+        let mut writer = PackageWriter::new(fs::File::create_new(&path)?)
+            .add_file("manifest.json", manifest.len() as u64, &manifest[..])?
+            .add_file("shared/portable.onnx", model.len() as u64, &model[..])?;
+        if !changed {
+            writer = writer.add_file("shared/warm.plan", 4, &b"plan"[..])?;
+        }
+        writer
+            .add_file(&format!("shared/{WEIGHTS}"), data.len() as u64, &data[..])?
+            .finish()?;
+        let (g, weights, artifacts) = nxrt_model_io::open_package_graph_with_artifacts(
+            &path,
+            None,
+            &SelectionRequest::default(),
+            &Default::default(),
+            None,
+        )?;
+        let live = nxrt_session::compute_stage_fingerprint(&g, &weights)?;
+        assert_eq!(live.graph, target.graph);
+        assert_eq!(live.weights != target.weights, changed);
+        let request = PreparedTarget {
+            graph: live.graph,
+            weights: live.weights,
+            ..target.clone()
+        };
+        let selected = artifacts.load_prepared(&request, 4, |profile, bytes| {
+            assert!(!changed);
+            profile == &target && bytes == b"plan"
+        })?;
+        assert_eq!(
+            selected,
+            if changed {
+                PreparedSelection::Incompatible
+            } else {
+                PreparedSelection::Admitted(b"plan".to_vec())
+            }
+        );
+    }
     let identity = identities(&imported, &owner)?;
     let mut mappings = nxrt_loader::WeightStore::new();
     mappings.seed_shared_external_mappings_from(&owner);

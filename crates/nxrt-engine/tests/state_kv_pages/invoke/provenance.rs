@@ -166,7 +166,7 @@ fn projected_context_reads_the_pinned_package_only_after_row_decline() -> anyhow
         state::{NativeKvInput, NativeStateGraph},
     };
     use nxrt_loader::{Model, encode_model};
-    use nxrt_session::{EmbeddedEpContext, SessionResources};
+    use nxrt_session::{EmbeddedEpContext, SessionResources, compute_stage_fingerprint};
     use onnx_model_package::{PreparedSelection, PreparedTarget, SelectionRequest};
     use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 
@@ -182,6 +182,7 @@ fn projected_context_reads_the_pinned_package_only_after_row_decline() -> anyhow
         .map_err(anyhow::Error::msg)?
         .graph;
     let expected = encode_model(&Model::new(&projection))?;
+    let producer = compute_stage_fingerprint(&projection, &nxrt_loader::WeightStore::new())?;
     // Cover both updates. Leaving one inferred Concat would split
     // the shared successor symbol across the compiled boundary.
     let pair = projection
@@ -205,8 +206,8 @@ fn projected_context_reads_the_pinned_package_only_after_row_decline() -> anyhow
     }
     let wrapper = encode_model(&Model::new(&projection))?;
     let target = PreparedTarget {
-        graph: "dynamic-projection-v1".into(),
-        weights: "none-v1".into(),
+        graph: producer.graph,
+        weights: producer.weights,
         semantics: "causal-v1".into(),
         provider_abi: "test-concat-v1".into(),
         compiler_abi: "concat-v1".into(),
@@ -230,11 +231,18 @@ fn projected_context_reads_the_pinned_package_only_after_row_decline() -> anyhow
         let seen = attempts.clone();
         let (profile, authorized, stage) = (target.clone(), wrapper.clone(), expected.clone());
         let resources = SessionResources::from(negotiation::replay_concat()?).ep_context_resolver(
-            move |graph, _| {
+            move |graph, weights| {
                 assert_eq!(encode_model(&Model::new(graph))?, stage);
+                let live = compute_stage_fingerprint(graph, weights)?;
+                let requested = PreparedTarget {
+                    graph: live.graph,
+                    weights: live.weights,
+                    ..profile.clone()
+                };
+                assert_eq!(requested, profile);
                 let attempt = seen.fetch_add(1, SeqCst);
                 let selection = artifacts.load_prepared(
-                    &profile,
+                    &requested,
                     authorized.len() as u64,
                     |actual, bytes| attempt != 0 && actual == &profile && bytes == authorized,
                 )?;

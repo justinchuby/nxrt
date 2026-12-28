@@ -204,7 +204,7 @@ fn write_source(portable: &Path, graph: &[u8]) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn local_target(cold: &Path, graph: &[u8]) -> anyhow::Result<PreparedTarget> {
+fn local_target(cold: &Path, source: &Path) -> anyhow::Result<PreparedTarget> {
     let mut files = fs::read_dir(cold)?.collect::<std::io::Result<Vec<_>>>()?;
     files.retain(|f| f.path().extension().is_some_and(|e| e == "metallib"));
     ensure!(
@@ -216,9 +216,17 @@ fn local_target(cold: &Path, graph: &[u8]) -> anyhow::Result<PreparedTarget> {
     let identify = |key| -> anyhow::Result<String> {
         Ok(digest(File::open(env::var_os(key).context(key)?)?)?)
     };
+    let (graph, weights) = nxrt_model_io::open_package_graph(
+        source,
+        None,
+        &SelectionRequest::named("portable"),
+        &Default::default(),
+        None,
+    )?;
+    let stage = nxrt_session::compute_stage_fingerprint(&graph, &weights)?;
     let target = PreparedTarget {
-        graph: digest(graph)?,
-        weights: "none".into(),
+        graph: stage.graph,
+        weights: stage.weights,
         semantics: "two-reader-fork-v1".into(),
         provider_abi: identify("NXRT_TEST_PLUGIN_PATH")?,
         compiler_abi: identify("NXRT_ML_DRIFT_BACKEND_LIBRARY")?,
@@ -340,7 +348,7 @@ fn metal_pipeline_distribution() -> anyhow::Result<()> {
     let initial = launch(&portable, &cold)?;
     let (loaded, _, misses) = initial;
     ensure!(loaded == 0 && misses > 0, "expected cold Metal compilation");
-    let target = local_target(&cold, &graph)?;
+    let target = local_target(&cold, &portable)?;
     println!(
         "Metal receiver device={} plugin={} bridge={}",
         target.device, target.provider_abi, target.compiler_abi

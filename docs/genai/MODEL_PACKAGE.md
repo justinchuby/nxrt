@@ -742,6 +742,34 @@ let (graph, weights, artifacts) = nxrt_model_io::open_package_graph_with_artifac
 )?;
 ```
 
+At warmup and on each receiver, derive the graph and weight identities
+from the same stage of preparation. The host supplies the remaining
+`PreparedTarget` fields independently from trusted policy and live resources.
+
+```rust,ignore
+let live = nxrt_session::compute_stage_fingerprint(&graph, &weights)?;
+let target = onnx_model_package::PreparedTarget {
+    graph: live.graph,
+    weights: live.weights,
+    ..host.execution_profile()?
+};
+```
+
+Compare both versioned strings. The graph identity covers the effective
+IR, including nested bodies, shape constraints and replay axes. The weight
+identity binds initializer contents to their slots in that traversal.
+A different ZIP offset or mapping address alone cannot change the result.
+A change to the IR numbering or projection can cause a conservative miss.
+Compute before introducing live provider handles. Bind external weights
+first and materialize external sparse initializers. The first lookup can
+read the full weight payload. The weight store caches verified digests.
+
+These fields establish neither trust nor device compatibility. Keep the
+semantic contract, provider, compiler, runtime, device, precision, shape,
+capacity and options in the complete target. The local EPContext disk
+cache also includes plugin file metadata and options. It uses a new v6
+key and will rebuild entries stored under earlier keys.
+
 Keep directory contents immutable while the index is live. ZIPs use the same open
 archive for the selected graph, external weights and matched member. The reader
 checks size and CRC before releasing the read lock and calling the host.
@@ -781,7 +809,6 @@ together with the bytes. A matching interface alone cannot prove equivalence.
 
 ```rust,ignore
 use onnx_model_package::PreparedSelection;
-let target = host.target_for(&graph, &weights)?;
 let selection = artifacts.load_prepared(&target, max_bytes,
     |profile, bytes| host.approves(profile, bytes))?;
 let builder = InferenceSession::builder()
@@ -811,7 +838,12 @@ original loading call.
 
 ```rust,ignore
 let resources = SessionResources::from(providers).ep_context_resolver(move |stage, weights| {
-    let target = host.target_for(stage, weights)?;
+    let live = nxrt_session::compute_stage_fingerprint(stage, weights)?;
+    let target = onnx_model_package::PreparedTarget {
+        graph: live.graph,
+        weights: live.weights,
+        ..host.execution_profile()?
+    };
     let selected = artifacts.load_prepared(&target, max_bytes,
         |profile, bytes| host.approves(profile, bytes))?;
     Ok(match selected {
