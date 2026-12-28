@@ -1,7 +1,10 @@
 use super::*;
 mod host;
 mod transition;
-use nxrt_ep_api::Result as EpResult;
+use nxrt_ep_api::{
+    Result as EpResult,
+    state_region::{CompletedFeedback, FeedbackOutputs},
+};
 use nxrt_ep_cpu::CpuExecutionProvider;
 use nxrt_ir::{
     DataType::Float32,
@@ -113,6 +116,7 @@ struct Driver {
     next_result: Option<Box<dyn FeedbackSnapshot>>,
     on_seed: Option<Box<dyn FnOnce() -> EpResult<()>>>,
     reports: std::vec::IntoIter<FeedbackAvailability>,
+    on_link: Option<Box<dyn FnOnce() -> EpResult<()>>>,
 }
 impl Driver {
     fn new(storage: FeedbackStorage, on_seed: Option<Box<dyn FnOnce() -> EpResult<()>>>) -> Self {
@@ -121,6 +125,7 @@ impl Driver {
             next_result: None,
             on_seed,
             reports: Default::default(),
+            on_link: None,
         }
     }
 
@@ -150,6 +155,18 @@ impl FeedbackSnapshot for Snapshot {
             nxrt_ep_api::tensor::host::write_dense_bytes(tensor, bytes)?;
         }
         Ok(())
+    }
+}
+struct TestOutputs(Option<Snapshot>);
+impl FeedbackOutputs for TestOutputs {
+    fn read(self: Box<Self>, outputs: &mut [TensorMut]) -> EpResult<()> {
+        match self.0 {
+            Some(snapshot) => snapshot.read(outputs),
+            None => {
+                assert!(outputs.is_empty());
+                Ok(())
+            }
+        }
     }
 }
 impl FixedBundleKernel for Driver {
@@ -197,14 +214,22 @@ impl FixedBundleKernel for Driver {
     fn submit_resident(
         &mut self,
         base: &dyn FeedbackSnapshot,
-        outputs: &dyn std::any::Any,
+        outputs: &dyn FeedbackOutputs,
         indices: &[usize],
     ) -> EpResult<Option<Box<dyn FeedbackSubmission>>> {
-        let source = outputs.downcast_ref::<Snapshot>().unwrap();
+        let source = (outputs as &dyn std::any::Any)
+            .downcast_ref::<TestOutputs>()
+            .unwrap()
+            .0
+            .as_ref()
+            .unwrap();
         let state = (base as &dyn std::any::Any)
             .downcast_ref::<Snapshot>()
             .unwrap();
         assert!(Arc::ptr_eq(&source.0, &state.0));
+        if let Some(hook) = self.on_link.take() {
+            hook()?;
+        }
         if indices != [1, 0] {
             return Ok(None);
         }
@@ -270,9 +295,12 @@ fn movable_drain_reports_late_failure_and_local_decline_preserves_finish() -> Re
                 None => Err(self),
             }
         }
-        fn finish(self: Box<Self>, _: &mut [TensorMut]) -> EpResult<Box<dyn FeedbackSnapshot>> {
+        fn complete(self: Box<Self>) -> EpResult<CompletedFeedback> {
             assert!(self.1.is_none());
-            Ok(Box::new(Snapshot(Arc::from([self.0.to_vec()]))))
+            Ok(CompletedFeedback {
+                state: Box::new(Snapshot(Arc::from([self.0.to_vec()]))),
+                outputs: Box::new(TestOutputs(None)),
+            })
         }
     }
     let plan = select(&[Offer::Bind(STORAGE)])?.program.unwrap();

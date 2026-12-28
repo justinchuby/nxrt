@@ -1,8 +1,8 @@
 //! Adapt private IOSurface leases to the optional in-process EP profile.
 use super::*;
 use nxrt_ep_api::state_region::{
-    FeedbackDrain, FeedbackSnapshot, FeedbackSubmission, FixedBundleCompiler, FixedBundleFactory,
-    FixedBundleKernel, ResidentFeedback, StateSupport,
+    CompletedFeedback, FeedbackDrain, FeedbackOutputs, FeedbackSnapshot, FeedbackSubmission,
+    FixedBundleCompiler, FixedBundleFactory, FixedBundleKernel, StateSupport,
 };
 use nxrt_ir::state::FixedBundleFeedback;
 use std::{any::Any, time::Duration};
@@ -135,6 +135,13 @@ struct LaneOutputs {
     dtype: DataType,
 }
 
+impl FeedbackOutputs for LaneOutputs {
+    fn read(self: Box<Self>, outputs: &mut [TensorMut]) -> Result<()> {
+        self.lane.validate(outputs, self.dtype)?;
+        self.lane.read(outputs)
+    }
+}
+
 impl Layout {
     fn accepts_bank(
         &self,
@@ -207,14 +214,17 @@ impl FixedBundleKernel for AneFeedback {
     fn submit_resident(
         &mut self,
         base: &dyn FeedbackSnapshot,
-        outputs: &dyn Any,
+        outputs: &dyn FeedbackOutputs,
         indices: &[usize],
     ) -> Result<Option<Box<dyn FeedbackSubmission>>> {
-        let Some(source) = outputs.downcast_ref::<LaneOutputs>() else {
+        let Some(source) = (outputs as &dyn Any).downcast_ref::<LaneOutputs>() else {
             return Ok(None);
         };
         let lane = &source.lane;
-        if indices.len() != self.prepared.input_count
+        // Borrowing the only lane of this instance would leave no
+        // destination for the consumer. Host delivery releases it first.
+        if (self.lanes.len() == 1 && Arc::ptr_eq(lane, &self.lanes[0]))
+            || indices.len() != self.prepared.input_count
             || indices.iter().any(|&i| i >= lane.outputs.len())
             || !compatible(
                 lane.grant.as_ref(),
@@ -265,13 +275,13 @@ impl FeedbackSubmission for PendingAneFeedback {
     fn finish(self: Box<Self>, outputs: &mut [TensorMut]) -> Result<Box<dyn FeedbackSnapshot>> {
         Ok(Box::new((*self).finish(outputs)?))
     }
-    fn finish_resident(self: Box<Self>) -> Result<Option<ResidentFeedback>> {
+    fn complete(self: Box<Self>) -> Result<CompletedFeedback> {
         let (state, lane) = self.into_resident()?;
         let dtype = state.layout.dtype;
-        Ok(Some(ResidentFeedback {
+        Ok(CompletedFeedback {
             state: Box::new(state),
             outputs: Box::new(LaneOutputs { lane, dtype }),
-        }))
+        })
     }
     fn try_into_drain(
         self: Box<Self>,

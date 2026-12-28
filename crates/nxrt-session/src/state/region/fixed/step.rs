@@ -280,14 +280,7 @@ impl<'a, Source> FixedBundleStep<'a, Source> {
         self.prepare(host, limits, None)?.submit(inputs, outputs)
     }
 
-    fn prepare(
-        self,
-        host: &HostTensorAllocator,
-        limits: ResidentTransferLimits,
-        reuse: Option<&mut FixedHostReadback>,
-    ) -> Result<PreparedDispatch<'a, Source>> {
-        self.ticket.ensure_active()?;
-        self.transfer().admit(limits)?;
+    fn check_capacity(&mut self) -> Result<()> {
         // A known shortage should not trigger an expensive readback.
         // Actual acquisition at seed and dispatch remains authoritative.
         let required = if matches!(self.input, Input::Shared(_)) {
@@ -303,6 +296,18 @@ impl<'a, Source> FixedBundleStep<'a, Source> {
                 self.target.provider()
             )));
         }
+        Ok(())
+    }
+
+    fn prepare(
+        mut self,
+        host: &HostTensorAllocator,
+        limits: ResidentTransferLimits,
+        reuse: Option<&mut FixedHostReadback>,
+    ) -> Result<PreparedDispatch<'a, Source>> {
+        self.ticket.ensure_active()?;
+        self.transfer().admit(limits)?;
+        self.check_capacity()?;
         self.ticket.ensure_active()?;
         let base = match self.input {
             Input::Shared(bank) => bank,
@@ -392,13 +397,36 @@ impl<Source, Destination> PendingFixedBundleStep<Source, Destination> {
 impl<Source> PendingFixedBundleStep<Source> {
     /// Wait for this forward and submit the next under the original ticket.
     /// Require direct sharing for the complete state and all ordinary inputs.
-    /// On decline the attempt aborts. Choose submit_for_link up front for
-    /// Host staging or extra feeds. No automatic retry or publication.
+    /// On decline the attempt aborts. Use [Self::then_with_fallback] to
+    /// allow bounded staging of this same result.
     pub fn then_resident(
         self,
         target: &mut FixedBundleProgram,
         links: &[TensorLink<'_>],
     ) -> Result<Self> {
+        self.link(target, links, None).map(|(pending, _)| pending)
+    }
+
+    /// Prefer direct binding. Only on a capability decline, permit a Host
+    /// bridge for the ordinary outputs and, if necessary, the state.
+    /// Report the chosen edge's logical payloads including all readbacks.
+    /// The limits cover this edge only. Never retry a failed forward.
+    pub fn then_with_fallback(
+        self,
+        target: &mut FixedBundleProgram,
+        links: &[TensorLink<'_>],
+        host: &HostTensorAllocator,
+        limits: ResidentTransferLimits,
+    ) -> Result<(Self, ResidentTransitionCost)> {
+        self.link(target, links, Some((host, limits)))
+    }
+
+    fn link(
+        self,
+        target: &mut FixedBundleProgram,
+        links: &[TensorLink<'_>],
+        fallback: Option<(&HostTensorAllocator, ResidentTransferLimits)>,
+    ) -> Result<(Self, ResidentTransitionCost)> {
         if let Err(conflict) = self.ticket.ensure_active() {
             self.discard()?;
             return Err(conflict.into());
@@ -414,39 +442,75 @@ impl<Source> PendingFixedBundleStep<Source> {
             origin: source,
             pending,
         } = self.pending;
-        let unsupported = |reason: &str| {
-            rejected(format!(
-                "resident link from {} to {} declined: {reason}. Retry from the committed version with submit_for_link",
-                source.provider, target.origin.provider
-            ))
-        };
         let result = pending
-            .finish_resident()
-            .map_err(|e| source.error("finish resident", e))?
-            .ok_or_else(|| unsupported("producer cannot export resident outputs"))?;
-        self.ticket.ensure_active()?;
+            .complete()
+            .map_err(|e| source.error("complete", e))?;
         let candidate = source.version(result.state);
-        let base = if target.owns(&candidate) {
-            candidate
+        let mut step = target.plan_device(self.ticket, Backing::Private(candidate), 0)?;
+        step.ticket.ensure_active()?;
+        let input_bytes = step.target.origin.inputs.layout("input")?.bytes;
+        let mut cost = ResidentTransitionCost::device(
+            matches!(step.input, Input::Shared(_)),
+            step.target.storage.state_bytes,
+        );
+        let reason = if let Input::Shared(base) = &step.input {
+            // Check arithmetic before accepting work. Repeated links count
+            // each logical consumer input even if they alias one output.
+            let mut direct = cost;
+            direct.include(ResidentTransitionCost::device(true, input_bytes))?;
+            if let Some(pending) = step
+                .target
+                .kernel
+                .submit_resident(&*base.get().value, &*result.outputs, &indices)
+                .map_err(|e| step.target.origin.error("submit resident", e))?
+            {
+                return Ok((
+                    Self {
+                        ticket: step.ticket,
+                        pending: PendingFixedBundle {
+                            origin: step.target.origin.clone(),
+                            pending,
+                        },
+                        destination: (),
+                    },
+                    direct,
+                ));
+            }
+            "consumer cannot bind these ordinary outputs directly"
         } else {
-            target
-                .import_bank(&candidate)?
-                .ok_or_else(|| unsupported("incompatible state bank"))?
+            "incompatible state bank"
         };
-        self.ticket.ensure_active()?;
-        let pending = target
-            .kernel
-            .submit_resident(&*base.value, &*result.outputs, &indices)
-            .map_err(|e| target.origin.error("submit resident", e))?
-            .ok_or_else(|| unsupported("consumer cannot bind these ordinary outputs directly"))?;
-        Ok(Self {
-            ticket: self.ticket,
-            pending: PendingFixedBundle {
-                origin: target.origin.clone(),
-                pending,
-            },
-            destination: (),
-        })
+        let Some((host, limits)) = fallback else {
+            return Err(rejected(format!(
+                "resident link from {} to {} declined: {reason}. Retry with then_with_fallback or submit_for_link",
+                source.provider, step.target.origin.provider
+            )));
+        };
+        step.ticket.ensure_active()?;
+        let layout = source.outputs.layout("output")?;
+        cost.include(ResidentTransitionCost {
+            readback_bytes: layout.bytes,
+            upload_bytes: input_bytes,
+            ..Default::default()
+        })?;
+        // Ordinary outputs stay live throughout any state bridge. Unlike
+        // sequential slot transfers, the two readbacks coexist at peak.
+        cost.peak_staging_bytes = cost.readback_bytes;
+        limits.check("fixed link", cost.peak_staging_bytes, cost.upload_bytes)?;
+        // A local readback can itself release the only lane. For a
+        // separate instance, check known shortages before copying. In
+        // either case prepare checks again after releasing the lease.
+        if !Arc::ptr_eq(&source, &step.target.origin) {
+            step.check_capacity()?;
+        }
+        let mut staged = FixedOutputReadback::reserve(layout, host)?;
+        step.ticket.ensure_active()?;
+        result
+            .outputs
+            .read(&mut staged.views()?)
+            .map_err(|e| source.error("read linked outputs", e))?;
+        let pending = step.submit(host, limits, &staged.feeds(&indices)?)?;
+        Ok((pending, cost))
     }
 
     /// Finish into private outputs. Skip output delivery if cancellation

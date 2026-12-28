@@ -814,6 +814,88 @@ fn resident_links_validate_names_authority_and_retire_declines() -> Result<()> {
 }
 
 #[test]
+fn bounded_link_stages_only_on_decline_and_keeps_the_original_ticket() -> Result<()> {
+    let owner = BundleOwner::new();
+    let (_, mut first) = linked_pair(&owner)?;
+    let (_, mut last) = linked_pair(&owner)?;
+    let head = StateHandle::new(first.seed(&[view(&[7; 4]), view(&[2; 4])])?);
+    let old = head.pin()?;
+    let host = HostTensorAllocator::standalone();
+    let links = [
+        TensorLink {
+            output: "left",
+            input: "frame",
+        },
+        TensorLink {
+            output: "right",
+            input: "bias",
+        },
+    ];
+    let mut start = || -> Result<_> {
+        let ticket = head.reserve(old.version())?;
+        let cancel = ticket.cancellation();
+        let receipt = ticket.receipt();
+        let pending = first.plan_step(ticket)?.submit(
+            &host,
+            Default::default(),
+            &[view(&[0; 4]), view(&[1; 4])],
+        )?;
+        Ok((pending, cancel, receipt))
+    };
+    let limits = ResidentTransferLimits {
+        host_staging: 32,
+        device_inputs: 32,
+    };
+    for fault in [true, false] {
+        let (pending, cancel, receipt) = start()?;
+        let mut driver = Driver::new(last.storage(), None);
+        driver.on_link = Some(Box::new(move || {
+            if fault {
+                return Err(EpError::KernelFailed("consumer submission fault".into()));
+            }
+            cancel.cancel();
+            Ok(())
+        }));
+        last.kernel = Box::new(driver);
+        let err = pending
+            .then_with_fallback(&mut last, &links, &host, limits)
+            .err()
+            .unwrap();
+        if fault {
+            assert!(
+                err.to_string().contains("consumer submission fault"),
+                "{err}"
+            );
+        } else {
+            assert!(matches!(
+                err,
+                SessionError::StateConflict(StateConflict::Cancelled)
+            ));
+        }
+        assert_eq!(receipt.outcome(), Some(&WriteOutcome::Aborted));
+        assert!(std::ptr::eq(head.pin()?.get(), old.get()));
+    }
+    let (pending, _, receipt) = start()?;
+    drop(first);
+    let (next, cost) = pending.then_with_fallback(&mut last, &links, &host, limits)?;
+    assert_eq!(
+        (
+            cost.shared_bytes,
+            cost.readback_bytes,
+            cost.upload_bytes,
+            cost.peak_staging_bytes
+        ),
+        (32, 32, 32, 32)
+    );
+    let mut values = [[0; 4]; 2];
+    let ready = next.finish(&mut values.each_mut().map(output))?;
+    assert!(receipt.outcome().is_none());
+    assert_eq!(ready.publish()?.version().epoch(), 1);
+    assert_eq!(values, [[7; 4], [2; 4]]);
+    Ok(())
+}
+
+#[test]
 fn linked_fixed_steps_share_state_and_reject_cancelled_results() -> Result<()> {
     let owner = BundleOwner::new();
     let (_, mut first) = linked_pair(&owner)?;
@@ -945,6 +1027,46 @@ fn linked_fixed_bridge_budgets_state_and_ordinary_tensors_together() -> Result<(
             input: "bias",
         },
     ];
+    // The direct binder declines a permuted state. The frame and the
+    // checkpoint coexist. Reject either short budget before reading back.
+    for (host_staging, device_inputs) in [(63, 64), (64, 63), (64, 64)] {
+        let attempt = first
+            .plan_step(head.reserve(old.version())?)?
+            .submit(&host, Default::default(), &[])?
+            .then_with_fallback(
+                &mut last,
+                &links,
+                &host,
+                ResidentTransferLimits {
+                    host_staging,
+                    device_inputs,
+                },
+            );
+        if host_staging == 64 && device_inputs == 64 {
+            let (pending, cost) = attempt?;
+            assert_eq!(
+                (
+                    cost.shared_bytes,
+                    cost.readback_bytes,
+                    cost.upload_bytes,
+                    cost.peak_staging_bytes
+                ),
+                (0, 64, 64, 64)
+            );
+            let mut values = [[0; 4]; 2];
+            drop(pending.finish(&mut values.each_mut().map(output))?);
+            assert_eq!(values, [[7; 4], [2; 4]]);
+        } else {
+            let err = attempt.err().unwrap();
+            assert!(
+                err.to_string()
+                    .contains("64 Host staging bytes and 64 new Device input bytes"),
+                "{err}"
+            );
+        }
+        assert!(std::ptr::eq(head.pin()?.get(), old.get()));
+    }
+
     // A private standby also covers the changed slot order. It removes
     // the input readback but still charges both uploads and the new outputs.
     let saved = first
