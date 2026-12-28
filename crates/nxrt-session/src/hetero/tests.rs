@@ -8152,14 +8152,19 @@ fn automatic_memory_cpu_compiles_complete_roots_without_changing_defaults() {
             .execution_provider(cpu.clone())
             .build()
             .unwrap();
-        let direct_with_fallback = crate::InferenceSession::from_graph_with_provider(
-            graph.clone(),
-            weights.clone(),
-            Path::new("."),
-            cpu.clone(),
-            Some(cpu.clone()),
-        )
-        .unwrap();
+        let with_fallback = |fallback| {
+            crate::InferenceSession::from_graph_with_provider(
+                graph.clone(),
+                weights.clone(),
+                Path::new("."),
+                cpu.clone(),
+                Some(fallback),
+            )
+            .unwrap()
+        };
+        let same_fallback = with_fallback(cpu.clone());
+        let separate_fallback = with_fallback(crate::session_build::auto_detect_cpu_ep().unwrap());
+        assert!(Arc::ptr_eq(same_fallback.exec.allocation_provider(), &cpu));
         let uninitialized = Arc::new(CpuExecutionProvider::new().unwrap());
         let uninitialized_direct = crate::InferenceSession::from_graph_with_provider(
             graph.clone(),
@@ -8183,14 +8188,11 @@ fn automatic_memory_cpu_compiles_complete_roots_without_changing_defaults() {
                 cpu_builder().model_bytes(bytes.clone()).build().unwrap(),
                 true,
             ),
-            (
-                cpu_builder().model_bytes(bytes.clone()).build().unwrap(),
-                true,
-            ),
             (bound, true),
             (configured, true),
             (configured_from_bytes, true),
-            (direct_with_fallback, false),
+            (same_fallback, true),
+            (separate_fallback, false),
             (uninitialized_direct, false),
             (
                 cpu_builder()
