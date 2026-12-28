@@ -188,7 +188,7 @@ pub fn import_token_pipeline(
     admission: Arc<dyn ExternalMappingAdmission>,
     o: TokenPipelineOptions,
 ) -> Result<ModelArtifact<WeightStore>> {
-    assemble(root, admission, o, false)
+    assemble(root, admission, o, false, None)
 }
 
 /// Bind the packaged tokenizers to the workflow for direct text requests.
@@ -198,7 +198,20 @@ pub fn import_diffusers(
     admission: Arc<dyn ExternalMappingAdmission>,
     options: TokenPipelineOptions,
 ) -> Result<ModelArtifact<WeightStore>> {
-    assemble(root, admission, options, true)
+    assemble(root, admission, options, true, None)
+}
+
+/// Assemble one clip from a Stable Diffusion base directory and a complete
+/// UNetMotionModel checkpoint. The batch axis is the ordered frame axis.
+/// The base UNet weights are not required. Both noise and RGB use TCHW.
+pub fn import_animatediff(
+    root: &Path,
+    motion: &Path,
+    compute: VideoCompute,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: TokenPipelineOptions,
+) -> Result<ModelArtifact<WeightStore>> {
+    assemble(root, admission, options, true, Some((motion, compute)))
 }
 
 fn assemble(
@@ -206,8 +219,17 @@ fn assemble(
     admission: Arc<dyn ExternalMappingAdmission>,
     o: TokenPipelineOptions,
     with_assets: bool,
+    motion: Option<(&Path, VideoCompute)>,
 ) -> Result<ModelArtifact<WeightStore>> {
     let i = inspect_diffusers(root, o.config_limits)?;
+    if motion.is_some() {
+        ensure!(
+            i.pipeline == Pipeline::StableDiffusionPipeline
+                && matches!(o.noise, NoiseInput::Supplied | NoiseInput::Philox)
+                && (2..=4096).contains(&o.batch),
+            "AnimateDiff requires a Stable Diffusion base and supplied or Philox noise for 2 to 4096 frames"
+        );
+    }
     let flow = i.pipeline == Pipeline::FluxPipeline;
     ensure!(
         flow == o.t5_tokens.is_some(),
@@ -318,7 +340,19 @@ fn assemble(
     };
 
     let prep = Stage::policy("prepare", shape.prepare(limits, guided, f)?);
-    let denoiser = if let Some(grid) = geometry {
+    let denoiser = if let Some((dir, compute)) = motion {
+        let video = VideoUnet {
+            compute,
+            batch: if guided { 2 } else { 1 },
+            frames: b,
+            height: h,
+            width: w,
+            tokens: i.components[&Role::TextEncoder]
+                .dimension("max_position_embeddings")?
+                .try_into()?,
+        };
+        Stage::learned("unet", video.motion_frames(dir, &o, admission.clone(), &i)?)?
+    } else if let Some(grid) = geometry {
         Stage::learned(
             "transformer",
             i.import_flow_transformer(grid, None, o.weight_limits, limits, admission.clone())?,
@@ -406,10 +440,11 @@ fn assemble(
             "image",
             rgb_output(
                 contract("float32", &image)?,
-                matches!(
-                    o.noise,
-                    NoiseInput::FrameWalk | NoiseInput::AnchoredFrameWalk
-                ),
+                motion.is_some()
+                    || matches!(
+                        o.noise,
+                        NoiseInput::FrameWalk | NoiseInput::AnchoredFrameWalk
+                    ),
             ),
         );
     body.push(prediction);

@@ -392,7 +392,14 @@ fn package_with_trace(
             "transformer",
             "transformer/diffusion_pytorch_model.safetensors",
         ),
-        ("unet", "unet/diffusion_pytorch_model.safetensors"),
+        (
+            "unet",
+            if path.join("motion").is_dir() {
+                "motion/diffusion_pytorch_model.safetensors"
+            } else {
+                "unet/diffusion_pytorch_model.safetensors"
+            },
+        ),
         ("vae", "vae/diffusion_pytorch_model.safetensors"),
         ("checker", "safety_checker/model.safetensors"),
         ("clip2", "text_encoder_2/model.safetensors"),
@@ -673,11 +680,7 @@ fn seeded_noise_is_request_local_and_replays_after_bad_input() -> Result<()> {
     })
 }
 
-#[test]
-fn packaged_text_assets_prepare_independent_clip_rows() -> Result<()> {
-    use nxrt_model_io::Tokenizer;
-    let root = snapshot(true);
-    let path = root.path();
+fn write_clip_tokenizers(path: &Path) -> Result<()> {
     for (dir, pad) in [("tokenizer", "<|endoftext|>"), ("tokenizer_2", "!")] {
         write(
             path,
@@ -697,6 +700,15 @@ fn packaged_text_assets_prepare_independent_clip_rows() -> Result<()> {
             "#version: 0.2\na b</w>\n",
         )?;
     }
+    Ok(())
+}
+
+#[test]
+fn packaged_text_assets_prepare_independent_clip_rows() -> Result<()> {
+    use nxrt_model_io::Tokenizer;
+    let root = snapshot(true);
+    let path = root.path();
+    write_clip_tokenizers(path)?;
     let options = || TokenPipelineOptions {
         noise: NoiseInput::Supplied,
         t5_tokens: None,

@@ -272,6 +272,16 @@ weights. Time features and temporal mixing coefficients are evaluated
 in FP32 before casting to the activation type. Lower precision can change
 the prediction and the sampled trajectory.
 
+Use `import_animatediff(base, motion, compute, admission, options)` to build
+a text-to-video workflow. The Stable Diffusion base directory provides
+the tokenizer, CLIP, scheduler, VAE, optional checker and original UNet
+configuration. Only the combined motion directory supplies UNet weights.
+Set `options.batch` to the frame count (2 through the smaller of 4096 and
+the checkpoint capacity). Use supplied TCHW noise or a Philox stream.
+Pass raw prompt text or explicit token rows in the same order as SD.
+The output key `image` carries a video of shape [frames,3,height,width]
+in [0,1]. Choose the playback rate and container in the application.
+
 Use `VideoUnet { batch, frames, height, width, tokens, compute }.import_motion(...)`
 on a combined `UNetMotionModel` component directory. Call `into_transformer()`
 to package the prediction as a standalone workflow. Supply FP32 `sample`
