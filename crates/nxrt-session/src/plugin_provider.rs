@@ -153,18 +153,57 @@ pub struct StrictDeviceRegionOffer<'a> {
 /// source graph, provider registration and initializer store.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct StrictDeviceAdmission {
-    whole_source: bool,
-    claim: SourceRegionClaim,
-    runtime_inputs: Vec<ValueId>,
+    pub(super) ports: DeviceRegionPorts,
     stream_aware: bool,
     verification: Vec<(NodeId, Option<std::num::NonZeroU8>)>,
     model_path: Option<Arc<Path>>,
     geometry: PluginDeviceGeometry,
 }
 
+/// Compile owns immutable initializers. Placement sees them in the source
+/// claim, while execution binds only the confirmed invocation ports.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct DeviceRegionPorts {
+    whole_source: bool,
+    pub(super) claim: Arc<SourceRegionClaim>,
+    pub(super) runtime_inputs: Arc<[ValueId]>,
+}
+
+impl DeviceRegionPorts {
+    fn whole(view: &nxrt_ir::GraphView<'_>, mut claim: SourceRegionClaim) -> Self {
+        let runtime_inputs = Arc::from(claim.input_values.as_slice());
+        // The strict ABI has already checked complete membership and ordered
+        // the invocation. Recover only referenced weights in first-use order.
+        if !view.graph().initializers().is_empty() || !view.graph().sparse_initializers().is_empty()
+        {
+            let mut seen = HashSet::new();
+            for node in view.nodes() {
+                for input in view.node_dependencies(node) {
+                    if view.is_initializer(input) && seen.insert(input) {
+                        claim.input_values.push(view.value_id(input));
+                    }
+                }
+            }
+        }
+        Self {
+            whole_source: true,
+            claim: Arc::new(claim),
+            runtime_inputs,
+        }
+    }
+
+    fn cut(claim: SourceRegionClaim, invocation: SubgraphClaim) -> Self {
+        Self {
+            whole_source: false,
+            claim: Arc::new(claim),
+            runtime_inputs: invocation.input_values.into(),
+        }
+    }
+}
+
 pub(crate) enum DeviceOffers<'a> {
     Whole {
-        claim: SourceRegionClaim,
+        ports: DeviceRegionPorts,
         kernel: PluginCompiledKernel,
         context: Option<Box<PendingDeviceContext>>,
     },
@@ -329,6 +368,38 @@ pub(crate) fn propose_remaining_device_regions(
         .collect())
 }
 
+/// One discovery scope binds every confirmed region to the same source,
+/// resolver and registration, regardless of how the cuts were proposed.
+struct DeviceOfferSource<'a> {
+    provider: &'a PluginExecutionProvider,
+    graph: &'a Graph,
+    initializers: &'a dyn InitializerResolver,
+    model_path: Option<Arc<Path>>,
+    geometry: PluginDeviceGeometry,
+}
+
+impl<'a> DeviceOfferSource<'a> {
+    fn offer(
+        &self,
+        region: &Graph,
+        ports: DeviceRegionPorts,
+        stream_aware: bool,
+    ) -> StrictDeviceRegionOffer<'a> {
+        StrictDeviceRegionOffer {
+            provider: self.provider,
+            source: self.graph,
+            initializers: self.initializers,
+            admission: Arc::new(StrictDeviceAdmission {
+                ports,
+                stream_aware,
+                verification: changed_plugin_verification(self.graph, region),
+                model_path: self.model_path.clone(),
+                geometry: self.geometry,
+            }),
+        }
+    }
+}
+
 impl<'a> StrictDeviceRegionOffer<'a> {
     /// Rebind an admission after the selected plan has checked the original
     /// source graph, provider, ordered claim and initializer-store identity.
@@ -351,12 +422,12 @@ impl<'a> StrictDeviceRegionOffer<'a> {
     }
 
     pub fn claim(&self) -> &SourceRegionClaim {
-        &self.admission.claim
+        &self.admission.ports.claim
     }
 
     /// Ordered invocation inputs, without the provider-owned initializers.
     pub fn runtime_inputs(&self) -> &[ValueId] {
-        &self.admission.runtime_inputs
+        &self.admission.ports.runtime_inputs
     }
 
     pub(crate) fn batch_stream_support(offers: &[Self]) -> nxrt_ep_api::Result<bool> {
@@ -379,7 +450,7 @@ impl<'a> StrictDeviceRegionOffer<'a> {
     }
 
     fn materialize(&self) -> nxrt_ep_api::Result<Cow<'_, Graph>> {
-        let mut region = if self.admission.whole_source {
+        let mut region = if self.admission.ports.whole_source {
             Cow::Borrowed(self.source)
         } else {
             Cow::Owned(isolate_strict_device_region(self.source, self.claim())?)
@@ -1105,21 +1176,12 @@ impl PluginExecutionProvider {
             .get_or_init(|| self.identity.function_matcher());
         let projection = verified_plugin_projection(Cow::Borrowed(graph), matcher.as_ref());
         let domain = self.cpu.resource_domain();
-        let offer = |region: &Graph, claim, runtime_inputs, whole_source, stream_aware| {
-            StrictDeviceRegionOffer {
-                provider: self,
-                source: graph,
-                initializers,
-                admission: Arc::new(StrictDeviceAdmission {
-                    whole_source,
-                    claim,
-                    runtime_inputs,
-                    stream_aware,
-                    verification: changed_plugin_verification(graph, region),
-                    model_path: model_path.clone(),
-                    geometry,
-                }),
-            }
+        let source = DeviceOfferSource {
+            provider: self,
+            graph,
+            initializers,
+            model_path: model_path.clone(),
+            geometry,
         };
 
         // Whole compilation checks geometry and GetCapability before Compile.
@@ -1159,19 +1221,8 @@ impl PluginExecutionProvider {
                     })),
                     _ => None,
                 };
-                // The strict compiler has canonicalized the runtime ports.
-                // Only the source plan also needs Compile-owned weights.
-                let members: Vec<_> = view.nodes().collect();
-                let source = SourceRegionClaim::from_membership(&view, &members, |_| true);
-                let mut claim = SourceRegionClaim::from(claim.clone());
-                claim.input_values.extend(
-                    source
-                        .input_values
-                        .into_iter()
-                        .filter(|&id| graph.is_initializer(id)),
-                );
                 return Ok(DeviceOffers::Whole {
-                    claim,
+                    ports: DeviceRegionPorts::whole(&view, claim.clone().into()),
                     kernel,
                     context,
                 });
@@ -1256,11 +1307,9 @@ impl PluginExecutionProvider {
                     stream_aware,
                 } => {
                     claim.lowered_work = lowered_work;
-                    Ok(Some(offer(
+                    Ok(Some(source.offer(
                         &region,
-                        claim,
-                        accepted.input_values,
-                        false,
+                        DeviceRegionPorts::cut(claim, accepted),
                         stream_aware,
                     )))
                 }
@@ -1431,21 +1480,12 @@ impl PluginExecutionProvider {
                 self.name(),
             ))
         };
-        let offer = |region: &Graph, claim, runtime_inputs, whole_source, stream_aware| {
-            StrictDeviceRegionOffer {
-                provider: self,
-                source: graph,
-                initializers,
-                admission: Arc::new(StrictDeviceAdmission {
-                    whole_source,
-                    claim,
-                    runtime_inputs,
-                    stream_aware,
-                    verification: changed_plugin_verification(graph, region),
-                    model_path: model_path.clone(),
-                    geometry,
-                }),
-            }
+        let source = DeviceOfferSource {
+            provider: self,
+            graph,
+            initializers,
+            model_path: model_path.clone(),
+            geometry,
         };
         if matches!(&selection, StrictDeviceRegions::Remaining { retained, .. } if retained.is_empty())
         {
@@ -1471,22 +1511,11 @@ impl PluginExecutionProvider {
                     return Ok(Vec::new());
                 }
             };
-            let runtime_inputs = claim.input_values.clone();
             let mut claim = SourceRegionClaim::from(claim);
             claim.lowered_work = lowered_work;
-            let members: Vec<_> = view.nodes().collect();
-            let source = SourceRegionClaim::from_membership(&view, &members, |_| true);
-            claim.input_values.extend(
-                source
-                    .input_values
-                    .into_iter()
-                    .filter(|&id| graph.is_initializer(id)),
-            );
-            return Ok(vec![offer(
+            return Ok(vec![source.offer(
                 &region,
-                claim,
-                runtime_inputs,
-                true,
+                DeviceRegionPorts::whole(&view, claim),
                 stream_aware,
             )]);
         }
@@ -1526,11 +1555,9 @@ impl PluginExecutionProvider {
                     stream_aware,
                 } => {
                     claim.lowered_work = lowered_work;
-                    offers.push(offer(
+                    offers.push(source.offer(
                         &region,
-                        claim,
-                        discovery.input_values,
-                        false,
+                        DeviceRegionPorts::cut(claim, discovery),
                         stream_aware,
                     ));
                 }
@@ -2417,7 +2444,9 @@ impl ExecutionProvider for PluginExecutionProvider {
             }
             return Ok(offers
                 .into_iter()
-                .map(|offer| Arc::unwrap_or_clone(offer.admission).claim)
+                .map(|offer| {
+                    Arc::unwrap_or_clone(Arc::unwrap_or_clone(offer.admission).ports.claim)
+                })
                 .collect());
         }
         let library = self.library()?;
@@ -3640,6 +3669,45 @@ pub(crate) mod domain_tests {
     use std::path::PathBuf;
 
     #[test]
+    fn whole_device_ports_keep_runtime_order_and_only_referenced_weights() {
+        use nxrt_ir::{GraphView, GraphViewCache, TensorData, WeightRef};
+        let mut graph = Graph::new();
+        let [x, y, unused, a, b, out] = ["x", "y", "unused", "a", "b", "out"]
+            .map(|name| graph.create_named_value(name, DataType::Float32, static_shape([1])));
+        graph.set_inputs(vec![y, x]);
+        graph.add_output(out);
+        for id in [unused, a, b] {
+            graph.set_initializer(
+                id,
+                WeightRef::Inline(Arc::new(TensorData::from_raw(
+                    DataType::Float32,
+                    vec![1],
+                    1_f32.to_ne_bytes().to_vec(),
+                ))),
+            );
+        }
+        let node = graph.insert_node(Node::new(
+            NodeId(0),
+            "Sum",
+            [b, x, a, y, b].map(Some).to_vec(),
+            vec![out],
+        ));
+        let cache = GraphViewCache::build(&graph).unwrap();
+        let ports = DeviceRegionPorts::whole(
+            &GraphView::new(&graph, &cache),
+            SourceRegionClaim {
+                node_ids: vec![node],
+                input_values: graph.inputs().to_vec(),
+                output_values: graph.outputs().to_vec(),
+                lowered_work: None,
+            },
+        );
+        assert_eq!(ports.runtime_inputs.as_ref(), [y, x]);
+        assert_eq!(ports.claim.input_values, [y, x, b, a]);
+        assert_eq!(ports.claim.output_values, [out]);
+    }
+
+    #[test]
     fn model_attributes_cannot_authorize_a_plugin_kernel() {
         let provider = Arc::new(PluginIdentity {
             spec: NativePluginSpec::host(
@@ -4122,6 +4190,24 @@ pub(crate) mod domain_tests {
         let offer = offers.pop().unwrap();
         assert_eq!(offer.claim().input_values, [x, y, w]);
         assert_eq!(offer.runtime_inputs(), [x, y]);
+        {
+            let DeviceOffers::Whole { ports, .. } = plugin
+                .automatic_device_offers(
+                    &weighted,
+                    &resolver,
+                    None,
+                    crate::hetero::DeviceCoverPolicy::WholeDevice(EpId(0)),
+                    false,
+                    WholeDeviceAdmission::Probe,
+                )
+                .unwrap()
+            else {
+                panic!("the initializer fixture must compile one complete Device region");
+            };
+            assert_eq!(ports.claim.input_values, offer.claim().input_values);
+            assert_eq!(ports.claim.output_values, offer.claim().output_values);
+            assert_eq!(ports.runtime_inputs.as_ref(), offer.runtime_inputs());
+        }
         assert_eq!(
             offer.compile().unwrap().registered_device_ordinal(),
             Some(7)
