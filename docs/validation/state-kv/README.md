@@ -494,10 +494,13 @@ seed the receiver must start at epoch zero and publish `v = 7, x = 12`.
 The child then selects the authenticated member with a second compiler
 fixture that rejects the old device claim. Require one explicit host
 approval, recompile from the package source and check fresh publication
-of `v = 5, x = 8`. Append the new compiler profile and restore both
-profiles independently. A separate negative test checks validator errors,
-unknown results, a missing verdict, mismatched ports, host denials and
-strict direct restore. The test runs on macOS and Linux. Physical
+of `v = 5, x = 8`. Append the new compiler profile. Both plugins now receive
+the same ordered list. The older plugin must use the first wrapper without
+opening the second. The newer one must obtain approval for the first
+target's incompatibility and restore the second wrapper without recompiling.
+Both publish the same fresh two-slot result. A separate negative test checks
+validator errors, unknown results, a missing verdict, mismatched ports,
+default rejection, denial of a later candidate and strict direct restore. The test runs on macOS and Linux. Physical
 cross-host compatibility still needs independent hardware runs.
 
 The [QNN mock](../../../crates/nxrt-ep-qnn/src/mock.rs) binds both a direct

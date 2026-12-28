@@ -52,7 +52,7 @@ enum Preparation {
     Cold,
     Restore(String),
     Rebuild(String),
-    RestoreUpdated(String),
+    RestoreUpdated { original: String, current: String },
 }
 
 fn run(path: &Path, step: Preparation) -> Result<Option<(PreparedTarget, Vec<u8>)>> {
@@ -65,19 +65,20 @@ fn run(path: &Path, step: Preparation) -> Result<Option<(PreparedTarget, Vec<u8>
     )?;
     let restore = matches!(
         step,
-        Preparation::Restore(_) | Preparation::RestoreUpdated(_)
+        Preparation::Restore(_) | Preparation::RestoreUpdated { .. }
     );
     let rebuild = matches!(step, Preparation::Rebuild(_));
+    let retry = matches!(step, Preparation::RestoreUpdated { .. });
     let updated = PreparedProfile {
         compiler_abi: "fixture-compiler-v2".into(),
         ..profile()
     };
-    let (registration, expected, selected_profile) = match step {
-        Preparation::Cold => ("emit-pair", None, profile()),
-        Preparation::Restore(digest) => ("validate-whole-pair", Some(digest), profile()),
-        Preparation::Rebuild(digest) => ("validate-rebuild-pair", Some(digest), profile()),
-        Preparation::RestoreUpdated(digest) => {
-            ("validate-whole-pair-v2", Some(digest), updated.clone())
+    let (registration, expected, next) = match step {
+        Preparation::Cold => ("emit-pair", None, None),
+        Preparation::Restore(digest) => ("validate-whole-pair", Some(digest), None),
+        Preparation::Rebuild(digest) => ("validate-rebuild-pair", Some(digest), None),
+        Preparation::RestoreUpdated { original, current } => {
+            ("validate-whole-pair-v2", Some(original), Some(current))
         }
     };
     let (_directory, library) = crate::native_decode::resident::fixture_library()?;
@@ -100,27 +101,34 @@ fn run(path: &Path, step: Preparation) -> Result<Option<(PreparedTarget, Vec<u8>
     )?);
     let group = SharedWeightGroup::new("pair");
     let live = nxrt_session::compute_stage_fingerprint(&graph, &weights)?;
-    let resolve =
-        StagePreparation::embedded(selected_profile.clone(), 65536, move |target, bytes| {
-            assert_eq!(target.profile, selected_profile);
-            assert_eq!(target.graph, live.graph);
-            assert_eq!(target.weights, live.weights);
-            assert_eq!(
-                hex::encode(Sha256::digest(bytes)),
-                *expected.as_ref().unwrap()
-            );
-            // Only the wrapper can supply the compatibility claim. The test
-            // plugin refuses CreateEp until it has validated that exact string.
-            Ok(EpContextApproval::Native)
+    // Both receivers request the same profiles in the same order. The
+    // second member must stay unopened if the first one is supported.
+    let stages = [(profile(), expected), (updated.clone(), next)]
+        .into_iter()
+        .map(|(selected, digest)| {
+            let live = live.clone();
+            StagePreparation::embedded(selected.clone(), 65536, move |target, bytes| {
+                assert_eq!(target.profile, selected);
+                assert_eq!(target.graph, live.graph);
+                assert_eq!(target.weights, live.weights);
+                assert_eq!(
+                    hex::encode(Sha256::digest(bytes)),
+                    *digest.as_ref().expect("unexpected member delivery")
+                );
+                // The plugin refuses CreateEp until it validates the exact
+                // claim contained in the authenticated wrapper.
+                Ok(EpContextApproval::Native)
+            })
         })
-        .resolver(artifacts);
+        .collect();
+    let resolve = StagePreparation::ordered_candidates(stages, artifacts)?;
     let (tx, rx) = std::sync::mpsc::channel();
     let (decline, declined) = std::sync::mpsc::channel();
     let session = SessionResources::from(ExecutionProviderOrder::new(provider.clone()))
         .weight_sharing_group(&group)
-        .ep_context_resolver(resolve)
+        .ep_context_candidates(resolve)
         .replan_incompatible_ep_context(move |claim| {
-            assert!(rebuild);
+            assert!(rebuild || retry);
             assert_eq!(claim, " gpu:7 ");
             decline.send(()).unwrap();
             Ok(())
@@ -138,7 +146,7 @@ fn run(path: &Path, step: Preparation) -> Result<Option<(PreparedTarget, Vec<u8>
         .builder()
         .model_graph(graph, weights)
         .build()?;
-    assert_eq!(declined.try_iter().count(), usize::from(rebuild));
+    assert_eq!(declined.try_iter().count(), usize::from(rebuild || retry));
     let spec = TensorStateSpec::new(
         &group,
         ["x", "v"]
@@ -231,7 +239,13 @@ fn captured_device_stage_reloads_from_one_archive_in_a_fresh_process() -> Result
         let both = temp.path().join("both.nxrtpackage");
         let new_digest = repack(path, &both, replacement)?;
         assert_ne!(digest, new_digest);
-        run(&both, Preparation::RestoreUpdated(new_digest))?;
+        run(
+            &both,
+            Preparation::RestoreUpdated {
+                original: digest.clone(),
+                current: new_digest,
+            },
+        )?;
         run(&both, Preparation::Restore(digest))?;
         return Ok(());
     }

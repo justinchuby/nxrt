@@ -779,10 +779,12 @@ fn replan_requires_a_clean_device_decline_and_host_authorization() {
         .unwrap(),
     );
     let (group, spec) = paired_schema(false);
-    let resources =
+    let strict =
         crate::SessionResources::from(crate::ExecutionProviderOrder::new(provider.clone()))
-            .weight_sharing_group(&group)
-            .replan_incompatible_ep_context(|_| panic!("only an explicit mismatch can replan"));
+            .weight_sharing_group(&group);
+    let resources = strict
+        .clone()
+        .replan_incompatible_ep_context(|_| panic!("only an explicit mismatch can replan"));
     let build = |resources: &crate::SessionResources| {
         resources
             .builder()
@@ -794,14 +796,25 @@ fn replan_requires_a_clean_device_decline_and_host_authorization() {
         .err()
         .unwrap();
     assert!(error.to_string().contains("unsupported target"), "{error}");
-    let select = |wrapper: Vec<u8>, info: &'static str| {
-        resources.clone().ep_context_resolver(move |_, _| {
-            Ok(Some(crate::EmbeddedEpContext {
+    let candidates = |policy: &crate::SessionResources, wrapper: Vec<u8>, info: &'static str| {
+        policy.clone().ep_context_candidates(move |_, _| {
+            let first = Ok(Some(crate::EmbeddedEpContext {
                 wrapper: wrapper.clone(),
                 compatibility: Some(info.to_owned()),
-            }))
+            }));
+            Ok(Box::new(std::iter::once(first).chain(
+                std::iter::once_with(|| {
+                    panic!("only an approved incompatibility may read the next member")
+                }),
+            )))
         })
     };
+    let error = build(&candidates(&strict, bytes.clone(), "gpu:8"))
+        .build()
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("unsupported target"), "{error}");
+    let select = |wrapper, info| candidates(&resources, wrapper, info);
     for (claim, reason) in [
         ("callback-error", "injected validation failure"),
         (
@@ -838,6 +851,34 @@ fn replan_requires_a_clean_device_decline_and_host_authorization() {
     });
     let error = build(&mismatch).build().err().unwrap();
     assert!(error.to_string().contains("compiler disabled"), "{error}");
+    // After an authorized decline, a delivery failure is still fatal.
+    // Exhaustion alone would allow the source to run.
+    let second_denied = resources
+        .clone()
+        .ep_context_candidates({
+            let wrapper = bytes.clone();
+            move |_, _| {
+                Ok(Box::new(
+                    [
+                        Ok(Some(crate::EmbeddedEpContext {
+                            wrapper: wrapper.clone(),
+                            compatibility: Some("gpu:8".into()),
+                        })),
+                        Err("second candidate denied".into()),
+                    ]
+                    .into_iter(),
+                ))
+            }
+        })
+        .replan_incompatible_ep_context(|claim| {
+            assert_eq!(claim, "gpu:8");
+            Ok(())
+        });
+    let error = build(&second_denied).build().err().unwrap();
+    assert!(
+        error.to_string().contains("second candidate denied"),
+        "{error}"
+    );
     // The same image rejects validation after any CreateEp. An advisory
     // preference to recompile is still a positive compatibility verdict.
     let session = build(&select(bytes, "prefer")).build().unwrap();

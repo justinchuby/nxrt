@@ -928,11 +928,12 @@ export and compiled Host covers disabled when using this resolver.
 
 An exact deployment profile can still be rejected by the plugin on this
 machine. By default the build fails. A host that trusts both the source
-and the selected wrapper can authorize recompilation for that component.
+and the selected wrappers can authorize trying the remaining profiles and
+compiling the source if none work.
 
 ```rust,ignore
 let resources = resources.replan_incompatible_ep_context(move |rejected_claim| {
-    host.authorize_source_compile(rejected_claim)?;
+    host.authorize_replan(rejected_claim)?;
     Ok(())
 });
 ```
@@ -941,7 +942,7 @@ let resources = resources.replan_incompatible_ep_context(move |rejected_claim| {
 |---|---|
 | No profile, graph or weight match | Plan the original source. Skip the callback. |
 | Optimal or supported with a preference to recompile | Restore the selected wrapper. |
-| Explicit unsupported verdict on a resolver hit | Check the wrapper's state and ports. Require the callback to approve the exact rejected claim before planning the original graph. |
+| Explicit unsupported verdict on a resolver hit | Check the wrapper's state and ports. Require host approval for that exact claim. Continue in host order, then plan the source if exhausted. |
 | Unknown verdict, validator unavailable for a required claim, callback error, bad wrapper, failed authorization or compilation | Fail preparation. No fallback to another artifact. |
 
 The callback receives an opaque string and can veto the build. It does
@@ -964,15 +965,33 @@ A malformed index, failed read, denial or failed restore surfaces an error.
 No lookup grants access to mutable state.
 
 Bind fresh resources when capacity, options or other profile facts change.
-Use `StagePreparation::ordered_resolver` for multiple profiles accepted
-by this host. Derive each profile independently of the package. Each stage
-chooses the first exact profile, graph and weight match in host order.
-Manifest order has no effect. Only a miss can advance to another profile.
-Once selected, a delivery failure aborts preparation. Successful file
-installation ends the search even though it returns `Ok(None)` for source
-planning. Use a custom `SessionResources::ep_context_resolver` for other
-policies. Hosts using only the session and package
-crates can pass admitted bytes to `build_with_embedded_ep_context` directly.
+For multiple authorized profiles, bind them in host preference order.
+
+```rust,ignore
+let candidates = StagePreparation::ordered_candidates(
+    vec![preferred, alternate], artifacts,
+)?;
+let resources = SessionResources::from(providers)
+    .ep_context_candidates(candidates)
+    .replan_incompatible_ep_context(move |claim| {
+        host.authorize_replan(claim)?;
+        Ok(())
+    });
+```
+
+Each stage fingerprints its graph and weights once for lookup. Only exact
+matches can deliver a payload. The session requests one at a time and
+stops at the first accepted wrapper. For example, a new plugin can reject
+the old compiler's authenticated target and restore a second compatible
+wrapper from the same package. An older plugin can accept the first wrapper
+without opening the second. Manifest order has no effect.
+
+Omit the replan callback to fail on the first plugin incompatibility.
+A read error, failed authorization or failed restore always aborts the build.
+Installing a file cache explicitly selects source planning and ends the
+search. For one profile, use `SessionResources::ep_context_resolver`.
+A direct `build_with_embedded_ep_context` call always requires a compatible
+wrapper.
 
 #### Seeding a provider file cache
 

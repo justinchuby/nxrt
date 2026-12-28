@@ -29,8 +29,8 @@ impl ManagedPreparation {
             "two context resolvers, choose either a package policy or a session resolver"
         );
         let artifacts = source.component_artifacts(assets, id, &self.selection)?;
-        let resolve = crate::StagePreparation::ordered_resolver(self.stages.clone(), artifacts)?;
-        Ok(resources.clone().ep_context_resolver(resolve))
+        let resolve = crate::StagePreparation::ordered_candidates(self.stages.clone(), artifacts)?;
+        Ok(resources.clone().ep_context_candidates(resolve))
     }
 }
 

@@ -845,8 +845,16 @@ pub struct EmbeddedEpContext {
 /// An authorized wrapper, a planning miss, or a fatal resolution error.
 pub type ContextResolution =
     std::result::Result<Option<EmbeddedEpContext>, Box<dyn std::error::Error + Send + Sync>>;
+
+/// A stage-local search in host order. Each step may deliver one authenticated
+/// wrapper, finish with source planning, or fail. Dropping the iterator must
+/// leave unvisited payloads untouched.
+pub type ContextCandidates = std::result::Result<
+    Box<dyn Iterator<Item = ContextResolution>>,
+    Box<dyn std::error::Error + Send + Sync>,
+>;
 type ResolveContext =
-    dyn Fn(&nxrt_ir::Graph, &nxrt_loader::WeightStore) -> ContextResolution + Send + Sync;
+    dyn Fn(&nxrt_ir::Graph, &nxrt_loader::WeightStore) -> ContextCandidates + Send + Sync;
 
 type ReplanContext =
     dyn Fn(&str) -> std::result::Result<(), Box<dyn std::error::Error + Send + Sync>> + Send + Sync;
@@ -903,8 +911,26 @@ impl SessionResources {
     /// and restore errors must propagate. No mutable state travels with a hit.
     #[must_use]
     pub fn ep_context_resolver(
-        mut self,
+        self,
         resolve: impl Fn(&nxrt_ir::Graph, &nxrt_loader::WeightStore) -> ContextResolution
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        self.ep_context_candidates(move |graph, weights| {
+            Ok(Box::new(std::iter::once(resolve(graph, weights))))
+        })
+    }
+
+    /// Resolve a finite, lazy sequence once per stage. Only a validated,
+    /// explicitly authorized incompatibility can advance the iterator.
+    /// Exhaustion or an explicit Ok(None) selects source planning. This
+    /// lets a file cache installation terminate the search immediately.
+    /// Every error is terminal, including a failed restore after admission.
+    #[must_use]
+    pub fn ep_context_candidates(
+        mut self,
+        resolve: impl Fn(&nxrt_ir::Graph, &nxrt_loader::WeightStore) -> ContextCandidates
         + Send
         + Sync
         + 'static,
@@ -913,14 +939,13 @@ impl SessionResources {
         self
     }
 
-    /// Authorize source planning when the primary plugin explicitly reports
-    /// an incompatible target for a resolver-selected, authenticated wrapper.
-    /// The callback receives the exact rejected claim. Return an error to
-    /// veto recompilation. The default is to fail preparation.
+    /// Authorize continuing the host's plan after the primary plugin explicitly
+    /// rejects a resolver-selected target. Check each exact claim separately.
+    /// Approval allows the next authorized candidate, then source planning if
+    /// exhausted. Return an error to veto. The default is to fail preparation.
     ///
     /// A validator failure, unavailable validator, malformed wrapper, host
-    /// denial or compilation error is always fatal. The original provider
-    /// policy applies without a second lookup. Direct wrapper builds stay strict.
+    /// denial or compilation error is always fatal. Direct builds stay strict.
     #[must_use]
     pub fn replan_incompatible_ep_context(
         mut self,
@@ -1839,48 +1864,17 @@ impl SessionBuilder {
         // Select only after the effective tensor signature is known. The
         // inner wrapper builder never inherits the resolver. A miss leaves
         // the original placement and disk-cache choices intact.
-        let selected = match self.resolve_context.take() {
-            Some(resolve) => resolve(&graph, &weights).map_err(SessionError::ExecutionPolicy)?,
-            None => None,
-        };
-        let context = match &selected {
-            Some(artifact) => ContextBuild::Embedded {
-                wrapper: &artifact.wrapper,
-                compatibility: artifact.compatibility.as_deref(),
-            },
-            None => context,
-        };
-        let embedded = matches!(context, ContextBuild::Embedded { .. });
-        if (embedded || self.capture_context.is_some())
-            && (!parameter_inputs.is_empty()
-                || self.compiled_host_placement.is_some()
-                || ep_context_config.enable
-                || self.ep_context_cache_dir.is_some())
-        {
-            return Err(nxrt_loader::LoaderError::EpContext(
-                "embedded restore or capture requires a single source, disable parameter overlays, compiled Host covers, context export and disk caching".into()
-            ).into());
-        }
-        // Decide before changing the source graph or attaching shared weights.
-        // A rejected wrapper cannot influence the source plan or its fingerprint.
-        let admitted = if let ContextBuild::Embedded {
-            wrapper,
-            compatibility,
-        } = context
-        {
-            self.admit_embedded_context(
-                &graph,
-                &providers.primary,
-                wrapper,
-                compatibility,
-                self.replan_context
-                    .as_deref()
-                    .filter(|_| selected.is_some()),
-            )?
-        } else {
-            None
-        };
-        drop(selected);
+        let allow_embedded = parameter_inputs.is_empty()
+            && self.compiled_host_placement.is_none()
+            && !ep_context_config.enable
+            && self.ep_context_cache_dir.is_none();
+        let admitted = self.resolve_stage_context(
+            &graph,
+            &weights,
+            &providers.primary,
+            context,
+            allow_embedded,
+        )?;
         let capture = if admitted.is_none()
             && let Some(sink) = self.capture_context.take()
         {

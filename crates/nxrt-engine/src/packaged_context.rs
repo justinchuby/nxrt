@@ -4,7 +4,9 @@ use anyhow::{Context, Result};
 use nxrt_ir::Graph;
 use nxrt_loader::WeightStore;
 use nxrt_model_io::GraphArtifacts;
-use nxrt_session::{ContextResolution, EmbeddedEpContext, compute_stage_fingerprint_if};
+use nxrt_session::{
+    ContextCandidates, ContextResolution, EmbeddedEpContext, compute_stage_fingerprint_if,
+};
 use onnx_model_package::{PreparedProfile, PreparedSelection, PreparedTarget};
 use std::{
     fs::{self, File},
@@ -188,16 +190,18 @@ impl StagePreparation {
         self,
         artifacts: GraphArtifacts,
     ) -> impl Fn(&Graph, &WeightStore) -> ContextResolution + Send + Sync + 'static {
-        Self::bind(vec![self], artifacts)
+        let resolve = Self::bind(vec![self], artifacts);
+        move |graph, weights| resolve(graph, weights)?.next().unwrap_or(Ok(None))
     }
 
-    /// Try only profiles independently authorized for this component, in
-    /// host order. The first exact match owns delivery, including any error.
+    /// Supply [session candidates](nxrt_session::SessionResources::ep_context_candidates)
+    /// in host order. Fingerprint once and authenticate each exact match on
+    /// demand. Only an approved plugin incompatibility can advance the search.
     /// A file installation selects source planning and ends this search.
-    pub fn ordered_resolver(
+    pub fn ordered_candidates(
         stages: Vec<Self>,
         artifacts: GraphArtifacts,
-    ) -> Result<impl Fn(&Graph, &WeightStore) -> ContextResolution + Send + Sync + 'static> {
+    ) -> Result<impl Fn(&Graph, &WeightStore) -> ContextCandidates + Send + Sync + 'static> {
         anyhow::ensure!(
             !stages.is_empty(),
             "empty prepared policy list, omit preparation for ordinary source planning"
@@ -216,7 +220,8 @@ impl StagePreparation {
     fn bind(
         stages: Vec<Self>,
         artifacts: GraphArtifacts,
-    ) -> impl Fn(&Graph, &WeightStore) -> ContextResolution + Send + Sync + 'static {
+    ) -> impl Fn(&Graph, &WeightStore) -> ContextCandidates + Send + Sync + 'static {
+        let artifacts = Arc::new(artifacts);
         move |graph, weights| {
             // Reject a foreign deployment before inspecting any model data.
             let mut possible = Vec::new();
@@ -227,7 +232,7 @@ impl StagePreparation {
                 }
             }
             if possible.is_empty() {
-                return Ok(None);
+                return Ok(Box::new(std::iter::empty()));
             }
             // Inspect the graph once, and touch initializer payloads only
             // when at least one allowed profile matches its structure.
@@ -235,20 +240,24 @@ impl StagePreparation {
                 possible.iter().any(|(_, c)| c.contains_graph(id))
             })?
             else {
-                return Ok(None);
+                return Ok(Box::new(std::iter::empty()));
             };
-            let Some((stage, _)) = possible
+            // Retain only host policies. Each wrapper and its decoded graph
+            // can drop before the next member is read.
+            let matches = possible
                 .into_iter()
-                .find(|(_, c)| c.contains_stage(&live.graph, &live.weights))
-            else {
-                return Ok(None);
-            };
-            let target = PreparedTarget {
-                graph: live.graph,
-                weights: live.weights,
-                profile: stage.profile.clone(),
-            };
-            Ok((stage.deliver)(&artifacts, &target, stage.byte_limit)?)
+                .filter(|(_, c)| c.contains_stage(&live.graph, &live.weights))
+                .map(|(stage, _)| stage.clone())
+                .collect::<Vec<_>>();
+            let artifacts = artifacts.clone();
+            Ok(Box::new(matches.into_iter().map(move |stage| {
+                let target = PreparedTarget {
+                    graph: live.graph.clone(),
+                    weights: live.weights.clone(),
+                    profile: stage.profile,
+                };
+                Ok((stage.deliver)(&artifacts, &target, stage.byte_limit)?)
+            })))
         }
     }
 }
