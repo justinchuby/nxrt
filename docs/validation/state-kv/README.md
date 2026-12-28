@@ -768,7 +768,8 @@ Host checkpoint for CPU execution. Verify CPU output 21 at epoch
 publishing epoch 4. Cancel a later submission and retain its drain.
 With both banks and the lane busy, stage CPU output 41 from the standby.
 Cancel before publication and verify the ANE writer remains at epoch 4.
-Fork the standby on CPU and check output 41. Refuse upload while the
+Export a fresh 64-byte checkpoint from that standby. Fork the copy on
+CPU and check output 41. Refuse upload while the
 drain holds the second bank and the lane. While both banks are still
 pinned, let an independent fixed parent accept its CPU child on Host.
 Check that the same Host allocation backs the new epoch. Drain on a
@@ -1194,6 +1195,7 @@ completed invocation from the caller's decision to publish it.
 |Sibling failure or veto|Retain the published output and state together. A lost transfer quarantines both endpoints.|
 |Device allocation refusal|Let the payload limit pass, then reject the second Device input during startup, checkpoint upload, cross-runtime handoff, standby publication and growth. Expect zero bytes transferred in either direction, no retained inputs, the original version and a successful retry.|
 |Host checkpoint before commit|Read a 4-byte slot then a 16-byte slot. Stop before either read or after both. Check no later transfer, no retained provisional storage and an intact replacement writer. Refuse the second allocation under a 19-byte grant with zero Device reads for synchronous capture and publication. Check that a lost fence prevents a previously reserved read and that only the uncertain transfer retains funding. After growth, lose the Device fence before publication and retry on the original runtime.|
+|Capture from a committed Host backup|Charge an independent 20-byte destination, refuse a 19-byte grant, cancel between slots and reject a same-epoch rebind. Lose the primary fence between copies. Complete scheduled and historical snapshots with zero Device transfer and compare both fields byte for byte.|
 |Random loop|Cancel, replay and compare draws and carried fields. Untaken branches consume no draws.|
 
 The suite also checks 19 rows across a 16-row page boundary, misaligned

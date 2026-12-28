@@ -48,15 +48,19 @@ impl Field {
         ))
     }
 
-    fn source<'a>(&'a self, tensor: &'a Tensor) -> Result<TensorView<'a>> {
+    fn bytes<'a>(&self, tensor: &'a Tensor) -> Result<&'a [u8]> {
         if tensor.dtype != self.dtype || tensor.shape != self.shape {
             return Err(rejected(format!(
                 "checkpoint field has {:?} {:?}, expected {:?} {:?}. Restore a matching static profile",
                 tensor.dtype, tensor.shape, self.dtype, self.shape
             )));
         }
+        Ok(tensor.try_as_host_bytes()?)
+    }
+
+    fn source<'a>(&'a self, tensor: &'a Tensor) -> Result<TensorView<'a>> {
         Ok(TensorView::new(
-            DevicePtr(tensor.try_as_host_bytes()?.as_ptr().cast()),
+            DevicePtr(self.bytes(tensor)?.as_ptr().cast()),
             self.dtype,
             &self.shape,
             &self.strides,
@@ -237,6 +241,23 @@ impl Slots {
         }))
     }
 
+    // Upload and independent Host capture both follow the receiving
+    // program's field order. The saved cut can come from a sibling plan.
+    fn visit_fields<'a>(
+        &'a self,
+        slots: &'a StateSlots,
+        mut visit: impl FnMut(usize, &'a Field, &'a Tensor) -> Result<()>,
+    ) -> Result<()> {
+        let mut fields = self.fields.iter().enumerate();
+        for slot in &self.slots {
+            let values = slot.binding.fixed_fields(slots.get(&slot.name)?)?;
+            for (tensor, (index, field)) in values.iter().zip(&mut fields) {
+                visit(index, field, tensor)?;
+            }
+        }
+        Ok(())
+    }
+
     fn check_count(&self, slots: &StateSlots) -> Result<()> {
         if self.slots.len() != slots.slot_count() {
             return Err(rejected(format!(
@@ -363,13 +384,22 @@ impl FixedBundleVersion {
                     })
             })
             .collect::<Result<Vec<_>>>()?;
-        let mut outputs = tensors
-            .iter_mut()
-            .zip(&layout.fields)
-            .map(|(t, f)| f.destination(t))
-            .collect::<Result<Vec<_>>>()?;
-        self.read(&mut outputs)?;
-        drop(outputs);
+        if let Some(saved) = &self.standby {
+            layout.check_count(saved)?;
+            layout.visit_fields(saved, |i, field, tensor| {
+                tensors[i]
+                    .unique_host_bytes_mut()?
+                    .copy_from_slice(field.bytes(tensor)?);
+                Ok(())
+            })?;
+        } else {
+            let mut outputs = tensors
+                .iter_mut()
+                .zip(&layout.fields)
+                .map(|(t, f)| f.destination(t))
+                .collect::<Result<Vec<_>>>()?;
+            self.read(&mut outputs)?;
+        }
         let mut tensors = tensors.into_iter().map(PendingHostTensor::publish);
         let mut values = Vec::with_capacity(layout.slots.len());
         for slot in &layout.slots {
@@ -397,6 +427,7 @@ impl VersionPin<FixedBundleVersion> {
     }
 
     /// Export a fresh Host cut, without moving or reserving a writer.
+    /// Copy an existing standby first, so a lost device cannot break capture.
     /// The limit covers the complete logical payload, excluding allocator
     /// padding and any provider-private scratch.
     pub fn host_checkpoint(
@@ -495,16 +526,11 @@ impl FixedBundleProgram {
         max_bytes: usize,
     ) -> Result<FixedBundleVersion> {
         let layout = self.origin.upload_layout(slots, max_bytes)?;
-        // Borrow dense checkpoint fields directly. A retargeted plan may
-        // have a different input order. Never discard an unrelated slot.
-        let mut fields = layout.fields.iter();
         let mut inputs = Vec::with_capacity(layout.fields.len());
-        for slot in &layout.slots {
-            let values = slot.binding.fixed_fields(slots.get(&slot.name)?)?;
-            for (t, f) in values.iter().zip(&mut fields) {
-                inputs.push(f.source(t)?);
-            }
-        }
+        layout.visit_fields(slots, |_, field, tensor| {
+            inputs.push(field.source(tensor)?);
+            Ok(())
+        })?;
         let value = self
             .kernel
             .seed(&inputs)

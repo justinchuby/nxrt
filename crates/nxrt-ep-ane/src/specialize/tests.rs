@@ -3551,9 +3551,12 @@ fn opaque_fp16_fields_share_one_publication() -> Result<()> {
     ));
     assert_eq!(restored.version()?, *standby.version());
     assert_eq!(next.availability()?, slots(0, 0));
-    // Run an independent CPU branch. Its device replica occupies the
-    // second bank without replacing either the child or its parent.
-    let (branch, point) = standby.fork_for_promotion();
+    // Export a separate Host cut while the cancelled submission still
+    // holds the lane. Its CPU branch can advance without a free bank.
+    let fresh = restored.pin()?.host_checkpoint(&host, 64)?;
+    assert_eq!(fresh.version(), standby.version());
+    assert!(!std::ptr::eq(fresh.get(), standby.get()));
+    let (branch, point) = fresh.fork_for_promotion();
     let chosen = invocation.run(branch.reserve(&branch.version()?)?, &[(input, &x)])?;
     // CPU execution is independent of the cancelled result, but uploading
     // the selected cut must wait for a bank even after logical cancellation.

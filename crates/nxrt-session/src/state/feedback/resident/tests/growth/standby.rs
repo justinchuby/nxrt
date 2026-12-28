@@ -449,6 +449,112 @@ fn default_handoff_shares_only_a_destination_standby() {
 }
 
 #[test]
+fn checkpoint_uses_committed_host_bytes_across_primary_loss() {
+    let (group, spec) = profiles();
+    let (_a, a) = fixture("capture-saved", "growth-late-failure", &group, &spec, 2);
+    let head = start(&a.plan, &spec);
+    let (step, saved) = ready(&a, reserve(&head))
+        .publish_with_checkpoint(&HostTensorAllocator::standalone(), 20, |_| {
+            Ok(StateDecision::Publish)
+        })
+        .unwrap()
+        .unwrap();
+    let old = step.state;
+    let before = a.bytes();
+    let (cpu, manager, governor, memory) = crate::host_tensor_tests::fixture(20);
+    let host = HostTensorAllocator::new(cpu).unwrap();
+    let verify = |checkpoint: &VersionPin<TensorState>| {
+        assert_eq!(checkpoint.version(), old.version());
+        assert_eq!(governor.used(Tier::Host), 20);
+        for name in ["v", "x"] {
+            let original = saved.get().get(name).unwrap().as_bytes();
+            let copy = checkpoint.get().get(name).unwrap().as_bytes();
+            assert_eq!(copy, original);
+            assert_ne!(copy.as_ptr(), original.as_ptr());
+        }
+    };
+    assert!(old.host_checkpoint(&host, 19).is_err());
+    assert!(old.prefetch_checkpoint(&head, &host, 19).is_err());
+    // Even with a fully funded backup, the receiving allocator must admit
+    // both fields. A refusal on x refunds the provisional v allocation.
+    let (small, small_manager, _, _memory) = crate::host_tensor_tests::fixture(19);
+    let small = HostTensorAllocator::new(small).unwrap();
+    assert!(matches!(
+        old.host_checkpoint(&small, 20),
+        Err(SessionError::CheckpointAllocation {
+            index: 1,
+            bytes: 20,
+            ..
+        })
+    ));
+    assert_eq!(small_manager.process_used(Tier::Host), 0);
+    let pending = old.prefetch_checkpoint(&head, &host, 20).unwrap();
+    assert_eq!(pending.next_slot(), ("v", 4));
+    let pending = pending.advance().unwrap().continue_value().unwrap();
+    assert_eq!(pending.next_slot(), ("x", 16));
+    assert_eq!(governor.used(Tier::Host), 4);
+    assert_eq!(
+        a.bytes(),
+        before,
+        "read the Device despite a committed Host pin"
+    );
+    drop(pending);
+    assert_eq!(manager.process_used(Tier::Host), 0);
+
+    // A same-epoch relocation still invalidates the scheduled read.
+    let pending = old
+        .prefetch_checkpoint(&head, &host, 20)
+        .unwrap()
+        .advance()
+        .unwrap()
+        .continue_value()
+        .unwrap();
+    a.plan
+        .plan_handoff(&old)
+        .unwrap()
+        .stage(&head, Default::default())
+        .unwrap()
+        .install(&head)
+        .unwrap();
+    assert!(matches!(
+        pending.advance(),
+        Err(SessionError::StateConflict(StateConflict::Replaced))
+    ));
+    assert_eq!(manager.process_used(Tier::Host), 0);
+    let current = head.pin().unwrap();
+    assert_eq!(current.version(), old.version());
+    assert_eq!(a.bytes(), before);
+
+    let pending = current
+        .prefetch_checkpoint(&head, &host, 20)
+        .unwrap()
+        .advance()
+        .unwrap()
+        .continue_value()
+        .unwrap();
+    let failure = a
+        .plan
+        .warmup(reserve(&head), &[], &mut a.outputs(), 65536)
+        .err()
+        .unwrap();
+    assert!(
+        failure.to_string().contains("fixture replay fence failed"),
+        "{failure}"
+    );
+    assert!(a.plan.stream().ensure_idle().is_err());
+    let lost = a.bytes();
+    let captured = pending.advance().unwrap().break_value().unwrap();
+    verify(&captured);
+    drop(captured);
+    memory.trim_idle(u64::MAX).unwrap();
+
+    let direct = old.host_checkpoint(&host, 20).unwrap();
+    verify(&direct);
+    assert_eq!(a.bytes(), lost);
+    assert_eq!(&head.version().unwrap(), old.version());
+}
+
+#[test]
 fn default_handoff_uses_committed_checkpoint_after_primary_loss() {
     let (group, spec) = profiles();
     let (_a, a) = fixture(

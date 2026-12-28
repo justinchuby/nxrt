@@ -478,6 +478,9 @@ in input and schema order and the complete logical payload. If allocation
 or readback fails, all provisional tensors release their backing, including
 any fields already written. The caller can retry the same pinned version.
 This applies to explicit checkpoints and to preparation of a Host standby.
+A fresh checkpoint of a backed version copies the retained fields by slot
+name into the requested allocator, even after program reordering. It makes
+no provider read. Use `host_standby()` to share the original fields.
 
 Exporting a checkpoint leaves the original writer live. To move directly
 to another program, call `other.take_over_checkpoint(&head, &cut, upload)?`
@@ -3122,6 +3125,15 @@ For a synchronous snapshot, `ResidentState::download` and
 Device read. The byte limit on the pin checks logical size. Actual Host
 funding can still fail if other allocations are live. In that case the
 runtime releases all reservations without transferring state.
+
+When the pinned version already carries a committed Host standby,
+`host_checkpoint` and `prefetch_checkpoint` copy those bytes into the
+requested allocator. No Device read is needed, even if the primary loses
+a fence between slots. The same logical and allocation limits apply.
+For a zero-copy pin on the original backing, use `host_standby()`.
+`ResidentState::download` explicitly reads the Device representation.
+Without a Host copy, checkpoint capture selects the primary or a Device
+standby if the primary was quarantined before capture began.
 
 For a scheduled backup, first inspect the complete retained cost with
 `source.get().checkpoint_bytes()?`. To keep interactive work moving, yield

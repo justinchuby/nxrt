@@ -741,6 +741,15 @@ fn checkpoint_reorders_by_slot_and_requires_the_entire_authorized_set() -> Resul
     assert_eq!(moved.version()?, *pin.version());
     let retained = moved.pin()?.host_standby().unwrap();
     assert!(std::ptr::eq(retained.get(), checkpoint.get()));
+    // Capture the retained Host fields in the receiver's opposite order.
+    // Check both names and raw bits, including the NaN payload.
+    let copy = moved.pin()?.host_checkpoint(&allocator, 32)?;
+    assert_eq!(copy.version(), retained.version());
+    for name in ["left", "right"] {
+        let saved = retained.get().get(name)?.export_fields_in(&allocator)?;
+        let fresh = copy.get().get(name)?.export_fields_in(&allocator)?;
+        assert_eq!(fresh[0].1.as_bytes(), saved[0].1.as_bytes());
+    }
     assert_eq!(head.version(), Err(StateConflict::Revoked));
     let mut x = [0; 4];
     let mut y = [0; 4];
@@ -939,6 +948,31 @@ fn standby_and_device_share_one_publication_decision() -> Result<()> {
     assert!(base.take_over_fixed(&head).is_err());
     let cut = head.pin()?.host_standby().unwrap();
     assert_eq!(cut.version(), &committed);
+    // ReadOnce would panic on another provider read. A fresh checkpoint
+    // pays for its own Host backing even when it can use the standby.
+    let (cpu, _manager, _governor, memory) = crate::host_tensor_tests::fixture(16);
+    let target = HostTensorAllocator::new(cpu)?;
+    assert!(head.pin()?.host_checkpoint(&target, 15).is_err());
+    let held = target.zeros(Float32, vec![1])?;
+    assert!(matches!(
+        head.pin()?.host_checkpoint(&target, 16),
+        Err(SessionError::CheckpointAllocation {
+            index: 0,
+            bytes: 16,
+            ..
+        })
+    ));
+    drop(held);
+    memory.trim_idle(u64::MAX)?;
+    let copy = head.pin()?.host_checkpoint(&target, 16)?;
+    assert_eq!(copy.version(), cut.version());
+    assert!(!std::ptr::eq(copy.get(), cut.get()));
+    assert_eq!(
+        copy.get().get("left")?.export_fields_in(&host)?[0]
+            .1
+            .as_bytes(),
+        &[7; 16]
+    );
     let cpu = cut.take_over_fixed(&head)?;
     let resumed =
         plan.take_over_host(&cpu, &cut, FixedBundleUpload::DeviceOnly { max_bytes: 16 })?;
