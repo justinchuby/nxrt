@@ -9,6 +9,8 @@ use nxrt_mobius::{
 };
 use std::sync::Arc;
 mod audio;
+mod cascade;
+pub use cascade::StableCascade;
 mod kandinsky;
 mod lite;
 pub use audio::AudioUnet;

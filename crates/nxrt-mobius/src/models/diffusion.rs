@@ -1,5 +1,6 @@
 //! Source-neutral conditioning modules for spatial and transformer denoisers.
 mod attention;
+pub mod cascade;
 pub mod conditioned_pyramid;
 pub use attention::{ContextBlock, EncoderContext, RasterProjection, SpatialTransformer};
 mod residual;
