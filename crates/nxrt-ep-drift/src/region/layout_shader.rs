@@ -161,9 +161,10 @@ MAIN_FUNCTION($0) {{
     )
 }
 
-// Flatten high-rank padding into a single pass over dense storage.
+// Index logical axes independently of BHWC packing. Standalone kernels
+// bind flat tensors while a graph can keep both adjacent layouts.
 // Compute indices only for interior coordinates, including after cropping.
-pub(super) fn flat_pad(
+pub(crate) fn logical_pad(
     input: &[usize],
     plan: &[nxrt_ir::pad::PackedAxis],
     mode: nxrt_ir::pad::Mode,
@@ -203,20 +204,30 @@ pub(super) fn flat_pad(
         r#"
 MAIN_FUNCTION($0) {{
   int s = ucl::GetGlobalId<2>();
-  if (ucl::GetGlobalId<0>() != 0 || ucl::GetGlobalId<1>() != 0 || s >= args.output.Slices()) return;
+  int linear = ucl::GetGlobalId<0>();
+  int b = linear % args.output.Batch();
+  int x = linear / args.output.Batch();
+  int y = ucl::GetGlobalId<1>();
+  if (x >= args.output.Width() || y >= args.output.Height() || s >= args.output.Slices()) return;
+  int row = (b * args.output.Height() + y) * args.output.Width() + x;
   float4 result = ucl::Init<float4>(ucl::Reinterpret<uint, float>(0x{bits:08x}u));
   for (int lane=0; lane<4; ++lane) {{
-    int rem=s*4+lane;
-    if (rem >= args.output.Channels()) break;
+    int c = s * 4 + lane;
+    if (c >= args.output.Channels()) break;
+    int rem = row * args.output.Channels() + c;
     int src_idx=0;
     bool valid=true;
     do {{ {index} }} while (false);
     if (valid) {{
-      float4 source = args.src.Read(0, 0, src_idx / 4, 0);
-      result[lane] = source[src_idx % 4];
+      int sc = src_idx % args.src.Channels();
+      int spatial = src_idx / args.src.Channels();
+      int sx = spatial % args.src.Width();
+      spatial /= args.src.Width();
+      float4 source = args.src.Read(sx, spatial % args.src.Height(), sc / 4, spatial / args.src.Height());
+      result[lane] = source[sc % 4];
     }}
   }}
-  args.output.Write(result, 0, 0, s, 0);
+  args.output.Write(result, x, y, s, b);
 }}
 "#
     )

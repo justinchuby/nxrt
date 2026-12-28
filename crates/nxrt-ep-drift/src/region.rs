@@ -4186,7 +4186,8 @@ impl PadKernel {
             let mut b = builder::Builder::new(&self.backend.builder_api)?;
             let input = b.float_input(Self::flat(&self.input).ok_or_else(invalid_geometry)?)?;
             let output = Self::flat(expected).ok_or_else(invalid_geometry)?;
-            let code = layout_shader::flat_pad(&self.input, plan, self.spec.mode, fill.to_bits());
+            let code =
+                layout_shader::logical_pad(&self.input, plan, self.spec.mode, fill.to_bits());
             let result = b.named_shader([(c"src", input)], output, &code)?;
             return b.finish(&[result]);
         }

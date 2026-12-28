@@ -714,7 +714,7 @@ fn admits_source_node<'g>(
             && constant_i64(graph, effective, 1).is_ok_and(|tuple| !tuple.is_empty());
     }
     if effective.op_type == "Pad" {
-        return matches!(effective.outputs(), [Some(output)] if constant_pad_schema(graph,effective,*output,version));
+        return matches!(effective.outputs(), [Some(output)] if constant_pad_schema(graph,effective,*output,version) || indexed_pad_plan(graph,effective,*output,version).is_some());
     }
     if half_layout::indexed_rotary(graph, effective) {
         return true;
@@ -9165,6 +9165,10 @@ fn constant_pad_tail(graph: &Graph, value: ValueId, shape: &[usize]) -> Option<u
     let pad = graph.node(graph.value(value).producer()?);
     if !pad.is_default_domain()
         || pad.op_type != "Pad"
+        || nxrt_ir::pad::Parameters::parse(pad, graph.effective_opset(pad)?)
+            .ok()?
+            .mode
+            != nxrt_ir::pad::Mode::Constant
         || !pad.overload.is_empty()
         || pad.has_runtime_artifact()
         || pad.inputs().get(3).is_some_and(Option::is_some)
@@ -9181,8 +9185,44 @@ fn constant_pad_tail(graph: &Graph, value: ValueId, shape: &[usize]) -> Option<u
     extent.checked_sub(tail)
 }
 
-// Whole-graph lowering supports only constant padding. The standalone
-// kernel also implements edge and reflection, so leave those nodes to it.
+// Admit indexed padding only with a fully validated static plan. The
+// standalone kernel remains responsible for runtime pads and axes.
+fn indexed_pad_plan(
+    graph: &Graph,
+    node: &Node,
+    output: ValueId,
+    opset: u64,
+) -> Option<(nxrt_ir::pad::Mode, Vec<nxrt_ir::pad::PackedAxis>)> {
+    let spec = nxrt_ir::pad::Parameters::parse(node, opset).ok()?;
+    let input = node.inputs()[0]?;
+    if opset < 11
+        || spec.mode == nxrt_ir::pad::Mode::Constant
+        || spec.value_input
+        || graph.value(input).dtype() != DataType::Float32
+        || graph.value(output).dtype() != DataType::Float32
+    {
+        return None;
+    }
+    let shape = logical_shape(graph, input).ok()?;
+    let result = logical_shape(graph, output).ok()?;
+    for dims in [&shape, &result] {
+        if !(1..=(i32::MAX - 3) as usize).contains(&nxrt_ir::checked_numel(dims)?) {
+            return None;
+        }
+    }
+    let pads = constant_i64(graph, node, 1).ok()?;
+    let axes = if spec.axes_input {
+        Some(constant_i64(graph, node, 3).ok()?)
+    } else {
+        None
+    };
+    let plan = spec.plan(&shape, Some(&pads), axes.as_deref()).ok()?;
+    plan.iter()
+        .map(|a| a.output)
+        .eq(result)
+        .then_some((spec.mode, plan))
+}
+
 fn constant_pad_schema(graph: &Graph, node: &Node, output: ValueId, opset: u64) -> bool {
     use nxrt_ir::Attribute;
     // Higher ranks use the flat Pad kernel, even when an outer
@@ -9210,7 +9250,16 @@ fn emit_pad(
     opset: u64,
 ) -> Result<Value> {
     if !constant_pad_schema(graph, node, output, opset) {
-        return Err(unsupported(node, "Pad requires constant FP32 padding"));
+        let (mode, plan) = indexed_pad_plan(graph, node, output, opset)
+            .ok_or_else(|| unsupported(node, "Pad requires a supported FP32 padding plan"))?;
+        let src = input.ok_or_else(|| unsupported(node, "indexed Pad requires nonempty input"))?;
+        let code = crate::region::layout_shader::logical_pad(shape, &plan, mode, 0);
+        let target = tensor(graph, output)?;
+        // SAFETY: validated per-axis bounds and dense element counts keep
+        // the input offsets and output coordinates in signed i32 range.
+        let values =
+            unsafe { builder.shader(&code, &[(c"src", src)], &[(c"output", target)], None, None) }?;
+        return Ok(values[0].clone());
     }
     let pads = constant_i64(graph, node, 1)?;
     let axes = if node.inputs().get(3).is_some_and(Option::is_some) {
@@ -18173,8 +18222,67 @@ fn batched_gather_nd_and_high_rank_pad_use_standalone_kernels() {
     ));
 }
 
+#[cfg(test)]
+fn indexed_video_pad(mode: &str) -> Graph {
+    use nxrt_ir::{Attribute, TensorData, static_shape};
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let x = g.create_value(DataType::Float32, static_shape([2, 2, 3, 2, 5]));
+    let pads = g.create_value(DataType::Int64, static_shape([10]));
+    let y = g.create_value(DataType::Float32, static_shape([2, 2, 4, 3, 5]));
+    let extents = [0_i64, 0, 1, 0, -1, 0, 0, 0, 1, 1];
+    g.set_initializer(
+        pads,
+        WeightRef::Inline(
+            TensorData::from_raw(
+                DataType::Int64,
+                vec![10],
+                extents.into_iter().flat_map(i64::to_le_bytes).collect(),
+            )
+            .into(),
+        ),
+    );
+    let mut pad = Node::new(NodeId(0), "Pad", vec![Some(x), Some(pads)], vec![y]);
+    pad.attributes
+        .insert("mode".into(), Attribute::String(mode.as_bytes().to_vec()));
+    g.insert_node(pad);
+    g.add_input(x);
+    g.add_output(y);
+    g
+}
+
 #[test]
-fn nonconstant_padding_is_left_to_the_standalone_kernel() {
+fn indexed_pad_requires_known_mode_and_static_geometry() {
+    for mode in ["edge", "reflect", "wrap", "unknown"] {
+        let g = indexed_video_pad(mode);
+        assert_eq!(admits_source(&g), mode != "unknown");
+    }
+}
+
+#[test]
+#[ignore = "requires the native Drift Metal backend"]
+fn metal_indexed_pad_preserves_high_rank_crops_and_channel_tails() -> anyhow::Result<()> {
+    let data = (0..120).map(|i| i as f32).collect::<Vec<_>>();
+    for (mode, front, bottom, last) in [("edge", 0, 1, 4), ("reflect", 1, 0, 3), ("wrap", 2, 0, 1)]
+    {
+        let result = run_static_metal(&indexed_video_pad(mode), &[&data])?;
+        let mut expected = Vec::new();
+        for batch in 0..4 {
+            for t in [front, 0, 1, 2] {
+                for row in [0, 1, bottom] {
+                    for c in [1, 2, 3, 4, last] {
+                        expected.push(data[((batch * 3 + t) * 2 + row) * 5 + c]);
+                    }
+                }
+            }
+        }
+        assert_eq!(result, expected, "{mode}");
+    }
+    Ok(())
+}
+
+#[test]
+fn runtime_indexed_padding_is_left_to_the_standalone_kernel() {
     use nxrt_ir::{Attribute, NodeId, static_shape};
     let mut graph = Graph::new();
     graph.set_opset_import("", 29);
