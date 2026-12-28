@@ -14,6 +14,7 @@ Share loaded code and immutable feed descriptions across feedback instances. Kee
 Probe live bindings and the minimum IOSurface budget before claiming fixed-bundle feedback.
 For funded feedback, reserve page-rounded Host capacity once per bank and lane.
 Retain grants through device completion and the last pinned surface. Bind compatible ordinary outputs directly only with a producer lane lease and request mappings scoped to the consumer submission.
+Decline a direct binding that would consume the only destination lane. Keep completed outputs readable until the caller chooses a binding or a Host read.
 The caller owns version selection, publication and cross-plan transfers.
 
 - Within its admission scope, the EP may select, rewrite, fuse, lower, or compile graph regions in its claim/compile path rather than interpret them op by op. Reuse shared IR/optimizer mechanisms for common patterns; keep ANE-specific optimizations out of the generic runtime.

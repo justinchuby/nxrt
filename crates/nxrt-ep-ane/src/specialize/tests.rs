@@ -3868,6 +3868,92 @@ fn opaque_fp16_fields_share_one_publication() -> Result<()> {
             Ok((first, receipt))
         };
         let links = [TensorLink { output, input }];
+        // The producer occupies this instance's only lane. Staging just
+        // the ordinary frame must release it before the second dispatch.
+        // Across funding domains the bank also needs an exact bridge.
+        let other = crate::feedback::funding_tests::Books::new(nxrt_memory_api::DeviceKey::HOST);
+        let mut other_ep =
+            crate::AneExecutionProvider::default().with_feedback_funding(other.funding.clone())?;
+        nxrt_ep_api::ExecutionProvider::initialize(&mut other_ep, &Default::default())?;
+        let mut independent =
+            FixedBundleProgram::select(&source, &[&other_ep], capacity, &bindings)?
+                .program
+                .unwrap();
+        other.check(total);
+        let held = independent.seed(&[view(&fill(1.)), view(&fill(4.))])?;
+        let (first, receipt) = start(&mut next)?;
+        take_traffic();
+        let err = first
+            .then_with_fallback(
+                &mut independent,
+                &links,
+                &host,
+                ResidentTransferLimits {
+                    host_staging: 96,
+                    device_inputs: 96,
+                },
+            )
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("2 free banks"), "{err}");
+        assert!(receipt.outcome().is_some());
+        assert_eq!(take_traffic(), Default::default());
+        drop(held);
+
+        for (shared, bytes) in [(true, 32), (false, 96)] {
+            for (host_staging, device_inputs) in
+                [(bytes - 1, bytes), (bytes, bytes - 1), (bytes, bytes)]
+            {
+                let (first, receipt) = start(&mut next)?;
+                take_traffic();
+                let target = if shared { &mut next } else { &mut independent };
+                let linked = first.then_with_fallback(
+                    target,
+                    &links,
+                    &host,
+                    ResidentTransferLimits {
+                        host_staging,
+                        device_inputs,
+                    },
+                );
+                let copies = take_traffic();
+                if host_staging < bytes || device_inputs < bytes {
+                    let err = linked.err().unwrap();
+                    assert!(
+                        err.to_string()
+                            .contains(&format!("{bytes} Host staging bytes")),
+                        "{err}"
+                    );
+                    assert_eq!(copies, Default::default());
+                    assert!(receipt.outcome().is_some());
+                } else {
+                    let (second, cost) = linked?;
+                    let state = if shared { 0 } else { 64 };
+                    assert_eq!(
+                        (copies.seed, copies.read, copies.input, copies.output),
+                        (state, state, 32, 32)
+                    );
+                    assert_eq!(
+                        (
+                            cost.shared_bytes,
+                            cost.readback_bytes,
+                            cost.upload_bytes,
+                            cost.peak_staging_bytes
+                        ),
+                        (64 - state, bytes, bytes, bytes)
+                    );
+                    let ready = second.finish(&mut [out(&mut y)])?;
+                    assert!(receipt.outcome().is_none());
+                    assert_eq!(y, fill(68.));
+                    drop(ready);
+                }
+                assert_eq!(next.availability()?, slots(2, 1));
+                assert_eq!(independent.availability()?, slots(2, 1));
+                assert!(std::ptr::eq(base.get(), branch.pin()?.get()));
+            }
+        }
+        drop(independent);
+        other.check(0);
         let (first, receipt) = start(&mut next)?;
         let second = first.then_resident(&mut peer, &links)?;
         let drain = second
@@ -3881,7 +3967,17 @@ fn opaque_fp16_fields_share_one_publication() -> Result<()> {
         assert_eq!(peer.availability()?, slots(2, 1));
         take_traffic();
         let (first, receipt) = start(&mut next)?;
-        let second = first.then_resident(&mut peer, &links)?;
+        let (second, cost) =
+            first.then_with_fallback(&mut peer, &links, &host, Default::default())?;
+        assert_eq!(
+            (
+                cost.shared_bytes,
+                cost.readback_bytes,
+                cost.upload_bytes,
+                cost.peak_staging_bytes
+            ),
+            (96, 0, 0, 0)
+        );
         assert_eq!(next.availability()?, slots(1, 0));
         assert_eq!(peer.availability()?, slots(1, 0));
         let final_step = second.finish(&mut [out(&mut y)])?;

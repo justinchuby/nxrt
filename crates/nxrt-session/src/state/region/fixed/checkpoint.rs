@@ -64,6 +64,27 @@ impl Field {
         ))
     }
 
+    fn feed<'a>(&'a self, name: &str, value: crate::HostTensorRef<'a>) -> Result<TensorView<'a>> {
+        if value.dtype() != self.dtype || value.shape() != self.shape {
+            return Err(rejected(format!(
+                "fixed input {name:?} expects {:?} {:?}, got {:?} {:?}. Select a matching profile or convert the input explicitly",
+                self.dtype,
+                self.shape,
+                value.dtype(),
+                value.shape()
+            )));
+        }
+        let bytes = value.try_as_bytes()?;
+        Ok(TensorView::new(
+            DevicePtr(bytes.as_ptr().cast()),
+            self.dtype,
+            &self.shape,
+            &self.strides,
+            DeviceId::cpu(),
+        )
+        .with_retained_backing(value.retained_backing()))
+    }
+
     fn bytes<'a>(&self, tensor: &'a Tensor) -> Result<&'a [u8]> {
         if tensor.dtype != self.dtype || tensor.shape != self.shape {
             return Err(rejected(format!(
@@ -96,7 +117,7 @@ pub(super) enum HostPorts {
 
 pub(super) struct NamedPorts {
     fields: Vec<(String, Field)>,
-    bytes: usize,
+    pub(super) bytes: usize,
 }
 
 impl HostPorts {
@@ -114,7 +135,7 @@ impl HostPorts {
             Err(reason) => Self::Unsupported(reason.into()),
         }
     }
-    fn layout(&self, kind: &str) -> Result<&Arc<NamedPorts>> {
+    pub(super) fn layout(&self, kind: &str) -> Result<&Arc<NamedPorts>> {
         match self {
             Self::Named(layout) => Ok(layout),
             Self::Unsupported(reason) => Err(rejected(format!(
@@ -253,26 +274,7 @@ impl FixedBundleProgram {
                     "missing fixed input {name:?}, supply a tensor link or a named Host feed"
                 ))
             })?;
-            if value.dtype() != field.dtype || value.shape() != field.shape {
-                return Err(rejected(format!(
-                    "fixed input {name:?} expects {:?} {:?}, got {:?} {:?}. Select a matching profile or convert the input explicitly",
-                    field.dtype,
-                    field.shape,
-                    value.dtype(),
-                    value.shape()
-                )));
-            }
-            let bytes = value.try_as_bytes()?;
-            views.push(
-                TensorView::new(
-                    DevicePtr(bytes.as_ptr().cast()),
-                    field.dtype,
-                    &field.shape,
-                    &field.strides,
-                    DeviceId::cpu(),
-                )
-                .with_retained_backing(value.retained_backing()),
-            );
+            views.push(field.feed(name, value)?);
         }
         if let Some(name) = named.keys().next() {
             return Err(rejected(format!(
@@ -326,7 +328,7 @@ impl FixedBundleProgram {
 }
 
 impl FixedOutputReadback {
-    fn reserve(layout: &Arc<NamedPorts>, host: &HostTensorAllocator) -> Result<Self> {
+    pub(super) fn reserve(layout: &Arc<NamedPorts>, host: &HostTensorAllocator) -> Result<Self> {
         let outputs = layout
             .fields
             .iter()
@@ -412,6 +414,17 @@ impl FixedOutputReadback {
             .iter()
             .zip(&mut self.outputs)
             .map(|((_, field), tensor)| field.destination(tensor))
+            .collect()
+    }
+
+    // Indices are resolved against these same named ports before completion.
+    pub(super) fn feeds(&self, indices: &[usize]) -> Result<Vec<TensorView<'_>>> {
+        indices
+            .iter()
+            .map(|&i| {
+                let (name, field) = &self.layout.fields[i];
+                field.feed(name, self.outputs[i].tensor().borrow_host()?)
+            })
             .collect()
     }
 

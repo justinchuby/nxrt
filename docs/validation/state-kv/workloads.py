@@ -48,6 +48,7 @@ CASES = {
         "state::region::fixed::tests::host::invalid_fixed_links_abort_before_dispatch_and_preserve_the_writer",
         "state::region::fixed::tests::host::linked_fixed_steps_share_state_and_reject_cancelled_results",
         "state::region::fixed::tests::host::resident_links_validate_names_authority_and_retire_declines",
+        "state::region::fixed::tests::host::bounded_link_stages_only_on_decline_and_keeps_the_original_ticket",
         "state::region::fixed::tests::host::linked_fixed_bridge_budgets_state_and_ordinary_tensors_together",
         "state::region::fixed::tests::host::fixed_outputs_feed_the_next_host_graph_under_one_ticket",
         "state::region::fixed::tests::host::fixed_host_result_reserves_the_whole_cut_before_copy_or_dispatch",

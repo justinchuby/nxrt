@@ -476,7 +476,30 @@ additional payload storage. Allow a free destination bank and lane
 while the producer's bank and lane are pinned. A decline aborts the
 attempt. Retry from the committed version using a compatible route.
 
-**Host link.** For extra feeds or incompatible layouts, use
+**Allow a bounded bridge.** If the physical representation is unknown,
+supply explicit limits for this edge. The input names, shapes, dtypes
+and logical state bindings still have to agree.
+
+```rust,ignore
+let first = encoder.plan_step(ticket)?.submit(&host, limits, &inputs)?;
+let (second, cost) = first.then_with_fallback(&mut decoder, &links, &host, edge_limits)?;
+let version = second.finish(&mut private_outputs)?.publish()?;
+```
+
+The producer finishes once. Its state bank and ordinary output lease
+have separate lifetimes. Try direct binding first. If the consumer
+declines, read ordinary outputs into governed Host tensors and release
+the output lane. Reuse the state bank when compatible. Otherwise transfer
+the state through an exact checkpoint under the same ticket. Include all
+producer outputs in the readback and each consumer input in the upload.
+The peak Host payload includes the ordinary outputs **and** any simultaneous
+state checkpoint. Admit both limits before reading the first byte.
+`cost` reports logical shared, readback, upload and peak staging bytes for
+this edge. Device faults, failed submissions, authorization errors and
+cancellation terminate the attempt. A consumer that accepts an input
+must retain its own leases until retirement.
+
+**Host link.** For extra feeds or explicit Host delivery, use
 `stage_for_link` or `submit_for_link` to collect only
 the ordinary outputs on Host. The ready step owns the device snapshot
 and those private tensors. Its `with_fixed` method binds the next inputs

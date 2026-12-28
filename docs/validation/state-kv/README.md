@@ -1140,7 +1140,25 @@ input 2. Across both forwards, check 64 seed bytes, zero state readback,
 Only the final publication advances the epoch. Check state (28, 47)
 and output 68.
 
-For comparison, with Host staging the first submission uploads
+The same test exercises `then_with_fallback` with a 64-byte state and
+32-byte frame. Check EP counters between producer and consumer, excluding
+the seed and the final result. The table gives logical bytes on M5 Ultra.
+
+|Consumer|Shared|Readback|Upload|Peak Host staging|
+|---|---:|---:|---:|---:|
+|Compatible peer|96|0|0|0|
+|Same instance with one lane|64|32|32|32|
+|Independent funding domain|0|96|96|96|
+
+The single-lane path reads the frame before reusing its lane. Both bridge
+paths reject either limit one byte short with zero intermediate copies.
+Pin one destination bank in the independent instance and check refusal
+before readback even with sufficient byte limits. Each accepted route
+returns 68. The two staged attempts are discarded and must leave the
+pinned head unchanged. The mock suite also rejects a submission fault
+and cancellation during negotiation without attempting Host fallback.
+
+For comparison, with explicitly selected Host staging the first submission uploads
 64 state bytes and 32 input bytes, returns 32 ordinary bytes and keeps the
 successor on ANE. The second submission borrows that bank and consumes
 the 32-byte result as its input. Check the EP's completed Host copy

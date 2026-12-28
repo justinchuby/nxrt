@@ -151,21 +151,31 @@ pub trait FeedbackDrain {
     fn discard(self: Box<Self>) -> Result<()>;
 }
 
-/// Private, completed result. Only a compatible provider can interpret
-/// the immutable ordinary outputs. They independently pin their storage.
-pub struct ResidentFeedback {
+/// Fenced ordinary outputs in producer order. The provider retains their
+/// allocation independently of the state bank. A declined direct binding
+/// must leave this lease readable without rerunning the producer.
+pub trait FeedbackOutputs: Any {
+    /// Consume the lease after validating and filling the Host destinations.
+    fn read(self: Box<Self>, outputs: &mut [TensorMut]) -> Result<()>;
+}
+
+/// Private result of one successful forward. Either lease can outlive
+/// the other, the submission and the originating kernel.
+pub struct CompletedFeedback {
     pub state: Box<dyn FeedbackSnapshot>,
-    pub outputs: Box<dyn Any>,
+    pub outputs: Box<dyn FeedbackOutputs>,
 }
 
 /// One accepted submission. Only successful completion may expose a successor.
 pub trait FeedbackSubmission: FeedbackDrain {
-    fn finish(self: Box<Self>, outputs: &mut [TensorMut]) -> Result<Box<dyn FeedbackSnapshot>>;
-    /// Wait for success without materializing Host outputs. A provider
-    /// without this capability retires the submission and returns None.
-    fn finish_resident(self: Box<Self>) -> Result<Option<ResidentFeedback>> {
-        self.discard()?;
-        Ok(None)
+    /// Wait for success without reading outputs or releasing their storage.
+    fn complete(self: Box<Self>) -> Result<CompletedFeedback>;
+
+    /// Providers may fuse completion and immediate Host delivery.
+    fn finish(self: Box<Self>, outputs: &mut [TensorMut]) -> Result<Box<dyn FeedbackSnapshot>> {
+        let result = self.complete()?;
+        result.outputs.read(outputs)?;
+        Ok(result.state)
     }
 
     /// Give up the result and transfer the leases to a movable drain
@@ -231,7 +241,7 @@ pub trait FixedBundleKernel {
     fn submit_resident(
         &mut self,
         _base: &dyn FeedbackSnapshot,
-        _outputs: &dyn Any,
+        _outputs: &dyn FeedbackOutputs,
         _indices: &[usize],
     ) -> Result<Option<Box<dyn FeedbackSubmission>>> {
         Ok(None)
