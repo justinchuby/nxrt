@@ -648,6 +648,12 @@ fn admits_source_node<'g>(
             || crate::packed_matmul::accepts_graph(effective)
             || crate::packed_grouped::accepts_graph(effective);
     }
+    // The graph view path removes a single immutable tuple. Batched or
+    // runtime coordinates need the standalone GatherND kernel.
+    if effective.op_type == "GatherND" {
+        return crate::gather::GatherNd::batch_dims(effective, version) == Some(0)
+            && constant_i64(graph, effective, 1).is_ok_and(|tuple| !tuple.is_empty());
+    }
     if effective.op_type == "Pad" {
         return matches!(effective.outputs(), [Some(output)] if constant_pad_schema(graph,effective,*output,version));
     }
@@ -9041,7 +9047,14 @@ fn constant_pad_tail(graph: &Graph, value: ValueId, shape: &[usize]) -> Option<u
 // kernel also implements edge and reflection, so leave those nodes to it.
 fn constant_pad_schema(graph: &Graph, node: &Node, output: ValueId, opset: u64) -> bool {
     use nxrt_ir::Attribute;
-    graph.value(output).dtype() == DataType::Float32
+    // Higher ranks use the flat Pad kernel, even when an outer
+    // singleton would temporarily fit the four-axis graph view.
+    node.inputs()
+        .first()
+        .copied()
+        .flatten()
+        .is_some_and(|id| graph.value(id).tensor_shape().is_some_and(|s| s.len() <= 4))
+        && graph.value(output).dtype() == DataType::Float32
         && opset >= 11
         && (2..=if opset >= 18 { 4 } else { 3 }).contains(&node.inputs().len())
         && node.attributes.iter().all(|(key, attr)| {
@@ -17071,6 +17084,37 @@ fn metal_batched_convolution_preserves_tiles_and_tails() -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+#[test]
+fn batched_gather_nd_and_high_rank_pad_use_standalone_kernels() {
+    use nxrt_ir::{Attribute, NodeId, static_shape};
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    let x = graph.create_value(DataType::Float32, static_shape([2, 3, 4, 5, 6]));
+    let pads = graph.create_value(DataType::Int64, static_shape([10]));
+    let out = graph.create_value(DataType::Float32, static_shape([2, 3, 4, 5, 8]));
+    let pad = Node::new(NodeId(0), "Pad", vec![Some(x), Some(pads)], vec![out]);
+    assert!(!admits_source_node(&graph, &pad, &OnceCell::new(), &|| {
+        true
+    }));
+    let indices = graph.create_value(DataType::Int64, static_shape([2, 1]));
+    let selected = graph.create_value(DataType::Float32, static_shape([2, 4, 5, 6]));
+    let mut gather = Node::new(
+        NodeId(1),
+        "GatherND",
+        vec![Some(x), Some(indices)],
+        vec![selected],
+    );
+    gather
+        .attributes
+        .insert("batch_dims".into(), Attribute::Int(1));
+    assert!(!admits_source_node(
+        &graph,
+        &gather,
+        &OnceCell::new(),
+        &|| true
+    ));
 }
 
 #[test]

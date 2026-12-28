@@ -1968,7 +1968,7 @@ impl ExecutionProvider for DriftProvider {
                 nxrt_ir::pad::Parameters::parse(node, opset)
                     .ok()
                     .is_some_and(|spec| region::PadKernel::supports(&spec, shapes, dtypes)),
-                "ML Drift Pad needs rank at most four FP32 data and valid padding inputs",
+                "ML Drift Pad needs FP32 data, valid padding inputs and constant mode above rank four",
             ))
         } else if is_cast_like(node, opset) {
             // Only the type of the second operand matters. Its dimensions

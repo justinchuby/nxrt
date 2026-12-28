@@ -20124,6 +20124,50 @@ fn check_split(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> any
     Ok(())
 }
 
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
+fn strict_high_rank_constant_pad() -> anyhow::Result<()> {
+    let build = strict_test_builder()?;
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let shape = [2, 2, 2, 2, 3];
+    let x = g.create_named_value("x", DataType::Float32, static_shape(shape));
+    let pads = g.create_named_value("pads", DataType::Int64, static_shape([10]));
+    let fill = g.create_named_value("fill", DataType::Float32, static_shape([]));
+    let y = g.create_named_value("y", DataType::Float32, static_shape(shape));
+    for id in [x, pads, fill] {
+        g.add_input(id);
+    }
+    g.add_output(y);
+    g.insert_node(Node::new(
+        NodeId(0),
+        "Pad",
+        vec![Some(x), Some(pads), Some(fill)],
+        vec![y],
+    ));
+    let mut session = build(g)?;
+    let values: Vec<_> = (0..48).map(|v| v as f32).collect();
+    let input = Tensor::from_f32(&shape, &values)?;
+    // Same shape, changing crops, padding side and fill value.
+    for (sign, value) in [(1, -1.), (-1, -2.), (-1, 4.)] {
+        let pads = Tensor::from_i64(&[10], &[0, 0, 0, 0, sign, 0, 0, 0, 0, -sign])?;
+        let fill = Tensor::from_f32(&[], &[value])?;
+        let result = session.run(&[("x", &input), ("pads", &pads), ("fill", &fill)])?;
+        let expected: Vec<_> = values
+            .chunks_exact(3)
+            .flat_map(|v| {
+                if sign == 1 {
+                    [value, v[0], v[1]]
+                } else {
+                    [v[1], v[2], value]
+                }
+            })
+            .collect();
+        assert_eq!(result[0].to_vec_f32(), expected);
+    }
+    Ok(())
+}
+
 fn check_pad(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyhow::Result<()> {
     let data = Tensor::from_f32(&[2, 3], &[1., 2., 3., 4., 5., 6.])?;
     let axes_value = Tensor::from_i64(&[1], &[-1])?;
