@@ -3746,6 +3746,9 @@ impl HostRegionOffers {
             None
         } else {
             validate_source_for_whole_host_region(&source, &providers, limits)?;
+            // The installed compiler can have a larger budget than its
+            // caller. Audit the complete tree before querying any issuer.
+            validate_portable_host_calls(&source, limits)?;
             Some(source.nodes().keys().collect::<Vec<_>>())
         };
         let admission_nodes = whole_graph_nodes.as_deref().unwrap_or_default();
@@ -5127,12 +5130,27 @@ pub(crate) fn is_plain_region_source(graph: &Graph) -> bool {
     is_unprepared_standard_scope(graph) && !nxrt_executor::contains_model_function_calls(graph)
 }
 
-pub(super) fn is_plain_region_tree(graph: &Graph) -> bool {
-    fn has_only_standard_scopes(graph: &Graph) -> bool {
-        is_unprepared_standard_scope(graph)
-            && graph.subgraphs().values().all(has_only_standard_scopes)
+/// A closed Host program keeps every child in its original lexical scope.
+/// Child catalogs shadow the parent's catalog just as in function expansion.
+pub(super) fn is_portable_host_region_tree(graph: &Graph) -> bool {
+    fn visit(scope: &Graph, inherited: &Graph) -> bool {
+        let catalog = if scope.model_functions.is_empty() {
+            inherited
+        } else {
+            scope
+        };
+        scope.nodes().values().all(|node| {
+            !uses_runtime_leaf_compatibility(node)
+                && (standard_region_domain(node)
+                    || catalog
+                        .model_functions
+                        .contains_key(&nxrt_ir::ModelFunctionKey::from_node(node)))
+        }) && scope
+            .subgraphs()
+            .values()
+            .all(|child| visit(child, catalog))
     }
-    has_only_standard_scopes(graph) && !nxrt_executor::contains_model_function_calls(graph)
+    visit(graph, graph)
 }
 
 pub(crate) fn has_fixed_source_budget_geometry(graph: &Graph) -> bool {
@@ -5159,26 +5177,23 @@ pub(crate) fn is_unprepared_region_source(graph: &Graph) -> bool {
 }
 
 pub(crate) fn is_flat_host_region_source(graph: &Graph) -> bool {
-    graph.subgraphs().is_empty()
-        && graph.nodes().values().all(|node| {
-            !node.has_runtime_artifact()
-                && (standard_region_domain(node)
-                    || graph
-                        .model_functions
-                        .contains_key(&nxrt_ir::ModelFunctionKey::from_node(node)))
-        })
+    graph.subgraphs().is_empty() && is_portable_host_region_tree(graph)
+}
+
+pub(super) fn validate_portable_host_calls(graph: &Graph, limits: &OnnxLoadLimits) -> Result<()> {
+    if nxrt_executor::contains_model_function_calls(graph) {
+        #[cfg(test)]
+        PORTABLE_HOST_SOURCE_AUDITS.set(PORTABLE_HOST_SOURCE_AUDITS.get() + 1);
+        nxrt_executor::validate_portable_function_expansion(graph, limits)?;
+    }
+    Ok(())
 }
 
 pub(crate) fn host_source_fits_function_expansion_budget(
     graph: &Graph,
     limits: &OnnxLoadLimits,
 ) -> bool {
-    if !nxrt_executor::contains_model_function_calls(graph) {
-        return true;
-    }
-    #[cfg(test)]
-    PORTABLE_HOST_SOURCE_AUDITS.set(PORTABLE_HOST_SOURCE_AUDITS.get() + 1);
-    if let Err(error) = nxrt_executor::validate_portable_function_expansion(graph, limits) {
+    if let Err(error) = validate_portable_host_calls(graph, limits) {
         tracing::trace!(%error, "leaving live function expansion to compatibility placement");
         return false;
     }

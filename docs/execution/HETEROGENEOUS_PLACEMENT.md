@@ -259,8 +259,9 @@ still use the existing CUDA/host placement path. Control-flow and sequence
 graphs cannot split. If ordinary ordered whole probes decline, a provider can
 still offer one exact Host region owning the complete control-flow graph
 and its private bodies, with fixed addressable ports. This stays eligible
-with mixed placement disabled. It leaves the existing CUDA and configured
-fallbacks, caller resource scopes, and single-opset exports unchanged. Only a capability decline advances provider selection; other
+with mixed placement disabled or a matching prepared resource domain.
+The existing CUDA and configured fallbacks and single-opset export rules
+still apply. Only a capability decline advances provider selection; other
 provider build errors and runtime errors are not retried on another provider.
 An exclusive Host
 candidate with incomplete coverage is a decline, not a compilation failure.
@@ -393,8 +394,12 @@ Placement and selected-execution admission check ordinary operator coverage.
 Exposed managed strings introduced by expansion still require Host storage,
 even when their shapes are symbolic.
 The Native Host compiler can expand declined straight-line calls inside
-an isolated offer. It preserves the original claim and ordered ports,
-then checks the expanded body against the same storage and state rules.
+an isolated offer, including calls inside existing control-flow branches.
+The outer graph keeps its source IDs and ordered ports. A child uses its own
+function catalog if present and otherwise inherits the enclosing catalog.
+The compiler checks storage and state on the source and on the expanded
+private program. A function that introduces a graph body cannot use this
+expansion path.
 Explicit placement can compare closed Host covers for unprepared custom-domain
 source when all eligible providers are compile-only. Owners and pins still
 apply to the original source nodes. A fixed or exclusive compile-only Host
@@ -463,8 +468,12 @@ incompatible selected provider fails before any region compiles.
 On flat graphs with live model-local calls, closed discovery audits the
 cumulative portable expansion and keeps the original call in placement.
 Any existing legacy legalization checks still run before this retry.
-For a standard source with private control-flow bodies, the same retry
-requires one exact whole offer. Partial offers cannot split the bodies.
+For private control-flow bodies the retry requires one exact whole offer.
+This includes standard operators and calls to visible model-local functions.
+The planner checks the total expansion cost across branches against the
+session limits before querying offers. Ordered candidates share that check.
+The selected owner retains the prepared resource envelope for all children.
+Partial offers cannot split the bodies.
 For a fixed strict Device owner, the plugin can verify live function calls and
 offer the original whole source without going through legacy leaf admission.
 Unverified calls and structural pins keep the compatibility path.

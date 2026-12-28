@@ -39,6 +39,15 @@ struct BodyOutputContract {
     whole_caller_bound_region: bool,
 }
 
+// Only the source may contain calls pending private legalization. Only a
+// compiled program may have replaced an output with an initializer.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HostBodyStage {
+    Source,
+    Lowered,
+    Folded,
+}
+
 struct HostProgramBuild<'a> {
     output: BodyOutputContract,
     label: &'a str,
@@ -326,7 +335,26 @@ impl GraphKernelCompiler for NativeGraphCompiler {
             );
             return Ok(None);
         }
-        if let Err(reason) = Self::validate_root_host_program(graph, leaf.as_ref()) {
+        // Keep the claim in source coordinates. A function inside an
+        // existing control-flow tree is private to the whole program.
+        let candidate = if !graph.subgraphs().is_empty()
+            && crate::contains_model_function_calls(graph)
+        {
+            if let Err(reason) = Self::validate_tensor_structure(graph, TensorProgramPolicy::Root) {
+                tracing::trace!(provider = leaf.name(), %reason, "declining root Host offer");
+                return Ok(None);
+            }
+            match self.expand_host_calls(graph, leaf.as_ref()) {
+                Ok(expanded) => std::borrow::Cow::Owned(expanded),
+                Err(reason) => {
+                    tracing::trace!(provider = leaf.name(), %reason, "leaving function expansion to ordinary preparation");
+                    return Ok(None);
+                }
+            }
+        } else {
+            std::borrow::Cow::Borrowed(graph)
+        };
+        if let Err(reason) = Self::validate_root_host_program(&candidate, leaf.as_ref()) {
             tracing::trace!(provider = leaf.name(), %reason, "declining root Host offer");
             return Ok(None);
         }
@@ -337,7 +365,7 @@ impl GraphKernelCompiler for NativeGraphCompiler {
         if claim.output_values.is_empty() {
             return Ok(None);
         }
-        let Some(private) = self.prepare_host_root(graph, leaf.as_ref())? else {
+        let Some(private) = self.prepare_host_root(candidate, leaf.as_ref())? else {
             return Ok(None);
         };
         let offer = HostRootOffer {
@@ -834,10 +862,10 @@ impl NativeGraphCompiler {
 
     fn prepare_host_root(
         &self,
-        graph: &Graph,
+        graph: std::borrow::Cow<'_, Graph>,
         leaf: &dyn ExecutionProvider,
     ) -> nxrt_ep_api::Result<Option<Graph>> {
-        let mut lowered = match leaf.lower_closed_region(graph) {
+        let mut lowered = match leaf.lower_closed_region(&graph) {
             Ok(lowered) => lowered,
             Err(
                 error @ (nxrt_ir::graph_rewrite::OptimizerError::ProviderDeclined { .. }
@@ -879,18 +907,35 @@ impl NativeGraphCompiler {
                 return Ok(None);
             }
         }
-        let candidate = lowered.as_ref().unwrap_or(graph);
+        let candidate = lowered.as_ref().unwrap_or(&graph);
         if let Some(reason) = self.unsupported_reason(candidate, leaf, candidate.opset_imports()) {
             tracing::trace!(provider = leaf.name(), %reason, "declining root Host offer");
             return Ok(None);
         }
-        Ok(Some(lowered.unwrap_or_else(|| graph.clone())))
+        Ok(Some(lowered.unwrap_or_else(|| graph.into_owned())))
     }
 
     fn host_tensor_storage(value: &nxrt_ir::Value, allow_strings: bool) -> bool {
         value.tensor_dtype().is_some_and(|dtype| {
             dtype.byte_size() != 0 || (allow_strings && dtype == DataType::String)
         })
+    }
+
+    // The outer program can own If/Loop/Scan. Only straight-line function
+    // bodies may expand inside it, under one budget across lexical scopes.
+    fn expand_host_calls(
+        &self,
+        graph: &Graph,
+        leaf: &dyn ExecutionProvider,
+    ) -> crate::Result<Graph> {
+        let mut expanded = graph.clone();
+        crate::functions::legalize_straight_line_host_functions(
+            &mut expanded,
+            leaf,
+            &self.load_limits,
+            super::executor_owns_node,
+        )?;
+        Ok(expanded)
     }
 
     fn prepare_tensor_body(
@@ -910,20 +955,18 @@ impl NativeGraphCompiler {
         }
         let mut graph = request.isolate()?;
         if output.requires_scoped_host_proof() {
-            if let Err(reason) =
-                Self::validate_scoped_host_body(&graph, leaf, output, false, "native tensor body")
-            {
+            if let Err(reason) = Self::validate_scoped_host_body(
+                &graph,
+                leaf,
+                output,
+                HostBodyStage::Source,
+                "native tensor body",
+            ) {
                 return Ok(PreparedGraph::Declined(reason.to_string()));
             }
-            if graph.subgraphs().is_empty() && crate::contains_model_function_calls(&graph) {
-                let mut expanded = graph.clone();
-                match crate::functions::legalize_straight_line_host_functions(
-                    &mut expanded,
-                    leaf,
-                    &self.load_limits,
-                    super::executor_owns_node,
-                ) {
-                    Ok(_) => {}
+            if crate::contains_model_function_calls(&graph) {
+                let expanded = match self.expand_host_calls(&graph, leaf) {
+                    Ok(expanded) => expanded,
                     Err(crate::PreparationError::Optimize(
                         nxrt_ir::graph_rewrite::OptimizerError::ProviderDeclined { reason, .. },
                     )) => return Ok(PreparedGraph::Declined(reason)),
@@ -933,12 +976,18 @@ impl NativeGraphCompiler {
                             source: Box::new(source),
                         });
                     }
-                }
+                };
                 if !Self::preserves_source_ports(&graph, &expanded, output) {
                     return Ok(PreparedGraph::Declined(
                         "private function expansion changed the source port order, dtype, shape, or layout"
                             .into(),
                     ));
+                }
+                if !expanded.subgraphs().is_empty()
+                    && let Err(reason) =
+                        Self::validate_tensor_program(&expanded, TensorProgramPolicy::ControlFlow)
+                {
+                    return Ok(PreparedGraph::Declined(reason));
                 }
                 graph = expanded;
             }
@@ -985,7 +1034,7 @@ impl NativeGraphCompiler {
                 &graph,
                 leaf,
                 output,
-                false,
+                HostBodyStage::Lowered,
                 "lowered native tensor body",
             )
         {
@@ -1108,7 +1157,7 @@ impl NativeGraphCompiler {
         graph: &Graph,
         provider: &dyn ExecutionProvider,
         output: BodyOutputContract,
-        allow_folded_outputs: bool,
+        stage: HostBodyStage,
         context: &str,
     ) -> nxrt_ep_api::Result<()> {
         let storage = output.storage;
@@ -1148,7 +1197,12 @@ impl NativeGraphCompiler {
         } else {
             TensorProgramPolicy::StraightLine
         };
-        Self::validate_tensor_program(graph, policy).map_err(&decline)?;
+        if stage == HostBodyStage::Source {
+            Self::validate_tensor_structure(graph, policy)
+        } else {
+            Self::validate_tensor_program(graph, policy)
+        }
+        .map_err(&decline)?;
         if output.whole_caller_bound_region
             && policy == TensorProgramPolicy::ControlFlow
             && graph.inputs().iter().any(|&id| {
@@ -1186,7 +1240,7 @@ impl NativeGraphCompiler {
         for &id in graph.outputs() {
             let value = graph.value(id);
             if value.producer().is_none()
-                && !(allow_folded_outputs && graph.is_constant_initializer(id))
+                && !(stage == HostBodyStage::Folded && graph.is_constant_initializer(id))
             {
                 return Err(decline(format!(
                     "output value#{} has no producing node in the compiled body",
@@ -1220,6 +1274,22 @@ impl NativeGraphCompiler {
         graph: &Graph,
         policy: TensorProgramPolicy,
     ) -> std::result::Result<(), String> {
+        if matches!(
+            policy,
+            TensorProgramPolicy::ControlFlow | TensorProgramPolicy::Root
+        ) && crate::contains_model_function_calls(graph)
+        {
+            return Err(
+                "nested Host regions require visible tensor operators; expand model-local calls before selecting the region".into(),
+            );
+        }
+        Self::validate_tensor_structure(graph, policy)
+    }
+
+    fn validate_tensor_structure(
+        graph: &Graph,
+        policy: TensorProgramPolicy,
+    ) -> std::result::Result<(), String> {
         let nested_contract = matches!(
             policy,
             TensorProgramPolicy::ControlFlow | TensorProgramPolicy::Root
@@ -1227,11 +1297,6 @@ impl NativeGraphCompiler {
         let flat_string_root = policy == TensorProgramPolicy::Root && graph.subgraphs().is_empty();
         let private_containers =
             policy == TensorProgramPolicy::PrivateContainers || flat_string_root;
-        if nested_contract && crate::contains_model_function_calls(graph) {
-            return Err(
-                "nested Host regions require visible tensor operators; expand model-local calls before selecting the region".into(),
-            );
-        }
         let has_private_containers = private_containers
             && graph
                 .nodes()
@@ -1530,7 +1595,11 @@ impl NativeGraphCompiler {
                 &executor.graph,
                 executor.ep.as_ref(),
                 output,
-                pass_context.is_some_and(|context| !context.required_only()),
+                if pass_context.is_some_and(|context| !context.required_only()) {
+                    HostBodyStage::Folded
+                } else {
+                    HostBodyStage::Lowered
+                },
                 context,
             )?;
         }
@@ -1596,7 +1665,7 @@ impl Executor {
                 owns_random: false,
                 whole_caller_bound_region: !self.graph.subgraphs().is_empty(),
             },
-            true,
+            HostBodyStage::Folded,
             "routed Host region",
         )
     }

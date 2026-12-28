@@ -9097,6 +9097,224 @@ fn fixed_private_if_graph() -> Graph {
     graph
 }
 
+fn private_if_with_calls() -> Graph {
+    let mut graph = fixed_private_if_graph();
+    graph.set_opset_import("", 17);
+    graph.set_opset_import("custom.domain", 1);
+    let owner = graph.topological_order().unwrap()[1];
+    for (name, negate) in [("then_branch", false), ("else_branch", true)] {
+        let mut body = kept_fused_add_relu_graph(true);
+        let x = body.inputs()[0];
+        body.value_mut(x).set_name(Some("captured".into()));
+        body.set_inputs(Vec::new());
+        if negate {
+            let y = body.outputs()[0];
+            let z = body.create_named_value("z", DataType::Float32, static_shape([4]));
+            body.insert_node(Node::new(NodeId(0), "Neg", vec![Some(y)], vec![z]));
+            body.set_outputs(vec![z]);
+        }
+        graph.model_functions = std::mem::take(&mut body.model_functions);
+        graph.set_subgraph(owner, name, body);
+    }
+    graph
+}
+
+#[test]
+fn private_if_calls_keep_one_source_offer_and_expand_only_in_the_compiler() {
+    let graph = private_if_with_calls();
+    let weights = weights();
+    let limits = OnnxLoadLimits::default();
+    let build = || crate::InferenceSession::builder().model_graph(graph.clone(), weights.clone());
+    let mut root = build().build().unwrap();
+    assert!(root.exec.adopted_native_host_program());
+    assert!(!nxrt_executor::contains_model_function_calls(root.graph()));
+    // Force the ordered candidates to prove an unscoped source offer
+    // after their executor-local whole-graph probes decline.
+    let cpu = Arc::new(
+        CpuExecutionProvider::initialized_with_resources(Default::default())
+            .unwrap()
+            .with_host_region_compiler(caller_bound_compiler(&weights, limits)),
+    );
+    let mut first = AcceleratorEp::new(Vec::new());
+    first.host_model_paths = Some(ModelPathLog::default());
+    first.host_offers = Some(Vec::new());
+    first.compiled_regions_only = true;
+    first.legacy_optimizer_decline = Some("fixture needs a complete control-flow offer");
+    let first = Arc::new(first);
+    let order = crate::ExecutionProviderOrder::new(first.clone()).then(cpu.clone());
+    let mut sole = build().execution_provider(cpu).build().unwrap();
+    let before = PORTABLE_HOST_SOURCE_AUDITS.get();
+    let mut ordered = build().execution_providers(order.clone()).build().unwrap();
+    assert_eq!(PORTABLE_HOST_SOURCE_AUDITS.get(), before + 1);
+    assert_eq!(
+        first
+            .host_model_paths
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .len(),
+        1
+    );
+    let mut controlled = build()
+        .execution_providers(order)
+        .placement_control(PlacementControl::new())
+        .build()
+        .unwrap();
+    for (session, ep) in [
+        (&mut sole, EpId(0)),
+        (&mut ordered, EpId(1)),
+        (&mut controlled, EpId(1)),
+    ] {
+        let plan = &session
+            .exec
+            .routing()
+            .expect("the offer owns both branches")
+            .program
+            .plan;
+        assert!(plan.is_compiled_host_cover());
+        assert_eq!(plan.partitions.len(), 1);
+        assert_eq!(plan.partitions[0].ep, ep);
+        assert_eq!(plan.partitions[0].nodes, graph.topological_order().unwrap());
+        assert!(plan.transfers.is_empty());
+        let source = plan.legalized_graph.as_deref().unwrap();
+        assert!(nxrt_executor::contains_model_function_calls(source));
+        assert_eq!(source.subgraphs().len(), 2);
+        for (flag, input, expected) in [
+            (1, [-1., 2., -3., 4.], [1., 0., 10., 0.]),
+            (0, [2., 6., 1., -8.], [-3., -3., -11., 0.]),
+        ] {
+            let x = Tensor::from_f32(&[4], &input).unwrap();
+            let condition = Tensor::from_raw(DataType::Bool, vec![], &[flag]).unwrap();
+            let feeds = [("x", &x), ("condition", &condition)];
+            assert_eq!(root.run(&feeds).unwrap()[0].to_vec_f32(), expected);
+            assert_eq!(session.run(&feeds).unwrap()[0].to_vec_f32(), expected);
+        }
+    }
+}
+
+#[test]
+fn private_if_calls_charge_both_branches_before_querying_an_issuer() {
+    let graph = private_if_with_calls();
+    let weights = weights();
+    // The source and a copy of the catalog in each branch fit. Expanding
+    // both calls against the same session budget must still fail.
+    let catalog: usize = graph
+        .model_functions
+        .values()
+        .map(|f| f.body.num_nodes())
+        .sum();
+    let source_nodes = graph.num_nodes()
+        + catalog
+        + graph
+            .subgraphs()
+            .values()
+            .map(|g| g.num_nodes() + catalog)
+            .sum::<usize>();
+    let limits = OnnxLoadLimits {
+        expanded_nodes: std::num::NonZeroUsize::new(source_nodes).unwrap(),
+        ..Default::default()
+    };
+    nxrt_loader::function_inline::IrFunctionExpansionBudget::new(&limits)
+        .graph(&graph, 0)
+        .unwrap();
+    let mut peer = grouped_host_compiler(&graph, &[]);
+    peer.host_work_failure = Some("never price an over-budget program");
+    let peer = Arc::new(peer);
+    let order = crate::ExecutionProviderOrder::new(peer.clone())
+        .then(linked_compile_only_cpu(&weights, Default::default()));
+    for control in [
+        PlacementControl::new(),
+        PlacementControl::new().require_exclusive(EpId(0)),
+    ] {
+        let error = crate::InferenceSession::builder()
+            .model_graph(graph.clone(), weights.clone())
+            .execution_providers(order.clone())
+            .placement_control(control)
+            .load_limits(limits)
+            .build()
+            .err()
+            .expect("the caller's expansion budget must govern every candidate");
+        assert!(
+            matches!(
+                &error,
+                SessionError::Load(nxrt_loader::LoaderError::LoadLimit {
+                    limit: "expanded_nodes",
+                    ..
+                })
+            ),
+            "{error}"
+        );
+    }
+    assert!(
+        peer.host_model_paths
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(peer.compiled_host_claims.lock().unwrap().is_empty());
+}
+
+#[test]
+fn private_if_calls_decline_graph_valued_functions_in_inherited_catalogs() {
+    let mut graph = private_if_with_calls();
+    let function = graph
+        .model_functions
+        .get_mut(&ModelFunctionKey::new(
+            "custom.domain",
+            "InnerFusedAddRelu",
+            "",
+        ))
+        .unwrap();
+    let body = &mut function.body;
+    let [add, relu] = body.topological_order().unwrap().try_into().unwrap();
+    let sum = body.node(add).outputs()[0].unwrap();
+    let output = body.outputs()[0];
+    body.remove_node(relu);
+    let condition = body.create_named_value("test", DataType::Bool, static_shape([]));
+    body.set_initializer(
+        condition,
+        WeightRef::Inline(Arc::new(nxrt_ir::TensorData::from_raw(
+            DataType::Bool,
+            vec![],
+            vec![1],
+        ))),
+    );
+    let owner = body.insert_node(Node::new(
+        NodeId(0),
+        "If",
+        vec![Some(condition)],
+        vec![output],
+    ));
+    for branch in ["then_branch", "else_branch"] {
+        let mut child = Graph::new();
+        child.set_opset_import("", 17);
+        let x = child.create_named_value(
+            body.value(sum).name.clone().unwrap(),
+            DataType::Float32,
+            static_shape([4]),
+        );
+        let y = child.create_named_value("result", DataType::Float32, static_shape([4]));
+        child.insert_node(Node::new(NodeId(0), "Relu", vec![Some(x)], vec![y]));
+        child.add_output(y);
+        body.set_subgraph(owner, branch, child);
+    }
+    let weights = weights();
+    let limits = OnnxLoadLimits::default();
+    let cpu = linked_compile_only_cpu(&weights, limits);
+    let offers = HostRegionOffers::query(
+        &graph,
+        weights,
+        None,
+        vec![EpCandidate::from_provider(EpId(0), cpu)],
+        &limits,
+    )
+    .unwrap();
+    assert!(offers.offers().is_empty());
+}
+
 #[test]
 fn closed_host_covers_keep_unused_symbolic_inputs_at_ingress() {
     let weights = weights();
