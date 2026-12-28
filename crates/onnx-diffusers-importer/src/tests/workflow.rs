@@ -706,30 +706,37 @@ fn native_flow_pipeline_matches_two_step_diffusers() -> Result<()> {
     Ok(())
 }
 
+fn expose_noise(bundle: &mut WorkflowPackage<'_>) {
+    use nxrt_metadata::{WorkflowEmitMode, WorkflowOutputRole, WorkflowStep};
+    // Observe the selected value at the graph boundary before scheduler scaling.
+    let wf = &mut bundle.metadata.pipeline.as_mut().unwrap().workflow;
+    let mut port = wf.outputs["image"].clone();
+    port.value_range = None;
+    port.role = WorkflowOutputRole::Tensor;
+    port.contract = wf.inputs.get("noise").map_or_else(
+        || wf.state["state"].contract.clone(),
+        |input| input.contract.clone(),
+    );
+    wf.outputs.insert("selected".into(), port);
+    wf.steps.push(WorkflowStep::Emit {
+        output: "selected".into(),
+        value: "initial_noise".into(),
+        mode: WorkflowEmitMode::Replace,
+        axis: None,
+        when: None,
+        valid_length: None,
+        stream: None,
+    });
+}
+
 #[test]
 fn noise_choice_replays_seed_and_explicit_latents() -> Result<()> {
-    use nxrt_metadata::{WorkflowEmitMode, WorkflowOutputRole, WorkflowStep};
     let root = snapshot(false);
     write_clip_tokenizers(root.path())?;
     let build = |mode, dir: &str| -> Result<_> {
         let model = import_diffusers(root.path(), Arc::new(Admission), media_options(mode, 1, 2))?;
-        // Observe the selected value at the graph boundary before scheduler scaling.
         let mut bundle = WorkflowPackage::from_assembly(&model)?;
-        let wf = &mut bundle.metadata.pipeline.as_mut().unwrap().workflow;
-        let mut port = wf.outputs["image"].clone();
-        port.value_range = None;
-        port.role = WorkflowOutputRole::Tensor;
-        port.contract = wf.state["state"].contract.clone();
-        wf.outputs.insert("selected".into(), port);
-        wf.steps.push(WorkflowStep::Emit {
-            output: "selected".into(),
-            value: "initial_noise".into(),
-            mode: WorkflowEmitMode::Replace,
-            axis: None,
-            when: None,
-            valid_length: None,
-            stream: None,
-        });
+        expose_noise(&mut bundle);
         let path = root.path().join(dir);
         bundle.write(&path, ModelFormat::Binary, WeightExport::External)?;
         open_engine(&path)
