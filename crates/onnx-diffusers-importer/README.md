@@ -82,7 +82,8 @@ noise. Explicit noise supplies the batch size unless specified, in which
 case both must agree. Seeded requests default to the exported batch size.
 The batch times the package T5 capacity must fit 1,048,576 tokens.
 
-Other profiles retain fixed batch. Checked images, frame sequences,
+AnimateDiff uses the same batch control for ordered frames.
+Other profiles retain fixed batch. Checked images, frame walks,
 editing and explicit stream profiles still require their exported dimensions.
 
 `--model-format binary|textproto|json` applies to every graph. Use
@@ -433,8 +434,13 @@ Use `import_animatediff(base, motion, compute, admission, options)` to build
 a text-to-video workflow. The Stable Diffusion base directory provides
 the tokenizer, CLIP, scheduler, VAE, optional checker and original UNet
 configuration. Only the combined motion directory supplies UNet weights.
-Set `options.batch` to the frame count (2 through the smaller of 4096 and
+Set `options.batch` to the default frame count (2 through the smaller of 4096 and
 the checkpoint capacity). Use supplied TCHW noise or a Philox stream.
+With `NoiseInput::Supplied` and no checker, the workflow binds the frame
+count through the `batch` input (CLI `--frames`). Explicit noise can supply
+the count. Width, height, steps and guidance follow the SD request contract.
+The motion position capacity and the whole-clip pixel and token budgets
+apply to each request. Checked and explicit stream profiles use fixed grids.
 Pass raw prompt text or explicit token rows in the same order as SD.
 The output key `image` carries a video of shape [frames,3,height,width]
 in [0,1]. Choose the playback rate and container in the application.

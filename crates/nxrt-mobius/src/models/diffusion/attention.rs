@@ -324,8 +324,6 @@ pub(super) fn restore_raster(op: &mut OpBuilder<'_>, rows: &Value, shape: &Value
 
 /// A sequence of frame-wise self-attention pairs at each spatial location.
 pub struct MotionTransformer {
-    pub batch: usize,
-    pub frames: usize,
     pub norm: GroupNorm,
     pub input: Linear,
     pub layers: Vec<(ContextBlock, crate::builder::Parameter)>,
@@ -338,29 +336,63 @@ impl MotionTransformer {
         ctx: &SpatialContext<'_>,
         x: &Value,
         channels: usize,
+        axes: &super::unet::MotionAxes,
     ) -> Result<Value> {
-        let [b, f, c] = [self.batch, self.frames, channels].map(i64::try_from);
-        let (Ok(b @ 1..), Ok(f @ 1..), Ok(c @ 1..)) = (b, f, c) else {
-            return Err(invalid("invalid motion dimensions"));
-        };
+        use super::{policy::concatenate_dims, unet::MotionAxes};
+        use crate::builder::Input;
+        let c = i64::try_from(channels).map_err(|_| invalid("invalid motion width"))?;
         if self.layers.is_empty() {
             return Err(invalid("empty motion module"));
         }
         let shape = op.shape(x)?;
         // Normalize the whole clip per channel group, including the frame axis.
-        let y = op.reshape_to(x, &[b, f, c, -1])?;
+        let y = match axes {
+            MotionAxes::Fixed(b, f) => op.reshape_to(x, &[*b, *f, c, -1])?,
+            MotionAxes::Dynamic(b, f) => {
+                let dims = concatenate_dims(op, &[b.into(), f.into(), Input::Ints(&[c, -1])])?;
+                op.reshape(x, &dims)?
+            }
+        };
         let y = op.transpose(&y, &[0, 2, 1, 3])?;
         let y = self.norm.forward(op, ctx, &y, channels)?;
         let y = op.transpose(&y, &[0, 3, 2, 1])?;
-        let y = op.reshape_to(&y, &[-1, f, c])?;
+        let y = match axes {
+            MotionAxes::Fixed(_, f) => op.reshape_to(&y, &[-1, *f, c])?,
+            MotionAxes::Dynamic(_, f) => {
+                let dims =
+                    concatenate_dims(op, &[Input::Ints(&[-1]), f.into(), Input::Ints(&[c])])?;
+                op.reshape(&y, &dims)?
+            }
+        };
         let mut rows = self.input.forward(op, y)?;
         for (block, table) in &self.layers {
             let pos = crate::nn::read_parameter(op, table, ctx.dtype)?;
-            let pos = super::flow::slice_axis(op, &pos, 0, f, 1)?;
+            let pos = match axes {
+                MotionAxes::Fixed(_, f) => super::flow::slice_axis(op, &pos, 0, *f, 1)?,
+                MotionAxes::Dynamic(_, f) => op.onnx(
+                    "Slice",
+                    &[
+                        (&pos).into(),
+                        Input::Ints(&[0]),
+                        f.into(),
+                        Input::Ints(&[1]),
+                    ],
+                    &[],
+                )?,
+            };
             rows = block.attend(op, rows, None, Some(&pos), None)?;
         }
         let y = self.output.forward(op, rows)?;
-        let y = op.reshape_to(&y, &[b, -1, f, c])?;
+        let y = match axes {
+            MotionAxes::Fixed(b, f) => op.reshape_to(&y, &[*b, -1, *f, c])?,
+            MotionAxes::Dynamic(b, f) => {
+                let dims = concatenate_dims(
+                    op,
+                    &[b.into(), Input::Ints(&[-1]), f.into(), Input::Ints(&[c])],
+                )?;
+                op.reshape(&y, &dims)?
+            }
+        };
         let y = op.transpose(&y, &[0, 2, 3, 1])?;
         let y = op.reshape(&y, &shape)?;
         op.add(x, &y)

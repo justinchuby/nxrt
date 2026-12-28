@@ -324,7 +324,7 @@ fn assemble(
         "unsupported pipeline or required output processing: {:?}",
         i.requirements
     );
-    let dynamic = motion.is_none() && !checked && matches!(o.noise, NoiseInput::Supplied);
+    let dynamic = !checked && matches!(o.noise, NoiseInput::Supplied);
     let text_default = if dynamic && flow {
         let encoder = &i.components[&Role::SecondTextEncoder].config;
         let mut capacity = 512;
@@ -492,6 +492,7 @@ fn assemble(
 
     let prep = Stage::policy("prepare", shape.prepare(limits, guided, f)?);
     let mut initial = None;
+    let mut frame_limit = None;
     let denoiser = if let Some((dir, compute)) = motion {
         let video = VideoUnet {
             compute,
@@ -503,7 +504,9 @@ fn assemble(
                 .dimension("max_position_embeddings")?
                 .try_into()?,
         };
-        Stage::learned("unet", video.motion_frames(dir, &o, admission.clone(), &i)?)?
+        let (model, capacity) = video.motion_frames(dir, &o, admission.clone(), &i, dynamic)?;
+        frame_limit = Some(capacity);
+        Stage::learned("unet", model)?
     } else if let Some(grid) = geometry {
         let (component, pack) = i.components[&Role::Denoiser].build_flow(
             PackedImageModel::Flux,
@@ -569,10 +572,12 @@ fn assemble(
         )?;
         ImageBatch::PromptRows {
             layout,
+            minimum: if frame_limit.is_some() { 2 } else { 1 },
             limit: MAX_TEXT_TOKENS
                 .checked_div(layout.groups())
                 .and_then(|n| n.checked_div(seq))
-                .context("invalid CLIP length")?,
+                .context("invalid CLIP length")?
+                .min(frame_limit.unwrap_or(usize::MAX)),
         }
     } else if flow && dynamic {
         ImageBatch::SharedPrompt(MAX_TEXT_TOKENS / o.t5_tokens.context("missing T5 capacity")?)
@@ -670,6 +675,7 @@ fn assemble(
         &o,
         admission,
         TextConditioning {
+            frame_input: dynamic && motion.is_some(),
             layout,
             rows,
             image: (!dynamic).then_some(image),
@@ -1004,6 +1010,7 @@ fn flow_text_inputs(
 }
 
 struct TextConditioning {
+    frame_input: bool,
     layout: Option<PromptLayout>,
     rows: usize,
     image: Option<[usize; 4]>,
@@ -1017,6 +1024,7 @@ fn conditioning(
     o: &TokenPipelineOptions,
     admission: Arc<dyn ExternalMappingAdmission>,
     TextConditioning {
+        frame_input,
         layout,
         rows,
         image,
@@ -1260,6 +1268,9 @@ fn conditioning(
                 ("pooler_output", "pooled"),
             ],
         ));
+    }
+    if frame_input {
+        inputs.insert("frames".into(), "actual_batch".into());
     }
     let prediction = WorkflowStep::Invoke {
         component: if o.t5_tokens.is_some() {

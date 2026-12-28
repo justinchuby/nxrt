@@ -156,8 +156,6 @@ impl Bindings<'_, Config> {
         };
         let c = self.config.widths[j];
         Ok(Some(Box::new(MotionTransformer {
-            batch: m.geometry.batch,
-            frames: m.geometry.frames,
             norm: self.norm(&format!("{n}.norm"), 1e-6),
             input: self.linear(&format!("{n}.proj_in"), c, c, true)?,
             layers: (0..depth)
@@ -300,7 +298,9 @@ impl Bindings<'_, Config> {
             })
             .collect::<Result<_>>()?;
         Ok(ConditionalUnet {
-            clips: c.video_profile().map(|g| [g.batch as i64, g.frames as i64]),
+            clips: c
+                .video_profile()
+                .map(|g| ClipLayout::Fixed([g.batch as i64, g.frames as i64])),
             output_channels: c.output_channels,
             channels: c.channels,
             input: self.conv("conv_in", c.channels, first, 3, 1)?,

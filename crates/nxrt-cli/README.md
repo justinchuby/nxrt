@@ -101,6 +101,7 @@ Omit the prompt for unconditional generation.
 ```sh
 nxrt import ./sd-base --motion-dir ./motion-unet --frames 8 --latent-height 32 --latent-width 48 --steps 12 --package-dir motion
 nxrt generate ./motion "A paper boat drifting downstream" --seed 42 --output frames
+nxrt generate ./motion "A paper boat drifting downstream" --seed 42 --frames 4 --width 256 --height 384 --guidance-scale 2 --output portrait
 nxrt import ./dance-diffusion --steps 50 --package-dir waveform
 nxrt generate ./waveform --seed 42 --output clip.wav
 nxrt generate ./waveform --seed 42 --steps 25 --output preview.wav
@@ -110,7 +111,11 @@ nxrt generate ./pixels --seed 42 --output sample.png
 
 AnimateDiff needs a complete UNetMotionModel with the motion weights already
 combined. The SD base supplies configuration, tokenizer, CLIP and VAE.
-The fixed frame count is part of the exported clip. The output is a new
+For bases without a safety checker, the export sets defaults. Each request
+can set `--frames` from 2 through the smaller of 4096 and the motion
+position capacity, subject to the token and pixel budgets. Use `--frames`
+instead of `--batch` for video. Checked profiles retain fixed dimensions.
+The output is a new
 directory of ordered PNGs starting at `0000.png`. Choose the frame rate
 and container when assembling the clip.
 

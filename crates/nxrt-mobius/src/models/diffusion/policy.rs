@@ -70,7 +70,7 @@ fn patch_grid(op: &mut OpBuilder<'_>, latent: &Value) -> Result<Value> {
     op.add(&grid, &guard)
 }
 
-fn concatenate_dims(op: &mut OpBuilder<'_>, inputs: &[Input<'_>]) -> Result<Value> {
+pub(super) fn concatenate_dims(op: &mut OpBuilder<'_>, inputs: &[Input<'_>]) -> Result<Value> {
     op.onnx("Concat", inputs, &[("axis", Attribute::Int(0))])
 }
 

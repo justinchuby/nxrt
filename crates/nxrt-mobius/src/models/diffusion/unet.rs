@@ -34,9 +34,22 @@ pub struct ResolutionStage {
     pub transition: Option<SpatialProjection>,
 }
 
+pub(super) enum MotionAxes {
+    Fixed(i64, i64),
+    Dynamic(Value, Value),
+}
+
+pub enum ClipLayout {
+    Fixed([i64; 2]),
+    /// Frame-major rows with a common sampling time across guidance groups.
+    SharedStep {
+        frames: Value,
+    },
+}
+
 pub struct ConditionalUnet {
     pub output_channels: usize,
-    pub clips: Option<[i64; 2]>,
+    pub clips: Option<ClipLayout>,
     pub channels: usize,
     pub input: SpatialProjection,
     pub time: TimeEmbedding,
@@ -49,6 +62,7 @@ pub struct ConditionalUnet {
 
 type Map = (Value, usize);
 struct Condition<'a> {
+    clips: Option<MotionAxes>,
     ctx: &'a SpatialContext<'a>,
     time: Value,
     contexts: &'a [EncoderContext<'a>],
@@ -91,7 +105,15 @@ impl Condition<'_> {
             };
         }
         if let Some(motion) = &layer.motion {
-            y = motion.forward(op, self.ctx, &y, width)?;
+            y = motion.forward(
+                op,
+                self.ctx,
+                &y,
+                width,
+                self.clips
+                    .as_ref()
+                    .ok_or_else(|| invalid("missing motion clip layout"))?,
+            )?;
         }
         Ok((y, width))
     }
@@ -146,6 +168,21 @@ impl ConditionalUnet {
         extra: Option<&Value>,
     ) -> Result<Value> {
         self.validate()?;
+        let (clips, timestep) = match &self.clips {
+            Some(ClipLayout::SharedStep { frames }) => {
+                // The scheduler repeats one scalar per row. Recover the guidance
+                // group count once and project only the common timestep.
+                let f = op.reshape_to(frames, &[1])?;
+                let rows = op.shape(&timestep)?;
+                let groups = op.onnx("Div", &[(&rows).into(), (&f).into()], &[])?;
+                (
+                    Some(MotionAxes::Dynamic(groups, f)),
+                    super::flow::slice_axis(op, &timestep, 0, 1, 0)?,
+                )
+            }
+            Some(ClipLayout::Fixed([b, f])) => (Some(MotionAxes::Fixed(*b, *f)), timestep),
+            None => (None, timestep),
+        };
         let mut embedding = self.time.forward(op, timestep)?;
         if let Some(extra) = extra {
             embedding = op.add(&embedding, extra)?;
@@ -153,7 +190,7 @@ impl ConditionalUnet {
         // Embed each timestep once per clip. For a single clip the projected
         // time vector broadcasts directly at each residual addition.
         let mut time = Activation::Silu.forward(op, embedding)?;
-        if let Some([b, f]) = self.clips
+        if let Some(ClipLayout::Fixed([b, f])) = self.clips
             && b > 1
             && f > 1
         {
@@ -167,6 +204,7 @@ impl ConditionalUnet {
             time = op.reshape_to(&time, &[-1, d])?;
         }
         let cond = Condition {
+            clips,
             ctx,
             time,
             contexts,
