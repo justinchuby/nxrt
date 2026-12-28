@@ -167,6 +167,8 @@ CASES = {
         "tests::managed_package::loopback_uses_the_same_generation_after_relocation_and_restart",
     ],
     "nxrt-serving-test": [
+        "driver::tests::admission_tests::disconnected_versioned_turn_releases_queued_lease_without_advancing",
+        "driver::tests::admission_tests::versioned_native_turns_validate_the_leased_owner_before_admission",
         "driver::tests::native_fork_publication_tests::driver_fork_retains_source_lease_until_registry_publication_or_cleanup",
         "driver::tests::admission_tests::portable_native_workflow_missing_ack_is_uncertain",
         "driver::tests::admission_tests::portable_native_workflow_migrates_between_two_real_serving_workers",

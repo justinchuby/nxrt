@@ -132,18 +132,16 @@ mod admission_tests {
         ))
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn two_native_workers_run_distinct_sessions_concurrently_with_colliding_local_ids() {
+    fn two_native_workers() -> EngineDriver {
         let model_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests/fixtures/tiny-llm");
         let config = nxrt_engine::EngineConfig {
             native_device: Some(nxrt_engine::NativeDecodeDevice::Cpu),
             ..nxrt_engine::EngineConfig::default()
         };
-        let build_config = config.clone();
         let (driver, ()) = EngineDriver::start_workers(
             move || {
-                let (engine, factory) = native_worker_pool(model_dir, build_config)?;
+                let (engine, factory) = native_worker_pool(model_dir, config)?;
                 Ok((engine, (), Arc::new(factory)))
             },
             crate::ParallelWorkerCount::new(2).unwrap(),
@@ -152,6 +150,224 @@ mod admission_tests {
             Arc::new(Default::default()),
         )
         .expect("start two Native workers");
+        driver
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn versioned_native_turns_validate_the_leased_owner_before_admission()
+    -> anyhow::Result<()> {
+        use GenerationDelivery::{Buffered, Streaming};
+        use nxrt_engine::{GeneratePrompt, SessionPromptMode};
+
+        async fn finish(generation: DriverGeneration) -> anyhow::Result<GenerateResult> {
+            generation.admission.await??;
+            let mut events = generation.events;
+            while let Some(event) = events.recv().await {
+                match event {
+                    DriverEvent::Finished(result) => return Ok(result),
+                    DriverEvent::Error(error) => return Err(error.into()),
+                    _ => {}
+                }
+            }
+            anyhow::bail!("missing terminal event")
+        }
+
+        let driver = two_native_workers();
+        let a = driver.create_session().await?;
+        let b = driver.create_session().await?;
+        let peer = driver.create_session_on(Some(a.worker)).await?;
+        assert_eq!(a.engine_session_id, b.engine_session_id);
+        assert_ne!(a.engine_session_id, peer.engine_session_id);
+        let leases = crate::lease::SessionLeases::with_shards(1);
+        let acquire = |placement| {
+            leases
+                .acquire(driver.binding(placement), "version-test")
+                .unwrap()
+        };
+        let base = driver.native_session_version(&acquire(a)).await?;
+        let mut append = warmup_request();
+        append.options.session_prompt_mode = SessionPromptMode::Append;
+        append.options.greedy = true;
+        append.options.stop_on_eos = false;
+        let (first, receipt) = driver
+            .generate_native_at_version(
+                acquire(a),
+                base,
+                append.clone(),
+                ToolCallPolicy::Disabled,
+                Buffered,
+            )
+            .await?;
+        let initial = finish(first).await?;
+        assert_eq!(driver.session_token_count(a).await?, 2);
+        let after = receipt.committed_version().unwrap();
+        assert_ne!(after, base);
+        assert_eq!(driver.native_session_version(&acquire(a)).await?, after);
+
+        let mut ambiguous = append.clone();
+        ambiguous.prompt = GeneratePrompt::Text("unknown token boundary".into());
+        let mut full = append.clone();
+        full.options.session_prompt_mode = SessionPromptMode::Full;
+        for (target, stamp, request, expected) in [
+            // Same local id, generation and revision. Only the owner differs.
+            (b, base, append.clone(), DriverFailureKind::SessionConflict),
+            (
+                peer,
+                after,
+                append.clone(),
+                DriverFailureKind::SessionConflict,
+            ),
+            (a, base, full, DriverFailureKind::SessionConflict),
+            (a, after, ambiguous, DriverFailureKind::InvalidRequest),
+        ] {
+            let (turn, rejected) = driver
+                .generate_native_at_version(
+                    acquire(target),
+                    stamp,
+                    request,
+                    ToolCallPolicy::Disabled,
+                    Streaming,
+                )
+                .await?;
+            assert_eq!(turn.admission.await?.unwrap_err().kind, expected);
+            let mut events = turn.events;
+            assert!(
+                matches!(events.recv().await, Some(DriverEvent::Error(err)) if err.kind == expected)
+            );
+            assert!(events.recv().await.is_none());
+            assert_eq!(rejected.committed_version(), None);
+            assert_eq!(leases.held(), 0);
+            assert_eq!(driver.native_session_version(&acquire(a)).await?, after);
+        }
+        assert_eq!(driver.session_token_count(b).await?, 0);
+        assert_eq!(driver.session_token_count(peer).await?, 0);
+
+        let (next, second) = driver
+            .generate_native_at_version(
+                acquire(a),
+                after,
+                append.clone(),
+                ToolCallPolicy::Disabled,
+                Streaming,
+            )
+            .await?;
+        let result = finish(next).await?;
+        assert_eq!(driver.session_token_count(a).await?, 4);
+        let current = second.committed_version().unwrap();
+        assert_ne!(after, current);
+        assert_eq!(receipt.committed_version(), Some(after));
+        assert_eq!(driver.native_session_version(&acquire(a)).await?, current);
+
+        // Ordinary submissions always reconcile a complete prompt, even
+        // when a caller left Append set. Use a fresh peer as the oracle.
+        let mut fresh = append.clone();
+        fresh.prompt = GeneratePrompt::TokenIds(vec![0, initial.token_ids[0], 0]);
+        let reference = finish(
+            driver
+                .generate_on(
+                    Some(acquire(b)),
+                    fresh,
+                    ToolCallPolicy::Disabled,
+                    None,
+                    Buffered,
+                    None,
+                )
+                .await?,
+        )
+        .await?;
+        assert_eq!(result.token_ids.as_slice(), reference.token_ids.as_slice());
+        let replaced = finish(
+            driver
+                .generate_on(
+                    Some(acquire(a)),
+                    append,
+                    ToolCallPolicy::Disabled,
+                    None,
+                    Buffered,
+                    None,
+                )
+                .await?,
+        )
+        .await?;
+        assert_eq!(replaced.token_ids.as_slice(), initial.token_ids.as_slice());
+        assert_eq!(driver.session_token_count(a).await?, 2);
+        let equal_length = driver.native_session_version(&acquire(a)).await?;
+        assert_ne!(equal_length, after);
+        let (stale, refused) = driver
+            .generate_native_at_version(
+                acquire(a),
+                after,
+                warmup_request(),
+                ToolCallPolicy::Disabled,
+                Buffered,
+            )
+            .await?;
+        assert_eq!(
+            stale.admission.await?.unwrap_err().kind,
+            DriverFailureKind::SessionConflict
+        );
+        assert_eq!(refused.committed_version(), None);
+        assert_eq!(
+            driver.native_session_version(&acquire(a)).await?,
+            equal_length
+        );
+        let mut edit = warmup_request();
+        edit.prompt = GeneratePrompt::TokenIds(vec![1, 0]);
+        edit.options.session_prompt_mode = SessionPromptMode::Full;
+        let (replacement, accepted) = driver
+            .generate_native_at_version(
+                acquire(a),
+                equal_length,
+                edit,
+                ToolCallPolicy::Disabled,
+                Buffered,
+            )
+            .await?;
+        finish(replacement).await?;
+        assert_eq!(driver.session_token_count(a).await?, 3);
+        assert_eq!(
+            accepted.committed_version(),
+            Some(driver.native_session_version(&acquire(a)).await?)
+        );
+        driver.shutdown();
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn disconnected_versioned_turn_releases_queued_lease_without_advancing()
+    -> anyhow::Result<()> {
+        let driver = two_native_workers();
+        let a = driver.create_session_on(Some(WorkerId::PRIMARY)).await?;
+        let leases = crate::lease::SessionLeases::with_shards(1);
+        let acquire = || leases.acquire(driver.binding(a), "queued-turn").unwrap();
+        let base = driver.native_session_version(&acquire()).await?;
+        for delivery in [GenerationDelivery::Buffered, GenerationDelivery::Streaming] {
+            let release = block_worker(&driver).await;
+            let (turn, receipt) = driver
+                .generate_native_at_version(
+                    acquire(),
+                    base,
+                    warmup_request(),
+                    ToolCallPolicy::Disabled,
+                    delivery,
+                )
+                .await?;
+            drop(turn);
+            assert_eq!(leases.held(), 1);
+            release.send(()).unwrap();
+            wait_for_prior_commands(&driver).await;
+            assert_eq!(leases.held(), 0);
+            assert_eq!(receipt.committed_version(), None);
+            assert_eq!(driver.native_session_version(&acquire()).await?, base);
+            assert_eq!(driver.session_token_count(a).await?, 0);
+        }
+        driver.shutdown();
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn two_native_workers_run_distinct_sessions_concurrently_with_colliding_local_ids() {
+        let driver = two_native_workers();
 
         let first = driver.create_session().await.expect("first session");
         let second = driver.create_session().await.expect("second session");
@@ -211,24 +427,7 @@ mod admission_tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn w2_resource_snapshot_tracks_worker1_host_release_without_worker0_command() {
-        let model_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../tests/fixtures/tiny-llm");
-        let config = nxrt_engine::EngineConfig {
-            native_device: Some(nxrt_engine::NativeDecodeDevice::Cpu),
-            ..nxrt_engine::EngineConfig::default()
-        };
-        let build_config = config.clone();
-        let (driver, ()) = EngineDriver::start_workers(
-            move || {
-                let (engine, factory) = native_worker_pool(model_dir, build_config)?;
-                Ok((engine, (), Arc::new(factory)))
-            },
-            crate::ParallelWorkerCount::new(2).unwrap(),
-            1,
-            8,
-            Arc::new(Default::default()),
-        )
-        .expect("start two Native workers");
+        let driver = two_native_workers();
 
         let mut worker0_at_ready = driver
             .resource_snapshot
@@ -287,24 +486,7 @@ mod admission_tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn one_worker_failure_loses_only_its_sessions() {
-        let model_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../tests/fixtures/tiny-llm");
-        let config = nxrt_engine::EngineConfig {
-            native_device: Some(nxrt_engine::NativeDecodeDevice::Cpu),
-            ..nxrt_engine::EngineConfig::default()
-        };
-        let build_config = config.clone();
-        let (driver, ()) = EngineDriver::start_workers(
-            move || {
-                let (engine, factory) = native_worker_pool(model_dir, build_config)?;
-                Ok((engine, (), Arc::new(factory)))
-            },
-            crate::ParallelWorkerCount::new(2).unwrap(),
-            1,
-            8,
-            Arc::new(Default::default()),
-        )
-        .expect("start two Native workers");
+        let driver = two_native_workers();
         let lost = driver.create_session().await.expect("worker 0 session");
         let survivor = driver.create_session().await.expect("worker 1 session");
 
@@ -1056,7 +1238,6 @@ mod admission_tests {
                 admission: Some(admission),
                 events,
                 _permit: WorkerPermit::untracked(permit),
-                _lease: None,
                 metrics: GenerationMetrics::start(),
             },
             admission_rx,
@@ -1423,7 +1604,6 @@ mod admission_tests {
                 delivery_mode: GenerationDelivery::Buffered,
                 request,
                 tool_call_policy: ToolCallPolicy::Disabled,
-                lease: None,
                 admission,
                 events,
                 permit: WorkerPermit::untracked(permit),
@@ -1492,7 +1672,6 @@ mod admission_tests {
                 delivery_mode: GenerationDelivery::Buffered,
                 request,
                 tool_call_policy: ToolCallPolicy::Disabled,
-                lease: None,
                 admission,
                 events,
                 permit: WorkerPermit::untracked(Arc::clone(&capacity).try_acquire_owned().unwrap()),
@@ -1552,7 +1731,6 @@ mod admission_tests {
                     delivery_mode: GenerationDelivery::Buffered,
                     request,
                     tool_call_policy: ToolCallPolicy::Disabled,
-                    lease: None,
                     admission,
                     events,
                     permit: WorkerPermit::untracked(permit),
@@ -2212,7 +2390,6 @@ mod driver_delivery_tests {
                 admission: None,
                 events,
                 _permit: WorkerPermit::untracked(permit),
-                _lease: None,
                 metrics: GenerationMetrics::start(),
             },
             events_rx,

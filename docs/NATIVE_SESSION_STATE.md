@@ -89,6 +89,50 @@ before writing. Save while active when the caller requires a guaranteed
 opportunity to export. The file writer borrows a retained boundary directly.
 The separate `capture_native_session` API still copies from the active owner.
 
+### Versioned turns on a serving worker
+
+An in-process client can release a worker during a tool wait. Save the stamp
+associated with the output that triggered the tool. Acquire a new lease for
+that same session when the result arrives. The lease routes the request,
+and the stamp proves which history the result belongs to. Worker-local
+session numbers can collide.
+
+```rust,ignore
+// Observe once while the starting history is known.
+let base = driver.native_session_version(&lease).await?;
+drop(lease);
+// After the wait, reacquire the lease and supply only the new token IDs.
+let mut request = GenerateRequest::new(GeneratePrompt::TokenIds(new_tokens));
+request.options.session_prompt_mode = SessionPromptMode::Append;
+let (turn, receipt) = driver.generate_native_at_version(
+    new_lease, base, request, ToolCallPolicy::Disabled, GenerationDelivery::Streaming,
+).await?;
+turn.admission.await??;
+let mut events = turn.events;
+while let Some(event) = events.recv().await {
+    match event {
+        DriverEvent::Finished(result) => {
+            record_result(result, receipt.committed_version())?;
+            break;
+        }
+        DriverEvent::Error(error) => return Err(error.into()),
+        _ => {}
+    }
+}
+```
+
+The owner validates the base before model admission or token delivery. A
+stale base yields `DriverFailureKind::SessionConflict`. The receipt records
+the new version before the lease is released. Keep it with that result,
+even if another writer starts immediately. On missing completion, missing
+version or conflict, reconcile the history before resubmitting. A failed
+stream may already have published a prefix. A successful buffered or
+streaming turn can use the same receipt protocol.
+
+Use Full for edited prompts. The ordinary HTTP routes still supply full
+rendered prompts. No version stamp crosses the wire. Media and workflow
+inputs keep their existing delivery paths.
+
 ### Partitioning prefix reuse
 
 A trusted host can call `engine.create_native_session_in_scope(scope)` with a

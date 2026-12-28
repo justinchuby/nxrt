@@ -740,6 +740,7 @@ pub(crate) fn generation_failure(error: DriverFailure) -> ApiError {
         // off the engine's own type, so neither status depends on wording.
         DriverFailureKind::PackageExecution(capability) => package_execution_failure(capability),
         DriverFailureKind::WorkerUnavailable => ApiError::unavailable(error.message),
+        DriverFailureKind::SessionConflict => ApiError::conflict(error.message),
         DriverFailureKind::InvalidRequest => ApiError::invalid_request(error.message),
         DriverFailureKind::Internal => {
             ApiError::internal(format!("generation failed: {}", error.message))
@@ -1044,6 +1045,16 @@ mod overload_tests {
             serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap())
                 .unwrap();
         assert_eq!(body["error"]["type"], "resource_limit_error");
+    }
+
+    #[test]
+    fn stale_generation_maps_to_conflict() {
+        let error = generation_failure(DriverFailure {
+            message: "stale conversation".into(),
+            kind: DriverFailureKind::SessionConflict,
+        });
+        assert_eq!(error.status, StatusCode::CONFLICT);
+        assert_eq!(error.kind, CONFLICT_ERROR_KIND);
     }
 
     #[test]
