@@ -565,19 +565,19 @@ pub(super) fn video_patch(
     {
         return Err("video Conv needs complete unpadded patches with matching strides".into());
     }
-    let frames_first = source != *data;
-    let expected = if frames_first {
-        [n, d, c, h, w]
+    let mut data = if let Ok(pad) = producer(g, *data, "Pad") {
+        movement::video_pad(g, b, pad, x)?
+    } else if source != *data {
+        if dims(g, source)? != [n, d, c, h, w] || x.shape() != [n, d, c * h, w] {
+            return Err("video patch input layout mismatch".into());
+        }
+        b.transpose(&b.reshape(x, [n, d, c, h * w])?, [0, 2, 1, 3])?
     } else {
-        [n, c, d, h, w]
+        if x.shape() != [n, c, d * h, w] {
+            return Err("video patch input layout mismatch".into());
+        }
+        *x
     };
-    if dims(g, source)? != expected || x.shape() != [n, expected[1], expected[2] * h, w] {
-        return Err("video patch input layout mismatch".into());
-    }
-    let mut data = *x;
-    if frames_first {
-        data = b.transpose(&b.reshape(&data, [n, d, c, h * w])?, [0, 2, 1, 3])?;
-    }
     if kt > 1 && d > kt {
         data = b.transpose(&b.reshape(&data, [n * c, d / kt, kt, h * w])?, [0, 2, 1, 3])?;
     }

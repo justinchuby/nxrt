@@ -8,15 +8,17 @@ pub(super) fn axis(n: &Node, rank: usize) -> Result<usize> {
         .ok_or_else(|| format!("invalid {} axis for rank {rank}", n.op_type).into())
 }
 
-// Resolve the same ONNX axes for MIL padding and direct mask packing.
-// Only the last two logical dimensions map to MIL's spatial padding.
-pub(super) fn constant_padding(g: &Source, n: &Node) -> Result<([usize; 4], f32)> {
+// Resolve ONNX axes once for spatial padding, video patches and mask packing.
+// MIL orders each before/after pair together, unlike ONNX.
+fn padding<const N: usize>(g: &Source, n: &Node) -> Result<([usize; N], ane::PadFillMode, f32)> {
     let spec =
         nxrt_ir::pad::Parameters::parse(n, g.effective_opset(n).ok_or("missing Pad opset")?)?;
     let shape = dims(g, input(n, 0)?)?;
-    if spec.mode != nxrt_ir::pad::Mode::Constant || !(1..=4).contains(&shape.len()) {
-        return Err("Pad requires rank 1..4 and constant mode".into());
-    }
+    let mode = match spec.mode {
+        nxrt_ir::pad::Mode::Constant => ane::PadFillMode::Constant,
+        nxrt_ir::pad::Mode::Edge => ane::PadFillMode::Replicate,
+        _ => return Err("Pad requires constant or edge mode".into()),
+    };
     let vector = |slot| -> Result<Vec<i64>> {
         let v = input(n, slot)?;
         if dims(g, v)?.len() != 1 {
@@ -53,30 +55,68 @@ pub(super) fn constant_padding(g: &Source, n: &Node) -> Result<([usize; 4], f32)
     {
         return Err("Pad widths disagree with output dimensions".into());
     }
-    let mut padding = [0; 4];
+    let mut padding = [0; N];
     for (i, (a, &dim)) in plan.iter().zip(&shape).rev().enumerate() {
         if a.output == dim {
             continue;
         }
-        if i >= 2 {
-            return Err("Pad supports the last two axes only".into());
+        if i >= N / 2 {
+            return Err("Pad cannot extend these leading axes".into());
         }
-        let start = 2 - 2 * i;
+        let start = N - 2 * (i + 1);
         padding[start] = a.pad_begin as usize;
         padding[start + 1] = a.output - dim - padding[start];
     }
-    Ok((padding, fill))
+    Ok((padding, mode, fill))
 }
 
-pub(super) fn pad(g: &Source, b: &Builder, n: &Node, x: &Tensor) -> Result<Tensor> {
-    if x.shape() != dims(g, input(n, 0)?)? {
-        return Err("Pad requires untiled input".into());
-    }
-    let (padding, fill) = constant_padding(g, n)?;
+pub(super) fn constant_padding(g: &Source, n: &Node) -> Result<([usize; 4], f32)> {
+    let (pads, ane::PadFillMode::Constant, fill) = padding(g, n)? else {
+        return Err("mask packing requires constant Pad".into());
+    };
+    Ok((pads, fill))
+}
+
+fn mil_padding<const N: usize>(
+    g: &Source,
+    n: &Node,
+) -> Result<([usize; N], ane::PadFillMode, f32)> {
+    let (pads, mode, fill) = padding(g, n)?;
     if !f16::from_f32(fill).is_finite() {
         return Err("Pad requires finite FP16 fill".into());
     }
-    Ok(b.pad(x, padding, ane::PadFillMode::Constant, fill)?)
+    Ok((pads, mode, fill))
+}
+
+pub(super) fn pad(g: &Source, b: &Builder, n: &Node, x: &Tensor) -> Result<Tensor> {
+    if !(1..=4).contains(&x.shape().len()) || x.shape() != dims(g, input(n, 0)?)? {
+        return Err("Pad requires untiled rank 1..4 input".into());
+    }
+    let (padding, mode, fill) = mil_padding(g, n)?;
+    Ok(b.pad(x, padding, mode, fill)?)
+}
+
+// Pad H and W independently per frame before extending D. Padding the
+// folded D*H axis would copy pixels across frame boundaries.
+pub(super) fn video_pad(g: &Source, b: &Builder, pad: &Node, x: &Tensor) -> Result<Tensor> {
+    let src = input(pad, 0)?;
+    let [n, c, d, h, w] = dims(g, src)?[..] else {
+        return Err("expected NCDHW before video Pad".into());
+    };
+    if g.value(src).dtype() != DataType::Float32 || x.shape() != [n, c, d * h, w] {
+        return Err("video Pad input layout mismatch".into());
+    }
+    let ([front, back, top, bottom, left, right], mode, fill) = mil_padding(g, pad)?;
+    let frames = b.reshape(x, [n * c, d, h, w])?;
+    let spatial = b.pad(&frames, [top, bottom, left, right], mode, fill)?;
+    let height = h + top + bottom;
+    let width = w + left + right;
+    if front == 0 && back == 0 {
+        return Ok(b.reshape(&spatial, [n, c, d * height, width])?);
+    }
+    let temporal = b.reshape(&spatial, [n, c, d, height * width])?;
+    let padded = b.pad(&temporal, [front, back, 0, 0], mode, fill)?;
+    Ok(b.reshape(&padded, [n, c, (d + front + back) * height, width])?)
 }
 
 struct Bounds {
