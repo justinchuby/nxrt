@@ -1618,7 +1618,12 @@ the copy path. Caller inputs and initializers retain their original owners.
   If the extra retained backing does not fit, the lane reports the allocation
   failure and disables the fixed sequence at that start. A later invocation can try the
   ordinary submission without those retained bindings.
-  A result used only inside the sequence requires no readback.
+  At build time the eager port map and last-use schedule identify the
+  earliest binding and latest Device reader required by each call. A lane
+  checks the actual stream and retains only a prefix containing all of its
+  bindings and readers. A decline can leave an independent suffix eligible.
+  Replay keeps internal outputs private and registers only the output
+  slots needed for Host copies or publication.
   A later Host reader uses the planned Device-to-Host copy after the
   fence, including on internal edges. This same copy can serve publication.
   `built_in_cuda_replays_a_mixed_cover_with_a_host_consumer` checks the default

@@ -15685,32 +15685,21 @@ fn ordered_dispatch_requires_ready_inputs_and_no_early_device_release() {
         source: InputSource::Resident,
     };
     let check = |input: &RegionInput, releases: &[RegionRelease]| {
-        can_share_fence(device, releases, std::slice::from_ref(input), |_| false)
+        can_share_fence(device, releases, std::slice::from_ref(input))
     };
     assert!(check(&input, &[]));
     assert!(check(
         &input,
         &[RegionRelease::Resident(ValueId(1), EpId(0))]
     ));
-    assert!(!check(&input, &[RegionRelease::Upload(ValueId(1), device)]));
-    let private = RegionRelease::Upload(ValueId(1), device);
-    let next = std::slice::from_ref(&input);
-    assert!(can_share_fence(device, &[private], next, |key| key == private.key()));
-    assert!(!can_share_fence(
-        device,
-        &[private, RegionRelease::Resident(ValueId(2), device)],
-        next,
-        |key| key == private.key()
+    assert!(!check(
+        &input,
+        &[RegionRelease::DevicePort(ValueId(1), device)]
     ));
+    let private = RegionRelease::DevicePort(ValueId(1), device);
     input.source = InputSource::External;
     assert!(check(&input, &[]));
     assert!(!check(&input, &[private]));
-    assert!(can_share_fence(
-        device,
-        &[private],
-        std::slice::from_ref(&input),
-        |key| key == private.key()
-    ));
     input.source = InputSource::Resident;
     input.owner = EpId(0);
     assert!(!check(&input, &[]));
@@ -24505,7 +24494,7 @@ fn deferred_region_session(
     );
     assert_eq!(
         execution.program.steps[0].release_after,
-        [RegionRelease::Upload(x, device)]
+        [RegionRelease::DevicePort(x, device)]
     );
     assert!(execution.program.steps[1].release_after.is_empty());
     if host_reads_y {
@@ -36758,6 +36747,103 @@ fn ordered_sequence_stages_ready_inputs_until_the_first_device_release() {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
+fn fixed_sequence_keeps_device_readers_across_a_host_cut_eager() {
+    use nxrt_memory_api::Tier;
+
+    let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+        "fixed-reader-cut",
+        "plugin_ordered_regions.c",
+    );
+    // SAFETY: the fixture offers each scalar increment separately.
+    let image = unsafe { libloading::Library::new(&path).unwrap() };
+    unsafe {
+        image
+            .get::<unsafe extern "C" fn()>(b"fixture_offer_all_profile_nodes\0")
+            .unwrap()();
+    }
+    let (provider, ledger, stats) = deferred_region_provider(path, "record");
+    for reuse_upload in [false, true] {
+        let (mut graph, first) = deferred_device_graph();
+        let x = graph.inputs()[0];
+        let y = graph.outputs()[0];
+        let [a, z, out] = ["a", "z", "out"]
+            .map(|name| graph.create_named_value(name, DataType::Float32, static_shape([1])));
+        let host = graph.insert_node(Node::new(NodeId(0), "Neg", vec![Some(y)], vec![a]));
+        let mut append = |input, output| {
+            let mut node = Node::new(NodeId(0), "Deferred", vec![Some(input)], vec![output]);
+            node.set_domain("fixture");
+            graph.insert_node(node)
+        };
+        let second = append(if reuse_upload { x } else { y }, z);
+        let third = append(a, out);
+        graph.set_outputs(vec![z, out]);
+        let limits = OnnxLoadLimits::default();
+        let weights = weights();
+        let offer = SourceRegionClaim {
+            node_ids: vec![host],
+            input_values: vec![y],
+            output_values: vec![a],
+            lowered_work: None,
+        };
+        // SAFETY: each compiled increment owns immutable callbacks in this fixture.
+        let mut session = unsafe {
+            crate::InferenceSession::from_selected_device_regions(
+                &graph,
+                &weights,
+                linked_compile_only_cpu(&weights, limits),
+                vec![offer],
+                provider.clone(),
+                Some(&[&[first], &[second], &[third]]),
+                0,
+                &limits,
+            )
+        }
+        .unwrap();
+        let steps = &session.exec.routing().unwrap().program.steps;
+        let spans: Vec<_> = steps
+            .iter()
+            .map(|step| match &step.runner {
+                RegionTarget::Device(call) => call.ports.fixed,
+                RegionTarget::Native(_) => None,
+            })
+            .collect();
+        assert_eq!(
+            spans,
+            [
+                Some(FixedSpan { first: 0, last: 2 }),
+                None,
+                Some(FixedSpan { first: 0, last: 2 }),
+                Some(FixedSpan { first: 3, last: 3 }),
+            ]
+        );
+        let mut lane = session.execution_lane();
+        lane.enable_fixed_sequence_capture().unwrap();
+        for value in [4., 9.] {
+            let before = stats();
+            let input = Tensor::from_f32(&[1], &[value]).unwrap();
+            let result = lane.run(&[("x", &input)]).unwrap();
+            assert_eq!(
+                result[0].to_vec_f32(),
+                [value + if reuse_upload { 1. } else { 2. }]
+            );
+            assert_eq!(result[1].to_vec_f32(), [-value]);
+            assert_eq!(stats()[1] - before[1], 8);
+            for index in [0, 2] {
+                assert!(matches!(
+                    lane.fixed_sequence_at(index).unwrap(),
+                    Some(FixedSequence::Declined)
+                ));
+            }
+            assert_eq!(lane.captured_device_sequence_count(), 1);
+        }
+        drop(lane);
+        drop(session);
+        assert_eq!(ledger.used(Tier::Device), 0);
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
 fn fixed_sequence_refills_late_ingress_and_forwards_private_outputs() {
     use nxrt_memory_api::Tier;
 
@@ -36801,6 +36887,19 @@ fn fixed_sequence_refills_late_ingress_and_forwards_private_outputs() {
         )
     }
     .unwrap();
+    let readbacks: Vec<_> = session
+        .exec
+        .routing()
+        .unwrap()
+        .program
+        .steps
+        .iter()
+        .map(|step| match &step.runner {
+            RegionTarget::Device(call) => &*call.ports.fixed_readbacks,
+            _ => unreachable!(),
+        })
+        .collect();
+    assert_eq!(readbacks, [&[0][..], &[][..], &[0][..]]);
     let mut lane = session.execution_lane();
     lane.enable_fixed_sequence_capture().unwrap();
     let baseline = stats();

@@ -6842,18 +6842,18 @@ struct RegionStep {
     release_after: Vec<RegionRelease>,
 }
 
-// A fixed submission owns its uploads. Plan that distinction once, even
-// when the last reader of an upload is a later call in the same batch.
+// A fixed submission owns uploads and internal outputs through their last
+// Device reader. A later Host transfer always needs a resident entry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RegionRelease {
     Resident(ValueId, EpId),
-    Upload(ValueId, EpId),
+    DevicePort(ValueId, EpId),
 }
 
 impl RegionRelease {
     fn key(self) -> (ValueId, EpId) {
         match self {
-            Self::Resident(value, ep) | Self::Upload(value, ep) => (value, ep),
+            Self::Resident(value, ep) | Self::DevicePort(value, ep) => (value, ep),
         }
     }
 }
@@ -6861,13 +6861,13 @@ impl RegionRelease {
 #[derive(Clone, Copy)]
 enum CompletedBatch {
     Ordinary(usize),
-    PrivateIngress(usize),
+    PrivatePorts(usize),
 }
 
 impl CompletedBatch {
     fn len(self) -> usize {
         match self {
-            Self::Ordinary(count) | Self::PrivateIngress(count) => count,
+            Self::Ordinary(count) | Self::PrivatePorts(count) => count,
         }
     }
 }
@@ -6964,8 +6964,19 @@ struct ProducerPort {
     output: usize,
 }
 
+// A fixed binding must contain the origin and every Device reader.
+// Bounds are inclusive region indices. A Host mirror reads after the fence
+// and does not extend the Device submission.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FixedSpan {
+    first: usize,
+    last: usize,
+}
+
 struct DevicePorts {
     producers: Box<[Option<ProducerPort>]>,
+    fixed: Option<FixedSpan>,
+    fixed_readbacks: Box<[usize]>,
 }
 
 impl DevicePorts {
@@ -6974,16 +6985,28 @@ impl DevicePorts {
         ep: EpId,
         inputs: &[ValueId],
         outputs: &[ValueId],
-        produced: &mut HashMap<(ValueId, EpId), ProducerPort>,
+        produced: &mut HashMap<ValueId, (EpId, ProducerPort)>,
     ) -> Self {
         let producers = inputs
             .iter()
-            .map(|&id| produced.get(&(id, ep)).copied())
+            .map(|id| {
+                produced
+                    .get(id)
+                    .filter(|(owner, _)| *owner == ep)
+                    .map(|(_, port)| *port)
+            })
             .collect();
         for (output, &value) in outputs.iter().enumerate() {
-            produced.insert((value, ep), ProducerPort { region, output });
+            produced.insert(value, (ep, ProducerPort { region, output }));
         }
-        Self { producers }
+        Self {
+            producers,
+            fixed_readbacks: Box::default(),
+            fixed: Some(FixedSpan {
+                first: region,
+                last: region,
+            }),
+        }
     }
 
     // A previously submitted producer is already resident. Only outputs in
@@ -7130,18 +7153,9 @@ impl RegionValue {
     }
 }
 
-/// Adjacent Device calls can stage ready Host inputs before enqueue. Only
-/// a fixed sequence may retain a binding beyond its scheduled release.
-fn can_share_fence(
-    ep: EpId,
-    release_after: &[RegionRelease],
-    next: &[RegionInput],
-    retain_binding: impl Fn((ValueId, EpId)) -> bool,
-) -> bool {
-    !release_after
-        .iter()
-        .map(|release| release.key())
-        .any(|key| key.1 == ep && !retain_binding(key))
+/// An eager submission cannot retain a binding beyond its scheduled release.
+fn can_share_fence(ep: EpId, release_after: &[RegionRelease], next: &[RegionInput]) -> bool {
+    !release_after.iter().any(|release| release.key().1 == ep)
         && next.iter().all(|input| {
             input.owner == ep
                 && (matches!(input.source, InputSource::Resident) || input.can_refill_from_host())
@@ -7227,9 +7241,74 @@ fn plan_outputs(graph: &Graph, parts: &[RegionStep]) -> Result<Box<[OutputSlot]>
         .collect()
 }
 
+/// Use the eager port map to bound fixed submissions once per program.
+/// A later stream decline can shorten the submission only at a closed cut.
+fn plan_fixed_spans(
+    parts: &mut [RegionStep],
+    produced: &HashMap<ValueId, (EpId, ProducerPort)>,
+    providers: &HashMap<EpId, Arc<dyn ExecutionProvider>>,
+) {
+    let mut uploads = HashMap::new();
+    for index in 0..parts.len() {
+        let (prior, rest) = parts.split_at_mut(index);
+        let step = &mut rest[0];
+        for input in &step.input_feeds {
+            let origin = if let Some(&(ep, port)) = produced.get(&input.value) {
+                if matches!(step.runner, RegionTarget::Native(_))
+                    && input.owner != ep
+                    && providers[&input.owner].device_id().is_host_accessible()
+                {
+                    continue;
+                }
+                Some((ep, port.region))
+            } else {
+                let RegionTarget::Device(_) = &step.runner else {
+                    continue;
+                };
+                let key = (input.value, input.owner);
+                if input.can_refill_from_host() {
+                    uploads.insert(key, index);
+                    continue;
+                }
+                // Duplicate slots can read the first upload of this call.
+                match uploads.get(&key) {
+                    Some(&region) if region == index => continue,
+                    region => region.map(|&region| (input.owner, region)),
+                }
+            };
+            let Some((ep, region)) = origin.filter(|&(_, region)| region < index) else {
+                if let RegionTarget::Device(reader) = &mut step.runner {
+                    reader.ports.fixed = None;
+                }
+                continue;
+            };
+            let RegionTarget::Device(writer) = &mut prior[region].runner else {
+                unreachable!("only Device calls produce resident ports and uploads")
+            };
+            if let RegionTarget::Device(reader) = &mut step.runner
+                && step.ep == ep
+                && input.owner == ep
+                && matches!(input.source, InputSource::Resident)
+            {
+                if let Some(span) = &mut writer.ports.fixed {
+                    span.last = index;
+                }
+                if let Some(span) = &mut reader.ports.fixed {
+                    span.first = span.first.min(region);
+                }
+            } else {
+                writer.ports.fixed = None;
+                if let RegionTarget::Device(reader) = &mut step.runner {
+                    reader.ports.fixed = None;
+                }
+            }
+        }
+    }
+}
+
 /// Record every legal submission start, including suffixes needed when a
-/// stream declines a call in the middle. Never extend a Device lifetime past
-/// its scheduled release or move an upload before its original boundary.
+/// stream declines a call in the middle. Eager batches can move ready Host
+/// uploads to their start but cannot delay a scheduled Device release.
 fn plan_device_submissions(
     plan: &HeterogeneousPlan,
     parts: &mut [RegionStep],
@@ -7262,12 +7341,7 @@ fn plan_device_submissions(
             .count();
         if let RegionTarget::Device(next_call) = &following.runner
             && current.ep == following.ep
-            && can_share_fence(
-                current.ep,
-                &current.release_after,
-                &following.input_feeds,
-                |_| false,
-            )
+            && can_share_fence(current.ep, &current.release_after, &following.input_feeds)
         {
             call.max_calls = 1 + next_call.max_calls;
         }
@@ -7295,11 +7369,9 @@ fn plan_releases(outputs: &[OutputSlot], parts: &mut [RegionStep]) {
             // A synchronous upload lives inside Compute. Its Host source
             // still retires above, but there is no separate Device loan.
             if !staged {
-                let upload =
-                    matches!(part.runner, RegionTarget::Device(_)) && input.can_refill_from_host();
-                last.entry((input.value, input.owner))
-                    .or_insert((index, upload))
-                    .0 = index;
+                let device_port =
+                    matches!(part.runner, RegionTarget::Device(_)) && input.owner == part.ep;
+                last.insert((input.value, input.owner), (index, device_port));
             }
         }
     }
@@ -7308,9 +7380,25 @@ fn plan_releases(outputs: &[OutputSlot], parts: &mut [RegionStep]) {
             last.remove(&(value, owner));
         }
     }
-    for ((value, ep), (index, upload)) in last {
-        parts[index].release_after.push(if upload {
-            RegionRelease::Upload(value, ep)
+    // Every fixed sequence is closed over Device readers. Only results
+    // published directly or copied to Host need a routing entry on replay.
+    for part in &mut *parts {
+        if let RegionTarget::Device(call) = &mut part.runner
+            && call.invocation.kernel().supports_device_stream()
+        {
+            call.ports.fixed_readbacks = part
+                .output_values
+                .iter()
+                .enumerate()
+                .filter_map(|(slot, &value)| {
+                    (!matches!(last.get(&(value, part.ep)), Some((_, true)))).then_some(slot)
+                })
+                .collect();
+        }
+    }
+    for ((value, ep), (index, device_port)) in last {
+        parts[index].release_after.push(if device_port {
+            RegionRelease::DevicePort(value, ep)
         } else {
             RegionRelease::Resident(value, ep)
         });
@@ -7901,6 +7989,7 @@ impl SessionPlan {
         let outputs = plan_outputs(&graph, &steps)?;
         plan_releases(&outputs, &mut steps);
         if device_disposition == Some(PluginOutputDisposition::Resident) {
+            plan_fixed_spans(&mut steps, &device_ports, &provider_by_ep);
             plan_device_submissions(&plan, &mut steps, &native);
         }
         let program = Arc::new(RegionProgram {
@@ -8658,7 +8747,7 @@ impl RegionRouting {
             self.last_transfer_count += transfers;
             run.residents
                 .insert((value, part.ep), RegionValue::Readback(bytes));
-            return Ok(CompletedBatch::PrivateIngress(1));
+            return Ok(CompletedBatch::PrivatePorts(1));
         }
         let Some(stream) = &lane.stream else {
             use nxrt_ep_api::abi::{PluginDeviceInput, PluginDeviceOutput};
@@ -8719,7 +8808,7 @@ impl RegionRouting {
                 lane.workspace.as_deref_mut(),
             ) {
                 Ok(0) => {}
-                Ok(count) => return Ok(CompletedBatch::PrivateIngress(count)),
+                Ok(count) => return Ok(CompletedBatch::PrivatePorts(count)),
                 Err(error) => {
                     // Report the error for this run, but do not repeatedly
                     // warm or capture a sequence that failed in this lane.
@@ -8891,104 +8980,26 @@ impl RegionRouting {
             return None;
         }
         let mut refills = Vec::new();
-        let mut ingress_keys = HashSet::new();
-        let mut live_ingress = HashSet::new();
-
-        // Device readers must stay in this sequence. A planned Host mirror
-        // can consume a fenced result even when the edge is internal.
-        let mut output_lifetimes: HashMap<_, _> = self
-            .program
-            .steps
-            .iter()
-            .enumerate()
-            .skip(first)
-            .take_while(|(_, part)| {
-                part.ep == front.ep && matches!(part.runner, RegionTarget::Device(_))
-            })
-            .flat_map(|(index, part)| {
-                part.output_values
-                    .iter()
-                    .map(move |&value| (value, (index, Some(index + 1))))
-            })
-            .collect();
-        for (index, part) in self.program.steps.iter().enumerate() {
-            for input in &part.input_feeds {
-                let Some((_, end)) = output_lifetimes.get_mut(&input.value) else {
-                    continue;
-                };
-                match part.runner {
-                    RegionTarget::Device(_)
-                        if input.owner == front.ep
-                            && matches!(input.source, InputSource::Resident) =>
-                    {
-                        *end = end.map(|prior| prior.max(index + 1));
-                    }
-                    RegionTarget::Native(_)
-                        if input.owner != front.ep
-                            && self.program.providers[&input.owner]
-                                .device_id()
-                                .is_host_accessible() => {}
-                    _ => *end = None,
-                }
-            }
-        }
         let mut eligible = None;
-        let mut required_end = first;
+        let mut required_last = first;
         for (offset, part) in self.program.steps[first..].iter().enumerate() {
             let RegionTarget::Device(call) = &part.runner else {
                 break;
             };
-            if part.ep != front.ep || !call.invocation.supports_ordered_dispatch_on(stream) {
-                break;
-            }
-            // A contiguous Device run cannot produce a new Host value.
-            // All fresh Host sources are ready before its first call. Each
-            // upload must reach its last Device reader inside the chosen cut.
-            for (slot, input) in part.input_feeds.iter().enumerate() {
-                if input.can_refill_from_host() {
-                    refills.push(FixedRefill { call: offset, slot });
-                    let key = (input.value, input.owner);
-                    ingress_keys.insert(key);
-                    live_ingress.insert(key);
-                }
-            }
-            if (offset != 0
-                && !can_share_fence(
-                    front.ep,
-                    &self.program.steps[first + offset - 1].release_after,
-                    &part.input_feeds,
-                    |key| {
-                        ingress_keys.contains(&key)
-                            || output_lifetimes
-                                .get(&key.0)
-                                .is_some_and(|&(producer, end)| {
-                                    producer < first + offset && end.is_some()
-                                })
-                    },
-                ))
-                || !part.input_feeds.iter().enumerate().all(|(slot, input)| {
-                    call.ports
-                        .forwarded(slot, first)
-                        .is_some_and(|(producer, _)| producer < offset)
-                        || ingress_keys.contains(&(input.value, input.owner))
-                })
+            let Some(span) = call.ports.fixed else { break };
+            if part.ep != front.ep
+                || span.first < first
+                || !call.invocation.supports_ordered_dispatch_on(stream)
             {
                 break;
             }
-            let Some(end) = part
-                .output_values
-                .iter()
-                .try_fold(required_end, |end, value| {
-                    output_lifetimes[value].1.map(|reader| end.max(reader))
-                })
-            else {
-                break;
-            };
-            required_end = end;
-            for release in &part.release_after {
-                live_ingress.remove(&release.key());
+            required_last = required_last.max(span.last);
+            for (slot, input) in part.input_feeds.iter().enumerate() {
+                if input.can_refill_from_host() {
+                    refills.push(FixedRefill { call: offset, slot });
+                }
             }
-            if required_end <= first + offset + 1 && live_ingress.is_empty() {
+            if required_last <= first + offset {
                 eligible = Some((offset + 1, refills.len()));
             }
         }
@@ -9083,9 +9094,11 @@ impl RegionRouting {
             }
         };
         for (call, part) in self.program.steps[first..first + count].iter().enumerate() {
-            for (output, &value) in part.output_values.iter().enumerate() {
-                // Last use removes this per-run index. The lane's fixed
-                // sequence keeps the backing across invocations.
+            let RegionTarget::Device(region) = &part.runner else {
+                unreachable!("admitted fixed Device sequence")
+            };
+            for &output in &region.ports.fixed_readbacks {
+                let value = part.output_values[output];
                 run.residents.insert(
                     (value, part.ep),
                     RegionValue::FixedOutput {
@@ -9342,8 +9355,8 @@ impl RegionRouting {
             .take(batch.len())
         {
             for &release in &part.release_after {
-                if matches!(batch, CompletedBatch::PrivateIngress(_))
-                    && matches!(release, RegionRelease::Upload(..))
+                if matches!(batch, CompletedBatch::PrivatePorts(_))
+                    && matches!(release, RegionRelease::DevicePort(..))
                 {
                     continue;
                 }
