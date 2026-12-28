@@ -2213,14 +2213,37 @@ impl SessionPlan {
     pub(crate) fn visit_pinned_device_host_covers<T: Into<DeviceCoverVisit>>(
         graph: &Arc<Graph>,
         weights: &Arc<WeightStore>,
-        [host, device]: [&ProviderPlacement; 2],
+        [registration, device]: [&ProviderPlacement; 2],
+        host_fork: Option<&HostCompilerFork>,
         assignment: PinnedDeviceHostAssignment<'_>,
         build: &DeviceBuild<'_>,
         remaining: &mut usize,
         admits_hardware: impl Fn(NodeId, EpId) -> bool,
         mut visit: impl FnMut(HeterogeneousPlan) -> Result<T>,
     ) -> Result<bool> {
-        let mut visit = |plan| visit(plan).map(Into::into);
+        let issuer;
+        let host = if let Some(fork) = host_fork {
+            if fork.ep != registration.ep
+                || !fork
+                    .registration
+                    .ptr_eq(&Arc::downgrade(&registration.provider))
+            {
+                return Err(SessionError::Internal("Host compiler lost its registered owner during Device placement. Rebuild the cover from the original CPU registration".into()));
+            }
+            issuer = ProviderPlacement {
+                ep: fork.ep,
+                provider: fork.compiler.clone(),
+            };
+            &issuer
+        } else {
+            registration
+        };
+        let mut visit = |mut plan: HeterogeneousPlan| {
+            if let Some(fork) = host_fork {
+                plan.bind_host_compiler_forks(vec![fork.clone()]);
+            }
+            visit(plan).map(Into::into)
+        };
         let (placement, require_complete_cover, trial_order) = match assignment {
             PinnedDeviceHostAssignment::Required(owners) => {
                 (owners, true, DeviceHostTrialOrder::HostFirst)
@@ -2261,7 +2284,7 @@ impl SessionPlan {
         let Some((plugin, device_id, _)) = Self::pinned_device_registration(device)? else {
             return Ok(true);
         };
-        if !Arc::ptr_eq(plugin.host_context(), &host.provider) {
+        if !Arc::ptr_eq(plugin.host_context(), &registration.provider) {
             return Ok(true);
         }
         let mut providers = [host.clone(), device.clone()];
@@ -2888,6 +2911,9 @@ impl SessionPlan {
         let resolver = nxrt_executor::WeightStoreInitializerResolver(weights.as_ref());
         let mut offers = Vec::new();
         // Keep the chosen graph, cuts, transfer schedule and their order.
+        let host_issuer = plan
+            .host_execution_provider(host.ep, &host.provider)?
+            .clone();
         // Rebind the selected admissions only after checking their issuers.
         for region in &mut plan.partitions {
             if region.ep == device.ep && region.device == device_id {
@@ -2917,7 +2943,7 @@ impl SessionPlan {
                 && region.ep == host.ep
             {
                 region
-                    .selected_source_offer(graph, &host.provider)?
+                    .selected_source_offer(graph, &host_issuer)?
                     .ok_or_else(stale)?;
             } else {
                 return Err(stale());

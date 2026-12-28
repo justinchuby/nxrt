@@ -28871,6 +28871,7 @@ fn fully_pinned_device_host_placement_uses_closed_offers() {
         &graph,
         &weights,
         [&slots[0], &slots[1]],
+        None,
         PinnedDeviceHostAssignment::Required(&owners),
         &build_context,
         &mut 0,
@@ -29428,6 +29429,7 @@ fn fully_pinned_device_cover_refines_a_declined_group_without_moving_nodes() {
             &graph,
             &weights,
             [&slots[0], &slots[1]],
+            None,
             assignment,
             &build,
             remaining,
@@ -30391,6 +30393,7 @@ fn device_first_drops_an_unbindable_offer_with_only_one_confirmation_left() {
             graph,
             &weights,
             [&providers[0], &providers[1]],
+            None,
             PinnedDeviceHostAssignment::Trial {
                 owners: &owners,
                 order: DeviceHostTrialOrder::DeviceFirstOnly,
@@ -30524,6 +30527,7 @@ fn device_first_host_completion_recovers_a_private_symbolic_cover() {
             &graph,
             &weights,
             [&host, &device],
+            None,
             PinnedDeviceHostAssignment::Trial {
                 owners: &HashMap::new(),
                 order: DeviceHostTrialOrder::DeviceFirstOnly,
@@ -30633,6 +30637,7 @@ fn host_first_preserves_the_last_probe_when_host_offers_split_a_shape_symbol() {
         &graph,
         &weights(),
         [&host, &device],
+        None,
         PinnedDeviceHostAssignment::Trial {
             owners: &HashMap::from([(shape, host.ep)]),
             order: DeviceHostTrialOrder::HostFirst,
@@ -30715,6 +30720,7 @@ fn host_first_saves_the_last_probe_for_a_bindable_complement() {
         &graph,
         &weights,
         [&host, &device],
+        None,
         PinnedDeviceHostAssignment::Trial {
             owners: &owners,
             order: DeviceHostTrialOrder::HostFirst,
@@ -30739,6 +30745,7 @@ fn host_first_saves_the_last_probe_for_a_bindable_complement() {
         &graph,
         &weights,
         [&host, &device],
+        None,
         PinnedDeviceHostAssignment::Required(&owners),
         &build,
         &mut remaining,
@@ -30789,6 +30796,7 @@ fn host_first_saves_the_last_probe_for_a_bindable_complement() {
         &Arc::new(portable),
         &weights,
         [&host, &device],
+        None,
         PinnedDeviceHostAssignment::Trial {
             owners: &owners,
             order: DeviceHostTrialOrder::HostFirst,
@@ -30985,6 +30993,7 @@ fn automatic_device_cuts_keep_budget_for_verified_function_members() {
         &Arc::new(graph),
         &weights,
         [&host, &device],
+        None,
         PinnedDeviceHostAssignment::Trial {
             owners: &HashMap::new(),
             order: DeviceHostTrialOrder::DeviceFirstOnly,
@@ -31327,6 +31336,7 @@ fn check_device_first_recovery_around_host_pin(with_prior_hints: bool) {
         &graph,
         &weights(),
         [&host, &device],
+        None,
         PinnedDeviceHostAssignment::Trial {
             owners: &HashMap::from([(seed, host.ep)]),
             order: DeviceHostTrialOrder::DeviceFirstOnly,
@@ -31454,6 +31464,7 @@ fn device_first_retry_reserves_probes_for_required_remainders() {
         &graph,
         &weights(),
         [&host, &device],
+        None,
         PinnedDeviceHostAssignment::Trial {
             owners: &HashMap::from([(seed, host.ep), (neg, device.ep), (next_neg, device.ep)]),
             order: DeviceHostTrialOrder::DeviceFirstOnly,
@@ -31956,6 +31967,7 @@ fn device_recovery_does_not_repeat_a_decline_when_only_weight_order_changes() {
             &Arc::new(source),
             &weights,
             [&host, &device],
+            None,
             PinnedDeviceHostAssignment::Trial {
                 owners: &owners,
                 order: DeviceHostTrialOrder::HostThenDevice,
@@ -32057,6 +32069,7 @@ fn device_first_keeps_confirming_after_one_raw_offer_cleanly_declines() {
                 graph,
                 &weights,
                 [&providers[0], &providers[1]],
+                None,
                 PinnedDeviceHostAssignment::Trial {
                     owners,
                     order: DeviceHostTrialOrder::DeviceFirstOnly,
@@ -32878,6 +32891,7 @@ fn pinned_trial_reuses_device_confirmation_without_losing_a_host_completion() {
             &graph,
             &weights(),
             [&host, &device],
+            None,
             PinnedDeviceHostAssignment::Trial {
                 owners: &owners,
                 order: DeviceHostTrialOrder::HostThenDevice,
@@ -32983,6 +32997,7 @@ fn rejected_host_first_cover_does_not_skip_device_first_discovery() {
         &graph,
         &weights(),
         [&host, &device],
+        None,
         PinnedDeviceHostAssignment::Trial {
             owners: &HashMap::new(),
             order: DeviceHostTrialOrder::HostThenDevice,
@@ -33107,6 +33122,7 @@ fn check_raw_recovery_after_a_host_first_decline(accepted_first: bool) {
         &graph,
         &weights(),
         [&host, &device],
+        None,
         PinnedDeviceHostAssignment::Trial {
             owners: &HashMap::from([(tail, host.ep)]),
             order: DeviceHostTrialOrder::HostThenDevice,

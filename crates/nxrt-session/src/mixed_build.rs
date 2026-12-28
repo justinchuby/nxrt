@@ -295,7 +295,12 @@ fn plan_ordered_with_host_compiler_forks(
         else {
             return Ok(None);
         };
-        crate::placement::validate_unrestricted_host_compiler(slot.ep, &slot.provider, &compiler)?;
+        crate::placement::validate_host_compiler_fork(
+            slot.ep,
+            &slot.provider,
+            &compiler,
+            selected.execution_resources.as_ref(),
+        )?;
         attach_host_compiler(&compiler, selected.shared_weights.as_deref())?;
         Ok(Some(prepared[index].get_or_init(|| ProviderPlacement {
             ep: slot.ep,
