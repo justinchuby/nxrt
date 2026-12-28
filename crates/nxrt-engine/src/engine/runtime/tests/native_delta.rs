@@ -1287,6 +1287,83 @@ fn tiered_prefix_respects_group_denial_even_with_a_recurrent_sidecar() -> anyhow
 }
 
 #[test]
+fn tiered_export_admits_the_complete_hybrid_checkpoint_or_nothing() -> anyhow::Result<()> {
+    use nxrt_memory_api::Tier;
+    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor};
+    let directory = tempfile::tempdir()?;
+    let mut engine = compressed_native_engine(directory.path(), true)?;
+    let id = engine.create_session()?;
+    engine.generate_in_session(id, request(vec![1, 2, 3, 4], SessionPromptMode::Full))?;
+    let native = engine.native_session.as_mut().unwrap();
+    let before = native.snapshot_past()?.host_contents();
+    let len = native.current_len();
+    let export = |session: &mut crate::native_decode::NativeDecodeSession, bytes| {
+        let ledger = LeaseLedger::new(0, bytes, 0);
+        let memory = LedgerGovernor::new(ledger.clone());
+        let result = session.export_tiered_prefix_block(Some("hybrid"), &memory);
+        (ledger, result)
+    };
+    let (_, baseline) = export(native, 4 << 20);
+    let (expected, _lease) = baseline?;
+    let size = expected.total_bytes();
+    assert!(size > expected.kv_bytes.len() as u64);
+    let encoded = crate::native_decode::NativeDecodeSession::tiered_frames_encoded_on_thread;
+    let start = encoded();
+    let (short, refused) = export(native, size - 1);
+    let err = refused.expect_err("the combined frame grant must fit");
+    assert_eq!(encoded(), start, "a refused export serialized state");
+    assert!(err.is::<nxrt_memory_api::MemoryError>(), "{err:#}");
+    assert_eq!(short.used(Tier::Host), 0);
+    assert_eq!(native.current_len(), len);
+    assert!(native.snapshot_past()?.host_contents() == before);
+    let (exact, retried) = export(native, size);
+    let (block, lease) = retried?;
+    assert_eq!(encoded(), start + 2, "one primary and one recurrent frame");
+    assert!(block == expected);
+    assert_eq!(exact.used(Tier::Host), size);
+    drop((block, lease));
+    assert_eq!(exact.used(Tier::Host), 0);
+    Ok(())
+}
+
+#[test]
+fn tiered_restore_rejects_misplaced_state_before_replacing_a_live_cut() -> anyhow::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let mut engine = compressed_native_engine(directory.path(), true)?;
+    let id = engine.create_session()?;
+    engine.generate_in_session(id, request(vec![1, 2, 3, 4, 5], SessionPromptMode::Full))?;
+    let native = engine.native_session.as_mut().unwrap();
+    let (mut block, _lease) =
+        native.export_tiered_prefix_block(Some("hybrid"), engine.governor.memory())?;
+    let expected = native.snapshot_past()?.host_contents();
+    let sidecar = block.recurrent_sidecar.as_mut().unwrap();
+    assert!(sidecar.len() > 8);
+    // Keep each frame header valid and preserve the complete tensor inventory.
+    std::mem::swap(&mut block.kv_bytes, sidecar);
+    block.kv_bytes[..4].swap_with_slice(&mut sidecar[..4]);
+    engine.generate_in_session(id, request(vec![1, 2, 3], SessionPromptMode::Full))?;
+    let native = engine.native_session.as_mut().unwrap();
+    let before = native.snapshot_past()?.host_contents();
+    let len = native.current_len();
+    assert_ne!(len, block.token_len);
+    let err = native.import_tiered_prefix_block(&block, None).unwrap_err();
+    assert!(err.to_string().contains("sidecar"), "{err}");
+    assert_eq!(native.current_len(), len);
+    assert!(native.snapshot_past()?.host_contents() == before);
+    let sidecar = block.recurrent_sidecar.as_mut().unwrap();
+    std::mem::swap(&mut block.kv_bytes, sidecar);
+    block.kv_bytes[..4].swap_with_slice(&mut sidecar[..4]);
+    let valid = std::mem::take(&mut block.token_len);
+    assert!(native.import_tiered_prefix_block(&block, None).is_err());
+    assert_eq!(native.current_len(), len);
+    block.token_len = valid;
+    native.import_tiered_prefix_block(&block, None)?;
+    assert_eq!(native.current_len(), block.token_len);
+    assert!(native.snapshot_past()?.host_contents() == expected);
+    Ok(())
+}
+
+#[test]
 fn tiered_import_cancel_restores_live_prefix_then_retries_from_ram() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let mut engine = compressed_native_engine(dir.path(), true)?;

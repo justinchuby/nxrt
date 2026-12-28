@@ -2610,7 +2610,10 @@ pub(super) mod fixed_slot_tests {
             kv.multi_slot_alias = Some(MultiSlotAlias::FixedRows(2));
             decoder.kv_dirty_rows = decoder.current_len();
         }
-        let block = peer.export_tiered_prefix_block(Some("hybrid"))?;
+        let governor = nxrt_memory_governor::LedgerGovernor::new(
+            nxrt_memory_governor::LeaseLedger::new(0, 1 << 20, 0),
+        );
+        let (block, _lease) = peer.export_tiered_prefix_block(Some("hybrid"), &governor)?;
         let before = active.past["past"].as_bytes().to_vec();
         let counter = active.past["counter"].as_bytes().to_vec();
         let address = active.past["past"].as_bytes().as_ptr();
