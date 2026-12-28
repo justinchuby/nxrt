@@ -11,9 +11,21 @@ pub(in super::super) struct Gate {
     offset: usize,
     count: usize,
     math: Math,
+    projection: Option<Product>,
 }
 
-pub(in super::super) fn find(g: &Graph, skip: &mut HashSet<NodeId>) -> HashMap<NodeId, Gate> {
+#[derive(Clone, Copy)]
+struct Product {
+    x: ValueId,
+    weights: ValueId,
+    k: usize,
+}
+
+pub(in super::super) fn find(
+    g: &Graph,
+    skip: &mut HashSet<NodeId>,
+    can_project: bool,
+) -> HashMap<NodeId, Gate> {
     let mut result = HashMap::new();
     let mut captured = None;
     for node in g.nodes().values() {
@@ -26,7 +38,7 @@ pub(in super::super) fn find(g: &Graph, skip: &mut HashSet<NodeId>) -> HashMap<N
                 .flatten()
                 .collect::<HashSet<_>>()
         });
-        if let Some((gate, private)) = recognize(g, node, captures, skip) {
+        if let Some((gate, private)) = recognize(g, node, captures, skip, can_project) {
             skip.extend(private);
             result.insert(node.id(), gate);
         }
@@ -39,6 +51,7 @@ fn recognize(
     node: &Node,
     captured: &HashSet<ValueId>,
     skip: &HashSet<NodeId>,
+    can_project: bool,
 ) -> Option<(Gate, Vec<NodeId>)> {
     let Operation::Standard(math) = parse(g, node, g.effective_opset(node)?)? else {
         return None;
@@ -92,6 +105,7 @@ fn recognize(
         offset,
         count,
         math,
+        projection: None,
     };
     if let Some(add) = private(input, 2)
         && crate::elementwise::narrow_add_ports(add, g, g.effective_opset(add)?).is_some()
@@ -102,6 +116,22 @@ fn recognize(
         gate.input = *x;
         gate.bias = Some(*b);
         nodes.push(add.id());
+    }
+    // Only consume a private unscaled product. An intervening Add rounds
+    // separately, unlike Gemm with a built-in bias.
+    if can_project
+        && width.is_multiple_of(64)
+        && (count / width).is_multiple_of(64)
+        && let Some(gemm) = private(gate.input, if gate.bias.is_some() { 1 } else { 2 })
+        && let Some(geo) = half_projection::Projection::transposed_product(g, gemm)
+        && geo.k.is_multiple_of(8)
+    {
+        gate.projection = Some(Product {
+            x: gemm.inputs()[0]?,
+            weights: gemm.inputs()[1]?,
+            k: geo.k,
+        });
+        nodes.push(gemm.id());
     }
     Some((gate, nodes))
 }
@@ -121,27 +151,25 @@ impl Gate {
             offset,
             count,
             math,
+            projection,
         } = *self;
         let elem = if g.value(output).dtype() == DataType::Float16 {
             "half"
         } else {
             "bfloat"
         };
-        let x = bind_value(g, builder, values, input)?;
+
         let b = bias
             .map(|id| bind_value(g, builder, values, id))
             .transpose()?;
         let target = tensor(g, output)?;
-        if x.shape() != [1, 1, 1, count as i32]
-            || target.shape() != [1, 1, 1, count.div_ceil(2) as i32]
+        if target.shape() != [1, 1, 1, count.div_ceil(2) as i32]
             || b.as_ref()
                 .is_some_and(|v| v.shape() != [1, 1, 1, width as i32])
         {
             return Err(invalid("split GLU requires flat packed buffers"));
         }
-        let mut ports = vec![(c"src", &x)];
-        let add = if let Some(b) = &b {
-            ports.push((c"bias", b));
+        let add = if b.is_some() {
             format!(
                 r#"
   device const {elem}* bias = reinterpret_cast<device const {elem}*>(args.bias.GetHandle());
@@ -152,12 +180,87 @@ impl Gate {
         } else {
             String::new()
         };
+        let body = expression(math, "lane", "u");
+        if let Some(Product { x, weights, k }) = projection {
+            let x = bind_value(g, builder, values, x)?;
+            let weights = bind_value(g, builder, values, weights)?;
+            let rows = count / width;
+            if x.shape() != [1, 1, 1, (rows * k / 2) as i32]
+                || weights.shape() != [1, 1, 1, (width * k) as i32]
+            {
+                return Err(invalid("projected GLU requires flat packed matrix ports"));
+            }
+            let mut ports = vec![(c"x", &x), (c"weights", &weights)];
+            if let Some(b) = &b {
+                ports.push((c"bias", b));
+            }
+            let source = format!(
+                r#"
+MAIN_FUNCTION($0) {{
+  device {elem}* x = reinterpret_cast<device {elem}*>(args.x.GetHandle());
+  device {elem}* w = reinterpret_cast<device {elem}*>(args.weights.GetHandle());
+  device {elem}* y = reinterpret_cast<device {elem}*>(args.output.GetHandle());
+  int row0 = ucl::GetGroupId<1>() * 64;
+  int col0 = ucl::GetGroupId<2>() * 64;
+  auto lhs = tensor<device {elem}, dextents<int32_t, 2>, tensor_inline>(
+      x + row0 * {k}, dextents<int32_t, 2>({k}, 64));
+  mpp::tensor_ops::matmul2d<
+      mpp::tensor_ops::matmul2d_descriptor(64, 64, mpp::tensor_ops::dynamic_length_v<int>, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply),
+      execution_simdgroups<4>> mm;
+  threadgroup float tile[8192];
+  #pragma unroll
+  for (int side = 0; side < 2; ++side) {{
+    auto rhs = tensor<device {elem}, dextents<int32_t, 2>, tensor_inline>(
+        w + (col0 + (side == 0 ? {offset} : {other})) * {k}, dextents<int32_t, 2>({k}, 64));
+    auto acc = mm.get_destination_cooperative_tensor<decltype(lhs), decltype(rhs), float>();
+    mm.run(lhs, rhs, acc);
+    auto dst = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(
+        tile + side * 4096, dextents<int32_t, 2>(64, 64));
+    acc.store(dst);
+  }}
+  ucl::SyncThreads<WorkGroup, Local>();
+  for (int i = ucl::GetLocalId<0>(); i < 4096; i += 128) {{
+    int row = row0 + i / 64;
+    int col = col0 + i % 64;
+    // Keep both ONNX projection stores observable to Metal fast math.
+    volatile {elem} rounded_v = {elem}(tile[i]);
+    volatile {elem} rounded_u = {elem}(tile[i+4096]);
+    float v = float(rounded_v);
+    float u = float(rounded_u);
+    {add}
+    {body}
+    y[row * {width} + col] = {elem}(result);
+  }}
+}}
+"#,
+                other = width - offset
+            );
+            // SAFETY: complete 64x64 tiles on both halves, validated Gemm
+            // dimensions and packed lengths. Each output has one writer.
+            let result = unsafe {
+                builder.shader(
+                    &source,
+                    &ports,
+                    &[(c"output", target)],
+                    Some([128, (rows / 64) as u32, (width / 64) as u32]),
+                    Some([128, 1, 1]),
+                )
+            }?;
+            return Ok(result[0].clone());
+        }
+        let x = bind_value(g, builder, values, input)?;
+        if x.shape() != [1, 1, 1, count as i32] {
+            return Err(invalid("split GLU requires a flat packed source"));
+        }
+        let mut ports = vec![(c"src", &x)];
+        if let Some(b) = &b {
+            ports.push((c"bias", b));
+        }
         let tail = if count % 2 == 1 {
             format!("if (idx == 0) dest[{count}] = {elem}(0);")
         } else {
             String::new()
         };
-        let body = expression(math, "lane", "u");
         let source = format!(
             r#"
 MAIN_FUNCTION($0) {{

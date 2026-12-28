@@ -413,11 +413,14 @@ mod tests {
     fn split_gate(g: &Graph, starts: [i64; 2], bias: bool) -> Graph {
         let mut g = g.clone();
         let dtype = g.value(g.inputs()[0]).dtype();
-        let x = g.create_value(dtype, static_shape([3, 3, 10]));
+        let mut packed = logical_shape(&g, g.inputs()[0]).unwrap();
+        let width = *packed.last().unwrap();
+        *packed.last_mut().unwrap() = width * 2;
+        let x = g.create_value(dtype, static_shape(packed.clone()));
         let parts = g.inputs().to_vec();
         let src = if bias {
-            let b = g.create_value(dtype, static_shape([10]));
-            let sum = g.create_value(dtype, static_shape([3, 3, 10]));
+            let b = g.create_value(dtype, static_shape([width * 2]));
+            let sum = g.create_value(dtype, static_shape(packed));
             g.set_inputs(vec![x, b]);
             g.insert_node(Node::new(
                 NodeId(0),
@@ -432,7 +435,7 @@ mod tests {
         };
         for (y, start) in parts.into_iter().zip(starts) {
             let mut args = vec![Some(src)];
-            for value in [start, start + 5, -1] {
+            for value in [start, start + width as i64, -1] {
                 let id = g.create_value(DataType::Int64, static_shape([1]));
                 g.set_initializer(
                     id,
@@ -452,6 +455,103 @@ mod tests {
         g
     }
 
+    fn projected_gate(
+        name: &str,
+        dt: DataType,
+        rows: usize,
+        biased: bool,
+        reverse: bool,
+    ) -> (Graph, Graph, Graph) {
+        let mut base = graph(name, dt, None);
+        for id in base
+            .inputs()
+            .iter()
+            .chain(base.outputs())
+            .copied()
+            .collect::<Vec<_>>()
+        {
+            base.value_mut(id).set_shape(static_shape([1, rows, 64]));
+        }
+        let gate = split_gate(&base, if reverse { [64, 0] } else { [0, 64] }, biased);
+        let mut combined = gate.clone();
+        let y = combined.inputs()[0];
+        let x = combined.create_value(dt, static_shape([1, rows, 128]));
+        let w = combined.create_value(dt, static_shape([128, 128]));
+        let mut product = Node::new(NodeId(0), "Gemm", vec![Some(x), Some(w)], vec![y]);
+        product
+            .attributes
+            .insert("transB".into(), Attribute::Int(1));
+        let mut ports = vec![x, w];
+        ports.extend_from_slice(&combined.inputs()[1..]);
+        combined.set_inputs(ports);
+        combined.insert_node(product);
+        let mut projection = combined.clone();
+        projection.set_outputs(vec![y]);
+        projection.set_inputs(vec![x, w]);
+        projection.remove_nodes(&gate.nodes().keys().collect::<Vec<_>>());
+        (combined, projection, gate)
+    }
+
+    #[test]
+    fn projected_gate_only_absorbs_private_complete_tiles() {
+        for (name, biased) in [("GeGLU", true), ("SwiGLU", false)] {
+            let skipped = |g: &Graph, enabled| {
+                let mut skip = std::collections::HashSet::new();
+                assert_eq!(split::find(g, &mut skip, enabled).len(), 1);
+                skip.len()
+            };
+            let base = 2 + usize::from(biased);
+            let (mut g, projection, _) = projected_gate(name, DataType::Float16, 128, biased, true);
+            g.validate().unwrap();
+            assert_eq!(skipped(&g, true), base + 1);
+            assert_eq!(skipped(&g, false), base);
+            g.add_output(projection.outputs()[0]);
+            assert_eq!(skipped(&g, true), base);
+            let (tail, _, _) = projected_gate(name, DataType::Float16, 129, biased, false);
+            assert_eq!(skipped(&tail, true), base);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires the native Drift Metal backend"]
+    fn metal_projected_gate_preserves_both_rounding_points() -> anyhow::Result<()> {
+        for dt in [DataType::Float16, DataType::BFloat16] {
+            let data = |n, seed| {
+                (0..n)
+                    .map(|i| {
+                        let v = ((i * seed % 1009) as f32 - 504.) / 1327.;
+                        if dt == DataType::Float16 {
+                            half::f16::from_f32(v).to_bits()
+                        } else {
+                            half::bf16::from_f32(v).to_bits()
+                        }
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let x = data(128 * 128, 43);
+            let w = data(128 * 128, 71);
+            let b = data(128, 37);
+            for (name, biased, reverse) in [("GeGLU", true, true), ("SwiGLU", false, false)] {
+                let (g, projection, gate) = projected_gate(name, dt, 128, biased, reverse);
+                let projected = run_typed_metal(&projection, &[&x, &w], dt, 0)?;
+                let mut args = vec![x.as_slice(), w.as_slice()];
+                let mut stages = vec![projected.as_slice()];
+                if biased {
+                    args.push(&b);
+                    stages.push(&b);
+                }
+                let expected = run_typed_metal(&gate, &stages, dt, 0)?;
+                let actual = run_typed_metal(&g, &args, dt, 0)?;
+                assert_eq!(
+                    actual.iter().zip(&expected).position(|(a, b)| a != b),
+                    None,
+                    "{name} {dt:?}"
+                );
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn split_gate_preserves_visible_and_overlapping_slices() {
         for name in ["SwiGLU", "GeGLU"] {
@@ -460,7 +560,7 @@ mod tests {
                 for (starts, bias) in [([0, 5], false), ([5, 0], true)] {
                     let mut g = split_gate(&base, starts, bias);
                     let mut skip = Default::default();
-                    assert_eq!(split::find(&g, &mut skip).len(), 1);
+                    assert_eq!(split::find(&g, &mut skip, false).len(), 1);
                     assert_eq!(skip.len(), 2 + usize::from(bias));
                     #[cfg(target_os = "macos")]
                     crate::drift::tests::assert_single_shader(&g).unwrap();
@@ -473,14 +573,14 @@ mod tests {
                     if bias {
                         g.set_outputs(vec![base.outputs()[0], src]);
                         skip.clear();
-                        assert_eq!(split::find(&g, &mut skip).len(), 1);
+                        assert_eq!(split::find(&g, &mut skip, false).len(), 1);
                         assert_eq!(skip.len(), 2);
                     }
                     g.set_outputs(vec![base.outputs()[0], sliced]);
-                    assert!(split::find(&g, &mut Default::default()).is_empty());
+                    assert!(split::find(&g, &mut Default::default(), false).is_empty());
                 }
                 let overlap = split_gate(&base, [0, 4], true);
-                assert!(split::find(&overlap, &mut Default::default()).is_empty());
+                assert!(split::find(&overlap, &mut Default::default(), false).is_empty());
             }
         }
     }
