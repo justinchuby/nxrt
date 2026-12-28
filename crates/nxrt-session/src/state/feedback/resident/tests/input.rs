@@ -40,12 +40,12 @@ fn consume(plan: &ResidentFeedbackSession, head: &ResidentHandle, feed: &PluginD
 fn shared_plans(plugin: StrictDevicePluginSpec) -> [(ResidentFeedbackSession, ResidentHandle); 2] {
     let (group, spec) = paired_schema(true);
     let (provider, session) = paired_session(plugin, &group);
-    let seed = spec
-        .initial(vec![("x", Tensor::from_f32(&[1], &[1.]).unwrap())])
-        .unwrap();
     std::array::from_fn(|_| {
         let plan = bind_pair(&provider, &session, &spec, true);
-        let head = plan.start(&seed).unwrap();
+        let seed = spec
+            .initial(vec![("x", Tensor::from_f32(&[1], &[1.]).unwrap())])
+            .unwrap();
+        let head = plan.start(seed).unwrap();
         (plan, head)
     })
 }

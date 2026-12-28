@@ -70,6 +70,7 @@ CASES = {
         "state::feedback::resident::tests::growth::failed_checkpoint_capture_identifies_the_unreadable_slot",
         "state::feedback::resident::tests::growth::checkpoint_reads_directly_into_governed_host_storage",
         "state::feedback::resident::tests::growth::staged_checkpoint_rechecks_device_health_before_commit",
+        "state::feedback::resident::tests::growth::startup_lends_owned_slots_and_quarantines_only_the_unfenced_upload",
         "state::feedback::resident::tests::growth::eager_transfers_fund_the_largest_bridge_before_copying_the_first_slot",
         "state::feedback::resident::tests::growth::paused_growth_consumes_the_shared_host_budget_until_release",
         "state::feedback::resident::tests::growth::quarantine_only_the_runtime_that_lost_a_transfer_or_first_fence",

@@ -197,7 +197,7 @@ fn fixture(label: &str) -> (impl Drop, ResidentFeedbackSession, ResidentHandle) 
         .unwrap()
         .prepare_feedback(&spec, &[PORT])
         .unwrap();
-    let head = plan.start(&seed(&spec)).unwrap();
+    let head = plan.start(seed(&spec)).unwrap();
     (dir, plan, head)
 }
 
@@ -315,20 +315,20 @@ fn resident_bindings_check_authority_before_consuming_loans() {
     let bind = || program.prepare_feedback(&spec, &[PORT]).unwrap();
     let plan = bind();
     let other = bind();
-    assert!(plan.start(&seed(&foreign)).is_err());
+    assert!(plan.start(seed(&foreign)).is_err());
     let wide = spec
         .initial(vec![(
             "history",
             Tensor::from_f32(&[1, 2], &[7., 8.]).unwrap(),
         )])
         .unwrap();
-    assert!(plan.start(&wide).is_err());
+    assert!(plan.start(wide).is_err());
     assert!(plan.upload_input(1, &7f32.to_ne_bytes()).is_err());
-    let head = plan.start(&seed(&spec)).unwrap();
+    let head = plan.start(seed(&spec)).unwrap();
     let pin = head.pin().unwrap();
     let unrelated = schema(&group);
     let outside = program.prepare_feedback(&unrelated, &[PORT]).unwrap();
-    let reset = outside.upload_seed(&seed(&unrelated)).unwrap();
+    let reset = outside.upload_seed(seed(&unrelated)).unwrap();
     let error = reserve(&head).publish(reset).unwrap_err();
     assert!(
         error.to_string().contains("foreign resident state"),
@@ -374,7 +374,7 @@ fn resident_bindings_check_authority_before_consuming_loans() {
         .get()
         .download(&HostTensorAllocator::standalone())
         .unwrap();
-    let imported = other.start(&host).unwrap();
+    let imported = other.start(host).unwrap();
     check(&imported.pin().unwrap(), 7.);
 }
 
@@ -391,7 +391,7 @@ fn paired_plan(
     if !feed {
         seed.insert(0, ("v", Tensor::from_f32(&[1], &[2.]).unwrap()));
     }
-    let head = plan.start(&spec.initial(seed).unwrap()).unwrap();
+    let head = plan.start(spec.initial(seed).unwrap()).unwrap();
     (plan, head)
 }
 
@@ -655,7 +655,7 @@ fn check_paired_publication(
             ("v", Tensor::from_f32(&[1], &[2.]).unwrap()),
         ])
         .unwrap();
-    let head = plan.start(&seed).unwrap();
+    let head = plan.start(seed).unwrap();
     let step = plan
         .warmup(reserve(&head), &[], &mut loans(&plan), 65536)
         .unwrap();

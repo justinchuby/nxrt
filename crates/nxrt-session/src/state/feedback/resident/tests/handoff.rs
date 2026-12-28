@@ -18,7 +18,7 @@ fn initial(plan: &ResidentFeedbackSession) -> ResidentHandle {
             ("x", Tensor::from_f32(&[1], &[1.]).unwrap()),
         ])
         .unwrap();
-    plan.start(&host).unwrap()
+    plan.start(host).unwrap()
 }
 
 fn advance(plan: &ResidentFeedbackSession, head: &ResidentHandle) {
@@ -222,7 +222,7 @@ fn migration_racing_writer_and_revocation_cannot_replace_newer_data() {
     let bind = |spec| program.prepare_feedback(spec, &[PORT]).unwrap();
     let from = bind(&spec);
     let to = bind(&spec);
-    let head = from.start(&seed(&spec)).unwrap();
+    let head = from.start(seed(&spec)).unwrap();
     let old = head.pin().unwrap();
     assert!(bind(&schema(&group)).plan_handoff(&old).is_err());
     let stage = || to.plan_handoff(&old).unwrap().stage(&head, SHARE);
@@ -290,7 +290,7 @@ fn fenced_standby_recovers_after_lost_submission_without_another_host_bridge() {
     let (_a, a) = crate::plugin_provider::domain_tests::device_fixture("primary");
     let (_b, b) = crate::plugin_provider::domain_tests::device_fixture("standby");
     let ([primary, standby], spec) = history_plans(&a, &b);
-    let head = primary.start(&seed(&spec)).unwrap();
+    let head = primary.start(seed(&spec)).unwrap();
     let pin = submit(&primary, reserve(&head), 7)
         .finish()
         .unwrap()
@@ -352,13 +352,13 @@ fn quarantined_after_staging_cannot_displace_a_healthy_source() {
     let (_a, a) = crate::plugin_provider::domain_tests::device_fixture("handoff-live");
     let (_b, b) = crate::plugin_provider::domain_tests::device_fixture("handoff-lost");
     let ([from, to], spec) = history_plans(&a, &b);
-    let head = from.start(&seed(&spec)).unwrap();
+    let head = from.start(seed(&spec)).unwrap();
     let old = head.pin().unwrap();
     let checkpoint = old
         .host_checkpoint(&HostTensorAllocator::standalone(), 8)
         .unwrap();
     let archived = to.upload_checkpoint(&checkpoint, BRIDGE).unwrap();
-    let other = to.start(&seed(&spec)).unwrap();
+    let other = to.start(seed(&spec)).unwrap();
     // Moving to another plan requires an idle target. A busy rejection
     // spends neither the expected version nor the right to retry.
     let pending = submit(&to, reserve(&other), 7);
@@ -428,7 +428,7 @@ fn variable_spec_does_not_authorize_a_different_concrete_slot_extent() {
     // Simulate a second static profile under the same AtMost(2) schema.
     // No kernel or transfer may see this deliberately inconsistent fixture.
     Rc::get_mut(&mut to.layout).unwrap().slots[0].1[1] = 2;
-    let head = from.start(&seed(&spec)).unwrap();
+    let head = from.start(seed(&spec)).unwrap();
     let old = head.pin().unwrap();
     let error = to.plan_handoff(&old).err().unwrap().to_string();
     assert!(
@@ -482,7 +482,7 @@ fn standby_across_replay(primary: StrictDevicePluginSpec, standby: StrictDeviceP
     let seed = spec
         .initial(vec![("x", Tensor::from_f32(&[1], &[1.]).unwrap())])
         .unwrap();
-    let head = plan.start(&seed).unwrap();
+    let head = plan.start(seed).unwrap();
     let feed = plan.upload_input(1, &2f32.to_ne_bytes()).unwrap();
     let mut cycle = plan
         .prepare_cycle(head.pin().unwrap().get(), &[&feed], &mut loans(&plan), true)
@@ -551,7 +551,7 @@ fn recapture_after_lost_replay(target: StrictDevicePluginSpec) {
     let seed = spec
         .initial(vec![("x", Tensor::from_f32(&[1], &[1.]).unwrap())])
         .unwrap();
-    let head = plan.start(&seed).unwrap();
+    let head = plan.start(seed).unwrap();
     let prepare = |p: &ResidentFeedbackSession, v: f32| {
         let feed = p.upload_input(1, &v.to_ne_bytes()).unwrap();
         p.prepare_cycle(head.pin().unwrap().get(), &[&feed], &mut loans(p), true)
