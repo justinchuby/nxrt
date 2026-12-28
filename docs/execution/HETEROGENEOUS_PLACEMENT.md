@@ -1234,9 +1234,20 @@ Unsupported-by-all errors report the node/domain/opset, provider order, and
 each provider's decline reason. Quantized GEMM prefill is no longer a forced
 CPU case: implemented CUDA prefill kernels remain on CUDA, and CPU receives
 only work that the selected accelerator provider genuinely declines.
-The planner also scores closed singleton offers from the compatibility
-adapter and can coalesce adjacent work on the same provider. It uses the
-same allocation proof and physical copy rates as a complete region cover.
+
+For independently executable work, `nxrt_ep_api::source_region::independent_source_regions`
+streams alternatives in source and provider order. Ordered placement groups
+the uncovered offers into convex regions. The terminal provider can stop at
+the first gap in live source order. Model-local call placement can stop at
+the first accepting provider. Costed placement consumes the complete row in
+topological order before scoring it. None of these queries needs a table of
+all nodes against all providers. Excluded slots and executor-owned work
+never invoke a provider kernel probe.
+
+Only these independent offers can move between providers during budget
+reassignment. Compiled claims stay intact. The planner can coalesce adjacent
+work on the same provider and uses the same allocation proof and physical
+copy rates as a complete region cover.
 A repeated operand and subsequent consumers on the same destination share
 one inbound copy. Only a selected consumer establishes that destination,
 including when the caller pinned it. Trying a candidate never stages data.
@@ -1247,20 +1258,17 @@ Budget reassignment prefers comparable losses per byte and still permits
 an unpriced fallback when necessary. An unmeasured link cannot
 erase the comparison between other priced candidates. Explicit KV preferences
 still apply when an attention placement cannot be fully priced.
-When placement legalizes model-local calls, the same compatibility offer can
-retain a legacy call. The adapter does not authorize ordinary model-local
-calls for compile-only providers; those providers must offer a graph-backed
-region to retain the call instead of using portable expansion.
-The legacy strict-conversion comparison uses the same singleton adapter
-with the resolved old or new opset, including in nested scopes. A compile-only
-provider's converted operators still need graph-backed region evidence.
+
+Providers that require closed regions must supply a graph-backed offer
+to retain an ordinary model-local call before portable expansion. Private
+preparation of an already selected provider can still use its own kernels.
+An explicit opset comparison can supply `NativeLeafNodePolicy::AtOpset`
+without changing the source graph or bypassing closed-region requirements.
 For Host extraction, an offer must have both a complete source boundary and
 schedulable membership; ports alone cannot justify an opset upgrade.
-For legacy registrations, the compatibility adapter checks standalone
-capability and returns closed offers to placement. It keeps already selected
-regions intact and leaves later offers split if grouping them would create a
-cycle in the execution graph. The adapter rejects ordinary source nodes
-without a standalone probe when the provider requires closed source regions.
+Grouping preserves existing claims and keeps offers separate if joining
+them would create a cycle. A provider that requires closed regions gets no
+standalone probe for ordinary source nodes.
 Prepared runtime artifacts and exact EPContext markers keep their runtime
 compatibility checks.
 

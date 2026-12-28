@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use nxrt_ep_api::abi::NativeLeafSingleton;
+use nxrt_ep_api::source_region::{NativeLeafNodePolicy, independent_source_regions};
 use nxrt_ep_api::{EpId, ExecutionProvider};
 use nxrt_ir::{Graph, ModelFunction, ModelFunctionKey, Node, NodeId, ValueId, WeightRef};
 use nxrt_loader::{OnnxLoadLimits, function_inline::IrFunctionExpansionBudget};
@@ -76,32 +76,31 @@ fn declined_function_calls(
     if graph.model_functions.is_empty() {
         return Ok(Vec::new());
     }
-    let mut declined = Vec::new();
-    for (id, node) in graph.nodes().iter() {
-        if (providers.len() == 1 && executor_owns_node(node))
-            || !graph
+    let calls = graph.nodes().iter().filter_map(|(id, node)| {
+        (!(providers.len() == 1 && executor_owns_node(node))
+            && graph
                 .model_functions
-                .contains_key(&model_function_key(node))
-        {
-            continue;
-        }
-        let supported = if for_placement {
-            let singleton = NativeLeafSingleton::new(graph, id).ok_or_else(|| {
-                PreparationError::Internal(format!(
-                    "function fallback lost the source singleton for node #{}; retry legalization from the original graph",
-                    id.0,
-                ))
-            })?;
-            providers
-                .iter()
-                .any(|&provider| singleton.offer(provider).is_ok())
-        } else {
-            providers
-                .iter()
-                .any(|&provider| node_capability(graph, node, provider).is_supported())
-        };
-        if !supported {
-            declined.push(id);
+                .contains_key(&model_function_key(node)))
+        .then_some(id)
+    });
+    // A private, already selected provider may support a call as a kernel
+    // without offering the source call as an independently placeable region.
+    if !for_placement {
+        return Ok(calls
+            .filter(|&id| {
+                !providers.iter().any(|&provider| {
+                    node_capability(graph, graph.node(id), provider).is_supported()
+                })
+            })
+            .collect());
+    }
+    let mut declined = Vec::new();
+    for row in independent_source_regions(graph, calls, providers.iter().copied(), |_, _| {
+        NativeLeafNodePolicy::ProbeProvider
+    }) {
+        let (node, mut candidates) = row?;
+        if !candidates.any(|candidate| candidate.is_ok()) {
+            declined.push(node.id());
         }
     }
     Ok(declined)

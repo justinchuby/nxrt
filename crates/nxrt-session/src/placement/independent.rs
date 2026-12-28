@@ -1,7 +1,9 @@
-//! Compatibility placement for providers that admit independent singleton
-//! offers. Only these offers may move between owners after admission.
+//! Rank independently movable source regions. Discovery applies provider
+//! policy before scoring. A compiled claim never enters budget reassignment.
 use super::*;
-use nxrt_ep_api::abi::{NativeLeafDecline, NativeLeafSingleton};
+use nxrt_ep_api::source_region::{
+    NativeLeafDecline, NativeLeafNodePolicy, independent_source_regions,
+};
 
 #[derive(Clone, Copy)]
 pub(super) struct RankedCandidate {
@@ -20,10 +22,11 @@ pub(super) struct NodeDecision {
     ranked_alternatives: Vec<RankedCandidate>,
 }
 
-pub(super) struct SingletonInputs<'a> {
+pub(super) struct RankingInputs<'a> {
     pub(super) graph: &'a Graph,
     pub(super) analyses: &'a HashMap<NodeId, NodeWorkloadAnalysis>,
-    pub(super) constraints: CoverConstraints<'a>,
+    pub(super) excluded: &'a BTreeSet<EpId>,
+    pub(super) pins: HashMap<NodeId, (EpId, String)>,
     pub(super) effective_budgets: &'a HashMap<EpId, Option<u64>>,
     pub(super) init_byte_sizes: &'a HashMap<ValueId, u64>,
     pub(super) shared_weights: &'a HashMap<ValueId, (WeightId, u64)>,
@@ -90,117 +93,79 @@ impl<'a> SelectedInputs<'a> {
     }
 }
 
+/// Only independent offers can be reassigned during budget enforcement.
+/// Each row is consumed before the next source region is queried.
+pub(super) struct RegionCandidates<'a> {
+    node: &'a nxrt_ir::Node,
+    eligible: Vec<(&'a EpCandidate, usize)>,
+    rejections: Vec<(EpId, String)>,
+}
+
 impl PlacementPlanner {
-    fn singleton_compute(
-        &self,
-        candidate: &EpCandidate,
-        analysis: &NodeWorkloadAnalysis,
-    ) -> (Option<Cost>, RooflineRegime) {
-        PlacementCostModel::op_cost_detailed_with_profile(
-            &analysis.structure,
-            self.effective_device_profile(candidate, candidate.provider.device_id()),
-            candidate.hardware_profile.effective_parallelism(),
-        )
-        .map_or((None, RooflineRegime::Unknown), |estimate| {
-            (Some(estimate.cost), estimate.regime)
-        })
-    }
-
-    pub(super) fn score_singletons(
-        &self,
-        inputs: SingletonInputs<'_>,
-    ) -> Result<HashMap<NodeId, NodeDecision>> {
-        let SingletonInputs {
-            graph: planned_graph,
-            analyses,
-            constraints,
-            effective_budgets,
-            init_byte_sizes,
-            shared_weights,
-            held,
-        } = inputs;
-        let excluded = &constraints.hard.excluded;
-        let mut pins = constraints.pinned_nodes;
-        let phase = self.control.phase;
-        let phase_ov = self.control.active_override();
-        let (bias, kv_pref) = self.control.effective_preferences();
-        let topo_order = planned_graph.topological_order()?;
-
-        // Incremental bytes on this candidate, crediting any
-        // weights already resident in `SharedWeightGroup` for `cand`'s namespace.
-        let node_incremental_bytes = |cand: &EpCandidate, analysis: &NodeWorkloadAnalysis| -> u64 {
-            let raw = analysis.structure.weight_bytes;
-            let saved =
-                Self::shared_credit(held, cand.ep, shared_weights, &analysis.initializer_values)
-                    .min(raw);
-            (raw - saved).saturating_add(analysis.structure.activation_bytes)
-        };
-
-        let mut decisions: HashMap<NodeId, NodeDecision> = HashMap::with_capacity(topo_order.len());
-        let mut selected = SelectedInputs::default();
-        let mut seen = HashSet::new();
-        let mut inputs = Vec::new();
-        for &nid in &topo_order {
-            let node = planned_graph.node(nid);
+    pub(super) fn independent_candidates<'a>(
+        &'a self,
+        planned_graph: &'a Graph,
+        topo_order: &[NodeId],
+        hard: &HardPlacementConstraints<'_>,
+        analyses: &HashMap<NodeId, NodeWorkloadAnalysis>,
+    ) -> impl Iterator<Item = Result<RegionCandidates<'a>>> {
+        let providers = self.candidates.iter().map(|cand| cand.provider.as_ref());
+        let regions = independent_source_regions(
+            planned_graph,
+            topo_order.iter().copied(),
+            providers,
+            move |node, index| {
+                let ep = self.candidates[index].ep;
+                if !hard.allows_provider(ep) {
+                    return NativeLeafNodePolicy::Excluded(match hard.exclusive {
+                        Some(req) if req != ep => {
+                            format!("excluded by require_exclusive(EpId({}))", req.0).into()
+                        }
+                        _ => "excluded by PlacementControl".into(),
+                    });
+                }
+                crate::hetero::standalone_policy(node, self.candidates.len() == 1)
+            },
+        );
+        regions.map(move |row| {
+            let (node, offers) = row?;
+            let nid = node.id();
             let analysis = &analyses[&nid];
 
-            let pinned_target = pins.remove(&nid);
-            let singleton = NativeLeafSingleton::new(planned_graph, nid).ok_or_else(|| {
-                SessionError::Internal(format!(
-                    "legacy placement has no source singleton for node #{}. Rebuild the placement graph",
-                    nid.0,
-                ))
-            })?;
-
-            // Evaluate eligibility across all candidates.
-            let mut eligible: Vec<(&EpCandidate, usize)> = Vec::new();
-            let mut rejections: Vec<(EpId, String)> = Vec::new();
-
-            for (cand_idx, cand) in self.candidates.iter().enumerate() {
-                if let Some(req) = self.control.require_exclusive
-                    && cand.ep != req
-                {
-                    rejections.push((
-                        cand.ep,
-                        format!(
-                            "{}: excluded by require_exclusive(EpId({}))",
-                            cand.provider.name(),
-                            req.0
-                        ),
-                    ));
-                    continue;
-                }
-                if excluded.contains(&cand.ep) {
-                    rejections.push((
-                        cand.ep,
-                        format!("{}: excluded by PlacementControl", cand.provider.name()),
-                    ));
-                    continue;
-                }
-                if self.candidates.len() == 1 && executor_owns_node(node) {
-                    eligible.push((cand, cand_idx));
-                    continue;
-                }
-                let offer = singleton.offer(cand.provider.as_ref());
+            let mut eligible = Vec::new();
+            let mut rejections = Vec::new();
+            for (cand_idx, offer) in offers.enumerate() {
+                let cand = &self.candidates[cand_idx];
                 #[cfg(test)]
-                if !matches!(offer, Err(NativeLeafDecline::ClosedSourceRequired)) {
+                if match &offer {
+                    Ok(region) => !region.executor_owned(),
+                    Err(reason) => matches!(reason, NativeLeafDecline::Provider(_)),
+                } {
                     SCORED_SOURCE_LEAF_PROBES.set(SCORED_SOURCE_LEAF_PROBES.get() + 1);
                 }
-                if let Err(decline) = offer {
-                    let separator = if matches!(decline, NativeLeafDecline::ClosedSourceRequired) {
-                        " "
-                    } else {
-                        ": "
-                    };
-                    rejections.push((
-                        cand.ep,
-                        format!(
-                            "{}{separator}{}",
-                            cand.provider.name(),
-                            decline.into_reason()
-                        ),
-                    ));
-                    continue;
+                match offer {
+                    Err(decline) => {
+                        let separator =
+                            if matches!(decline, NativeLeafDecline::ClosedSourceRequired) {
+                                " "
+                            } else {
+                                ": "
+                            };
+                        rejections.push((
+                            cand.ep,
+                            format!(
+                                "{}{separator}{}",
+                                cand.provider.name(),
+                                decline.into_reason()
+                            ),
+                        ));
+                        continue;
+                    }
+                    Ok(region) if region.executor_owned() => {
+                        eligible.push((cand, cand_idx));
+                        continue;
+                    }
+                    Ok(_) => {}
                 }
                 if let Some(reason) = hardware_rejection(
                     analysis,
@@ -235,6 +200,73 @@ impl PlacementPlanner {
                 ));
             }
 
+            Ok(RegionCandidates {
+                node,
+                eligible,
+                rejections,
+            })
+        })
+    }
+
+    fn independent_compute(
+        &self,
+        candidate: &EpCandidate,
+        analysis: &NodeWorkloadAnalysis,
+    ) -> (Option<Cost>, RooflineRegime) {
+        PlacementCostModel::op_cost_detailed_with_profile(
+            &analysis.structure,
+            self.effective_device_profile(candidate, candidate.provider.device_id()),
+            candidate.hardware_profile.effective_parallelism(),
+        )
+        .map_or((None, RooflineRegime::Unknown), |estimate| {
+            (Some(estimate.cost), estimate.regime)
+        })
+    }
+
+    pub(super) fn rank_independent_regions<'a>(
+        &'a self,
+        regions: impl Iterator<Item = Result<RegionCandidates<'a>>>,
+        topo_order: &[NodeId],
+        inputs: RankingInputs<'_>,
+    ) -> Result<HashMap<NodeId, NodeDecision>> {
+        let RankingInputs {
+            graph: planned_graph,
+            analyses,
+            excluded,
+            mut pins,
+            effective_budgets,
+            init_byte_sizes,
+            shared_weights,
+            held,
+        } = inputs;
+
+        let phase = self.control.phase;
+        let phase_ov = self.control.active_override();
+        let (bias, kv_pref) = self.control.effective_preferences();
+
+        // Incremental bytes on this candidate, crediting any
+        // weights already resident in `SharedWeightGroup` for `cand`'s namespace.
+        let node_incremental_bytes = |cand: &EpCandidate, analysis: &NodeWorkloadAnalysis| -> u64 {
+            let raw = analysis.structure.weight_bytes;
+            let saved =
+                Self::shared_credit(held, cand.ep, shared_weights, &analysis.initializer_values)
+                    .min(raw);
+            (raw - saved).saturating_add(analysis.structure.activation_bytes)
+        };
+
+        let mut decisions: HashMap<NodeId, NodeDecision> = HashMap::with_capacity(topo_order.len());
+        let mut selected = SelectedInputs::default();
+        let mut seen = HashSet::new();
+        let mut inputs = Vec::new();
+        for region in regions {
+            let RegionCandidates {
+                node,
+                eligible,
+                rejections,
+            } = region?;
+            let nid = node.id();
+            let pinned_target = pins.remove(&nid);
+            let analysis = &analyses[&nid];
             // Preserve port order for locality, but charge repeated operands once.
             inputs.clear();
             seen.clear();
@@ -256,7 +288,7 @@ impl PlacementPlanner {
                         pin_ep.0, node.name, node.op_type, nid.0
                     )));
                 };
-                let (compute_cost, regime) = self.singleton_compute(cand, analysis);
+                let (compute_cost, regime) = self.independent_compute(cand, analysis);
                 let decision = NodeDecision {
                     selected: RankedCandidate {
                         ep: pin_ep,
@@ -293,7 +325,7 @@ impl PlacementPlanner {
             let mut compute_known = true;
             let mut raw_evals = Vec::with_capacity(eligible.len());
             for &(cand, cand_idx) in &eligible {
-                let (compute_cost, regime) = self.singleton_compute(cand, analysis);
+                let (compute_cost, regime) = self.independent_compute(cand, analysis);
                 let transfer_cost = selected
                     .inbound_cost(self, planned_graph, &inputs, cand)
                     .filter(|cost| !cost.is_lower_bound);
@@ -540,7 +572,7 @@ impl PlacementPlanner {
         // IR regions (e.g. `DequantizeLinear -> [Transpose] -> MatMul`) onto
         // their anchor node's EP whenever eligible, so EPs receive the intact
         // standard pattern for local fusion (e.g. AffineMatMul / QNN QDQ).
-        for &nid in &topo_order {
+        for &nid in topo_order {
             let Some(anchor) = analyses[&nid].coplacement_anchor else {
                 continue;
             };

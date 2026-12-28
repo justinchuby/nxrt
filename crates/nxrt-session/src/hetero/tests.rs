@@ -1413,9 +1413,93 @@ fn controlled_leaf_placement_expands_calls_only_excluded_providers_can_retain() 
     assert!(probes.lock().unwrap().is_empty());
 }
 
+fn independent_offer<'g>(
+    graph: &'g Graph,
+    node: NodeId,
+    provider: &dyn ExecutionProvider,
+    policy: NativeLeafNodePolicy,
+) -> nxrt_ep_api::source_region::IndependentOffer<'g> {
+    let (_, mut offers) = nxrt_ep_api::source_region::independent_source_regions(
+        graph,
+        [node],
+        std::iter::once(provider),
+        |_, _| policy.clone(),
+    )
+    .next()
+    .unwrap()
+    .unwrap();
+    offers.next().unwrap()
+}
+
+#[test]
+fn independent_region_discovery_is_lazy_and_preserves_sparse_source_order() {
+    use nxrt_ep_api::source_region::{
+        NativeLeafDecline, independent_cover_gap, independent_source_regions,
+    };
+    let mut graph = build_chain(&["Abs", "Relu", "Neg", "Neg"]);
+    let [first, removed, third, last] = graph.topological_order().unwrap().try_into().unwrap();
+    graph.remove_node(removed);
+    let probes = ProbeLog::default();
+    let mut provider = AcceleratorEp::claim_only(vec!["Abs"]);
+    provider.probes = Some(probes.clone());
+    let ep = &provider as &dyn ExecutionProvider;
+    // A terminal assignment stops at the first live refusal.
+    let (gap, reason) = independent_cover_gap(&graph, ep).unwrap().unwrap();
+    assert_eq!(gap, third);
+    assert!(matches!(reason, NativeLeafDecline::Provider(_)));
+    assert_eq!(
+        probes
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, id)| *id)
+            .collect::<Vec<_>>(),
+        [first, third]
+    );
+    probes.lock().unwrap().clear();
+
+    // The same discovery can skip a rejected slot, retain a structural
+    // region and stop on the first executable offer without probing a tail.
+    let mut regions = independent_source_regions(
+        &graph,
+        [last, first, removed],
+        [ep, ep, ep].into_iter(),
+        |node, slot| {
+            if slot == 0 {
+                NativeLeafNodePolicy::Excluded("caller exclusion".into())
+            } else if node.id() == last {
+                NativeLeafNodePolicy::ExecutorOwned
+            } else {
+                NativeLeafNodePolicy::ProbeProvider
+            }
+        },
+    );
+    let (node, mut offers) = regions.next().unwrap().unwrap();
+    assert_eq!(node.id(), last);
+    assert!(
+        matches!(offers.next().unwrap(), Err(NativeLeafDecline::Excluded(reason)) if reason == "caller exclusion")
+    );
+    assert!(offers.next().unwrap().unwrap().executor_owned());
+    let (_, mut choices) = regions.next().unwrap().unwrap();
+    assert!(probes.lock().unwrap().is_empty());
+    assert!(choices.any(|choice| choice.is_ok()));
+    assert!(
+        matches!(regions.next(), Some(Err(EpError::KernelFailed(message))) if message.contains("missing source node"))
+    );
+    assert_eq!(
+        probes
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, id)| *id)
+            .collect::<Vec<_>>(),
+        [first]
+    );
+}
+
 #[test]
 fn legacy_adapter_reserves_ordinary_source_for_closed_region_compilers() {
-    use nxrt_ep_api::abi::{NativeLeafDecline, NativeLeafSingleton};
+    use nxrt_ep_api::abi::NativeLeafDecline;
 
     let mut graph = build_chain(&["Relu", "RuntimeMarker", "EPContext", "EPContext", "Neg"]);
     let [source, runtime, interchange, wrong_domain, artifact] =
@@ -1433,20 +1517,20 @@ fn legacy_adapter_reserves_ordinary_source_for_closed_region_compilers() {
     let probes = ProbeLog::default();
     provider.probes = Some(probes.clone());
     for node in [source, wrong_domain] {
-        assert!(matches!(
-            NativeLeafSingleton::new(&graph, node)
-                .unwrap()
-                .offer(&provider),
-            Err(NativeLeafDecline::ClosedSourceRequired)
-        ));
+        for policy in [
+            NativeLeafNodePolicy::ProbeProvider,
+            NativeLeafNodePolicy::AtOpset(29),
+        ] {
+            assert!(matches!(
+                independent_offer(&graph, node, &provider, policy),
+                Err(NativeLeafDecline::ClosedSourceRequired)
+            ));
+        }
     }
     assert!(probes.lock().unwrap().is_empty());
     for node in [runtime, interchange, artifact] {
         assert!(
-            NativeLeafSingleton::new(&graph, node)
-                .unwrap()
-                .offer(&provider)
-                .is_ok(),
+            independent_offer(&graph, node, &provider, NativeLeafNodePolicy::ProbeProvider).is_ok(),
             "runtime node #{node:?} must reach provider validation"
         );
     }
@@ -1501,13 +1585,13 @@ fn legacy_singleton_uses_the_explicit_opset_without_changing_its_source() {
     let node = graph.topological_order().unwrap()[0];
     let mut provider = AcceleratorEp::claim_only(vec!["Relu"]);
     provider.required_leaf_opset = Some(29);
-    let offer = nxrt_ep_api::abi::NativeLeafSingleton::new(&graph, node).unwrap();
     assert!(matches!(
-        offer.offer(&provider),
+        independent_offer(&graph, node, &provider, NativeLeafNodePolicy::ProbeProvider),
         Err(nxrt_ep_api::abi::NativeLeafDecline::Provider(reason))
             if reason == "fixture requires opset 29, got 11"
     ));
-    let accepted = offer.offer_at_opset(&provider, 29).unwrap();
+    let accepted =
+        independent_offer(&graph, node, &provider, NativeLeafNodePolicy::AtOpset(29)).unwrap();
     let cache = source_view_cache(&graph).unwrap();
     let view = nxrt_ir::GraphView::new(&graph, &cache);
     let claim = accepted.into_claim(&view).unwrap();
@@ -5295,32 +5379,43 @@ fn legacy_singleton_offer_preserves_ordered_source_ports() {
         (first, &[x][..], doubled),
         (second, &[bias, doubled][..], y),
     ] {
-        let singleton = nxrt_ep_api::abi::NativeLeafSingleton::new(&graph, node).unwrap();
+        let providers: [&dyn ExecutionProvider; 3] = [&unsupported, &provider, &other];
+        let (_, mut offers) = nxrt_ep_api::source_region::independent_source_regions(
+            &graph,
+            [node],
+            providers.into_iter(),
+            |_, _| NativeLeafNodePolicy::ProbeProvider,
+        )
+        .next()
+        .unwrap()
+        .unwrap();
         assert!(matches!(
-            singleton.offer(&unsupported),
+            offers.next().unwrap(),
             Err(nxrt_ep_api::abi::NativeLeafDecline::Provider(reason))
                 if reason == "accelerator does not support this op"
         ));
-        let offer = singleton
-            .offer(&provider)
-            .unwrap()
-            .into_claim(&view)
-            .unwrap();
+        let offer = offers.next().unwrap().unwrap().into_claim(&view).unwrap();
         assert_eq!(offer.node_ids, [node]);
         assert_eq!(offer.input_values, inputs);
         assert_eq!(offer.output_values, [output]);
         assert!(adapter.exact_source_ports(&offer));
         assert_eq!(
             offer,
-            singleton.offer(&other).unwrap().into_claim(&view).unwrap()
+            offers.next().unwrap().unwrap().into_claim(&view).unwrap()
         );
     }
     let unrelated = graph.clone();
     let unrelated_cache = source_view_cache(&unrelated).unwrap();
     let unrelated_view = nxrt_ir::GraphView::new(&unrelated, &unrelated_cache);
-    let singleton = nxrt_ep_api::abi::NativeLeafSingleton::new(&graph, second).unwrap();
+    let singleton = independent_offer(
+        &graph,
+        second,
+        &provider,
+        NativeLeafNodePolicy::ProbeProvider,
+    )
+    .unwrap();
     assert!(matches!(
-        singleton.offer(&provider).unwrap().into_claim(&unrelated_view),
+        singleton.into_claim(&unrelated_view),
         Err(nxrt_ep_api::EpError::KernelFailed(reason)) if reason.contains("original source view")
     ));
 
@@ -21294,10 +21389,7 @@ fn ordered_host_cover_uses_the_requested_cpu_compiler_after_whole_decline() {
             head.return_host_artifact = true;
             head.legacy_optimizer_decline = Some("fixture requires a split");
             assert!(
-                nxrt_ep_api::abi::NativeLeafSingleton::new(&graph, neg)
-                    .unwrap()
-                    .offer(&head)
-                    .is_ok()
+                independent_offer(&graph, neg, &head, NativeLeafNodePolicy::ProbeProvider).is_ok()
             );
             Arc::new(head)
         });
