@@ -1367,6 +1367,13 @@ impl ExecutionProvider for DriftProvider {
             passes.push(Box::new(region::HalfConvFusion));
             passes.push(Box::new(drift::transpose_matmul::Fuse));
         }
+        // Keep the direct Add + GroupNormalization path ahead of general
+        // region formation, which may otherwise claim the Add for a Conv.
+        if is_metal && self.backend.builder_api.supports_subgroup() {
+            passes.push(Box::new(layer_normalization::FuseSwish {
+                tensor_ops: self.backend.builder_api.supports_tensor_ops(),
+            }));
+        }
         // Match the authored GGUF and projection topology first. Region
         // lowering can rely on literal ONNX defaults, but Drift still uses
         // physical arity to select kernels. Keep optional ports untouched.
@@ -1375,11 +1382,6 @@ impl ExecutionProvider for DriftProvider {
                 subgroup: self.backend.builder_api.supports_subgroup(),
             }));
             passes.push(Box::new(drift::graph::prefix::Fuse));
-        }
-        if is_metal && self.backend.builder_api.supports_subgroup() {
-            passes.push(Box::new(layer_normalization::FuseSwish {
-                tensor_ops: self.backend.builder_api.supports_tensor_ops(),
-            }));
         }
         passes.push(Box::new(region_defaults()));
         passes.push(Box::new(region::FuseRegions));

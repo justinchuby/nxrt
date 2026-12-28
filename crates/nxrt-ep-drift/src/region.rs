@@ -2909,21 +2909,12 @@ impl Kernel for HalfConv3dKernel {
                 } else {
                     builder::WordFormat::BFloat16
                 });
-                let program = spatial::build_conv3d_half_program(
+                let program = self.spec.half_program(
                     b.supports_subgroup(),
                     b.supports_tensor_ops(),
-                    self.spec.batch,
-                    self.spec.ic,
                     bias_dtype,
                     w_dtype,
                     packed,
-                    self.spec.in_dhw,
-                    self.spec.k_dhw,
-                    self.spec.out_dhw,
-                    self.spec.strides,
-                    self.spec.dilations,
-                    self.spec.pads,
-                    self.spec.oc,
                 );
                 let src = if program.direct {
                     b.word_input([1, 1, 1, src_shape.iter().product::<i32>() / 2])?

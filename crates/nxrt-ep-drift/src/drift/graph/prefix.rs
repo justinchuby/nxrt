@@ -35,7 +35,10 @@ impl OptimizationPass for Fuse {
             .any(|n| runtime_parameter(g, n).is_some());
         if !views
             && (!g.nodes().values().any(|n| {
-                n.is_default_domain() && (n.op_type == "TopK" || half_projection::is_product(g, n))
+                n.is_default_domain()
+                    && (n.op_type == "TopK"
+                        || packed_convolution(g, n)
+                        || half_projection::is_product(g, n))
             }) || admits_source_on_backend(g, || true))
         {
             return Ok(());
@@ -94,6 +97,7 @@ fn projection_regions(
         n.is_default_domain()
             && n.outputs().len() == 1
             && (half_projection::is_product(g, n)
+                || packed_convolution(g, n)
                 || half_attention::is_half(g, n)
                 || (n.op_type == "Transpose" && half_layout::permutation(g, n).is_some())
                 || half_layer::epsilon(g, n).is_some()
@@ -145,9 +149,9 @@ fn projection_regions(
                 continue;
             }
         } else if members.len() < 2
-            || !members
-                .iter()
-                .any(|&id| half_projection::is_product(g, g.node(id)))
+            || !members.iter().any(|&id| {
+                half_projection::is_product(g, g.node(id)) || packed_convolution(g, g.node(id))
+            })
         {
             continue;
         }

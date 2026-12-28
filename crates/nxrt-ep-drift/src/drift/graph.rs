@@ -843,6 +843,7 @@ fn admits_source_node<'g>(
         || direct_gemm(graph, effective)
         || nxrt_ir::packed_matmul::is_transposed_gemm(graph, effective)
         || is_graph_conv_or_transpose(graph, effective)
+        || packed_convolution(graph, effective)
         || graph_dft(graph, effective).is_some()
         || admits_float_operator(graph, effective, version)
         || is_graph_layer_norm(effective, version)
@@ -1053,6 +1054,7 @@ pub(crate) fn has_gpu_compute(graph: &Graph) -> bool {
             || direct_gemm(graph, effective)
             || nxrt_ir::packed_matmul::is_transposed_gemm(graph, effective)
             || is_graph_conv_or_transpose(graph, effective)
+            || packed_convolution(graph, effective)
             || (effective.is_default_domain()
                 && matches!(
                     effective.op_type.as_str(),
@@ -11268,6 +11270,22 @@ fn emit(
             .emit_graph(builder, inputs)
             .map_err(|error| unsupported(node, error));
     }
+    if packed_convolution(graph, node) {
+        let shapes = node
+            .input_values()
+            .map(|v| logical_shape(graph, v))
+            .collect::<Result<Vec<_>>>()?;
+        return crate::region::spatial::emit_packed_conv(
+            builder,
+            subgroup,
+            node,
+            version,
+            inputs,
+            &shapes,
+            graph.value(output).dtype(),
+            &logical_shape(graph, output)?,
+        );
+    }
     if node
         .input_values()
         .chain([output])
@@ -12075,6 +12093,37 @@ fn is_window_pool(node: &Node, version: u64) -> bool {
         && matches!(node.inputs(), [Some(_)])
         && matches!(node.outputs(), [Some(_)])
         && nxrt_ir::pooling::Window2d::parse(node).is_ok()
+}
+
+fn packed_convolution(g: &Graph, n: &Node) -> bool {
+    if n.op_type != "Conv"
+        || !n.is_default_domain()
+        || !n.overload.is_empty()
+        || n.has_runtime_artifact()
+    {
+        return false;
+    }
+    let Some(x) = n.input_values().next() else {
+        return false;
+    };
+    let dtype = g.value(x).dtype();
+    if !matches!(dtype, DataType::Float16 | DataType::BFloat16)
+        || !matches!(n.outputs(), [Some(y)] if g.value(*y).dtype() == dtype)
+    {
+        return false;
+    }
+    let Some(shapes) = n
+        .input_values()
+        .map(|id| g.value(id).tensor_shape().cloned())
+        .collect::<Option<Vec<_>>>()
+    else {
+        return false;
+    };
+    let dtypes = n
+        .input_values()
+        .map(|id| g.value(id).dtype())
+        .collect::<Vec<_>>();
+    crate::region::supports_packed_conv(n, g.effective_opset(n).unwrap_or(0), &shapes, &dtypes)
 }
 
 /// Whole-graph admission for FP32 convolution and transposed convolution.
@@ -16493,6 +16542,108 @@ fn whole_graph_rms_admission_proves_scale_broadcast_and_storage() {
             "{dtype:?} scale [{channels}]"
         );
     }
+}
+
+#[cfg(test)]
+fn packed_residual_conv(dtype: DataType, shape: &[usize], bias: bool) -> Graph {
+    use nxrt_ir::static_shape;
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let [x, skip, h, y] =
+        std::array::from_fn(|_| g.create_value(dtype, static_shape(shape.iter().copied())));
+    let w = g.create_value(
+        dtype,
+        static_shape(
+            [8, 8]
+                .into_iter()
+                .chain(std::iter::repeat_n(1, shape.len() - 2)),
+        ),
+    );
+    let mut inputs = vec![x, w];
+    if bias {
+        inputs.push(g.create_value(dtype, static_shape([8])));
+    }
+    g.insert_node(Node::new(
+        NodeId(0),
+        "Conv",
+        inputs.iter().copied().map(Some).collect(),
+        vec![h],
+    ));
+    g.insert_node(Node::new(
+        NodeId(1),
+        "Add",
+        vec![Some(h), Some(skip)],
+        vec![y],
+    ));
+    inputs.push(skip);
+    g.set_inputs(inputs);
+    g.set_outputs(vec![y]);
+    g
+}
+
+#[test]
+fn packed_convolution_checks_filter_type_and_groups() {
+    for dtype in [DataType::Float16, DataType::BFloat16] {
+        let mut g = packed_residual_conv(dtype, &[2, 8, 3, 12], true);
+        assert!(admits_source(&g));
+        g.node_mut(NodeId(0))
+            .attributes_mut()
+            .insert("group".into(), nxrt_ir::Attribute::Int(2));
+        assert!(!admits_source(&g));
+        g.node_mut(NodeId(0)).attributes_mut().clear();
+        let w = g.inputs()[1];
+        g.value_mut(w).set_dtype(DataType::Float32);
+        assert!(!admits_source(&g));
+    }
+}
+
+#[test]
+#[ignore = "requires the native Drift Metal backend"]
+fn metal_packed_conv_residual_preserves_rounding() -> anyhow::Result<()> {
+    for dtype in [DataType::Float16, DataType::BFloat16] {
+        let bits = |v| {
+            if dtype == DataType::Float16 {
+                half::f16::from_f32(v).to_bits()
+            } else {
+                half::bf16::from_f32(v).to_bits()
+            }
+        };
+        let round = |v| {
+            if dtype == DataType::Float16 {
+                half::f16::from_f32(v).to_f32()
+            } else {
+                half::bf16::from_f32(v).to_f32()
+            }
+        };
+        let eye: Vec<_> = (0..64)
+            .map(|i| bits(if i % 9 == 0 { 1. } else { 0. }))
+            .collect();
+        for (shape, bias) in [
+            (vec![2, 8, 35], false),
+            (vec![2, 8, 3, 16], true),
+            (vec![2, 8, 3, 9], true),
+        ] {
+            let g = packed_residual_conv(dtype, &shape, bias);
+            let data: Vec<_> = (0..shape.iter().product::<usize>())
+                .map(|i| round((i % 13) as f32 * 0.25))
+                .collect();
+            let x: Vec<_> = data.iter().copied().map(bits).collect();
+            let offset = [bits(0.03173); 8];
+            let skip = vec![bits(-1.); x.len()];
+            let mut args = vec![x.as_slice(), eye.as_slice()];
+            if bias {
+                args.push(&offset);
+            }
+            args.push(skip.as_slice());
+            let actual = run_typed_metal(&g, &args, dtype, 0xdead)?;
+            let expected = data
+                .iter()
+                .map(|&v| bits(round(v + if bias { round(0.03173) } else { 0. }) - 1.))
+                .collect::<Vec<_>>();
+            assert_eq!(actual, expected, "{shape:?} {dtype:?}");
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
