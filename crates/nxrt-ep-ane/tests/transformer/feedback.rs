@@ -269,7 +269,20 @@ fn async_feedback_isolates_cancelled_and_replacement_writers() -> Result<()> {
             },
         )
     };
-    let single = build(1, 1 << 20)?.storage();
+    let seed = [input(&[1f32; 16], dtype), input(&[4f32; 16], dtype)];
+    let single = {
+        let mut plan = build(1, 1 << 20)?;
+        let base = plan.seed(&seed)?;
+        let pending = plan.submit(&base, &[input(&[2f32; 16], dtype)])?;
+        let free = plan.availability();
+        assert!(free.can_seed() && !free.can_submit());
+        let other = plan.seed(&seed)?;
+        assert!(!plan.availability().can_seed());
+        pending.discard()?;
+        assert!(plan.availability().can_submit());
+        drop(other);
+        plan.storage()
+    };
     let required = single.bank_bytes + 2 * single.staging_bytes;
     assert!(
         build(2, required - 1)
@@ -284,7 +297,6 @@ fn async_feedback_isolates_cancelled_and_replacement_writers() -> Result<()> {
     assert_eq!(storage.bank_bytes, single.bank_bytes);
     assert_eq!(storage.staging_bytes, single.staging_bytes * 2);
     println!("async {storage:?}");
-    let seed = [input(&[1f32; 16], dtype), input(&[4f32; 16], dtype)];
     let head = StateHandle::new(plan.seed(&seed)?);
     let first = head.reserve(&head.version()?)?;
     let mut data = [2f32; 16];
@@ -297,6 +309,8 @@ fn async_feedback_isolates_cancelled_and_replacement_writers() -> Result<()> {
     // Even completed requests own their ordinary outputs until consumed.
     assert!(fresh.wait_timeout(Duration::from_secs(30)));
     assert!(fresh.is_finished());
+    let free = plan.availability();
+    assert_eq!((free.free_banks, free.free_lanes), (0, 0));
     let busy = plan
         .submit(retry.base().get(), &[input(&data, dtype)])
         .err()
@@ -320,6 +334,8 @@ fn async_feedback_isolates_cancelled_and_replacement_writers() -> Result<()> {
     );
     assert_eq!(y, [-1.; 16]);
     let accepted = fresh.finish(&mut [output(&mut y, dtype)])?;
+    let free = plan.availability();
+    assert_eq!((free.free_banks, free.free_lanes), (0, 1));
     assert_eq!(y, [11.; 16]);
     retry.publish(accepted)?;
     let stale = old.finish(&mut [output(&mut y, dtype)])?;

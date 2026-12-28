@@ -11,7 +11,7 @@ pub use pending::PendingAneFeedback;
 mod bundle;
 #[cfg(test)]
 pub(crate) mod funding_tests;
-use nxrt_ep_api::state_region::{FeedbackCapacity, FeedbackStorage};
+use nxrt_ep_api::state_region::{FeedbackAvailability, FeedbackCapacity, FeedbackStorage};
 
 struct Layout {
     dtype: DataType,
@@ -480,9 +480,13 @@ impl PreparedFeedback {
 
 // Only the plan and its outstanding results own these allocations. A
 // pending request keeps all three leases until the completion fence.
-fn free<T: ?Sized>(pool: &mut [Arc<T>]) -> Option<&Arc<T>> {
+fn unleased<T: ?Sized>(pool: &mut [Arc<T>]) -> impl Iterator<Item = &Arc<T>> {
     pool.iter_mut()
-        .find_map(|item| Arc::get_mut(item).is_some().then_some(&*item))
+        .filter_map(|item| Arc::get_mut(item).is_some().then_some(&*item))
+}
+
+fn free<T: ?Sized>(pool: &mut [Arc<T>]) -> Option<&Arc<T>> {
+    unleased(pool).next()
 }
 
 fn available(banks: &mut [Arc<Bank>]) -> Result<&Arc<Bank>> {
@@ -502,6 +506,14 @@ struct Dispatch<'a> {
 impl AneFeedback {
     pub fn storage(&self) -> FeedbackStorage {
         self.storage
+    }
+
+    /// Scan only on request, using the same exclusive access test as checkout.
+    pub fn availability(&mut self) -> FeedbackAvailability {
+        FeedbackAvailability {
+            free_banks: unleased(&mut self.banks).count(),
+            free_lanes: unleased(&mut self.lanes).count(),
+        }
     }
 
     /// Upload one complete host snapshot in link order.

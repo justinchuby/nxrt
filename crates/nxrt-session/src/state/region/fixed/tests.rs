@@ -99,19 +99,32 @@ impl FixedBundleCompiler for Offer {
         _: FeedbackCapacity,
     ) -> EpResult<Box<dyn FixedBundleKernel>> {
         match self {
-            Self::Bind(s) | Self::Copy(s) => Ok(Box::new(Driver(*s, None))),
+            Self::Bind(s) | Self::Copy(s) => Ok(Box::new(Driver::new(*s, None))),
             Self::Fail => Err(EpError::KernelFailed("compiler fault".into())),
             _ => panic!("compiled an unaccepted offer"),
         }
     }
 }
 
-struct Driver(FeedbackStorage, Option<Box<dyn FnOnce() -> EpResult<()>>>);
+struct Driver {
+    storage: FeedbackStorage,
+    on_seed: Option<Box<dyn FnOnce() -> EpResult<()>>>,
+    reports: std::vec::IntoIter<FeedbackAvailability>,
+}
+impl Driver {
+    fn new(storage: FeedbackStorage, on_seed: Option<Box<dyn FnOnce() -> EpResult<()>>>) -> Self {
+        Self {
+            storage,
+            on_seed,
+            reports: Default::default(),
+        }
+    }
+}
 struct Repeat(FeedbackStorage);
 impl FixedBundleFactory for Repeat {
     fn bind(self: Arc<Self>, _: FeedbackCapacity) -> EpResult<Box<dyn FixedBundleKernel>> {
         // Deliberately return the old sizes even for a changed capacity.
-        Ok(Box::new(Driver(self.0, None)))
+        Ok(Box::new(Driver::new(self.0, None)))
     }
 }
 struct Snapshot(Vec<Vec<u8>>);
@@ -129,17 +142,20 @@ impl FeedbackSnapshot for Snapshot {
 }
 impl FixedBundleKernel for Driver {
     fn factory(&self) -> Option<Arc<dyn FixedBundleFactory>> {
-        Some(Arc::new(Repeat(self.0)))
+        Some(Arc::new(Repeat(self.storage)))
     }
     fn storage(&self) -> FeedbackStorage {
-        self.0
+        self.storage
+    }
+    fn availability(&mut self) -> Option<FeedbackAvailability> {
+        self.reports.next()
     }
     fn seed(&mut self, fields: &[TensorView]) -> EpResult<Box<dyn FeedbackSnapshot>> {
         let bytes = fields
             .iter()
             .map(nxrt_ep_api::tensor::host::to_dense_bytes)
             .collect::<EpResult<_>>()?;
-        if let Some(hook) = self.1.take() {
+        if let Some(hook) = self.on_seed.take() {
             hook()?;
         }
         Ok(Box::new(Snapshot(bytes)))
@@ -261,6 +277,41 @@ fn declines_allow_fallback_and_compile_failure_is_terminal() {
         }
     ));
     assert!(e.to_string().contains("compiler fault"));
+}
+
+#[test]
+fn availability_distinguishes_unknown_from_busy_and_checks_every_report() -> Result<()> {
+    let mut plan = select(&[Offer::Bind(STORAGE)])?.program.unwrap();
+    assert_eq!(plan.availability()?, None);
+    let slots = |free_banks, free_lanes| FeedbackAvailability {
+        free_banks,
+        free_lanes,
+    };
+    plan.kernel = Box::new(Driver {
+        reports: vec![
+            slots(0, 1),
+            slots(3, 1),
+            slots(1, 0),
+            slots(0, usize::MAX),
+            slots(2, 1),
+        ]
+        .into_iter(),
+        ..Driver::new(STORAGE, None)
+    });
+    for expected in [slots(0, 1), slots(1, 0)] {
+        let free = plan.availability()?.unwrap();
+        assert_eq!(free, expected);
+        assert_eq!(free.can_seed(), expected.free_banks > 0);
+        assert!(!free.can_submit());
+        let error = plan.availability().unwrap_err().to_string();
+        assert!(
+            error.contains(plan.provider()) && error.contains("lease counts"),
+            "{error}"
+        );
+    }
+    assert!(plan.availability()?.unwrap().can_submit());
+    assert_eq!(plan.availability()?, None);
+    Ok(())
 }
 
 #[test]
@@ -693,7 +744,7 @@ fn replication_preserves_the_selected_branch_and_does_not_move_a_writer() -> Res
     let busy = child.reserve(&newer)?;
     let upload = FixedBundleUpload::KeepHost { max_bytes: 16 };
     let short = FixedBundleUpload::KeepHost { max_bytes: 15 };
-    plan.kernel = Box::new(Driver(
+    plan.kernel = Box::new(Driver::new(
         STORAGE,
         Some(Box::new(|| {
             Err(EpError::KernelFailed("upload fault".into()))
@@ -821,7 +872,7 @@ fn failed_upload_and_commit_during_upload_leave_the_host_writer_intact() -> Resu
     let fixed = StateHandle::new(snapshot);
     let cut = fixed.pin()?.host_checkpoint(&host, 16)?;
     let head: StateHandle<StateSlots> = cut.take_over_fixed(&fixed)?;
-    receiver.kernel = Box::new(Driver(
+    receiver.kernel = Box::new(Driver::new(
         STORAGE,
         Some(Box::new(|| {
             Err(EpError::KernelFailed("upload fault".into()))
@@ -833,7 +884,7 @@ fn failed_upload_and_commit_during_upload_leave_the_host_writer_intact() -> Resu
     // Reenter from the EP between the preflight and the final move. The
     // coordinator must hold no lock during upload and must recheck the pin.
     let alias = head.clone();
-    receiver.kernel = Box::new(Driver(
+    receiver.kernel = Box::new(Driver::new(
         STORAGE,
         Some(Box::new(move || {
             let old = alias.pin().unwrap();

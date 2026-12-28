@@ -129,6 +129,9 @@ impl FixedBundleKernel for AneFeedback {
     fn storage(&self) -> FeedbackStorage {
         self.storage()
     }
+    fn availability(&mut self) -> Option<FeedbackAvailability> {
+        Some(self.availability())
+    }
     fn seed(&mut self, fields: &[TensorView]) -> Result<Box<dyn FeedbackSnapshot>> {
         Ok(Box::new(self.seed(fields)?))
     }

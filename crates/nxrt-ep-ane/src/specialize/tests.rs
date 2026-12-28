@@ -2635,6 +2635,7 @@ fn resident_history_and_linear_attention_match_host_feedback() -> Result<()> {
 #[ignore = "requires Apple Neural Engine and IOSurfaces"]
 fn opaque_fp16_fields_share_one_publication() -> Result<()> {
     use half::f16;
+    use nxrt_ep_api::state_region::FeedbackAvailability;
     use nxrt_ep_api::{DevicePtr, DevicePtrMut, TensorMut, TensorView};
     use nxrt_ir::{DataType::Float16, DeviceId};
     let lock = std::fs::OpenOptions::new()
@@ -2758,6 +2759,13 @@ fn opaque_fp16_fields_share_one_publication() -> Result<()> {
     books.limit(bank + total);
     drop(ep);
     let mut next = prepared.bind(capacity, &bindings)?;
+    let slots = |free_banks, free_lanes| {
+        Some(FeedbackAvailability {
+            free_banks,
+            free_lanes,
+        })
+    };
+    assert_eq!(next.availability()?, slots(2, 1));
     assert!(next.submit(old.get(), &[view(&fill(2.))]).is_err());
     books.check(bank + total);
     println!("feedback bytes: {storage:?}, overlap={}", bank + total);
@@ -2769,7 +2777,9 @@ fn opaque_fp16_fields_share_one_publication() -> Result<()> {
     // One bank belongs to an unrelated request. The other already
     // contains the exact recovery cut. A fresh upload cannot fit.
     let neighbor = next.seed(&[view(&fill(3.)), view(&fill(-2.))])?;
+    assert_eq!(next.availability()?, slots(1, 1));
     let replica = next.replicate(&cut, upload)?;
+    assert_eq!(next.availability()?, slots(0, 1));
     let busy = next
         .take_over_checkpoint(&head, &cut, upload)
         .err()
@@ -2777,6 +2787,7 @@ fn opaque_fp16_fields_share_one_publication() -> Result<()> {
     assert!(busy.to_string().contains("pinned"), "{busy}");
     assert_eq!(head.version()?, *cut.version());
     let moved = next.take_over_replica(&head, &replica)?;
+    assert_eq!(next.availability()?, slots(0, 1));
     assert!(std::ptr::eq(moved.pin()?.get(), replica.get()));
     assert_eq!(head.version(), Err(StateConflict::Revoked));
     assert_eq!(moved.version()?, *old.version());
@@ -2796,6 +2807,7 @@ fn opaque_fp16_fields_share_one_publication() -> Result<()> {
     assert_eq!((a, b), (fill(3.), fill(-2.)));
     books.check(bank + total);
     drop((neighbor, replica));
+    assert_eq!(next.availability()?, slots(2, 1));
     let graph = source.graph();
     let name = |id| graph.value(id).name.as_deref().unwrap();
     let input = name(graph.inputs()[0]);
@@ -2849,6 +2861,7 @@ fn opaque_fp16_fields_share_one_publication() -> Result<()> {
     // A different caller can recover the published pair from the head,
     // even without the original writer's receipt or another device read.
     let standby = restored.pin()?.host_standby().unwrap();
+    assert_eq!(next.availability()?, slots(0, 0));
     // Run an independent CPU branch. Its device replica occupies the
     // second bank without replacing either the child or its parent.
     let (branch, point) = standby.fork_for_promotion();
@@ -2861,7 +2874,9 @@ fn opaque_fp16_fields_share_one_publication() -> Result<()> {
     std::thread::spawn(move || drain.wait().map_err(Box::new))
         .join()
         .unwrap()?;
+    assert_eq!(next.availability()?, slots(1, 1));
     let replica = next.replicate(&chosen.state, upload)?;
+    assert_eq!(next.availability()?, slots(0, 1));
     assert_eq!(replica.version(), &branch.version()?);
     assert_eq!(restored.version()?, *standby.version());
     replica.get().read(&mut [out(&mut a), out(&mut b)])?;

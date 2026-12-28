@@ -46,6 +46,27 @@ pub struct FeedbackStorage {
     pub staging_bytes: usize,
 }
 
+/// Reusable slots in an already allocated pool. A retained snapshot pins
+/// one bank regardless of how many readers share it. A pending result keeps
+/// its leases until consumed or drained, even after logical cancellation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FeedbackAvailability {
+    pub free_banks: usize,
+    pub free_lanes: usize,
+}
+
+impl FeedbackAvailability {
+    /// Uploading a state only needs a destination bank.
+    pub fn can_seed(self) -> bool {
+        self.free_banks > 0
+    }
+
+    /// Advancing an existing local base needs a private bank and a lane.
+    pub fn can_submit(self) -> bool {
+        self.can_seed() && self.free_lanes > 0
+    }
+}
+
 pub trait FixedBundleCompiler: Send + Sync {
     /// Explicit opt-in to lossless checkpoint transfer. Every accepted
     /// program must preserve all field bits through read and seed, including
@@ -107,6 +128,13 @@ pub trait FixedBundleKernel {
     }
 
     fn storage(&self) -> FeedbackStorage;
+    /// Optional, advisory observation. Never wait for completion or reserve
+    /// resources here. Concurrent releases can make counts conservative.
+    /// Check actual leases again on seed, stage and submit.
+    fn availability(&mut self) -> Option<FeedbackAvailability> {
+        None
+    }
+
     fn seed(&mut self, fields: &[TensorView]) -> Result<Box<dyn FeedbackSnapshot>>;
     fn stage(
         &mut self,
