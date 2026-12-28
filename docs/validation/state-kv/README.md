@@ -1131,6 +1131,19 @@ ANE after the CPU inputs have left scope and check its result of 68.
 Return all 96 bytes and release both banks before the final CPU call.
 Expect 211 and (96, 143), one published epoch and no intermediate receipt.
 
+The same M5 Ultra test links two separately bound ANE instances under a
+single Host ticket. From (5, 12) and input 2 the first submission uploads
+64 state bytes and 32 input bytes, returns 32 ordinary bytes and keeps the
+successor on ANE. The second submission borrows that bank and consumes
+the 32-byte result as its input. Check the EP's completed Host copy
+counters before diagnostic reads. The second step copies 32 bytes in
+each direction for ordinary I/O and zero state bytes. The producer has
+one free bank until completion, then two. Check output 68 and state
+(28, 47) at a single new epoch. These logical counters exclude driver
+traffic. The [mock tests](../../../crates/nxrt-session/src/state/region/fixed/tests/host.rs)
+also reverse slot order, reject either short budget, discard a private
+standby and prevent a cancelled result from reaching the next program.
+
 The deterministic tests also refuse a short readback limit, a partial
 group and a second transfer without allowance. Inject source loss,
 cancellation during readback and failure while finishing the second

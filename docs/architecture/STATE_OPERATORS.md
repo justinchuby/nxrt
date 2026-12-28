@@ -445,6 +445,50 @@ order. A failed readback drops the entire private result. On success the
 Host step can run after the candidate bank is released, still under the
 original reservation.
 
+### Link fixed programs while keeping state resident
+
+The next device forward may consume both the previous frame and the
+opaque state. Use `stage_for_link` or `submit_for_link` to collect only
+the ordinary outputs on Host. The ready step owns the device snapshot
+and those private tensors. Its `with_fixed` method binds the next inputs
+by name and negotiates state sharing separately. The programs can be
+different instances or the same program with enough spare banks.
+
+```text
+               ordinary output → Host tensor → named input
+fixed program A                                          fixed program B
+               state successor → shared bank → state input
+      └────────────── one write ticket ───────────────→ publish
+```
+
+```rust,ignore
+let ordinary = encoder.host_output_bytes()?;
+let step = encoder.plan_step(ticket)?;
+let limits = allow_transfer_plus_outputs(step.transfer(), ordinary)?;
+let ready = step.submit_for_link(&host, limits, &inputs)?.finish()?;
+let links = [TensorLink { output: "features", input: "observation" }];
+let pending = ready.with_fixed(&mut decoder, &links, &[], |step, views| {
+    let limits = choose_limits(step.transfer())?;
+    step.submit(&host, limits, views)
+})?;
+let version = pending.finish(&mut private_outputs)?.publish()?;
+```
+
+Budget the producer's ordinary outputs **plus** any simultaneous input
+bridge. The consumer borrows those outputs through submission. Its
+`ResidentTransfer::Mixed` reports state sharing or readback, peak bridge
+bytes and the total upload including every named input. For a 64-byte
+shared state and one 32-byte feature, the consumer needs 32 upload bytes
+and no state staging. If sharing fails and no standby is available, the
+same edge needs 64 bytes of Host staging and 96 upload bytes. An explicit
+`with_host_standby` on the ready step allows checkpoint upload without
+reading the device again. Admission limits apply per edge. The Host
+allocator governs overlapping live payloads across the chain.
+
+Cancellation or an invalid link discards the intermediate. Only the
+original ticket can publish. Use `stage_to_host` when the next call needs
+Host slots, or `plan_fixed` when no ordinary outputs cross the boundary.
+
 |Original writer|Final private value|Commit|
 |---|---|---|
 |Host|Host|`publish()` on the original handle|

@@ -46,6 +46,8 @@ CASES = {
         "state::region::fixed::tests::host::fixed_links_borrow_inputs_in_graph_order_and_charge_the_complete_upload",
         "state::region::fixed::tests::host::fixed_links_recheck_host_backing_after_checkpoint_upload",
         "state::region::fixed::tests::host::invalid_fixed_links_abort_before_dispatch_and_preserve_the_writer",
+        "state::region::fixed::tests::host::linked_fixed_steps_share_state_and_reject_cancelled_results",
+        "state::region::fixed::tests::host::linked_fixed_bridge_budgets_state_and_ordinary_tensors_together",
         "state::region::fixed::tests::host::fixed_outputs_feed_the_next_host_graph_under_one_ticket",
         "state::region::fixed::tests::host::fixed_host_result_reserves_the_whole_cut_before_copy_or_dispatch",
         "state::region::fixed::tests::host::host_return_reuses_fields_across_a_three_slot_rotation",

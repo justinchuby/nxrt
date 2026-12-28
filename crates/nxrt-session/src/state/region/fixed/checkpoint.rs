@@ -177,9 +177,14 @@ impl NamedPorts {
 /// Private Host destinations for a submitted fixed forward. The pending
 /// operation owns this storage until completion or retirement.
 pub struct FixedHostReadback {
+    pub(super) ordinary: FixedOutputReadback,
+    slots: Vec<PendingHostTensor>,
+}
+
+/// Only ordinary outputs cross to Host. The state stays in its fixed bank.
+pub struct FixedOutputReadback {
     layout: Arc<NamedPorts>,
     outputs: Vec<PendingHostTensor>,
-    slots: Vec<PendingHostTensor>,
 }
 
 impl FixedBundleProgram {
@@ -261,6 +266,27 @@ impl FixedBundleProgram {
     ) -> Result<FixedHostReadback> {
         let (slots, layout, bytes) = self.host_return()?;
         limits.check("fixed Host result", bytes, 0)?;
+        Ok(FixedHostReadback {
+            ordinary: FixedOutputReadback::reserve(layout, host)?,
+            slots: slots.reserve(host)?,
+        })
+    }
+
+    /// Host payload of all ordinary outputs, excluding state and bridge storage.
+    pub fn host_output_bytes(&self) -> Result<usize> {
+        Ok(self.origin.outputs.layout("output")?.bytes)
+    }
+
+    pub(super) fn reserve_ordinary(
+        &self,
+        host: &HostTensorAllocator,
+    ) -> Result<FixedOutputReadback> {
+        FixedOutputReadback::reserve(self.origin.outputs.layout("output")?, host)
+    }
+}
+
+impl FixedOutputReadback {
+    fn reserve(layout: &Arc<NamedPorts>, host: &HostTensorAllocator) -> Result<Self> {
         let outputs = layout
             .fields
             .iter()
@@ -271,10 +297,9 @@ impl FixedBundleProgram {
                     .map_err(|source| SessionError::FixedOutputStaging { index, source })
             })
             .collect::<Result<_>>()?;
-        Ok(FixedHostReadback {
+        Ok(Self {
             layout: layout.clone(),
             outputs,
-            slots: slots.reserve(host)?,
         })
     }
 }
@@ -325,6 +350,22 @@ impl FixedHostReadback {
         Ok(target.origin.version(value))
     }
 
+    pub(super) fn complete<T>(
+        self,
+        ticket: WriteTicket<T>,
+        candidate: FixedBundleVersion,
+    ) -> Result<crate::state::PendingInvocation<T>> {
+        ticket.ensure_active()?;
+        let state = candidate.read_reserved(candidate.origin.bindings()?, self.slots)?;
+        ticket.ensure_active()?;
+        let outputs = self.ordinary.into_map();
+        Ok(crate::state::PendingInvocation::from_fixed(
+            ticket, state, outputs,
+        ))
+    }
+}
+
+impl FixedOutputReadback {
     pub(super) fn views(&mut self) -> Result<Vec<TensorMut<'_>>> {
         self.layout
             .fields
@@ -334,26 +375,15 @@ impl FixedHostReadback {
             .collect()
     }
 
-    pub(super) fn complete<T>(
-        self,
-        ticket: WriteTicket<T>,
-        candidate: FixedBundleVersion,
-    ) -> Result<crate::state::PendingInvocation<T>> {
-        ticket.ensure_active()?;
-        let state = candidate.read_reserved(candidate.origin.bindings()?, self.slots)?;
-        ticket.ensure_active()?;
-        let outputs = self
-            .layout
+    pub(super) fn into_map(self) -> HashMap<String, crate::SessionOutput> {
+        self.layout
             .fields
             .iter()
             .zip(self.outputs)
             .map(|((name, _), tensor)| {
                 (name.clone(), crate::SessionOutput::Tensor(tensor.publish()))
             })
-            .collect();
-        Ok(crate::state::PendingInvocation::from_fixed(
-            ticket, state, outputs,
-        ))
+            .collect()
     }
 }
 
