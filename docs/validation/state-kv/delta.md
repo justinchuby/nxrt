@@ -69,8 +69,14 @@ read-only loop initializer shares the same tensor. The first data reader
 converts the original prompt once, even if the cursor has since advanced.
 The Native decoder in this trace uses its own tokens and never reads those
 bytes. The conversion counter records zero IDs on both delta arms. Fresh
-and full-input reuse still convert 3,322,250 IDs each. Plain slices and
-speculative calls without retained history still materialize at binding.
+and full-input reuse still convert 3,322,250 IDs each. A plain slice
+without an owner still materializes at binding.
+
+A separate three-token cycle fixture verifies actual draft acceptance
+with the NgramMap proposer. Both buffered and streamed appends bind 12
+IDs and convert zero. Each matches fresh greedy output and publishes the
+same full history. This measures workflow binding only. The proposer can
+still inspect the original token IDs.
 
 ## Streaming one response after a 32K prompt
 

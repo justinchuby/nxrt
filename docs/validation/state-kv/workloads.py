@@ -319,6 +319,7 @@ CASES = {
         "engine::session_fork::native::tests::native_core_fork_compressed_records_and_partial_carries_are_independent",
         "engine::runtime::policy_tests::native_owner_pressure_tests::native_core_fork_required_owner_admission_failure_preserves_whole_request_boundary",
         "engine::native_proposer_state::tests::native_mtp_required_head_alone_makes_owner_admission_atomic",
+        "engine::runtime::native_stream::tests::speculative_append_keeps_the_prompt_lazy_across_verified_blocks",
         "engine::runtime::native_stream::tests::named_stream_callback_cancel_preserves_committed_prefix_and_continuation",
         "engine::runtime::native_stream::tests::named_stream_callback_error_preserves_committed_prefix_and_continuation",
         "engine::runtime::tests::native_delta::portable_decoder_cut_preserves_scope_and_refuses_destination_eviction",

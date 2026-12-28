@@ -658,7 +658,7 @@ impl<'a> NativeSpeculativeDriver<'a> {
     #[allow(clippy::too_many_arguments)]
     fn bind_block<'driver, 'step, 'callback>(
         &'driver mut self,
-        prompt_tokens: &'step [TokenId],
+        prompt: crate::pipeline::DecoderPrompt<'step>,
         options: &'step GenerateOptions,
         chain: &'step ProcessorChain,
         tokenizer: &'step Tokenizer,
@@ -672,7 +672,7 @@ impl<'a> NativeSpeculativeDriver<'a> {
         NativeSpeculativeBlockHost {
             driver: self,
             block: NativeSpeculativeBlock {
-                prompt_tokens,
+                prompt,
                 options,
                 chain,
                 tokenizer,
@@ -694,7 +694,7 @@ impl<'a> NativeSpeculativeDriver<'a> {
         &mut self,
         runtime: &crate::pipeline::WorkflowRuntime,
         publication_destination: &crate::pipeline::WorkflowRuntime,
-        prompt: &[TokenId],
+        prompt: crate::pipeline::DecoderPrompt<'_>,
         options: &GenerateOptions,
         chain: &ProcessorChain,
         tokenizer: &Tokenizer,
@@ -743,7 +743,7 @@ impl<'a> NativeSpeculativeDriver<'a> {
         callback: &mut GenerateTokenCallback<'_>,
     ) -> anyhow::Result<(DecodeLoopState, Vec<TokenId>, Option<FinishReason>)> {
         let mut host = self.bind_block(
-            prompt,
+            crate::pipeline::DecoderPrompt::Slice(prompt),
             options,
             chain,
             tokenizer,
@@ -807,7 +807,7 @@ impl<'a> NativeSpeculativeDriver<'a> {
         self.session.reset()?;
 
         self.generate_prepared(
-            prompt_tokens,
+            crate::pipeline::DecoderPrompt::Slice(prompt_tokens),
             crate::decode_loop::PreparedPrompt::Reused { tokens: 0 },
             options,
             chain,
@@ -824,7 +824,7 @@ impl<'a> NativeSpeculativeDriver<'a> {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn generate_prepared(
         mut self,
-        prompt_tokens: &[TokenId],
+        prompt: crate::pipeline::DecoderPrompt<'_>,
         prefix: crate::decode_loop::PreparedPrompt,
         options: &GenerateOptions,
         chain: &ProcessorChain,
@@ -837,6 +837,7 @@ impl<'a> NativeSpeculativeDriver<'a> {
         callback: Option<&mut GenerateTokenCallback<'_>>,
     ) -> anyhow::Result<PendingNativeBufferedGeneration> {
         authority.begin_staging(self.session)?;
+        let prompt_tokens = prompt.tokens();
         anyhow::ensure!(
             !prompt_tokens.is_empty() && prefix.tokens() < prompt_tokens.len(),
             "prepared speculative prompt requires a nonempty pending suffix; retain the Engine prefix admission proof"
@@ -886,7 +887,7 @@ impl<'a> NativeSpeculativeDriver<'a> {
         // Only the suffix beyond the admitted prefix is pending in device KV.
         let pending = prompt_tokens[prefix.tokens()..].to_vec();
         let mut host = self.bind_block(
-            prompt_tokens,
+            prompt,
             options,
             chain,
             tokenizer,
@@ -1086,13 +1087,14 @@ impl<'a> NativeSpeculativeDriver<'a> {
         context: &crate::TokenIds,
     ) -> anyhow::Result<Option<GenerateResult>> {
         let NativeSpeculativeBlock {
-            prompt_tokens,
+            prompt,
             options,
             chain,
             tokenizer,
             phase_profile,
             ..
         } = *block;
+        let prompt_tokens = prompt.tokens();
         let prompt_len = prompt_tokens.len();
         let control = block.control;
         let state = &mut block.state;
@@ -1272,13 +1274,14 @@ impl<'a> NativeSpeculativeDriver<'a> {
         let _rate = crate::execution_metrics::rate_step();
         let _rate_binding = _rate.enter();
         let NativeSpeculativeBlock {
-            prompt_tokens,
+            prompt,
             options,
             chain,
             tokenizer,
             phase_profile,
             ..
         } = *block;
+        let prompt_tokens = prompt.tokens();
         let prompt_len = prompt_tokens.len();
         let control = block.control;
         if let Some(control) = control {
@@ -2103,13 +2106,14 @@ impl<'a> NativeSpeculativeDriver<'a> {
         block: &mut NativeSpeculativeBlock<'_, '_>,
     ) -> anyhow::Result<Option<GenerateResult>> {
         let NativeSpeculativeBlock {
-            prompt_tokens,
+            prompt,
             options,
             chain,
             tokenizer,
             phase_profile,
             ..
         } = *block;
+        let prompt_tokens = prompt.tokens();
         let prompt_len = prompt_tokens.len();
         let control = block.control;
         let state = &mut block.state;
@@ -2640,13 +2644,14 @@ impl<'a> NativeSpeculativeDriver<'a> {
         bonus: TokenId,
     ) -> anyhow::Result<Option<GenerateResult>> {
         let NativeSpeculativeBlock {
-            prompt_tokens,
+            prompt,
             options,
             chain,
             tokenizer,
             phase_profile,
             ..
         } = *block;
+        let prompt_tokens = prompt.tokens();
         let prompt_len = prompt_tokens.len();
         let state = &mut block.state;
         let callback = block.callback.as_deref_mut();
@@ -2801,7 +2806,7 @@ impl NativeStagedTokenEvents {
 
 /// Everything one native proposal block needs, carried between iterations.
 struct NativeSpeculativeBlock<'a, 'callback> {
-    prompt_tokens: &'a [TokenId],
+    prompt: crate::pipeline::DecoderPrompt<'a>,
     options: &'a GenerateOptions,
     chain: &'a ProcessorChain,
     tokenizer: &'a Tokenizer,
@@ -2897,7 +2902,7 @@ fn check_compact_driver_prefix_equivalence(mut decoder: NativeDecodeSession) -> 
         let mut stats = SpeculativeStats::default();
         let mut driver = NativeSpeculativeDriver::new_prompt_lookup(&mut decoder, 1, 2, 2)?;
         let mut block = NativeSpeculativeBlock {
-            prompt_tokens: &prompt,
+            prompt: crate::pipeline::DecoderPrompt::Slice(&prompt),
             options: &options,
             chain: &chain,
             tokenizer: &tokenizer,
@@ -3189,7 +3194,7 @@ fn compact_driver_checks_plugin_token_decoder_inventory() -> anyhow::Result<()> 
     let mut stats = SpeculativeStats::default();
     let mut driver = NativeSpeculativeDriver::new_prompt_lookup(&mut decoder, 2, 2, 2)?;
     let mut block = NativeSpeculativeBlock {
-        prompt_tokens: &prompt,
+        prompt: crate::pipeline::DecoderPrompt::Slice(&prompt),
         options: &options,
         chain: &chain,
         tokenizer: &tokenizer,
@@ -3267,7 +3272,7 @@ fn compact_driver_selects_stop_prefix_before_committing_and_delivering() -> anyh
         let mut stats = SpeculativeStats::default();
         let mut driver = NativeSpeculativeDriver::new_prompt_lookup(&mut decoder, 1, 2, 2)?;
         let mut block = NativeSpeculativeBlock {
-            prompt_tokens: &prompt,
+            prompt: crate::pipeline::DecoderPrompt::Slice(&prompt),
             options: &options,
             chain: &chain,
             tokenizer: &tokenizer,
@@ -3314,7 +3319,7 @@ impl NativeSpeculativeBlockHost<'_, '_, '_, '_> {
         publication_destination: &crate::pipeline::WorkflowRuntime,
     ) -> anyhow::Result<crate::pipeline::WorkflowGenerationCursor> {
         let request = crate::pipeline::WorkflowRequest::Decoder {
-            prompt: crate::pipeline::DecoderPrompt::Slice(self.block.prompt_tokens),
+            prompt: self.block.prompt,
             options: self.block.options,
         };
         let mut node: Option<&mut dyn crate::pipeline::WorkflowNodeHost> = Some(self);
@@ -3362,7 +3367,7 @@ impl crate::pipeline::WorkflowNodeHost for NativeSpeculativeBlockHost<'_, '_, '_
         let before = self.block.state.generated_tokens.len();
         let finished = self.driver.advance_block(&mut self.block)?;
         let committed = &self.block.state.generated_tokens[before..];
-        let context = self.block.prompt_tokens.len() + self.block.state.generated_tokens.len();
+        let context = self.block.prompt.tokens().len() + self.block.state.generated_tokens.len();
         self.finished = finished;
         publish_block(&mut request, committed, self.finished.is_none(), context)
     }

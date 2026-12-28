@@ -144,6 +144,10 @@ impl NativeGenerationCursor {
             lookahead: std::collections::VecDeque::new(),
         };
         let mut speculative_stats = crate::SpeculativeStats::default();
+        let prompt = match &prompt_tokens {
+            StreamPrompt::Append(staged) => crate::pipeline::DecoderPrompt::History(staged),
+            _ => crate::pipeline::DecoderPrompt::Slice(&prompt_tokens),
+        };
         let workflow = if let Some(execution) = speculation.take() {
             anyhow::ensure!(
                 observer.is_none(),
@@ -155,7 +159,7 @@ impl NativeGenerationCursor {
             let (workflow, next_state, pending) = driver.start_stream_cursor(
                 runtime,
                 publication_destination,
-                &prompt_tokens,
+                prompt,
                 &options,
                 &chain,
                 tokenizer,
@@ -170,10 +174,7 @@ impl NativeGenerationCursor {
             workflow
         } else {
             let request = crate::pipeline::WorkflowRequest::Decoder {
-                prompt: match &prompt_tokens {
-                    StreamPrompt::Append(staged) => crate::pipeline::DecoderPrompt::History(staged),
-                    _ => crate::pipeline::DecoderPrompt::Slice(&prompt_tokens),
-                },
+                prompt,
                 options: &options,
             };
             let mut backend = NativeLoopAdapter {

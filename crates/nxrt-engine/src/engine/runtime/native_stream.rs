@@ -1546,6 +1546,66 @@ mod tests {
         )
     }
     #[test]
+    fn speculative_append_keeps_the_prompt_lazy_across_verified_blocks() -> anyhow::Result<()> {
+        use crate::pipeline::{WORKFLOW_BORROWED_IDS, WORKFLOW_PROMPT_IDS};
+        let (root, cycle) = ngram_cycle_fixture()?;
+        for streaming in [false, true] {
+            let mode = SpeculativeMode::NgramMap(ngram_map_config(crate::NgramMapKind::Key)?);
+            let mut engine = ngram_map_engine(root.path(), mode)?;
+            let id = engine.create_session()?;
+            let mut history = cycle.repeat(2);
+            let seed = engine.generate_in_session(id, request(history.clone(), 3, false))?;
+            history.extend_from_slice(&seed.token_ids);
+            history.extend(cycle);
+            let expected =
+                ngram_engine(root.path(), false)?.generate(request(history.clone(), 4, false))?;
+            let mut append = request(cycle.to_vec(), 4, false);
+            append.options.session_prompt_mode = crate::SessionPromptMode::Append;
+            WORKFLOW_BORROWED_IDS.set(0);
+            WORKFLOW_PROMPT_IDS.set(0);
+            let result = if streaming {
+                let batches = Arc::new(std::sync::Mutex::new(Vec::new()));
+                let mut sink = RecordedBatchSink {
+                    batches: batches.clone(),
+                    cancel: None,
+                    reserve_count: 0,
+                    fail_at: None,
+                };
+                let response = engine.generate_committed_batches_with_tool_policy_sink(
+                    Some(id),
+                    append,
+                    ToolCallPolicy::Disabled,
+                    StreamingGenerationControl::new(),
+                    None,
+                    &mut sink,
+                )?;
+                let batches = batches.lock().unwrap();
+                assert!(batches.iter().any(|batch| batch.len() > 1));
+                assert!(
+                    batches
+                        .iter()
+                        .flat_map(|batch| batch.events().iter().map(|event| event.token_id))
+                        .eq(response.token_ids.iter().copied())
+                );
+                response
+            } else {
+                engine.generate_in_session(id, append)?
+            };
+            let stats = engine.last_speculative_stats();
+            assert!(
+                stats.accepted_tokens > 0,
+                "expected verified drafts, got {stats:?}"
+            );
+            assert_eq!(result.token_ids, expected.token_ids);
+            assert_eq!(WORKFLOW_BORROWED_IDS.get(), history.len());
+            assert_eq!(WORKFLOW_PROMPT_IDS.get(), 0);
+            history.extend_from_slice(&result.token_ids);
+            assert_eq!(engine.native_sessions[&id].tokens.as_slice(), history);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn native_stateful_ngram_public_engine_routes_publish_matching_persistent_history()
     -> anyhow::Result<()> {
         let (root, cycle) = ngram_cycle_fixture()?;
