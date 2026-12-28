@@ -890,14 +890,21 @@ bazel-bin/_nxrt-engine-test-state_kv_pages --ignored --exact \
   --test-threads=1 --nocapture
 ```
 
-Run three processes with independent cache directories. Start cold from
-a portable graph, then stream the Metal archive from its file into a new
-`.nxrtpackage`. Request a deliberately mismatched device identity and
-run the same package from source. Finally use `StagePreparation::immutable_file` to stream the match into a
-private temporary file, verify its SHA-256 against the local cold run and
-publish that file under the host's cache filename without overwriting.
-Repeat preparation in the same directory and require byte-identical
-reuse before allowing the child to load the archive.
+Run four child processes. Start cold from a portable graph, then stream
+the Metal archive from its file into a new `.nxrtpackage`. Request a
+deliberately mismatched device identity and run the same package from
+source in a separate cache directory.
+
+Both matching receivers use the same initially empty private directory.
+Each derives its target locally and opens the graph and prepared index
+from one pinned archive. During session construction,
+`SessionResources::ep_context_candidates` checks an unavailable profile
+before the matching `StagePreparation::immutable_file` policy. Require
+one successful authorization per build. The first session verifies the
+archive digest and installs it before compilation. The second verifies
+the packaged bytes again and checks the existing file for exact equality.
+Require the same pipeline counters and unchanged file digest on both runs.
+
 Each child rebuilds the graph and runs four FP32 forks from a shared
 19-row prefix. Check both attention readers against the scalar oracle,
 all K/V values and the unchanged parent. Require one Metal dispatch per
@@ -993,11 +1000,15 @@ file. Denial and byte limits must stop the search. The opaque branch test
 also offers a second embedded wrapper and rejects any attempt to use it
 after selecting the preferred profile.
 
-The Metal replay probe now places an unavailable profile before the exact
-immutable file policy. On M5 Ultra with Drift plugin SHA-256
-`9b89e20318702fc72df0f88f8355bf04cd25f023e5852e278a7e3ff689878edc`,
-source fallback compiled four pipelines. Replay from the 68,288-byte
-archive reported four hits and zero misses on the same machine.
+With session-driven installation on the M5 Ultra above, Drift build
+`b5b8dc2b3` (SHA-256
+`968701de639ab8eb10300cf9b6fc817dc5395b082a10d11e4a62a98b195a3ad4`)
+missed the earlier plugin profile
+`558e4d8bb389a8bd9fbb4160e4b00108acda742e6312d8e19457b131100d348e`.
+It compiled four pipelines from source and extended the package.
+Each plugin then ran in two fresh receivers with four hits and zero
+misses per process. A wrong pipeline digest failed session preparation.
+These checks cover two plugin builds on one host.
 
 The [assembly test](../../../crates/nxrt-engine/tests/mobius_assembly_package.rs)
 also moves external SafeTensors weights from a directory into a ZIP.
