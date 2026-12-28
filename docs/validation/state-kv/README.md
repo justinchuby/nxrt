@@ -402,6 +402,28 @@ destination. Recover using a clone of the original point and compare the
 next turn with a control. Reject a separate export for the old owner, a
 truncated payload, a busy session and a stale checkpoint.
 
+Park a Native decoder on Disk and a workflow in Host memory. Give the
+registry one slot, run a peer, reject a premature resume and compare the
+next turn after the peer closes. Race two clones against name reuse and
+lose replies on both sides of the transfer. Crash after detachment before
+close and resume on a survivor. The managed package loopback parks a
+session during intervening HTTP traffic and then fails its restored owner.
+
+An opt-in trace uses a real 60-second wait. Reproduce with ORT disabled.
+
+```sh
+bazelisk test //:nxrt-serving-test --nocache_test_results --test_timeout=180 \
+  --test_env=NXRT_ORT_LIB=/nonexistent/nxrt-no-ort \
+  --test_arg=--ignored --test_arg=--nocapture --test_arg=portable_park_during_tool_wait
+```
+
+On Native CPU with the tiny decoder, each worker had one slot. The
+resident session kept its slot. The parked session released its slot,
+retained a 649-byte encoded Disk checkpoint and allowed a third request
+to finish on the same worker during the wait. Both sessions then returned
+IDs `[5, 23]`. These counts exclude filesystem overhead and do not measure
+process RSS or production latency.
+
 Fork a checkpoint onto a peer while the source command queue is blocked.
 Use one session slot per worker for the decoder. Keep the parent's
 placement and revision, compare independent continuations and recover the

@@ -151,6 +151,9 @@ async fn exercise(
             sessions.inspect_placement("peer")?.unwrap().placement(),
             remote
         );
+        handle.engine.park_checkpoint(&point).await?;
+        assert!(point.is_parked()?);
+        assert!(sessions.inspect_placement(&name)?.is_none());
         Some((name, point))
     } else {
         None
@@ -191,11 +194,17 @@ async fn exercise(
         ),
     );
     if let Some((name, point)) = backup {
-        let from = sessions
-            .inspect_placement(&name)?
-            .unwrap()
-            .placement()
-            .worker;
+        // Resume after the intervening HTTP work, then exercise failover
+        // through the same point without capturing the state again.
+        let resumed = handle
+            .engine
+            .resume_checkpoint(&point, crate::worker::WorkerId::PRIMARY)
+            .await?;
+        assert_eq!(
+            sessions.inspect_placement(&name)?.unwrap().placement(),
+            resumed
+        );
+        let from = resumed.worker;
         let peer = crate::worker::WorkerId::new(1 - from.index());
         let pool = handle.engine.test_workers();
         let exits = pool.exit_witnesses();

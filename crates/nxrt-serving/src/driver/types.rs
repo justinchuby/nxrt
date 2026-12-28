@@ -722,6 +722,14 @@ pub enum SessionMigrationError {
         error: anyhow::Error,
     },
     #[error(
+        "checkpoint is parked but source {source_placement:?} close failed. Check the worker and resume the point on a healthy worker: {error:#}"
+    )]
+    ParkedRetirementFailed {
+        source_placement: SessionPlacement,
+        #[source]
+        error: anyhow::Error,
+    },
+    #[error(
         "session transfer publication could not be confirmed, inspect placement before retrying: {0:#}"
     )]
     Uncertain(#[source] anyhow::Error),
