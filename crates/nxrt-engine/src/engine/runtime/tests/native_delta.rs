@@ -650,6 +650,91 @@ fn dormant_export_preserves_the_live_peer_and_resumes_only_the_pending_delta() -
 }
 
 #[test]
+fn pinned_replacement_reuses_undo_under_pressure_and_refuses_a_stale_pin() -> anyhow::Result<()> {
+    use nxrt_memory_api::Tier;
+    use nxrt_memory_governor::MemoryGovernor;
+    let dir = long_fixture(causal_graph)?;
+    let mut engine = cpu_engine(dir.path())?;
+    let id = engine.create_session()?;
+    let mut prompt = vec![0; INITIAL];
+    prompt[0] = 1;
+    engine.generate_in_session(id, request(prompt.clone(), SessionPromptMode::Full))?;
+    let memory = engine.governor.memory().clone();
+    let before = memory.used(Tier::Host);
+    let pin = engine.checkpoint_native_session(id)?;
+    let base = pin.version();
+    let held = memory.used(Tier::Host);
+    let pressure = |engine: &Engine| {
+        crate::engine::native_session_snapshot::reserve(
+            &memory,
+            engine.governor.snapshot().host_ram.headroom,
+        )
+    };
+    let admit = |engine: &mut Engine| {
+        NativeDecoderTurnParticipant::admit(engine, NativeSessionTarget::Conversation(id), &[0])
+    };
+    // Only the undo needs to fit. A real forward still needs working memory.
+    let blocker = pressure(&engine)?;
+    let turn = admit(&mut engine)?;
+    assert!(matches!(turn.baseline, NativeTurnBaseline::Pinned { .. }));
+    drop(blocker);
+    turn.abort(&mut engine, crate::pipeline::TurnAbortReason::Cancellation)?;
+    assert_eq!(memory.used(Tier::Host), held);
+    drop(pin);
+    assert_eq!(
+        memory.used(Tier::Host),
+        before,
+        "abort retained the pin's lease"
+    );
+    let pin = engine.checkpoint_native_session(id)?;
+    let mut edit = prompt.clone();
+    edit[INITIAL / 2] = 1;
+    let control = crate::GenerationControl::new();
+    let stop = control.clone();
+    let control = control.with_checkpoint(move |boundary| {
+        if boundary == crate::GenerationBoundary::BeforeSemanticCommit {
+            assert!(stop.cancel());
+        }
+        Ok(())
+    });
+    let cancelled = engine
+        .generate_native_at_version(
+            base,
+            request(edit.clone(), SessionPromptMode::Full),
+            Some(control),
+        )
+        .unwrap_err();
+    assert!(
+        cancelled.is::<crate::GenerationCancelled>(),
+        "{cancelled:#}"
+    );
+    assert_eq!(engine.native_session_version(id)?, base);
+    assert_causal_state(&engine, id, &prompt, 0);
+    engine.generate_native_at_version(
+        base,
+        request(edit.clone(), SessionPromptMode::Full),
+        None,
+    )?;
+    assert_causal_state(&engine, id, &edit, 1);
+    let committed = engine.native_session_version(id)?;
+    assert_ne!(committed, pin.version());
+    let blocker = pressure(&engine)?;
+    let Err(error) = admit(&mut engine) else {
+        panic!("same-length stale pin authorized undo")
+    };
+    drop(blocker);
+    assert!(
+        format!("{error:#}").contains("atomic decoder prompt replacement"),
+        "{error:#}"
+    );
+    assert_eq!(engine.native_session_version(id)?, committed);
+    assert_causal_state(&engine, id, &edit, 1);
+    engine.restore_native_session_checkpoint(&pin)?;
+    assert_causal_state(&engine, id, &prompt, 0);
+    Ok(())
+}
+
+#[test]
 fn middle_edit_recomputes_the_entire_dependent_suffix_at_the_expected_version() -> anyhow::Result<()>
 {
     let dir = long_fixture(causal_graph)?;

@@ -121,6 +121,23 @@ The edit still supplies 32,768 IDs. Evaluated rows exclude the graph's
 read of past K and construction of dense present tensors. No claim about
 elapsed time or transfer savings follows from these row counts.
 
+### How much extra state does cancellation need?
+
+In a second run, pin the original version. Exhaust Host headroom only
+during undo admission, then release the blocker before executing the
+forward. The pin supplies the complete rollback boundary. Aborting and
+dropping it must return the ledger to its earlier level. Cancel a real
+edit before publication and verify all 32K rows. After committing the
+same edit, repeat the pressure check. The old pin has the same length
+but must fail to authorize rollback. Explicitly restoring it still works.
+
+Without a pin, check that the undo shares the actual past map and funds
+only a fresh header and any required payload quota on the dense fixture.
+Other checks inject a failure after MTP verification and compare target
+RNG, proposer draws, hidden state and retry against an independent run.
+Changing request bindings during a cancelled edit must restore the
+original conditioning identity and map, leaving prepared forks valid.
+
 ## Extending a saved recurrent prefix
 
 A caller can set `semantic_prefix_len` to request a checkpoint before the

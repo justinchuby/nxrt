@@ -688,6 +688,11 @@ impl NativePastSnapshot {
     }
 
     #[cfg(test)]
+    pub(crate) fn snapshot_header_bytes(&self) -> u64 {
+        self.snapshot_descriptors.bytes()
+    }
+
+    #[cfg(test)]
     pub(crate) fn host_contents(
         &self,
     ) -> std::collections::BTreeMap<String, (Vec<usize>, DataType, Vec<u8>)> {
@@ -1772,20 +1777,38 @@ impl NativeDecodeSession {
             Arc::ptr_eq(origin, self.physical_output_origin()),
             "Native state belongs to another decoder/provider; restore on the original physical owner before any CPU or kernel state writes"
         );
-        self.session.ensure_original_host_arena().context(
-            "restore complete Native state only after its original Host arena has returned",
-        )?;
-        self.validate_past_snapshot(snapshot)?;
-        self.restore_cpu_snapshot(snapshot.cpu_kv.as_ref())?;
-        self.restore_node_states(&snapshot.node_states)?;
-        #[cfg(test)]
-        self.check_restore_fault()?;
+        self.ensure_full_snapshot_context(snapshot.conditioning_identity)?;
+        self.restore_shared_host_snapshot(snapshot, snapshot.snapshot_funding.clone())
+    }
+
+    pub(crate) fn snapshot_funding(&self) -> Option<NativeSnapshotFundingOwner> {
+        self.snapshot_funding.clone()
+    }
+
+    pub(crate) fn restore_pinned_turn_snapshot(
+        &mut self,
+        snapshot: &NativePastSnapshot,
+        live_funding: Option<NativeSnapshotFundingOwner>,
+        authority: &crate::engine::NativeTurnOutputAuthority,
+    ) -> anyhow::Result<()> {
+        // A cancelled replacement may still have the new request bindings.
+        // Only the aborted physical turn can reinstate the old conditioning.
+        authority.ensure_rollback_native(self)?;
+        self.restore_shared_host_snapshot(snapshot, live_funding)
+    }
+
+    fn restore_shared_host_snapshot(
+        &mut self,
+        snapshot: &NativePastSnapshot,
+        funding: Option<NativeSnapshotFundingOwner>,
+    ) -> anyhow::Result<()> {
+        self.restore_snapshot_bindings(snapshot)?;
         self.past = snapshot.past.clone();
         self.current_len = snapshot.len;
         self.kv_dirty_rows = usize::MAX;
         self.last_conditioning = snapshot.last_conditioning.clone();
         self.conditioning_identity = snapshot.conditioning_identity;
-        self.snapshot_funding = snapshot.snapshot_funding.clone();
+        self.snapshot_funding = funding;
         Ok(())
     }
 
@@ -1811,20 +1834,25 @@ impl NativeDecodeSession {
         &mut self,
         snapshot: NativePastSnapshot,
     ) -> anyhow::Result<()> {
-        self.session.ensure_original_host_arena().context(
-            "restore complete Native state only after its original Host arena has returned",
-        )?;
-        self.validate_past_snapshot_payload(&snapshot)?;
-        self.restore_cpu_snapshot(snapshot.cpu_kv.as_ref())?;
-        self.restore_node_states(&snapshot.node_states)?;
-        #[cfg(test)]
-        self.check_restore_fault()?;
+        self.restore_snapshot_bindings(&snapshot)?;
         self.past = snapshot.past;
         self.current_len = snapshot.len;
         self.kv_dirty_rows = usize::MAX;
         self.last_conditioning = snapshot.last_conditioning;
         self.conditioning_identity = snapshot.conditioning_identity;
         self.snapshot_funding = snapshot.snapshot_funding;
+        Ok(())
+    }
+
+    fn restore_snapshot_bindings(&mut self, snapshot: &NativePastSnapshot) -> anyhow::Result<()> {
+        self.session.ensure_original_host_arena().context(
+            "restore complete Native state only after its original Host arena has returned",
+        )?;
+        self.validate_past_snapshot_payload(snapshot)?;
+        self.restore_cpu_snapshot(snapshot.cpu_kv.as_ref())?;
+        self.restore_node_states(&snapshot.node_states)?;
+        #[cfg(test)]
+        self.check_restore_fault()?;
         Ok(())
     }
 
