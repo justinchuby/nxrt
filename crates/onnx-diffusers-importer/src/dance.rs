@@ -128,11 +128,25 @@ impl DanceDiffusion {
         self.config.in_channels
     }
 
+    pub(super) fn alignment(&self) -> usize {
+        1 << self.config.block_out_channels.len()
+    }
+
     pub fn import_unet(
         &self,
         weight_limits: WeightLimits,
         limits: GraphLimits,
         admission: Arc<dyn ExternalMappingAdmission>,
+    ) -> Result<ComponentGraph> {
+        self.build_unet(weight_limits, limits, admission, false)
+    }
+
+    pub(super) fn build_unet(
+        &self,
+        weight_limits: WeightLimits,
+        limits: GraphLimits,
+        admission: Arc<dyn ExternalMappingAdmission>,
+        dynamic: bool,
     ) -> Result<ComponentGraph> {
         let inspected = self
             .unet
@@ -143,20 +157,31 @@ impl DanceDiffusion {
             "waveform reference graph requires original F32 weights"
         );
         let mut g = GraphBuilder::new(limits);
+        let samples = if dynamic {
+            g.symbol("padded_samples")?
+        } else {
+            self.sample_size().into()
+        };
         let sample = g.input(
             "sample",
             b.dtype,
-            vec![1.into(), self.channels().into(), self.sample_size().into()],
+            vec![1.into(), self.channels().into(), samples],
         )?;
         let time = g.input("time", b.dtype, vec![])?;
-        let out = b.wave(&mut g.ops(), &sample, &time)?;
+        let out = b.wave(&mut g.ops(), &sample, &time, dynamic)?;
         g.output("prediction", &out)?;
         b.finish(g.finish()?, inspected, admission)
     }
 }
 
 impl Bindings<'_, Config> {
-    fn wave(&self, op: &mut OpBuilder<'_>, sample: &Tensor, t: &Tensor) -> Result<Tensor> {
+    fn wave(
+        &self,
+        op: &mut OpBuilder<'_>,
+        sample: &Tensor,
+        t: &Tensor,
+        dynamic: bool,
+    ) -> Result<Tensor> {
         let c = self.config;
         let freq = op.parameter(&self.parameter("time_proj.weight".into(), &[8])?)?;
         let phase = op.mul(t, &freq)?;
@@ -181,11 +206,21 @@ impl Bindings<'_, Config> {
         };
         let emb = cat(op, a, b, 0)?;
         let emb = op.onnx("Reshape", &[(&emb).into(), Input::Ints(&[1, 16, 1])], &[])?;
-        let emb = op.onnx(
-            "Expand",
-            &[(&emb).into(), Input::Ints(&[1, 16, c.sample_size as i64])],
-            &[],
-        )?;
+        let emb = if dynamic {
+            let length = op.onnx("Shape", &[sample.into()], &[("start", Attribute::Int(2))])?;
+            let target = op.onnx(
+                "Concat",
+                &[Input::Ints(&[1, 16]), (&length).into()],
+                &[("axis", Attribute::Int(0))],
+            )?;
+            op.onnx("Expand", &[(&emb).into(), (&target).into()], &[])?
+        } else {
+            op.onnx(
+                "Expand",
+                &[(&emb).into(), Input::Ints(&[1, 16, c.sample_size as i64])],
+                &[],
+            )?
+        };
         let mut x = cat(op, sample, &emb, 1)?;
         let mut ch = c.in_channels + c.extra_in_channels;
         let mut skips = Vec::new();

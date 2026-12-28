@@ -89,27 +89,6 @@ impl FlowShift {
     }
 }
 
-// Bound Range even for speculative evaluation. Reject invalid requests
-// with an out-of-domain Gather instead of silently clamping the step count.
-pub(super) fn bounded_steps(
-    op: &mut OpBuilder<'_>,
-    requested: &Value,
-    min: usize,
-    max: usize,
-) -> Result<Value> {
-    let low = op.onnx("Less", &[requested.into(), Input::I64(min as i64)], &[])?;
-    let high = op.onnx("Greater", &[requested.into(), Input::I64(max as i64)], &[])?;
-    let bad = op.onnx("Or", &[(&low).into(), (&high).into()], &[])?;
-    let idx = op.cast(&bad, DataType::Int64)?;
-    let guard = op.onnx("Gather", &[Input::Ints(&[0]), (&idx).into()], &[])?;
-    let safe = op.onnx(
-        "Where",
-        &[(&bad).into(), Input::I64(1), requested.into()],
-        &[],
-    )?;
-    op.add(&safe, &guard)
-}
-
 pub(super) fn rows_and_count<const N: usize>(
     op: &mut OpBuilder<'_>,
     values: [Value; N],
@@ -234,7 +213,7 @@ impl Grid {
         let min = (if retry { 2 } else { 1 }..=max)
             .find(|&n| strength * n as f64 >= 1.)
             .ok_or_else(|| invalid("edit retains no steps"))?;
-        let steps = bounded_steps(&mut op, &requested, min, max)?;
+        let steps = bounded_extent(&mut op, &requested, min, max)?;
         let one = op.constant(&TensorData::from_raw(
             F,
             vec![],
