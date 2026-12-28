@@ -152,14 +152,108 @@ fn one_random_node_retains_its_codec_across_shape_changes() {
         let x = Tensor::from_f32(&[batch, 2], &[1., -1.].repeat(batch)).unwrap();
         executor.run(&[("x", &x), ("w", &w)]).unwrap();
         let mut visited = 0;
-        executor
-            .visit_node_execution_states(&mut |path, codec| {
-                assert_eq!(path.node, id);
-                assert!(std::ptr::addr_eq(codec, retained.as_ref()));
-                visited += 1;
-                Ok(())
-            })
-            .unwrap();
+        let ((), allocations) = count_host_allocations(|| {
+            executor
+                .visit_node_execution_states(&mut |path, codec| {
+                    assert_eq!(path.node, id);
+                    assert!(std::ptr::addr_eq(codec, retained.as_ref()));
+                    visited += 1;
+                    Ok(())
+                })
+                .unwrap()
+        });
+        assert_eq!(allocations, 0);
         assert_eq!(visited, 1);
     }
+}
+
+#[test]
+fn region_state_inventory_rejects_late_initial_failure_before_first_visitor() {
+    let mut graph = classifier();
+    let first = graph.nodes().keys().last().unwrap();
+    graph.node_mut(first).set_op_type("RandomUniformLike");
+    let mut executor = build_main_exec(graph.clone());
+    // Simulate losing the second logical state owner during preparation.
+    // The first node is still valid and could otherwise be published early.
+    let x = graph.outputs()[0];
+    let y = graph.create_named_value("second", DataType::Float32, graph.value(x).shape().to_vec());
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "RandomUniformLike",
+        vec![Some(x)],
+        vec![y],
+    ));
+    executor.node_state_scope = Some(NodeStateScope::root(&graph, auto_detect_cpu_ep().unwrap()));
+    let error = executor
+        .visit_initial_node_execution_states(&mut |_, _| panic!("partial initial inventory"))
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("missing from its original graph"),
+        "{error}"
+    );
+}
+
+#[test]
+fn region_state_inventory_rejects_duplicate_paths_before_first_visitor() {
+    let mut graph = classifier();
+    let id = graph.nodes().keys().last().unwrap();
+    graph.node_mut(id).set_op_type("RandomUniformLike");
+    let mut first = build_main_exec(graph.clone());
+    let mut second = build_main_exec(graph);
+    let mut states = crate::RegionNodeStates::default();
+    for exec in [&mut first, &mut second] {
+        states = states
+            .with_mapped(crate::RegionStateAccess::Live(exec), |_, _| Ok(NodeId(9)))
+            .unwrap();
+    }
+    let error = states
+        .visit(&mut |_, _| panic!("ambiguous inventory"))
+        .unwrap_err();
+    assert!(error.to_string().contains("root/node#9"), "{error}");
+}
+
+#[test]
+fn region_state_inventory_keeps_lexical_owners_and_releases_on_unwind() {
+    let mut graph = inplace_capture_if_graph();
+    for branch in ["else_branch", "then_branch"] {
+        let mut body = identity_capture_body();
+        body.node_mut(NodeId(0)).set_op_type("RandomUniformLike");
+        graph.set_subgraph(NodeId(2), branch, body);
+    }
+    let mut executor = build_main_exec(graph);
+    let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = executor.visit_node_execution_states(&mut |_, _| panic!("injected visitor panic"));
+    }));
+    assert!(unwind.is_err());
+    let mut live = Vec::new();
+    executor
+        .visit_node_execution_states(&mut |path, _| {
+            live.push(path.clone());
+            Ok(())
+        })
+        .unwrap();
+    let mut initial = Vec::new();
+    executor
+        .visit_initial_node_execution_states(&mut |path, _| {
+            initial.push(path.clone());
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(live, initial);
+    assert_eq!(live.len(), 2);
+    for (path, branch) in live.iter().zip(["else_branch", "then_branch"]) {
+        assert_eq!(path.node, NodeId(0));
+        assert_eq!(path.graphs.len(), 1);
+        assert_eq!(path.graphs[0].owner, NodeId(2));
+        assert_eq!(path.graphs[0].attribute, branch.into());
+    }
+    let error = crate::RegionNodeStates::default()
+        .with_mapped(crate::RegionStateAccess::Live(&mut executor), |id, _| {
+            Ok(id)
+        })
+        .err()
+        .expect("root remapping cannot certify a private branch");
+    assert!(error.to_string().contains("implicit node state"), "{error}");
 }

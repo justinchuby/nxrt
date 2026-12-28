@@ -1,11 +1,12 @@
 use crate::RegionInputs;
 use crate::executor::{Executor, HostWriter, RegionOutputs, bind_kv_tails};
-use crate::hetero::{DeviceLane, RegionRouting, RegionStateAccess};
+use crate::hetero::{DeviceLane, RegionRouting};
 use crate::{
     CacheStats, ControlFlowStats, DeviceBindingOutputs, DeviceGraphCaptureResult,
     DeviceGraphReplayResult, DeviceIoBinding, HostTensorRef, Result, SessionError, SessionOutput,
     Tensor,
 };
+use nxrt_executor::RegionStateAccess;
 
 use nxrt_ep_api::{ExecutionProvider, executor_artifacts::ExecutorInstanceId};
 use std::sync::Arc;
@@ -183,22 +184,22 @@ impl SessionPlan {
         &self,
         visitor: &mut nxrt_executor::StateVisitor<'_>,
     ) -> Result<()> {
-        match &self.routes {
-            None => Ok(self.native[0].visit_initial_node_execution_states(visitor)?),
-            Some(routes) => routes
-                .visit_region_states(self.native.iter().map(RegionStateAccess::Initial), visitor),
-        }
+        RegionRouting::visit_region_states(
+            self.routes.as_deref(),
+            self.native.iter().map(RegionStateAccess::Initial),
+            visitor,
+        )
     }
 
     pub(crate) fn visit_node_execution_states(
         &mut self,
         visitor: &mut nxrt_executor::StateVisitor<'_>,
     ) -> Result<()> {
-        match &self.routes {
-            None => Ok(self.native[0].visit_node_execution_states(visitor)?),
-            Some(routes) => routes
-                .visit_region_states(self.native.iter_mut().map(RegionStateAccess::Live), visitor),
-        }
+        RegionRouting::visit_region_states(
+            self.routes.as_deref(),
+            self.native.iter_mut().map(RegionStateAccess::Live),
+            visitor,
+        )
     }
 
     pub(crate) fn has_host_partitions(&self) -> bool {
