@@ -2549,6 +2549,17 @@ fn stateful_mutated_buffer_overridable_initializer_and_metadata() {
         .expect("metadata_json must be populated");
     let reparsed =
         parse_metadata(json_str, Some("json")).expect("metadata JSON must re-parse cleanly");
+    let renamed = std::env::temp_dir().join(format!("renamed-{}.onnx.json", std::process::id()));
+    imported.write_onnx(&renamed).unwrap();
+    let props = nxrt_loader::read_model_metadata_props(&renamed).unwrap();
+    std::fs::remove_file(&renamed).unwrap();
+    let embedded = &props
+        .iter()
+        .find(|(k, _)| k == "nxrt.inference_metadata")
+        .unwrap()
+        .1;
+    assert!(embedded.contains(renamed.file_name().unwrap().to_str().unwrap()));
+    assert!(!json_str.contains(renamed.file_name().unwrap().to_str().unwrap()));
     let wf = &reparsed.pipeline.as_ref().unwrap().workflow;
     let cell = wf
         .state

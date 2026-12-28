@@ -34,26 +34,8 @@ enum Commands {
         #[arg(long)]
         metadata: bool,
     },
-    /// Convert a `.pt2` archive to an `.onnx` model (and optional `inference_metadata.json`).
-    Convert {
-        /// Path to the `.pt2` archive file.
-        archive: PathBuf,
-        /// Output `.onnx` file path.
-        #[arg(short, long)]
-        output: PathBuf,
-        /// Optional path to write synthesized `inference_metadata.json`.
-        #[arg(long)]
-        metadata_out: Option<PathBuf>,
-        /// Model name inside a multi-model archive.
-        #[arg(long)]
-        model: Option<String>,
-        /// Disable graph optimization passes (`ConstantFolding` + `DeadNodeElimination`).
-        #[arg(long)]
-        no_optimize: bool,
-        /// Emit `InferenceMetadata` even for stateless models.
-        #[arg(long)]
-        always_metadata: bool,
-    },
+    /// Convert a PT2 archive to a named ONNX file or a portable package directory.
+    Convert(_nxrt_server::import::ImportArgs),
     /// Import a `.pt2` archive and execute it on the native CPU InferenceSession.
     Run {
         /// Path to the `.pt2` archive file.
@@ -167,42 +149,7 @@ fn run_cli(cli: Cli) -> std::result::Result<(), String> {
             }
             Ok(())
         }
-        Commands::Convert {
-            archive,
-            output,
-            metadata_out,
-            model,
-            no_optimize,
-            always_metadata,
-        } => {
-            let artifact_name = output
-                .file_name()
-                .and_then(|n| n.to_str())
-                .map(|s| s.to_string());
-            let opts = ImportOptions {
-                model_name: model,
-                optimize: !no_optimize,
-                metadata_policy: if always_metadata || metadata_out.is_some() {
-                    MetadataPolicy::Always
-                } else {
-                    MetadataPolicy::Auto
-                },
-                artifact_name,
-                ..ImportOptions::default()
-            };
-            let imported = import_pt2(&archive, &opts).map_err(|e| e.to_string())?;
-            imported.write_onnx(&output).map_err(|e| e.to_string())?;
-            println!("Wrote ONNX model to {}", output.display());
-            if let Some(meta_path) = metadata_out
-                && let Some(json) = &imported.metadata_json
-            {
-                std::fs::write(&meta_path, json).map_err(|e| {
-                    format!("failed to write metadata to '{}': {e}", meta_path.display())
-                })?;
-                println!("Wrote InferenceMetadata to {}", meta_path.display());
-            }
-            Ok(())
-        }
+        Commands::Convert(args) => args.convert_pt2(),
         Commands::Run {
             archive,
             model,

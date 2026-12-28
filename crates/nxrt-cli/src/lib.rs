@@ -36,6 +36,7 @@ use clap::{ArgAction, Args, CommandFactory, FromArgMatches, Parser, Subcommand};
 
 mod execution;
 mod generate;
+pub mod import;
 mod memory;
 mod model_inspection;
 mod output;
@@ -88,6 +89,8 @@ enum Commands {
     Serve(Box<ServeArgs>),
     /// Generate text from a single prompt and exit.
     Generate(Box<GenerateArgs>),
+    /// Import a PT2 archive or local Transformers decoder into ONNX.
+    Import(import::ImportArgs),
     /// Show a model's resolved files and metadata.
     Show(ShowArgs),
     /// List model directories under a models directory.
@@ -683,6 +686,7 @@ fn run_command(args: Vec<String>) -> anyhow::Result<()> {
             generate(*generate_args, prompt, &profiling)
         }
         Commands::Transcribe(transcribe_args) => transcribe(*transcribe_args, &profiling),
+        Commands::Import(args) => args.run().map_err(anyhow::Error::msg),
         Commands::Show(show_args) => show(&show_args.model, show_args.workflow.as_deref()),
         Commands::List(list_args) => list(&list_args.models_dir),
         Commands::Version => {

@@ -204,6 +204,11 @@ def test_protojson_external_data_relative_to_model(tmp_path, monkeypatch):
     model = onnx_std.load_model(path)
     actual = json.loads(onnx_std.to_json(model))
     assert actual["graph"]["initializer"] == document["graph"]["initializer"]
+    for suffix in ("onnx", "ONNX.TeXtPrOtO", "onnx.JSON"):
+        saved = tmp_path / f"copy.{suffix}"
+        onnx_std.save_model(model, saved)
+        assert json.loads(onnx_std.to_json(onnx_std.load_model(saved))) == actual
+    assert (tmp_path / "weights.bin").read_bytes() == b"head\x00\x00\x00@tail"
     document["graph"]["initializer"][0]["externalData"][0]["value"] = "../weights.bin"
     path.write_text(json.dumps(document), encoding="utf-8")
     with pytest.raises(ValueError, match="weights.bin"):

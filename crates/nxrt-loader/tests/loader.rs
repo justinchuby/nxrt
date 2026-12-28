@@ -1490,6 +1490,10 @@ fn read_model_metadata_props_enforces_cumulative_byte_budget() {
 #[test]
 fn protojson_disabled_reports_required_feature() {
     assert!(matches!(
+        nxrt_loader::ModelFormat::ProtoJson.encode(&Default::default()),
+        Err(LoaderError::ProtoJsonDisabled)
+    ));
+    assert!(matches!(
         nxrt_loader::ModelFormat::ProtoJson.into_binary(b"{}".to_vec(), &Default::default()),
         Err(LoaderError::ProtoJsonDisabled)
     ));

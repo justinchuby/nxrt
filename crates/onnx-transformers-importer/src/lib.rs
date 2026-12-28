@@ -492,6 +492,63 @@ pub struct ImportedCheckpoint {
     pub weights: Arc<WeightStore>,
 }
 
+/// Bind an imported decoder to an ONNX workflow using the checkpoint's actual
+/// stop IDs. A plain graph export does not require tokenizer facts.
+pub fn decoder_export_metadata(
+    directory: &Path,
+    model: &BuiltModel,
+    artifact: &str,
+) -> Result<nxrt_metadata::InferenceMetadata> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum StopIds {
+        One(u32),
+        Many(Vec<u32>),
+    }
+    #[derive(Deserialize)]
+    struct Tokens {
+        eos_token_id: StopIds,
+        bos_token_id: Option<u32>,
+        pad_token_id: Option<u32>,
+    }
+    let tokens: Tokens = serde_json::from_slice(&read_checkpoint_metadata(directory, CONFIG, 1024 * 1024)?)
+        .context("workflow export needs eos_token_id in config.json as an integer or list, or export a graph alone with -o")?;
+    let facts = nxrt_metadata::TokenFacts {
+        eos_token_id: match tokens.eos_token_id {
+            StopIds::One(id) => vec![id],
+            StopIds::Many(ids) => ids,
+        },
+        bos_token_id: tokens.bos_token_id,
+        pad_token_id: tokens.pad_token_id,
+        ..Default::default()
+    };
+    ensure!(
+        facts
+            .eos_token_id
+            .iter()
+            .all(|&id| (id as usize) < model.output_vocab),
+        "config.json eos_token_id must be within the decoder output vocabulary"
+    );
+    let metadata = nxrt_mobius::metadata::declare_decoder_metadata(
+        model.decoder_abi(),
+        0,
+        &model.graph_info()?,
+        nxrt_metadata::ComponentImplementation::Onnx {
+            artifact: artifact.into(),
+        },
+        model.metadata_facts(),
+        &facts,
+    )?;
+    Ok(nxrt_mobius::assembly::finalize_metadata(
+        metadata,
+        [(
+            nxrt_metadata::decoder_workflow::DECODER_COMPONENT,
+            &model.graph,
+        )],
+        |_| false,
+    )?)
+}
+
 struct DecoderDefinition {
     model: DenseDefinition,
     attention_extensions: BTreeMap<usize, LayerAttentionExtensions>,

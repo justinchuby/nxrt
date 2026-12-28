@@ -62,6 +62,41 @@ for its consumers. Textual input defaults to 64 MiB and a nesting depth of
 64 under `OnnxLoadLimits`. Decoded protobuf, inline weights, node and item
 limits still apply. For larger models use binary ONNX with external data.
 
+## Importing a model
+
+Import a local PyTorch Export archive or a supported Transformers decoder directory. A file destination
+selects its encoding. A new package directory defaults to binary.
+
+```sh
+nxrt import ./checkpoint -o ./checkpoint/decoder.onnx.json
+nxrt import ./checkpoint --package-dir decoder-package --model-format textproto
+nxrt import model.pt2 -o decoder.onnx
+nxrt import model.pt2 -o decoder.onnx.textproto
+nxrt import model.pt2 -o decoder.onnx.json --metadata-out inference_metadata.json
+nxrt import model.pt2 --package-dir exported --model-format json
+```
+
+For [Transformers decoders](crates/onnx-transformers-importer/README.md), save
+a new graph beside the checkpoint to reference the original SafeTensors.
+A directory package hard-links the immutable shards and requires a filesystem
+supporting hard links on the same volume. Changes to either link affect both.
+Package and metadata export require an explicit `eos_token_id` in `config.json`.
+Graph-only export needs no tokenizer facts. The command exports the model,
+without bundling tokenizer files or chat templates. Imports admit up to 1 TiB
+of aggregate mapped checkpoint files per job.
+
+Choose `binary`, `textproto` or `json` with `--model-format` for a package.
+The manifest selects the graph in `portable/`. The embedded workflow and
+`portable/inference_metadata.json` reference the same filename. Use an unused
+directory. For a loose file keep the optional metadata sidecar beside the graph.
+The standalone `onnx-torch-importer convert` command accepts the same options.
+
+Rust `nxrt_loader::write_model` and Rust/Python `onnx_std.save_model` use the
+same filename rules as loading. To retain mapped SafeTensors ranges during
+graph export, use `ModelFormat::encode_with_external_data` with the original
+backing paths and their package-relative locations. The caller supplies those
+files at the declared locations. PT2 conversion embeds its own initializers.
+
 ## Quick start
 
 ### Install

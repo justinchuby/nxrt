@@ -45,8 +45,8 @@ required-features = ["pt2"]
 [features]
 ane = ["nxrt-server/ane"]
 default = ["cuda-13000", "nxrt-server/metrics"]
-# Standalone PT2 developer tool; not included in the unified CLI or wheel.
-pt2 = ["dep:onnx-torch-importer", "dep:nxrt-ir", "dep:nxrt-session"]
+# Optional standalone PT2 inspect/convert/run tool. Unified import is always available.
+pt2 = ["dep:nxrt-ir", "dep:nxrt-session"]
 # Build the PyO3 extension module for the `nxrt-server` wheel. maturin adds
 # `pyo3/extension-module` on top of this at wheel-build time.
 python = ["dep:pyo3"]
@@ -59,7 +59,10 @@ cuda-13000 = ["nxrt-engine/cuda-13000"]
 
 [dependencies]
 nxrt-tracer = { workspace = true }
-onnx-torch-importer = { workspace = true, optional = true }
+onnx-torch-importer = { workspace = true }
+onnx-transformers-importer = { workspace = true }
+nxrt-loader = { workspace = true }
+nxrt-memory-api = { workspace = true }
 nxrt-ir = { workspace = true, optional = true }
 nxrt-session = { path = "../nxrt-session", version = "=0.1.0-dev.9", default-features = false, optional = true }
 nxrt-model-io = { workspace = true }

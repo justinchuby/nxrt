@@ -279,6 +279,45 @@ pub fn encode_model_with_external_data(
     model: &Model,
     locations: &std::collections::BTreeMap<PathBuf, String>,
 ) -> Result<Vec<u8>, LoaderError> {
+    crate::ModelFormat::Binary.encode_with_external_data(model, locations)
+}
+
+impl crate::ModelFormat {
+    /// Canonical compound extension, without the leading dot.
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Binary => "onnx",
+            Self::TextProto => "onnx.textproto",
+            Self::ProtoJson => "onnx.json",
+        }
+    }
+
+    /// Serialize a complete source proto or a projected graph for a named artifact.
+    pub fn encode(self, proto: &ModelProto) -> Result<Vec<u8>, LoaderError> {
+        match self {
+            Self::Binary => Ok(proto.encode_to_vec()),
+            Self::TextProto => Ok(crate::proto::to_textproto(proto)?.into_bytes()),
+            #[cfg(feature = "protojson")]
+            Self::ProtoJson => Ok(crate::proto::to_json(proto)?.into_bytes()),
+            #[cfg(not(feature = "protojson"))]
+            Self::ProtoJson => Err(LoaderError::ProtoJsonDisabled),
+        }
+    }
+
+    /// Like [`encode_model_with_external_data`], in the selected representation.
+    pub fn encode_with_external_data(
+        self,
+        model: &Model,
+        locations: &std::collections::BTreeMap<PathBuf, String>,
+    ) -> Result<Vec<u8>, LoaderError> {
+        self.encode(&external_proto(model, locations)?)
+    }
+}
+
+fn external_proto(
+    model: &Model,
+    locations: &std::collections::BTreeMap<PathBuf, String>,
+) -> Result<ModelProto, LoaderError> {
     let mut destinations = HashMap::new();
     for location in locations.values() {
         // The shared base makes any leading `.` interior, where PathBuf ignores it.
@@ -298,8 +337,7 @@ pub fn encode_model_with_external_data(
     let weights = model.weights.ok_or_else(|| LoaderError::GraphBuild(
         "external-data export requires an admitted WeightStore; attach the original backing owner to the model".into()
     ))?;
-    let proto = project_model(model, Initializers::ExternalData { weights, locations })?;
-    Ok(proto.encode_to_vec())
+    project_model(model, Initializers::ExternalData { weights, locations })
 }
 
 /// Serialize a graph with portable GGUF model-local functions for supported
@@ -731,10 +769,10 @@ fn portable_gguf_revision(node: &Node, from: u64, to: u64) -> bool {
     from >= baseline && to <= 29
 }
 
-/// Encode `model` and write the serialized bytes to `path`.
+/// Write using the same path-based representation as [`crate::read_model_binary`].
 pub fn write_model(model: &Model, path: impl AsRef<Path>) -> Result<(), LoaderError> {
-    let bytes = encode_model(model)?;
     let path = path.as_ref();
+    let bytes = crate::ModelFormat::for_path(path).encode(&encode_model_proto(model)?)?;
     std::fs::write(path, bytes).map_err(|source| LoaderError::Io {
         path: path.to_path_buf(),
         source,

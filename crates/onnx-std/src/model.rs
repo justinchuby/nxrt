@@ -617,14 +617,14 @@ pub fn load_model(path: impl AsRef<Path>) -> Result<Model> {
     })
 }
 
-/// Save a [`Model`] to a `.onnx` protobuf file.
+/// Save a [`Model`] as binary, TextFormat or ProtoJSON according to its input-compatible suffix.
 ///
 /// Models loaded from protobuf or a textual protobuf codec preserve and write
 /// their complete source proto. Programmatically-built models serialize the
 /// shared execution graph and metadata.
 pub fn save_model(model: &Model, path: impl AsRef<Path>) -> Result<()> {
-    let bytes = model.to_proto()?.encode_to_vec();
     let path = path.as_ref();
+    let bytes = nxrt_loader::ModelFormat::for_path(path).encode(&model.to_proto()?)?;
     std::fs::write(path, bytes).map_err(|source| Error::Write {
         path: path.to_path_buf(),
         source,
@@ -702,19 +702,22 @@ mod tests {
 
         let dir = std::env::current_dir().unwrap().join("target");
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("onnx_std_roundtrip_test.onnx");
-        save_model(&model, &path).unwrap();
+        for suffix in ["onnx", "onnx.textproto", "ONNX.JSON"] {
+            let path = dir.join(format!("onnx_std_roundtrip_test.{suffix}"));
+            save_model(&model, &path).unwrap();
 
-        let loaded = load_model(&path).unwrap();
-        assert_eq!(loaded.graph.num_nodes(), 1);
-        assert_eq!(loaded.metadata.producer_name, "onnx-std-test");
-        assert_eq!(loaded.metadata.graph_name, "g");
-        assert_eq!(
-            loaded.metadata.metadata_props,
-            vec![("author".to_string(), "deckard".to_string())]
-        );
+            let loaded = load_model(&path).unwrap();
+            assert_eq!(loaded.graph.num_nodes(), 1);
+            assert_eq!(loaded.metadata.producer_name, "onnx-std-test");
+            assert_eq!(loaded.metadata.graph_name, "g");
+            assert_eq!(
+                loaded.metadata.metadata_props,
+                vec![("author".to_string(), "deckard".to_string())]
+            );
 
-        let _ = std::fs::remove_file(&path);
+            assert_eq!(model.to_proto().unwrap(), loaded.to_proto().unwrap());
+            let _ = std::fs::remove_file(&path);
+        }
     }
 
     #[test]

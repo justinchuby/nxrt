@@ -3,15 +3,14 @@
 //! Parsing and printing use the same generated descriptor as JSON, eliminating
 //! per-codec field allowlists and covering the complete bound ONNX schema.
 
-use prost_reflect::{DynamicMessage, text_format::FormatOptions};
+use prost_reflect::DynamicMessage;
 
 use crate::{Error, Model, Result};
 
 /// Serialize a model as canonical, pretty protobuf TextFormat.
 pub fn to_textproto(model: &Model) -> Result<String> {
-    let dynamic = crate::proto_serde::to_dynamic(&model.to_proto()?)
-        .map_err(|error| textproto_error(error.to_string()))?;
-    Ok(dynamic.to_text_format_with_options(&FormatOptions::new().pretty(true)))
+    nxrt_loader::proto::to_textproto(&model.to_proto()?)
+        .map_err(|error| textproto_error(error.to_string()))
 }
 
 /// Parse protobuf TextFormat into an ONNX model.
