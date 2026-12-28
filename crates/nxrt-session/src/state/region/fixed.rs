@@ -7,8 +7,8 @@ pub use checkpoint::{FixedBundleBinding, FixedBundleUpload};
 use nxrt_ep_api::{
     EpError, TensorMut, TensorView,
     state_region::{
-        FeedbackCapacity, FeedbackDrain, FeedbackSnapshot, FeedbackStorage, FeedbackSubmission,
-        FixedBundleCompiler, FixedBundleFactory, FixedBundleKernel,
+        FeedbackAvailability, FeedbackCapacity, FeedbackDrain, FeedbackSnapshot, FeedbackStorage,
+        FeedbackSubmission, FixedBundleCompiler, FixedBundleFactory, FixedBundleKernel,
     },
 };
 use nxrt_ir::state::{BundleSpec, NativeStateGraph};
@@ -256,6 +256,23 @@ impl FixedBundleProgram {
     }
     pub fn storage(&self) -> FeedbackStorage {
         self.storage
+    }
+
+    /// Ask about reusable slots before choosing a transfer or a forward.
+    /// None means the EP does not report availability. This reserves nothing
+    /// and cannot establish completion or authorize a writer handoff.
+    pub fn availability(&mut self) -> Result<Option<FeedbackAvailability>> {
+        let Some(free) = self.kernel.availability() else {
+            return Ok(None);
+        };
+        if free.free_banks > self.storage.banks || free.free_lanes > self.storage.lanes {
+            return Err(rejected(format!(
+                "{} reported {free:?} beyond {:?}. Check the provider's fixed feedback lease counts",
+                self.provider(),
+                self.storage
+            )));
+        }
+        Ok(Some(free))
     }
 
     /// One field per source bundle input in declaration order, then schema order.

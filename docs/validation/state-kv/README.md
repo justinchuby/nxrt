@@ -426,8 +426,9 @@ space, discard a completed request, then publish two asynchronous steps.
 Check the previous pair before each publication and read the final pair
 after dropping the program. Reject a 63-byte transfer limit for the
 64-byte pair. In a second compiled plan, give one bank to another request
-and upload the same epoch into the last bank. Verify that another upload
-fails with both banks pinned. Transfer the writer onto the prepared bank,
+and upload the same epoch into the last bank. Check that the free bank
+count falls from two to zero while the lane stays free. Verify that
+another upload fails. Transfer the writer onto the prepared bank,
 move to Host and return to that bank at the same epoch. Check snapshot
 identity on both moves, the other request's values and unchanged funding
 of 131,072 bytes including the old pin. Release both banks and reuse the
@@ -435,12 +436,19 @@ Host checkpoint for CPU execution. Verify CPU output 21 at epoch
 3 and ANE output 30 at epoch 4. Prepare a 64-byte Host standby before
 publishing epoch 4. Cancel a later submission and retain its drain.
 Fork the standby on CPU and check output 41. Refuse upload while the
-drain holds the second bank, then wait on a worker. Upload the
+drain holds the second bank and the lane, then wait on a worker.
+Check that one bank and one lane become reusable. Upload the
 child into the freed ANE bank and verify (11, 39) while the parent
 remains at epoch 4. Promote to epoch 5 and verify the Host allocation
 is shared. Reject takeover by the child or the stale parent. Resume from
 the promoted standby and check CPU output 54 at epoch 6. The old pin
 still reads (5, 12).
+
+With three banks and one lane, hold a submission and seed the spare
+bank while the lane is busy. With two lanes, verify that even a completed
+but unread result holds both leases. Finishing it releases the lane
+while the resulting snapshot retains its bank.
+
 Separately round-trip FP16 and FP32 negative zero, a subnormal, infinity
 and a NaN payload through a Host checkpoint without arithmetic. Compare
 the raw bits, including FP32 ports with FP16 compute enabled.

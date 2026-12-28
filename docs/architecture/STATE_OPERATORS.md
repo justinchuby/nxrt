@@ -291,6 +291,26 @@ reuses the existing bank and its Host retention policy. This also works
 from a Host head after a round trip without an intervening commit.
 The next forward still needs space for its private output.
 
+Use `program.storage()` for allocated bytes and `program.availability()?`
+for an optional observation of reusable slots. A free bank still consumes
+its allocation. `None` means the provider does not report live capacity.
+
+|Operation|Additional free banks|Free lanes|
+|---|---:|---:|
+|Move the writer onto a matching replica|0|0|
+|Seed or replicate a Host cut|1|0|
+|Advance a local base|1|1|
+|Upload a new base and immediately advance it|2|1|
+
+For example, with one free bank and one lane, an existing replica can
+advance. Uploading a new base would use the last bank and leave no room
+for its successor. A caller can keep running on Host or wait for another
+bank before transferring. Check `can_seed()` and `can_submit()` separately
+for single operations. Neither reserves slots. A cancelled submission
+can hold both kinds of lease until drained. ANE scans the pool only on
+request and checks ownership again at checkout. Use the completion
+fence for retirement and the writer protocol for publication.
+
 When losing the device immediately after a commit must be recoverable,
 prepare the Host copy **before** publishing. A later reader can retrieve
 it from the head even if the writer lost its reply.
