@@ -976,10 +976,15 @@ stops discovery before any selected region compiles. Vetoing all candidates
 releases the session's initializer references.
 
 When a candidate can prepare standalone kernels, the planner preserves
-leaf scoring and pins credited artifacts through preparation. A complete
-Host program and its fixed children use the same session guard to prepare
-constants. If its proposed leaf changes the artifact namespace, decline
-the root and let the selected provider prepare the graph directly.
+leaf scoring and pins credited artifacts through preparation. If a proposed
+Host leaf changes the artifact namespace, decline the root and let the
+selected provider prepare the graph directly.
+
+Both selected executors and complete Host programs pass their existing
+session guard to nested bodies. Sibling branches and shape specializations
+share one parent build context. Each body keeps its own node state scope.
+Preparing a compatible constant in another branch reuses the packed
+artifact without opening a new session or attaching the provider again.
 
 Mixed placement is not a speed guarantee: numeric splitting needs
 transfer-cost and end-to-end measurements across representative graphs and devices.

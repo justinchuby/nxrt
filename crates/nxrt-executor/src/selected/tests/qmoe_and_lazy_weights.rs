@@ -4552,6 +4552,26 @@ fn static_constant_preparation_never_caches_producer_backed_initializer_defaults
     );
 }
 
+fn test_child_executor(
+    name: &str,
+    body: Graph,
+    opsets: HashMap<String, u64>,
+    ep: Arc<dyn ExecutionProvider>,
+    fallback_ep: Option<Arc<dyn ExecutionProvider>>,
+) -> Result<ChildExecutor> {
+    let scope = NodeStateScope::root(&body, ep.clone());
+    let context = Arc::new(ChildBuildContext {
+        compiler: session_build::child_compiler(Default::default()),
+        weights: Arc::new(WeightStore::new()),
+        ep,
+        fallback_ep,
+        execution_resources: None,
+        load_limits: Default::default(),
+        shared_weights: None,
+    });
+    ChildExecutor::new(name, body, opsets, context, scope)
+}
+
 #[test]
 fn configured_cpu_fallback_is_used_and_non_cpu_fallback_is_rejected() {
     let make_graph = || {
@@ -4597,16 +4617,12 @@ fn configured_cpu_fallback_is_used_and_non_cpu_fallback_is_rejected() {
     let input = Tensor::from_f32(&[1], &[-3.0]).unwrap();
     let result = exec.run(&[("x", &input)]).unwrap();
     assert_eq!(result[0].to_vec_f32(), vec![0.0]);
-    let mut child = ChildExecutor::new(
+    let mut child = test_child_executor(
         "configured-fallback-child",
         make_graph(),
         exec.graph.opset_imports().clone(),
-        Arc::new(WeightStore::new()),
         Arc::clone(&cuda),
         Some(Arc::clone(&cpu)),
-        None,
-        session_build::child_compiler(Default::default()),
-        &Default::default(),
     )
     .unwrap();
     let child_output = child.run(&[&input], &HashMap::new()).unwrap();
@@ -6401,16 +6417,12 @@ fn child_executor_binds_formals_captures_and_inline_initializers_in_output_order
 
     let mut opsets = HashMap::new();
     opsets.insert(String::new(), 17);
-    let mut child = ChildExecutor::new(
+    let mut child = test_child_executor(
         "direct-test",
         body,
         opsets,
-        Arc::new(WeightStore::new()),
         auto_detect_cpu_ep().unwrap(),
         None,
-        None,
-        session_build::child_compiler(Default::default()),
-        &Default::default(),
     )
     .unwrap();
     let mut outer_scope = HashMap::new();
@@ -6452,16 +6464,12 @@ fn unary_child(name: &str) -> ChildExecutor {
 
     let mut opsets = HashMap::new();
     opsets.insert(String::new(), 17);
-    ChildExecutor::new(
+    test_child_executor(
         name,
         body,
         opsets,
-        Arc::new(WeightStore::new()),
         auto_detect_cpu_ep().unwrap(),
         None,
-        None,
-        session_build::child_compiler(Default::default()),
-        &Default::default(),
     )
     .unwrap()
 }
@@ -6491,8 +6499,9 @@ fn child_executor_reuses_a_signature_after_an_intervening_signature() {
 #[test]
 fn child_executor_keeps_cached_plan_after_injected_compiler_declines_new_shape() {
     let mut child = unary_child("injected-compiler");
-    let compiler = child.compiler.clone();
-    child.compiler = ChildCompiler::new(move |request| {
+    let context = Arc::get_mut(&mut child.context).unwrap();
+    let compiler = context.compiler.clone();
+    context.compiler = ChildCompiler::new(move |request| {
             let input = request.graph.value(request.graph.inputs()[0]);
             if matches!(input.shape(), [Dim::Static(2)]) {
                 return Err(RuntimeError::UnsupportedModel {
@@ -6569,16 +6578,12 @@ fn captured_add_child(name: &str) -> ChildExecutor {
 
     let mut opsets = HashMap::new();
     opsets.insert(String::new(), 17);
-    ChildExecutor::new(
+    test_child_executor(
         name,
         body,
         opsets,
-        Arc::new(WeightStore::new()),
         auto_detect_cpu_ep().unwrap(),
         None,
-        None,
-        session_build::child_compiler(Default::default()),
-        &Default::default(),
     )
     .unwrap()
 }

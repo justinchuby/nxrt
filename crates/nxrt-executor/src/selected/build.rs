@@ -909,10 +909,7 @@ pub(super) struct FixedHostGraphPolicy<'a> {
     pub shared_weights: Option<Arc<nxrt_ep_api::SharedWeightSessionGuard>>,
 }
 
-fn fixed_host_child_compiler(
-    tensor_only_children: bool,
-    shared_weights: Option<Arc<nxrt_ep_api::SharedWeightSessionGuard>>,
-) -> ChildCompiler {
+fn fixed_host_child_compiler(tensor_only_children: bool) -> ChildCompiler {
     ChildCompiler::new(move |request| {
         let child = Executor::build_fixed_host_graph(
             request.graph,
@@ -923,7 +920,7 @@ fn fixed_host_child_compiler(
             &request.load_limits,
             FixedHostGraphPolicy {
                 tensor_only_children,
-                shared_weights: shared_weights.clone(),
+                shared_weights: request.shared_weights,
                 ..Default::default()
             },
         )?;
@@ -1111,7 +1108,7 @@ impl Executor {
                 model_path: pass_context
                     .and_then(|context| context.model_path())
                     .map(std::path::Path::to_path_buf),
-                shared_weights: policy.shared_weights.clone(),
+                shared_weights: policy.shared_weights,
             },
             SelectedBuildOptions {
                 preallocated_outputs: false,
@@ -1122,10 +1119,7 @@ impl Executor {
                 log_growing_symbols: false,
                 ordered_probe: false,
                 preserve_single_opset: false,
-                child_compiler: fixed_host_child_compiler(
-                    policy.tensor_only_children,
-                    policy.shared_weights,
-                ),
+                child_compiler: fixed_host_child_compiler(policy.tensor_only_children),
                 default_host_provider: None,
             },
             None,
@@ -1387,6 +1381,17 @@ impl Executor {
         } else {
             crate::HostTensorAllocator::standalone()
         };
+        let child_context = (!graph.subgraphs().is_empty()).then(|| {
+            Arc::new(ChildBuildContext {
+                compiler: child_compiler,
+                weights: weights.clone(),
+                ep: ep.clone(),
+                fallback_ep: fallback_ep.clone(),
+                execution_resources: execution_resources.clone(),
+                load_limits,
+                shared_weights: shared_weights.clone(),
+            })
+        });
         // SAFETY: graph and weights move into the executor below and are
         // dropped only after its buffers and deferred provider uses are retired.
         let (buffers, artifact_transaction) = unsafe { pending_buffers.into_runtime_parts() };
@@ -1403,7 +1408,7 @@ impl Executor {
             graph: crate::SelectedGraph::new(graph, weights),
             ep,
             fallback_ep,
-            child_compiler,
+            child_context,
             graph_slot: DeviceGraphSlot::Primary,
             graph_owner: DeviceGraphOwner::new(),
             validation_registration: None,

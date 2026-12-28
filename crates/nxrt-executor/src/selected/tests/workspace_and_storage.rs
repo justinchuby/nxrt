@@ -4155,8 +4155,9 @@ fn captured_external_initializer_skips_materialization_from_the_first_branch_run
             "immutable bank never enters the copying path, including the first call"
         );
         let child = &executor.subgraph_execs[&prepared.key];
-        assert!(Arc::ptr_eq(&child.weights, &weights));
-        assert!(Arc::ptr_eq(&child.ep, &ep));
+        assert!(Arc::ptr_eq(&child.context.weights, &weights));
+assert!(Arc::ptr_eq(&child.context, executor.child_context.as_ref().unwrap()));
+        assert!(Arc::ptr_eq(&child.context.ep, &ep));
     }
     let expected: Vec<f32> = values.iter().map(|value| value.max(0.)).collect();
     for predicate in [1, 0, 1, 0] {
@@ -4298,8 +4299,9 @@ fn captured_external_initializer_is_shared_in_loop_and_scan() {
                 child.capture_names.is_empty(),
                 "{op} bank is not a run-scoped capture"
             );
-            assert!(Arc::ptr_eq(&child.weights, &weights));
-            assert!(Arc::ptr_eq(&child.ep, &ep));
+            assert!(Arc::ptr_eq(&child.context.weights, &weights));
+assert!(Arc::ptr_eq(&child.context, executor.child_context.as_ref().unwrap()));
+            assert!(Arc::ptr_eq(&child.context.ep, &ep));
             assert_eq!(child.stats().runs, run * 3, "{op} executes every iteration");
             for plan in &child.compiled {
                 let (id, weight) = plan

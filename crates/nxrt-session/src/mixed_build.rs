@@ -729,6 +729,7 @@ pub(super) fn build_child(
         ep,
         fallback_ep,
         node_state_scope,
+        shared_weights,
         execution_resources,
         load_limits,
     }: ChildBuildRequest,
@@ -755,7 +756,7 @@ pub(super) fn build_child(
                 node_state_scope: Some(node_state_scope),
                 execution_resources,
                 model_path: None,
-                shared_weights: None,
+                shared_weights,
             },
         },
     )

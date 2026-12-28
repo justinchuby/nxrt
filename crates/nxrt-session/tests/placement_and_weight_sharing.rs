@@ -586,6 +586,91 @@ fn placement_planner_handles_sparse_gather_kv_policy_phase_overrides_and_governo
     ));
 }
 
+fn weighted_if_graph() -> Graph {
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 21);
+    let cond = graph.create_named_value("cond", DataType::Bool, vec![]);
+    graph.add_input(cond);
+    let shape = vec![nxrt_ir::Dim::Symbolic(graph.intern_symbol("n"))];
+    let x = graph.create_named_value("x", DataType::Float32, shape.clone());
+    graph.add_input(x);
+    let y = graph.create_named_value("y", DataType::Float32, shape);
+    let node = graph.insert_node(Node::new(NodeId(0), "If", vec![Some(cond)], vec![y]));
+    for (key, op) in [("then_branch", "Add"), ("else_branch", "Sub")] {
+        let mut body = Graph::new();
+        body.set_opset_import("", 21);
+        let x = body.create_named_value("x", DataType::Float32, static_shape([1]));
+        let w = body.create_named_value("bias", DataType::Float32, static_shape([1]));
+        body.set_initializer(
+            w,
+            WeightRef::Inline(Arc::new(TensorData::from_raw(
+                DataType::Float32,
+                vec![1],
+                1f32.to_le_bytes().to_vec(),
+            ))),
+        );
+        let out = body.create_named_value("out", DataType::Float32, static_shape([1]));
+        body.insert_node(Node::new(NodeId(0), op, vec![Some(x), Some(w)], vec![out]));
+        body.add_output(out);
+        graph.set_subgraph(node, key, body);
+    }
+    graph.add_output(y);
+    graph
+}
+
+#[test]
+fn child_weight_scope_survives_specialization_and_retry() {
+    let builds = Arc::new(AtomicUsize::new(0));
+    let drops = Arc::new(AtomicUsize::new(0));
+    let group = SharedWeightGroup::new("control-flow");
+    let ep = WeightSharingCpuEp::new(Arc::default(), builds.clone(), drops.clone());
+    let build = |group: &SharedWeightGroup| {
+        SessionBuilder::new()
+            .model_graph(weighted_if_graph(), Arc::new(WeightStore::new()))
+            .execution_provider(ep.clone())
+            .weight_sharing_group(group)
+            .build()
+            .unwrap()
+    };
+    let mut ordinary = build(&group);
+    let yes = Tensor::from_raw(DataType::Bool, vec![], &[1]).unwrap();
+    let no = Tensor::from_raw(DataType::Bool, vec![], &[0]).unwrap();
+    let one = Tensor::from_f32(&[1], &[2.]).unwrap();
+    let two = Tensor::from_f32(&[2], &[2., 3.]).unwrap();
+    let first = [("cond", &yes), ("x", &one)];
+    let next = [("cond", &yes), ("x", &two)];
+    let other = [("cond", &no), ("x", &one)];
+    assert_eq!(ordinary.run(&first).unwrap()[0].to_vec_f32(), [3.]);
+    assert_eq!(builds.load(Ordering::SeqCst), 1);
+    *ep.before_prepare.lock().unwrap() = Some(Box::new(|| {
+        Err(EpError::KernelFailed("injected child failure".into()))
+    }));
+    let err = ordinary.run(&next).unwrap_err().to_string();
+    assert!(err.contains("injected child failure"), "{err}");
+    assert_eq!(ordinary.run(&next).unwrap()[0].to_vec_f32(), [3., 4.]);
+    assert_eq!(ordinary.run(&other).unwrap()[0].to_vec_f32(), [1.]);
+    assert_eq!(group.stats().active_sessions, 1);
+    assert_eq!(ep.attach_calls.load(Ordering::SeqCst), 1);
+
+    let leaf: Arc<dyn ExecutionProvider> = ep.clone();
+    ep.root_leaf.set(Arc::downgrade(&leaf)).unwrap();
+    let mut root = build(&group);
+    assert_eq!(root.run(&first).unwrap()[0].to_vec_f32(), [3.]);
+    assert_eq!(ep.roots.load(Ordering::SeqCst), 1);
+    drop(ordinary);
+    assert_eq!(drops.load(Ordering::SeqCst), 0);
+    assert_eq!(root.run(&other).unwrap()[0].to_vec_f32(), [1.]);
+    assert_eq!(builds.load(Ordering::SeqCst), 1);
+    let mut independent = build(&SharedWeightGroup::new("independent"));
+    assert_eq!(independent.run(&first).unwrap()[0].to_vec_f32(), [3.]);
+    assert_eq!(builds.load(Ordering::SeqCst), 2);
+    drop(root);
+    assert_eq!(group.stats().active_sessions, 0);
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+    drop(independent);
+    assert_eq!(drops.load(Ordering::SeqCst), 2);
+}
+
 #[test]
 fn shared_host_roots_use_the_admitted_weight_namespace() {
     let builds = Arc::new(AtomicUsize::new(0));

@@ -87,6 +87,7 @@ fn child_policy(require_cuda: bool, log_growing_symbols: bool) -> ChildCompiler 
             ep,
             fallback_ep,
             node_state_scope,
+            shared_weights,
             execution_resources,
             load_limits,
         } = request;
@@ -103,7 +104,7 @@ fn child_policy(require_cuda: bool, log_growing_symbols: bool) -> ChildCompiler 
                 node_state_scope: Some(node_state_scope),
                 execution_resources,
                 model_path: None,
-                shared_weights: None,
+                shared_weights,
             },
         )
     })
