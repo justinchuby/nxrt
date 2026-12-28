@@ -215,6 +215,177 @@ fn lost_publish_result_keeps_standby_through_primary_failure() {
 }
 
 #[test]
+fn quarantine_unlocks_standby_for_new_handoffs_and_snapshots() {
+    let (group, spec) = profiles();
+    let (_a, a) = fixture("bridge-primary", "growth-late-failure", &group, &spec, 2);
+    let (_b, b) = fixture("bridge-backup", "growth-target", &group, &spec, 2);
+    let (_c, c) = fixture("bridge-fresh", "growth-target", &group, &spec, 2);
+    let head = start(&a.plan, &spec);
+    let (step, saved) = ready(&a, reserve(&head))
+        .publish_with_standby(&b.plan, COPY, |_| Ok(StateDecision::Publish))
+        .unwrap()
+        .unwrap();
+    drop(saved);
+    let old = step.state;
+    let host = HostTensorAllocator::standalone();
+    let plan = || c.plan.plan_handoff(&old).unwrap();
+    let planned = plan();
+    let paused = old
+        .prefetch_checkpoint(&head, &host, 20)
+        .unwrap()
+        .advance()
+        .unwrap()
+        .continue_value()
+        .unwrap();
+    let backup = b.bytes();
+    let in_flight = a
+        .plan
+        .enqueue(reserve(&head), &[], &mut a.outputs(), &mut vec![])
+        .unwrap();
+    assert!(a.plan.stream().ensure_idle().is_err());
+    assert!(!a.plan.stream().is_quarantined().unwrap());
+    // Contention alone must not redirect a healthy primary's traffic.
+    assert!(plan().stage(&head, COPY).is_err());
+    assert_eq!(b.bytes(), backup);
+    assert!(in_flight.finish().is_err());
+    assert!(a.plan.stream().is_quarantined().unwrap());
+    let primary = a.bytes();
+    assert!(paused.advance().is_err());
+    assert!(planned.stage(&head, COPY).is_err());
+    assert!(
+        plan()
+            .with_replica(&old)
+            .unwrap()
+            .stage(&head, COPY)
+            .is_err()
+    );
+    assert!(
+        plan()
+            .stage(
+                &head,
+                ResidentTransferLimits {
+                    host_staging: 15,
+                    ..COPY
+                }
+            )
+            .is_err()
+    );
+    assert!(old.host_checkpoint(&host, 19).is_err());
+    assert_eq!((a.bytes(), b.bytes(), c.bytes()), (primary, backup, 0));
+
+    let snapshot = old.host_checkpoint(&host, 20).unwrap();
+    let paced = old
+        .prefetch_checkpoint(&head, &host, 20)
+        .unwrap()
+        .advance()
+        .unwrap()
+        .continue_value()
+        .unwrap()
+        .advance()
+        .unwrap()
+        .break_value()
+        .unwrap();
+    for pin in [snapshot, paced] {
+        assert_eq!(pin.version(), old.version());
+        assert_eq!(pin.get().get("x").unwrap().to_vec_f32(), [3., 93., 1., 94.]);
+        assert_eq!(pin.get().get("v").unwrap().to_vec_f32(), [4.]);
+    }
+    plan().stage(&head, COPY).unwrap().install(&head).unwrap();
+    let current = head.pin().unwrap();
+    assert_eq!(current.version(), old.version());
+    assert!(current.device_standby().is_some());
+    assert_eq!(
+        (a.bytes(), b.bytes(), c.bytes()),
+        (primary, backup + 60, 20)
+    );
+    check_values(&current, &[3., 93., 1., 94.], 4.);
+}
+
+#[test]
+fn growth_replans_from_standby_only_after_discarding_partial_transfer() {
+    let (group, spec) = profiles();
+    let (_a, a) = fixture("grow-primary", "growth-late-failure", &group, &spec, 2);
+    let (_b, b) = fixture("grow-backup", "growth-target", &group, &spec, 2);
+    let (_c, c) = fixture("grow-fresh", "growth-target", &group, &spec, 4);
+    let head = start(&a.plan, &spec);
+    let (step, saved) = ready(&a, reserve(&head))
+        .publish_with_standby(&b.plan, COPY, |_| Ok(StateDecision::Publish))
+        .unwrap()
+        .unwrap();
+    drop(saved);
+    let old = step.state;
+    let seed = initializer();
+    let grow = || {
+        c.plan
+            .plan_growth(reserve(&head), &[change(&seed)])
+            .unwrap()
+    };
+    let before = (a.bytes(), b.bytes());
+    let pending = grow().prefetch(LIMITS).unwrap();
+    let pending = pending.advance().unwrap().continue_value().unwrap();
+    let pending = pending.advance().unwrap().continue_value().unwrap();
+    assert_eq!(
+        pending.next_transfer(),
+        ("x", ResidentTransferStep::Readback(12))
+    );
+    assert_eq!(
+        (a.bytes(), b.bytes(), c.bytes()),
+        (before.0 + 4, before.1, 4)
+    );
+    // A sibling loses the primary after the carry has already been copied.
+    assert!(
+        a.plan
+            .warmup(reserve(&old.fork()), &[], &mut a.outputs(), 65536)
+            .is_err()
+    );
+    assert!(a.plan.stream().is_quarantined().unwrap());
+    let primary = a.bytes();
+    assert!(pending.advance().is_err());
+    assert_eq!(c.live_allocations(), 0);
+    head.check_replica_source(&old).unwrap();
+    assert!(
+        c.plan
+            .plan_growth_from_replica(reserve(&head), &old, &[change(&seed)])
+            .unwrap()
+            .stage(LIMITS)
+            .is_err()
+    );
+    assert!(
+        grow()
+            .stage(ResidentTransferLimits {
+                device_inputs: 35,
+                ..LIMITS
+            })
+            .is_err()
+    );
+    assert_eq!((a.bytes(), b.bytes(), c.bytes()), (primary, before.1, 4));
+    let retry = grow();
+    assert_eq!(
+        retry.cost(),
+        ResidentGrowthCost {
+            shared_bytes: 0,
+            readback_bytes: 16,
+            upload_bytes: 36,
+            peak_staging_bytes: 32,
+        }
+    );
+    let ready = retry
+        .stage(LIMITS)
+        .unwrap()
+        .warmup(&[], &mut c.outputs(), 65536)
+        .unwrap();
+    head.check_replica_source(&old).unwrap();
+    let next = ready.publish().unwrap().state;
+    assert_eq!(next.version().epoch(), old.version().epoch() + 1);
+    assert!(next.device_standby().is_none());
+    assert_eq!(
+        (a.bytes(), b.bytes(), c.bytes()),
+        (primary, before.1 + 16, 4 + 36)
+    );
+    check_values(&next, &[7., 15., 16., 17., 5., 25., 26., 27.], 8.);
+}
+
+#[test]
 fn default_handoff_shares_only_a_destination_standby() {
     let (group, spec) = profiles();
     let (_a, a) = fixture("prefer-primary", "growth-source", &group, &spec, 2);

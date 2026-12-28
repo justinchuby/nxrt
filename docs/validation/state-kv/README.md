@@ -434,14 +434,38 @@ They exclude checkpoint creation, the next graph step and test readouts.
 | Exact standby, unchanged shapes | 0 B | 0 B | 0 B |
 | Different runtime, retained Host checkpoint | 0 B | 20 B | 0 B |
 | Wider destination, retained Host checkpoint | 0 B | 36 B | 32 B |
+| Third runtime, Device standby | 20 B | 20 B | 16 B |
+| Wider third runtime, Device standby | 16 B | 36 B | 32 B |
 
-Lose the primary fence before the last two paths. Check the per-slot
+Keep the primary busy, then lose its fence. Only a new plan after the
+loss may bridge from the standby. Check synchronous and paced Host
+snapshots against the original version. Interrupt growth after the 4 B
+carry upload. The paused plan must fail before reading the next slot.
+Check that the private allocation is released and a new plan reads the
+4 B carry plus 12 B covering the live strided prefix from the standby.
+
+Lose the primary fence before both Host checkpoint paths. Check the per-slot
 schedule, refusal under an insufficient budget and the first committed
 result after growth. Abort a partial growth and verify the retry. For
 the shared route, invalidate a second staged installation at the same
 epoch. Fail the second upload with a healthy primary and check that
 the target is quarantined, the primary receives no read and the original
 head can continue. These are simulated device transfers.
+
+The lower-level MLX quarantine check also passed on Apple M5 Ultra with
+ORT disabled. It executes Add on Metal, injects an error during readback
+after submission, checks that the caller's output is untouched and rejects
+the next submission. Only the C fixture above exercises standby routing.
+
+With the [scoped SDK](../../../crates/nxrt-ep-mlx/README.md#build-and-verify)
+in `MLX_PREFIX`, build the plugin and run the exact test under the host lock.
+
+```sh
+bazelisk build --repo_env=MLX_PREFIX //:nxrt-ep-mlx-cdylib //:_nxrt-ep-api-test
+export NXRT_ORT_LIB=/nonexistent/nxrt-no-ort ONNXRUNTIME_EP_MLX_DEVICE_TENSORS=1
+export NXRT_MLX_PLUGIN_PATH="$PWD/bazel-bin/libnxrt_ep_mlx.dylib"
+bazel-bin/_nxrt-ep-api-test --ignored --exact abi::host::tests::mlx_native_device_add_readback_and_quarantine
+```
 
 #### Prepared KV graph and runtime fallback
 

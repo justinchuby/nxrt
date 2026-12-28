@@ -31,7 +31,7 @@ pub struct ResidentGrowth<'a> {
     cost: ResidentGrowthCost,
 }
 
-// Ordinary growth borrows the ticket's own pin. Only an explicit alternate
+// Ordinary growth borrows the ticket's own pin. Only an alternate
 // source needs an additional owner between planning and staging.
 enum GrowthSource {
     Ticket,
@@ -47,7 +47,7 @@ impl GrowthSource {
         growing: bool,
     ) -> HandoffInput<'a> {
         match self {
-            Self::Ticket => HandoffInput::preferred(ticket.base().get(), target, growing),
+            Self::Ticket => HandoffInput::primary_or_host(ticket.base().get(), target, growing),
             Self::Replica(pin) => HandoffInput::Device(pin.get()),
             Self::Checkpoint(pin) => HandoffInput::Host(pin.shared_value()),
         }
@@ -68,7 +68,8 @@ fn overflow() -> crate::SessionError {
 impl ResidentFeedbackSession {
     /// Grow from the ticket's exact cut. Reuse a retained Host checkpoint
     /// for live prefixes and share compatible unchanged Device inputs.
-    /// Without a suitable recovery copy, budget a Host bridge.
+    /// Select a Device standby on the destination or after primary
+    /// quarantine. Budget a Host bridge for cross-runtime Device reads.
     /// Both profiles must belong to the same spec and weight scope. Every
     /// changed slot needs a caller-proven live length and destination seed.
     pub fn plan_growth<'a>(
@@ -76,7 +77,14 @@ impl ResidentFeedbackSession {
         ticket: ResidentTicket,
         prefixes: &[PrefixGrowth<'a>],
     ) -> Result<ResidentGrowth<'a>> {
-        self.plan_growth_from(ticket, GrowthSource::Ticket, prefixes)
+        // Freeze the Device source before costing. A paused transfer cannot
+        // switch to a different runtime if the primary later loses a fence.
+        let base = ticket.base();
+        let source = match base.get().preferred_standby(Some(self)) {
+            Some(saved) => GrowthSource::Replica(base.verified_replica(saved.clone())),
+            None => GrowthSource::Ticket,
+        };
+        self.plan_growth_from(ticket, source, prefixes)
     }
 
     /// Grow directly from a verified Device replica. Keep the original
