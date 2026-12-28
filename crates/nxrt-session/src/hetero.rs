@@ -75,7 +75,7 @@ use nxrt_loader::WeightStore;
 use crate::error::{Result, SessionError};
 use crate::executor::{Executor, executor_owns_node};
 use crate::placement::{EpCandidate, LoweredCoverCost, PlacementControl, PlacementPlanner};
-use crate::plugin_provider::{StrictDeviceAdmission, StrictDeviceRegionOffer};
+use crate::plugin_provider::{DeviceRegionPorts, StrictDeviceAdmission, StrictDeviceRegionOffer};
 use crate::session_plan::SessionPlan;
 use crate::tensor::{DeviceIoBinding, Tensor};
 
@@ -101,7 +101,24 @@ enum ProducerlessSource<'input, 'weight> {
 enum PartitionExecution {
     Extracted,
     CompiledHost(SelectedSourceOffer),
-    CompiledDevice(SelectedSourceOffer, Option<Arc<StrictDeviceAdmission>>),
+    CompiledDevice(SelectedSourceOffer, DeviceRegionInputs),
+}
+
+/// Discovery needs the full admission until the winning provider is
+/// rebound. The executable keeps just the ordered invocation ports.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum DeviceRegionInputs {
+    Admitted(Arc<StrictDeviceAdmission>),
+    Bound(Arc<[ValueId]>),
+}
+
+impl DeviceRegionInputs {
+    fn values(&self) -> &[ValueId] {
+        match self {
+            Self::Admitted(admission) => &admission.ports.runtime_inputs,
+            Self::Bound(inputs) => inputs,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1972,10 +1989,18 @@ impl DeviceCoverPolicy {
     }
 }
 
+fn device_key(claim: &SourceRegionClaim) -> Result<NodeId> {
+    claim.node_ids.iter().copied().min().ok_or_else(|| {
+        SessionError::Internal(
+            "selected Device region has no source nodes. Select a nonempty closed region before compiling".into(),
+        )
+    })
+}
+
 enum DeviceSelection<'a> {
-    Complete(SourceRegionClaim, nxrt_ep_api::abi::PluginCompiledKernel),
+    Complete(DeviceRegionPorts, nxrt_ep_api::abi::PluginCompiledKernel),
     Batch {
-        offers: Vec<crate::plugin_interop::StrictDeviceRegionOffer<'a>>,
+        offers: Vec<StrictDeviceRegionOffer<'a>>,
         automatic: Option<AutomaticDeviceCoverDecline>,
     },
 }
@@ -2478,13 +2503,13 @@ impl SessionPlan {
             partitions.extend(offers.iter().map(|offer| {
                 compiled_partition(
                     device,
-                    offer.claim().clone(),
+                    Arc::clone(&offer.admission().ports.claim),
                     Some(graph),
                     device_id,
                     |selected| {
                         PartitionExecution::CompiledDevice(
                             selected,
-                            Some(Arc::clone(offer.admission())),
+                            DeviceRegionInputs::Admitted(Arc::clone(offer.admission())),
                         )
                     },
                 )
@@ -2498,34 +2523,19 @@ impl SessionPlan {
                     "selected Device/Host offers changed a pinned source assignment; supply closed offers that respect every pin".into(),
                 ));
             }
-            if !StrictDeviceRegionOffer::batch_stream_support(&offers)? {
-                let bindings = offers
-                    .iter()
-                    .map(|offer| {
-                        (
-                            *offer
-                                .claim()
-                                .node_ids
-                                .iter()
-                                .min()
-                                .expect("nonempty exact Device region"),
-                            offer.runtime_inputs().to_vec(),
-                        )
-                    })
-                    .collect::<Vec<_>>();
-                if let Some(value) = synchronous_device_cut_resident_input(&plan, graph, &bindings)?
-                {
-                    if require_complete_cover {
-                        return Err(SessionError::HeterogeneousExecutionUnsupported {
-                            placement_summary: resident_device_stream_requirement(graph, value),
-                        });
-                    }
-                    tracing::trace!(
-                        value = value.0,
-                        "declining pinned cover without a Device stream"
-                    );
-                    return Ok(None);
+            if !StrictDeviceRegionOffer::batch_stream_support(&offers)?
+                && let Some(value) = synchronous_device_cut_resident_input(&plan, graph)?
+            {
+                if require_complete_cover {
+                    return Err(SessionError::HeterogeneousExecutionUnsupported {
+                        placement_summary: resident_device_stream_requirement(graph, value),
+                    });
                 }
+                tracing::trace!(
+                    value = value.0,
+                    "declining pinned cover without a Device stream"
+                );
+                return Ok(None);
             }
             plan.host_model_path = build.model_path.map(Path::to_path_buf);
             plan.retain_host_discovery_context(weights, Some(build.preparation))?;
@@ -2775,7 +2785,7 @@ impl SessionPlan {
     }
 
     pub(crate) fn compile_pinned_device_host_cover(
-        plan: HeterogeneousPlan,
+        mut plan: HeterogeneousPlan,
         weights: &Arc<WeightStore>,
         slots: &[ProviderPlacement],
         build: &DeviceBuild<'_>,
@@ -2786,7 +2796,8 @@ impl SessionPlan {
                 .into(),
         )
         };
-        let graph = plan.legalized_graph.as_ref().ok_or_else(stale)?;
+        let source = plan.legalized_graph.clone().ok_or_else(stale)?;
+        let graph = source.as_ref();
         if !plan
             .host_offer_weights
             .as_ref()
@@ -2804,7 +2815,8 @@ impl SessionPlan {
             .ok_or_else(stale)?
             .ep;
         let device = slot_for(device_ep).ok_or_else(stale)?;
-        let host = slot_for(plan.pinned_device_host_owner.ok_or_else(stale)?).ok_or_else(stale)?;
+        let host =
+            slot_for(plan.pinned_device_host_owner.take().ok_or_else(stale)?).ok_or_else(stale)?;
         let (plugin, device_id, scratch) =
             Self::pinned_device_registration(&device)?.ok_or_else(stale)?;
         if !Arc::ptr_eq(plugin.host_context(), &host.provider) {
@@ -2812,33 +2824,37 @@ impl SessionPlan {
         }
         Self::validate_device_cover_owners(host.provider.as_ref(), plugin, false)?;
         let resolver = nxrt_executor::WeightStoreInitializerResolver(weights.as_ref());
-        let mut partitions = Vec::new();
         let mut offers = Vec::new();
-        for region in &plan.partitions {
-            if let PartitionExecution::CompiledDevice(_, Some(admission)) = &region.execution
-                && region.ep == device.ep
-                && region.device == device_id
-            {
-                let claim = region
+        // Keep the chosen graph, cuts, transfer schedule and their order.
+        // Rebind the selected admissions only after checking their issuers.
+        for region in &mut plan.partitions {
+            if region.ep == device.ep && region.device == device_id {
+                region
                     .selected_source_offer(graph, &device.provider)?
                     .ok_or_else(stale)?;
-                let offer = StrictDeviceRegionOffer::from_selected_admission(
+                let PartitionExecution::CompiledDevice(selected, inputs) = &mut region.execution
+                else {
+                    return Err(stale());
+                };
+                let DeviceRegionInputs::Admitted(admission) = inputs else {
+                    return Err(stale());
+                };
+                if !Arc::ptr_eq(&selected.claim, &admission.ports.claim) {
+                    return Err(stale());
+                }
+                offers.push(StrictDeviceRegionOffer::from_selected_admission(
                     plugin,
                     graph,
                     &resolver,
                     Arc::clone(admission),
-                );
-                if offer.claim() != claim {
-                    return Err(stale());
-                }
-                offers.push(offer);
+                ));
+                *inputs = DeviceRegionInputs::Bound(Arc::clone(&admission.ports.runtime_inputs));
             } else if matches!(region.execution, PartitionExecution::CompiledHost(_))
                 && region.ep == host.ep
             {
-                let claim = region
+                region
                     .selected_source_offer(graph, &host.provider)?
                     .ok_or_else(stale)?;
-                partitions.push(compiled_host_partition(&host, claim.clone(), None));
             } else {
                 return Err(stale());
             }
@@ -2846,13 +2862,13 @@ impl SessionPlan {
         // SAFETY: pinned_device_registration proved the governed image
         // certifies repeated Compile, and the original source cuts are closed.
         unsafe {
-            Self::compile_cover(
+            Self::compile_planned_cover(
+                plan,
                 graph,
                 weights,
                 &[host.clone(), device.clone()],
                 &host.provider,
-                Some(device_id),
-                partitions,
+                device_id,
                 DeviceSelection::Batch {
                     offers,
                     automatic: None,
@@ -2912,11 +2928,11 @@ impl SessionPlan {
             whole,
         )? {
             DeviceOffers::Whole {
-                claim,
+                ports,
                 kernel,
                 context,
             } => (
-                DeviceSelection::Complete(claim, kernel),
+                DeviceSelection::Complete(ports, kernel),
                 Vec::new(),
                 context,
             ),
@@ -3202,39 +3218,73 @@ impl SessionPlan {
             )),
         };
         let source = Arc::new(graph.clone());
-        let mut bindings = Vec::new();
-        let mut bind = |claim: &SourceRegionClaim, runtime_inputs: &[ValueId]| {
-            let partition = compiled_partition(
+        let mut bind = |ports: &DeviceRegionPorts| {
+            partitions.push(compiled_partition(
                 &providers[1],
-                claim.clone(),
+                Arc::clone(&ports.claim),
                 Some(&source),
                 device_id,
-                |selected| PartitionExecution::CompiledDevice(selected, None),
-            );
-            bindings.push((partition.nodes[0], runtime_inputs.to_vec()));
-            partitions.push(partition);
+                |selected| {
+                    PartitionExecution::CompiledDevice(
+                        selected,
+                        DeviceRegionInputs::Bound(Arc::clone(&ports.runtime_inputs)),
+                    )
+                },
+            ));
         };
         match &selection {
-            DeviceSelection::Complete(claim, _) => bind(claim, graph.inputs()),
+            DeviceSelection::Complete(ports, _) => bind(ports),
             DeviceSelection::Batch { offers, .. } => {
                 for offer in offers {
-                    bind(offer.claim(), offer.runtime_inputs());
+                    bind(&offer.admission().ports);
                 }
             }
         }
         let mut plan = plan_selected_regions(source, true, partitions)?;
         plan.host_model_path = build.model_path.map(Path::to_path_buf);
         plan.retain_host_discovery_context(weights, Some(build.preparation))?;
-        let kernels = match selection {
-            DeviceSelection::Complete(_, kernel) => vec![kernel],
-            // SAFETY: the caller certifies repeated Compile on this exact provider.
+        // SAFETY: the caller certifies repeated Compile on this provider.
+        unsafe {
+            Self::compile_planned_cover(
+                plan,
+                graph,
+                weights,
+                providers,
+                memory_owner,
+                device_id,
+                selection,
+                scratch_bytes_per_region,
+                build,
+            )
+        }
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "The selected cover shares the original provider, memory and preparation context"
+    )]
+    unsafe fn compile_planned_cover(
+        plan: HeterogeneousPlan,
+        graph: &Graph,
+        weights: &Arc<WeightStore>,
+        providers: &[ProviderPlacement; 2],
+        memory_owner: &Arc<dyn ExecutionProvider>,
+        device_id: DeviceId,
+        selection: DeviceSelection<'_>,
+        scratch_bytes_per_region: usize,
+        build: &DeviceBuild<'_>,
+    ) -> Result<Option<Self>> {
+        // Compile returns kernels in offer order. The partition DAG can have
+        // a different order, so associate each kernel with its first member.
+        let (keys, kernels) = match selection {
+            DeviceSelection::Complete(ports, kernel) => {
+                (vec![device_key(&ports.claim)?], vec![kernel])
+            }
             DeviceSelection::Batch { offers, automatic } => {
                 let provider = providers[1].provider.name();
-                let stream_aware =
-                    crate::plugin_interop::StrictDeviceRegionOffer::batch_stream_support(&offers)?;
+                let stream_aware = StrictDeviceRegionOffer::batch_stream_support(&offers)?;
                 if !stream_aware
-                    && let Some(value) =
-                        synchronous_device_cut_resident_input(&plan, graph, &bindings)?
+                    && let Some(value) = synchronous_device_cut_resident_input(&plan, graph)?
                 {
                     let reason = resident_device_stream_requirement(graph, value);
                     let Some(automatic) = automatic else {
@@ -3244,11 +3294,24 @@ impl SessionPlan {
                     };
                     return automatic.reject(provider, &reason);
                 }
-                unsafe { crate::plugin_interop::StrictDeviceRegionOffer::compile_together(offers) }?
+                let keys = offers
+                    .iter()
+                    .map(|offer| device_key(offer.claim()))
+                    .collect::<Result<Vec<_>>>()?;
+                // SAFETY: the caller certifies repeated Compile on this exact provider.
+                let kernels = unsafe { StrictDeviceRegionOffer::compile_together(offers) }?;
+                (keys, kernels)
             }
         };
-        let mut compiled = HashMap::new();
-        for ((key, inputs), mut kernel) in bindings.into_iter().zip(kernels) {
+        if keys.len() != kernels.len() {
+            return Err(SessionError::Internal(format!(
+                "Device compiler returned {} kernels for {} selected regions. Return one kernel per region in offer order",
+                kernels.len(),
+                keys.len()
+            )));
+        }
+        let mut compiled = HashMap::with_capacity(keys.len());
+        for (key, mut kernel) in keys.into_iter().zip(kernels) {
             if kernel.registered_device_ordinal() != Some(device_id.index) {
                 return Err(SessionError::Internal(format!(
                     "compiled region at node #{} uses a different Device ordinal than the selected cover; select the registered device before compiling",
@@ -3258,7 +3321,7 @@ impl SessionPlan {
             if let Some(resources) = &build.resources {
                 kernel.bind_device_resources(resources.clone())?;
             }
-            compiled.insert(key, (inputs, kernel));
+            compiled.insert(key, kernel);
         }
         Self::build_with_device_regions(
             plan,
@@ -6900,24 +6963,14 @@ fn resident_device_stream_requirement(graph: &Graph, value: ValueId) -> String {
 fn synchronous_device_cut_resident_input(
     plan: &HeterogeneousPlan,
     graph: &Graph,
-    bindings: &[(NodeId, Vec<ValueId>)],
 ) -> Result<Option<ValueId>> {
-    let inputs_by_region: HashMap<_, _> =
-        bindings.iter().map(|(id, inputs)| (*id, inputs)).collect();
     let mut slots = RegionSlots::default();
     // Host consumers cannot reserve an upload on the Device slot.
-    for partition in plan
-        .partitions
-        .iter()
-        .filter(|part| part.is_compiled_device())
-    {
-        let inputs = inputs_by_region.get(&partition.nodes[0]).ok_or_else(|| {
-            SessionError::Internal(format!(
-                "Device region starting at node #{} has no input bindings; rebuild the selected cover",
-                partition.nodes[0].0,
-            ))
-        })?;
-        for &value in *inputs {
+    for partition in &plan.partitions {
+        let PartitionExecution::CompiledDevice(_, inputs) = &partition.execution else {
+            continue;
+        };
+        for &value in inputs.values() {
             let input = RegionInput::plan(
                 graph,
                 plan,
@@ -7909,7 +7962,7 @@ impl SessionPlan {
         limits: &OnnxLoadLimits,
         shared_weights: Option<Arc<nxrt_ep_api::SharedWeightSessionGuard>>,
         legacy_host_fallback: Option<&Arc<dyn ExecutionProvider>>,
-        mut device_kernels: HashMap<NodeId, (Vec<ValueId>, nxrt_ep_api::abi::PluginCompiledKernel)>,
+        mut device_kernels: HashMap<NodeId, nxrt_ep_api::abi::PluginCompiledKernel>,
         device_scratch_bytes: usize,
     ) -> Result<Self> {
         if plan
@@ -8062,8 +8115,9 @@ impl SessionPlan {
         for (index, (partition, (provider, offer))) in
             plan.partitions.iter().zip(bound_partitions).enumerate()
         {
-            if partition.is_compiled_device() {
-                let (inputs, kernel) = device_kernels
+            if let PartitionExecution::CompiledDevice(_, binding) = &partition.execution {
+                let inputs = binding.values();
+                let kernel = device_kernels
                     .remove(&partition.nodes[0])
                     .expect("validated Device region");
                 let disposition = if kernel.supports_device_stream() {
@@ -8082,13 +8136,13 @@ impl SessionPlan {
                 let ports = DevicePorts::plan(
                     index,
                     partition.ep,
-                    &inputs,
+                    inputs,
                     &partition.outputs,
                     &mut device_ports,
                 );
                 let input_feeds = inputs
-                    .into_iter()
-                    .map(|value| {
+                    .iter()
+                    .map(|&value| {
                         RegionInput::plan(
                             &graph,
                             &plan,

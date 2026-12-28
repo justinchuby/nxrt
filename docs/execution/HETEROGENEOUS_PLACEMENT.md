@@ -497,9 +497,14 @@ When pins fix every owner, a clean Device decline can trigger a bounded query
 for smaller offers inside that cut. The provider must offer and confirm a
 complete cover of those same pinned members. Other confirmed cuts stay
 intact, and explicitly selected region boundaries are still exact.
-The pinned plan retains the selected Device admissions. Compile uses the
-original ordered ports and checks the same registration's stream capability
-without running a second placement discovery batch.
+The pinned plan retains the selected Device admissions. Compile consumes
+the selected graph, partition order and transfer schedule directly. It
+rechecks the issuing registration, initializer store, source ports and
+stream capability before publication. Whole programs and cuts carry the
+same pair of port lists. Placement includes referenced immutable weights.
+Stream checks and execution use only the ordered invocation inputs that
+the plugin confirmed. The executable drops the discovery evidence after
+binding.
 The exact batch must fit the remaining budget before confirmation starts.
 A clean decline returns slots for cuts that were not attempted.
 A clean exact decline can likewise leave that raw offer to Host while

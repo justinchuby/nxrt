@@ -29290,8 +29290,24 @@ fn fully_pinned_device_cover_refines_a_declined_group_without_moving_nodes() {
         "only the Host bridge crosses devices"
     );
     let before = counts();
+    let mut changed = plan.clone();
+    changed.partitions[0].outputs.clear();
+    let error = SessionPlan::compile_pinned_device_host_cover(changed, &weights, &slots, &build)
+        .err()
+        .expect("changing the selected ports must fail before Compile");
+    assert!(
+        error.to_string().contains("members or ordered ports"),
+        "{error}"
+    );
+    assert_eq!(counts(), before);
+    let scheduled = plan.partitions.as_ptr();
+    let transfers = plan.transfers.as_ptr();
     let mut selected =
         SessionPlan::compile_pinned_device_host_cover(plan, &weights, &slots, &build).unwrap();
+    assert!(std::ptr::eq(selected.graph(), graph.as_ref()));
+    let routed = &selected.routing().unwrap().program.plan;
+    assert_eq!(routed.partitions.as_ptr(), scheduled);
+    assert_eq!(routed.transfers.as_ptr(), transfers);
     assert_eq!(stats()[3], 3, "compile each selected region exactly once");
     let after = counts();
     assert_eq!(
