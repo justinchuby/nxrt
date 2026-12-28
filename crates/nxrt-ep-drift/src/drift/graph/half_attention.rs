@@ -70,20 +70,20 @@ fn can_tile(geometry: [i32; 16]) -> bool {
 }
 
 // 4 KiB probabilities, 32 FP32 output rows and 32 FP32 rescale factors.
-// Narrow, short and ragged attention keeps the single-SIMD implementation.
+// Require four full tiles before paying for up to three spare SIMD
+// groups. The last key window already masks its overlap in both paths.
 fn cooperative_pv(geometry: [i32; 16], bytes: u32) -> bool {
     let [_, _, _, queries, keys, _, width, ..] = geometry;
     (40..=128).contains(&width)
         && width % 8 == 0
-        && queries % 32 == 0
+        && (queries % 32 == 0 || queries >= 128)
         && keys >= 512
-        && keys % 32 == 0
         && bytes >= (32 * 32 + 32 * width as u32 + 32) * 4
 }
 
 // A SIMD group owns eight queries for one head. Reuse each K/V block
 // across the queries, keeping the online softmax and both sums in FP32.
-fn tiled_source(geometry: [i32; 16], scale: f32, elem: &str, cooperative: bool) -> String {
+fn tiled_source(geometry: [i32; 16], scale: f32, elem: &str, cooperative: bool) -> (String, u32) {
     let [_, heads, kv_heads, queries, keys, _, width, _, flags, ..] = geometry;
     let seq = flags & 4 != 0;
     let q_stride = if seq { heads } else { 1 };
@@ -91,6 +91,7 @@ fn tiled_source(geometry: [i32; 16], scale: f32, elem: &str, cooperative: bool) 
     let ratio = heads / kv_heads;
     let blocks = width / 8;
     let tile = if cooperative { 32 } else { 8 };
+    let tiles = 1 + (queries - 1) / tile;
     let q_base = if seq {
         format!("(b * {queries} + pos) * {heads} + h")
     } else {
@@ -144,6 +145,7 @@ fn tiled_source(geometry: [i32; 16], scale: f32, elem: &str, cooperative: bool) 
   auto result = tensor<threadgroup float, dextents<int32_t,2>, tensor_inline>(rows, dextents<int32_t,2>({width},32));
   acc.store(result);
   ucl::SyncThreads<WorkGroup, Local>();
+  if (requested != pos) return;
   for (int i=0; i<{width}/4; i+=2) {{
     float2 a = *reinterpret_cast<threadgroup float2*>(rows+tid*({width}/4)+i);
     *reinterpret_cast<device {elem}2*>(out+row*{q_stride}*{width}+(lane%4)*({width}/4)+i) = {elem}2(a/norm);
@@ -209,15 +211,18 @@ fn tiled_source(geometry: [i32; 16], scale: f32, elem: &str, cooperative: bool) 
             ),
         )
     };
-    format!(
+    let source = format!(
         r#"
 MAIN_FUNCTION($0) {{
   int tile_id = ucl::GetGroupId<1>();
-  int bh = tile_id / ({queries}/{tile});
+  int bh = tile_id / {tiles};
   int b = bh / {heads}, h = bh % {heads};
   int tid = ucl::GetLocalId<0>();
   int sg = tid / 32;
-  int pos = (tile_id % ({queries}/{tile})) * {tile} + sg * 8;
+  int requested = (tile_id % {tiles}) * {tile} + sg * 8;
+  // All groups participate in PV. Spare groups read the final eight
+  // queries but skip writeback after the last workgroup barrier.
+  int pos = {queries} % {tile} == 0 ? requested : min(requested, {queries}-8);
   int lane = tid % 32;
   int row = lane >> 2, col = (lane & 3) * 8;
   int qi = ({q_base}) * {width};
@@ -285,7 +290,8 @@ MAIN_FUNCTION($0) {{
 {finish}
 }}
 "#
-    )
+    );
+    (source, tiles as u32)
 }
 
 pub(super) fn emit(
@@ -452,15 +458,16 @@ pub(super) fn emit(
     if parallel && extra.is_empty() && can_tile(geometry) && builder.supports_tensor_ops()? {
         let cooperative = cooperative_pv(geometry, builder.max_workgroup_bytes()?)
             && builder.supports_x_workgroup(128)?;
-        let (threads, tile) = if cooperative { (128, 32) } else { (32, 8) };
-        // SAFETY: exact query tiles, in-bounds key windows and eight-column
+        let threads = if cooperative { 128 } else { 32 };
+        let (source, tiles) = tiled_source(geometry, scale, elem, cooperative);
+        // SAFETY: complete eight-query groups, in-bounds key windows and eight-column
         // aligned heads. Packed geometry bounds all offsets and output rows.
         return unsafe {
             builder.shader(
-                &tiled_source(geometry, scale, elem, cooperative),
+                &source,
                 &bindings,
                 &[(c"output", tensor(g, *output)?)],
-                Some([threads, (rows / tile) as u32, 1]),
+                Some([threads, (batch * heads) as u32 * tiles, 1]),
                 Some([threads, 1, 1]),
             )
         };
@@ -721,7 +728,7 @@ mod tests {
     }
 
     #[test]
-    fn dense_tiles_allow_partial_key_blocks_only() {
+    fn dense_tiles_require_complete_eight_query_groups() {
         let mut geom = [2, 4, 2, 64, 128, 0, 40, 40, 0, 0, 0, 0, 0, 0, 0, 0];
         for layout in [0, 4] {
             geom[8] = layout;
@@ -750,10 +757,27 @@ mod tests {
     #[test]
     fn cooperative_attention_respects_tiles_and_scratch() {
         let geom = [1, 4, 2, 32, 512, 0, 64, 64, 4, 0, 0, 0, 0, 0, 0, 0];
-        for (index, value) in [(3, 24), (4, 480), (4, 513), (6, 32), (6, 44), (6, 136)] {
+        for (index, value) in [(3, 24), (3, 120), (4, 511), (6, 32), (6, 44), (6, 136)] {
             let mut other = geom;
             other[index] = value;
             assert!(!cooperative_pv(other, 32768));
+        }
+        for (queries, keys, tiles) in [
+            (32, 513, 1),
+            (128, 543, 4),
+            (136, 513, 5),
+            (144, 527, 5),
+            (152, 544, 5),
+        ] {
+            let mut shape = geom;
+            shape[3] = queries;
+            shape[4] = keys;
+            assert!(can_tile(shape) && cooperative_pv(shape, 12416));
+            assert_eq!(tiled_source(shape, 0.125, "half", true).1, tiles);
+            assert_eq!(
+                tiled_source(shape, 0.125, "half", false).1,
+                (queries / 8) as u32
+            );
         }
         for width in (40..=128).step_by(8) {
             let bytes = 4096 + 128 + 128 * width as u32;
@@ -764,7 +788,7 @@ mod tests {
             assert!(!cooperative_pv(shape, bytes - 1));
         }
         for wide in [false, true] {
-            let source = tiled_source(geom, 0.125, "half", wide);
+            let (source, _) = tiled_source(geom, 0.125, "half", wide);
             assert_eq!(source.contains("pv.run("), wide);
             assert_eq!(source.contains("bank.slice(column, start)"), wide);
             assert!(!source.contains("threadgroup float values["));
@@ -855,6 +879,11 @@ mod tests {
                 ([2, 4, 2, 32, 512, 64, 64], false),
                 ([2, 4, 2, 32, 512, 128, 128], false),
                 ([1, 1, 1, 64, 544, 64, 64], false),
+                // One to three spare groups. Exercise overlapping key windows
+                // and head boundaries in both packed layouts.
+                ([1, 1, 1, 136, 513, 128, 128], false),
+                ([2, 2, 1, 144, 527, 40, 40], false),
+                ([1, 1, 1, 152, 543, 64, 64], false),
                 // The last block overlaps 31 and 19 keys respectively.
                 ([1, 2, 1, 8, 33, 8, 8], false),
                 // Exercise both sides of vector boundaries and multiple query tiles.
