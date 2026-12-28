@@ -943,6 +943,46 @@ impl EngineDriver {
         )?
     }
 
+    /// Select an observed direct child of a named Native session. The
+    /// worker keeps both leases through publication and leaves the child
+    /// runnable. A lost reply can follow a commit. Reconcile the parent
+    /// version before retrying, never substitute a newer child stamp.
+    pub async fn promote_native_session_at_version(
+        &self,
+        parent: SessionLeaseGuard,
+        expected_parent: nxrt_engine::NativeSessionVersion,
+        child: SessionLeaseGuard,
+        selected: nxrt_engine::NativeSessionVersion,
+    ) -> anyhow::Result<nxrt_engine::NativeSessionVersion> {
+        for (lease, version) in [(&parent, expected_parent), (&child, selected)] {
+            self.validate_session_binding(lease.binding())?;
+            let session = lease.placement().engine_session_id;
+            if version.session_id() != session {
+                return Err(nxrt_engine::NativeSessionConflict { session }.into());
+            }
+        }
+        anyhow::ensure!(
+            parent.placement().worker == child.placement().worker,
+            "Native promotion requires both sessions on the same worker. Select a direct fork of the parent"
+        );
+        let (response, rx) = oneshot::channel();
+        self.session_commands(parent.placement())?
+            .send(DriverCommand::PromoteNativeSession {
+                parent,
+                expected_parent,
+                child,
+                selected,
+                response,
+            })
+            .await
+            .map_err(|_| {
+                anyhow::anyhow!("promotion worker stopped before receiving the selection")
+            })?;
+        rx.await.context(
+            "promotion worker stopped before replying, reconcile the parent before retrying",
+        )?
+    }
+
     async fn enqueue_session_creation_on(
         &self,
         worker: Option<WorkerId>,

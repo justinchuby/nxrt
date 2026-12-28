@@ -167,6 +167,8 @@ CASES = {
         "tests::managed_package::loopback_uses_the_same_generation_after_relocation_and_restart",
     ],
     "nxrt-serving-test": [
+        "driver::tests::admission_tests::native_promotion_refuses_distinct_workers_with_colliding_ids",
+        "driver::tests::native_fork_publication_tests::driver_selects_exact_live_versions_and_holds_both_leases_until_publication",
         "driver::tests::admission_tests::disconnected_versioned_turn_releases_queued_lease_without_advancing",
         "driver::tests::admission_tests::versioned_native_turns_validate_the_leased_owner_before_admission",
         "driver::tests::native_fork_publication_tests::driver_fork_retains_source_lease_until_registry_publication_or_cleanup",
@@ -268,6 +270,7 @@ CASES = {
         "prefix_cache::tests::radix_pressure_skips_pinned_and_foreign_snapshots_and_stops_at_budget",
     ],
     "nxrt-engine-test": [
+        "engine::session_fork::native::tests::native_promotion_checks_live_versions_before_capture_and_shares_a_dormant_cut",
         "engine::session_fork::native::tests::native_promotion_rolls_back_live_install_and_can_retry",
         "engine::session_fork::native::tests::native_promotion_selects_nested_pin_without_replaying_or_stealing_the_live_lane",
         "engine::session_fork::native::tests::native_promotion_rejects_stale_and_foreign_cuts_before_installing_the_winner",

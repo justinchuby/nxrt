@@ -587,6 +587,38 @@ preserves it. A pinned checkpoint retains its own evidence. Restoring an
 eligible checkpoint within its original reset epoch restores that evidence.
 Rebuilding matching tokens or importing a state file cannot recreate it.
 
+### Selecting a live branch on a serving worker
+
+For a live decision, keep both observations. The parent version identifies
+the fork point. The child version identifies the exact result the caller
+accepted. Supplying just the child ID could publish more work than the
+caller reviewed. A queued decision can race another turn on either side.
+
+```rust,ignore
+// Capture base before forking. Use the receipt for the chosen child turn.
+let selected = receipt.committed_version().context("reconcile the child")?;
+let parent_lease = sessions.acquire(parent_binding, parent_id)?;
+let child_lease = sessions.acquire(child_binding, child_id)?;
+let next = driver.promote_native_session_at_version(
+    parent_lease, base, child_lease, selected,
+).await?;
+```
+
+Both leases must belong to the same worker and model instance. Hold them
+only for selection. The owner checks both versions and direct ancestry
+before capture. A dormant child shares its retained Host boundary. An
+active child needs an admitted capture. Missing state or insufficient
+headroom fails without replay. The parent advances once, the child stays
+runnable and the worker releases both leases before replying. A nested
+selection uses the returned version as the child stamp for the next edge.
+
+Dropping the future while queued prevents admission. After admission a
+lost reply can follow a successful commit. Inspect the parent under a new
+lease before deciding how to recover. A repeat with the old base cannot
+commit twice. Never substitute the latest child version for the selected
+result. To choose a historical turn after exploring further, use the
+owner-local checkpoint API above. The driver transports no checkpoint data.
+
 ### Retention and publication
 
 Host-state decoders retain complete dormant boundaries during owner switches.

@@ -657,6 +657,81 @@ fn native_promotion_revokes_replaced_history_only_after_commit() -> anyhow::Resu
 }
 
 #[test]
+fn native_promotion_checks_live_versions_before_capture_and_shares_a_dormant_cut()
+-> anyhow::Result<()> {
+    use super::super::super::native_session_snapshot::reserve;
+    let mut host = engine("tiny-native-scalar-gqa")?;
+    let parent = host.create_session()?;
+    let peer = host.create_session()?;
+    host.generate_in_session(parent, request([0], 2))?;
+    let base = host.native_session_version(parent)?;
+    let child = fork(&mut host, parent)?;
+    let stale = host.native_session_version(child)?;
+    extend(&mut host, child, 2)?;
+    let winner = host.native_session_version(child)?;
+    let before = host.native_access_counter;
+    let pressure = reserve(
+        host.governor.memory(),
+        host.governor.snapshot().host_ram.headroom,
+    )?;
+    let error = host
+        .promote_native_session_at_version(base, stale)
+        .unwrap_err();
+    assert_eq!(
+        error
+            .downcast_ref::<NativeSessionConflict>()
+            .unwrap()
+            .session,
+        child
+    );
+    let denied = host
+        .promote_native_session_at_version(base, winner)
+        .unwrap_err();
+    assert!(
+        format!("{denied:#}").contains("admit complete source capsule"),
+        "{denied:#}"
+    );
+    assert_eq!(host.native_session_version(parent)?, base);
+    assert_eq!(host.native_session_version(child)?, winner);
+    assert_eq!(host.native_access_counter, before);
+    drop(pressure);
+
+    // Move execution to a third session. The selected dormant cut is
+    // already funded and its publication must leave the live peer alone.
+    host.generate_in_session(peer, request([1], 1))?;
+    let active = host.native_session_version(peer)?;
+    let pressure = reserve(
+        host.governor.memory(),
+        host.governor.snapshot().host_ram.headroom,
+    )?;
+    let promoted = host.promote_native_session_at_version(base, winner)?;
+    assert_eq!(host.native_active_session, Some(peer));
+    assert_eq!(host.native_session_version(peer)?, active);
+    assert_eq!(host.native_session_version(child)?, winner);
+    assert_eq!(host.native_session_version(parent)?, promoted);
+    assert_ne!(promoted, base);
+    let stale_parent = host
+        .promote_native_session_at_version(base, winner)
+        .unwrap_err();
+    assert_eq!(
+        stale_parent
+            .downcast_ref::<NativeSessionConflict>()
+            .unwrap()
+            .session,
+        parent
+    );
+    assert!(
+        host.promote_native_session_at_version(promoted, winner)
+            .is_err()
+    );
+    drop(pressure);
+    let expected = extend(&mut host, child, 2)?;
+    let actual = extend(&mut host, parent, 2)?;
+    assert_eq!(actual.token_ids, expected.token_ids);
+    Ok(())
+}
+
+#[test]
 fn native_promotion_rolls_back_live_install_and_can_retry() -> anyhow::Result<()> {
     let mut host = engine("tiny-native-scalar-gqa")?;
     let parent = host.create_session()?;
