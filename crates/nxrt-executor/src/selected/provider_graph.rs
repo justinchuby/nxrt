@@ -100,7 +100,7 @@ pub(super) fn prepare(
         bind_execution_resources(ep.as_ref(), &weights, execution_resources.as_ref())?;
 
     let has_source_bodies = !graph.subgraphs().is_empty();
-    let selection = place_graph(
+    let (selection, evidence) = place_graph(
         &mut graph,
         &weights,
         &ep,
@@ -146,6 +146,7 @@ pub(super) fn prepare(
     };
     Ok(PreparedProviderGraph {
         selection,
+        evidence: Some(evidence),
         graph: crate::SelectedGraph::prepared(graph, weights, shared_weights),
         ep,
         fallback_ep,
@@ -189,7 +190,7 @@ fn place_graph(
     execution_resources: Option<&Arc<ExecutionResources>>,
     inherits_node_state: bool,
     admission: RegionAdmission,
-) -> Result<ProviderSelection> {
+) -> Result<(ProviderSelection, CoverageEvidence)> {
     let &SelectedBuildOptions {
         ordered_probe,
         preserve_single_opset,
@@ -266,7 +267,7 @@ fn place_graph(
         }
         RegionAdmission::Direct | RegionAdmission::Replacement(_) => Coverage::Prepared,
     };
-    let admitted = coverage.validate(graph, ep.as_ref(), ordered_probe)?;
+    let (evidence, admitted) = coverage.validate(graph, ep.as_ref(), ordered_probe)?;
     let ep_pass_nodes_after = graph.num_nodes();
     let selection = match admission {
         RegionAdmission::Replacement(decline) => {
@@ -303,5 +304,5 @@ fn place_graph(
         );
     }
     drop(placement_span);
-    Ok(selection)
+    Ok((selection, evidence))
 }

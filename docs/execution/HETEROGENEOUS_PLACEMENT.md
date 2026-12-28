@@ -1403,6 +1403,13 @@ generation. Its input layout, constant specialization and output policy
 come from the actual compiled kernel after private preparation.
 Host offers compiled before that transaction still require unscoped artifacts.
 
+The final root coverage result carries graph-kernel ownership and each
+accepted leaf's workspace policy into compilation. This evidence belongs
+to the exact provider transaction and frozen graph. Source diagnostics and
+nested probes contribute no entries. A child or independently prepared
+verification lane resolves its own contracts. A deferred symbolic check
+still uses the workspace metadata path.
+
 A provider requests concrete kernel checks with
 `requires_candidate_kernel_probe`. The default skips speculative creation.
 The native CUDA provider opts in. A Host plugin carrying the CUDA label
