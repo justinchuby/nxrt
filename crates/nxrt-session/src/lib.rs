@@ -1964,12 +1964,7 @@ impl SessionBuilder {
             && let Ok(library) = plugin.library()
         {
             let cache = epcontext_cache::EpContextDiskCache::new(cache_dir);
-            let key = cache.compute_fingerprint_with_group(
-                &graph,
-                &weights,
-                plugin.spec(),
-                self.weight_sharing_group.as_ref(),
-            )?;
+            let key = compute_model_fingerprint(&graph, &weights, plugin.spec())?;
             let entry = cache.entry(&key);
             let make_manifest_profile =
                 |target_path: &Path| -> Result<Option<(PathBuf, String, EpContextProfileEntry)>> {

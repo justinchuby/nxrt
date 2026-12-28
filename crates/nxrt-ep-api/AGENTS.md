@@ -3,6 +3,7 @@
 Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
+- Share immutable runtime resources by weight identity. Leave verification and caching of source mapping digests to the loader.
 - Let providers offer reusable fixed-bundle code with independent request bindings. Keep model caching and request ownership out of the contract layer.
 - Define the optional in-process fixed-bundle compiler, storage report, snapshot and submission contracts. Require explicit provider consent for bit-exact transfer and movable completion waits. Keep concrete buffers and synchronization inside the provider.
 - Expose runtime quarantine separately from stream idleness. A health check on an already fenced Device result grants no new submission or transfer rights.
