@@ -306,8 +306,8 @@ fn native_token_pipeline() -> Result<()> {
                 },
                 max_output_pixels: 60,
                 batch: 1,
-                latent_height: 3,
-                latent_width: 5,
+                latent_height: Some(3),
+                latent_width: Some(5),
                 steps: 3,
                 guidance_scale: guided.then_some(2.),
             },
@@ -458,8 +458,8 @@ fn over_budget_requests_fail_before_mapping() {
             },
             max_output_pixels: 59,
             batch: 1,
-            latent_height: 3,
-            latent_width: 5,
+            latent_height: Some(3),
+            latent_width: Some(5),
             steps: 2,
             guidance_scale: None,
         },
@@ -605,8 +605,8 @@ fn native_flow_pipeline_matches_two_step_diffusers() -> Result<()> {
                 },
                 max_output_pixels: 32,
                 batch: 1,
-                latent_height: 2,
-                latent_width: 4,
+                latent_height: Some(2),
+                latent_width: Some(4),
                 steps: 2,
                 guidance_scale: Some(3.5),
                 t5_tokens: std::num::NonZeroUsize::new(4),
@@ -782,8 +782,8 @@ fn seeded_noise_is_request_local_and_replays_after_bad_input() -> Result<()> {
             },
             max_output_pixels: 60,
             batch: 1,
-            latent_height: 3,
-            latent_width: 5,
+            latent_height: Some(3),
+            latent_width: Some(5),
             steps: 2,
             guidance_scale: None,
         },
@@ -1049,8 +1049,8 @@ fn packaged_text_assets_prepare_independent_clip_rows() -> Result<()> {
         },
         max_output_pixels: 60,
         batch: 1,
-        latent_height: 3,
-        latent_width: 5,
+        latent_height: Some(3),
+        latent_width: Some(5),
         steps: 2,
         guidance_scale: Some(2.),
     };
@@ -1215,8 +1215,8 @@ fn media_options(noise: NoiseInput, batch: usize, steps: usize) -> TokenPipeline
             max_inline_bytes: 65536,
         },
         max_output_pixels: batch * 60,
-        latent_height: 3,
-        latent_width: 5,
+        latent_height: Some(3),
+        latent_width: Some(5),
         guidance_scale: None,
     }
 }
@@ -1820,8 +1820,8 @@ fn spatial_requests_reuse_one_package_and_restore_defaults() -> Result<()> {
         let build = |noise, h, w| -> Result<_> {
             let mut options = media_options(noise, 1, 2);
             options.max_output_pixels = 96;
-            options.latent_height = h;
-            options.latent_width = w;
+            options.latent_height = Some(h);
+            options.latent_width = Some(w);
             options.guidance_scale = Some(2.);
             import_diffusers(root.path(), Arc::new(Admission), options)
         };
@@ -1908,6 +1908,63 @@ fn spatial_requests_reuse_one_package_and_restore_defaults() -> Result<()> {
             );
         }
         assert_eq!(default, render(&mut engine, seeded()?, 6, 10)?);
+    }
+    Ok(())
+}
+
+#[test]
+fn checkpoint_grid_defaults_are_baked_into_requests() -> Result<()> {
+    for (xl, size, width, expected) in [
+        (false, json!(3), None, 6),
+        (true, json!([3, 5]), None, 10),
+        (true, json!([3, 5]), Some(4), 8),
+    ] {
+        let root = snapshot(xl);
+        let path = root.path();
+        write_clip_tokenizers(path)?;
+        let build = |noise| {
+            let mut options = media_options(noise, 1, 2);
+            options.latent_height = None;
+            options.latent_width = width;
+            import_diffusers(path, Arc::new(Admission), options)
+        };
+        let mut cfg: Value = read_json(&path.join("unet/config.json"), Limits::default())?;
+        cfg["sample_size"] = json!([0, 5]);
+        write(path, "unet/config.json", cfg.clone());
+        assert!(
+            build(NoiseInput::Supplied)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("sample_size")
+        );
+        cfg["sample_size"] = size;
+        write(path, "unet/config.json", cfg);
+        assert!(
+            build(NoiseInput::Philox)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("fixed grids")
+        );
+        let dir = tempdir()?;
+        let mut engine = package(dir.path(), build(NoiseInput::Supplied)?)?;
+        drop(root);
+        let request =
+            PipelineGenerateRequest::new(GenerateRequest::new(GeneratePrompt::Text("ab".into())))
+                .with_input(
+                    "seed",
+                    Tensor::from_raw_bytes(
+                        42u64.to_le_bytes().to_vec(),
+                        &[],
+                        nxrt_model_io::DataType::Uint64,
+                    )?,
+                );
+        let result = engine.run_pipeline_outputs(request)?;
+        assert_eq!(
+            result.aggregate("image").unwrap().shape(),
+            [1, 3, 6, expected]
+        );
     }
     Ok(())
 }

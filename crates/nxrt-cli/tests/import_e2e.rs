@@ -201,7 +201,7 @@ fn diffusion_options_require_a_pipeline_package() {
     );
     fs::write(root.join("model_index.json"), "{}").unwrap();
     reject(&["-o", "model.onnx"], "--package-dir");
-    reject(&["--package-dir", "bundle"], "--latent-height");
+    reject(&["--package-dir", "bundle"], "Diffusers pipeline");
     reject(
         &[
             "--package-dir",

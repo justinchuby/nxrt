@@ -55,13 +55,13 @@ pub struct ImportArgs {
 #[derive(Debug, clap::Args, Default, PartialEq)]
 #[command(next_help_heading = "Diffusers pipeline")]
 struct DiffusionArgs {
-    /// Height of the latent grid, before VAE decoding.
+    /// Height of the latent grid, before VAE decoding. Dynamic grids default to UNet sample_size.
     #[arg(long)]
     latent_height: Option<std::num::NonZeroUsize>,
-    /// Width of the latent grid, before VAE decoding.
+    /// Width of the latent grid, before VAE decoding. Dynamic grids default to UNet sample_size.
     #[arg(long)]
     latent_width: Option<std::num::NonZeroUsize>,
-    /// Default inference steps for the scalar steps request input.
+    /// Default inference steps for the scalar steps request input (default 20).
     #[arg(long)]
     steps: Option<std::num::NonZeroUsize>,
     /// Fixed batch size in this export profile (default 1).
@@ -317,7 +317,6 @@ impl DiffusionArgs {
         format: ModelFormat,
         mode: WeightExport,
     ) -> anyhow::Result<()> {
-        use anyhow::Context;
         use onnx_diffusers_importer::{NoiseInput, TokenPipelineOptions, import_diffusers};
         let options = TokenPipelineOptions {
             noise: NoiseInput::Supplied,
@@ -329,18 +328,9 @@ impl DiffusionArgs {
             },
             max_output_pixels: 64 * 1024 * 1024,
             batch: self.batch.map_or(1, Into::into),
-            latent_height: self
-                .latent_height
-                .context("supply --latent-height in latent cells")?
-                .get(),
-            latent_width: self
-                .latent_width
-                .context("supply --latent-width in latent cells")?
-                .get(),
-            steps: self
-                .steps
-                .context("supply --steps for the inference schedule")?
-                .get(),
+            latent_height: self.latent_height.map(Into::into),
+            latent_width: self.latent_width.map(Into::into),
+            steps: self.steps.map_or(20, Into::into),
             t5_tokens: self.t5_tokens,
             guidance_scale: self.guidance_scale,
         };

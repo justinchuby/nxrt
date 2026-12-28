@@ -86,8 +86,8 @@ fn declared_checker_filters_before_rgb_publication() -> Result<()> {
             },
             max_output_pixels: 60,
             batch: 1,
-            latent_height: 3,
-            latent_width: 5,
+            latent_height: Some(3),
+            latent_width: Some(5),
             steps: 2,
             guidance_scale: None,
         };

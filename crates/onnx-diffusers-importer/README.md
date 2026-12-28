@@ -7,8 +7,12 @@ nxrt import ./pipeline --package-dir image-pipeline --latent-height 64 --latent-
 ```
 
 The CLI calls `import_diffusers` for supported SD, SDXL and FLUX snapshots
-with tokenizer assets and a choice of seed or explicit noise. Use the latent grid before VAE
-decoding. The output limit is 67,108,864 pixels across the batch. Supply
+with tokenizer assets and a choice of seed or explicit noise.
+For SD and SDXL still images without a safety checker, omit either or both
+latent dimensions to use the corresponding UNet `sample_size` defaults
+(square integer or height/width pair). Supply missing axes explicitly in
+latent cells before VAE decoding. Fixed grids always require both axes.
+The CLI defaults to 20 steps. The output limit is 67,108,864 pixels across the batch. Supply
 `--t5-tokens` only for FLUX. For SD and SDXL, omit `--guidance-scale` for
 positive rows only or use a value above one for negative-first guidance.
 For FLUX supply a finite scale exactly when guidance embeddings are enabled.
