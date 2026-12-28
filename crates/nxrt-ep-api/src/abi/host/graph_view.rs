@@ -579,6 +579,7 @@ impl<'resolver> HostGraph<'resolver> {
         let mut scope_opsets = inherited.opsets.clone();
         scope_opsets.extend(graph.opset_imports().clone());
         let names = projected_value_names(graph, inherited.values.keys())?;
+        let symbols = HostSymbols::new(graph, depth);
         // A claim exposes only its closed initializer dependencies. Keep the
         // complete topology for capability discovery without retaining unrelated
         // file sources in the eventual compiled runtime.
@@ -619,7 +620,7 @@ impl<'resolver> HostGraph<'resolver> {
                 Box::new(HostValueInfo {
                     id: value_id,
                     name: names[&value_id].clone(),
-                    type_info: HostTypeInfo::for_value(graph, value)?,
+                    type_info: HostTypeInfo::for_value(&symbols, value)?,
                     initializer,
                     producer: None,
                     producer_output_index: 0,
@@ -862,6 +863,7 @@ impl HostNode<'_> {
             })
             .collect::<std::result::Result<Vec<_>, _>>()?;
         let names = projected_value_names(graph, std::iter::empty())?;
+        let symbols = HostSymbols::new(graph, 0);
         let mut inputs = Vec::with_capacity(value_ptrs.len());
         let mut outputs = Vec::with_capacity(output_value_ptrs.len());
         let mut owned_values = Vec::new();
@@ -869,7 +871,7 @@ impl HostNode<'_> {
             owned_values.push(Box::new(HostValueInfo {
                 id: value.id(),
                 name: names[&value.id()].clone(),
-                type_info: HostTypeInfo::for_value(graph, value)?,
+                type_info: HostTypeInfo::for_value(&symbols, value)?,
                 initializer: None,
                 producer: None,
                 producer_output_index: 0,
