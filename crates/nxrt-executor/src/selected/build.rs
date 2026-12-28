@@ -294,12 +294,25 @@ pub(super) fn validate_control_flow_signatures(graph: &Graph) -> Result<()> {
     Ok(())
 }
 
-/// Reject operators no execution provider can run, before EP optimizer passes
-/// run. An optimizer pass's postcondition validation walks the whole graph and
-/// would otherwise surface a less actionable structural error (e.g. an
-/// opset-import invariant) instead of the actionable unsupported-operator
-/// diagnostic callers rely on.
-///
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Coverage {
+    SourceDeclarations,
+    Prepared,
+}
+
+// A malformed source must keep its operator diagnostic even when a debug
+// pass would first report an invalid opset or dangling output. A model-local
+// call also needs a retention decision before function expansion.
+fn needs_source_diagnostics(graph: &Graph) -> bool {
+    !graph.model_functions.is_empty()
+        || graph.opset_imports().values().any(|&version| version == 0)
+        || graph
+            .nodes()
+            .values()
+            .any(|node| node.output_values().any(|id| graph.try_value(id).is_none()))
+        || graph.subgraphs().values().any(needs_source_diagnostics)
+}
+
 /// A CUDA graph may legitimately delegate unsupported nodes to a CPU fallback
 /// (see [`cuda_fallback_report`]), so an unsupported op is not fatal there; the
 /// check is limited to the terminal (non-CUDA) EP. Only nodes with fully static
@@ -312,19 +325,12 @@ fn reject_unsupported_operators(
     graph: &Graph,
     ep: &dyn ExecutionProvider,
     ordered_probe: bool,
-    defer_model_functions: bool,
+    coverage: Coverage,
 ) -> Result<()> {
     if ep.device_type() == DeviceType::Cuda {
         return Ok(());
     }
-    check_operator_coverage(
-        graph,
-        graph,
-        ep,
-        ordered_probe,
-        "graph",
-        defer_model_functions,
-    )
+    check_operator_coverage(graph, graph, ep, ordered_probe, "graph", coverage)
 }
 
 fn check_operator_coverage(
@@ -333,10 +339,10 @@ fn check_operator_coverage(
     ep: &dyn ExecutionProvider,
     ordered_probe: bool,
     scope: &str,
-    defer_model_functions: bool,
+    coverage: Coverage,
 ) -> Result<()> {
     let graph_claims = nxrt_ep_api::GraphKernelClaims::query(ep, graph)?;
-    if !ordered_probe && !defer_model_functions && !ep.device_id().is_host_accessible() {
+    if !ordered_probe && coverage == Coverage::Prepared && !ep.device_id().is_host_accessible() {
         reject_managed_device_strings(graph, opset_graph, ep, Some(&graph_claims))?;
     }
     for (node_id, node) in graph.nodes().iter() {
@@ -353,65 +359,56 @@ fn check_operator_coverage(
                 ),
             });
         }
-        if graph_claims.contains(node_id)
-            || nxrt_loader::is_ep_context_op(&node.op_type, node.domain())
-            || is_control_flow_op(&node.op_type, node.domain())
-            || is_container_op(&node.op_type, node.domain())
-        {
+        if graph_claims.contains(node_id) || executor_owns_node(node) {
             continue;
         }
 
-        let shapes = node
-            .inputs()
-            .iter()
-            .map(|input| {
-                input
-                    .map(|value| graph.value(value).shape().to_vec())
-                    .unwrap_or_default()
-            })
-            .collect::<Vec<_>>();
-        // Defer nodes with any non-static declared input shape to the run-time
-        // kernel gate, which sees concrete shapes.
-        if !ordered_probe && !shapes.iter().all(|shape| as_static_shape(shape).is_some()) {
+        if !ordered_probe
+            && node
+                .inputs()
+                .iter()
+                .flatten()
+                .any(|&id| !nxrt_ir::is_fully_static(graph.value(id).shape()))
+        {
             continue;
         }
-        let input_dtypes = node
-            .inputs()
-            .iter()
-            .map(|input| {
-                input
-                    .map(|value| graph.value(value).dtype())
-                    .unwrap_or(DataType::Undefined)
-            })
-            .collect::<Vec<_>>();
-        let layouts = vec![TensorLayout::contiguous(); shapes.len()];
         let opset = effective_opset(opset_graph, node);
-        if defer_model_functions {
+        let function = if coverage == Coverage::SourceDeclarations {
             let key = nxrt_ir::ModelFunctionKey::from_node(node);
-            if graph
+            let function = graph
                 .model_functions
                 .get(&key)
-                .or_else(|| opset_graph.model_functions.get(&key))
-                .is_some_and(|function| {
-                    let has_local_calls = nxrt_ir::function_has_local_calls(
-                        &function.declaration,
-                        |domain, name, overload| {
-                            let key = nxrt_ir::ModelFunctionKey::new(domain, name, overload);
-                            graph.model_functions.contains_key(&key)
-                                || opset_graph.model_functions.contains_key(&key)
-                        },
-                    );
-                    ep.retains_model_function(
-                        node,
-                        opset,
-                        &input_dtypes,
-                        &function.declaration,
-                        has_local_calls,
-                    )
-                })
+                .or_else(|| opset_graph.model_functions.get(&key));
+            if function.is_none()
+                && opset != 0
+                && node.output_values().all(|id| graph.try_value(id).is_some())
             {
                 continue;
             }
+            function
+        } else {
+            None
+        };
+        let (shapes, input_dtypes, layouts) =
+            nxrt_ep_api::capability::node_capability_inputs(graph, node);
+        if function.is_some_and(|function| {
+            let has_local_calls = nxrt_ir::function_has_local_calls(
+                &function.declaration,
+                |domain, name, overload| {
+                    let key = nxrt_ir::ModelFunctionKey::new(domain, name, overload);
+                    graph.model_functions.contains_key(&key)
+                        || opset_graph.model_functions.contains_key(&key)
+                },
+            );
+            ep.retains_model_function(
+                node,
+                opset,
+                &input_dtypes,
+                &function.declaration,
+                has_local_calls,
+            )
+        }) {
+            continue;
         }
         if let KernelMatch::Unsupported { reason } =
             ep.supports_op(node, opset, &shapes, &input_dtypes, &layouts)
@@ -450,7 +447,7 @@ fn check_operator_coverage(
                     ep,
                     true,
                     &format!("{scope}/node#{}/{attribute}", node_id.0),
-                    defer_model_functions,
+                    coverage,
                 )?;
             }
         }
@@ -597,42 +594,12 @@ pub(super) fn collect_cuda_coverage_issues(
             });
             continue;
         }
-        if graph_claims.contains(node_id)
-            || nxrt_loader::is_ep_context_op(&node.op_type, node.domain())
-            || is_control_flow_op(&node.op_type, node.domain())
-            || is_container_op(&node.op_type, node.domain())
-        {
+        if graph_claims.contains(node_id) || executor_owns_node(node) {
             continue;
         }
 
-        let shapes = node
-            .inputs()
-            .iter()
-            .map(|input| {
-                input
-                    .map(|value| graph.value(value).shape().to_vec())
-                    .unwrap_or_default()
-            })
-            .collect::<Vec<_>>();
-        let layouts = node
-            .inputs()
-            .iter()
-            .map(|input| {
-                input
-                    .map(|value| graph.value(value).layout.clone())
-                    .unwrap_or_else(TensorLayout::contiguous)
-            })
-            .collect::<Vec<_>>();
-        let input_dtypes = node
-            .inputs()
-            .iter()
-            .map(|input| {
-                input
-                    .map(|value| graph.value(value).dtype())
-                    .unwrap_or(DataType::Undefined)
-            })
-            .collect::<Vec<_>>();
-
+        let (shapes, input_dtypes, layouts) =
+            nxrt_ep_api::capability::node_capability_inputs(graph, node);
         let opset = effective_opset(opset_graph, node);
         if let KernelMatch::Unsupported { reason } =
             ep.supports_op(node, opset, &shapes, &input_dtypes, &layouts)

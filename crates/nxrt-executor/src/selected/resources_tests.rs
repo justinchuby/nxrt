@@ -97,6 +97,18 @@ impl ExecutionProvider for ObservedProvider {
     fn resource_domain(&self) -> Option<&ResourceDomain> {
         self.inner.resource_domain()
     }
+    fn create_node_run_state(
+        &self,
+        node: &Node,
+        opset: u64,
+    ) -> nxrt_ep_api::Result<Option<Box<dyn nxrt_ep_api::NodeRunState>>> {
+        // The fixture compiler owns the If wrapper. Its Add and Mul bodies
+        // use the ordinary CPU inventory and the wrapper has no local state.
+        if self.compiler.is_some() && node.is_default_domain() && node.op_type == "If" {
+            return Ok(None);
+        }
+        self.inner.create_node_run_state(node, opset)
+    }
     fn supports_op(
         &self,
         node: &Node,

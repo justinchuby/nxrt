@@ -285,45 +285,17 @@ impl NativeGraphCompiler {
                         ));
                     }
                 }
-            } else if !is_container_op(&node.op_type, node.domain()) {
-                let shapes: Vec<_> = node
-                    .inputs()
-                    .iter()
-                    .map(|value| {
-                        value
-                            .map(|id| graph.value(id).shape().to_vec())
-                            .unwrap_or_default()
-                    })
-                    .collect();
-                let dtypes: Vec<_> = node
-                    .inputs()
-                    .iter()
-                    .map(|value| {
-                        value
-                            .map(|id| graph.value(id).dtype())
-                            .unwrap_or(DataType::Undefined)
-                    })
-                    .collect();
-                let layouts: Vec<_> = node
-                    .inputs()
-                    .iter()
-                    .map(|value| {
-                        value
-                            .map(|id| graph.value(id).layout.clone())
-                            .unwrap_or_default()
-                    })
-                    .collect();
-                if let Some(reason) = provider
-                    .supports_op(node, opset, &shapes, &dtypes, &layouts)
-                    .reason()
-                {
-                    return Some(format!(
-                        "node #{} {}::{} opset {opset}: {reason}",
-                        node.id().0,
-                        node.domain(),
-                        node.op_type
-                    ));
-                }
+            } else if !is_container_op(&node.op_type, node.domain())
+                && let Some(reason) =
+                    nxrt_ep_api::capability::node_capability_at_opset(graph, node, opset, provider)
+                        .reason()
+            {
+                return Some(format!(
+                    "node #{} {}::{} opset {opset}: {reason}",
+                    node.id().0,
+                    node.domain(),
+                    node.op_type
+                ));
             }
         }
         None

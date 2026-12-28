@@ -171,6 +171,15 @@ for additional accelerators. CPU-only and exclusive-provider sessions still
 use a single provider. An exclusive Host plugin must cover every node the
 executor does not own before any of its offers are compiled.
 
+When the selected executor prepares a candidate, it checks source structure
+and ownership of model-local function calls before provider passes. A provider
+may replace an ordinary source operation for which it has no standalone kernel.
+After private preparation, EPContext restoration and function expansion, the
+executor checks the remaining kernels using the prepared graph's input
+metadata. Graph claims own their private bodies. An ordered candidate that
+lacks a required kernel declines before dispatch, so the next candidate
+starts from the original graph. A failed compile still stops selection.
+
 The ordered path selects the first configured EP that covers the whole graph,
 including managed strings and the bodies of control-flow nodes executed by the
 runtime. In eligible default sessions, each Host candidate can compile the

@@ -193,16 +193,20 @@ fn place_graph(
         });
     }
 
-    // Validate before EP passes so optimizer postconditions cannot obscure the
-    // original control-flow, cycle, or unsupported-operator diagnostic.
+    // Preserve source structure and function ownership before the provider
+    // specializes its private graph. Ordinary kernels are checked afterwards.
     validate_control_flow_signatures(graph)?;
     let order = graph.topological_order()?;
     let mut sequences = Executor::classify_special_values(graph, &order)?.sequences;
     optional_ops::classify_optional_values(graph, &order, &mut sequences)?;
-    // Exclusive graph providers require coverage of compiled claims, not source leaf nodes.
     let exclusive = ep.requires_exclusive_graph_claim();
-    if !exclusive {
-        reject_unsupported_operators(graph, ep.as_ref(), ordered_probe, true)?;
+    if !exclusive && needs_source_diagnostics(graph) {
+        reject_unsupported_operators(
+            graph,
+            ep.as_ref(),
+            ordered_probe,
+            Coverage::SourceDeclarations,
+        )?;
     }
     let ep_pass_nodes_before = graph.num_nodes();
     crate::run_ep_scoped_passes(
@@ -222,13 +226,10 @@ fn place_graph(
             [(nxrt_ep_api::EpId(0), ep.as_ref())];
         crate::restore_ep_context_nodes(graph, model_dir, &eps)?;
     }
-    let has_function_calls = !exclusive && crate::contains_model_function_calls(graph);
-    if has_function_calls {
+    if !exclusive {
         crate::legalize_declined_model_functions(graph, ep, limits, executor_owns_node)?;
     }
-    if exclusive || has_function_calls {
-        reject_unsupported_operators(graph, ep.as_ref(), ordered_probe, false)?;
-    }
+    reject_unsupported_operators(graph, ep.as_ref(), ordered_probe, Coverage::Prepared)?;
     let ep_pass_nodes_after = graph.num_nodes();
     // Capacity rewrites must see the stabilized EP graph and remain subject to coverage checks.
     rewrite_kv_capacity_appends(graph, ep.as_ref());
