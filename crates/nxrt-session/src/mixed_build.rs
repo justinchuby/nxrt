@@ -436,7 +436,7 @@ fn try_build_homogeneous_host_cover(
             None,
         )
     } else {
-        match crate::hetero::plan_automatic_host_split(
+        match crate::hetero::plan_automatic_host_cover(
             graph,
             &mut providers,
             weights,
@@ -445,7 +445,7 @@ fn try_build_homogeneous_host_cover(
             mode.preparation,
             None,
         ) {
-            Ok(AutomaticHostCover::Whole(Some(offer))) => {
+            Ok(AutomaticHostCover::Ordinary(Some(offer))) => {
                 return build_whole_host_with_offer(
                     offer,
                     graph,
@@ -456,7 +456,7 @@ fn try_build_homogeneous_host_cover(
                 )
                 .map(Some);
             }
-            other => other.map(AutomaticHostCover::into_split),
+            other => other.map(AutomaticHostCover::into_plan),
         }
     };
     match plan {
@@ -1563,7 +1563,7 @@ fn try_build(
     if discover_host {
         let discover = |providers: &mut [ProviderPlacement],
                         prepare: Option<&PrepareHostFallback<'_>>| {
-            crate::hetero::plan_automatic_host_split(
+            crate::hetero::plan_automatic_host_cover(
                 graph,
                 providers,
                 weights,
@@ -1593,7 +1593,7 @@ fn try_build(
             result
         };
         match result {
-            Ok(AutomaticHostCover::Split(plan)) => {
+            Ok(AutomaticHostCover::Regions(plan)) => {
                 let session = build_host_candidate(
                     plan,
                     graph,
@@ -1610,7 +1610,7 @@ fn try_build(
                 return Ok(session);
             }
             decline @ (Ok(
-                AutomaticHostCover::NoRetainedRegion | AutomaticHostCover::Whole(None),
+                AutomaticHostCover::NoRetainedRegion | AutomaticHostCover::Ordinary(None),
             )
             | Err(
                 SessionError::UnsupportedOp { .. }
@@ -1633,7 +1633,7 @@ fn try_build(
                 environment.placement_mode.unclaimed_host_discovery = true;
                 return Ok(None);
             }
-            Ok(AutomaticHostCover::Whole(Some(offer))) => {
+            Ok(AutomaticHostCover::Ordinary(Some(offer))) => {
                 return build_whole_host_with_offer(
                     offer,
                     graph,
@@ -1644,7 +1644,7 @@ fn try_build(
                 )
                 .map(Some);
             }
-            Ok(AutomaticHostCover::Whole(None))
+            Ok(AutomaticHostCover::Ordinary(None))
             | Err(SessionError::HeterogeneousExecutionUnsupported { .. }) => return Ok(None),
             Err(SessionError::UnsupportedOp { .. }) if !managed_strings => {
                 environment.placement_mode.hetero_enabled = false;
