@@ -206,8 +206,16 @@ impl Drop for ForeignContext {
     }
 }
 
+/// Fixed capacity for an opaque activation binding. Keep this with the
+/// allocation through completion and release it only when retiring the binding.
+#[must_use]
+pub struct DeviceBindingLease {
+    _lease: ForeignLease,
+}
+
 /// Producer-side adapter. Each lease's accounting keeps the foreign context
 /// alive, independently of the provider, including deferred backing teardown.
+#[derive(Clone)]
 pub struct ForeignDeviceGovernor(Arc<ForeignContext>);
 
 impl ForeignDeviceGovernor {
@@ -244,6 +252,24 @@ impl ForeignDeviceGovernor {
                 "the Native plugin context only funds Device memory",
             ));
         }
+        let lease = self.request(bytes, role, committed)?;
+        Ok(MemoryLease::new(tier, bytes, role, holder, Arc::new(lease)))
+    }
+
+    /// Admit a fixed-size Device port allocation. The host assigns its
+    /// holder, and dropping the returned owner releases the entire grant.
+    pub fn reserve_binding(&self, bytes: u64) -> Result<DeviceBindingLease, MemoryError> {
+        Ok(DeviceBindingLease {
+            _lease: self.request(bytes, MemoryRole::Activation, false)?,
+        })
+    }
+
+    fn request(
+        &self,
+        bytes: u64,
+        role: MemoryRole,
+        committed: bool,
+    ) -> Result<ForeignLease, MemoryError> {
         let role_code = match role {
             MemoryRole::Workspace { step_scoped: false } => 0,
             MemoryRole::Workspace { step_scoped: true } => 1,
@@ -265,16 +291,10 @@ impl ForeignDeviceGovernor {
         if code != 0 || handle.is_null() {
             return Err(denied(bytes));
         }
-        Ok(MemoryLease::new(
-            tier,
-            bytes,
-            role,
-            holder,
-            Arc::new(ForeignLease {
-                owner: Arc::clone(&self.0),
-                handle: Mutex::new(Handle(handle)),
-            }),
-        ))
+        Ok(ForeignLease {
+            owner: Arc::clone(&self.0),
+            handle: Mutex::new(Handle(handle)),
+        })
     }
 }
 
@@ -387,6 +407,28 @@ fn denied(bytes: u64) -> MemoryError {
 mod tests {
     use super::*;
     use nxrt_memory_governor::{LeaseLedger, LedgerGovernor};
+
+    #[test]
+    fn fixed_bindings_share_capacity_with_resizable_grants_and_retain_the_authority() {
+        let ledger = LeaseLedger::new(12, 0, 0);
+        let host =
+            GovernedDeviceMemory::new(0, Arc::new(LedgerGovernor::new(ledger.clone()))).unwrap();
+        // SAFETY: the local host owns the table until retain returns.
+        let foreign = unsafe { ForeignDeviceGovernor::retain(&host.abi()) }.unwrap();
+        let binding = foreign.reserve_binding(8).unwrap();
+        let work = foreign
+            .reserve(Tier::Device, 4, MemoryRole::Activation, HolderId::new(1))
+            .unwrap();
+        assert!(foreign.reserve_binding(1).is_err());
+        drop(work);
+        let other = foreign.reserve_binding(4).unwrap();
+        drop(host);
+        drop(foreign);
+        drop(other);
+        assert_eq!(ledger.used(Tier::Device), 8);
+        drop(binding);
+        assert_eq!(ledger.used(Tier::Device), 0);
+    }
 
     #[test]
     fn producer_lease_retains_context_and_returns_split_claims() {

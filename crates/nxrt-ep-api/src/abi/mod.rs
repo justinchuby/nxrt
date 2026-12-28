@@ -43,7 +43,9 @@ pub mod resources;
 mod runtime;
 pub mod semantic_state;
 mod session_options;
-pub use governed::{ForeignDeviceGovernor, GovernedDeviceMemory, GovernedDeviceV1};
+pub use governed::{
+    DeviceBindingLease, ForeignDeviceGovernor, GovernedDeviceMemory, GovernedDeviceV1,
+};
 pub use native_spec::{
     NativePluginSpec, PluginContract, PluginDeviceEnumeration, PluginDeviceFactory,
     PluginDeviceGeometry, PluginPlacement, StrictDevicePluginSpec,

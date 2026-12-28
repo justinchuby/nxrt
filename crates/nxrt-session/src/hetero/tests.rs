@@ -35337,6 +35337,168 @@ fn ordinary_governed_distinct_fallback_authorizes_only_a_complete_program() {
     assert_eq!(stats()[3], 1);
 }
 
+#[test]
+#[ignore = "requires Metal, NXRT_MLX_PLUGIN_PATH, ONNXRUNTIME_EP_MLX_DEVICE_TENSORS=1 and a fresh MLX trace"]
+fn mlx_governed_device_cuts_survive_pressure_and_session_teardown() {
+    use crate::plugin_interop::{
+        PluginDeviceFactory, PluginDeviceGeometry, StrictDevicePluginSpec,
+    };
+    use nxrt_ep_api::abi::{GovernedDeviceMemory, PluginDeviceIo};
+    use nxrt_memory_api::{DeviceKey, MemoryRole, Tier};
+    use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor, MemoryGovernor};
+
+    let path = std::env::var_os("NXRT_MLX_PLUGIN_PATH").expect("set the trusted MLX plugin path");
+    let weights = weights();
+    let cpu = linked_compile_only_cpu(&weights, OnnxLoadLimits::default());
+    let ledger = LeaseLedger::new_for_device(DeviceKey::device(0), 1 << 20, 0, 0);
+    let governor = Arc::new(LedgerGovernor::new(ledger.clone()));
+    let graph = build_chain(&["Neg", "Relu", "Neg"]);
+    let [head, bridge, tail] = graph.topological_order().unwrap().try_into().unwrap();
+    let mixed = PlacementControl::new()
+        .pin_region(crate::RegionSelector::Nodes([head, tail].into()), EpId(1))
+        .pin_region(crate::RegionSelector::Nodes([bridge].into()), EpId(0));
+    let build = |ordinal, control: Option<PlacementControl>| {
+        let memory = if ordinal == 0 {
+            GovernedDeviceMemory::new(0, governor.clone()).unwrap()
+        } else {
+            let other = LeaseLedger::new_for_device(DeviceKey::device(ordinal), 1 << 20, 0, 0);
+            GovernedDeviceMemory::new(ordinal, Arc::new(LedgerGovernor::new(other))).unwrap()
+        };
+        // SAFETY: the hardware runner supplies the trusted first-party MLX
+        // image with fenced device tensors and independent compiled plans.
+        let spec = unsafe {
+            StrictDevicePluginSpec::new(
+                std::fs::canonicalize(&path).unwrap(),
+                None,
+                "mlx",
+                DeviceType::Mlx,
+                Default::default(),
+                PluginDeviceFactory::Governed(memory),
+                PluginDeviceGeometry::Static,
+            )
+        }
+        .unwrap();
+        let device = crate::PluginExecutionProvider::new(spec.spec().clone(), cpu.clone())?
+            .with_mixed_device_placement(0)?;
+        let builder =
+            crate::InferenceSession::builder().model_graph(graph.clone(), weights.clone());
+        match control {
+            Some(control) => builder
+                .execution_providers(
+                    crate::ExecutionProviderOrder::new(cpu.clone()).then(Arc::new(device)),
+                )
+                .placement_control(control)
+                .build(),
+            None => builder.execution_provider(Arc::new(device)).build(),
+        }
+    };
+    let mut a = build(0, Some(mixed.clone())).unwrap();
+    let plan = a.heterogeneous_plan().unwrap();
+    let [head, bridge, tail] = plan.partitions.as_slice() else {
+        panic!("expected MLX, CPU, MLX");
+    };
+    assert!(head.is_compiled_device() && tail.is_compiled_device());
+    assert!(matches!(
+        bridge.execution,
+        PartitionExecution::CompiledHost(_)
+    ));
+    let gpu = DeviceId::new(DeviceType::Mlx, 0);
+    assert_eq!(
+        [head.device, bridge.device, tail.device],
+        [gpu, DeviceId::cpu(), gpu]
+    );
+    assert_eq!(plan.transfers.len(), 2);
+    let input = |x| Tensor::from_f32(&[4], &[x, -x, 0., -2.]).unwrap();
+    let pressure = governor
+        .reserve(
+            Tier::Device,
+            governor.available(Tier::Device),
+            MemoryRole::Activation,
+            HolderId::new(1),
+        )
+        .unwrap();
+    let (failure, io) = PluginDeviceIo::measure(|| a.run(&[("x", &input(2.))]));
+    let error = failure.expect_err("an unfunded Device binding must fail");
+    assert!(error.to_string().contains("alloc"), "{error}");
+    assert_eq!(io.readback.calls, 0);
+    drop(pressure);
+    let mut reference = crate::InferenceSession::builder()
+        .model_graph(graph.clone(), weights.clone())
+        .execution_provider(cpu.clone())
+        .build()
+        .unwrap();
+    let mut whole = build(0, None).unwrap();
+    let whole_plan = whole.heterogeneous_plan().unwrap();
+    assert_eq!(whole_plan.partitions.len(), 1);
+    assert!(whole_plan.partitions[0].is_compiled_device());
+    assert_eq!(whole_plan.partitions[0].device, gpu);
+    assert!(whole_plan.transfers.is_empty());
+    let mut run = |session: &mut crate::InferenceSession, x: f32| {
+        let tensor = input(x);
+        let feeds = [("x", &tensor)];
+        let cpu_out = reference.run(&feeds).unwrap();
+        let (single, single_io) = PluginDeviceIo::measure(|| whole.run(&feeds).unwrap());
+        assert_eq!((single_io.upload.calls, single_io.upload.bytes), (1, 16));
+        assert_eq!(
+            (single_io.readback.calls, single_io.readback.bytes),
+            (1, 16)
+        );
+        assert_eq!((single_io.local.calls, single_io.flush.calls), (0, 1));
+        let (out, io) = PluginDeviceIo::measure(|| session.run(&feeds).unwrap());
+        assert_eq!(out[0].to_vec_f32(), cpu_out[0].to_vec_f32());
+        assert_eq!(out[0].to_vec_f32(), single[0].to_vec_f32());
+        assert_eq!(out[0].to_vec_f32(), [x.min(0.), (-x).min(0.), 0., -2.]);
+        assert_eq!((io.upload.calls, io.upload.bytes), (2, 32));
+        assert_eq!((io.readback.calls, io.readback.bytes), (2, 32));
+        assert_eq!((io.local.calls, io.flush.calls), (0, 2));
+    };
+    run(&mut a, 2.);
+    let mut b = build(0, Some(mixed.clone())).unwrap();
+    run(&mut b, 9.);
+    run(&mut a, -4.);
+    drop(b);
+    let error = build(1, Some(mixed))
+        .err()
+        .expect("MLX must reject another GPU ordinal");
+    assert!(error.to_string().contains("GPU 1"), "{error}");
+    run(&mut a, 2.);
+    drop(a);
+    drop(whole);
+    assert_eq!(ledger.used(Tier::Device), 0);
+    let trace = std::env::var_os("ONNXRUNTIME_EP_MLX_TRACE").expect("set a fresh MLX trace path");
+    let events: Vec<serde_json::Value> =
+        serde_json::from_slice(&std::fs::read(trace).unwrap()).unwrap();
+    let whole_calls: Vec<_> = events
+        .iter()
+        .filter(|event| {
+            event["name"] == "mlx.compute[general]" && event["args"]["ops"] == "Neg,Relu,Neg"
+        })
+        .map(|event| &event["args"]["cache"])
+        .collect();
+    assert_eq!(whole_calls.len(), 4);
+    assert_eq!(whole_calls[0], "MISS");
+    assert!(whole_calls[1..].iter().all(|value| **value == "HIT"));
+    let calls: Vec<_> = events
+        .iter()
+        .filter(|event| event["name"] == "mlx.compute[general]" && event["args"]["ops"] == "Neg")
+        .map(|event| &event["args"])
+        .collect();
+    assert_eq!(calls.len(), 8);
+    // A, B, A, A. Both regions of A retain their original specialization
+    // across a second session, its teardown and a refused registration.
+    for (index, call) in calls.iter().enumerate() {
+        assert_eq!(call["cache"], if index < 4 { "MISS" } else { "HIT" });
+        if index >= 4 {
+            assert_eq!(call["partition_id"], calls[index % 2]["partition_id"]);
+        }
+    }
+    assert!(
+        events
+            .iter()
+            .any(|event| event["name"] == "mlx.eval" && event["args"]["device"] == "gpu")
+    );
+}
+
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn opaque_placement_budgets_follow_storage_on_unified_hardware() {

@@ -12,6 +12,8 @@ use crate::sys::ort;
 
 pub use nxrt_api::ORT_API_VERSION;
 
+use nxrt_ep_api::abi::ForeignDeviceGovernor;
+
 #[repr(C)]
 pub struct MlxEpFactory {
     base: ort::OrtEpFactory,
@@ -23,6 +25,7 @@ pub struct MlxEpFactory {
     allocator_infos: std::sync::Mutex<Vec<usize>>,
     stream_aware: bool,
     packed_schema: Box<crate::packed_schema::Schema>,
+    governor: Option<ForeignDeviceGovernor>,
 }
 
 impl MlxEpFactory {
@@ -30,6 +33,7 @@ impl MlxEpFactory {
         registration_name: *const c_char,
         ort_api: *const ort::OrtApi,
         ep_api: *const ort::OrtEpApi,
+        governor: Option<ForeignDeviceGovernor>,
     ) -> Result<Box<MlxEpFactory>, *mut ort::OrtStatus> {
         let name = unsafe {
             if registration_name.is_null() || *registration_name == 0 {
@@ -57,6 +61,28 @@ impl MlxEpFactory {
 
         let packed_schema = unsafe { crate::packed_schema::Schema::new(ort_api, name.clone())? };
 
+        // NXRT supplies a same-thread, EP-owned invocation stream. Stock
+        // ORT uses the synchronous transfer contract, even in device mode.
+        let stream_aware = if crate::device::enabled() {
+            match unsafe { crate::resources::HostApis::negotiate(ort_api) } {
+                Ok(host) => host.has_immutable_source_api(),
+                Err(detail) if governor.is_some() => {
+                    return Err(crate::device::status(
+                        unsafe { &*ort_api },
+                        format!("Governed MLX could not negotiate Native resources: {detail}"),
+                    ));
+                }
+                Err(_) => false,
+            }
+        } else {
+            false
+        };
+        if governor.is_some() && !stream_aware {
+            return Err(crate::device::status(
+                unsafe { &*ort_api },
+                "Governed MLX requires Native invocation streams. Use the matching NXRT host and MLX plugin".into(),
+            ));
+        }
         Ok(Box::new(MlxEpFactory {
             base,
             ort_api,
@@ -66,12 +92,9 @@ impl MlxEpFactory {
             version: CString::new(env!("CARGO_PKG_VERSION"))
                 .expect("CARGO_PKG_VERSION contains an interior nul"),
             allocator_infos: std::sync::Mutex::new(Vec::new()),
-            // NXRT supplies a same-thread, EP-owned invocation stream. Stock
-            // ORT uses the synchronous transfer contract, even in device mode.
-            stream_aware: crate::device::enabled()
-                && unsafe { crate::resources::HostApis::negotiate(ort_api) }
-                    .is_ok_and(|host| host.has_immutable_source_api()),
+            stream_aware,
             packed_schema,
+            governor,
         }))
     }
 
@@ -182,14 +205,41 @@ unsafe fn get_supported_devices_impl(
                 cpu = dev;
             }
         }
+        if max_ep_devices == 0 {
+            return ptr::null_mut();
+        }
+        // Native governed discovery supplies no candidate. Create exactly
+        // the authorized hardware and transfer its identity to the EP device.
+        let mut owned = ptr::null_mut();
+        if let Some(governor) = &f.governor {
+            let mut available = false;
+            if crate::sys::mlx::mlx_metal_is_available(&mut available) != 0 || !available {
+                return crate::device::status(ort_api, "MLX GPU 0 requires Metal. Check GPU availability before selecting Device regions".into());
+            }
+            let status = (ep_api.CreateHardwareDevice.unwrap())(
+                ort::OrtHardwareDeviceType_GPU,
+                0x106b,
+                governor.ordinal(),
+                c"Apple".as_ptr(),
+                ptr::null(),
+                &mut owned,
+            );
+            if !status.is_null() {
+                return status;
+            }
+            gpu = owned;
+        }
         let selected = if !gpu.is_null() { gpu } else { cpu };
-        if selected.is_null() || max_ep_devices < 1 {
+        if selected.is_null() {
             return ptr::null_mut();
         }
 
         let mut ep_device: *mut ort::OrtEpDevice = ptr::null_mut();
         let create = ep_api.CreateEpDevice.unwrap();
         let st = create(p, selected, ptr::null(), ptr::null(), &mut ep_device);
+        if !owned.is_null() {
+            (ep_api.ReleaseHardwareDevice.unwrap())(owned);
+        }
         if !st.is_null() {
             return st;
         }
@@ -334,14 +384,15 @@ unsafe extern "C" fn create_allocator(
     allocator: *mut *mut ort::OrtAllocator,
 ) -> *mut ort::OrtStatus {
     unsafe { *allocator = ptr::null_mut() };
-    let api = unsafe { &*(*this(p)).ort_api };
+    let factory = unsafe { &*this(p) };
+    let api = unsafe { &*factory.ort_api };
     let mut name = ptr::null();
     let status = unsafe { (api.MemoryInfoGetName.unwrap())(memory_info, &mut name) };
     if !status.is_null() {
         return status;
     }
     if !name.is_null() && unsafe { std::ffi::CStr::from_ptr(name) } == c"MLX" {
-        match unsafe { crate::device::create_allocator(api) } {
+        match unsafe { crate::device::create_allocator(api, factory.governor.clone()) } {
             Ok(value) => unsafe { *allocator = value },
             Err(error) => return crate::device::status(api, error),
         }

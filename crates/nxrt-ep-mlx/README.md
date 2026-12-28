@@ -70,10 +70,22 @@ An `mlx.eval` span measures host wall time including GPU completion.
 ## Resident Device tensors
 
 Set `ONNXRUNTIME_EP_MLX_DEVICE_TENSORS=1` before loading the plugin in a
-dedicated process. Select a strict Native Device provider for the whole
-graph and use sequential execution. Keep inference, transfer and stream
-teardown on the same thread. MLX allocation addresses identify arrays.
-CPU access requires an explicit transfer even on unified memory.
+dedicated process. Use sequential execution and keep inference, transfer
+and stream teardown on the same thread. MLX allocation addresses identify
+arrays. CPU access requires an explicit transfer even on unified memory.
+
+The standard Device factory runs whole programs. For Native mixed placement,
+bind `PluginDeviceFactory::Governed` to the Device memory authority for
+GPU 0, select static geometry and call `with_mixed_device_placement(0)`.
+The zero is the Host-provided scratch allowance. Each opaque port allocation
+reserves its address range once until free, including while a fence is
+pending. This admission limit excludes MLX internal arrays and caches.
+The existing scoped allocator still owns allocations made in Native scopes.
+
+The [Metal check](scripts/check_metal.sh) compares the same three-node graph
+on CPU, as a single MLX program and with the middle node pinned to CPU.
+It exercises a refused allocation, retries on the same session, interleaves
+a second session and checks the compiled cache after that session retires.
 
 The [invocation fence](src/device/fence.rs) joins the default CPU and GPU
 queues and any dedicated execution queue used by the forward. A failed
