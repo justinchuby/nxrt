@@ -46,7 +46,7 @@ use crate::executor::executor_owns_node;
 use crate::hetero::{
     DeviceBuild, DeviceCoverVisit, DeviceHostTrialOrder, HeterogeneousPlan, HostCompilerFork,
     HostCoverSearchPolicy, HostOfferConstraints, HostRegionOffers, MixedHostWorkCache,
-    ProviderPlacement, plan_assigned,
+    ProviderPlacement, Transfer, plan_assigned,
 };
 use crate::plugin_provider::{MAX_OPTIONAL_DEVICE_REGION_PROBES, resident_device_plugin};
 use crate::session_plan::SessionPlan;
@@ -2928,14 +2928,11 @@ impl PlacementPlanner {
             };
             let from_device_region = compiled_device_boundary(transfer.from_ep, transfer.from)?;
             let to_device_region = compiled_device_boundary(transfer.to_ep, transfer.to)?;
-            // Strict Device edges exchange ordinary caller-owned Host
-            // spans; the current cover does not prove pinned storage.
-            let host = if from_device_region || to_device_region {
-                HostMemoryKind::Pageable
-            } else {
-                Self::legacy_copy_memory_kind(transfer.from, transfer.to)
-            };
-            transfers.push(self.estimate_realized_copy(value, transfer.from, transfer.to, host));
+            transfers.push(self.estimate_boundary_copy(
+                value,
+                transfer,
+                from_device_region || to_device_region,
+            ));
         }
         let mut public_device_copies = Vec::new();
         cover.visit_public_device_copies(graph, |value, device_ep, from, to| {
@@ -3559,7 +3556,7 @@ impl PlacementPlanner {
                 held: &held,
             })?;
             let cover = plan_assigned(planned_graph, legalized, &provider_slots, |node| {
-                decisions.get(&node).map(|decision| decision.ep)
+                decisions.get(&node).map(|decision| decision.selected.ep)
             })?;
             (cover, PlacementEvidence::Singletons(decisions))
         };
@@ -3584,7 +3581,7 @@ impl PlacementPlanner {
             .transfers
             .iter()
             .enumerate()
-            .map(|(index, transfer)| ((transfer.value, transfer.to_ep), index))
+            .map(|(index, transfer)| (transfer.realization(), index))
             .collect();
 
         let mut usage = HashMap::<EpId, ProviderUsage>::new();
@@ -3654,7 +3651,7 @@ impl PlacementPlanner {
                 };
                 metrics.include(
                     analysis,
-                    decision.map_or(RooflineRegime::Unknown, |dec| dec.regime),
+                    decision.map_or(RooflineRegime::Unknown, |dec| dec.selected.regime),
                     &init_byte_sizes,
                 );
                 part_traffic = part_traffic.saturating_add(analysis.structure.bytes_moved);
@@ -3662,7 +3659,7 @@ impl PlacementPlanner {
                     part_flops = part_flops.saturating_add(f);
                     has_flops = true;
                 }
-                if let Some(c) = decision.and_then(|dec| dec.compute_cost) {
+                if let Some(c) = decision.and_then(|dec| dec.selected.compute_cost) {
                     part_comp_time += c.time;
                     part_comp_bytes = part_comp_bytes.saturating_add(c.memory_bytes);
                     part_comp_lb |= c.is_lower_bound;
@@ -3705,52 +3702,35 @@ impl PlacementPlanner {
 
             // The first consumer pays for the shared device realization.
             // The finalized transfer DAG retains it for later consumers.
-            let mut xfer_time = Duration::ZERO;
-            let mut xfer_bytes = 0u64;
-            let mut xfer_known = true;
-            let mut xfer_lb = false;
-            let mut any_xfer = false;
-            for value in &part.inputs {
-                let Some(index) = pending_transfers.remove(&(*value, part.ep)) else {
-                    continue;
-                };
-                any_xfer = true;
-                let copy_cost = if let Some(cost) = &lowered_cost {
-                    cost.transfers[index]
-                } else {
-                    let xfer = &heterogeneous.transfers[index];
-                    self.estimate_realized_copy(
-                        final_graph.value(xfer.value),
-                        xfer.from,
-                        xfer.to,
-                        Self::legacy_copy_memory_kind(xfer.from, xfer.to),
-                    )
-                };
-                if let Some(cost) = copy_cost {
-                    xfer_time += cost.time;
-                    xfer_bytes = xfer_bytes.saturating_add(cost.memory_bytes);
-                    xfer_lb |= cost.is_lower_bound;
-                } else {
-                    xfer_known = false;
-                }
+            let mut estimated_transfer_in_cost = Some(Cost::zero());
+            for index in part
+                .inputs
+                .iter()
+                .filter_map(|value| pending_transfers.remove(&(*value, part.ep)))
+            {
+                // Drain every realization even if an earlier cost is unknown.
+                estimated_transfer_in_cost = estimated_transfer_in_cost.and_then(|total| {
+                    let price = if let Some(cost) = &lowered_cost {
+                        cost.transfers[index]
+                    } else {
+                        let transfer = &heterogeneous.transfers[index];
+                        self.estimate_boundary_copy(
+                            final_graph.value(transfer.value),
+                            transfer,
+                            false,
+                        )
+                    };
+                    total.checked_add(price?)
+                });
             }
-            let estimated_transfer_in_cost = if !any_xfer {
-                Some(Cost::zero())
-            } else if xfer_known {
-                let cost = if xfer_lb {
-                    Cost::lower_bound(xfer_time, xfer_bytes)
-                } else {
-                    Cost::estimate(xfer_time, xfer_bytes)
-                };
+            if let Some(cost) = estimated_transfer_in_cost {
                 if lowered_cost.is_none() {
                     total_time += cost.time;
                 }
                 has_lower_bound |= cost.is_lower_bound;
-                Some(cost)
             } else {
                 all_partitions_timed = false;
-                None
-            };
+            }
 
             let arithmetic_intensity =
                 (!declared && assigned_device.is_none() && has_flops && part_traffic > 0)
@@ -3872,115 +3852,21 @@ impl PlacementPlanner {
         ))
     }
 
-    fn evaluate_node_costs(
-        &self,
-        graph: &Graph,
-        node_id: NodeId,
-        cand: &EpCandidate,
-        analysis: &NodeWorkloadAnalysis,
-        value_producer_ep: &HashMap<ValueId, EpId>,
-    ) -> (Option<Cost>, Option<Cost>, RooflineRegime) {
-        let par = cand.hardware_profile.effective_parallelism();
-        let eff_profile = self.effective_device_profile(cand, cand.provider.device_id());
-        let detailed = PlacementCostModel::op_cost_detailed_with_profile(
-            &analysis.structure,
-            eff_profile,
-            par,
-        );
-        let (compute_cost, regime) = match detailed {
-            Some(est) => (Some(est.cost), est.regime),
-            None => (None, RooflineRegime::Unknown),
-        };
-
-        let mut xfer_time = Duration::ZERO;
-        let mut xfer_bytes = 0u64;
-        let mut xfer_lb = false;
-        let mut xfer_known = true;
-        let mut any_xfer = false;
-        let mut seen_inputs = BTreeSet::new();
-
-        for in_vid in graph.node(node_id).inputs().iter().flatten().copied() {
-            if !seen_inputs.insert(in_vid) {
-                continue;
-            }
-            let Some(&src_ep) = value_producer_ep.get(&in_vid) else {
-                continue;
-            };
-            if src_ep == cand.ep {
-                continue;
-            }
-            let Some(src_cand) = self.candidates.iter().find(|c| c.ep == src_ep) else {
-                continue;
-            };
-            any_xfer = true;
-            if let Some(c) = self.estimate_transfer_between(
-                graph.value(in_vid),
-                src_ep,
-                src_cand.provider.device_id(),
-                cand.ep,
-                cand.provider.device_id(),
-            ) {
-                xfer_time += c.time;
-                xfer_bytes = xfer_bytes.saturating_add(c.memory_bytes);
-                xfer_lb |= c.is_lower_bound;
-            } else {
-                xfer_known = false;
-            }
-        }
-
-        let transfer_cost = if !any_xfer {
-            Some(Cost::zero())
-        } else if xfer_known {
-            Some(if xfer_lb {
-                Cost::lower_bound(xfer_time, xfer_bytes)
-            } else {
-                Cost::estimate(xfer_time, xfer_bytes)
-            })
-        } else {
-            None
-        };
-
-        (compute_cost, transfer_cost, regime)
-    }
-
-    fn estimate_transfer_between(
+    fn estimate_boundary_copy(
         &self,
         value: &nxrt_ir::Value,
-        src_ep: EpId,
-        src_device: DeviceId,
-        dst_ep: EpId,
-        dst_device: DeviceId,
+        transfer: &Transfer,
+        opaque_device: bool,
     ) -> Option<Cost> {
-        // Keep legacy per-node ranking unchanged until it can compare whole
-        // covers. Finalized plans price the copies they actually schedule.
-        if src_ep == dst_ep || DeviceKey::from(src_device) == DeviceKey::from(dst_device) {
-            return Some(Cost::zero());
-        }
-        let topology = |ep| {
-            self.candidates
-                .iter()
-                .find(|candidate| candidate.ep == ep)
-                .map(|candidate| candidate.hardware_profile.memory_topology)
-        };
-        if topology(src_ep) == Some(MemoryTopology::UnifiedHost)
-            && topology(dst_ep) == Some(MemoryTopology::UnifiedHost)
+        // Strict Device regions exchange ordinary caller-owned Host spans.
+        let host = if opaque_device
+            || (transfer.from.is_host_accessible() && transfer.to.is_host_accessible())
         {
-            return Some(Cost::zero());
-        }
-        self.cost_model.as_ref()?.transfer_cost(
-            Self::transfer_bytes(value)?,
-            &DeviceKey::from(src_device),
-            &DeviceKey::from(dst_device),
-            HostMemoryKind::Pinned,
-        )
-    }
-
-    fn legacy_copy_memory_kind(src_device: DeviceId, dst_device: DeviceId) -> HostMemoryKind {
-        if src_device.is_host_accessible() && dst_device.is_host_accessible() {
             HostMemoryKind::Pageable
         } else {
             HostMemoryKind::Pinned
-        }
+        };
+        self.estimate_realized_copy(value, transfer.from, transfer.to, host)
     }
 
     fn estimate_realized_copy(
@@ -4388,6 +4274,161 @@ mod tests {
     }
 
     #[test]
+    fn region_cost_prices_same_device_and_unified_host_copies_before_selection() {
+        let (graph, first, second) = make_two_matmul_graph(64, 128, 128);
+        for destination in [DeviceId::cpu(), DeviceId::new(DeviceType::Mlx, 0)] {
+            let (mut candidates, _) = calibrated_accel_and_cpu();
+            let fast = &mut candidates[0];
+            fast.provider = MockEp::new("fast", destination, &["MatMul"]);
+            fast.hardware_profile.memory_topology = MemoryTopology::UnifiedHost;
+            fast.hardware_profile.preferred_quantization.clear();
+            let fast_ep = fast.ep;
+            // A third, unmeasured link must not erase the comparison
+            // between the local route and the measured crossing.
+            let mut unknown = fast.clone();
+            unknown.ep = EpId(2);
+            unknown.provider = MockEp::new(
+                "unknown",
+                DeviceId::new(DeviceType::Custom(2), 0),
+                &["MatMul"],
+            );
+            candidates.push(unknown);
+            let local = candidates[1].ep;
+            candidates[1]
+                .hardware_profile
+                .device_profile
+                .compute_throughput
+                .set(DataType::Float16, 1.0e9);
+            let control = PlacementControl::new()
+                .pin_region(RegionSelector::Nodes(BTreeSet::from([first])), local)
+                .latency_vs_memory_bias(1.0);
+            for (bandwidth, expected) in
+                [(Some(1.0e6), local), (None, local), (Some(32.0e9), fast_ep)]
+            {
+                let mut model = PlacementCostModel::new();
+                model.set_transfer_profile(
+                    DeviceKey::cpu(),
+                    DeviceKey::from(destination),
+                    TransferProfile {
+                        latency_base: Some(Duration::from_micros(1)),
+                        pinned_bandwidth: Some(32.0e9),
+                        pageable_bandwidth: bandwidth,
+                        ..TransferProfile::unknown()
+                    },
+                );
+                let plan = PlacementPlanner::new(candidates.clone())
+                    .with_control(control.clone())
+                    .with_cost_model(model)
+                    .plan(&graph, None, &OnnxLoadLimits::default())
+                    .unwrap();
+                assert_eq!(plan.heterogeneous.node_placement[&first], local);
+                assert_eq!(
+                    plan.heterogeneous.node_placement[&second], expected,
+                    "{destination:?} {bandwidth:?}"
+                );
+                assert_eq!(
+                    plan.heterogeneous.transfers.len(),
+                    usize::from(expected == fast_ep)
+                );
+                if expected == fast_ep {
+                    let tail = plan.partitions.last().unwrap();
+                    assert_eq!(
+                        tail.estimated_transfer_in_cost.unwrap().memory_bytes,
+                        64 * 128 * 2
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn region_cost_only_charges_the_first_selected_destination_for_fanout() {
+        let (mut candidates, _) = calibrated_accel_and_cpu();
+        let device = candidates[0].provider.device_id();
+        let fast = candidates[0].ep;
+        let cpu = candidates[1].ep;
+        candidates[0].provider = MockEp::new("fast", device, &["Abs", "Add"]);
+        candidates[0]
+            .hardware_profile
+            .preferred_quantization
+            .clear();
+        candidates[1].provider = MockEp::new("cpu", DeviceId::cpu(), &["Relu", "Add"]);
+        candidates[1]
+            .hardware_profile
+            .device_profile
+            .memory_bandwidth = MemoryBandwidth::from_samples([(1, 1.0e8)]);
+        let mut model = PlacementCostModel::new();
+        model.set_transfer_profile(
+            DeviceKey::cpu(),
+            DeviceKey::from(device),
+            TransferProfile {
+                latency_base: Some(Duration::from_millis(20)),
+                pinned_bandwidth: Some(32.0e9),
+                ..TransferProfile::unknown()
+            },
+        );
+        for pinned in [None, Some(false), Some(true)] {
+            let mut graph = Graph::new();
+            graph.set_opset_import("", 21);
+            let shape = static_shape([1, 65536]);
+            let input = graph.create_named_value("x", DataType::Float16, shape.clone());
+            let shared = graph.create_named_value("shared", DataType::Float16, shape.clone());
+            graph.add_input(input);
+            graph.insert_node(Node::new(
+                NodeId(0),
+                "Relu",
+                vec![Some(input)],
+                vec![shared],
+            ));
+            let mut control = PlacementControl::new();
+            if let Some(pin) = pinned {
+                let out = graph.create_named_value("abs", DataType::Float16, shape.clone());
+                let abs =
+                    graph.insert_node(Node::new(NodeId(0), "Abs", vec![Some(shared)], vec![out]));
+                graph.add_output(out);
+                if pin {
+                    control =
+                        control.pin_region(RegionSelector::Nodes(BTreeSet::from([abs])), fast);
+                }
+            }
+            let mut adds = Vec::new();
+            for name in ["first", "second"] {
+                let out = graph.create_named_value(name, DataType::Float16, shape.clone());
+                adds.push(graph.insert_node(Node::new(
+                    NodeId(0),
+                    "Add",
+                    vec![Some(shared), Some(shared)],
+                    vec![out],
+                )));
+                graph.add_output(out);
+            }
+            let plan = PlacementPlanner::new(candidates.clone())
+                .with_control(control)
+                .with_cost_model(model.clone())
+                .plan(&graph, None, &OnnxLoadLimits::default())
+                .unwrap();
+            for add in adds {
+                assert_eq!(
+                    plan.heterogeneous.node_placement[&add],
+                    if pinned.is_some() { fast } else { cpu },
+                    "{pinned:?}"
+                );
+            }
+            assert_eq!(
+                plan.heterogeneous.transfers.len(),
+                usize::from(pinned.is_some())
+            );
+            assert_eq!(
+                plan.partitions
+                    .iter()
+                    .map(|part| part.estimated_transfer_in_cost.unwrap().memory_bytes)
+                    .sum::<u64>(),
+                if pinned.is_some() { 131072 } else { 0 }
+            );
+        }
+    }
+
+    #[test]
     fn an_unmeasured_link_cannot_win_as_a_free_provider_crossing() {
         let (mut candidates, calibrated) = calibrated_accel_and_cpu();
         let [accel, cpu] = candidates.as_mut_slice() else {
@@ -4543,6 +4584,57 @@ mod tests {
             plan_decode.partitions[0].regime,
             RooflineRegime::MemoryBound
         );
+    }
+
+    #[test]
+    fn region_cost_spills_to_a_measured_route_before_an_unpriced_copy() {
+        let (mut candidates, _) = calibrated_accel_and_cpu();
+        candidates.swap(0, 1);
+        let cpu = candidates[0].ep;
+        let accel = candidates[1].ep;
+        let device = candidates[1].provider.device_id();
+        let mut model = PlacementCostModel::new();
+        // Moving the first MatMul to CPU leaves a measured upload. Moving
+        // the second requires a readback with no rate or latency.
+        model.set_transfer_profile(
+            DeviceKey::cpu(),
+            DeviceKey::from(device),
+            TransferProfile {
+                pinned_bandwidth: Some(32.0e9),
+                latency_base: Some(Duration::from_micros(5)),
+                ..TransferProfile::unknown()
+            },
+        );
+        let (graph, first, second) = make_two_matmul_graph(128, 512, 512);
+        let control = PlacementControl::new()
+            .max_device_bytes(accel, 900 * 1024)
+            .latency_vs_memory_bias(1.0);
+        for pin_first in [false, true] {
+            let mut control = control.clone();
+            if pin_first {
+                control = control.pin_region(RegionSelector::Nodes(BTreeSet::from([first])), accel);
+            }
+            let plan = PlacementPlanner::new(candidates.clone())
+                .with_control(control)
+                .with_cost_model(model.clone())
+                .plan(&graph, None, &OnnxLoadLimits::default())
+                .unwrap();
+            let expected = if pin_first {
+                [accel, cpu]
+            } else {
+                [cpu, accel]
+            };
+            assert_eq!(
+                [first, second].map(|id| plan.heterogeneous.node_placement[&id]),
+                expected
+            );
+            assert_eq!(plan.heterogeneous.transfers.len(), 1);
+            assert_eq!(plan.total_estimated_time.is_none(), pin_first);
+            assert_eq!(
+                plan.partitions[1].estimated_transfer_in_cost.is_none(),
+                pin_first
+            );
+        }
     }
 
     #[test]

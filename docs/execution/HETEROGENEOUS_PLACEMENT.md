@@ -1152,8 +1152,8 @@ boundary has no copy to price for nonempty tensors. Host-to-host copies and
 strict Device edges with ordinary Host storage use pageable calibration.
 Missing work or link rates leave the total unknown.
 An unmeasured dispatch or launch cost yields a lower bound, not a point
-estimate for choosing a cover. Legacy leaf ranking is unchanged; finalized
-placement summaries price the physical copies that were actually selected.
+estimate for choosing a cover. The placement summary uses the physical
+copies selected after any budget-driven reassignment.
 
 For required-only explicit Host covers, the linked CPU provider reports
 modeled tensor traffic and work for privately prepared bodies consisting only
@@ -1234,9 +1234,19 @@ Unsupported-by-all errors report the node/domain/opset, provider order, and
 each provider's decline reason. Quantized GEMM prefill is no longer a forced
 CPU case: implemented CUDA prefill kernels remain on CUDA, and CPU receives
 only work that the selected accelerator provider genuinely declines.
-The legacy score path also consumes closed singleton offers from the
-compatibility adapter rather than calling standalone admission itself.
-It preserves legacy ranking and can coalesce selected same-owner singletons.
+The planner also scores closed singleton offers from the compatibility
+adapter and can coalesce adjacent work on the same provider. It uses the
+same allocation proof and physical copy rates as a complete region cover.
+A repeated operand and subsequent consumers on the same destination share
+one inbound copy. Only a selected consumer establishes that destination,
+including when the caller pinned it. Trying a candidate never stages data.
+
+With calibrated compute and automatic placement, candidates with measured
+or unnecessary transfers rank ahead of candidates with unknown link cost.
+Budget reassignment prefers comparable losses per byte and still permits
+an unpriced fallback when necessary. An unmeasured link cannot
+erase the comparison between other priced candidates. Explicit KV preferences
+still apply when an attention placement cannot be fully priced.
 When placement legalizes model-local calls, the same compatibility offer can
 retain a legacy call. The adapter does not authorize ordinary model-local
 calls for compile-only providers; those providers must offer a graph-backed
@@ -2036,8 +2046,8 @@ the copy path. Caller inputs and initializers retain their original owners.
 - Placement estimates charge an inbound realization to its first consuming
   partition. Unknown link rates or symbolic transfer sizes remain unknown,
   rather than appearing as free copies or one-element estimates.
-  The existing model assumes no link cost for same-device and unified-host
-  paths; a measured bandwidth without measured latency is only a lower bound.
+  Matching device IDs and unified memory alone do not certify shared storage.
+  Measured bandwidth without measured latency gives only a lower bound.
 - Each Native region sizes workspace from its own kernel metadata.
   Regions running serially on the identical provider instance can share
   scratch when the funding scope matches and the provider declares

@@ -15455,6 +15455,62 @@ fn shared_host_boundaries_follow_the_allocator_across_standalone_placement() {
 }
 
 #[test]
+fn region_cost_borrows_only_from_the_certified_cpu_instance() {
+    let graph = build_chain(&["Abs", "Neg"]);
+    let order = graph.topological_order().unwrap();
+    let limits = OnnxLoadLimits::default();
+    let cpu = cpu_slot(1);
+    let mut fast = AcceleratorEp::new(vec!["Neg"]);
+    fast.device = DeviceId::cpu();
+    fast.host_model_paths = Some(ModelPathLog::default());
+    fast.host_buffer_fallback = Some(cpu.provider.clone());
+    let fast = ProviderPlacement {
+        ep: EpId(0),
+        provider: Arc::new(fast),
+    };
+    let candidate = |slot: &ProviderPlacement, launch| {
+        let mut profile = DeviceProfile::new("synthetic Host");
+        profile.memory_bandwidth = MemoryBandwidth::from_samples([(1, 1.0e9)]);
+        profile.compute_throughput.set(DataType::Float32, 1.0e9);
+        profile.launch_overhead = Some(Duration::from_micros(launch));
+        EpCandidate::new(
+            slot.ep,
+            slot.provider.clone(),
+            EpHardwareProfile::from_device_profile(profile),
+        )
+    };
+    for (owner, borrow) in [(cpu_slot(1), false), (cpu, true)] {
+        let planner = PlacementPlanner::new(vec![candidate(&fast, 1), candidate(&owner, 100)]);
+        let plan = planner.plan(&graph, None, &limits).unwrap().heterogeneous;
+        assert_eq!(plan.node_placement[&order[0]], owner.ep);
+        assert_eq!(
+            plan.node_placement[&order[1]],
+            if borrow { fast.ep } else { owner.ep }
+        );
+        assert_eq!(plan.shared_host_boundaries.len(), usize::from(borrow));
+        assert!(plan.transfers.is_empty());
+        if borrow {
+            let mut session = SessionPlan::build(
+                plan,
+                &graph,
+                &weights(),
+                &[fast.clone(), owner.clone()],
+                &owner.provider,
+                None,
+                &limits,
+            )
+            .unwrap();
+            for data in [[1., -2., 3., -4.], [-7., 8., 9., -10.]] {
+                let input = Tensor::from_f32(&[4], &data).unwrap();
+                let feeds = [("x", &input)];
+                assert_byte_identical(&session.run(&feeds).unwrap(), &reference(&graph, &feeds));
+                assert_eq!(session.routing().unwrap().last_transfer_count(), 0);
+            }
+        }
+    }
+}
+
+#[test]
 fn ordered_host_cover_keeps_the_first_standalone_selection() {
     let limits = OnnxLoadLimits::default();
     for (tail, implicit) in [
