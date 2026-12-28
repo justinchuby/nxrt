@@ -21,20 +21,27 @@ fn produce(plan: &ResidentFeedbackSession, head: &ResidentHandle) -> PublishedRe
         .unwrap()
 }
 
-fn consume(plan: &ResidentFeedbackSession, head: &ResidentHandle, feed: &PluginDeviceTensor) {
+fn consume(
+    plan: &ResidentFeedbackSession,
+    head: &ResidentHandle,
+    feed: &PluginDeviceTensor,
+    expected: f32,
+) {
     let step = plan
         .warmup(reserve(head), &[feed], &mut loans(plan), 65536)
         .unwrap()
         .publish()
         .unwrap();
-    // A starts at 1 with feed 2 and publishes 3. B starts at 1, so
-    // its ordinary result is 1 + 3 and its replacement is 1 + 4.
+    // B starts at 1. Both additions must see the transferred value.
     assert_eq!(
         plan.stream().readback(&step.outputs[0]).unwrap(),
-        4f32.to_ne_bytes()
+        (1. + expected).to_ne_bytes()
     );
     let x = step.state.get().get("x").unwrap();
-    assert_eq!(plan.stream().readback(x).unwrap(), 5f32.to_ne_bytes());
+    assert_eq!(
+        plan.stream().readback(x).unwrap(),
+        (2. + expected).to_ne_bytes()
+    );
 }
 
 fn shared_plans(plugin: StrictDevicePluginSpec) -> [(ResidentFeedbackSession, ResidentHandle); 2] {
@@ -73,7 +80,7 @@ fn an_ordinary_reader_keeps_the_producers_bank_pinned_until_consumption() {
     assert_eq!(receipt.outcome(), None);
     let input = staged.finish().unwrap();
     assert_eq!(copies(), before);
-    consume(&b, &second, &input);
+    consume(&b, &second, &input, 3.);
     drop(input);
     cycle.run(ticket).unwrap().publish().unwrap();
     assert_eq!(first.version().unwrap().epoch(), 2);
@@ -128,7 +135,7 @@ fn a_bridge_can_cancel_after_readback_or_outlive_the_producer() {
     assert_eq!(second.version().unwrap().epoch(), 0);
     let input = staged.finish().unwrap();
     assert_eq!(uploads(), before.1 + 1);
-    consume(&b, &second, &input);
+    consume(&b, &second, &input, 3.);
 }
 
 #[test]
@@ -171,6 +178,73 @@ fn check_compiled_port_and_provenance_before_copying() {
 }
 
 #[test]
+fn explicit_reshape_pins_the_bank_without_copying_or_changing_the_port() {
+    let (_dir, plugin) = pair_fixture("edge-view", "feedback-feed");
+    let stats = fixed::probe(&plugin);
+    let [(a, first), (b, second)] = shared_plans(plugin);
+    let feed = a.upload_input(1, &2f32.to_ne_bytes()).unwrap();
+    let mut cycle = a
+        .prepare_cycle(first.pin().unwrap().get(), &[&feed], &mut loans(&a), true)
+        .unwrap();
+    let step = cycle.run(reserve(&first)).unwrap().publish().unwrap();
+    let before = stats();
+    let output = &step.outputs[0];
+    for shape in [&[0][..], &[2], &[usize::MAX, 2]] {
+        let error = a.stream().reshape_resident(output, shape).err().unwrap();
+        assert!(error.to_string().contains("same element count"), "{error}");
+    }
+    let scalar = a.stream().reshape_resident(output, &[]).unwrap();
+    assert!(b.plan_input(1, a.stream(), &scalar).is_err());
+    assert!(b.plan_input(1, a.stream(), output).is_ok());
+    drop(step);
+    let ResidentCycleRun::Pinned { output: 0, ticket } = cycle.try_run(reserve(&first)).unwrap()
+    else {
+        panic!("the scalar view alone must pin the published bank")
+    };
+    let vector = a.stream().reshape_resident(&scalar, &[1]).unwrap();
+    drop(scalar);
+    let edge = b.plan_input(1, a.stream(), &vector).unwrap();
+    let staged = edge.stage(Default::default()).unwrap();
+    drop(vector);
+    let input = staged.finish().unwrap();
+    assert_eq!(stats(), before);
+    consume(&b, &second, &input, 3.);
+    drop(input);
+    cycle.run(ticket).unwrap().publish().unwrap();
+}
+
+#[test]
+fn explicit_reshape_bridges_only_the_checked_payload() {
+    let (_a, a, first) = fixture("edge-rank");
+    let (_b, plugin) = pair_fixture("edge-vector", "feedback-feed");
+    let uploads = counter(&plugin);
+    let (b, second) = paired_plan(plugin, true);
+    let step = submit(&a, reserve(&first), 7)
+        .finish()
+        .unwrap()
+        .publish()
+        .unwrap();
+    let output = &step.outputs[0];
+    let error = b.stream().reshape_resident(output, &[1]).err().unwrap();
+    assert!(
+        error.to_string().contains("exact source runtime"),
+        "{error}"
+    );
+    assert!(b.plan_input(1, a.stream(), output).is_err());
+    let vector = a.stream().reshape_resident(output, &[1]).unwrap();
+    let before = uploads();
+    let edge = || b.plan_input(1, a.stream(), &vector).unwrap();
+    assert!(edge().stage(Default::default()).is_err());
+    drop(edge().stage(COPY).unwrap());
+    let staged = edge().stage(COPY).unwrap();
+    drop((vector, step, a, first));
+    assert_eq!(uploads(), before);
+    let input = staged.finish().unwrap();
+    assert_eq!(uploads(), before + 1);
+    consume(&b, &second, &input, 7.);
+}
+
+#[test]
 fn an_ambiguous_upload_quarantines_only_the_consumer() {
     let (_a, source) = pair_fixture("edge-live", "feedback-feed");
     let (_b, target) = pair_fixture("edge-lost", "feedback-copy-failure");
@@ -195,6 +269,12 @@ fn an_ambiguous_upload_quarantines_only_the_consumer() {
         "{error}"
     );
     assert!(b.stream().ensure_not_quarantined().is_err());
+    let error = b
+        .stream()
+        .reshape_resident(saved.get().get("x").unwrap(), &[])
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("Quarantined"), "{error}");
     let before = (reads(), uploads());
     assert!(shared.finish().is_err());
     assert!(paused.finish().is_err());
@@ -218,5 +298,5 @@ fn cuda_independent_feedback_consumes_a_published_output() {
     assert!(matches!(edge.transfer(), ResidentTransfer::ViaHost { .. }));
     let staged = edge.stage(COPY).unwrap();
     drop((a, first, step));
-    consume(&b, &second, &staged.finish().unwrap());
+    consume(&b, &second, &staged.finish().unwrap(), 3.);
 }

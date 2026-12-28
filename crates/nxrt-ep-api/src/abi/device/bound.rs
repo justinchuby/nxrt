@@ -868,6 +868,30 @@ impl PluginDeviceStream {
         Ok(())
     }
 
+    /// Retain a completed dense tensor with a different concrete shape.
+    /// Preserves dtype and linear element order. No transfer or new Device
+    /// allocation occurs. The view pins the original buffer against reuse.
+    pub fn reshape_resident(
+        &self,
+        tensor: &PluginDeviceTensor,
+        shape: &[usize],
+    ) -> Result<PluginDeviceTensor> {
+        let buffer = self.source_buffer(tensor)?;
+        self.ensure_not_quarantined()?;
+        let dtype = bound_dtype(&tensor.0)?;
+        // Strict Device ports are dense, byte-aligned and span their buffer.
+        if checked_expected_bytes(dtype, shape) != Some(buffer.len) {
+            return Err(kernel_error(format!(
+                "cannot reshape resident {dtype:?} ({} bytes) to {shape:?}. Supply an addressable shape with the same element count",
+                buffer.len
+            )));
+        }
+        Ok(PluginDeviceTensor(HostOrtValue {
+            tensor: HostTensorTypeAndShapeInfo::concrete(dtype, shape).map_err(kernel_error)?,
+            storage: HostOrtValueStorage::Resident(buffer.clone()),
+        }))
+    }
+
     /// Retain a read-only allocation within a runtime, or explicitly bridge
     /// one completed tensor through a bounded Host allocation. Both copies
     /// are synchronous. Set the budget to zero to require direct sharing.

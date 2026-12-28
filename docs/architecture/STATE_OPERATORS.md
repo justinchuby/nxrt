@@ -2976,8 +2976,26 @@ let result = candidate.publish()?;
 
 The input index is in compiled graph order. The call to `warmup` takes
 only ordinary feeds. Planning rejects feedback ports, foreign source
-streams and mismatched types or dimensions before copying. Insert an
-explicit conversion when producer and consumer contracts differ.
+streams and mismatched types or dimensions before copying.
+
+When the caller knows the dense element order is unchanged, it can
+explicitly remove a singleton batch axis before planning the edge.
+
+```rust
+// The encoder emits [1, width]. The decoder expects [width].
+let feature = encoder.stream().reshape_resident(&published.outputs[0], &[width])?;
+let edge = decoder.plan_input(1, encoder.stream(), &feature)?;
+let staged = edge.stage(limits)?;
+drop(feature);
+drop(published);
+let input = staged.finish()?;
+```
+
+The view keeps the dtype and element count and pins the same allocation.
+Drop it like any other reader. It grants no write access or cross-runtime
+sharing rights. Use graph operations for a transpose, cast or other change
+to the element order or values. Both original tensors and views follow
+the same transfer rules.
 
 - On the same runtime, zero transfer limits suffice. The staged reader
   retains the output allocation. A fixed producer may return
