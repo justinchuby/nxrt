@@ -14,6 +14,21 @@ use nxrt_mobius::{
 };
 use std::sync::Arc;
 
+/// Adapt only activations crossing a component boundary. Checkpoint tensors
+/// stay in their original storage and equal types need no graph node.
+pub(super) fn port_cast(
+    op: &mut nxrt_mobius::builder::OpBuilder<'_>,
+    value: nxrt_mobius::builder::Value,
+    from: DataType,
+    to: DataType,
+) -> Result<nxrt_mobius::builder::Value> {
+    if from == to {
+        Ok(value)
+    } else {
+        Ok(op.cast(&value, to)?)
+    }
+}
+
 pub struct ComponentGraph {
     pub graph: Graph,
     pub weights: AdmittedSafeTensors,

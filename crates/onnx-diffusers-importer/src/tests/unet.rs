@@ -196,6 +196,7 @@ fn frame_attention_uses_separate_guidance_anchors() -> Result<()> {
         },
         Arc::new(Admission),
         Some([two, two]),
+        None,
     )?;
     let mut session = InferenceSession::builder()
         .model_graph_with_keyed_weights(model.graph, model.weights.keyed_files())

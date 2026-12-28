@@ -1,6 +1,6 @@
 //! AutoencoderKL. The workflow owns inverse latent scaling.
 use super::*;
-use crate::spatial::{Bindings, SpatialProfile};
+use crate::spatial::{Bindings, SpatialProfile, port_cast};
 use nxrt_ir::DataType;
 use nxrt_loader::ExternalMappingAdmission;
 use nxrt_mobius::{
@@ -93,7 +93,7 @@ impl Inventory {
         admission: Arc<dyn ExternalMappingAdmission>,
     ) -> Result<DecoderGraph> {
         Ok(self
-            .autoencoder(variant, limits, budget, admission, false)?
+            .autoencoder(variant, limits, budget, admission, false, None)?
             .0)
     }
 
@@ -104,6 +104,7 @@ impl Inventory {
         budget: GraphLimits,
         admission: Arc<dyn ExternalMappingAdmission>,
         encode: bool,
+        ports: Option<DataType>,
     ) -> Result<(DecoderGraph, Option<nxrt_ir::Graph>)> {
         let source = self
             .components
@@ -162,10 +163,7 @@ impl Inventory {
         let encoder = if encode {
             c.encoding = true;
             let b = Bindings::new(&c, &inspected)?;
-            ensure!(
-                b.dtype == DataType::Float32,
-                "RGB editing requires FP32 encoder arithmetic"
-            );
+            let io = ports.unwrap_or(b.dtype);
             let mut g = GraphBuilder::new(budget);
             let dims = vec![
                 g.symbol("batch")?,
@@ -173,12 +171,14 @@ impl Inventory {
                 g.symbol("height")?,
                 g.symbol("width")?,
             ];
-            let rgb = g.input("rgb", b.dtype, dims)?;
+            let rgb = g.input("rgb", io, dims)?;
+            let rgb = port_cast(&mut g.ops(), rgb, io, b.dtype)?;
             let ctx = SpatialContext {
                 tensors: &b.tensors,
                 dtype: b.dtype,
             };
             let z = b.encoder()?.forward(&mut g.ops(), &ctx, &rgb)?;
+            let z = port_cast(&mut g.ops(), z, b.dtype, io)?;
             g.output("mean", &z)?;
             let graph = g.finish()?;
             b.validate_usage(&graph)?;
@@ -193,16 +193,15 @@ impl Inventory {
         let b = g.symbol("batch")?;
         let h = g.symbol("height")?;
         let w = g.symbol("width")?;
-        let x = g.input(
-            "latent",
-            bindings.dtype,
-            vec![b, c.latent_channels.into(), h, w],
-        )?;
+        let io = ports.unwrap_or(bindings.dtype);
+        let x = g.input("latent", io, vec![b, c.latent_channels.into(), h, w])?;
         let ctx = SpatialContext {
             tensors: &bindings.tensors,
             dtype: bindings.dtype,
         };
+        let x = port_cast(&mut g.ops(), x, io, bindings.dtype)?;
         let y = decoder.forward(&mut g.ops(), &ctx, &x)?;
+        let y = port_cast(&mut g.ops(), y, bindings.dtype, io)?;
         g.output("image", &y)?;
         Ok((
             DecoderGraph {

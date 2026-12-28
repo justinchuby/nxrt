@@ -1,5 +1,6 @@
 //! Bind an original conditional UNet checkpoint to a portable prediction graph.
 use super::*;
+use crate::spatial::port_cast;
 use nxrt_ir::{Attribute, DataType, Graph};
 use nxrt_loader::ExternalMappingAdmission;
 use nxrt_mobius::{
@@ -75,7 +76,7 @@ impl Inventory {
         budget: GraphLimits,
         admission: Arc<dyn ExternalMappingAdmission>,
     ) -> Result<UnetGraph> {
-        self.unet_with_layout(variant, limits, budget, admission, None)
+        self.unet_with_layout(variant, limits, budget, admission, None, None)
     }
 
     pub(super) fn unet_with_layout(
@@ -85,18 +86,19 @@ impl Inventory {
         budget: GraphLimits,
         admission: Arc<dyn ExternalMappingAdmission>,
         layout: Option<[std::num::NonZeroUsize; 2]>,
+        ports: Option<DataType>,
     ) -> Result<UnetGraph> {
         let mut config = Config::parse(self).context("unet/config.json")?;
         config.frame_layout = layout;
         let inspected = self.inspect_weights(Role::Denoiser, variant, limits)?;
         let bindings = Bindings::new(&config, &inspected)?;
-        let graph = bindings.graph(budget)?;
+        let graph = bindings.graph(budget, ports.unwrap_or(bindings.dtype))?;
         bindings.finish(graph, inspected, admission)
     }
 }
 
 impl Bindings<'_, Config> {
-    fn graph(&self, budget: GraphLimits) -> Result<Graph> {
+    fn graph(&self, budget: GraphLimits, ports: DataType) -> Result<Graph> {
         let model = self.model()?;
         let c = self.config;
         let dtype = self.dtype;
@@ -113,18 +115,19 @@ impl Bindings<'_, Config> {
         let h = g.symbol("height")?;
         let w = g.symbol("width")?;
 
-        let x = g.input("sample", dtype, vec![b, c.channels.into(), h, w])?;
+        let x = g.input("sample", ports, vec![b, c.channels.into(), h, w])?;
         let t = g.input("timestep", DataType::Float32, vec![b])?;
         let text = if let Some(cross) = c.cross {
             let seq = g.symbol("sequence")?;
-            Some(g.input("encoder_hidden_states", dtype, vec![b, seq, cross.into()])?)
+            Some(g.input("encoder_hidden_states", ports, vec![b, seq, cross.into()])?)
         } else {
             None
         };
         let extra = if let Some((dim, pooled)) = c.extra {
-            let p = g.input("text_embeds", dtype, vec![b, pooled.into()])?;
+            let p = g.input("text_embeds", ports, vec![b, pooled.into()])?;
             let ids = g.input("time_ids", DataType::Float32, vec![b, 6.into()])?;
             let mut op = g.ops();
+            let p = port_cast(&mut op, p, ports, dtype)?;
             let flat = op.reshape_to(&ids, &[-1])?;
             let f = features(dim).forward(&mut op, flat)?;
             let rows = op.reshape_to(&f, &[-1, i64::try_from(6 * dim)?])?;
@@ -145,11 +148,17 @@ impl Bindings<'_, Config> {
         } else {
             None
         };
+        // Keep the scheduler and text towers independent of checkpoint storage.
+        let x = port_cast(&mut g.ops(), x, ports, dtype)?;
+        let text = text
+            .map(|v| port_cast(&mut g.ops(), v, ports, dtype))
+            .transpose()?;
         let ctx = SpatialContext {
             tensors: &self.tensors,
             dtype,
         };
         let out = model.forward(&mut g.ops(), &ctx, &x, t, text.as_ref(), extra.as_ref())?;
+        let out = port_cast(&mut g.ops(), out, dtype, ports)?;
         g.output("noise_pred", &out)?;
         Ok(g.finish()?)
     }
@@ -169,7 +178,11 @@ pub(super) fn pixel(
     );
     let inspected = component.inspect_weights(Role::Denoiser, None, limits)?;
     let bindings = Bindings::new(&config, &inspected)?;
-    bindings.finish(bindings.graph(budget)?, inspected, admission)
+    bindings.finish(
+        bindings.graph(budget, bindings.dtype)?,
+        inspected,
+        admission,
+    )
 }
 
 fn check_geometry(dims: &[usize]) -> Result<()> {
