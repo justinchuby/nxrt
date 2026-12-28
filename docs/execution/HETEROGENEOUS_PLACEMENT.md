@@ -39,12 +39,14 @@ This also applies to a single opaque Device region. On a healthy routed plan,
 `try_capture_with_device_bindings` returns a graph-level `NotCapturable` before
 running the step. Callers may execute once with the same inputs and bindings
 or retain an `execution_lane` for region replay. Calling `replay_device_graph`
-without an installed graph is an error. A `false` replay result would mean
-the step already ran.
+without an installed graph is an error. Only `DeviceGraphReplayResult::NotExecuted`
+permits a retry after a replay request. A retired executable may already
+have completed the step.
 
-Session capture and reset first resolve outstanding transfers and Native
-validation and check for failed Device fences without opening a stream.
-A completion error blocks the retry. A clean routed reset returns `false`
+On a routed plan, capture, replay, reset and changes to lane recordings
+first resolve outstanding transfers and Native validation and check Device
+fences without opening a stream. A completion failure takes precedence
+over reporting a missing graph and blocks the retry. A clean routed reset returns `false`
 because there is no session recording to retire. Call `reset_device_graph`
 on the execution lane to retire every installed recording in that context.
 It resets the session graph for direct plans. For routed plans it checks the

@@ -76,7 +76,7 @@ use crate::error::{Result, SessionError};
 use crate::executor::{Executor, executor_owns_node};
 use crate::placement::{EpCandidate, LoweredCoverCost, PlacementControl, PlacementPlanner};
 use crate::plugin_provider::{DeviceRegionPorts, StrictDeviceAdmission, StrictDeviceRegionOffer};
-use crate::session_plan::{NativeRegions, SessionPlan};
+use crate::session_plan::{NativeRegions, RecordingOwner, SessionPlan};
 use crate::tensor::{DeviceIoBinding, Tensor};
 use nxrt_executor::selected::RegionExecution;
 
@@ -1438,16 +1438,13 @@ impl<'a> SessionExecutionLane<'a> {
     }
 
     fn enable_fixed_sequences(&mut self, policy: FixedSequencePolicy) -> Result<()> {
-        let Some((routes, native)) = self
-            .plan
-            .routed_mut()
-            .filter(|(routes, _)| routes.program.first_device.is_some())
-        else {
+        if !matches!(self.plan.recording_owner()?,
+            RecordingOwner::Lane(routes) if routes.program.first_device.is_some()
+        ) {
             return Err(SessionError::HeterogeneousExecutionUnsupported {
-                placement_summary: "fixed sequences require a region-backed Device session; use try_capture_with_device_bindings to capture a legacy selected Device executor".into(),
+                placement_summary: "fixed sequences require a Device region on an execution lane. Use try_capture_with_device_bindings for session-owned recordings".into(),
             });
-        };
-        routes.finish_graph_boundary(native)?;
+        }
         if let Some(sequences) = &mut self.device.fixed_sequences {
             if sequences.policy == FixedSequencePolicy::Capture {
                 // Explicit capture already includes reuse.
@@ -1567,22 +1564,16 @@ impl<'a> SessionExecutionLane<'a> {
     }
 
     fn fixed_sequence_at(&mut self, first_region: usize) -> Result<Option<&mut FixedSequence>> {
-        let Some((routes, native)) = self.plan.routed_mut().filter(|(routes, _)| {
-            routes
-                .program
-                .steps
-                .get(first_region)
+        if !matches!(self.plan.recording_owner()?,
+            RecordingOwner::Lane(routes) if routes.program.steps.get(first_region)
                 .is_some_and(|part| matches!(part.runner, RegionTarget::Device(_)))
-        }) else {
+        ) {
             return Err(SessionError::HeterogeneousExecutionUnsupported {
                 placement_summary: format!(
-                    "region #{first_region} is not a Device region in this lane; use a Device region index from the mixed session plan"
+                    "region #{first_region} is not a Device region in this lane. Use a Device region index from the session plan"
                 ),
             });
-        };
-        // A sibling can lose a fence even when this lane has no live
-        // recording. Check before reporting a no-op or arming a retry.
-        routes.finish_graph_boundary(native)?;
+        }
         Ok(self
             .device
             .fixed_sequences

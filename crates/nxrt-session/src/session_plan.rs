@@ -53,6 +53,13 @@ impl std::ops::DerefMut for NativeRegions {
     }
 }
 
+/// A session recording uses the identity scheduler. A lane recording
+/// cannot be detached from the thread that owns its bindings and stream.
+pub(super) enum RecordingOwner<'a> {
+    Session(&'a mut NativeRegions),
+    Lane(&'a RegionRouting),
+}
+
 /// One store for every Native region, in execution order. Direct ports need
 /// neither a routing table nor a second allocation for the sole executor.
 /// A routed cover may have zero Native regions when all calls are opaque.
@@ -337,10 +344,8 @@ impl SessionPlan {
     // previous step's validation, even for a single direct region.
     fn prepare_context(&mut self) -> Result<()> {
         self.ensure_original_host_arena()?;
-        if let Some(routes) = &mut self.routes {
-            routes.finish_graph_boundary(&mut self.native)?;
-        } else {
-            self.native[0].finish_pending_device_validation()?;
+        if let RecordingOwner::Session(native) = self.recording_owner()? {
+            native[0].finish_pending_device_validation()?;
         }
         Ok(())
     }
@@ -573,38 +578,50 @@ impl SessionPlan {
         }
     }
 
+    /// Settle the routed program before interpreting recording capabilities,
+    /// including a decline, absent graph or no-op retirement. An identity
+    /// executor validates the caller's binding ownership before touching its
+    /// own installation and consumes its own completion receipt.
+    pub(super) fn recording_owner(&mut self) -> Result<RecordingOwner<'_>> {
+        let Some(routes) = &mut self.routes else {
+            return Ok(RecordingOwner::Session(&mut self.native));
+        };
+        routes.finish_graph_boundary(&mut self.native)?;
+        Ok(RecordingOwner::Lane(routes))
+    }
+
     pub(crate) fn try_capture_with_device_bindings(
         &mut self,
         inputs: &[(&str, &Tensor)],
         bindings: &mut [DeviceIoBinding],
     ) -> Result<DeviceGraphCaptureResult> {
-        if let Some((routes, native)) = self.routed_mut() {
-            routes.finish_graph_boundary(native)?;
-            return Ok(DeviceGraphCaptureResult::NotCapturable(
+        match self.recording_owner()? {
+            RecordingOwner::Session(native) => native
+                .run_identity(|exec| Ok(exec.try_capture_with_device_bindings(inputs, bindings)?)),
+            RecordingOwner::Lane(routes) => Ok(DeviceGraphCaptureResult::NotCapturable(
                 routes.capture_decline(),
-            ));
+            )),
         }
-        self.native
-            .run_identity(|exec| Ok(exec.try_capture_with_device_bindings(inputs, bindings)?))
     }
 
     pub(crate) fn replay_device_graph(
         &mut self,
         bindings: &mut [DeviceIoBinding],
     ) -> Result<DeviceGraphReplayResult> {
-        self.require_selected(|| SessionError::HeterogeneousExecutionUnsupported {
-            placement_summary: "No session graph is installed for this routed plan. Run with current feeds and bindings on its execution lane or execute eagerly".into(),
-        })?;
-        self.native
-            .run_identity(|exec| Ok(exec.replay_device_graph(bindings)?))
+        match self.recording_owner()? {
+            RecordingOwner::Session(native) => native
+                .run_identity(|exec| Ok(exec.replay_device_graph(bindings)?)),
+            RecordingOwner::Lane(_) => Err(SessionError::HeterogeneousExecutionUnsupported {
+                placement_summary: "No session graph is installed for this routed plan. Run with current feeds and bindings on its execution lane or execute eagerly".into(),
+            }),
+        }
     }
 
     pub(crate) fn reset_device_graph(&mut self) -> Result<bool> {
-        if let Some((routes, native)) = self.routed_mut() {
-            routes.finish_graph_boundary(native)?;
-            return Ok(false);
+        match self.recording_owner()? {
+            RecordingOwner::Session(native) => Ok(native[0].reset_device_graph()?),
+            RecordingOwner::Lane(_) => Ok(false),
         }
-        Ok(self.native[0].reset_device_graph()?)
     }
 }
 
