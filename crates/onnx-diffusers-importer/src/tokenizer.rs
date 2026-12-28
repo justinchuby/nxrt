@@ -133,23 +133,10 @@ impl Inventory {
             } else {
                 usize::try_from(tower.dimension("max_position_embeddings")?)?
             };
-            ensure!(
-                (2..=1_048_576).contains(&length)
-                    && config["model_max_length"]
-                        .as_u64()
-                        .is_some_and(|n| n >= length as u64),
-                "tokenizer context is shorter than the requested input"
+            assets.insert(
+                file,
+                tokenizer_bytes(root, config, limits, vocab, length, flow)?,
             );
-            let (mut doc, pad_id, pad_token) = if flow {
-                let doc: Value = read_json(&root.join("tokenizer.json"), limits)?;
-                let pad = validate_t5(&doc, config, vocab)?;
-                (doc, 0, pad.to_owned())
-            } else {
-                clip(root, config, limits, vocab)?
-            };
-            doc["truncation"] = json!({"direction":"Right","max_length":length,"strategy":"LongestFirst","stride":0});
-            doc["padding"] = json!({"strategy":{"Fixed":length},"direction":"Right","pad_to_multiple_of":null,"pad_id":pad_id,"pad_type_id":0,"pad_token":pad_token});
-            assets.insert(file, serde_json::to_vec(&doc)?);
         }
         Ok(assets)
     }
@@ -176,4 +163,32 @@ fn t5_requires_trailing_eos_and_in_range_ids() -> Result<()> {
         .reverse();
     assert!(validate_t5(&doc, &config, 4).is_err());
     Ok(())
+}
+
+pub(super) fn tokenizer_bytes(
+    root: &Path,
+    config: &Value,
+    limits: Limits,
+    vocab: u64,
+    length: usize,
+    t5: bool,
+) -> Result<Vec<u8>> {
+    ensure!(
+        (2..=1_048_576).contains(&length)
+            && config["model_max_length"]
+                .as_u64()
+                .is_some_and(|n| n >= length as u64),
+        "tokenizer context is shorter than the requested input"
+    );
+    let (mut doc, pad_id, pad_token) = if t5 {
+        let doc: Value = read_json(&root.join("tokenizer.json"), limits)?;
+        let pad = validate_t5(&doc, config, vocab)?;
+        (doc, 0, pad.to_owned())
+    } else {
+        clip(root, config, limits, vocab)?
+    };
+    doc["truncation"] =
+        json!({"direction":"Right","max_length":length,"strategy":"LongestFirst","stride":0});
+    doc["padding"] = json!({"strategy":{"Fixed":length},"direction":"Right","pad_to_multiple_of":null,"pad_id":pad_id,"pad_type_id":0,"pad_token":pad_token});
+    Ok(serde_json::to_vec(&doc)?)
 }

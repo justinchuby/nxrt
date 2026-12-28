@@ -12,7 +12,7 @@ controls and `NoiseInput::Supplied`. Use `--motion-dir` and `--frames` to
 select `import_animatediff` with checkpoint precision. See the
 [CLI examples](../nxrt-cli/README.md#video-frames-and-audio).
 
-The CLI calls `import_diffusers` for supported SD, SDXL and FLUX snapshots
+The CLI calls `import_diffusers` for supported SD, SDXL, FLUX and Stable Audio snapshots
 with tokenizer assets and a choice of seed or explicit noise.
 For SD and SDXL still images, omit either or both
 latent dimensions to use the corresponding UNet `sample_size` defaults
@@ -20,7 +20,7 @@ latent dimensions to use the corresponding UNet `sample_size` defaults
 latent cells before VAE decoding. Dynamic FLUX exports default each omitted axis to 128 latent cells.
 Fixed grids always require both axes.
 The CLI defaults to 20 steps. The output limit is 67,108,864 pixels across the batch. Supply
-`--t5-tokens` only for FLUX. For SD and SDXL, omit `--guidance-scale` for
+`--t5-tokens` for FLUX or Stable Audio. For SD and SDXL, omit `--guidance-scale` for
 positive rows only or use a value above one for negative-first guidance.
 For FLUX supply a finite scale exactly when guidance embeddings are enabled.
 
@@ -607,6 +607,31 @@ positions. Supply FP32 `sample`, raw `timestep` per clip, caption states
 with one for retained tokens and zero for padding. The output is a single
 `noise_pred` tensor in NCTHW order. Spatial masks, custom crops, text
 encoding, sampling and video decoding are outside this prediction profile.
+
+### Stable Audio from text
+
+```sh
+nxrt import ./stable-audio --package-dir audio --steps 50
+nxrt generate ./audio "A soft rain shower" --seed 42 --audio-seconds 5 --output rain.wav
+nxrt generate ./audio "A soft rain shower" --seed 42 --steps 20 --guidance-scale 4 --negative-prompt "traffic" --audio-samples 44100 --output preview.wav
+```
+
+`StableAudioPipeline` packages a T5 encoder and its Unigram `tokenizer.json`,
+the text and timing projection, the transformer, the deterministic EDM sampler
+described below and the Oobleck decoder. The tokenizer must declare its
+maximum length. Set `--t5-tokens` at export to shorten its padded context.
+The package accepts one prompt per request. Explicit negative prompts reuse
+the same T5 component. Omission skips that encoder call and zeros the
+negative cross-attention context while preserving global timing.
+
+The workflow accepts optional INT64 scalar `start_sample` (zero by default)
+and `audio_samples` (length per channel). An explicit interval must fit the
+decoded clip. The CLI converts `--audio-seconds` to samples at the declared
+rate. With no length, conditioning uses the nominal checkpoint duration
+and the output extends to the last available sample. Shorter requests
+change the timing embeddings and crop the waveform after full-length
+denoising and decoding. They do not reduce the number of latent frames.
+Audio-to-audio initialization is unsupported.
 
 ### Stable Audio from projected conditioning
 
