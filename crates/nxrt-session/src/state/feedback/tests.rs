@@ -479,9 +479,9 @@ fn guarded_attention_checks_lineage_order_and_capacity_across_handoff() {
     let empty_pin = head.pin().unwrap();
     let seed = Tensor::from_f32(&[1, 1, 1, 2], &[0., 0.]).unwrap();
     let error = second
-        .plan_growth(
+        .plan_resize(
             empty_pin.get(),
-            &[crate::state::PrefixGrowth {
+            &[crate::state::PrefixResize {
                 slot: "a",
                 axis: 2,
                 live: 0,

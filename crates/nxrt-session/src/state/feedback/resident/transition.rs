@@ -1,6 +1,6 @@
 //! Switch resident programs and run the first step in one transaction.
 //! The intermediate inputs never become a published representation.
-use super::super::growth::{GrowthCost, InputProfile, PrefixFill, PrefixGrowth, ProfileSource};
+use super::super::growth::{InputProfile, PrefixFill, PrefixResize, ProfileSource, ResizeCost};
 use super::handoff::HandoffInput;
 use super::transfer::{ResidentTransferStep, Transfers};
 use super::{
@@ -45,9 +45,9 @@ enum TransitionSource {
 }
 
 impl TransitionSource {
-    fn input(&self, target: &ResidentFeedbackSession, growing: bool) -> HandoffInput<'_> {
+    fn input(&self, target: &ResidentFeedbackSession, resizing: bool) -> HandoffInput<'_> {
         match self {
-            Self::Primary(pin) => HandoffInput::primary_or_host(pin.get(), target, growing),
+            Self::Primary(pin) => HandoffInput::primary_or_host(pin.get(), target, resizing),
             Self::Replica(pin) => HandoffInput::Device(pin.get()),
             Self::Checkpoint(pin) => HandoffInput::Host(pin.shared_value()),
         }
@@ -86,7 +86,7 @@ impl ResidentFeedbackSession {
     pub fn plan_transition<'a>(
         &'a self,
         ticket: ResidentTicket,
-        prefixes: &[PrefixGrowth<'a>],
+        prefixes: &[PrefixResize<'a>],
     ) -> Result<ResidentTransition<'a>> {
         // Freeze the Device source before costing. A paused transfer cannot
         // switch to a different runtime if the primary later loses a fence.
@@ -100,12 +100,12 @@ impl ResidentFeedbackSession {
 
     /// Use a verified Device replica of a Host or Device writer. Its exact
     /// version must match the ticket. Stage with default limits to require
-    /// sharing, or explicitly budget a transfer or a larger profile.
+    /// sharing, or explicitly budget a transfer or a resized profile.
     pub fn plan_transition_from_replica<'a, T, G>(
         &'a self,
         ticket: WriteTicket<T, G>,
         replica: &ResidentPin,
-        prefixes: &[PrefixGrowth<'a>],
+        prefixes: &[PrefixResize<'a>],
     ) -> Result<ResidentTransition<'a, T, G>> {
         self.plan_transition_from(ticket, TransitionSource::Replica(replica.clone()), prefixes)
     }
@@ -117,7 +117,7 @@ impl ResidentFeedbackSession {
         &'a self,
         ticket: ResidentTicket,
         checkpoint: &VersionPin<TensorState>,
-        prefixes: &[PrefixGrowth<'a>],
+        prefixes: &[PrefixResize<'a>],
     ) -> Result<ResidentTransition<'a>> {
         self.plan_transition_from(
             ticket,
@@ -132,7 +132,7 @@ impl ResidentFeedbackSession {
     pub fn plan_transition_from_host<'a>(
         &'a self,
         ticket: WriteTicket<TensorState>,
-        prefixes: &[PrefixGrowth<'a>],
+        prefixes: &[PrefixResize<'a>],
     ) -> Result<ResidentTransition<'a, TensorState, ()>> {
         let source = TransitionSource::Checkpoint(ticket.base().clone());
         self.plan_transition_from(ticket, source, prefixes)
@@ -142,7 +142,7 @@ impl ResidentFeedbackSession {
         &'a self,
         ticket: WriteTicket<T, G>,
         source: TransitionSource,
-        prefixes: &[PrefixGrowth<'a>],
+        prefixes: &[PrefixResize<'a>],
     ) -> Result<ResidentTransition<'a, T, G>> {
         ticket.ensure_active()?;
         // Only verified replicas retain the version across storage
@@ -166,7 +166,7 @@ impl ResidentFeedbackSession {
                     .into(),
             ));
         }
-        // Equal profiles need no per-slot growth descriptors.
+        // Equal profiles need no per-slot resize descriptors.
         let mut changes = Vec::new();
         if !prefixes.is_empty() {
             changes.resize_with(self.layout.slots.len(), || None);
@@ -175,7 +175,7 @@ impl ResidentFeedbackSession {
             let i = spec.index(prefix.slot)?;
             if changes[i].is_some() {
                 return Err(rejected(format!(
-                    "duplicate growth for {:?}, specify each changed Device slot once",
+                    "duplicate resize for {:?}, specify each changed Device slot once",
                     prefix.slot
                 )));
             }
@@ -255,14 +255,16 @@ impl<'a, T, G> ResidentTransition<'a, T, G> {
     ) -> Result<StagedResidentTransition<'a, T, G>> {
         let mut pending = self.prefetch(limits)?;
         let plan = &pending.plan;
-        // Every changed slot reserves the full destination regardless of
-        // its source. Only unchanged slots can avoid the reservation.
-        pending
-            .copies
-            .reserve_all(plan.source.input(plan.target, false), &plan.changes, || {
+        // An unchanged slot can share the primary while changed slots
+        // read a Host backup. Reserve against the same per-slot source.
+        pending.copies.reserve_all(
+            |resizing| plan.source.input(plan.target, resizing),
+            &plan.changes,
+            || {
                 plan.ticket.ensure_active()?;
                 Ok(())
-            })?;
+            },
+        )?;
         loop {
             match pending.advance()? {
                 ControlFlow::Break(ready) => return Ok(ready),
@@ -426,7 +428,7 @@ impl FeedbackSession {
         &'a mut self,
         ticket: ResidentTicket,
         checkpoint: Option<&VersionPin<TensorState>>,
-        prefixes: &[PrefixGrowth<'a>],
+        prefixes: &[PrefixResize<'a>],
     ) -> Result<HostTransition<'a>> {
         ticket.ensure_active()?;
         let base = ticket.base();
@@ -453,7 +455,7 @@ impl FeedbackSession {
         &'a mut self,
         ticket: ResidentTicket,
         replica: &ResidentPin,
-        prefixes: &[PrefixGrowth<'a>],
+        prefixes: &[PrefixResize<'a>],
     ) -> Result<HostTransition<'a>> {
         ticket.ensure_active()?;
         self.plan_device_read(ticket, replica.clone(), prefixes)
@@ -463,7 +465,7 @@ impl FeedbackSession {
         &'a mut self,
         ticket: ResidentTicket,
         pin: ResidentPin,
-        prefixes: &[PrefixGrowth<'a>],
+        prefixes: &[PrefixResize<'a>],
     ) -> Result<HostTransition<'a>> {
         pin.version().check(ticket.base().version())?;
         let profile = self.plan_profile(pin.get(), prefixes)?;
@@ -477,11 +479,11 @@ impl FeedbackSession {
 }
 
 impl HostTransition<'_> {
-    pub fn cost(&self) -> GrowthCost {
+    pub fn cost(&self) -> ResizeCost {
         self.profile.cost
     }
 
-    /// Budget only new Host inputs. Decide on the complete graph outputs
+    /// Budget new Host inputs including any readback overhead. Decide on the complete graph outputs
     /// in order. A veto leaves the Device head untouched.
     pub fn run<'a>(
         self,

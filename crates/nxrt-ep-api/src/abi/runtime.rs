@@ -1071,8 +1071,9 @@ impl PreparedDeviceInvocation {
 
     /// Fill one input-sized Host range and upload it synchronously. For
     /// a Device readback seed, the prefix must be nonempty, cover
-    /// whole elements of the same dtype and fit both tensors. All other
-    /// bytes start at zero.
+    /// whole elements of the same dtype and fit both tensors. Use Repack
+    /// to compact a longer source prefix before the input-sized fill.
+    /// Unwritten bytes beyond the prefix start at zero.
     ///
     /// The callback runs outside both transactions and may reshape the
     /// contents in place. Failure skips upload. An ambiguous copy retains
