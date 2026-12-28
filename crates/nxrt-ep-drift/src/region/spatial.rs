@@ -407,7 +407,14 @@ fn direct_half_ports_require_complete_input_and_output_vectors() {
 
 #[test]
 fn small_padded_tiles_share_weights_only_across_complete_rows() {
-    for (height, width, expected) in [(8, 8, 2), (6, 16, 3), (5, 16, 5), (8, 12, 8), (8, 32, 8)] {
+    for (height, width, expected) in [
+        (8, 8, 2),
+        (6, 16, 3),
+        (5, 16, 5),
+        (8, 12, 8),
+        (8, 32, 8),
+        (5, 64, 10),
+    ] {
         for packed in [true, false] {
             let shape = [3, height, width];
             let program = build_conv3d_half_program(
@@ -427,8 +434,23 @@ fn small_padded_tiles_share_weights_only_across_complete_rows() {
                 64,
             );
             let (grid, _) = program.workgroup.unwrap();
-            assert_eq!(grid, [128, 6 * if packed { expected } else { height }, 2]);
+            assert_eq!(
+                grid,
+                [
+                    128,
+                    6 * if packed {
+                        expected
+                    } else {
+                        height * ((width + 31) / 32)
+                    },
+                    2
+                ]
+            );
             assert_eq!(program.output_shape, [2, 64, 3 * height, width]);
+            assert_eq!(
+                program.code.contains("int start = sub * 12;"),
+                packed && matches!((height, width), (8, 8) | (6, 16) | (_, 32 | 64))
+            );
         }
     }
 }
@@ -609,18 +631,18 @@ pub(super) fn build_conv3d_half_program(
         && ow <= 16
         && oh % 2 == 0
         && (16 + kw - 1) <= 23;
-    // Each of the four SIMD matrix fragments covers eight pixels. On
-    // narrow padded maps, give each fragment its own halo and share the
-    // filter tile across two or four rows. All rows must reach barriers.
-    let tile_rows = if packed_input
+    // Stage eight pixels and their immediate neighbors per fragment.
+    // Full 32-pixel tiles share one row. Narrow tiles span two or four
+    // complete rows so all lanes reach the same barriers.
+    let fragment_halos = packed_input
         && supports_tensor_ops
-        && matches!(ow, 8 | 16)
+        && (matches!(ow, 8 | 16) || (ow >= 32 && ow % 32 == 0))
         && ow == iw
         && oh == ih
-        && oh % (32 / ow) == 0
+        && (ow >= 32 || oh % (32 / ow) == 0)
         && [kh, kw] == [3, 3]
-        && [sh, sw, dh, dw, pt, pl] == [1; 6]
-    {
+        && [sh, sw, dh, dw, pt, pl] == [1; 6];
+    let tile_rows = if fragment_halos && ow < 32 {
         32 / ow
     } else {
         1
@@ -754,11 +776,11 @@ pub(super) fn build_conv3d_half_program(
         // At most three filter planes keep the FP32 fallback under 32 KiB.
         let (tile_in_row_w, load_steps, pitch, tap, [lane0, lane1, lane2, lane3]) =
             staged_columns(sw, kw);
-        let (stage, pitch, step) = if tile_rows > 1 {
+        let (stage, pitch, step) = if fragment_halos {
             (
                 format!(
                     r#"
-        int sl = (sub * 2) % {src_slices};
+        int sl = (ox0 >> 2) + (sub * 2) % {src_slices};
         int start = sub * 12;
         bool valid = ch_valid && iy >= 0 && iy < {ih};
         float4 left = valid ? {center} : float4(0.0f);
