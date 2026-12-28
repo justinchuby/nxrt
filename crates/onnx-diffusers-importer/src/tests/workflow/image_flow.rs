@@ -210,3 +210,112 @@ fn conditioned_flow_decodes_reference_steps() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn sd3_text_towers_are_shared_across_steps_and_images() -> Result<()> {
+    for with_t5 in [false, true] {
+        let root = sd3::snapshot_dims(with_t5, "F32", 2, 32, 24);
+        let p = root.path();
+        let decoder = super::super::vae::decoder_fixture(Pipeline::StableDiffusionPipeline, 2);
+        let mut cfg: Value = read_json(&decoder.path().join("vae/config.json"), Limits::default())?;
+        cfg["scaling_factor"] = json!(0.75);
+        cfg["shift_factor"] = json!(0.125);
+        write(p, "vae/config.json", cfg);
+        let weights = "vae/diffusion_pytorch_model.safetensors";
+        fs::copy(decoder.path().join(weights), p.join(weights))?;
+        write(
+            p,
+            "scheduler/scheduler_config.json",
+            json!({"_class_name":"FlowMatchEulerDiscreteScheduler","num_train_timesteps":1000,"shift":3.,"use_dynamic_shifting":false}),
+        );
+        let mut index = json!({"_class_name":"StableDiffusion3Pipeline",
+            "transformer":["diffusers","SD3Transformer2DModel"],"scheduler":["diffusers","FlowMatchEulerDiscreteScheduler"],"vae":["diffusers","AutoencoderKL"],
+            "tokenizer":["transformers","CLIPTokenizer"],"tokenizer_2":["transformers","CLIPTokenizer"],
+            "text_encoder":["transformers","CLIPTextModelWithProjection"],"text_encoder_2":["transformers","CLIPTextModelWithProjection"],
+            "tokenizer_3":[null,null],"text_encoder_3":[null,null]});
+        write_clip_tokenizers(p)?;
+        for (folder, width) in [("text_encoder", 8), ("text_encoder_2", 16)] {
+            write_clip_tower(p, folder, width, 2, true, "F32");
+        }
+        if with_t5 {
+            let flow = flow_text_snapshot()?;
+            for (folder, class) in [
+                ("tokenizer", "T5TokenizerFast"),
+                ("text_encoder", "T5EncoderModel"),
+            ] {
+                let key = format!("{folder}_3");
+                fs::rename(flow.path().join(format!("{folder}_2")), p.join(&key))?;
+                index[key] = json!(["transformers", class]);
+            }
+            let path = p.join("tokenizer_3/tokenizer_config.json");
+            let mut config: Value = read_json(&path, Limits::default())?;
+            config["backend"] = json!("tokenizers");
+            write(p, "tokenizer_3/tokenizer_config.json", config);
+        }
+        write(p, "model_index.json", index.clone());
+        let build = |scale| {
+            let mut o = media_options(NoiseInput::Supplied, 2, 2);
+            o.max_output_pixels = 192;
+            o.latent_height = Some(4);
+            o.latent_width = Some(6);
+            o.guidance_scale = scale;
+            o.t5_tokens = with_t5.then(|| std::num::NonZeroUsize::new(5).unwrap());
+            import_diffusers(p, Arc::new(Admission), o)
+        };
+        let dir = tempdir()?;
+        let mut engine = package(dir.path(), build(Some(4.))?)?;
+        let req = || -> Result<_> {
+            Ok(
+                PipelineGenerateRequest::new(GenerateRequest::new(GeneratePrompt::Text(
+                    "ab".into(),
+                )))
+                .with_input(
+                    "noise",
+                    Tensor::from_slice_f32(&data(48).repeat(2), &[2, 2, 4, 6])?,
+                ),
+            )
+        };
+        let rgb = |engine: &mut Engine, r| -> Result<_> {
+            let outputs = engine.run_pipeline_outputs(r)?;
+            let pixels = outputs.aggregate("image").unwrap();
+            assert_eq!(pixels.shape(), [2, 3, 8, 12]);
+            let v = pixels.to_vec_f32()?;
+            assert_eq!(v[..288], v[288..]);
+            Ok(v)
+        };
+        let guided = rgb(&mut engine, req()?.with_negative_prompt("b"))?;
+        let calls = engine.component_invocations();
+        for name in ["clip", "clip2", "join_text", "vae"] {
+            assert_eq!(calls[name], 1);
+        }
+        assert_eq!(calls["transformer"], 2);
+        assert_eq!(calls.get("t5").copied().unwrap_or(0), u64::from(with_t5));
+        let dir2 = tempdir()?;
+        let mut single = package(dir2.path(), build(None)?)?;
+        let positive = rgb(&mut single, req()?)?;
+        assert_ne!(positive, guided);
+        for scale in [0., 1.] {
+            let request = req()?
+                .with_negative_prompt("b")
+                .with_input("guidance_scale", Tensor::from_slice_f32(&[scale], &[])?);
+            let actual = rgb(&mut engine, request)?;
+            for (a, b) in actual.iter().zip(&positive) {
+                assert!((a - b).abs() < 2e-5);
+            }
+        }
+        if with_t5 {
+            let doc: Value = read_json(
+                &dir.path().join("bundle/portable/tokenizer_3.json"),
+                Limits::default(),
+            )?;
+            assert_eq!(
+                doc["pre_tokenizer"]["pretokenizers"][1]["type"],
+                "Metaspace"
+            );
+        }
+        index["tokenizer_3"] = json!(["transformers", "CLIPTokenizer"]);
+        write(p, "model_index.json", index);
+        assert!(build(None).is_err());
+    }
+    Ok(())
+}

@@ -1,9 +1,18 @@
 use super::*;
 pub(super) fn snapshot(dual: bool, dtype: &str, out: usize) -> TempDir {
+    snapshot_dims(dual, dtype, out, 10, 6)
+}
+pub(super) fn snapshot_dims(
+    dual: bool,
+    dtype: &str,
+    out: usize,
+    joint: usize,
+    pooled: usize,
+) -> TempDir {
     let root = tempdir().unwrap();
     let mut cfg = json!({"_class_name":"SD3Transformer2DModel","sample_size":8,"patch_size":2,"in_channels":2,"out_channels":out,
- "num_layers":2,"attention_head_dim":8,"num_attention_heads":2,"joint_attention_dim":10,"caption_projection_dim":16,
- "pooled_projection_dim":6,"pos_embed_max_size":5});
+ "num_layers":2,"attention_head_dim":8,"num_attention_heads":2,"joint_attention_dim":joint,"caption_projection_dim":16,
+ "pooled_projection_dim":pooled,"pos_embed_max_size":5});
     if dual {
         cfg["dual_attention_layers"] = json!([0]);
         cfg["qk_norm"] = json!("rms_norm");
@@ -33,7 +42,7 @@ pub(super) fn snapshot(dual: bool, dtype: &str, out: usize) -> TempDir {
                 tensor(&format!("{n}.weight"), &[o, i]);
                 tensor(&format!("{n}.bias"), &[o]);
             };
-            for (key, width) in [("timestep", 256), ("text", 6)] {
+            for (key, width) in [("timestep", 256), ("text", pooled)] {
                 linear(
                     &format!("time_text_embed.{key}_embedder.linear_1"),
                     width,
@@ -41,7 +50,7 @@ pub(super) fn snapshot(dual: bool, dtype: &str, out: usize) -> TempDir {
                 );
                 linear(&format!("time_text_embed.{key}_embedder.linear_2"), 16, 16);
             }
-            linear("context_embedder", 10, 16);
+            linear("context_embedder", joint, 16);
             for i in 0..2 {
                 let n = format!("transformer_blocks.{i}");
                 let extra = dual && i == 0;

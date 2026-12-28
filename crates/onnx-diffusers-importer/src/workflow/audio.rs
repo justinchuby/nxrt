@@ -379,6 +379,7 @@ fn sample(
         coordinate("coordinate"),
         prediction,
         single,
+        "guidance_scale",
         [("selected_row", "row", "row")],
     );
     body.push(invoke(
