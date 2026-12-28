@@ -1,7 +1,7 @@
 //! Interpret scheduler configuration once. Export consumes the training grid.
 //! The numerical inspection API materializes rows only when explicitly requested.
 use super::*;
-use nxrt_mobius::models::diffusion::policy::schedule::Grid;
+use nxrt_mobius::models::diffusion::policy::schedule::{FlowShift, Grid};
 
 pub struct Schedule {
     pub linear_multistep: bool,
@@ -97,19 +97,19 @@ impl Inventory {
     /// Deterministic DDIM, leading Euler, PNDM with skipped PRK, or FLUX flow matching.
     /// For dynamic FLUX shifting pass the packed image sequence length.
     pub fn schedule(&self, steps: usize, packed_tokens: Option<usize>) -> Result<Schedule> {
-        Schedule::inspect(self.sampling_grid(steps, packed_tokens)?, steps)
+        Schedule::inspect(self.sampling_grid(steps)?, steps, packed_tokens)
     }
 
-    pub(super) fn sampling_grid(&self, steps: usize, packed: Option<usize>) -> Result<Grid> {
+    pub(super) fn sampling_grid(&self, steps: usize) -> Result<Grid> {
         self.components
             .get(&Role::Scheduler)
             .context("missing scheduler")?
-            .sampling_grid(steps, packed)
+            .sampling_grid(steps)
     }
 }
 
 impl Component {
-    pub(super) fn sampling_grid(&self, steps: usize, packed_tokens: Option<usize>) -> Result<Grid> {
+    pub(super) fn sampling_grid(&self, steps: usize) -> Result<Grid> {
         ensure!(
             (1..=10000).contains(&steps),
             "expected 1 to 10000 inference steps, got {steps}"
@@ -132,7 +132,7 @@ impl Component {
             "FlowMatchEulerDiscreteScheduler" => {
                 let cfg: Flow = serde_json::from_value(self.config.clone())
                     .context("scheduler/scheduler_config.json")?;
-                cfg.grid(packed_tokens)
+                cfg.grid()
             }
             other => {
                 bail!("{other} is not a supported first-order schedule; select a matching solver")
@@ -218,15 +218,12 @@ impl Discrete {
 }
 
 impl Flow {
-    fn grid(&self, packed: Option<usize>) -> Result<Grid> {
+    fn grid(&self) -> Result<Grid> {
         ensure!(
             self.num_train_timesteps == 1000,
             "expected 1000 FLUX training timesteps"
         );
         let shift = if self.use_dynamic_shifting {
-            let length = packed
-                .filter(|&n| n > 0)
-                .context("provide packed FLUX image token count")?;
             let lo = self
                 .base_image_seq_len
                 .context("missing base_image_seq_len")?;
@@ -236,22 +233,22 @@ impl Flow {
             ensure!(hi > lo, "expected increasing image sequence bounds");
             let start = self.base_shift.context("missing base_shift")?;
             let end = self.max_shift.context("missing max_shift")?;
-            (start + (end - start) * (length as f64 - lo as f64) / (hi - lo) as f64).exp()
+            FlowShift::Exponential {
+                base_tokens: lo,
+                base: start,
+                slope: (end - start) / (hi - lo) as f64,
+            }
         } else {
-            self.shift
+            FlowShift::Fixed(self.shift)
         };
-        ensure!(
-            shift.is_finite() && shift > 0.,
-            "invalid FLUX shift {shift}"
-        );
         Ok(Grid::Flow { shift })
     }
 }
 
 impl Schedule {
-    fn inspect(grid: Grid, steps: usize) -> Result<Self> {
+    fn inspect(grid: Grid, steps: usize, packed: Option<usize>) -> Result<Self> {
         let result = match grid {
-            Grid::Flow { shift } => Self::flow(shift, steps),
+            Grid::Flow { shift } => Self::flow(shift.at(packed)?, steps),
             Grid::Euler { alpha, offset } => Self::discrete(&alpha, offset, steps, true, false),
             Grid::Epsilon {
                 alpha,
@@ -387,7 +384,7 @@ mod tests {
             ),
         ] {
             let mut cfg:Discrete=serde_json::from_value(json!({"_class_name":if euler{"EulerDiscreteScheduler"}else{"DDIMScheduler"},"num_train_timesteps":1000,"beta_start":0.00085,"beta_end":0.012,"beta_schedule":"scaled_linear","steps_offset":1,"set_alpha_to_one":false,"clip_sample":false,"timestep_spacing":"leading"})).unwrap();
-            let schedule = Schedule::inspect(cfg.grid(4, euler, false).unwrap(), 4).unwrap();
+            let schedule = Schedule::inspect(cfg.grid(4, euler, false).unwrap(), 4, None).unwrap();
             assert!((schedule.initial_noise_sigma - initial).abs() < 1e-5);
             assert_eq!(schedule.rows.len(), 4);
             for (a, b) in schedule
@@ -407,7 +404,7 @@ mod tests {
     #[test]
     fn flux_uses_explicit_pipeline_sigmas_and_model_time() {
         let mut cfg:Flow=serde_json::from_value(json!({"_class_name":"FlowMatchEulerDiscreteScheduler","num_train_timesteps":1000,"shift":3.0,"use_dynamic_shifting":false,"base_image_seq_len":256,"max_image_seq_len":4096,"base_shift":0.5,"max_shift":1.15})).unwrap();
-        let schedule = Schedule::inspect(cfg.grid(None).unwrap(), 4).unwrap();
+        let schedule = Schedule::inspect(cfg.grid().unwrap(), 4, None).unwrap();
         for (row, (sigma, delta)) in
             schedule
                 .rows
@@ -418,8 +415,8 @@ mod tests {
             assert!((row[3] - delta).abs() < 1e-6);
         }
         cfg.use_dynamic_shifting = true;
-        assert!(cfg.grid(None).is_err());
-        let rows = Schedule::inspect(cfg.grid(Some(256)).unwrap(), 2)
+        assert!(Schedule::inspect(cfg.grid().unwrap(), 2, None).is_err());
+        let rows = Schedule::inspect(cfg.grid().unwrap(), 2, Some(256))
             .unwrap()
             .rows;
         assert!((rows[1][0] - 0.62245935).abs() < 1e-6);
@@ -452,7 +449,7 @@ mod request_tests {
                 config_path: Default::default(),
                 config,
             };
-            let profile = |n| source.sampling_grid(n, Some(768));
+            let profile = |n| source.sampling_grid(n);
             for strength in [None, Some(0.8), Some(0.6), Some(0.2)] {
                 let graph = profile(7)?.build(
                     nxrt_mobius::builder::Limits {
@@ -465,13 +462,38 @@ mod request_tests {
                     .model_graph(graph, Arc::new(nxrt_loader::WeightStore::new()))
                     .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused()?)
                     .build()?;
-                for steps in [5, 7, 20, 5] {
-                    let mut reference = Schedule::inspect(profile(steps)?, steps)?;
+                if flow {
+                    let steps = Tensor::from_i64(&[], &[7])?;
+                    for (h, w) in [(31, 32), (32, 33)] {
+                        let invalid = Tensor::from_f32(&[1, 1, h, w], &vec![0.; h * w])?;
+                        assert!(
+                            session
+                                .run(&[("steps", &steps), ("latent", &invalid)])
+                                .is_err()
+                        );
+                    }
+                }
+                for (steps, h, w) in [(5, 32, 32), (7, 48, 64), (20, 128, 128), (5, 32, 32)] {
+                    let mut reference = Schedule::inspect(profile(steps)?, steps, Some(h * w / 4))?;
                     let mix = strength
                         .map(|s| reference.start_from_source(s))
                         .transpose()?;
                     let n = Tensor::from_i64(&[], &[steps as i64])?;
-                    let result = session.run(&[("steps", &n)])?;
+                    let result = if flow {
+                        let latent = Tensor::from_f32(&[2, 3, h, w], &vec![0.; 6 * h * w])?;
+                        session.run(&[("steps", &n), ("latent", &latent)])?
+                    } else {
+                        session.run(&[("steps", &n)])?
+                    };
+                    if flow && strength.is_none() {
+                        // Independent Diffusers sigma formula with the two source anchors.
+                        let mu = 0.5 + ((h * w / 4) as f64 - 256.) * (1.15 - 0.5) / (4096. - 256.);
+                        for (i, row) in result[0].to_vec_f32().chunks_exact(4).enumerate() {
+                            let sigma = 1. - i as f64 / steps as f64;
+                            let expected = mu.exp() / (mu.exp() + (1. / sigma - 1.));
+                            assert!((f64::from(row[0]) - expected).abs() < 2e-6);
+                        }
+                    }
                     let rows = &reference.rows;
                     assert_eq!(result[0].shape, [rows.len(), 4]);
                     assert_eq!(result[1].to_vec_i64(), [rows.len() as i64]);

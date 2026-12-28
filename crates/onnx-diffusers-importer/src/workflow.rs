@@ -338,7 +338,10 @@ fn assemble(
         None
     };
     let assets = with_assets.then(|| i.tokenizers(&o)).transpose()?;
-    let grid = i.sampling_grid(o.steps, geometry.map(|grid| grid.rows * grid.columns))?;
+    let grid = i.sampling_grid(o.steps)?;
+    if let nxrt_mobius::models::diffusion::policy::schedule::Grid::Flow { shift } = &grid {
+        shift.at(geometry.map(|grid| grid.rows * grid.columns))?;
+    }
     let edit = match o.noise {
         NoiseInput::Edit { strength } | NoiseInput::ImageEdit { strength } => {
             ensure!(
@@ -457,7 +460,7 @@ fn assemble(
             image,
             zero_omitted: with_assets && guided && i.force_zeros_for_empty_prompt == Some(true),
         },
-        scheduled(request, o.steps)?,
+        scheduled(request, o.steps, &grid)?,
         &mut stages,
     )?;
     let wf = conditioned.state("state", cell.clone());
@@ -981,7 +984,15 @@ fn register_stages(
 }
 
 pub(super) mod pixel;
-fn scheduled(wf: WorkflowBuilder, default_steps: usize) -> Result<WorkflowBuilder> {
+fn scheduled(
+    wf: WorkflowBuilder,
+    default_steps: usize,
+    grid: &nxrt_mobius::models::diffusion::policy::schedule::Grid,
+) -> Result<WorkflowBuilder> {
+    let mut inputs = vec![("steps", "steps")];
+    if grid.uses_latent_shape() {
+        inputs.push(("latent", "initial_noise"));
+    }
     Ok(wf
         .application_control(
             "steps",
@@ -997,7 +1008,7 @@ fn scheduled(wf: WorkflowBuilder, default_steps: usize) -> Result<WorkflowBuilde
         )
         .step(invoke(
             "sampling_grid",
-            [("steps", "steps")],
+            inputs,
             [
                 ("rows", "schedule"),
                 ("evaluations", "count"),

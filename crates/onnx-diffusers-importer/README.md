@@ -196,7 +196,11 @@ length up to 512. Supply padded CLIP and T5 rows as `input_ids` and
 `input_ids_2` respectively. The two context lengths are independent. Set
 `guidance_scale` only for checkpoints declaring a guidance embedding.
 Use the original batch for both text inputs and even latent height and width
-for the NCHW noise. The workflow packs once before FlowMatch Euler sampling
+for the NCHW noise. When the scheduler declares dynamic shifting, the
+schedule graph derives the packed image length from the spatial axes of
+the selected noise. It applies the checkpoint's shift interpolation at
+request time. The other graphs still require the exported latent dimensions.
+The workflow packs once before FlowMatch Euler sampling
 and unpacks once before scaling and shifting the decoder input. For SD and
 SDXL, leave `t5_tokens` unset.
 

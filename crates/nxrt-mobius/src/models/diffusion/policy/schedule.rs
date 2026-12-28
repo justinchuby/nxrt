@@ -14,8 +14,97 @@ pub enum Grid {
         offset: usize,
     },
     Flow {
-        shift: f64,
+        shift: FlowShift,
     },
+}
+
+/// Static scale or exponential interpolation over the spatial patch count.
+#[derive(Clone, Copy)]
+pub enum FlowShift {
+    Fixed(f64),
+    Exponential {
+        base_tokens: usize,
+        base: f64,
+        slope: f64,
+    },
+}
+
+impl FlowShift {
+    /// Inspect the source schedule at one packed image length.
+    pub fn at(self, packed_tokens: Option<usize>) -> Result<f64> {
+        let value = match self {
+            Self::Fixed(scale) => scale,
+            Self::Exponential {
+                base_tokens,
+                base,
+                slope,
+            } => {
+                let n = packed_tokens
+                    .filter(|&n| n != 0)
+                    .ok_or_else(|| invalid("provide packed image token count"))?;
+                (base + slope * (n as f64 - base_tokens as f64)).exp()
+            }
+        };
+        if !(value as f32).is_normal() || value <= 0. {
+            return Err(invalid("expected a positive finite normal FP32 flow shift"));
+        }
+        Ok(value)
+    }
+
+    fn build(self, op: &mut OpBuilder<'_>, latent: Option<&Value>) -> Result<Value> {
+        let Self::Exponential {
+            base_tokens,
+            base,
+            slope,
+        } = self
+        else {
+            return op.constant(&TensorData::from_raw(
+                F,
+                vec![],
+                (self.at(None)? as f32).to_le_bytes().to_vec(),
+            ));
+        };
+        if !(base as f32).is_finite() || !(slope as f32).is_finite() {
+            return Err(invalid("nonfinite dynamic shift parameters"));
+        }
+        // Each 2x2 patch contributes one token, independent of batch and channels.
+        let shape = op.shape(latent.ok_or_else(|| invalid("missing latent shape"))?)?;
+        let mut patches = |axis| -> Result<Value> {
+            let side = column(op, &shape, axis)?;
+            let half = op.onnx("Div", &[(&side).into(), Input::I64(2)], &[])?;
+            let doubled = op.add(&half, &half)?;
+            let aligned = op.onnx("Equal", &[(&doubled).into(), (&side).into()], &[])?;
+            let positive = op.onnx("Greater", &[(&half).into(), Input::I64(0)], &[])?;
+            let valid = op.onnx("And", &[(&positive).into(), (&aligned).into()], &[])?;
+            let guard = valid_index(op, &valid)?;
+            op.add(&half, &guard)
+        };
+        let h = patches(2)?;
+        let w = patches(3)?;
+        let tokens = op.mul(&h, &w)?;
+        let n = op.cast(&tokens, F)?;
+        let delta = op.onnx("Sub", &[(&n).into(), Input::F32(base_tokens as f32)], &[])?;
+        let offset = op.onnx("Mul", &[(&delta).into(), Input::F32(slope as f32)], &[])?;
+        let mu = op.onnx("Add", &[(&offset).into(), Input::F32(base as f32)], &[])?;
+        let scale = op.onnx("Exp", &[(&mu).into()], &[])?;
+        let low = op.onnx(
+            "GreaterOrEqual",
+            &[(&scale).into(), Input::F32(f32::MIN_POSITIVE)],
+            &[],
+        )?;
+        let high = op.onnx("LessOrEqual", &[(&scale).into(), Input::F32(f32::MAX)], &[])?;
+        let valid = op.onnx("And", &[(&low).into(), (&high).into()], &[])?;
+        let guard = valid_index(op, &valid)?;
+        let guard = op.cast(&guard, F)?;
+        op.add(&scale, &guard)
+    }
+}
+
+// A false predicate indexes past a singleton rather than silently clipping.
+fn valid_index(op: &mut OpBuilder<'_>, valid: &Value) -> Result<Value> {
+    let idx = op.cast(valid, DataType::Int64)?;
+    let bad = op.onnx("Sub", &[Input::I64(1), (&idx).into()], &[])?;
+    op.onnx("Gather", &[Input::Ints(&[0]), (&bad).into()], &[])
 }
 
 fn table(op: &mut OpBuilder<'_>, values: impl Iterator<Item = f32>) -> Result<Value> {
@@ -66,6 +155,15 @@ fn coordinates(
 }
 
 impl Grid {
+    pub fn uses_latent_shape(&self) -> bool {
+        matches!(
+            self,
+            Self::Flow {
+                shift: FlowShift::Exponential { .. }
+            }
+        )
+    }
+
     pub fn uses_history(&self) -> bool {
         matches!(self, Self::Epsilon { retry: true, .. })
     }
@@ -73,6 +171,15 @@ impl Grid {
     pub fn build(self, limits: Limits, strength: Option<f64>) -> Result<Graph> {
         let mut g = GraphBuilder::new(limits);
         let requested = g.input("steps", DataType::Int64, vec![])?;
+        let latent = if self.uses_latent_shape() {
+            let dims = ["batch", "channels", "height", "width"]
+                .into_iter()
+                .map(|s| g.symbol(s))
+                .collect::<Result<Vec<_>>>()?;
+            Some(g.input("latent", F, dims)?)
+        } else {
+            None
+        };
         let mut op = g.ops();
         let retry = self.uses_history();
         let max = match &self {
@@ -127,16 +234,13 @@ impl Grid {
         let unit = op.onnx("Expand", &[(&one).into(), (&shape).into()], &[])?;
         let (time, scale, state, estimate, sigma, source, noise) = match self {
             Self::Flow { shift } => {
-                let shift = shift as f32;
-                if !shift.is_finite() || shift <= 0. {
-                    return Err(invalid("invalid flow shift"));
-                }
+                let shift = shift.build(&mut op, latent.as_ref())?;
                 let n = op.cast(&steps, F)?;
                 let k = op.cast(&seq, F)?;
                 let next = op.add(&k, &unit)?;
                 let mut shifted = |i: &Value| -> Result<Value> {
                     let u = op.div(i, &n)?;
-                    let numerator = op.onnx("Mul", &[(&u).into(), Input::F32(shift)], &[])?;
+                    let numerator = op.mul(&u, &shift)?;
                     let rest = op.sub(&unit, &u)?;
                     let denominator = op.add(&rest, &numerator)?;
                     op.div(&numerator, &denominator)
