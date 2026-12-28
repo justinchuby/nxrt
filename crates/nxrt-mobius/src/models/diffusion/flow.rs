@@ -704,14 +704,18 @@ impl<M> SingleBlock<M> {
 
 fn time_condition(
     g: &mut GraphBuilder,
-    b: usize,
+    images: nxrt_ir::Dim,
+    prompts: usize,
     embedding: &TimeEmbedding,
     guidance: Option<&TimeEmbedding>,
     normalized: bool,
 ) -> Result<Value> {
-    let time = g.input("timestep", F, vec![b.into()])?;
+    let time = g.input("timestep", F, vec![images])?;
     let guidance = guidance
-        .map(|layer| g.input("guidance", F, vec![b.into()]).map(|x| (layer, x)))
+        .map(|layer| {
+            g.input("guidance", F, vec![prompts.into()])
+                .map(|x| (layer, x))
+        })
         .transpose()?;
     let op = &mut g.ops();
     let mut embed = |layer: &TimeEmbedding, x: Value| {
@@ -736,10 +740,16 @@ impl FlowTransformer {
         let grid = self.grid;
         let attention =
             grid.positioned_attention(&mut g.ops(), F, self.rotary_base, self.positions)?;
-        self.build_graph(g, attention, (grid.rows * grid.columns).into())
+        self.build_graph(
+            g,
+            attention,
+            grid.batch.into(),
+            (grid.rows * grid.columns).into(),
+        )
     }
 
     /// Compute the stationary-text rotary tables in the request's packing graph.
+    /// One text row conditions every image in the request. Pack takes the validated batch size.
     /// Only the denoiser consumes the learned parameters. All steps share the tables.
     pub fn build_spatial(
         &self,
@@ -785,6 +795,7 @@ impl FlowTransformer {
         }
         let mut pack = GraphBuilder::new(limits);
         let grid = spatial.pack_into(&mut pack)?;
+        let images = pack.input("batch", DataType::Int64, vec![])?;
         let length = pack.input("text_length", DataType::Int64, vec![])?;
         let mut op = pack.ops();
         op.check_inline_budget(
@@ -828,20 +839,22 @@ impl FlowTransformer {
             }
         }
         let phases = indexed_phases(&mut op, &positions, &channels, frequencies.into_iter())?;
+        // Gather the shared phase row once per image, outside the sampling loop.
+        let rows = op.onnx(
+            "Range",
+            &[Input::I64(0), (&images).into(), Input::I64(1)],
+            &[],
+        )?;
+        let indices = op.onnx("Mul", &[(&rows).into(), Input::I64(0)], &[])?;
         let mut g = GraphBuilder::new(limits);
+        let batch = g.symbol("batch")?;
         let sequence = g.symbol("joint_tokens")?;
         let mut bind = |name: &str, phase: &Value| -> Result<Value> {
-            let value = if batch == 1 {
-                phase.clone()
-            } else {
-                pack.ops().onnx(
-                    "Expand",
-                    &[phase.into(), Input::Ints(&[batch as i64, 1, 1])],
-                    &[],
-                )?
-            };
+            let value = pack
+                .ops()
+                .onnx("Gather", &[phase.into(), (&indices).into()], &[])?;
             pack.output(name, &value)?;
-            g.input(name, F, vec![batch.into(), sequence, (width / 2).into()])
+            g.input(name, F, vec![batch, sequence, (width / 2).into()])
         };
         let phases = [bind("cos", &phases[0])?, bind("sin", &phases[1])?];
         let attention = JointAttention {
@@ -851,13 +864,17 @@ impl FlowTransformer {
             width: width as i64,
         };
         let patches = g.symbol("patches")?;
-        Ok((self.build_graph(g, attention, patches)?, pack.finish()?))
+        Ok((
+            self.build_graph(g, attention, batch, patches)?,
+            pack.finish()?,
+        ))
     }
 
     fn build_graph(
         &self,
         mut g: GraphBuilder,
         attention: JointAttention,
+        batch: nxrt_ir::Dim,
         patches: nxrt_ir::Dim,
     ) -> Result<Graph> {
         let grid = self.grid;
@@ -871,18 +888,24 @@ impl FlowTransformer {
                 "flow transformer requires matching stream widths, packed channels and dual blocks",
             ));
         }
-        let b = grid.batch;
         let dynamic = matches!(patches, nxrt_ir::Dim::Symbolic(_));
+        // The first dual block broadcasts shared text through per-image modulation.
+        let b = if dynamic { 1 } else { grid.batch };
         let text_dim = if dynamic {
             g.symbol("text_tokens")?
         } else {
             grid.text.into()
         };
-        let mut input = |name: &str, n: nxrt_ir::Dim, linear: &Linear| {
-            g.input(name, F, vec![b.into(), n, linear.input_width().into()])
-        };
-        let image = input("sample", patches, &self.image)?;
-        let text = input("encoder_hidden_states", text_dim, &self.text)?;
+        let image = g.input(
+            "sample",
+            F,
+            vec![batch, patches, self.image.input_width().into()],
+        )?;
+        let text = g.input(
+            "encoder_hidden_states",
+            F,
+            vec![b.into(), text_dim, self.text.input_width().into()],
+        )?;
         let (pooled, captions) = match &self.conditioning {
             FlowConditioning::Sigma { .. } => (None, None),
             FlowConditioning::Pooled(layers) => (
@@ -928,6 +951,7 @@ impl FlowTransformer {
         };
         let mut cond = time_condition(
             &mut g,
+            batch,
             b,
             &self.time,
             self.guidance.as_ref(),

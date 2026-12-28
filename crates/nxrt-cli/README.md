@@ -34,8 +34,11 @@ tokenizer assets. For SD and SDXL still images without a safety checker,
 `nxrt import ./pipeline --package-dir exported` reads default latent dimensions
 from UNet `sample_size`. Override either axis in latent cells at import or
 use `--height` and `--width` in pixels at generation. Fixed grids require
-both latent dimensions at import. For dynamic SD and SDXL text packages, `--batch` sets the default number of images (1 if omitted). FLUX defaults to 128 latent cells per axis. Its pixel dimensions must
-be multiples of twice the VAE expansion. FLUX batch remains fixed.
+both latent dimensions at import. For dynamic SD, SDXL and FLUX text
+packages, `--batch` sets the default number of images (1 if omitted).
+FLUX defaults to 128 latent cells per axis. Its pixel dimensions must
+be multiples of twice the VAE expansion. All images in a FLUX request
+share one prompt.
 For FLUX text packages, `--t5-tokens` sets the default padded length at
 import and overrides it for one generation. Omit it for the source limit
 capped at 512 tokens. This setting leaves the CLIP length unchanged.

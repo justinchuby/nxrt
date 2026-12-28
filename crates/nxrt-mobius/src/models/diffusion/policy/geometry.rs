@@ -3,9 +3,28 @@ use super::*;
 use crate::state::RngDistribution;
 
 #[derive(Clone, Copy)]
+pub enum ImageBatch {
+    Fixed,
+    SharedPrompt(usize),
+    PromptPairs(usize),
+}
+
+impl ImageBatch {
+    pub fn dynamic(self) -> bool {
+        !matches!(self, Self::Fixed)
+    }
+
+    pub fn limit(self) -> Option<usize> {
+        match self {
+            Self::Fixed => None,
+            Self::SharedPrompt(n) | Self::PromptPairs(n) => Some(n),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
 pub struct ImageGeometry {
-    /// A fixed token layout has no batch control.
-    pub max_batch: Option<usize>,
+    pub batch: ImageBatch,
     pub channels: usize,
     pub patch: std::num::NonZeroUsize,
     pub expansion: usize,
@@ -33,7 +52,7 @@ impl ImageGeometry {
         if limit == 0 {
             return Err(invalid("pixel budget cannot fit a latent cell"));
         }
-        let cap = self.max_batch.unwrap_or(limit).min(limit);
+        let cap = self.batch.limit().unwrap_or(limit).min(limit);
         let valid = op.onnx("Greater", &[b.into(), Input::I64(0)], &[])?;
         let small = op.onnx("LessOrEqual", &[b.into(), Input::I64(cap as i64)], &[])?;
         let valid = op.onnx("And", &[(&valid).into(), (&small).into()], &[])?;
@@ -66,7 +85,7 @@ impl ImageGeometry {
         let (c, f) = (self.channels as i64, self.expansion as i64);
         let mut g = GraphBuilder::new(limits);
         let batch = g.input("batch", DataType::Int64, vec![])?;
-        let batch = if self.max_batch.is_some() {
+        let batch = if matches!(self.batch, ImageBatch::PromptPairs(_)) {
             let supplied = g.input("batch_present", DataType::Bool, vec![])?;
             let (ids, second) = prompt_rows(&mut g, self.time_id_rows.is_some())?;
             prompt_batch(&mut g.ops(), &ids, second.as_ref(), &batch, Some(&supplied))?.0
@@ -131,7 +150,7 @@ impl ImageGeometry {
         };
         let height = axis("height", &h, f)?;
         let width = axis("width", &w, f)?;
-        if self.max_batch.is_some() {
+        if self.batch.dynamic() {
             let actual = axis("batch", &b, 1)?;
             g.output("actual_batch", &actual)?;
         }

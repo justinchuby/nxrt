@@ -48,7 +48,14 @@ impl SharedFlow {
             F,
             vec![b.into(), grid.text.into(), self.text.input_width().into()],
         )?;
-        let cond = time_condition(&mut g, b, &self.time, self.guidance.as_ref(), true)?;
+        let cond = time_condition(
+            &mut g,
+            b.into(),
+            b,
+            &self.time,
+            self.guidance.as_ref(),
+            true,
+        )?;
         let op = &mut g.ops();
         let mut image = self.image.forward(op, image)?;
         let mut text = self.text.forward(op, text)?;
