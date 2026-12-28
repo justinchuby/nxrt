@@ -212,14 +212,18 @@ fn conditioned_flow_decodes_reference_steps() -> Result<()> {
 }
 
 #[test]
-fn sd3_text_towers_are_shared_across_steps_and_images() -> Result<()> {
-    for with_t5 in [false, true] {
-        let root = sd3::snapshot_dims(with_t5, "F32", 2, 32, 24);
+fn flow_text_towers_are_shared_across_steps_and_images() -> Result<()> {
+    for (sd3, with_t5) in [(true, false), (true, true), (false, true)] {
+        let root = if sd3 {
+            sd3::snapshot_dims(with_t5, "F32", 2, 32, 24)
+        } else {
+            aura::snapshot_width("F32", 2, 32)
+        };
         let p = root.path();
         let decoder = super::super::vae::decoder_fixture(Pipeline::StableDiffusionPipeline, 2);
         let mut cfg: Value = read_json(&decoder.path().join("vae/config.json"), Limits::default())?;
         cfg["scaling_factor"] = json!(0.75);
-        cfg["shift_factor"] = json!(0.125);
+        cfg["shift_factor"] = json!(if sd3 { 0.125 } else { 0. });
         write(p, "vae/config.json", cfg);
         let weights = "vae/diffusion_pytorch_model.safetensors";
         fs::copy(decoder.path().join(weights), p.join(weights))?;
@@ -228,29 +232,58 @@ fn sd3_text_towers_are_shared_across_steps_and_images() -> Result<()> {
             "scheduler/scheduler_config.json",
             json!({"_class_name":"FlowMatchEulerDiscreteScheduler","num_train_timesteps":1000,"shift":3.,"use_dynamic_shifting":false}),
         );
-        let mut index = json!({"_class_name":"StableDiffusion3Pipeline",
+        let mut index = if sd3 {
+            let idx = json!({"_class_name":"StableDiffusion3Pipeline",
             "transformer":["diffusers","SD3Transformer2DModel"],"scheduler":["diffusers","FlowMatchEulerDiscreteScheduler"],"vae":["diffusers","AutoencoderKL"],
             "tokenizer":["transformers","CLIPTokenizer"],"tokenizer_2":["transformers","CLIPTokenizer"],
             "text_encoder":["transformers","CLIPTextModelWithProjection"],"text_encoder_2":["transformers","CLIPTextModelWithProjection"],
             "tokenizer_3":[null,null],"text_encoder_3":[null,null]});
-        write_clip_tokenizers(p)?;
-        for (folder, width) in [("text_encoder", 8), ("text_encoder_2", 16)] {
-            write_clip_tower(p, folder, width, 2, true, "F32");
-        }
+            write_clip_tokenizers(p)?;
+            for (folder, width) in [("text_encoder", 8), ("text_encoder_2", 16)] {
+                write_clip_tower(p, folder, width, 2, true, "F32");
+            }
+            idx
+        } else {
+            json!({"_class_name":"AuraFlowPipeline","transformer":["diffusers","AuraFlowTransformer2DModel"],"scheduler":["diffusers","FlowMatchEulerDiscreteScheduler"],"vae":["diffusers","AutoencoderKL"]})
+        };
         if with_t5 {
             let flow = flow_text_snapshot()?;
             for (folder, class) in [
                 ("tokenizer", "T5TokenizerFast"),
-                ("text_encoder", "T5EncoderModel"),
+                (
+                    "text_encoder",
+                    if sd3 {
+                        "T5EncoderModel"
+                    } else {
+                        "UMT5EncoderModel"
+                    },
+                ),
             ] {
-                let key = format!("{folder}_3");
+                let key = if sd3 {
+                    format!("{folder}_3")
+                } else {
+                    folder.to_string()
+                };
                 fs::rename(flow.path().join(format!("{folder}_2")), p.join(&key))?;
                 index[key] = json!(["transformers", class]);
             }
-            let path = p.join("tokenizer_3/tokenizer_config.json");
+            if !sd3 {
+                let file = "text_encoder/config.json";
+                let mut cfg: Value = read_json(&p.join(file), Limits::default())?;
+                cfg["model_type"] = json!("umt5");
+                cfg["architectures"] = json!(["UMT5EncoderModel"]);
+                cfg["feed_forward_proj"] = json!("relu");
+                write(p, file, cfg);
+            }
+            let file = if sd3 {
+                "tokenizer_3/tokenizer_config.json"
+            } else {
+                "tokenizer/tokenizer_config.json"
+            };
+            let path = p.join(file);
             let mut config: Value = read_json(&path, Limits::default())?;
             config["backend"] = json!("tokenizers");
-            write(p, "tokenizer_3/tokenizer_config.json", config);
+            write(p, file, config);
         }
         write(p, "model_index.json", index.clone());
         let build = |scale| {
@@ -280,14 +313,21 @@ fn sd3_text_towers_are_shared_across_steps_and_images() -> Result<()> {
             let pixels = outputs.aggregate("image").unwrap();
             assert_eq!(pixels.shape(), [2, 3, 8, 12]);
             let v = pixels.to_vec_f32()?;
-            assert_eq!(v[..288], v[288..]);
+            if sd3 {
+                assert_eq!(v[..288], v[288..]);
+            } else {
+                for (a, b) in v[..288].iter().zip(&v[288..]) {
+                    assert!((a - b).abs() < 1e-6, "batch mismatch {a} != {b}");
+                }
+            }
             Ok(v)
         };
         let guided = rgb(&mut engine, req()?.with_negative_prompt("b"))?;
         let calls = engine.component_invocations();
-        for name in ["clip", "clip2", "join_text", "vae"] {
+        for name in ["join_text", "vae", if sd3 { "clip" } else { "padding" }] {
             assert_eq!(calls[name], 1);
         }
+        assert_eq!(calls.get("clip2").copied().unwrap_or(0), u64::from(sd3));
         assert_eq!(calls["transformer"], 2);
         assert_eq!(calls.get("t5").copied().unwrap_or(0), u64::from(with_t5));
         let dir2 = tempdir()?;
@@ -305,7 +345,11 @@ fn sd3_text_towers_are_shared_across_steps_and_images() -> Result<()> {
         }
         if with_t5 {
             let doc: Value = read_json(
-                &dir.path().join("bundle/portable/tokenizer_3.json"),
+                &dir.path().join(if sd3 {
+                    "bundle/portable/tokenizer_3.json"
+                } else {
+                    "bundle/portable/tokenizer.json"
+                }),
                 Limits::default(),
             )?;
             assert_eq!(
@@ -313,7 +357,8 @@ fn sd3_text_towers_are_shared_across_steps_and_images() -> Result<()> {
                 "Metaspace"
             );
         }
-        index["tokenizer_3"] = json!(["transformers", "CLIPTokenizer"]);
+        index[if sd3 { "tokenizer_3" } else { "tokenizer" }] =
+            json!(["transformers", "CLIPTokenizer"]);
         write(p, "model_index.json", index);
         assert!(build(None).is_err());
     }

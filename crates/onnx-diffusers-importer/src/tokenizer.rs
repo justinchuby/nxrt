@@ -102,13 +102,23 @@ fn validate_t5<'a>(doc: &Value, config: &'a Value, vocab: u64) -> Result<&'a str
     Ok(pad)
 }
 
+/// Bind the tokenizer to a request input independently of its package path.
+pub(super) struct PromptTokenizer {
+    pub file: &'static str,
+    pub input: &'static str,
+    pub component: &'static str,
+    pub unigram: bool,
+    pub vocab: usize,
+    pub bytes: Vec<u8>,
+}
+
 impl Inventory {
     pub(super) fn tokenizers(
         &self,
         options: &TokenPipelineOptions,
-    ) -> Result<BTreeMap<&'static str, Vec<u8>>> {
+    ) -> Result<Vec<PromptTokenizer>> {
         let limits = options.config_limits;
-        let mut assets = BTreeMap::new();
+        let mut assets = Vec::new();
         for (role, encoder, file) in [
             (Role::Tokenizer, Role::TextEncoder, "tokenizer.json"),
             (
@@ -133,10 +143,19 @@ impl Inventory {
             } else {
                 usize::try_from(tower.dimension("max_position_embeddings")?)?
             };
-            assets.insert(
+            let (input, component) = if role == Role::Tokenizer {
+                ("input_ids", "clip")
+            } else {
+                ("input_ids_2", if flow { "t5" } else { "clip2" })
+            };
+            assets.push(PromptTokenizer {
                 file,
-                tokenizer_bytes(root, config, limits, vocab, length, flow)?,
-            );
+                input,
+                component,
+                unigram: flow,
+                vocab: usize::try_from(vocab)?,
+                bytes: tokenizer_bytes(root, config, limits, vocab, length, flow)?,
+            });
         }
         Ok(assets)
     }
