@@ -442,7 +442,7 @@ fn package_graphs_keep_only_their_own_mappings() -> anyhow::Result<()> {
             nxrt_model_io::PipelineAssets::load_entrypoint(&path, None, &limits)?;
         let graphs = &assets.directory.model_paths;
         let grants = Arc::new(Mappings::default());
-        let mut loader = nxrt_loader::PackageGraphs::new(pinned, Some(grants.clone()));
+        let mut loader = nxrt_loader::PackageGraphs::new(pinned.graph_root(), Some(grants.clone()));
         let (_, writer) = loader.source(&graphs["populate"], &[], &limits)?;
         let (_, reader) = loader.source(&graphs["inspect"], &[], &limits)?;
         drop(loader);
@@ -943,6 +943,92 @@ fn zip_cannot_fall_back_to_adjacent_files() -> anyhow::Result<()> {
     Ok(())
 }
 
+fn sum_artifact(root: &Path) -> anyhow::Result<onnx_model_package::PreparedTarget> {
+    use nxrt_loader::{PackageGraphs, PackageRoot};
+    use onnx_model_package::{PreparedProfile, PreparedTarget};
+    let root = root.canonicalize()?;
+    let mut graphs = PackageGraphs::new(PackageRoot::Directory(root.as_path().into()), None);
+    let (graph, weights) = graphs.executable(&root.join("sum.onnx"), &[], &Default::default())?;
+    let stage = nxrt_session::compute_stage_fingerprint(&graph, &weights)?;
+    let target = PreparedTarget {
+        graph: stage.graph,
+        weights: stage.weights,
+        profile: PreparedProfile {
+            semantics: "sum-v1".into(),
+            provider_abi: "cpu-v1".into(),
+            compiler_abi: "test-v1".into(),
+            runtime_abi: "tensor-v1".into(),
+            device: "cpu".into(),
+            precision: "fp32".into(),
+            shape: "two".into(),
+            capacity: "fixed".into(),
+            options: "embedded-v1".into(),
+        },
+    };
+    fs::write(root.join("sum.plan"), b"plan")?;
+    fs::write(
+        root.join("manifest.json"),
+        serde_json::to_vec(&json!({
+            "schema_version":"1.0", "components":{"sum":{"component_name":"sum","variants":{
+                "cpu":{"variant_directory":".","executor_info":{"nxrt":{
+                    "model_file":"sum.onnx", "prepared_v1":[{"target":target,"file":"sum.plan"}]
+                }}}
+            }}}
+        }))?,
+    )?;
+    Ok(target)
+}
+
+#[test]
+fn managed_tensor_context_respects_bounds_and_releases_rejected_mappings() -> anyhow::Result<()> {
+    use nxrt_engine::managed::ManagedEpContext;
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("source");
+    with_consumer(&root)?;
+    let target = sum_artifact(&root)?;
+    let zip = temp.path().join("stages.nxrtpackage");
+    pack(&root, &zip)?;
+    let grants = Arc::new(Mappings::default());
+    let mut entries = stages();
+    let mut policy = ManagedEpContext {
+        selection: onnx_model_package::SelectionRequest::named("cpu"),
+        profile: target.profile.clone(),
+        byte_limit: 3,
+        authorize: Arc::new(move |actual, bytes| {
+            assert_eq!(actual, &target);
+            assert_eq!(bytes, b"plan");
+            anyhow::bail!("sum authorization refused")
+        }),
+    };
+    let load = |entries: &[ManagedEntrypoint<'_>]| {
+        ManagedWorkflow::open_package_group(&zip, entries, options(grants.clone())?)
+    };
+    // A deployment miss keeps ordinary planning and shared mappings.
+    policy.profile.device = "elsewhere".into();
+    entries[0].prepared.insert("sum", policy);
+    let programs = load(&entries)?;
+    assert_eq!(programs.len(), 2);
+    assert_eq!(grants.0.load(Ordering::Relaxed), 1);
+    drop(programs);
+    entries[0].prepared.get_mut("sum").unwrap().profile.device = "cpu".into();
+    let err = load(&entries).err().expect("oversize");
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("sum.plan") && msg.contains("read limit"),
+        "{msg}"
+    );
+    assert_eq!(Arc::strong_count(&grants.1), 1);
+    entries[0].prepared.get_mut("sum").unwrap().byte_limit = 4;
+    let err = load(&entries).err().expect("denied");
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("sum authorization refused") && msg.contains("component"),
+        "{msg}"
+    );
+    assert_eq!(Arc::strong_count(&grants.1), 1);
+    Ok(())
+}
+
 // Keep the package open across replacement of its directory entry. A path
 // lookup during graph loading or mmap would return the new initializer.
 #[cfg(unix)]
@@ -953,22 +1039,31 @@ fn zip_selection_pins_payload_identity_across_replacement() -> anyhow::Result<()
     let temp = tempfile::tempdir()?;
     let root = temp.path().join("source");
     write_package(&root)?;
+    let target = sum_artifact(&root)?;
     let path = temp.path().join("model.nxpkg");
     pack(&root, &path)?;
     let limits = Default::default();
-    let (assets, pinned) = PipelineAssets::load_entrypoint(&path, None, &limits)?;
+    let (assets, mut pinned) = PipelineAssets::load_entrypoint(&path, None, &limits)?;
     fs::rename(&path, temp.path().join("first.nxpkg"))?;
     fs::write(root.join("bias.bin"), [0; 8])?;
+    fs::write(root.join("manifest.json"), "invalid replacement")?;
+    fs::write(root.join("sum.plan"), "fake")?;
     pack(&root, &path)?;
     let (_, replacement) = PipelineAssets::load_entrypoint(&path, None, &limits)?;
+    let artifacts = pinned.component_artifacts(&assets, "sum", &Default::default())?;
+    assert_eq!(
+        artifacts.load_prepared(&target, 4, |actual, bytes| actual == &target
+            && bytes == b"plan")?,
+        onnx_model_package::PreparedSelection::Admitted(b"plan".to_vec())
+    );
     let graph = assets.directory.root.join("populate.onnx");
     let load = |root| -> anyhow::Result<_> {
         let mut loader = PackageGraphs::new(root, None);
         let (_, store) = loader.source(&graph, &[], &limits)?;
         Ok(store.named_initializer("offset").unwrap())
     };
-    let old = load(pinned)?;
-    let new = load(replacement)?;
+    let old = load(pinned.graph_root())?;
+    let new = load(replacement.graph_root())?;
     let expected = [0.5f32, 1.0]
         .into_iter()
         .flat_map(f32::to_le_bytes)

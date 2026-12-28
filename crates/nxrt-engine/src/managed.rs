@@ -20,7 +20,7 @@ use std::{
 };
 pub(crate) use workflow::{ManagedBackend, ManagedFork};
 pub use workflow::{
-    ManagedEntrypoint, ManagedLoadOptions, ManagedWorkflow, ManagedWorkflowState,
+    ManagedEntrypoint, ManagedEpContext, ManagedLoadOptions, ManagedWorkflow, ManagedWorkflowState,
     PreparedWorkflowPackage, ProvisionalTensor, WorkflowAttempt, WorkflowHandoff,
 };
 
