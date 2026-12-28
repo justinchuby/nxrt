@@ -3086,3 +3086,103 @@ fn native_widened_gemm_preserves_weight_order() {
     let out = run_native(g, &[&data]);
     assert_eq!(out[0], data[2..10]);
 }
+
+#[test]
+#[ignore = "requires Apple Neural Engine"]
+fn native_layer_norm_broadcasts_one_scale_across_rows() {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let x = g.create_value(DataType::Float32, static_shape([1, 3, 16]));
+    g.add_input(x);
+    let scale = weight(&mut g, DataType::Float32, &[1], &[0.5f32]);
+    let bias = weight(&mut g, DataType::Float32, &[16], &[0.125f32; 16]);
+    let y = op(
+        &mut g,
+        "LayerNormalization",
+        &[x, scale, bias],
+        &[1, 3, 16],
+        &[("epsilon", Attribute::Float(1e-6))],
+    );
+    g.set_outputs(vec![y]);
+    let data = (0..48)
+        .map(|i| ((i * 7) % 17) as f32 / 16. + (i / 16) as f32)
+        .collect::<Vec<_>>();
+    let out = run_native(g, &[&data]);
+    for (row, result) in data.chunks_exact(16).zip(out[0].chunks_exact(16)) {
+        let mean = row.iter().sum::<f32>() / 16.;
+        let var = row.iter().map(|v| (v - mean).powi(2)).sum::<f32>() / 16.;
+        for (v, y) in row.iter().zip(result) {
+            let expected = 0.5 * (v - mean) / (var + 1e-6).sqrt() + 0.125;
+            assert!((expected - y).abs() < 0.003, "{expected} vs {y}");
+        }
+    }
+}
+
+fn biased_projection(reverse: bool, channels: usize) -> (Graph, ValueId, ValueId) {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let x = g.create_value(DataType::Float32, static_shape([1, 3, 16]));
+    g.add_input(x);
+    let mut data = [0f32; 256];
+    for i in 0..16 {
+        data[i * 16 + (i + 3) % 16] = 0.5;
+    }
+    let w = weight(&mut g, DataType::Float32, &[16, 16], &data);
+    let product = op(
+        &mut g,
+        "Gemm",
+        &[x, w],
+        &[1, 3, 16],
+        &[("transB", Attribute::Int(1))],
+    );
+    let offsets = (0..channels).map(|i| i as f32 / 32.).collect::<Vec<_>>();
+    let bias = weight(&mut g, DataType::Float32, &[channels], &offsets);
+    let args = if reverse {
+        [bias, product]
+    } else {
+        [product, bias]
+    };
+    let out = op(&mut g, "Add", &args, &[1, 3, 16], &[]);
+    g.set_outputs(vec![out]);
+    (g, product, bias)
+}
+
+#[test]
+fn channel_bias_requires_private_product_and_immutable_vector() {
+    let matched = |g: &Graph| {
+        let n = producer(g, g.outputs()[0], "Add").unwrap();
+        matches!(
+            Region::detect(&Source::from(g), n).unwrap(),
+            Some(Region::BiasedProjection { .. })
+        )
+    };
+    for reverse in [false, true] {
+        let (mut g, p, bias) = biased_projection(reverse, 16);
+        assert!(matched(&g));
+        plan(&g).unwrap();
+        assert_eq!(producer(&g, p, "Gemm").unwrap().inputs().len(), 2);
+        g.add_output(p);
+        assert!(!matched(&g));
+        g.remove_output(1);
+        g.add_input(bias);
+        assert!(!matched(&g));
+    }
+    assert!(!matched(&biased_projection(false, 1).0));
+    let (mut g, p, _) = biased_projection(false, 16);
+    let y = op(&mut g, "Identity", &[p], &[1, 3, 16], &[]);
+    g.add_output(y);
+    assert!(!matched(&g));
+}
+
+#[test]
+#[ignore = "requires Apple Neural Engine"]
+fn native_channel_bias_preserves_each_projection_lane() {
+    let x = (0..48).map(|i| (i as f32 - 24.) / 8.).collect::<Vec<_>>();
+    let expected = (0..48)
+        .map(|i| x[i / 16 * 16 + (i + 3) % 16] * 0.5 + (i % 16) as f32 / 32.)
+        .collect::<Vec<_>>();
+    for reverse in [false, true] {
+        let y = run_native(biased_projection(reverse, 16).0, &[&x]);
+        assert_eq!(y[0], expected);
+    }
+}

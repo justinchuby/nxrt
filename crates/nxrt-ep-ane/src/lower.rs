@@ -640,14 +640,14 @@ pub(super) fn op(
                 .map(|a| a.as_float().ok_or_else(unsupported))
                 .transpose()?;
             let mask = if causal { Mask::Causal } else { Mask::None };
+            let heads = |key| {
+                n.attr(key)
+                    .and_then(|a| a.as_int())
+                    .and_then(|n| usize::try_from(n).ok())
+                    .filter(|&h| h > 0)
+                    .ok_or_else(unsupported)
+            };
             if q.shape().len() == 3 {
-                let heads = |key| {
-                    n.attr(key)
-                        .and_then(|a| a.as_int())
-                        .and_then(|n| usize::try_from(n).ok())
-                        .filter(|&h| h > 0)
-                        .ok_or_else(unsupported)
-                };
                 let h = heads("q_num_heads")?;
                 let kh = heads("kv_num_heads")?;
                 let split = |x: &Tensor, count: usize| -> Result<Tensor> {
@@ -677,8 +677,12 @@ pub(super) fn op(
                 let y = b.transpose(&y, [0, 2, 1, 3]).map_err(error)?;
                 return b.reshape(&y, [batch, rows, width]).map_err(error);
             }
-            if n.attr("q_num_heads").is_some() || n.attr("kv_num_heads").is_some() {
-                return Err(unsupported());
+            // Rank-four inputs already expose heads. Explicit metadata
+            // may confirm that geometry but must never reinterpret it.
+            for (name, tensor) in [("q_num_heads", q), ("kv_num_heads", k), ("kv_num_heads", v)] {
+                if n.attr(name).is_some() && tensor.shape().get(1) != Some(&heads(name)?) {
+                    return Err(unsupported());
+                }
             }
             return attention(b, q, k, v, scale, mask);
         }
@@ -813,9 +817,11 @@ pub(super) fn op(
                 && n.attr("stash_type").is_none_or(|a| a.as_int() == Some(1)) =>
         {
             let a = axis()?;
+            let width = *x.shape().last().ok_or_else(unsupported)?;
+            let affine = |t: &Tensor| t.shape() == [1] || t.shape() == [width];
             if !(a == -1 || a == x.shape().len() as i64 - 1)
-                || scale.shape() != &x.shape()[x.shape().len() - 1..]
-                || rest.first().is_some_and(|v| v.shape() != scale.shape())
+                || !affine(scale)
+                || rest.first().is_some_and(|v| !affine(v))
             {
                 return Err(unsupported());
             }
