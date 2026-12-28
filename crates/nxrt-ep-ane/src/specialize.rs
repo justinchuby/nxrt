@@ -12,6 +12,7 @@ mod mask;
 pub(super) enum Transform {
     Fourier(Fourier),
     Truncate,
+    IntegerRatio(f32),
     PrefixRows(mask::PrefixRows, usize),
     Coordinates(fourier::Coordinates),
     Indices(usize),
@@ -520,7 +521,7 @@ impl Compiler<'_> {
                     _ => self.b.greater_than_or_equal_to(&x, &y)?,
                 })
             }
-            "And"
+            "And" | "Or"
                 if n.attributes.is_empty()
                     && n.inputs().len() == 2
                     && g.value(out).dtype() == DataType::Bool
@@ -530,7 +531,11 @@ impl Compiler<'_> {
                 // All visibility inputs are canonical zero or one, including
                 // immutable predicates folded before device specialization.
                 let rhs = self.value(input(n, 1)?)?;
-                Ok(self.b.multiplication(&x, &rhs)?)
+                if op == "Or" {
+                    Ok(self.b.maximum(&x, &rhs)?)
+                } else {
+                    Ok(self.b.multiplication(&x, &rhs)?)
+                }
             }
             "Where"
                 if n.attributes.is_empty()
@@ -976,6 +981,37 @@ fn unsqueezed_source(g: &Source, out: ValueId) -> Option<ValueId> {
     .then_some(src)
 }
 
+// Normalize integer coordinates before narrowing to FP16. In particular,
+// an absolute sample index may exceed 65504 while its time is small.
+fn scaled_integer(g: &Source, n: &Node) -> Option<(ValueId, (usize, Transform))> {
+    let [Some(x), Some(k)] = *n.inputs() else {
+        return None;
+    };
+    let [Some(out)] = *n.outputs() else {
+        return None;
+    };
+    if n.op_type != "Div" || !n.attributes.is_empty() || g.value(out).dtype() != DataType::Float32 {
+        return None;
+    }
+    let cast = producer(g, x, "Cast").ok()?;
+    let id = input(cast, 0).ok()?;
+    if !casts_to_fp32(cast)
+        || g.value(x).dtype() != DataType::Float32
+        || g.value(id).dtype() != DataType::Int64
+        || [id, x, out]
+            .iter()
+            .any(|&v| dims(g, v).map_or(true, |d| !d.is_empty()))
+    {
+        return None;
+    }
+    let divisor = scalar_float(g, k).ok()?;
+    if !divisor.is_finite() || divisor == 0. {
+        return None;
+    }
+    let slot = g.inputs().iter().position(|&v| v == id)?;
+    Some((out, (slot, Transform::IntegerRatio(divisor))))
+}
+
 // Read the original FP32 surface before FP16 rounding. Only an explicit
 // return to FP32 can consume the resulting private integer value.
 fn truncating_feed(g: &Graph, n: &Node) -> Option<(ValueId, usize)> {
@@ -1075,10 +1111,10 @@ fn promoted_inputs(
                 continue;
             }
             // Keep visibility separate from floating-point additive bias.
-            // View changes and conjunctions preserve canonical zero/one values.
+            // View changes and logical operations preserve canonical zero/one values.
             if g.value(value).dtype() == DataType::Bool {
                 match (slot, n.op_type.as_str(), g.value(out).dtype()) {
-                    (0, "Unsqueeze" | "Expand", DataType::Bool)
+                    (0, "Unsqueeze" | "Expand" | "Reshape", DataType::Bool)
                         if n.inputs().len() == 2 && n.attributes.is_empty() =>
                     {
                         promoted.insert(out);
@@ -1090,7 +1126,7 @@ fn promoted_inputs(
                     {
                         promoted.insert(out);
                     }
-                    (_, "And", DataType::Bool)
+                    (_, "And" | "Or", DataType::Bool)
                         if n.inputs().len() == 2
                             && n.attributes.is_empty()
                             && n.input_values().all(|v| {
@@ -1243,9 +1279,14 @@ fn build_source(g: &Source) -> Result<lower::Plan> {
     let half_output = mixed_ports(g);
     let order = g.topological_order()?;
     let mut captured = HashSet::new();
-    let truncated = order
+    let converted = order
         .iter()
-        .filter_map(|&id| truncating_feed(g, g.node(id)))
+        .filter_map(|&id| {
+            let n = g.node(id);
+            truncating_feed(g, n)
+                .map(|(out, slot)| (out, (slot, Transform::Truncate)))
+                .or_else(|| scaled_integer(g, n))
+        })
         .collect::<HashMap<_, _>>();
     let masks = order
         .iter()
@@ -1298,7 +1339,7 @@ fn build_source(g: &Source) -> Result<lower::Plan> {
                     g.value(v).dtype() != DataType::Float32
                         && !(half_output && g.value(v).dtype() == DataType::Float16)
                         && !captured.contains(&v)
-                        && !truncated.contains_key(&v)
+                        && !converted.contains_key(&v)
                         && !promoted.contains(&v)
                         && !selectors.contains_key(&v)
                         && !routes.contains_key(&v)
@@ -1350,7 +1391,7 @@ fn build_source(g: &Source) -> Result<lower::Plan> {
         if !live.contains(&out) {
             continue;
         }
-        if masks.contains_key(&out) || offsets.contains_key(&out) || truncated.contains_key(&out) {
+        if masks.contains_key(&out) || offsets.contains_key(&out) || converted.contains_key(&out) {
             // Only the transformed branch skips the original feed.
             continue;
         }
@@ -1420,7 +1461,8 @@ fn build_source(g: &Source) -> Result<lower::Plan> {
             [1, n] if n > 16384 && n % 128 == 0 => {
                 c.b.placeholder([1, 1, n / 128, 128], Float32)?
             }
-            [] if g.value(id).dtype() == DataType::Float32 => c.b.placeholder([1], Float32)?,
+            // MIL uses one lane for a logical scalar, including promoted predicates.
+            [] => c.b.placeholder([1], Float32)?,
             [a] => c.b.placeholder([a], Float32)?,
             [a, b] => c.b.placeholder([a, b], Float32)?,
             [a, b, d] => c.b.placeholder([a, b, d], Float32)?,
@@ -1521,13 +1563,13 @@ fn build_source(g: &Source) -> Result<lower::Plan> {
             c.values.insert(out, y);
             continue;
         }
-        if let Some(&slot) = truncated.get(&out) {
+        if let Some((slot, transform)) = converted.get(&out) {
             let shape = dims(g, out)?;
             let port = c.b.placeholder(
                 [nxrt_ir::checked_numel(&shape).ok_or("invalid cast dimensions")?],
                 Float32,
             )?;
-            inputs.insert(port, (slot, Some(Transform::Truncate)));
+            inputs.insert(port, (*slot, Some(transform.clone())));
             c.values.insert(
                 out,
                 if shape.len() <= 1 {
@@ -1599,7 +1641,10 @@ fn build_source(g: &Source) -> Result<lower::Plan> {
         } else if t.shape() != shape
             && !(shape.is_empty()
                 && t.shape() == [1]
-                && matches!(n.op_type.as_str(), "Cast" | "CastLike" | "Gather"))
+                && (matches!(n.op_type.as_str(), "Cast" | "CastLike" | "Gather")
+                    || (matches!(n.op_type.as_str(), "Sub" | "Add" | "Mul" | "Div" | "Clip")
+                        && n.input_values()
+                            .all(|v| dims(g, v).is_ok_and(|d| d.is_empty())))))
             && !(matches!(shape.as_slice(),[1,n] if *n>16384)
                 && t.shape() == [1, 1, shape[1] / 128, 128])
         {

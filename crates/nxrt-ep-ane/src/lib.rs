@@ -502,6 +502,15 @@ impl FeedSpec {
         let i = self.index;
         let dense = host::dense_bytes(v)?;
         let bytes = dense.as_ref();
+        if let Some(specialize::Transform::IntegerRatio(divisor)) = self.transform {
+            let (lanes, tail) = bytes.as_chunks::<8>();
+            if self.dtype != DataType::Int64 || !tail.is_empty() || lanes.len() != 1 {
+                return Err(error("expected a scalar INT64 coordinate"));
+            }
+            return buf
+                .write_f32_from(lanes, |&lane| i64::from_ne_bytes(lane) as f32 / divisor)
+                .map_err(error);
+        }
         if let Some(specialize::Transform::Truncate) = self.transform {
             let (lanes, tail) = bytes.as_chunks::<4>();
             if self.dtype != DataType::Float32 || !tail.is_empty() {
