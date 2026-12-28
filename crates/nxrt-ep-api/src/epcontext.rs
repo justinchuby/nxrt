@@ -375,24 +375,15 @@ mod tests {
         fn sync(&self) -> Result<()> {
             Ok(())
         }
-
-        fn begin_device_graph_capture(&self, _kernels: &[&dyn Kernel]) -> Result<()> {
-            Ok(())
-        }
-
-        fn reset_device_graph(&self) -> Result<bool> {
-            Ok(true)
-        }
     }
 
     #[test]
-    fn legacy_graph_slot_never_authorizes_owned_capture_or_reset() {
+    fn unsupported_graph_provider_rejects_capture_replay_and_retirement() {
         use crate::{DeviceGraphOwner, DeviceGraphSlot, DeviceGraphToken};
 
         let provider = PlainEp;
         let slot = DeviceGraphSlot::Primary;
         let owner = DeviceGraphOwner::new();
-        provider.begin_device_graph_capture_in(slot, &[]).unwrap();
         let error = provider
             .begin_owned_device_graph_capture(owner, slot, None, &[], Vec::new())
             .unwrap_err();
@@ -405,7 +396,19 @@ mod tests {
         assert!(!provider.has_owned_device_graph(token).unwrap());
         assert!(provider.abort_owned_device_graph_capture(token).is_err());
         assert!(provider.reset_owned_device_graph(token).is_err());
-        assert!(provider.reset_device_graph_in(slot).unwrap());
+        assert!(provider.end_owned_device_graph_capture(token).is_err());
+        assert!(provider.replay_owned_device_graph(token).is_err());
+        assert!(
+            provider
+                .replay_owned_device_graph_segment(token, 0)
+                .is_err()
+        );
+        assert!(
+            provider
+                .retain_owned_device_graph_executable(token)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]

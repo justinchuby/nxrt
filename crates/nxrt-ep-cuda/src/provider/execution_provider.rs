@@ -2040,58 +2040,6 @@ impl ExecutionProvider for CudaExecutionProvider {
         unsafe { self.runtime.dtod_async(src_ptr, dst_ptr, bytes) }
     }
 
-    fn begin_device_graph_capture(&self, kernels: &[&dyn Kernel]) -> Result<()> {
-        self.runtime.begin_graph_capture(kernels)
-    }
-
-    fn end_device_graph_capture(&self) -> Result<()> {
-        self.runtime.end_graph_capture()
-    }
-
-    fn abort_device_graph_capture(&self) -> Result<()> {
-        self.runtime.abort_graph_capture()
-    }
-
-    fn replay_device_graph(&self) -> Result<()> {
-        self.runtime.replay_graph()
-    }
-
-    fn replay_device_graph_segment(&self, index: usize) -> Result<()> {
-        self.runtime.replay_graph_segment(index)
-    }
-
-    fn reset_device_graph(&self) -> Result<bool> {
-        self.runtime.reset_graph()
-    }
-
-    fn begin_device_graph_capture_in(
-        &self,
-        slot: DeviceGraphSlot,
-        kernels: &[&dyn Kernel],
-    ) -> Result<()> {
-        self.runtime.begin_graph_capture_in(slot, kernels)
-    }
-
-    fn end_device_graph_capture_in(&self, slot: DeviceGraphSlot) -> Result<()> {
-        self.runtime.end_graph_capture_in(slot)
-    }
-
-    fn abort_device_graph_capture_in(&self, slot: DeviceGraphSlot) -> Result<()> {
-        self.runtime.abort_graph_capture_in(slot)
-    }
-
-    fn replay_device_graph_in(&self, slot: DeviceGraphSlot) -> Result<()> {
-        self.runtime.replay_graph_in(slot)
-    }
-
-    fn replay_device_graph_segment_in(&self, slot: DeviceGraphSlot, index: usize) -> Result<()> {
-        self.runtime.replay_graph_segment_in(slot, index)
-    }
-
-    fn reset_device_graph_in(&self, slot: DeviceGraphSlot) -> Result<bool> {
-        self.runtime.reset_graph_in(slot)
-    }
-
     fn begin_owned_device_graph_capture(
         &self,
         owner: DeviceGraphOwner,
@@ -2205,14 +2153,6 @@ impl ExecutionProvider for CudaExecutionProvider {
 
     fn defers_device_validation(&self) -> bool {
         self.runtime.eager_sync_deferred()
-    }
-
-    fn has_device_graph_in(&self, slot: DeviceGraphSlot) -> Result<bool> {
-        // The CUDA EP owns one `CudaGraphLifecycle` per slot whose segments can be
-        // reset out-of-band (kernel-variant eviction retires kernels baked into a
-        // captured graph and resets both slots). Report the real per-slot liveness
-        // so the executor re-warms instead of replaying an emptied slot.
-        self.runtime.has_graph_executable_in(slot)
     }
 
     fn poll_device_validation_completion(
