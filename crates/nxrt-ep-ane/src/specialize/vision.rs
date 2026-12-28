@@ -515,3 +515,77 @@ pub(super) fn overlap_add(g: &Source, b: &Builder, n: &Node, x: &Tensor) -> Resu
     }
     sum.ok_or_else(|| "empty overlap-add crop".into())
 }
+
+// For non-overlapping patches, fold the temporal kernel into channels.
+// NCDHW filters already have contiguous (C, KT) rows. Stacking complete
+// frames along height preserves the output order without inter-frame taps.
+pub(super) fn video_patch(
+    g: &Source,
+    b: &Builder,
+    conv: &Node,
+    source: ValueId,
+    x: &Tensor,
+    result: ValueId,
+) -> Result<Tensor> {
+    let [Some(data), Some(filter), rest @ ..] = conv.inputs() else {
+        return Err("video patch requires input and filter".into());
+    };
+    let [n, c, d, h, w] = dims(g, *data)?[..] else {
+        return Err("expected NCDHW".into());
+    };
+    let [o, ic, kt, kh, kw] = dims(g, *filter)?[..] else {
+        return Err("expected OIDHW".into());
+    };
+    let stride = [kt as i64, kh as i64, kw as i64];
+    if c != ic
+        || d % kt != 0
+        || h % kh != 0
+        || w % kw != 0
+        || conv.attr("strides").and_then(|a| a.as_ints()) != Some(&stride[..])
+        || !conv.attributes.iter().all(|(key, a)| match key.as_str() {
+            "strides" => true,
+            "kernel_shape" => a.as_ints() == Some(&stride[..]),
+            "group" => a.as_int() == Some(1),
+            "auto_pad" => a.as_str() == Some("NOTSET"),
+            "dilations" => a.as_ints() == Some(&[1; 3][..]),
+            "pads" => a.as_ints() == Some(&[0; 6][..]),
+            _ => false,
+        })
+        || g.value(source).dtype() != DataType::Float32
+        || dims(g, result)? != [n, o, d / kt, h / kh, w / kw]
+        || g.value(*data).dtype() != DataType::Float32
+        || g.value(*filter).dtype() != DataType::Float32
+    {
+        return Err("video Conv needs complete unpadded patches with matching strides".into());
+    }
+    let frames_first = source != *data;
+    let expected = if frames_first {
+        [n, d, c, h, w]
+    } else {
+        [n, c, d, h, w]
+    };
+    if dims(g, source)? != expected || x.shape() != [n, expected[1], expected[2] * h, w] {
+        return Err("video patch input layout mismatch".into());
+    }
+    let mut data = *x;
+    if frames_first {
+        data = b.transpose(&b.reshape(&data, [n, d, c, h * w])?, [0, 2, 1, 3])?;
+    }
+    if kt > 1 && d > kt {
+        data = b.transpose(&b.reshape(&data, [n * c, d / kt, kt, h * w])?, [0, 2, 1, 3])?;
+    }
+    let data = b.reshape(&data, [n, c * kt, (d / kt) * h, w])?;
+    let weight = projection::projection_constant(g, b, *filter, &[o, c * kt, kh, kw], false)?;
+    let bias = match rest {
+        [] => None,
+        [Some(id)] if g.value(*id).dtype() == DataType::Float32 && dims(g, *id)? == [o] => {
+            Some(projection::projection_constant(g, b, *id, &[o], false)?)
+        }
+        _ => return Err("video patch requires optional constant channel bias".into()),
+    };
+    let desc = ane::Convolution2dDescriptor {
+        strides: [kh, kw],
+        ..Default::default()
+    };
+    Ok(b.convolution_2d(&data, &weight, bias.as_ref(), &desc)?)
+}

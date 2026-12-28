@@ -11,6 +11,7 @@ pub(super) enum Region {
     },
     OverlapAdd(ValueId),
     WidthUpsample(ValueId),
+    VideoPatch(ValueId),
     TiledConvTranspose {
         source: ValueId,
         tile: usize,
@@ -75,6 +76,7 @@ impl Region {
             Self::BiasedProjection { source, .. }
             | Self::OverlapAdd(source)
             | Self::WidthUpsample(source)
+            | Self::VideoPatch(source)
             | Self::TiledConvTranspose { source, .. }
             | Self::SpatialMax { source, .. }
             | Self::TransposeChannels(source)
@@ -221,6 +223,26 @@ impl Region {
                     && dims(g, source)? == [batch, rows, outer * inner] =>
             {
                 Ok(Some(Self::TransposeChannels(source)))
+            }
+            "Reshape"
+                if n.inputs().len() == 2
+                    && n.attributes
+                        .iter()
+                        .all(|(k, a)| k == "allowzero" && matches!(a.as_int(), Some(0 | 1)))
+                    && let Ok(conv) = prev(id, "Conv")
+                    && dims(g, id)?.len() == 5 =>
+            {
+                let x = input(conv, 0)?;
+                let source = if let Ok(tr) = prev(x, "Transpose")
+                    && tr.attributes.len() == 1
+                    && tr.inputs().len() == 1
+                    && tr.attr("perm").and_then(|a| a.as_ints()) == Some(&[0, 2, 1, 3, 4][..])
+                {
+                    input(tr, 0)?
+                } else {
+                    x
+                };
+                Ok(Some(Self::VideoPatch(source)))
             }
             "Reshape"
                 if let Ok(norm) = prev(id, "InstanceNormalization")
@@ -679,6 +701,13 @@ impl Compiler<'_> {
         let g = self.g;
         let shape = dims(g, out)?;
         match r {
+            Region::VideoPatch(source) => {
+                let view = producer(g, out, "Reshape")?;
+                let result = input(view, 0)?;
+                let y =
+                    vision::video_patch(g, b, producer(g, result, "Conv")?, source, &x, result)?;
+                reshape(b, &y, &surface_shape(g, out, shape))
+            }
             Region::BiasedProjection { product, bias, .. } => {
                 let mut gemm = producer(g, product, "Gemm")?.clone();
                 gemm.push_input(Some(bias));
