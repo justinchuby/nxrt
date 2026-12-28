@@ -15,7 +15,7 @@ struct WorkspaceUpdate {
 /// Indexed by Native execution order. The first region of a synchronous
 /// provider owns both lifetime peaks. All other providers keep private lanes.
 pub struct RegionWorkspaces {
-    assignments: Box<[WorkspaceAssignment]>,
+    assignments: smallvec::SmallVec<WorkspaceAssignment, 1>,
     // Refilled at preparation. Never retain a candidate or a grant here.
     peaks: Vec<WorkspaceBounds>,
 }
@@ -122,7 +122,8 @@ impl RegionWorkspaces {
             .iter()
             .enumerate()
             .map(|(i, region)| {
-                let owner = if !region.workspace_node_locations().is_empty()
+                let owner = if regions.len() > 1
+                    && !region.workspace_node_locations().is_empty()
                     && region.shareable_workspace()
                 {
                     // Allocation and funding identities must both agree. Neither
@@ -262,6 +263,21 @@ pub struct RegionExecution<'a> {
 }
 
 impl RegionExecution<'_> {
+    /// Identity ports may use the executor's ordinary binding operations.
+    /// A borrowed scratch lane must stay inside the scoped region protocol.
+    pub fn private_executor(&mut self) -> Result<&mut Executor> {
+        if self.owner.is_some() {
+            return Err(RuntimeError::Internal(
+                "a borrowed workspace requires scoped region bindings".into(),
+            ));
+        }
+        Ok(self.executor)
+    }
+
+    pub fn provider(&self) -> &Arc<dyn ExecutionProvider> {
+        self.executor.provider()
+    }
+
     fn exchange(&mut self) {
         if let Some(owner) = &mut self.owner {
             std::mem::swap(&mut self.executor.workspaces, &mut owner.workspaces);

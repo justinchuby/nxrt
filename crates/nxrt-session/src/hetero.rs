@@ -76,8 +76,9 @@ use crate::error::{Result, SessionError};
 use crate::executor::{Executor, executor_owns_node};
 use crate::placement::{EpCandidate, LoweredCoverCost, PlacementControl, PlacementPlanner};
 use crate::plugin_provider::{DeviceRegionPorts, StrictDeviceAdmission, StrictDeviceRegionOffer};
-use crate::session_plan::SessionPlan;
+use crate::session_plan::{NativeRegions, SessionPlan};
 use crate::tensor::{DeviceIoBinding, Tensor};
+use nxrt_executor::selected::RegionExecution;
 
 mod residents;
 use residents::{BoundaryLayout, BoundaryLayouts, RegionSlot, RegionSlots, RegionValues};
@@ -7201,11 +7202,150 @@ struct DeviceCall {
     independent_cpu: usize,
 }
 
+/// The schedule controls the port mapping and the lifetime of intermediate
+/// values. Workspace ownership, batch progression and retirement order are
+/// independent of that mapping.
+trait RegionSchedule {
+    fn target(&self, index: usize) -> &RegionTarget;
+    fn native(&mut self, index: usize, execution: RegionExecution<'_>) -> Result<()>;
+    fn device(
+        &mut self,
+        index: usize,
+        native: &mut NativeRegions,
+    ) -> Result<(CompletedBatch, usize)>;
+    fn retire(&mut self, index: usize, batch: CompletedBatch) -> Result<()>;
+}
+
+impl NativeRegions {
+    fn drive(
+        &mut self,
+        steps: std::ops::Range<usize>,
+        schedule: &mut impl RegionSchedule,
+    ) -> Result<()> {
+        let mut next = steps.start;
+        while next < steps.end {
+            let (batch, advanced) = match schedule.target(next) {
+                RegionTarget::Native(id) => {
+                    schedule.native(next, self.activate(id.0)?)?;
+                    (CompletedBatch::Ordinary(1), 0)
+                }
+                RegionTarget::Device(_) => schedule.device(next, self)?,
+            };
+            schedule.retire(next, batch)?;
+            // CPU steps overlapped with a Device batch retired their own
+            // last uses before the Device receipt arrived.
+            next += batch.len() + advanced;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn run_identity<T>(
+        &mut self,
+        bind: impl FnOnce(&mut Executor) -> Result<T>,
+    ) -> Result<T> {
+        let mut ports = IdentityPorts {
+            bind: Some(bind),
+            result: None,
+        };
+        self.drive(0..1, &mut ports)?;
+        Ok(ports.result.expect("identity schedule ran its sole region"))
+    }
+}
+
+// Statically dispatched so a single region needs no program allocation,
+// resident table, Device lane or dynamic callback.
+struct IdentityPorts<F, T> {
+    bind: Option<F>,
+    result: Option<T>,
+}
+
+impl<F: FnOnce(&mut Executor) -> Result<T>, T> RegionSchedule for IdentityPorts<F, T> {
+    fn target(&self, _: usize) -> &RegionTarget {
+        &RegionTarget::Native(NativeRegionId(0))
+    }
+
+    fn native(&mut self, _: usize, mut execution: RegionExecution<'_>) -> Result<()> {
+        let bind = self.bind.take().expect("one identity region");
+        self.result = Some(bind(execution.private_executor()?)?);
+        Ok(())
+    }
+
+    fn device(&mut self, _: usize, _: &mut NativeRegions) -> Result<(CompletedBatch, usize)> {
+        unreachable!("identity ports have a Native target")
+    }
+
+    fn retire(&mut self, _: usize, _: CompletedBatch) -> Result<()> {
+        // Outputs already belong to the caller. There are no crossing edges.
+        Ok(())
+    }
+}
+
+struct RoutedPorts<'a, 'input, 'ports, 'append, 'positions> {
+    routes: &'a mut RegionRouting,
+    inputs: RegionInputs<'input>,
+    residents: &'a mut RegionValues,
+    // Independent CPU work cannot access the outstanding Device lane.
+    lane: Option<&'a mut DeviceLane>,
+    bindings: Option<&'a mut HostBindings<'ports>>,
+    append: Option<fixed_append::Submission<'append, 'positions>>,
+}
+
+impl RegionSchedule for RoutedPorts<'_, '_, '_, '_, '_> {
+    fn target(&self, index: usize) -> &RegionTarget {
+        &self.routes.program.steps[index].runner
+    }
+
+    fn native(&mut self, index: usize, execution: RegionExecution<'_>) -> Result<()> {
+        self.routes.run_native_partition(
+            execution,
+            index,
+            self.inputs,
+            self.residents,
+            self.lane.as_deref_mut(),
+            self.bindings.as_deref_mut(),
+        )
+    }
+
+    fn device(
+        &mut self,
+        index: usize,
+        native: &mut NativeRegions,
+    ) -> Result<(CompletedBatch, usize)> {
+        let lane = self.lane.as_deref_mut().ok_or_else(|| {
+            SessionError::Internal(format!(
+                "Device region {index} in an independent CPU range. Rebuild placement"
+            ))
+        })?;
+        let mut run = DeviceRun {
+            native,
+            inputs: self.inputs,
+            residents: self.residents,
+            bound: self.bindings.as_deref(),
+            cpu: Ok(0),
+        };
+        let device = self
+            .routes
+            .run_device_regions(index, &mut run, lane, self.append.as_mut());
+        run.finish(index, device)
+    }
+
+    fn retire(&mut self, index: usize, batch: CompletedBatch) -> Result<()> {
+        self.routes.retire_regions(
+            index,
+            batch,
+            self.residents,
+            self.lane
+                .as_deref_mut()
+                .and_then(|lane| lane.workspace.as_deref_mut()),
+        )
+    }
+}
+
 /// Borrow one invocation's bindings for the entire submission. Keep the
 /// Host result separate until the Device receipt arrives. A CPU failure must
 /// neither abandon an unfenced stream nor invalidate a healthy capture.
 struct DeviceRun<'a, 'input> {
-    native: &'a mut [Executor],
+    native: &'a mut NativeRegions,
     inputs: RegionInputs<'input>,
     residents: &'a mut RegionValues,
     bound: Option<&'a HostBindings<'a>>,
@@ -7235,23 +7375,20 @@ impl DeviceRun<'_, '_> {
                 span.set_args(nxrt_tracer::Args::new().with("regions", count as u64));
                 span
             });
-        for index in next..next + count {
-            let result = executor
-                .run_native_partition(self.native, index, self.inputs, self.residents, None, None)
-                .and_then(|()| {
-                    executor.retire_regions(
-                        index,
-                        CompletedBatch::Ordinary(1),
-                        self.residents,
-                        None,
-                    )
-                });
-            if let Err(error) = result {
-                self.cpu = Err(error);
-                return;
-            }
-        }
-        self.cpu = Ok(count);
+        self.cpu = self
+            .native
+            .drive(
+                next..next + count,
+                &mut RoutedPorts {
+                    routes: executor,
+                    inputs: self.inputs,
+                    residents: self.residents,
+                    lane: None,
+                    bindings: None,
+                    append: None,
+                },
+            )
+            .map(|()| count);
     }
 
     fn finish(
@@ -7864,7 +8001,6 @@ pub(crate) struct RegionRouting {
     program: Arc<RegionProgram>,
     pub(crate) instance: nxrt_ep_api::executor_artifacts::ExecutorInstanceId,
     pub(crate) workspace_locations: std::sync::OnceLock<Box<[String]>>,
-    workspaces: nxrt_executor::selected::RegionWorkspaces,
     transfers: TransferRecovery,
     inputs: SuppliedHostInputs,
     private_feed: Option<(NativeRegionId, ValueId)>,
@@ -8489,7 +8625,6 @@ impl RegionRouting {
         Ok(Self {
             instance: nxrt_executor::issue_executor_instance_id()?,
             workspace_locations: Default::default(),
-            workspaces: nxrt_executor::selected::RegionWorkspaces::plan(native),
             leases: BoundaryLeases::default(),
             private_arena: false,
             transfers: TransferRecovery::default(),
@@ -8900,7 +9035,7 @@ impl RegionRouting {
 
     fn run_native_partition(
         &mut self,
-        native: &mut [Executor],
+        execution: RegionExecution<'_>,
         partition_index: usize,
         inputs: RegionInputs<'_>,
         residents: &mut RegionValues,
@@ -8909,17 +9044,13 @@ impl RegionRouting {
     ) -> Result<()> {
         let part = &self.program.steps[partition_index];
         let caller = plan.and_then(|plan| plan.caller(partition_index));
-        let RegionTarget::Native(index) = part.runner else {
-            unreachable!("expected native partition runner");
-        };
-        let child = &mut native[index.0];
         let ep = part.ep;
         let owner =
             self.program.providers.get(&ep).ok_or_else(|| {
                 SessionError::Internal(format!("missing partition EpId({})", ep.0))
             })?;
         let input_feeds = &part.input_feeds;
-        let consumer = Arc::clone(child.provider());
+        let consumer = Arc::clone(execution.provider());
         let mut batch = TransferBatch::new(residents, owner, &mut self.transfers);
         for input in input_feeds {
             if let InputSource::Materialize {
@@ -9072,7 +9203,6 @@ impl RegionRouting {
             Some((_, group)) => (group.loans.as_mut_slice(), group.persistent.as_mut_slice()),
             None => (&mut [][..], &mut [][..]),
         };
-        let execution = self.workspaces.activate(native, index.0)?;
         // SAFETY: the plan proves the reader's storage access or inserted
         // a transfer above. Output slots were verified at compile time and
         // each write owns a distinct resident until scoped completion. Arm
@@ -9781,7 +9911,7 @@ impl RegionRouting {
 
     pub(crate) fn execute_inputs(
         &mut self,
-        native: &mut [Executor],
+        native: &mut NativeRegions,
         inputs: RegionInputs<'_>,
         lane: Option<&mut DeviceLane>,
         outputs: RegionOutputs<'_>,
@@ -9800,7 +9930,7 @@ impl RegionRouting {
 
     fn dispatch(
         &mut self,
-        native: &mut [Executor],
+        native: &mut NativeRegions,
         inputs: RegionInputs<'_>,
         submission: DeviceSubmission<'_, '_>,
         target: Publication<'_, '_>,
@@ -9881,7 +10011,7 @@ impl RegionRouting {
 
     fn execute_bound_plan(
         &mut self,
-        native: &mut [Executor],
+        native: &mut NativeRegions,
         inputs: RegionInputs<'_>,
         lane: &mut DeviceLane,
         publication: Publication<'_, '_>,
@@ -9910,11 +10040,11 @@ impl RegionRouting {
 
     fn execute_regions(
         &mut self,
-        native: &mut [Executor],
+        native: &mut NativeRegions,
         inputs: RegionInputs<'_>,
         lane: &mut DeviceLane,
         mut publication: Publication<'_, '_>,
-        mut append: Option<fixed_append::Submission<'_, '_>>,
+        append: Option<fixed_append::Submission<'_, '_>>,
         residents: &mut RegionValues,
     ) -> Result<()> {
         self.last_transfer_count = 0;
@@ -9924,39 +10054,17 @@ impl RegionRouting {
             self.last_release_counts
                 .resize(self.program.resident_count, 0);
         }
-        let mut next = 0;
-        while next < self.program.steps.len() {
-            let start = next;
-            let (submitted, advanced) = match &self.program.steps[start].runner {
-                RegionTarget::Device(_) => {
-                    let mut run = DeviceRun {
-                        native,
-                        inputs,
-                        residents,
-                        bound: publication.bindings.as_deref(),
-                        cpu: Ok(0),
-                    };
-                    let device = self.run_device_regions(start, &mut run, lane, append.as_mut());
-                    run.finish(start, device)?
-                }
-                RegionTarget::Native(_) => {
-                    self.run_native_partition(
-                        native,
-                        start,
-                        inputs,
-                        residents,
-                        Some(lane),
-                        publication.bindings.as_deref_mut(),
-                    )?;
-                    (CompletedBatch::Ordinary(1), 0)
-                }
-            };
-            self.retire_regions(start, submitted, residents, lane.workspace.as_deref_mut())?;
-            next += submitted.len();
-            // CPU regions executed during the Device submission retired
-            // their own last uses immediately, including on long Host tails.
-            next += advanced;
-        }
+        native.drive(
+            0..self.program.steps.len(),
+            &mut RoutedPorts {
+                routes: self,
+                inputs,
+                residents,
+                lane: Some(lane),
+                bindings: publication.bindings.as_deref_mut(),
+                append,
+            },
+        )?;
 
         if self.last_transfer_count != self.program.plan.transfers.len() {
             return Err(SessionError::Internal(format!(

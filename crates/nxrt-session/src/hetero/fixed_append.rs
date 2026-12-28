@@ -13,7 +13,7 @@ use nxrt_ir::{Dim, SymbolId};
 /// The lane starts with an empty prefix. Dropping it retires the replay.
 pub struct FixedAppendLane<'a> {
     execution: &'a mut RegionRouting,
-    native: &'a mut [Executor],
+    native: &'a mut NativeRegions,
     bindings: HostBindings<'static>,
     routes: Vec<Route>,
     replays: Vec<PreparedDeviceReplay>,

@@ -1971,6 +1971,13 @@ the copy path. Caller inputs and initializers retain their original owners.
   including its pressure registration. Captures, pins and private arenas
   cannot borrow a shared lane.
 
+One scheduler advances both identity and remapped ports. It checks the
+executor instance against the workspace plan before each Native submission,
+including independent CPU work during a Device batch. It retires crossing
+values after completion. A single identity region stores its assignment
+inline and needs no crossing values or Device lane. Only scoped regional
+bindings may run with a borrowed workspace.
+
 Direct workspace preparation accepts partial metadata. All plans reject
 duplicate names and competing Host and external owners before reserving
 workspace. Shape checks on the supplied tensors take precedence.

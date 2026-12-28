@@ -5,6 +5,69 @@ use nxrt_memory_governor::{
     HolderId, HostWorkspacePool, LeaseLedger, LedgerGovernor, MemoryGovernor, ProcessMemoryManager,
 };
 
+#[test]
+fn region_schedule_checks_identity_workspace_before_publication() {
+    let build = || crate::InferenceSession::from_graph(build_chain(&["Relu"])).unwrap();
+    let mut session = build();
+    let mut foreign = build();
+    let mut bindings = [session
+        .allocate_device_output_binding("t0", DataType::Float32, vec![4], vec![4])
+        .unwrap()];
+    let sentinel = [0x55; 16];
+    bindings[0].write_bytes(0, &sentinel).unwrap();
+    let input = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
+    let feeds = [("x", &input)];
+    let views = [("x", input.borrow_host().unwrap())];
+
+    // Inject an executor from a different context with identical geometry.
+    // No entry point may submit it under the original workspace assignment.
+    std::mem::swap(
+        session.exec.single_mut().unwrap(),
+        foreign.exec.single_mut().unwrap(),
+    );
+    fn rejects<T>(result: crate::Result<T>) {
+        let error = result.err().expect("foreign executor must be rejected");
+        assert!(
+            error
+                .to_string()
+                .contains("region 0 has no matching workspace plan"),
+            "{error}"
+        );
+    }
+    rejects(
+        session
+            .exec
+            .prepare_with_device_bindings(&feeds, &mut bindings, None),
+    );
+    rejects(session.exec.run(&feeds));
+    rejects(session.exec.run_host_inputs(&views));
+    rejects(session.exec.run_scoped_host_inputs(&views));
+    rejects(session.exec.run_with_device_bindings(&feeds, &mut bindings));
+    rejects(
+        session
+            .exec
+            .run_scoped_host_inputs_with_device_bindings(&views, &mut bindings),
+    );
+    rejects(
+        session
+            .exec
+            .try_capture_with_device_bindings(&feeds, &mut bindings),
+    );
+    rejects(session.exec.replay_device_graph(&mut bindings));
+    assert_eq!(bindings[0].read_bytes().unwrap(), sentinel);
+    std::mem::swap(
+        session.exec.single_mut().unwrap(),
+        foreign.exec.single_mut().unwrap(),
+    );
+    let expected = session.exec.run(&feeds).unwrap();
+    assert_eq!(expected[0].to_vec_f32(), [0., 2., 0., 4.]);
+    session
+        .exec
+        .run_with_device_bindings(&feeds, &mut bindings)
+        .unwrap();
+    assert_eq!(bindings[0].read_bytes().unwrap(), expected[0].as_bytes());
+}
+
 fn softmax_chain(providers: &[ProviderPlacement]) -> (Graph, Vec<Partition>) {
     let mut graph = Graph::new();
     graph.set_opset_import(String::new(), 29);
@@ -151,13 +214,10 @@ fn serial_region_workspace_uses_one_pressure_reclaimable_peak_per_provider() {
             session.set_main_exec_pin_workspace_lane(false);
             // The second executor must return the original physical lane
             // even if it unwinds before dispatch.
-            let (routes, native) = session.exec.routed_mut().unwrap();
-            let mut other = build();
-            let (_, foreign) = other.exec.routed_mut().unwrap();
-            assert!(routes.workspaces.activate(foreign, 1).is_err());
-            drop(other);
+            let (_, native) = session.exec.routed_mut().unwrap();
             let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let _loan = routes.workspaces.activate(native, 1).unwrap();
+                let mut loan = native.activate(1).unwrap();
+                assert!(loan.private_executor().is_err());
                 panic!("injected region unwind");
             }));
             assert!(unwind.is_err());
