@@ -151,9 +151,11 @@ impl ExecutionProvider for AneExecutionProvider {
                     .tensor_shape()
                     .is_some_and(|s| !self.require_cached_model || nxrt_ir::is_fully_static(s))
             })
-            && g.outputs()
+            && (g
+                .outputs()
                 .iter()
                 .all(|&v| g.value(v).dtype() == DataType::Float32)
+                || specialize::mixed_ports(g))
     }
     fn admits_whole_partition(
         &self,
@@ -216,7 +218,7 @@ impl AneExecutionProvider {
             };
             (
                 specialize::borrowed_plan(graph, weights)?,
-                DataType::Float32,
+                g.value(g.outputs()[0]).dtype(),
             )
         } else {
             (lower::plan(g, materialize)?, DataType::Float16)
@@ -383,7 +385,9 @@ fn partition_feeds(
             tensor,
             dtype: g.value(g.inputs()[index]).dtype(),
             index,
-            shape: if dtype == DataType::Float32 {
+            shape: if dtype == DataType::Float32
+                || g.value(g.inputs()[index]).dtype() != DataType::Float16
+            {
                 specialize::dims(g, g.inputs()[index])?
             } else {
                 tensor.shape().to_vec()

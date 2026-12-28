@@ -244,6 +244,13 @@ Set `ep.ane.allow_fp16_compute=1` in `PluginSessionOptions` to allow FP16
 computation on supported graphs with FP32 ports. Omitting the option
 or setting it to `0` keeps the default FP16-only plugin contract. Each new
 session reads its own value.
+
+With this option, a static partition can also combine FP32 conditioning
+and FP16 activations when every output is FP16. Input surfaces keep the
+declared types, and the output stays in FP16. This mode still enforces
+operator precision requirements, including the GroupNormalization stash.
+Mixed output types are unsupported.
+
 For symbolic inputs, discovery checks a private graph at unit extents. Graphs
 that cannot be specialized at those extents need fixed session dimensions.
 The plugin binds actual positive input extents and validates shared symbols
