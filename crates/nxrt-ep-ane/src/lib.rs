@@ -472,6 +472,9 @@ impl FeedSpec {
         if let Some(specialize::Transform::Coordinates(bank)) = &self.transform {
             return write_features(buf, |dst| bank.write(bytes, dst));
         }
+        if let Some(specialize::Transform::Offsets(offset)) = &self.transform {
+            return offset.write(bytes, buf);
+        }
         if let Some(specialize::Transform::Mask(mask)) = &self.transform {
             if self.dtype != mask.dtype() {
                 return Err(error("invalid mask binding"));

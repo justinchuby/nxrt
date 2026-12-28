@@ -111,10 +111,11 @@ impl TensorData {
     }
 
     /// Convert one element per UInt16 index directly into its surface lane.
+    /// Calls are in dense logical order, including across padded rows.
     pub fn write_u16_from<T>(
         &self,
         data: &[T],
-        convert: impl Fn(&T) -> u16,
+        convert: impl FnMut(&T) -> u16,
     ) -> Result<(), TensorDataError> {
         self.write_converted(data, convert)
     }
@@ -122,7 +123,7 @@ impl TensorData {
     fn write_converted<T, U: TensorElement>(
         &self,
         data: &[T],
-        convert: impl Fn(&T) -> U,
+        mut convert: impl FnMut(&T) -> U,
     ) -> Result<(), TensorDataError> {
         self.expect_data_type(U::DATA_TYPE)?;
         self.expect_length(data.len())?;

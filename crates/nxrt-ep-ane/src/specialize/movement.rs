@@ -353,6 +353,17 @@ pub(super) fn row_selector(g: &Graph, n: &Node) -> Option<(usize, usize, bool)> 
     Some((g.inputs().iter().position(|&v| v == ids)?, batch, last))
 }
 
+// build_source validates every Reshape, including views folded into
+// a constant embedding matrix.
+fn embedding_source(g: &Graph, table: ValueId) -> Option<ValueId> {
+    if g.is_constant_initializer(table) {
+        return Some(table);
+    }
+    let n = producer(g, table, "Reshape").ok()?;
+    let raw = input(n, 0).ok()?;
+    (g.is_constant_initializer(raw) && g.value(raw).dtype() == DataType::Float32).then_some(raw)
+}
+
 // A UInt16 surface can be shared only when all reads normalize negative
 // indices against the same number of rows. No integer math is promoted.
 pub(super) fn index_rows(g: &Graph, id: ValueId) -> Option<usize> {
@@ -380,7 +391,7 @@ pub(super) fn index_rows(g: &Graph, id: ValueId) -> Option<usize> {
         let [count, _] = dims(g, table).ok()?[..] else {
             return None;
         };
-        if (!g.is_constant_initializer(table) && !dims(g, id).ok()?.is_empty())
+        if (embedding_source(g, table).is_none() && !dims(g, id).ok()?.is_empty())
             || g.value(table).dtype() != DataType::Float32
             || count > MAX_GATHER_ROWS
             || rows.is_some_and(|r| r != count)
@@ -403,7 +414,8 @@ pub(super) fn embedding(
     };
     // MIL Gather operates on the innermost axis. Pack the table in
     // that order once and restore the feature axis after selection.
-    let weights = projection::projection_constant(g, b, table, &[width, rows], true)?;
+    let source = embedding_source(g, table).ok_or("expected a constant embedding matrix")?;
+    let weights = projection::projection_constant(g, b, source, &[width, rows], true)?;
     let selected = b.gather(&weights, &indices, 1)?;
     Ok(match indices.shape() {
         [_] => b.transpose(&selected, [1, 0])?,

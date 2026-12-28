@@ -5987,7 +5987,7 @@ fn native_fourier_suffix_bypasses_live_scale() {
     }
 }
 
-fn prefix_visibility(columns: [i64; 3], fill: f32) -> Graph {
+fn summed_mask() -> (Graph, ValueId, ValueId) {
     let mut g = Graph::new();
     g.set_opset_import("", 29);
     let x = g.create_value(DataType::Float32, static_shape([2, 3]));
@@ -6002,6 +6002,11 @@ fn prefix_visibility(columns: [i64; 3], fill: f32) -> Graph {
         &[("to", Attribute::Int(7))],
     );
     g.value_mut(idx).set_dtype(DataType::Int64);
+    (g, x, idx)
+}
+
+fn prefix_visibility(columns: [i64; 3], fill: f32) -> Graph {
+    let (mut g, _, idx) = summed_mask();
     let table = weight(&mut g, DataType::Int64, &[4], &[i64::MIN, 1, 2, i64::MAX]);
     let count = op(&mut g, "Gather", &[table, idx], &[2, 1], &[]);
     g.value_mut(count).set_dtype(DataType::Int64);
@@ -6283,5 +6288,77 @@ fn native_coordinate_bank_preserves_axis_order_and_large_phases() {
             assert!((out[0][i] + p.sin()).abs() < 0.001);
             assert!((out[1][i] + p.cos()).abs() < 0.001);
         }
+    }
+}
+
+fn offset_tables(second_rows: usize) -> (Graph, ValueId) {
+    let (mut g, x, idx) = summed_mask();
+    let pred = op(&mut g, "Cast", &[x], &[2, 3], &[("to", Attribute::Int(9))]);
+    g.value_mut(pred).set_dtype(DataType::Bool);
+    let columns = weight(&mut g, DataType::Int64, &[3], &[0i64, 1, 2]);
+    let offsets = op(&mut g, "Sub", &[columns, idx], &[2, 3], &[]);
+    g.value_mut(offsets).set_dtype(DataType::Int64);
+    let hidden = weight(&mut g, DataType::Int64, &[], &[-1i64]);
+    let ids = op(&mut g, "Where", &[pred, offsets, hidden], &[2, 3], &[]);
+    g.value_mut(ids).set_dtype(DataType::Int64);
+    for (i, rows) in [5, second_rows].into_iter().enumerate() {
+        let data = (0..rows * 4)
+            .map(|j| (j + 32 * i) as f32)
+            .collect::<Vec<_>>();
+        let table = weight(&mut g, DataType::Float32, &[1, rows, 4], &data);
+        let shape = weight(&mut g, DataType::Int64, &[2], &[rows as i64, 4]);
+        let matrix = op(&mut g, "Reshape", &[table, shape], &[rows, 4], &[]);
+        let y = op(&mut g, "Gather", &[matrix, ids], &[2, 3, 4], &[]);
+        g.add_output(y);
+    }
+    (g, ids)
+}
+
+#[test]
+fn offset_tables_require_one_private_row_domain() {
+    let (mut g, ids) = offset_tables(5);
+    let p = build(&g).unwrap();
+    let offsets = p
+        .inputs
+        .values()
+        .filter_map(|(_, t)| match t {
+            Some(Transform::Offsets(o)) => Some(o),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(offsets.len(), 1);
+    let buf = ane::TensorData::from_slice(&[0u16; 6], [2, 3]).unwrap();
+    let mask = [1f32, 0.9999, 0., 1., 1., 1.];
+    offsets[0].write(bytemuck::cast_slice(&mask), &buf).unwrap();
+    assert_eq!(&*buf.read::<u16>().unwrap(), &[4, 0, 4, 2, 3, 4]);
+    for x in [10f32, f32::INFINITY, f32::NAN] {
+        assert!(
+            offsets[0]
+                .write(bytemuck::cast_slice(&[x; 6]), &buf)
+                .is_err()
+        );
+    }
+    let escaped = op(
+        &mut g,
+        "Cast",
+        &[ids],
+        &[2, 3],
+        &[("to", Attribute::Int(1))],
+    );
+    g.add_output(escaped);
+    assert!(build(&g).is_err());
+    assert!(build(&offset_tables(6).0).is_err());
+}
+
+#[test]
+#[ignore = "requires Apple Neural Engine"]
+fn native_offset_tables_share_indices_without_rounding() {
+    let out = run_native(offset_tables(5).0, &[&[1., 0.9999, 0., 1., 1., 1.]]);
+    for (i, actual) in out.iter().enumerate() {
+        let expected = [4, 0, 4, 2, 3, 4]
+            .into_iter()
+            .flat_map(|r| (0..4).map(move |j| (i * 32 + 4 * r + j) as f32))
+            .collect::<Vec<_>>();
+        assert_eq!(actual, &expected);
     }
 }

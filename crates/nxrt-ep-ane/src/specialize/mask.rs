@@ -142,37 +142,16 @@ impl Visibility {
         let [Some(table), Some(index)] = gather.inputs() else {
             return None;
         };
-        let cast = producer(g, *index, "Cast").ok()?;
-        let total = input(cast, 0).ok()?;
-        let sum = producer(g, total, "ReduceSum").ok()?;
-        let [Some(src), Some(axis)] = sum.inputs() else {
-            return None;
-        };
-        let [rows, width] = dims(g, *src).ok()?[..] else {
-            return None;
-        };
+        let (slot, rows, width) = row_sum(g, *index)?;
         let [columns] = dims(g, *ids).ok()?[..] else {
             return None;
         };
-        let slot = g.inputs().iter().position(|v| v == src)?;
         if !n.attributes.is_empty()
-            || !casts_to(cast, DataType::Int64)
             || !gather.attributes.keys().all(|k| k == "axis")
             || movement::axis(gather, 1).ok()? != 0
-            || !sum.attributes.is_empty()
-            || dims(g, *axis).ok()? != [1]
-            || !matches!(ints(g, *axis).ok()?.as_slice(), [1] | [-1])
-            || g.value(*src).dtype() != DataType::Float32
-            || g.value(total).dtype() != DataType::Float32
             || g.value(*out).dtype() != DataType::Bool
             || dims(g, *out).ok()? != [rows, columns]
-            || dims(g, total).ok()? != [rows, 1]
-            || [*limit, *index].into_iter().any(|v| {
-                g.value(v).dtype() != DataType::Int64
-                    || g.value(v).is_graph_output()
-                    || g.uses(v).len() != 1
-                    || dims(g, v).ok().as_deref() != Some(&[rows, 1])
-            })
+            || !private_index(g, *limit, [rows, 1])
         {
             return None;
         }
@@ -313,9 +292,8 @@ impl Visibility {
                     return Err(error("prefix mask surface size mismatch"));
                 }
                 for (src, row) in data.chunks_exact(width).zip(dst.chunks_exact_mut(columns)) {
-                    let sum = src.iter().map(|&x| f32::from_ne_bytes(x)).sum::<f32>();
-                    let index = nxrt_ir::try_resolve_axis(sum as i64, lengths.len())
-                        .filter(|_| sum.is_finite())
+                    let index = mask_length(src)
+                        .and_then(|length| nxrt_ir::try_resolve_axis(length, lengths.len()))
                         .ok_or_else(|| error("mask sum outside Gather table"))?;
                     let (visible, hidden) = row.split_at_mut(lengths[index]);
                     visible.fill(1.);
@@ -355,6 +333,148 @@ impl Visibility {
             for (lane, b) in data.iter_mut().zip(row.chunks_exact(4)) {
                 *lane = f32::from(f32::from_ne_bytes(b.try_into().unwrap()) != 0.);
             }
+        }
+        Ok(())
+    }
+}
+
+fn mask_length(row: &[[u8; 4]]) -> Option<i64> {
+    let sum = row.iter().map(|&v| f32::from_ne_bytes(v)).sum::<f32>();
+    // The upper bound of the signed integer range is exclusive.
+    let min = i64::MIN as f32;
+    (min..-min).contains(&sum).then_some(sum as i64)
+}
+
+fn private_index(g: &Graph, v: ValueId, shape: [usize; 2]) -> bool {
+    g.value(v).dtype() == DataType::Int64
+        && !g.value(v).is_graph_output()
+        && g.uses(v).len() == 1
+        && dims(g, v).ok().as_deref() == Some(&shape)
+}
+
+// Exact Cast(ReduceSum(feed, last axis)) feeding one integer consumer.
+fn row_sum(g: &Source, index: ValueId) -> Option<(usize, usize, usize)> {
+    let cast = producer(g, index, "Cast").ok()?;
+    let total = input(cast, 0).ok()?;
+    let sum = producer(g, total, "ReduceSum").ok()?;
+    let [Some(src), Some(axis)] = *sum.inputs() else {
+        return None;
+    };
+    let [rows, width] = dims(g, src).ok()?[..] else {
+        return None;
+    };
+    let slot = g.inputs().iter().position(|&v| v == src)?;
+    if !casts_to(cast, DataType::Int64)
+        || !sum.attributes.is_empty()
+        || dims(g, axis).ok()? != [1]
+        || !matches!(ints(g, axis).ok()?.as_slice(), [1] | [-1])
+        || g.value(src).dtype() != DataType::Float32
+        || g.value(total).dtype() != DataType::Float32
+        || dims(g, total).ok()? != [rows, 1]
+        || !private_index(g, index, [rows, 1])
+    {
+        return None;
+    }
+    Some((slot, rows, width))
+}
+
+#[derive(Clone)]
+pub(crate) struct Offsets {
+    pub(super) batch: usize,
+    pub(super) columns: std::sync::Arc<[i64]>,
+    rows: usize,
+    hidden: i64,
+}
+
+impl Offsets {
+    // Where(mask, positions - row_sum(mask), hidden) shared by Gather tables.
+    pub(super) fn detect(
+        g: &Source,
+        n: &Node,
+        captured: &mut HashSet<ValueId>,
+    ) -> Option<(ValueId, (usize, Self))> {
+        if n.op_type != "Where" || !n.attributes.is_empty() {
+            return None;
+        }
+        let ([Some(pred), Some(indices), Some(fill)], [Some(out)]) = (n.inputs(), n.outputs())
+        else {
+            return None;
+        };
+        let rows = movement::index_rows(g, *out)?;
+        let sub = producer(g, *indices, "Sub").ok()?;
+        let [Some(base), Some(index)] = *sub.inputs() else {
+            return None;
+        };
+        let (slot, batch, width) = row_sum(g, index)?;
+        let cast = producer(g, *pred, "Cast").ok()?;
+        if !sub.attributes.is_empty()
+            || !private_index(g, *indices, [batch, width])
+            || !casts_to(cast, DataType::Bool)
+            || input(cast, 0).ok()? != g.inputs()[slot]
+            || g.value(*pred).dtype() != DataType::Bool
+            || dims(g, *pred).ok()? != [batch, width]
+            || dims(g, *out).ok()? != [batch, width]
+            || dims(g, base).ok()? != [width]
+            || !dims(g, *fill).ok()?.is_empty()
+        {
+            return None;
+        }
+        let hidden = *ints(g, *fill).ok()?.first()?;
+        let columns = constant(g, base, DataType::Int64)
+            .ok()?
+            .data
+            .chunks_exact(8)
+            .map(|v| i64::from_le_bytes(v.try_into().unwrap()))
+            .collect();
+        captured.extend([index, *indices, *out]);
+        Some((
+            *out,
+            (
+                slot,
+                Self {
+                    batch,
+                    columns,
+                    rows,
+                    hidden,
+                },
+            ),
+        ))
+    }
+
+    // The converter visits logical lanes in order, skipping surface padding.
+    // A failed conversion returns before the surface can be submitted.
+    pub(crate) fn write(&self, bytes: &[u8], buf: &ane::TensorData) -> nxrt_ep_api::Result<()> {
+        let (src, rest) = bytes.as_chunks::<4>();
+        let width = self.columns.len();
+        if !rest.is_empty() || src.len() != self.batch * width {
+            return Err(error("offset mask size mismatch"));
+        }
+        let mut i = 0;
+        let mut length = None;
+        let mut invalid = false;
+        buf.write_u16_from(src, |&lane| {
+            let column = i % width;
+            if column == 0 {
+                length = mask_length(&src[i..i + width]);
+                invalid |= length.is_none();
+            }
+            i += 1;
+            let index = if f32::from_ne_bytes(lane) == 0. {
+                Some(self.hidden)
+            } else {
+                length.and_then(|n| self.columns[column].checked_sub(n))
+            };
+            match index.and_then(|v| nxrt_ir::try_resolve_axis(v, self.rows)) {
+                Some(row) => row as u16,
+                None => {
+                    invalid = true;
+                    0
+                }
+            }
+        })
+        .map_err(error)?;
+        if invalid {
+            return Err(error("invalid mask sum or offset outside Gather table"));
         }
         Ok(())
     }

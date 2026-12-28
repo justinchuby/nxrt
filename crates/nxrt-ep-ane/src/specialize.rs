@@ -15,6 +15,7 @@ pub(super) enum Transform {
     Indices(usize),
     RowSelector { last: bool },
     Mask(mask::Visibility),
+    Offsets(mask::Offsets),
 }
 mod fourier;
 pub(super) use fourier::Fourier;
@@ -809,6 +810,7 @@ fn promoted_inputs(
     order: &[nxrt_ir::NodeId],
     masks: &HashMap<ValueId, (usize, mask::Visibility)>,
     indices: &HashMap<ValueId, usize>,
+    offsets: &HashMap<ValueId, (usize, mask::Offsets)>,
 ) -> Result<HashSet<ValueId>> {
     // INT64 feeds can be cast once while writing the input surface
     // when every use up to the explicit FP32 or Bool cast only rearranges or
@@ -858,14 +860,14 @@ fn promoted_inputs(
             {
                 continue;
             }
-            if masks.contains_key(&out) {
+            if masks.contains_key(&out) || offsets.contains_key(&out) {
                 continue;
             }
             // Keep visibility separate from floating-point additive bias.
             // View changes and conjunctions preserve canonical zero/one values.
             if g.value(value).dtype() == DataType::Bool {
                 match (slot, n.op_type.as_str(), g.value(out).dtype()) {
-                    (0, "Unsqueeze", DataType::Bool)
+                    (0, "Unsqueeze" | "Expand", DataType::Bool)
                         if n.inputs().len() == 2 && n.attributes.is_empty() =>
                     {
                         promoted.insert(out);
@@ -1028,7 +1030,11 @@ fn build_source(g: &Source) -> Result<lower::Plan> {
             Some((n.outputs()[0]?, spec))
         })
         .collect::<HashMap<_, _>>();
-    let promoted = promoted_inputs(g, &order, &masks, &indices)?;
+    let offsets = order
+        .iter()
+        .filter_map(|&id| mask::Offsets::detect(g, g.node(id), &mut captured))
+        .collect::<HashMap<_, _>>();
+    let promoted = promoted_inputs(g, &order, &masks, &indices, &offsets)?;
     let mut live: HashSet<_> = g.outputs().iter().copied().collect();
     let mut regions = HashMap::new();
     let mut filters = HashMap::new();
@@ -1093,7 +1099,7 @@ fn build_source(g: &Source) -> Result<lower::Plan> {
         if !live.contains(&out) {
             continue;
         }
-        if masks.contains_key(&out) {
+        if masks.contains_key(&out) || offsets.contains_key(&out) {
             // The feed packs the mask directly. Other uses keep Pad live.
             continue;
         }
@@ -1221,6 +1227,13 @@ fn build_source(g: &Source) -> Result<lower::Plan> {
         if let Some(&(slot, batch, last)) = selectors.get(&out) {
             let port = c.b.placeholder([batch], ane::DataType::UInt16)?;
             inputs.insert(port, (slot, Some(Transform::RowSelector { last })));
+            c.values.insert(out, port);
+            continue;
+        }
+        if let Some((slot, offset)) = offsets.get(&out) {
+            let port =
+                c.b.placeholder([offset.batch, offset.columns.len()], ane::DataType::UInt16)?;
+            inputs.insert(port, (*slot, Some(Transform::Offsets(offset.clone()))));
             c.values.insert(out, port);
             continue;
         }

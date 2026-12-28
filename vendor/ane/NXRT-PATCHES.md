@@ -46,3 +46,6 @@ INT64 Gather indices before converting directly into UInt16 surface lanes.
 Give each broadcast multiplication its own MIL constant for a last-axis
 scale vector. Reusing one symbol across different broadcasts can apply lane
 zero to every feature on ANE. Keep payload deduplication in WeightFile.
+
+Allow stateful UInt16 converters in dense logical order. The provider
+computes per-row Gather offsets as it fills a strided index surface.
