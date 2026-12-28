@@ -45,7 +45,9 @@ impl Index {
         };
         let pipeline = self.pipeline;
         let schedulers: &[&str] = match pipeline {
-            StableDiffusionPipeline => &["PNDMScheduler", "DDIMScheduler"],
+            StableDiffusionPipeline => {
+                &["PNDMScheduler", "DDIMScheduler", "EulerDiscreteScheduler"]
+            }
             StableDiffusionXLPipeline => &["EulerDiscreteScheduler", "DDIMScheduler"],
             FluxPipeline => &["FlowMatchEulerDiscreteScheduler"],
         };
