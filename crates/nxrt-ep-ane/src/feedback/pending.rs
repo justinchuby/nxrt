@@ -126,6 +126,7 @@ mod tests {
         });
         let mut banks: [Arc<Bank>; 2] = std::array::from_fn(|_| {
             Arc::new(Bank {
+                exported: Default::default(),
                 home: layout.clone(),
                 fields: vec![],
                 grant: None,

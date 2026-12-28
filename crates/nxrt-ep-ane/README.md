@@ -176,10 +176,14 @@ The destination checks each original IOSurface against its compiled
 input spec after applying the session's slot permutation. A chain of
 imports maps directly to the original bank. Bindings of the same prepared
 projection reuse the allocation check only in the original field order.
-The original grant remains live
-through the last submission. A borrowed input uses a private
-request mapping so the destination cache cannot retain the source surfaces.
-The next output occupies a destination bank.
+The original grant remains live through the last submission. A borrowed
+bank and its receiving program can reuse a private request cache while
+both live. Each remembers one peer. Switching peers or dropping either
+endpoint retires their cache before its grants are released. In-flight
+submissions still own their individual mappings and leases until completion.
+The binding checks every input and output IOSurface ID on each use.
+The next output occupies a destination bank. See the
+[handoff measurements](../../docs/validation/state-kv/README.md#ane-cross-program-handoff).
 
 `storage()` separates logical state bytes from allocated bank and staging
 bytes. The limit covers these IOSurfaces. Model, driver and caller memory
