@@ -9295,16 +9295,16 @@ fn constant_pad_tail(graph: &Graph, value: ValueId, shape: &[usize]) -> Option<u
     extent.checked_sub(tail)
 }
 
-// Admit indexed padding only with a fully validated static plan. The
-// standalone kernel remains responsible for runtime pads and axes.
-fn indexed_pad_plan(
-    graph: &Graph,
-    node: &Node,
-    output: ValueId,
-    opset: u64,
-) -> Option<(nxrt_ir::pad::Mode, Vec<nxrt_ir::pad::PackedAxis>)> {
+// Only extents may be deferred until specialization. Runtime pad or axis
+// inputs remain the responsibility of the standalone kernel.
+enum IndexedPad {
+    Deferred,
+    Concrete(nxrt_ir::pad::Mode, Vec<nxrt_ir::pad::PackedAxis>),
+}
+
+fn indexed_pad_plan(graph: &Graph, node: &Node, output: ValueId, opset: u64) -> Option<IndexedPad> {
     let spec = nxrt_ir::pad::Parameters::parse(node, opset).ok()?;
-    let input = node.inputs()[0]?;
+    let input = node.inputs().first().copied().flatten()?;
     if opset < 11
         || spec.mode == nxrt_ir::pad::Mode::Constant
         || spec.value_input
@@ -9313,12 +9313,10 @@ fn indexed_pad_plan(
     {
         return None;
     }
-    let shape = logical_shape(graph, input).ok()?;
-    let result = logical_shape(graph, output).ok()?;
-    for dims in [&shape, &result] {
-        if !(1..=(i32::MAX - 3) as usize).contains(&nxrt_ir::checked_numel(dims)?) {
-            return None;
-        }
+    let source = graph.value(input).tensor_shape()?;
+    let target = graph.value(output).tensor_shape()?;
+    if source.len() != target.len() {
+        return None;
     }
     let pads = constant_i64(graph, node, 1).ok()?;
     let axes = if spec.axes_input {
@@ -9326,11 +9324,45 @@ fn indexed_pad_plan(
     } else {
         None
     };
+    // With immutable pads the graph compiler can defer just the lengths.
+    // Probe a width that survives even a crop followed by reflection.
+    // Never pass probe dimensions to the shader. Specialization repeats
+    // the full IR plan and signed-index checks on concrete extents.
+    let symbolic = source.iter().chain(target).any(|d| !d.is_static());
+    if symbolic {
+        let extent = pads.iter().try_fold(1usize, |n, p| {
+            n.checked_add(usize::try_from(p.unsigned_abs()).ok()?)
+        })?;
+        if extent > i32::MAX as usize {
+            return None;
+        }
+        let probe = source
+            .iter()
+            .map(|d| d.as_static().unwrap_or(extent))
+            .collect::<Vec<_>>();
+        let plan = spec.plan(&probe, Some(&pads), axes.as_deref()).ok()?;
+        for ((x, y), axis) in source.iter().zip(target).zip(plan) {
+            if x.as_static() == Some(0)
+                || y.as_static() == Some(0)
+                || (x.is_static() && y.as_static().is_some_and(|n| n != axis.output))
+            {
+                return None;
+            }
+        }
+        return Some(IndexedPad::Deferred);
+    }
+    let shape = logical_shape(graph, input).ok()?;
+    let result = logical_shape(graph, output).ok()?;
+    for dims in [&shape, &result] {
+        if !(1..=(i32::MAX - 3) as usize).contains(&nxrt_ir::checked_numel(dims)?) {
+            return None;
+        }
+    }
     let plan = spec.plan(&shape, Some(&pads), axes.as_deref()).ok()?;
     plan.iter()
         .map(|a| a.output)
         .eq(result)
-        .then_some((spec.mode, plan))
+        .then_some(IndexedPad::Concrete(spec.mode, plan))
 }
 
 fn constant_pad_schema(graph: &Graph, node: &Node, output: ValueId, opset: u64) -> bool {
@@ -9360,8 +9392,13 @@ fn emit_pad(
     opset: u64,
 ) -> Result<Value> {
     if !constant_pad_schema(graph, node, output, opset) {
-        let (mode, plan) = indexed_pad_plan(graph, node, output, opset)
-            .ok_or_else(|| unsupported(node, "Pad requires a supported FP32 padding plan"))?;
+        let Some(IndexedPad::Concrete(mode, plan)) = indexed_pad_plan(graph, node, output, opset)
+        else {
+            return Err(unsupported(
+                node,
+                "Pad requires a concrete supported FP32 padding plan",
+            ));
+        };
         let src = input.ok_or_else(|| unsupported(node, "indexed Pad requires nonempty input"))?;
         let code = crate::region::layout_shader::logical_pad(shape, &plan, mode, 0);
         let target = tensor(graph, output)?;
@@ -18637,8 +18674,102 @@ fn indexed_video_pad(mode: &str) -> Graph {
     g
 }
 
+#[cfg(test)]
+fn symbolic_reflect_pad() -> Graph {
+    use nxrt_ir::{Attribute, Dim, TensorData, static_shape};
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let n = Dim::Symbolic(g.intern_symbol("samples"));
+    let padded = Dim::Symbolic(g.intern_symbol("padded"));
+    let x = g.create_value(DataType::Float32, vec![1.into(), 1.into(), n]);
+    let y = g.create_value(DataType::Float32, vec![1.into(), 1.into(), padded]);
+    let pads = g.create_value(DataType::Int64, static_shape([6]));
+    let values = [0i64, 0, 2, 0, 0, 2];
+    g.set_initializer(
+        pads,
+        WeightRef::Inline(
+            TensorData::from_raw(
+                DataType::Int64,
+                vec![6],
+                values.into_iter().flat_map(i64::to_le_bytes).collect(),
+            )
+            .into(),
+        ),
+    );
+    let mut pad = Node::new(NodeId(0), "Pad", vec![Some(x), Some(pads)], vec![y]);
+    pad.attributes
+        .insert("mode".into(), Attribute::String(b"reflect".to_vec()));
+    g.insert_node(pad);
+    g.add_input(x);
+    g.add_output(y);
+    g
+}
+
 #[test]
-fn indexed_pad_requires_known_mode_and_static_geometry() {
+fn symbolic_indexed_pad_requires_a_valid_concrete_plan_before_emission() {
+    let mut graph = symbolic_reflect_pad();
+    assert!(admits_source(&graph));
+    let x = graph.inputs()[0];
+    let y = graph.outputs()[0];
+    assert!(matches!(
+        indexed_pad_plan(&graph, graph.node(NodeId(0)), y, 29),
+        Some(IndexedPad::Deferred)
+    ));
+    for (input, output, valid) in [(3, 7, true), (2, 6, false), (8, 11, false), (8, 12, true)] {
+        graph
+            .value_mut(x)
+            .set_shape(nxrt_ir::static_shape([1, 1, input]));
+        graph
+            .value_mut(y)
+            .set_shape(nxrt_ir::static_shape([1, 1, output]));
+        assert_eq!(
+            matches!(
+                indexed_pad_plan(&graph, graph.node(NodeId(0)), y, 29),
+                Some(IndexedPad::Concrete(..))
+            ),
+            valid
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires the native Drift Metal backend"]
+fn metal_symbolic_reflect_pad_alternates_widths() -> anyhow::Result<()> {
+    use nxrt_ep_api::{DevicePtr, DevicePtrMut};
+    use nxrt_ir::DeviceId;
+    let path = std::env::var_os(crate::BACKEND_PATH)
+        .ok_or_else(|| anyhow::anyhow!("select the native Drift Metal backend"))?;
+    let backend = crate::Backend::load(std::path::Path::new(&path))?;
+    let kernel = prepare(backend.primitive_api.clone(), &symbolic_reflect_pad())?;
+    let cpu = DeviceId::cpu();
+    for n in [3usize, 8, 3] {
+        let x = (0..n).map(|v| v as f32).collect::<Vec<_>>();
+        let mut y = vec![0f32; n + 4];
+        kernel.execute(
+            &[TensorView::new(
+                DevicePtr(x.as_ptr().cast()),
+                DataType::Float32,
+                &[1, 1, n],
+                &[n as i64, n as i64, 1],
+                cpu,
+            )],
+            &mut [TensorMut::new(
+                DevicePtrMut(y.as_mut_ptr().cast()),
+                DataType::Float32,
+                &[1, 1, n + 4],
+                &[n as i64 + 4, n as i64 + 4, 1],
+                cpu,
+            )],
+        )?;
+        assert_eq!(&y[..2], &[2., 1.]);
+        assert_eq!(&y[2..n + 2], x);
+        assert_eq!(&y[n + 2..], &[x[n - 2], x[n - 3]]);
+    }
+    Ok(())
+}
+
+#[test]
+fn indexed_pad_requires_known_mode() {
     for mode in ["edge", "reflect", "wrap", "unknown"] {
         let g = indexed_video_pad(mode);
         assert_eq!(admits_source(&g), mode != "unknown");
