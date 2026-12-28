@@ -227,6 +227,8 @@ fn is_candidate(node: &nxrt_ir::Node) -> bool {
                 | "Shape"
                 | "Identity"
                 | "Div"
+                | "Mod"
+                | "Neg"
                 | "Min"
                 | "Max"
                 | "Squeeze"
@@ -272,8 +274,8 @@ fn unresolved_inputs(graph: &Graph, node: &nxrt_ir::Node) -> Option<Vec<ValueId>
                 Some(vec![input])
             }
         }
-        "Add" | "Sub" | "Mul" | "Div" | "Min" | "Max" | "Equal" | "Greater" | "GreaterOrEqual"
-        | "Less" | "And" => {
+        "Add" | "Sub" | "Mul" | "Div" | "Mod" | "Min" | "Max" | "Equal" | "Greater"
+        | "GreaterOrEqual" | "Less" | "And" => {
             if node.inputs().len() != 2 {
                 return None;
             }
@@ -298,7 +300,7 @@ fn unresolved_inputs(graph: &Graph, node: &nxrt_ir::Node) -> Option<Vec<ValueId>
                     .collect(),
             )
         }
-        "Slice" | "Trilu" | "Identity" | "ReduceMin" | "ReduceMax" => Some(
+        "Slice" | "Trilu" | "Neg" | "Identity" | "ReduceMin" | "ReduceMax" => Some(
             node.input_values()
                 .filter(|&input| inline_const(graph, input).is_none())
                 .collect(),
@@ -345,6 +347,17 @@ fn fold_node(
     };
     match node.op_type.as_str() {
         "Constant" => eval_constant(node),
+        "Neg" if graph.effective_opset(node)? >= 6 && node.attributes.is_empty() => {
+            let [Some(id)] = node.inputs() else {
+                return None;
+            };
+            let x = inline_const(graph, *id)?;
+            let values = read_bounded_int(x)?
+                .into_iter()
+                .map(i64::checked_neg)
+                .collect::<Option<Vec<_>>>()?;
+            encode_int(x.dtype, x.dims.clone(), values)
+        }
         "Shape" => fold_shape(graph, node),
         "Identity" => {
             let [Some(input)] = node.inputs() else {
@@ -357,7 +370,7 @@ fn fold_node(
             bounded_int_numel(tensor)?;
             Some(tensor.clone())
         }
-        "Add" | "Sub" | "Mul" | "Div" | "Min" | "Max" | "Equal" => {
+        "Add" | "Sub" | "Mul" | "Div" | "Mod" | "Min" | "Max" | "Equal" => {
             fold_binary_int(graph, node, MAX_FOLD_ELEMS)
         }
         "Greater" | "GreaterOrEqual" | "Less" => fold_dense(fold_binary_int),
@@ -657,13 +670,28 @@ fn fold_binary_int(graph: &Graph, node: &nxrt_ir::Node, limit: usize) -> Option<
         return None;
     }
     let opset = graph.effective_opset(node);
-    if a.dims != b.dims && (opset? < 7 || !node.attributes.is_empty()) {
+    if a.dims != b.dims && (opset? < 7 || (node.op_type != "Mod" && !node.attributes.is_empty())) {
         return None;
     }
     let (dtype, evaluate): (DataType, IntegerBinary) = match node.op_type.as_str() {
         "Add" => (a.dtype, i64::checked_add),
         "Sub" => (a.dtype, i64::checked_sub),
         "Mul" => (a.dtype, i64::checked_mul),
+        "Mod" if opset? >= 10 && node.attributes.keys().all(|k| k == "fmod") => {
+            match node.attr("fmod").map(|a| a.as_int()) {
+                None | Some(Some(0)) => (a.dtype, |x, y| {
+                    // ONNX default remainder follows the divisor, including negative steps.
+                    let r = x.checked_rem(y)?;
+                    if r != 0 && (r < 0) != (y < 0) {
+                        r.checked_add(y)
+                    } else {
+                        Some(r)
+                    }
+                }),
+                Some(Some(1)) => (a.dtype, i64::checked_rem),
+                _ => return None,
+            }
+        }
         "Div" if opset? >= 7 && node.attributes.is_empty() => (a.dtype, i64::checked_div),
         "Min" if opset? >= 12 && node.attributes.is_empty() => (a.dtype, |a, b| Some(a.min(b))),
         "Max" if opset? >= 12 && node.attributes.is_empty() => (a.dtype, |a, b| Some(a.max(b))),
@@ -2174,6 +2202,45 @@ mod tests {
         let output = inline_const(&graph, output).unwrap();
         assert_eq!(output.dims, [2, 3]);
         assert_eq!(read_i64(output).unwrap(), [3, 99, 99, 3, 4, 99]);
+    }
+
+    #[test]
+    fn folds_patch_padding_with_signed_remainders_and_checked_negation() {
+        let mut g = Graph::new();
+        g.set_opset_import("", 29);
+        let lengths = const_init(&mut g, "lengths", vec![3], &[7, 8, -7]);
+        let step = const_init(&mut g, "step", vec![], &[4]);
+        let neg = g.create_value(DataType::Int64, static_shape([3]));
+        let out = g.create_value(DataType::Int64, static_shape([3]));
+        g.insert_node(Node::new(NodeId(0), "Neg", vec![Some(lengths)], vec![neg]));
+        let mut rem = Node::new(NodeId(0), "Mod", vec![Some(neg), Some(step)], vec![out]);
+        g.insert_node(rem.clone());
+        g.add_output(out);
+        ConstantFolding.run(&mut g, &PassContext::new()).unwrap();
+        assert_eq!(read_i64(inline_const(&g, out).unwrap()).unwrap(), [1, 0, 3]);
+        rem.set_input(0, Some(lengths));
+        let fold = |g: &Graph, n: &Node| read_i64(&fold_binary_int(g, n, MAX_FOLD_ELEMS)?);
+        let reverse = const_init(&mut g, "reverse", vec![], &[-4]);
+        rem.set_input(1, Some(reverse));
+        rem.attributes.insert("fmod".into(), Attribute::Int(0));
+        assert_eq!(fold(&g, &rem).unwrap(), [-1, 0, -3]);
+        rem.attributes.insert("fmod".into(), Attribute::Int(1));
+        assert_eq!(fold(&g, &rem).unwrap(), [3, 0, -3]);
+        rem.attributes.insert("fmod".into(), Attribute::Int(2));
+        assert!(fold(&g, &rem).is_none());
+        rem.attributes.clear();
+        g.set_opset_import("", 9);
+        assert!(fold(&g, &rem).is_none());
+        g.set_opset_import("", 29);
+        let zero = const_init(&mut g, "zero", vec![], &[0]);
+        rem.set_input(1, Some(zero));
+        assert!(fold(&g, &rem).is_none());
+        let min = const_init(&mut g, "min", vec![], &[i64::MIN]);
+        let overflow = g.create_value(DataType::Int64, vec![]);
+        g.insert_node(Node::new(NodeId(0), "Neg", vec![Some(min)], vec![overflow]));
+        g.add_output(overflow);
+        ConstantFolding.run(&mut g, &PassContext::new()).unwrap();
+        assert!(inline_const(&g, overflow).is_none());
     }
 
     #[test]
