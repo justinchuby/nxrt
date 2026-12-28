@@ -101,7 +101,10 @@ pub(super) fn cast_supported(source: DataType, target: DataType) -> bool {
         ) | (
             DataType::Float32,
             DataType::Float16 | DataType::BFloat16 | DataType::Float8E4M3FN | DataType::Bool
-        ) | (DataType::Bool | DataType::Int32, DataType::Int64)
+        ) | (
+            DataType::Bool | DataType::Int32 | DataType::Float32,
+            DataType::Int64
+        ) | (DataType::Int64, DataType::Bool)
     )
 }
 
@@ -271,18 +274,20 @@ impl NumericCastKernel {
         source: DataType,
         target: DataType,
     ) -> Result<Box<dyn Kernel>> {
-        if source == DataType::Float32 && target == DataType::Bool {
-            // The standalone ABI stores four BOOL bytes per word. Load FP32
-            // as raw words so fast math cannot flush subnormals or NaNs.
-            let words = (count + 3) / 4;
+        let word_cast = match (source, target) {
+            (DataType::Float32, DataType::Bool) => Some((count, (count + 3) / 4, FLOAT_BOOL_BYTES)),
+            (DataType::Int64, DataType::Bool) => {
+                Some((2 * count, (count + 3) / 4, INT64_BOOL_BYTES))
+            }
+            (DataType::Float32, DataType::Int64) => Some((count, 2 * count, FLOAT_INT64)),
+            _ => None,
+        };
+        if let Some((source_words, words, body)) = word_cast {
             let grid = region::builder::word_grid(words as usize);
-            let shader = crate::packed_codecs::flat_program(
-                grid,
-                &[&FLOAT_BOOL_BYTES.replace("ELEMENT_COUNT", &count.to_string())],
-            );
+            let shader = word_conversion(grid, body, count, false);
             let handle = region::builder::word_shader_grid(
                 &backend.builder_api,
-                [(c"src", [1, 1, 1, count])],
+                [(c"src", [1, 1, 1, source_words])],
                 [1, 1, 1, words],
                 Some(grid),
                 &shader,
@@ -582,6 +587,78 @@ MAIN_FUNCTION($0) {{
     builder.reshape(&result[0], output.shape())
 }
 
+// Standalone ports transport raw words. A graph FP32 edge stores
+// floats, so reinterpret the lane before decoding its exponent.
+fn word_conversion(grid: [i32; 3], body: &str, count: i32, float_port: bool) -> String {
+    let load = if float_port {
+        "ucl::Reinterpret<float, uint>"
+    } else {
+        "ucl::Reinterpret<int, uint>"
+    };
+    crate::packed_codecs::flat_program(
+        grid,
+        &[&body
+            .replace("ELEMENT_COUNT", &count.to_string())
+            .replace("FLOAT_BITS", load)],
+    )
+}
+
+// Decode the binary32 significand into two words without requiring
+// native 64-bit arithmetic. Match the CPU cast for NaNs and saturation.
+const FLOAT_INT64: &str = r#"
+  int4 result = ucl::Init<int4>(0);
+  for (int pair=0;pair<2;++pair) {
+    int i = slice*2 + pair;
+    if (i >= ELEMENT_COUNT) break;
+    uint bits = FLOAT_BITS(args.src.Read(0,0,i/4)[i%4]);
+    uint magnitude = bits & 0x7fffffffu;
+    if (magnitude < 0x3f800000u || magnitude > 0x7f800000u) continue;
+    bool negative = bits >= 0x80000000u;
+    int shift = ucl::Convert<int>(magnitude >> 23u) - 150;
+    uint mantissa = (magnitude & 0x7fffffu) | 0x800000u;
+    uint lo = 0u;
+    uint hi = 0u;
+    if (shift >= 40) {
+      lo = negative ? 0u : 0xffffffffu;
+      hi = negative ? 0x80000000u : 0x7fffffffu;
+    } else {
+      if (shift <= 0) {
+        lo = mantissa >> (-shift);
+      } else if (shift < 32) {
+        lo = mantissa << shift;
+        hi = mantissa >> (32 - shift);
+      } else {
+        hi = mantissa << (shift - 32);
+      }
+      if (negative) {
+        lo = 0u - lo;
+        hi = ~hi + (lo == 0u ? 1u : 0u);
+      }
+    }
+    result[2*pair] = ucl::Reinterpret<uint,int>(lo);
+    result[2*pair+1] = ucl::Reinterpret<uint,int>(hi);
+  }
+  args.output.Write(result,0,0,slice);
+}
+"#;
+
+// The standalone ABI packs four logical BOOL values in one word.
+const INT64_BOOL_BYTES: &str = r#"
+  int4 result = ucl::Init<int4>(0);
+  for (int lane=0;lane<4;++lane) {
+    int base = (slice*4+lane)*4;
+    for (int j=0;j<4;++j) {
+      int i = base+j;
+      if (i >= ELEMENT_COUNT) break;
+      int4 data = args.src.Read(0,0,i/2);
+      int k = (i%2)*2;
+      if ((data[k] | data[k+1]) != 0) result[lane] |= 1 << (8*j);
+    }
+  }
+  args.output.Write(result,0,0,slice);
+}
+"#;
+
 // Only the two signed zeros have no bits outside the sign bit.
 const FLOAT_BOOL_BYTES: &str = r#"
   int4 result = ucl::Init<int4>(0);
@@ -622,10 +699,11 @@ pub(crate) fn emit_graph_word_cast(
 ) -> Result<crate::drift::builder::Value> {
     use crate::drift::builder::{Scalar, Tensor};
 
-    let (shader, scalar, width) = match (dtype, target) {
-        (DataType::Int64, DataType::Float32) => (INT64_FLOAT_SHADER, Scalar::F32, 2),
-        (DataType::Int64, DataType::Bool) => (INT64_BOOL_SHADER, Scalar::I32, 2),
-        (DataType::Float32, DataType::Bool) => (FLOAT_BOOL_WORDS, Scalar::I32, 1),
+    let (shader, scalar, width, out_width) = match (dtype, target) {
+        (DataType::Int64, DataType::Float32) => (INT64_FLOAT_SHADER, Scalar::F32, 2, 1),
+        (DataType::Int64, DataType::Bool) => (INT64_BOOL_SHADER, Scalar::I32, 2, 1),
+        (DataType::Float32, DataType::Bool) => (FLOAT_BOOL_WORDS, Scalar::I32, 1, 1),
+        (DataType::Float32, DataType::Int64) => (FLOAT_INT64, Scalar::I32, 1, 2),
         _ => {
             return Err(EpError::KernelFailed(format!(
                 "Drift graph Cast cannot convert {dtype:?} to {target:?}, select a supported word conversion"
@@ -634,21 +712,19 @@ pub(crate) fn emit_graph_word_cast(
     };
     let count = i32::try_from(count)
         .ok()
-        .filter(|&n| n > 0 && n <= (i32::MAX - 3) / width)
+        .filter(|&n| n > 0 && n <= (i32::MAX - 3) / width.max(out_width))
         .ok_or_else(|| EpError::KernelFailed("Drift Cast exceeds word capacity".into()))?;
     let input = builder.reshape(input, [1, 1, 1, width * count])?;
-    let grid = region::builder::word_grid(count as usize);
-    let source = crate::packed_codecs::flat_program(
-        grid,
-        &[&shader.replace("ELEMENT_COUNT", &count.to_string())],
-    );
+    let words = count * out_width;
+    let grid = region::builder::word_grid(words as usize);
+    let source = word_conversion(grid, shader, count, true);
     // SAFETY: the source has width words per element and reads are confined
     // to its padded slices. Each thread writes one validated output slice.
     let result = unsafe {
         builder.shader(
             &source,
             &[(c"src", &input)],
-            &[(c"output", Tensor::new([1, 1, 1, count], scalar)?)],
+            &[(c"output", Tensor::new([1, 1, 1, words], scalar)?)],
             Some(grid.map(|n| n as u32)),
             None,
         )
@@ -844,4 +920,15 @@ MAIN_FUNCTION($0) {{
         )
     }?;
     builder.reshape(&result[0], output.shape())
+}
+
+#[test]
+fn index_and_mask_casts_check_transport_capacity() {
+    use DataType::{Bool, Float32, Int64};
+    assert!(cast_supported(Float32, Int64));
+    assert!(cast_supported(Int64, Bool));
+    let limit = ((i32::MAX - 3) / 4) as usize;
+    assert_eq!(cast_elements_or_empty(&[vec![limit]]), Some(limit as i32));
+    assert_eq!(cast_elements_or_empty(&[vec![limit + 1]]), None);
+    assert_eq!(cast_elements_or_empty(&[vec![0, limit + 1]]), Some(0));
 }

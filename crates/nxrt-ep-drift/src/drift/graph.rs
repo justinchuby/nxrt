@@ -10867,7 +10867,7 @@ fn emit(
         if matches!(
             (dtype, target),
             (DataType::Int64, DataType::Float32 | DataType::Bool)
-                | (DataType::Float32, DataType::Bool)
+                | (DataType::Float32, DataType::Bool | DataType::Int64)
         ) {
             let count = nxrt_ir::checked_numel(&shape)
                 .ok_or_else(|| unsupported(node, "Cast element count overflows"))?;

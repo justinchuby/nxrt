@@ -20673,6 +20673,8 @@ fn strict_numeric_cast() -> anyhow::Result<()> {
         65_535,
     ];
     for (from, to) in [
+        (DataType::Float32, DataType::Int64),
+        (DataType::Int64, DataType::Bool),
         (DataType::Bool, DataType::Int64),
         (DataType::Int32, DataType::Int64),
         (DataType::Float32, DataType::Bool),
@@ -20696,6 +20698,48 @@ fn strict_numeric_cast() -> anyhow::Result<()> {
                 .insert("to".into(), Attribute::Int(to as i64));
             graph.insert_node(cast);
             let bytes: Vec<_> = match from {
+                DataType::Int64 => [
+                    0,
+                    1i64,
+                    -1,
+                    1 << 32,
+                    i64::MIN,
+                    i64::MAX,
+                    0,
+                    1 << 48,
+                    -4,
+                    0,
+                    8,
+                    0,
+                    0,
+                    -1,
+                    1,
+                    0,
+                ][..count]
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect(),
+                DataType::Float32 if to == DataType::Int64 => [
+                    0.,
+                    -0.,
+                    -0.75,
+                    3.9,
+                    -5.9,
+                    8388608.,
+                    16777218.,
+                    4294967296.,
+                    -4294967808.,
+                    f32::from_bits(0x5affffff),
+                    f32::from_bits(0x5f000000 - 1),
+                    i64::MIN as f32,
+                    i64::MAX as f32,
+                    f32::NAN,
+                    f32::INFINITY,
+                    f32::NEG_INFINITY,
+                ][..count]
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect(),
                 DataType::Bool => (0..count).map(|i| u8::from(i % 3 != 0)).collect(),
                 DataType::Float32 => floats[..count]
                     .iter()
@@ -26722,14 +26766,32 @@ fn strict_int64_mask_cast() -> anyhow::Result<()> {
         f32::NAN,
         -0.0,
     ];
-    for (dtype, data) in [
+    for (dtype, data, via_index) in [
         (
             DataType::Int64,
             Tensor::from_i64(&[1, words.len()], &words)?,
+            false,
         ),
         (
             DataType::Float32,
             Tensor::from_f32(&[1, floats.len()], &floats)?,
+            false,
+        ),
+        (
+            DataType::Float32,
+            Tensor::from_f32(
+                &[1, 7],
+                &[
+                    -0.9,
+                    1.1,
+                    -3.5,
+                    4294967296.,
+                    f32::NEG_INFINITY,
+                    f32::INFINITY,
+                    f32::NAN,
+                ],
+            )?,
+            true,
         ),
     ] {
         let mut graph = Graph::new();
@@ -26737,6 +26799,16 @@ fn strict_int64_mask_cast() -> anyhow::Result<()> {
 
         let dims = static_shape([1, words.len()]);
         let input = graph.create_named_value("input", dtype, dims.clone());
+        let source = if via_index {
+            let index = graph.create_named_value("index", DataType::Int64, dims.clone());
+            let mut cast = Node::new(NodeId(0), "Cast", vec![Some(input)], vec![index]);
+            cast.attributes
+                .insert("to".into(), Attribute::Int(DataType::Int64 as i64));
+            graph.insert_node(cast);
+            index
+        } else {
+            input
+        };
         let mask = graph.create_named_value("mask", DataType::Bool, dims.clone());
         // Include a compute consumer so default whole-partition placement admits the graph.
         let casted = graph.create_named_value("casted", DataType::Float32, dims.clone());
@@ -26750,7 +26822,7 @@ fn strict_int64_mask_cast() -> anyhow::Result<()> {
         graph.add_input(input);
         graph.add_output(output);
         for (src, dst, to) in [
-            (input, mask, DataType::Bool),
+            (source, mask, DataType::Bool),
             (mask, casted, DataType::Float32),
         ] {
             let mut cast = Node::new(NodeId(0), "Cast", vec![Some(src)], vec![dst]);
