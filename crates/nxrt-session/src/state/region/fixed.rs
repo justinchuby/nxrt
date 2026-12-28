@@ -289,8 +289,12 @@ impl FixedBundleProgram {
         Ok(self.origin.version(state))
     }
 
+    fn owns(&self, base: &FixedBundleVersion) -> bool {
+        Arc::ptr_eq(&self.origin, &base.origin)
+    }
+
     fn check(&self, base: &FixedBundleVersion) -> Result<()> {
-        if !Arc::ptr_eq(&self.origin, &base.origin) {
+        if !self.owns(base) {
             return Err(rejected(format!(
                 "foreign fixed bundle for {}. Read the source and seed this program explicitly",
                 self.provider()

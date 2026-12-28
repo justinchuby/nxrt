@@ -1,7 +1,9 @@
 //! Optional named bindings for native state. A caller chooses the transaction
 //! boundary by placing values in one handle. Grouping and retention are separate.
 use super::*;
-use crate::state::{FixedBundleVersion, StateHandle, VersionPin, WriteTicket};
+use crate::state::{
+    FixedBundleProgram, FixedBundleStep, FixedBundleVersion, StateHandle, VersionPin, WriteTicket,
+};
 
 /// One local input, with an optional explicit successor for the logical slot.
 #[derive(Clone, Copy, Debug)]
@@ -89,6 +91,23 @@ pub struct PendingInvocation<T = StateSlots> {
 }
 
 impl<T> PendingInvocation<T> {
+    pub(in crate::state) fn from_fixed(ticket: WriteTicket<T>, state: StateSlots) -> Self {
+        Self {
+            ticket,
+            point: Candidate {
+                state,
+                outputs: HashMap::new(),
+            },
+        }
+    }
+
+    /// Run a fixed program on the latest private slots. The program must
+    /// bind the entire group. Inspect ordinary outputs before this call.
+    /// Only state crosses this boundary and any failure aborts the chain.
+    pub fn plan_fixed(self, target: &mut FixedBundleProgram) -> Result<FixedBundleStep<'_, T>> {
+        target.plan_private_host(self.ticket, self.point.state)
+    }
+
     /// Provisional outputs for the decision maker. Drop to abort.
     /// Deliver results to consumers only after successful publication.
     pub fn inspect(&self) -> Result<&HashMap<String, SessionOutput>> {

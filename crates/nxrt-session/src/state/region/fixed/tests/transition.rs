@@ -421,3 +421,114 @@ fn reject_foreign_and_stale_recovery_pins_before_dispatch() -> Result<()> {
     head.reserve(&new)?.ensure_active()?;
     Ok(())
 }
+
+#[test]
+fn private_bank_chain_checks_each_bridge_and_commits_only_the_last_step() -> Result<()> {
+    let (mut first, mut next, source) = pair()?;
+    let host = HostTensorAllocator::standalone();
+    let head = StateHandle::new(first.seed(&[view(&[5; 4]), view(&[7; 4])])?);
+    let old = head.pin()?;
+    let mut start = || -> Result<_> {
+        first.kernel = Box::new(Driver {
+            next_result: Some(Box::new(source.clone())),
+            ..Driver::new(first.storage(), None)
+        });
+        let ticket = head.reserve(old.version())?;
+        let cancel = ticket.cancellation();
+        let receipt = ticket.receipt();
+        let mut out = [[0; 4]; 2];
+        let ready = first.plan_step(ticket)?.stage(
+            &host,
+            Default::default(),
+            &[],
+            &mut out.each_mut().map(output),
+        )?;
+        assert_eq!(out, [[5; 4], [7; 4]]);
+        Ok((ready, cancel, receipt))
+    };
+    let (ready, _, receipt) = start()?;
+    let plan = ready.plan_fixed(&mut next)?;
+    assert!(matches!(plan.transfer(), ResidentTransfer::ViaHost { .. }));
+    assert!(
+        plan.submit(
+            &host,
+            ResidentTransferLimits {
+                host_staging: 31,
+                ..BOTH
+            },
+            &[]
+        )
+        .is_err()
+    );
+    assert_eq!(receipt.outcome(), Some(&WriteOutcome::Aborted));
+    assert_eq!(source.reads.get(), 0);
+    let (ready, _, receipt) = start()?;
+    source.offline.set(true);
+    let err = ready
+        .plan_fixed(&mut next)?
+        .submit(&host, BOTH, &[])
+        .err()
+        .unwrap();
+    assert!(err.to_string().contains("source device lost"), "{err}");
+    assert_eq!(receipt.outcome(), Some(&WriteOutcome::Aborted));
+    source.offline.set(false);
+
+    let (ready, cancel, receipt) = start()?;
+    source.cancel.set(Some(cancel));
+    assert!(matches!(
+        ready.into_host(&host, 32),
+        Err(SessionError::StateConflict(StateConflict::Cancelled))
+    ));
+    assert_eq!(receipt.outcome(), Some(&WriteOutcome::Aborted));
+    assert!(std::ptr::eq(head.pin()?.get(), old.get()));
+
+    // Successful readback and upload do not authorize publication if
+    // the second provider fails while finishing its accepted submission.
+    let (ready, _, receipt) = start()?;
+    next.kernel = Box::new(Driver {
+        next_result: Some(Box::new(Snapshot(Arc::from([])))),
+        ..Driver::new(next.storage(), None)
+    });
+    let pending = ready.plan_fixed(&mut next)?.submit(&host, BOTH, &[])?;
+    assert!(receipt.outcome().is_none());
+    let err = pending.finish(&mut []).err().unwrap();
+    assert!(err.to_string().contains("read fault"), "{err}");
+    assert_eq!(receipt.outcome(), Some(&WriteOutcome::Aborted));
+    assert!(std::ptr::eq(head.pin()?.get(), old.get()));
+
+    let (ready, _, receipt) = start()?;
+    let saved = ready.with_host_standby(&host, 32)?;
+    source.offline.set(true);
+    let reads = source.reads.get();
+    let plan = saved.plan_fixed(&mut next)?;
+    assert_eq!(
+        plan.transfer(),
+        ResidentTransfer::Checkpoint { upload_bytes: 32 }
+    );
+    let pending = plan.submit(
+        &host,
+        ResidentTransferLimits {
+            host_staging: 0,
+            ..BOTH
+        },
+        &[],
+    )?;
+    let mut outputs = [[0; 4]; 2];
+    let ready = pending.finish(&mut outputs.each_mut().map(output))?;
+    assert_eq!(outputs, [[0x02020202; 4], [0x01010101; 4]]);
+    assert_eq!(source.reads.get(), reads);
+    assert!(matches!(
+        head.reserve(old.version()),
+        Err(StateConflict::Busy)
+    ));
+    assert!(receipt.outcome().is_none());
+    assert!(std::ptr::eq(head.pin()?.get(), old.get()));
+    let end = ready.publish()?;
+    assert_eq!(end.version().epoch(), 1);
+    assert_eq!(
+        receipt.outcome(),
+        Some(&WriteOutcome::Published(end.version().clone()))
+    );
+    assert!(end.host_standby().is_none());
+    Ok(())
+}

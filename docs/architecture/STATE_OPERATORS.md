@@ -269,7 +269,7 @@ let committed = candidate.publish()?;
 |Selected input for B logical bytes|Host staging|New device input payload|Free target banks including successor|
 |---|---:|---:|---:|
 |Compatible completed bank|0|0|1|
-|Host standby committed with the source|0|B|2|
+|Host standby retained by the source|0|B|2|
 |Fresh Host checkpoint|B|B|2|
 
 The first eligible route wins. All need one execution lane. The default
@@ -361,6 +361,60 @@ needs no device read or lane. Returning to fixed execution requires the
 complete slot group, an upload allowance and two free banks. The program
 checks field ownership and layout before upload. Keep using idle takeover
 when the goal is to move an existing version without advancing it.
+
+### One commit for a chain of Host and fixed programs
+
+A streaming pipeline can update a recurrent filter on CPU, run several
+device forwards, then check the result on CPU. If the last call fails,
+the next attempt must start from the filter's original state. Keep the
+original write ticket through the whole chain. Each step consumes the
+previous private value. No intermediate value is a public version.
+
+```text
+committed v ────────────────────────────────────────┬──► committed v+1
+    │                                               │
+    └─► Host ──upload──► fixed ──share──► fixed ──► Host
+          └──────── failure or cancellation ──────► discard, keep v
+```
+
+```rust,ignore
+let first = filter.stage(head.reserve(expected)?, feeds)?;
+let plan = first.plan_fixed(&mut encoder)?;
+let limits = choose_limits(plan.transfer())?;
+let submitted = plan.submit(&host, limits, &input)?;
+let ready = submitted.finish(&mut private_output)?;
+let plan = ready.plan_fixed(&mut next)?;
+let limits = choose_limits(plan.transfer())?;
+let ready = plan.stage(&host, limits, &other_input, &mut other_output)?;
+let pending = ready.into_host(&host, readback_limit)?;
+let result = pending.then(&mut check, &[], final_feeds)?.publish()?;
+```
+
+Each `plan_fixed` rechecks the full group and negotiates that edge.
+Admission limits are per transfer. A repeated program may need three
+banks when the original committed bank, a private input and a new output
+must coexist. A Host-backed attempt can alternate between two free banks.
+An admission failure never evicts the committed base. Calling
+`into_ticket()` discards **all** private progress and returns the reservation
+at its original base.
+
+`into_host` checks the entire logical payload against the limit. It uses
+the current candidate's own standby if present, otherwise reads back its
+fields. It releases the candidate bank and returns a private Host invocation
+with no ordinary outputs. Only state crosses these boundaries. Inspect
+Host outputs before planning the next device call and keep caller-owned
+device outputs private until commit.
+
+|Original writer|Final private value|Commit|
+|---|---|---|
+|Host|Host|`publish()` on the original handle|
+|Fixed|Fixed|`publish()` on the original handle|
+|Host|Fixed|`publish_to_fixed()` returns the new handle and pin|
+|Fixed|Host|`publish_to_host()` returns the new handle and results|
+
+Each successful path advances the original lineage once. Only a change of
+writer type retires the old handle. A later step cannot publish a failed
+attempt's private bank under a replacement reservation.
 
 ### Cancelling a fixed bundle without blocking the caller
 
