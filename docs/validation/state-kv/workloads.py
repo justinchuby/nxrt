@@ -306,6 +306,11 @@ CASES = {
         "paged_cache::tests::runtime_policy_rejects_per_channel_quantization_axis",
         "paged_cache::tests::fp8_full_page_never_requantizes_previously_stored_tokens",
         "local_tiered::tests::prefix_scope_partitions_physical_pages_for_identical_chunks",
+        "local_tiered::tests::protected_peer_blocks_whole_chunk_until_unpinned",
+        "local_tiered::tests::store_and_restore_keep_higher_priority_pages_hot",
+        "local_tiered::tests::failed_upload_keeps_peer_and_payload_for_retry",
+        "local_tiered::tests::host_and_other_devices_never_receive_local_gpu_ids",
+        "local_tiered::tests::disk_offload_forced_spill_restores_interleaved_multi_page_payloads",
         "prefix_cache::tests::radix_pressure_skips_pinned_and_foreign_snapshots_and_stops_at_budget",
     ],
     "nxrt-model-io-test": [

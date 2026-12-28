@@ -2090,26 +2090,43 @@ impl PageTable {
                 self.evict_lru_hot(None).ok()?;
             }
             self.absorb_grant(growth).ok()?;
-            let page_id = self.next_page_id;
-            self.next_page_id = self.next_page_id.saturating_add(1);
-            let mut page = Page::new(
-                page_id,
-                device,
-                self.page_size,
-                &self.layer_configs,
-                self.quant_config.as_ref(),
-            );
-            page.ref_count = 1;
-            self.clock += 1;
-            page.last_access = self.clock;
-            if let Some(t) = &self.telemetry.0 {
-                t.add_store(page.allocated_bytes());
-            }
-            self.pages.insert(page_id, page);
-            self.note_ref_count_change(0, 1);
-            return Some(page_id);
+            return Some(self.grow_page(device));
         }
         None
+    }
+
+    /// Admit directly to the cold tier without displacing live hot pages.
+    pub(crate) fn allocate_cold(&mut self) -> Result<PageId, KvError> {
+        let id = if let Some(id) = self.claim_free_page(Device::Cpu, Page::reset_storage) {
+            id
+        } else {
+            let growth = self.reserve_growth()?;
+            self.absorb_grant(growth)?;
+            self.grow_page(Device::Cpu)
+        };
+        self.record_allocation(Some(id));
+        Ok(id)
+    }
+
+    fn grow_page(&mut self, device: Device) -> PageId {
+        let page_id = self.next_page_id;
+        self.next_page_id = self.next_page_id.saturating_add(1);
+        let mut page = Page::new(
+            page_id,
+            device,
+            self.page_size,
+            &self.layer_configs,
+            self.quant_config.as_ref(),
+        );
+        page.ref_count = 1;
+        self.clock += 1;
+        page.last_access = self.clock;
+        if let Some(t) = &self.telemetry.0 {
+            t.add_store(page.allocated_bytes());
+        }
+        self.pages.insert(page_id, page);
+        self.note_ref_count_change(0, 1);
+        page_id
     }
 
     /// Free a page (decrement ref_count; actually free when it hits 0).
@@ -2313,16 +2330,29 @@ impl PageTable {
     }
 
     /// Protect the whole requested set, including pages that were already hot.
-    pub(crate) fn restore_pages_to_hot(
-        &mut self,
-        mut retained: Vec<PageId>,
-    ) -> Result<usize, KvError> {
+    pub(crate) fn restore_pages_to_hot(&mut self, retained: Vec<PageId>) -> Result<usize, KvError> {
         if let [id] = retained.as_slice() {
             let page = self.pages.get(id).ok_or(KvError::PageNotFound(*id))?;
             let cold = !matches!(page.residency(), Device::Gpu(_));
             self.promote_to_hot(*id)?;
             return Ok(usize::from(cold));
         }
+        self.restore_pages_to_hot_by(&retained, |_| Some(0))?
+            .ok_or(KvError::OutOfMemory {
+                needed: retained.len(),
+                available: self.hot_capacity,
+            })
+    }
+
+    /// Higher ranks are displaced first, then LRU. None protects a page.
+    /// Only consult the policy if the requested set requires eviction.
+    /// A placement refusal returns Ok(None). Store errors propagate even
+    /// when the backend itself reports OutOfMemory.
+    pub(crate) fn restore_pages_to_hot_by(
+        &mut self,
+        retained: &[PageId],
+        mut rank: impl FnMut(PageId) -> Option<u8>,
+    ) -> Result<Option<usize>, KvError> {
         if retained.len() <= self.hot_capacity
             && retained.iter().all(|id| {
                 self.pages
@@ -2330,27 +2360,26 @@ impl PageTable {
                     .is_some_and(|page| matches!(page.residency(), Device::Gpu(_)))
             })
         {
-            for id in retained {
+            for &id in retained {
                 self.touch(id);
             }
-            return Ok(0);
+            return Ok(Some(0));
         }
         // Preserve logical access order for the LRU clock. Physical page IDs
         // can run backwards or be reused by the allocator.
         let mut protected = std::collections::HashSet::with_capacity(retained.len());
-        retained.retain(|id| protected.insert(*id));
         let mut promotions = Vec::new();
-        for &id in &retained {
+        for &id in retained {
+            if !protected.insert(id) {
+                continue;
+            }
             let page = self.pages.get(&id).ok_or(KvError::PageNotFound(id))?;
             if !matches!(page.residency(), Device::Gpu(_)) {
                 promotions.push((id, Device::Gpu(0)));
             }
         }
-        if retained.len() > self.hot_capacity {
-            return Err(KvError::OutOfMemory {
-                needed: retained.len(),
-                available: self.hot_capacity,
-            });
+        if protected.len() > self.hot_capacity {
+            return Ok(None);
         }
         let count = promotions.len();
         let evictions = self
@@ -2363,33 +2392,33 @@ impl PageTable {
             self.pages
                 .iter()
                 .filter_map(|(&id, page)| {
-                    (page.ref_count > 0
-                        && matches!(page.residency(), Device::Gpu(_))
-                        && !protected.contains(&id))
-                    .then_some((page.last_access, id))
+                    if page.ref_count == 0
+                        || !matches!(page.residency(), Device::Gpu(_))
+                        || protected.contains(&id)
+                    {
+                        return None;
+                    }
+                    Some((std::cmp::Reverse(rank(id)?), page.last_access, id))
                 })
                 .collect()
         };
         victims.sort_unstable();
         if victims.len() < evictions {
-            return Err(KvError::OutOfMemory {
-                needed: evictions,
-                available: victims.len(),
-            });
+            return Ok(None);
         }
         self.migrate_residency_set(
             victims
                 .into_iter()
                 .take(evictions)
-                .map(|(_, id)| (id, Device::Cpu))
+                .map(|(_, _, id)| (id, Device::Cpu))
                 .chain(promotions),
         )?;
-        for id in retained {
+        for &id in retained {
             self.touch(id);
         }
         self.stats.hot_evictions += evictions as u64;
         self.publish_counters();
-        Ok(count)
+        Ok(Some(count))
     }
 
     /// Number of pages backing `seq` currently resident on the hot tier.
