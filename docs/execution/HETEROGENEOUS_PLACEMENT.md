@@ -300,10 +300,13 @@ the fallback tries the whole graph directly: no requested provider can
 contribute a standalone region to a legacy split or retry a resident Device
 cover. The same rule applies to unprepared custom-domain source without live
 function calls.
-The injected Host compiler checks a single complete source claim against
-the original graph before compiling a root program. It keeps the ordered
-session inputs and outputs, including forwarded ports, and the caller's
-resource envelope. The CPU provider supplies a private execution leaf.
+A provider selects a `HostRootOffer` containing a complete source claim
+and its execution leaf. The Native compiler checks the claim against
+the session's original graph and builds the root executor directly.
+The session retains the source, prepared resources and rewrite policy.
+The claim lists computed outputs. The public interface also preserves
+forwarded ports and overridable initializer defaults in source order.
+The CPU provider supplies a private execution leaf.
 The in-process ANE composite supplies its own registration. It converts
 the private graph to the current standard opset before specialization.
 Its projection cache and counters stay with that composite. The configured

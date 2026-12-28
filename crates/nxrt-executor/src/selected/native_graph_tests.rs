@@ -141,7 +141,7 @@ fn if_graph() -> (Graph, NodeId) {
 
 #[test]
 fn whole_host_compilation_preserves_private_leaf_and_default_boundaries() {
-    use nxrt_ep_api::{GraphKernelCompiler, TensorBodyOutputStorage};
+    use nxrt_ep_api::GraphKernelCompiler;
 
     let weights = Arc::new(WeightStore::new());
     let cpu = provider(weights.clone());
@@ -162,24 +162,14 @@ fn whole_host_compilation_preserves_private_leaf_and_default_boundaries() {
             3_f32.to_le_bytes().to_vec(),
         ))),
     );
-    let node = graph.insert_node(Node::new(NodeId(0), "Neg", vec![Some(default)], vec![y]));
-    let program = compiler
-        .compile_root_host_program(
-            TensorBodyRequest {
-                initializer_resolver: None,
-                execution_resources: None,
-                output_storage: TensorBodyOutputStorage::KernelOwned,
-                scope: GraphKernelScope::Unscoped,
-                graph: &graph,
-                nodes: &[node],
-                inputs: graph.inputs(),
-                outputs: graph.outputs(),
-            },
-            cpu.fork_for_native_execution().unwrap(),
-            &context,
-        )
+    graph.insert_node(Node::new(NodeId(0), "Neg", vec![Some(default)], vec![y]));
+    let issuer: &dyn GraphKernelCompiler = compiler.as_ref();
+    let offer = issuer
+        .offer_host_root(&graph, cpu.fork_for_native_execution().unwrap())
+        .unwrap()
         .unwrap();
-    let mut executor = Executor::adopt_native_host_program(program.unwrap()).unwrap();
+    let mut executor = compiler.compile_host_root(&graph, offer, &context).unwrap();
+    assert!(executor.adopted_native_host_program());
     assert!(executor.graph.is_initializer(default));
     assert_eq!(executor.run(&[]).unwrap()[0].to_vec_f32(), [-3.]);
     let replacement = Tensor::from_f32(&[1], &[9.]).unwrap();
@@ -192,8 +182,15 @@ fn whole_host_compilation_preserves_private_leaf_and_default_boundaries() {
     let facade = CpuExecutionProvider::initialized_with_resources(Default::default())
         .unwrap()
         .with_host_region_compiler(compiler.clone());
-    let Err(error) = facade.compile_whole_host_program(&graph, compiler.as_ref(), &context, None)
-    else {
+    let facade = Arc::new(facade);
+    assert!(
+        facade
+            .clone()
+            .select_host_root(&graph, issuer, &context)
+            .unwrap()
+            .is_none()
+    );
+    let Err(error) = facade.fork_for_native_execution() else {
         panic!("a compile-only provider must not lend its leaf to a caller-supplied compiler");
     };
     assert!(
@@ -249,24 +246,41 @@ fn whole_host_offer_checks_source_tensor_metadata_and_output_owners() {
         .unwrap();
     assert_eq!(offers.len(), 1);
     assert_eq!(offers[0].output_values, [y]);
-    let wrong_signature = TensorBodyRequest {
-        initializer_resolver: None,
-        execution_resources: None,
-        output_storage: TensorBodyOutputStorage::KernelOwned,
-        scope: GraphKernelScope::Unscoped,
-        graph: &forwarding,
-        nodes: &offers[0].node_ids,
-        inputs: forwarding.inputs(),
-        outputs: &offers[0].output_values,
-    };
-    let Err(error) = compiler.compile_root_host_program(wrong_signature, leaf.clone(), &context)
-    else {
-        panic!("root compilation requires the original outputs, not the offer's computed ports");
-    };
-    assert!(
-        error.to_string().contains("original ordered ports"),
-        "{error}"
-    );
+    // Root ports come from the session source, never the claim's
+    // narrower list of computed outputs.
+    let issuer: &dyn GraphKernelCompiler = &compiler;
+    let offer = issuer
+        .offer_host_root(&forwarding, leaf.clone())
+        .unwrap()
+        .unwrap();
+    let mut root = compiler
+        .compile_host_root(&forwarding, offer, &context)
+        .unwrap();
+    assert_eq!(root.graph.outputs(), &[x, y]);
+    let input = Tensor::from_f32(&[2], &[3., -2.]).unwrap();
+    let result = root.run(&[("x", &input)]).unwrap();
+    assert_eq!(result[0].to_vec_f32(), [3., -2.]);
+    assert_eq!(result[1].to_vec_f32(), [0., 2.]);
+
+    for fault in 0..3 {
+        let mut offer = issuer
+            .offer_host_root(&forwarding, leaf.clone())
+            .unwrap()
+            .unwrap();
+        match fault {
+            0 => {
+                offer.claim.node_ids.pop();
+            }
+            1 => {
+                offer.claim.node_ids[1] = offer.claim.node_ids[0];
+            }
+            _ => offer.claim.output_values.push(x),
+        }
+        let Err(error) = compiler.compile_host_root(&forwarding, offer, &context) else {
+            panic!("a partial, duplicate or overexposed offer must fail");
+        };
+        assert!(error.to_string().contains("exact source ports"), "{error}");
+    }
 
     for (source, accepted) in [
         (unknown_rank, true),
@@ -278,28 +292,38 @@ fn whole_host_offer_checks_source_tensor_metadata_and_output_owners() {
         (nested, true),
         (graph, true),
     ] {
-        let compiled = cpu
-            .compile_whole_host_program(&source, &compiler, &context, None)
-            .unwrap();
-        assert_eq!(compiled.is_some(), accepted);
-        let direct = compiler
-            .compile_root_host_program(
-                TensorBodyRequest {
-                    initializer_resolver: None,
-                    execution_resources: None,
-                    output_storage: TensorBodyOutputStorage::KernelOwned,
-                    scope: GraphKernelScope::Unscoped,
-                    graph: &source,
-                    nodes: &source.topological_order().unwrap(),
-                    inputs: source.inputs(),
-                    outputs: source.outputs(),
-                },
-                leaf.clone(),
-                &context,
-            )
-            .unwrap();
-        assert_eq!(direct.is_some(), accepted);
+        let offer = issuer.offer_host_root(&source, leaf.clone()).unwrap();
+        assert_eq!(offer.is_some(), accepted);
+        if let Some(offer) = offer {
+            let root = compiler
+                .compile_host_root(&source, offer, &context)
+                .unwrap();
+            assert_eq!(root.graph.outputs(), source.outputs());
+        }
     }
+}
+
+#[test]
+fn private_host_root_cannot_drop_or_detach_declared_varying_axes() {
+    let mut graph = Graph::new();
+    let x = graph.create_named_value("x", DataType::Float32, static_shape([4]));
+    graph.add_input(x);
+    let mut prepared = graph.clone();
+    graph.declare_varying_boundary_extent("x", 0);
+    let error = NativeGraphCompiler::validate_root_ports(&graph, &prepared).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("lost declared varying boundary extents"),
+        "{error}"
+    );
+    prepared.declare_varying_boundary_extent("x", 0);
+    prepared.value_mut(x).set_name(Some("renamed".into()));
+    let error = NativeGraphCompiler::validate_root_ports(&graph, &prepared).unwrap_err();
+    assert!(
+        error.to_string().contains("changed ordered input ports"),
+        "{error}"
+    );
 }
 
 #[test]
@@ -826,11 +850,11 @@ fn complete_unscoped_random_offer_can_only_build_a_root_program() {
         error.to_string().contains("stateful random stream"),
         "{error}"
     );
-    let program = compiler
-        .compile_root_host_program(request, leaf, &context)
-        .unwrap()
-        .unwrap();
-    let mut executor = Executor::adopt_native_host_program(program).unwrap();
+    let offer = nxrt_ep_api::HostRootOffer {
+        claim: offers.into_iter().next().unwrap(),
+        leaf,
+    };
+    let mut executor = compiler.compile_host_root(&graph, offer, &context).unwrap();
     assert_eq!(executor.run(&[]).unwrap()[0].shape, [2]);
 }
 

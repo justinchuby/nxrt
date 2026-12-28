@@ -798,17 +798,16 @@ impl ExecutionProvider for CpuExecutionProvider {
         self.initialized && self.graph_compiler.is_none() && self.expert_target.is_none()
     }
 
-    fn try_compile_host_root(
+    fn select_host_root(
         self: std::sync::Arc<Self>,
         graph: &nxrt_ir::Graph,
         compiler: &dyn nxrt_ep_api::GraphKernelCompiler,
-        context: &nxrt_ir::graph_rewrite::PassContext,
-        execution_resources: Option<&std::sync::Arc<nxrt_ep_api::resources::ExecutionResources>>,
-    ) -> nxrt_ep_api::HostRootBuildResult {
+        _context: &nxrt_ir::graph_rewrite::PassContext,
+    ) -> Result<Option<nxrt_ep_api::HostRootOffer>> {
         if !self.initialized || self.graph_compiler.is_some() || self.expert_target.is_some() {
             return Ok(None);
         }
-        self.compile_whole_host_program(graph, compiler, context, execution_resources)
+        compiler.offer_host_root(graph, self.fork_for_native_execution()?)
     }
 
     fn claim_source_regions(

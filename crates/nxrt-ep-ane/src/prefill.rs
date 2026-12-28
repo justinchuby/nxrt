@@ -305,7 +305,7 @@ fn program_capacity_error(error: &ane::Error) -> bool {
 #[derive(Default)]
 pub struct Counters {
     #[cfg(test)]
-    host_roots: AtomicUsize,
+    host_root_offers: AtomicUsize,
     program_denials: AtomicUsize,
     timing: std::sync::OnceLock<[DispatchTiming; 2]>,
     compiled: AtomicUsize,
@@ -2375,24 +2375,22 @@ impl ExecutionProvider for MixedPrecisionProvider {
     fn host_root_fallback(&self) -> Option<&Arc<dyn ep::ExecutionProvider>> {
         Some(&self.host)
     }
-    fn try_compile_host_root(
+    fn select_host_root(
         self: Arc<Self>,
         graph: &Graph,
         compiler: &dyn ep::GraphKernelCompiler,
-        context: &nxrt_ir::graph_rewrite::PassContext,
-        execution_resources: Option<&Arc<ep::resources::ExecutionResources>>,
-    ) -> ep::HostRootBuildResult {
+        _context: &nxrt_ir::graph_rewrite::PassContext,
+    ) -> ep::Result<Option<ep::HostRootOffer>> {
         // The host supplies storage and residual kernels. Giving it the
         // root would skip shape-specific projection and attention placement.
         #[cfg(test)]
         let counters = self.counters();
-        let program =
-            compiler.compile_complete_host_root(graph, self, context, execution_resources)?;
+        let offer = compiler.offer_host_root(graph, self)?;
         #[cfg(test)]
-        if program.is_some() {
-            counters.host_roots.fetch_add(1, Ordering::Relaxed);
+        if offer.is_some() {
+            counters.host_root_offers.fetch_add(1, Ordering::Relaxed);
         }
-        Ok(program)
+        Ok(offer)
     }
 
     fn lower_closed_region(&self, source: &Graph) -> nxrt_ir::graph_rewrite::Result<Option<Graph>> {
@@ -4109,13 +4107,15 @@ mod tests {
                 if reason.contains("test refused the projection grant")),
                 "{err}"
             );
-            assert_eq!(counters.host_roots.load(Ordering::Relaxed), 0);
+            // The offer was accepted once. The grant failed during
+            // compilation and must not be retried on another provider.
+            assert_eq!(counters.host_root_offers.load(Ordering::Relaxed), 1);
             assert_eq!(counters.snapshot(), (0, 0, 0));
             return;
         }
         let mut session = built.unwrap();
         assert_eq!(
-            counters.host_roots.load(Ordering::Relaxed),
+            counters.host_root_offers.load(Ordering::Relaxed),
             usize::from(trial != ProjectionTrial::DistinctFallback)
         );
         if trial == ProjectionTrial::InsufficientCapacity {

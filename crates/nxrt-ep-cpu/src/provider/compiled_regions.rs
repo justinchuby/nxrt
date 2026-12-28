@@ -94,24 +94,6 @@ impl CompiledRegion {
 }
 
 impl CpuExecutionProvider {
-    /// Compile one complete source region as a root Host program. A caller
-    /// adopting that program can keep ordinary session bindings and graph
-    /// APIs rather than wrapping it as an opaque node in another executor.
-    pub fn compile_whole_host_program(
-        &self,
-        graph: &Graph,
-        compiler: &dyn nxrt_ep_api::GraphKernelCompiler,
-        context: &PassContext,
-        execution_resources: Option<&Arc<ExecutionResources>>,
-    ) -> nxrt_ep_api::HostRootBuildResult {
-        compiler.compile_complete_host_root(
-            graph,
-            self.fork_for_native_execution()?,
-            context,
-            execution_resources,
-        )
-    }
-
     pub(super) fn compiled_region<'a>(&self, node: &'a Node) -> Result<Option<&'a CompiledRegion>> {
         let artifact = CompiledRegion::from_node(node)?;
         if artifact.is_some_and(|region| !region.belongs_to(&self.context)) {

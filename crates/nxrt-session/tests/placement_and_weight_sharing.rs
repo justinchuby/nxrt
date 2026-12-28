@@ -103,22 +103,20 @@ impl ExecutionProvider for WeightSharingCpuEp {
         self.inner.can_share_prepared_host_graph()
     }
 
-    fn try_compile_host_root(
+    fn select_host_root(
         self: Arc<Self>,
         graph: &Graph,
         compiler: &dyn nxrt_ep_api::GraphKernelCompiler,
-        context: &nxrt_ir::graph_rewrite::PassContext,
-        execution_resources: Option<&Arc<nxrt_ep_api::resources::ExecutionResources>>,
-    ) -> nxrt_ep_api::HostRootBuildResult {
+        _context: &nxrt_ir::graph_rewrite::PassContext,
+    ) -> nxrt_ep_api::Result<Option<nxrt_ep_api::HostRootOffer>> {
         let Some(leaf) = self.root_leaf.get() else {
             return Ok(None);
         };
         let leaf = leaf.upgrade().unwrap();
-        let program =
-            compiler.compile_complete_host_root(graph, leaf, context, execution_resources)?;
+        let offer = compiler.offer_host_root(graph, leaf)?;
         self.roots
-            .fetch_add(usize::from(program.is_some()), Ordering::SeqCst);
-        Ok(program)
+            .fetch_add(usize::from(offer.is_some()), Ordering::SeqCst);
+        Ok(offer)
     }
     fn name(&self) -> &str {
         "weight_sharing_cpu_ep"
