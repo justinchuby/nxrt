@@ -304,6 +304,16 @@ pub(super) fn table<const N: usize>(
 
 impl PatchTransformer {
     pub fn build(&self, limits: Limits) -> Result<Graph> {
+        self.build_output(limits, false)
+    }
+
+    /// For fixed-variance samplers, expose only the prediction channels.
+    /// A doubled projection interleaves prediction and variance per pixel.
+    pub fn build_noise_prediction(&self, limits: Limits) -> Result<Graph> {
+        self.build_output(limits, true)
+    }
+
+    fn build_output(&self, limits: Limits, noise_only: bool) -> Result<Graph> {
         let grid = &self.grid;
         let d = grid.width;
         let b = grid.batch;
@@ -527,6 +537,26 @@ impl PatchTransformer {
             op.reshape_to(&y, &[-1, patches as i64, self.output.output_width() as i64])?
         } else {
             y
+        };
+        let (y, channels) = if noise_only && channels != grid.channels {
+            if grid.channels.checked_mul(2) != Some(channels) {
+                return Err(bad());
+            }
+            // Drop the variance before permuting patches into image order.
+            let pixels = op.reshape_to(&y, &[0, -1, channels as i64])?;
+            let values = op.onnx(
+                "Slice",
+                &[
+                    (&pixels).into(),
+                    Input::Ints(&[0]),
+                    Input::Ints(&[grid.channels as i64]),
+                    Input::Ints(&[2]),
+                ],
+                &[],
+            )?;
+            (values, grid.channels)
+        } else {
+            (y, channels)
         };
         let y = grid.restore(op, y, channels)?;
         let y = if video {

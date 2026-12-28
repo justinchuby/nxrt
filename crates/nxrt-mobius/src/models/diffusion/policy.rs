@@ -17,6 +17,14 @@ const F: DataType = DataType::Float32;
 
 #[derive(Clone, Copy)]
 pub enum LatentShape {
+    /// One denoising state per clip in NCTHW order.
+    Volume {
+        batch: usize,
+        channels: usize,
+        frames: usize,
+        height: usize,
+        width: usize,
+    },
     Spatial {
         batch: usize,
         channels: usize,
@@ -101,6 +109,13 @@ impl LatentShape {
 
     fn extents(self, duplicate: bool) -> Result<Vec<usize>> {
         let mut shape = match self {
+            Self::Volume {
+                batch,
+                channels,
+                frames,
+                height,
+                width,
+            } => vec![batch, channels, frames, height, width],
             Self::Spatial {
                 batch,
                 channels,
@@ -135,6 +150,13 @@ impl LatentShape {
         self.extents(duplicate)?;
         let batch = g.symbol("batch")?;
         Ok(match self {
+            Self::Volume { channels, .. } => vec![
+                batch,
+                channels.into(),
+                g.symbol("frames")?,
+                g.symbol("height")?,
+                g.symbol("width")?,
+            ],
             Self::Spatial { channels, .. } => vec![
                 batch,
                 channels.into(),
@@ -902,11 +924,18 @@ mod tests {
         assert_eq!(y[0].to_vec_f32(), [2., 4.75, 6.5, 9.25]);
     }
     #[test]
-    fn policy_reuses_spatial_and_packed_sessions_across_requests() {
+    fn policy_reuses_image_video_and_packed_sessions_across_requests() {
         let step = Tensor::from_i64(&[], &[0]).unwrap();
         let table = Tensor::from_f32(&[1, 4], &[0.75, 0.5, 1., -0.25]).unwrap();
         let scale = Tensor::from_f32(&[], &[2.]).unwrap();
         for profile in [
+            LatentShape::Volume {
+                batch: 1,
+                channels: 2,
+                frames: 2,
+                height: 4,
+                width: 6,
+            },
             LatentShape::Spatial {
                 batch: 1,
                 channels: 2,
@@ -924,6 +953,7 @@ mod tests {
             let mut solve = session(profile.solver(LIMITS, F).unwrap());
             for (batch, h, w) in [(1, 4, 6), (3, 6, 2), (2, 4, 4), (1, 4, 6)] {
                 let dims = match profile {
+                    LatentShape::Volume { .. } => vec![batch, 2, h / 2, h, w],
                     LatentShape::Spatial { .. } => vec![batch, 2, h, w],
                     LatentShape::Packed { .. } => vec![batch, h * w / 4, 8],
                 };

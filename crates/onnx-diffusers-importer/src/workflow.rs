@@ -250,7 +250,7 @@ pub fn import_with_audio_limit(
         "an audio sample limit requires DanceDiffusionPipeline"
     );
     if matches!(class, "StableDiffusion3Pipeline" | "AuraFlowPipeline") {
-        return image_flow::assemble(root, None, admission, options);
+        return image_flow::assemble(root, None, admission, options, false);
     }
     if class == "StableAudioPipeline" {
         return audio::import_text_audio(root, options, admission);
@@ -427,7 +427,11 @@ fn assemble(
     let h = o.latent_height.map_or_else(|| default_axis(0), Ok)?;
     let w = o.latent_width.map_or_else(|| default_axis(1), Ok)?;
     let (b, c) = (o.batch, usize::try_from(i.latent_channels)?);
-    let factor = image_expansion(&i.components[&Role::Autoencoder], &o, h, w)?;
+    let factor = image_expansion(
+        &i.components[&Role::Autoencoder],
+        o.max_output_pixels,
+        [o.batch, h, w],
+    )?;
     let spatial = LatentShape::Spatial {
         batch: b,
         channels: c,
@@ -1471,7 +1475,11 @@ fn register_stages(
     Ok((workflow, model))
 }
 
-fn image_expansion(vae: &Component, o: &TokenPipelineOptions, h: usize, w: usize) -> Result<usize> {
+fn image_expansion(
+    vae: &Component,
+    max_pixels: usize,
+    [images, h, w]: [usize; 3],
+) -> Result<usize> {
     let levels = vae.config["block_out_channels"]
         .as_array()
         .context("missing VAE resolutions")?
@@ -1481,19 +1489,19 @@ fn image_expansion(vae: &Component, o: &TokenPipelineOptions, h: usize, w: usize
         "expected 1 to 16 VAE resolutions"
     );
     let expansion = 1usize << (levels - 1);
-    let pixels = [o.batch, h, w, expansion, expansion]
+    let pixels = [images, h, w, expansion, expansion]
         .into_iter()
         .try_fold(1usize, usize::checked_mul)
         .context("output pixel count overflow")?;
     ensure!(
-        pixels > 0 && pixels <= o.max_output_pixels && pixels <= isize::MAX as usize / 12,
+        pixels > 0 && pixels <= max_pixels && pixels <= isize::MAX as usize / 12,
         "requested {pixels} output pixels exceeds the image budget or has invalid geometry"
     );
     Ok(expansion)
 }
 
 mod image_flow;
-pub use image_flow::import_conditioned_image_flow;
+pub use image_flow::{import_conditioned_image_flow, import_conditioned_patch};
 pub(super) mod pixel;
 fn scheduled(
     wf: WorkflowBuilder,

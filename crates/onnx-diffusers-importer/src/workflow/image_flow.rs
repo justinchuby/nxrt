@@ -1,4 +1,4 @@
-//! Prompts or precomputed text states to RGB for spatial flow transformers.
+//! Caption-conditioned image and video transformers with a framewise RGB codec.
 use super::*;
 mod text;
 
@@ -31,7 +31,17 @@ pub fn import_conditioned_image_flow(
     admission: Arc<dyn ExternalMappingAdmission>,
     o: TokenPipelineOptions,
 ) -> Result<ModelArtifact<WeightStore>> {
-    assemble(root, Some(text_tokens), admission, o)
+    assemble(root, Some(text_tokens), admission, o, false)
+}
+
+/// Fixed-grid DDIM with precomputed PixArt or Latte caption states.
+pub fn import_conditioned_patch(
+    root: &Path,
+    text_tokens: usize,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    o: TokenPipelineOptions,
+) -> Result<ModelArtifact<WeightStore>> {
+    assemble(root, Some(text_tokens), admission, o, true)
 }
 
 pub(super) fn assemble(
@@ -39,6 +49,7 @@ pub(super) fn assemble(
     text_tokens: Option<usize>,
     admission: Arc<dyn ExternalMappingAdmission>,
     mut o: TokenPipelineOptions,
+    discrete: bool,
 ) -> Result<ModelArtifact<WeightStore>> {
     ensure!(
         matches!(o.noise, NoiseInput::Supplied) && (text_tokens.is_none() || o.t5_tokens.is_none()),
@@ -51,11 +62,15 @@ pub(super) fn assemble(
     );
     let cfg = o.config_limits;
     let index: Index = read_json(&root.join("model_index.json"), cfg)?;
-    let (class, sd3) = match index._class_name.as_str() {
-        "StableDiffusion3Pipeline" => ("SD3Transformer2DModel", true),
-        "AuraFlowPipeline" => ("AuraFlowTransformer2DModel", false),
-        name => bail!("unsupported conditioned flow pipeline {name}"),
+    let class = match (index._class_name.as_str(), discrete) {
+        ("StableDiffusion3Pipeline", false) => "SD3Transformer2DModel",
+        ("AuraFlowPipeline", false) => "AuraFlowTransformer2DModel",
+        ("PixArtAlphaPipeline" | "PixArtSigmaPipeline", true) => "PixArtTransformer2DModel",
+        ("LattePipeline", true) => "LatteTransformer3DModel",
+        (name, _) => bail!("unsupported pipeline {name} for the requested scheduler family"),
     };
+    let sd3 = class == "SD3Transformer2DModel";
+    let video = class == "LatteTransformer3DModel";
     let read = |dir: &str, role, declaration, name: &str| {
         let class = recipe::declared_class(dir, declaration, "diffusers", &[name])?;
         Component::read(root.join(dir), role, class, cfg)
@@ -71,22 +86,37 @@ pub(super) fn assemble(
         "scheduler",
         Role::Scheduler,
         index.scheduler.clone(),
-        "FlowMatchEulerDiscreteScheduler",
+        if discrete {
+            "DDIMScheduler"
+        } else {
+            "FlowMatchEulerDiscreteScheduler"
+        },
     )?;
-    let grid = scheduler.training_flow(!sd3)?;
+    let grid = if discrete {
+        scheduler.sampling_grid(o.steps)?
+    } else {
+        scheduler.training_flow(!sd3)?
+    };
     let dim = |key| usize::try_from(model.dimension(key)?).context("flow dimension exceeds usize");
     let patch = dim("patch_size")?;
     let channels = dim("in_channels")?;
-    if !model.config["out_channels"].is_null() {
-        ensure!(
-            dim("out_channels")? == channels,
-            "flow output channels must match the latent"
-        );
-    }
-    if text_tokens.is_none() {
+    let out = if model.config["out_channels"].is_null() {
+        channels
+    } else {
+        dim("out_channels")?
+    };
+    ensure!(
+        (!video && out == channels) || (discrete && Some(out) == channels.checked_mul(2)),
+        "expected prediction channels with optional learned variance for PixArt and required variance for Latte"
+    );
+    if text_tokens.is_none() || discrete {
         let size = dim("sample_size")?;
-        o.latent_height.get_or_insert(size);
-        o.latent_width.get_or_insert(size);
+        let h = *o.latent_height.get_or_insert(size);
+        let w = *o.latent_width.get_or_insert(size);
+        ensure!(
+            !discrete || (h == size && w == size),
+            "patch model requires its configured sample size"
+        );
     }
     let batch = o.batch;
     let height = o.latent_height.context("missing latent height")?;
@@ -95,19 +125,38 @@ pub(super) fn assemble(
         height.is_multiple_of(patch) && width.is_multiple_of(patch),
         "latent grid must divide into complete patches"
     );
-    let factor = image_expansion(&vae, &o, height, width)?;
-    let image = [batch, 3, height * factor, width * factor];
-    let latent = [batch, channels, height, width];
-    let shape = LatentShape::Spatial {
-        batch,
-        channels,
-        height,
-        width,
+    let frames = if video { dim("video_length")? } else { 1 };
+    ensure!(!video || batch == 1, "a video output represents one clip");
+    let images = batch.checked_mul(frames).context("frame count overflow")?;
+    let factor = image_expansion(&vae, o.max_output_pixels, [images, height, width])?;
+    let image = [images, 3, height * factor, width * factor];
+    let decode = [images, channels, height, width];
+    let (shape, latent) = if video {
+        (
+            LatentShape::Volume {
+                batch,
+                channels,
+                frames,
+                height,
+                width,
+            },
+            vec![batch, channels, frames, height, width],
+        )
+    } else {
+        (
+            LatentShape::Spatial {
+                batch,
+                channels,
+                height,
+                width,
+            },
+            decode.to_vec(),
+        )
     };
     let limits = o.graph_limits;
     let f = DataType::Float32;
     let guided = o.guidance_scale.is_some();
-    let (mut wf, draw) = noise::latents(o.noise, limits, latent)?;
+    let (mut wf, draw) = noise::choice(WorkflowBuilder::new(), limits, &latent)?;
     let mut stages = vec![
         draw,
         Stage::policy("prepare", shape.prepare(limits, guided, f)?),
@@ -135,12 +184,28 @@ pub(super) fn assemble(
         rows: height / patch,
         columns: width / patch,
     };
-    let build = if sd3 {
-        crate::flow::sd3::prediction
+    let component = if discrete {
+        let kind = if video {
+            PatchImageModel::Latte { text_tokens }
+        } else {
+            PatchImageModel::PixArt { text_tokens }
+        };
+        kind.bind_transformer(
+            &model,
+            geometry.batch,
+            o.weight_limits,
+            limits,
+            admission.clone(),
+            true,
+        )?
     } else {
-        crate::flow::aura::prediction
+        let build = if sd3 {
+            crate::flow::sd3::prediction
+        } else {
+            crate::flow::aura::prediction
+        };
+        build(&model, geometry, o.weight_limits, limits, admission.clone())?
     };
-    let component = build(&model, geometry, o.weight_limits, limits, admission.clone())?;
     let primary = Stage::learned("transformer", component)?;
     let mut feeds = vec![("sample", "sample"), ("timestep", "time")];
     for (name, port) in primary.ports()?.inputs {
@@ -159,24 +224,41 @@ pub(super) fn assemble(
         source: &vae,
         channels,
         default_scale: None,
-        fixed_grid: Some([batch, height, width]),
+        fixed_grid: Some([images, height, width]),
         default_shift: (!sd3).then_some(0.),
     }
     .build(None, o.weight_limits, limits, admission, false, Some(f))?;
     ensure!(
         sd3 || decoder.shift_factor == 0.,
-        "AuraFlow requires unshifted VAE latents"
+        "this pipeline requires unshifted VAE latents"
     );
-    stages.extend([
-        Stage::learned("vae", decoder.component)?,
+    let scale = decoder.scaling_factor.recip();
+    let normalize = if video {
+        let mut g = GraphBuilder::new(limits);
+        let x = g.input("x", f, latent.iter().copied().map(Into::into).collect())?;
+        // The workflow publishes one clip. Fold its unit batch away and keep
+        // frame reordering and latent normalization in the same component.
+        let x = g.ops().reshape_to(
+            &x,
+            &[channels as i64, frames as i64, height as i64, width as i64],
+        )?;
+        let y = g.ops().transpose(&x, &[1, 0, 2, 3])?;
+        let y = g.ops().onnx("Mul", &[(&y).into(), scale.into()], &[])?;
+        g.output("y", &y)?;
+        Stage::policy("normalize", g.finish()?)
+    } else {
         transform(
             "normalize",
             limits,
-            &latent,
-            decoder.scaling_factor.recip(),
+            &decode,
+            scale,
             decoder.shift_factor,
             false,
-        )?,
+        )?
+    };
+    stages.extend([
+        Stage::learned("vae", decoder.component)?,
+        normalize,
         transform("pixels", limits, &image, 0.5, 0.5, true)?,
     ]);
     let (wf, model) = register_stages(wf, primary, stages)?;
@@ -186,7 +268,7 @@ pub(super) fn assemble(
             "state",
             state_cell(contract("float32", &latent)?, "initial_noise"),
         )
-        .output_raw("image", rgb_output(contract("float32", &image)?, false))
+        .output_raw("image", rgb_output(contract("float32", &image)?, video))
         .step(first_order_loop(
             prediction,
             guided.then_some(if assets.is_some() {
