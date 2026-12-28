@@ -1743,9 +1743,10 @@ fn graph_metadata_distinguishes_unknown_rank_scalar_and_named_symbols() {
         DataType::Float32,
         vec![Dim::Symbolic(n), Dim::Static(2)],
     );
-    let unknown = HostTensorTypeAndShapeInfo::for_value(&graph, graph.value(unknown)).unwrap();
-    let scalar = HostTensorTypeAndShapeInfo::for_value(&graph, graph.value(scalar)).unwrap();
-    let symbolic = HostTensorTypeAndShapeInfo::for_value(&graph, graph.value(symbolic)).unwrap();
+    let symbols = HostSymbols::new(&graph, 0);
+    let unknown = HostTensorTypeAndShapeInfo::for_value(&symbols, graph.value(unknown)).unwrap();
+    let scalar = HostTensorTypeAndShapeInfo::for_value(&symbols, graph.value(scalar)).unwrap();
+    let symbolic = HostTensorTypeAndShapeInfo::for_value(&symbols, graph.value(symbolic)).unwrap();
     let pointer = |info: &HostTensorTypeAndShapeInfo| {
         (info as *const HostTensorTypeAndShapeInfo).cast::<ort::OrtTensorTypeAndShapeInfo>()
     };
@@ -3079,4 +3080,49 @@ fn dynamic_host_output_moves_only_after_validation_and_unique_ownership() {
     assert!(payload.is_empty());
     ep.deallocate(buffer).unwrap();
     assert_eq!(provider.live_outputs.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn plugin_metadata_preserves_shared_anonymous_dimensions_without_aliasing() {
+    let mut graph = Graph::new();
+    let h = graph.create_symbol(None);
+    let w = graph.create_symbol(None);
+    let single = graph.create_symbol(None);
+    let named = graph.intern_symbol(&format!("__nxrt_dim_{}", h.0));
+    let x = graph.create_value(
+        DataType::Float16,
+        [h, w, single, named].map(Dim::Symbolic).to_vec(),
+    );
+    let y = graph.create_value(DataType::Float16, [w, h].map(Dim::Symbolic).to_vec());
+    let read = |id, depth| {
+        let info = HostTensorTypeAndShapeInfo::for_value(
+            &HostSymbols::new(&graph, depth),
+            graph.value(id),
+        )
+        .unwrap();
+        let mut names = vec![ptr::null(); info.dims.as_ref().unwrap().len()];
+        assert!(
+            unsafe {
+                host_get_symbolic_dimensions(
+                    (&info as *const HostTensorTypeAndShapeInfo).cast(),
+                    names.as_mut_ptr(),
+                    names.len(),
+                )
+            }
+            .is_null()
+        );
+        names
+            .into_iter()
+            .map(|name| unsafe { CStr::from_ptr(name) }.to_owned())
+            .collect::<Vec<_>>()
+    };
+    let a = read(x, 0);
+    let b = read(y, 0);
+    assert!(!a[0].is_empty() && !a[1].is_empty());
+    assert_eq!((&a[0], &a[1]), (&b[1], &b[0]));
+    assert_ne!(a[0], a[1]);
+    assert_ne!(a[0], a[3]);
+    assert!(a[2].is_empty());
+    assert!(read(y, 1).iter().all(|n| n.is_empty()));
+    assert!(graph.symbol_constraints[&h].name.is_none());
 }

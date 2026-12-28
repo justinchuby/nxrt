@@ -98,6 +98,42 @@ impl std::ops::Deref for HostDims {
     }
 }
 
+// ORT assigns a fresh identity to every empty dimension name. Preserve
+// repeated graph-local symbols across the ABI without naming unrelated
+// unknown axes or mutating the source graph.
+struct HostSymbols(std::collections::HashMap<nxrt_ir::SymbolId, String>);
+impl HostSymbols {
+    fn new(graph: &Graph, depth: usize) -> Self {
+        use std::collections::{HashMap, HashSet};
+        let mut names: HashMap<_, _> = graph
+            .symbol_constraints
+            .iter()
+            .filter_map(|(&id, c)| Some((id, c.name.clone()?)))
+            .collect();
+        // Never introduce a new binding across nested lexical scopes.
+        if depth == 0 && graph.subgraphs().is_empty() {
+            let declared: HashSet<_> = names.values().cloned().collect();
+            let mut seen = HashSet::new();
+            for value in graph.values().values() {
+                for dim in value.tensor_shape().into_iter().flatten() {
+                    if let Dim::Symbolic(id) = dim
+                        && !seen.insert(*id)
+                    {
+                        names.entry(*id).or_insert_with(|| {
+                            let mut name = format!("__nxrt_dim_{}", id.0);
+                            while declared.contains(&name) {
+                                name.push('_');
+                            }
+                            name
+                        });
+                    }
+                }
+            }
+        }
+        Self(names)
+    }
+}
+
 #[repr(C)]
 #[derive(Clone)]
 pub(super) struct HostTensorTypeAndShapeInfo {
@@ -115,11 +151,14 @@ impl HostTensorTypeAndShapeInfo {
         })
     }
 
-    fn for_value(graph: &Graph, value: &nxrt_ir::Value) -> std::result::Result<Self, String> {
+    fn for_value(
+        symbols: &HostSymbols,
+        value: &nxrt_ir::Value,
+    ) -> std::result::Result<Self, String> {
         let shape = value.tensor_shape();
         let symbols = shape.map(|shape| shape.iter().map(|dim| {
             let name = match dim {
-                Dim::Symbolic(id) => graph.symbol_constraints.get(id).and_then(|constraint| constraint.name.as_deref()).unwrap_or(""),
+                Dim::Symbolic(id) => symbols.0.get(id).map(String::as_str).unwrap_or(""),
                 Dim::Static(_) => "",
             };
             CString::new(name).map_err(|_| format!("value {:?} dimension symbol contains an embedded NUL; use native IR compilation for this symbol", value.id()))
@@ -143,7 +182,10 @@ pub(super) struct HostTypeInfo {
 }
 
 impl HostTypeInfo {
-    fn for_value(graph: &Graph, value: &nxrt_ir::Value) -> std::result::Result<Self, String> {
+    fn for_value(
+        symbols: &HostSymbols,
+        value: &nxrt_ir::Value,
+    ) -> std::result::Result<Self, String> {
         use nxrt_ir::onnx::type_proto::Value as Type;
         let kind = match value
             .declared_type
@@ -163,7 +205,7 @@ impl HostTypeInfo {
         };
         Ok(Self {
             kind,
-            tensor: HostTensorTypeAndShapeInfo::for_value(graph, value)?,
+            tensor: HostTensorTypeAndShapeInfo::for_value(symbols, value)?,
         })
     }
 }
