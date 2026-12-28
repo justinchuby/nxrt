@@ -557,6 +557,14 @@ mod tests {
     use super::*;
     use nxrt_ir::static_shape;
 
+    // The side branch must force a partition even as Drift gains operators.
+    fn outside_graph(g: &mut Graph, id: NodeId, input: ValueId, output: ValueId) {
+        g.set_opset_import("test.external", 1);
+        let mut node = Node::new(id, "Boundary", vec![Some(input)], vec![output]);
+        node.set_domain("test.external");
+        g.insert_node(node);
+    }
+
     fn index(g: &mut Graph, value: i64, dims: Vec<usize>) -> ValueId {
         let id = g.create_value(DataType::Int64, static_shape(dims.clone()));
         let data =
@@ -623,7 +631,6 @@ mod tests {
             for (id, name, inputs, out) in [
                 (0, "Gemm", vec![x, w1], a),
                 (1, "Add", vec![a, bias], y),
-                (2, "Swish", vec![y], side),
                 (3, "Gemm", vec![x, w2], b),
                 (4, "Add", vec![b, if computed { side } else { bias }], z),
             ] {
@@ -634,6 +641,7 @@ mod tests {
                     vec![out],
                 ));
             }
+            outside_graph(&mut g, NodeId(2), y, side);
             g.set_outputs(vec![side, z]);
             Fuse.run(&mut g, &PassContext::new()).unwrap();
             g.validate().unwrap();
@@ -673,7 +681,6 @@ mod tests {
                         ("Slice", vec![both, mid, end, axis], up),
                         (op, vec![gate, up], product),
                         ("Gemm", vec![product, out], y),
-                        ("Swish", vec![x], side),
                     ]
                     .into_iter()
                     .enumerate()
@@ -685,6 +692,7 @@ mod tests {
                             vec![output],
                         ));
                     }
+                    outside_graph(&mut g, NodeId(5), x, side);
                     let outputs = if visible {
                         vec![y, side, gate]
                     } else {
@@ -760,12 +768,7 @@ mod tests {
                     let branch = if shared { q } else { raw };
                     let side =
                         g.create_value(dtype, g.value(branch).tensor_shape().unwrap().clone());
-                    g.insert_node(Node::new(
-                        NodeId(6),
-                        "Swish",
-                        vec![Some(branch)],
-                        vec![side],
-                    ));
+                    outside_graph(&mut g, NodeId(6), branch, side);
                     outputs.push(side);
                 }
                 if visible {

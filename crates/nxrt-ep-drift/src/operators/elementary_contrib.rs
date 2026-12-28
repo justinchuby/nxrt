@@ -488,7 +488,12 @@ pub(super) fn packed_swish(
 ) -> Result<Value> {
     let ty = if storage == 1 { "half" } else { "bfloat" };
     let shape = input.shape();
-    let grid = word_grid(shape[3] as usize);
+    let (grid, source) = packed_swish_source(shape[3], ty, bits);
+    builder.named_word_shader([(c"src", input)], shape, Some(grid), &source)
+}
+
+pub(super) fn packed_swish_source(words: i32, ty: &str, bits: u32) -> ([i32; 3], String) {
+    let grid = word_grid(words as usize);
     let gate = swish_body(ty, bits, "2");
     let body = format!(
         r#"
@@ -502,12 +507,7 @@ pub(super) fn packed_swish(
 }}
 "#
     );
-    builder.named_word_shader(
-        [(c"src", input)],
-        shape,
-        Some(grid),
-        &flat_program(grid, &[&body]),
-    )
+    (grid, flat_program(grid, &[&body]))
 }
 
 fn compile(api: &Api, geometry: &Geometry) -> Result<crate::drift::HostExecutable> {
