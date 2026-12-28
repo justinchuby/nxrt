@@ -247,11 +247,36 @@ fn decode_inline_retains_the_compiling_providers_allocator() {
     assert!(session.exec.adopted_native_host_program());
     assert!(session.enable_verify_sibling().unwrap());
     let verify = session.verify_exec.as_ref().unwrap();
-    assert!(!std::ptr::eq(verify.graph(), session.exec.graph()));
+    // Verification borrows the immutable Scan, while inline decode
+    // owns a transformed graph. All three lanes own distinct executors.
+    assert!(std::ptr::eq(verify.graph(), session.exec.graph()));
+    assert_ne!(verify.instance_id(), session.exec.instance_id());
+    assert!(Arc::ptr_eq(
+        verify.allocation_provider(),
+        session.exec.allocation_provider()
+    ));
+    let verify_id = verify.instance_id();
     assert!(session.enable_decode_inline().unwrap());
     let sibling = session.decode_inline_exec.as_ref().unwrap();
     assert!(Arc::ptr_eq(sibling.allocation_provider(), &owner));
     assert_ne!(session.exec.instance_id(), sibling.instance_id());
+    assert_ne!(verify_id, sibling.instance_id());
+    assert!(!std::ptr::eq(sibling.graph(), session.exec.graph()));
+    assert!(
+        session
+            .exec
+            .graph()
+            .nodes()
+            .values()
+            .any(|node| node.op_type == "Scan")
+    );
+    assert!(
+        !sibling
+            .graph()
+            .nodes()
+            .values()
+            .any(|node| node.op_type == "Scan")
+    );
 }
 
 #[test]
