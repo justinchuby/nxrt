@@ -1080,19 +1080,15 @@ pub(super) fn handle_driver_command(
         }
         DriverCommand::ImportWorkflowSession {
             source,
-            registry,
-            client_id,
+            point,
             reservation,
-            model_instance,
-            file,
-            limits,
             response,
         } => {
             let result = (|| {
                 use std::io::Seek;
                 // The exact source lease serializes access to the shared file
                 // offset, including retries after a dropped receiver.
-                let mut file = file.as_ref();
+                let mut file = &point.0.file;
                 file.rewind()
                     .context("rewind workflow capsule before import")?;
                 let worker = reservation.worker();
@@ -1100,11 +1096,13 @@ pub(super) fn handle_driver_command(
                 let session = engine
                     .create_session()
                     .context("create destination workflow session")?;
-                let placement = SessionPlacement::new(worker, session, model_instance);
+                let placement =
+                    SessionPlacement::new(worker, session, source.placement().instance());
                 let binding = ModelSessionPlacement::new(source.model().clone(), placement);
                 let publication = (|| {
-                    engine.restore_workflow_session_state(session, &mut file, limits)?;
-                    registry.publish_migration(&client_id, &source, binding)
+                    engine.restore_workflow_session_state(session, &mut file, point.0.limits)?;
+                    let revision = engine.observe_workflow_session_revision(session)?;
+                    point.0.publish(&source, binding, revision)
                 })();
                 if let Err(error) = publication {
                     if let Err(close) = engine.close_session(session) {

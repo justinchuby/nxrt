@@ -15,7 +15,6 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use crate::image_generation::{ImageExecutionRequest, ProducedImage};
 use crate::lease::SessionLeaseGuard;
 use crate::metrics::GenerationMetrics;
-use crate::worker::ModelInstanceId;
 use crate::worker::{
     SessionCloseAccounting, SessionPlacement, SessionPlacementReservation, WorkerId,
     WorkerStatusSnapshot, WorkerTurnGuard, WorkerUnavailable,
@@ -241,12 +240,8 @@ pub enum DriverCommand {
     },
     ImportWorkflowSession {
         source: SessionLeaseGuard,
-        registry: crate::session::SessionRegistry,
-        client_id: String,
+        point: super::WorkflowRecoveryPoint,
         reservation: SessionPlacementReservation,
-        model_instance: ModelInstanceId,
-        file: Arc<std::fs::File>,
-        limits: nxrt_engine::WorkflowStateFileLimits,
         response: oneshot::Sender<anyhow::Result<(SessionLeaseGuard, SessionPlacement)>>,
     },
     SessionTokenCount {

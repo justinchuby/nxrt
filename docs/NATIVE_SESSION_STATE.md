@@ -385,15 +385,18 @@ let point = driver.checkpoint_workflow_session(registry.clone(), id.clone(), lim
 let placement = driver.recover_workflow_session(&point, peer).await?;
 ```
 
-The driver checks the original registry binding, model instance and exclusive
-lease. A later committed turn, reset, successful restore (even at the same
-length) or explicit close invalidates the point. If the owner died after an
-unprotected commit, recovery refuses to rewind the conversation. A live
-owner can instead use `migrate_workflow_session`.
+The driver checks the current registry binding, model instance and exclusive
+lease. The peer restores privately, then switches placement and attaches
+the restored session’s revision to the same point before replying. If that
+peer fails before another commit, reuse the point on another healthy worker.
+Clones share the file and follow recovery even if the caller disconnects.
+Other checkpoints, including independent exports of the same turn, stay
+bound to the previous owner.
 
-The destination validates and restores privately before switching the
-binding. A rejected import leaves the binding unchanged. After disconnect
-or a lost acknowledgement, inspect placement before retrying. Recovery
+Refresh protection after a committed turn, reset, replacement (even at the
+same length) or live migration via `migrate_workflow_session`. Explicit close
+invalidates the point. A refused import leaves the binding and point intact.
+After a lost acknowledgement, inspect placement before retrying. Recovery
 does not replay a request, reconstruct streamed output or survive process
 loss. Use caller-persisted workflow files for process restart.
 

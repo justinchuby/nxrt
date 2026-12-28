@@ -437,7 +437,8 @@ fn managed_session_file_rebinds_history_without_publishing_failed_imports() -> a
         peer.restore_workflow_session_state(to, &mut file.as_slice(), Default::default())?;
     assert_eq!(restored.logical_tokens, 2);
     assert!(!original.is_current());
-    let replaced = watch(&mut peer)?;
+    let replaced = peer.observe_workflow_session_revision(to)?;
+    assert!(replaced.is_current());
     peer.restore_workflow_session_state(to, &mut file.as_slice(), Default::default())?;
     assert!(
         !replaced.is_current(),
@@ -459,9 +460,10 @@ fn managed_session_file_rebinds_history_without_publishing_failed_imports() -> a
     peer.reset_session(to)?;
     assert!(!before_reset.is_current());
     peer.restore_workflow_session_state(to, &mut file.as_slice(), Default::default())?;
-    let before_close = watch(&mut peer)?;
+    let before_close = peer.observe_workflow_session_revision(to)?;
     peer.close_session(to)?;
     assert!(!before_close.is_current());
+    assert!(peer.observe_workflow_session_revision(to).is_err());
     Ok(())
 }
 

@@ -42,6 +42,20 @@ impl Engine {
         limits: WorkflowStateFileLimits,
     ) -> anyhow::Result<crate::WorkflowRevision> {
         self.write_workflow_session_state(session, writer, limits)?;
+        self.observe_workflow_session_revision(session)
+    }
+
+    /// Observe the current local incarnation without writing another file.
+    /// After restoring privately, keep this witness with the validated bytes
+    /// before exposing the session. The witness alone grants no restore rights.
+    pub fn observe_workflow_session_revision(
+        &self,
+        session: SessionId,
+    ) -> anyhow::Result<crate::WorkflowRevision> {
+        anyhow::ensure!(
+            self.workflow_sessions.contains_key(&session),
+            "cannot observe workflow session {session}: session is absent, create or restore it first"
+        );
         self.workflow.watch_session_revision(&session.to_string())
     }
 

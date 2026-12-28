@@ -380,6 +380,11 @@ Move two opaque histories with a tensor accumulator at zero logical tokens.
 Reject a different external weight before reading the inventory, invalidate
 a stale fork plan at the same token count and verify both next outputs.
 
+Fail two Native CPU owners in succession. Drop the first recovery caller
+after enqueue. On a third worker, resume from a clone of the restored
+point and compare the next tokens to uninterrupted execution. Reject an
+independent export of the same turn and a point whose new owner advanced.
+
 With a dedicated seven-page budget two independent sessions pin six pages.
 Refuse a private append that needs two more. Verify the cursor, both
 history tensors and page count, reset the peer, then compare the retry
