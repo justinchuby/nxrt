@@ -22,9 +22,10 @@ mod transfer;
 pub use transfer::ResidentTransferStep;
 mod input;
 pub use input::{ResidentInput, StagedResidentInput};
-mod growth;
-pub use growth::{
-    ResidentGrowth, ResidentGrowthCost, ResidentGrowthPrefetch, StagedResidentGrowth,
+mod transition;
+pub use transition::{
+    ResidentTransition, ResidentTransitionCost, ResidentTransitionPrefetch,
+    StagedResidentTransition,
 };
 mod handoff;
 pub use handoff::{
@@ -498,7 +499,7 @@ impl ResidentFeedbackSession {
     fn warmup_from(
         &self,
         ticket: ResidentTicket,
-        grown: Option<&ResidentState>,
+        staged: Option<&ResidentState>,
         feeds: &[&PluginDeviceTensor],
         outputs: &mut Vec<PluginDeviceAllocation>,
         scratch_byte_limit: usize,
@@ -506,7 +507,7 @@ impl ResidentFeedbackSession {
         ticket.ensure_active()?;
         let mut bound = self.plan.prepare_budgeted_dispatch(
             &self.layout.stream,
-            &self.inputs(grown.unwrap_or_else(|| ticket.base().get()), feeds)?,
+            &self.inputs(staged.unwrap_or_else(|| ticket.base().get()), feeds)?,
             outputs,
             &mut Vec::new(),
             scratch_byte_limit,
@@ -532,7 +533,7 @@ impl ResidentFeedbackSession {
     fn enqueue_from(
         &self,
         ticket: ResidentTicket,
-        grown: Option<&ResidentState>,
+        staged: Option<&ResidentState>,
         feeds: &[&PluginDeviceTensor],
         outputs: &mut Vec<PluginDeviceAllocation>,
         scratch: &mut Vec<PluginDeviceAllocation>,
@@ -540,7 +541,7 @@ impl ResidentFeedbackSession {
         ticket.ensure_active()?;
         let mut bound = self.plan.prepare_bound_dispatch(
             &self.layout.stream,
-            &self.inputs(grown.unwrap_or_else(|| ticket.base().get()), feeds)?,
+            &self.inputs(staged.unwrap_or_else(|| ticket.base().get()), feeds)?,
             outputs,
             scratch,
             None,
@@ -661,7 +662,7 @@ impl ResidentFeedbackCycle {
 /// Dropping an unfinished step cancels and synchronously drains its stream.
 #[must_use = "finish the dispatch to check completion and release loans"]
 pub struct PendingResidentStep {
-    // A growth step runs on the destination, while the ticket still pins
+    // A transition runs on the destination, while the ticket still pins
     // the source profile until publication.
     layout: Rc<Layout>,
     submitted: Option<(ResidentTicket, PendingDeviceDispatch)>,

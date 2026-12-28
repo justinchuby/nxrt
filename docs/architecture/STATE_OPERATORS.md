@@ -3345,7 +3345,7 @@ let outcome = ready.publish_with_standby(&standby, limits, |candidate| {
 })?;
 if let Some((step, saved)) = outcome {
     assert_eq!(step.state.version(), saved.version());
-    // Keep saved for a later with_replica or plan_growth_from_replica.
+    // Keep saved for a later with_replica or plan_transition_from_replica.
 }
 ```
 
@@ -3583,15 +3583,31 @@ fork a Device pin and promote the Host pin from `publish_with_checkpoint`
 into the Host parent. The [two-way test](../../crates/nxrt-session/src/state/feedback/resident/tests/growth.rs)
 keeps the old readers live throughout.
 
-### Change Device capacity with the next step
+### Switch resident programs with the next step
 
-A larger fixed input has different observable contents. Keep those inputs
-private until the larger graph produces its first result. Use
-[`ResidentFeedbackSession::plan_growth`](../../crates/nxrt-session/src/state/feedback/resident/growth.rs)
-with the same `PrefixGrowth` declarations as Host feedback. The plan owns
-the original write ticket. Both graphs need one authorized spec with a
-bounded extent for each changing axis. Each graph keeps its own static
-input and output contract.
+An upload can succeed even if the destination fails on its first forward.
+Use [`plan_transition`](../../crates/nxrt-session/src/state/feedback/resident/transition.rs)
+to keep the old head through transfer, execution and the publication decision.
+For equal shapes, pass an empty slice. Use `plan_handoff` to relocate the
+current version without running the new graph or advancing the epoch.
+
+```rust
+let plan = target.plan_transition(head.reserve(&expected)?, &[])?;
+let inputs = plan.stage(limits)?;
+let ready = inputs.warmup(&ordinary, &mut outputs, scratch_limit)?;
+let next = ready.publish()?;
+```
+
+A failed destination fence leaves the original physical pin in place.
+Retry on a healthy source or transition from an independent checkpoint.
+Cancellation prevents publication even when the forward finished. A
+compatible replica can supply the entire input without a new allocation
+for its payload. An exact Host checkpoint needs only the upload budget.
+
+To change capacity in the same transaction, supply the same `PrefixGrowth`
+declarations as Host feedback. Both graphs need one authorized spec with a
+bounded extent for each changing axis. An undeclared shape change fails
+before transfer. Each graph keeps its own static input and output contract.
 
 ```text
 source head n ── reserve ────────────────┐
@@ -3608,7 +3624,7 @@ source head n ── reserve ────────────────┐
 ```
 
 ```rust
-let plan = larger.plan_growth(head.reserve(&expected)?, &prefixes)?;
+let plan = larger.plan_transition(head.reserve(&expected)?, &prefixes)?;
 let cost = plan.cost();
 let inputs = plan.stage(ResidentTransferLimits {
     host_staging: host_staging_limit,
@@ -3704,7 +3720,7 @@ saved Host n    ─┘             keep other slots     │
 ```
 
 ```rust
-let plan = larger.plan_growth_from_checkpoint(
+let plan = larger.plan_transition_from_checkpoint(
     head.reserve(saved.version())?, &saved, &prefixes,
 )?;
 let inputs = plan.stage(limits)?;
@@ -3712,7 +3728,7 @@ let ready = inputs.warmup(&ordinary, &mut outputs, scratch_limit)?;
 let next = ready.publish()?;
 ```
 
-With `plan_growth(ticket, &prefixes)`, a Host checkpoint committed with
+With `plan_transition(ticket, &prefixes)`, a Host checkpoint committed with
 the ticket's base supplies the growing prefixes without a Device read.
 Unchanged slots can still share the primary's backing on the target
 runtime. Otherwise they upload directly from the same checkpoint. A
@@ -3727,7 +3743,7 @@ another branch or searches for a similarly shaped checkpoint.
 
 The explicit call above selects one Host checkpoint for all slots.
 For a Device pin retained with `into_pin()`, replace the planning call
-with `larger.plan_growth_from_replica(head.reserve(saved.version())?,
+with `larger.plan_transition_from_replica(head.reserve(saved.version())?,
 &saved, &prefixes)?`. The plan retains the selected pin through staging.
 A stale epoch or another lineage fails before any transfer. Every slot
 comes from the same cut. The ticket supplies write authority even when

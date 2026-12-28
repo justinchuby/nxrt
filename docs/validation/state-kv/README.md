@@ -493,6 +493,14 @@ They exclude checkpoint creation, the next graph step and test readouts.
 | Third runtime, Device standby | 20 B | 20 B | 16 B |
 | Wider third runtime, Device standby | 16 B | 36 B | 32 B |
 
+For an equal-shape switch, fail the first destination fence and continue
+on the original program without repair. Switch again to a third runtime
+and check both fields and the single epoch advance. Compare direct sharing
+with relocation followed by execution. Cancel a completed branch, reuse
+its input replica at zero transfer budget, then reject the late result.
+After primary loss, abort a 4 B partial upload and retry all 20 B from
+the Host pin without staging or a read of the failed device.
+
 Keep the primary busy, then lose its fence. Only a new plan after the
 loss may bridge from the standby. Check synchronous and paced Host
 snapshots against the original version. Interrupt growth after the 4 B

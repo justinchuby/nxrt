@@ -272,7 +272,7 @@ impl ReadyResidentStep {
         };
         pending
             .copies
-            .reserve_all(HandoffInput::Device(&pending.ready.state), None, || {
+            .reserve_all(HandoffInput::Device(&pending.ready.state), &[], || {
                 pending.ready.ticket.ensure_active()?;
                 Ok(())
             })?;
@@ -748,7 +748,7 @@ impl<'a, T, G> ResidentHandoff<'a, T, G> {
         check()?;
         self.transfer().admit(limits)?;
         let mut copies = Transfers::new(self.target);
-        copies.reserve_all(self.input, None, &check)?;
+        copies.reserve_all(self.input, &[], &check)?;
         loop {
             match copies.advance(self.input, None, &check)? {
                 ControlFlow::Continue(next) => copies = next,
