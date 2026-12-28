@@ -33,7 +33,7 @@ pub fn import_ddim(
         "DDIM batch requests {pixels} pixels, expected 1 to {} within addressable memory",
         o.max_pixels
     );
-    let schedule = solver.sampling_grid(o.steps, None)?;
+    let schedule = solver.sampling_grid(o.steps)?;
     let shape = LatentShape::Spatial {
         batch: o.batch,
         channels: 3,
@@ -50,6 +50,7 @@ pub fn import_ddim(
         .context("missing UNet sample type")?;
     let primary = Stage::learned("unet", model)?;
     let (wf, draw) = noise::choice(limits, &dims)?;
+    let wf = scheduled(wf, o.steps, &schedule)?;
     let stages = [
         draw,
         Stage::policy("sampling_grid", schedule.build(limits, None)?),
@@ -58,7 +59,7 @@ pub fn import_ddim(
         transform("pixels", limits, &dims, 0.5, 0.5, true)?,
     ];
     let port = contract("float32", &dims)?;
-    let wf = scheduled(wf, o.steps)?
+    let wf = wf
         .state("state", state_cell(port.clone(), "initial_noise"))
         .output_raw("image", rgb_output(port, false));
     let (wf, model) = register_stages(wf, primary, stages)?;

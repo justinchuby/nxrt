@@ -591,74 +591,91 @@ fn native_flow_pipeline_matches_two_step_diffusers() -> Result<()> {
             );
         },
     );
-    let model = import_token_pipeline(
-        path,
-        Arc::new(Admission),
-        TokenPipelineOptions {
-            noise: NoiseInput::Supplied,
-            config_limits: Limits::default(),
-            weight_limits: WeightLimits::default(),
-            graph_limits: nxrt_mobius::builder::Limits {
-                max_nodes: 2048,
-                max_inline_bytes: 65536,
+    let build = || {
+        import_token_pipeline(
+            path,
+            Arc::new(Admission),
+            TokenPipelineOptions {
+                noise: NoiseInput::Supplied,
+                config_limits: Limits::default(),
+                weight_limits: WeightLimits::default(),
+                graph_limits: nxrt_mobius::builder::Limits {
+                    max_nodes: 2048,
+                    max_inline_bytes: 65536,
+                },
+                max_output_pixels: 32,
+                batch: 1,
+                latent_height: 2,
+                latent_width: 4,
+                steps: 2,
+                guidance_scale: Some(3.5),
+                t5_tokens: std::num::NonZeroUsize::new(4),
             },
-            max_output_pixels: 32,
-            batch: 1,
-            latent_height: 2,
-            latent_width: 4,
-            steps: 2,
-            guidance_scale: Some(3.5),
-            t5_tokens: std::num::NonZeroUsize::new(4),
-        },
-    )?;
-    let mut engine = package(path, model)?;
-    let expected: [f32; 96] = [
-        0.3878819, 0.4105275, 0.3994103, 0.4025663, 0.4046324, 0.4054267, 0.3888898, 0.3903219,
-        0.3698282, 0.3845214, 0.3889931, 0.3907103, 0.3807544, 0.3643329, 0.355327, 0.3245616,
-        0.2835999, 0.2663035, 0.3088635, 0.3317705, 0.3248267, 0.3175523, 0.3634885, 0.4042024,
-        0.3702661, 0.4139265, 0.4104465, 0.3959767, 0.4058473, 0.4172641, 0.4078598, 0.3753893,
-        0.3999073, 0.3918667, 0.3935023, 0.3942237, 0.3789355, 0.3595661, 0.3542612, 0.3562963,
-        0.2521858, 0.3166139, 0.3298314, 0.3238994, 0.3343133, 0.3690377, 0.4130539, 0.4411105,
-        0.437849, 0.4312598, 0.3697407, 0.3553972, 0.360528, 0.3606708, 0.3341542, 0.3309082,
-        0.3959609, 0.3561458, 0.3723729, 0.3787416, 0.3737831, 0.3753543, 0.3726355, 0.3573958,
-        0.3549862, 0.3752812, 0.3434728, 0.3279375, 0.3435471, 0.3639841, 0.3967913, 0.3531718,
-        0.4568039, 0.4531923, 0.4236006, 0.422683, 0.4246241, 0.4148884, 0.3948246, 0.3687102,
-        0.4050991, 0.3986859, 0.4142228, 0.4220225, 0.412488, 0.4004297, 0.3770786, 0.3494349,
-        0.3900799, 0.4032789, 0.4034608, 0.4093326, 0.4073046, 0.407195, 0.4136515, 0.4277472,
-    ];
-    for invocation in 1..=3 {
-        let request = PipelineGenerateRequest::new(GenerateRequest {
-            prompt: GeneratePrompt::TokenIds(Vec::new()),
-            options: Default::default(),
-        })
-        .with_input("input_ids", Tensor::from_slice_i64(&[1, 7, 2], &[1, 3])?)
-        .with_input(
-            "input_ids_2",
-            Tensor::from_slice_i64(&[1, 8, 2, 0], &[1, 4])?,
         )
-        .with_input("noise", Tensor::from_slice_f32(&data(32), &[1, 4, 2, 4])?);
-        let request = if invocation == 2 {
-            request.with_input("guidance_scale", Tensor::from_slice_f32(&[1.25], &[])?)
-        } else {
-            request
-        };
-        let outputs = engine.run_pipeline_outputs(request)?;
-        let image = outputs.aggregate("image").unwrap();
-        assert_eq!(image.shape(), [1, 3, 4, 8]);
-        assert_eq!(engine.native_component_run_count(), Some(15 * invocation));
-        if invocation == 2 {
-            let actual = image.to_vec_f32()?;
-            assert!(actual.iter().all(|x| x.is_finite()));
-            assert!(
-                actual
-                    .iter()
-                    .zip(expected)
-                    .any(|(a, b)| (a - b).abs() > 2e-5)
-            );
-            continue;
-        }
-        for (j, (a, b)) in image.to_vec_f32()?.into_iter().zip(expected).enumerate() {
-            assert!((a - b).abs() < 2e-5, "flow pixel {j}: {a} vs {b}");
+    };
+    let fixed = package(path, build()?)?;
+    // Two packed tokens at this resolution give mu=0 and hence the
+    // same sigmas as the independent shift=1 reference below.
+    write(
+        path,
+        "scheduler/scheduler_config.json",
+        json!({
+            "_class_name":"FlowMatchEulerDiscreteScheduler","num_train_timesteps":1000,
+            "shift":3.0,"use_dynamic_shifting":true,"base_image_seq_len":2,
+            "max_image_seq_len":16,"base_shift":0.0,"max_shift":1.15
+        }),
+    );
+    let dynamic_dir = tempdir()?;
+    let dynamic = package(dynamic_dir.path(), build()?)?;
+    for mut engine in [fixed, dynamic] {
+        let expected: [f32; 96] = [
+            0.3878819, 0.4105275, 0.3994103, 0.4025663, 0.4046324, 0.4054267, 0.3888898, 0.3903219,
+            0.3698282, 0.3845214, 0.3889931, 0.3907103, 0.3807544, 0.3643329, 0.355327, 0.3245616,
+            0.2835999, 0.2663035, 0.3088635, 0.3317705, 0.3248267, 0.3175523, 0.3634885, 0.4042024,
+            0.3702661, 0.4139265, 0.4104465, 0.3959767, 0.4058473, 0.4172641, 0.4078598, 0.3753893,
+            0.3999073, 0.3918667, 0.3935023, 0.3942237, 0.3789355, 0.3595661, 0.3542612, 0.3562963,
+            0.2521858, 0.3166139, 0.3298314, 0.3238994, 0.3343133, 0.3690377, 0.4130539, 0.4411105,
+            0.437849, 0.4312598, 0.3697407, 0.3553972, 0.360528, 0.3606708, 0.3341542, 0.3309082,
+            0.3959609, 0.3561458, 0.3723729, 0.3787416, 0.3737831, 0.3753543, 0.3726355, 0.3573958,
+            0.3549862, 0.3752812, 0.3434728, 0.3279375, 0.3435471, 0.3639841, 0.3967913, 0.3531718,
+            0.4568039, 0.4531923, 0.4236006, 0.422683, 0.4246241, 0.4148884, 0.3948246, 0.3687102,
+            0.4050991, 0.3986859, 0.4142228, 0.4220225, 0.412488, 0.4004297, 0.3770786, 0.3494349,
+            0.3900799, 0.4032789, 0.4034608, 0.4093326, 0.4073046, 0.407195, 0.4136515, 0.4277472,
+        ];
+        for invocation in 1..=3 {
+            let request = PipelineGenerateRequest::new(GenerateRequest {
+                prompt: GeneratePrompt::TokenIds(Vec::new()),
+                options: Default::default(),
+            })
+            .with_input("input_ids", Tensor::from_slice_i64(&[1, 7, 2], &[1, 3])?)
+            .with_input(
+                "input_ids_2",
+                Tensor::from_slice_i64(&[1, 8, 2, 0], &[1, 4])?,
+            )
+            .with_input("noise", Tensor::from_slice_f32(&data(32), &[1, 4, 2, 4])?);
+            let request = if invocation == 2 {
+                request.with_input("guidance_scale", Tensor::from_slice_f32(&[1.25], &[])?)
+            } else {
+                request
+            };
+            let outputs = engine.run_pipeline_outputs(request)?;
+            let image = outputs.aggregate("image").unwrap();
+            assert_eq!(image.shape(), [1, 3, 4, 8]);
+            assert_eq!(engine.native_component_run_count(), Some(15 * invocation));
+            if invocation == 2 {
+                let actual = image.to_vec_f32()?;
+                assert!(actual.iter().all(|x| x.is_finite()));
+                assert!(
+                    actual
+                        .iter()
+                        .zip(expected)
+                        .any(|(a, b)| (a - b).abs() > 2e-5)
+                );
+                continue;
+            }
+            for (j, (a, b)) in image.to_vec_f32()?.into_iter().zip(expected).enumerate() {
+                assert!((a - b).abs() < 2e-5, "flow pixel {j}: {a} vs {b}");
+            }
         }
     }
     Ok(())
