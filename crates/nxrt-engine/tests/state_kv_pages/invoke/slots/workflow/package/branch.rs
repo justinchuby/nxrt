@@ -240,17 +240,19 @@ fn round_trip(providers: ExecutionProviderOrder) -> anyhow::Result<()> {
     let initial = direct.initial_kv("prefix", empty.export()?)?;
     let mut state = direct.start(&[("prefix", initial)])?;
     let prefix = compare(&mut raw, &empty, &mut direct, &mut state, &[1.])?;
+    let prefix = compare(&mut raw, &prefix, &mut direct, &mut state, &[1., 2.])?;
     let mut sibling = direct.fork(&state)?;
     let transfer = projected.plan_handoff(&mut state)?;
     assert_eq!(transfer.host_copy_bytes(), 0);
     transfer.install()?;
-    let next = compare(&mut raw, &prefix, &mut projected, &mut state, &[1., 2.])?;
+    let next = compare(&mut raw, &prefix, &mut projected, &mut state, &[1., 2., 3.])?;
+    assert_eq!(pages.live_page_counts()?, (2, 1));
     assert_eq!(builds.load(Ordering::Relaxed), 1);
     let transfer = direct.plan_handoff(&mut state)?;
     assert_eq!(transfer.host_copy_bytes(), 0);
     transfer.install()?;
-    compare(&mut raw, &next, &mut direct, &mut state, &[1., 2., 3.])?;
-    compare(&mut raw, &prefix, &mut direct, &mut sibling, &[1., 7.])?;
+    compare(&mut raw, &next, &mut direct, &mut state, &[1., 2., 3., 4.])?;
+    compare(&mut raw, &prefix, &mut direct, &mut sibling, &[1., 2., 7.])?;
     drop((state, sibling, direct, projected));
     assert_eq!(pages.live_page_counts()?, (0, 0));
     Ok(())

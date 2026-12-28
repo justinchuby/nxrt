@@ -127,8 +127,9 @@ target/debug/examples/state_kv_probe target/state-kv/portable.onnx --handoff \
 
 The [managed round trip](../../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/package/branch.rs)
 loads one entry twice after removing the source directory. A CPU row reader
-forks a one-row prefix, an exclusive Metal session appends a second row, and
-the CPU continues both the returned branch and its untouched sibling. Both
+forks a complete two-row page, an exclusive Metal session appends a third row,
+and the CPU continues both the returned branch and its untouched sibling.
+After the Metal step the pool holds two pages, one shared by both branches. Both
 handoff plans report zero host copy bytes. Tensor execution can still move
 data. The test compares both attention results against FP64 within 2e-5,
 checks all K/V values exactly and requires the page pool to drain.
@@ -142,6 +143,24 @@ bazel-bin/_nxrt-engine-test-state_kv_pages --ignored --exact \
   invoke::slots::workflow::package::branch::repeated_entrypoint_round_trip_on_metal \
   --test-threads=1
 ```
+
+The [bounded pool test](../../../crates/nxrt-engine/tests/state_kv_pages/invoke.rs)
+`projected_chunks_keep_full_pages_and_rebuild_only_the_tail` starts with
+two or three rows and one free two-row page. A five-row result exhausts
+the pool after staging private data. A four-row retry fits while the
+parent stays pinned. Both heads and unequal K/V widths match dense
+execution, and dropping both branches releases every page.
+
+The [32K tensor fallback test](../../../crates/nxrt-engine/tests/state_kv_pages/invoke/projected/traffic.rs)
+keeps the parent pinned during each append. With 16 rows per page the
+pool records one page allocation at each length. This counts physical
+KV pages only. The projected graph still receives full Host tensors.
+
+|Prior rows|Shared pages|Live pages with both versions|Rows written to the new page|
+|---:|---:|---:|---:|
+|32,767|2,047|2,049|16|
+|32,768|2,048|2,049|1|
+|32,769|2,048|2,050|2|
 
 ## Import baselines on the same host
 

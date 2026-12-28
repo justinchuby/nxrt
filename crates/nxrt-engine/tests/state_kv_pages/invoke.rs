@@ -609,6 +609,54 @@ fn a_singleton_provider_does_not_inherit_chunk_support_from_the_store() -> anyho
 }
 
 #[test]
+fn projected_chunks_keep_full_pages_and_rebuild_only_the_tail() -> anyhow::Result<()> {
+    for rows in [2, 3] {
+        // Two rows per page. With the original pinned, only one more page
+        // fits. A full reimport would need two, even on the successful retry.
+        let store = limited_pool(rows, nxrt_kv::LayerTensorConfig::with_widths(2, 2, 3))?;
+        let owner = KvOwner::with_store(8.try_into()?, Arc::new(store.clone()));
+        let tensor = ExecutionProviderOrder::new(Arc::new(CpuExecutionProvider::for_ort_plugin()?));
+        let mut projected = session(dynamic()?, tensor, &owner)?;
+        assert!(projected.row_provider().is_none());
+        let mut reference = session(dynamic()?, cpu()?, &KvOwner::dense(8.try_into()?))?;
+        let empty = projected.empty("kv_tensor_0")?;
+        let prefix = chunk(&mut projected, &empty, rows, 1.)?
+            .state("next")?
+            .clone();
+        let before = prefix.export()?;
+        let dense = reference.initial("kv_tensor_0", before.clone())?;
+        let error = chunk(&mut projected, &prefix, 5 - rows, 20.)
+            .err()
+            .expect("private tail ran out of pages");
+        assert!(format!("{error:#}").contains("page"), "{error:#}");
+        assert_eq!(store.live_page_counts()?, (rows - 1, 0));
+        let next = chunk(&mut projected, &prefix, 4 - rows, 10.)?;
+        let expected = chunk(&mut reference, &dense, 4 - rows, 10.)?;
+        assert_eq!(store.live_page_counts()?, (rows, 1));
+        assert_eq!(
+            next.tensor("y")?.to_vec_f32(),
+            expected.tensor("y")?.to_vec_f32()
+        );
+        for (a, b) in next
+            .state("next")?
+            .export()?
+            .iter()
+            .zip(expected.state("next")?.export()?)
+        {
+            assert_eq!(a.as_bytes(), b.as_bytes());
+        }
+        for (a, b) in prefix.export()?.iter().zip(before) {
+            assert_eq!(a.as_bytes(), b.as_bytes());
+        }
+        drop(prefix);
+        assert_eq!(store.live_page_counts()?, (2, 0));
+        drop(next);
+        assert_eq!(store.live_page_counts()?, (0, 0));
+    }
+    Ok(())
+}
+
+#[test]
 fn exhausted_chunk_discards_the_private_tail_before_retry() -> anyhow::Result<()> {
     let store = limited_pool(2, nxrt_kv::LayerTensorConfig::with_widths(2, 2, 3))?;
     let counts = StoreCounts::chunks();
