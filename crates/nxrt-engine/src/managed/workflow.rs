@@ -88,6 +88,17 @@ impl<'a> WorkflowHandoff<'a> {
         self.host_copy_bytes
     }
 
+    /// Peak provisional Host KV tensor payload. Slots stage serially, so
+    /// only the largest pair is live. Excludes retained results, allocator
+    /// overhead and private store workspace such as multi-head gather rows.
+    pub fn kv_staging_bytes(&self) -> usize {
+        self.migrations
+            .values()
+            .map(|plan| plan.kv_staging_bytes())
+            .max()
+            .unwrap_or(0)
+    }
+
     /// Opaque slots changing owners, including empty histories.
     pub fn migrated_slots(&self) -> impl Iterator<Item = (&str, usize)> {
         self.migrations

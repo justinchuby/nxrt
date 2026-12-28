@@ -772,7 +772,17 @@ fn resumed_attempt_publishes_only_the_selected_owner_and_rng_cut() -> anyhow::Re
     let old = a.checkpoint(&state)?;
     let one = NonZeroUsize::MIN;
     let two = 2.try_into()?;
-    let budget = b.plan_resume(&mut state, u64::MAX)?.host_copy_bytes();
+    let budget = {
+        let plan = b.plan_resume(&mut state, u64::MAX)?;
+        // Both one-row slots migrate serially. Neither the other slot nor
+        // tensor carries keep a second provisional KV pair live.
+        assert_eq!(
+            plan.migrated_slots().collect::<Vec<_>>(),
+            [("left", 16), ("right", 16)]
+        );
+        assert_eq!(plan.kv_staging_bytes(), 16);
+        plan.host_copy_bytes()
+    };
     assert!(budget > 0);
     assert!(
         a.attempt(&mut state, one, GenerationControl::new())?

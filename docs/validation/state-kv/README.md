@@ -1392,7 +1392,10 @@ Both a two-row paged source and a contiguous bank fit this budget and
 refuse 71 bytes. The destination pages and one reusable multi-head gather
 row are separate. Check signed zero and NaN payloads bitwise, a short last
 block, independent owners over one pool, cleanup after second-page refusal
-and full export for a source without range support.
+and full export for a source without range support. Withdrawing a two-row
+offer after planning must reject the 48-byte plan. An explicit replan can
+then authorize the 192-byte pair. The two-slot workflow checks that serial
+staging uses the larger pair while transfer accounting counts both.
 
 The [bundle tests](../../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/package/bundle.rs)
 leave room for two scalar fields but refuse their RNG field. Export,

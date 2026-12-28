@@ -7,6 +7,14 @@ use nxrt_ir::state::BoundKvRows;
 use std::num::NonZeroUsize;
 mod segments;
 
+/// Exact import capability for this geometry. Every store accepts a
+/// complete pair. A block offer also bounds staging for range exporters.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KvImport {
+    Pair,
+    Blocks(NonZeroUsize),
+}
+
 pub trait KvRowStore: Send + Sync {
     /// Every imported and derived version supports private fixed-bank
     /// replacements for all validated slot maps within its geometry.
@@ -21,18 +29,20 @@ pub trait KvRowStore: Send + Sync {
 
     /// Opt into migration only if import preserves every FP32 row exactly.
     /// Check geometry without reserving storage. Recheck during import.
-    fn check_exact_import(&self, _history: KvHistory) -> Result<()> {
+    fn check_exact_import(&self, _history: KvHistory) -> Result<KvImport> {
         Err(rejected(
             "store cannot guarantee exact KV import, share the owner or choose a lossless store"
                 .into(),
         ))
     }
 
-    /// Import a nonempty exact migration in bounded blocks. Decline before
-    /// reading for ordinary tensor import. An error discards the candidate
+    /// Required for a Blocks offer. Failure discards the private candidate
     /// and never triggers a retry with a larger allocation.
-    fn try_import_blocks(&self, _source: KvBlocks<'_>) -> Result<Option<Box<dyn StoredKv>>> {
-        Ok(None)
+    fn import_blocks(&self, _source: KvBlocks<'_>) -> Result<Box<dyn StoredKv>> {
+        Err(rejected(
+            "store offered KV blocks without an importer, implement import_blocks or offer Pair"
+                .into(),
+        ))
     }
 
     /// Accept a whole head-major block in one private append, and support
@@ -52,6 +62,7 @@ pub trait KvRowStore: Send + Sync {
 /// A pinned, exact, nonempty migration. The destination chooses the block
 /// size. Only the session can allocate staging or access the source store.
 pub struct KvBlocks<'a> {
+    rows: NonZeroUsize,
     history: KvHistory,
     value: &'a dyn StoredKv,
     allocator: &'a HostTensorAllocator,
@@ -66,10 +77,10 @@ impl KvBlocks<'_> {
     /// callback. Each pair is compact [batch, heads, block length, width].
     pub fn visit(
         self,
-        rows: NonZeroUsize,
         mut visit: impl FnMut(KvHistory, [&[f32]; 2]) -> nxrt_ep_api::Result<()>,
     ) -> Result<()> {
         let h = self.history;
+        let rows = self.rows;
         kv_export_bytes(h)?;
         let mut block = KvHistory {
             length: h.length.min(rows.get()),
@@ -356,12 +367,26 @@ impl KvOwner {
         value.kv().is_ok_and(|kv| self.same_owner(&kv.owner))
     }
 
-    pub(super) fn check_migration(&self, source: &StateValue) -> Result<()> {
+    pub(super) fn plan_migration(&self, source: &StateValue) -> Result<(KvImport, usize)> {
         source.check_exact_export()?;
-        self.check_exact_import(source.history()?)
+        let kv = source.kv()?;
+        let offer = self.check_exact_import(kv.history)?;
+        // Dense output owns the export, dense input supplies a borrowed pair.
+        let (Some(_), Backing::Stored { value, .. }) = (&self.0.store, &kv.backing) else {
+            return Ok((KvImport::Pair, 0));
+        };
+        let mut staging = kv.history;
+        if let KvImport::Blocks(rows) = offer
+            && staging.length != 0
+            && value.supports_range_export()
+        {
+            staging.length = staging.length.min(rows.get());
+            return Ok((offer, kv_export_bytes(staging)?));
+        }
+        Ok((KvImport::Pair, kv_export_bytes(staging)?))
     }
 
-    pub(super) fn check_exact_import(&self, history: KvHistory) -> Result<()> {
+    pub(super) fn check_exact_import(&self, history: KvHistory) -> Result<KvImport> {
         if history.length > self.capacity().get() {
             return Err(rejected(format!(
                 "cannot migrate {} rows into KV capacity {}, choose a larger owner",
@@ -370,32 +395,36 @@ impl KvOwner {
             )));
         }
         if let Some(store) = &self.0.store {
-            store.check_exact_import(history)?;
+            return store.check_exact_import(history);
         }
-        Ok(())
+        Ok(KvImport::Pair)
     }
 
     pub(super) fn migrate(
         &self,
+        route: KvImport,
         source: &StateValue,
         allocator: &crate::HostTensorAllocator,
     ) -> Result<StateValue> {
-        // A store may have become unavailable since planning.
-        self.check_migration(source)?;
+        // Never widen a checked block transfer to a full pair at installation.
+        if self.plan_migration(source)?.0 != route {
+            return Err(rejected(
+                "KV migration capability changed, replan the transfer before staging".into(),
+            ));
+        }
         let kv = source.kv()?;
         if let Some(store) = &self.0.store {
             let staging;
             let pair = match &kv.backing {
                 Backing::Dense(pair) => pair.as_ref(),
                 Backing::Stored { value, .. } => {
-                    if kv.history.length != 0
-                        && value.supports_range_export()
-                        && let Some(child) = store.try_import_blocks(KvBlocks {
+                    if let KvImport::Blocks(rows) = route {
+                        let child = store.import_blocks(KvBlocks {
+                            rows,
                             history: kv.history,
                             value: value.as_ref(),
                             allocator,
-                        })?
-                    {
+                        })?;
                         return Ok(self.imported(kv.history, child));
                     }
                     staging = KvExport::read(value.as_ref(), kv.history, allocator)?;

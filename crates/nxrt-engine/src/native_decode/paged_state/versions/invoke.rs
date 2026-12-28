@@ -7,7 +7,7 @@ use nxrt_kv::{KvKind, LayerKv, PagedKvCache, SequenceId};
 use nxrt_session::{
     SessionError, Tensor,
     state::{
-        ExactKvPrefixes, KvBlocks, KvExport, KvRowStore, ProjectedKv, RowAppend, RowRead,
+        ExactKvPrefixes, KvBlocks, KvExport, KvImport, KvRowStore, ProjectedKv, RowAppend, RowRead,
         RowReplacement, StoredKv,
     },
 };
@@ -42,9 +42,12 @@ impl KvRowStore for PagedKvStore {
         true
     }
 
-    fn check_exact_import(&self, history: KvHistory) -> Result<()> {
+    fn check_exact_import(&self, history: KvHistory) -> Result<KvImport> {
         let loan = self.read().map_err(failure)?;
-        check(loan.cache(), history).map_err(failure)
+        check(loan.cache(), history).map_err(failure)?;
+        std::num::NonZeroUsize::new(loan.cache().page_table.page_size)
+            .map(KvImport::Blocks)
+            .ok_or_else(|| failure(anyhow::anyhow!("KV migration needs a nonzero page size")))
     }
 
     fn supports_chunks(&self) -> bool {
@@ -56,21 +59,17 @@ impl KvRowStore for PagedKvStore {
         true
     }
 
-    fn try_import_blocks(&self, source: KvBlocks<'_>) -> Result<Option<Box<dyn StoredKv>>> {
-        let (mut child, rows) = {
+    fn import_blocks(&self, source: KvBlocks<'_>) -> Result<Box<dyn StoredKv>> {
+        let mut child = {
             let mut loan = self.write().map_err(failure)?;
             let cache = loan.cache();
             check(cache, source.history()).map_err(failure)?;
-            let rows =
-                std::num::NonZeroUsize::new(cache.page_table.page_size).ok_or_else(|| {
-                    failure(anyhow::anyhow!("KV migration needs a nonzero page size"))
-                })?;
-            (self.create_history(cache), rows)
+            self.create_history(cache)
         };
         // Owners may use the same pool. Never hold a write loan during
         // source export. Dropping the child retires even a partial import.
         let mut scratch = RowScratch::default();
-        source.visit(rows, |block, pair| {
+        source.visit(|block, pair| {
             let mut loan = self.write().map_err(access_error)?;
             scratch
                 .append(loan.cache(), child.sequence, block, pair, 0)
@@ -78,7 +77,7 @@ impl KvRowStore for PagedKvStore {
             child.length += block.length;
             Ok(())
         })?;
-        Ok(Some(Box::new(child)))
+        Ok(Box::new(child))
     }
 
     fn import(&self, history: KvHistory, tensors: &[Tensor; 2]) -> Result<Box<dyn StoredKv>> {
