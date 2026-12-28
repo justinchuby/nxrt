@@ -304,6 +304,8 @@ fn program_capacity_error(error: &ane::Error) -> bool {
 
 #[derive(Default)]
 pub struct Counters {
+    #[cfg(test)]
+    host_roots: AtomicUsize,
     program_denials: AtomicUsize,
     timing: std::sync::OnceLock<[DispatchTiming; 2]>,
     compiled: AtomicUsize,
@@ -490,8 +492,15 @@ impl MixedPrecisionProvider {
                 "prefill requires a host-accessible provider; select host staging",
             ));
         }
-        let parallel = crate::engine_count()?.get() > 1;
-        Ok(Self {
+        Ok(Self::from_host(
+            host,
+            profile,
+            crate::engine_count()?.get() > 1,
+        ))
+    }
+
+    fn from_host(host: Arc<dyn ExecutionProvider>, profile: Profile, parallel: bool) -> Self {
+        Self {
             parallel,
             projection_budget: ProjectionBudget::Extra(0),
             host,
@@ -505,7 +514,7 @@ impl MixedPrecisionProvider {
             pool: None,
             programs: Mutex::default(),
             counters: Arc::default(),
-        })
+        }
     }
     /// Set the budget for parallel projections within one prefill request.
     /// Static projections compete on estimated savings per extra program.
@@ -2360,6 +2369,48 @@ impl ExecutionProvider for MixedPrecisionProvider {
     fn workspace_preparation_context(&self) -> ep::WorkspaceContextReader {
         self.host.workspace_preparation_context()
     }
+    fn host_root_fallback(&self) -> Option<&Arc<dyn ep::ExecutionProvider>> {
+        Some(&self.host)
+    }
+    fn try_compile_host_root(
+        self: Arc<Self>,
+        graph: &Graph,
+        compiler: &dyn ep::GraphKernelCompiler,
+        context: &nxrt_ir::graph_rewrite::PassContext,
+        execution_resources: Option<&Arc<ep::resources::ExecutionResources>>,
+    ) -> ep::HostRootBuildResult {
+        // The host supplies storage and residual kernels. Giving it the
+        // root would skip shape-specific projection and attention placement.
+        #[cfg(test)]
+        let counters = self.counters();
+        let program =
+            compiler.compile_complete_host_root(graph, self, context, execution_resources)?;
+        #[cfg(test)]
+        if program.is_some() {
+            counters.host_roots.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(program)
+    }
+
+    fn lower_closed_region(&self, source: &Graph) -> nxrt_ir::graph_rewrite::Result<Option<Graph>> {
+        Ok(
+            match nxrt_ep_ops::optimize::current_opset(source, self.name())?.into_graph() {
+                std::borrow::Cow::Borrowed(_) => None,
+                std::borrow::Cow::Owned(graph) => Some(graph),
+            },
+        )
+    }
+
+    fn optimize_graph(
+        &self,
+        graph: &mut Graph,
+        _: &nxrt_ir::graph_rewrite::PassContext,
+        _: Option<&Arc<ep::resources::ExecutionResources>>,
+        _: ep::GraphPreparationScope,
+    ) -> nxrt_ir::graph_rewrite::Result<()> {
+        nxrt_ep_ops::optimize::require_current_opset(graph, self.name())
+    }
+
     fn weight_delivery(&self, n: &Node, v: u64) -> ep::NodeWeightDelivery {
         if let Some(delivery) = route(
             n,
@@ -3915,6 +3966,216 @@ mod tests {
             staging_gb_s: 20.,
             max_program_bytes: 64 << 20,
         }
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum ProjectionTrial {
+        SingleRow,
+        DistinctFallback,
+        InsufficientCapacity,
+        RefuseGrant,
+        Hardware,
+    }
+
+    fn run_projection_root(trial: ProjectionTrial) {
+        use nxrt_ir::{TensorData, WeightRef, static_shape};
+        use nxrt_session::{InferenceSession, Tensor};
+
+        use nxrt_ep_cpu::{CpuBufferMemory, CpuExecutionProvider, CpuMemoryResources};
+        use nxrt_memory_api::DeviceKey;
+        use nxrt_memory_governor::{LeaseLedger, LedgerGovernor, ProcessMemoryManager};
+
+        const K: usize = 128;
+        let manager = ProcessMemoryManager::new().unwrap();
+        let ledger = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+            DeviceKey::HOST,
+            0,
+            16 << 20,
+            0,
+        )));
+        let memory = CpuMemoryResources::default()
+            .with_buffer_memory(CpuBufferMemory::governed(&manager, ledger).unwrap())
+            .unwrap();
+        let cpu = || -> Arc<dyn ep::ExecutionProvider> {
+            Arc::new(CpuExecutionProvider::initialized_with_resources(memory.clone()).unwrap())
+        };
+        let host = cpu();
+        let fallback = if trial == ProjectionTrial::DistinctFallback {
+            cpu()
+        } else {
+            host.clone()
+        };
+        let storage =
+            nxrt_session::SiblingStoragePolicy::from_host_provider(host.as_ref()).unwrap();
+        assert!(matches!(
+            storage,
+            nxrt_session::SiblingStoragePolicy::HostFunding(_)
+        ));
+        let resources = Arc::new(
+            ep::resources::ExecutionResources::new(host.resource_domain().unwrap().clone(), vec![])
+                .unwrap(),
+        );
+        let rates = Profile {
+            linear_prefill: true,
+            host_gflops: 1.,
+            ..profile()
+        };
+        let rows = if matches!(
+            trial,
+            ProjectionTrial::SingleRow | ProjectionTrial::DistinctFallback
+        ) {
+            1
+        } else {
+            128
+        };
+        let mixed = match trial {
+            ProjectionTrial::Hardware => MixedPrecisionProvider::new(host, rates).unwrap(),
+            ProjectionTrial::SingleRow | ProjectionTrial::DistinctFallback => {
+                MixedPrecisionProvider::from_host(host, rates, false)
+            }
+            ProjectionTrial::InsufficientCapacity | ProjectionTrial::RefuseGrant => {
+                let budget = Arc::new(RuntimeBudget::default());
+                let bytes = (K * K * 2) as u64;
+                let available = if trial == ProjectionTrial::InsufficientCapacity {
+                    bytes - 1
+                } else {
+                    bytes
+                };
+                budget.initialize(available.try_into().unwrap(), move |request| {
+                    assert_eq!(request, bytes);
+                    assert!(request <= available);
+                    Err("test refused the projection grant".into())
+                });
+                MixedPrecisionProvider::from_host(host, rates, false)
+                    .with_admission(Arc::new(Admission::runtime(budget)))
+            }
+        };
+        let counters = mixed.counters();
+        let provider: Arc<dyn ExecutionProvider> = Arc::new(mixed);
+        let mut graph = Graph::new();
+        graph.set_opset_import("", 11);
+        let x = graph.create_named_value("x", DataType::Float32, static_shape([rows, K]));
+        let w = graph.create_named_value("w", DataType::Float32, static_shape([K, K]));
+        let [expanded, projected, y] = ["expanded", "projected", "y"].map(|name| {
+            graph.create_named_value(name, DataType::Float32, static_shape([1, rows, K]))
+        });
+        graph.set_inputs(vec![x]);
+        graph.set_outputs(vec![y]);
+        let mut identity = vec![0f32; K * K];
+        for i in 0..K {
+            identity[i * K + i] = 1.;
+        }
+        graph.set_initializer(
+            w,
+            WeightRef::Inline(Arc::new(TensorData::from_raw(
+                DataType::Float32,
+                vec![K, K],
+                bytemuck::cast_slice(&identity).to_vec(),
+            ))),
+        );
+        let mut expand = Node::new(NodeId(0), "Unsqueeze", vec![Some(x)], vec![expanded]);
+        expand
+            .attributes
+            .insert("axes".into(), Attribute::Ints(vec![0]));
+        graph.insert_node(expand);
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "MatMul",
+            vec![Some(expanded), Some(w)],
+            vec![projected],
+        ));
+        graph.insert_node(Node::new(NodeId(0), "Neg", vec![Some(projected)], vec![y]));
+        let mut builder = InferenceSession::builder()
+            .model_graph(graph.clone(), Arc::new(nxrt_loader::WeightStore::new()))
+            .execution_provider(provider.clone());
+        if trial != ProjectionTrial::SingleRow {
+            builder = builder
+                .cpu_fallback_provider(fallback)
+                .sibling_executor_storage(storage)
+                .execution_resources(resources);
+        }
+        let built = builder.build();
+        // A fixed projection is specialized while building the accepted
+        // root. A failed grant cannot silently retry on the Host.
+        if trial == ProjectionTrial::RefuseGrant {
+            let err = built
+                .err()
+                .expect("the composite must consult its original projection budget");
+            assert!(
+                matches!(&err, nxrt_session::SessionError::Ep(ep::EpError::KernelFailed(reason))
+                if reason.contains("test refused the projection grant")),
+                "{err}"
+            );
+            assert_eq!(counters.host_roots.load(Ordering::Relaxed), 0);
+            assert_eq!(counters.snapshot(), (0, 0, 0));
+            return;
+        }
+        let mut session = built.unwrap();
+        assert_eq!(
+            counters.host_roots.load(Ordering::Relaxed),
+            usize::from(trial != ProjectionTrial::DistinctFallback)
+        );
+        if trial == ProjectionTrial::InsufficientCapacity {
+            assert!(session.enable_verify_sibling().unwrap());
+        }
+        assert!(Arc::ptr_eq(
+            session.host_tensor_allocator().unwrap().provider(),
+            &provider
+        ));
+        let unsqueeze = |g: &Graph| {
+            let node = g
+                .nodes()
+                .values()
+                .find(|n| n.op_type == "Unsqueeze")
+                .unwrap();
+            (g.effective_opset(node), node.inputs().len())
+        };
+        assert_eq!(unsqueeze(&graph), (Some(11), 1));
+        assert_eq!(
+            unsqueeze(session.graph()),
+            (Some(nxrt_ir::TARGET_ONNX_OPSET), 2)
+        );
+        for sign in [1., -1.] {
+            let data = (0..rows * K)
+                .map(|i| sign * ((i % 11) as f32 - 5.))
+                .collect::<Vec<_>>();
+            let input = Tensor::from_f32(&[rows, K], &data).unwrap();
+            let output = session.run(&[("x", &input)]).unwrap();
+            assert_eq!(output[0].shape, [1, rows, K]);
+            assert_eq!(
+                output[0].to_vec_f32(),
+                data.iter().map(|x| -x).collect::<Vec<_>>()
+            );
+        }
+        if trial == ProjectionTrial::Hardware {
+            let (compiled, calls, executed) = counters.snapshot();
+            assert!(compiled > 0);
+            assert_eq!((calls, executed), (2, 2 * rows));
+        } else {
+            assert_eq!(counters.snapshot(), (0, 0, 0));
+        }
+    }
+
+    #[test]
+    fn mixed_root_converts_source_and_keeps_single_row_projection_on_host() {
+        run_projection_root(ProjectionTrial::SingleRow);
+    }
+
+    #[test]
+    fn mixed_root_respects_a_distinct_fallback_in_the_same_domain() {
+        run_projection_root(ProjectionTrial::DistinctFallback);
+    }
+
+    #[test]
+    fn mixed_root_keeps_the_projection_budget_and_propagates_a_failed_grant() {
+        run_projection_root(ProjectionTrial::InsufficientCapacity);
+        run_projection_root(ProjectionTrial::RefuseGrant);
+    }
+
+    #[test]
+    #[ignore = "requires Apple Neural Engine and IOSurface access"]
+    fn mixed_root_specializes_projection_between_host_kernels() {
+        run_projection_root(ProjectionTrial::Hardware);
     }
 
     #[test]

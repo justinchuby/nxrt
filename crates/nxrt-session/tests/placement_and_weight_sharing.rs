@@ -92,7 +92,7 @@ impl ExecutionProvider for WeightSharingCpuEp {
     }
 
     fn try_compile_host_root(
-        &self,
+        self: Arc<Self>,
         graph: &Graph,
         compiler: &dyn nxrt_ep_api::GraphKernelCompiler,
         context: &nxrt_ir::graph_rewrite::PassContext,
@@ -102,31 +102,8 @@ impl ExecutionProvider for WeightSharingCpuEp {
             return Ok(None);
         };
         let leaf = leaf.upgrade().unwrap();
-        let offers = compiler.claim_host_regions(
-            graph,
-            leaf.as_ref(),
-            &[],
-            nxrt_ep_api::TensorBodyOutputStorage::KernelOwned,
-            nxrt_ep_api::GraphKernelScope::Unscoped,
-            nxrt_ep_api::HostRegionSearch::CompleteGraph,
-        )?;
-        let [claim] = offers.as_slice() else {
-            return Ok(None);
-        };
-        let program = compiler.compile_root_host_program(
-            nxrt_ep_api::TensorBodyRequest {
-                graph,
-                nodes: &claim.node_ids,
-                inputs: graph.inputs(),
-                outputs: graph.outputs(),
-                initializer_resolver: context.initializer_resolver(),
-                execution_resources,
-                scope: nxrt_ep_api::GraphKernelScope::Unscoped,
-                output_storage: nxrt_ep_api::TensorBodyOutputStorage::KernelOwned,
-            },
-            leaf,
-            context,
-        )?;
+        let program =
+            compiler.compile_complete_host_root(graph, leaf, context, execution_resources)?;
         self.roots
             .fetch_add(usize::from(program.is_some()), Ordering::SeqCst);
         Ok(program)
