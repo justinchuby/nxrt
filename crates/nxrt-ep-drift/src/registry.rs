@@ -22,7 +22,7 @@ pub(super) enum GraphOp<'a> {
     PackedNormalization(axis_math::Operation),
     Decode(image_decoder::DecodeImage),
     SigmoidMul(usize),
-    NarrowAdd,
+    NarrowBinary(u32),
     SignedUnary(bitwise::SignedUnary),
     CastView,
     Region,
@@ -92,7 +92,7 @@ impl<'a> GraphOp<'a> {
         if let Some(op) = bitwise::SignedUnary::claim(graph, node, opset) {
             return Some(Self::SignedUnary(op));
         }
-        elementwise::claims_narrow_add(node, graph, opset).then_some(Self::NarrowAdd)
+        elementwise::narrow_binary_code(node, graph, opset).map(Self::NarrowBinary)
     }
 
     pub(super) fn prepare(
@@ -132,10 +132,10 @@ impl<'a> GraphOp<'a> {
                 node.op_type.clone(),
                 op,
             )),
-            Self::NarrowAdd => Ok(elementwise::prepare(
+            Self::NarrowBinary(code) => Ok(elementwise::prepare(
                 Arc::clone(backend),
                 node.op_type.clone(),
-                ADD_CODE,
+                code,
                 2,
             )),
             Self::Region => region::compile(backend, graph, node, shapes),

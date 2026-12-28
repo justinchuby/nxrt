@@ -98,14 +98,18 @@ On backends with subgroup support, Drift can fold a private trailing-axis
 `pkg.nxrt._private.drift::FusedMatMul`. It leaves shared transposes and packed
 projection candidates intact; direct `com.microsoft::FusedMatMul` ingress is unchanged.
 
-Standard ONNX `Add` accepts FP16 and BF16 operands with matching dtypes
+Standard ONNX `Add`, `Sub` and `Mul` accept FP16 and BF16 operands of the same dtype
 and checked broadcasting. Arithmetic is performed in FP32, then rounded to
-the original dtype at each `Add` output in both partition and per-node
+the original dtype at each operator output in both partition and per-node
 execution. This preserves intermediate rounding for ingress-lowered `BiasAdd`.
 Whole-graph execution requires a statically verified, nonempty broadcast;
 per-node execution also checks concrete broadcasts but only claims outputs whose
 element count is bounded by the declared shape. A static zero axis proves an
 empty output even when other extents are dynamic.
+
+Static packed `Expand` uses zero strides on broadcast axes and preserves
+the original half bits. Standalone `Expand` copies sub-word elements
+directly in host-accessible memory.
 
 ## Verify on Metal
 
