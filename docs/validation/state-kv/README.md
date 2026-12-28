@@ -2445,6 +2445,23 @@ at 16 and 19 committed rows.
 
 ### Persistent reader bindings
 
+The [layer tests](../../../crates/nxrt-engine/tests/state_kv_pages/replica/dispatch/borrow.rs)
+bind each read-only program to a KV pair with `compile_bound_layer`.
+While one worker computes a context, another can call `prefetch` on the
+next reader with absolute row ranges from the same pinned bundle. Supply
+one table row per lane and start each range at a page boundary. The caller
+owns scheduling and sets separate limits for persistent binding storage
+and each speculative upload. A budget refusal leaves resident pages intact.
+Once Q is ready, `read_bundles` checks the graph's actual visibility and
+the live page generations. The hint grants no write or publication rights.
+
+In the 33-row CPU fixture, the second layer holds two FP32 key and three
+FP32 value components per row. Warming rows 0..16 and 32..33 costs 640
+bytes including tail padding. A full read adds 320 bytes for the middle
+page and 12 bytes for the table. Warming all 972 bytes up front leaves
+zero KV or table writes on demand. These are binding byte counts. Actual
+overlap and latency depend on scheduling and the device.
+
 The [32K boundary test](../../../crates/nxrt-engine/tests/state_kv_pages/replica/dispatch/lengths.rs)
 also binds 256 queries to the same 32,767-row Host history. The replica
 has 2,048 blocks of 16 rows and one 2 MiB INT32 block table. On a second

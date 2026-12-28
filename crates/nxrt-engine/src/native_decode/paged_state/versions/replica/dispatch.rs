@@ -5,7 +5,7 @@ mod output;
 mod schedule;
 mod score;
 use super::super::super::{
-    Candidate, PagedBatchOutputs, PagedRowOutputs, RowNormalizers, geometry,
+    Candidate, PagedBatchOutputs, PagedRowOutputs, RowNormalizers, geometries, geometry,
 };
 use super::super::{PendingPagedChunk, PendingPagedStep};
 use super::bound::BoundPools;
@@ -470,7 +470,7 @@ impl ReplicaRowGroup {
             .map(|_| allocator.admit_table(batch, layout.blocks_per_sequence))
             .transpose()
             .context("reserve the sibling page table, check the replica budget")?;
-        store.compile_reader(layout, region, builder, None, |_, _, _| {
+        store.compile_reader(layout, region, builder, None, None, |_, _, _| {
             // A shared buffer can require the exact compiled port size.
             // Never pass a shorter logical view of the original table.
             if let (Some(slot), Some(allocate)) = (&table, allocate_table) {
@@ -506,7 +506,7 @@ impl PagedReplica {
         builder: SessionBuilder,
     ) -> Result<ReplicaRowSession> {
         let store = PagedKvStore(self.store.upgrade().ok_or(StateConflict::Foreign)?);
-        store.compile_reader(self.layout, region, builder, None, move |_, _, _| {
+        store.compile_reader(self.layout, region, builder, None, None, move |_, _, _| {
             Ok(Storage::Tensors(Box::new(self)))
         })
     }
@@ -528,17 +528,64 @@ impl PagedKvStore {
         binding_byte_limit: usize,
         try_capture: bool,
     ) -> Result<ReplicaRowSession> {
+        self.compile_binding(
+            layout,
+            region,
+            builder,
+            binding_byte_limit,
+            try_capture,
+            None,
+        )
+    }
+
+    /// Bind a read-only program to one physical KV pair of a committed
+    /// bundle. The selected layer fixes both the geometry and the source
+    /// components for the lifetime of these persistent bindings.
+    pub fn compile_bound_layer(
+        &self,
+        layer: usize,
+        layout: ReplicaLayout,
+        region: KvRowRegion,
+        builder: SessionBuilder,
+        binding_byte_limit: usize,
+        try_capture: bool,
+    ) -> Result<ReplicaRowSession> {
+        ensure!(
+            !region.appends(),
+            "a single layer cannot append to a bundle, use bind_layers for an atomic multi-layer write"
+        );
+        self.compile_binding(
+            layout,
+            region,
+            builder,
+            binding_byte_limit,
+            try_capture,
+            Some(layer),
+        )
+    }
+
+    fn compile_binding(
+        &self,
+        layout: ReplicaLayout,
+        region: KvRowRegion,
+        builder: SessionBuilder,
+        binding_byte_limit: usize,
+        try_capture: bool,
+        layer: Option<usize>,
+    ) -> Result<ReplicaRowSession> {
         self.compile_reader(
             layout,
             region,
             builder,
             Some(binding_byte_limit),
+            layer,
             |session, layout, ports| {
                 Ok(Storage::Bindings(Box::new(BoundPools::new(
                     session,
                     layout,
                     ports,
                     try_capture,
+                    layer.unwrap_or(0),
                 )?)))
             },
         )
@@ -550,12 +597,24 @@ impl PagedKvStore {
         region: KvRowRegion,
         builder: SessionBuilder,
         limit: Option<usize>,
+        selected: Option<usize>,
         storage: impl FnOnce(&InferenceSession, ReplicaLayout, &ReaderPorts) -> Result<Storage>,
     ) -> Result<ReplicaRowSession> {
         let (layer, size) = {
             let loan = self.read()?;
             let cache = loan.cache();
-            (geometry(cache)?, cache.page_table.page_size())
+            let layer = if let Some(index) = selected {
+                let layers = geometries(cache)?;
+                *layers.get(index).with_context(|| {
+                    format!(
+                        "paged KV layer {index} is out of range, select a layer below {}",
+                        layers.len()
+                    )
+                })?
+            } else {
+                geometry(cache)?
+            };
+            (layer, cache.page_table.page_size())
         };
         let query_width = layout.query_width(&region, size)?;
         let read_counts = (!region.appends())
@@ -660,6 +719,83 @@ impl ReplicaRowSession {
         self.reader.session.captured_graph_segment_count()
     }
 
+    /// Warm selected absolute page ranges before Q is ready on this reader.
+    /// Supply one replica input per lane (one table row each) and ordered,
+    /// non-overlapping ranges with page-aligned starts. The last page of
+    /// each range can be partial. The byte limit includes padding and indices.
+    /// Call on a separate execution owner to overlap another layer's work.
+    /// A later read always derives visibility from its own graph and inputs.
+    pub fn prefetch(
+        &mut self,
+        batch: &[(ReplicaInput<'_>, &[Range<usize>])],
+        max_upload_bytes: usize,
+    ) -> Result<ReplicaWrites> {
+        let reader = &mut self.reader;
+        let layout = reader.layout.projection();
+        ensure!(
+            reader.read_counts.is_some(),
+            "prefetch requires a read-only region, stage appends under the writer ticket"
+        );
+        let Storage::Bindings(pools) = &mut reader.storage else {
+            anyhow::bail!("prefetch requires persistent bindings, compile a bound reader");
+        };
+        ensure!(
+            batch.len() == layout.batch,
+            "prefetch expects {} lanes, got {}",
+            layout.batch,
+            batch.len()
+        );
+        let store = PagedKvStore(reader.store.upgrade().ok_or(StateConflict::Foreign)?);
+        let page = reader.page_size;
+        self.projection.clear();
+        for (lane, (input, ranges)) in batch.iter().enumerate() {
+            ensure!(
+                input.queries == NonZeroUsize::MIN
+                    && !ranges.is_empty()
+                    && ranges.len() <= layout.blocks_per_sequence,
+                "prefetch lane {lane} needs one table row and between 1 and {} ranges",
+                layout.blocks_per_sequence
+            );
+            let base = self.projection.spans.len();
+            let mut offset = 0;
+            let mut previous = 0;
+            for range in *ranges {
+                ensure!(
+                    range.start >= previous
+                        && range.start.is_multiple_of(page)
+                        && !range.is_empty()
+                        && range.end <= input.history.rows(),
+                    "prefetch lane {lane} range {range:?} must be ordered, nonempty, aligned to {page} and within {} committed rows",
+                    input.history.rows()
+                );
+                ensure!(
+                    range.len() <= page * layout.blocks_per_sequence - offset,
+                    "prefetch lane {lane} exceeds {} blocks, narrow the ranges or increase capacity",
+                    layout.blocks_per_sequence
+                );
+                self.projection.spans.push(PageSpan {
+                    start: range.start,
+                    end: range.end,
+                    offset,
+                });
+                offset += range.len().next_multiple_of(page);
+                previous = range.end;
+            }
+            self.projection
+                .lanes
+                .push(base..self.projection.spans.len());
+        }
+        let inputs = batch
+            .iter()
+            .zip(self.projection.keys())
+            .map(|((input, _), keys)| ReplicaInput {
+                spans: keys.0,
+                ..*input
+            })
+            .collect::<Vec<_>>();
+        pools.upload(&store, layout, &inputs, Some(max_upload_bytes))
+    }
+
     /// Read each compiled query group over every borrowed, nonempty history.
     /// Each reader keeps its declared query alignment. Within each
     /// group Q and contexts use head, query, component order. The result
@@ -669,6 +805,14 @@ impl ReplicaRowSession {
     pub fn read(
         &mut self,
         batch: &[(&PagedHistory, KvRowInputs<'_>)],
+    ) -> Result<(PagedBatchOutputs, ReplicaWrites)> {
+        self.read_views(batch, |history| history)
+    }
+
+    pub(in super::super) fn read_views<H>(
+        &mut self,
+        batch: &[(&H, KvRowInputs<'_>)],
+        history_of: fn(&H) -> &PagedHistory,
     ) -> Result<(PagedBatchOutputs, ReplicaWrites)> {
         let counts = self.reader.read_counts.as_ref().context(
             "this paged region appends KV, use stage or stage_chunks with a write ticket",
@@ -685,7 +829,8 @@ impl ReplicaRowSession {
         // Geometry was fixed at compilation. The only cache loan needed
         // is the one that validates and projects all pages together.
         let layer = self.reader.layer;
-        for (index, &(history, feeds)) in batch.iter().enumerate() {
+        for (index, &(view, feeds)) in batch.iter().enumerate() {
+            let history = history_of(view);
             if !Arc::ptr_eq(&history.store.0, &store.0) {
                 return Err(StateConflict::Foreign.into());
             }
@@ -709,6 +854,7 @@ impl ReplicaRowSession {
         }
         let mut reads = Borrowed {
             batch,
+            history_of,
             outputs: self.allocate_outputs(total),
         };
         let writes = self
@@ -848,16 +994,17 @@ trait QueryBatch {
     fn ensure_active(&self) -> Result<()>;
 }
 
-struct Borrowed<'a> {
-    batch: &'a [(&'a PagedHistory, KvRowInputs<'a>)],
+struct Borrowed<'a, H> {
+    batch: &'a [(&'a H, KvRowInputs<'a>)],
+    history_of: fn(&H) -> &PagedHistory,
     outputs: PagedBatchOutputs,
 }
 
-impl QueryBatch for Borrowed<'_> {
+impl<H> QueryBatch for Borrowed<'_, H> {
     fn inputs(&self) -> impl Iterator<Item = ReplicaInput<'_>> {
         self.batch
             .iter()
-            .map(|(history, _)| history.replica_input(NonZeroUsize::MIN))
+            .map(|(view, _)| (self.history_of)(view).replica_input(NonZeroUsize::MIN))
     }
     fn groups(&mut self) -> impl Iterator<Item = &mut PagedBatchOutputs> {
         std::iter::once(&mut self.outputs)
@@ -1020,7 +1167,9 @@ impl RowReader {
             Reader::Tensors(replica, table) => {
                 replica.upload(&inputs, super::Indices::Table, table.as_deref_mut())?
             }
-            Reader::Bindings(pools) => pools.upload(store, self.layout.projection(), &inputs)?,
+            Reader::Bindings(pools) => {
+                pools.upload(store, self.layout.projection(), &inputs, None)?
+            }
         };
         drop(inputs);
         let readers = rows[0].queries().len();

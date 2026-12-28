@@ -413,10 +413,10 @@ impl PagedReplica {
         let size = cache.page_table.page_size();
         let rows = index_rows(&store, cache, layout, inputs, indices)?;
         let placement = &mut self.placement;
-        placement.build(cache, &rows, layout, self.resident.as_deref())?;
+        placement.build(cache, &rows, layout, self.resident.as_deref(), false)?;
         let old = self.resident.take();
         let mut writes = ReplicaWrites::default();
-        for (slot, update) in placement.updates(old.as_deref(), size) {
+        for (slot, update) in placement.updates(old.as_deref(), size, true) {
             for (i, pair) in self.layers.iter_mut().enumerate() {
                 for (kv, tensor) in pair.iter_mut().enumerate() {
                     let bytes = tensor.unique_host_bytes_mut()?;
@@ -734,13 +734,16 @@ impl Placement {
         &'a self,
         old: Option<&'a [Option<Source>]>,
         size: usize,
+        padding_known: bool,
     ) -> impl Iterator<Item = (usize, PageUpdate)> + 'a {
         self.slots
             .iter()
             .enumerate()
             .filter_map(move |(slot, &source)| {
-                PageUpdate::plan(old.map(|slots| slots[slot]), source, size, &self.tails)
-                    .map(|update| (slot, update))
+                let previous = old
+                    .map(|slots| slots[slot])
+                    .filter(|value| padding_known || value.is_some());
+                PageUpdate::plan(previous, source, size, &self.tails).map(|update| (slot, update))
             })
     }
 
@@ -750,6 +753,7 @@ impl Placement {
         rows: &[IndexSpan<'_>],
         layout: ReplicaLayout,
         old: Option<&[Option<Source>]>,
+        prefetch: bool,
     ) -> Result<()> {
         let size = cache.page_table.page_size();
         let Self {
@@ -833,19 +837,33 @@ impl Placement {
                     .and_then(|child| required.get(child))
             };
             if let Some(next) = hit.or_else(inherited) {
-                let source = next.source;
+                let mut source = next.source;
+                // Shorter hints must not erase useful rows. Demand still
+                // enforces the requested length and zeroes the suffix.
+                if prefetch && old.same_allocation(source) {
+                    source.rows = source.rows.max(old.rows);
+                }
                 slots[i] = Some(source);
                 required.get_mut(&source.page).expect("requested page").slot = Some(i);
             }
         }
-        let mut free = slots.iter_mut().enumerate().filter(|(_, s)| s.is_none());
+        // Hints can arrive in disjoint ranges. Use vacant slots before
+        // displacing another range that the same reader may need later.
+        let mut vacant = old
+            .filter(|_| prefetch)
+            .into_iter()
+            .flatten()
+            .enumerate()
+            .filter_map(|(i, prior)| prior.is_none().then_some(i));
+        let mut free = 0..slots.len();
         for &page in order.iter() {
             let entry = required.get_mut(&page).expect("requested page");
             if entry.slot.is_none() {
-                let (i, slot) = free
+                let i = vacant
                     .next()
+                    .or_else(|| free.find(|&i| slots[i].is_none()))
                     .context("no free replica slot, increase the page capacity")?;
-                *slot = Some(entry.source);
+                slots[i] = Some(entry.source);
                 entry.slot = Some(i);
             }
         }
