@@ -343,6 +343,36 @@ mod tests {
     }
 
     #[test]
+    fn explicit_heads_must_match_unpacked_attention() {
+        let b = Builder::new();
+        let q = b.placeholder([1, 4, 16, 32], Float16).unwrap();
+        let k = b.placeholder([1, 2, 16, 32], Float16).unwrap();
+        let mut n = Node::new(NodeId(0), "Attention", vec![], vec![]);
+        for (hq, hk, valid) in [(4, 2, true), (2, 2, false), (4, 4, false), (4, -1, false)] {
+            n.attributes
+                .insert("q_num_heads".into(), Attribute::Int(hq));
+            n.attributes
+                .insert("kv_num_heads".into(), Attribute::Int(hk));
+            assert_eq!(op(&b, &n, 29, &[q, k, k], false).is_ok(), valid);
+        }
+    }
+
+    #[test]
+    fn layer_norm_broadcasts_scale_and_bias_independently() {
+        let b = Builder::new();
+        let x = b.placeholder([1, 3, 16], Float16).unwrap();
+        let unit = b.placeholder([1], Float16).unwrap();
+        let channels = b.placeholder([16], Float16).unwrap();
+        let bad = b.placeholder([3], Float16).unwrap();
+        let n = Node::new(NodeId(0), "LayerNormalization", vec![], vec![]);
+        for args in [[x, unit, channels], [x, channels, unit], [x, unit, unit]] {
+            assert_eq!(op(&b, &n, 29, &args, false).unwrap().shape(), x.shape());
+        }
+        assert!(op(&b, &n, 29, &[x, bad], false).is_err());
+        assert!(op(&b, &n, 29, &[x, unit, bad], false).is_err());
+    }
+
+    #[test]
     fn full_rotary_requires_token_caches_and_supported_revision() {
         let b = Builder::new();
         let x = b.placeholder([2, 3, 64], Float16).unwrap();

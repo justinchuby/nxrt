@@ -3086,3 +3086,34 @@ fn native_widened_gemm_preserves_weight_order() {
     let out = run_native(g, &[&data]);
     assert_eq!(out[0], data[2..10]);
 }
+
+#[test]
+#[ignore = "requires Apple Neural Engine"]
+fn native_layer_norm_broadcasts_one_scale_across_rows() {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let x = g.create_value(DataType::Float32, static_shape([1, 3, 16]));
+    g.add_input(x);
+    let scale = weight(&mut g, DataType::Float32, &[1], &[0.5f32]);
+    let bias = weight(&mut g, DataType::Float32, &[16], &[0.125f32; 16]);
+    let y = op(
+        &mut g,
+        "LayerNormalization",
+        &[x, scale, bias],
+        &[1, 3, 16],
+        &[("epsilon", Attribute::Float(1e-6))],
+    );
+    g.set_outputs(vec![y]);
+    let data = (0..48)
+        .map(|i| ((i * 7) % 17) as f32 / 16. + (i / 16) as f32)
+        .collect::<Vec<_>>();
+    let out = run_native(g, &[&data]);
+    for (row, result) in data.chunks_exact(16).zip(out[0].chunks_exact(16)) {
+        let mean = row.iter().sum::<f32>() / 16.;
+        let var = row.iter().map(|v| (v - mean).powi(2)).sum::<f32>() / 16.;
+        for (v, y) in row.iter().zip(result) {
+            let expected = 0.5 * (v - mean) / (var + 1e-6).sqrt() + 0.125;
+            assert!((expected - y).abs() < 0.003, "{expected} vs {y}");
+        }
+    }
+}
