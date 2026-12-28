@@ -653,6 +653,26 @@ fn range_needs_value_sized_standalone(graph: &Graph, node: &Node) -> bool {
         })
 }
 
+fn packed_swish_alpha(graph: &Graph, node: &Node, version: u64) -> Option<f32> {
+    let alpha = crate::elementwise::swish_alpha(node, version)?;
+    let x = node.input_values().next()?;
+    let y = node.output_values().next()?;
+    let input = graph.value(x);
+    let output = graph.value(y);
+    if !cfg!(target_endian = "little")
+        || input.dtype() != DataType::Float16
+        || output.dtype() != input.dtype()
+        || input.tensor_shape()? != output.tensor_shape()?
+        || input
+            .tensor_shape()?
+            .iter()
+            .any(|d| d.as_static() == Some(0))
+    {
+        return None;
+    }
+    Some(alpha)
+}
+
 fn admits_source_node<'g>(
     graph: &'g Graph,
     node: &Node,
@@ -766,16 +786,17 @@ fn admits_source_node<'g>(
                 });
     }
     if effective.op_type == "Swish" {
-        return crate::elementwise::swish_alpha(effective, version).is_some()
-            && effective
-                .input_values()
-                .chain(effective.output_values())
-                .all(|id| {
-                    matches!(
-                        graph.value(id).dtype(),
-                        DataType::Float32 | DataType::Undefined
-                    )
-                });
+        return packed_swish_alpha(graph, effective, version).is_some()
+            || crate::elementwise::swish_alpha(effective, version).is_some()
+                && effective
+                    .input_values()
+                    .chain(effective.output_values())
+                    .all(|id| {
+                        matches!(
+                            graph.value(id).dtype(),
+                            DataType::Float32 | DataType::Undefined
+                        )
+                    });
     }
     if effective.op_type == "Add"
         && effective
@@ -10858,6 +10879,29 @@ fn emit(
             node.is_default_domain() && node.overload.is_empty() && !node.has_runtime_artifact()
         })
         .ok_or_else(|| unsupported(node, "requires a standard ONNX operator"))?;
+    if let Some(alpha) = packed_swish_alpha(graph, node, version) {
+        let [x] = inputs else {
+            return Err(unsupported(node, "Swish requires one operand"));
+        };
+        let target = tensor(graph, output)?;
+        if x.shape() != target.shape() {
+            return Err(unsupported(node, "Swish requires matching packed shapes"));
+        }
+        let (grid, source) =
+            crate::elementary_contrib::packed_swish_source(x.shape()[3], "half", alpha.to_bits());
+        // SAFETY: The flat grid bounds-checks each four-word slice and
+        // reads and writes the same index in identically sized buffers.
+        let values = unsafe {
+            builder.shader(
+                &source,
+                &[(c"src", x)],
+                &[(c"output", target)],
+                Some(grid.map(|n| n as u32)),
+                None,
+            )
+        }?;
+        return Ok(values[0].clone());
+    }
     if let Some(epsilon) = half_layer::epsilon(graph, node) {
         return half_layer::emit(graph, node, inputs, builder, subgroup, epsilon);
     }
@@ -12976,8 +13020,19 @@ fn is_graph_resize(graph: &Graph, node: &Node) -> bool {
     else {
         return false;
     };
+    if !matches!(
+        graph.value(*x_id).dtype(),
+        DataType::Float32 | DataType::Float16 | DataType::BFloat16
+    ) || graph.value(*y_id).dtype() != graph.value(*x_id).dtype()
+    {
+        return false;
+    }
     if graph.value(*x_id).dtype() != DataType::Float32
-        || graph.value(*y_id).dtype() != DataType::Float32
+        && (!cfg!(target_endian = "little")
+            || !graph
+                .value(*x_id)
+                .tensor_shape()
+                .is_some_and(|dims| (1..=4).contains(&dims.len())))
     {
         return false;
     }
@@ -13093,12 +13148,8 @@ fn emit_graph_resize(
     }
     let in_wire = aligned_wire(&in_shape, &out_shape)
         .ok_or_else(|| unsupported(node, "Resize input exceeds BHWC limits"))?;
-    let out_wire = tensor(graph, output)?.shape();
-    let x_aligned = if x.shape() == in_wire {
-        x.clone()
-    } else {
-        builder.reshape(x, in_wire)?
-    };
+    let out_wire = wire_shape(&out_shape)
+        .ok_or_else(|| unsupported(node, "Resize output exceeds BHWC limits"))?;
     let mut wire_scales = [1.0f32; 4];
     for (slot, &axis) in kept.iter().enumerate() {
         wire_scales[4 - kept.len() + slot] = scales[axis];
@@ -13152,6 +13203,57 @@ fn emit_graph_resize(
     let my = map_expr("oy", ih, oh, wire_scales[1]);
     let mx = map_expr("ox", iw, ow, wire_scales[2]);
     let mc = map_expr("oc", ic, oc, wire_scales[3]);
+    if graph.value(x_id).dtype() != DataType::Float32 {
+        let count = |shape: &[usize]| {
+            nxrt_ir::checked_numel(shape)
+                .filter(|&v| v <= i32::MAX as usize)
+                .ok_or_else(|| unsupported(node, "Resize exceeds packed index limits"))
+        };
+        count(&in_shape)?;
+        let total = count(&out_shape)?;
+        if x.shape() != tensor(graph, x_id)?.shape() {
+            return Err(unsupported(node, "Resize requires packed input"));
+        }
+        let target = tensor(graph, output)?;
+        let grid = crate::region::builder::word_grid(target.shape()[3] as usize);
+        let body = format!(
+            r#"
+  int4 result = int4(0);
+  for (int lane = 0; lane < 8; ++lane) {{
+    int index = slice * 8 + lane;
+    if (index >= {total}) break;
+    int oc = index % {oc};
+    int ox = (index / {oc}) % {ow};
+    int oy = (index / {oc} / {ow}) % {oh};
+    int ob = index / {oc} / {ow} / {oh};
+    int src = ((({mb}) * {ih} + ({my})) * {iw} + ({mx})) * {ic} + ({mc});
+    int word = args.src.Read(0, 0, src / 8)[(src / 2) % 4];
+    uint bits = (as_type<uint>(word) >> ((src & 1) * 16)) & 65535u;
+    result[lane / 2] |= as_type<int>(bits << ((lane & 1) * 16));
+  }}
+  args.output.Write(result, 0, 0, slice);
+}}
+"#
+        );
+        let source = crate::packed_codecs::flat_program(grid, &[&body]);
+        // SAFETY: The mapped coordinates are clamped to each input axis,
+        // both linear offsets fit i32 and the last partial slice is masked.
+        let result = unsafe {
+            builder.shader(
+                &source,
+                &[(c"src", x)],
+                &[(c"output", target)],
+                Some(grid.map(|n| n as u32)),
+                None,
+            )
+        }?;
+        return Ok(result[0].clone());
+    }
+    let x_aligned = if x.shape() == in_wire {
+        x.clone()
+    } else {
+        builder.reshape(x, in_wire)?
+    };
     let slices = (oc as usize).div_ceil(4) as u32;
     let shader = format!(
         r#"
@@ -17086,12 +17188,48 @@ fn standalone_value_sized_range_does_not_take_shape_specialization() {
     assert!(admits_source(&graph), "retain shape-derived specialization");
 }
 
+#[test]
+#[ignore = "requires the native Drift Metal backend"]
+fn metal_packed_swish_matches_intermediate_half_rounding() -> anyhow::Result<()> {
+    use half::f16;
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    let count = 8195;
+    let [x, y] = std::array::from_fn(|_| {
+        graph.create_value(DataType::Float16, nxrt_ir::static_shape([count]))
+    });
+    graph.add_input(x);
+    graph.add_output(y);
+    let alpha = -1.7033_f32;
+    let mut node = Node::new(NodeId(0), "Swish", vec![Some(x)], vec![y]);
+    node.attributes
+        .insert("alpha".into(), nxrt_ir::Attribute::Float(alpha));
+    graph.insert_node(node);
+    let data = (0..count)
+        .map(|i| f16::from_f32(((i % 257) as f32 - 128.) / 16.).to_bits())
+        .collect::<Vec<_>>();
+    let out = run_typed_metal(&graph, &[&data], DataType::Float16, 0xdead)?;
+    let round = |v| f16::from_f32(v).to_f32();
+    for (bits, actual) in data.into_iter().zip(out) {
+        let value = f16::from_bits(bits).to_f32();
+        let z = round(round(alpha) * value);
+        let e = (-z.abs()).exp();
+        let gate = (if z < 0. { e } else { 1. }) / (1. + e);
+        assert_eq!(
+            actual,
+            f16::from_f32(value * round(gate)).to_bits(),
+            "x={value}"
+        );
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 #[test]
 fn whole_graph_swish_admission_preserves_the_typed_execution_boundary() {
     for (dtype, accepted) in [
         (DataType::Float32, true),
-        (DataType::Float16, false),
+        (DataType::Float16, true),
         (DataType::BFloat16, false),
     ] {
         let mut graph = Graph::new();
@@ -18173,6 +18311,105 @@ fn metal_direct_gemm_preserves_batch_axes() -> anyhow::Result<()> {
                 .sum();
             assert_eq!(*value, reference);
         }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+fn packed_nearest_graph(dtype: DataType) -> Graph {
+    use nxrt_ir::{Attribute, TensorData, static_shape};
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    let x = graph.create_value(dtype, static_shape([3, 5]));
+    let y = graph.create_value(dtype, static_shape([3, 15]));
+    let sizes = graph.create_value(DataType::Int64, static_shape([1]));
+    graph.set_initializer(
+        sizes,
+        WeightRef::Inline(
+            TensorData::from_raw(DataType::Int64, vec![1], 15i64.to_le_bytes().to_vec()).into(),
+        ),
+    );
+    let mut node = Node::new(
+        NodeId(0),
+        "Resize",
+        vec![Some(x), None, None, Some(sizes)],
+        vec![y],
+    );
+    node.attributes
+        .insert("axes".into(), Attribute::Ints(vec![-1]));
+    graph.insert_node(node);
+    graph.add_input(x);
+    graph.add_output(y);
+    graph
+}
+
+#[test]
+fn symbolic_half_projection_swish_and_resize_stay_in_one_graph() {
+    use nxrt_ir::{Attribute, Dim, TensorData, static_shape};
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let batch = Dim::Symbolic(g.intern_symbol("batch"));
+    let dims = |width| vec![batch, Dim::Static(4), Dim::Static(width)];
+    let x = g.create_value(DataType::Float16, dims(6));
+    let w = g.create_value(DataType::Float16, static_shape([6, 8]));
+    let [y, z] = std::array::from_fn(|_| g.create_value(DataType::Float16, dims(8)));
+    let out = g.create_value(DataType::Float16, dims(16));
+    let sizes = g.create_value(DataType::Int64, static_shape([1]));
+    g.set_initializer(
+        sizes,
+        WeightRef::Inline(
+            TensorData::from_raw(DataType::Int64, vec![1], 16i64.to_le_bytes().to_vec()).into(),
+        ),
+    );
+    g.set_inputs(vec![x, w]);
+    g.set_outputs(vec![out]);
+    g.insert_node(Node::new(
+        NodeId(0),
+        "MatMul",
+        vec![Some(x), Some(w)],
+        vec![y],
+    ));
+    g.insert_node(Node::new(NodeId(1), "Swish", vec![Some(y)], vec![z]));
+    let mut resize = Node::new(
+        NodeId(2),
+        "Resize",
+        vec![Some(z), None, None, Some(sizes)],
+        vec![out],
+    );
+    resize
+        .attributes
+        .insert("axes".into(), Attribute::Ints(vec![-1]));
+    g.insert_node(resize);
+    assert!(admits_source(&g), "{}", diagnose_source_rejection(&g));
+    assert!(admits_default_whole_partition(&g));
+}
+
+#[test]
+fn packed_nearest_checks_dtype_and_shape_controls() {
+    for dtype in [DataType::Float16, DataType::BFloat16] {
+        let mut g = packed_nearest_graph(dtype);
+        assert!(admits_source(&g));
+        let resize = g.value(g.outputs()[0]).producer().unwrap();
+        g.node_mut(resize)
+            .attributes_mut()
+            .insert("axes".into(), nxrt_ir::Attribute::Ints(vec![2]));
+        assert!(!admits_source(&g));
+    }
+    assert!(!admits_source(&packed_nearest_graph(DataType::Int32)));
+}
+
+#[test]
+#[ignore = "requires the native Drift Metal backend"]
+fn metal_packed_nearest_preserves_bits_across_rows() -> anyhow::Result<()> {
+    let data = [
+        0x8000u16, 0, 1, 0x7c01, 0x7fc2, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+    ];
+    for dtype in [DataType::Float16, DataType::BFloat16] {
+        let out = run_typed_metal(&packed_nearest_graph(dtype), &[&data], dtype, 0xdead)?;
+        assert_eq!(
+            out,
+            data.into_iter().flat_map(|v| [v; 3]).collect::<Vec<_>>()
+        );
     }
     Ok(())
 }
