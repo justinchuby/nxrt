@@ -6,6 +6,7 @@ use smallvec::SmallVec;
 pub struct OutputPositions {
     first: FastMap<ValueId, usize>,
     has_repeats: bool,
+    has_consumed_constant: bool,
     first_container: Option<ValueId>,
 }
 
@@ -14,8 +15,11 @@ impl OutputPositions {
         let mut first =
             FastMap::with_capacity_and_hasher(graph.outputs().len(), Default::default());
         let mut first_container = None;
+        let mut has_consumed_constant = false;
         for (position, &value) in graph.outputs().iter().enumerate() {
             first.entry(value).or_insert(position);
+            has_consumed_constant |=
+                graph.is_constant_initializer(value) && !graph.value(value).consumers().is_empty();
             if first_container.is_none() && is_container(value) {
                 first_container = Some(value);
             }
@@ -23,6 +27,7 @@ impl OutputPositions {
         Self {
             first_container,
             has_repeats: first.len() != graph.outputs().len(),
+            has_consumed_constant,
             first,
         }
     }
@@ -603,10 +608,13 @@ impl Executor {
         outputs: RegionOutputs<'_>,
     ) -> Result<ScopedRunResult> {
         // A consumer can read a bound output through its external address.
-        // Seed immutable scoped Host results before dispatch, not at collection.
-        if external.disjoint_host_outputs {
+        // Seed consumed constants before any kernel can read the binding.
+        if external.disjoint_host_outputs || self.output_positions.has_consumed_constant {
             for (&vid, output) in &external.outputs {
-                if self.graph.is_constant_initializer(vid) {
+                if self.seeds_constant_early(vid, output, external) {
+                    if !external.disjoint_host_outputs {
+                        check_constant_destination(vid, output, external)?;
+                    }
                     self.seed_producerless_output(vid, output, external, resolved)?;
                 }
             }
@@ -1501,6 +1509,19 @@ impl Executor {
         Ok(None)
     }
 
+    fn seeds_constant_early(
+        &self,
+        vid: ValueId,
+        output: &ExternalValue,
+        external: &ExternalBindings<'_>,
+    ) -> bool {
+        self.graph.is_constant_initializer(vid)
+            && (external.disjoint_host_outputs
+                || (output.device.is_host_accessible()
+                    && self.ep.device_id().is_host_accessible()
+                    && !self.graph.value(vid).consumers().is_empty()))
+    }
+
     fn seed_producerless_output(
         &mut self,
         vid: ValueId,
@@ -1508,7 +1529,8 @@ impl Executor {
         external: &ExternalBindings<'_>,
         resolved: &mut FastMap<ValueId, Vec<usize>>,
     ) -> Result<()> {
-        let scoped_host = external.disjoint_host_outputs;
+        let scoped_host =
+            external.disjoint_host_outputs || self.seeds_constant_early(vid, output, external);
         let external_input = external
             .inputs
             .get(&vid)
@@ -1617,7 +1639,7 @@ impl Executor {
                     .graph
                     .try_value(vid)
                     .is_some_and(|value| value.producer().is_none())
-                    && !(external.disjoint_host_outputs && self.graph.is_constant_initializer(vid))
+                    && !self.seeds_constant_early(vid, ext, external)
                 {
                     self.seed_producerless_output(vid, ext, external, resolved)?;
                 }
@@ -1690,4 +1712,53 @@ impl Executor {
         }
         Ok(ScopedRunResult::Executed)
     }
+}
+
+fn check_constant_destination(
+    vid: ValueId,
+    output: &ExternalValue,
+    external: &ExternalBindings<'_>,
+) -> Result<()> {
+    let overlaps = |other: &ExternalValue| {
+        output.ptr < other.ptr.saturating_add(other.len)
+            && other.ptr < output.ptr.saturating_add(output.len)
+    };
+    if external.inputs.values().any(overlaps)
+        || external
+            .outputs
+            .iter()
+            .any(|(&id, other)| id != vid && overlaps(other))
+    {
+        return Err(EpError::InvalidTensorView {
+            reason: format!("constant Host output value#{} overlaps another bound port. Bind independent storage before dispatch", vid.0),
+        }.into());
+    }
+    Ok(())
+}
+
+#[test]
+fn early_constant_write_requires_disjoint_bound_ports() {
+    let storage = [0_i64; 4];
+    let port = |offset| ExternalValue {
+        backing_source: None,
+        dtype: DataType::Int64,
+        shape: vec![2],
+        accepts_subshape: false,
+        strides: None,
+        fixed_stride_shape: None,
+        ptr: storage.as_ptr() as usize + offset,
+        len: 16,
+        alignment: 8,
+        device: nxrt_ir::DeviceId::cpu(),
+    };
+    let mut bindings = ExternalBindings::default();
+    let value = ValueId(1);
+    bindings.outputs.insert(value, port(0));
+    bindings.inputs.insert(ValueId(2), port(16));
+    check_constant_destination(value, &bindings.outputs[&value], &bindings).unwrap();
+    bindings.inputs.insert(ValueId(2), port(8));
+    assert!(check_constant_destination(value, &bindings.outputs[&value], &bindings).is_err());
+    bindings.inputs.clear();
+    bindings.outputs.insert(ValueId(3), port(0));
+    assert!(check_constant_destination(value, &bindings.outputs[&value], &bindings).is_err());
 }

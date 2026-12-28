@@ -2631,6 +2631,22 @@ fn linked_compile_only_cpu_executes_a_privately_upgraded_source_region() {
         &limits,
     )
     .unwrap();
+    let body = executor.native_regions().next().unwrap().graph();
+    assert_eq!(body.inputs(), &[input]);
+    assert!(body.is_constant_initializer(offset));
+    assert!(
+        body.nodes()
+            .values()
+            .all(|node| !node.has_runtime_artifact())
+    );
+    assert_eq!(body.opset_import(""), Some(nxrt_ir::TARGET_ONNX_OPSET));
+    let mut verify =
+        crate::session_build::build_verify_sibling(&mut executor, Default::default(), None)
+            .unwrap();
+    assert!(std::ptr::eq(
+        executor.native_regions().next().unwrap().graph(),
+        verify.native_regions().next().unwrap().graph()
+    ));
     for (input, expected) in [
         ([-1., 2., -3., 4.], [2., 4., 6., 8.]),
         ([5., -4., 3., -2.], [6., 6., 6., 6.]),
@@ -2640,6 +2656,7 @@ fn linked_compile_only_cpu_executes_a_privately_upgraded_source_region() {
         let actual = executor.run(&feeds).unwrap();
         assert_eq!(actual[0].shape, [1, 4]);
         assert_eq!(actual[0].to_vec_f32(), expected);
+        assert_byte_identical(&actual, &verify.run(&feeds).unwrap());
         assert_byte_identical(&actual, &reference(&graph, &feeds));
         let loan = crate::HostTensorRef::new(DataType::Float32, &x.shape, x.as_bytes()).unwrap();
         let selected = session.run_scoped_host_inputs(&[("input", loan)]).unwrap();
@@ -10559,10 +10576,24 @@ fn selected_linked_cpu_publishes_constant_outputs_used_inside_region() {
         None,
     )
     .unwrap();
-    let input = Tensor::from_i64(&[2], &[15, -20]).unwrap();
-    let actual = wrapped.run(&[("x", &input)]).unwrap();
-    assert_eq!(actual[0].to_vec_i64(), [2]);
-    assert_eq!(actual[1].to_vec_i64(), [17, -18]);
+    assert!(
+        wrapped
+            .native_regions()
+            .next()
+            .unwrap()
+            .graph()
+            .is_constant_initializer(extent)
+    );
+    let mut verify =
+        crate::session_build::build_verify_sibling(&mut wrapped, Default::default(), None).unwrap();
+    for data in [[15_i64, -20], [-1, 21]] {
+        let input = Tensor::from_i64(&[2], &data).unwrap();
+        let feeds = [("x", &input)];
+        let actual = wrapped.run(&feeds).unwrap();
+        assert_eq!(actual[0].to_vec_i64(), [2]);
+        assert_eq!(actual[1].to_vec_i64(), data.map(|value| value + 2));
+        assert_byte_identical(&actual, &verify.run(&feeds).unwrap());
+    }
 }
 
 #[test]
@@ -26579,6 +26610,7 @@ fn routed_verify_shares_device_program_and_isolates_execution_resources() {
         assert_ne!(primary.instance_id(), other.instance_id());
         assert!(Arc::ptr_eq(primary.provider(), other.provider()));
         assert!(Arc::ptr_eq(primary.weights(), other.weights()));
+        assert!(std::ptr::eq(primary.graph(), other.graph()));
     }
     assert!(session.enable_verify_sibling().unwrap());
     assert_eq!(

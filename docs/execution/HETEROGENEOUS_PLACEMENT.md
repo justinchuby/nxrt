@@ -1636,6 +1636,17 @@ A changed Scan body or a graph without that proof needs private preparation.
 The selected leaf builds it through the same assigned-region entry point
 as a routed Native region, with the original weight group and resource
 envelope. A failure leaves the primary usable and verification unpublished.
+
+Routed verification applies the same proof to each selected Native region.
+A compiled CPU offer can return a privately lowered, flat, static graph
+and its execution provider. The region executor binds the caller's buffers
+directly. It checks the ordered source ports before and after optimization
+and keeps immutable weights inside the region. A folded output consumed
+by another node is copied into its disjoint binding before dispatch.
+Verification shares the finalized graph while keeping separate mutable
+execution resources. Dynamic regions, nested bodies and compilers that
+decline this contract retain their scoped artifacts.
+
 Temporary Host replay checks its funding before replacing workspace and
 keeps the original output allocator. Exhausting its budget fails the call
 without redirecting allocations to standalone Host memory.

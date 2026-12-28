@@ -391,6 +391,25 @@ impl CpuExecutionProvider {
         Ok(())
     }
 
+    fn validate_source_claim(graph: &Graph, claim: &SourceRegionClaim) -> Result<()> {
+        let cache = nxrt_ir::GraphViewCache::build(graph).map_err(|error| {
+            EpError::KernelFailed(format!(
+                "cannot compile the selected CPU region: {error}; provide a valid source graph"
+            ))
+        })?;
+        let view = nxrt_ir::GraphView::new(graph, &cache);
+        let boundary = SourceRegionView::new(&view);
+        if !boundary.exact_source_ports(claim)
+            || !boundary.source_regions_are_schedulable([claim.node_ids.as_slice()])
+        {
+            return Err(EpError::KernelFailed(format!(
+                "selected CPU region for nodes {:?} is not closed or schedulable; replan with the original CPU offers",
+                claim.node_ids,
+            )));
+        }
+        Ok(())
+    }
+
     fn compile_host_body(
         &self,
         graph: &Graph,
@@ -408,21 +427,7 @@ impl CpuExecutionProvider {
             )
         })?;
         let scope = selection.unwrap_or(GraphKernelScope::Unscoped);
-        let cache = nxrt_ir::GraphViewCache::build(graph).map_err(|error| {
-            EpError::KernelFailed(format!(
-                "cannot compile the selected CPU region: {error}; provide a valid source graph"
-            ))
-        })?;
-        let view = nxrt_ir::GraphView::new(graph, &cache);
-        let boundary = SourceRegionView::new(&view);
-        if !boundary.exact_source_ports(claim)
-            || !boundary.source_regions_are_schedulable([claim.node_ids.as_slice()])
-        {
-            return Err(EpError::KernelFailed(format!(
-                "selected CPU region for nodes {:?} is not closed or schedulable; replan with the original CPU offers",
-                claim.node_ids,
-            )));
-        }
+        Self::validate_source_claim(graph, claim)?;
         let has_random = claim.node_ids.iter().copied().any(|id| {
             let node = graph.node(id);
             nxrt_ep_api::random::is_native_only(&node.op_type, node.domain())
@@ -631,6 +636,42 @@ impl HostRegionCompiler for CpuExecutionProvider {
             })
             .collect::<Option<Vec<_>>>()
             .map(Arc::from))
+    }
+
+    fn prepare_native_region(
+        &self,
+        graph: &Graph,
+        claim: &SourceRegionClaim,
+        context: &PassContext,
+        execution_resources: Option<&Arc<ExecutionResources>>,
+    ) -> Result<Option<nxrt_ep_api::PreparedHostRegion>> {
+        if context.requires_serializable_graph() || context.initializer_resolver().is_none() {
+            return Ok(None);
+        }
+        Self::validate_source_claim(graph, claim)?;
+        let compiler = self.region_compiler()?;
+        let leaf = self.compiler_leaf()?;
+        // The parent owns only runtime bindings. Close immutable inputs
+        // over their original backing inside the selected body.
+        let inputs = claim
+            .input_values
+            .iter()
+            .copied()
+            .filter(|&id| !graph.is_constant_initializer(id))
+            .collect::<Vec<_>>();
+        let request = TensorBodyRequest {
+            initializer_resolver: context.initializer_resolver(),
+            execution_resources,
+            output_storage: TensorBodyOutputStorage::CallerProvided,
+            scope: GraphKernelScope::Unscoped,
+            graph,
+            nodes: &claim.node_ids,
+            inputs: &inputs,
+            outputs: &claim.output_values,
+        };
+        Ok(compiler
+            .prepare_routed_host_region(request, leaf.as_ref())?
+            .map(|graph| nxrt_ep_api::PreparedHostRegion { graph, leaf }))
     }
 
     fn compile_selected_host_region(
