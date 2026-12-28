@@ -2,6 +2,47 @@
 
 use super::*;
 
+pub(super) struct NativePreparedSessionPrompt {
+    pub(super) prefix: crate::decode_loop::PreparedPrompt,
+    pub(super) pending_prefix: Option<PendingNativePrefix>,
+}
+
+/// A turn may prepare one reusable boundary. Keep it private through
+/// generation, including priority suspension. Dropping the turn discards
+/// the candidate without changing cache visibility or queuing disk I/O.
+pub(super) enum PendingNativePrefix {
+    Recurrent(Vec<TokenId>, Arc<NativePrefixSnapshot>),
+    Tiered(Box<StagedPrefixBlock>),
+}
+
+pub(super) struct StagedPrefixBlock {
+    store: Arc<nxrt_kv::TieredPrefixStore>,
+    hash: nxrt_kv::PrefixBlockHash,
+    block: nxrt_kv::TieredPrefixBlock,
+    // The store's RAM and pending-write budgets take over at publication.
+    _lease: nxrt_memory_governor::MemoryLease,
+}
+
+impl PendingNativePrefix {
+    pub(super) fn publish(self, engine: &mut Engine) {
+        match self {
+            Self::Recurrent(key, snapshot) => {
+                engine.prefix_cache.insert_snapshot(&key, snapshot);
+                engine.native_recurrent_prefix_stats.stores += 1;
+            }
+            Self::Tiered(entry) => {
+                tracing::info!(
+                    boundary_tokens = entry.block.token_len,
+                    block_bytes = entry.block.total_bytes(),
+                    has_recurrent_sidecar = entry.block.recurrent_sidecar.is_some(),
+                    "publishing committed tiered RAM+SSD prefix checkpoint"
+                );
+                entry.store.put(entry.hash, entry.block);
+            }
+        }
+    }
+}
+
 impl Engine {
     pub(super) fn publish_connector(&mut self, id: SessionId) {
         if !self.connector.is_active()
@@ -174,23 +215,22 @@ impl Engine {
         Ok(Some(reused))
     }
 
-    /// Whether tiered RAM/SSD prefix checkpoint reuse is permitted by this
-    /// package's policy and state-group declarations. Shared between the
-    /// single-request native path and multi-slot continuous batching.
-    pub(crate) fn tiered_prefix_reuse_permitted(&self) -> bool {
-        self.prefix_reuse_permitted()
-            || self.metadata.decoder_io().is_some_and(|io| {
-                let has_position_history =
-                    io.state_groups.iter().any(|g| g.name == "position_history");
-                !has_position_history
-                    && io.state_groups.iter().any(|g| {
-                        matches!(
-                            g.kind,
-                            nxrt_metadata::StateKind::Recurrent
-                                | nxrt_metadata::StateKind::CompressedAttention
-                        )
-                    })
-            })
+    /// A sidecar can represent the decoder's recurrent tensors. It cannot
+    /// authorize sharing for a group or encode a private proposer boundary.
+    pub(crate) fn reusable_tiered_prefix_store(
+        &self,
+    ) -> anyhow::Result<Option<Arc<nxrt_kv::TieredPrefixStore>>> {
+        let Some(store) = &self.tiered_prefix_store else {
+            return Ok(None);
+        };
+        if !self.prefix_reuse_permitted()
+            || super::native_proposer_state::NativeProposerState::requires_owner_retention(
+                self.native_proposer.as_ref(),
+            )?
+        {
+            return Ok(None);
+        }
+        Ok(Some(Arc::clone(store)))
     }
 
     pub(super) fn prepare_native_session_prompt(
@@ -205,7 +245,7 @@ impl Engine {
         self.establish_native_request_conditioning()?;
         let session_id = target.id();
         let cached_request = matches!(target, NativeSessionTarget::CachedRequest(_));
-        let mut pending_semantic_snapshot = None;
+        let mut pending_prefix = None;
         let active_matches =
             retained_owner.unwrap_or(self.native_active_session == Some(session_id));
         let semantic_prefix_len = options
@@ -390,7 +430,7 @@ impl Engine {
                             .native_session
                             .as_ref()
                             .context("publish Native prefix only for its loaded decoder")?;
-                        pending_semantic_snapshot = Some((
+                        pending_prefix = Some(PendingNativePrefix::Recurrent(
                             key,
                             Arc::new(NativePrefixSnapshot {
                                 snapshot,
@@ -430,16 +470,9 @@ impl Engine {
             resume_from = native.restore_connector(model, fetch)?;
         }
 
-        // Two-tier RAM+SSD SHA-256 block-chained full-state prefix & recurrent-sidecar
-        // cache. Respect package reuse policy for packages that forbid prefix
-        // reuse across non-recurrent attention state (e.g., coordinate position
-        // history), while allowing exact-boundary full-state checkpoints on
-        // standard and hybrid recurrent (GDN/Conv/QSA) decoders.
-        let tiered_reuse_permitted = self.tiered_prefix_reuse_permitted();
-        if let Some(store) = self.tiered_prefix_store.clone()
-            && tiered_reuse_permitted
-            && !options.cold_start
+        if !options.cold_start
             && !prepared_boundary
+            && let Some(store) = self.reusable_tiered_prefix_store()?
             && prompt_tokens.len() > store.block_tokens()
             && self
                 .native_session
@@ -526,29 +559,36 @@ impl Engine {
                     elapsed: capture_started.elapsed(),
                 });
                 resume_from = deepest_boundary;
-                let export_res = self
+                let staged = self
                     .native_session
                     .as_mut()
                     .context("native decoder session is unavailable")?
-                    .export_tiered_prefix_block(sidecar_sig.as_deref());
-                match export_res {
-                    Ok(block) => {
-                        let block_bytes = block.total_bytes();
-                        store.put(deepest_hash, block);
-                        tracing::info!(
-                            boundary_tokens = deepest_boundary,
-                            block_bytes,
-                            has_recurrent_sidecar = sidecar_sig.is_some(),
-                            "captured tiered RAM+SSD prefix checkpoint"
-                        );
+                    .export_tiered_prefix_block(sidecar_sig.as_deref())
+                    .and_then(|block| {
+                        let lease = nxrt_memory_governor::MemoryGovernor::reserve(
+                            self.governor.memory(),
+                            nxrt_memory_api::Tier::Host,
+                            block.total_bytes(),
+                            Holder::RecurrentPrefixSnapshot.role(),
+                            Holder::RecurrentPrefixSnapshot.id(),
+                        )
+                        .context("reserve Host bytes for a provisional tiered checkpoint")?;
+                        Ok(StagedPrefixBlock {
+                            store,
+                            hash: deepest_hash,
+                            block,
+                            _lease: lease,
+                        })
+                    });
+                match staged {
+                    Ok(entry) => {
+                        pending_prefix = Some(PendingNativePrefix::Tiered(Box::new(entry)))
                     }
-                    Err(err) => {
-                        tracing::warn!(
-                            boundary_tokens = deepest_boundary,
-                            error = %err,
-                            "tiered prefix checkpoint export failed after prefill; continuing without caching"
-                        );
-                    }
+                    Err(err) => tracing::warn!(
+                        boundary_tokens = deepest_boundary,
+                        error = %err,
+                        "tiered prefix staging failed after prefill, continuing without caching"
+                    ),
                 }
             }
         }
@@ -559,7 +599,7 @@ impl Engine {
                     tokens: resume_from,
                 },
             ),
-            semantic_snapshot: pending_semantic_snapshot,
+            pending_prefix,
         })
     }
 
@@ -860,7 +900,7 @@ impl Engine {
             callback();
         }
 
-        let mut pending_semantic_snapshot = None;
+        let mut pending_prefix = None;
         let result = (|| -> anyhow::Result<NativeBufferedExecution> {
             if !disposable {
                 self.connector.reset_stats();
@@ -877,14 +917,14 @@ impl Engine {
                 self.native_active_session = Some(session_id);
                 NativePreparedSessionPrompt {
                     prefix: crate::decode_loop::PreparedPrompt::Reused { tokens: 0 },
-                    semantic_snapshot: None,
+                    pending_prefix: None,
                 }
             } else if let NativeTurnBaseline::Resident { candidate, .. } = &turn.baseline {
                 NativePreparedSessionPrompt {
                     prefix: crate::decode_loop::PreparedPrompt::Exact {
                         tokens: candidate.position(),
                     },
-                    semantic_snapshot: None,
+                    pending_prefix: None,
                 }
             } else {
                 self.prepare_native_session_prompt(
@@ -898,7 +938,7 @@ impl Engine {
             if matches!(target, NativeSessionTarget::Conversation(_)) && speculation.is_none() {
                 turn.retain_exact_cpu_baseline(self, prompt_tokens, &mut prepared.prefix)?;
             }
-            pending_semantic_snapshot = prepared.semantic_snapshot;
+            pending_prefix = prepared.pending_prefix;
 
             let mut result = {
                 let mut stage_token = |token| {
@@ -1118,9 +1158,8 @@ impl Engine {
                     state.ngram_checkpoint = Some(map);
                 }
                 state.last_access = last_access;
-                if let Some((key, snapshot)) = pending_semantic_snapshot.take() {
-                    engine.prefix_cache.insert_snapshot(&key, snapshot);
-                    engine.native_recurrent_prefix_stats.stores += 1;
+                if let Some(prefix) = pending_prefix.take() {
+                    prefix.publish(engine);
                 }
                 Ok((result, ()))
             },

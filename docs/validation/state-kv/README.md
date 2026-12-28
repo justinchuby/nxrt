@@ -310,6 +310,13 @@ A fresh mapping must read the bytes again. The session test verifies that
 changing a single interior byte on a replacement mapping changes the
 EPContext key and leaves the original key intact.
 
+For tiered prefixes, check that a recurrent sidecar cannot override a group
+denial. Fail after capturing six rows of a seven-token prompt. Check the
+original version and zero RAM or SSD publications. Retry cold, flush, reopen
+the store and require a six-row SSD hit in a second session. During priority
+suspension require zero publications until the terminal response. Test
+private proposer state and request conditioning independently.
+
 The [suffix replay cases](../../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/recovery.rs)
 keep the parent readable while recomputing two slots from an earlier
 checkpoint. Exhaust one slot, reclaim the trial pages, then compare a

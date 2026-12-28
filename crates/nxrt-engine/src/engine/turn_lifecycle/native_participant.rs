@@ -222,11 +222,6 @@ impl NativeSessionTarget {
     }
 }
 
-pub(crate) struct NativePreparedSessionPrompt {
-    pub(crate) prefix: crate::decode_loop::PreparedPrompt,
-    pub(crate) semantic_snapshot: Option<(Vec<TokenId>, Arc<NativePrefixSnapshot>)>,
-}
-
 pub(crate) fn native_semantic_prefix_key(
     native: &crate::native_decode::NativeDecodeSession,
     prefix: &[TokenId],

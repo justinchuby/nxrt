@@ -6728,12 +6728,14 @@ fn cpu_hybrid_exact_checkpoint_restores_conditioning_outputs_with_identity() -> 
 #[test]
 fn request_static_scope_reuses_immutable_backing_and_invalidates_conditioned_kv() {
     let mut native = request_static_decoder();
+    assert!(native.supports_tiered_prefix_blocks());
     let first = native.bind_request_inputs(&static_scalar(10.0)).unwrap();
     let same = native.bind_request_inputs(&static_scalar(10.0)).unwrap();
     let different = native.bind_request_inputs(&static_scalar(20.0)).unwrap();
     assert_eq!(first.identity(), same.identity());
     assert_ne!(first.identity(), different.identity());
     let mut scope = native.enter_request_bindings(first).unwrap();
+    assert!(!scope.supports_tiered_prefix_blocks());
     let address = scope.request_bindings.as_ref().unwrap().inputs[0]
         .1
         .as_bytes()

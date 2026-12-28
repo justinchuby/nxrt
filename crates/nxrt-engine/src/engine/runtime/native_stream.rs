@@ -1,4 +1,5 @@
 //! Commit Native response prefixes before releasing their token events.
+use super::native_entry::{NativePreparedSessionPrompt, PendingNativePrefix};
 use super::*;
 use crate::native_decode::{NativeGenerationCursor, NativeQuantumContinuation};
 use crate::pipeline::{GenerationBoundary, GenerationCancelled, StreamingGenerationControl};
@@ -499,7 +500,7 @@ impl Engine {
                 self.native_active_session = Some(id);
                 NativePreparedSessionPrompt {
                     prefix: crate::decode_loop::PreparedPrompt::Reused { tokens: 0 },
-                    semantic_snapshot: None,
+                    pending_prefix: None,
                 }
             } else if let Some(NativeTurnBaseline::Resident { candidate, .. }) =
                 turn.as_ref().map(|turn| &turn.baseline)
@@ -508,7 +509,7 @@ impl Engine {
                     prefix: crate::decode_loop::PreparedPrompt::Exact {
                         tokens: candidate.position(),
                     },
-                    semantic_snapshot: None,
+                    pending_prefix: None,
                 }
             } else {
                 self.prepare_native_session_prompt(
@@ -681,9 +682,8 @@ impl Engine {
                             .as_ref()
                             .context("committed Native streaming cache is unavailable")?
                             .current_len();
-                        if let Some((key, snapshot)) = prepared.semantic_snapshot {
-                            self.prefix_cache.insert_snapshot(&key, snapshot);
-                            self.native_recurrent_prefix_stats.stores += 1;
+                        if let Some(prefix) = prepared.pending_prefix {
+                            prefix.publish(self);
                         }
                         self.publish_connector(id);
                         self.evict_native_sessions(id);
@@ -695,7 +695,7 @@ impl Engine {
                             *slot = Some(PausedNativeResponse {
                                 cursor: next,
                                 history_scope,
-                                snapshot: prepared.semantic_snapshot,
+                                pending_prefix: prepared.pending_prefix,
                                 budget_cap,
                                 authority: authority.clone(),
                             });
