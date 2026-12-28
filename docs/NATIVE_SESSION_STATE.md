@@ -607,10 +607,11 @@ let next = driver.promote_native_session_at_version(
 Both leases must belong to the same worker and model instance. Hold them
 only for selection. The owner checks both versions and direct ancestry
 before capture. A dormant child shares its retained Host boundary. An
-active child needs an admitted capture. Missing state or insufficient
-headroom fails without replay. The parent advances once, the child stays
-runnable and the worker releases both leases before replying. A nested
-selection uses the returned version as the child stamp for the next edge.
+active child can reuse a matching pinned boundary or must fund a new
+capture. Missing state or insufficient headroom fails without replay.
+The parent advances once, the child stays runnable and the worker releases
+both leases before replying. A nested selection uses the returned version
+as the child stamp for the next edge.
 
 Dropping the future while queued prevents admission. After admission a
 lost reply can follow a successful commit. Inspect the parent under a new
@@ -620,6 +621,18 @@ result. To choose a historical turn after exploring further, use the
 owner-local checkpoint API above. The driver transports no checkpoint data.
 
 ### Retention and publication
+
+A fork or checkpoint of the active decoder can fund one immutable Host
+snapshot for all readers of that exact version. Sibling forks, checkpoint
+pins, file export and the outgoing owner on a switch can reuse it. The
+engine keeps one weak reference. Reuse checks engine, session, generation,
+commit version, decoder identity, cursor, conditioning and proposer. A
+commit with identical tokens still changes the version. Fork permissions
+and ancestry checks apply independently to each request.
+
+The last reader releases the grant even if the decoder remains active.
+An owned `capture_native_session` still takes an independent copy. File
+metadata, target initialization and rollback can require separate grants.
 
 Host-state decoders retain complete dormant boundaries during owner switches.
 Ordinary graphs without declared semantic node participants may discard that

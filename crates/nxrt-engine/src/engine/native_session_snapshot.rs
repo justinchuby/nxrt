@@ -706,29 +706,36 @@ impl Engine {
         if let Some(context) = self.effective_max_context(&GenerateOptions::default()) {
             limits.max_tokens = limits.max_tokens.min(context);
         }
-        let capture;
-        let (state, proposer, tokens) = if self.native_active_session == Some(session) {
-            capture = self.capture_native_session(session)?;
-            (&capture.state, &capture.proposer, &capture.tokens)
+        let logical = self.native_sessions.get(&session).with_context(|| {
+            format!(
+                "cannot save Native session {session}: session not found; save before closing it"
+            )
+        })?;
+        require_healthy(session, logical)?;
+        let native = self
+            .native_session
+            .as_mut()
+            .context("cannot validate Native state without its decoder; reload the model")?;
+        let retained = if self.native_active_session == Some(session) {
+            let version = NativeSessionVersion::capture(self.session_fork_origin, session, logical);
+            self.native_active_cut
+                .get(version, native, self.native_proposer.as_ref())?
         } else {
-            // The immutable capsule already owns its storage grant. Borrow it
-            // through the write so a peer need not give up its decoder lane.
-            let logical = self.native_sessions.get(&session).with_context(|| {
-                format!("cannot save Native session {session}: session not found; save before closing it")
-            })?;
-            require_healthy(session, logical)?;
-            let retained = logical.retained_execution.as_ref().with_context(|| {
+            Some(logical.retained_execution.clone().with_context(|| {
                 format!("cannot save dormant Native session {session}: no retained executable Host boundary; save while active or restore an exact checkpoint first")
-            })?;
-            let native = self.native_session.as_mut().context(
-                "cannot validate dormant Native state without its decoder; reload the model",
-            )?;
+            })?)
+        };
+        let capture;
+        let (state, proposer, tokens) = if let Some(retained) = &retained {
             retained
                 .prepare_host_cut(native, logical.tokens.len())
                 .with_context(|| {
                     format!("validate retained boundary of Native session {session} before saving")
                 })?;
             (retained.snapshot(), retained.proposer(), &logical.tokens)
+        } else {
+            capture = self.capture_native_session(session)?;
+            (&capture.state, &capture.proposer, &capture.tokens)
         };
         let bytes = self.write_native_boundary(state, proposer, tokens, writer, limits)?;
         Ok(NativeStateFileSummary {

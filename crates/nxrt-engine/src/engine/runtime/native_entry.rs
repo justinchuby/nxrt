@@ -98,17 +98,23 @@ impl Engine {
             .as_mut()
             .context("Native owner retention requires its physical decoder; reload the model")?;
         native.ensure_logical_state(identity)?;
-        if let Some(retained) = self
+        let logical = self
             .native_sessions
-            .get(&previous)
-            .context("previous Native owner is missing; reset or reload the decoder")?
-            .retained_execution
-            .as_ref()
-        {
+            .get_mut(&previous)
+            .context("previous Native owner is missing; reset or reload the decoder")?;
+        if let Some(retained) = &logical.retained_execution {
             retained.ensure_origin(native.physical_output_origin())?;
             retained
                 .proposer()
                 .validate(self.native_proposer.as_ref())?;
+            return Ok(());
+        }
+        let version = NativeSessionVersion::capture(self.session_fork_origin, previous, logical);
+        if let Some(shared) =
+            self.native_active_cut
+                .get(version, native, self.native_proposer.as_ref())?
+        {
+            logical.retained_execution = Some(shared);
             return Ok(());
         }
         let bytes = native.snapshot_reservation_bytes()?;
@@ -150,10 +156,7 @@ impl Engine {
         } else {
             None
         };
-        self.native_sessions
-            .get_mut(&previous)
-            .context("previous Native owner is missing; reset or reload the decoder")?
-            .retained_execution = retained;
+        logical.retained_execution = retained;
         Ok(())
     }
 

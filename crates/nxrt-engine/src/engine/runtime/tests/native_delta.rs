@@ -286,6 +286,110 @@ fn a_hundred_tool_results_match_fresh_kv_after_a_32k_prompt() -> anyhow::Result<
 }
 
 #[test]
+fn eight_forks_share_one_32k_active_cut_until_the_last_owner_drops() -> anyhow::Result<()> {
+    const BRANCHES: usize = 8;
+    let dir = long_fixture(causal_graph)?;
+    let mut engine = cpu_engine_with_files(dir.path(), crate::NativeStateFilePolicy::Required)?;
+    engine.native_max_sessions = BRANCHES + 1;
+    let source = engine.create_session()?;
+    let mut prompt = vec![0; INITIAL];
+    prompt[0] = 1;
+    engine.generate_in_session(source, request(prompt.clone(), SessionPromptMode::Full))?;
+    let base = engine.native_session_version(source)?;
+    let position = engine.session_position(source)?;
+    let memory = engine.governor.memory().clone();
+    let used = || nxrt_memory_governor::MemoryGovernor::used(&memory, nxrt_memory_api::Tier::Host);
+    let baseline = used();
+    let copies = (0..BRANCHES)
+        .map(|_| engine.capture_native_session(source))
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    let independent = used() - baseline;
+    drop(copies);
+    assert_eq!(used(), baseline);
+
+    // Account at the first write while both the snapshot and manifest are live.
+    struct Export<'a> {
+        used: &'a dyn Fn() -> u64,
+        at_write: Option<u64>,
+        bytes: Vec<u8>,
+    }
+    impl std::io::Write for Export<'_> {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.at_write.get_or_insert_with(self.used);
+            self.bytes.write(bytes)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let export = |engine: &mut Engine| -> anyhow::Result<_> {
+        let mut out = Export {
+            used: &used,
+            at_write: None,
+            bytes: Vec::new(),
+        };
+        engine.write_native_session_state(source, &mut out, Default::default())?;
+        Ok((out.at_write.unwrap(), out.bytes))
+    };
+    let standalone = export(&mut engine)?;
+    assert_eq!(used(), baseline);
+    let mut children = Vec::new();
+    for _ in 0..BRANCHES {
+        let plan = engine.prepare_session_fork(source, position)?;
+        children.push(engine.fork_session(plan)?);
+    }
+    let shared = used() - baseline;
+    eprintln!("32K x {BRANCHES} Host bytes: independent={independent}, forks={shared}");
+    assert!(shared > 0);
+    assert_eq!(independent, BRANCHES as u64 * shared);
+    // Both exports fund the same manifest and exactly one boundary.
+    assert!(
+        export(&mut engine)? == standalone,
+        "shared export bytes or Host usage differ"
+    );
+    // A checkpoint needs no second grant even when an owned copy cannot fit.
+    let pressure = crate::engine::native_session_snapshot::reserve(
+        &memory,
+        engine.governor.snapshot().host_ram.headroom - shared / 2,
+    )?;
+    assert!(engine.capture_native_session(source).is_err());
+    let pin = engine.checkpoint_native_session(source)?;
+    drop(pressure);
+    assert_eq!(pin.version(), base);
+    assert_eq!(used() - baseline, shared);
+    for child in children.drain(..) {
+        engine.close_session(child)?;
+        assert_eq!(used() - baseline, shared);
+    }
+    drop(pin);
+    assert_eq!(used(), baseline);
+    for _ in 0..BRANCHES {
+        let plan = engine.prepare_session_fork(source, position)?;
+        children.push(engine.fork_session(plan)?);
+    }
+    assert_eq!(used() - baseline, shared);
+    for (i, child) in children.into_iter().enumerate() {
+        let suffix = (0..3)
+            .map(|bit| ((i >> bit) & 1) as TokenId)
+            .collect::<Vec<_>>();
+        let result = engine
+            .generate_in_session(child, request(suffix.clone(), SessionPromptMode::Append))?;
+        let mut history = prompt.clone();
+        history.push(0);
+        history.extend_from_slice(&suffix);
+        let expected = u32::from(i != 0);
+        assert_eq!(result.token_ids.as_slice(), [expected]);
+        assert_causal_state(&engine, child, &history, expected);
+        engine.close_session(child)?;
+    }
+    assert_eq!(engine.native_session_version(source)?, base);
+    engine.generate_native_at_version(base, request(vec![0], SessionPromptMode::Append), None)?;
+    prompt.extend([0, 0]);
+    assert_causal_state(&engine, source, &prompt, 0);
+    Ok(())
+}
+
+#[test]
 fn cancelled_tail_retries_in_place_and_a_pinned_fork_splits() -> anyhow::Result<()> {
     use crate::pipeline::{GenerationBoundary, GenerationCancelled, GenerationControl};
     let mut engine = tiny_native_cold_engine()?;

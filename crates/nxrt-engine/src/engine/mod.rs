@@ -267,6 +267,7 @@ mod tests {
             memory_strategy_plan: MemoryStrategyPlan::unknown(0, None, "test engine fixture"),
             native_sessions: HashMap::new(),
             native_active_session: None,
+            native_active_cut: Default::default(),
             native_session_ids: SharedSessionIds::new(),
             native_access_counter: 0,
             native_default_session: None,

@@ -68,7 +68,8 @@ impl Engine {
                 reason: "this provider has no complete host-owned snapshot participant; select a host-state provider or implement an explicit device fork instead of replaying tokens or copying devices implicitly".into(),
             });
         }
-        let boundary = if self.native_active_session == Some(source) {
+        let active = self.native_active_session == Some(source);
+        let shared = if active {
             native
                 .ensure_logical_state_owner(crate::native_decode::NativeLogicalStateIdentity {
                     session_id: source,
@@ -80,6 +81,17 @@ impl Engine {
                         format!("validate actual Native owner before capture: {error:#}"),
                     )
                 })?;
+            self.native_active_cut
+                .get(version, native, self.native_proposer.as_ref())
+                .map_err(|error| {
+                    snapshot_error(source, format!("validate shared Host cut: {error:#}"))
+                })?
+        } else {
+            None
+        };
+        let boundary = if let Some(shared) = shared {
+            shared
+        } else if active {
             let bytes = native.snapshot_reservation_bytes().map_err(|error| {
                 snapshot_error(source, format!("inventory capture funding: {error:#}"))
             })?;
@@ -161,6 +173,9 @@ impl Engine {
             .map_err(|error| {
                 snapshot_error(source, format!("validate complete Host cut: {error:#}"))
             })?;
+        if active {
+            self.native_active_cut.remember(version, &boundary);
+        }
         Ok(crate::engine::NativeSessionCheckpoint {
             fork_point: logical.fork_point.clone(),
             version,
