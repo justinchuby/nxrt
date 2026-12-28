@@ -24,6 +24,7 @@ fn extent_default(
     name: &str,
     predicate: String,
     extent: usize,
+    destination: String,
 ) -> Result<WorkflowBuilder> {
     let default = format!("default_{name}");
     Ok(wf
@@ -39,7 +40,7 @@ fn extent_default(
                 .into(),
             default: None,
             outputs: BTreeMap::from([(
-                format!("requested_{name}"),
+                destination,
                 WorkflowBranchOutput {
                     cases: BTreeMap::from([
                         ("true".into(), name.into()),
@@ -63,7 +64,13 @@ pub(super) fn waveform(
         contract("int64", &[])?,
         "samples_present",
     );
-    let wf = extent_default(wf, "audio_samples", "samples_present".into(), default)?;
+    let wf = extent_default(
+        wf,
+        "audio_samples",
+        "samples_present".into(),
+        default,
+        "requested_audio_samples".into(),
+    )?;
     select(
         wf,
         wave,
@@ -80,6 +87,8 @@ pub(super) fn spatial(
     limits: GraphLimits,
     latent: [usize; 4],
     profile: ImageGeometry,
+    source: Option<EditSource>,
+    stages: &mut Vec<Stage>,
 ) -> Result<(WorkflowBuilder, Stage)> {
     let mut axes = vec![
         (
@@ -106,8 +115,28 @@ pub(super) fn spatial(
             LiteralValue::Scalar(ScalarValue::Integer(i64::try_from(latent[0])?)),
         );
     }
+    let mut inputs = BTreeMap::new();
+    let mut outputs = BTreeMap::new();
     for (name, role, extent) in axes {
-        let predicate = format!("{name}_present");
+        let present = format!("{name}_present");
+        let requested = format!("requested_{name}");
+        let (predicate, destination) = if source.is_some() {
+            // The edit source makes every axis mandatory for both the RNG
+            // and explicit noise. User overrides must match it.
+            let supplied = format!("{name}_supplied");
+            let candidate = format!("candidate_{name}");
+            inputs.insert(name.to_owned(), candidate.clone());
+            inputs.insert(present.clone(), supplied.clone());
+            outputs.insert(format!("resolved_{name}"), requested);
+            wf = wf.literal_input(
+                present,
+                contract("bool", &[])?,
+                LiteralValue::Scalar(ScalarValue::Bool(true)),
+            );
+            (supplied, candidate)
+        } else {
+            (present, requested)
+        };
         wf = wf.optional_application_control(
             name,
             name,
@@ -115,7 +144,32 @@ pub(super) fn spatial(
             role,
             predicate.clone(),
         );
-        wf = extent_default(wf, name, predicate, extent)?;
+        wf = extent_default(wf, name, predicate, extent, destination)?;
+    }
+    if let Some(source) = source {
+        let (name, dims) = match source {
+            EditSource::Latent => ("source_latent", latent),
+            EditSource::Rgb => (
+                "source_image",
+                [
+                    latent[0],
+                    3,
+                    latent[2] * profile.expansion,
+                    latent[3] * profile.expansion,
+                ],
+            ),
+        };
+        let stage = Stage::policy("source_geometry", profile.source_geometry(limits, source)?);
+        inputs.insert("source".into(), name.into());
+        wf = wf
+            .application_input(name, name, spatial_contract(&dims, "source", true)?)
+            .step(WorkflowStep::Invoke {
+                component: stage.name.into(),
+                inputs,
+                outputs,
+                state_groups: Default::default(),
+            });
+        stages.push(stage);
     }
     let mut feeds = vec![
         ("seed", "seed"),
