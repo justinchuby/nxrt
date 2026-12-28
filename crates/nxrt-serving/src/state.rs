@@ -361,14 +361,12 @@ pub struct RuntimeConfig {
     pub slot_save_max_file_bytes: std::num::NonZeroU64,
     pub slot_save_max_total_bytes: std::num::NonZeroU64,
     pub slot_save_max_files: std::num::NonZeroUsize,
-    /// Maximum number of models kept loaded in memory at once. `None` (the default)
-    /// means unlimited. When set, loading an additional model beyond the cap evicts
-    /// the least-recently-used loaded model (never dropping below one model).
+    /// Maximum published models. A candidate can overlap its predecessor
+    /// during construction. Both limits skip pinned models, active work and
+    /// pending or live sessions. If nothing can retire, return HTTP 503.
     pub max_loaded_models: Option<usize>,
-    /// Maximum combined resident memory budget (in bytes) across loaded models.
-    /// `None` (the default) means unlimited. When set, idle unpinned models are
-    /// evicted in LRU order before and after loading a new model; if all loaded
-    /// models are pinned or serving in-flight requests, admission returns 503.
+    /// Estimated byte budget across loaded models and incoming reservations.
+    /// Idle unpinned models can retire before construction to make room.
     pub max_loaded_memory_bytes: Option<u64>,
     /// Optional multi-model configuration source (`--models-config` or
     /// `--models-dir`) used by `POST /v1/admin/reload`.

@@ -896,6 +896,7 @@ fn map_model_load_error(id: &str, error: anyhow::Error) -> ApiError {
         }
     } else if error.is::<crate::registry::ModelDownloadPending>()
         || error.is::<crate::registry::ModelMemoryBudgetExceeded>()
+        || error.is::<crate::registry::ModelEvictionBlocked>()
     {
         ApiError::unavailable(format!("{error:#}"))
     } else {

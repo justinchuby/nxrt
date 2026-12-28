@@ -1024,7 +1024,39 @@ pub struct WorkerPool {
     selection: Arc<Mutex<PoolAdmission>>,
 }
 
+/// Keeps a cloned driver from admitting work between the last idle check
+/// and retirement. Dropping an uncommitted guard reopens admission.
+pub(crate) struct IdlePool<'a>(MutexGuard<'a, PoolAdmission>);
+
+impl IdlePool<'_> {
+    pub(crate) fn retire(mut self) {
+        *self.0 = PoolAdmission::Stopping;
+    }
+}
+
 impl WorkerPool {
+    pub(crate) fn has_sessions(&self) -> bool {
+        self.workers.iter().any(|worker| {
+            let state = lock(&worker.state.lifecycle);
+            state.live_sessions != 0 || state.pending_sessions != 0
+        })
+    }
+
+    pub(crate) fn has_turns(&self) -> bool {
+        self.workers
+            .iter()
+            .any(|worker| lock(&worker.state.lifecycle).active_turns != 0)
+    }
+
+    pub(crate) fn hold_idle(&self) -> Option<IdlePool<'_>> {
+        // A batch may already hold other pools. Never wait here.
+        let admission = self.selection.try_lock().ok()?;
+        if self.has_sessions() || self.has_turns() {
+            return None;
+        }
+        Some(IdlePool(admission))
+    }
+
     pub fn model_instance(&self) -> ModelInstanceId {
         self.instance
     }

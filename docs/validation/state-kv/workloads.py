@@ -171,6 +171,7 @@ CASES = {
         "sessions_are_lru_evicted_at_configured_cap",
     ],
     "nxrt-server-test": [
+        "tests::max_loaded_models_evicts_least_recently_used",
         "cli::tests::session_limit_belongs_to_the_server_registry",
         "tests::a_lease_from_one_model_cannot_close_another_models_session",
         "tests::eviction_across_models_skips_live_conversations_and_refuses_when_all_are_busy",
@@ -192,6 +193,8 @@ CASES = {
         "driver::checkpoint::incomplete_host_checkpoint_refunds_capacity_before_retry",
         "driver::tests::admission_tests::portable_host_checkpoint_clones_share_one_grant_until_last_drop",
         "driver::tests::admission_tests::portable_disk_checkpoint_refuses_overcommit_and_survives_owner_exit",
+        "registry::phase_d_multi_model_tests::contended_second_victim_leaves_first_pool_open",
+        "driver::tests::admission_tests::model_lru_protects_pending_and_idle_sessions_until_parked",
         "driver::tests::admission_tests::parked_decoder_reloads_only_under_matching_authority_and_content",
         "driver::tests::admission_tests::portable_park_releases_the_only_slot_for_peer_work_and_retries",
         "driver::tests::admission_tests::portable_park_serializes_clones_despite_lost_replies_and_name_reuse",

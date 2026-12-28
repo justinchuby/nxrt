@@ -5444,6 +5444,43 @@ async fn max_loaded_models_evicts_least_recently_used() {
     // model-a is loaded at startup (cap = 1).
     assert_eq!(state.registry.ids().unwrap(), vec!["model-a"]);
 
+    let owner = state
+        .registry
+        .lookup_loaded("model-a")
+        .unwrap()
+        .unwrap()
+        .engine
+        .clone();
+    let registration = owner
+        .register_session(&state.sessions, "idle".into(), None, None)
+        .await
+        .unwrap();
+    assert!(registration.evicted.is_none());
+    let response = app(state.clone())
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/admin/models/model-b/load")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let message = json_body(response).await;
+    assert!(
+        message["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("model-a (session"),
+        "{message}"
+    );
+    assert_eq!(state.registry.ids().unwrap(), vec!["model-a"]);
+    owner
+        .close_session(state.sessions.take_for_close("idle").unwrap())
+        .await
+        .unwrap();
+
     // Loading model-b must evict model-a to respect the cap.
     let resp = app(state.clone())
         .oneshot(

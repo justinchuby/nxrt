@@ -214,18 +214,13 @@ impl ModelHandle {
         explicit.max(worker_turns)
     }
 
-    /// True while this handle must not be selected by LRU count or memory
-    /// eviction: either pinned, explicitly leased, running active worker turns,
-    /// or held by an in-flight route handler (`Arc::strong_count > 1`).
+    /// Session ownership outlives a turn and need not retain a model handle.
     fn is_eviction_protected(handle: &Arc<Self>) -> bool {
         handle.is_pinned()
             || handle.active_requests.load(Ordering::Acquire) > 0
             || Arc::strong_count(handle) > 1
-            || handle
-                .engine
-                .worker_statuses()
-                .iter()
-                .any(|status| status.worker.active_turns > 0)
+            || handle.engine.workers.has_sessions()
+            || handle.engine.workers.has_turns()
     }
 
     /// Stop this model's engine worker and wait for it to exit.
@@ -340,15 +335,30 @@ impl fmt::Display for ModelMemoryBudgetExceeded {
         write!(
             f,
             "cannot load model '{}' (~{} B): loaded models already use {} B of the \
-             {} B --max-loaded-memory budget and remaining loaded models are pinned or \
-             serving active requests ({}); unpin or unload an idle model, wait for active requests \
-             to finish, or raise --max-loaded-memory",
+             {} B --max-loaded-memory budget ({}). Park or close sessions, unpin an idle model, \
+             wait for active requests to finish, or raise --max-loaded-memory",
             self.model, self.incoming_bytes, self.loaded_bytes, self.budget_bytes, self.blocking,
         )
     }
 }
 
 impl std::error::Error for ModelMemoryBudgetExceeded {}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ModelEvictionBlocked {
+    #[error(
+        "cannot load model '{model}' under --max-loaded-models={limit}. No idle victim available ({blocking}). Park or close sessions, unpin an idle model, wait for active requests, or raise the limit"
+    )]
+    Count {
+        model: String,
+        limit: usize,
+        blocking: String,
+    },
+    #[error(
+        "cannot load model '{model}' because worker admission on '{victim}' changed during eviction. Retry after active work finishes or park its sessions"
+    )]
+    Busy { model: String, victim: String },
+}
 
 /// Typed 409 error returned by `POST /v1/admin/reload` when an incoming spec
 /// collides with a managed cache/preset entry or duplicates an ID.
@@ -1212,11 +1222,11 @@ impl ModelRegistry {
         for spec in specs.iter().filter(|s| s.eager) {
             if let Some(max_bytes) = config.max_loaded_memory_bytes {
                 let incoming_bytes = spec.estimated_source_bytes();
-                let pre_evicted = registry.write()?.evict_for_incoming_budget(
-                    max_bytes,
+                let pre_evicted = registry.write()?.evict_for_incoming(
+                    None,
+                    Some(max_bytes),
                     incoming_bytes,
                     &spec.id,
-                    false,
                 )?;
                 if !pre_evicted.is_empty() {
                     release_handles(pre_evicted);
@@ -1237,21 +1247,13 @@ impl ModelRegistry {
             })?;
             let post_evicted = {
                 let mut inner = registry.write()?;
-                let mut evicted = Vec::new();
-                if let Some(max_bytes) = config.max_loaded_memory_bytes {
-                    evicted.extend(inner.evict_for_incoming_budget(
-                        max_bytes,
-                        handle.resident_bytes(),
-                        &spec.id,
-                        false,
-                    )?);
-                }
-                inner.insert_loaded(Arc::new(handle));
-                evicted.extend(inner.enforce_eviction(
+                let evicted = inner.evict_for_incoming(
                     config.max_loaded_models,
                     config.max_loaded_memory_bytes,
+                    handle.resident_bytes(),
                     &spec.id,
-                ));
+                )?;
+                inner.insert_loaded(Arc::new(handle));
                 evicted
             };
             if !post_evicted.is_empty() {
@@ -1768,6 +1770,11 @@ impl ModelRegistry {
         if let Some(package) = registration.package() {
             package.apply_source_defaults(&mut spec);
         }
+        // Count limits govern published models. Avoid a doomed build, but
+        // keep the incumbent until successful publication when only count binds.
+        if let Some(limit) = self.config.max_loaded_models {
+            self.read()?.plan_eviction(Some(limit), None, 0, id)?;
+        }
         // Pre-load byte-budget admission & reservation: atomically plan and
         // evict idle unpinned LRU models *before* constructing the incoming
         // model, and reserve `incoming_bytes` across construction so concurrent
@@ -1776,7 +1783,12 @@ impl ModelRegistry {
             let incoming_bytes = spec.estimated_source_bytes();
             let pre_evicted = {
                 let mut inner = self.write()?;
-                inner.evict_for_incoming_budget(max_bytes, incoming_bytes, id, true)?
+                let evicted =
+                    inner.evict_for_incoming(None, Some(max_bytes), incoming_bytes, id)?;
+                inner
+                    .in_flight_load_bytes
+                    .insert(id.to_owned(), incoming_bytes);
+                evicted
             };
             let guard = LoadBudgetReservation {
                 inner: Arc::clone(&self.inner),
@@ -1839,25 +1851,17 @@ impl ModelRegistry {
             if let Some(guard) = &mut budget_reservation {
                 guard.disarm();
             }
-            let mut evicted = Vec::new();
-            if let Some(max_bytes) = self.config.max_loaded_memory_bytes {
-                evicted.extend(inner.evict_for_incoming_budget(
-                    max_bytes,
-                    handle.resident_bytes(),
-                    id,
-                    false,
-                )?);
-            }
             inner.available.finish_load(id, &attempt.control)?;
+            let evicted = inner.evict_for_incoming(
+                self.config.max_loaded_models,
+                self.config.max_loaded_memory_bytes,
+                handle.resident_bytes(),
+                id,
+            )?;
             let effective_pinned = inner.effective_pinned(id);
             handle.set_pinned(effective_pinned);
             inner.insert_loaded(Arc::clone(&handle));
             attempt.published = true;
-            evicted.extend(inner.enforce_eviction(
-                self.config.max_loaded_models,
-                self.config.max_loaded_memory_bytes,
-                id,
-            ));
             Ok(evicted)
         })();
         let evicted = match publication {
@@ -2554,6 +2558,9 @@ impl RegistryInner {
                 if handle.active_request_count() > 0 || Arc::strong_count(handle) > 1 {
                     reasons.push("in-flight");
                 }
+                if handle.engine.workers.has_sessions() {
+                    reasons.push("session");
+                }
                 if reasons.is_empty() {
                     format!("{id} ({} B)", handle.resident_bytes())
                 } else {
@@ -2582,101 +2589,86 @@ impl RegistryInner {
         }
     }
 
-    /// Two-phase atomic byte-budget admission: simulates selecting idle unpinned
-    /// LRU victims first and only removes them (and optionally reserves
-    /// `incoming_bytes`) once the full victim set is proven to free enough room.
-    /// A rejected 503 never evicts any healthy model.
-    fn evict_for_incoming_budget(
-        &mut self,
-        max_bytes: u64,
+    /// Plan both limits together. Refusal leaves every candidate running.
+    fn plan_eviction(
+        &self,
+        max_loaded: Option<usize>,
+        max_bytes: Option<u64>,
         incoming_bytes: u64,
         loading_id: &str,
-        reserve: bool,
-    ) -> Result<Vec<Arc<ModelHandle>>, ModelMemoryBudgetExceeded> {
-        self.prune_completed_retired_bytes();
-        let initial_accounted = self.total_accounted_bytes_excluding_load(loading_id);
-        if incoming_bytes > max_bytes {
-            return Err(ModelMemoryBudgetExceeded {
-                model: loading_id.to_owned(),
-                incoming_bytes,
-                loaded_bytes: initial_accounted,
-                budget_bytes: max_bytes,
-                blocking: String::new(),
-            });
+    ) -> anyhow::Result<Vec<String>> {
+        let mut count = self.models.len() + usize::from(!self.models.contains_key(loading_id));
+        let initial =
+            max_bytes.map_or(0, |_| self.total_accounted_bytes_excluding_load(loading_id));
+        let mut bytes = initial;
+        let mut victims = Vec::new();
+        let memory_error = |budget_bytes| ModelMemoryBudgetExceeded {
+            model: loading_id.to_owned(),
+            incoming_bytes,
+            loaded_bytes: initial,
+            budget_bytes,
+            blocking: self.blocking_models_summary(loading_id),
+        };
+        if let Some(limit) = max_bytes
+            && incoming_bytes > limit
+        {
+            return Err(memory_error(limit).into());
         }
-        let mut simulated_bytes = initial_accounted;
-        let mut planned_victims: Vec<String> = Vec::new();
-
-        while simulated_bytes.saturating_add(incoming_bytes) > max_bytes {
-            let Some(victim) = self.pick_lru_victim_excluding(loading_id, &planned_victims) else {
-                return Err(ModelMemoryBudgetExceeded {
+        loop {
+            let over_bytes = max_bytes.filter(|limit| bytes > limit - incoming_bytes);
+            let over_count = max_loaded.filter(|&limit| count > limit);
+            if over_bytes.is_none() && over_count.is_none() {
+                return Ok(victims);
+            }
+            let Some(victim) = self.pick_lru_victim_excluding(loading_id, &victims) else {
+                if let Some(limit) = over_bytes {
+                    return Err(memory_error(limit).into());
+                }
+                return Err(ModelEvictionBlocked::Count {
                     model: loading_id.to_owned(),
-                    incoming_bytes,
-                    loaded_bytes: initial_accounted,
-                    budget_bytes: max_bytes,
+                    limit: over_count.expect("one limit exceeded"),
                     blocking: self.blocking_models_summary(loading_id),
-                });
+                }
+                .into());
             };
-            let victim_bytes = self.models.get(&victim).map_or(0, |h| h.resident_bytes());
-            simulated_bytes = simulated_bytes.saturating_sub(victim_bytes);
-            planned_victims.push(victim);
+            bytes = bytes.saturating_sub(self.models[&victim].resident_bytes());
+            count -= 1;
+            victims.push(victim);
         }
-
-        let mut evicted = Vec::with_capacity(planned_victims.len());
-        for victim in planned_victims {
-            tracing::info!(
-                id = %victim,
-                budget_bytes = max_bytes,
-                incoming_bytes,
-                "evicting idle model (LRU) to make room under --max-loaded-memory"
-            );
-            evicted.extend(self.remove_loaded(&victim));
-        }
-        if reserve {
-            self.in_flight_load_bytes
-                .insert(loading_id.to_owned(), incoming_bytes);
-        }
-        Ok(evicted)
     }
 
-    fn enforce_eviction(
+    fn evict_for_incoming(
         &mut self,
         max_loaded: Option<usize>,
-        max_memory_bytes: Option<u64>,
+        max_bytes: Option<u64>,
+        incoming_bytes: u64,
         loading_id: &str,
-    ) -> Vec<Arc<ModelHandle>> {
-        let mut evicted = Vec::new();
-        if let Some(max) = max_loaded {
-            while self.models.len() > max {
-                let Some(victim) = self.pick_lru_victim(loading_id) else {
-                    break;
-                };
-                tracing::info!(id = %victim, "evicting model (LRU count cap)");
-                evicted.extend(self.remove_loaded(&victim));
-            }
+    ) -> anyhow::Result<Vec<Arc<ModelHandle>>> {
+        if max_loaded.is_none() && max_bytes.is_none() {
+            return Ok(Vec::new());
         }
-        if let Some(max_bytes) = max_memory_bytes {
-            while self.models.len() > 1 && self.total_accounted_bytes_excluding_load("") > max_bytes
-            {
-                let Some(victim) = self.pick_lru_victim(loading_id) else {
-                    break;
-                };
-                tracing::info!(
-                    id = %victim,
-                    budget_bytes = max_bytes,
-                    "evicting model (LRU --max-loaded-memory budget)"
-                );
-                evicted.extend(self.remove_loaded(&victim));
-            }
+        self.prune_completed_retired_bytes();
+        let victims = self.plan_eviction(max_loaded, max_bytes, incoming_bytes, loading_id)?;
+        // Cloned drivers can reserve independently of the registry lock.
+        // Seal all admission gates together or withdraw none of the pools.
+        let mut idle = Vec::with_capacity(victims.len());
+        for id in &victims {
+            idle.push(self.models[id].engine.workers.hold_idle().ok_or_else(|| {
+                ModelEvictionBlocked::Busy {
+                    model: loading_id.to_owned(),
+                    victim: id.clone(),
+                }
+            })?);
         }
-        evicted
-    }
-
-    /// Choose the LRU victim, excluding `loading_id`, pinned models, and any
-    /// model currently serving in-flight requests, preferring non-default
-    /// models. Returns `None` if nothing else is evictable.
-    fn pick_lru_victim(&self, loading_id: &str) -> Option<String> {
-        self.pick_lru_victim_excluding(loading_id, &[])
+        for pool in idle {
+            pool.retire();
+        }
+        let mut evicted = Vec::with_capacity(victims.len());
+        for id in victims {
+            tracing::info!(%id, loading_id, incoming_bytes, "evicting idle model (LRU)");
+            evicted.extend(self.remove_loaded(&id));
+        }
+        Ok(evicted)
     }
 
     fn pick_lru_victim_excluding(&self, loading_id: &str, skip: &[String]) -> Option<String> {
@@ -2796,7 +2788,14 @@ impl ModelRegistry {
     pub fn enforce_eviction_for_test(&self, max_loaded: Option<usize>, loading_id: &str) {
         let evicted = {
             let mut inner = self.inner.write().unwrap();
-            inner.enforce_eviction(max_loaded, self.config.max_loaded_memory_bytes, loading_id)
+            inner
+                .evict_for_incoming(
+                    max_loaded,
+                    self.config.max_loaded_memory_bytes,
+                    0,
+                    loading_id,
+                )
+                .unwrap()
         };
         release_handles(evicted);
     }
@@ -2806,10 +2805,10 @@ impl ModelRegistry {
         max_memory_bytes: u64,
         incoming_bytes: u64,
         loading_id: &str,
-    ) -> Result<usize, ModelMemoryBudgetExceeded> {
+    ) -> anyhow::Result<usize> {
         let evicted = {
             let mut inner = self.inner.write().unwrap();
-            inner.evict_for_incoming_budget(max_memory_bytes, incoming_bytes, loading_id, false)?
+            inner.evict_for_incoming(None, Some(max_memory_bytes), incoming_bytes, loading_id)?
         };
         let count = evicted.len();
         release_handles(evicted);
@@ -4150,6 +4149,39 @@ mod phase_d_multi_model_tests {
         let mut ids_after = registry.ids().unwrap();
         ids_after.sort();
         assert_eq!(ids_after, vec!["a", "b"]);
+    }
+
+    #[test]
+    fn contended_second_victim_leaves_first_pool_open() {
+        let tokenizer = load_test_tokenizer();
+        let registry = ModelRegistry::new_for_test();
+        let default = sized_stub("default", Arc::clone(&tokenizer), 100, 500);
+        let other = sized_stub("other", tokenizer, 200, 500);
+        let last = default.engine.workers.clone();
+        let first = other.engine.workers.clone();
+        registry.insert_for_test(default);
+        registry.insert_for_test(other);
+
+        // Non-default goes first. Race a reservation at the final gate.
+        let held = last.hold_idle().unwrap();
+        let err = registry
+            .enforce_memory_eviction_for_test(1000, 1000, "incoming")
+            .unwrap_err();
+        assert!(matches!(err.downcast_ref::<ModelEvictionBlocked>(),
+            Some(ModelEvictionBlocked::Busy { victim, .. }) if victim == "default"));
+        assert_eq!(registry.ids().unwrap().len(), 2);
+        drop(
+            first
+                .reserve_session_on(crate::worker::WorkerId::PRIMARY)
+                .unwrap(),
+        );
+        drop(held);
+        assert_eq!(
+            registry
+                .enforce_memory_eviction_for_test(1000, 1000, "incoming")
+                .unwrap(),
+            2
+        );
     }
 
     #[test]
