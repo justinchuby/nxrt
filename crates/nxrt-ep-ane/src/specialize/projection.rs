@@ -137,7 +137,12 @@ pub(super) fn gemm(g: &Source, b: &Builder, n: &Node, x: &Tensor) -> Result<Tens
     Ok(b.linear(x, &w, bias.as_ref())?)
 }
 
-pub(super) fn rms_norm(b: &Builder, n: &Node, x: &Tensor, scale: &Tensor) -> Result<Tensor> {
+pub(super) fn rms_norm(
+    b: &Builder,
+    n: &Node,
+    x: &Tensor,
+    scale: Option<&Tensor>,
+) -> Result<Tensor> {
     let mut epsilon = 1e-5;
     for (name, a) in &n.attributes {
         match name.as_str() {
@@ -165,7 +170,11 @@ pub(super) fn rms_norm(b: &Builder, n: &Node, x: &Tensor, scale: &Tensor) -> Res
     let square = b.multiplication(x, x)?;
     let mean = b.reduction_mean(&square, &[-1])?;
     let inv = b.reciprocal_square_root(&mean, epsilon)?;
-    Ok(b.multiplication(&b.multiplication(x, &inv)?, scale)?)
+    let normalized = b.multiplication(x, &inv)?;
+    match scale {
+        Some(scale) => Ok(b.multiplication(&normalized, scale)?),
+        None => Ok(normalized),
+    }
 }
 
 impl Compiler<'_> {

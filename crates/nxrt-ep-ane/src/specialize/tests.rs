@@ -2035,7 +2035,33 @@ fn boolean_visibility_requires_predicate_consumers() {
     g.node_mut(attn).attributes_mut().clear();
     g.add_output(mask);
     assert!(plan(&g).is_err());
-    assert!(plan(&visibility_graph(DataType::Float32)).is_err());
+}
+
+#[test]
+fn additive_bias_requires_noncausal_attention() {
+    let mut g = visibility_graph(DataType::Float32);
+    plan(&g).unwrap();
+    let id = g.value(g.outputs()[0]).producer().unwrap();
+    g.node_mut(id)
+        .attributes_mut()
+        .insert("is_causal".into(), Attribute::Int(1));
+    assert!(plan(&g).is_err());
+}
+
+#[test]
+#[ignore = "requires Apple Neural Engine"]
+fn native_additive_bias_keeps_finite_scores_and_excludes_negative_infinity() {
+    let neg = f32::NEG_INFINITY;
+    let bias = [0., std::f32::consts::LN_2, neg, neg, neg, neg];
+    let v: Vec<_> = [1., 4., 16.].into_iter().flat_map(|x| [x; 8]).collect();
+    let out = run_native(
+        visibility_graph(DataType::Float32),
+        &[&[0.; 32], &[0.; 24], &v, &bias],
+    );
+    for head in out[0].chunks_exact(16) {
+        assert!(head[..8].iter().all(|&v| (v - 3.).abs() < 0.01), "{head:?}");
+        assert_eq!(head[8..], [0.; 8]);
+    }
 }
 
 #[test]
@@ -3902,4 +3928,53 @@ fn native_sequence_pad_preserves_batch_and_nonzero_fill() {
     }
     let g = sequence_pad(&[2, 3, 4], &[0, 1, 2, 0, 0, 1], &[2, 4, 7]);
     assert_eq!(run_native(g, &[&data])[0], expected);
+}
+
+fn scaled_rms(shape: &[usize], scale: f32) -> Graph {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let x = g.create_value(DataType::Float32, static_shape([2, 3, 8]));
+    g.add_input(x);
+    let s = weight(
+        &mut g,
+        DataType::Float32,
+        shape,
+        &vec![scale; shape.iter().product()],
+    );
+    let y = op(
+        &mut g,
+        "RMSNormalization",
+        &[x, s],
+        &[2, 3, 8],
+        &[("epsilon", Attribute::Float(1e-6))],
+    );
+    g.add_output(y);
+    g
+}
+
+#[test]
+fn rms_scalar_and_feature_scale_checks() {
+    for shape in [&[][..], &[8]] {
+        plan(&scaled_rms(shape, 1.)).unwrap();
+        plan(&scaled_rms(shape, -0.5)).unwrap();
+    }
+    for shape in [&[3][..], &[2, 8]] {
+        assert!(plan(&scaled_rms(shape, 1.)).is_err());
+    }
+    assert!(plan(&scaled_rms(&[], f32::INFINITY)).is_err());
+}
+
+#[test]
+#[ignore = "requires Apple Neural Engine"]
+fn native_rms_scalar_matches_last_axis_reference() {
+    let data = (0..48).map(|i| (i as f32 - 20.) / 16.).collect::<Vec<_>>();
+    for scale in [1., -0.5] {
+        let out = run_native(scaled_rms(&[], scale), &[&data]);
+        for (x, y) in data.chunks_exact(8).zip(out[0].chunks_exact(8)) {
+            let rms = (x.iter().map(|v| v * v).sum::<f32>() / 8. + 1e-6).sqrt();
+            for (&v, &actual) in x.iter().zip(y) {
+                assert!((v / rms * scale - actual).abs() < 0.003);
+            }
+        }
+    }
 }
