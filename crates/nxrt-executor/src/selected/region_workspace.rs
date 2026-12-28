@@ -61,7 +61,9 @@ impl Executor {
             external,
             workspace_context,
             WorkspaceCollectionPolicy::ReservationBounds,
-        )?;
+        );
+        self.supplied_host_inputs.restore_extents(symbols);
+        let candidate = candidate?;
         let (persistent, step) = candidate
             .as_ref()
             .map(WorkspaceCollectionCandidate::bounds)

@@ -419,12 +419,7 @@ pub struct Executor {
     /// `debug_assertions`), every memo replay is asserted equal to a fresh
     /// `resolve_soft` — the R1 verifiable safety net. Off in release by default.
     pub(super) decode_memo_verify: bool,
-    /// The active decode-plan memo, primed after two consecutive plan-matching
-    /// eager steps and rebuilt on any signature change.
-    pub(super) decode_memo: Option<DecodePlanMemo>,
-    /// Bindings of the previous memo-eligible eager step, diffed against the
-    /// current step to derive the varying-symbol set (R1 two-real-step rule).
-    pub(super) decode_memo_prev_bindings: Option<HashMap<SymbolId, usize>>,
+    pub(super) decode_history: DecodeHistory,
     /// Diagnostic: what the memo did on the most recent memo-eligible eager
     /// step. Exposed to the guard tests.
     pub(super) decode_memo_last_action: DecodeMemoAction,
@@ -1676,8 +1671,6 @@ pub(super) struct ValueView {
 /// the fresh bindings, never replayed. A debug/opt-in full re-resolve
 /// ([`Executor::decode_memo_verify`]) asserts equality every replay (R1 net).
 pub(super) struct DecodePlanMemo {
-    /// Bindings the invariant partition was built under — the replay guard.
-    pub(super) reference_bindings: HashMap<SymbolId, usize>,
     /// Symbols observed to change value between two consecutive real eager
     /// steps (R1: derived by diffing, never guessed).
     pub(super) decode_varying: HashSet<SymbolId>,
@@ -1722,28 +1715,43 @@ pub(super) struct DecodeBindingSig {
     pub(super) decl_shape: Option<Shape>,
 }
 
+/// The last eligible step supplies both the next growth comparison and
+/// the invariant dimensions for replay. Only varying dimensions can change
+/// on a hit. An empty history cannot qualify as a growth transition.
+#[derive(Default)]
+pub(super) struct DecodeHistory {
+    pub(super) bindings: HashMap<SymbolId, usize>,
+    pub(super) plan: Option<DecodePlanMemo>,
+}
+
 impl DecodePlanMemo {
-    /// A step is a plan-match (may replay) iff it binds exactly the same symbol
-    /// set as the reference and agrees with it on every non-varying symbol (only
-    /// the varying length / past-length symbols may differ) **and** presents the
-    /// same L-abstracted persistent-binding signature.
     pub(super) fn matches(
         &self,
+        executor: &Executor,
         bindings: &HashMap<SymbolId, usize>,
-        external_sig: &[DecodeBindingSig],
+        external: &ExternalBindings<'_>,
     ) -> bool {
-        if external_sig != self.reference_external_sig {
+        let previous = &executor.decode_history.bindings;
+        if bindings.len() != previous.len()
+            || external.inputs.len() + external.outputs.len() != self.reference_external_sig.len()
+        {
             return false;
         }
-        if bindings.len() != self.reference_bindings.len() {
-            return false;
-        }
-        bindings.iter().all(|(sym, &val)| {
-            match self.reference_bindings.get(sym) {
-                Some(&ref_val) => val == ref_val || self.decode_varying.contains(sym),
-                // A symbol the reference did not bind: the plan shape differs.
-                None => false,
-            }
+        // Each role is a map, so equal cardinality plus membership of all
+        // recorded (role, value) pairs proves equality in any iteration order.
+        self.reference_external_sig.iter().all(|port| {
+            let values = if port.is_input {
+                &external.inputs
+            } else {
+                &external.outputs
+            };
+            values.contains_key(&port.vid)
+                && executor.value_dtypes[&port.vid] == port.dtype
+                && executor.value_shapes[&port.vid] == port.decl_shape
+        }) && bindings.iter().all(|(sym, val)| {
+            previous
+                .get(sym)
+                .is_some_and(|prior| prior == val || self.decode_varying.contains(sym))
         })
     }
 }

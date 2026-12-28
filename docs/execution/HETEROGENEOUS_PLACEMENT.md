@@ -50,8 +50,8 @@ runtime.
 
 The program indexes input names, required arguments and exclusive boundary
 ports once. Persistent bindings reuse the region-local port names. Each
-context retains its own argument positions. Each invocation
-binds current shapes and storage. A rejected bind clears its positions and
+context owns its argument positions and symbolic dimensions. Each invocation
+binds current shapes and storage. A rejected bind clears both tables and
 leaves the other context unchanged.
 
 Verification, single-trip Scan specialization and fixed append share one
@@ -1249,12 +1249,21 @@ partially executed request.
 Whole and mixed plans use the same input-name indexing, dense-layout checks,
 dimension checks and duplicate detection. A mixed run validates the full
 tensor boundary before opening an automatic Device stream or running a region.
-Only argument positions survive in reusable scratch. Each call resolves the
-current tensors again, including any input returned directly as an output.
+Both plans reuse storage for argument positions and symbolic dimensions.
+Each call clears and repopulates the tables, including for any input
+returned directly as an output. Device submission, fixed append and readback
+use the dimensions bound by the same call.
+
+A Native executor keeps the last eligible decode dimensions with the cached
+shape plan. On a hit only varying dimensions change. Each recorded input or
+output must still have the same role, dtype and declared shape, and the total
+port count must match. The executor builds that list only when it builds
+the plan. Shape reuse grants no permission to replay a Device graph or reuse
+an address.
 
 `run` and `run_host_inputs` bind against the same graph inputs before
 the first region executes. Mixed regions borrow the current call's fixed-width
-Host views and retain only argument indices between invocations. Padding stays
+Host views for one invocation. Padding stays
 outside the logical span. A forwarded view becomes an owned graph output.
 Ordinary executor staging and planned Device uploads still apply.
 `run_scoped_host_inputs` checks direct readers before dispatch. Synchronous
@@ -1383,7 +1392,7 @@ views with ordinary upload and borrowing rules. `ScopedHost` lends eligible read
 for the duration of the call, including when the writer receives bound outputs.
 An unaligned view is staged. A forwarded output must own its storage when the
 loan ends. Bind each graph input exactly once, either as a feed or through an
-external binding. Only the argument positions can be reused between calls.
+external binding. Reusing the tables never retains a borrowed address.
 
 The Drift workflow's manual `metal_boundaries_only` option checks the
 Native CPU / Metal handoff on one macOS runner. It verifies shared bindings

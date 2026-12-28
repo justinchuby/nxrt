@@ -1485,8 +1485,7 @@ impl Executor {
             input_binding_shape_policies,
             decode_memo_enabled: true,
             decode_memo_verify: cfg!(debug_assertions) || decode_memo_verify_env_enabled(),
-            decode_memo: None,
-            decode_memo_prev_bindings: None,
+            decode_history: DecodeHistory::default(),
             decode_memo_last_action: DecodeMemoAction::Disabled,
             decode_memo_resolved: FastMap::default(),
             decode_memo_primed_count: 0,
@@ -2343,23 +2342,9 @@ impl Executor {
         bindings: &HashMap<SymbolId, usize>,
         external: &ExternalBindings<'_>,
     ) -> FastMap<ValueId, Vec<usize>> {
-        // L-abstracted fingerprint of the persistent binding set (KV cache). Pure
-        // length growth leaves it unchanged; a structural change forces a rebuild.
-        let external_sig = self.decode_external_signature(external);
-        // --- Fast path: an active memo whose non-varying bindings and binding
-        //     signature are unchanged. Replays the invariant partition with ZERO
-        //     allocation: the persistent working map is taken in place, the
-        //     previous step's just-in-time entries are stripped, invariant entries
-        //     are left untouched (byte-identical by construction), and only the
-        //     variant tail is re-substituted into its existing `Vec`s.
-        if self
-            .decode_memo
-            .as_ref()
-            .is_some_and(|memo| memo.matches(bindings, &external_sig))
+        if let Some(memo) = &self.decode_history.plan
+            && memo.matches(self, bindings, external)
         {
-            // Own the memo for the duration so `self.value_shapes` /
-            // `decode_memo_resolved` can be borrowed disjointly; restored below.
-            let memo = self.decode_memo.take().unwrap();
             let mut resolved = std::mem::take(&mut self.decode_memo_resolved);
             // Drop the previous step's data-dependent (JIT) entries so the run
             // loop recomputes them; the canonical partition is retained in place.
@@ -2399,10 +2384,15 @@ impl Executor {
                      classification)"
                 );
             }
-            self.decode_memo = Some(memo);
+            // Invariant dimensions still equal their recorded values.
+            // Save the actual lengths for a subsequent transition.
+            for symbol in &memo.decode_varying {
+                self.decode_history
+                    .bindings
+                    .insert(*symbol, bindings[symbol]);
+            }
             self.decode_memo_last_action = DecodeMemoAction::Replayed;
             self.decode_memo_replayed_count += 1;
-            self.decode_memo_prev_bindings = Some(bindings.clone());
             return resolved;
         }
 
@@ -2425,51 +2415,45 @@ impl Executor {
         // retired plan can never be reinstated into a later replay.
         self.decode_view_plan = None;
         let resolved = self.resolve_soft(bindings);
-        match self.decode_memo_prev_bindings.take() {
-            Some(prev) if is_decode_growth_transition(&prev, bindings) => {
-                let decode_varying: HashSet<SymbolId> = bindings
-                    .iter()
-                    .filter(|(sym, val)| prev.get(*sym) != Some(*val))
-                    .map(|(&sym, _)| sym)
-                    .collect();
-                let mut invariant_shapes =
-                    FastMap::with_capacity_and_hasher(resolved.len(), FxBuildHasher);
-                let mut variant_values = Vec::new();
-                let mut canonical = HashSet::with_capacity(resolved.len());
-                for (&vid, dims) in &resolved {
-                    canonical.insert(vid);
-                    if shape_references_any(
-                        self.value_shapes[&vid]
-                            .as_ref()
-                            .expect("decode memo requires known ranks"),
-                        &decode_varying,
-                    ) {
-                        variant_values.push(vid);
-                    } else {
-                        invariant_shapes.insert(vid, dims.clone());
-                    }
+        let prev = &self.decode_history.bindings;
+        if is_decode_growth_transition(prev, bindings) {
+            let decode_varying: HashSet<SymbolId> = bindings
+                .iter()
+                .filter(|(sym, val)| prev.get(*sym) != Some(*val))
+                .map(|(&sym, _)| sym)
+                .collect();
+            let mut invariant_shapes =
+                FastMap::with_capacity_and_hasher(resolved.len(), FxBuildHasher);
+            let mut variant_values = Vec::new();
+            let mut canonical = HashSet::with_capacity(resolved.len());
+            for (&vid, dims) in &resolved {
+                canonical.insert(vid);
+                if shape_references_any(
+                    self.value_shapes[&vid]
+                        .as_ref()
+                        .expect("decode memo requires known ranks"),
+                    &decode_varying,
+                ) {
+                    variant_values.push(vid);
+                } else {
+                    invariant_shapes.insert(vid, dims.clone());
                 }
-                self.decode_memo = Some(DecodePlanMemo {
-                    reference_bindings: bindings.clone(),
-                    decode_varying,
-                    invariant_shapes,
-                    variant_values,
-                    canonical,
-                    reference_external_sig: external_sig,
-                });
-                self.decode_memo_last_action = DecodeMemoAction::Rebuilt;
-                self.decode_memo_rebuilt_count += 1;
             }
-            _ => {
-                // First observation of a regime, a bound-symbol-set change, or a
-                // non-decode transition (e.g. prefill): drop any stale memo and
-                // wait for the next steady-decode step to diff against.
-                self.decode_memo = None;
-                self.decode_memo_last_action = DecodeMemoAction::Primed;
-                self.decode_memo_primed_count += 1;
-            }
+            self.decode_history.plan = Some(DecodePlanMemo {
+                decode_varying,
+                invariant_shapes,
+                variant_values,
+                canonical,
+                reference_external_sig: self.decode_external_signature(external),
+            });
+            self.decode_memo_last_action = DecodeMemoAction::Rebuilt;
+            self.decode_memo_rebuilt_count += 1;
+        } else {
+            self.decode_history.plan = None;
+            self.decode_memo_last_action = DecodeMemoAction::Primed;
+            self.decode_memo_primed_count += 1;
         }
-        self.decode_memo_prev_bindings = Some(bindings.clone());
+        self.decode_history.bindings.clone_from(bindings);
         resolved
     }
 
@@ -2478,11 +2462,8 @@ impl Executor {
     /// shape (graph-static) stands in for the concrete one, so pure-L KV growth
     /// yields an unchanged signature while a binding added/removed, a role flip,
     /// or a dtype change yields a different one.
-    pub(super) fn decode_external_signature(
-        &self,
-        external: &ExternalBindings<'_>,
-    ) -> Vec<DecodeBindingSig> {
-        let mut sig: Vec<DecodeBindingSig> = external
+    fn decode_external_signature(&self, external: &ExternalBindings<'_>) -> Vec<DecodeBindingSig> {
+        external
             .inputs
             .keys()
             .map(|&vid| (vid, true))
@@ -2493,17 +2474,14 @@ impl Executor {
                 dtype: self.value_dtypes[&vid],
                 decl_shape: self.value_shapes[&vid].clone(),
             })
-            .collect();
-        sig.sort_by_key(|s| (s.vid.0, s.is_input));
-        sig
+            .collect()
     }
 
     #[cfg(test)]
     pub(super) fn set_decode_memo_enabled(&mut self, enabled: bool) {
         self.decode_memo_enabled = enabled;
         self.decode_memo_verify = true;
-        self.decode_memo = None;
-        self.decode_memo_prev_bindings = None;
+        self.decode_history = DecodeHistory::default();
         self.decode_memo_resolved.clear();
         self.decode_memo_last_action = DecodeMemoAction::Disabled;
         self.decode_memo_primed_count = 0;
@@ -2580,7 +2558,7 @@ impl Executor {
     /// step) and guarded each replay by the buffer-identity signature. Returns
     /// `None` if nothing is a candidate.
     pub(super) fn build_decode_view_plan(&self) -> Option<DecodeViewPlan> {
-        let memo = self.decode_memo.as_ref()?;
+        let memo = self.decode_history.plan.as_ref()?;
         let invariant = |vid: &ValueId| memo.invariant_shapes.contains_key(vid);
         let mut elided_nodes = HashSet::new();
         let mut retained_views = Vec::new();

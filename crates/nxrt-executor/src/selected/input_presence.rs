@@ -122,8 +122,7 @@ impl InputPorts {
         supplied: &mut SuppliedHostInputs,
         inputs: &[(&str, I)],
         metadata: impl Fn(ValueId) -> (DataType, Option<&'a Shape>),
-    ) -> Result<HashMap<SymbolId, usize>> {
-        let mut symbols = HashMap::new();
+    ) -> Result<()> {
         for (argument, &(name, ref tensor)) in inputs.iter().enumerate() {
             let &id = self
                 .index
@@ -141,12 +140,12 @@ impl InputPorts {
             let (dtype, shape) = metadata(id);
             validate_dtype(name, dtype, tensor.dtype())?;
             if let Some(shape) = shape {
-                bind_dimensions(graph, name, shape, tensor.shape(), &mut symbols)?;
+                bind_dimensions(graph, name, shape, tensor.shape(), &mut supplied.extents)?;
             }
             supplied.record(id, argument);
         }
         supplied.finish();
-        Ok(symbols)
+        Ok(())
     }
 
     pub(super) fn require_all(
@@ -257,14 +256,14 @@ impl TensorInputPlan {
         self.ports.arguments()
     }
 
-    /// Validate a complete invocation. A rejected bind leaves no current
-    /// argument positions and cannot invalidate another context's feeds.
-    pub fn bind_extents(
+    /// Validate a complete invocation. A rejected bind clears positions
+    /// and dimensions without invalidating another context's feeds.
+    pub fn bind(
         &self,
         supplied: &mut SuppliedHostInputs,
         inputs: RegionInputs<'_>,
         external: impl Fn(ValueId) -> bool,
-    ) -> Result<HashMap<SymbolId, usize>> {
+    ) -> Result<()> {
         supplied.clear();
         let result = match inputs {
             RegionInputs::Tensors(values) => self.bind_inputs(supplied, values, external),
@@ -290,9 +289,9 @@ impl TensorInputPlan {
         supplied: &mut SuppliedHostInputs,
         inputs: &[(&str, I)],
         external: impl Fn(ValueId) -> bool,
-    ) -> Result<HashMap<SymbolId, usize>> {
+    ) -> Result<()> {
         let graph = &self.graph;
-        let symbols = self.ports.collect(graph, supplied, inputs, |id| {
+        self.ports.collect(graph, supplied, inputs, |id| {
             let port = graph.value(id);
             (port.dtype(), port.tensor_shape())
         })?;
@@ -303,8 +302,7 @@ impl TensorInputPlan {
                 "missing required graph input '{name}' (value #{}); supply one matching tensor for this invocation",
                 value.0
             ))
-        })?;
-        Ok(symbols)
+        })
     }
 }
 
@@ -326,16 +324,34 @@ impl SuppliedHostInputs {
 /// caller's inputs. Clearing this Copy-only Vec does not scan historical capacity.
 pub struct SuppliedHostInputs {
     entries: Vec<(ValueId, usize)>,
+    extents: HashMap<SymbolId, usize>,
 }
 impl SuppliedHostInputs {
     pub(super) fn with_capacity(required: usize) -> Self {
         Self {
             entries: Vec::with_capacity(required),
+            extents: HashMap::new(),
         }
+    }
+
+    /// Dimensions resolved together with the argument positions for this call.
+    pub fn extents(&self) -> &HashMap<SymbolId, usize> {
+        &self.extents
+    }
+
+    // A direct executor also binds physical ports and omitted defaults, then
+    // mutates its shape and workspace caches while reading these dimensions.
+    pub(super) fn take_extents(&mut self) -> HashMap<SymbolId, usize> {
+        std::mem::take(&mut self.extents)
+    }
+
+    pub(super) fn restore_extents(&mut self, extents: HashMap<SymbolId, usize>) {
+        self.extents = extents;
     }
 
     pub(super) fn clear(&mut self) {
         self.entries.clear();
+        self.extents.clear();
     }
 
     /// Shape binding owns the collection phase; queries start after `finish`.
@@ -399,9 +415,10 @@ impl SuppliedHostInputs {
 mod tests {
     use super::*;
     #[test]
-    fn tensor_plan_validates_aliases_and_reuses_only_argument_storage() {
+    fn tensor_plan_keeps_argument_positions_and_extents_together() {
         let mut graph = Graph::new();
-        let dim = Dim::Symbolic(graph.intern_symbol("length"));
+        let length = graph.intern_symbol("length");
+        let dim = Dim::Symbolic(length);
         let a = graph.create_named_value("a", DataType::Float32, vec![dim]);
         let b = graph.create_named_value("b", DataType::Float32, vec![dim]);
         graph.set_inputs(vec![a, b]);
@@ -411,7 +428,7 @@ mod tests {
         let storage = arguments.entries.as_ptr();
         let x = Tensor::from_f32(&[2], &[1., 2.]).unwrap();
         let y = Tensor::from_f32(&[1], &[3.]).unwrap();
-        plan.bind_extents(
+        plan.bind(
             &mut arguments,
             RegionInputs::Tensors(&[("b", &x), ("a", &x)]),
             |_| false,
@@ -420,10 +437,9 @@ mod tests {
         assert_eq!(arguments.argument(a), Some(1));
         assert_eq!(arguments.argument(b), Some(0));
         let other = [("a", &y), ("b", &y)];
-        let extents = plan
-            .bind_extents(&mut sibling, RegionInputs::Tensors(&other), |_| false)
+        plan.bind(&mut sibling, RegionInputs::Tensors(&other), |_| false)
             .unwrap();
-        assert_eq!(extents.values().copied().collect::<Vec<_>>(), [1]);
+        assert_eq!(sibling.extents()[&length], 1);
         assert_eq!(sibling.argument(a), Some(0));
         assert_eq!(arguments.argument(a), Some(1));
         for feeds in [
@@ -432,15 +448,17 @@ mod tests {
             [("a", &x), ("typo", &x)],
         ] {
             assert!(
-                plan.bind_extents(&mut arguments, RegionInputs::Tensors(&feeds), |_| false)
+                plan.bind(&mut arguments, RegionInputs::Tensors(&feeds), |_| false)
                     .is_err()
             );
             assert_eq!(arguments.argument(a), None);
+            assert!(arguments.extents().is_empty());
+            assert_eq!(sibling.extents()[&length], 1);
             assert_eq!(arguments.argument(b), None);
             assert_eq!(sibling.argument(a), Some(0));
             assert_eq!(sibling.argument(b), Some(1));
         }
-        plan.bind_extents(
+        plan.bind(
             &mut arguments,
             RegionInputs::Tensors(&[("a", &y), ("b", &y)]),
             |_| false,
@@ -449,6 +467,11 @@ mod tests {
         assert_eq!(arguments.argument(a), Some(0));
         assert_eq!(arguments.argument(b), Some(1));
         assert_eq!(arguments.entries.as_ptr(), storage);
+        assert_eq!(arguments.extents()[&length], 1);
+        plan.bind(&mut arguments, RegionInputs::Tensors(&[]), |_| true)
+            .unwrap();
+        assert!(arguments.extents().is_empty());
+        assert_eq!(arguments.argument(a), None);
     }
 
     fn index() -> HashMap<String, ValueId> {

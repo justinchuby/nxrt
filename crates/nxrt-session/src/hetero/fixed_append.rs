@@ -256,8 +256,7 @@ impl FixedAppendLane<'_> {
     /// order. The new prefix becomes visible only after every region and
     /// output conversion succeeds. Retry errors at the last committed position.
     pub fn run(&mut self, inputs: RegionInputs<'_>) -> Result<crate::DeviceBindingOutputs> {
-        let extents = self
-            .execution
+        self.execution
             .bind_inputs(inputs, |id| self.private.contains(&id))?;
         // Preserve the inline single-writer path. Larger groups pass their
         // existing allocation to the batch commit after output conversion.
@@ -275,7 +274,6 @@ impl FixedAppendLane<'_> {
             self.execution.execute_bound_plan(
                 self.native,
                 inputs,
-                &extents,
                 &mut DeviceLane::default(),
                 Publication {
                     bindings: Some(&mut self.bindings),

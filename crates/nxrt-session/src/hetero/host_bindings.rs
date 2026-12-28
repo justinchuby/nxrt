@@ -483,12 +483,11 @@ impl RegionRouting {
         plan: &mut HostBindings<'_>,
         lane: Option<&mut DeviceLane>,
     ) -> Result<DeviceBindingOutputs> {
-        let extents = self.bind_inputs(inputs, |id| plan.bound.contains(&id))?;
+        self.bind_inputs(inputs, |id| plan.bound.contains(&id))?;
         RegionOutputs::bound(self.program.outputs.len(), |outputs| {
             self.dispatch(
                 native,
                 inputs,
-                &extents,
                 lane,
                 Publication {
                     bindings: (!plan.bound.is_empty()).then_some(plan),

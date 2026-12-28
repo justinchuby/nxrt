@@ -101,8 +101,7 @@ struct HostArenaStorage {
     string_values: HashMap<ValueId, Tensor>,
     if_last_predicate: HashMap<NodeId, bool>,
     subgraph_execs: HashMap<(NodeId, nxrt_ir::GraphAttribute), ChildExecutor>,
-    decode_memo: Option<DecodePlanMemo>,
-    decode_memo_prev_bindings: Option<HashMap<SymbolId, usize>>,
+    decode_history: DecodeHistory,
     decode_memo_resolved: FastMap<ValueId, Vec<usize>>,
     decode_view_plan: Option<DecodeViewPlan>,
     scratch_input_shapes: Vec<Vec<usize>>,
@@ -180,8 +179,7 @@ impl HostArenaStorage {
             string_values: Default::default(),
             if_last_predicate: Default::default(),
             subgraph_execs: Default::default(),
-            decode_memo: Default::default(),
-            decode_memo_prev_bindings: Default::default(),
+            decode_history: Default::default(),
             decode_memo_resolved: Default::default(),
             decode_view_plan: Default::default(),
             scratch_input_shapes: Default::default(),
@@ -232,11 +230,7 @@ impl HostArenaStorage {
         swap(&mut self.string_values, &mut executor.string_values);
         swap(&mut self.if_last_predicate, &mut executor.if_last_predicate);
         swap(&mut self.subgraph_execs, &mut executor.subgraph_execs);
-        swap(&mut self.decode_memo, &mut executor.decode_memo);
-        swap(
-            &mut self.decode_memo_prev_bindings,
-            &mut executor.decode_memo_prev_bindings,
-        );
+        swap(&mut self.decode_history, &mut executor.decode_history);
         swap(
             &mut self.decode_memo_resolved,
             &mut executor.decode_memo_resolved,
