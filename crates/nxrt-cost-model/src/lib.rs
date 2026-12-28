@@ -49,10 +49,7 @@ pub mod serde_util;
 pub mod structure;
 pub mod transfer;
 
-pub use analysis::{
-    GraphWorkloadAnalysis, NodeWorkloadAnalysis, QdqProjectionRegion, analyze_graph, analyze_node,
-    tensor_storage_bytes,
-};
+pub use analysis::{NodeWorkloadAnalysis, analyze_graph, analyze_node, tensor_storage_bytes};
 pub use device::DeviceKey;
 pub use hardware::{DynamicShapeSupport, EpHardwareProfile, MemoryTopology, QuantizationFormat};
 pub use model::{CostModelError, PlacementCostModel};

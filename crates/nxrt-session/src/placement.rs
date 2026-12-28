@@ -1670,7 +1670,7 @@ impl PlacementPlanner {
             HashMap::new()
         } else {
             let analysis = std::cell::LazyCell::new(|| analyze_graph(graph, self.control.phase));
-            hard.resolve_pins(graph, |node| analysis.nodes[&node].workload_class)?
+            hard.resolve_pins(graph, |node| analysis[&node].workload_class)?
         };
         if self.has_caller_byte_ceilings() || self.shared_weight_group.is_some() {
             return Err(SessionError::HeterogeneousExecutionUnsupported {
@@ -1791,7 +1791,7 @@ impl PlacementPlanner {
         }
         let mut analyses = None;
         let pinned = hard.resolve_pins(&source, |node| {
-            analyses.get_or_insert_with(|| analyze_graph(&source, self.control.phase).nodes)[&node]
+            analyses.get_or_insert_with(|| analyze_graph(&source, self.control.phase))[&node]
                 .workload_class
         })?;
         let unpinned = pinned.is_empty();
@@ -1946,8 +1946,8 @@ impl PlacementPlanner {
                 && (defer_device_certification || certify_governed_cover_devices(devices.clone())?)
             {
                 nxrt_loader::validate_native_source(&source)?;
-                let source_analyses = &*analyses
-                    .get_or_insert_with(|| analyze_graph(&source, self.control.phase).nodes);
+                let source_analyses =
+                    &*analyses.get_or_insert_with(|| analyze_graph(&source, self.control.phase));
                 let assignment = pinned.iter().map(|(&node, &(ep, _))| (node, ep)).collect();
                 // Infer only missing owners for custom source. For a complete
                 // custom assignment, keep clean decline on the compatibility path.
@@ -2522,7 +2522,7 @@ impl PlacementPlanner {
         {
             return Ok(None);
         }
-        let analyses = analyses.unwrap_or_else(|| analyze_graph(&source, self.control.phase).nodes);
+        let analyses = analyses.unwrap_or_else(|| analyze_graph(&source, self.control.phase));
         let shapes = if fixed_owner.is_some() || compare_whole_programs || region_only_comparison {
             // Host cover validation proves all exposed ports static before
             // compilation. Each provider owns its private symbolic geometry.
@@ -3114,7 +3114,7 @@ impl PlacementPlanner {
             }) {
                 match hard.validate_source(graph) {
                     Ok(()) => {
-                        let analyses = analyze_graph(graph, phase).nodes;
+                        let analyses = analyze_graph(graph, phase);
                         let pinned =
                             hard.resolve_pins(graph, |node| analyses[&node].workload_class)?;
                         let owner = pinned
@@ -3187,7 +3187,7 @@ impl PlacementPlanner {
                             .as_ref()
                             .map(|(analyses, _)| analyses)
                             .unwrap_or_else(|| {
-                                &*fixed_device_analyses.insert(analyze_graph(graph, phase).nodes)
+                                &*fixed_device_analyses.insert(analyze_graph(graph, phase))
                             });
                         let candidate = self
                             .candidates
@@ -3279,7 +3279,7 @@ impl PlacementPlanner {
                     // A complete cover by the exclusive EP satisfies every valid pin.
                     hard.validate_source(&source)?;
                     if let Some(ceiling) = effective_budgets[&ep] {
-                        let analyses = analyze_graph(&source, phase).nodes;
+                        let analyses = analyze_graph(&source, phase);
                         let candidate = self
                             .candidates
                             .iter()
@@ -3436,9 +3436,7 @@ impl PlacementPlanner {
             ShapeAdmission::SourceNodes
         };
 
-        // Precompute whole-graph structural workload analysis ONCE via shared
-        // MatchSession + declarative IR patterns + AffineMatMul recognition,
-        // and content WeightIds (when WeightStore + SharedWeightGroup are supplied).
+        // Reuse source work already computed for pins or cost comparison.
         let (mut selected_cost, analyses, resolved_pins, mut cover_selection) =
             match priced_analysis {
                 Some((cost, analyses, selection)) => (Some(cost), analyses, None, selection),
@@ -3455,7 +3453,7 @@ impl PlacementPlanner {
                             exclusive_host_analyses
                                 .filter(|_| declared_cover.is_some())
                                 .or(fixed_device_analyses)
-                                .unwrap_or_else(|| analyze_graph(&planned_graph, phase).nodes),
+                                .unwrap_or_else(|| analyze_graph(&planned_graph, phase)),
                             None,
                             RegionCoverSelection::default(),
                         ),
@@ -3541,7 +3539,7 @@ impl PlacementPlanner {
         let declared = declared_cover.is_some();
         // A complete cover already owns its source nodes. Retain its cuts
         // and report directly from its partitions. Only the compatibility
-        // path needs alternatives, co-placement and spill decisions.
+        // path needs alternatives and spill decisions.
         let (mut heterogeneous, evidence) = if let Some(cover) = declared_cover {
             (
                 cover,
@@ -4918,7 +4916,7 @@ mod tests {
     }
 
     #[test]
-    fn qdq_region_coplaces_intact_and_isolates_via_graph_isolate_region() {
+    fn qdq_singletons_respect_individual_ports_and_assignments() {
         let accel_dev = DeviceId::new(DeviceType::Custom(3), 0);
         let cpu_dev = DeviceId::cpu();
 
@@ -4988,7 +4986,7 @@ mod tests {
         let relu_id = g.insert_node(Node::new(NodeId(0), "Relu", vec![Some(mm_out)], vec![y]));
         g.add_output(y);
 
-        let plan = PlacementPlanner::new(candidates)
+        let plan = PlacementPlanner::new(candidates.clone())
             .with_control(
                 PlacementControl::new().phase(ExecutionPhase::Prefill { token_count: 32 }),
             )
@@ -5008,6 +5006,30 @@ mod tests {
         let p1 = plan.isolate_partition(&g, 1).unwrap();
         assert_eq!(p0.num_nodes(), 3);
         assert_eq!(p1.num_nodes(), 1);
+
+        // Pin only the FP16 consumer. A pattern match cannot authorize
+        // moving its producers or require the consumer to accept INT4.
+        for only_float in [false, true] {
+            let mut slots = candidates.clone();
+            if only_float {
+                slots[1].hardware_profile.supported_quantization =
+                    vec![QuantizationFormat::Float16];
+            }
+            let split = PlacementPlanner::new(slots)
+                .with_control(
+                    PlacementControl::new()
+                        .phase(ExecutionPhase::Prefill { token_count: 32 })
+                        .pin_region(RegionSelector::Nodes([mm_id].into()), EpId(1)),
+                )
+                .plan(&g, None, &OnnxLoadLimits::default())
+                .unwrap();
+            assert_eq!(split.heterogeneous.node_placement[&dq_id], EpId(0));
+            assert_eq!(split.heterogeneous.node_placement[&tr_id], EpId(0));
+            assert_eq!(split.heterogeneous.node_placement[&mm_id], EpId(1));
+            assert_eq!(split.heterogeneous.node_placement[&relu_id], EpId(1));
+            assert_eq!(split.heterogeneous.transfers.len(), 1);
+            assert_eq!(split.heterogeneous.transfers[0].value, wt_out);
+        }
     }
 
     #[test]

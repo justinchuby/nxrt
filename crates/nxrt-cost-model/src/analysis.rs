@@ -1,18 +1,10 @@
 //! First-principles structural workload analysis over ONNX IR graphs.
 //!
-//! Uses `nxrt_ir::pattern` (`Pattern` compiled once in `LazyLock` + one
-//! shared [`MatchSession`] per immutable graph revision) together with
-//! [`nxrt_ir::quantized_matmul::AffineMatMul::recognize`] to classify
-//! structural regions (`DequantizeLinear -> [Transpose] -> MatMul`, sparse
-//! `Gather`, standard opset-23 `Attention`, dense projections, elementwise/norm)
-//! without ad-hoc manual producer-chain chasing or hardcoded model/vendor names
-//! (`RULES.md` Rule 2, Rule 10; `.github/skills/onnx-ir-rewriter/SKILL.md`).
+//! Classify individual source kernels from their ports and ONNX semantics.
+//! Providers describe private fusions and their traffic in lowered region offers.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
-use std::sync::LazyLock;
+use std::collections::{BTreeSet, HashMap};
 
-use nxrt_ir::pattern::{BoundaryPolicy, MatchBudgetScope, MatchOptions, MatchSession, Pattern};
-use nxrt_ir::quantized_matmul::AffineMatMul;
 use nxrt_ir::{DataType, Dim, Graph, Node, NodeId, ValueId};
 
 use crate::hardware::QuantizationFormat;
@@ -29,101 +21,6 @@ const SPARSE_LOOKUP_MIN_TABLE_BYTES: u64 = 64 * 1024;
 /// Arithmetic-intensity threshold (FLOPs/byte) below which a projection with
 /// small effective `M` is structurally classified as decode/memory-bound.
 const DECODE_MEMORY_BOUND_AI_THRESHOLD: f64 = 8.0;
-
-// ---- Compile-once declarative ONNX IR patterns -----------------------------
-
-/// Standard opset-21+ blockwise QDQ projection: `DequantizeLinear -> MatMul`.
-static QDQ_MATMUL_PATTERN: LazyLock<Pattern> = LazyLock::new(|| {
-    Pattern::parse_native(
-        "(x, w, scale, rest:slots[0:1]) => {
-            dq = DequantizeLinear(w, scale, ...rest)
-            out = MatMul(x, dq)
-            return out
-        }",
-    )
-    .expect("built-in QDQ MatMul pattern must compile; fix its textual definition")
-});
-
-/// Standard opset-21+ transposed blockwise QDQ projection:
-/// `DequantizeLinear -> Transpose -> MatMul`.
-static QDQ_TRANSPOSE_MATMUL_PATTERN: LazyLock<Pattern> = LazyLock::new(|| {
-    Pattern::parse_native(
-        "(x, w, scale, rest:slots[0:1]) => {
-            dq = DequantizeLinear(w, scale, ...rest)
-            wt = Transpose(dq)
-            out = MatMul(x, wt)
-            return out
-        }",
-    )
-    .expect("built-in QDQ Transpose MatMul pattern must compile; fix its textual definition")
-});
-
-/// Standard ONNX `Gather` table lookup pattern.
-static GATHER_PATTERN: LazyLock<Pattern> = LazyLock::new(|| {
-    Pattern::parse_native(
-        "(table, indices) => {
-            out = Gather(table, indices)
-            return out
-        }",
-    )
-    .expect("built-in Gather pattern must compile; fix its textual definition")
-});
-
-/// Standard ONNX opset-23 `Attention` pattern.
-static STANDARD_ATTENTION_PATTERN: LazyLock<Pattern> = LazyLock::new(|| {
-    Pattern::parse_native(
-        "(q, k, v, rest:slots[0:*]) => {
-            out = Attention(q, k, v, ...rest)
-            return out
-        }",
-    )
-    .expect("built-in Attention pattern must compile; fix its textual definition")
-});
-
-fn structural_match_options() -> MatchOptions {
-    MatchOptions {
-        boundary: BoundaryPolicy::Structural,
-        budget_scope: MatchBudgetScope::Root,
-        ..Default::default()
-    }
-}
-
-/// A recognized standard opset-21+ quantized projection region
-/// (`DequantizeLinear -> [Transpose] -> MatMul`) discovered via declarative
-/// [`Pattern`] + [`MatchSession`] and optionally verified by [`AffineMatMul`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct QdqProjectionRegion {
-    /// Terminal `MatMul` node consuming the dequantized weight.
-    pub matmul_node: NodeId,
-    /// Upstream `DequantizeLinear` node.
-    pub dq_node: NodeId,
-    /// Optional `Transpose` node between `DequantizeLinear` and `MatMul`.
-    pub transpose_node: Option<NodeId>,
-    /// Quantized weight value entering `DequantizeLinear`.
-    pub weight_value: ValueId,
-    /// Scale value entering `DequantizeLinear`.
-    pub scale_value: ValueId,
-    /// Quantization format of `weight_value`.
-    pub quantization_format: QuantizationFormat,
-    /// Storage bytes of the quantized weight + scale initializers.
-    pub weight_bytes: u64,
-    /// Whether `nxrt_ir::quantized_matmul::AffineMatMul::recognize`
-    /// verified exact blockwise affine dot-product eligibility.
-    pub affine_verified: bool,
-}
-
-impl QdqProjectionRegion {
-    /// All member nodes in topological order (`[dq, optional transpose, matmul]`).
-    pub fn member_nodes(&self) -> Vec<NodeId> {
-        let mut nodes = Vec::with_capacity(3);
-        nodes.push(self.dq_node);
-        if let Some(t) = self.transpose_node {
-            nodes.push(t);
-        }
-        nodes.push(self.matmul_node);
-        nodes
-    }
-}
 
 /// Complete structural summary of one ONNX IR node under an [`ExecutionPhase`].
 #[derive(Clone, Debug, PartialEq)]
@@ -142,192 +39,18 @@ pub struct NodeWorkloadAnalysis {
     pub max_tensor_elements: Option<u64>,
     /// Initializer [`ValueId`]s directly consumed by this node (deduplicated).
     pub initializer_values: Vec<ValueId>,
-    /// Anchor node this helper node should co-locate with (e.g., `DequantizeLinear`
-    /// / `Transpose` co-located with their consumer `MatMul` inside a recognized
-    /// QDQ projection region so EPs receive the pattern intact for local fusion).
-    pub coplacement_anchor: Option<NodeId>,
 }
 
-/// Whole-graph structural workload analysis computed from ONE shared
-/// [`MatchSession`] per immutable graph revision.
-#[derive(Clone, Debug)]
-pub struct GraphWorkloadAnalysis {
-    /// Per-node structural analysis keyed by [`NodeId`].
-    pub nodes: HashMap<NodeId, NodeWorkloadAnalysis>,
-    /// Recognized `DequantizeLinear -> [Transpose] -> MatMul` QDQ projection
-    /// regions keyed by terminal `MatMul` [`NodeId`].
-    pub qdq_projections: HashMap<NodeId, QdqProjectionRegion>,
-    /// Nodes recognized as standard ONNX `Gather` table lookups via [`GATHER_PATTERN`].
-    pub gather_nodes: HashSet<NodeId>,
-    /// Nodes recognized as standard ONNX opset-23 `Attention` via [`STANDARD_ATTENTION_PATTERN`].
-    pub standard_attention_nodes: HashSet<NodeId>,
-}
-
-impl GraphWorkloadAnalysis {
-    /// Analyze every node in `graph` under `phase` using ONE shared
-    /// [`MatchSession`] and compile-once declarative IR patterns.
-    pub fn analyze(graph: &Graph, phase: ExecutionPhase) -> Self {
-        let mut qdq_projections: HashMap<NodeId, QdqProjectionRegion> = HashMap::new();
-        let mut helper_to_anchor: HashMap<NodeId, NodeId> = HashMap::new();
-        let mut gather_nodes = HashSet::new();
-        let mut standard_attention_nodes = HashSet::new();
-
-        if let Ok(session) = MatchSession::new(graph) {
-            let opts = structural_match_options();
-            let captured_by_subgraphs = collect_lexical_captures(graph);
-
-            for (pattern, has_transpose) in [
-                (&*QDQ_TRANSPOSE_MATMUL_PATTERN, true),
-                (&*QDQ_MATMUL_PATTERN, false),
-            ] {
-                if let Ok(matches) = session.find_matches(pattern, opts) {
-                    for matched in matches {
-                        let Ok(Some(out_v)) = matched.value("out") else {
-                            continue;
-                        };
-                        let Some(matmul_node) = out_v.value().producer() else {
-                            continue;
-                        };
-                        if qdq_projections.contains_key(&matmul_node) {
-                            continue;
-                        }
-                        let Ok(Some(dq_v)) = matched.value("dq") else {
-                            continue;
-                        };
-                        let Some(dq_node) = dq_v.value().producer() else {
-                            continue;
-                        };
-                        let transpose_node = if has_transpose {
-                            matched
-                                .value("wt")
-                                .ok()
-                                .flatten()
-                                .and_then(|v| v.value().producer())
-                        } else {
-                            None
-                        };
-                        let Ok(Some(w_v)) = matched.value("w") else {
-                            continue;
-                        };
-                        let Ok(Some(s_v)) = matched.value("scale") else {
-                            continue;
-                        };
-                        let weight_value = w_v.id();
-                        let scale_value = s_v.id();
-                        let Some(qfmt) =
-                            QuantizationFormat::from_dtype(graph.value(weight_value).dtype())
-                        else {
-                            continue;
-                        };
-
-                        let mut qdq_bytes = 0u64;
-                        for vid in [weight_value, scale_value] {
-                            if let Some(wref) = graph.initializers().get(&vid) {
-                                let elems = wref
-                                    .dims()
-                                    .iter()
-                                    .fold(1u64, |acc, &d| acc.saturating_mul(d as u64));
-                                qdq_bytes = qdq_bytes
-                                    .saturating_add(tensor_storage_bytes(wref.dtype(), elems));
-                            }
-                        }
-                        let affine_verified = AffineMatMul::recognize(
-                            graph,
-                            graph.node(matmul_node),
-                            &captured_by_subgraphs,
-                        )
-                        .is_ok();
-
-                        if graph.num_uses(dq_v.id()) == 1
-                            && !graph.value(dq_v.id()).is_graph_output()
-                        {
-                            helper_to_anchor.insert(dq_node, matmul_node);
-                        }
-                        if let Some(t_node) = transpose_node
-                            && let Ok(Some(wt_v)) = matched.value("wt")
-                            && graph.num_uses(wt_v.id()) == 1
-                            && !graph.value(wt_v.id()).is_graph_output()
-                        {
-                            helper_to_anchor.insert(t_node, matmul_node);
-                        }
-
-                        qdq_projections.insert(
-                            matmul_node,
-                            QdqProjectionRegion {
-                                matmul_node,
-                                dq_node,
-                                transpose_node,
-                                weight_value,
-                                scale_value,
-                                quantization_format: qfmt,
-                                weight_bytes: qdq_bytes,
-                                affine_verified,
-                            },
-                        );
-                    }
-                }
-            }
-
-            if let Ok(matches) = session.find_matches(&GATHER_PATTERN, opts) {
-                for matched in matches {
-                    if let Ok(Some(out_v)) = matched.value("out")
-                        && let Some(nid) = out_v.value().producer()
-                    {
-                        gather_nodes.insert(nid);
-                    }
-                }
-            }
-
-            if let Ok(matches) = session.find_matches(&STANDARD_ATTENTION_PATTERN, opts) {
-                for matched in matches {
-                    if let Ok(Some(out_v)) = matched.value("out")
-                        && let Some(nid) = out_v.value().producer()
-                    {
-                        standard_attention_nodes.insert(nid);
-                    }
-                }
-            }
-        }
-
-        let mut nodes = HashMap::with_capacity(graph.num_nodes());
-        for (nid, _) in graph.nodes().iter() {
-            let analysis = analyze_node_with_context(
-                graph,
-                nid,
-                phase,
-                qdq_projections.get(&nid),
-                gather_nodes.contains(&nid),
-                standard_attention_nodes.contains(&nid),
-                helper_to_anchor.get(&nid).copied(),
-            );
-            nodes.insert(nid, analysis);
-        }
-
-        Self {
-            nodes,
-            qdq_projections,
-            gather_nodes,
-            standard_attention_nodes,
-        }
-    }
-
-    /// Look up the structural analysis for one node.
-    pub fn node(&self, node_id: NodeId) -> Option<&NodeWorkloadAnalysis> {
-        self.nodes.get(&node_id)
-    }
-}
-
-/// Analyze an entire graph under `phase` using ONE shared [`MatchSession`] and
-/// compile-once declarative IR patterns.
-pub fn analyze_graph(graph: &Graph, phase: ExecutionPhase) -> GraphWorkloadAnalysis {
-    GraphWorkloadAnalysis::analyze(graph, phase)
-}
-
-fn collect_lexical_captures(graph: &Graph) -> HashSet<ValueId> {
+/// Analyze each source node once. A materialized intermediate is an input
+/// to its consumer, even if a provider can eliminate it in a private region.
+pub fn analyze_graph(
+    graph: &Graph,
+    phase: ExecutionPhase,
+) -> HashMap<NodeId, NodeWorkloadAnalysis> {
     graph
-        .captured_inputs_by_node()
-        .into_values()
-        .flatten()
+        .nodes()
+        .keys()
+        .map(|id| (id, analyze_node(graph, id, phase)))
         .collect()
 }
 
@@ -399,21 +122,19 @@ fn is_projection_op(node: &Node) -> bool {
     ) || node.domain() == "pkg.gguf"
 }
 
-fn is_attention_op(node: &Node, matched_standard_attention: bool) -> bool {
-    matched_standard_attention
-        || matches!(
-            node.op_type.as_str(),
-            "Attention"
-                | "MultiHeadAttention"
-                | "GroupQueryAttention"
-                | "ScaledDotProductAttention"
-        )
+fn is_attention_op(node: &Node) -> bool {
+    matches!(
+        node.op_type.as_str(),
+        "Attention" | "MultiHeadAttention" | "GroupQueryAttention" | "ScaledDotProductAttention"
+    )
 }
 
-fn is_indexed_lookup_op(node: &Node, matched_gather: bool) -> bool {
-    matched_gather
-        || (node.is_default_domain()
-            && matches!(node.op_type.as_str(), "GatherElements" | "GatherND"))
+fn is_indexed_lookup_op(node: &Node) -> bool {
+    node.is_default_domain()
+        && matches!(
+            node.op_type.as_str(),
+            "Gather" | "GatherElements" | "GatherND"
+        )
 }
 
 fn is_elementwise_or_norm_op(node: &Node) -> bool {
@@ -457,27 +178,8 @@ fn is_elementwise_or_norm_op(node: &Node) -> bool {
         )
 }
 
-/// Analyze one node in `graph` under `phase` using declarative IR pattern
-/// recognition (`Pattern` + `MatchSession` + `AffineMatMul`).
-///
-/// For whole-graph planning, prefer [`analyze_graph`] so a single
-/// [`MatchSession`] is constructed once for the entire graph revision.
+/// Analyze the work and direct operands of one source node under `phase`.
 pub fn analyze_node(graph: &Graph, node_id: NodeId, phase: ExecutionPhase) -> NodeWorkloadAnalysis {
-    let whole = analyze_graph(graph, phase);
-    whole.nodes.get(&node_id).cloned().unwrap_or_else(|| {
-        analyze_node_with_context(graph, node_id, phase, None, false, false, None)
-    })
-}
-
-fn analyze_node_with_context(
-    graph: &Graph,
-    node_id: NodeId,
-    phase: ExecutionPhase,
-    qdq_region: Option<&QdqProjectionRegion>,
-    matched_gather: bool,
-    matched_standard_attention: bool,
-    coplacement_anchor: Option<NodeId>,
-) -> NodeWorkloadAnalysis {
     let node = graph.node(node_id);
     let mut has_dynamic_shapes = is_data_dependent_shape_op(node);
     let mut max_tensor_rank = 0usize;
@@ -487,8 +189,7 @@ fn analyze_node_with_context(
     let mut activation_read_bytes = 0u64;
     let mut activation_write_bytes = 0u64;
     let mut initializer_set = BTreeSet::new();
-    let mut detected_quant: Option<QuantizationFormat> =
-        qdq_region.map(|r| r.quantization_format.clone());
+    let mut detected_quant = None;
     let mut compute_dtype: Option<DataType> = None;
 
     for slot in node.inputs().iter().flatten().copied() {
@@ -550,107 +251,88 @@ fn analyze_node_with_context(
     }
 
     let activation_bytes = activation_read_bytes.saturating_add(activation_write_bytes);
-    let qdq_upstream_weight_bytes = qdq_region.map_or(0, |r| r.weight_bytes);
-    let effective_weight_traffic = if weight_bytes > 0 {
-        weight_bytes
-    } else {
-        qdq_upstream_weight_bytes
-    };
+    let traffic = weight_bytes.saturating_add(activation_bytes);
 
     // Derive FLOPs, access pattern, effective traffic, and WorkloadClass.
-    let (bytes_moved, flops, access_pattern, workload_class) =
-        if is_indexed_lookup_op(node, matched_gather) {
-            // Sparse table lookup only reads the gathered rows, not the whole table,
-            // even though keeping the full table resident on a discrete device costs
-            // `weight_bytes` of device memory.
-            let gathered_bytes = activation_write_bytes.max(1);
-            let sparse_table = effective_weight_traffic >= SPARSE_LOOKUP_MIN_TABLE_BYTES
-                && effective_weight_traffic
-                    >= gathered_bytes.saturating_mul(SPARSE_LOOKUP_MIN_RATIO);
-            let traffic =
-                activation_read_bytes.saturating_add(activation_write_bytes.saturating_mul(2));
-            let class = if sparse_table {
-                WorkloadClass::SparseEmbeddingLookup
-            } else if has_dynamic_shapes {
-                WorkloadClass::DynamicShapeRegion
-            } else {
-                WorkloadClass::General
-            };
-            (
-                traffic,
-                Some(0),
-                if sparse_table {
-                    MemoryAccessPattern::SparseIndexed
-                } else {
-                    MemoryAccessPattern::Elementwise
-                },
-                class,
-            )
-        } else if is_attention_op(node, matched_standard_attention) {
-            let traffic = effective_weight_traffic.saturating_add(activation_bytes);
-            let attn_flops = estimate_attention_flops(graph, node, phase);
-            (
-                traffic,
-                attn_flops,
-                MemoryAccessPattern::Attention,
-                WorkloadClass::Attention,
-            )
-        } else if is_projection_op(node) {
-            let dims = extract_projection_dims(graph, node, phase);
-            let flops =
-                dims.map(|(m, k, n)| 2u64.saturating_mul(m).saturating_mul(k).saturating_mul(n));
-            let traffic = if effective_weight_traffic > 0 {
-                effective_weight_traffic.saturating_add(activation_bytes)
-            } else {
-                activation_bytes
-            };
-            let ai = flops.and_then(|f| {
-                if traffic > 0 {
-                    Some(f as f64 / traffic as f64)
-                } else {
-                    None
-                }
-            });
-            let m = dims.map(|(m, _, _)| m).or_else(|| phase.effective_m());
-            let is_decode_bw_bound = match (m, ai) {
-                (Some(m_val), Some(ai_val)) => {
-                    m_val <= 4 && ai_val < DECODE_MEMORY_BOUND_AI_THRESHOLD
-                }
-                (Some(m_val), None) => {
-                    m_val <= 4 && effective_weight_traffic > activation_bytes * 4
-                }
-                (None, Some(ai_val)) => ai_val < DECODE_MEMORY_BOUND_AI_THRESHOLD,
-                (None, None) => matches!(phase, ExecutionPhase::Decode { .. }),
-            };
-            let class = if is_decode_bw_bound {
-                WorkloadClass::DecodeMemoryBoundProjection
-            } else {
-                WorkloadClass::ComputeBoundProjection
-            };
-            (traffic, flops, MemoryAccessPattern::DenseStreaming, class)
-        } else if is_elementwise_or_norm_op(node) {
-            let traffic = effective_weight_traffic.saturating_add(activation_bytes);
-            let out_elems = node
-                .outputs()
-                .first()
-                .copied()
-                .flatten()
-                .and_then(|v| phase_estimated_elements(graph.value(v).shape(), phase));
-            let class = if has_dynamic_shapes && phase.effective_m().is_none() {
-                WorkloadClass::DynamicShapeRegion
-            } else {
-                WorkloadClass::ElementwiseOrNorm
-            };
-            (traffic, out_elems, MemoryAccessPattern::Elementwise, class)
+    let (bytes_moved, flops, access_pattern, workload_class) = if is_indexed_lookup_op(node) {
+        // Sparse table lookup only reads the gathered rows, not the whole table,
+        // even though keeping the full table resident on a discrete device costs
+        // `weight_bytes` of device memory.
+        let gathered_bytes = activation_write_bytes.max(1);
+        let sparse_table = weight_bytes >= SPARSE_LOOKUP_MIN_TABLE_BYTES
+            && weight_bytes >= gathered_bytes.saturating_mul(SPARSE_LOOKUP_MIN_RATIO);
+        let traffic =
+            activation_read_bytes.saturating_add(activation_write_bytes.saturating_mul(2));
+        let class = if sparse_table {
+            WorkloadClass::SparseEmbeddingLookup
+        } else if has_dynamic_shapes {
+            WorkloadClass::DynamicShapeRegion
         } else {
-            let traffic = effective_weight_traffic.saturating_add(activation_bytes);
-            let class = if has_dynamic_shapes {
-                WorkloadClass::DynamicShapeRegion
-            } else {
-                WorkloadClass::General
-            };
-            (traffic, None, MemoryAccessPattern::Unknown, class)
+            WorkloadClass::General
         };
+        (
+            traffic,
+            Some(0),
+            if sparse_table {
+                MemoryAccessPattern::SparseIndexed
+            } else {
+                MemoryAccessPattern::Elementwise
+            },
+            class,
+        )
+    } else if is_attention_op(node) {
+        let attn_flops = estimate_attention_flops(graph, node, phase);
+        (
+            traffic,
+            attn_flops,
+            MemoryAccessPattern::Attention,
+            WorkloadClass::Attention,
+        )
+    } else if is_projection_op(node) {
+        let dims = extract_projection_dims(graph, node, phase);
+        let flops =
+            dims.map(|(m, k, n)| 2u64.saturating_mul(m).saturating_mul(k).saturating_mul(n));
+        let ai = flops.and_then(|f| {
+            if traffic > 0 {
+                Some(f as f64 / traffic as f64)
+            } else {
+                None
+            }
+        });
+        let m = dims.map(|(m, _, _)| m).or_else(|| phase.effective_m());
+        let is_decode_bw_bound = match (m, ai) {
+            (Some(m_val), Some(ai_val)) => m_val <= 4 && ai_val < DECODE_MEMORY_BOUND_AI_THRESHOLD,
+            (Some(m_val), None) => m_val <= 4 && weight_bytes > activation_bytes * 4,
+            (None, Some(ai_val)) => ai_val < DECODE_MEMORY_BOUND_AI_THRESHOLD,
+            (None, None) => matches!(phase, ExecutionPhase::Decode { .. }),
+        };
+        let class = if is_decode_bw_bound {
+            WorkloadClass::DecodeMemoryBoundProjection
+        } else {
+            WorkloadClass::ComputeBoundProjection
+        };
+        (traffic, flops, MemoryAccessPattern::DenseStreaming, class)
+    } else if is_elementwise_or_norm_op(node) {
+        let out_elems = node
+            .outputs()
+            .first()
+            .copied()
+            .flatten()
+            .and_then(|v| phase_estimated_elements(graph.value(v).shape(), phase));
+        let class = if has_dynamic_shapes && phase.effective_m().is_none() {
+            WorkloadClass::DynamicShapeRegion
+        } else {
+            WorkloadClass::ElementwiseOrNorm
+        };
+        (traffic, out_elems, MemoryAccessPattern::Elementwise, class)
+    } else {
+        let class = if has_dynamic_shapes {
+            WorkloadClass::DynamicShapeRegion
+        } else {
+            WorkloadClass::General
+        };
+        (traffic, None, MemoryAccessPattern::Unknown, class)
+    };
 
     let mut structure = KernelStructure::from_bytes(bytes_moved)
         .with_weight_bytes(weight_bytes)
@@ -673,7 +355,6 @@ fn analyze_node_with_context(
         max_tensor_rank,
         max_tensor_elements,
         initializer_values: initializer_set.into_iter().collect(),
-        coplacement_anchor,
     }
 }
 
@@ -869,6 +550,11 @@ mod tests {
         );
         assert_eq!(info.structure.weight_bytes, 32000 * 128 * 2);
         assert!(info.structure.bytes_moved < 4096);
+
+        g.node_mut(nid).set_domain("custom");
+        let custom = analyze_node(&g, nid, ExecutionPhase::Decode { batch_size: 1 });
+        assert_eq!(custom.workload_class, WorkloadClass::General);
+        assert!(custom.structure.bytes_moved >= custom.structure.weight_bytes);
     }
 
     #[test]
@@ -906,7 +592,7 @@ mod tests {
     }
 
     #[test]
-    fn detects_qdq_int4_quantization_format_on_matmul() {
+    fn qdq_matmul_prices_only_direct_fp16_operands() {
         let mut g = Graph::new();
         g.set_opset_import("", 21);
         let x = g.create_named_value("x", DataType::Float16, static_shape([1, 64, 64]));
@@ -934,13 +620,15 @@ mod tests {
         let info = analyze_node(&g, mm, ExecutionPhase::Prefill { token_count: 64 });
         assert_eq!(
             info.structure.quantization_format,
-            Some(QuantizationFormat::Int4Block)
+            Some(QuantizationFormat::Float16)
         );
+        assert_eq!(info.structure.weight_bytes, 0);
+        assert_eq!(info.structure.bytes_moved, 3 * 64 * 64 * 2);
         assert_eq!(info.workload_class, WorkloadClass::ComputeBoundProjection);
     }
 
     #[test]
-    fn recognizes_qdq_transpose_matmul_region_via_match_session_and_affine_matmul() {
+    fn qdq_transpose_matmul_counts_packed_weights_only_at_dequantization() {
         let mut g = Graph::new();
         g.set_opset_import("", 21);
         let x = g.create_named_value("x", DataType::Float16, static_shape([1, 64, 64]));
@@ -978,19 +666,19 @@ mod tests {
         g.add_output(y);
 
         let whole = analyze_graph(&g, ExecutionPhase::Prefill { token_count: 64 });
-        let region = whole
-            .qdq_projections
-            .get(&mm_id)
-            .expect("MatchSession must recognize QDQ Transpose MatMul region");
-        assert_eq!(region.dq_node, dq_id);
-        assert_eq!(region.transpose_node, Some(tr_id));
-        assert_eq!(region.quantization_format, QuantizationFormat::Int4Block);
-        assert!(
-            region.affine_verified,
-            "AffineMatMul::recognize must verify exact opset-21 blockwise INT4 contract"
+        let decode = &whole[&dq_id].structure;
+        assert_eq!(
+            decode.quantization_format,
+            Some(QuantizationFormat::Int4Block)
         );
-        assert_eq!(whole.node(dq_id).unwrap().coplacement_anchor, Some(mm_id));
-        assert_eq!(whole.node(tr_id).unwrap().coplacement_anchor, Some(mm_id));
+        assert_eq!(decode.weight_bytes, 64 * 64 / 2 + 64 * 2 * 2);
+        assert_eq!(decode.bytes_moved, decode.weight_bytes + 64 * 64 * 2);
+        for (id, operands) in [(tr_id, 2), (mm_id, 3)] {
+            let work = &whole[&id].structure;
+            assert_eq!(work.quantization_format, Some(QuantizationFormat::Float16));
+            assert_eq!(work.weight_bytes, 0);
+            assert_eq!(work.bytes_moved, operands * 64 * 64 * 2);
+        }
     }
 
     #[test]
