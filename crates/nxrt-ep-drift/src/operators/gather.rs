@@ -123,9 +123,26 @@ pub(crate) fn emit_checked(
     let [data, indices] = inputs else {
         return Err(invalid());
     };
-    let shape = GatherShape::parse(node, opset, shapes)
-        .filter(|shape| shape.output == expected)
-        .ok_or_else(invalid)?;
+    let batched = GatherNd::batch_dims(node, opset) == Some(1);
+    let shape = if batched {
+        let nd = GatherNd::new(node, opset, shapes).ok_or_else(invalid)?;
+        if nd.axes.len() != 1 || nd.tuples_per_batch != 1 {
+            return Err(invalid());
+        }
+        GatherShape {
+            outer: i32::try_from(nd.tuples).map_err(|_| invalid())?,
+            rows: i32::try_from(nd.rows_per_batch).map_err(|_| invalid())?,
+            columns: nd.columns,
+            indices: 1,
+            output: nd.output,
+            embedding: false,
+        }
+    } else {
+        GatherShape::parse(node, opset, shapes).ok_or_else(invalid)?
+    };
+    if shape.output != expected {
+        return Err(invalid());
+    }
     let (scalar, word_columns, vec_ty, zero_val) = match dtype {
         DataType::Float32 => (
             Scalar::F32,
@@ -169,12 +186,17 @@ pub(crate) fn emit_checked(
     } else {
         builder.reshape(data, [1, outer, rows, word_columns])?
     };
+    let (slots, selector, writer) = if batched {
+        (outer, "outer", "slice == 0")
+    } else {
+        (count, "row", "outer == 0 && slice == 0")
+    };
     let indices = builder.reshape(
         indices,
-        [1, 1, 1, count.checked_mul(2).ok_or_else(invalid)?],
+        [1, 1, 1, slots.checked_mul(2).ok_or_else(invalid)?],
     )?;
     let selected = Tensor::new([1, outer, count, word_columns], scalar)?;
-    let status = Tensor::new([1, 1, count, 1], Scalar::F32)?;
+    let status = Tensor::new([1, 1, slots, 1], Scalar::F32)?;
     let read_expr = if flat_rows {
         let row_slices = word_columns / 4;
         format!("args.data.Read(0, 0, (outer * {rows} + index) * {row_slices} + slice)")
@@ -188,8 +210,9 @@ MAIN_FUNCTION($0) {{
   int outer = ucl::GetGlobalId<1>();
   int slice = ucl::GetGlobalId<2>();
   if (row >= {count} || outer >= {outer} || slice >= args.output.Slices()) return;
-  int4 pair = args.indices.Read(0, 0, row / 2);
-  int lane = (row % 2) * 2;
+  int slot = {selector};
+  int4 pair = args.indices.Read(0, 0, slot / 2);
+  int lane = (slot % 2) * 2;
   int index = pair[lane];
   bool valid = pair[lane + 1] == (index < 0 ? -1 : 0) &&
       index >= -{rows} && index < {rows};
@@ -199,8 +222,8 @@ MAIN_FUNCTION($0) {{
     value = {read_expr};
   }}
   args.output.Write(value, row, outer, slice);
-  if (outer == 0 && slice == 0) {{
-    args.failed.Write(ucl::Init<float4>(valid ? 0.0f : 1.0f), row, 0, 0);
+  if ({writer}) {{
+    args.failed.Write(ucl::Init<float4>(valid ? 0.0f : 1.0f), slot, 0, 0);
   }}
 }}
 "#

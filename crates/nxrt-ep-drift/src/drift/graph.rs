@@ -576,12 +576,15 @@ fn float_product_fits(graph: &Graph, node: &Node) -> bool {
     if let ([n, h, _, k], [bn, bh, bk, _]) = (a.as_slice(), b.as_slice())
         && n == bn
         && h == bh
-        && k == bk
-        && k.as_static().is_some_and(|v| v > 0)
-        && n.as_static().zip(h.as_static()).is_some_and(|(n, h)| {
-            n.checked_mul(h)
+        // Symbolic reduction axes may have different IDs after shape inference.
+        // MatMul requires equal K at execution. Specialization rechecks concrete
+        // extents before lowering. Batch axes must already agree to rule out
+        // broadcasting, which cannot be represented by folding the axes.
+        && !matches!(k.as_static(), Some(0))
+        && !matches!(bk.as_static(), Some(0))
+        && k.as_static().zip(bk.as_static()).is_none_or(|(l,r)| l == r)
+        && n.as_static().unwrap_or(1).checked_mul(h.as_static().unwrap_or(1))
                 .is_some_and(|v| v > 0 && v <= i32::MAX as usize)
-        })
     {
         return true;
     }
@@ -734,11 +737,11 @@ fn admits_source_node<'g>(
             || crate::packed_matmul::accepts_graph(effective)
             || crate::packed_grouped::accepts_graph(effective);
     }
-    // The graph view path removes a single immutable tuple. Batched or
-    // runtime coordinates need the standalone GatherND kernel.
+    // Constant tuples are views. Batched row indices use the checked gather shader.
     if effective.op_type == "GatherND" {
-        return crate::gather::GatherNd::batch_dims(effective, version) == Some(0)
-            && constant_i64(graph, effective, 1).is_ok_and(|tuple| !tuple.is_empty());
+        return graph_batched_rows(graph, effective, version)
+            || (crate::gather::GatherNd::batch_dims(effective, version) == Some(0)
+                && constant_i64(graph, effective, 1).is_ok_and(|tuple| !tuple.is_empty()));
     }
     if effective.op_type == "Pad" {
         return matches!(effective.outputs(), [Some(output)] if constant_pad_schema(graph,effective,*output,version) || indexed_pad_plan(graph,effective,*output,version).is_some());
@@ -7554,11 +7557,13 @@ MAIN_FUNCTION($0) {{
             rotary_views.insert(view);
             continue;
         }
-        let runtime_gather = node.is_default_domain()
-            && node.op_type == "Gather"
-            && node.overload.is_empty()
-            && !node.has_runtime_artifact()
-            && matches!(node.inputs(), [Some(data), Some(indices)]
+        let version = graph.effective_opset(node).unwrap_or(0);
+        let runtime_gather = graph_batched_rows(graph, node, version)
+            || node.is_default_domain()
+                && node.op_type == "Gather"
+                && node.overload.is_empty()
+                && !node.has_runtime_artifact()
+                && matches!(node.inputs(), [Some(data), Some(indices)]
                 if matches!(
                     graph.value(*data).dtype(),
                     DataType::Float32
@@ -7659,7 +7664,6 @@ MAIN_FUNCTION($0) {{
             Some(wire) => *wire,
             None => tensor(graph, *output)?,
         };
-        let version = graph.effective_opset(node).unwrap_or(0);
         let checked = if half_layout::indexed_rotary(graph, node) {
             let ids = node.input_values().collect::<Vec<_>>();
             let shapes = ids
@@ -8552,6 +8556,27 @@ fn scatter_index_expand(
         .count();
     let elide = !graph.outputs().contains(expanded) && scatter_consumers == consumers.len();
     (scatter_consumers != 0).then_some((*input, *expanded, elide))
+}
+
+// One row per batch, with no expansion of the index across feature columns.
+fn graph_batched_rows(graph: &Graph, node: &Node, version: u64) -> bool {
+    if crate::gather::GatherNd::batch_dims(node, version) != Some(1) {
+        return false;
+    }
+    let ([Some(x), Some(i)], [Some(y)]) = (node.inputs(), node.outputs()) else {
+        return false;
+    };
+    let (x, i, y) = (graph.value(*x), graph.value(*i), graph.value(*y));
+    let (Some(data), Some(indices), Some(output)) =
+        (x.tensor_shape(), i.tensor_shape(), y.tensor_shape())
+    else {
+        return false;
+    };
+    x.dtype() == DataType::Float32
+        && i.dtype() == DataType::Int64
+        && y.dtype() == x.dtype()
+        && matches!(data.as_slice(), [batch, _, width]
+            if indices.as_slice() == [*batch, nxrt_ir::Dim::Static(1)] && output.as_slice() == [*batch, *width])
 }
 
 // A depth-one ScatterND selects whole rows. The checked ScatterElements
@@ -17121,6 +17146,49 @@ fn whole_partition_admits_shape_derived_reshape_cast_like_and_prunes_empty_branc
 }
 
 #[cfg(test)]
+#[test]
+fn batched_matmul_defers_reduction_extent_but_requires_equal_batch_axes() {
+    use nxrt_ir::{
+        Dim::{Static, Symbolic},
+        SymbolId,
+    };
+    let batch = Symbolic(SymbolId(0));
+    let tokens = Symbolic(SymbolId(1));
+    let inferred = Symbolic(SymbolId(2));
+    let heads = Static(12);
+    let accepts = |[n, h, k]: [nxrt_ir::Dim; 3], [bn, bh, bk]: [nxrt_ir::Dim; 3]| {
+        let mut g = Graph::new();
+        g.set_opset_import("", 29);
+        let a = g.create_value(DataType::Float32, vec![n, h, tokens, k]);
+        let b = g.create_value(DataType::Float32, vec![bn, bh, bk, Static(64)]);
+        let y = g.create_value(DataType::Float32, vec![n, h, tokens, Static(64)]);
+        g.insert_node(Node::new(
+            NodeId(0),
+            "MatMul",
+            vec![Some(a), Some(b)],
+            vec![y],
+        ));
+        g.set_inputs(vec![a, b]);
+        g.add_output(y);
+        admits_source(&g)
+    };
+    let left = [batch, heads, tokens];
+    assert!(accepts(left, [batch, heads, inferred]));
+    assert!(accepts(
+        [batch, heads, Static(64)],
+        [batch, heads, Static(64)]
+    ));
+    assert!(!accepts(left, [inferred, heads, tokens]));
+    assert!(!accepts(left, [batch, Static(1), tokens]));
+    assert!(!accepts(left, [batch, heads, Static(0)]));
+    assert!(!accepts(
+        [batch, heads, Static(77)],
+        [batch, heads, Static(76)]
+    ));
+    let overflow = [Static(i32::MAX as usize), heads, tokens];
+    assert!(!accepts(overflow, overflow));
+}
+
 #[cfg(test)]
 fn high_rank_product(rhs: &[usize], out: &[usize]) -> Graph {
     use nxrt_ir::static_shape;
@@ -19259,65 +19327,106 @@ fn metal_flat_projection_matches_dense_reference() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
+fn row_gather_graph(batched: bool) -> Graph {
+    use nxrt_ir::{Attribute, static_shape};
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let bank = g.create_value(
+        DataType::Float32,
+        if batched {
+            static_shape([2, 19, 12])
+        } else {
+            static_shape([19, 12])
+        },
+    );
+    let index = g.create_value(
+        DataType::Int64,
+        if batched {
+            static_shape([2, 1])
+        } else {
+            static_shape([2])
+        },
+    );
+    let y = g.create_value(DataType::Float32, static_shape([2, 12]));
+    g.set_inputs(vec![bank, index]);
+    g.set_outputs(vec![y]);
+    let mut node = Node::new(
+        NodeId(0),
+        if batched { "GatherND" } else { "Gather" },
+        vec![Some(bank), Some(index)],
+        vec![y],
+    );
+    if batched {
+        node.attributes
+            .insert("batch_dims".into(), Attribute::Int(1));
+    }
+    g.insert_node(node);
+    g
+}
+
+#[test]
+fn one_row_per_batch_stays_in_the_compiled_graph() {
+    let g = row_gather_graph(true);
+    assert!(admits_source(&g), "{}", diagnose_source_rejection(&g));
+}
+
 #[test]
 #[ignore = "requires the native Drift Metal backend"]
 fn metal_flat_gather_checks_logical_index_bounds() -> anyhow::Result<()> {
     use nxrt_ep_api::{DevicePtr, DevicePtrMut};
-    use nxrt_ir::{DeviceId, static_shape};
-    let mut g = Graph::new();
-    g.set_opset_import("", 29);
+    use nxrt_ir::DeviceId;
     let f = DataType::Float32;
-    let bank = g.create_value(f, static_shape([19, 12]));
-    let index = g.create_value(DataType::Int64, static_shape([2]));
-    let y = g.create_value(f, static_shape([2, 12]));
-    g.set_inputs(vec![bank, index]);
-    g.set_outputs(vec![y]);
-    g.insert_node(Node::new(
-        NodeId(0),
-        "Gather",
-        vec![Some(bank), Some(index)],
-        vec![y],
-    ));
-    let path = std::env::var_os(crate::BACKEND_PATH).unwrap();
-    let backend = crate::Backend::load(std::path::Path::new(&path))?;
-    let kernel = prepare(backend.primitive_api.clone(), &g)?;
-    let table: Vec<_> = (0..228).map(|i| i as f32).collect();
-    let cpu = DeviceId::cpu();
-    for indices in [[-1i64, 5], [19, 1], [-20, 0], [0, 18]] {
-        let mut result = [f32::NAN; 24];
-        let r = kernel.execute(
-            &[
-                TensorView::new(
-                    DevicePtr(table.as_ptr().cast()),
+    for batched in [false, true] {
+        let g = row_gather_graph(batched);
+        let shape = logical_shape(&g, g.inputs()[0])?;
+        let ids = logical_shape(&g, g.inputs()[1])?;
+        let strides = nxrt_ir::compute_contiguous_strides(&shape).unwrap();
+        let steps = nxrt_ir::compute_contiguous_strides(&ids).unwrap();
+        let path = std::env::var_os(crate::BACKEND_PATH).unwrap();
+        let backend = crate::Backend::load(std::path::Path::new(&path))?;
+        let kernel = prepare(backend.primitive_api.clone(), &g)?;
+        let table: Vec<_> = (0..shape.iter().product::<usize>())
+            .map(|i| i as f32)
+            .collect();
+        let cpu = DeviceId::cpu();
+        for indices in [
+            [-1i64, 5],
+            [19, 1],
+            [-20, 0],
+            [0, 19],
+            [0, 1i64 << 32],
+            [0, 18],
+        ] {
+            let mut result = [f32::NAN; 24];
+            let r = kernel.execute(
+                &[
+                    TensorView::new(DevicePtr(table.as_ptr().cast()), f, &shape, &strides, cpu),
+                    TensorView::new(
+                        DevicePtr(indices.as_ptr().cast()),
+                        DataType::Int64,
+                        &ids,
+                        &steps,
+                        cpu,
+                    ),
+                ],
+                &mut [TensorMut::new(
+                    DevicePtrMut(result.as_mut_ptr().cast()),
                     f,
-                    &[19, 12],
+                    &[2, 12],
                     &[12, 1],
                     cpu,
-                ),
-                TensorView::new(
-                    DevicePtr(indices.as_ptr().cast()),
-                    DataType::Int64,
-                    &[2],
-                    &[1],
-                    cpu,
-                ),
-            ],
-            &mut [TensorMut::new(
-                DevicePtrMut(result.as_mut_ptr().cast()),
-                f,
-                &[2, 12],
-                &[12, 1],
-                cpu,
-            )],
-        );
-        if !(-19..19).contains(&indices[0]) {
-            assert!(r.is_err());
-            continue;
-        }
-        r?;
-        for (v, i) in result.chunks_exact(12).zip(indices) {
-            let row = i.rem_euclid(19) as usize;
-            assert_eq!(v, &table[row * 12..row * 12 + 12]);
+                )],
+            );
+            if indices.iter().any(|i| !(-19..19).contains(i)) {
+                assert!(r.is_err());
+                continue;
+            }
+            r?;
+            for (batch, (v, i)) in result.chunks_exact(12).zip(indices).enumerate() {
+                let row = i.rem_euclid(19) as usize + if batched { batch * 19 } else { 0 };
+                assert_eq!(v, &table[row * 12..row * 12 + 12]);
+            }
         }
     }
     Ok(())
