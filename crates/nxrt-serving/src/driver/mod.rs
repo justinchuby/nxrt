@@ -1092,11 +1092,12 @@ impl EngineDriver {
             .map_err(|_| anyhow::anyhow!("engine driver dropped speculative control reply"))?
     }
 
+    /// Once polled, a valid close continues through queue backpressure
+    /// even if the caller disconnects. Only the worker retires the session.
     pub async fn close_session(&self, lease: SessionLeaseGuard) -> anyhow::Result<()> {
-        self.enqueue_session_close(lease)
-            .await?
-            .await
-            .map_err(|_| anyhow::anyhow!("engine driver stopped"))?
+        self.enqueue_session_close(lease).await?.await.context(
+            "worker stopped before confirming session close. Inspect the owner before retrying",
+        )?
     }
 
     fn lease_session(
@@ -1342,15 +1343,31 @@ impl EngineDriver {
             .worker(session.worker)?
             .session_close_accounting();
         let (response, rx) = tokio::sync::oneshot::channel();
-        self.session_commands(session)
-            .map_err(anyhow::Error::new)?
-            .send(DriverCommand::CloseSession {
-                lease,
-                accounting,
-                response,
-            })
-            .await
-            .map_err(|_| anyhow::anyhow!("engine driver stopped"))?;
+        let commands = self.session_commands(session)?;
+        let command = DriverCommand::CloseSession {
+            lease,
+            accounting,
+            response,
+        };
+        let stopped = || {
+            anyhow::anyhow!(
+                "worker {} stopped before accepting session close. Check worker health before opening a new session",
+                session.worker
+            )
+        };
+        match commands.try_send(command) {
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Closed(_)) => return Err(stopped()),
+            Err(mpsc::error::TrySendError::Full(command)) => {
+                // The registry already removed this binding. Keep its lease
+                // and accounting alive until the bounded queue accepts them.
+                // Dropping the caller detaches the send instead of cancelling it.
+                tokio::spawn(async move { commands.send(command).await })
+                    .await
+                    .context("session close task stopped. Inspect worker health before retrying")?
+                    .map_err(|_| stopped())?;
+            }
+        }
         Ok(rx)
     }
 

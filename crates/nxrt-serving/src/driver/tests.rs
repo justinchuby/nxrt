@@ -888,6 +888,116 @@ mod admission_tests {
     }
 
     #[tokio::test]
+    async fn decoder_close_survives_disconnect_before_queue_admission() -> anyhow::Result<()> {
+        verify_backpressured_close(decoder_workers_with_config(
+            1,
+            nxrt_engine::EngineConfig {
+                native_state_files: nxrt_engine::NativeStateFilePolicy::Required,
+                native_max_sessions: 2,
+                ..Default::default()
+            },
+        )?)
+        .await
+    }
+
+    #[tokio::test]
+    async fn workflow_close_survives_disconnect_before_queue_admission() -> anyhow::Result<()> {
+        verify_backpressured_close(portable_driver(1)?).await
+    }
+
+    async fn verify_backpressured_close(driver: EngineDriver) -> anyhow::Result<()> {
+        let registry = crate::session::SessionRegistry::new(1);
+        let first = driver.create_session().await?;
+        let second = driver.create_session().await?;
+        registry.insert("first".into(), driver.binding(first))?;
+        session_turn(&driver, &registry, "first", vec![1]).await?;
+        let point = driver
+            .checkpoint_session(registry.clone(), "first".into(), Default::default())
+            .await?;
+        let evicted = registry
+            .insert("second".into(), driver.binding(second))?
+            .unwrap();
+        let deleted = registry.take_for_close("second")?;
+        assert!(registry.is_empty());
+
+        // Reserve the entire queue so neither close can reach the worker
+        // before its caller disconnects. No sleeps or worker timing needed.
+        let commands = driver.workers.primary_sender()?;
+        let permits = commands.try_reserve_many(commands.max_capacity()).unwrap();
+        assert_eq!(commands.capacity(), 0);
+        for lease in [evicted, deleted] {
+            let binding = lease.binding().clone();
+            tokio::select! {
+                biased;
+                result = driver.close_session(lease) => panic!("saturated queue replied: {result:?}"),
+                () = std::future::ready(()) => {}
+            }
+            assert!(
+                registry.leases().is_held(&binding),
+                "lost cleanup before queue admission"
+            );
+        }
+        assert!(point.0.owner()?.revision.is_current());
+        assert_eq!(driver.worker_statuses()[0].worker.live_sessions, 2);
+        drop(permits);
+        drop(commands);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while registry.leases().held() != 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .context("pending closes did not reach the owner")?;
+        assert!(!point.0.owner()?.revision.is_current());
+        assert_eq!(driver.worker_statuses()[0].worker.live_sessions, 0);
+        for old in [first, second] {
+            assert!(driver.session_token_count(old).await.is_err());
+        }
+        // A named session cap must be fully available again.
+        for _ in 0..2 {
+            driver.create_session().await?;
+        }
+        driver.shutdown();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn backpressured_close_reports_owner_failure_and_releases_lease() -> anyhow::Result<()> {
+        let driver = portable_decoder(1)?;
+        let registry = crate::session::SessionRegistry::new(1);
+        let session = driver.create_session().await?;
+        let binding = driver.binding(session);
+        registry.insert("closing".into(), binding.clone())?;
+        let lease = registry.take_for_close("closing")?;
+        let commands = driver.workers.primary_sender()?;
+        let mut permits = commands.try_reserve_many(commands.max_capacity()).unwrap();
+        let close = driver.close_session(lease);
+        tokio::pin!(close);
+        tokio::select! {
+            biased;
+            result = &mut close => panic!("saturated queue replied: {result:?}"),
+            () = std::future::ready(()) => {}
+        }
+        assert!(registry.leases().is_held(&binding));
+        // The owner exits before it can process the close. A sender can
+        // win the freed slot or observe a closed receiver. Neither is an ack.
+        permits.next().unwrap().send(DriverCommand::Panic);
+        drop(permits);
+        drop(commands);
+        let error = tokio::time::timeout(Duration::from_secs(5), close)
+            .await?
+            .unwrap_err();
+        let message = error.to_string();
+        assert!(
+            message.contains("stopped") && message.contains("session close"),
+            "{message}"
+        );
+        assert!(!registry.leases().is_held(&binding));
+        driver.shutdown();
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn portable_decoder_live_checkpoint_survives_disconnect_and_failover()
     -> anyhow::Result<()> {
         verify_live_checkpoint(portable_decoder(2)?).await

@@ -1351,11 +1351,13 @@ in the id is invisible to it, and clients continue to see an opaque
 First, eviction closes a conversation, and a close takes the lease (§5), so
 `insert` and `claim` hand the evicted binding back *holding its guard*
 (`SessionClaim::Claimed { evicted: Option<SessionLeaseGuard> }`). The caller
-closes under that guard, which is what stops a turn from starting on a session
-between the moment it is unbound and the moment the engine frees it, and what
-stops the client id being rebound to a new conversation while the old one is
-still being torn down. When there is no evictable binding, the insert is refused
-(§5) rather than admitted over `max_sessions`.
+closes under that guard. The lease protects the old placement even if the
+client id is rebound to a new placement. Once a close starts, it must reach
+the worker even when the client disconnects before queue admission. The
+driver sends directly when there is room. Only a full queue needs a task to
+carry the command and its guard until admission. The worker releases the
+live count after a successful close. When every binding is busy, the
+registry refuses insertion at `max_sessions` (§5).
 
 Second, ✅ **the stored binding is model-qualified.** A `SessionPlacement` alone
 is unique only inside one engine, and the registry spans every loaded model, so

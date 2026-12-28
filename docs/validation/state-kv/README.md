@@ -334,6 +334,13 @@ resumed output against a control. The [HTTP tests](../../../crates/nxrt-server/t
 cross the standalone engine's default limit and verify registry LRU order.
 The standalone engine still evicts locally.
 
+For both Native decoders and workflows, reserve the entire worker queue.
+Evict one binding and explicitly delete another, then disconnect both
+callers before either close can enter the queue. Check the leases until
+the queue drains, then verify retirement, invalidation of the saved point
+and reuse of both slots. Also fail the owner while a close is waiting and
+check that the caller sees an error and the lease is released.
+
 The [Native selection tests](../../../crates/nxrt-engine/src/engine/session_fork/native/tests.rs)
 check stale decisions before capture. Exhaust Host headroom, refuse an
 active capture, then park the selected child and publish its retained cut
