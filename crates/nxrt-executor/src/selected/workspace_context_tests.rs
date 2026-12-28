@@ -1803,6 +1803,9 @@ fn prepared_region_workspace_reuses_planning_storage() {
             .unwrap()
         })
         .collect::<Vec<_>>();
+    let (single, allocations) = count_host_allocations(|| RegionWorkspaces::plan(&regions[..1]));
+    assert_eq!(allocations, 0);
+    assert!(single.activate(&mut regions[1..2], 0).is_err());
     let mut lanes = RegionWorkspaces::plan(&regions);
     let prepare = |lanes: &mut RegionWorkspaces, regions: &mut [Executor]| {
         lanes.prepare(regions).unwrap().require_complete().unwrap()

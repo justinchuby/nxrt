@@ -478,7 +478,7 @@ impl RegionRouting {
 
     pub(super) fn dispatch_bindings(
         &mut self,
-        native: &mut [Executor],
+        native: &mut NativeRegions,
         inputs: RegionInputs<'_>,
         plan: &mut HostBindings<'_>,
         submission: DeviceSubmission<'_, '_>,
@@ -499,7 +499,7 @@ impl RegionRouting {
 
     pub(crate) fn run_projected(
         &mut self,
-        native: &mut [Executor],
+        native: &mut NativeRegions,
         inputs: RegionInputs<'_>,
         bindings: &mut [DeviceIoBinding],
         lane: Option<&mut DeviceLane>,
@@ -576,7 +576,7 @@ impl RegionRouting {
 
     pub(crate) fn prepare_workspaces(
         &mut self,
-        native: &mut [Executor],
+        native: &mut NativeRegions,
         inputs: &[(&str, &Tensor)],
         bindings: &mut [DeviceIoBinding],
         lane: Option<&mut DeviceLane>,
@@ -598,7 +598,7 @@ impl RegionRouting {
         self.scratch_bindings.bound = bound;
         admission?;
         self.transfers.settle()?;
-        let report = self.workspaces.prepare(native)?;
+        let report = native.prepare()?;
         let Some(first) = self.program.first_device else {
             return Ok(report);
         };
@@ -635,7 +635,7 @@ impl RegionRouting {
     /// InferenceSession::run_with_external_tensor_bindings.
     pub(crate) unsafe fn run_external_host(
         &mut self,
-        native: &mut [Executor],
+        native: &mut NativeRegions,
         inputs: RegionInputs<'_>,
         external: &mut [ExternalTensorBinding<'_>],
         lane: Option<&mut DeviceLane>,

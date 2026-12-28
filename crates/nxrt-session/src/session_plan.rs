@@ -10,12 +10,54 @@ use crate::{
 use nxrt_ep_api::{ExecutionProvider, executor_artifacts::ExecutorInstanceId};
 use std::sync::Arc;
 
+/// The region order and its workspace assignments are fixed together.
+/// Consumers may borrow the executors as a slice but cannot resize the plan.
+pub(crate) struct NativeRegions {
+    executors: smallvec::SmallVec<Executor, 1>,
+    workspaces: nxrt_executor::selected::RegionWorkspaces,
+}
+
+impl NativeRegions {
+    fn new(executors: smallvec::SmallVec<Executor, 1>) -> Self {
+        let workspaces = nxrt_executor::selected::RegionWorkspaces::plan(&executors);
+        Self {
+            executors,
+            workspaces,
+        }
+    }
+
+    pub(crate) fn activate(
+        &mut self,
+        index: usize,
+    ) -> Result<nxrt_executor::selected::RegionExecution<'_>> {
+        Ok(self.workspaces.activate(&mut self.executors, index)?)
+    }
+
+    pub(crate) fn prepare(&mut self) -> Result<crate::WorkspacePreparationReport> {
+        Ok(self.workspaces.prepare(&mut self.executors)?)
+    }
+}
+
+impl std::ops::Deref for NativeRegions {
+    type Target = [Executor];
+
+    fn deref(&self) -> &Self::Target {
+        &self.executors
+    }
+}
+
+impl std::ops::DerefMut for NativeRegions {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.executors
+    }
+}
+
 /// One store for every Native region, in execution order. Direct ports need
 /// neither a routing table nor a second allocation for the sole executor.
 /// A routed cover may have zero Native regions when all calls are opaque.
 pub(crate) struct SessionPlan {
     routes: Option<Box<RegionRouting>>,
-    native: smallvec::SmallVec<Executor, 1>,
+    native: NativeRegions,
     // The session owns this authority even when a compiler supplies a
     // private executor or the cover contains only opaque Device calls.
     memory_owner: Arc<dyn ExecutionProvider>,
@@ -26,7 +68,7 @@ impl SessionPlan {
         let owner = exec.provider().clone();
         Self {
             memory_owner: owner,
-            native: smallvec::SmallVec::from([exec]),
+            native: NativeRegions::new(smallvec::SmallVec::from([exec])),
             routes: None,
         }
     }
@@ -35,7 +77,7 @@ impl SessionPlan {
         Self {
             // Retain the owner through teardown of both routes and executors.
             memory_owner: routes.host_output_allocator.provider().clone(),
-            native,
+            native: NativeRegions::new(native),
             routes: Some(Box::new(routes)),
         }
     }
@@ -56,7 +98,7 @@ impl SessionPlan {
 
     // Borrow the store together with the table that issued its indices.
     // No caller may resize or replace the store after construction.
-    pub(crate) fn routed_mut(&mut self) -> Option<(&mut RegionRouting, &mut [Executor])> {
+    pub(crate) fn routed_mut(&mut self) -> Option<(&mut RegionRouting, &mut NativeRegions)> {
         Some((self.routes.as_deref_mut()?, &mut self.native))
     }
 
@@ -112,7 +154,7 @@ impl SessionPlan {
 
     #[cfg(test)]
     pub(crate) fn native_regions_inline(&self) -> bool {
-        !self.native.spilled()
+        !self.native.executors.spilled()
     }
 
     #[cfg(test)]
@@ -172,6 +214,7 @@ impl SessionPlan {
         }
         // An executor alone cannot carry a different allocation authority.
         self.native
+            .executors
             .pop()
             .filter(|exec| Arc::ptr_eq(exec.provider(), &self.memory_owner))
             .ok_or_else(error)
@@ -244,7 +287,7 @@ impl SessionPlan {
         &self,
         funding: &nxrt_ep_api::resources::ResourceFunding,
     ) -> Result<()> {
-        for region in &self.native {
+        for region in self.native.iter() {
             region.validate_temporary_host_arena_funding(funding)?;
         }
         if let Some(routes) = &self.routes {
@@ -366,9 +409,19 @@ impl SessionPlan {
         outputs: RegionOutputs<'_>,
     ) -> Result<()> {
         match &mut self.routes {
-            None => Ok(self.native[0].execute_inputs(inputs, outputs)?),
+            None => self
+                .native
+                .run_identity(|region| Ok(region.execute_inputs(inputs, outputs)?)),
             Some(routes) => routes.execute_inputs(&mut self.native, inputs, lane, outputs),
         }
+    }
+
+    pub(crate) fn run_identity<T>(
+        &mut self,
+        bind: impl FnOnce(&mut Executor) -> Result<T>,
+    ) -> Result<T> {
+        self.require_persistent("identity port binding")?;
+        self.native.run_identity(bind)
     }
 
     pub(crate) fn run_inputs(
@@ -408,12 +461,13 @@ impl SessionPlan {
         if maps.is_empty() {
             return self.run_outputs(inputs);
         }
-        let exec = self.require_selected_mut(|| SessionError::UnsupportedModel {
+        self.require_selected(|| SessionError::UnsupportedModel {
             reason:
                 "map inputs require a selected native executor; build a single-provider session"
                     .into(),
         })?;
-        Ok(exec.run_outputs_with_maps(inputs, maps)?)
+        self.native
+            .run_identity(|exec| Ok(exec.run_outputs_with_maps(inputs, maps)?))
     }
 
     pub(crate) fn run_host_inputs(
@@ -439,7 +493,11 @@ impl SessionPlan {
         self.ensure_original_host_arena()?;
         match &mut self.routes {
             Some(routes) => routes.prepare_workspaces(&mut self.native, inputs, bindings, lane),
-            None => Ok(self.native[0].prepare_with_device_bindings(inputs, bindings)?),
+            None => Ok(self
+                .native
+                .activate(0)?
+                .private_executor()?
+                .prepare_with_device_bindings(inputs, bindings)?),
         }
     }
 
@@ -468,10 +526,11 @@ impl SessionPlan {
         if let Some(routes) = &mut self.routes {
             return routes.run_projected(&mut self.native, inputs, bindings, lane, None);
         }
-        let child = &mut self.native[0];
-        Ok(match inputs {
-            RegionInputs::Tensors(feeds) => child.run_with_device_bindings(feeds, bindings)?,
-            _ => child.run_with_scoped_device_bindings(inputs, bindings)?,
+        self.native.run_identity(|child| {
+            Ok(match inputs {
+                RegionInputs::Tensors(feeds) => child.run_with_device_bindings(feeds, bindings)?,
+                _ => child.run_with_scoped_device_bindings(inputs, bindings)?,
+            })
         })
     }
 
@@ -506,7 +565,7 @@ impl SessionPlan {
             require_retained,
         )?;
         match &mut self.routes {
-            None => Ok(call.execute(&mut self.native[0])?),
+            None => self.native.run_identity(|region| Ok(call.execute(region)?)),
             Some(routes) => call.project(|inputs, bindings, tails| {
                 routes.run_projected(&mut self.native, inputs, bindings, lane, Some(tails))
             }),
@@ -524,17 +583,19 @@ impl SessionPlan {
                 routes.capture_decline(),
             ));
         }
-        Ok(self.native[0].try_capture_with_device_bindings(inputs, bindings)?)
+        self.native
+            .run_identity(|exec| Ok(exec.try_capture_with_device_bindings(inputs, bindings)?))
     }
 
     pub(crate) fn replay_device_graph(
         &mut self,
         bindings: &mut [DeviceIoBinding],
     ) -> Result<DeviceGraphReplayResult> {
-        let exec = self.require_selected_mut(|| SessionError::HeterogeneousExecutionUnsupported {
+        self.require_selected(|| SessionError::HeterogeneousExecutionUnsupported {
             placement_summary: "No session graph is installed for this routed plan. Run with current feeds and bindings on its execution lane or execute eagerly".into(),
         })?;
-        Ok(exec.replay_device_graph(bindings)?)
+        self.native
+            .run_identity(|exec| Ok(exec.replay_device_graph(bindings)?))
     }
 
     pub(crate) fn reset_device_graph(&mut self) -> Result<bool> {

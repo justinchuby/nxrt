@@ -228,20 +228,19 @@ impl crate::session_plan::SessionPlan {
             // SAFETY: same synchronous lifetime and caller alias contract.
             return unsafe { routes.run_external_host(native, inputs, external, lane) };
         }
-        let exec = self
-            .single_mut()
-            .expect("unrouted session has one Native region");
-        let mut bindings = Vec::with_capacity(external.len());
-        for binding in external {
-            // SAFETY: external owners stay borrowed for the whole call.
-            bindings.push(unsafe { binding.loan(exec, None) }?);
-        }
-        let outputs = exec.run_with_scoped_device_bindings(inputs, &mut bindings)?;
-        let stats = bindings
-            .iter()
-            .map(|binding| binding.transfer_stats())
-            .collect();
-        Ok((outputs, stats))
+        self.run_identity(|exec| {
+            let mut bindings = Vec::with_capacity(external.len());
+            for binding in external {
+                // SAFETY: external owners stay borrowed for the whole call.
+                bindings.push(unsafe { binding.loan(exec, None) }?);
+            }
+            let outputs = exec.run_with_scoped_device_bindings(inputs, &mut bindings)?;
+            let stats = bindings
+                .iter()
+                .map(|binding| binding.transfer_stats())
+                .collect();
+            Ok((outputs, stats))
+        })
     }
 }
 
