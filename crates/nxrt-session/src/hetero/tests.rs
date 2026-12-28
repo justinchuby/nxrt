@@ -26594,6 +26594,42 @@ fn ordinary_symbolic_device_binds_current_rows_before_upload() {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
+fn ordered_whole_device_keeps_the_source_after_an_earlier_decline() {
+    let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+        "ordered-whole-source",
+        "plugin_ordered_regions.c",
+    );
+    let (provider, _, _) = deferred_region_provider(path, "ordered");
+    let order =
+        crate::ExecutionProviderOrder::new(Arc::new(AcceleratorEp::new(vec![]))).then(provider);
+    let (source, writer) = deferred_device_graph();
+    let original_writer = std::ptr::from_ref(source.node(writer));
+    let mut session = crate::session_build::build_ordered_with_mode(
+        source,
+        weights(),
+        order,
+        false,
+        true,
+        None,
+        None,
+        &OnnxLoadLimits::default(),
+    )
+    .unwrap();
+    let plan = &session.routing().unwrap().program.plan;
+    assert_eq!(plan.partitions.len(), 1);
+    assert_eq!(plan.partitions[0].ep, EpId(1));
+    assert!(plan.partitions[0].is_compiled_device());
+    assert!(std::ptr::eq(original_writer, session.graph().node(writer)));
+    assert!(std::ptr::eq(
+        session.graph(),
+        plan.legalized_graph.as_deref().unwrap()
+    ));
+    let x = Tensor::from_f32(&[1], &[3.]).unwrap();
+    assert_eq!(session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(), [4.]);
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
 fn whole_device_and_mixed_sessions_retire_independent_recordings_on_one_provider() {
     use nxrt_memory_api::Tier;
     let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
@@ -35827,7 +35863,10 @@ fn ordered_custom_device_cover_can_win_without_a_terminal_fallback() {
     let before = ORDERED_LEGACY_DISCOVERY_CALLS.get();
     let attempts = ORDERED_DEVICE_COVER_ATTEMPTS.get();
     let before_capability = capability_calls();
-    let mut session = build(graph.clone()).unwrap();
+    let source = graph.clone();
+    let original_writer = std::ptr::from_ref(source.node(writer));
+    let mut session = build(source).unwrap();
+    assert!(std::ptr::eq(original_writer, session.graph().node(writer)));
     assert_eq!(
         capability_calls() - before_capability,
         8,

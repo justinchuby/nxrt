@@ -1,8 +1,8 @@
 use super::*;
 use crate::hetero::{
-    AutomaticHostCover, DeviceBuild, DeviceCoverPolicy, HeterogeneousPlan, HostCompilerFork,
-    OrderedHostTerminal, Partition, PlacementDecision, PrepareHostFallback, ProviderPlacement,
-    bind_discovered_host_cover,
+    AutomaticHostCover, DeviceBuild, DeviceCoverPolicy, DeviceSource, HeterogeneousPlan,
+    HostCompilerFork, OrderedHostTerminal, Partition, PlacementDecision, PrepareHostFallback,
+    ProviderPlacement, bind_discovered_host_cover,
 };
 use crate::plugin_provider::WholeDeviceAdmission;
 use crate::plugin_provider::{DevicePlacement, resident_device_plugin};
@@ -912,13 +912,7 @@ pub(super) fn build_terminal_candidate(
             &environment.selected,
         );
     }
-    build_whole_candidate(
-        Arc::unwrap_or_clone(graph),
-        weights,
-        slot.provider,
-        environment,
-        None,
-    )
+    build_whole_candidate(graph, weights, slot.provider, environment, None)
 }
 
 pub(super) fn build_with_placement(
@@ -939,7 +933,7 @@ pub(super) fn build_with_placement(
     if matches!(environment.placement_mode.selection, Selection::Assigned(_))
         || (exclusive && !exclusive_host_recovery)
     {
-        return build_whole_candidate(graph, weights, ep, environment, None);
+        return build_whole_candidate(Arc::new(graph), weights, ep, environment, None);
     }
     let graph = Arc::new(graph);
     let mut homogeneous_host_discovery_attempted = false;
@@ -1171,7 +1165,7 @@ fn prepare_device_build<'a>(
 /// Compile a prepared candidate. An ordered whole-provider probe may not
 /// complete a partial Device claim with Host regions.
 pub(super) fn build_whole_candidate(
-    graph: Graph,
+    graph: Arc<Graph>,
     weights: Arc<WeightStore>,
     ep: Arc<dyn ExecutionProvider>,
     environment: SessionBuildEnvironment,
@@ -1190,7 +1184,7 @@ pub(super) fn build_whole_candidate(
     )?
     else {
         return build_selected_for_session(
-            graph,
+            Arc::unwrap_or_clone(graph),
             weights,
             ep,
             environment.placement_mode,
@@ -1210,7 +1204,7 @@ pub(super) fn build_whole_candidate(
         // independent Compile batches on this exact pinned image.
         let result = unsafe {
             SessionPlan::build_automatic_for_session(
-                &graph,
+                DeviceSource::Session(&graph),
                 &weights,
                 cpu.clone(),
                 device,
@@ -1295,7 +1289,7 @@ pub(super) fn build_whole_candidate(
 }
 
 pub(super) fn try_build_ordered_device_host_cover(
-    graph: &Graph,
+    graph: &Arc<Graph>,
     weights: &Arc<WeightStore>,
     slots: &[ProviderPlacement],
     mode: BuildPlacement,
@@ -1366,7 +1360,7 @@ pub(super) fn try_build_ordered_device_host_cover(
         // independent Compile batches on this exact pinned image.
         let cover = unsafe {
             SessionPlan::build_automatic_for_session(
-                graph,
+                DeviceSource::Session(graph),
                 weights,
                 completion.provider.clone(),
                 slot.provider.clone(),

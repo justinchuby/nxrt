@@ -1795,7 +1795,7 @@ impl crate::InferenceSession {
         // SAFETY: the caller certifies repeated Compile on this exact provider.
         let execution = unsafe {
             SessionPlan::compile_cover(
-                graph,
+                &DeviceSource::Borrowed(graph),
                 weights,
                 &providers,
                 &host,
@@ -1908,7 +1908,7 @@ impl crate::InferenceSession {
         // authorization as the session integration.
         let execution = unsafe {
             SessionPlan::build_automatic_for_session(
-                graph,
+                DeviceSource::Borrowed(graph),
                 weights,
                 host,
                 device,
@@ -1990,6 +1990,29 @@ impl DeviceCoverPolicy {
             Self::AllowHostCompilerFork { host, .. } => host,
             // The private Host context must not share the assigned Device slot.
             _ => EpId(u32::from(self.device_slot() == EpId(0))),
+        }
+    }
+}
+
+/// Session discovery already owns its source. Only the public borrowed
+/// entry points need a snapshot, and only once a cover has been found.
+pub(crate) enum DeviceSource<'a> {
+    Session(&'a Arc<Graph>),
+    Borrowed(&'a Graph),
+}
+
+impl DeviceSource<'_> {
+    fn graph(&self) -> &Graph {
+        match self {
+            Self::Session(source) => source,
+            Self::Borrowed(source) => source,
+        }
+    }
+
+    fn retain(&self) -> Arc<Graph> {
+        match self {
+            Self::Session(source) => Arc::clone(source),
+            Self::Borrowed(source) => Arc::new((*source).clone()),
         }
     }
 }
@@ -2863,7 +2886,6 @@ impl SessionPlan {
         unsafe {
             Self::compile_planned_cover(
                 plan,
-                graph,
                 weights,
                 &[host.clone(), device.clone()],
                 &host.provider,
@@ -2884,7 +2906,7 @@ impl SessionPlan {
         reason = "The session supplies its existing provider and preparation policies without changing default explicit-cover behavior"
     )]
     pub(crate) unsafe fn build_automatic_for_session(
-        graph: &Graph,
+        source: DeviceSource<'_>,
         weights: &Arc<WeightStore>,
         host: Arc<dyn ExecutionProvider>,
         device: Arc<dyn ExecutionProvider>,
@@ -2893,6 +2915,7 @@ impl SessionPlan {
         policy: DeviceCoverPolicy,
         whole: crate::plugin_provider::WholeDeviceAdmission<'_>,
     ) -> Result<Option<Self>> {
+        let graph = source.graph();
         let limits = build.limits;
         let model_path = build.model_path;
         let plugin = device
@@ -3027,7 +3050,7 @@ impl SessionPlan {
         // SAFETY: only a split uses repeated Compile, certified by the caller.
         let plan = unsafe {
             Self::compile_cover(
-                graph,
+                &source,
                 weights,
                 &providers,
                 &host,
@@ -3194,7 +3217,7 @@ impl SessionPlan {
         reason = "The shared build receives the checked source, provider placements, offers, and allocation limits"
     )]
     unsafe fn compile_cover(
-        graph: &Graph,
+        source: &DeviceSource<'_>,
         weights: &Arc<WeightStore>,
         providers: &[ProviderPlacement; 2],
         memory_owner: &Arc<dyn ExecutionProvider>,
@@ -3216,7 +3239,7 @@ impl SessionPlan {
                 "a split Device cover requires an assigned ordinal. Select a governed factory".into(),
             )),
         };
-        let source = Arc::new(graph.clone());
+        let source = source.retain();
         let mut bind = |slot: DeviceKernelSlot, ports: &DeviceRegionPorts| {
             partitions.push(compiled_partition(
                 &providers[1],
@@ -3246,7 +3269,6 @@ impl SessionPlan {
         unsafe {
             Self::compile_planned_cover(
                 plan,
-                graph,
                 weights,
                 providers,
                 memory_owner,
@@ -3264,7 +3286,6 @@ impl SessionPlan {
     )]
     unsafe fn compile_planned_cover(
         plan: HeterogeneousPlan,
-        graph: &Graph,
         weights: &Arc<WeightStore>,
         providers: &[ProviderPlacement; 2],
         memory_owner: &Arc<dyn ExecutionProvider>,
@@ -3273,6 +3294,13 @@ impl SessionPlan {
         scratch_bytes_per_region: usize,
         build: &DeviceBuild<'_>,
     ) -> Result<Option<Self>> {
+        let source = plan.legalized_graph.clone().ok_or_else(|| {
+            SessionError::Internal(
+                "selected Device cover lost its source graph; repeat placement before compiling"
+                    .into(),
+            )
+        })?;
+        let graph = source.as_ref();
         let mut compiled = match selection {
             DeviceSelection::Complete(_, kernel) => vec![kernel],
             DeviceSelection::Batch { offers, automatic } => {

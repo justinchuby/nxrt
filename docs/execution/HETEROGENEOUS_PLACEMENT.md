@@ -14,6 +14,12 @@ topologically ordered convex partitions. Each partition owns a Native
 `Executor` or an opaque Device invocation. `HeterogeneousPlan` determines
 node assignment, partition boundaries, and cross-provider transfers.
 
+Ordered Device probes share the session's immutable graph. A selected whole
+or mixed Device cover keeps that same source through compilation and execution.
+Candidates that need mutable preparation still get an independent graph.
+The public Device entry points that borrow a graph take an owned snapshot
+when they have a cover to bind, so the caller can release the original.
+
 The session owns a distinct identity and keeps the original allocation
 provider for session-level grants. It reads the legalized graph and canonical
 weights from the mixed plan. No empty CPU graph is compiled. Native statistics
