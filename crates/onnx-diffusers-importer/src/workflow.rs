@@ -761,10 +761,11 @@ fn conditioning(
             LiteralValue::Elements(vec![ScalarValue::Integer(1); tokens]),
         );
     if let Some(scale) = o.guidance_scale {
-        workflow = workflow.application_input_with_default(
+        workflow = workflow.application_control(
             "guidance_scale",
             "guidance_scale",
             contract("float32", &[])?,
+            nxrt_metadata::RuntimeInputRole::GuidanceScale,
             LiteralValue::Scalar(ScalarValue::Float(scale.into())),
         );
     }
@@ -936,10 +937,11 @@ fn register_stages(
 pub(super) mod pixel;
 fn scheduled(wf: WorkflowBuilder, default_steps: usize) -> Result<WorkflowBuilder> {
     Ok(wf
-        .application_input_with_default(
+        .application_control(
             "steps",
             "steps",
             contract("int64", &[])?,
+            nxrt_metadata::RuntimeInputRole::MaxIterations,
             LiteralValue::Scalar(ScalarValue::Integer(i64::try_from(default_steps)?)),
         )
         .literal_input(

@@ -2498,6 +2498,21 @@ impl WorkflowRuntime {
             }
             match value {
                 Some(value) => {
+                    if matches!(
+                        input.role,
+                        nxrt_metadata::SemanticInputRole::Runtime {
+                            role: nxrt_metadata::RuntimeInputRole::GuidanceScale,
+                            ..
+                        }
+                    ) && input.contract.shape.is_empty()
+                        && value.shape().is_empty()
+                        && value.dtype() == DataType::Float32
+                    {
+                        anyhow::ensure!(
+                            value.as_slice_f32()?[0].is_finite(),
+                            "workflow input '{name}' must be finite"
+                        );
+                    }
                     values.insert(name.clone(), value);
                 }
                 None if input.required && !host_supplied.contains(name) => {
