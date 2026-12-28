@@ -26537,11 +26537,13 @@ fn check_fixed_device_policy_defers_admission() {
     let split = pins
         .clone()
         .pin_region(crate::RegionSelector::Nodes([second].into()), EpId(0));
-    for unfixed in [
-        PlacementControl::new(),
-        PlacementControl::new().pin_region(crate::RegionSelector::Nodes([first].into()), slot),
-        split.clone(),
-    ] {
+    let mixed = crate::session_build::hetero_placement_env_enabled(true);
+    let partial =
+        PlacementControl::new().pin_region(crate::RegionSelector::Nodes([first].into()), slot);
+    for unfixed in [PlacementControl::new(), split.clone()]
+        .into_iter()
+        .chain(mixed.then_some(partial.clone()))
+    {
         let undecided = build(graph.clone(), unfixed);
         assert!(matches!(undecided, Err(SessionError::UnsupportedOp { .. })));
         assert!(
@@ -26665,6 +26667,25 @@ fn check_fixed_device_policy_defers_admission() {
         );
         assert_eq!(stats()[3] - before, 2);
         assert!(probes.lock().unwrap().is_empty());
+    }
+    if !mixed {
+        // One pinned Device fixes ownership of both calls when splitting is disabled.
+        let before = stats()[3];
+        let mut session = build(graph, partial).unwrap();
+        let cover = session.heterogeneous_plan().unwrap();
+        assert_eq!(cover.partitions.len(), 2);
+        assert!(
+            cover
+                .partitions
+                .iter()
+                .all(|part| part.ep == slot && part.is_compiled_device())
+        );
+        assert_eq!(stats()[3] - before, 2);
+        assert!(probes.lock().unwrap().is_empty());
+        let x = Tensor::from_f32(&[1], &[3.]).unwrap();
+        assert_eq!(session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(), [5.]);
+        drop(session);
+        assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
     }
 }
 
@@ -27703,6 +27724,39 @@ fn host_plugin_refines_a_clean_full_source_decline() {
             )
             .placement_control(control)
     };
+    if !crate::session_build::hetero_placement_env_enabled(true) {
+        let before = stats();
+        for control in [full, partial.clone()] {
+            let error = builder(control)
+                .build()
+                .err()
+                .expect("a split Host cover is disabled");
+            assert!(
+                matches!(
+                    error,
+                    SessionError::UnsupportedOp { .. }
+                        | SessionError::HeterogeneousExecutionUnsupported { .. }
+                ),
+                "{error}"
+            );
+        }
+        let error = builder(partial)
+            .compiled_host_placement(|_| {
+                panic!("a disabled split must not reach resource admission")
+            })
+            .build()
+            .err()
+            .expect("the pinned Host plugin cannot own Relu");
+        assert!(
+            matches!(
+                error,
+                SessionError::HeterogeneousExecutionUnsupported { .. }
+            ),
+            "{error}"
+        );
+        assert_eq!(stats()[2], before[2], "a disabled split must not compile");
+        return;
+    }
     for (mode, control) in [
         ("fully pinned", full),
         ("partially pinned", partial.clone()),
@@ -33464,27 +33518,17 @@ fn exclusive_standard_device_keeps_its_factory_and_reports_the_compiled_ordinal(
     chain.insert_node(tail);
     chain.set_outputs(vec![z]);
     let before = stats();
-    for (source, control) in [
-        (
-            graph.clone(),
-            PlacementControl::new()
-                .require_exclusive(slot)
-                .max_device_bytes(slot, 1 << 20),
-        ),
-        (
-            chain.clone(),
-            PlacementControl::new().pin_region(crate::RegionSelector::Nodes([writer].into()), slot),
-        ),
-    ] {
-        assert!(matches!(
-            build_with_control(source, plugin(self_enumerated, None), control),
-            Err(SessionError::UnsupportedOp { .. })
-        ));
-    }
+    let bounded = PlacementControl::new()
+        .require_exclusive(slot)
+        .max_device_bytes(slot, 1 << 20);
+    assert!(matches!(
+        build_with_control(graph.clone(), plugin(self_enumerated, None), bounded),
+        Err(SessionError::UnsupportedOp { .. })
+    ));
     assert_eq!(
         stats(),
         before,
-        "a memory ceiling or partial pin cannot admit whole compilation"
+        "a memory ceiling cannot admit whole compilation"
     );
     for hint in [None, Some(7)] {
         let before = stats();
@@ -33548,7 +33592,7 @@ fn exclusive_standard_device_keeps_its_factory_and_reports_the_compiled_ordinal(
     );
     let tagged = plugin(hardware(7), Some(7));
     let strict = crate::session_build::build_ordered_with_mode(
-        chain,
+        chain.clone(),
         weights(),
         crate::ExecutionProviderOrder::new(tagged),
         false,
@@ -33602,6 +33646,31 @@ fn exclusive_standard_device_keeps_its_factory_and_reports_the_compiled_ordinal(
         expected[0] += 1.;
         assert_eq!(output[0].shape, [values.len()]);
         assert_eq!(output[0].to_vec_f32(), expected);
+    }
+    let before = stats();
+    let partial =
+        PlacementControl::new().pin_region(crate::RegionSelector::Nodes([writer].into()), slot);
+    let decline = build_with_control(chain, plugin(self_enumerated, None), partial)
+        .err()
+        .expect("a partial whole claim cannot compile");
+    if crate::session_build::hetero_placement_env_enabled(true) {
+        assert!(
+            matches!(decline, SessionError::UnsupportedOp { .. }),
+            "{decline}"
+        );
+        assert_eq!(stats(), before);
+    } else {
+        // The pin forces the original factory to try the whole graph.
+        assert!(
+            matches!(
+                decline,
+                SessionError::Optimize(
+                    nxrt_ir::graph_rewrite::OptimizerError::ProviderDeclined { .. }
+                )
+            ),
+            "{decline}"
+        );
+        assert_eq!(stats(), [before[0] + 1, before[1] + 1, before[2]]);
     }
     // SAFETY: this callback only reads a fixture-global counter.
     assert_eq!(
