@@ -46,9 +46,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 
 use nxrt_ep_api::abi::{
-    CLOSED_SOURCE_REGION_REQUIRED, NativeLeafNodePolicy, NativeLeafRegionOffers,
-    NativeLeafSingleton, OrtGraphView, PluginDeviceAllocation, PluginDevicePorts,
-    PluginOutputDisposition, StrictDeviceProbe, uses_runtime_leaf_compatibility,
+    CLOSED_SOURCE_REGION_REQUIRED, NativeLeafNodePolicy, NativeLeafRegionOffers, OrtGraphView,
+    PluginDeviceAllocation, PluginDevicePorts, PluginOutputDisposition, StrictDeviceProbe,
+    uses_runtime_leaf_compatibility,
 };
 use nxrt_ep_api::executor_artifacts::ExecutorKernelScope;
 use nxrt_ep_api::{
@@ -5544,27 +5544,34 @@ pub(super) fn check_whole_completion(
     requested: &[ProviderPlacement],
     last: &ProviderPlacement,
 ) -> Result<()> {
-    for id in graph.nodes().keys() {
-        let singleton = NativeLeafSingleton::new(graph, id).expect("live source node");
-        if let Err(decline) = singleton.offer(last.provider.as_ref()) {
-            let mut reasons: Vec<_> = requested
-                .iter()
-                .enumerate()
-                .map(|(slot_index, slot)| LeafDecline {
-                    slot_index,
-                    provider: slot.provider.name(),
-                    reason: CLOSED_SOURCE_REGION_REQUIRED.into(),
-                })
-                .collect();
-            reasons.push(LeafDecline {
-                slot_index: requested.len(),
-                provider: last.provider.name(),
-                reason: decline.into_reason(),
-            });
-            return Err(uncovered_source_node(graph, id, reasons));
-        }
+    if let Some((id, decline)) =
+        nxrt_ep_api::source_region::independent_cover_gap(graph, last.provider.as_ref())?
+    {
+        let mut reasons: Vec<_> = requested
+            .iter()
+            .enumerate()
+            .map(|(slot_index, slot)| LeafDecline {
+                slot_index,
+                provider: slot.provider.name(),
+                reason: CLOSED_SOURCE_REGION_REQUIRED.into(),
+            })
+            .collect();
+        reasons.push(LeafDecline {
+            slot_index: requested.len(),
+            provider: last.provider.name(),
+            reason: decline.into_reason(),
+        });
+        return Err(uncovered_source_node(graph, id, reasons));
     }
     Ok(())
+}
+
+pub(super) fn standalone_policy(node: &nxrt_ir::Node, sole_provider: bool) -> NativeLeafNodePolicy {
+    if sole_provider && executor_owns_node(node) {
+        NativeLeafNodePolicy::ExecutorOwned
+    } else {
+        NativeLeafNodePolicy::ProbeProvider
+    }
 }
 
 fn standalone_region_offers(
@@ -5579,13 +5586,7 @@ fn standalone_region_offers(
     Ok(view.offer_native_leaf_regions(
         slot.provider.as_ref(),
         retained.iter().map(|region| region.nodes.as_slice()),
-        |node| {
-            if sole_provider && executor_owns_node(node) {
-                NativeLeafNodePolicy::ExecutorOwned
-            } else {
-                NativeLeafNodePolicy::ProbeProvider
-            }
-        },
+        |node| standalone_policy(node, sole_provider),
         decline,
     )?)
 }

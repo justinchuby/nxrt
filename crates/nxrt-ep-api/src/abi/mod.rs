@@ -156,8 +156,7 @@ pub type RetainModelFunction = unsafe extern "C" fn(*const u8, usize, u64) -> u8
 
 pub use crate::source_region::{
     CLOSED_SOURCE_REGION_REQUIRED, NativeLeafDecline, NativeLeafNodePolicy, NativeLeafRegionOffers,
-    NativeLeafSingleton, NativeLeafSingletonOffer, SourceRegionView as OrtGraphView, SubgraphClaim,
-    uses_runtime_leaf_compatibility,
+    SourceRegionView as OrtGraphView, SubgraphClaim, uses_runtime_leaf_compatibility,
 };
 
 /// Result of asking an ORT plugin EP factory whether a cached `EPContext`

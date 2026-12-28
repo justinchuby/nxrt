@@ -31,8 +31,8 @@ use nxrt_cost_model::{
     NodeWorkloadAnalysis, PhaseKind, PlacementCostModel, RooflineRegime, WorkloadClass,
     analyze_graph, tensor_storage_bytes,
 };
+mod independent;
 mod preferences;
-mod singletons;
 use nxrt_ep_api::{EpId, ExecutionProvider, SharedWeightGroup, WeightId};
 use nxrt_executor::placement_source;
 use nxrt_ir::{DeviceId, Graph, NodeId, ValueId, WeightRef};
@@ -923,7 +923,7 @@ enum PlacementEvidence<'a> {
         constraints: CoverConstraints<'a>,
         rationale: PlacementRationale,
     },
-    Singletons(HashMap<NodeId, singletons::NodeDecision>),
+    Independent(HashMap<NodeId, independent::NodeDecision>),
 }
 
 #[derive(Default)]
@@ -3546,19 +3546,27 @@ impl PlacementPlanner {
                 },
             )
         } else {
-            let decisions = self.score_singletons(singletons::SingletonInputs {
-                graph: &planned_graph,
-                analyses: &analyses,
-                constraints,
-                effective_budgets: &effective_budgets,
-                init_byte_sizes: &init_byte_sizes,
-                shared_weights: &shared_weights,
-                held: &held,
-            })?;
+            let order = planned_graph.topological_order()?;
+            let regions =
+                self.independent_candidates(&planned_graph, &order, &constraints.hard, &analyses);
+            let decisions = self.rank_independent_regions(
+                regions,
+                &order,
+                independent::RankingInputs {
+                    graph: &planned_graph,
+                    analyses: &analyses,
+                    excluded: &constraints.hard.excluded,
+                    pins: constraints.pinned_nodes,
+                    effective_budgets: &effective_budgets,
+                    init_byte_sizes: &init_byte_sizes,
+                    shared_weights: &shared_weights,
+                    held: &held,
+                },
+            )?;
             let cover = plan_assigned(planned_graph, legalized, &provider_slots, |node| {
                 decisions.get(&node).map(|decision| decision.selected.ep)
             })?;
-            (cover, PlacementEvidence::Singletons(decisions))
+            (cover, PlacementEvidence::Independent(decisions))
         };
         if let Some((_, Some(device))) = assigned_device {
             for partition in &mut heterogeneous.partitions {
@@ -3623,7 +3631,7 @@ impl PlacementPlanner {
                         rationale,
                     ))
                 }
-                PlacementEvidence::Singletons(_) => None,
+                PlacementEvidence::Independent(_) => None,
             };
             let mut has_spilled = false;
 
@@ -3647,7 +3655,7 @@ impl PlacementPlanner {
                         }
                         None
                     }
-                    PlacementEvidence::Singletons(decisions) => Some(&decisions[&nid]),
+                    PlacementEvidence::Independent(decisions) => Some(&decisions[&nid]),
                 };
                 metrics.include(
                     analysis,

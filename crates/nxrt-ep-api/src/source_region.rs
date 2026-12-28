@@ -327,9 +327,12 @@ pub enum NativeLeafRegionOffers {
 }
 
 /// Caller policy before the legacy adapter checks provider capability.
+#[derive(Clone)]
 pub enum NativeLeafNodePolicy {
     /// Ask the provider for standalone kernel support.
     ProbeProvider,
+    /// Use an inherited or explicitly converted revision on the original ports.
+    AtOpset(u64),
     /// The caller's executor owns this structural node, not the provider.
     ExecutorOwned,
     /// Leave the node uncovered with the caller's reason.
@@ -350,6 +353,7 @@ pub fn uses_runtime_leaf_compatibility(node: &Node) -> bool {
 #[derive(Debug)]
 pub enum NativeLeafDecline {
     ClosedSourceRequired,
+    Excluded(Cow<'static, str>),
     Provider(Cow<'static, str>),
 }
 
@@ -357,64 +361,64 @@ impl NativeLeafDecline {
     pub fn into_reason(self) -> Cow<'static, str> {
         match self {
             Self::ClosedSourceRequired => CLOSED_SOURCE_REGION_REQUIRED.into(),
-            Self::Provider(reason) => reason,
+            Self::Provider(reason) | Self::Excluded(reason) => reason,
         }
     }
 }
 
-/// One source singleton that legacy providers may offer for independent scoring.
-pub struct NativeLeafSingleton<'graph> {
-    graph: &'graph Graph,
-    node: &'graph Node,
-}
-
-/// A provider's accepted compatibility singleton. Membership and ordered
-/// ports are fixed by the borrowed source graph, without allocating a boundary
-/// for a caller that only needs admission.
-pub struct NativeLeafSingletonOffer<'graph> {
+/// An independent source region. Its ports borrow the exact source until
+/// extraction. A compiler's indivisible multi-node claim cannot produce one.
+pub struct IndependentRegion<'graph> {
     graph: &'graph Graph,
     node: NodeId,
+    executor_owned: bool,
 }
 
-impl<'graph> NativeLeafSingleton<'graph> {
-    /// Bind one live source node for independent compatibility offers.
-    pub fn new(graph: &'graph Graph, node: NodeId) -> Option<Self> {
-        Some(Self {
-            graph,
-            node: graph.try_node(node)?,
-        })
-    }
+/// The outcome for one provider, in the order supplied by the caller.
+pub type IndependentOffer<'g> = std::result::Result<IndependentRegion<'g>, NativeLeafDecline>;
 
-    /// Ask the provider for a standalone compatibility offer, not a compiled
-    /// region. A decline keeps the provider's original diagnostic.
-    pub fn offer(
-        &self,
+impl<'g> IndependentRegion<'g> {
+    fn resolve(
+        graph: &'g Graph,
+        node: &Node,
         provider: &dyn ExecutionProvider,
-    ) -> std::result::Result<NativeLeafSingletonOffer<'graph>, NativeLeafDecline> {
-        let opset = self.graph.effective_opset(self.node).unwrap_or(u64::MAX);
-        self.offer_at_opset(provider, opset)
+        policy: NativeLeafNodePolicy,
+    ) -> IndependentOffer<'g> {
+        let opset = match policy {
+            NativeLeafNodePolicy::Excluded(reason) => {
+                return Err(NativeLeafDecline::Excluded(reason));
+            }
+            NativeLeafNodePolicy::ExecutorOwned => {
+                return Ok(Self {
+                    graph,
+                    node: node.id(),
+                    executor_owned: true,
+                });
+            }
+            NativeLeafNodePolicy::ProbeProvider => graph.effective_opset(node).unwrap_or(u64::MAX),
+            NativeLeafNodePolicy::AtOpset(opset) => opset,
+        };
+        if provider.requires_closed_source_regions() && !uses_runtime_leaf_compatibility(node) {
+            return Err(NativeLeafDecline::ClosedSourceRequired);
+        }
+        match crate::capability::node_capability_at_opset(graph, node, opset, provider) {
+            KernelMatch::Supported { .. } => Ok(Self {
+                graph,
+                node: node.id(),
+                executor_owned: false,
+            }),
+            KernelMatch::Unsupported { reason } => Err(NativeLeafDecline::Provider(reason)),
+        }
     }
 
-    /// Query a singleton at a resolved opset, including a revision inherited
-    /// by a lexical scope or supplied by an explicit conversion comparison.
-    pub fn offer_at_opset(
-        &self,
-        provider: &dyn ExecutionProvider,
-        opset: u64,
-    ) -> std::result::Result<NativeLeafSingletonOffer<'graph>, NativeLeafDecline> {
-        probe_native_leaf(self.graph, self.node, opset, provider)?;
-        Ok(NativeLeafSingletonOffer {
-            graph: self.graph,
-            node: self.node.id(),
-        })
+    pub fn executor_owned(&self) -> bool {
+        self.executor_owned
     }
-}
 
-impl NativeLeafSingletonOffer<'_> {
     pub fn into_claim(self, view: &GraphView<'_>) -> Result<crate::SourceRegionClaim> {
         let invalid_source = || {
             EpError::KernelFailed(format!(
-                "legacy singleton offer for source node #{} requires its original source view; derive the claim from the graph used to query the offer",
+                "independent region for source node #{} requires its original source view; derive the claim from the graph used to query the offer",
                 self.node.0,
             ))
         };
@@ -430,19 +434,49 @@ impl NativeLeafSingletonOffer<'_> {
     }
 }
 
-fn probe_native_leaf(
+/// Stream independent region alternatives in the requested source order.
+/// The inner iterator preserves provider order, including declines. A whole
+/// cover can stop at its first gap and function expansion at its first match.
+/// Costed placement consumes all alternatives for one region before advancing.
+/// This never allocates a node-by-provider table or splits compiler claims.
+pub fn independent_source_regions<'g, 'ep>(
+    graph: &'g Graph,
+    order: impl IntoIterator<Item = NodeId>,
+    providers: impl Iterator<Item = &'ep dyn ExecutionProvider> + Clone,
+    policy: impl Fn(&Node, usize) -> NativeLeafNodePolicy + Copy,
+) -> impl Iterator<Item = Result<(&'g Node, impl Iterator<Item = IndependentOffer<'g>>)>> {
+    order.into_iter().map(move |id| {
+        let node = graph.try_node(id).ok_or_else(|| {
+            EpError::KernelFailed(format!(
+                "independent region references missing source node #{}. Rebuild the region order from the current graph",
+                id.0
+            ))
+        })?;
+        let offers = providers.clone().enumerate().map(move |(index, provider)| {
+            IndependentRegion::resolve(graph, node, provider, policy(node, index))
+        });
+        Ok((node, offers))
+    })
+}
+
+/// Check a terminal provider without constructing a view or partition DAG.
+/// The first decline follows live source order, even for a non-topological IR.
+pub fn independent_cover_gap(
     graph: &Graph,
-    node: &Node,
-    opset: u64,
     provider: &dyn ExecutionProvider,
-) -> std::result::Result<(), NativeLeafDecline> {
-    if provider.requires_closed_source_regions() && !uses_runtime_leaf_compatibility(node) {
-        return Err(NativeLeafDecline::ClosedSourceRequired);
+) -> Result<Option<(NodeId, NativeLeafDecline)>> {
+    for row in independent_source_regions(
+        graph,
+        graph.nodes().keys(),
+        std::iter::once(provider),
+        |_, _| NativeLeafNodePolicy::ProbeProvider,
+    ) {
+        let (node, mut offers) = row?;
+        if let Err(decline) = offers.next().expect("one provider") {
+            return Ok(Some((node.id(), decline)));
+        }
     }
-    match crate::capability::node_capability_at_opset(graph, node, opset, provider) {
-        KernelMatch::Supported { .. } => Ok(()),
-        KernelMatch::Unsupported { reason } => Err(NativeLeafDecline::Provider(reason)),
-    }
+    Ok(None)
 }
 
 impl<'view, 'graph> SourceRegionView<'view, 'graph> {
@@ -593,36 +627,33 @@ impl<'view, 'graph> SourceRegionView<'view, 'graph> {
         &self,
         ep: &dyn ExecutionProvider,
         retained: impl IntoIterator<Item = &'regions [NodeId]>,
-        mut policy: impl FnMut(&Node) -> NativeLeafNodePolicy,
+        policy: impl Fn(&Node) -> NativeLeafNodePolicy,
         mut decline: impl FnMut(NodeId, Cow<'static, str>),
     ) -> Result<NativeLeafRegionOffers> {
         let total = self.view.nodes().len();
         let (covered, retained_dag) = self.retained_source_regions(retained)?;
         let mut admitted = vec![false; total];
         let mut count = 0;
-        for index in self.view.nodes() {
-            let node = self.view.node(index);
-            if covered
+        let uncovered = self.view.nodes().filter(|index| {
+            !covered
                 .as_ref()
                 .is_some_and(|covered| covered[index.as_usize()])
-            {
+        });
+        let order = uncovered.map(|index| self.view.node_id(index));
+        for row in
+            independent_source_regions(self.view.graph(), order, std::iter::once(ep), |node, _| {
+                policy(node)
+            })
+        {
+            let (node, mut candidates) = row?;
+            if let Err(reason) = candidates.next().expect("one provider") {
+                decline(node.id(), reason.into_reason());
                 continue;
             }
-            let rejection = match policy(node) {
-                NativeLeafNodePolicy::ProbeProvider => {
-                    let graph = self.view.graph();
-                    let opset = graph.effective_opset(node).unwrap_or(u64::MAX);
-                    probe_native_leaf(graph, node, opset, ep)
-                        .err()
-                        .map(NativeLeafDecline::into_reason)
-                }
-                NativeLeafNodePolicy::ExecutorOwned => None,
-                NativeLeafNodePolicy::Excluded(reason) => Some(reason),
-            };
-            if let Some(reason) = rejection {
-                decline(node.id(), reason);
-                continue;
-            }
+            let index = self
+                .view
+                .node_index(node.id())
+                .expect("node in current view");
             admitted[index.as_usize()] = true;
             count += 1;
         }
