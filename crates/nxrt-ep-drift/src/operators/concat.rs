@@ -1,4 +1,4 @@
-//! Bit-preserving concatenation on Drift graphs and shared half-word storage.
+//! Bit-preserving concatenation on Drift graphs and shared subword storage.
 
 use std::sync::{Arc, Mutex};
 
@@ -51,7 +51,7 @@ pub(super) fn supports(node: &Node, shapes: &[Shape], dtypes: &[DataType]) -> bo
     shapes.len() == dtypes.len()
         && (matches!(
             dtype,
-            DataType::Float16 | DataType::BFloat16 | DataType::Float32
+            DataType::Float16 | DataType::BFloat16 | DataType::Float32 | DataType::Bool
         ) || (cfg!(target_endian = "little") && *dtype == DataType::Int64))
         && dtypes.iter().all(|kind| kind == dtype)
         && shapes.iter().enumerate().all(|(index, shape)| {
@@ -88,12 +88,14 @@ struct Compiled {
     graph: DeviceGraph,
 }
 
-// Half rows can end mid-word. Small standalone joins also use shared
+// Mask and half rows can end mid-word. Small standalone joins also use shared
 // storage to avoid a graph submission and repacking.
 fn use_shared_storage(dtype: DataType, bytes: Option<usize>) -> bool {
-    matches!(dtype, DataType::Float16 | DataType::BFloat16)
-        || (matches!(dtype, DataType::Float32 | DataType::Int64)
-            && bytes.is_some_and(|size| size <= super::MAX_HOST_LAYOUT_BYTES))
+    matches!(
+        dtype,
+        DataType::Float16 | DataType::BFloat16 | DataType::Bool
+    ) || (matches!(dtype, DataType::Float32 | DataType::Int64)
+        && bytes.is_some_and(|size| size <= super::MAX_HOST_LAYOUT_BYTES))
 }
 
 impl Kernel for Concat {
@@ -253,12 +255,12 @@ impl Kernel for Concat {
 }
 
 #[test]
-fn concat_admits_matching_half_caches_with_odd_row_width() {
+fn concat_admits_matching_subword_inputs_with_odd_row_width() {
     use nxrt_ir::{Attribute, NodeId, static_shape};
     let mut node = Node::new(NodeId(0), "Concat", vec![], vec![]);
     node.attributes.insert("axis".into(), Attribute::Int(-2));
     let shapes = [static_shape([1, 2, 0, 3]), static_shape([1, 2, 5, 3])];
-    for dt in [DataType::Float16, DataType::BFloat16] {
+    for dt in [DataType::Float16, DataType::BFloat16, DataType::Bool] {
         assert!(supports(&node, &shapes, &[dt, dt]));
         assert!(!supports(&node, &shapes, &[dt, DataType::Float32]));
     }
@@ -272,7 +274,7 @@ fn standalone_concat_uses_the_shared_layout_budget() {
         assert!(!use_shared_storage(dt, Some(limit + 8)));
         assert!(!use_shared_storage(dt, None));
     }
-    for dt in [DataType::BFloat16, DataType::Float16] {
+    for dt in [DataType::BFloat16, DataType::Float16, DataType::Bool] {
         assert!(use_shared_storage(dt, Some(limit + 2)));
     }
     assert!(!use_shared_storage(DataType::Int32, Some(4)));

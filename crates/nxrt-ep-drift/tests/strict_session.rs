@@ -3968,6 +3968,41 @@ fn check_gemm(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyh
             "strict Gemm beta={beta} differs"
         );
     }
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let batch = Dim::Symbolic(g.intern_symbol("batch"));
+    let tokens = Dim::Symbolic(g.intern_symbol("tokens"));
+    let x = g.create_named_value("x", DataType::Float32, vec![batch, tokens, Dim::Static(3)]);
+    let w = g.create_named_value("w", DataType::Float32, static_shape([4, 3]));
+    let c = g.create_named_value("c", DataType::Float32, static_shape([4]));
+    let y = g.create_named_value("y", DataType::Float32, vec![batch, tokens, Dim::Static(4)]);
+    g.set_inputs(vec![x, w, c]);
+    g.set_outputs(vec![y]);
+    let mut n = Node::new(NodeId(0), "Gemm", vec![Some(x), Some(w), Some(c)], vec![y]);
+    n.attributes.insert("transB".into(), Attribute::Int(1));
+    g.insert_node(n);
+    let mut session = build(g)?;
+    let bias = Tensor::from_f32(&[4], &[1., 2., 3., 4.])?;
+    for (batch, tokens) in [(1, 3), (2, 5), (3, 1), (1, 3)] {
+        let values = (0..batch * tokens * 3)
+            .map(|i| i as f32 - 6.)
+            .collect::<Vec<_>>();
+        let x = Tensor::from_f32(&[batch, tokens, 3], &values)?;
+        let out = session.run(&[("x", &x), ("w", &b), ("c", &bias)])?;
+        let expected = values
+            .chunks_exact(3)
+            .flat_map(|row| {
+                [
+                    row[0] + 1.,
+                    row[1] + 2.,
+                    row[2] + 3.,
+                    row.iter().sum::<f32>() + 4.,
+                ]
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(out[0].shape, [batch, tokens, 4]);
+        assert_eq!(out[0].to_vec_f32(), expected);
+    }
     println!("PASS: strict FP32 Gemm with transposes, alpha, and broadcast bias");
     Ok(())
 }
@@ -27142,23 +27177,41 @@ fn strict_predicate_rebinds_across_shared_storage_limit() -> anyhow::Result<()> 
 #[test]
 #[ignore = "requires built Drift plugin and native backend libraries"]
 fn strict_concat_rebinds_between_slab_and_interleaved_layouts() -> anyhow::Result<()> {
-    let mut g = Graph::new();
-    g.set_opset_import("", 29);
-    let rows = Dim::Symbolic(g.intern_symbol("rows"));
-    let [left, right] = ["left", "right"]
-        .map(|name| g.create_named_value(name, DataType::Int64, vec![rows, Dim::Static(1)]));
-    let joined = g.create_named_value("joined", DataType::Int64, vec![rows, Dim::Static(2)]);
-    g.set_inputs(vec![left, right]);
-    g.set_outputs(vec![joined]);
-    let mut node = Node::new(
-        NodeId(0),
-        "Concat",
-        vec![Some(left), Some(right)],
-        vec![joined],
-    );
-    node.attributes.insert("axis".into(), Attribute::Int(-1));
-    g.insert_node(node);
-    let mut session = strict_test_builder()?(g)?;
+    let make = |dtype| -> anyhow::Result<InferenceSession> {
+        let mut g = Graph::new();
+        g.set_opset_import("", 29);
+        let rows = Dim::Symbolic(g.intern_symbol("rows"));
+        let [left, right] = ["left", "right"]
+            .map(|name| g.create_named_value(name, dtype, vec![rows, Dim::Static(1)]));
+        let joined = g.create_named_value("joined", dtype, vec![rows, Dim::Static(2)]);
+        g.set_inputs(vec![left, right]);
+        g.set_outputs(vec![joined]);
+        let mut node = Node::new(
+            NodeId(0),
+            "Concat",
+            vec![Some(left), Some(right)],
+            vec![joined],
+        );
+        node.attributes.insert("axis".into(), Attribute::Int(-1));
+        g.insert_node(node);
+        strict_test_builder()?(g)
+    };
+    let mut masks = make(DataType::Bool)?;
+    for rows in [1, 7, 16385, 3] {
+        let a = (0..rows).map(|i| u8::from(i % 2 == 0)).collect::<Vec<_>>();
+        let b = (0..rows).map(|i| u8::from(i % 3 == 0)).collect::<Vec<_>>();
+        let left = Tensor::from_raw(DataType::Bool, vec![rows, 1], &a)?;
+        let right = Tensor::from_raw(DataType::Bool, vec![rows, 1], &b)?;
+        let y = masks.run(&[("left", &left), ("right", &right)])?;
+        assert_eq!(
+            y[0].as_bytes(),
+            a.into_iter()
+                .zip(b)
+                .flat_map(|(a, b)| [a, b])
+                .collect::<Vec<_>>()
+        );
+    }
+    let mut session = make(DataType::Int64)?;
     // Two INT64 columns cross the shared layout budget at 2049 rows.
     for rows in [2048, 2049, 1, 2049] {
         let a: Vec<_> = (0..rows).map(|i| i64::MIN + i as i64).collect();
