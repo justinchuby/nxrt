@@ -94,10 +94,58 @@ impl GroupNorm {
     }
 }
 
+pub enum ResidualConvs {
+    Dense([SpatialProjection; 2]),
+    /// Bias-free depthwise 3x3 and pointwise 1x1 pairs.
+    Separable([(String, String); 2]),
+}
+impl ResidualConvs {
+    fn apply(
+        &self,
+        op: &mut OpBuilder<'_>,
+        ctx: &SpatialContext<'_>,
+        x: &Value,
+        c: usize,
+        index: usize,
+    ) -> Result<(Value, usize)> {
+        match self {
+            Self::Dense(pair) => ctx.conv(op, &pair[index], x, c, 3),
+            Self::Separable(pair) => {
+                let (depth, point) = &pair[index];
+                let out = ctx
+                    .tensors
+                    .get(point)
+                    .and_then(|p| p.logical_shape.first())
+                    .copied()
+                    .ok_or_else(|| invalid("missing pointwise projection"))?;
+                let w = read_parameter(
+                    op,
+                    &shaped_parameter(ctx.tensors, depth, &[c, 1, 3, 3])?,
+                    ctx.dtype,
+                )?;
+                let y = op.onnx(
+                    "Conv",
+                    &[x.into(), (&w).into()],
+                    &[
+                        ("group", Attribute::Int(c as i64)),
+                        ("pads", Attribute::Ints(vec![1; 4])),
+                    ],
+                )?;
+                let w = read_parameter(
+                    op,
+                    &shaped_parameter(ctx.tensors, point, &[out, c, 1, 1])?,
+                    ctx.dtype,
+                )?;
+                Ok((op.onnx("Conv", &[(&y).into(), (&w).into()], &[])?, out))
+            }
+        }
+    }
+}
+
 /// Two pre-activation convolutions with an optional additive time projection.
 pub struct ResidualBlock {
     pub norms: [GroupNorm; 2],
-    pub convolutions: [SpatialProjection; 2],
+    pub convolutions: ResidualConvs,
     pub time: Option<Linear>,
     pub shortcut: Option<SpatialProjection>,
 }
@@ -114,7 +162,7 @@ impl ResidualBlock {
     ) -> Result<(Value, usize)> {
         let h = self.norms[0].forward(op, ctx, x, channels)?;
         let h = Activation::Silu.forward(op, h)?;
-        let (mut h, width) = ctx.conv(op, &self.convolutions[0], &h, channels, 3)?;
+        let (mut h, width) = self.convolutions.apply(op, ctx, &h, channels, 0)?;
         match (&self.time, activated_time) {
             (Some(linear), Some(time)) if linear.output_width() == width => {
                 let t = linear.forward(op, time.clone())?;
@@ -130,16 +178,18 @@ impl ResidualBlock {
         }
         let h = self.norms[1].forward(op, ctx, &h, width)?;
         let h = Activation::Silu.forward(op, h)?;
-        let (h, out) = ctx.conv(op, &self.convolutions[1], &h, width, 3)?;
+        let (h, out) = self.convolutions.apply(op, ctx, &h, width, 1)?;
         let (skip, skip_width) = match &self.shortcut {
             Some(projection) => ctx.conv(op, projection, x, channels, 1)?,
             None => (x.clone(), channels),
         };
-        if width != out || skip_width != width {
+        if skip_width != out
+            || (matches!(self.convolutions, ResidualConvs::Dense(_)) && width != out)
+        {
             return Err(invalid(format!(
-                "residual output {out} and shortcut {skip_width} must match block width {width}; check the shortcut and convolution dimensions"
+                "residual output {out} and shortcut {skip_width} must agree after projection from width {width}; check the shortcut and convolution dimensions"
             )));
         }
-        Ok((op.add(&h, &skip)?, width))
+        Ok((op.add(&h, &skip)?, out))
     }
 }

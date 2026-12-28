@@ -197,6 +197,24 @@ starts fresh. The model generates an unconditional clip at the checkpoint
 length. There is no text encoder. Use original FP32 SafeTensors weights.
 PyTorch pickle files, custom betas and variable-length cropping are unsupported.
 
+## DreamLite prediction
+
+Use `DreamLite { batch, height, width, tokens }.import(...)` on a
+`DreamLiteUNetModel` directory and package with `into_transformer()`.
+Supply FP32 `sample` [B,C,H,W], `timestep` [B], `encoder_hidden_states`
+[B,tokens,input_width] and `encoder_attention_mask` [B,tokens] with 1
+for valid tokens. For time conditioning also pass `time_ids` [B,N],
+typically original image height and width. The projection input width
+divided by the time feature width gives N. Read `noise_pred` with the
+sample shape. The profile uses external prompt states and fixed latent
+geometry. Sampling and decoding are separate stages.
+
+The importer accepts original F16, BF16 or F32 weights with FP32
+computation. It supports separable residual convolutions, optional
+`text_proj_rms`, per-head Q/K RMSNorm, grouped attention, stages
+without self-attention and multiple middle layers. Use a scalar
+cross-attention width and symmetric transformer depths per resolution.
+
 ## AudioLDM2 prediction
 
 Call `AudioUnet { batch, height, width, tokens: [n0, n1] }.import(...)`

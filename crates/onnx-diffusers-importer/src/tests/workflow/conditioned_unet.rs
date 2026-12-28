@@ -536,3 +536,4 @@ fn independent_audio_contexts() -> Result<()> {
     }
     Ok(())
 }
+mod lite;

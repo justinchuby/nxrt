@@ -9,7 +9,7 @@ use crate::{
     nn::{Activation, Linear},
 };
 use nxrt_ir::{Attribute, DataType, TensorData};
-pub use residual::{GroupNorm, ResidualBlock, SpatialContext};
+pub use residual::{GroupNorm, ResidualBlock, ResidualConvs, SpatialContext};
 
 fn invalid(reason: impl std::fmt::Display) -> MobiusError {
     MobiusError::InvalidArgument(format!("diffusion conditioning: {reason}"))

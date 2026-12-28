@@ -20,8 +20,10 @@ enum Source<'a> {
     Pixel,
     Video(VideoUnet),
     Audio,
+    Lite,
 }
 pub(super) struct Config {
+    pub lite: Option<lite::Settings>,
     pub audio: Option<audio::Routes>,
     pub temporal: Option<SpatioTemporal>,
     pub output_channels: usize,
@@ -76,6 +78,9 @@ impl Config {
     pub(super) fn audio(c: &Value) -> Result<Self> {
         Self::read(c, Source::Audio)
     }
+    pub(super) fn lite(c: &Value) -> Result<Self> {
+        Self::read(c, Source::Lite)
+    }
     fn read(c: &Value, source: Source<'_>) -> Result<Self> {
         let pixel = matches!(source, Source::Pixel);
         let dual = matches!(source, Source::Audio);
@@ -99,35 +104,19 @@ impl Config {
         ] {
             fields.remove(key);
         }
+        let lite = if matches!(source, Source::Lite) {
+            Some(lite::Settings::parse(&mut fields)?)
+        } else {
+            None
+        };
         let temporal = if let Some(geometry) =
             video.filter(|_| c["_class_name"] == "UNetSpatioTemporalConditionModel")
         {
-            let dim: usize = serde_json::from_value(
-                fields
-                    .remove("addition_time_embed_dim")
-                    .context("missing time dimension")?,
-            )?;
-            let proj: usize = serde_json::from_value(
-                fields
-                    .remove("projection_class_embeddings_input_dim")
-                    .context("missing additional projection width")?,
-            )?;
-            ensure!(
-                (2..=65536).contains(&dim)
-                    && dim.is_multiple_of(2)
-                    && proj > 0
-                    && proj <= 65536
-                    && proj.is_multiple_of(dim),
-                "invalid additional time dimensions"
-            );
+            let (dim, ids) = time_dimensions(&mut fields)?;
             if let Some(n) = fields.remove("num_frames") {
                 ensure!(n.as_u64().is_some_and(|v| v > 0), "invalid num_frames");
             }
-            Some(SpatioTemporal {
-                geometry,
-                dim,
-                ids: proj / dim,
-            })
+            Some(SpatioTemporal { geometry, dim, ids })
         } else {
             None
         };
@@ -175,6 +164,8 @@ impl Config {
                 "_class_name",
                 json!(if pixel {
                     "UNet2DModel"
+                } else if lite.is_some() {
+                    "DreamLiteUNetModel"
                 } else if dual {
                     "AudioLDM2UNet2DConditionModel"
                 } else if svd {
@@ -198,6 +189,8 @@ impl Config {
                 "mid_block_type",
                 json!(if pixel {
                     "UNetMidBlock2D"
+                } else if lite.is_some() {
+                    "DreamLiteUNetMidBlock2DCrossAttn"
                 } else {
                     "UNetMidBlock2DCrossAttn"
                 }),
@@ -381,7 +374,7 @@ impl Config {
                 "check latent and text widths"
             );
             Some(cross)
-        } else if video.is_some() {
+        } else if video.is_some() || lite.is_some() {
             let d: usize = serde_json::from_value(take("cross_attention_dim"))?;
             ensure!((1..=65536).contains(&d), "invalid context width");
             Some(d)
@@ -428,6 +421,7 @@ impl Config {
         );
         let time = widths[0] * 4;
         Ok(Self {
+            lite,
             audio,
             output_channels,
             temporal,
@@ -449,4 +443,28 @@ impl Config {
             time,
         })
     }
+}
+
+pub(super) fn time_dimensions(
+    fields: &mut serde_json::Map<String, Value>,
+) -> Result<(usize, usize)> {
+    let dim: usize = serde_json::from_value(
+        fields
+            .remove("addition_time_embed_dim")
+            .context("missing time dimension")?,
+    )?;
+    let proj: usize = serde_json::from_value(
+        fields
+            .remove("projection_class_embeddings_input_dim")
+            .context("missing additional projection width")?,
+    )?;
+    ensure!(
+        (2..=65536).contains(&dim)
+            && dim.is_multiple_of(2)
+            && proj > 0
+            && proj <= 65536
+            && proj.is_multiple_of(dim),
+        "invalid additional time dimensions"
+    );
+    Ok((dim, proj / dim))
 }

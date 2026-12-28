@@ -134,7 +134,7 @@ impl Component {
 mod tests;
 
 mod unet;
-pub use unet::{AudioUnet, UnetGraph, VideoUnet};
+pub use unet::{AudioUnet, DreamLite, UnetGraph, VideoUnet};
 
 mod spatial;
 pub use spatial::ComponentGraph;

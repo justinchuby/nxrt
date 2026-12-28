@@ -10,24 +10,44 @@ impl Bindings<'_, Config> {
             self.dtype,
         )?)
     }
-    fn block(&self, n: &str, c: usize, heads: usize, context: usize) -> Result<ContextBlock> {
+    fn block(
+        &self,
+        n: &str,
+        c: usize,
+        heads: usize,
+        context: usize,
+        spatial: bool,
+    ) -> Result<ContextBlock> {
         let norm = |j| self.block_norm(&format!("{n}.norm{j}"), c);
-        let attention = |j, d| self.prompt_attention(&format!("{n}.attn{j}"), c, d, false);
+        let attention = |j, d| -> Result<StreamAttention> {
+            let name = format!("{n}.attn{j}");
+            if let Some(lite) = &self.config.lite {
+                return lite.attention(self, &name, c, d, heads);
+            }
+            Ok(self.prompt_attention(&name, c, d, false)?.into())
+        };
+        let ff = c * self.config.lite.as_ref().map_or(4, |l| l.ff);
         Ok(ContextBlock {
             frame_layout: self.config.frame_layout,
             heads: heads.try_into()?,
             norms: [norm(1)?, norm(2)?, norm(3)?],
-            spatial: attention(1, c)?,
+            spatial: spatial.then(|| attention(1, c)).transpose()?,
             context: attention(2, context)?,
             value_gate: ProjectionPair::concatenated(
-                self.linear(&format!("{n}.ff.net.0.proj"), c, c * 8, true)?,
-                [c * 4; 2],
+                self.linear(&format!("{n}.ff.net.0.proj"), c, ff * 2, true)?,
+                [ff; 2],
             )?,
-            output: self.linear(&format!("{n}.ff.net.2"), c * 4, c, true)?,
+            output: self.linear(&format!("{n}.ff.net.2"), ff, c, true)?,
         })
     }
 
-    fn transformer(&self, n: &str, j: usize, context: usize) -> Result<SpatialTransformer> {
+    fn transformer(
+        &self,
+        n: &str,
+        j: usize,
+        context: usize,
+        spatial: bool,
+    ) -> Result<SpatialTransformer> {
         let c = self.config.widths[j];
         let a = format!("{n}.proj_in");
         let b = format!("{n}.proj_out");
@@ -62,6 +82,7 @@ impl Bindings<'_, Config> {
                                 c,
                                 self.config.heads[j],
                                 self.config.cross.context("missing clip context")?,
+                                true,
                             )?,
                         })
                     })
@@ -81,13 +102,20 @@ impl Bindings<'_, Config> {
                         c,
                         self.config.heads[j],
                         context,
+                        spatial,
                     )
                 })
                 .collect::<Result<_>>()?,
         })
     }
 
-    fn attention(&self, base: &str, j: usize, layer: usize) -> Result<UnetAttention> {
+    fn attention(
+        &self,
+        base: &str,
+        j: usize,
+        layer: usize,
+        spatial: bool,
+    ) -> Result<UnetAttention> {
         if let Some(audio) = &self.config.audio {
             let routes = &audio.stages[j];
             let layers = routes
@@ -96,7 +124,7 @@ impl Bindings<'_, Config> {
                 .map(|(slot, &source)| {
                     let path = format!("{base}.{}", layer * routes.len() + slot);
                     let width = source.map_or(self.config.widths[j], |i| audio.widths[i]);
-                    Ok((source, self.transformer(&path, j, width)?))
+                    Ok((source, self.transformer(&path, j, width, true)?))
                 })
                 .collect::<Result<_>>()?;
             return Ok(UnetAttention::Context(layers));
@@ -106,7 +134,7 @@ impl Bindings<'_, Config> {
         if let Some(width) = self.config.cross {
             return Ok(UnetAttention::Context(vec![(
                 Some(0),
-                self.transformer(n, j, width)?,
+                self.transformer(n, j, width, spatial)?,
             )]));
         }
         let (norm, attention) = self.raster_attention(n, self.config.widths[j], self.config.eps)?;
@@ -136,7 +164,7 @@ impl Bindings<'_, Config> {
                 .map(|i| {
                     let path = format!("{n}.transformer_blocks.{i}");
                     Ok((
-                        self.block(&path, c, m.heads[j], c)?,
+                        self.block(&path, c, m.heads[j], c, true)?,
                         self.parameter(format!("{path}.pos_embed.pe"), &[1, m.capacity, c])?,
                     ))
                 })
@@ -151,6 +179,9 @@ impl Bindings<'_, Config> {
         c: usize,
         small_epsilon: bool,
     ) -> Result<(ResidualBlock, Option<Box<TemporalResidual>>)> {
+        if self.config.lite.as_ref().is_some_and(|l| l.separable) {
+            return Ok((self.separable(n, input, c)?, None));
+        }
         let Some(t) = &self.config.temporal else {
             return Ok((self.residual(n, input, c)?, None));
         };
@@ -197,6 +228,10 @@ impl Bindings<'_, Config> {
                 let out = cfg.widths[j];
                 let entry = cfg.widths[j.saturating_sub(1)];
                 let name = format!("{kind}_blocks.{i}");
+                let spatial = cfg
+                    .lite
+                    .as_ref()
+                    .is_none_or(|l| if up { l.up[i] } else { l.down[i] });
                 let mut layers = Vec::new();
                 for k in 0..cfg.layers + usize::from(up) {
                     let skip = if !up {
@@ -217,7 +252,7 @@ impl Bindings<'_, Config> {
                         residual,
                         temporal,
                         attention: attend
-                            .then(|| self.attention(&format!("{name}.attentions"), j, k))
+                            .then(|| self.attention(&format!("{name}.attentions"), j, k, spatial))
                             .transpose()?,
                     });
                     width = out;
@@ -243,10 +278,27 @@ impl Bindings<'_, Config> {
         let first = c.widths[0];
         let j = c.widths.len() - 1;
         let last = c.widths[j];
-        let (first_mid, first_time) =
-            self.residual_paths("mid_block.resnets.0", last, last, false)?;
-        let (last_mid, last_time) =
-            self.residual_paths("mid_block.resnets.1", last, last, false)?;
+        let count = c.lite.as_ref().map_or(1, |l| l.middle);
+        let middle = (0..=count)
+            .map(|k| {
+                let (residual, temporal) =
+                    self.residual_paths(&format!("mid_block.resnets.{k}"), last, last, false)?;
+                let attention = (k < count && c.mid_attention)
+                    .then(|| self.attention("mid_block.attentions", j, k, true))
+                    .transpose()?;
+                let motion = if k == 0 {
+                    self.motion("mid_block.motion_modules.0", j, true)?
+                } else {
+                    None
+                };
+                Ok(ConditionedLayer {
+                    residual,
+                    temporal,
+                    attention,
+                    motion,
+                })
+            })
+            .collect::<Result<_>>()?;
         let geometry = c
             .motion
             .as_ref()
@@ -264,23 +316,7 @@ impl Bindings<'_, Config> {
                 dtype: self.dtype,
             },
             down: self.stages(false)?,
-            middle: vec![
-                ConditionedLayer {
-                    motion: self.motion("mid_block.motion_modules.0", j, true)?,
-                    residual: first_mid,
-                    temporal: first_time,
-                    attention: c
-                        .mid_attention
-                        .then(|| self.attention("mid_block.attentions", j, 0))
-                        .transpose()?,
-                },
-                ConditionedLayer {
-                    motion: None,
-                    residual: last_mid,
-                    temporal: last_time,
-                    attention: None,
-                },
-            ],
+            middle,
             up: self.stages(true)?,
             norm: self.norm("conv_norm_out", c.eps),
             output: self.conv("conv_out", first, c.output_channels, 3, 1)?,

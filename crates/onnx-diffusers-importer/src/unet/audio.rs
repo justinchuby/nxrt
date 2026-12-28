@@ -1,6 +1,5 @@
 //! Ordered attention stacks over two independently masked encoders.
 use super::*;
-use nxrt_mobius::builder::Input;
 
 pub(super) struct Routes {
     pub widths: [usize; 2],
@@ -98,20 +97,8 @@ impl AudioUnet {
         let step = g.input("timestep", dtype, vec![batch.into()])?;
         let mut streams = Vec::new();
         for (i, suffix) in ["", "_1"].into_iter().enumerate() {
-            let states = g.input(
-                &format!("encoder_hidden_states{suffix}"),
-                dtype,
-                vec![batch.into(), tokens[i].into(), routes.widths[i].into()],
-            )?;
-            let mask = g.input(
-                &format!("encoder_attention_mask{suffix}"),
-                dtype,
-                vec![batch.into(), tokens[i].into()],
-            )?;
-            let mut op = g.ops();
-            let discard = op.onnx("Sub", &[Input::F32(1.), (&mask).into()], &[])?;
-            let bias = op.onnx("Mul", &[(&discard).into(), Input::F32(-10000.)], &[])?;
-            let bias = op.reshape_to(&bias, &[batch as i64, 1, 1, tokens[i] as i64])?;
+            let (states, bias) =
+                masked_context(&mut g, suffix, batch, tokens[i], routes.widths[i])?;
             streams.push((states, bias));
         }
         let contexts = streams

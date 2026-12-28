@@ -9,7 +9,9 @@ use nxrt_mobius::{
 };
 use std::sync::Arc;
 mod audio;
+mod lite;
 pub use audio::AudioUnet;
+pub use lite::DreamLite;
 mod bind;
 mod config;
 use crate::spatial::{Bindings, SpatialProfile};
@@ -18,7 +20,11 @@ use config::Config;
 pub type UnetGraph = ComponentGraph;
 impl crate::spatial::SourceProfile for Config {
     fn compute_dtype(&self, stored: DataType) -> DataType {
-        if self.audio.is_some() || self.motion.is_some() || self.temporal.is_some() {
+        if self.lite.is_some()
+            || self.audio.is_some()
+            || self.motion.is_some()
+            || self.temporal.is_some()
+        {
             DataType::Float32
         } else {
             stored
@@ -256,21 +262,7 @@ impl VideoUnet {
             vec![contexts.into(), tokens.into(), cross.into()],
         )?;
         let extra = if let Some(time) = &c.temporal {
-            let ids = g.input("added_time_ids", dtype, vec![batch.into(), time.ids.into()])?;
-            let mut op = g.ops();
-            let ids = op.reshape_to(&ids, &[-1])?;
-            let encoded = features(time.dim).forward(&mut op, ids)?;
-            let d = time.dim * time.ids;
-            let rows = op.reshape_to(&encoded, &[batch as i64, d as i64])?;
-            let hidden = bindings
-                .linear("add_embedding.linear_1", d, c.time, true)?
-                .forward(&mut op, rows)?;
-            let y = Activation::Silu.forward(&mut op, hidden)?;
-            Some(
-                bindings
-                    .linear("add_embedding.linear_2", c.time, c.time, true)?
-                    .forward(&mut op, y)?,
-            )
+            Some(bindings.time_ids(&mut g, "added_time_ids", batch, time.dim, time.ids)?)
         } else {
             None
         };
@@ -306,5 +298,57 @@ impl VideoUnet {
         };
         g.output("noise_pred", &out)?;
         bindings.finish(g.finish()?, inspected, admission)
+    }
+}
+
+fn masked_context(
+    g: &mut GraphBuilder,
+    suffix: &str,
+    batch: usize,
+    tokens: usize,
+    width: usize,
+) -> Result<(nxrt_mobius::builder::Value, nxrt_mobius::builder::Value)> {
+    use nxrt_mobius::builder::Input;
+    let dtype = DataType::Float32;
+    let states = g.input(
+        &format!("encoder_hidden_states{suffix}"),
+        dtype,
+        vec![batch.into(), tokens.into(), width.into()],
+    )?;
+    let mask = g.input(
+        &format!("encoder_attention_mask{suffix}"),
+        dtype,
+        vec![batch.into(), tokens.into()],
+    )?;
+    let mut op = g.ops();
+    let discard = op.onnx("Sub", &[Input::F32(1.), (&mask).into()], &[])?;
+    let bias = op.onnx("Mul", &[(&discard).into(), Input::F32(-10000.)], &[])?;
+    let bias = op.reshape_to(&bias, &[batch as i64, 1, 1, tokens as i64])?;
+
+    Ok((states, bias))
+}
+impl Bindings<'_, Config> {
+    fn time_ids(
+        &self,
+        g: &mut GraphBuilder,
+        name: &str,
+        batch: usize,
+        dim: usize,
+        count: usize,
+    ) -> Result<nxrt_mobius::builder::Value> {
+        let ids = g.input(name, self.dtype, vec![batch.into(), count.into()])?;
+        let mut op = g.ops();
+        let ids = op.reshape_to(&ids, &[-1])?;
+        let encoded = features(dim).forward(&mut op, ids)?;
+        let d = dim * count;
+        let rows = op.reshape_to(&encoded, &[batch as i64, d as i64])?;
+        let width = self.config.time;
+        let hidden = self
+            .linear("add_embedding.linear_1", d, width, true)?
+            .forward(&mut op, rows)?;
+        let y = Activation::Silu.forward(&mut op, hidden)?;
+        Ok(self
+            .linear("add_embedding.linear_2", width, width, true)?
+            .forward(&mut op, y)?)
     }
 }
