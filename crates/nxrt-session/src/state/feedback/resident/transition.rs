@@ -9,10 +9,7 @@ use super::{
     ResidentPublication, ResidentState, ResidentTicket, ResidentTransferLimits, Result,
     StateDecision, TensorState, VersionPin, WriteTicket, rejected,
 };
-use crate::{
-    HostTensorAllocator,
-    state::{FeedbackSession, PublishedStep, StateHandle, StateInputs},
-};
+use crate::state::{FeedbackSession, PublishedStep, StateHandle, StateInputs};
 use std::{ops::ControlFlow, sync::Arc};
 
 /// Payload bytes for migration only. Existing checkpoints, seeds, graph
@@ -127,7 +124,7 @@ impl ResidentFeedbackSession {
     }
 
     /// Move a Host writer on the first successful Device forward. Use an
-    /// empty slice for matching extents. Grow directly into the upload
+    /// empty slice for matching extents. Resize directly in the upload
     /// workspace without publishing or retaining a padded Host checkpoint.
     pub fn plan_transition_from_host<'a>(
         &'a self,
@@ -385,23 +382,6 @@ impl ReadyResidentStep<TensorState, ()> {
                 scratch: self.scratch,
             },
         ))
-    }
-
-    /// Require a recovery copy of the new epoch before releasing the Host
-    /// writer. Retrieve it from the committed pin with host_standby().
-    pub fn publish_to_device_with_checkpoint(
-        self,
-        host: &HostTensorAllocator,
-        limit: usize,
-    ) -> Result<(ResidentHandle, PublishedResidentStep)> {
-        self.ticket.ensure_active()?;
-        self.state.admit_checkpoint(limit)?;
-        let slots = self.state.readback(host).complete(&self.state, || {
-            self.ticket.ensure_active()?;
-            Ok(())
-        })?;
-        self.commit_with_backup(slots, Self::publish_to_device)
-            .map(|(moved, _)| moved)
     }
 }
 

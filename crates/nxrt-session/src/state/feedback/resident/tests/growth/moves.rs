@@ -6,6 +6,264 @@ const UPLOAD: ResidentTransferLimits = ResidentTransferLimits {
     device_inputs: 20,
 };
 
+fn first_device_result(
+    primary: &ResidentFeedbackSession,
+    writer: WriteTicket<TensorState>,
+) -> ReadyResidentStep<TensorState, ()> {
+    primary
+        .plan_transition_from_host(writer, &[])
+        .unwrap()
+        .stage(UPLOAD)
+        .unwrap()
+        .enqueue(&[], &mut outputs(primary), &mut vec![])
+        .unwrap()
+        .finish()
+        .unwrap()
+}
+
+const BACKUP: ResidentTransferLimits = ResidentTransferLimits {
+    host_staging: 16,
+    device_inputs: 20,
+};
+
+fn move_with_standby(
+    spec: &TensorStateSpec,
+    primary: &ResidentFeedbackSession,
+    standby: &ResidentFeedbackSession,
+    after_commit: impl FnOnce(&ResidentHandle),
+) {
+    let host = StateHandle::new(wide_seed(spec));
+    let initial = host.pin().unwrap();
+    let writer = host.reserve(initial.version()).unwrap();
+    let receipt = writer.receipt();
+    // A standby protects the new profile, even when the writer owns a
+    // wider cut. It neither retains nor uploads that original padding.
+    let seed = Tensor::from_f32(&[2, 2], &[0., 91., 0., 92.]).unwrap();
+    let ready = primary
+        .plan_transition_from_host(writer, &[change(&seed)])
+        .unwrap()
+        .stage(BACKUP)
+        .unwrap()
+        .enqueue(&[], &mut outputs(primary), &mut vec![])
+        .unwrap()
+        .finish()
+        .unwrap();
+    assert_eq!(ready.checkpoint_bytes().unwrap(), 20);
+    assert_eq!(
+        ready.standby_transfer(standby).unwrap(),
+        ResidentTransfer::ViaHost {
+            bytes_per_direction: 20,
+            peak_staging_bytes: 16,
+        }
+    );
+    let (head, step) = ready
+        .publish_to_device_with_standby(standby, BACKUP)
+        .unwrap();
+    assert_eq!(host.version(), Err(StateConflict::Revoked));
+    assert_eq!(
+        receipt.outcome(),
+        Some(&WriteOutcome::Published(step.state.version().clone()))
+    );
+    drop(step);
+    after_commit(&head);
+    let active = head.pin().unwrap();
+    let backup = active.device_standby().unwrap();
+    assert_eq!(backup.version(), active.version());
+    assert_eq!(active.version().epoch(), 1);
+    assert!(backup.device_standby().is_none());
+    assert!(active.host_standby().is_none());
+
+    // Recover from the committed head alone. Neither another Host transfer
+    // nor installing the standby as an intermediate epoch is necessary.
+    let resume = standby.plan_transition(reserve(&head), &[]).unwrap();
+    assert_eq!(
+        resume.cost(),
+        ResidentTransitionCost {
+            shared_bytes: 20,
+            ..Default::default()
+        }
+    );
+    let next = resume
+        .stage(Default::default())
+        .unwrap()
+        .warmup(&[], &mut outputs(standby), 65536)
+        .unwrap()
+        .publish()
+        .unwrap();
+    assert_eq!(next.state.version().epoch(), 2);
+    check_values(&next.state, &[7., 97., 5., 98.], 8.);
+    check_values(&backup, &[3., 93., 1., 94.], 4.);
+    assert_eq!(initial.get().get("v").unwrap().to_vec_f32(), [2.]);
+}
+
+#[test]
+fn first_device_commit_survives_primary_loss_on_a_standby() {
+    let (group, spec) = profiles();
+    let (_a, a) = fixture("first-primary", "growth-late-failure", &group, &spec, 2);
+    let (_b, b) = fixture("first-standby", "growth-target", &group, &spec, 2);
+    move_with_standby(&spec, &a.plan, &b.plan, |head| {
+        assert_eq!((a.bytes(), b.bytes()), (40, 20));
+        assert!(
+            a.plan
+                .warmup(reserve(head), &[], &mut a.outputs(), 65536)
+                .is_err()
+        );
+        assert!(a.plan.stream().is_quarantined().unwrap());
+    });
+    // The only later transfers are two explicit validation downloads.
+    assert_eq!((a.bytes(), b.bytes()), (40, 60));
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[test]
+#[ignore = "requires Apple Silicon, NXRT_MLX_PLUGIN_PATH and ONNXRUNTIME_EP_MLX_DEVICE_TENSORS=1"]
+fn mlx_resident_first_device_standby() {
+    let (group, spec) = profiles();
+    let (cpu, manager, governor, _) = crate::host_tensor_tests::fixture(16);
+    let a = build_plan(mlx_plugin(), &group, &spec, 2, cpu.clone());
+    let b = build_plan(mlx_plugin(), &group, &spec, 2, cpu);
+    move_with_standby(&spec, &a, &b, |_| {});
+    assert_eq!(manager.process_used(Tier::Host), 0);
+    assert_eq!(governor.used(Tier::Host), 0);
+}
+
+#[test]
+fn first_device_backup_failure_or_cancellation_keeps_host_authoritative() {
+    let (group, spec) = profiles();
+    let (_a, a) = fixture("first-keep", "growth-source", &group, &spec, 2);
+    let (_b, b) = fixture("first-fault", "growth-upload-failure", &group, &spec, 2);
+    let host = StateHandle::new(initial_bundle(&spec));
+    let base = host.pin().unwrap();
+    let writer = || host.reserve(base.version()).unwrap();
+    let attempt = || first_device_result(&a.plan, writer());
+    let ready = attempt();
+    assert!(ready.standby_transfer(&a.plan).is_err());
+    let short = ResidentTransferLimits {
+        host_staging: 15,
+        ..BACKUP
+    };
+    assert!(
+        ready
+            .publish_to_device_with_standby(&b.plan, short)
+            .is_err()
+    );
+    assert_eq!((a.bytes(), b.bytes()), (20, 0));
+
+    let ticket = writer();
+    let receipt = ticket.receipt();
+    let err = first_device_result(&a.plan, ticket)
+        .publish_to_device_with_standby(&b.plan, BACKUP)
+        .err()
+        .unwrap();
+    assert!(
+        matches!(&err, SessionError::ResidentHandoff {slot, ..} if slot == "x"),
+        "{err}"
+    );
+    assert!(b.plan.stream().is_quarantined().unwrap());
+    assert_eq!(receipt.outcome(), Some(&WriteOutcome::Aborted));
+    host.check_replica_source(&base).unwrap();
+    assert_eq!(a.live_allocations(), 0);
+
+    // The first result can also be backed in Host memory. A cancellation
+    // between the two reads must not spend the remaining payload.
+    let allocator = HostTensorAllocator::standalone();
+    let ticket = writer();
+    let cancel = ticket.cancellation();
+    let reads = first_device_result(&a.plan, ticket)
+        .prefetch_checkpoint(&allocator, 20)
+        .unwrap();
+    assert_eq!(reads.next_slot(), ("v", 4));
+    let reads = reads.advance().unwrap().continue_value().unwrap();
+    assert_eq!(reads.next_slot(), ("x", 16));
+    let before = a.bytes();
+    assert_eq!(cancel.cancel(), WriteOutcome::Aborted);
+    let retry = attempt();
+    assert!(matches!(
+        reads.advance(),
+        Err(SessionError::StateConflict(StateConflict::Cancelled))
+    ));
+    assert_eq!(a.bytes(), before + 20);
+    host.check_replica_source(&base).unwrap();
+    let reads = retry.prefetch_checkpoint(&allocator, 20).unwrap();
+    let reads = reads.advance().unwrap().continue_value().unwrap();
+    let staged = reads.advance().unwrap().break_value().unwrap();
+    host.check_replica_source(&base).unwrap();
+    let (head, step) = staged.publish_to_device().unwrap();
+    let saved = head.pin().unwrap().host_standby().unwrap();
+    assert_eq!(saved.version(), step.state.version());
+    assert_eq!(
+        saved.get().get("x").unwrap().to_vec_f32(),
+        [3., 93., 1., 94.]
+    );
+}
+
+#[test]
+fn first_device_move_rechecks_both_runtimes_and_writer_after_last_copy() {
+    enum Fault {
+        Primary,
+        Standby,
+        Cancel,
+    }
+    for fault in [Fault::Primary, Fault::Standby, Fault::Cancel] {
+        let (group, spec) = profiles();
+        let (_a, a) = fixture("first-fence", "growth-late-failure", &group, &spec, 2);
+        let (_b, b) = fixture("second-fence", "growth-late-failure", &group, &spec, 2);
+        let host = StateHandle::new(initial_bundle(&spec));
+        let original = host.pin().unwrap();
+        let ticket = host.reserve(original.version()).unwrap();
+        let receipt = ticket.receipt();
+        let cancel = ticket.cancellation();
+        let mut pending = first_device_result(&a.plan, ticket)
+            .prefetch_standby(&b.plan, BACKUP)
+            .unwrap();
+        let staged = loop {
+            host.check_replica_source(&original).unwrap();
+            assert!(receipt.outcome().is_none());
+            match pending.advance().unwrap() {
+                ControlFlow::Break(staged) => break staged,
+                ControlFlow::Continue(next) => pending = next,
+            }
+        };
+        assert_eq!((a.bytes(), b.bytes()), (40, 20));
+        if matches!(fault, Fault::Cancel) {
+            assert_eq!(cancel.cancel(), WriteOutcome::Aborted);
+        } else {
+            let target = if matches!(fault, Fault::Primary) {
+                &a
+            } else {
+                &b
+            };
+            let other = start(&target.plan, &spec);
+            if matches!(fault, Fault::Standby) {
+                target
+                    .plan
+                    .warmup(reserve(&other), &[], &mut target.outputs(), 65536)
+                    .unwrap()
+                    .publish()
+                    .unwrap();
+            }
+            assert!(
+                target
+                    .plan
+                    .warmup(reserve(&other), &[], &mut target.outputs(), 65536)
+                    .is_err()
+            );
+            assert!(target.plan.stream().is_quarantined().unwrap());
+        }
+        let err = staged.publish_to_device().err().unwrap();
+        match fault {
+            Fault::Cancel => assert!(matches!(
+                err,
+                SessionError::StateConflict(StateConflict::Cancelled)
+            )),
+            _ => assert!(err.to_string().contains("Quarantined"), "{err}"),
+        }
+        assert_eq!(receipt.outcome(), Some(&WriteOutcome::Aborted));
+        host.check_replica_source(&original).unwrap();
+        drop(host.reserve(original.version()).unwrap());
+    }
+}
+
 #[test]
 fn first_forward_moves_the_writer_in_both_directions() {
     let (group, spec) = profiles();

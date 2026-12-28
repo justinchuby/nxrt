@@ -203,7 +203,7 @@ impl FeedbackSession {
     }
 }
 
-impl ReadyResidentStep {
+impl<T, G> ReadyResidentStep<T, G> {
     /// Host payload required to back this candidate before publication.
     /// A profile change may make it larger than the committed state.
     pub fn checkpoint_bytes(&self) -> Result<usize> {
@@ -224,6 +224,84 @@ impl ReadyResidentStep {
         Ok(transfer)
     }
 
+    // A recovery copy is determined by the fenced successor. Only the
+    // final publication depends on which representation owns the writer.
+    fn start_standby(
+        self,
+        standby: &ResidentFeedbackSession,
+        limits: ResidentTransferLimits,
+    ) -> Result<PendingResidentStandby<'_, T, G>> {
+        self.ticket.ensure_active()?;
+        self.standby_transfer(standby)?.admit(limits)?;
+        Ok(PendingResidentStandby {
+            ready: self,
+            copies: Transfers::new(standby),
+        })
+    }
+
+    fn start_checkpoint(
+        self,
+        host: &HostTensorAllocator,
+        host_limit: usize,
+    ) -> Result<PendingResidentCheckpoint<'_, T, G>> {
+        self.ticket.ensure_active()?;
+        self.state.admit_checkpoint(host_limit)?;
+        Ok(PendingResidentCheckpoint {
+            readback: self.state.readback(host),
+            ready: self,
+        })
+    }
+}
+
+impl ReadyResidentStep<TensorState, ()> {
+    /// Back the first Device result before retiring the Host writer.
+    /// Inspect candidate() first if ordinary outputs affect the decision.
+    pub fn prefetch_standby(
+        self,
+        standby: &ResidentFeedbackSession,
+        limits: ResidentTransferLimits,
+    ) -> Result<PendingResidentStandby<'_, TensorState, ()>> {
+        self.candidate()?;
+        self.start_standby(standby, limits)
+    }
+
+    /// Atomically move to a Device primary and an independent Device
+    /// standby. Keep the returned handle to recover both from its pin.
+    pub fn publish_to_device_with_standby(
+        self,
+        standby: &ResidentFeedbackSession,
+        limits: ResidentTransferLimits,
+    ) -> Result<(ResidentHandle, PublishedResidentStep)> {
+        self.prefetch_standby(standby, limits)?
+            .stage()?
+            .publish_to_device()
+    }
+
+    /// Read a private Host recovery copy of the first Device result one
+    /// slot at a time. The old Host state stays authoritative until commit.
+    pub fn prefetch_checkpoint(
+        self,
+        host: &HostTensorAllocator,
+        host_limit: usize,
+    ) -> Result<PendingResidentCheckpoint<'_, TensorState, ()>> {
+        self.candidate()?;
+        self.start_checkpoint(host, host_limit)
+    }
+
+    /// Require a recovery copy of the new epoch before releasing the Host
+    /// writer. Retrieve it from the committed pin with host_standby().
+    pub fn publish_to_device_with_checkpoint(
+        self,
+        host: &HostTensorAllocator,
+        limit: usize,
+    ) -> Result<(ResidentHandle, PublishedResidentStep)> {
+        self.prefetch_checkpoint(host, limit)?
+            .stage()?
+            .publish_to_device()
+    }
+}
+
+impl ReadyResidentStep {
     /// Decide once and admit the complete standby before copying. The
     /// candidate and its writer stay private until explicit publication.
     pub fn prefetch_standby(
@@ -235,12 +313,7 @@ impl ReadyResidentStep {
         let Some(ready) = self.accepted(decide)? else {
             return Ok(None);
         };
-        ready.ticket.ensure_active()?;
-        ready.standby_transfer(standby)?.admit(limits)?;
-        Ok(Some(PendingResidentStandby {
-            ready,
-            copies: Transfers::new(standby),
-        }))
+        ready.start_standby(standby, limits).map(Some)
     }
 
     /// Publish only after a full, fenced copy exists on the standby.
@@ -253,23 +326,10 @@ impl ReadyResidentStep {
         limits: ResidentTransferLimits,
         decide: impl FnOnce(ResidentCandidate<'_>) -> Result<StateDecision>,
     ) -> Result<Option<(PublishedResidentStep, ResidentPin)>> {
-        let Some(mut pending) = self.prefetch_standby(standby, limits, decide)? else {
+        let Some(pending) = self.prefetch_standby(standby, limits, decide)? else {
             return Ok(None);
         };
-        pending.copies.reserve_all(
-            |_| HandoffInput::Device(&pending.ready.state),
-            &[],
-            || {
-                pending.ready.ticket.ensure_active()?;
-                Ok(())
-            },
-        )?;
-        loop {
-            match pending.advance()? {
-                ControlFlow::Continue(next) => pending = next,
-                ControlFlow::Break(staged) => return staged.publish().map(Some),
-            }
-        }
+        pending.stage()?.publish().map(Some)
     }
 
     /// Decide once and check the total byte limit before any state read.
@@ -284,12 +344,7 @@ impl ReadyResidentStep {
         let Some(ready) = self.accepted(decide)? else {
             return Ok(None);
         };
-        ready.ticket.ensure_active()?;
-        ready.state.admit_checkpoint(host_limit)?;
-        Ok(Some(PendingResidentCheckpoint {
-            readback: ready.state.readback(host),
-            ready,
-        }))
+        ready.start_checkpoint(host, host_limit).map(Some)
     }
 
     /// Require an independent Host checkpoint for this commit. The primary
@@ -307,30 +362,31 @@ impl ReadyResidentStep {
         host_limit: usize,
         decide: impl FnOnce(ResidentCandidate<'_>) -> Result<StateDecision>,
     ) -> Result<Option<(PublishedResidentStep, VersionPin<TensorState>)>> {
-        let Some(PendingResidentCheckpoint { ready, readback }) =
-            self.prefetch_checkpoint(host, host_limit, decide)?
-        else {
+        let Some(pending) = self.prefetch_checkpoint(host, host_limit, decide)? else {
             return Ok(None);
         };
-        let slots = readback.complete(&ready.state, || {
-            ready.ticket.ensure_active()?;
-            Ok(())
-        })?;
-        StagedResidentCheckpoint { ready, slots }
-            .publish()
-            .map(Some)
+        pending.stage()?.publish().map(Some)
     }
 }
 
 /// A private Host recovery copy for an unpublished Device step. The writer
 /// stays reserved between reads. No stream transaction crosses a yield.
 #[must_use = "advance the checkpoint or drop it to abort the candidate"]
-pub struct PendingResidentCheckpoint<'a> {
-    ready: ReadyResidentStep,
+pub struct PendingResidentCheckpoint<'a, T = ResidentState, G = ResidentPublication> {
+    ready: ReadyResidentStep<T, G>,
     readback: Readback<'a>,
 }
 
-impl PendingResidentCheckpoint<'_> {
+impl<T, G> PendingResidentCheckpoint<'_, T, G> {
+    fn stage(self) -> Result<StagedResidentCheckpoint<T, G>> {
+        let Self { ready, readback } = self;
+        let slots = readback.complete(&ready.state, || {
+            ready.ticket.ensure_active()?;
+            Ok(())
+        })?;
+        Ok(StagedResidentCheckpoint { ready, slots })
+    }
+
     /// Next slot in schema order and its Host payload size in bytes.
     pub fn next_slot(&self) -> (&str, usize) {
         self.readback.next_slot(&self.ready.state)
@@ -338,7 +394,7 @@ impl PendingResidentCheckpoint<'_> {
 
     /// Complete one synchronous read into its final allocation. The last
     /// read leaves both representations private until explicit publication.
-    pub fn advance(self) -> Result<ControlFlow<StagedResidentCheckpoint, Self>> {
+    pub fn advance(self) -> Result<ControlFlow<StagedResidentCheckpoint<T, G>, Self>> {
         let Self { ready, readback } = self;
         let next = readback.advance(&ready.state, || {
             ready.ticket.ensure_active()?;
@@ -356,31 +412,19 @@ impl PendingResidentCheckpoint<'_> {
 /// All slots are fenced. Until the Device commit succeeds, even a complete
 /// checkpoint must refund its provisional allocations on drop.
 #[must_use = "publish the backed candidate or drop it to abort"]
-pub struct StagedResidentCheckpoint {
-    ready: ReadyResidentStep,
+pub struct StagedResidentCheckpoint<T = ResidentState, G = ResidentPublication> {
+    ready: ReadyResidentStep<T, G>,
     slots: Vec<PendingHostTensor>,
 }
 
-impl StagedResidentCheckpoint {
-    /// Revalidate the writer and Device health at the actual commit.
-    pub fn publish(self) -> Result<(PublishedResidentStep, VersionPin<TensorState>)> {
-        let (step, backup) = self
-            .ready
-            .commit_with_backup(self.slots, ReadyResidentStep::publish)?;
-        let checkpoint = step.state.verified_replica(backup);
-        Ok((step, checkpoint))
-    }
-}
-
-impl<T, G> ReadyResidentStep<T, G> {
-    pub(super) fn commit_with_backup<R>(
+impl<T, G> StagedResidentCheckpoint<T, G> {
+    fn commit<R>(
         mut self,
-        slots: Vec<PendingHostTensor>,
-        commit: impl FnOnce(Self) -> Result<R>,
+        publish: impl FnOnce(ReadyResidentStep<T, G>) -> Result<R>,
     ) -> Result<(R, Arc<TensorState>)> {
-        let mut backup = Arc::new(self.state.finish_readback(slots));
-        self.state.recovery = Some(Recovery::Host(backup.clone()));
-        let result = commit(self).inspect_err(|_| {
+        let mut backup = Arc::new(self.ready.state.finish_readback(self.slots));
+        self.ready.state.recovery = Some(Recovery::Host(backup.clone()));
+        let result = publish(self.ready).inspect_err(|_| {
             // The rejected candidate has dropped its reference. Retire
             // private allocations just as dropping unfinished reads would.
             let private = Arc::get_mut(&mut backup).expect("unpublished checkpoint");
@@ -392,21 +436,55 @@ impl<T, G> ReadyResidentStep<T, G> {
     }
 }
 
+impl StagedResidentCheckpoint<TensorState, ()> {
+    /// Recheck the primary before retiring the Host writer.
+    pub fn publish_to_device(self) -> Result<(ResidentHandle, PublishedResidentStep)> {
+        self.commit(ReadyResidentStep::publish_to_device)
+            .map(|(moved, _)| moved)
+    }
+}
+
+impl StagedResidentCheckpoint {
+    /// Revalidate the writer and Device health at the actual commit.
+    pub fn publish(self) -> Result<(PublishedResidentStep, VersionPin<TensorState>)> {
+        let (step, backup) = self.commit(ReadyResidentStep::publish)?;
+        let checkpoint = step.state.verified_replica(backup);
+        Ok((step, checkpoint))
+    }
+}
+
 /// Holds the candidate's write ticket, but no stream transaction between calls.
 #[must_use = "advance the standby or drop it to abort the candidate"]
-pub struct PendingResidentStandby<'a> {
-    ready: ReadyResidentStep,
+pub struct PendingResidentStandby<'a, T = ResidentState, G = ResidentPublication> {
+    ready: ReadyResidentStep<T, G>,
     copies: Transfers<'a>,
 }
 
-impl PendingResidentStandby<'_> {
+impl<T, G> PendingResidentStandby<'_, T, G> {
+    fn stage(mut self) -> Result<StagedResidentStandby<T, G>> {
+        self.copies.reserve_all(
+            |_| HandoffInput::Device(&self.ready.state),
+            &[],
+            || {
+                self.ready.ticket.ensure_active()?;
+                Ok(())
+            },
+        )?;
+        loop {
+            match self.advance()? {
+                ControlFlow::Continue(next) => self = next,
+                ControlFlow::Break(staged) => return Ok(staged),
+            }
+        }
+    }
+
     pub fn next_transfer(&self) -> (&str, ResidentTransferStep) {
         self.copies
             .next(HandoffInput::Device(&self.ready.state), None)
     }
 
     /// Finish one copy. Even the last upload leaves publication to the caller.
-    pub fn advance(self) -> Result<ControlFlow<StagedResidentStandby, Self>> {
+    pub fn advance(self) -> Result<ControlFlow<StagedResidentStandby<T, G>, Self>> {
         let Self { ready, copies } = self;
         let next = copies.advance(HandoffInput::Device(&ready.state), None, || {
             ready.ticket.ensure_active()?;
@@ -424,22 +502,38 @@ impl PendingResidentStandby<'_> {
 
 /// Fully copied, still unpublished. Neither representation may escape alone.
 #[must_use = "publish the backed candidate or drop it to abort"]
-pub struct StagedResidentStandby {
-    ready: ReadyResidentStep,
+pub struct StagedResidentStandby<T = ResidentState, G = ResidentPublication> {
+    ready: ReadyResidentStep<T, G>,
     backup: ResidentState,
+}
+
+impl<T, G> StagedResidentStandby<T, G> {
+    // No user code runs between this check and the primary commit.
+    fn commit<R>(
+        mut self,
+        publish: impl FnOnce(ReadyResidentStep<T, G>) -> Result<R>,
+    ) -> Result<(R, Arc<ResidentState>)> {
+        self.ready.ticket.ensure_active()?;
+        self.backup.layout.stream.ensure_idle()?;
+        let backup: Arc<ResidentState> = self.backup.into();
+        self.ready.state.recovery = Some(Recovery::Device(backup.clone()));
+        Ok((publish(self.ready)?, backup))
+    }
+}
+
+impl StagedResidentStandby<TensorState, ()> {
+    /// Recheck both runtimes before retiring the Host writer.
+    pub fn publish_to_device(self) -> Result<(ResidentHandle, PublishedResidentStep)> {
+        self.commit(ReadyResidentStep::publish_to_device)
+            .map(|(moved, _)| moved)
+    }
 }
 
 impl StagedResidentStandby {
     /// A sibling submission may have lost a fence on either runtime since
     /// the final upload. Recheck both before assigning the shared version.
     pub fn publish(self) -> Result<(PublishedResidentStep, ResidentPin)> {
-        self.ready.ticket.ensure_active()?;
-        self.backup.layout.stream.ensure_idle()?;
-        let mut ready = self.ready;
-        // Share the VersionPin backing even for thread-affine device state.
-        let backup: Arc<ResidentState> = self.backup.into();
-        ready.state.recovery = Some(Recovery::Device(backup.clone()));
-        let step = ready.publish()?;
+        let (step, backup) = self.commit(ReadyResidentStep::publish)?;
         let standby = step.state.verified_replica(backup);
         Ok((step, standby))
     }

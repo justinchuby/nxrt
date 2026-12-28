@@ -571,6 +571,26 @@ retained replica and no attached standby. Reject an earlier epoch and a fork
 without I/O. Drop the caller's pin after planning, read only from the chosen
 replica and verify both CPU results at epoch 2.
 
+#### Back the first Device forward before retiring the Host writer
+
+The [first-step tests](../../../crates/nxrt-session/src/state/feedback/resident/tests/growth/moves.rs)
+move a 36 B Host cut into a 20 B Device profile. Preserve one live FP32
+column per row, fill the new padding and carry the scalar. Upload 20 B,
+compute, read 20 B from the primary and upload 20 B to a second runtime
+before publishing epoch 1. The bridge reuses at most 16 B of Host staging.
+Drop the result, retain the new handle and run epoch 2 on the standby
+under a zero transfer limit. Check both versions by explicit download.
+
+The strict C fixture loses the next primary fence before that retry.
+Separate runs reject a 15 B grant, fail the second upload and lose
+either fence or cancel the ticket after the last copy. Verify the Host
+head stays at epoch 0 in each rejected attempt. Cancel another attempt
+after the first 4 B checkpoint read, then publish a fresh Host checkpoint
+with the replacement Device writer. On Apple Silicon,
+`mlx_resident_first_device_standby` checks the successful switch across
+two MLX runtimes under one 16 B staging grant. It does not inject a
+hardware failure.
+
 #### Shrink a strided prefix without truncating live rows
 
 The [two-way tests](../../../crates/nxrt-session/src/state/feedback/resident/tests/growth/moves.rs)
