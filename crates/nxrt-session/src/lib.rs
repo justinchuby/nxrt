@@ -1107,7 +1107,7 @@ struct SessionExecutionConfig {
     fallback_provider: Option<Provider>,
     execution_resources: Option<std::sync::Arc<nxrt_ep_api::resources::ExecutionResources>>,
     shared_weights: Option<std::sync::Arc<SharedWeightSessionGuard>>,
-    placement_plan: Option<PlacementPlan>,
+    placement_plan: Option<placement::PreparedPlacement>,
 }
 
 /// An admitted ONNX source with its graph, model metadata and weight owners.
@@ -2073,7 +2073,8 @@ impl SessionBuilder {
         let mut pending_manifest_profile: Option<(PathBuf, String, EpContextProfileEntry)> = None;
 
         let plan_allows_primary_plugin_cache = placement_plan.as_ref().is_none_or(|plan| {
-            plan.heterogeneous
+            plan.report
+                .heterogeneous
                 .node_placement
                 .values()
                 .all(|&ep| ep == nxrt_ep_api::EpId(0))
@@ -2097,7 +2098,7 @@ impl SessionBuilder {
                 .model_graph(compiled, owner)
                 .build_prepared(None, ContextBuild::Restore(&graph))?;
             restored.model_metadata = model_metadata;
-            restored.placement_plan = placement_plan;
+            restored.placement_plan = placement_plan.map(|prepared| prepared.report);
             return Ok((restored, parameter_inputs));
         }
 
@@ -2182,7 +2183,7 @@ impl SessionBuilder {
                 {
                     // The wrapper describes the compiled graph, not the caller's model.
                     cached_session.model_metadata = model_metadata;
-                    cached_session.placement_plan = placement_plan;
+                    cached_session.placement_plan = placement_plan.map(|prepared| prepared.report);
                     if let Some((dir, group_id, profile_entry)) = make_manifest_profile(&ctx_path)?
                     {
                         let manifest_cache = epcontext_cache::EpContextDiskCache::new(dir);
@@ -3020,7 +3021,7 @@ impl InferenceSession {
             fallback_provider,
             execution_resources,
             shared_weights,
-            mut placement_plan,
+            placement_plan,
         } = execution;
         // Establish the canonical-domain invariant for programmatically built
         // graphs (the loader already normalizes at proto-materialization time):
@@ -3082,7 +3083,7 @@ impl InferenceSession {
             }
         }
 
-        let exec = {
+        let mut exec = {
             let mut span = trace_span("session.executor_build", "session");
             let exec = crate::session_build::build_ordered(
                 graph,
@@ -3096,7 +3097,7 @@ impl InferenceSession {
                 &load_limits,
                 model_path,
                 shared_weights.clone(),
-                placement_plan.as_ref().map(|p| p.heterogeneous.clone()),
+                placement_plan.as_ref().map(|p| &p.report.heterogeneous),
                 try_host_root,
             )?;
             if let Some(span) = span.as_mut() {
@@ -3104,11 +3105,13 @@ impl InferenceSession {
             }
             exec
         };
-        if let Some(report) = &mut placement_plan
-            && let Some(routing) = exec.routing()
-        {
-            routing.record_whole_device(report)?;
-        }
+        let placement_plan = match (placement_plan, exec.routed_mut()) {
+            (Some(prepared), Some((routing, _))) => {
+                routing.publish_placement(prepared)?;
+                None
+            }
+            (prepared, _) => prepared.map(|p| p.report),
+        };
         Ok(Self {
             // A complete Device region retains the caller's strict policy.
             runtime_policy: runtime_policy
@@ -3158,11 +3161,15 @@ impl InferenceSession {
     }
 
     /// Return the inspectable assignment and estimates from the placement
-    /// planner. For deferred Device admission, [`Self::heterogeneous_plan`]
-    /// describes the actual compiled cover. Explicit compiled Host placement
+    /// planner. A routed program reports the same compiled cover as
+    /// [`Self::heterogeneous_plan`]. Explicit compiled Host placement
     /// uses that view and [`Self::lowered_cover_cost`] instead.
+    /// Restoring an EPContext preserves the original source assignment
+    /// because the cached wrapper uses a different graph.
     pub fn placement_plan(&self) -> Option<&PlacementPlan> {
-        self.placement_plan.as_ref()
+        self.placement_plan
+            .as_ref()
+            .or_else(|| self.exec.routing()?.placement_plan())
     }
 
     /// The estimates used to choose this compiled Host cover, when present.

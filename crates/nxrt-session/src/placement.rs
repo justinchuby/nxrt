@@ -533,8 +533,8 @@ pub struct EpResourceSummary {
 #[derive(Clone, Debug)]
 pub struct PlacementPlan {
     /// Planned convex partitions and deduplicated cross-EP transfers.
-    /// For an exclusive Device assignment this records the owner, not the
-    /// compiled regions; see [`crate::InferenceSession::heterogeneous_plan`].
+    /// A standalone plan records the required owner before Device compilation.
+    /// A built session exposes the execution program's actual region boundaries.
     pub heterogeneous: HeterogeneousPlan,
     /// Per-partition cost, resource, and rationale records (1:1 with
     /// `heterogeneous.partitions`).
@@ -598,38 +598,141 @@ impl LoweredCoverCost {
     }
 }
 
-impl PlacementPlan {
-    pub(crate) fn record_whole_device(
-        &mut self,
-        ep: EpId,
-        device: DeviceId,
-        nodes: &HashMap<NodeId, EpId>,
-    ) -> Result<()> {
-        if self.heterogeneous.node_placement != *nodes
-            || !self.heterogeneous.transfers.is_empty()
-            || self.heterogeneous.partitions.iter().any(|part| {
-                part.ep != ep || (part.device != DeviceId::cpu() && part.device != device)
+/// Temporary evidence for a fixed Device owner. Only Compile establishes
+/// its exact cuts. Keep analysis until then, without retaining the planner,
+/// a provider, the graph, or any extra weight leases.
+struct FixedDeviceReport {
+    ep: EpId,
+    device: Option<DeviceId>,
+    analyses: HashMap<NodeId, NodeWorkloadAnalysis>,
+    initializer_bytes: HashMap<ValueId, u64>,
+    pins: HashMap<NodeId, (EpId, String)>,
+    rationale: PlacementRationale,
+}
+
+pub(crate) struct PreparedPlacement {
+    pub(crate) report: PlacementPlan,
+    fixed: Option<Box<FixedDeviceReport>>,
+}
+
+impl PreparedPlacement {
+    /// Bind the cost and constraint report to the very same plan used by
+    /// the scheduler. Only a deferred whole owner can change region cuts.
+    pub(super) fn bind(mut self, executed: &mut HeterogeneousPlan) -> Result<PlacementPlan> {
+        let report = &mut self.report;
+        if report.heterogeneous.node_placement != executed.node_placement
+            || report.heterogeneous.transfers != executed.transfers
+        {
+            return Err(SessionError::Internal(
+                "compiled regions changed the selected source assignments or transfers. Rebuild placement with the registered providers".into(),
+            ));
+        }
+        if let Some(fixed) = self.fixed {
+            fixed.finish(report, executed)?;
+        } else if !report
+            .heterogeneous
+            .partitions
+            .iter()
+            .map(|p| (p.ep, p.device, &p.nodes, &p.inputs, &p.outputs))
+            .eq(executed
+                .partitions
+                .iter()
+                .map(|p| (p.ep, p.device, &p.nodes, &p.inputs, &p.outputs)))
+        {
+            return Err(SessionError::Internal(
+                "compiled regions changed a selected partition or its ordered ports. Rebuild placement against the original source".into(),
+            ));
+        }
+        std::mem::swap(&mut report.heterogeneous, executed);
+        Ok(self.report)
+    }
+}
+
+fn region_rationale(
+    nodes: &[NodeId],
+    pins: &HashMap<NodeId, (EpId, String)>,
+    default: &PlacementRationale,
+) -> PlacementRationale {
+    nodes.iter().find_map(|id| pins.get(id)).map_or_else(
+        || default.clone(),
+        |(_, selector)| PlacementRationale::PinnedByCaller {
+            selector: selector.clone(),
+        },
+    )
+}
+
+impl FixedDeviceReport {
+    fn finish(&self, report: &mut PlacementPlan, executed: &HeterogeneousPlan) -> Result<()> {
+        let owner = report
+            .ep_summaries
+            .iter_mut()
+            .find(|summary| summary.ep == self.ep)
+            .ok_or_else(|| {
+                SessionError::Internal(format!(
+                    "fixed Device EpId({}) has no resource summary. Rebuild placement",
+                    self.ep.0
+                ))
+            })?;
+        let Some(first) = executed.partitions.first() else {
+            return Err(SessionError::Internal(
+                "fixed Device compiled no regions. Check provider admission".into(),
+            ));
+        };
+        if self.device.is_some_and(|id| id != first.device)
+            || !executed.transfers.is_empty()
+            || executed.partitions.iter().any(|part| {
+                part.ep != self.ep || part.device != first.device || !part.is_compiled_device()
             })
         {
             return Err(SessionError::Internal(format!(
-                "compiled Device cover on EpId({}) and {:?} does not match the whole-graph assignment; rebuild placement with the registered provider",
-                ep.0, device,
+                "compiled Device cover on EpId({}) and {:?} does not match the whole-graph assignment. Rebuild placement with the registered provider",
+                self.ep.0, first.device,
             )));
         }
-        for part in &mut self.heterogeneous.partitions {
-            part.device = device;
+        // The owner already paid for distinct weights and peak activation
+        // across the complete assignment. Splitting cannot change that charge.
+        owner.device = first.device;
+        owner.partition_count = executed.partitions.len();
+        if report.partitions.len() == 1 && executed.partitions.len() == 1 {
+            report.partitions[0].device = first.device;
+            return Ok(());
         }
-        for part in &mut self.partitions {
-            part.device = device;
-        }
-        for summary in &mut self.ep_summaries {
-            if summary.ep == ep {
-                summary.device = device;
-            }
-        }
+        report.partitions = executed
+            .partitions
+            .iter()
+            .enumerate()
+            .map(|(partition_index, part)| {
+                let mut metrics = RegionMetrics::default();
+                for id in &part.nodes {
+                    metrics.include(
+                        &self.analyses[id],
+                        RooflineRegime::Unknown,
+                        &self.initializer_bytes,
+                    );
+                }
+                PartitionPlacementRecord {
+                    partition_index,
+                    ep: part.ep,
+                    ep_name: owner.ep_name.clone(),
+                    device: part.device,
+                    nodes: part.nodes.clone(),
+                    workload_class: metrics.dominant_class,
+                    estimated_compute_cost: None,
+                    estimated_transfer_in_cost: Some(Cost::zero()),
+                    weight_bytes: metrics.footprint.weight_bytes,
+                    activation_bytes: metrics.footprint.peak_activation_bytes,
+                    shared_weight_bytes_saved: 0,
+                    arithmetic_intensity: None,
+                    regime: RooflineRegime::Unknown,
+                    rationale: region_rationale(&part.nodes, &self.pins, &self.rationale),
+                }
+            })
+            .collect();
         Ok(())
     }
+}
 
+impl PlacementPlan {
     /// Human-readable multi-line diagnostic summary covering every partition,
     /// EP budget utilization, and fallback rationale.
     pub fn summary(&self) -> String {
@@ -876,6 +979,45 @@ impl ModeledFootprint {
         self.weight_bytes
             .saturating_sub(shared_weight_bytes)
             .saturating_add(self.peak_activation_bytes)
+    }
+}
+
+struct RegionMetrics {
+    footprint: ModeledFootprint,
+    dominant_weight: u64,
+    dominant_class: WorkloadClass,
+    regime: RooflineRegime,
+}
+
+impl Default for RegionMetrics {
+    fn default() -> Self {
+        Self {
+            footprint: ModeledFootprint::default(),
+            dominant_weight: 0,
+            dominant_class: WorkloadClass::General,
+            regime: RooflineRegime::Unknown,
+        }
+    }
+}
+
+impl RegionMetrics {
+    fn include(
+        &mut self,
+        analysis: &NodeWorkloadAnalysis,
+        regime: RooflineRegime,
+        initializer_bytes: &HashMap<ValueId, u64>,
+    ) {
+        self.footprint.include(analysis, initializer_bytes);
+        let importance = analysis
+            .structure
+            .weight_bytes
+            .saturating_add(analysis.structure.bytes_moved)
+            .max(1);
+        if importance >= self.dominant_weight {
+            self.dominant_weight = importance;
+            self.dominant_class = analysis.workload_class;
+            self.regime = regime;
+        }
     }
 }
 
@@ -2848,7 +2990,7 @@ impl PlacementPlanner {
                 model_path: None,
             }),
         )
-        .map(|(plan, _)| plan)
+        .map(|(plan, _)| plan.report)
     }
 
     // A report describes an estimate. A session build must additionally
@@ -2859,7 +3001,7 @@ impl PlacementPlanner {
         weights: Option<&Arc<WeightStore>>,
         limits: &OnnxLoadLimits,
         region_planning: Option<SessionRegionPlanning<'_>>,
-    ) -> Result<(PlacementPlan, PlacementPins)> {
+    ) -> Result<(PreparedPlacement, PlacementPins)> {
         if self.candidates.is_empty() {
             return Err(SessionError::Internal(
                 "PlacementPlanner requires at least one EpCandidate; supply one or more execution providers".into(),
@@ -3458,8 +3600,7 @@ impl PlacementPlanner {
             owner.partitions += 1;
             owner.nodes += part.nodes.len();
 
-            let mut part_inits: BTreeSet<ValueId> = BTreeSet::new();
-            let mut part_act_bytes = 0u64;
+            let mut metrics = RegionMetrics::default();
             let mut part_flops = 0u64;
             let mut has_flops = false;
             let mut part_traffic = 0u64;
@@ -3467,9 +3608,6 @@ impl PlacementPlanner {
             let mut part_comp_bytes = 0u64;
             let mut part_comp_known = !part.nodes.is_empty();
             let mut part_comp_lb = false;
-            let mut dominant_class = WorkloadClass::General;
-            let mut dominant_weight = 0u64;
-            let mut dominant_regime = RooflineRegime::Unknown;
             let mut partition_rationale = match &evidence {
                 PlacementEvidence::Regions {
                     constraints,
@@ -3482,16 +3620,11 @@ impl PlacementPlanner {
                             ),
                         });
                     }
-                    let pinned = part
-                        .nodes
-                        .iter()
-                        .find_map(|id| constraints.pinned_nodes.get(id));
-                    Some(match pinned {
-                        Some((_, selector)) => PlacementRationale::PinnedByCaller {
-                            selector: selector.clone(),
-                        },
-                        None => rationale.clone(),
-                    })
+                    Some(region_rationale(
+                        &part.nodes,
+                        &constraints.pinned_nodes,
+                        rationale,
+                    ))
                 }
                 PlacementEvidence::Singletons(_) => None,
             };
@@ -3519,10 +3652,11 @@ impl PlacementPlanner {
                     }
                     PlacementEvidence::Singletons(decisions) => Some(&decisions[&nid]),
                 };
-                for &iv in &analysis.initializer_values {
-                    part_inits.insert(iv);
-                }
-                part_act_bytes = part_act_bytes.max(analysis.structure.activation_bytes);
+                metrics.include(
+                    analysis,
+                    decision.map_or(RooflineRegime::Unknown, |dec| dec.regime),
+                    &init_byte_sizes,
+                );
                 part_traffic = part_traffic.saturating_add(analysis.structure.bytes_moved);
                 if let Some(f) = analysis.structure.flops {
                     part_flops = part_flops.saturating_add(f);
@@ -3535,16 +3669,6 @@ impl PlacementPlanner {
                 } else {
                     part_comp_known = false;
                 }
-                let node_importance = analysis
-                    .structure
-                    .weight_bytes
-                    .saturating_add(analysis.structure.bytes_moved)
-                    .max(1);
-                if node_importance >= dominant_weight {
-                    dominant_weight = node_importance;
-                    dominant_class = analysis.workload_class;
-                    dominant_regime = decision.map_or(RooflineRegime::Unknown, |dec| dec.regime);
-                }
                 if let Some(dec) = decision {
                     let spilled =
                         matches!(dec.rationale, PlacementRationale::BudgetFallback { .. });
@@ -3556,12 +3680,12 @@ impl PlacementPlanner {
             }
             owner.spilled += usize::from(has_spilled);
 
-            let part_weight_bytes: u64 = part_inits
-                .iter()
-                .map(|v| init_byte_sizes.get(v).copied().unwrap_or(0))
-                .sum();
-            let part_shared_saved =
-                Self::shared_credit(&held, cand.ep, &shared_weights, &part_inits);
+            let part_shared_saved = Self::shared_credit(
+                &held,
+                cand.ep,
+                &shared_weights,
+                &metrics.footprint.initializers,
+            );
 
             let estimated_compute_cost = if let Some(cost) = &lowered_cost {
                 cost.regions[p_idx]
@@ -3638,14 +3762,14 @@ impl PlacementPlanner {
                 ep_name: cand.provider.name().to_string(),
                 device: part.device,
                 nodes: part.nodes.clone(),
-                workload_class: dominant_class,
+                workload_class: metrics.dominant_class,
                 estimated_compute_cost,
                 estimated_transfer_in_cost,
-                weight_bytes: part_weight_bytes,
-                activation_bytes: part_act_bytes,
+                weight_bytes: metrics.footprint.weight_bytes,
+                activation_bytes: metrics.footprint.peak_activation_bytes,
                 shared_weight_bytes_saved: part_shared_saved,
                 arithmetic_intensity,
-                regime: dominant_regime,
+                regime: metrics.regime,
                 rationale: partition_rationale.unwrap_or(PlacementRationale::PriorityFallback),
             });
         }
@@ -3712,17 +3836,37 @@ impl PlacementPlanner {
                 .iter()
                 .any(|p| p.ep == *ep && p.shared_weight_bytes_saved > 0)
         });
+        let fixed = match (assigned_device, evidence) {
+            (
+                Some((ep, device)),
+                PlacementEvidence::Regions {
+                    constraints,
+                    rationale,
+                },
+            ) => Some(Box::new(FixedDeviceReport {
+                ep,
+                device,
+                analyses,
+                initializer_bytes: init_byte_sizes,
+                pins: constraints.pinned_nodes,
+                rationale,
+            })),
+            _ => None,
+        };
         Ok((
-            PlacementPlan {
-                heterogeneous,
-                partitions: partition_records,
-                ep_summaries,
-                public_device_copies,
-                total_estimated_time,
-                has_lower_bound_estimates: has_lower_bound,
-                selected_by_region_cost: cover_selection.by_cost,
-                phase,
-                kv_placement: kv_pref,
+            PreparedPlacement {
+                fixed,
+                report: PlacementPlan {
+                    heterogeneous,
+                    partitions: partition_records,
+                    ep_summaries,
+                    public_device_copies,
+                    total_estimated_time,
+                    has_lower_bound_estimates: has_lower_bound,
+                    selected_by_region_cost: cover_selection.by_cost,
+                    phase,
+                    kv_placement: kv_pref,
+                },
             },
             held,
         ))
