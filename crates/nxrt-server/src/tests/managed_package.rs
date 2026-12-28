@@ -61,11 +61,15 @@ async fn exercise(
     }
     let engine =
         Runtime::try_parse_from(std::iter::once("test").chain(args.iter().copied()))?.engine;
+    let mut engine_config = engine.to_config()?;
+    if parallel == ParallelWorkerCount::new(2).unwrap() {
+        engine_config.native_state_files = nxrt_engine::NativeStateFilePolicy::Required;
+    }
     let state = AppState::load_with_config(
         root,
         Some("served".into()),
         ServerConfig {
-            engine_config: engine.to_config()?,
+            engine_config,
             parallel,
             ..Default::default()
         },
@@ -85,7 +89,7 @@ async fn exercise(
         handle.tool_protocol.as_ref().unwrap().parsed(),
         nxrt_metadata::ToolProtocol::TaggedJsonV1
     );
-    drop(handle);
+    let sessions = state.sessions.clone();
     let router = app(state);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?;
@@ -107,6 +111,24 @@ async fn exercise(
         .as_str()
         .expect("fork returns the new session ID");
     assert_ne!(id, "a");
+    if expected_owners == 2 {
+        // Move only the parent. The child stays on the original worker.
+        let from = sessions.inspect_placement("a")?.unwrap().placement();
+        let target = crate::worker::WorkerId::new(1 - from.worker.index());
+        let moved = handle
+            .engine
+            .migrate_workflow_session(sessions.clone(), "a".into(), target, Default::default())
+            .await?;
+        assert_eq!(moved.worker, target);
+        assert_eq!(sessions.inspect_placement("a")?.unwrap().placement(), moved);
+        assert_eq!(
+            sessions.inspect_placement(id)?.unwrap().placement().worker,
+            from.worker
+        );
+        assert_eq!(handle.engine.session_token_count(moved).await?, 1);
+        assert!(handle.engine.session_token_count(from).await.is_err());
+    }
+    drop(handle);
 
     // The negative sum stored in KV keeps this prompt negative (EOS).
     // The same prompt in an independent session selects "reply".
@@ -184,6 +206,8 @@ async fn loopback_uses_the_same_generation_after_relocation_and_restart() -> any
     let clean = tempfile::tempdir()?;
     let original = source.path().join("program");
     let mut metadata = fixture(&original)?;
+    metadata["pipeline"]["workflow"]["slot_groups"]["history"]["checkpoint"] =
+        json!({"adapter":"pkg.nxrt.state.slots","version":"1"});
     metadata["generation"] = json!({"defaults":{"do_sample":false}});
     metadata["package"]["tool_protocol"] = json!({"identity":"tagged-json","version":"v1"});
     save(&original, &metadata)?;

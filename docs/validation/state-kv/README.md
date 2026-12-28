@@ -371,6 +371,15 @@ different histories under identical session names. Drop the peer and factory,
 run again and check that releasing the last owner and its response returns
 the Host ledger to zero.
 
+Move an HTTP parent to a second worker after forking. Verify the child
+keeps its original placement, the old parent is closed and both branches
+continue from the same prefix. Restore a five-row paged history with two
+generated tokens to a contiguous bank. Reject insufficient capacity,
+truncation and a broken checksum without replacing the destination.
+Move two opaque histories with a tensor accumulator at zero logical tokens.
+Reject a different external weight before reading the inventory, invalidate
+a stale fork plan at the same token count and verify both next outputs.
+
 With a dedicated seven-page budget two independent sessions pin six pages.
 Refuse a private append that needs two more. Verify the cursor, both
 history tensors and page count, reset the peer, then compare the retry

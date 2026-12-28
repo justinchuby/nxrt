@@ -187,7 +187,7 @@ impl ManagedWorkflowState {
 #[derive(Clone, Copy)]
 enum Driver {
     Explicit,
-    Engine,
+    Engine(crate::NativeStateFilePolicy),
 }
 
 // Resolve file permission before opening any component. Only the opt-in
@@ -246,7 +246,7 @@ impl ManagedWorkflow {
                     "component {id} requires an unsupported binding, supply a graph or a registered token policy"
                 );
                 ensure!(
-                    matches!(driver, Driver::Engine),
+                    matches!(driver, Driver::Engine(_)),
                     "component {id} delegates token selection, use Engine::from_workflow_package and generate"
                 );
             }
@@ -293,9 +293,6 @@ impl ManagedWorkflow {
         }
         let compiled =
             nxrt_metadata::lowering::compile_workflow(w.view()).map_err(anyhow::Error::msg)?;
-        if matches!(driver, Driver::Engine) {
-            BundlePolicy::require_private(&compiled)?;
-        }
         let mut policy = BundlePolicy::resolve(&compiled)?;
         if let Some((id, _)) = w
             .state
@@ -306,7 +303,19 @@ impl ManagedWorkflow {
                 .private_group
                 .get_or_insert_with(|| format!("state cell {id}"));
         }
-        let checkpoint = if policy.private_group.is_none() && policy.blocked_branch.is_none() {
+        let portable = match driver {
+            Driver::Engine(crate::NativeStateFilePolicy::Disabled) => false,
+            Driver::Engine(crate::NativeStateFilePolicy::Required) => {
+                policy
+                    .require_portable()
+                    .context("managed state files required by deployment")?;
+                true
+            }
+            Driver::Engine(crate::NativeStateFilePolicy::WhenSupported) | Driver::Explicit => {
+                policy.private_group.is_none() && policy.blocked_branch.is_none()
+            }
+        };
+        let checkpoint = if portable {
             let mut hash = Sha256::new();
             crate::state_identity::canonical(&mut hash, &serde_json::to_value(&w)?)?;
             Some(hash)
@@ -663,22 +672,18 @@ impl ManagedWorkflow {
 
     fn slot_file(
         &self,
-        artifacts: [u8; 32],
+        source: pipeline::SlotFileSource,
         limits: crate::WorkflowStateFileLimits,
     ) -> Result<pipeline::SlotFile<'_>> {
-        self.graphs.policy.require_branch()?;
-        if let Some(group) = &self.graphs.policy.private_group {
-            anyhow::bail!(
-                "{group} is private, declare pkg.nxrt.state.slots@1 on every opaque group and use only workflow-owned tensor carries"
-            );
-        }
+        self.graphs.policy.require_portable()?;
+        let identity = self.graphs.policy.checkpoint.as_ref().context(
+            "checkpoint identity disabled, reopen with native_state_files=Required and checkpoint permission",
+        )?;
         Ok(pipeline::SlotFile {
             slots: &self.graphs.slots,
             allocator: &self.allocator,
-            artifacts,
-            program: match self.graphs.policy.checkpoint.as_ref().context(
-                "missing checkpoint identity, reopen the workflow with checkpoint permission",
-            )? {
+            source,
+            program: match identity {
                 CheckpointIdentity::Program(id) | CheckpointIdentity::Package(id) => *id,
             },
             limits,
@@ -699,12 +704,17 @@ impl ManagedWorkflow {
         limits: crate::WorkflowStateFileLimits,
     ) -> Result<u64> {
         self.check(&checkpoint.saved)?;
-        checkpoint.saved.runtime.write_slot_file(
-            SESSION,
-            &checkpoint.saved.slots,
-            self.slot_file(artifacts, limits)?,
-            writer,
-        )
+        checkpoint
+            .saved
+            .runtime
+            .write_slot_file(
+                SESSION,
+                &checkpoint.saved.slots,
+                0,
+                self.slot_file(pipeline::SlotFileSource::Explicit(artifacts), limits)?,
+                writer,
+            )
+            .map(|summary| summary.bytes)
     }
 
     /// Stage [Self::write_checkpoint] beside the destination and replace it
@@ -749,7 +759,11 @@ impl ManagedWorkflow {
         limits: crate::WorkflowStateFileLimits,
     ) -> Result<ManagedWorkflowState> {
         let runtime = self.plan.worker();
-        let slots = runtime.read_slot_file(SESSION, self.slot_file(artifacts, limits)?, reader)?;
+        let slots = runtime.read_slot_file(
+            SESSION,
+            self.slot_file(pipeline::SlotFileSource::Explicit(artifacts), limits)?,
+            reader,
+        )?;
         Ok(ManagedWorkflowState {
             allocator: self.allocator.clone(),
             policy: self.graphs.policy.clone(),
@@ -920,6 +934,37 @@ pub(crate) struct ManagedFork {
 }
 
 impl ManagedBackend {
+    pub(crate) fn session_file(
+        &self,
+        limits: crate::WorkflowStateFileLimits,
+    ) -> Result<pipeline::SlotFile<'_>> {
+        self.program
+            .slot_file(pipeline::SlotFileSource::Generation, limits)
+    }
+
+    pub(crate) fn committed_slots(&self, session: &str) -> Result<&StateSlots> {
+        self.histories.get(session).map(Arc::as_ref).with_context(|| {
+            format!("managed session {session:?} has no committed slots, complete a turn before exporting")
+        })
+    }
+
+    /// Reserve storage before installing the interpreter maps. This final
+    /// swap cannot fail and never reuses the file's version authority.
+    pub(crate) fn prepare_restore<'a>(
+        &'a mut self,
+        target: &str,
+        slots: StateSlots,
+    ) -> Result<impl FnOnce() + 'a> {
+        self.histories
+            .try_reserve(1)
+            .context("reserve restored slot history, release unused sessions and retry")?;
+        let entry = self.histories.entry(target.to_owned());
+        let slots = Arc::new(slots);
+        Ok(move || {
+            entry.insert_entry(slots);
+        })
+    }
+
     pub(crate) fn capture_fork(&self, source: &str) -> Result<ManagedFork> {
         let policy = &self.program.graphs.policy;
         policy.require_branch()?;

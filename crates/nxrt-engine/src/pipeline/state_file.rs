@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
 mod slots;
-pub(crate) use slots::SlotFile;
+pub(crate) use slots::{SlotFile, SlotFileSource};
 
 const MAGIC: &[u8; 8] = b"NXRTWF02";
 const HEADER: u64 = 56;
@@ -268,11 +268,18 @@ struct DecodedFile<C = native_component::NativeComponentSnapshot> {
 
 impl WorkflowRuntime {
     pub(crate) fn portable_identity(&self) -> anyhow::Result<[u8; 32]> {
-        self.require_tensor_checkpoint()?;
+        require_supported_platform()?;
         anyhow::ensure!(
             !self.has_session_encoder_source(),
             "portable workflow state files do not encode hosted encoder source identity; keep this state in its original runtime"
         );
+        if let Some(backend) = &self.backend.managed {
+            return Ok(backend
+                .try_borrow()
+                .context("wait for the managed turn before accessing state files")?
+                .session_file(Default::default())?
+                .identity());
+        }
         self.backend.native_components.as_ref().and_then(|set| set.borrow().portable_identity)
             .context("portable workflow state files are disabled or unsupported; reload an ordinary Native CPU package with native_state_files=Required")
     }
@@ -551,6 +558,18 @@ impl WorkflowRuntime {
         scope: &ProcessorAllocationScope,
     ) -> anyhow::Result<WorkflowStateFileSummary> {
         limits.validate()?;
+        if let Some(backend) = &self.backend.managed {
+            let backend = backend
+                .try_borrow()
+                .context("wait for the managed turn before export")?;
+            return self.write_slot_file(
+                session,
+                backend.committed_slots(session)?,
+                logical_tokens,
+                backend.session_file(limits)?,
+                writer,
+            );
+        }
         let identity = self.portable_identity()?;
         // Admit a finite upper bound before serde/layout/capture metadata is
         // constructed. Payload copies have separate exact scope owners.
@@ -904,6 +923,12 @@ impl WorkflowRuntime {
             !self.session_has_active_turn(target),
             "cannot restore workflow session '{target}' during an active turn; finish or abort it first"
         );
+        if let Some(backend) = &self.backend.managed {
+            let mut backend = backend
+                .try_borrow_mut()
+                .context("wait for the managed turn before restore")?;
+            return self.restore_managed_file(&mut backend, target, reader, limits);
+        }
         let decoded = self.decode_session_file(reader, limits, scope)?;
         let components = self
             .backend

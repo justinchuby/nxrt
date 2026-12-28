@@ -8,10 +8,18 @@ use nxrt_session::{
 };
 use std::collections::BTreeMap;
 
+/// The explicit API binds a caller-supplied deployment digest. Generation
+/// binds the admitted package in a separate domain and carries token counts.
+#[derive(Clone, Copy)]
+pub(crate) enum SlotFileSource {
+    Explicit([u8; 32]),
+    Generation,
+}
+
 pub(crate) struct SlotFile<'a> {
     pub slots: &'a BTreeMap<String, (nxrt_metadata::SlotInitializer, SharedStateInput)>,
     pub allocator: &'a HostTensorAllocator,
-    pub artifacts: [u8; 32],
+    pub source: SlotFileSource,
     pub program: [u8; 32],
     pub limits: WorkflowStateFileLimits,
 }
@@ -154,18 +162,27 @@ impl Inventory for Layout {
 }
 
 impl SlotFile<'_> {
-    fn contract(&self, runtime: &WorkflowRuntime) -> anyhow::Result<FileContract> {
-        self.limits.validate()?;
-        ensure!(
-            runtime.session_continuation_cell().is_none(),
-            "managed checkpoint cannot reconstruct generation accounting, use an explicit tensor workflow"
-        );
+    pub(super) fn identity(&self) -> [u8; 32] {
         let mut hash = Sha256::new();
         hash.update(Layout::MARKER);
-        hash.update(self.artifacts);
+        match self.source {
+            SlotFileSource::Explicit(artifacts) => hash.update(artifacts),
+            SlotFileSource::Generation => hash.update(b"nxrt.managed.generation.v1"),
+        }
         hash.update(self.program);
+        hash.finalize().into()
+    }
+
+    fn contract(&self, runtime: &WorkflowRuntime) -> anyhow::Result<FileContract> {
+        self.limits.validate()?;
+        if matches!(self.source, SlotFileSource::Explicit(_)) {
+            ensure!(
+                runtime.session_continuation_cell().is_none(),
+                "managed checkpoint cannot reconstruct generation accounting, use an explicit tensor workflow"
+            );
+        }
         Ok(FileContract {
-            identity: hash.finalize().into(),
+            identity: self.identity(),
             limits: self.limits,
         })
     }
@@ -341,9 +358,10 @@ impl WorkflowRuntime {
         &self,
         session: &str,
         frame: &StateSlots,
+        logical_tokens: usize,
         file: SlotFile<'_>,
         writer: &mut impl Write,
-    ) -> anyhow::Result<u64> {
+    ) -> anyhow::Result<WorkflowStateFileSummary> {
         let contract = file.contract(self)?;
         let scope = &self.worker.session_allocation_scope;
         let bound = add(self.metadata_bound(session)?, file.metadata_bound()?)?;
@@ -355,12 +373,49 @@ impl WorkflowRuntime {
         )?;
         let layout = file.layout(frame, self.session_turn_version(session))?;
         let maps = self.capture_committed_maps(session, scope)?;
-        let manifest = self.file_manifest(&maps, 0, layout)?;
-        Ok(self
-            .encode_file(&maps, manifest, contract, bound, writer, |sink| {
-                file.write(frame, sink)
-            })?
-            .bytes)
+        let manifest = self.file_manifest(&maps, logical_tokens, layout)?;
+        self.encode_file(&maps, manifest, contract, bound, writer, |sink| {
+            file.write(frame, sink)
+        })
+    }
+
+    fn decode_slot_file(
+        &self,
+        file: SlotFile<'_>,
+        reader: &mut impl Read,
+    ) -> anyhow::Result<DecodedFile<(StateSlots, u64)>> {
+        let contract = file.contract(self)?;
+        self.decode_file(
+            reader,
+            contract,
+            &self.worker.session_allocation_scope,
+            |manifest: &Manifest<Layout>| {
+                if matches!(file.source, SlotFileSource::Explicit(_)) {
+                    ensure!(
+                        manifest.logical_tokens == 0,
+                        "unexpected generation accounting, restore an explicit workflow cut"
+                    );
+                }
+                file.validate(&manifest.components)
+            },
+            |layout, source, _| file.read(layout, source),
+        )
+    }
+
+    pub(super) fn restore_managed_file(
+        &self,
+        backend: &mut crate::managed::ManagedBackend,
+        target: &str,
+        reader: &mut impl Read,
+        limits: WorkflowStateFileLimits,
+    ) -> anyhow::Result<WorkflowStateFileSummary> {
+        let decoded = self.decode_slot_file(backend.session_file(limits)?, reader)?;
+        let (slots, _) = decoded.components;
+        let publish = backend.prepare_restore(target, slots)?;
+        let version = self.prepare_session_replacement_version(target)?;
+        decoded.maps.install(&self.worker, target, version)?;
+        publish();
+        Ok(decoded.summary)
     }
 
     pub(crate) fn read_slot_file(
@@ -369,20 +424,7 @@ impl WorkflowRuntime {
         file: SlotFile<'_>,
         reader: &mut impl Read,
     ) -> anyhow::Result<StateSlots> {
-        let contract = file.contract(self)?;
-        let decoded = self.decode_file(
-            reader,
-            contract,
-            &self.worker.session_allocation_scope,
-            |manifest: &Manifest<Layout>| {
-                ensure!(
-                    manifest.logical_tokens == 0,
-                    "unexpected generation accounting, restore an explicit workflow cut"
-                );
-                file.validate(&manifest.components)
-            },
-            |layout, source, _| file.read(layout, source),
-        )?;
+        let decoded = self.decode_slot_file(file, reader)?;
         let (slots, turn) = decoded.components;
         let mut maps = decoded.maps;
         maps.turn_version = turn;
