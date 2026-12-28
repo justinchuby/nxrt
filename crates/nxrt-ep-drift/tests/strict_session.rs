@@ -23492,6 +23492,16 @@ fn check_shared_boundary(
         vec![sq],
     ));
     let neg = graph.insert_node(Node::new(NodeId(0), "Neg", vec![Some(sq)], vec![out]));
+    let mut external = if verify {
+        let allocator = provider
+            .shared_tensor_allocator()?
+            .context("Drift shared allocator")?;
+        let storage = allocator.allocate(DataType::Int32, &shape)?;
+        assert!(storage.is_host_accessible());
+        Some(storage)
+    } else {
+        None
+    };
     let mut foreign_memory = None;
     let mut session = if foreign_cpu {
         let backing = CpuBufferMemory::governed(&manager, host_books())?;
@@ -23596,6 +23606,29 @@ fn check_shared_boundary(
             .collect::<Vec<_>>();
         assert_eq!(y[0].as_bytes(), expected);
         assert_eq!(reservations()?, prepared);
+        if let Some(storage) = external.as_mut() {
+            // SAFETY: the plugin certified Host access and the terminal CPU
+            // cast completes before returning the exclusive output loan.
+            let (outputs, stats) = unsafe {
+                session.run_with_external_tensor_bindings(
+                    nxrt_session::RegionInputs::Tensors(&[("x", &x)]),
+                    &mut [nxrt_session::ExternalTensorBinding::output(
+                        "y",
+                        DataType::Int32,
+                        &shape,
+                        storage,
+                    )],
+                )
+            }?;
+            assert!(matches!(outputs.as_slice(), [None]));
+            assert_eq!(stats, [Default::default()]);
+            // SAFETY: the successful cast initialized the entire dense output.
+            let bytes = unsafe {
+                std::slice::from_raw_parts(storage.address().cast::<u8>().as_ptr(), expected.len())
+            };
+            assert_eq!(bytes, expected);
+            assert_eq!(reservations()?, prepared);
+        }
         if verify {
             let byte = start + 7;
             let other = Tensor::from_raw(DataType::Uint8, shape.to_vec(), &vec![byte; width])?;

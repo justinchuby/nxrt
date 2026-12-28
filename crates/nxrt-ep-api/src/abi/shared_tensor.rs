@@ -272,6 +272,10 @@ unsafe impl crate::ExternalDeviceAllocation for PluginSharedTensor {
     fn byte_len(&self) -> usize {
         self.bytes
     }
+
+    fn is_host_accessible(&self) -> bool {
+        self.allocator.is_host_accessible()
+    }
 }
 
 impl Drop for PluginSharedTensor {
