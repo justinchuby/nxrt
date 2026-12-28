@@ -33,18 +33,31 @@ unsafe impl NativeResourceLease for Arena {
 }
 
 fn host(manager: &ProcessMemoryManager) -> (Arc<CpuExecutionProvider>, Arc<LedgerGovernor>) {
+    let (cpu, books, _) = host_with_buffers(manager);
+    (cpu, books)
+}
+
+fn host_with_buffers(
+    manager: &ProcessMemoryManager,
+) -> (
+    Arc<CpuExecutionProvider>,
+    Arc<LedgerGovernor>,
+    CpuBufferMemory,
+) {
     let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
         DeviceKey::HOST,
         0,
         1 << 20,
         0,
     )));
+    let buffers = CpuBufferMemory::governed(manager, books.clone()).unwrap();
     let memory = CpuMemoryResources::default()
-        .with_buffer_memory(CpuBufferMemory::governed(manager, books.clone()).unwrap())
+        .with_buffer_memory(buffers.clone())
         .unwrap();
     (
         Arc::new(CpuExecutionProvider::initialized_with_resources(memory).unwrap()),
         books,
+        buffers,
     )
 }
 
@@ -64,6 +77,91 @@ fn envelope(domain: &ResourceDomain) -> (Arc<ExecutionResources>, u64) {
         Arc::new(ExecutionResources::new(domain.clone(), vec![scope]).unwrap()),
         identity,
     )
+}
+
+#[test]
+fn routed_output_copies_charge_the_session_even_when_the_compiler_is_separate() {
+    let manager = ProcessMemoryManager::new().unwrap();
+    let (cpu, books, buffers) = host_with_buffers(&manager);
+    let owner: Arc<dyn ExecutionProvider> = cpu;
+    let funding = owner
+        .resource_domain()
+        .unwrap()
+        .funding(DeviceKey::HOST)
+        .unwrap();
+    let mut graph = build_chain(&["Neg"]);
+    let y = graph.outputs()[0];
+    graph.set_outputs(vec![y, graph.inputs()[0], y]);
+    let limits = OnnxLoadLimits::default();
+    let providers = [cpu_slot(0)];
+    let build = |owner: &Arc<dyn ExecutionProvider>, providers: &[ProviderPlacement], resources| {
+        SessionPlan::build(
+            plan(&graph, providers, &limits).unwrap(),
+            &graph,
+            &weights(),
+            providers,
+            owner,
+            resources,
+            &limits,
+        )
+    };
+    let participants = [ProviderPlacement {
+        ep: EpId(0),
+        provider: owner.clone(),
+    }];
+    let error = build(
+        &providers[0].provider,
+        &participants,
+        Some(envelope(owner.resource_domain().unwrap()).0),
+    )
+    .err()
+    .expect("admitting a region cannot authorize an unrelated output owner");
+    assert!(
+        error.to_string().contains("no governed model domain"),
+        "{error}"
+    );
+
+    let plan = build(&owner, &providers, None).unwrap();
+    let mut session = crate::InferenceSession::from_region_plan(plan);
+    let x = Tensor::from_f32(&[4], &[1., 2., 3., 4.]).unwrap();
+    let baseline = books.used(Tier::Host);
+    let pressure = funding
+        .reserve(ResourceClass::StepWorkspace, (1 << 20) - baseline)
+        .unwrap();
+    assert!(
+        session.run(&[("x", &x)]).is_err(),
+        "standalone output allocation bypassed the exhausted owner"
+    );
+    drop(pressure);
+    assert_eq!(books.used(Tier::Host), baseline);
+    let outputs = session.run(&[("x", &x)]).unwrap();
+    assert_eq!(outputs[1].as_bytes(), x.as_bytes());
+    assert_eq!(outputs[2].as_bytes(), outputs[0].as_bytes());
+    // Idle output buffers remain charged until the pool reclaims them.
+    let charged = books.used(Tier::Host) - baseline;
+    assert!(charged > 0);
+    assert_eq!(buffers.trim_idle(u64::MAX).unwrap(), 0);
+    drop(outputs);
+    assert_eq!(buffers.trim_idle(u64::MAX).unwrap(), charged);
+    assert_eq!(books.used(Tier::Host), baseline);
+    session.enable_verify_sibling().unwrap();
+    let verify = session
+        .run_verify_sibling_with_device_bindings(&[("x", &x)], &mut [])
+        .unwrap();
+    assert_eq!(verify[1].as_ref().unwrap().as_bytes(), x.as_bytes());
+    for index in [1, 2] {
+        assert!(
+            verify[index]
+                .as_ref()
+                .unwrap()
+                .managed_allocation_identity()
+                .is_some()
+        );
+    }
+    drop(verify);
+    drop(session);
+    buffers.trim_idle(u64::MAX).unwrap();
+    assert_eq!(books.used(Tier::Host), 0);
 }
 
 #[test]
@@ -166,6 +264,12 @@ fn ordered_governed_cover_keeps_the_caller_resource_envelope() {
     let mut session = build(owner.clone(), resources)
         .expect("the exact listed CPU and governed Device can share the caller envelope");
     assert!(Arc::ptr_eq(session.allocation_provider(), &owner));
+    let routes = session.routing().unwrap();
+    assert!(Arc::ptr_eq(routes.host_output_allocator.provider(), &owner));
+    assert!(
+        !Arc::ptr_eq(&routes.program.providers[&EpId(0)], &owner),
+        "the private Host compiler must be distinct from the readback owner"
+    );
     let mut host_regions = session.native_regions();
     assert!(
         host_regions

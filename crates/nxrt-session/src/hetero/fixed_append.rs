@@ -640,7 +640,7 @@ mod tests {
             .execution_lane()
             .bind_fixed_append(&[PAIRS], 1)
             .unwrap();
-        let owner = lane.execution.readback_owner();
+        let owner = lane.execution.host_output_allocator.provider();
         let [first, second] = lane.replays.as_mut_slice() else {
             unreachable!()
         };

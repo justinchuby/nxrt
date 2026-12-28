@@ -93,13 +93,7 @@ pub(crate) fn build_selected_host_cover(
             placement_summary: "a scoped Host cover needs a selected allocation provider; select a nonempty cover or build the forwarding-only graph without execution resources".into(),
         }),
     };
-    let allocator = crate::HostTensorAllocator::new(Arc::clone(&owner))?;
-    let mut execution =
-        SessionPlan::build(plan, graph, weights, providers, &owner, resources, limits)?;
-    if let Some((routes, _)) = execution.routed_mut() {
-        routes.set_host_output_allocator(allocator);
-    }
-    Ok(execution)
+    SessionPlan::build(plan, graph, weights, providers, &owner, resources, limits)
 }
 
 pub(super) fn try_compile_host_root(
@@ -1356,11 +1350,9 @@ pub(crate) fn build_verify_sibling(
     let policy = crate::SiblingStoragePolicy::resolve(storage, plan.memory_owner(), None)?;
     let native = plan.native_regions();
     let header = policy.reserve(Some(native.as_slice()))?;
-    plan.routing().expect("routed plan").verify_context(
-        native.len(),
-        plan.allocation_provider().clone(),
-        header,
-    )
+    plan.routing()
+        .expect("routed plan")
+        .verify_context(native.len(), header)
 }
 
 fn build_funded_sibling(
@@ -1398,7 +1390,7 @@ fn build_funded_sibling(
         &selected.load_limits(),
     )?;
     if private_leaf {
-        sibling.inherit_root_owner(parent);
+        sibling.inherit_root_owner(parent)?;
     }
     crate::sibling_storage::OwnedSibling::try_new(sibling, header)
 }
