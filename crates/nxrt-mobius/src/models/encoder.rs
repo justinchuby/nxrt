@@ -591,9 +591,10 @@ impl NonCausalEncoder {
         op: &mut OpBuilder<'_>,
         layer: &EncoderLayerDefinition,
         ctx: Value,
+        batch: i64,
     ) -> Result<Value> {
         let ctx = op.transpose(&ctx, &[0, 2, 1, 3])?;
-        let ctx = op.reshape_to(&ctx, &[1, -1, (layer.heads * layer.head_width) as i64])?;
+        let ctx = op.reshape_to(&ctx, &[batch, -1, (layer.heads * layer.head_width) as i64])?;
         self.make_linear(&layer.attn_out)?.forward(op, ctx)
     }
 
@@ -801,6 +802,7 @@ impl NonCausalEncoder {
             context_limit,
             limits,
             &[],
+            1,
         )
     }
 
@@ -816,6 +818,7 @@ impl NonCausalEncoder {
             context_limit,
             limits,
             &[],
+            1,
         )
     }
 
@@ -833,6 +836,39 @@ impl NonCausalEncoder {
             context_limit,
             limits,
             media,
+            1,
+        )
+    }
+
+    /// Build independent token rows with a shared sequence extent. Restrict
+    /// batching to dense attention encoders whose positions broadcast across rows.
+    pub fn build_token_batch(
+        &self,
+        batch: std::num::NonZeroUsize,
+        ports: EncoderRequestPorts,
+        context_limit: Option<std::num::NonZeroUsize>,
+        limits: Limits,
+    ) -> Result<BuiltEncoderModel> {
+        if batch.get() > 1
+            && (!matches!(self.def.head, EncoderHead::HiddenStates { .. })
+                || self.def.per_layer_input.is_some()
+                || self.def.first_layer_convolution.is_some()
+                || !self.def.layers.iter().all(|layer| {
+                    matches!(layer, EncoderLayer::Attention(layer)
+                if matches!(layer.positional,EncoderPosEncoding::T5RelativeBias{..}))
+                }))
+        {
+            return Err(bad(
+                "token batches require dense relative-bias attention and hidden-state output",
+            ));
+        }
+        self.build_with_ports(
+            nxrt_metadata::SequenceInputKind::TokenIds,
+            ports,
+            context_limit,
+            limits,
+            &[],
+            batch.get(),
         )
     }
 
@@ -843,6 +879,7 @@ impl NonCausalEncoder {
         context_limit: Option<std::num::NonZeroUsize>,
         limits: Limits,
         media: &[MediaPlaceholder<'_>],
+        batch: usize,
     ) -> Result<BuiltEncoderModel> {
         let _ = self.max_inline_bytes;
         if ports.token_type_ids && self.def.token_types.is_none() {
@@ -871,7 +908,8 @@ impl NonCausalEncoder {
         let max_seq = context_limit.map_or(self.def.context, |l| self.def.context.min(l.get()));
         let mut graph = GraphBuilder::new(limits);
         let seq_sym = graph.symbol("sequence")?;
-        let token_shape = vec![1usize.into(), seq_sym];
+        let token_shape = vec![batch.into(), seq_sym];
+        let batch = i64::try_from(batch).map_err(|_| bad("encoder batch exceeds int64"))?;
         let (seq_port, raw_embeds) = match sequence_source {
             nxrt_metadata::SequenceInputKind::TokenIds => {
                 let ids = graph.input("input_ids", DataType::Int64, token_shape.clone())?;
@@ -1196,7 +1234,7 @@ impl NonCausalEncoder {
                         _ => (q_lin, k_lin),
                     };
                     let split_heads = |s: &mut OpBuilder<'_>, t: Value, n_h: usize| -> Result<Value> {
-                        let r = s.reshape_to(&t, &[1, -1, n_h as i64, layer.head_width as i64])?;
+                        let r = s.reshape_to(&t, &[batch, -1, n_h as i64, layer.head_width as i64])?;
                         s.onnx(
                             "Transpose",
                             &[(&r).into()],
@@ -1256,7 +1294,7 @@ impl NonCausalEncoder {
                                 query_scale: layer.attention_scale,
                             },
                         )?;
-                        return self.encoder_attention_output(ascope, layer, ctx);
+                        return self.encoder_attention_output(ascope, layer, ctx, batch);
                     }
                     let mut attn_bias: Option<Value> = None;
                     match &layer.positional {
@@ -1265,7 +1303,7 @@ impl NonCausalEncoder {
                             let ctx = self.disentangled_context(
                                 ascope, layer, spec, [&q, &k, &v], &positions_1d, padding_mask.as_ref(),
                             )?;
-                            return self.encoder_attention_output(ascope, layer, ctx);
+                            return self.encoder_attention_output(ascope, layer, ctx, batch);
                         }
                         EncoderPosEncoding::Rotary {
                             base,
@@ -1429,7 +1467,7 @@ impl NonCausalEncoder {
                             ("scale", Attribute::Float(layer.attention_scale)),
                         ],
                     )?;
-                    self.encoder_attention_output(ascope, layer, ctx)
+                    self.encoder_attention_output(ascope, layer, ctx, batch)
                 })?;
 
                 let post_attn = match self.def.norm_placement {
