@@ -20,7 +20,7 @@ use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug)]
 pub enum NoiseInput {
-    /// Explicit FP32 NCHW latents before scheduler scaling.
+    /// Supply either FP32 NCHW latents or a UINT64 seed per request.
     Supplied,
     /// One video clip. Batch is the frame count. Interpolate independent noise endpoints.
     FrameWalk,
@@ -440,12 +440,21 @@ fn assemble(
         ],
         [("sample", "sample"), ("timestep", "time")],
     )];
-    let (conditioned, clip, prediction) =
-        conditioning(root, &i, &o, admission, image, geometry, &mut stages)?;
+    let (request, noise_stage) = noise::latents(o.noise, limits, latent)?;
+    stages.push(noise_stage);
+    let (conditioned, clip, prediction) = conditioning(
+        root,
+        &i,
+        &o,
+        admission,
+        image,
+        scheduled(request, o.steps)?,
+        &mut stages,
+    )?;
     let wf = conditioned.state("state", cell.clone());
     let history = grid.uses_history();
     stages.push(Stage::policy("sampling_grid", grid.build(limits, edit)?));
-    let mut workflow = scheduled(wf, o.steps)?.output_raw(
+    let mut workflow = wf.output_raw(
         "image",
         rgb_output(
             contract("float32", &image)?,
@@ -516,59 +525,6 @@ fn assemble(
         ],
         [("next_state", "updated")],
     ));
-    workflow = match o.noise {
-        NoiseInput::Supplied | NoiseInput::Edit { .. } | NoiseInput::ImageEdit { .. } => {
-            workflow.application_input("noise", "noise", contract("float32", &latent)?)
-        }
-        NoiseInput::FrameWalk | NoiseInput::AnchoredFrameWalk => {
-            let endpoint = [1, c, h, w];
-            let angles = (0..b)
-                .map(|frame| {
-                    let t = frame as f64 / (b - 1) as f64;
-                    let (sin, cos) = (t * std::f64::consts::FRAC_PI_2).sin_cos();
-                    if frame == b - 1 {
-                        [0., 1.]
-                    } else {
-                        [cos as f32, sin as f32]
-                    }
-                })
-                .collect::<Vec<_>>();
-            stages.push(Stage::policy(
-                "walk",
-                mix_latents(limits, endpoint, &angles)?,
-            ));
-            workflow
-                .application_input(
-                    "start_noise",
-                    "start_noise",
-                    contract("float32", &endpoint)?,
-                )
-                .application_input("end_noise", "end_noise", contract("float32", &endpoint)?)
-                .step(invoke(
-                    "walk",
-                    [("source", "start_noise"), ("noise", "end_noise")],
-                    [("mixed", "noise")],
-                ))
-        }
-        NoiseInput::Philox => {
-            let mut g = GraphBuilder::new(limits);
-            let stream = g.input("stream", DataType::Uint32, vec![6.into()])?;
-            let (values, _) = g.ops().philox_draw(
-                &stream,
-                &latent,
-                nxrt_mobius::state::RngDistribution::Normal,
-            )?;
-            g.output("samples", &values)?;
-            stages.push(Stage::policy("draw_noise", g.finish()?));
-            workflow
-                .application_input("stream", "stream", contract("uint32", &[6])?)
-                .step(invoke(
-                    "draw_noise",
-                    [("stream", "stream")],
-                    [("samples", "noise")],
-                ))
-        }
-    };
     if edit.is_some() {
         stages.push(Stage::policy(
             "add_noise",
@@ -616,7 +572,7 @@ fn assemble(
             "add_noise",
             [
                 ("source", "source_latent"),
-                ("noise", "noise"),
+                ("noise", "initial_noise"),
                 ("source_gain", "source_gain"),
                 ("noise_gain", "noise_gain"),
             ],
@@ -628,7 +584,14 @@ fn assemble(
         stages.push(Stage::policy("unpack", spatial.unpack(limits)?));
         workflow = workflow.step(invoke(
             "pack",
-            [("latent", if edit.is_some() { "noised" } else { "noise" })],
+            [(
+                "latent",
+                if edit.is_some() {
+                    "noised"
+                } else {
+                    "initial_noise"
+                },
+            )],
             [("tokens", "initial")],
         ));
     } else if edit.is_none() {
@@ -638,7 +601,7 @@ fn assemble(
         ));
         workflow = workflow.step(invoke(
             "initialize",
-            [("noise", "noise"), ("noise_gain", "sigma")],
+            [("noise", "initial_noise"), ("noise_gain", "sigma")],
             [("mixed", "initial")],
         ));
     }
@@ -728,11 +691,11 @@ fn conditioning(
     o: &TokenPipelineOptions,
     admission: Arc<dyn ExternalMappingAdmission>,
     image: [usize; 4],
-    geometry: Option<FlowGeometry>,
+    wf: WorkflowBuilder,
     stages: &mut Vec<Stage>,
 ) -> Result<(WorkflowBuilder, Stage, WorkflowStep)> {
     let xl = i.pipeline == Pipeline::StableDiffusionXLPipeline;
-    let guided = geometry.is_none() && o.guidance_scale.is_some();
+    let guided = o.t5_tokens.is_none() && o.guidance_scale.is_some();
     let b = o.batch;
     let limits = o.graph_limits;
     let f = DataType::Float32;
@@ -777,19 +740,20 @@ fn conditioning(
         graph: encoder.graph,
         weights: encoder.weights,
     };
-    let t5 = geometry
-        .map(|grid| {
+    let t5 = o
+        .t5_tokens
+        .map(|length| {
             onnx_transformers_importer::import_t5_encoder_checkpoint(
                 &root.join("text_encoder_2"),
                 admission.clone(),
                 ImportOptions {
                     graph_limits: limits,
-                    context_limit: std::num::NonZeroUsize::new(grid.text_tokens),
+                    context_limit: Some(length),
                 },
             )
         })
         .transpose()?;
-    let mut workflow = WorkflowBuilder::new()
+    let mut workflow = wf
         .application_input("input_ids", "input_ids", contract("int64", &[rows, seq])?)
         .literal_input(
             "mask",
@@ -926,7 +890,7 @@ fn conditioning(
         ));
     }
     let prediction = WorkflowStep::Invoke {
-        component: if geometry.is_some() {
+        component: if o.t5_tokens.is_some() {
             "transformer"
         } else {
             "unet"
@@ -939,28 +903,8 @@ fn conditioning(
     Ok((workflow, clip, prediction))
 }
 
-fn mix_latents(limits: GraphLimits, latent: [usize; 4], gains: &[[f32; 2]]) -> Result<Graph> {
-    let f = DataType::Float32;
-    let mut g = GraphBuilder::new(limits);
-    let dims = || latent.iter().copied().map(Into::into).collect();
-    let source = g.input("source", f, dims())?;
-    let noise = g.input("noise", f, dims())?;
-    let mut op = g.ops();
-    let mut scale = |x: &_, column: usize| {
-        let k = op.constant(&TensorData::from_raw(
-            f,
-            vec![gains.len(), 1, 1, 1],
-            gains.iter().flat_map(|v| v[column].to_le_bytes()).collect(),
-        ))?;
-        op.mul(x, &k)
-    };
-    let x = scale(&source, 0)?;
-    let z = scale(&noise, 1)?;
-    let mixed = op.add(&x, &z)?;
-    g.output("mixed", &mixed)?;
-    Ok(g.finish()?)
-}
 mod audio;
+mod noise;
 
 fn register_stages(
     mut workflow: WorkflowBuilder,

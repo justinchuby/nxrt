@@ -693,7 +693,7 @@ impl WorkflowBuilder {
         app_name: impl Into<String>,
         contract: TensorContract,
     ) -> Self {
-        self.application_binding(name, app_name, contract, None)
+        self.application_binding(name, app_name, contract, None, None)
     }
 
     /// Declare an application input whose literal is used only when omitted.
@@ -704,7 +704,18 @@ impl WorkflowBuilder {
         contract: TensorContract,
         default: LiteralValue,
     ) -> Self {
-        self.application_binding(name, app_name, contract, Some(default))
+        self.application_binding(name, app_name, contract, Some(default), None)
+    }
+
+    /// Declare an optional tensor guarded by a named boolean presence value.
+    pub fn optional_application_input(
+        self,
+        name: impl Into<String>,
+        app_name: impl Into<String>,
+        contract: TensorContract,
+        present_as: impl Into<String>,
+    ) -> Self {
+        self.application_binding(name, app_name, contract, None, Some(present_as.into()))
     }
 
     fn application_binding(
@@ -713,6 +724,7 @@ impl WorkflowBuilder {
         app_name: impl Into<String>,
         contract: TensorContract,
         default: Option<LiteralValue>,
+        present_as: Option<String>,
     ) -> Self {
         self.spec.inputs.insert(
             name.into(),
@@ -722,9 +734,9 @@ impl WorkflowBuilder {
                 source: WorkflowInputSource::Application {
                     name: app_name.into(),
                 },
-                required: default.is_none(),
+                required: default.is_none() && present_as.is_none(),
                 default,
-                present_as: None,
+                present_as,
                 externally_suppliable: false,
                 prompt_template: None,
             },

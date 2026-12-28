@@ -230,6 +230,25 @@ impl OpBuilder<'_> {
         Ok(())
     }
 
+    /// Expand a scalar UINT64 key to the same root stream as PhiloxSeed::root.
+    pub fn philox_root(&mut self, seed: &Value) -> Result<Value> {
+        if !self
+            .type_info(seed)?
+            .is_some_and(|ty| ty.dtype == DataType::Uint64 && ty.rank() == 0)
+        {
+            return Err(invalid("Philox seed must be a UINT64 scalar"));
+        }
+        let shift = scalar(self, 32)?;
+        let mask = scalar(self, u32::MAX.into())?;
+        let lo = low(self, seed, &mask)?;
+        let hi = high(self, seed, &shift)?;
+        let zero = scalar(self, 0)?;
+        words(
+            self,
+            &[zero.clone(), zero.clone(), zero.clone(), zero, lo, hi],
+        )
+    }
+
     /// Tensor operation for an ONNX loop body, a composite tuple or a portable graph.
     /// Supply one UINT32[6] stream and bind its complete successor.
     pub fn philox_draw(

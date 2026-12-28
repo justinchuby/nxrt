@@ -7,7 +7,7 @@ nxrt import ./pipeline --package-dir image-pipeline --latent-height 64 --latent-
 ```
 
 The CLI calls `import_diffusers` for supported SD, SDXL and FLUX snapshots
-with tokenizer assets and explicit noise. Use the latent grid before VAE
+with tokenizer assets and a choice of seed or explicit noise. Use the latent grid before VAE
 decoding. The output limit is 67,108,864 pixels across the batch. Supply
 `--t5-tokens` only for FLUX. For SD and SDXL, omit `--guidance-scale` for
 positive rows only or use a value above one for negative-first guidance.
@@ -24,7 +24,10 @@ On a guided pipeline the export value is the default for an optional
 FP32 scalar application input. Override it per request on the same engine.
 
 ```rust,ignore
-// Start with a request containing the token IDs and initial noise.
+// Start with a text prompt. A seed selects the graph's noise generator.
+let request = request.with_input("seed", nxrt_model_io::Value::from_raw_bytes(
+    42u64.to_le_bytes().to_vec(), &[], nxrt_model_io::DataType::Uint64,
+)?);
 let request = request.with_input("steps", nxrt_model_io::Value::from_slice_i64(&[30], &[])?);
 let request = request.with_input(
     "guidance_scale",
@@ -140,7 +143,7 @@ All components use the unsuffixed checkpoint. The caller supplies pretokenized p
 - Provide `input_ids` as fully padded int64 CLIP rows at the encoder context
   length. The mask is all ones. For guidance, provide all negative rows
   followed by all positive rows. Use `guidance_scale: None` for positive only.
-- With `NoiseInput::Supplied`, provide `noise` as FP32 NCHW for the original batch at latent resolution.
+- With `NoiseInput::Supplied`, provide a scalar `seed` or FP32 NCHW `noise` for the original batch at latent resolution.
   The workflow initializes it once, reads actual timesteps from the schedule
   and carries only the original batch between iterations.
 - Read `image` as FP32 NCHW RGB in [0, 1]. The output declares the image role and pixel range. Set `max_output_pixels` for the
@@ -188,7 +191,14 @@ SDXL, leave `t5_tokens` unset.
 
 ### Request-local seeded noise
 
-Select `NoiseInput::Philox` at import to replace the noise port with a
+The default CLI export, `NoiseInput::Supplied`, image and latent editing,
+pixel DDIM and Dance Diffusion require exactly one of `noise` and `seed`.
+Use a UINT64 scalar from 0 through 18446744073709551615. Its low and high
+words form the Philox key, with a zero counter and stream label. Each
+request starts fresh. Explicit noise bypasses the draw and shares the same
+downstream workflow. Frame walks still require two noise endpoints.
+
+Select `NoiseInput::Philox` at import to replace both inputs with a
 `stream` input of type UINT32[6]. Use `PhiloxSeed::new(seed).root()` for
 a fresh request. The word order is counter, label and seed, each low word
 first. A single Philox4x32-10 draw fills the complete NCHW batch in row-major
