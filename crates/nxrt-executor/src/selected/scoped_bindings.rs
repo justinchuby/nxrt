@@ -365,7 +365,9 @@ impl<'exec, 'input> BindingScope<'exec, 'input> {
         regional: &'input mut [RegionBinding<'_>],
         lifetime: RunBindingLifetime,
     ) -> Result<(Self, DeviceValidationSubmission)> {
-        executor.validate_binding_domains(bindings, regional)?;
+        for binding in bindings.iter().chain(regional.iter().map(|p| &*p.binding)) {
+            executor.validate_binding_domain(binding)?;
+        }
         let submission =
             executor.begin_device_validation_submission_for_bindings(bindings, regional)?;
         let scope = Self::device(

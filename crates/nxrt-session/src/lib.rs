@@ -3187,7 +3187,8 @@ impl InferenceSession {
     /// optionally, aliasing graph outputs. Bound outputs are returned as `None`
     /// because their bytes remain resident in the caller-owned allocation.
     /// Allocate each binding through this session or a sibling sharing its
-    /// provider instance. Matching device IDs alone do not establish ownership.
+    /// provider instance. Read-only Host inputs can also use a certified
+    /// sharing peer outside capture. Matching device IDs alone are insufficient.
     /// On a routed plan, inputs must have a single consuming Host region
     /// and outputs must be terminal.
     /// An alias in that region requires [Self::prepare_host_alias]. Each binding needs

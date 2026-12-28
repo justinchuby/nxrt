@@ -1,5 +1,21 @@
 use super::*;
 
+/// Whether the provider pair certifies immutable Host loans in either direction.
+pub fn shares_host_boundary(
+    from: &Arc<dyn ExecutionProvider>,
+    to: &Arc<dyn ExecutionProvider>,
+) -> bool {
+    let device = from.device_id();
+    device.is_host_accessible()
+        && device == to.device_id()
+        && (from
+            .host_region_compiler()
+            .is_some_and(|compiler| compiler.shares_host_buffers_with(to))
+            || to
+                .host_region_compiler()
+                .is_some_and(|compiler| compiler.shares_host_buffers_with(from)))
+}
+
 /// A region-local port projection. The caller keeps the original allocation,
 /// validation registration and retained input owner throughout the run.
 pub struct RegionBinding<'a> {
@@ -76,6 +92,11 @@ pub enum RegionBuffer<'a> {
         shape: &'a [usize],
         buffer: &'a mut DeviceBuffer,
     },
+}
+
+enum BindingUse {
+    Invocation,
+    Capture,
 }
 
 struct DevicePort<'a> {
@@ -1876,31 +1897,38 @@ impl Executor {
         })
     }
 
-    /// A persistent port carries its allocator's addresses, validation
-    /// registrations and capture tokens. A matching device alone cannot
-    /// transfer those rights to another provider instance.
+    /// A synchronous input can borrow immutable Host storage from a
+    /// certified peer. Output validation and graph retirement registrations
+    /// remain local to the provider that allocated the binding.
     pub fn validate_binding_domain(&self, binding: &DeviceIoBinding) -> Result<()> {
-        binding.require_usable()?;
-        if !Arc::ptr_eq(binding.allocator(), &self.ep) || binding.device() != self.device_id() {
-            let name = binding
-                .output_name()
-                .unwrap_or_else(|| binding.input_name());
-            return Err(RuntimeError::Internal(format!(
-                "port '{name}' belongs to a different provider allocation domain. Allocate it through this session's '{}' provider on {:?}. Matching device IDs alone do not authorize reuse",
-                self.ep.name(),
-                self.device_id()
-            )));
-        }
-        Ok(())
+        self.check_binding_owner(binding, BindingUse::Invocation)
     }
 
-    pub(super) fn validate_binding_domains(
-        &self,
-        bindings: &[DeviceIoBinding],
-        regional: &[RegionBinding<'_>],
-    ) -> Result<()> {
-        ports(bindings, regional)
-            .try_for_each(|(binding, _, _)| self.validate_binding_domain(binding))
+    fn check_binding_owner(&self, binding: &DeviceIoBinding, usage: BindingUse) -> Result<()> {
+        binding.require_usable()?;
+        if binding.device() == self.device_id()
+            && (Arc::ptr_eq(binding.allocator(), &self.ep)
+                || (matches!(usage, BindingUse::Invocation)
+                    && binding.binds_input()
+                    && binding.output_name().is_none()
+                    && shares_host_boundary(binding.allocator(), &self.ep)))
+        {
+            return Ok(());
+        }
+        let name = binding
+            .output_name()
+            .unwrap_or_else(|| binding.input_name());
+        Err(RuntimeError::Internal(format!(
+            "port '{name}' belongs to a different provider allocation domain. Allocate it through this session's '{}' provider on {:?}. Only uncaptured read-only inputs can borrow certified shared Host storage",
+            self.ep.name(),
+            self.device_id()
+        )))
+    }
+
+    fn validate_capture_owners(&self, bindings: &[DeviceIoBinding]) -> Result<()> {
+        bindings
+            .iter()
+            .try_for_each(|binding| self.check_binding_owner(binding, BindingUse::Capture))
     }
 
     pub fn run_with_device_bindings(
@@ -1990,7 +2018,7 @@ impl Executor {
                 ),
             ));
         }
-        self.validate_binding_domains(bindings, &[])?;
+        self.validate_capture_owners(bindings)?;
         if self.cap().device_graph_token.is_some() {
             self.reset_device_graph()?;
         }
@@ -2081,7 +2109,7 @@ impl Executor {
         bindings: &mut [DeviceIoBinding],
     ) -> Result<DeviceGraphReplayResult> {
         // A foreign call must not retire the owner's installed graph.
-        self.validate_binding_domains(bindings, &[])?;
+        self.validate_capture_owners(bindings)?;
         // Fast replay bypasses the scoped runner, so it must drive the same
         // executor-local authority that gates eager execution and capture.
         // Complete any transition published by binding preparation before
