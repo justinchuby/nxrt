@@ -216,9 +216,7 @@ impl CodecConvolution {
         let weight = if let CodecWeights::WeightNormalized { magnitude, .. } = &self.weights {
             check(magnitude, &[outer, 1, 1])?;
             let magnitude = read_parameter(op, magnitude, FLOAT)?;
-            let l2 = op.onnx("ReduceL2", &[(&weight).into(), Input::Ints(&[1, 2])], &[])?;
-            let scale = op.div(&magnitude, &l2)?;
-            op.mul(&weight, &scale)?
+            super::audio_convolution::normalized_kernel(op, &weight, &magnitude)?
         } else {
             weight
         };

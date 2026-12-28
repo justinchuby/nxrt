@@ -209,11 +209,5 @@ fn snake(op: &mut OpBuilder<'_>, x: &Value, alpha: &Parameter, channels: usize) 
         )));
     }
     let alpha = read_parameter(op, alpha, FLOAT)?;
-    let angle = op.mul(&alpha, x)?;
-    let sine = op.unary("Sin", &angle)?;
-    let square = op.mul(&sine, &sine)?;
-    let denominator = op.onnx("Add", &[(&alpha).into(), Input::F32(1e-9)], &[])?;
-    let inverse = op.unary("Reciprocal", &denominator)?;
-    let scaled = op.mul(&inverse, &square)?;
-    op.add(x, &scaled)
+    super::audio_convolution::snake(op, x, &alpha, &alpha)
 }

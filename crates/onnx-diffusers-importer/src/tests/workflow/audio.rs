@@ -359,3 +359,117 @@ fn adaptive_audio_rejects_inconsistent_projections() -> Result<()> {
 }
 mod ace;
 mod longcat;
+
+// Diffusers 0.35.2 AutoencoderOobleck.decode with distinct_weights.
+// The odd first stride drops one sample before the even stride doubles it.
+#[test]
+fn oobleck_decodes_dynamic_stereo_and_exports_wav() -> Result<()> {
+    for (dtype, modern) in [("F32", false), ("F16", true), ("BF16", false)] {
+        let root = tempdir()?;
+        let dir = root.path().join("vae");
+        let mut cfg = json!({"_class_name":"AutoencoderOobleck","decoder_channels":4,"channel_multiples":[1,2],"downsampling_ratios":[2,3],"decoder_input_channels":2,"encoder_hidden_size":4,"audio_channels":2,"sampling_rate":16000});
+        write(&dir, "config.json", cfg.clone());
+        named_weights(
+            &dir.join("diffusion_pytorch_model.safetensors"),
+            dtype,
+            |name, n| {
+                let canonical = name
+                    .replace("parametrizations.weight.original0", "weight_g")
+                    .replace("parametrizations.weight.original1", "weight_v");
+                distinct_weights(&canonical, n)
+            },
+            |t| {
+                t("encoder.conv1.bias", &[4]);
+                let mut filter = |n: &str, shape: [usize; 3], bias: Option<usize>| {
+                    let (g, v) = if modern {
+                        (
+                            "parametrizations.weight.original0",
+                            "parametrizations.weight.original1",
+                        )
+                    } else {
+                        ("weight_g", "weight_v")
+                    };
+                    t(&format!("{n}.{g}"), &[shape[0], 1, 1]);
+                    t(&format!("{n}.{v}"), &shape);
+                    if let Some(d) = bias {
+                        t(&format!("{n}.bias"), &[d]);
+                    }
+                };
+                filter("decoder.conv1", [8, 2, 7], Some(8));
+                for (i, shape) in [[8, 4, 6], [4, 4, 4]].into_iter().enumerate() {
+                    let n = format!("decoder.block.{i}");
+                    filter(&format!("{n}.conv_t1"), shape, Some(4));
+                    for j in 1..=3 {
+                        filter(&format!("{n}.res_unit{j}.conv1"), [4, 4, 7], Some(4));
+                        filter(&format!("{n}.res_unit{j}.conv2"), [4, 4, 1], Some(4));
+                    }
+                }
+                filter("decoder.conv2", [2, 4, 7], None);
+                for k in ["alpha", "beta"] {
+                    t(&format!("decoder.snake1.{k}"), &[1, 4, 1]);
+                    for (i, d) in [8, 4].into_iter().enumerate() {
+                        t(&format!("decoder.block.{i}.snake1.{k}"), &[1, d, 1]);
+                        for j in 1..=3 {
+                            for s in 1..=2 {
+                                t(
+                                    &format!("decoder.block.{i}.res_unit{j}.snake{s}.{k}"),
+                                    &[1, 4, 1],
+                                );
+                            }
+                        }
+                    }
+                }
+            },
+        );
+        let build = || {
+            import_oobleck_decoder(
+                &dir,
+                Limits::default(),
+                WeightLimits::default(),
+                dance::limits(),
+                Arc::new(Admission),
+            )
+        };
+        let mut engine = package(root.path(), build()?)?;
+        for (frames, samples) in [(2, 10), (3, 16), (2, 10)] {
+            let req = PipelineGenerateRequest::new(GenerateRequest::new(GeneratePrompt::TokenIds(
+                vec![],
+            )))
+            .with_input(
+                "latent",
+                Tensor::from_slice_f32(&values(frames * 2), &[1, 2, frames as i64])?,
+            );
+            let outputs = engine.run_pipeline_outputs(req)?;
+            let wave = outputs.aggregate("audio").unwrap();
+            assert_eq!(wave.shape(), [1, 2, samples]);
+            let data = wave.to_vec_f32()?;
+            assert!(data.iter().all(|v| v.is_finite()));
+            let expected = if frames == 2 {
+                [0.053935345, 0.037688784, -0.058920085, -0.11654045]
+            } else {
+                [0.054130927, 0.03767056, -0.059006352, -0.11646006]
+            };
+            for (i, v) in [0, samples as usize - 1, samples as usize, data.len() - 1]
+                .into_iter()
+                .zip(expected)
+            {
+                assert!(
+                    (data[i] - v).abs() < 2e-5,
+                    "{dtype} at {i}: {} vs {v}",
+                    data[i]
+                );
+            }
+            let wav = engine.encode_audio_output(
+                &outputs,
+                "audio",
+                nxrt_engine::AudioOutputFormat::Wav,
+            )?;
+            assert_eq!((wav.channels, wav.sample_rate_hz), (2, 16000));
+            assert_eq!(&wav.bytes[..4], b"RIFF");
+        }
+        cfg["downsampling_ratios"] = json!([2, 4]);
+        write(&dir, "config.json", cfg);
+        assert!(build().is_err());
+    }
+    Ok(())
+}

@@ -194,3 +194,4 @@ impl AudioTransformer {
 pub mod adaptive;
 pub mod conditioned;
 pub mod dual_time;
+pub mod oobleck;

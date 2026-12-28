@@ -1453,6 +1453,7 @@ fn conditioning(
 }
 
 mod audio;
+pub use audio::import_oobleck_decoder;
 mod noise;
 
 fn register_stages(
