@@ -2432,6 +2432,16 @@ impl WorkflowRuntime {
                             })
                             .transpose()?
                     }
+                    WorkflowInputSource::Application { .. }
+                        if let GeneratePrompt::Text(text) = &request.prompt
+                            && let Some(tokens) = self.models().assets.encode_prompt_input(
+                                name,
+                                text,
+                                &input.contract,
+                            )? =>
+                    {
+                        Some(tokens)
+                    }
                     WorkflowInputSource::Application { .. } => {
                         if let Some(literal) = input.default.as_ref() {
                             from_literal.insert(name.clone(), literal.clone());

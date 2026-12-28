@@ -39,19 +39,8 @@ impl PipelineAssets {
         onnx_load_limits: OnnxLoadLimits,
         graph_io_metadata: BTreeMap<String, GraphIoMetadata>,
     ) -> Result<Self> {
-        let shared_tokenizer = directory
-            .tokenizer_assets
-            .shared
-            .as_ref()
-            .map(TokenizerAsset::load)
-            .transpose()?;
-        let tokenizers = directory
-            .tokenizer_assets
-            .per_component
-            .iter()
-            .map(|(name, path)| Ok((name.clone(), path.load()?)))
-            .collect::<Result<_>>()?;
-
+        let (shared_tokenizer, tokenizers) =
+            directory.tokenizer_assets.load_with(TokenizerAsset::load)?;
         Ok(Self {
             input_artifacts: InputArtifacts::load(
                 &directory.spec.workflow,
@@ -115,6 +104,72 @@ impl PipelineAssets {
     /// Materialize a private turn value using only the admitted workflow assets.
     pub fn artifact_input(&self, name: &str) -> Result<crate::Value> {
         self.input_artifacts.value(name)
+    }
+
+    /// Materialize a declared text input using only admitted tokenizer assets.
+    pub fn encode_prompt_input(
+        &self,
+        name: &str,
+        text: &str,
+        contract: &nxrt_metadata::TensorContract,
+    ) -> Result<Option<crate::Value>> {
+        use nxrt_metadata::schema::{TensorDimension::Fixed, TextRow};
+        let Some(binding) = self
+            .directory
+            .preprocessing
+            .as_ref()
+            .and_then(|s| s.text.get(name))
+        else {
+            return Ok(None);
+        };
+        let invalid = |reason: &str| {
+            crate::ModelIoError::InvalidArgument(format!("preprocessing.text.{name}: {reason}"))
+        };
+        let tokenizer = self
+            .tokenizers
+            .get(&binding.component)
+            .ok_or_else(|| invalid("missing declared component tokenizer"))?;
+        let [Fixed(rows), Fixed(width)] = contract.shape.as_slice() else {
+            return Err(invalid("expected a fixed token matrix"));
+        };
+        if contract.dtype != "int64"
+            || usize::try_from(*rows).ok() != Some(binding.rows.len())
+            || *width <= 0
+        {
+            return Err(invalid("expected a matching INT64 token matrix"));
+        }
+        let encode = |s: &str| -> Result<_> {
+            let tokens = tokenizer.encode_i64(s)?;
+            if usize::try_from(*width).ok() != Some(tokens.len()) {
+                return Err(invalid(
+                    "encoded row length differs from the workflow contract, check tokenizer padding and truncation",
+                ));
+            }
+            Ok(tokens)
+        };
+        let prompt = encode(text)?;
+        let empty = if binding.rows.contains(&TextRow::Empty) {
+            encode("")?
+        } else {
+            Vec::new()
+        };
+        let count = prompt
+            .len()
+            .checked_mul(binding.rows.len())
+            .ok_or_else(|| invalid("token count overflow"))?;
+        if count > self.onnx_load_limits.inline_tensor_bytes.get() / size_of::<i64>() {
+            return Err(invalid("token matrix exceeds inline_tensor_bytes limit"));
+        }
+        let mut ids = Vec::new();
+        ids.try_reserve_exact(count)
+            .map_err(|_| invalid("token matrix allocation failed"))?;
+        for row in &binding.rows {
+            ids.extend_from_slice(match row {
+                TextRow::Empty => &empty,
+                TextRow::Prompt => &prompt,
+            });
+        }
+        crate::Value::from_slice_i64(&ids, &[*rows, *width]).map(Some)
     }
 
     /// Return a component-specific tokenizer, falling back to the shared tokenizer.

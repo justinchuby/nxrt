@@ -713,6 +713,31 @@ fn packaged_text_assets_prepare_independent_clip_rows() -> Result<()> {
     };
     let model = import_diffusers(path, Arc::new(Admission), options())?;
     assert_eq!(model.assets().len(), 2);
+    for (missing, message) in [
+        (true, "declared standalone JSON"),
+        (false, "matching fixed int64"),
+    ] {
+        let mut invalid = model.metadata().unwrap().clone();
+        let binding = invalid
+            .preprocessing
+            .as_mut()
+            .unwrap()
+            .text
+            .get_mut("input_ids_2")
+            .unwrap();
+        if missing {
+            binding.tokenizer = "missing.json".into();
+        } else {
+            binding.rows.pop();
+        }
+        let errors = nxrt_metadata::validate_metadata(&invalid).unwrap_err();
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("preprocessing.text.input_ids_2") && e.contains(message)),
+            "{errors:?}"
+        );
+    }
     let mut engine = package(path, model)?;
     let mut request = PipelineGenerateRequest::new(GenerateRequest {
         prompt: GeneratePrompt::TokenIds(Vec::new()),
@@ -732,7 +757,17 @@ fn packaged_text_assets_prepare_independent_clip_rows() -> Result<()> {
         request = request.with_input(name, Tensor::from_slice_i64(&batch, &[2, 3])?);
     }
     let outputs = engine.run_pipeline_outputs(request)?;
-    assert_eq!(outputs.aggregate("image").unwrap().shape(), [1, 3, 6, 10]);
+    let reference = outputs.aggregate("image").unwrap();
+    assert_eq!(reference.shape(), [1, 3, 6, 10]);
+    let text = PipelineGenerateRequest::new(GenerateRequest::new(GeneratePrompt::Text(
+        "  AB   a ".into(),
+    )))
+    .with_input("noise", Tensor::from_slice_f32(&data(60), &[1, 4, 3, 5])?);
+    let actual = engine.run_pipeline_outputs(text)?;
+    assert_eq!(
+        actual.aggregate("image").unwrap().to_vec_f32()?,
+        reference.to_vec_f32()?
+    );
     fs::write(
         path.join("tokenizer/merges.txt"),
         "#version: 0.2\na missing\n",

@@ -247,13 +247,21 @@ fn declared_tokenizer_from_file(
 
 fn resolve_declared_tokenizer(
     metadata: &InferenceMetadata,
-    mut resolve: impl FnMut(&str) -> Result<PathBuf>,
+    resolve: impl FnMut(&str) -> Result<PathBuf>,
 ) -> Result<Option<TokenizerAsset>> {
+    Ok(resolve_pipeline_tokenizers(metadata, resolve)?.shared)
+}
+
+fn resolve_pipeline_tokenizers(
+    metadata: &InferenceMetadata,
+    mut resolve: impl FnMut(&str) -> Result<PathBuf>,
+) -> Result<PipelineTokenizerAssets> {
+    let mut resolved = PipelineTokenizerAssets::default();
     let Some(tokenizer) = metadata.package.as_ref().and_then(|p| p.tokenizer.as_ref()) else {
-        return Ok(None);
+        return Ok(resolved);
     };
     if tokenizer.artifacts.is_empty() {
-        return Ok(None);
+        return Ok(resolved);
     }
     let mut assets = Vec::with_capacity(tokenizer.artifacts.len());
     for artifact in &tokenizer.artifacts {
@@ -269,12 +277,33 @@ fn resolve_declared_tokenizer(
         if assets.len() != 1 {
             return Err(ModelIoError::InvalidArgument("GGUF tokenizer requires exactly one package.tokenizer.artifacts entry; declare the canonical container without competing standalone tokenizer assets".into()));
         }
-        return Ok(assets.pop());
+        resolved.shared = assets.pop();
+        return Ok(resolved);
     }
     let canonical = assets.iter().find(|asset| asset.path.file_name().is_some_and(|name| name == "tokenizer.json"))
         .or_else(|| (assets.len() == 1).then(|| &assets[0]))
         .ok_or_else(|| ModelIoError::InvalidArgument("package.tokenizer.artifacts must identify one canonical tokenizer.json artifact when multiple standalone tokenizer files are declared".into()))?;
-    Ok(Some(canonical.clone()))
+    resolved.shared = Some(canonical.clone());
+    if let Some(preprocessing) = &metadata.preprocessing {
+        for binding in preprocessing.text.values() {
+            let asset = tokenizer
+                .artifacts
+                .iter()
+                .zip(&assets)
+                .find(|(a, _)| a.location == binding.tokenizer)
+                .ok_or_else(|| {
+                    ModelIoError::InvalidArgument(format!(
+                        "missing tokenizer artifact {:?}",
+                        binding.tokenizer
+                    ))
+                })?
+                .1;
+            resolved
+                .per_component
+                .insert(binding.component.clone(), asset.clone());
+        }
+    }
+    Ok(resolved)
 }
 
 fn selected_native_metadata(
@@ -513,13 +542,29 @@ fn model_weight_file_bytes(model_path: &Path) -> u64 {
 }
 
 /// Resolved tokenizer sources for a pipeline model directory.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PipelineTokenizerAssets {
     pub shared: Option<TokenizerAsset>,
     pub per_component: BTreeMap<String, TokenizerAsset>,
 }
 
 impl PipelineTokenizerAssets {
+    pub(crate) fn load_with(
+        &self,
+        load: impl Fn(&TokenizerAsset) -> Result<crate::Tokenizer>,
+    ) -> Result<(Option<crate::Tokenizer>, BTreeMap<String, crate::Tokenizer>)> {
+        let shared = self.shared.as_ref().map(&load).transpose()?;
+        let mut loaded = BTreeMap::new();
+        for (name, asset) in &self.per_component {
+            let tokenizer = match (&self.shared, &shared) {
+                (Some(primary), Some(tokenizer)) if primary == asset => tokenizer.clone(),
+                _ => load(asset)?,
+            };
+            loaded.insert(name.clone(), tokenizer);
+        }
+        Ok((shared, loaded))
+    }
+
     /// Return a component-specific tokenizer source, falling back to the shared tokenizer.
     pub fn for_component(&self, component: &str) -> Option<&TokenizerAsset> {
         self.per_component.get(component).or(self.shared.as_ref())
@@ -756,46 +801,41 @@ impl crate::PipelineAssets {
             })?;
             selected.push((workflow, model_paths, input_artifacts));
         }
-        let shared =
-            resolve_declared_tokenizer(&metadata, |path| artifact(path, "package tokenizer"))?;
+        let tokenizer_assets =
+            resolve_pipeline_tokenizers(&metadata, |path| artifact(path, "package tokenizer"))?;
         let template = metadata
             .package
             .as_ref()
             .and_then(|p| p.prompt_template.as_deref())
             .map(|path| read_text(path, "package.prompt_template").map(|source| (path, source)))
             .transpose()?;
-        let tokenizer = if let Some(source) = archive {
-            shared.as_ref().map(|asset| {
-                if !asset.format.is_standalone_json() {
+        let (tokenizer, tokenizers) = tokenizer_assets.load_with(|asset| {
+            if !asset.format.is_standalone_json() {
+                if archive.is_some() {
                     return Err(invalid(
                         "include a standalone JSON tokenizer in the archive, or use directory storage for GGUF".into()
                     ));
                 }
+                return asset.load();
+            }
+            let bytes = if let Some(source) = archive {
                 let member = asset.path.strip_prefix(&root).map_err(|e| invalid(e.to_string()))?;
-                let bytes = source.read(member,max as u64).map_err(|e| invalid(e.to_string()))?;
-                crate::Tokenizer::from_json_bytes(&bytes,&asset.path.display().to_string())
-            }).transpose()?
-        } else {
-            shared
-                .as_ref()
-                .map(|asset| {
-                    if !asset.format.is_standalone_json() {
-                        return asset.load();
-                    }
-                    let mut bytes = Vec::new();
-                    std::fs::File::open(&asset.path)?
-                        .take((max as u64).saturating_add(1))
-                        .read_to_end(&mut bytes)?;
-                    if bytes.len() > max {
-                        return Err(invalid(format!(
-                            "tokenizer {} exceeds text_bytes limit {max}",
-                            asset.path.display()
-                        )));
-                    }
-                    crate::Tokenizer::from_json_bytes(&bytes, &asset.path.display().to_string())
-                })
-                .transpose()?
-        };
+                source.read(member, max as u64).map_err(|e| invalid(e.to_string()))?
+            } else {
+                let mut bytes = Vec::new();
+                std::fs::File::open(&asset.path)?
+                    .take((max as u64).saturating_add(1))
+                    .read_to_end(&mut bytes)?;
+                if bytes.len() > max {
+                    return Err(invalid(format!(
+                        "tokenizer {} exceeds text_bytes limit {max}",
+                        asset.path.display()
+                    )));
+                }
+                bytes
+            };
+            crate::Tokenizer::from_json_bytes(&bytes, &asset.path.display().to_string())
+        })?;
         let prompt_template = template.map(|(path,source)| {
             let special = metadata.package.as_ref().and_then(|p| p.tokenizer.as_ref()).and_then(|t| t.special_tokens.as_ref());
             let spelling = |id| tokenizer.as_ref().and_then(|t|t.inner().id_to_token(id))
@@ -814,7 +854,8 @@ impl crate::PipelineAssets {
                 root,
                 metadata_path,
                 metadata,
-                shared,
+                tokenizer_assets,
+                tokenizers,
                 tokenizer,
                 prompt_template,
             ),
@@ -822,7 +863,15 @@ impl crate::PipelineAssets {
         );
         let mut programs = Vec::with_capacity(selected.len());
         for ((workflow, model_paths, input_artifacts), common) in selected.into_iter().zip(common) {
-            let (root, metadata_path, metadata, shared, tokenizer, prompt_template) = common;
+            let (
+                root,
+                metadata_path,
+                metadata,
+                tokenizer_assets,
+                tokenizers,
+                tokenizer,
+                prompt_template,
+            ) = common;
             let directory = PipelineModelDirectory {
                 root,
                 metadata_path: Some(metadata_path),
@@ -834,12 +883,10 @@ impl crate::PipelineAssets {
                 preprocessing: metadata.preprocessing.clone(),
                 metadata: Some(metadata),
                 model_paths,
-                tokenizer_assets: PipelineTokenizerAssets {
-                    shared,
-                    per_component: Default::default(),
-                },
+                tokenizer_assets,
             };
             let mut assets = Self::hosted(directory, *limits, tokenizer);
+            assets.tokenizers = tokenizers;
             assets.input_artifacts = input_artifacts;
             assets.prompt_template = prompt_template;
             programs.push(assets);
@@ -1026,15 +1073,18 @@ impl PipelineModelDirectory {
         // A selected tensor workflow can omit tokenization entirely. Only a genuinely
         // absent implicit file can be skipped. Resolve even dangling links through the
         // package owner, and keep decoder and explicit tokenizer requirements strict.
-        let declared = resolve_declared_tokenizer(&metadata, |location| match &index {
-            Some(index) => index.resolve_artifact(location).map_err(|error| {
-                ModelIoError::InvalidArgument(format!("package tokenizer: {error}"))
-            }),
-            None => nxrt_metadata::resolve_package_artifact(root, location, "package tokenizer")
-                .map_err(|error| ModelIoError::InvalidArgument(error.to_string())),
-        })?;
+        let mut tokenizer_assets =
+            resolve_pipeline_tokenizers(&metadata, |location| match &index {
+                Some(index) => index.resolve_artifact(location).map_err(|error| {
+                    ModelIoError::InvalidArgument(format!("package tokenizer: {error}"))
+                }),
+                None => {
+                    nxrt_metadata::resolve_package_artifact(root, location, "package tokenizer")
+                        .map_err(|error| ModelIoError::InvalidArgument(error.to_string()))
+                }
+            })?;
         let implicit = root.join("tokenizer.json");
-        let shared_tokenizer = match (&index, &selected, declared) {
+        tokenizer_assets.shared = match (&index, &selected, tokenizer_assets.shared) {
             (_, _, Some(asset)) => Some(asset),
             (Some(index), Some(selected), None) => {
                 let optional = decoder.is_none()
@@ -1057,10 +1107,6 @@ impl PipelineModelDirectory {
             _ => implicit
                 .is_file()
                 .then(|| TokenizerAsset::json_file(implicit)),
-        };
-        let tokenizer_assets = PipelineTokenizerAssets {
-            shared: shared_tokenizer,
-            per_component: BTreeMap::new(),
         };
 
         crate::pipeline_admission::validate_pipeline_admission(
