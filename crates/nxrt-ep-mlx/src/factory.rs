@@ -21,6 +21,7 @@ pub struct MlxEpFactory {
     vendor: CString,
     version: CString,
     allocator_infos: std::sync::Mutex<Vec<usize>>,
+    stream_aware: bool,
     packed_schema: Box<crate::packed_schema::Schema>,
 }
 
@@ -65,6 +66,11 @@ impl MlxEpFactory {
             version: CString::new(env!("CARGO_PKG_VERSION"))
                 .expect("CARGO_PKG_VERSION contains an interior nul"),
             allocator_infos: std::sync::Mutex::new(Vec::new()),
+            // NXRT supplies a same-thread, EP-owned invocation stream. Stock
+            // ORT uses the synchronous transfer contract, even in device mode.
+            stream_aware: crate::device::enabled()
+                && unsafe { crate::resources::HostApis::negotiate(ort_api) }
+                    .is_ok_and(|host| host.has_immutable_source_api()),
             packed_schema,
         }))
     }
@@ -123,8 +129,8 @@ unsafe extern "C" fn get_vendor_id(_p: *const ort::OrtEpFactory) -> u32 {
 unsafe extern "C" fn get_version(p: *const ort::OrtEpFactory) -> *const c_char {
     unsafe { (*this(p)).version.as_ptr() }
 }
-unsafe extern "C" fn is_stream_aware(_p: *const ort::OrtEpFactory) -> bool {
-    false
+unsafe extern "C" fn is_stream_aware(p: *const ort::OrtEpFactory) -> bool {
+    unsafe { (*this(p)).stream_aware }
 }
 
 unsafe extern "C" fn get_supported_devices(
@@ -298,7 +304,7 @@ unsafe fn create_ep_impl(
         } else {
             ptr::null_mut()
         };
-        let mlx_ep = MlxEp::new(
+        let mut mlx_ep = MlxEp::new(
             f.ort_api,
             f.ep_api,
             &f.name,
@@ -307,6 +313,9 @@ unsafe fn create_ep_impl(
             execution_mode,
             memory,
         );
+        if f.stream_aware {
+            mlx_ep.enable_invocation_stream();
+        }
         *ep = mlx_ep.as_ptr();
         ptr::null_mut()
     }

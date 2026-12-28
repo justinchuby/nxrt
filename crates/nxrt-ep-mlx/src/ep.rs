@@ -68,6 +68,10 @@ impl MlxEp {
         })
     }
 
+    pub(crate) fn enable_invocation_stream(&mut self) {
+        self.base.CreateSyncStreamForDevice = Some(create_invocation_stream);
+    }
+
     pub fn as_ptr(self: Box<Self>) -> *mut ort::OrtEp {
         Box::into_raw(self).cast()
     }
@@ -93,6 +97,38 @@ unsafe fn this(ep: *const ort::OrtEp) -> *const MlxEp {
 
 unsafe extern "C" fn get_name(ep: *const ort::OrtEp) -> *const c_char {
     unsafe { (*this(ep)).name.as_ptr() }
+}
+
+unsafe extern "C" fn create_invocation_stream(
+    ep: *mut ort::OrtEp,
+    device: *const ort::OrtMemoryDevice,
+    out: *mut *mut ort::OrtSyncStreamImpl,
+) -> *mut ort::OrtStatus {
+    unsafe {
+        let ep = &*this(ep);
+        crate::guard_ffi_status(ep.ort_api, "create_invocation_stream", || {
+            let api = &*ep.ort_api;
+            if out.is_null() {
+                return crate::device::status(api, "MLX requires a stream output pointer".into());
+            }
+            *out = ptr::null_mut();
+            let devices = &*ep.ep_api;
+            if device.is_null()
+                || ep.memory_info.is_null()
+                || !(devices.MemoryDevice_AreEqual.unwrap())(
+                    device,
+                    (devices.MemoryInfo_GetMemoryDevice.unwrap())(ep.memory_info),
+                )
+            {
+                return crate::device::status(
+                    api,
+                    "MLX stream requires the registered memory device".into(),
+                );
+            }
+            *out = crate::device::fence::create(ep.ort_api, ep.quarantine.clone());
+            ptr::null_mut()
+        })
+    }
 }
 
 unsafe extern "C" fn get_default_memory_device(

@@ -2190,7 +2190,7 @@ impl SessionPlan {
         let mut providers = [host.clone(), device.clone()];
         validate_region_source(graph, &providers, build.limits)?;
         let Some(geometry) = assignment.admit_geometry(
-            Self::validate_device_cover_owners(host.provider.as_ref(), plugin)
+            Self::validate_device_cover_owners(host.provider.as_ref(), plugin, false)
                 .and_then(|()| validate_device_source(graph, plugin)),
         )?
         else {
@@ -2809,7 +2809,7 @@ impl SessionPlan {
         if !Arc::ptr_eq(plugin.host_context(), &host.provider) {
             return Err(stale());
         }
-        Self::validate_device_cover_owners(host.provider.as_ref(), plugin)?;
+        Self::validate_device_cover_owners(host.provider.as_ref(), plugin, false)?;
         let resolver = nxrt_executor::WeightStoreInitializerResolver(weights.as_ref());
         let mut partitions = Vec::new();
         let mut offers = Vec::new();
@@ -3284,7 +3284,11 @@ impl SessionPlan {
         policy: DeviceCoverPolicy,
     ) -> Result<([ProviderPlacement; 2], Option<DeviceId>)> {
         let device_id = plugin.region_device(policy)?;
-        Self::validate_device_cover_owners(host.as_ref(), plugin)?;
+        Self::validate_device_cover_owners(
+            host.as_ref(),
+            plugin,
+            matches!(policy, DeviceCoverPolicy::WholeDevice(_)),
+        )?;
         let host = ProviderPlacement {
             ep: policy.host_slot(),
             provider: host,
@@ -3304,6 +3308,7 @@ impl SessionPlan {
     fn validate_device_cover_owners(
         host: &dyn ExecutionProvider,
         plugin: &crate::PluginExecutionProvider,
+        whole: bool,
     ) -> Result<()> {
         if host.device_type() != DeviceType::Cpu {
             return Err(SessionError::HeterogeneousExecutionUnsupported {
@@ -3312,7 +3317,9 @@ impl SessionPlan {
                         .into(),
             });
         }
-        if DeviceId::new(plugin.spec().device_type(), 0).is_host_accessible() {
+        // A whole strict program owns opaque ports even on unified memory.
+        // Cuts still require distinct device routing on intermediate edges.
+        if !whole && plugin.spec().device_type().is_host_accessible() {
             return Err(SessionError::HeterogeneousExecutionUnsupported {
                 placement_summary:
                     "the selected strict Device provider must declare a non-Host device".into(),

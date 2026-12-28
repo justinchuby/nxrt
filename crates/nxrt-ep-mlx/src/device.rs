@@ -2,6 +2,8 @@
 //! Address reservations support ORT's offset-based memory patterns. They are identifiers, not
 //! host-accessible payloads; access goes through the registered ORT data-transfer implementation.
 
+pub(crate) mod fence;
+
 use std::alloc::{Layout, alloc, dealloc};
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::{CStr, CString, c_void};

@@ -641,6 +641,18 @@ unsafe fn compute_body(
             (owner, stream)
         });
 
+        if crate::device::enabled()
+            && info.host.has_immutable_source_api()
+            && let Err(message) = crate::device::fence::record(
+                api,
+                kctx,
+                &info.run_gate.session_quarantine,
+                execution.1,
+            )
+        {
+            return ep_fail_status(api, message);
+        }
+
         #[cfg(feature = "completion-test-probe")]
         {
             let probe_stream = Stream::retained(execution.1);

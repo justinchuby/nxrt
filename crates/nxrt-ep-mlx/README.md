@@ -67,6 +67,21 @@ Both shapes must replay after their first trace.
 
 An `mlx.eval` span measures host wall time including GPU completion.
 
+## Resident Device tensors
+
+Set `ONNXRUNTIME_EP_MLX_DEVICE_TENSORS=1` before loading the plugin in a
+dedicated process. Select a strict Native Device provider for the whole
+graph and use sequential execution. Keep inference, transfer and stream
+teardown on the same thread. MLX allocation addresses identify arrays.
+CPU access requires an explicit transfer even on unified memory.
+
+The [invocation fence](src/device/fence.rs) joins the default CPU and GPU
+queues and any dedicated execution queue used by the forward. A failed
+join quarantines the session. This contract covers completion on the
+submitting thread. It provides no external Metal event or queue handle.
+The [hardware test](../../docs/validation/state-kv/README.md#reuse-recovery-copies-during-device-handoff)
+moves a two-slot writer from CPU through two MLX programs and back.
+
 ## Implementation
 
 * [nxrt-mlx-sys](../nxrt-mlx-sys) generates the mlx-c bindings and bridges
