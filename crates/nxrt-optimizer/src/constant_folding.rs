@@ -10,7 +10,7 @@
 //!
 //! * **`Constant`** nodes are materialized into initializers (always safe).
 //! * **`Shape`** on a fully-static input becomes an `int64` initializer.
-//! * **Integer `Add`/`Sub`/`Mul`**, integer comparisons, and
+//! * **Integer `Add`/`Sub`/`Mul`/`Neg`/`Abs`**, integer comparisons, and
 //!   **`Where`** evaluate small `int32`/`int64` tensors with multidirectional
 //!   broadcasting where the schema supports it. Arithmetic uses checked operations.
 //! * **`CumSum`** folds integers and exact integer-valued FP32 scans.
@@ -229,6 +229,7 @@ fn is_candidate(node: &nxrt_ir::Node) -> bool {
                 | "Div"
                 | "Mod"
                 | "Neg"
+                | "Abs"
                 | "Min"
                 | "Max"
                 | "Squeeze"
@@ -301,7 +302,7 @@ fn unresolved_inputs(graph: &Graph, node: &nxrt_ir::Node) -> Option<Vec<ValueId>
                     .collect(),
             )
         }
-        "Slice" | "Trilu" | "Neg" | "Identity" | "ReduceMin" | "ReduceMax" => Some(
+        "Slice" | "Trilu" | "Neg" | "Abs" | "Identity" | "ReduceMin" | "ReduceMax" => Some(
             node.input_values()
                 .filter(|&input| inline_const(graph, input).is_none())
                 .collect(),
@@ -348,14 +349,19 @@ fn fold_node(
     };
     match node.op_type.as_str() {
         "Constant" => eval_constant(node),
-        "Neg" if graph.effective_opset(node)? >= 6 && node.attributes.is_empty() => {
+        "Neg" | "Abs" if graph.effective_opset(node)? >= 6 && node.attributes.is_empty() => {
             let [Some(id)] = node.inputs() else {
                 return None;
             };
             let x = inline_const(graph, *id)?;
+            let unary = if node.op_type == "Abs" {
+                i64::checked_abs
+            } else {
+                i64::checked_neg
+            };
             let values = read_bounded_int(x)?
                 .into_iter()
-                .map(i64::checked_neg)
+                .map(unary)
                 .collect::<Option<Vec<_>>>()?;
             encode_int(x.dtype, x.dims.clone(), values)
         }
@@ -2234,6 +2240,40 @@ mod tests {
         let output = inline_const(&graph, output).unwrap();
         assert_eq!(output.dims, [2, 3]);
         assert_eq!(read_i64(output).unwrap(), [3, 99, 99, 3, 4, 99]);
+    }
+
+    #[test]
+    fn absolute_integer_distances_fold_without_wrapping() {
+        let mut g = Graph::new();
+        g.set_opset_import("", 29);
+        let keys = const_init(&mut g, "keys", vec![3], &[0, 1, 2]);
+        let queries = const_init(&mut g, "queries", vec![2, 1], &[0, 1]);
+        let relative = g.create_value(DataType::Int64, static_shape([2, 3]));
+        let distance = g.create_value(DataType::Int64, static_shape([2, 3]));
+        g.insert_node(Node::new(
+            NodeId(0),
+            "Sub",
+            vec![Some(keys), Some(queries)],
+            vec![relative],
+        ));
+        g.insert_node(Node::new(
+            NodeId(0),
+            "Abs",
+            vec![Some(relative)],
+            vec![distance],
+        ));
+        g.add_output(distance);
+        let min = const_init(&mut g, "min", vec![1], &[i64::MIN]);
+        let overflow = g.create_value(DataType::Int64, static_shape([1]));
+        g.insert_node(Node::new(NodeId(0), "Abs", vec![Some(min)], vec![overflow]));
+        g.add_output(overflow);
+        ConstantFolding.run(&mut g, &PassContext::new()).unwrap();
+        assert_eq!(
+            read_i64(inline_const(&g, distance).unwrap()).unwrap(),
+            [0, 1, 2, 1, 0, 1]
+        );
+        assert!(inline_const(&g, overflow).is_none());
+        assert_eq!(g.num_nodes(), 1);
     }
 
     #[test]
