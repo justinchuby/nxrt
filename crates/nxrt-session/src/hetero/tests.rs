@@ -5739,6 +5739,62 @@ fn legacy_placement_keeps_executor_owned_ops_for_a_sole_compile_only_provider() 
 }
 
 #[test]
+fn whole_completion_stops_at_the_first_gap_only_after_closed_candidates() {
+    let graph = build_chain(&["Neg", "Relu", "Abs"]);
+    let nodes = graph.topological_order().unwrap();
+    let limits = OnnxLoadLimits::default();
+    let mut closed = AcceleratorEp::new(vec![]);
+    closed.compiled_regions_only = true;
+    closed.must_not_probe = vec!["Neg", "Relu", "Abs"];
+    let probes = ProbeLog::default();
+    let mut terminal = AcceleratorEp::new(vec!["Neg", "Abs"]);
+    terminal.probes = Some(probes.clone());
+    let mut slots = [
+        ProviderPlacement {
+            ep: EpId(7),
+            provider: Arc::new(closed),
+        },
+        ProviderPlacement {
+            ep: EpId(2),
+            provider: Arc::new(terminal),
+        },
+    ];
+    let before = SOURCE_LEAF_DISCOVERY_CALLS.get();
+    let error = classify_placement(&graph, &slots, &limits).unwrap_err();
+    assert!(
+        matches!(error, SessionError::UnsupportedOp { op_type, reason, .. }
+        if op_type == "Relu" && reason.contains(CLOSED_SOURCE_REGION_REQUIRED))
+    );
+    let observed = || {
+        probes
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, id)| *id)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(observed(), nodes[..2]);
+    assert_eq!(SOURCE_LEAF_DISCOVERY_CALLS.get(), before);
+
+    // A real standalone contribution requires a complete remainder search.
+    probes.lock().unwrap().clear();
+    slots[0] = accel_slot(7, vec!["Relu"]);
+    let PlacementDecision::Heterogeneous(plan) =
+        classify_placement(&graph, &slots, &limits).unwrap()
+    else {
+        panic!("the middle owner must retain its region");
+    };
+    assert_eq!(observed(), [nodes[0], nodes[2]]);
+    assert_eq!(
+        plan.partitions
+            .iter()
+            .map(|part| part.ep)
+            .collect::<Vec<_>>(),
+        [EpId(2), EpId(7), EpId(2)]
+    );
+}
+
+#[test]
 fn legacy_placement_distinguishes_custom_source_from_runtime_markers() {
     let weights = weights();
     let limits = OnnxLoadLimits::default();
@@ -5761,7 +5817,7 @@ fn legacy_placement_distinguishes_custom_source_from_runtime_markers() {
             "CustomSource",
             false,
             CLOSED_SOURCE_REGION_REQUIRED,
-            1,
+            0,
             1,
         ),
         (
@@ -20800,7 +20856,7 @@ fn homogeneous_host_retry_can_complete_a_cover_with_a_live_function() {
     let before = SOURCE_LEAF_DISCOVERY_CALLS.get();
     let declaring = make_accelerator(Some(cpu_slot(1).provider));
     let session = build_sole(&custom, declaring.clone(), &limits).unwrap();
-    assert_eq!(SOURCE_LEAF_DISCOVERY_CALLS.get(), before + 1);
+    assert_eq!(SOURCE_LEAF_DISCOVERY_CALLS.get(), before);
     assert_eq!(declaring.compiled_host_claims.lock().unwrap().len(), 2);
     assert!(session.routing().unwrap().program.plan.transfers.is_empty());
 
@@ -27015,7 +27071,13 @@ fn ordered_closed_device_cover_keeps_native_and_portable_live_calls() {
     drop(session);
     assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
 
-    assert!(build(source(true).0, &limits).is_err());
+    let error = build(source(true).0, &limits).err().unwrap();
+    assert!(
+        matches!(&error, SessionError::OrderedProviderDeclined { reason }
+        if reason.contains("cpu_ep") && reason.contains("MulMat") && reason.contains("not covered")),
+        "{error}"
+    );
+    assert_eq!(ORDERED_LEGACY_DISCOVERY_CALLS.get(), before);
     let source_nodes = graph.num_nodes()
         + graph
             .model_functions
@@ -27034,12 +27096,12 @@ fn ordered_closed_device_cover_keeps_native_and_portable_live_calls() {
             &error,
             SessionError::Load(nxrt_loader::LoaderError::LoadLimit {
                 limit: "expanded_nodes",
-                ..
-            })
+                requested, maximum
+            }) if *maximum == source_nodes && *requested == source_nodes + 1
         ),
         "{error:?}"
     );
-    assert_eq!(ORDERED_LEGACY_DISCOVERY_CALLS.get(), before + 2);
+    assert_eq!(ORDERED_LEGACY_DISCOVERY_CALLS.get(), before);
     assert_eq!(stats()[3], 1);
     assert_eq!(compiles.load(Ordering::SeqCst), 1);
 }
@@ -36962,7 +37024,7 @@ fn ordered_custom_device_cover_can_win_without_a_terminal_fallback() {
                 && reason.contains(CLOSED_SOURCE_REGION_REQUIRED)
     ));
     assert_eq!(stats()[3], 1, "an unclaimed source must not reach Compile");
-    assert_eq!(ORDERED_LEGACY_DISCOVERY_CALLS.get(), before + 1);
+    assert_eq!(ORDERED_LEGACY_DISCOVERY_CALLS.get(), before);
     assert_eq!(ORDERED_DEVICE_COVER_ATTEMPTS.get(), attempts + 2);
 
     let (mut symbolic, [writer, nonzero, shape]) = private_symbolic_host_graph_with_negation();
@@ -37014,7 +37076,7 @@ fn ordered_custom_device_cover_can_win_without_a_terminal_fallback() {
     drop(session);
     assert_eq!(stats()[3], 2);
     assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
-    assert_eq!(ORDERED_LEGACY_DISCOVERY_CALLS.get(), before + 1);
+    assert_eq!(ORDERED_LEGACY_DISCOVERY_CALLS.get(), before);
     assert_eq!(ORDERED_DEVICE_COVER_ATTEMPTS.get(), attempts + 3);
 
     let mut container = symbolic.clone();
@@ -37039,7 +37101,7 @@ fn ordered_custom_device_cover_can_win_without_a_terminal_fallback() {
         2,
         "a symbolic cut must not reach Device Compile"
     );
-    assert_eq!(ORDERED_LEGACY_DISCOVERY_CALLS.get(), before + 2);
+    assert_eq!(ORDERED_LEGACY_DISCOVERY_CALLS.get(), before);
     assert_eq!(ORDERED_DEVICE_COVER_ATTEMPTS.get(), attempts + 4);
 
     let Err(error) = build(container) else {
@@ -37051,11 +37113,11 @@ fn ordered_custom_device_cover_can_win_without_a_terminal_fallback() {
         "{error}"
     );
     assert_eq!(stats()[3], 2);
-    assert_eq!(ORDERED_LEGACY_DISCOVERY_CALLS.get(), before + 3);
+    assert_eq!(ORDERED_LEGACY_DISCOVERY_CALLS.get(), before + 1);
     assert_eq!(ORDERED_DEVICE_COVER_ATTEMPTS.get(), attempts + 5);
     assert_eq!(
         ORDERED_LEGACY_DISCOVERY_AT_DEVICE_ATTEMPT.get(),
-        before + 3,
+        before + 1,
         "a declared container must keep legacy discovery before its Device retry"
     );
 }
@@ -37597,8 +37659,8 @@ fn legacy_mixed_discovery_does_not_probe_compile_only_source_leaves() {
     ));
     assert_eq!(
         SOURCE_LEAF_DISCOVERY_CALLS.get() - before,
-        1,
-        "only the legacy provider can make a standalone claim"
+        0,
+        "the only possible whole owner needs no partition search"
     );
 
     for (available, uncovered) in [(vec![], "Neg"), (vec!["Neg"], "Relu")] {
@@ -37618,7 +37680,7 @@ fn legacy_mixed_discovery_does_not_probe_compile_only_source_leaves() {
         assert_eq!(execution_providers, "cpu_ep, fixture, accel_ep");
         assert!(reason.contains("cpu_ep: requires a closed source region"));
         assert!(reason.contains("fixture: requires a closed source region"));
-        assert_eq!(SOURCE_LEAF_DISCOVERY_CALLS.get() - before, 1);
+        assert_eq!(SOURCE_LEAF_DISCOVERY_CALLS.get() - before, 0);
     }
 
     let cache = source_view_cache(&graph).unwrap();
@@ -37652,8 +37714,8 @@ fn legacy_mixed_discovery_does_not_probe_compile_only_source_leaves() {
     ));
     assert_eq!(
         SOURCE_LEAF_DISCOVERY_CALLS.get() - before,
-        1,
-        "only the legacy provider inspects custom source operators"
+        0,
+        "a custom source refusal needs no partition search"
     );
     assert_eq!(stats()[3], 0);
 }

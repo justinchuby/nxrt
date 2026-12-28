@@ -246,8 +246,8 @@ fn ordered_closed_region_candidates<'a>(
     graph: &Graph,
     slots: &'a [ProviderPlacement],
     allow_live_functions: bool,
-) -> Option<(&'a [ProviderPlacement], bool)> {
-    let (_, requested) = slots.split_last()?;
+) -> Option<(&'a [ProviderPlacement], &'a ProviderPlacement, bool)> {
+    let (completion, requested) = slots.split_last()?;
     // A non-Host binding could trigger a separate Host retry.
     if requested.is_empty()
         || graph.nodes().is_empty()
@@ -268,7 +268,7 @@ fn ordered_closed_region_candidates<'a>(
         || (allow_live_functions
             && crate::hetero::is_unprepared_region_source(graph)
             && crate::hetero::is_flat_host_region_source(graph)))
-    .then_some((requested, plain_source))
+    .then_some((requested, completion, plain_source))
 }
 
 #[cfg(test)]
@@ -817,7 +817,7 @@ fn build_ordered_with_policy(
             legalized_leaf_source = Some((source, changed));
         }
         if primary_coverage.is_none()
-            && let Some((requested, plain_source)) =
+            && let Some((requested, completion, plain_source)) =
                 ordered_closed_region_candidates(&graph, &slots, no_terminal_whole_fallback)
         {
             let has_resident_device = std::cell::LazyCell::new(|| {
@@ -855,34 +855,42 @@ fn build_ordered_with_policy(
                             nxrt_loader::function_inline::IrFunctionExpansionBudget::new(limits)
                                 .graph(&graph, 0)?;
                         }
-                        if !*has_resident_device {
-                            if portable_host_audit.get() != Some(&true) {
+                        let live = nxrt_executor::contains_model_function_calls(&graph);
+                        if *has_resident_device && let Some(exec) = try_device_cover(live)? {
+                            return Ok(exec);
+                        }
+                        // Symbolic interiors cannot form an extracted split. The
+                        // implicit CPU cannot replace the requested providers.
+                        if shape_refusal.is_some() || (!*has_resident_device && !live) {
+                            return Err(primary_decline);
+                        }
+                        // A budget audit alone does not check inferred shapes.
+                        // Legalization may also expose compatibility artifacts
+                        // which genuinely need the standalone placement path.
+                        let (source, changed) = if live {
+                            nxrt_executor::placement_source(
+                                &graph,
+                                &slots,
+                                limits,
+                                crate::executor::executor_owns_node,
+                            )?
+                        } else {
+                            (std::borrow::Cow::Borrowed(graph.as_ref()), false)
+                        };
+                        if crate::hetero::is_unprepared_region_source(&source) {
+                            if *has_resident_device {
+                                source.topological_order()?;
+                                crate::hetero::check_whole_completion(
+                                    &source, requested, completion,
+                                )?;
                                 return Err(primary_decline);
                             }
-                            if shape_refusal.is_none() {
-                                // The budget audit does not validate inferred shapes
-                                // or rule out compatibility nodes inside live calls.
-                                let (source, changed) = nxrt_executor::placement_source(
-                                    &graph,
-                                    &slots,
-                                    limits,
-                                    crate::executor::executor_owns_node,
-                                )?;
-                                if crate::hetero::can_skip_closed_provider_leaf_discovery(&source) {
-                                    return Err(primary_decline);
-                                }
-                                legalized_leaf_source = Some((source, changed));
+                            if !nxrt_executor::contains_model_function_calls(&source) {
+                                return Err(primary_decline);
                             }
-                        } else {
-                            if let Some(exec) = try_device_cover(
-                                nxrt_executor::contains_model_function_calls(&graph),
-                            )? {
-                                return Ok(exec);
-                            }
-                            // Keep the legacy custom-source diagnostic on a clean
-                            // decline, but don't query the same Device again.
-                            custom_device_declined = true;
                         }
+                        legalized_leaf_source = Some((source, changed));
+                        custom_device_declined = *has_resident_device;
                     }
                     // A non-tensor or unknown-rank value isn't a symbolic
                     // tensor interior. Keep its existing diagnostic path.

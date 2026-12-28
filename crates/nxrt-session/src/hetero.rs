@@ -46,9 +46,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 
 use nxrt_ep_api::abi::{
-    CLOSED_SOURCE_REGION_REQUIRED, NativeLeafNodePolicy, NativeLeafRegionOffers, OrtGraphView,
-    PluginDeviceAllocation, PluginDevicePorts, PluginOutputDisposition, StrictDeviceProbe,
-    uses_runtime_leaf_compatibility,
+    CLOSED_SOURCE_REGION_REQUIRED, NativeLeafNodePolicy, NativeLeafRegionOffers,
+    NativeLeafSingleton, OrtGraphView, PluginDeviceAllocation, PluginDevicePorts,
+    PluginOutputDisposition, StrictDeviceProbe, uses_runtime_leaf_compatibility,
 };
 use nxrt_ep_api::executor_artifacts::ExecutorKernelScope;
 use nxrt_ep_api::{
@@ -5456,6 +5456,62 @@ fn recover_priority_host_cover(
     Ok(recovered)
 }
 
+fn uncovered_source_node(graph: &Graph, id: NodeId, reasons: Vec<LeafDecline<'_>>) -> SessionError {
+    let node = graph.node(id);
+    if reasons.is_empty() {
+        return SessionError::Internal(format!(
+            "source node #{} has neither a selected native region nor a leaf decline",
+            id.0,
+        ));
+    }
+    SessionError::unsupported_op(
+        node,
+        id,
+        graph.effective_opset(node).unwrap_or(u64::MAX),
+        reasons
+            .iter()
+            .map(|decline| decline.provider)
+            .collect::<Vec<_>>()
+            .join(", "),
+        reasons
+            .into_iter()
+            .map(|decline| format!("{}: {}", decline.provider, decline.reason))
+            .collect::<Vec<_>>()
+            .join("; "),
+    )
+}
+
+/// With no retained work and only closed providers before the last slot,
+/// compatibility admission can only establish a whole owner or explain a gap.
+/// Preserve the first uncovered source ID, even when topological order differs.
+pub(super) fn check_whole_completion(
+    graph: &Graph,
+    requested: &[ProviderPlacement],
+    last: &ProviderPlacement,
+) -> Result<()> {
+    for id in graph.nodes().keys() {
+        let singleton = NativeLeafSingleton::new(graph, id).expect("live source node");
+        if let Err(decline) = singleton.offer(last.provider.as_ref()) {
+            let mut reasons: Vec<_> = requested
+                .iter()
+                .enumerate()
+                .map(|(slot_index, slot)| LeafDecline {
+                    slot_index,
+                    provider: slot.provider.name(),
+                    reason: CLOSED_SOURCE_REGION_REQUIRED.into(),
+                })
+                .collect();
+            reasons.push(LeafDecline {
+                slot_index: requested.len(),
+                provider: last.provider.name(),
+                reason: decline.into_reason(),
+            });
+            return Err(uncovered_source_node(graph, id, reasons));
+        }
+    }
+    Ok(())
+}
+
 fn select_priority_regions<'a>(
     graph: &Graph,
     cache: &GraphViewCache,
@@ -5741,6 +5797,10 @@ fn select_priority_regions<'a>(
             closed_only.push((index, slot.provider.name()));
             continue;
         }
+        if last && index > 0 && closed_only.len() == index && regions.is_empty() {
+            check_whole_completion(graph, &providers[..index], slot)?;
+            return Ok(PriorityRegionSelection::Whole(slot));
+        }
         #[cfg(test)]
         SOURCE_LEAF_DISCOVERY_CALLS.set(SOURCE_LEAF_DISCOVERY_CALLS.get() + 1);
         let offers = offer_view.offer_native_leaf_regions(
@@ -5812,27 +5872,7 @@ fn select_priority_regions<'a>(
             }
             reasons.sort_unstable_by_key(|decline| decline.slot_index);
         }
-        if reasons.is_empty() {
-            return Err(SessionError::Internal(format!(
-                "source node #{} has neither a selected native region nor a leaf decline",
-                id.0,
-            )));
-        }
-        return Err(SessionError::unsupported_op(
-            node,
-            id,
-            graph.effective_opset(node).unwrap_or(u64::MAX),
-            reasons
-                .iter()
-                .map(|decline| decline.provider)
-                .collect::<Vec<_>>()
-                .join(", "),
-            reasons
-                .into_iter()
-                .map(|decline| format!("{}: {}", decline.provider, decline.reason))
-                .collect::<Vec<_>>()
-                .join("; "),
-        ));
+        return Err(uncovered_source_node(graph, id, reasons));
     }
     Ok(PriorityRegionSelection::Cover(regions))
 }
