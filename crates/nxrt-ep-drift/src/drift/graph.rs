@@ -566,6 +566,9 @@ fn float_product_fits(graph: &Graph, node: &Node) -> bool {
     let (Some(a), Some(b)) = (a.tensor_shape(), b.tensor_shape()) else {
         return false;
     };
+    if a.len() > 4 {
+        return folded_product(graph, node).is_some();
+    }
     if a.len() == 4 && b.len() == 2 && a[3].as_static().is_some_and(|k| k > 0) && a[3] == b[0] {
         return true;
     }
@@ -594,6 +597,30 @@ fn float_product_fits(graph: &Graph, node: &Node) -> bool {
                 && a.last().and_then(|dim| dim.as_static()).is_some_and(|k| k > 0)
                 && a.last() == b.get(b.len() - 2)
     )
+}
+
+// High-rank graph ports may omit singleton axes, including matrix
+// dimensions. Recover the matrix boundaries from the logical operands.
+fn folded_product(graph: &Graph, node: &Node) -> Option<[[i32; 4]; 2]> {
+    let ([Some(a), Some(b)], [Some(y)]) = (node.inputs(), node.outputs()) else {
+        return None;
+    };
+    let shape = crate::matmul_shape(&[
+        logical_shape(graph, *a).ok()?,
+        logical_shape(graph, *b).ok()?,
+    ])?;
+    if shape.output != logical_shape(graph, *y).ok()? {
+        return None;
+    }
+    let (batch, rows) = if shape.right_batch == 1 {
+        (1, shape.batch.checked_mul(shape.rows)?)
+    } else {
+        (shape.batch, shape.rows)
+    };
+    Some([
+        [1, batch, rows, shape.inner],
+        [1, shape.right_batch, shape.inner, shape.columns],
+    ])
 }
 
 fn is_flat_packed_float(dtype: DataType) -> bool {
@@ -11780,6 +11807,14 @@ fn emit(
         }
     }
     let value = match (node.op_type.as_str(), inputs) {
+        ("MatMul", [a, b]) if rank > 4 && attributes.is_empty() && version >= 1 => {
+            let [left, right] = folded_product(graph, node)
+                .ok_or_else(|| unsupported(node, "incompatible batched MatMul axes"))?;
+            let a = builder.reshape(a, left)?;
+            let b = builder.reshape(b, right)?;
+            let product = builder.matmul(&a, &b)?;
+            builder.reshape(&product, tensor(graph, output)?.shape())
+        }
         ("MatMul", [a, b])
             if attributes.is_empty()
                 && graph_float_matmul_fits_primitive(graph, node)
@@ -17024,6 +17059,67 @@ fn whole_partition_admits_shape_derived_reshape_cast_like_and_prunes_empty_branc
 }
 
 #[cfg(test)]
+#[cfg(test)]
+fn high_rank_product(rhs: &[usize], out: &[usize]) -> Graph {
+    use nxrt_ir::static_shape;
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let a = g.create_value(DataType::Float32, static_shape([2, 3, 2, 3, 5]));
+    let b = g.create_value(DataType::Float32, static_shape(rhs.iter().copied()));
+    let y = g.create_value(DataType::Float32, static_shape(out.iter().copied()));
+    g.insert_node(Node::new(
+        NodeId(0),
+        "MatMul",
+        vec![Some(a), Some(b)],
+        vec![y],
+    ));
+    g.set_inputs(vec![a, b]);
+    g.add_output(y);
+    g
+}
+
+#[test]
+fn high_rank_matmul_validates_axes_before_folding_batches() {
+    let out = [2, 3, 2, 3, 1];
+    assert!(admits_source(&high_rank_product(&[2, 3, 2, 5, 1], &out)));
+    assert!(admits_source(&high_rank_product(&[1, 1, 1, 5, 1], &out)));
+    assert!(!admits_source(&high_rank_product(&[3, 2, 2, 5, 1], &out)));
+    assert!(!admits_source(&high_rank_product(&[2, 1, 2, 5, 1], &out)));
+    assert!(!admits_source(&high_rank_product(
+        &[5, 1],
+        &[3, 2, 2, 3, 1]
+    )));
+    assert!(!admits_source(&high_rank_product(&[4, 1], &out)));
+}
+
+#[test]
+#[ignore = "requires the native Drift Metal backend"]
+fn metal_high_rank_matmul_preserves_singleton_columns_and_shared_rhs() -> anyhow::Result<()> {
+    let x = (0..180).map(|i| (i % 17) as f32 - 8.).collect::<Vec<_>>();
+    for (shared, n) in [(false, 1), (false, 3), (true, 3)] {
+        let rhs = if shared {
+            vec![5, n]
+        } else {
+            vec![2, 3, 2, 5, n]
+        };
+        let w = (0..rhs.iter().product::<usize>())
+            .map(|i| (i % 13) as f32 - 6.)
+            .collect::<Vec<_>>();
+        let g = high_rank_product(&rhs, &[2, 3, 2, 3, n]);
+        let result = run_static_metal(&g, &[&x, &w])?;
+        assert_eq!(result.len(), 36 * n);
+        for (i, &y) in result.iter().enumerate() {
+            let row = i / n;
+            let start = if shared { 0 } else { row / 3 * 5 * n };
+            let expected = (0..5)
+                .map(|k| x[row * 5 + k] * w[start + k * n + i % n])
+                .sum::<f32>();
+            assert_eq!(y, expected, "shared={shared}, columns={n}, lane={i}");
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn narrow_matmul_admits_both_shape_metadata_and_direct_projection() {
     use nxrt_ir::{Dim, static_shape};
