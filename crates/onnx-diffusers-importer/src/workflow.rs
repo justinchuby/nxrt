@@ -13,7 +13,7 @@ use nxrt_mobius::{
     component::ComponentArtifact,
     models::diffusion::policy::{
         LatentShape,
-        geometry::{ImageBatch, ImageGeometry},
+        geometry::{ImageBatch, ImageGeometry, PromptLayout},
     },
 };
 use onnx_transformers_importer::{
@@ -355,11 +355,16 @@ fn assemble(
         );
         None
     };
-    let switchable = !flow && dynamic && with_assets;
-    if switchable {
+    let dynamic_rows = !flow && dynamic;
+    if dynamic_rows && with_assets {
         o.guidance_scale.get_or_insert(1.);
     }
     let guided = !flow && o.guidance_scale.is_some();
+    let layout = dynamic_rows.then_some(if guided {
+        PromptLayout::NegativeFirst
+    } else {
+        PromptLayout::Positive
+    });
     let prompt_batch = if dynamic && flow { 1 } else { o.batch };
     let rows = prompt_batch
         .checked_mul(if guided { 2 } else { 1 })
@@ -375,7 +380,7 @@ fn assemble(
     } else if let Some(scale) = o.guidance_scale {
         ensure!(scale.is_finite(), "guidance scale must be finite");
         ensure!(
-            switchable || scale > 1.,
+            dynamic_rows || scale > 1.,
             "use None for unguided generation or a finite scale greater than one"
         );
     }
@@ -558,16 +563,17 @@ fn assemble(
             && vae.graph.value(vae.graph.inputs()[0]).tensor_dtype() == Some(f),
         "this reference workflow requires FP32 graph inputs"
     );
-    let batch = if switchable {
+    let batch = if let Some(layout) = layout {
         let seq = usize::try_from(
             i.components[&Role::TextEncoder].dimension("max_position_embeddings")?,
         )?;
-        ImageBatch::PromptPairs(
-            MAX_TEXT_TOKENS
-                .checked_div(2)
+        ImageBatch::PromptRows {
+            layout,
+            limit: MAX_TEXT_TOKENS
+                .checked_div(layout.groups())
                 .and_then(|n| n.checked_div(seq))
                 .context("invalid CLIP length")?,
-        )
+        }
     } else if flow && dynamic {
         ImageBatch::SharedPrompt(MAX_TEXT_TOKENS / o.t5_tokens.context("missing T5 capacity")?)
     } else {
@@ -588,7 +594,7 @@ fn assemble(
         expansion: factor,
         max_pixels: o.max_output_pixels,
         time_id_rows: (i.pipeline == Pipeline::StableDiffusionXLPipeline)
-            .then_some(if switchable { 1 } else { rows }),
+            .then_some(if dynamic_rows { 1 } else { rows }),
     });
     let cell = state_cell(
         if dynamic && flow {
@@ -597,7 +603,7 @@ fn assemble(
             packed.shape[1] = TensorDimension::Symbol("patches".into());
             packed
         } else if dynamic {
-            spatial_contract(&latent, "latent", switchable)?
+            spatial_contract(&latent, "latent", dynamic_rows)?
         } else {
             contract("float32", &state_shape)?
         },
@@ -664,7 +670,7 @@ fn assemble(
         &o,
         admission,
         TextConditioning {
-            switchable,
+            layout,
             rows,
             image: (!dynamic).then_some(image),
             zero_omitted: with_assets && guided && i.force_zeros_for_empty_prompt == Some(true),
@@ -704,7 +710,7 @@ fn assemble(
             ],
             [("estimate", "guided")],
         ));
-        if switchable {
+        if dynamic_rows {
             stages.push(Stage::policy(
                 "prepare_positive",
                 shape.prepare(limits, false, f)?,
@@ -910,7 +916,7 @@ fn assemble(
                 "tokenizer_2.json" => ("input_ids_2", if flow { "t5" } else { "clip2" }),
                 _ => anyhow::bail!("unknown text tokenizer {name}"),
             };
-            let copies = if switchable { 1 } else { prompt_batch };
+            let copies = if dynamic_rows { 1 } else { prompt_batch };
             let mut rows = vec![TextRow::NegativePrompt; if guided { copies } else { 0 }];
             rows.extend(std::iter::repeat_n(TextRow::Prompt, copies));
             preprocessing.text.insert(
@@ -998,7 +1004,7 @@ fn flow_text_inputs(
 }
 
 struct TextConditioning {
-    switchable: bool,
+    layout: Option<PromptLayout>,
     rows: usize,
     image: Option<[usize; 4]>,
     zero_omitted: bool,
@@ -1011,7 +1017,7 @@ fn conditioning(
     o: &TokenPipelineOptions,
     admission: Arc<dyn ExternalMappingAdmission>,
     TextConditioning {
-        switchable,
+        layout,
         rows,
         image,
         zero_omitted,
@@ -1074,11 +1080,11 @@ fn conditioning(
         })
         .transpose()?;
     let mut ids_contract = contract("int64", &[rows, seq])?;
-    if switchable {
+    if layout.is_some() {
         ids_contract.shape[0] = TensorDimension::Symbol("prompt_rows".into());
     }
     let mut workflow = wf.application_input("input_ids", "input_ids", ids_contract.clone());
-    if !switchable {
+    if layout.is_none() {
         workflow = workflow.literal_input(
             "mask",
             contract("int64", &[rows, seq])?,
@@ -1094,24 +1100,20 @@ fn conditioning(
             LiteralValue::Scalar(ScalarValue::Float(scale.into())),
         );
     }
-    let (ids, mask, ids2, geometry) = if switchable {
-        let mut feeds = vec![
-            ("scale", "guidance_scale"),
-            ("ids", "input_ids"),
-            ("batch", "actual_batch"),
-        ];
-        let mut results = vec![
-            ("enabled", "cfg_enabled"),
-            ("tokens", "clip_ids"),
-            ("attention", "clip_mask"),
-        ];
+    let (ids, mask, ids2, geometry) = if let Some(layout) = layout {
+        let mut feeds = vec![("ids", "input_ids"), ("batch", "actual_batch")];
+        let mut results = vec![("tokens", "clip_ids"), ("attention", "clip_mask")];
+        if matches!(layout, PromptLayout::NegativeFirst) {
+            feeds.push(("scale", "guidance_scale"));
+            results.push(("enabled", "cfg_enabled"));
+        }
         if xl {
             feeds.extend([("ids_2", "input_ids_2"), ("time_ids", "geometry")]);
             results.extend([("tokens_2", "clip_ids_2"), ("geometry", "clip_geometry")]);
         }
         stages.push(Stage::policy(
             "guidance_rows",
-            nxrt_mobius::models::diffusion::policy::guidance_rows(limits, xl)?,
+            nxrt_mobius::models::diffusion::policy::guidance_rows(limits, xl, layout)?,
         ));
         workflow = workflow.step(invoke("guidance_rows", feeds, results));
         ("clip_ids", "clip_mask", "clip_ids_2", "clip_geometry")
@@ -1185,7 +1187,7 @@ fn conditioning(
                 nxrt_metadata::RuntimeInputRole::NegativePromptPresent,
                 contract("bool", &[])?,
             );
-            if !switchable {
+            if layout.is_none() {
                 workflow = workflow.literal_input(
                     "actual_batch",
                     contract("int64", &[])?,

@@ -237,10 +237,11 @@ fn native_token_pipeline() -> Result<()> {
         ],
     ];
     for (((xl, guided, steps, count), expected), trace) in [
-        (false, true, 2, 13),
-        (false, false, 2, 11),
-        (false, true, 5, 35),
-        (true, true, 2, 15),
+        // Total component calls include one schedule and one prompt selection per request.
+        (false, true, 2, 15),
+        (false, false, 2, 13),
+        (false, true, 5, 37),
+        (true, true, 2, 17),
     ]
     .into_iter()
     .zip(references)
@@ -316,7 +317,11 @@ fn native_token_pipeline() -> Result<()> {
         let mut engine = package_with_trace(
             path,
             model,
-            Some(if guided { "guided" } else { "prediction" }),
+            Some(if guided {
+                "selected_estimate"
+            } else {
+                "prediction"
+            }),
         )?;
         let request = PipelineGenerateRequest::new(GenerateRequest {
             prompt: GeneratePrompt::TokenIds(Vec::new()),
@@ -374,7 +379,7 @@ fn native_token_pipeline() -> Result<()> {
         }
         let image = outputs.aggregate("image").unwrap();
         assert_eq!(image.shape(), [1, 3, 6, 10]);
-        assert_eq!(engine.native_component_run_count(), Some(count + 1));
+        assert_eq!(engine.native_component_run_count(), Some(count));
         assert!(image.to_vec_f32()?.iter().all(|v| (0.0..=1.).contains(v)));
         for (j, (a, b)) in image.to_vec_f32()?.into_iter().zip(expected).enumerate() {
             assert!(
@@ -2189,6 +2194,70 @@ fn cfg_switch_matches_fixed_branches_and_restores_positive_default() -> Result<(
             assert_eq!(&render(&mut dynamic, req)?, expected);
         }
         assert_eq!(render(&mut dynamic, seeded()?)?, positive);
+    }
+    Ok(())
+}
+
+#[test]
+fn token_batches_switch_guidance_without_tokenizer_assets() -> Result<()> {
+    for xl in [false, true] {
+        let root = snapshot(xl);
+        let build = |scale| {
+            let mut options = media_options(NoiseInput::Supplied, 1, 2);
+            options.max_output_pixels = 180;
+            options.guidance_scale = scale;
+            import_token_pipeline(root.path(), Arc::new(Admission), options)
+        };
+        let other = tempdir()?;
+        let mut positive = package(root.path(), build(None)?)?;
+        let mut paired = package(other.path(), build(Some(2.))?)?;
+        let request = |rows: usize, paired: bool| -> Result<_> {
+            let mut tokens = [1, 4, 2].repeat(if paired { rows } else { 0 });
+            for i in 0..rows {
+                tokens.extend([1, 6 + i as i64, 2]);
+            }
+            let ids = || Tensor::from_slice_i64(&tokens, &[(tokens.len() / 3) as i64, 3]);
+            let mut req = PipelineGenerateRequest::new(GenerateRequest::new(
+                GeneratePrompt::TokenIds(vec![]),
+            ))
+            .with_input("input_ids", ids()?)
+            .with_input(
+                "seed",
+                Tensor::from_raw_bytes(
+                    42u64.to_le_bytes().to_vec(),
+                    &[],
+                    nxrt_model_io::DataType::Uint64,
+                )?,
+            );
+            if xl {
+                req = req.with_input("input_ids_2", ids()?);
+            }
+            Ok(req)
+        };
+        let render = |engine: &mut Engine, req, batch| -> Result<_> {
+            let result = engine.run_pipeline_outputs(req)?;
+            let image = result.aggregate("image").unwrap();
+            assert_eq!(image.shape(), [batch, 3, 6, 10]);
+            Ok(image.to_vec_f32()?)
+        };
+        let baseline = render(&mut paired, request(1, true)?, 1)?;
+        for b in [2, 3, 1] {
+            let expected = render(&mut positive, request(b, false)?, b as i64)?;
+            let disabled =
+                request(b, true)?.with_input("guidance_scale", Tensor::from_slice_f32(&[1.], &[])?);
+            assert_eq!(render(&mut paired, disabled, b as i64)?, expected);
+            let guided = render(&mut paired, request(b, true)?, b as i64)?;
+            assert_ne!(guided, expected);
+        }
+        for (engine, pairs) in [(&mut positive, false), (&mut paired, true)] {
+            let shared = request(1, pairs)?.with_input("batch", Tensor::from_slice_i64(&[3], &[])?);
+            render(engine, shared, 3)?;
+            let mismatch =
+                request(2, pairs)?.with_input("batch", Tensor::from_slice_i64(&[3], &[])?);
+            assert!(engine.run_pipeline_outputs(mismatch).is_err());
+        }
+        assert!(paired.run_pipeline_outputs(request(3, false)?).is_err());
+        assert_eq!(render(&mut paired, request(1, true)?, 1)?, baseline);
     }
     Ok(())
 }

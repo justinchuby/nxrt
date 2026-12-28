@@ -381,6 +381,7 @@ fn prompt_rows(g: &mut GraphBuilder, dual_encoder: bool) -> Result<(Value, Optio
 
 fn prompt_batch(
     op: &mut OpBuilder<'_>,
+    layout: geometry::PromptLayout,
     ids: &Value,
     second: Option<&Value>,
     batch: &Value,
@@ -388,12 +389,22 @@ fn prompt_batch(
 ) -> Result<(Value, Value)> {
     let shape = op.shape(ids)?;
     let count = column(op, &shape, 0)?;
-    let shared = op.onnx("Equal", &[(&count).into(), Input::I64(2)], &[])?;
-    let half = op.onnx("Div", &[(&count).into(), Input::I64(2)], &[])?;
-    let restored = op.add(&half, &half)?;
-    let even = op.onnx("Equal", &[(&count).into(), (&restored).into()], &[])?;
+    let shared = op.onnx(
+        "Equal",
+        &[(&count).into(), Input::I64(layout.groups() as i64)],
+        &[],
+    )?;
     let mut valid = op.onnx("Greater", &[(&count).into(), Input::I64(0)], &[])?;
-    valid = op.onnx("And", &[(&valid).into(), (&even).into()], &[])?;
+    let images = match layout {
+        geometry::PromptLayout::Positive => count.clone(),
+        geometry::PromptLayout::NegativeFirst => {
+            let half = op.onnx("Div", &[(&count).into(), Input::I64(2)], &[])?;
+            let restored = op.add(&half, &half)?;
+            let even = op.onnx("Equal", &[(&count).into(), (&restored).into()], &[])?;
+            valid = op.onnx("And", &[(&valid).into(), (&even).into()], &[])?;
+            half
+        }
+    };
     if let Some(other) = second {
         let shape = op.shape(other)?;
         let n = column(op, &shape, 0)?;
@@ -404,13 +415,13 @@ fn prompt_batch(
         let keep = op.onnx("Or", &[supplied.into(), (&shared).into()], &[])?;
         op.onnx(
             "Where",
-            &[(&keep).into(), batch.into(), (&half).into()],
+            &[(&keep).into(), batch.into(), (&images).into()],
             &[],
         )?
     } else {
         batch.clone()
     };
-    let matches = op.onnx("Equal", &[(&resolved).into(), (&half).into()], &[])?;
+    let matches = op.onnx("Equal", &[(&resolved).into(), (&images).into()], &[])?;
     let fits = op.onnx("Or", &[(&shared).into(), (&matches).into()], &[])?;
     let valid = op.onnx("And", &[(&valid).into(), (&fits).into()], &[])?;
     let guard = valid_index(op, &valid)?;
@@ -419,27 +430,43 @@ fn prompt_batch(
 
 /// Select the positive suffix or both prompt groups before either text tower runs.
 /// The same scalar drives the denoising loop and all row-aligned conditioning.
-pub fn guidance_rows(limits: Limits, dual_encoder: bool) -> Result<Graph> {
+pub fn guidance_rows(
+    limits: Limits,
+    dual_encoder: bool,
+    layout: geometry::PromptLayout,
+) -> Result<Graph> {
     let mut g = GraphBuilder::new(limits);
-    let scale = g.input("scale", F, vec![])?;
     let batch = g.input("batch", DataType::Int64, vec![])?;
     let (ids, second) = prompt_rows(&mut g, dual_encoder)?;
+    let (batch, shared) = prompt_batch(&mut g.ops(), layout, &ids, second.as_ref(), &batch, None)?;
+    let positions = match layout {
+        geometry::PromptLayout::Positive => g.ops().onnx(
+            "Range",
+            &[Input::I64(0), (&batch).into(), Input::I64(1)],
+            &[],
+        )?,
+        geometry::PromptLayout::NegativeFirst => {
+            let scale = g.input("scale", F, vec![])?;
+            let enabled = g
+                .ops()
+                .onnx("Greater", &[(&scale).into(), Input::F32(1.)], &[])?;
+            g.output("enabled", &enabled)?;
+            let mut op = g.ops();
+            let start = op.onnx(
+                "Where",
+                &[(&enabled).into(), Input::I64(0), (&batch).into()],
+                &[],
+            )?;
+            let end = op.add(&batch, &batch)?;
+            op.onnx(
+                "Range",
+                &[(&start).into(), (&end).into(), Input::I64(1)],
+                &[],
+            )?
+        }
+    };
     let mut op = g.ops();
-    let (batch, shared) = prompt_batch(&mut op, &ids, second.as_ref(), &batch, None)?;
-    let enabled = op.onnx("Greater", &[(&scale).into(), Input::F32(1.)], &[])?;
-    let pair = op.add(&batch, &batch)?;
-    let start = op.onnx(
-        "Where",
-        &[(&enabled).into(), Input::I64(0), (&batch).into()],
-        &[],
-    )?;
-
-    let positions = op.onnx(
-        "Range",
-        &[(&start).into(), (&pair).into(), Input::I64(1)],
-        &[],
-    )?;
-    // A single pair from the tokenizer broadcasts to the batch. An explicit
+    // A single prompt or pair broadcasts to the batch. An explicit
     // matrix can instead provide distinct negative and positive rows per image.
     let stride = op.onnx(
         "Where",
@@ -450,7 +477,7 @@ pub fn guidance_rows(limits: Limits, dual_encoder: bool) -> Result<Graph> {
     let tokens = op.onnx("Gather", &[(&ids).into(), (&indices).into()], &[])?;
     let shape = op.shape(&tokens)?;
     let mask = op.onnx("Expand", &[Input::I64(1), (&shape).into()], &[])?;
-    g.output("enabled", &enabled)?;
+
     g.output("tokens", &tokens)?;
     g.output("attention", &mask)?;
     if let Some(second) = second {

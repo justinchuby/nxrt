@@ -3,10 +3,25 @@ use super::*;
 use crate::state::RngDistribution;
 
 #[derive(Clone, Copy)]
+pub enum PromptLayout {
+    Positive,
+    NegativeFirst,
+}
+
+impl PromptLayout {
+    pub fn groups(self) -> usize {
+        match self {
+            Self::Positive => 1,
+            Self::NegativeFirst => 2,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
 pub enum ImageBatch {
     Fixed,
     SharedPrompt(usize),
-    PromptPairs(usize),
+    PromptRows { layout: PromptLayout, limit: usize },
 }
 
 impl ImageBatch {
@@ -17,7 +32,7 @@ impl ImageBatch {
     pub fn limit(self) -> Option<usize> {
         match self {
             Self::Fixed => None,
-            Self::SharedPrompt(n) | Self::PromptPairs(n) => Some(n),
+            Self::SharedPrompt(n) | Self::PromptRows { limit: n, .. } => Some(n),
         }
     }
 }
@@ -85,10 +100,18 @@ impl ImageGeometry {
         let (c, f) = (self.channels as i64, self.expansion as i64);
         let mut g = GraphBuilder::new(limits);
         let batch = g.input("batch", DataType::Int64, vec![])?;
-        let batch = if matches!(self.batch, ImageBatch::PromptPairs(_)) {
+        let batch = if let ImageBatch::PromptRows { layout, .. } = self.batch {
             let supplied = g.input("batch_present", DataType::Bool, vec![])?;
             let (ids, second) = prompt_rows(&mut g, self.time_id_rows.is_some())?;
-            prompt_batch(&mut g.ops(), &ids, second.as_ref(), &batch, Some(&supplied))?.0
+            prompt_batch(
+                &mut g.ops(),
+                layout,
+                &ids,
+                second.as_ref(),
+                &batch,
+                Some(&supplied),
+            )?
+            .0
         } else {
             batch
         };

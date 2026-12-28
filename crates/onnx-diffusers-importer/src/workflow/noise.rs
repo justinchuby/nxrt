@@ -123,7 +123,7 @@ pub(super) fn spatial(
         ("height", "requested_height"),
         ("width", "requested_width"),
     ];
-    if matches!(profile.batch, ImageBatch::PromptPairs(_)) {
+    if matches!(profile.batch, ImageBatch::PromptRows { .. }) {
         feeds.extend([("batch_present", "batch_present"), ("ids", "input_ids")]);
         if profile.time_id_rows.is_some() {
             feeds.push(("ids_2", "input_ids_2"));
