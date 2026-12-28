@@ -1005,8 +1005,7 @@ impl SelectedBuildFailure {
 
 /// Executor inputs after provider rewrites, placement and resource validation.
 struct PreparedProviderGraph {
-    graph: Graph,
-    weights: Arc<WeightStore>,
+    graph: crate::SelectedGraph,
     ep: Arc<dyn ExecutionProvider>,
     fallback_ep: Option<Arc<dyn ExecutionProvider>>,
     execution_resources: Option<Arc<nxrt_ep_api::resources::ExecutionResources>>,
@@ -1014,8 +1013,7 @@ struct PreparedProviderGraph {
     load_limits: nxrt_loader::OnnxLoadLimits,
     node_state_scope: Option<Arc<NodeStateScope>>,
     log_growing_symbols: bool,
-    child_compiler: ChildCompiler,
-    shared_weights: Option<Arc<nxrt_ep_api::SharedWeightSessionGuard>>,
+    child_context: Option<Arc<ChildBuildContext>>,
 }
 
 #[derive(Default)]
@@ -1156,19 +1154,85 @@ impl Executor {
     ) -> std::result::Result<Self, SelectedBuildFailure> {
         ensure_provider_supports_initializer_defaults(&graph, ep.as_ref())
             .map_err(SelectedBuildFailure::Build)?;
+        Self::build_transaction(ep, options.preallocated_outputs, |ep, transaction| {
+            provider_graph::prepare(
+                graph,
+                weights,
+                ep,
+                transaction,
+                environment,
+                options,
+                authorize_fallback,
+            )
+        })
+    }
+
+    /// Preserve the selected leaf's exact authorities when preparing a
+    /// different graph for an independent lane. Never fork live node state.
+    #[doc(hidden)]
+    pub fn sibling_environment(&self) -> BuildEnvironment {
+        BuildEnvironment {
+            load_limits: self.load_limits,
+            node_state_scope: None,
+            fallback_ep: self.fallback_ep.clone(),
+            execution_resources: self.execution_resources.clone(),
+            model_path: None,
+            shared_weights: self.graph.shared_weights().cloned(),
+        }
+    }
+
+    /// A verified, flat Host program can lend the selected source to a
+    /// second lane. All mutable resources belong to the new transaction.
+    /// A decline happens before the transaction starts. Never retry an error
+    /// by rediscovering placement on a graph that already passed admission.
+    #[doc(hidden)]
+    pub fn try_build_verify_context(&self) -> Result<Option<Self>> {
+        if !self.ep.device_id().is_host_accessible()
+            || self.execution_provider_fallback_report.is_some()
+            || !self.graph.subgraphs().is_empty()
+            || !self.ep.can_share_prepared_host_graph()
+            || self
+                .graph
+                .nodes()
+                .values()
+                .any(|node| node.has_runtime_artifact())
+        {
+            return Ok(None);
+        }
+        self.require_stateless_inventory()?;
+        if let Some(resources) = &self.execution_resources {
+            resources.validate_provider(self.ep.as_ref())?;
+        }
+        let mut context = Self::build_transaction(self.ep.clone(), false, |ep, _| {
+            Ok(PreparedProviderGraph {
+                graph: self.graph.share_source(),
+                ep,
+                fallback_ep: self.fallback_ep.clone(),
+                execution_resources: self.execution_resources.clone(),
+                execution_provider_fallback_report: None,
+                load_limits: self.load_limits,
+                node_state_scope: None,
+                log_growing_symbols: self.log_growing_symbols,
+                child_context: None,
+            })
+        })
+        .map_err(SelectedBuildFailure::into_error)?;
+        context.adopted_host_program = self.adopted_host_program;
+        Ok(Some(context))
+    }
+
+    fn build_transaction(
+        ep: Arc<dyn ExecutionProvider>,
+        preallocated_outputs: bool,
+        prepare: impl FnOnce(
+            Arc<dyn ExecutionProvider>,
+            &mut ArtifactBuildTransaction,
+        ) -> Result<PreparedProviderGraph>,
+    ) -> std::result::Result<Self, SelectedBuildFailure> {
         let mut artifact_transaction = ArtifactBuildTransaction::begin(Arc::clone(&ep))
             .map_err(SelectedBuildFailure::Build)?;
         let instance_id = artifact_transaction.scope().executor();
-        let preallocated_outputs = options.preallocated_outputs;
-        let prepared = provider_graph::prepare(
-            graph,
-            weights,
-            ep,
-            &mut artifact_transaction,
-            environment,
-            options,
-            authorize_fallback,
-        );
+        let prepared = prepare(ep, &mut artifact_transaction);
         let preparation_failed = prepared.is_err();
         let build = prepared.and_then(|prepared| {
             Self::build_prepared_graph(
@@ -1208,17 +1272,17 @@ impl Executor {
     ) -> Result<Self> {
         let PreparedProviderGraph {
             graph,
-            weights,
             ep,
             load_limits,
             node_state_scope,
             log_growing_symbols,
-            child_compiler,
+            child_context,
             fallback_ep,
             execution_resources,
-            shared_weights,
             execution_provider_fallback_report,
         } = prepared;
+        let weights = graph.weights();
+        let shared_weights = graph.shared_weights().cloned();
         // Topological order up front: also validates the selected graph is a DAG.
         let order = graph.topological_order()?;
         // Resolve once after whole-graph claim/fusion; all cold plans share it.
@@ -1227,7 +1291,7 @@ impl Executor {
             let mut span = trace_span("session.lazy_weight_handles", "session");
             let (handles, candidates) = build_lazy_weight_handles_and_candidates(
                 &graph,
-                &weights,
+                weights,
                 ep.as_ref(),
                 &selected_contracts,
             )?;
@@ -1277,12 +1341,7 @@ impl Executor {
         let provider_artifacts = artifact_transaction.prepare_runtime()?;
         let string_initializers = Self::load_string_initializers(&graph, ep.as_ref())?;
         let (mut value_shapes, mut value_dtypes, pending_buffers, buffer_shapes) =
-            Self::materialize_initializers(
-                &graph,
-                &weights,
-                &weight_handles,
-                artifact_transaction,
-            )?;
+            Self::materialize_initializers(&graph, weights, &weight_handles, artifact_transaction)?;
 
         // 2) Record the loader shape + dtype of every remaining value (graph
         //    inputs and node outputs). No allocation yet — shapes may be
@@ -1381,17 +1440,6 @@ impl Executor {
         } else {
             crate::HostTensorAllocator::standalone()
         };
-        let child_context = (!graph.subgraphs().is_empty()).then(|| {
-            Arc::new(ChildBuildContext {
-                compiler: child_compiler,
-                weights: weights.clone(),
-                ep: ep.clone(),
-                fallback_ep: fallback_ep.clone(),
-                execution_resources: execution_resources.clone(),
-                load_limits,
-                shared_weights: shared_weights.clone(),
-            })
-        });
         // SAFETY: graph and weights move into the executor below and are
         // dropped only after its buffers and deferred provider uses are retired.
         let (buffers, artifact_transaction) = unsafe { pending_buffers.into_runtime_parts() };
@@ -1405,7 +1453,7 @@ impl Executor {
             instance_id,
             resource_ownership: ExecutorResourceOwnership::BuildTransaction,
             provider_artifacts,
-            graph: crate::SelectedGraph::new(graph, weights),
+            graph,
             ep,
             fallback_ep,
             child_context,

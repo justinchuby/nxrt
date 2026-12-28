@@ -1623,6 +1623,19 @@ initializers. Routed Device readback uses this owner too. Moving a produced
 buffer into the first output keeps its original allocator and costs no copy.
 A private compiler fork can execute a region without becoming the session's
 allocation owner. Verify and decode-inline siblings share the same authority.
+
+Verification settles pending work and checks the parent's state inventory
+before reserving a new executor header. A direct Host leaf can certify that
+its finalized graph needs no per-executor preparation. For a flat graph
+without runtime artifacts or a provider fallback report, verification then
+borrows the exact immutable graph and initializer backing. Each lane has its
+own artifact transaction, kernel bindings, buffers and capture owner. CPU
+and the ANE composite over an eligible Host support this contract.
+
+A changed Scan body or a graph without that proof needs private preparation.
+The selected leaf builds it through the same assigned-region entry point
+as a routed Native region, with the original weight group and resource
+envelope. A failure leaves the primary usable and verification unpublished.
 Temporary Host replay checks its funding before replacing workspace and
 keeps the original output allocator. Exhausting its budget fails the call
 without redirecting allocations to standalone Host memory.

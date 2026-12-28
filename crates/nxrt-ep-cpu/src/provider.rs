@@ -794,6 +794,10 @@ impl ExecutionProvider for CpuExecutionProvider {
         )))
     }
 
+    fn can_share_prepared_host_graph(&self) -> bool {
+        self.initialized && self.graph_compiler.is_none() && self.expert_target.is_none()
+    }
+
     fn try_compile_host_root(
         self: std::sync::Arc<Self>,
         graph: &nxrt_ir::Graph,

@@ -91,6 +91,18 @@ impl ExecutionProvider for WeightSharingCpuEp {
         self.inner.synchronous_host_workspace()
     }
 
+    fn create_node_run_state(
+        &self,
+        op: &Node,
+        opset: u64,
+    ) -> EpResult<Option<Box<dyn nxrt_ep_api::NodeRunState>>> {
+        self.inner.create_node_run_state(op, opset)
+    }
+
+    fn can_share_prepared_host_graph(&self) -> bool {
+        self.inner.can_share_prepared_host_graph()
+    }
+
     fn try_compile_host_root(
         self: Arc<Self>,
         graph: &Graph,
@@ -678,6 +690,26 @@ fn shared_host_roots_use_the_admitted_weight_namespace() {
         64
     );
 
+    // A verification context must use the same weight group, with a
+    // fresh compilation transaction. A failed preparation is retryable.
+    *ep.before_prepare.lock().unwrap() = Some(Box::new(|| {
+        Err(EpError::KernelFailed("injected verify failure".into()))
+    }));
+    let err = decode.enable_verify_sibling().unwrap_err();
+    assert!(err.to_string().contains("injected verify failure"), "{err}");
+    assert!(!decode.verify_sibling_ready());
+    let x = Tensor::from_f32(&[1, 1, 4], &[1., 2., 3., 4.]).unwrap();
+    assert_eq!(decode.run(&[("x", &x)]).unwrap()[0].to_vec_f32(), [10.; 4]);
+    assert!(decode.enable_verify_sibling().unwrap());
+    let verified = decode
+        .run_verify_sibling_with_device_bindings(&[("x", &x)], &mut [])
+        .unwrap();
+    assert_eq!(verified[0].as_ref().unwrap().to_vec_f32(), [10.; 4]);
+    drop(verified);
+    assert_eq!(ep.roots.load(Ordering::SeqCst), 2);
+    assert_eq!(builds.load(Ordering::SeqCst), 1);
+    assert_eq!(group.stats().active_sessions, 2);
+
     // Another wrapper can use the same packed artifact, but its proposed
     // root delegates to an unrelated CPU namespace. Keep the original EP.
     let wrapper = WeightSharingCpuEp::new(Arc::default(), builds.clone(), drops.clone());
@@ -686,7 +718,19 @@ fn shared_host_roots_use_the_admitted_weight_namespace() {
     wrapper.root_leaf.set(Arc::downgrade(&other)).unwrap();
     let mut ordinary = build(wrapper.clone(), 1);
     assert_eq!(wrapper.roots.load(Ordering::SeqCst), 0);
-    let x = Tensor::from_f32(&[1, 1, 4], &[1., 2., 3., 4.]).unwrap();
+    // A separately prepared leaf still uses the admitted weight authority.
+    *wrapper.before_prepare.lock().unwrap() = Some(Box::new(|| {
+        Err(EpError::KernelFailed(
+            "independent verify preparation".into(),
+        ))
+    }));
+    let err = ordinary.enable_verify_sibling().unwrap_err();
+    assert!(
+        err.to_string().contains("independent verify preparation"),
+        "{err}"
+    );
+    assert!(ordinary.enable_verify_sibling().unwrap());
+    assert_eq!(builds.load(Ordering::SeqCst), 1);
     let rows = Tensor::from_f32(&[1, 8, 4], &[1.; 32]).unwrap();
     assert_eq!(
         prefill.run(&[("x", &rows)]).unwrap()[0].to_vec_f32(),

@@ -476,6 +476,11 @@ mod managed_entry_tests {
 
         provider.refuse_inventory.store(false, Ordering::Relaxed);
         assert!(session.enable_verify_sibling().unwrap());
+        // The provider made no claim that its prepared graph is reusable.
+        assert!(!std::ptr::eq(
+            session.exec.graph(),
+            session.verify_exec.as_ref().unwrap().graph()
+        ));
         let input = crate::Tensor::from_f32(&[1], &[3.]).unwrap();
         let result = session
             .run_verify_sibling_with_device_bindings(&[("x", &input)], &mut [])
