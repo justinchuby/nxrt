@@ -580,6 +580,28 @@ runs separate causal prefix and full target attention. It does not cache
 prefix state between calls. Condition images, layered positions and extra
 time conditions are outside these single-target profiles.
 
+### Caption states to images or video with DDIM
+
+`import_conditioned_patch(root, text_tokens, admission, options)` combines
+the PixArt Alpha, PixArt Sigma or Latte predictions described below with
+a deterministic DDIM schedule and an unshifted AutoencoderKL. Choose
+`NoiseInput::Supplied`, leave `t5_tokens` unset and supply unmasked FP32
+`encoder_hidden_states` with shape [batch, text_tokens, caption_channels].
+When exporting with guidance, prepend all negative rows. Use an explicit
+sequence of visible caption states. The package does not tokenize raw
+prompts or interpret a padding mask.
+
+Supply a UINT64 `seed` or explicit FP32 `noise` at the transformer's
+configured square latent size. PixArt uses NCHW. Latte uses
+[1, channels, video_length, height, width] for one clip. Override `steps`
+and, on paired exports, `guidance_scale` per request. The DDIM graph drops
+the variance half of doubled predictions before restoring spatial patches.
+Latte requires a doubled projection. The sampler keeps frames together
+through the entire loop and decodes the final state as a batch of frames.
+The normalized RGB `image` output is [images, 3, height, width] for PixArt
+or [frames, 3, height, width] with a video role for Latte. All frames
+count against `max_output_pixels`.
+
 ### DiT and PixArt predictions
 
 Call `PatchImageModel::DiT.import(...)` or

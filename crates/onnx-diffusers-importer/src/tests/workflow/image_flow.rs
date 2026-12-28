@@ -364,3 +364,149 @@ fn flow_text_towers_are_shared_across_steps_and_images() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn fixed_variance_patch_workflows_match_framewise_reference() -> Result<()> {
+    for (name, class, kind, frames) in [
+        (
+            "LattePipeline",
+            "LatteTransformer3DModel",
+            PatchImageModel::Latte { text_tokens: 3 },
+            3usize,
+        ),
+        (
+            "PixArtAlphaPipeline",
+            "PixArtTransformer2DModel",
+            PatchImageModel::PixArt { text_tokens: 3 },
+            1,
+        ),
+        (
+            "PixArtSigmaPipeline",
+            "PixArtTransformer2DModel",
+            PatchImageModel::PixArt { text_tokens: 3 },
+            1,
+        ),
+    ] {
+        let dir = patch::snapshot(kind);
+        let root = dir.path();
+        let decoder = super::super::vae::decoder_fixture(Pipeline::StableDiffusionPipeline, 2);
+        let mut inventory = inspect_diffusers(decoder.path(), Limits::default())?;
+        let vae = inventory.components.get_mut(&Role::Autoencoder).unwrap();
+        vae.config["scaling_factor"] = json!(0.75);
+        vae.config["shift_factor"] = json!(0.);
+        write(root, "vae/config.json", vae.config.clone());
+        let weights = "vae/diffusion_pytorch_model.safetensors";
+        fs::copy(decoder.path().join(weights), root.join(weights))?;
+        write(
+            root,
+            "model_index.json",
+            json!({"_class_name":name,"transformer":["diffusers",class],"scheduler":["diffusers","DDIMScheduler"],"vae":["diffusers","AutoencoderKL"]}),
+        );
+        write(
+            root,
+            "scheduler/scheduler_config.json",
+            json!({"_class_name":"DDIMScheduler","num_train_timesteps":20,"beta_start":0.01,"beta_end":0.02,"beta_schedule":"linear","clip_sample":false,"set_alpha_to_one":true}),
+        );
+        let build = |budget| {
+            let mut o = media_options(NoiseInput::Supplied, 1, 2);
+            o.max_output_pixels = budget;
+            o.guidance_scale = Some(3.);
+            o.latent_height = None;
+            o.latent_width = None;
+            import_conditioned_patch(root, 3, Arc::new(Admission), o)
+        };
+        assert!(build(frames * 64 - 1).is_err());
+        let dst = tempdir()?;
+        let mut engine = package(dst.path(), build(frames * 64)?)?;
+        let shape = if frames > 1 {
+            vec![1, 2, frames, 4, 4]
+        } else {
+            vec![1, 2, 4, 4]
+        };
+        let noise = data(32 * frames);
+        let captions = data(72);
+        let req = || -> Result<_> {
+            Ok(
+                PipelineGenerateRequest::new(GenerateRequest::new(GeneratePrompt::TokenIds(
+                    vec![],
+                )))
+                .with_input(
+                    "noise",
+                    Tensor::from_slice_f32(
+                        &noise,
+                        &shape.iter().map(|&n| n as i64).collect::<Vec<_>>(),
+                    )?,
+                )
+                .with_input(
+                    "encoder_hidden_states",
+                    Tensor::from_slice_f32(&captions, &[2, 3, 12])?,
+                ),
+            )
+        };
+        let outputs = engine
+            .run_pipeline_outputs(req()?.with_input("steps", Tensor::from_slice_i64(&[1], &[])?))?;
+        let image = outputs.aggregate("image").unwrap();
+        assert_eq!(image.shape(), [frames as i64, 3, 8, 8]);
+        let session = |m: ComponentGraph| -> Result<_> {
+            Ok(InferenceSession::builder()
+                .model_graph_with_keyed_weights(m.graph, m.weights.keyed_files())
+                .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused()?)
+                .build()?)
+        };
+        let mut dit = session(kind.import(
+            &root.join("transformer"),
+            1,
+            Limits::default(),
+            WeightLimits::default(),
+            dance::limits(),
+            Arc::new(Admission),
+        )?)?;
+        let mut vae = session(
+            inventory
+                .import_decoder(
+                    None,
+                    WeightLimits::default(),
+                    dance::limits(),
+                    Arc::new(Admission),
+                )?
+                .component,
+        )?;
+        let predict = |dit: &mut InferenceSession, ctx: &[f32]| -> Result<_> {
+            Ok(dit.run(&[
+                ("sample", &CpuTensor::from_f32(&shape, &noise)?),
+                ("timestep", &CpuTensor::from_f32(&[1], &[0.])?),
+                (
+                    "encoder_hidden_states",
+                    &CpuTensor::from_f32(&[1, 3, 12], ctx)?,
+                ),
+            ])?[0]
+                .to_vec_f32())
+        };
+        let neg = predict(&mut dit, &captions[..36])?;
+        let pos = predict(&mut dit, &captions[36..])?;
+        assert_eq!(neg.len(), 2 * noise.len());
+        let actual = image.to_vec_f32()?;
+        for frame in 0..frames {
+            let latent = (0..32)
+                .map(|idx| {
+                    let i = (idx / 16 * frames + frame) * 16 + idx % 16;
+                    let eps = neg[i] + 3. * (pos[i] - neg[i]);
+                    (noise[i] - 0.1 * eps) / 0.99f32.sqrt() / 0.75
+                })
+                .collect::<Vec<_>>();
+            let expected = vae.run(&[("latent", &CpuTensor::from_f32(&[1, 2, 4, 4], &latent)?)])?
+                [0]
+            .to_vec_f32();
+            for (x, y) in actual[frame * 192..].iter().zip(expected) {
+                assert!(
+                    (x - (0.5 * y + 0.5).clamp(0., 1.)).abs() < 3e-5,
+                    "{name} frame {frame}: {x} vs {y}"
+                );
+            }
+        }
+        assert_eq!(engine.component_invocations()["transformer"], 1);
+        engine.run_pipeline_outputs(req()?)?;
+        assert_eq!(engine.component_invocations()["transformer"], 2);
+    }
+    Ok(())
+}

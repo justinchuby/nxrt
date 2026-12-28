@@ -1,6 +1,6 @@
 use super::*;
 
-fn snapshot(kind: PatchImageModel) -> TempDir {
+pub(super) fn snapshot(kind: PatchImageModel) -> TempDir {
     let caption = !matches!(kind, PatchImageModel::DiT);
     let video = matches!(kind, PatchImageModel::Latte { .. });
     let volume = matches!(kind, PatchImageModel::Allegro { .. });

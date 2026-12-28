@@ -97,6 +97,18 @@ impl PatchImageModel {
             Self::Allegro { .. } => "AllegroTransformer3DModel",
         };
         let source = Component::read(dir.into(), Role::Denoiser, name.into(), config)?;
+        self.bind_transformer(&source, batch, limits, budget, admission, false)
+    }
+
+    pub(crate) fn bind_transformer(
+        self,
+        source: &Component,
+        batch: usize,
+        limits: WeightLimits,
+        budget: GraphLimits,
+        admission: Arc<dyn ExternalMappingAdmission>,
+        noise_only: bool,
+    ) -> Result<ComponentGraph> {
         let c: Config =
             serde_json::from_value(source.config.clone()).context("transformer/config.json")?;
         let d = c
@@ -345,15 +357,19 @@ impl PatchImageModel {
                 )
             }
         };
-        let graph = PatchTransformer {
+        let transformer = PatchTransformer {
             grid,
             heads: c.num_attention_heads,
             epsilon: c.norm_eps,
             blocks,
             conditioning,
             output: linear(output, d, output_width)?,
-        }
-        .build(budget)?;
+        };
+        let graph = if noise_only {
+            transformer.build_noise_prediction(budget)?
+        } else {
+            transformer.build(budget)?
+        };
         bind.finish(graph, inspected, admission)
     }
 }
