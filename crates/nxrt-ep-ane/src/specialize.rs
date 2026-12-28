@@ -167,6 +167,9 @@ fn implicit_batch(g: &Graph, id: ValueId, shape: &[usize]) -> bool {
 // view may merge adjacent axes on its surface only at the output boundary
 // or just before a terminal permutation that reads the logical extents.
 fn surface_shape(g: &Graph, id: ValueId, logical: Vec<usize>) -> Vec<usize> {
+    if logical.len() == 3 && producer(g, id, "Cast").is_ok() {
+        return lower::constant_shape(g, id, logical);
+    }
     if implicit_batch(g, id, &logical) {
         return logical[1..].to_vec();
     }
@@ -345,7 +348,13 @@ impl Compiler<'_> {
             }
         }
         if n.op_type == "Cast" && projection::widened_weight(g, out).is_some() {
-            return projection::projection_constant(g, &self.b, out, &dims(g, out)?, false);
+            return projection::projection_constant(
+                g,
+                &self.b,
+                out,
+                &surface_shape(g, out, dims(g, out)?),
+                false,
+            );
         }
         if (n.op_type == "Attention" && n.inputs().len() == 3)
             || (n.op_type == "Add"
@@ -490,6 +499,19 @@ impl Compiler<'_> {
                 let selected = self.b.gather(&table, &indices, 1)?;
                 Ok(self.b.transpose(&selected, [1, 0])?)
             }
+            "Less" | "Greater" | "LessOrEqual" | "GreaterOrEqual"
+                if private_comparison(g, n, out) =>
+            {
+                let y = self.value(input(n, 1)?)?;
+                // Keep the two canonical MIL comparisons. With a constant RHS,
+                // native Greater and LessEqual can select the wrong branch at a tie.
+                Ok(match op {
+                    "Less" => self.b.less_than(&x, &y)?,
+                    "Greater" => self.b.less_than(&y, &x)?,
+                    "LessOrEqual" => self.b.greater_than_or_equal_to(&y, &x)?,
+                    _ => self.b.greater_than_or_equal_to(&x, &y)?,
+                })
+            }
             "And"
                 if n.attributes.is_empty()
                     && n.inputs().len() == 2
@@ -523,9 +545,12 @@ impl Compiler<'_> {
                 };
                 let yes = branch(1)?;
                 let no = branch(2)?;
-                Ok(self
-                    .b
-                    .select(&self.b.greater_than(&x, &scalar(&self.b, 0.)?)?, &yes, &no)?)
+                let condition = if x.data_type() == ane::DataType::Bool {
+                    x
+                } else {
+                    self.b.greater_than(&x, &scalar(&self.b, 0.)?)?
+                };
+                Ok(self.b.select(&condition, &yes, &no)?)
             }
             "Resize" => vision::resize(g, b, n, &x, &target),
             "Cast" if casts_to(n, DataType::Bool) && g.value(id).dtype() == DataType::Int64 => {
@@ -768,7 +793,7 @@ impl Compiler<'_> {
             "Neg" => Ok(b.multiplication(&x, &scalar(b, -1.)?)?),
             "Exp" => Ok(b.exponent(&x)?),
             "ReduceL2" | "ReduceSumSquare"
-                if n.inputs().len() == 2
+                if matches!(n.inputs().len(), 1 | 2)
                     && g.effective_opset(n).is_some_and(|v| v >= 18)
                     && n.attributes.iter().all(|(k, v)| {
                         matches!(k.as_str(), "keepdims" | "noop_with_empty_axes")
@@ -776,10 +801,18 @@ impl Compiler<'_> {
                     })
                     && x.shape() == dims(g, id)? =>
             {
-                let axes = param(1)?;
-                if axes.is_empty() || dims(g, input(n, 1)?)? != [axes.len()] {
-                    return Err(format!("{op} requires a nonempty constant axis vector").into());
-                }
+                let axes = if n.inputs().len() == 1 {
+                    if n.attr("noop_with_empty_axes").and_then(|a| a.as_int()) == Some(1) {
+                        return Err("unsupported empty reduction".into());
+                    }
+                    (0..x.shape().len() as i64).collect()
+                } else {
+                    let axes = param(1)?;
+                    if axes.is_empty() || dims(g, input(n, 1)?)? != [axes.len()] {
+                        return Err(format!("{op} requires a nonempty constant axis vector").into());
+                    }
+                    axes
+                };
                 // MIL keeps reduced dimensions and validates duplicate and
                 // out-of-range axes. Only remove the explicitly reduced axes.
                 let y = if op == "ReduceL2" {
@@ -1165,6 +1198,26 @@ pub(super) fn mixed_ports(g: &Graph) -> bool {
         })
 }
 
+fn private_comparison(g: &Graph, n: &Node, out: ValueId) -> bool {
+    matches!(
+        n.op_type.as_str(),
+        "Less" | "Greater" | "LessOrEqual" | "GreaterOrEqual"
+    ) && n.attributes.is_empty()
+        && n.inputs().len() == 2
+        && n.input_values()
+            .all(|v| g.value(v).dtype() == DataType::Float32)
+        && g.value(out).dtype() == DataType::Bool
+        && !g.value(out).is_graph_output()
+        && g.uses(out).iter().all(|&(user, slot)| {
+            let consumer = g.node(user);
+            slot == 0
+                && consumer.op_type == "Where"
+                && consumer
+                    .output_values()
+                    .all(|v| g.value(v).dtype() == DataType::Float32)
+        })
+}
+
 fn build_source(g: &Source) -> Result<lower::Plan> {
     if g.inputs().is_empty() || g.outputs().is_empty() {
         return Err("provide a graph with runtime inputs and computed outputs".into());
@@ -1226,6 +1279,7 @@ fn build_source(g: &Source) -> Result<lower::Plan> {
                         && !promoted.contains(&v)
                         && !selectors.contains_key(&v)
                         && !routes.contains_key(&v)
+                        && !private_comparison(g, n, v)
                         && !projection_result(g, n, v)
                         && !projection::bf16_round_trip(g, n, v)
                 })
@@ -1286,8 +1340,10 @@ fn build_source(g: &Source) -> Result<lower::Plan> {
         {
             live.extend(r.sources());
             regions.insert(out, r);
-        } else if matches!(n.op_type.as_str(), "Reshape" | "Transpose" | "Unsqueeze")
-            && let Some(view) = projection::FilterView::detect(g, out)
+        } else if matches!(
+            n.op_type.as_str(),
+            "Reshape" | "Transpose" | "Unsqueeze" | "Mul" | "Expand"
+        ) && let Some(view) = projection::FilterView::detect(g, out)
         {
             filters.insert(out, view);
         } else if n.op_type == "Gemm" {
