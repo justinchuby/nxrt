@@ -3085,6 +3085,32 @@ pressure. Both kinds of backup must match the primary's lineage and
 epoch. Existing readers, forks and in-flight work can delay reclamation.
 A new forward needs its own backup decision for the next epoch.
 
+**When the backup fails first.** A completed transfer proves the bytes
+were copied. Another submission can still lose a fence before installation.
+Recheck every Device standby retained by the destination, including one
+inherited from an older pin. This applies to installation, writer takeover,
+promotion and restore. An unavailable standby returns
+`SessionError::ResidentStandby`. The attempt aborts. The current head
+retains its version and write authority. A new read pin from `into_pin` tolerates a busy runtime but rejects
+a quarantined one. Existing pins retain their original references.
+
+If the standby is busy, retry publication with a fresh attempt after it
+finishes. If it is lost, replace it with a healthy copy or explicitly
+choose to retain just the primary. For a historical selection, use the
+primary's plan to share its buffers at zero transfer cost.
+
+```rust
+let primary = plan.plan_handoff(&selected)?
+    .without_standby()
+    .replicate(Default::default())?;
+let winner = parent.reserve(&parent.version()?)?.promote(&point, &primary)?;
+```
+
+This changes only the recovery backing of the resulting pin. It grants
+no access to a lost primary and never changes the selected transfer route
+or bypasses the version checks. The next forward can still commit a
+fresh standby independently.
+
 **Keep a standby without moving the writer.** A completed transfer can
 become a read pin. The caller owns its lifetime and pays for any retained
 Device buffers. Use an independent runtime for fault isolation.

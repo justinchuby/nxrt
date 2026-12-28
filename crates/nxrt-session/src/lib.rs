@@ -208,6 +208,13 @@ mod error {
             source: nxrt_tensor::TensorError,
         },
         #[error(
+            "resident Device standby unavailable: {source}. Retry after completion or explicitly replace or remove the standby before publication"
+        )]
+        ResidentStandby {
+            #[source]
+            source: nxrt_ep_api::EpError,
+        },
+        #[error(
             "resident handoff failed at slot {slot:?}: {source}. Discard this transfer and check both device runtimes"
         )]
         ResidentHandoff {

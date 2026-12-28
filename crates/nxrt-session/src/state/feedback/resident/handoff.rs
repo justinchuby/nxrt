@@ -514,13 +514,12 @@ pub struct StagedResidentStandby<T = ResidentState, G = ResidentPublication> {
 }
 
 impl<T, G> StagedResidentStandby<T, G> {
-    // No user code runs between this check and the primary commit.
+    // The publication guard checks the complete pair, including inherited copies.
     fn commit<R>(
         mut self,
         publish: impl FnOnce(ReadyResidentStep<T, G>) -> Result<R>,
     ) -> Result<(R, Arc<ResidentState>)> {
         self.ready.ticket.ensure_active()?;
-        self.backup.layout.stream.ensure_idle()?;
         let backup: Arc<ResidentState> = self.backup.into();
         self.ready.state.recovery = Some(Recovery::Device(backup.clone()));
         Ok((publish(self.ready)?, backup))
@@ -638,7 +637,7 @@ impl ResidentFeedbackSession {
             head.check_transfer(&source)?;
             Ok(())
         })?;
-        self.stream().ensure_idle()?;
+        ready.state.ensure_installable()?;
         Ok(head.transfer_to(&source, source.verified_replica(ready.state))?)
     }
 
@@ -783,6 +782,15 @@ impl ResidentHandoff<'_, TensorState, ()> {
 }
 
 impl<'a> ResidentHandoff<'a> {
+    /// Keep only the destination primary. This permits a healthy historical
+    /// value to be promoted or restored after its standby loses a fence.
+    /// The original pin, selected transfer source and budget are unchanged.
+    #[must_use]
+    pub fn without_standby(mut self) -> Self {
+        self.recovery = None;
+        self
+    }
+
     /// Select an immutable Device copy of the very same logical version
     /// instead of reading the current head. Share its backing if possible.
     /// The original head representation remains the installation condition.
@@ -915,6 +923,8 @@ impl<T, G> ResidentReplica<T, G> {
     /// changing the head. A later handoff must recheck the current version.
     pub fn into_pin(self) -> Result<ResidentPin> {
         self.state.layout.stream.ensure_not_quarantined()?;
+        self.state
+            .check_standby(super::PluginDeviceStream::ensure_not_quarantined)?;
         Ok(self.expected.verified_replica(self.state))
     }
 }
@@ -923,7 +933,7 @@ impl ResidentReplica<TensorState, ()> {
     /// Retire the Host aliases only if the exact uploaded version still
     /// owns an idle writer. Reuse the completed Device buffers directly.
     pub fn take_over(self, head: &StateHandle<TensorState>) -> Result<ResidentHandle> {
-        self.state.layout.stream.ensure_idle()?;
+        self.state.ensure_installable()?;
         let replica = self.expected.verified_replica(self.state);
         Ok(head.transfer_to(&self.expected, replica)?)
     }
@@ -942,7 +952,6 @@ impl ResidentPin {
     fn primary_only(&self) -> Result<Arc<ResidentState>> {
         let state = self.get();
         let stream = &state.layout.stream;
-        stream.ensure_idle()?;
         if state.recovery.is_none() {
             return Ok(self.shared_value().clone());
         }
@@ -1007,7 +1016,7 @@ impl ResidentReplica {
     /// reserved this version retains its base and may still commit.
     pub fn install(self, head: &ResidentHandle) -> Result<()> {
         // A later, independent submission may have lost its fence after staging.
-        self.state.layout.stream.ensure_idle()?;
+        self.state.ensure_installable()?;
         Ok(head.install_verified_replica(&self.expected, self.state)?)
     }
 }
