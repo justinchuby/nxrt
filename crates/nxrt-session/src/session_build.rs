@@ -1203,15 +1203,20 @@ fn build_selected_for_session_with_failure_phase(
     environment: BuildEnvironment,
 ) -> std::result::Result<Executor, SelectedBuildFailure> {
     let options = selected_options(placement, &weights, &environment, false);
-    let admission = match placement.selection {
-        Selection::Assigned(_) => RegionAdmission::Assigned,
-        Selection::Automatic | Selection::Ordered(_) => RegionAdmission::Candidate,
+    let probe_factories = !matches!(placement.selection, Selection::Assigned(_))
+        && ep.device_type() == DeviceType::Cuda;
+    let admission = if probe_factories {
+        RegionAdmission::ProbeFactories {
+            require_cuda: placement.require_cuda,
+        }
+    } else {
+        RegionAdmission::Direct
     };
     // An ordered search already owns the source. Only an automatic
     // candidate that can switch providers needs a private retry copy.
     let retry = (matches!(placement.selection, Selection::Automatic)
         && !placement.require_cuda
-        && ep.device_type() == DeviceType::Cuda)
+        && probe_factories)
         .then(|| {
             (
                 graph.clone(),
@@ -1316,7 +1321,7 @@ pub(super) fn build_region(
         ep,
         environment,
         options,
-        RegionAdmission::Assigned,
+        RegionAdmission::Direct,
     )?)
 }
 
@@ -1333,7 +1338,6 @@ fn selected_options(
     SelectedBuildOptions {
         preallocated_outputs,
         pass_context,
-        require_cuda: placement.require_cuda,
         ordered_probe: matches!(placement.selection, Selection::Ordered(_)),
         preserve_single_opset: placement.preserve_single_opset,
         log_growing_symbols: placement.log_growing_symbols,

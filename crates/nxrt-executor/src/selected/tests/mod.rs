@@ -6450,7 +6450,13 @@ fn capacity_append_final_coverage_checks_the_lowered_graph() {
             .0;
         graph.add_input(id);
     }
-    for admission in [RegionAdmission::Assigned, RegionAdmission::Candidate] {
+    for admission in [
+        RegionAdmission::Direct,
+        RegionAdmission::ProbeFactories {
+            require_cuda: false,
+        },
+    ] {
+        let probe = matches!(admission, RegionAdmission::ProbeFactories { .. });
         let error = Executor::build_selected(
             graph.clone(),
             Arc::new(WeightStore::new()),
@@ -6466,7 +6472,6 @@ fn capacity_append_final_coverage_checks_the_lowered_graph() {
             SelectedBuildOptions {
                 preallocated_outputs: false,
                 pass_context: nxrt_ir::graph_rewrite::PassContext::new(),
-                require_cuda: false,
                 log_growing_symbols: false,
                 ordered_probe: true,
                 preserve_single_opset: false,
@@ -6476,12 +6481,24 @@ fn capacity_append_final_coverage_checks_the_lowered_graph() {
             admission,
         )
         .err()
-        .expect("the selected program must decline before creating a kernel");
-        assert!(
-            matches!(&error, RuntimeError::OrderedProviderDeclined { reason }
-            if reason.contains("fixture declined the lowered append") && reason.contains("KvCacheCapacityAppend")),
-            "{error}"
-        );
+        .expect("the selected program must decline before execution");
+        match error {
+            RuntimeError::OrderedProviderDeclined { reason } if !probe => {
+                assert!(
+                    reason.contains("fixture declined the lowered append")
+                        && reason.contains("KvCacheCapacityAppend"),
+                    "{reason}"
+                );
+            }
+            RuntimeError::CoverageDeclined(report) if probe => {
+                assert_eq!(report.declines.len(), 2);
+                for issue in report.declines {
+                    assert_eq!(issue.op_type, "KvCacheCapacityAppend");
+                    assert_eq!(issue.reason, "fixture declined the lowered append");
+                }
+            }
+            other => panic!("unexpected admission failure: {other}"),
+        }
         for id in [key, value] {
             assert_eq!(graph.node(id).op_type, "Concat");
         }

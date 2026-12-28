@@ -3863,19 +3863,12 @@ fn coverage_collector_surfaces_ep_decline_reason() {
     let ep = Arc::new(CpuExecutionProvider::new().unwrap());
     let transaction = ArtifactBuildTransaction::begin(ep.clone()).unwrap();
     let artifact_config = transaction.scope();
-    let mut issues = Vec::new();
-    collect_cuda_coverage_issues(
-        &graph,
-        &graph,
-        ep.as_ref(),
-        artifact_config,
-        "graph",
-        &mut issues,
-        false,
-        false,
-        None,
-    )
-    .unwrap();
+    let Err(RuntimeError::CoverageDeclined(report)) =
+        Coverage::factories(artifact_config, false).validate(&graph, ep.as_ref(), false)
+    else {
+        panic!("the candidate must decline the unsupported operator");
+    };
+    let issues = report.declines;
 
     assert_eq!(issues.len(), 1);
     assert_eq!(issues[0].op_type, "NotRegistered");
@@ -3892,6 +3885,64 @@ fn coverage_collector_surfaces_ep_decline_reason() {
         "{}",
         issues[0].reason
     );
+}
+
+#[test]
+fn coverage_walk_keeps_unclaimed_branch_declines_in_their_own_scopes() {
+    let mut graph = Graph::new();
+    graph.set_opset_import(String::new(), 17);
+    let cond = graph.create_named_value("cond", DataType::Bool, vec![]);
+    let x = graph.create_named_value("x", DataType::Float32, static_shape([1]));
+    graph.add_input(cond);
+    graph.add_input(x);
+    let y = graph.create_named_value("y", DataType::Float32, static_shape([1]));
+    let owner = graph.insert_node(Node::new(NodeId(0), "If", vec![Some(cond)], vec![y]));
+    graph.add_output(y);
+    let mut scopes = Vec::new();
+    for attribute in ["then_branch", "else_branch"] {
+        let mut body = Graph::new();
+        let input = body.create_named_value("x", DataType::Float32, static_shape([1]));
+        let output = body.create_named_value("z", DataType::Float32, static_shape([1]));
+        let child = body.insert_node(Node::new(
+            NodeId(0),
+            "MissingLeaf",
+            vec![Some(input)],
+            vec![output],
+        ));
+        body.add_output(output);
+        graph.set_subgraph(owner, attribute, body);
+        scopes.push(format!(
+            "graph/node#{}/{attribute}/node#{}",
+            owner.0, child.0
+        ));
+    }
+
+    let ep = Arc::new(CpuExecutionProvider::new().unwrap());
+    let transaction = ArtifactBuildTransaction::begin(ep.clone()).unwrap();
+    let Err(RuntimeError::OrderedProviderDeclined { reason }) =
+        Coverage::Prepared.validate(&graph, ep.as_ref(), true)
+    else {
+        panic!("ordered coverage must check the unclaimed bodies");
+    };
+    assert!(
+        scopes
+            .iter()
+            .any(|path| reason.contains(path.rsplit_once("/node#").unwrap().0)),
+        "{reason}"
+    );
+    let Err(RuntimeError::CoverageDeclined(report)) =
+        Coverage::factories(transaction.scope(), false).validate(&graph, ep.as_ref(), false)
+    else {
+        panic!("both unsupported branches must block admission");
+    };
+    let mut actual = Vec::new();
+    for issue in report.declines {
+        actual.push(issue.node);
+        assert!(issue.reason.contains("opset 17"), "{}", issue.reason);
+    }
+    scopes.sort();
+    actual.sort();
+    assert_eq!(actual, scopes);
 }
 
 #[test]
@@ -3939,11 +3990,12 @@ fn cuda_coverage_report_groups_all_distinct_failure_classes_deterministically() 
     let transaction = ArtifactBuildTransaction::begin(ep.clone()).unwrap();
     let artifact_config = transaction.scope();
     let report = || {
-        cuda_coverage_decline(&graph, ep.as_ref(), artifact_config, false, false, None)
-            .unwrap()
-            .expect("the candidate must report missing nodes")
-            .into_report(&graph, "cpu_ep")
-            .to_string()
+        let Err(RuntimeError::CoverageDeclined(report)) =
+            Coverage::factories(artifact_config, false).validate(&graph, ep.as_ref(), false)
+        else {
+            panic!("the candidate must report missing nodes");
+        };
+        report.into_report(&graph, "cpu_ep").to_string()
     };
     let first = report();
     let second = report();

@@ -4,8 +4,12 @@ use nxrt_ep_api::resources::ExecutionResources;
 /// An executor prepares exactly one provider. Only a candidate can
 /// return a coverage decline to the session for another placement.
 pub enum RegionAdmission {
-    Assigned,
-    Candidate,
+    /// Compile against the final owner without speculative factory calls.
+    Direct,
+    /// Check concrete factories before committing this candidate.
+    ProbeFactories {
+        require_cuda: bool,
+    },
     Replacement(Box<CoverageDecline>),
 }
 
@@ -175,7 +179,6 @@ fn place_graph(
     admission: RegionAdmission,
 ) -> Result<ProviderSelection> {
     let &SelectedBuildOptions {
-        require_cuda,
         ordered_probe,
         preserve_single_opset,
         ..
@@ -186,8 +189,6 @@ fn place_graph(
         .as_ref()
         .map(|_| ep.device_type().trace_name().into_owned());
     let nodes_before_placement = graph.num_nodes();
-    let probe_fallback =
-        matches!(admission, RegionAdmission::Candidate) && ep.device_type() == DeviceType::Cuda;
     optimize_candidate(
         graph,
         ep.as_ref(),
@@ -216,15 +217,11 @@ fn place_graph(
     let mut sequences = Executor::classify_special_values(graph, &order)?.sequences;
     optional_ops::classify_optional_values(graph, &order, &mut sequences)?;
     let exclusive = ep.requires_exclusive_graph_claim();
-    if !exclusive && !probe_fallback && needs_source_diagnostics(graph) {
-        check_operator_coverage(
-            graph,
-            graph,
-            ep.as_ref(),
-            ordered_probe,
-            "graph",
-            Coverage::SourceDeclarations,
-        )?;
+    if !exclusive
+        && !matches!(admission, RegionAdmission::ProbeFactories { .. })
+        && needs_source_diagnostics(graph)
+    {
+        Coverage::SourceDeclarations.validate(graph, ep.as_ref(), ordered_probe)?;
     }
     let ep_pass_nodes_before = graph.num_nodes();
     crate::run_ep_scoped_passes(
@@ -251,47 +248,19 @@ fn place_graph(
     // factory admission must see the exact graph that will execute.
     let lowered_appends = !preserve_single_opset
         && prepare_capacity_appends(graph, ep.as_ref(), &options.pass_context);
-    if !probe_fallback {
-        check_operator_coverage(
-            graph,
-            graph,
-            ep.as_ref(),
-            ordered_probe,
-            "graph",
-            Coverage::Prepared,
-        )?;
-    }
+    let coverage = match &admission {
+        RegionAdmission::ProbeFactories { require_cuda } => {
+            Coverage::factories(artifacts, *require_cuda)
+        }
+        RegionAdmission::Direct | RegionAdmission::Replacement(_) => Coverage::Prepared,
+    };
+    let admitted = coverage.validate(graph, ep.as_ref(), ordered_probe)?;
     let ep_pass_nodes_after = graph.num_nodes();
-    // An assigned region goes straight to real scoped compilation. A
-    // speculative factory probe could publish a second set of artifacts.
-    // Only a static root eagerly materializes all of its leaf kernels.
-    // Capture factories after the last rewrite and keep them build-local.
-    let mut admitted = (probe_fallback
-        && graph.values().iter().all(|(_, value)| {
-            value
-                .tensor_shape()
-                .is_some_and(|shape| nxrt_ir::is_fully_static(shape))
-        }))
-    .then(|| Box::new(crate::kernel::AdmittedLeaves::new(artifacts)));
-    if probe_fallback
-        && let Some(decline) = cuda_coverage_decline(
-            graph,
-            ep.as_ref(),
-            artifacts,
-            ordered_probe,
-            require_cuda,
-            admitted.as_deref_mut(),
-        )?
-    {
-        // The transaction drops unpublished leaves and drains this exact
-        // generation before Session can observe a recoverable decline.
-        return Err(RuntimeError::CoverageDeclined(Box::new(decline)));
-    }
     let selection = match admission {
         RegionAdmission::Replacement(decline) => {
             ProviderSelection::Replaced(decline.into_report(graph, ep.name()))
         }
-        RegionAdmission::Assigned | RegionAdmission::Candidate => {
+        RegionAdmission::Direct | RegionAdmission::ProbeFactories { .. } => {
             ProviderSelection::Original(admitted)
         }
     };

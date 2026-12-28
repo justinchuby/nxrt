@@ -1388,7 +1388,13 @@ eligible. The final report records the resulting cuts and transfers.
 
 Whole-provider candidates and assigned Native regions enter the same selected
 executor build transaction. Each transaction prepares exactly one provider.
-Session owns the search order and any decision to compile a replacement. When placement controls select a single provider for the
+Session owns the search order, speculative factory policy and any decision
+to compile a replacement. A single coverage walk checks the final private
+graph, skips claimed bodies and applies the chosen diagnostic policy. A
+factory probe can collect multiple declines while a direct build fails at
+the first unsupported operator.
+
+When placement controls select a single provider for the
 entire graph, that assignment has the same authority as a region in a split.
 Even with a configured CPU fallback, a missing kernel fails the assignment.
 The executor opens the kernel factory during compilation without a speculative

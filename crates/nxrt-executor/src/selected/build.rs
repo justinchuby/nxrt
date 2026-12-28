@@ -154,10 +154,14 @@ pub(super) fn validate_control_flow_signatures(graph: &Graph) -> Result<()> {
     Ok(())
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Coverage {
+pub(super) enum Coverage {
     SourceDeclarations,
     Prepared,
+    Factories {
+        artifact_config: ArtifactScope,
+        require_cuda: bool,
+        issues: Vec<ExecutionProviderDecline>,
+    },
 }
 
 // A malformed source must keep its operator diagnostic even when a debug
@@ -173,130 +177,264 @@ fn needs_source_diagnostics(graph: &Graph) -> bool {
         || graph.subgraphs().values().any(needs_source_diagnostics)
 }
 
-/// Validate terminal regions without opening a speculative kernel factory.
-/// A shape-conditional kernel with unresolved inputs is checked at execution.
-/// Ordered candidates must also check symbolic shapes and unclaimed bodies,
-/// since declining after execution starts is too late.
-fn check_operator_coverage(
-    graph: &Graph,
-    opset_graph: &Graph,
-    ep: &dyn ExecutionProvider,
-    ordered_probe: bool,
-    scope: &str,
-    coverage: Coverage,
-) -> Result<()> {
-    let graph_claims = nxrt_ep_api::GraphKernelClaims::query(ep, graph)?;
-    if !ordered_probe && coverage == Coverage::Prepared && !ep.device_id().is_host_accessible() {
-        reject_managed_device_strings(graph, opset_graph, ep, Some(&graph_claims))?;
+impl Coverage {
+    pub(super) fn factories(artifact_config: ArtifactScope, require_cuda: bool) -> Self {
+        Self::Factories {
+            artifact_config,
+            require_cuda,
+            issues: Vec::new(),
+        }
     }
-    for (node_id, node) in graph.nodes().iter() {
-        if ordered_probe
-            && !ep.device_id().is_host_accessible()
-            && super::host_strings::uses_managed_strings(graph, node)
-        {
-            return Err(RuntimeError::OrderedProviderDeclined {
-                reason: format!(
-                    "provider '{}' declined {}: {}",
-                    ep.name(),
-                    format_node_identity(scope, node_id, node),
-                    super::host_strings::MANAGED_STRING_DEVICE_DECLINE
-                ),
-            });
-        }
-        if graph_claims.contains(node_id) || executor_owns_node(node) {
-            continue;
-        }
 
-        if !ordered_probe
-            && node
-                .inputs()
-                .iter()
-                .flatten()
-                .any(|&id| !nxrt_ir::is_fully_static(graph.value(id).shape()))
-        {
-            continue;
-        }
-        let opset = effective_opset(opset_graph, node);
-        let function = if coverage == Coverage::SourceDeclarations {
-            let key = nxrt_ir::ModelFunctionKey::from_node(node);
-            let function = graph
-                .model_functions
-                .get(&key)
-                .or_else(|| opset_graph.model_functions.get(&key));
-            if function.is_none()
-                && opset != 0
-                && node.output_values().all(|id| graph.try_value(id).is_some())
-            {
-                continue;
-            }
-            function
+    pub(super) fn validate(
+        mut self,
+        graph: &Graph,
+        ep: &dyn ExecutionProvider,
+        ordered_probe: bool,
+    ) -> Result<Option<Box<crate::kernel::AdmittedLeaves>>> {
+        // Only a static root eagerly materializes every leaf in this scope.
+        let mut admitted = if let Self::Factories {
+            artifact_config, ..
+        } = &self
+            && graph.values().iter().all(|(_, value)| {
+                value
+                    .tensor_shape()
+                    .is_some_and(|shape| nxrt_ir::is_fully_static(shape))
+            }) {
+            Some(Box::new(crate::kernel::AdmittedLeaves::new(
+                *artifact_config,
+            )))
         } else {
             None
         };
-        let (shapes, input_dtypes, layouts) =
-            nxrt_ep_api::capability::node_capability_inputs(graph, node);
-        if function.is_some_and(|function| {
-            let has_local_calls = nxrt_ir::function_has_local_calls(
-                &function.declaration,
-                |domain, name, overload| {
-                    let key = nxrt_ir::ModelFunctionKey::new(domain, name, overload);
-                    graph.model_functions.contains_key(&key)
-                        || opset_graph.model_functions.contains_key(&key)
-                },
-            );
-            ep.retains_model_function(
-                node,
-                opset,
-                &input_dtypes,
-                &function.declaration,
-                has_local_calls,
-            )
-        }) {
-            continue;
-        }
-        if let KernelMatch::Unsupported { reason } =
-            ep.supports_op(node, opset, &shapes, &input_dtypes, &layouts)
+        self.visit(
+            graph,
+            graph,
+            ep,
+            ordered_probe,
+            "graph",
+            admitted.as_deref_mut(),
+        )?;
+        if let Self::Factories { issues, .. } = self
+            && !issues.is_empty()
         {
-            let error = RuntimeError::unsupported_op(node, node_id, opset, ep.name(), reason);
-            return Err(if ordered_probe {
-                RuntimeError::OrderedProviderDeclined {
-                    reason: format!("{scope}: {error}"),
-                }
-            } else {
-                error
-            });
+            // Unpublished leaves drop before the transaction drains its generation.
+            return Err(RuntimeError::CoverageDeclined(Box::new(CoverageDecline {
+                requested_provider: ep.name().to_string(),
+                declines: issues,
+            })));
         }
+        Ok(admitted)
     }
-    if ordered_probe {
-        if !ep.device_id().is_host_accessible()
-            && let Some(id) = super::host_strings::producerless_string_outputs(graph).next()
+
+    /// Ordered and factory probes must decide symbolic shapes and unclaimed
+    /// bodies before selection. Direct builds may defer dynamic leaf checks.
+    fn visit(
+        &mut self,
+        graph: &Graph,
+        opset_graph: &Graph,
+        ep: &dyn ExecutionProvider,
+        ordered_probe: bool,
+        scope: &str,
+        mut admitted: Option<&mut crate::kernel::AdmittedLeaves>,
+    ) -> Result<()> {
+        let factories = matches!(self, Self::Factories { .. });
+        let graph_claims = nxrt_ep_api::GraphKernelClaims::query(ep, graph)?;
+        if !ordered_probe && matches!(self, Self::Prepared) && !ep.device_id().is_host_accessible()
         {
-            return Err(RuntimeError::OrderedProviderDeclined {
-                reason: format!(
-                    "provider '{}' declined {scope} output '{}' (value#{}): {}",
-                    ep.name(),
-                    graph.value(id).name.as_deref().unwrap_or("<unnamed>"),
-                    id.0,
-                    super::host_strings::MANAGED_STRING_DEVICE_DECLINE
-                ),
-            });
+            reject_managed_device_strings(graph, opset_graph, ep, Some(&graph_claims))?;
         }
-        // A graph-backed claim owns its entire region; its child graphs do
-        // not dispatch through this provider's per-op kernels.
-        for ((node_id, attribute), subgraph) in graph.subgraphs() {
-            if !graph_claims.contains(*node_id) {
-                check_operator_coverage(
-                    subgraph,
-                    opset_graph,
-                    ep,
-                    true,
-                    &format!("{scope}/node#{}/{attribute}", node_id.0),
-                    coverage,
-                )?;
+        for (node_id, node) in graph.nodes().iter() {
+            let decline = |reason| ExecutionProviderDecline {
+                node: format_node_identity(scope, node_id, node),
+                domain: canonical_domain(node),
+                op_type: node.op_type.clone(),
+                reason,
+            };
+            if (factories || (ordered_probe && !ep.device_id().is_host_accessible()))
+                && super::host_strings::uses_managed_strings(graph, node)
+            {
+                if let Self::Factories { issues, .. } = self {
+                    issues.push(decline(
+                        super::host_strings::MANAGED_STRING_DEVICE_DECLINE.into(),
+                    ));
+                    continue;
+                }
+                return Err(RuntimeError::OrderedProviderDeclined {
+                    reason: format!(
+                        "provider '{}' declined {}: {}",
+                        ep.name(),
+                        format_node_identity(scope, node_id, node),
+                        super::host_strings::MANAGED_STRING_DEVICE_DECLINE
+                    ),
+                });
+            }
+            if graph_claims.contains(node_id) || executor_owns_node(node) {
+                continue;
+            }
+
+            if !ordered_probe
+                && !factories
+                && node
+                    .inputs()
+                    .iter()
+                    .flatten()
+                    .any(|&id| !nxrt_ir::is_fully_static(graph.value(id).shape()))
+            {
+                continue;
+            }
+            let opset = effective_opset(opset_graph, node);
+            let function = if matches!(self, Self::SourceDeclarations) {
+                let key = nxrt_ir::ModelFunctionKey::from_node(node);
+                let function = graph
+                    .model_functions
+                    .get(&key)
+                    .or_else(|| opset_graph.model_functions.get(&key));
+                if function.is_none()
+                    && opset != 0
+                    && node.output_values().all(|id| graph.try_value(id).is_some())
+                {
+                    continue;
+                }
+                function
+            } else {
+                None
+            };
+            let (shapes, input_dtypes, layouts) =
+                nxrt_ep_api::capability::node_capability_inputs(graph, node);
+            if function.is_some_and(|function| {
+                let has_local_calls = nxrt_ir::function_has_local_calls(
+                    &function.declaration,
+                    |domain, name, overload| {
+                        let key = nxrt_ir::ModelFunctionKey::new(domain, name, overload);
+                        graph.model_functions.contains_key(&key)
+                            || opset_graph.model_functions.contains_key(&key)
+                    },
+                );
+                ep.retains_model_function(
+                    node,
+                    opset,
+                    &input_dtypes,
+                    &function.declaration,
+                    has_local_calls,
+                )
+            }) {
+                continue;
+            }
+            if let KernelMatch::Unsupported { reason } =
+                ep.supports_op(node, opset, &shapes, &input_dtypes, &layouts)
+            {
+                if let Self::Factories { issues, .. } = self {
+                    issues.push(decline(reason.into_owned()));
+                    continue;
+                }
+                let error = RuntimeError::unsupported_op(node, node_id, opset, ep.name(), reason);
+                return Err(if ordered_probe {
+                    RuntimeError::OrderedProviderDeclined {
+                        reason: format!("{scope}: {error}"),
+                    }
+                } else {
+                    error
+                });
+            }
+            let Self::Factories {
+                artifact_config,
+                require_cuda,
+                issues,
+            } = self
+            else {
+                continue;
+            };
+            let Some(concrete_shapes) = shapes
+                .iter()
+                .map(|shape| as_static_shape(shape))
+                .collect::<Option<Vec<_>>>()
+            else {
+                continue;
+            };
+            match ep.get_kernel_for_executor(
+                artifact_config.provider(),
+                artifact_config.executor(),
+                artifact_config.generation(),
+                node,
+                &concrete_shapes,
+                opset,
+            ) {
+                Ok(kernel) => {
+                    if let Some(leaves) = &mut admitted {
+                        leaves.insert(node_id, concrete_shapes, opset, kernel);
+                    }
+                }
+                Err(error) => {
+                    if *require_cuda {
+                        return Err(RuntimeError::CudaKernelCreationFailed {
+                            node: format_node_identity(scope, node_id, node),
+                            op_type: node.op_type.clone(),
+                            opset: opset.into(),
+                            source: error,
+                        });
+                    }
+                    if ordered_probe && !matches!(error, nxrt_ep_api::EpError::NoEpForOp { .. }) {
+                        return Err(RuntimeError::unsupported_op(
+                            node,
+                            node_id,
+                            opset,
+                            ep.name(),
+                            format!("capability was accepted but kernel creation failed: {error}"),
+                        ));
+                    }
+                    issues.push(decline(format!("kernel creation failed: {error}")));
+                }
             }
         }
+        if ordered_probe || factories {
+            if !factories
+                && !ep.device_id().is_host_accessible()
+                && let Some(id) = super::host_strings::producerless_string_outputs(graph).next()
+            {
+                return Err(RuntimeError::OrderedProviderDeclined {
+                    reason: format!(
+                        "provider '{}' declined {scope} output '{}' (value#{}): {}",
+                        ep.name(),
+                        graph.value(id).name.as_deref().unwrap_or("<unnamed>"),
+                        id.0,
+                        super::host_strings::MANAGED_STRING_DEVICE_DECLINE
+                    ),
+                });
+            }
+            // A graph-backed claim owns its entire region; its child graphs do
+            // not dispatch through this provider's per-op kernels.
+            for ((node_id, attribute), subgraph) in graph.subgraphs() {
+                if !graph_claims.contains(*node_id) {
+                    self.visit(
+                        subgraph,
+                        opset_graph,
+                        ep,
+                        ordered_probe,
+                        &format!("{scope}/node#{}/{attribute}", node_id.0),
+                        // Child node IDs are local to another executor scope.
+                        None,
+                    )?;
+                }
+            }
+        }
+        if let Self::Factories { issues, .. } = self {
+            for value_id in super::host_strings::producerless_string_outputs(graph) {
+                let value = graph.value(value_id);
+                issues.push(ExecutionProviderDecline {
+                    node: format!(
+                        "{scope} output '{}' (value#{})",
+                        value.name.as_deref().unwrap_or("<unnamed>"),
+                        value_id.0
+                    ),
+                    domain: "ai.onnx".into(),
+                    op_type: "<graph output>".into(),
+                    reason: super::host_strings::MANAGED_STRING_DEVICE_DECLINE.into(),
+                });
+            }
+        }
+        Ok(())
     }
-    Ok(())
 }
 
 fn reject_managed_device_strings(
@@ -346,40 +484,6 @@ fn reject_managed_device_strings(
     Ok(())
 }
 
-pub(super) fn cuda_coverage_decline(
-    graph: &Graph,
-    ep: &dyn ExecutionProvider,
-    artifact_config: ArtifactScope,
-    ordered_probe: bool,
-    require_cuda: bool,
-    admitted: Option<&mut crate::kernel::AdmittedLeaves>,
-) -> Result<Option<CoverageDecline>> {
-    if ep.device_type() != DeviceType::Cuda {
-        return Ok(None);
-    }
-
-    let mut issues = Vec::new();
-    collect_cuda_coverage_issues(
-        graph,
-        graph,
-        ep,
-        artifact_config,
-        "graph",
-        &mut issues,
-        ordered_probe,
-        require_cuda,
-        admitted,
-    )?;
-    if issues.is_empty() {
-        return Ok(None);
-    }
-
-    Ok(Some(CoverageDecline {
-        requested_provider: ep.name().to_string(),
-        declines: issues,
-    }))
-}
-
 pub(super) fn collect_executable_ops(graph: &Graph, ops: &mut BTreeSet<String>) -> usize {
     let mut count = 0;
     for (_, node) in graph.nodes().iter() {
@@ -394,7 +498,7 @@ pub(super) fn collect_executable_ops(graph: &Graph, ops: &mut BTreeSet<String>) 
     count
 }
 
-pub(super) fn format_cuda_coverage_issues(issues: &[ExecutionProviderDecline]) -> String {
+pub(super) fn format_coverage_issues(issues: &[ExecutionProviderDecline]) -> String {
     const MAX_EXAMPLES_PER_CLASS: usize = 3;
 
     let mut groups: BTreeMap<(String, String, String), Vec<String>> = BTreeMap::new();
@@ -422,130 +526,6 @@ pub(super) fn format_cuda_coverage_issues(issues: &[ExecutionProviderDecline]) -
         })
         .collect::<Vec<_>>()
         .join("; ")
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn collect_cuda_coverage_issues(
-    graph: &Graph,
-    opset_graph: &Graph,
-    ep: &dyn ExecutionProvider,
-    artifact_config: ArtifactScope,
-    scope: &str,
-    issues: &mut Vec<ExecutionProviderDecline>,
-    ordered_probe: bool,
-    require_cuda: bool,
-    mut admitted: Option<&mut crate::kernel::AdmittedLeaves>,
-) -> Result<()> {
-    let graph_claims = nxrt_ep_api::GraphKernelClaims::query(ep, graph)?;
-    for (node_id, node) in graph.nodes().iter() {
-        if super::host_strings::uses_managed_strings(graph, node) {
-            issues.push(ExecutionProviderDecline {
-                node: format_node_identity(scope, node_id, node),
-                domain: canonical_domain(node),
-                op_type: node.op_type.clone(),
-                reason: super::host_strings::MANAGED_STRING_DEVICE_DECLINE.into(),
-            });
-            continue;
-        }
-        if graph_claims.contains(node_id) || executor_owns_node(node) {
-            continue;
-        }
-
-        let (shapes, input_dtypes, layouts) =
-            nxrt_ep_api::capability::node_capability_inputs(graph, node);
-        let opset = effective_opset(opset_graph, node);
-        if let KernelMatch::Unsupported { reason } =
-            ep.supports_op(node, opset, &shapes, &input_dtypes, &layouts)
-        {
-            issues.push(ExecutionProviderDecline {
-                node: format_node_identity(scope, node_id, node),
-                domain: canonical_domain(node),
-                op_type: node.op_type.clone(),
-                reason: reason.into_owned(),
-            });
-            continue;
-        }
-
-        let Some(concrete_shapes) = shapes
-            .iter()
-            .map(|shape| as_static_shape(shape))
-            .collect::<Option<Vec<_>>>()
-        else {
-            continue;
-        };
-        match ep.get_kernel_for_executor(
-            artifact_config.provider(),
-            artifact_config.executor(),
-            artifact_config.generation(),
-            node,
-            &concrete_shapes,
-            opset,
-        ) {
-            Ok(kernel) => {
-                if let Some(leaves) = &mut admitted {
-                    leaves.insert(node_id, concrete_shapes, opset, kernel);
-                }
-            }
-            Err(error) => {
-                if require_cuda {
-                    return Err(RuntimeError::CudaKernelCreationFailed {
-                        node: format_node_identity(scope, node_id, node),
-                        op_type: node.op_type.clone(),
-                        opset: opset.into(),
-                        source: error,
-                    });
-                }
-                if ordered_probe && !matches!(error, nxrt_ep_api::EpError::NoEpForOp { .. }) {
-                    return Err(RuntimeError::unsupported_op(
-                        node,
-                        node_id,
-                        opset,
-                        ep.name(),
-                        format!("capability was accepted but kernel creation failed: {error}"),
-                    ));
-                }
-                issues.push(ExecutionProviderDecline {
-                    node: format_node_identity(scope, node_id, node),
-                    domain: canonical_domain(node),
-                    op_type: node.op_type.clone(),
-                    reason: format!("kernel creation failed: {error}"),
-                });
-            }
-        }
-    }
-
-    for ((node_id, attribute), subgraph) in graph.subgraphs() {
-        if graph_claims.contains(*node_id) {
-            continue;
-        }
-        let sub_scope = format!("{scope}/node#{}/{}", node_id.0, attribute);
-        collect_cuda_coverage_issues(
-            subgraph,
-            opset_graph,
-            ep,
-            artifact_config,
-            &sub_scope,
-            issues,
-            ordered_probe,
-            require_cuda,
-            // Child NodeIds are local. Their executors get separate scopes.
-            None,
-        )?;
-    }
-    for value_id in super::host_strings::producerless_string_outputs(graph) {
-        let value = graph.value(value_id);
-        issues.push(ExecutionProviderDecline {
-            node: format!(
-                "{scope} output '{}' (value#{})",
-                value.name.as_deref().unwrap_or("<unnamed>"),
-                value_id.0
-            ),
-            domain: "ai.onnx".into(),
-            op_type: "<graph output>".into(),
-            reason: super::host_strings::MANAGED_STRING_DEVICE_DECLINE.into(),
-        });
-    }
-    Ok(())
 }
 
 pub(super) fn canonical_domain(node: &Node) -> String {
@@ -821,7 +801,6 @@ pub struct SelectedBuildOptions {
     /// Cold initializer access and caller constraints for the selected EP.
     /// The EP's `optimize_graph` always runs with it.
     pub pass_context: nxrt_ir::graph_rewrite::PassContext,
-    pub require_cuda: bool,
     pub log_growing_symbols: bool,
     pub ordered_probe: bool,
     pub preserve_single_opset: bool,
@@ -995,14 +974,13 @@ impl Executor {
                 pass_context: pass_context.cloned().unwrap_or_else(|| {
                     nxrt_ir::graph_rewrite::PassContext::new().with_required_only()
                 }),
-                require_cuda: false,
                 log_growing_symbols: false,
                 ordered_probe: false,
                 preserve_single_opset: false,
                 child_compiler: fixed_host_child_compiler(policy.tensor_only_children),
                 default_host_provider: None,
             },
-            RegionAdmission::Assigned,
+            RegionAdmission::Direct,
         )
     }
 
