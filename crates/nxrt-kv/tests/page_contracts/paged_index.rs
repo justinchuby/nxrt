@@ -330,11 +330,11 @@ fn page_generation_survives_shared_reads_but_changes_on_reallocation() {
     let seq = c.create_sequence();
     append_tokens(&mut c, seq, 1);
     let page = c.page_table.get_sequence(seq).unwrap()[0];
-    let generation = c.page_table.pages[&page].allocation_generation().unwrap();
+    let generation = c.page_table.pages()[&page].allocation_generation().unwrap();
     let other = c.fork(seq, 1).unwrap();
     c.remove(seq).unwrap();
     assert_eq!(
-        c.page_table.pages[&page].allocation_generation(),
+        c.page_table.pages()[&page].allocation_generation(),
         Some(generation)
     );
     c.remove(other).unwrap();
@@ -342,7 +342,7 @@ fn page_generation_survives_shared_reads_but_changes_on_reallocation() {
     append_tokens(&mut c, next, 1);
     assert_eq!(c.page_table.get_sequence(next).unwrap(), &[page]);
     assert_ne!(
-        c.page_table.pages[&page].allocation_generation(),
+        c.page_table.pages()[&page].allocation_generation(),
         Some(generation)
     );
 }

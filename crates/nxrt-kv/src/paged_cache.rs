@@ -305,17 +305,15 @@ impl PagedKvCache {
         })
     }
 
-    /// Create a tensor cache using a runtime-owned KV storage precision policy.
-    ///
-    /// `native_dtype` is the graph-visible dtype at the model's past/present
-    /// ports; the policy is the runtime's deployment choice layered over it.
+    /// Apply deployment policy to a uniform source. For distinct source
+    /// encodings use [KvQuantConfig::with_policy] and [Self::new_with_quant_config].
     pub fn new_with_quant_policy(
         config: PageTensorConfig,
-        native_dtype: crate::KvDType,
         policy: &KvQuantPolicy,
         num_gpu_pages: usize,
     ) -> Result<Self, KvError> {
-        let quant_config = KvQuantConfig::from_policy(policy, native_dtype, config.num_layers)?;
+        let quant_config =
+            KvQuantConfig::homogeneous(config.dtype, config.num_layers).with_policy(policy)?;
         Self::new_with_quant_config(config, quant_config, num_gpu_pages)
     }
 
@@ -3360,6 +3358,120 @@ mod tests {
     }
 
     #[test]
+    fn precision_floors_preserve_range_and_mantissa_across_page_moves() {
+        let config = small_config(KvDType::F16);
+        let policy = KvQuantPolicy {
+            key: KvComponentPolicy {
+                per_layer: vec![LayerPrecisionRule {
+                    layers: vec![-1],
+                    min_precision: KvDType::BF16,
+                }],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut cache = PagedKvCache::new_with_quant_policy(config, &policy, 2).unwrap();
+        let seq = cache.create_sequence();
+        // The first value needs more mantissa than BF16. The second
+        // exceeds the finite range of F16. Both are exactly representable in F32.
+        let key = [1.000_976_6, 131_072., -1.000_976_6, -131_072.];
+        let value = [0.1, 0.2, 0.3, 0.4];
+        cache
+            .append_token_kv(
+                seq,
+                &[LayerKv {
+                    key: &key,
+                    value: &value,
+                }],
+            )
+            .unwrap();
+        assert_eq!(cache.preempt_sequence(seq).unwrap(), 1);
+        assert_eq!(cache.restore_sequence(seq).unwrap(), 1);
+        let restored = cache.materialize_sequence(seq).unwrap();
+        assert_eq!(restored.layers[0].key, key);
+        assert_eq!(
+            restored.layers[0].value,
+            value.map(|v| half::f16::from_f32(v).to_f32())
+        );
+        assert_eq!(cache.page_table.bytes_per_page(), 4 * (4 + 2));
+    }
+
+    #[test]
+    fn precision_floors_preserve_mixed_sources_unless_explicitly_replaced() {
+        use KvDType::*;
+        let source = KvQuantConfig::paired(BF16, Fp8E4M3FnUnit, 2);
+        assert_eq!(
+            source
+                .clone()
+                .with_policy(&KvQuantPolicy::default())
+                .unwrap(),
+            source
+        );
+        let policy = KvQuantPolicy {
+            key: KvComponentPolicy {
+                default: Some(Int8),
+                per_layer: vec![LayerPrecisionRule {
+                    layers: vec![-1],
+                    min_precision: F32,
+                }],
+            },
+            ..Default::default()
+        };
+        let plan = source.with_policy(&policy).unwrap();
+        assert_eq!(
+            plan.layer(0).unwrap(),
+            crate::LayerKvDType {
+                key: Int8,
+                value: Fp8E4M3FnUnit
+            }
+        );
+        assert_eq!(
+            plan.layer(1).unwrap(),
+            crate::LayerKvDType {
+                key: F32,
+                value: Fp8E4M3FnUnit
+            }
+        );
+    }
+
+    #[test]
+    fn precision_floors_are_independent_of_order_and_scale_convention() {
+        use KvDType::*;
+        let resolve = |first, second| {
+            let policy = KvQuantPolicy {
+                key: KvComponentPolicy {
+                    per_layer: [first, second]
+                        .into_iter()
+                        .map(|min_precision| LayerPrecisionRule {
+                            layers: vec![0],
+                            min_precision,
+                        })
+                        .collect(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            KvQuantConfig::homogeneous(Fp8E4M3FnUnit, 1)
+                .with_policy(&policy)
+                .unwrap()
+                .layer(0)
+                .unwrap()
+        };
+        for (a, b, expected) in [
+            (F16, BF16, F32),
+            (Fp8E4M3FnUnit, Fp8E4M3Fn, F32),
+            (Fp8E5M2, Fp8E4M3Fn, F32),
+            (Fp8E4M3FnUnit, F16, F16),
+            (BF16, BF16, BF16),
+        ] {
+            let resolved = resolve(a, b);
+            assert_eq!(resolved, resolve(b, a), "{a:?} and {b:?}");
+            assert_eq!(resolved.key, expected);
+            assert_eq!(resolved.value, Fp8E4M3FnUnit);
+        }
+    }
+
+    #[test]
     fn runtime_precision_policy_honors_overrides_and_high_precision_layers() {
         let policy = KvQuantPolicy {
             key: KvComponentPolicy {
@@ -3374,7 +3486,9 @@ mod tests {
             quantization_axis: KvQuantAxis::PerToken,
         };
 
-        let quant = KvQuantConfig::from_policy(&policy, KvDType::Fp8E4M3Fn, 4).unwrap();
+        let quant = KvQuantConfig::homogeneous(KvDType::Fp8E4M3Fn, 4)
+            .with_policy(&policy)
+            .unwrap();
         assert_eq!(
             quant.layer(0),
             Some(crate::LayerKvDType {
@@ -3422,8 +3536,7 @@ mod tests {
             high_precision_layers: vec![1],
             ..KvQuantPolicy::default()
         };
-        let mut cache =
-            PagedKvCache::new_with_quant_policy(config, KvDType::Fp8E4M3Fn, &policy, 1).unwrap();
+        let mut cache = PagedKvCache::new_with_quant_policy(config, &policy, 1).unwrap();
         let seq = cache.create_sequence();
         let token = vec![
             (vec![0.1, 0.2, 0.3, 0.4], vec![1.1, 1.2, 1.3, 1.4]),
@@ -3629,13 +3742,17 @@ mod tests {
             ..KvQuantPolicy::default()
         };
         assert!(matches!(
-            KvQuantConfig::from_policy(&per_channel, KvDType::Fp8E4M3Fn, 2),
+            KvQuantConfig::homogeneous(KvDType::Fp8E4M3Fn, 2).with_policy(&per_channel),
             Err(KvError::UnsupportedQuantizationAxis(axis)) if axis == "per_channel"
         ));
 
         // per_token, which is the default, remains accepted.
         let per_token = KvQuantPolicy::default();
-        assert!(KvQuantConfig::from_policy(&per_token, KvDType::Fp8E4M3Fn, 2).is_ok());
+        assert!(
+            KvQuantConfig::homogeneous(KvDType::Fp8E4M3Fn, 2)
+                .with_policy(&per_token)
+                .is_ok()
+        );
     }
 
     #[test]

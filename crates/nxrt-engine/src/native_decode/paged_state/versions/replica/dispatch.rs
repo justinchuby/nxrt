@@ -555,7 +555,7 @@ impl PagedKvStore {
         let (layer, size) = {
             let loan = self.read()?;
             let cache = loan.cache();
-            (geometry(cache)?, cache.page_table.page_size)
+            (geometry(cache)?, cache.page_table.page_size())
         };
         let query_width = layout.query_width(&region, size)?;
         let read_counts = (!region.appends())

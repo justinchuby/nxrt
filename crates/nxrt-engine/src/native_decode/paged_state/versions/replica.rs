@@ -295,7 +295,7 @@ impl PagedKvStore {
     fn replica_plan(&self, layout: ReplicaLayout) -> Result<ReplicaPlan> {
         let loan = self.read()?;
         let table = &loan.cache().page_table;
-        let size = table.page_size;
+        let size = table.page_size();
         layout.validate(size)?;
         let ReplicaLayout {
             blocks,
@@ -303,8 +303,8 @@ impl PagedKvStore {
             blocks_per_sequence: width,
             queries,
         } = layout;
-        let mut layers = Vec::with_capacity(table.layer_configs.len());
-        for layer in &table.layer_configs {
+        let mut layers = Vec::with_capacity(table.layer_configs().len());
+        for layer in table.layer_configs() {
             let pool = |width| {
                 Payload::new(
                     DataType::Float32,
@@ -410,7 +410,7 @@ impl PagedReplica {
         let store = PagedKvStore(self.store.upgrade().ok_or(StateConflict::Foreign)?);
         let loan = store.read()?;
         let cache = loan.cache();
-        let size = cache.page_table.page_size;
+        let size = cache.page_table.page_size();
         let rows = index_rows(&store, cache, layout, inputs, indices)?;
         let placement = &mut self.placement;
         placement.build(cache, &rows, layout, self.resident.as_deref())?;
@@ -470,7 +470,7 @@ fn index_rows<'a>(
         layout.batch,
         inputs.len()
     );
-    let size = cache.page_table.page_size;
+    let size = cache.page_table.page_size();
     let mut rows = Vec::with_capacity(inputs.len());
     let mut total = 0usize;
     for (i, input) in inputs.iter().enumerate() {
@@ -576,7 +576,7 @@ impl PageUpdate {
         component: usize,
         writes: &mut ReplicaWrites,
     ) -> Result<std::ops::Range<usize>> {
-        let stride = block.len() / cache.page_table.page_size;
+        let stride = block.len() / cache.page_table.page_size();
         let span = self.keep * stride..self.end * stride;
         let dst = &mut block[span.clone()];
         let copied = pack(dst, cache, self.source, self.keep, component)?;
@@ -595,13 +595,13 @@ fn pack(
     component: usize,
 ) -> Result<usize> {
     let Some(source) = source else { return Ok(0) };
-    let geom = cache.page_table.layer_configs[component / 2];
-    let page = &cache.page_table.pages[&source.page];
+    let geom = cache.page_table.layer_configs()[component / 2];
+    let page = &cache.page_table.pages()[&source.page];
     let mut offset = 0;
     for row in first..source.rows {
         for head in 0..geom.num_kv_heads {
             let values = page
-                .head_token_f32(cache.page_table.page_size, component, head, row)
+                .head_token_f32(cache.page_table.page_size(), component, head, row)
                 .with_context(|| {
                     format!(
                         "page {} is not Host FP32, materialize it before binding",
@@ -641,7 +641,7 @@ impl TailCopy {
     ) -> Option<Self> {
         let base = input.append_base?;
         let table = &cache.page_table;
-        let size = table.page_size;
+        let size = table.page_size();
         let rows = base.rows() % size;
         let start = base.rows() - rows;
         if rows == 0 || !(span.start..span.end).contains(&start) {
@@ -649,7 +649,7 @@ impl TailCopy {
         }
         // PagedIndexRow proved a contiguous, page-aligned projection.
         let page = *table.get_sequence(base.sequence)?.get(start / size)?;
-        let generation = table.pages.get(&page)?.allocation_generation()?;
+        let generation = table.pages().get(&page)?.allocation_generation()?;
         let child = blocks[(start - span.start) / size];
         Some(Self {
             parent: Source {
@@ -751,7 +751,7 @@ impl Placement {
         layout: ReplicaLayout,
         old: Option<&[Option<Source>]>,
     ) -> Result<()> {
-        let size = cache.page_table.page_size;
+        let size = cache.page_table.page_size();
         let Self {
             slots,
             tails,
@@ -804,7 +804,7 @@ impl Placement {
         // Check the maximum requested extent once per distinct page.
         for &page in order.iter() {
             let source = &mut required.get_mut(&page).expect("requested page").source;
-            let physical = cache.page_table.pages.get(&page).with_context(|| {
+            let physical = cache.page_table.pages().get(&page).with_context(|| {
                 format!("missing page {page}, rebuild the replica from a live version")
             })?;
             ensure!(

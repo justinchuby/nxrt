@@ -92,21 +92,25 @@ impl PagedRowOutputs {
 fn geometries(cache: &PagedKvCache) -> Result<&[LayerTensorConfig]> {
     let table = &cache.page_table;
     ensure!(
-        !table.layer_configs.is_empty() && table.page_size > 0,
+        !table.layer_configs().is_empty() && table.page_size() > 0,
         "paged KV needs storage, configure at least one layer and a positive page size"
     );
-    for (i, layer) in table.layer_configs.iter().enumerate() {
+    for (i, layer) in table.layer_configs().iter().enumerate() {
         ensure!(
-            layer.validate()
-                && table.quant_config.as_ref().and_then(|q| q.layer(i))
-                    == Some(LayerKvDType {
-                        key: KvDType::F32,
-                        value: KvDType::F32
-                    }),
-            "paged KV layer {i} requires positive dimensions and FP32 key and value storage"
+            layer.validate(),
+            "paged KV layer {i} requires positive dimensions, got {layer:?}"
+        );
+        let storage = table.quant_config().and_then(|q| q.layer(i));
+        ensure!(
+            storage
+                == Some(LayerKvDType {
+                    key: KvDType::F32,
+                    value: KvDType::F32
+                }),
+            "paged KV layer {i} requires FP32 key and value storage, got {storage:?}. Allocate an FP32 pool or select a compatible reader before binding"
         );
     }
-    Ok(&table.layer_configs)
+    Ok(table.layer_configs())
 }
 
 fn geometry(cache: &PagedKvCache) -> Result<LayerTensorConfig> {

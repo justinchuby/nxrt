@@ -45,7 +45,7 @@ impl KvRowStore for PagedKvStore {
     fn check_exact_import(&self, history: KvHistory) -> Result<KvImport> {
         let loan = self.read().map_err(failure)?;
         check(loan.cache(), history).map_err(failure)?;
-        std::num::NonZeroUsize::new(loan.cache().page_table.page_size)
+        std::num::NonZeroUsize::new(loan.cache().page_table.page_size())
             .map(KvImport::Blocks)
             .ok_or_else(|| failure(anyhow::anyhow!("KV migration needs a nonzero page size")))
     }
@@ -365,17 +365,17 @@ impl StoredKv for PagedHistory {
         let range = destination.rows();
         let mut start = range.start;
         while start < range.end {
-            let index = start / table.page_size;
-            let within = start % table.page_size;
+            let index = start / table.page_size();
+            let within = start % table.page_size();
             let page = pages
                 .get(index)
-                .and_then(|id| table.pages.get(id))
+                .and_then(|id| table.pages().get(id))
                 .ok_or_else(|| {
                     failure(anyhow::anyhow!(
                         "missing KV page {index}, restore the complete history before export"
                     ))
                 })?;
-            let rows = (table.page_size - within).min(range.end - start);
+            let rows = (table.page_size() - within).min(range.end - start);
             for head in 0..h.heads {
                 for (component, (field, width)) in destination
                     .head_mut(0, head)?
@@ -389,7 +389,7 @@ impl StoredKv for PagedHistory {
                         .chunks_exact_mut(stride)
                         .enumerate()
                     {
-                        let source = page.head_token_f32(table.page_size, component, head, within + row)
+                        let source = page.head_token_f32(table.page_size(), component, head, within + row)
                             .ok_or_else(|| failure(anyhow::anyhow!("KV page {index} component {component} needs Host FP32 storage, materialize it before export")))?;
                         for (word, value) in target.chunks_exact_mut(size_of::<f32>()).zip(source) {
                             word.copy_from_slice(&value.to_le_bytes());
@@ -423,7 +423,7 @@ impl StoredKv for PagedHistory {
             .map_err(failure)?
             .cache()
             .page_table
-            .page_size;
+            .page_size();
         let Some(prefix) = std::num::NonZeroUsize::new(self.length - self.length % size) else {
             return Ok(None);
         };

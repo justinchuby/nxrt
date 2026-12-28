@@ -70,18 +70,14 @@ impl PagedHistory {
         cache.validate_fork(self.sequence, cut)?;
         cache.validate_attention_cut(self.sequence, cut, 0, 0)?;
         let table = &cache.page_table;
-        let size = table.page_size;
+        let size = table.page_size();
         let end = cut
             .checked_add(append.get())
             .context("paged fork position overflow, reduce the chunk length")?;
         let shared_pages = cut / size;
         let private_pages = end.div_ceil(size) - shared_pages;
-        let page_bytes = PageTable::planned_pool_bytes(
-            size,
-            1,
-            &table.layer_configs,
-            table.quant_config.as_ref(),
-        );
+        let page_bytes =
+            PageTable::planned_pool_bytes(size, 1, table.layer_configs(), table.quant_config());
         ensure!(
             page_bytes != u64::MAX && page_bytes.checked_mul(private_pages as u64).is_some(),
             "paged fork payload overflow, reduce the page size or chunk length"

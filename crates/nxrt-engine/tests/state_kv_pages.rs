@@ -388,7 +388,7 @@ fn rejection_and_page_exhaustion_do_not_publish_or_leak_candidates() -> anyhow::
         assert_eq!(cache.page_table.live_page_counts(), live);
         assert_eq!(cache.page_table.sequences.len(), 1);
         assert_eq!(cache.page_table.get_sequence(parent).unwrap(), pages);
-        assert_eq!(cache.page_table.pages[&pages[0]].ref_count, 1);
+        assert_eq!(cache.page_table.pages()[&pages[0]].ref_count, 1);
         assert_eq!(
             cache.materialize_sequence(parent)?.layers[0].value,
             [5., 6.]

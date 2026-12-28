@@ -1044,7 +1044,7 @@ mod reference {
         seq: SessionId,
         len: usize,
     ) -> anyhow::Result<Vec<PageId>> {
-        let pages_needed = len.div_ceil(kv_cache.page_table.page_size);
+        let pages_needed = len.div_ceil(kv_cache.page_table.page_size());
         let pages = kv_cache
             .page_table
             .get_sequence(seq)

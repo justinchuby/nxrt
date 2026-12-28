@@ -111,7 +111,7 @@ fn run(step: &PagedKvStep, rows: usize, roots: usize) -> anyhow::Result<Vec<[f32
     let cut = PREFIX - 1;
     let sibling = pool.page_table.get_sequence(children[1]).unwrap()[shared - 1];
     pool.rewind_to(redirected, cut)?;
-    assert_eq!(pool.page_table.pages[&sibling].filled, PAGE);
+    assert_eq!(pool.page_table.pages()[&sibling].filled, PAGE);
     let before = meter.page_traffic();
     pool.append_token_kv(
         redirected,

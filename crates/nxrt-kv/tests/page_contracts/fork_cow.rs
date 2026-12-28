@@ -70,7 +70,7 @@ fn forked_tensor_sequences_share_then_diverge_with_copy_on_write() {
         shared_pages.as_slice()
     );
     for page_id in &shared_pages {
-        assert_eq!(cache.page_table.pages[page_id].ref_count, 2);
+        assert_eq!(cache.page_table.pages()[page_id].ref_count, 2);
     }
 
     let parent_t1 = layers(110.0);

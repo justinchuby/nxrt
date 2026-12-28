@@ -181,7 +181,7 @@ mod tests {
 
         assert_eq!(child_pages, parent_pages);
         for page_id in &parent_pages {
-            assert_eq!(cache.page_table.pages[page_id].ref_count, 2);
+            assert_eq!(cache.page_table.pages()[page_id].ref_count, 2);
         }
 
         cache.append(child, 1)?;
@@ -190,10 +190,10 @@ mod tests {
         assert_eq!(cache.len(child)?, 7);
         assert_eq!(diverged_child_pages[0], parent_pages[0]);
         assert_ne!(diverged_child_pages[1], parent_pages[1]);
-        assert_eq!(cache.page_table.pages[&parent_pages[0]].ref_count, 2);
-        assert_eq!(cache.page_table.pages[&parent_pages[1]].ref_count, 1);
+        assert_eq!(cache.page_table.pages()[&parent_pages[0]].ref_count, 2);
+        assert_eq!(cache.page_table.pages()[&parent_pages[1]].ref_count, 1);
         assert_eq!(
-            cache.page_table.pages[&diverged_child_pages[1]].ref_count,
+            cache.page_table.pages()[&diverged_child_pages[1]].ref_count,
             1
         );
         Ok(())
@@ -219,7 +219,7 @@ mod tests {
             assert!(
                 cache
                     .page_table
-                    .pages
+                    .pages()
                     .get(page_id)
                     .is_some_and(|page| page.ref_count > 0),
                 "cached prefix referenced reclaimed page {page_id}"
@@ -805,7 +805,7 @@ mod tests {
         for (&page_id, &expected_ref_count) in &expected_refs {
             let page = cache
                 .page_table
-                .pages
+                .pages()
                 .get(&page_id)
                 .unwrap_or_else(|| panic!("live sequence references missing page {page_id}"));
             assert_eq!(
@@ -814,7 +814,7 @@ mod tests {
             );
         }
 
-        for (&page_id, page) in &cache.page_table.pages {
+        for (&page_id, page) in cache.page_table.pages() {
             let expected = expected_refs.get(&page_id).copied().unwrap_or(0);
             assert_eq!(
                 page.ref_count, expected,
@@ -2018,7 +2018,7 @@ mod tests {
         );
         let sessions_before = engine_b.native_sessions.len();
         let sequences_before = engine_b.kv_cache.page_table.sequences.len();
-        let pages_before = engine_b.kv_cache.page_table.pages.len();
+        let pages_before = engine_b.kv_cache.page_table.total_pages();
 
         let plan = engine_a.prepare_session_fork(source_a, SessionPosition::new(0))?;
         let error = engine_b
@@ -2030,7 +2030,7 @@ mod tests {
             engine_b.kv_cache.page_table.sequences.len(),
             sequences_before
         );
-        assert_eq!(engine_b.kv_cache.page_table.pages.len(), pages_before);
+        assert_eq!(engine_b.kv_cache.page_table.total_pages(), pages_before);
         let next = engine_b.create_session()?;
         assert_eq!(
             next,
