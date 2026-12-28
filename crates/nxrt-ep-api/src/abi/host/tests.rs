@@ -2557,18 +2557,22 @@ fn mlx_native_device_add_readback_and_quarantine() {
     // SAFETY: the pinned MLX fixture submits only the Add result and its
     // dependencies; its D2H transfer evaluates that array before returning.
     let library = unsafe {
-        crate::abi::PluginLibrary::open(Path::new(&path))
-            .unwrap()
-            .with_device_execution(
-                crate::abi::PluginDeviceEnumeration::Explicit(
-                    crate::abi::PluginHardwareDevice::new(
-                        ort::OrtHardwareDeviceType_GPU,
-                        0x106b,
-                        0,
-                    ),
-                ),
-                crate::abi::PluginPlacement::Exclusive,
-            )
+        use crate::abi::{
+            PluginDeviceEnumeration, PluginDeviceFactory, PluginDeviceGeometry,
+            PluginHardwareDevice, PluginLibrary, StrictDevicePluginSpec,
+        };
+        let hardware = PluginHardwareDevice::new(ort::OrtHardwareDeviceType_GPU, 0x106b, 0);
+        let spec = StrictDevicePluginSpec::new(
+            path.into(),
+            None,
+            "mlx",
+            nxrt_ir::DeviceType::Mlx,
+            Default::default(),
+            PluginDeviceFactory::Standard(PluginDeviceEnumeration::Explicit(hardware)),
+            PluginDeviceGeometry::Static,
+        )
+        .unwrap();
+        PluginLibrary::open_native(spec.spec()).unwrap()
     };
     let mut graph = Graph::new();
     graph.set_opset_import(String::new(), 18);

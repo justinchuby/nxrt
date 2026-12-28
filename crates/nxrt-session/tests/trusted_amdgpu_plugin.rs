@@ -3586,7 +3586,10 @@ fn verified_q8_projection_reuses_packed_device_weights() -> Result<(), Box<dyn s
 #[ignore = "requires ROCm/HIPRTC and the AMD GPU plugin cdylib built in the same Cargo profile"]
 fn strict_rocm_rejects_bad_k_quant_projection_and_unimplemented_embeddings()
 -> Result<(), Box<dyn std::error::Error>> {
-    use nxrt_ep_api::abi::{OrtGraphView, PluginLibrary};
+    use nxrt_ep_api::abi::{
+        OrtGraphView, PluginDeviceEnumeration, PluginDeviceFactory, PluginDeviceGeometry,
+        PluginLibrary, StrictDevicePluginSpec,
+    };
     use nxrt_ir::{
         GraphView, GraphViewCache, WeightRef, dequantize_packed::Format, gguf_functions,
         graph_rewrite::InitializerResolver, onnx::*,
@@ -3604,10 +3607,16 @@ fn strict_rocm_rejects_bad_k_quant_projection_and_unimplemented_embeddings()
     // SAFETY: Load the trusted bundled AMD plugin. This library handle is used
     // only for function candidacy and capability queries, never compilation.
     let library = unsafe {
-        PluginLibrary::open(&path)?.with_device_execution(
-            nxrt_ep_api::abi::PluginDeviceEnumeration::Plugin,
-            nxrt_ep_api::abi::PluginPlacement::Exclusive,
-        )
+        let spec = StrictDevicePluginSpec::new(
+            path,
+            None,
+            nxrt_session::plugin_interop::amdgpu::AMDGPU_PROVIDER_NAME,
+            DeviceType::Rocm,
+            Default::default(),
+            PluginDeviceFactory::Standard(PluginDeviceEnumeration::Plugin),
+            PluginDeviceGeometry::Static,
+        )?;
+        PluginLibrary::open_native(spec.spec())?
     };
     let limits = nxrt_loader::OnnxLoadLimits::default();
     let claim_count = |model: &[u8], expected_tag| -> Result<usize, Box<dyn std::error::Error>> {

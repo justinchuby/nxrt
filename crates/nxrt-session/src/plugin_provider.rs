@@ -3825,14 +3825,8 @@ pub(crate) mod domain_tests {
             graph.insert_node(Node::new(NodeId(1), "Relu", vec![Some(y)], vec![z]));
             graph
         };
-        let image = unsafe {
-            PluginLibrary::open(&library)
-                .unwrap()
-                .with_device_execution(
-                    nxrt_ep_api::abi::PluginDeviceEnumeration::Plugin,
-                    nxrt_ep_api::abi::PluginPlacement::Exclusive,
-                )
-        };
+        // SAFETY: this is the same trusted fixture and standard registration.
+        let image = unsafe { PluginLibrary::open_native(trusted_spec(None).spec()) }.unwrap();
         let compile = |graph: &Graph, registration: &std::ffi::CStr| {
             PluginExecutionPlan::compile_with_device_label(
                 graph,
@@ -4156,12 +4150,18 @@ pub(crate) mod domain_tests {
                     .contains("concrete shape")
             );
             // SAFETY: the fixture supports the staged Device profile above.
-            let staged_image = unsafe {
-                image.clone().with_device_execution(
-                    nxrt_ep_api::abi::PluginDeviceEnumeration::Plugin,
-                    nxrt_ep_api::abi::PluginPlacement::AllowCpuFallback,
+            let staged = unsafe {
+                NativePluginSpec::staged_device(
+                    library.clone(),
+                    Some("explicit-extents".into()),
+                    "fixture",
+                    DeviceType::Custom(42),
+                    Default::default(),
+                    PluginDeviceFactory::Standard(PluginDeviceEnumeration::Plugin),
                 )
-            };
+            }
+            .unwrap();
+            let staged_image = image.clone().with_native_spec(&staged).unwrap();
             // SAFETY: the fixture sizes writes from the concrete input and GetOutput.
             let result = unsafe {
                 PluginExecutionPlan::compile_with_explicit_device_extents(

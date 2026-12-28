@@ -343,9 +343,11 @@ crates/nxrt-ep-plugin/
 
 ### Opt-in Native device I/O
 
-Use `PluginLibrary::open_native` to bind a trusted spec to an image.
-For low-level standard factories, `PluginLibrary::with_device_execution` takes
-the hardware enumeration and placement policy. Device allocations are opaque.
+Use `PluginLibrary::open_native` to bind the trusted registration, hardware
+selection and session options together. For an already loaded image,
+`with_native_spec` requires the same path. Choose `NativePluginSpec::staged_device`
+for Host staging or `StrictDevicePluginSpec::new` for a complete Device region
+with resident bindings. CPU fallback policy alone grants no Device access.
 Verify the EP's registered memory identity before using the allocator.
 
 A caller-bound dispatch retains its inputs, outputs, scratch and Compute state

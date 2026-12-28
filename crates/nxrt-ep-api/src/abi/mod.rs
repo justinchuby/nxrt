@@ -313,46 +313,6 @@ impl PluginLibrary {
         self
     }
 
-    /// Opt in to opaque device I/O for stateless regions with a standard factory.
-    /// Ordinary compilation requires static shapes.
-    /// AllowCpuFallback stages each selected region through Host memory. Exclusive
-    /// requires complete coverage and permits resident bindings.
-    /// Immutable dense initializers are available in Compile, not Compute.
-    ///
-    /// # Safety
-    /// If claiming with `drop_constant_initializers`, the plugin must copy or
-    /// upload needed initializer data into its own storage during Compile.
-    /// A stream-aware plugin must submit invocation work to the supplied stream
-    /// (or order it before that stream's `Flush` completes).
-    /// For every pair accepted by `CanCopy`, a successful `CopyTensors` with
-    /// null streams must have finished accessing both endpoints on return.
-    /// This includes same-device copies between distinct resident allocations.
-    /// An `ORT_INVALID_ARGUMENT` Compute error is recoverable only after this
-    /// same stream's `Flush` proves that every use of invocation buffers ended.
-    /// A single-output plugin without stream support must order its synchronous
-    /// readback after the output's producer on the calling thread. Multiple
-    /// outputs require a stream completion proof. For an admitted partition it
-    /// must not retain or use boundary allocations or Compute state in any
-    /// detached work that can outlive that readback. Readback is not a general
-    /// device or stream fence.
-    pub unsafe fn with_device_execution(
-        mut self,
-        enumeration: PluginDeviceEnumeration,
-        placement: PluginPlacement,
-    ) -> Self {
-        self.contract = PluginContract::device(
-            placement,
-            PluginDeviceFactory::Standard(enumeration),
-            match placement {
-                PluginPlacement::Exclusive => {
-                    native_spec::DeviceIo::Resident(PluginDeviceGeometry::Static)
-                }
-                PluginPlacement::AllowCpuFallback => native_spec::DeviceIo::Staged,
-            },
-        );
-        self
-    }
-
     /// Read the optional function-candidacy callback from the pinned image.
     ///
     /// # Safety
@@ -1176,7 +1136,7 @@ impl PluginExecutionPlan {
     /// must derive its write geometry from the invocation, check the resulting
     /// output shape with GetOutput, and return errors without writing past the
     /// allocation, even for inconsistent extents. The requirements of
-    /// [`PluginLibrary::with_device_execution`] also apply.
+    /// [`StrictDevicePluginSpec::new`] also apply.
     pub unsafe fn compile_with_explicit_device_extents(
         graph: &Graph,
         initializer_resolver: Option<&dyn nxrt_ir::graph_rewrite::InitializerResolver>,
@@ -1309,7 +1269,7 @@ impl PluginExecutionPlan {
             && library.contract.resident_binding().is_none()
         {
             return Err(device::kernel_error(
-                "explicit extents require strict Device execution; opt in with with_device_execution, not staged Device execution",
+                "explicit extents require strict Device execution; open a StrictDevicePluginSpec with PluginLibrary::open_native",
             ));
         }
         let mut runtime = PluginRuntime::load_from_library(library, registration_name)?;
