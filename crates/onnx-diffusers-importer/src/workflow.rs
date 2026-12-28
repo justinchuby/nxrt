@@ -9,7 +9,7 @@ use nxrt_metadata::{
 };
 use nxrt_mobius::{
     assembly::{ModelArtifact, ModelAssembly, tensor_contract},
-    builder::{GraphBuilder, Limits as GraphLimits},
+    builder::{GraphBuilder, Limits as GraphLimits, Value as GraphValue},
     component::ComponentArtifact,
     models::diffusion::policy::{
         LatentShape,
@@ -1143,6 +1143,15 @@ struct TextConditioning {
     zero_omitted: bool,
 }
 
+fn conditioning_rows(g: &mut GraphBuilder) -> Result<GraphValue> {
+    let rows = g.symbol("conditioning_rows")?;
+    Ok(g.input("conditioning_rows", DataType::Int64, vec![rows])?)
+}
+
+fn gather_rows(g: &mut GraphBuilder, data: &GraphValue, rows: &GraphValue) -> Result<GraphValue> {
+    Ok(g.ops().onnx("Gather", &[data.into(), rows.into()], &[])?)
+}
+
 /// Build the request-local encoders once and return the invocation used in each iteration.
 fn conditioning(
     root: &Path,
@@ -1227,7 +1236,11 @@ fn conditioning(
     }
     let (ids, mask, ids2, geometry) = if let Some(layout) = layout {
         let mut feeds = vec![("ids", "input_ids"), ("batch", "actual_batch")];
-        let mut results = vec![("tokens", "clip_ids"), ("attention", "clip_mask")];
+        let mut results = vec![
+            ("tokens", "clip_ids"),
+            ("attention", "clip_mask"),
+            ("conditioning_rows", "conditioning_rows"),
+        ];
         if matches!(layout, PromptLayout::NegativeFirst) {
             feeds.push(("scale", "guidance_scale"));
             results.push(("enabled", "cfg_enabled"));
@@ -1306,40 +1319,51 @@ fn conditioning(
         let mut join_inputs = vec![("first", "first_rows"), ("second", "second_rows")];
         let mut join_outputs = vec![("context", "context")];
         let mut pooled_output = "pooled";
-        let context = if zero_omitted {
-            workflow = workflow.runtime_input(
-                "negative_present",
-                nxrt_metadata::RuntimeInputRole::NegativePromptPresent,
-                contract("bool", &[])?,
-            );
-            if layout.is_none() {
-                workflow = workflow.literal_input(
-                    "actual_batch",
-                    contract("int64", &[])?,
-                    LiteralValue::Scalar(ScalarValue::Integer(i64::try_from(o.batch)?)),
-                );
-            }
-            let batch = join.input("batch", DataType::Int64, vec![])?;
-            join_inputs.push(("batch", "actual_batch"));
-            let present = join.input("present", DataType::Bool, vec![])?;
+        let context = if zero_omitted || layout.is_some() {
             let width = second.projected_width.context("missing projection width")?;
             let pooled = join.input("projection", f, vec![row_dim, width.into()])?;
-            let (masked, projection) =
+            pooled_output = "projection_rows";
+            join_inputs.push(("projection", pooled_output));
+            join_outputs.push(("pooled", "pooled"));
+            let (context, pooled) = if layout.is_some() {
+                let map = conditioning_rows(&mut join)?;
+                join_inputs.push(("conditioning_rows", "conditioning_rows"));
+                (
+                    gather_rows(&mut join, &context, &map)?,
+                    gather_rows(&mut join, &pooled, &map)?,
+                )
+            } else {
+                (context, pooled)
+            };
+            let (context, pooled) = if zero_omitted {
+                workflow = workflow.runtime_input(
+                    "negative_present",
+                    nxrt_metadata::RuntimeInputRole::NegativePromptPresent,
+                    contract("bool", &[])?,
+                );
+                if layout.is_none() {
+                    workflow = workflow.literal_input(
+                        "actual_batch",
+                        contract("int64", &[])?,
+                        LiteralValue::Scalar(ScalarValue::Integer(i64::try_from(o.batch)?)),
+                    );
+                }
+                let batch = join.input("batch", DataType::Int64, vec![])?;
+                join_inputs.push(("batch", "actual_batch"));
+                let present = join.input("present", DataType::Bool, vec![])?;
+                join_inputs.push(("present", "negative_present"));
                 nxrt_mobius::models::diffusion::policy::mask_negative_conditioning(
                     &mut join.ops(),
                     &present,
                     &context,
                     &pooled,
                     &batch,
-                )?;
-            join.output("pooled", &projection)?;
-            pooled_output = "projection_rows";
-            join_inputs.extend([
-                ("projection", pooled_output),
-                ("present", "negative_present"),
-            ]);
-            join_outputs.push(("pooled", "pooled"));
-            masked
+                )?
+            } else {
+                (context, pooled)
+            };
+            join.output("pooled", &pooled)?;
+            context
         } else {
             context
         };
@@ -1376,6 +1400,32 @@ fn conditioning(
             .step(invoke("join_text", join_inputs, join_outputs));
         inputs.insert("text_embeds".into(), "pooled".into());
         inputs.insert("time_ids".into(), geometry.into());
+    } else if layout.is_some() {
+        let mut join = GraphBuilder::new(limits);
+        let map = conditioning_rows(&mut join)?;
+        let rows = join.symbol("rows")?;
+        let width = usize::try_from(i.components[&Role::TextEncoder].dimension("hidden_size")?)?;
+        let encoded = join.input("encoded", f, vec![rows, seq.into(), width.into()])?;
+        let context = gather_rows(&mut join, &encoded, &map)?;
+        join.output("context", &context)?;
+        stages.push(Stage::policy("join_text", join.finish()?));
+        workflow = workflow
+            .step(invoke(
+                "clip",
+                first_ids,
+                [
+                    ("last_hidden_state", "clip_context"),
+                    ("pooler_output", "pooled"),
+                ],
+            ))
+            .step(invoke(
+                "join_text",
+                [
+                    ("encoded", "clip_context"),
+                    ("conditioning_rows", "conditioning_rows"),
+                ],
+                [("context", "context")],
+            ));
     } else {
         workflow = workflow.step(invoke(
             "clip",

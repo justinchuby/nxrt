@@ -445,7 +445,8 @@ fn prompt_batch(
 }
 
 /// Select the positive suffix or both prompt groups before either text tower runs.
-/// The same scalar drives the denoising loop and all row-aligned conditioning.
+/// Encode shared prompts once per active group. Gather the tower outputs with
+/// `conditioning_rows` to restore image order before the denoising loop.
 pub fn guidance_rows(
     limits: Limits,
     dual_encoder: bool,
@@ -455,10 +456,16 @@ pub fn guidance_rows(
     let batch = g.input("batch", DataType::Int64, vec![])?;
     let (ids, second) = prompt_rows(&mut g, dual_encoder)?;
     let (batch, shared) = prompt_batch(&mut g.ops(), layout, &ids, second.as_ref(), &batch, None)?;
-    let positions = match layout {
+    let stride = g.ops().onnx(
+        "Where",
+        &[(&shared).into(), (&batch).into(), Input::I64(1)],
+        &[],
+    )?;
+    let prompts = g.ops().div(&batch, &stride)?;
+    let indices = match layout {
         geometry::PromptLayout::Positive => g.ops().onnx(
             "Range",
-            &[Input::I64(0), (&batch).into(), Input::I64(1)],
+            &[Input::I64(0), (&prompts).into(), Input::I64(1)],
             &[],
         )?,
         geometry::PromptLayout::NegativeFirst => {
@@ -468,28 +475,31 @@ pub fn guidance_rows(
                 .onnx("Greater", &[(&scale).into(), Input::F32(1.)], &[])?;
             g.output("enabled", &enabled)?;
             let mut op = g.ops();
-            let start = op.onnx(
+            let offset = op.onnx(
                 "Where",
-                &[(&enabled).into(), Input::I64(0), (&batch).into()],
+                &[(&enabled).into(), Input::I64(0), (&prompts).into()],
                 &[],
             )?;
-            let end = op.add(&batch, &batch)?;
+            let end = op.add(&prompts, &prompts)?;
             op.onnx(
                 "Range",
-                &[(&start).into(), (&end).into(), Input::I64(1)],
+                &[(&offset).into(), (&end).into(), Input::I64(1)],
                 &[],
             )?
         }
     };
     let mut op = g.ops();
-    // A single prompt or pair broadcasts to the batch. An explicit
-    // matrix can instead provide distinct negative and positive rows per image.
-    let stride = op.onnx(
-        "Where",
-        &[(&shared).into(), (&batch).into(), Input::I64(1)],
+    let size = op.shape(&indices)?;
+    let count = column(&mut op, &size, 0)?;
+    let rows = op.mul(&count, &stride)?;
+    let positions = op.onnx(
+        "Range",
+        &[Input::I64(0), (&rows).into(), Input::I64(1)],
         &[],
     )?;
-    let indices = op.onnx("Div", &[(&positions).into(), (&stride).into()], &[])?;
+    let mapping = op.div(&positions, &stride)?;
+    g.output("conditioning_rows", &mapping)?;
+    let mut op = g.ops();
     let tokens = op.onnx("Gather", &[(&ids).into(), (&indices).into()], &[])?;
     let shape = op.shape(&tokens)?;
     let mask = op.onnx("Expand", &[Input::I64(1), (&shape).into()], &[])?;
@@ -500,7 +510,7 @@ pub fn guidance_rows(
         let time_ids = g.input("time_ids", F, vec![1usize.into(), 6usize.into()])?;
         let mut op = g.ops();
         let tokens = op.onnx("Gather", &[(&second).into(), (&indices).into()], &[])?;
-        let size = op.shape(&indices)?;
+        let size = op.shape(&mapping)?;
         let dims = concatenate_dims(&mut op, &[(&size).into(), Input::Ints(&[6])])?;
         let geometry = op.onnx("Expand", &[(&time_ids).into(), (&dims).into()], &[])?;
         g.output("tokens_2", &tokens)?;
