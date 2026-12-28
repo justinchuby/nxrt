@@ -290,6 +290,10 @@ CASES = {
         "resident_window_pipeline_matches_serial_render_and_resets",
     ],
     "nxrt-kv-test": [
+        "page_table::migration_tests::promotion_failure_preserves_the_live_victim_and_retry_order",
+        "paged_cache::tests::promotion_pressure_keeps_both_residencies_and_releases_staging",
+        "paged_cache::tests::prefetch_requires_the_whole_range_to_fit_and_be_backed",
+        "paged_cache::tests::prefetch_includes_pinned_sinks_and_rejects_the_evicted_gap",
         "paged_cache::error_bound_tests::boundary_matches_the_actual_stored_values_for_each_codec",
         "paged_cache::error_bound_tests::reject_late_loss_before_cow_or_overwriting_any_layer",
         "paged_cache::error_bound_tests::failed_layer_can_retry_or_discard_the_tentative_page",

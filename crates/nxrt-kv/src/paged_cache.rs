@@ -528,11 +528,7 @@ impl PagedKvCache {
             });
         }
         // Contiguous buffer holds the pinned sink prefix followed by the window.
-        let len = sink + (end - start);
-        let pages = self
-            .page_table
-            .get_sequence(seq)
-            .ok_or(KvError::SequenceNotFound(seq))?;
+        let (pages, len) = self.prefix_pages(seq, end)?;
         let mut layers = layer_configs
             .iter()
             .map(|&geometry| MaterializedLayerKv {
@@ -583,9 +579,8 @@ impl PagedKvCache {
         &mut self,
         seq: SequenceId,
     ) -> Result<MaterializedKv, KvError> {
-        let start = self.retained_start(seq)?;
-        let len = self.len(seq)?;
-        self.prefetch(seq, start, len)?;
+        // The retained sequence includes sink pages before any evicted gap.
+        self.restore_sequence(seq)?;
         self.materialize_sequence(seq)
     }
 
@@ -762,51 +757,41 @@ impl PagedKvCache {
         }
     }
 
-    /// Promote all pages backing a sequence range to the hot tier.
+    /// Promote an entire retained range or leave all prior residencies intact.
+    /// Returns the number of distinct pages moved. An oversized range fails
+    /// before eviction. Request a smaller range to page through a long history.
     pub fn prefetch(
         &mut self,
         seq: SequenceId,
         start: usize,
         end: usize,
     ) -> Result<usize, KvError> {
-        let retained_start = self.retained_start(seq)?;
-        let len = self.len(seq)?;
-        if start < retained_start {
-            return Err(KvError::PositionEvicted {
-                position: start,
-                retained_start,
-            });
-        }
-        if start > end || end > len {
+        if start > end {
             return Err(KvError::InvalidPosition {
                 position: end,
-                length: len,
+                length: self.len(seq)?,
             });
         }
+        // This single run can be in the pinned prefix or the suffix, but
+        // cannot cross the gap between them.
+        self.validate_attention_cut(seq, end, 0, start)?;
         if start == end {
             return Ok(0);
         }
         let page_size = self.page_table.page_size;
+        if page_size == 0 {
+            return Err(KvError::InvalidTensorShape("KV page size must be positive"));
+        }
         let first_page = self.buffer_index(seq, start)? / page_size;
         let last_page = self.buffer_index(seq, end - 1)? / page_size;
-        let page_ids = self
-            .page_table
-            .get_sequence(seq)
-            .ok_or(KvError::SequenceNotFound(seq))?[first_page..=last_page]
+        let pages = self.page_table.get_sequence(seq)
+            .ok_or(KvError::SequenceNotFound(seq))?
+            .get(first_page..=last_page)
+            .ok_or(KvError::InvalidTensorShape(
+                "KV prefetch range lacks backing pages, restore the retained history before retrying",
+            ))?
             .to_vec();
-        let mut promoted = 0;
-        for page_id in page_ids {
-            let was_cold = self
-                .page_table
-                .pages
-                .get(&page_id)
-                .is_some_and(|page| !matches!(page.residency(), Device::Gpu(_)));
-            self.page_table.promote_to_hot(page_id)?;
-            if was_cold {
-                promoted += 1;
-            }
-        }
-        Ok(promoted)
+        self.page_table.restore_pages_to_hot(pages)
     }
 
     /// Preempt `seq`: evict all pages it exclusively owns from the hot tier to
@@ -834,6 +819,7 @@ impl PagedKvCache {
     /// execution of a scheduler `ScheduleDecision::swap_in` entry. Returns the
     /// number of pages promoted.
     pub fn restore_sequence(&mut self, seq: SequenceId) -> Result<usize, KvError> {
+        self.prefix_pages(seq, self.len(seq)?)?;
         self.page_table.restore_sequence_to_hot(seq)
     }
 
@@ -2460,6 +2446,37 @@ mod tests {
     }
 
     #[test]
+    fn promotion_pressure_keeps_both_residencies_and_releases_staging() {
+        use nxrt_memory_api::Tier;
+        // Each page needs 64 bytes. Two existing pages plus one replacement
+        // fit. Reserving both replacements misses the budget by one byte.
+        let (mut cache, ledger) = padded_cache(1, 4 * 64 - 1);
+        let seq = cache.create_sequence();
+        let peer = cache.create_sequence();
+        for target in [seq, peer] {
+            cache
+                .append_token_kv(target, &borrowed_layers(&small_layers([1., 2., 3., 4.])))
+                .unwrap();
+        }
+        let before = cache.materialize_sequence(seq).unwrap();
+        let evicted = cache.page_table.stats().hot_evictions;
+        for _ in 0..2 {
+            assert!(matches!(
+                cache.prefetch(seq, 0, 1),
+                Err(KvError::MigrationPressure(_))
+            ));
+            assert_eq!(cache.sequence_hot_pages(seq), 0);
+            assert_eq!(cache.sequence_hot_pages(peer), 1);
+            assert_eq!(cache.page_table.stats().hot_evictions, evicted);
+            assert_eq!(ledger.used(Tier::Host), 128);
+        }
+        cache.remove(peer).unwrap();
+        assert_eq!(cache.prefetch(seq, 0, 1).unwrap(), 1);
+        assert_eq!(cache.materialize_sequence(seq).unwrap(), before);
+        assert_eq!(ledger.used(Tier::Host), 128);
+    }
+
+    #[test]
     fn padded_batch_one_byte_short_releases_staging_and_keeps_both_sources() {
         use nxrt_memory_api::Tier;
         let (mut cache, ledger) = padded_cache(2, 128 + 2 * 128 - 1);
@@ -3225,6 +3242,68 @@ mod tests {
                 .iter()
                 .any(|page_id| cache.page_table.pages[page_id].residency() == Device::Cpu)
         );
+    }
+
+    #[test]
+    fn prefetch_requires_the_whole_range_to_fit_and_be_backed() {
+        let mut cache = PagedKvCache::new_with_tensor_config(small_config(KvDType::F32), 2);
+        let seq = cache.create_sequence();
+        cache.append(seq, 3).unwrap();
+        let pages = cache.page_table.get_sequence(seq).unwrap().to_vec();
+        let evictions = cache.page_table.stats().hot_evictions;
+        assert!(matches!(
+            cache.prefetch(seq, 0, 3),
+            Err(KvError::OutOfMemory {
+                needed: 3,
+                available: 2
+            })
+        ));
+        assert_eq!(cache.page_table.stats().hot_evictions, evictions);
+        assert_eq!(cache.page_table.pages[&pages[0]].residency(), Device::Cpu);
+        // Page one is older than page two but belongs to the requested range.
+        assert_eq!(cache.prefetch(seq, 0, 2).unwrap(), 1);
+        assert_eq!(cache.page_table.pages[&pages[2]].residency(), Device::Cpu);
+        assert_eq!(cache.prefetch(seq, 0, 2).unwrap(), 0);
+        assert_eq!(cache.page_table.evict_lru_hot(None).unwrap(), pages[0]);
+        cache.page_table.sequences.get_mut(&seq).unwrap().pop();
+        assert!(matches!(
+            cache.materialize_sequence_promoting(seq),
+            Err(KvError::InvalidTensorShape(_))
+        ));
+        assert!(matches!(
+            cache.materialize_sequence(seq),
+            Err(KvError::InvalidTensorShape(_))
+        ));
+        assert!(matches!(
+            cache.prefetch(seq, 2, 3),
+            Err(KvError::InvalidTensorShape(_))
+        ));
+    }
+
+    #[test]
+    fn prefetch_includes_pinned_sinks_and_rejects_the_evicted_gap() {
+        let mut cache = PagedKvCache::new_with_tensor_config(config(), 5);
+        let seq = cache.create_sequence();
+        for i in 0..9 {
+            cache
+                .append_token_kv(seq, &borrowed_layers(&layers(i as f32)))
+                .unwrap();
+        }
+        cache.apply_sliding_window_with_sinks(seq, 3, 2).unwrap();
+        let expected = cache.materialize_sequence(seq).unwrap();
+        assert_eq!(cache.preempt_sequence(seq).unwrap(), 3);
+        assert!(matches!(
+            cache.prefetch(seq, 1, 7),
+            Err(KvError::PositionEvicted {
+                position: 2,
+                retained_start: 6
+            })
+        ));
+        assert_eq!(cache.sequence_hot_pages(seq), 0);
+        assert_eq!(cache.prefetch(seq, 0, 2).unwrap(), 1);
+        assert_eq!(cache.preempt_sequence(seq).unwrap(), 1);
+        assert_eq!(cache.materialize_sequence_promoting(seq).unwrap(), expected);
+        assert_eq!(cache.sequence_hot_pages(seq), 3);
     }
 
     #[test]
