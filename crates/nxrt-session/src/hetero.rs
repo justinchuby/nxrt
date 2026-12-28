@@ -400,7 +400,7 @@ impl HeterogeneousPlan {
             }
             for &value in &part.outputs {
                 if source.value(value).is_graph_output()
-                    && !mirrors.contains_key(&value)
+                    && !mirrors.contains_key(&(value, part.ep))
                     && readbacks.insert((value, part.ep))
                 {
                     visit(value, part.ep, part.device, host);
@@ -626,7 +626,7 @@ fn order_partitions(
 fn plan_transfers(
     partitions: &[Partition],
     value_to_partition: &HashMap<ValueId, usize>,
-) -> Vec<Transfer> {
+) -> Result<Vec<Transfer>> {
     // Dedup by (value, destination EP); a value fanning out to several
     // partitions on the same provider is materialized once.
     let mut seen: HashSet<(u32, EpId)> = HashSet::new();
@@ -643,6 +643,21 @@ fn plan_transfers(
             let from = producer.device;
             let to = part.device;
             if producer.ep != part.ep && seen.insert((input.0, part.ep)) {
+                // An opaque cut can exchange bytes only with a compiled
+                // Host port. Matching hardware labels never make a plugin
+                // allocation a CPU pointer or authorize peer copies.
+                if (producer.is_compiled_device()
+                    && !matches!(part.execution, PartitionExecution::CompiledHost(_)))
+                    || (part.is_compiled_device()
+                        && !matches!(producer.execution, PartitionExecution::CompiledHost(_)))
+                {
+                    return Err(SessionError::HeterogeneousExecutionUnsupported {
+                        placement_summary: format!(
+                            "opaque boundary value #{} between EpId({}) and EpId({}) needs a compiled Host endpoint. Use one Device provider or insert a Host region",
+                            input.0, producer.ep.0, part.ep.0,
+                        ),
+                    });
+                }
                 transfers.push(Transfer {
                     value: input,
                     from_ep: producer.ep,
@@ -654,7 +669,7 @@ fn plan_transfers(
         }
     }
     transfers.sort_by_key(|t| (t.value.0, t.to_ep.0));
-    transfers
+    Ok(transfers)
 }
 
 pub(crate) fn validate_execution_subset(graph: &Graph) -> Result<()> {
@@ -2252,7 +2267,7 @@ impl SessionPlan {
         let mut providers = [host.clone(), device.clone()];
         validate_region_source(graph, &providers, build.limits)?;
         let Some(geometry) = assignment.admit_geometry(
-            Self::validate_device_cover_owners(host.provider.as_ref(), plugin, false)
+            Self::validate_device_host(host.provider.as_ref())
                 .and_then(|()| validate_device_source(graph, plugin)),
         )?
         else {
@@ -2858,7 +2873,7 @@ impl SessionPlan {
         if !Arc::ptr_eq(plugin.host_context(), &host.provider) {
             return Err(stale());
         }
-        Self::validate_device_cover_owners(host.provider.as_ref(), plugin, false)?;
+        Self::validate_device_host(host.provider.as_ref())?;
         let resolver = nxrt_executor::WeightStoreInitializerResolver(weights.as_ref());
         let mut offers = Vec::new();
         // Keep the chosen graph, cuts, transfer schedule and their order.
@@ -3374,11 +3389,7 @@ impl SessionPlan {
         policy: DeviceCoverPolicy,
     ) -> Result<([ProviderPlacement; 2], Option<DeviceId>)> {
         let device_id = plugin.region_device(policy)?;
-        Self::validate_device_cover_owners(
-            host.as_ref(),
-            plugin,
-            matches!(policy, DeviceCoverPolicy::WholeDevice(_)),
-        )?;
+        Self::validate_device_host(host.as_ref())?;
         let host = ProviderPlacement {
             ep: policy.host_slot(),
             provider: host,
@@ -3395,27 +3406,14 @@ impl SessionPlan {
         ))
     }
 
-    fn validate_device_cover_owners(
-        host: &dyn ExecutionProvider,
-        plugin: &crate::PluginExecutionProvider,
-        whole: bool,
-    ) -> Result<()> {
-        if host.device_type() != DeviceType::Cpu {
+    fn validate_device_host(host: &dyn ExecutionProvider) -> Result<()> {
+        if host.device_type() != DeviceType::Cpu || !host.device_id().is_host_accessible() {
             return Err(SessionError::HeterogeneousExecutionUnsupported {
                 placement_summary:
                     "select a caller-buffer CPU compiler for the Host part of the mixed cover"
                         .into(),
             });
         }
-        // A whole strict program owns opaque ports even on unified memory.
-        // Cuts still require distinct device routing on intermediate edges.
-        if !whole && plugin.spec().device_type().is_host_accessible() {
-            return Err(SessionError::HeterogeneousExecutionUnsupported {
-                placement_summary:
-                    "the selected strict Device provider must declare a non-Host device".into(),
-            });
-        }
-
         Ok(())
     }
 }
@@ -5896,7 +5894,7 @@ fn plan_selected_regions<'a>(
             }
         }
     }
-    let transfers = plan_transfers(&partitions, &value_to_partition);
+    let transfers = plan_transfers(&partitions, &value_to_partition)?;
     for transfer in &transfers {
         let value = graph.value(transfer.value);
         if value.tensor_dtype() == Some(DataType::String) {
@@ -6897,6 +6895,8 @@ struct RegionInput {
 enum InputSource {
     External,
     Resident,
+    // The only fresh cross-provider input to an opaque Device call.
+    Upload(EpId, RegionSlot),
     Materialize(Transfer, RegionSlot),
 }
 
@@ -6904,11 +6904,7 @@ impl RegionInput {
     // Only a fresh upload can seed a private binding. Existing Device
     // realizations must stay visible to their other planned readers.
     fn can_refill_from_host(&self) -> bool {
-        match self.source {
-            InputSource::External => true,
-            InputSource::Materialize(edge, _) => edge.from.is_host_accessible(),
-            InputSource::Resident => false,
-        }
+        matches!(self.source, InputSource::External | InputSource::Upload(..))
     }
 
     fn device_tensor<'a>(
@@ -6978,7 +6974,12 @@ impl RegionInput {
                         value.0, producer.0, owner.0
                     ))
                 })?;
-            InputSource::Materialize(*transfer, slots.bind(value, producer).0)
+            let source = slots.bind(value, producer).0;
+            if partition.is_compiled_device() {
+                InputSource::Upload(producer, source)
+            } else {
+                InputSource::Materialize(*transfer, source)
+            }
         };
         Ok(Self {
             value,
@@ -7394,13 +7395,15 @@ struct Publication<'a, 'ports> {
 fn public_output_host_mirrors(
     graph: &Graph,
     transfers: impl Iterator<Item = Transfer>,
-) -> HashMap<ValueId, EpId> {
-    // Only a materialized Host copy of a Device result is a readback
-    // destination. Never infer a mirror from matching device labels.
+) -> HashMap<(ValueId, EpId), EpId> {
+    // Only Device producers consult this map. plan_transfers proved
+    // every cross-provider edge from such a port ends on Host.
     let mut mirrors = HashMap::new();
     for transfer in transfers {
-        if transfer.to.is_host_accessible() && graph.value(transfer.value).is_graph_output() {
-            mirrors.entry(transfer.value).or_insert(transfer.to_ep);
+        if graph.value(transfer.value).is_graph_output() {
+            mirrors
+                .entry((transfer.value, transfer.from_ep))
+                .or_insert(transfer.to_ep);
         }
     }
     mirrors
@@ -7427,7 +7430,9 @@ fn plan_outputs(
         for &value in &part.output_values {
             if graph.value(value).is_graph_output() {
                 let owner = match part.runner {
-                    RegionTarget::Device(_) => mirrors.get(&value).copied().unwrap_or(part.ep),
+                    RegionTarget::Device(_) => {
+                        mirrors.get(&(value, part.ep)).copied().unwrap_or(part.ep)
+                    }
                     RegionTarget::Native(_) => part.ep,
                 };
                 owners.insert(value, owner);
@@ -7461,21 +7466,14 @@ fn plan_outputs(
 
 /// Use the eager port map to bound fixed submissions once per program.
 /// A later stream decline can shorten the submission only at a closed cut.
-fn plan_fixed_spans(
-    parts: &mut [RegionStep],
-    produced: &HashMap<ValueId, (EpId, ProducerPort)>,
-    providers: &HashMap<EpId, Arc<dyn ExecutionProvider>>,
-) {
+fn plan_fixed_spans(parts: &mut [RegionStep], produced: &HashMap<ValueId, (EpId, ProducerPort)>) {
     let mut uploads = HashMap::new();
     for index in 0..parts.len() {
         let (prior, rest) = parts.split_at_mut(index);
         let step = &mut rest[0];
         for input in &step.input_feeds {
             let origin = if let Some(&(ep, port)) = produced.get(&input.value) {
-                if matches!(step.runner, RegionTarget::Native(_))
-                    && input.owner != ep
-                    && providers[&input.owner].device_id().is_host_accessible()
-                {
+                if matches!(step.runner, RegionTarget::Native(_)) && input.owner != ep {
                     continue;
                 }
                 Some((ep, port.region))
@@ -7579,8 +7577,9 @@ fn plan_releases(outputs: &[OutputSlot], parts: &mut [RegionStep]) {
                 InputSource::External if matches!(part.runner, RegionTarget::Native(_)) => {
                     continue;
                 }
-                InputSource::Materialize(transfer, source_slot) => {
-                    last.insert((input.value, transfer.from_ep), (index, false, source_slot));
+                InputSource::Materialize(Transfer { from_ep, .. }, source_slot)
+                | InputSource::Upload(from_ep, source_slot) => {
+                    last.insert((input.value, from_ep), (index, false, source_slot));
                 }
                 InputSource::External | InputSource::Resident => {}
             }
@@ -7830,7 +7829,7 @@ impl RegionRouting {
             .heterogeneous
             .partitions
             .iter()
-            .all(|region| region.device.is_host_accessible())
+            .all(|region| region.device == DeviceId::cpu())
             && let Some(first) = plan.partitions.first()
             && plan.partitions.iter().all(|region| {
                 region.ep == first.ep
@@ -8262,7 +8261,7 @@ impl SessionPlan {
         let outputs = plan_outputs(&graph, &steps, &slots)?;
         plan_releases(&outputs, &mut steps);
         if device_disposition == Some(PluginOutputDisposition::Resident) {
-            plan_fixed_spans(&mut steps, &device_ports, &provider_by_ep);
+            plan_fixed_spans(&mut steps, &device_ports);
             plan_device_submissions(&plan, &mut steps, &native);
         }
         let layouts = BoundaryLayouts::plan(&graph, &steps, slots.len())?;
@@ -8942,11 +8941,14 @@ impl RegionRouting {
                 // for this feed before resolving the compiled boundary.
                 Ok(tensor.host_bytes()?)
             }
-            InputSource::Materialize(transfer, source_slot) => {
+            InputSource::Materialize(..) => Err(SessionError::Internal(format!(
+                "Device input '{name}' has a Native transfer instead of a Host upload. Rebuild the region plan"
+            ))),
+            InputSource::Upload(producer, source_slot) => {
                 let Some(RegionValue::Buffer(resident)) = residents.get(*source_slot) else {
                     return Err(SessionError::Internal(format!(
                         "Device input '{name}' has no completed Host buffer on planned EpId({})",
-                        transfer.from_ep.0,
+                        producer.0,
                     )));
                 };
                 let bytes = self.program.layouts.get(*source_slot)?.bytes;

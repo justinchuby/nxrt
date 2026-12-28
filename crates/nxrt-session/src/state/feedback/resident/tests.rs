@@ -1247,8 +1247,41 @@ fn mlx_plugin() -> StrictDevicePluginSpec {
 
 #[test]
 #[ignore = "requires Metal, NXRT_MLX_PLUGIN_PATH and ONNXRUNTIME_EP_MLX_DEVICE_TENSORS=1"]
+fn mlx_opaque_whole_program_keeps_host_io_explicit() {
+    let (group, _) = paired_schema(false);
+    let (provider, mut session) = paired_session(mlx_plugin(), &group);
+    // The standard factory has no governed cut contract, even though
+    // this hardware also supports Host-accessible array storage.
+    let error = provider.with_mixed_device_placement(0).err().unwrap();
+    assert!(error.to_string().contains("governed strict static"));
+    let plan = session.heterogeneous_plan().unwrap();
+    assert_eq!(plan.partitions.len(), 1);
+    assert!(plan.partitions[0].is_compiled_device());
+    assert_eq!(plan.partitions[0].device.device_type, DeviceType::Mlx);
+    for value in [1., -3., 1.] {
+        let x = Tensor::from_f32(&[1], &[value]).unwrap();
+        let v = Tensor::from_f32(&[1], &[2.]).unwrap();
+        let (outputs, io) = crate::plugin_interop::PluginDeviceIo::measure(|| {
+            session.run(&[("x", &x), ("v", &v)]).unwrap()
+        });
+        assert_eq!(outputs[0].to_vec_f32(), [2. + value]);
+        assert_eq!(outputs[1].to_vec_f32(), [2. + 2. * value]);
+        assert_eq!((io.upload.calls, io.upload.bytes), (2, 8));
+        assert_eq!((io.readback.calls, io.readback.bytes), (2, 8));
+        assert_eq!(io.local.calls, 0);
+        assert_eq!(io.flush.calls, 1);
+    }
+}
+
+#[test]
+#[ignore = "requires Metal, NXRT_MLX_PLUGIN_PATH and ONNXRUNTIME_EP_MLX_DEVICE_TENSORS=1"]
 fn mlx_resident_history_without_intermediate_readback() {
-    paired_feedback(mlx_plugin());
+    // Two scalar uploads seed the state, eight publications stay resident,
+    // and only the final snapshot reads the pair back.
+    let (_, io) = crate::plugin_interop::PluginDeviceIo::measure(|| paired_feedback(mlx_plugin()));
+    assert_eq!((io.upload.calls, io.upload.bytes), (2, 8));
+    assert_eq!((io.readback.calls, io.readback.bytes), (2, 8));
+    assert_eq!(io.local.calls, 0);
     // Completion at the end of a forward provides no ordering guarantee
     // between submissions sharing an unfinished stream.
     let (plan, head) = paired_plan(mlx_plugin(), false);

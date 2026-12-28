@@ -1731,8 +1731,18 @@ the copy path. Caller inputs and initializers retain their original owners.
   and their grants. A later invocation must complete that drain before
   dispatch. If teardown still cannot establish completion, the session
   retains those allocations for the lifetime of the process.
-- Compiled Device ports use opaque plugin tensors. A Host consumer needs a
-  completed readback. Publication can reuse this Host copy.
+- Compiled Device ports use opaque plugin tensors, including on unified
+  memory. The selected port contract determines whether an edge needs
+  an upload or a completed Host readback. Publication can reuse a readback
+  from the same producing EP. An uploaded Host output stays on its original
+  Host allocation for publication. A hardware ordinal alone cannot authorize
+  sharing between plugin instances.
+  Placement samples the Device tier for opaque resident bindings, including
+  on unified hardware. Native Host buffers use the Host tier.
+  Mixed Device placement still requires governed static registration and
+  independent compilation for automatic selection. The standard MLX
+  Device factory retains whole-program execution. The mixed unified-memory
+  regression uses a governed test plugin with an MLX placement label.
   Streamed calls share one binding pass for geometry, uploads and output
   loans. Retained lanes reuse the empty Host tables for output slots and
   eager ordered calls. Binding moves exclusive loans into the pending work.

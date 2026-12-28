@@ -90,12 +90,18 @@ impl EpCandidate {
     /// [`ExecutionProvider::hardware_profile`] or an honest uncalibrated default
     /// matching its device locality.
     pub fn from_provider(ep: EpId, provider: Arc<dyn ExecutionProvider>) -> Self {
-        let topology = if provider.device_id().is_host_accessible() {
-            MemoryTopology::UnifiedHost
-        } else {
-            MemoryTopology::DiscreteDevice
-        };
         let hardware_profile = provider.hardware_profile().unwrap_or_else(|| {
+            // A resident plugin's device_id is the CPU-facing adapter. Its
+            // registration describes the hardware that runs the program.
+            let device = resident_device_plugin(provider.as_ref()).map_or_else(
+                || provider.device_id().device_type,
+                |plugin| plugin.spec().device_type(),
+            );
+            let topology = if device.is_host_accessible() {
+                MemoryTopology::UnifiedHost
+            } else {
+                MemoryTopology::DiscreteDevice
+            };
             EpHardwareProfile::new(provider.name()).with_memory_topology(topology)
         });
         Self::new(ep, provider, hardware_profile)
@@ -108,15 +114,17 @@ impl EpCandidate {
         self
     }
 
-    /// Sample live available bytes from `governor` (`Tier::Host` for
-    /// host-accessible EPs, `Tier::Device` for discrete accelerators), clamping
-    /// against any already-configured remaining byte budget.
+    /// Clamp the remaining budget against live capacity. Opaque resident
+    /// bindings use `Tier::Device` even on unified hardware. Native Host
+    /// buffers use `Tier::Host`.
     #[must_use]
     pub fn with_memory_governor(mut self, governor: &dyn MemoryGovernor) -> Self {
-        let tier = if self.provider.device_id().is_host_accessible() {
-            Tier::Host
-        } else {
+        let tier = if resident_device_plugin(self.provider.as_ref()).is_some()
+            || !self.provider.device_id().is_host_accessible()
+        {
             Tier::Device
+        } else {
+            Tier::Host
         };
         let avail = governor.available(tier);
         self.remaining_device_bytes = Some(
@@ -596,7 +604,7 @@ impl PlacementPlan {
         if self.heterogeneous.node_placement != *nodes
             || !self.heterogeneous.transfers.is_empty()
             || self.heterogeneous.partitions.iter().any(|part| {
-                part.ep != ep || (!part.device.is_host_accessible() && part.device != device)
+                part.ep != ep || (part.device != DeviceId::cpu() && part.device != device)
             })
         {
             return Err(SessionError::Internal(format!(
@@ -1316,9 +1324,8 @@ impl PlacementPlanner {
             .is_some_and(|candidate| self.region_dispatch_overhead(candidate, physical).is_some()))
     }
 
-    /// Constrain every candidate EP's budget using live available bytes from
-    /// `governor` (`Tier::Host` for host-accessible EPs, `Tier::Device` for
-    /// discrete device EPs).
+    /// Constrain each candidate using its storage tier as described by
+    /// [`EpCandidate::with_memory_governor`].
     #[must_use]
     pub fn with_memory_governor(mut self, governor: &dyn MemoryGovernor) -> Self {
         self.candidates = self
