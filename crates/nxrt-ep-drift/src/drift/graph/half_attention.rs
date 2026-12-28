@@ -54,7 +54,7 @@ fn key_splits(rows: i32, keys: i32, vd: i32) -> i32 {
 }
 
 // Dense, noncausal attention only. Preserve the ordered reduction for
-// decode, cache writes, masking, clipping and partial tiles.
+// decode, cache writes, masking, clipping and partial query tiles.
 fn can_tile(geometry: [i32; 16]) -> bool {
     let [_, _, _, q, k, past, d, v, flags, _, cap, _, _, window, ..] = geometry;
     flags & !4 == 0
@@ -63,8 +63,7 @@ fn can_tile(geometry: [i32; 16]) -> bool {
         && window <= 0
         && q >= 8
         && q % 8 == 0
-        && k >= 128
-        && k % 32 == 0
+        && k >= 32
         && d == v
         && (8..=128).contains(&d)
         && d % 8 == 0
@@ -114,7 +113,10 @@ MAIN_FUNCTION($0) {{
     acc[d] = simdgroup_float8x8(0.0f);
   }}
   float peak = -INFINITY, norm = 0.0f;
-  for (int start=0; start<{keys}; start+=32) {{
+  for (int offset=0; offset<{keys}; offset+=32) {{
+    // Slide the final block back into bounds. Ignore the keys already
+    // included in the previous block before computing the maximum.
+    int start = {keys} % 32 == 0 ? offset : min(offset, {keys}-32);
     #pragma unroll
     for (int j=0; j<32; j+=8) {{
       simdgroup_float8x8 dot = simdgroup_float8x8(0.0f);
@@ -131,7 +133,7 @@ MAIN_FUNCTION($0) {{
     float next = peak;
     #pragma unroll
     for (int i=0;i<8;++i) {{
-      p[i]=scores[row][col+i]*{scale:e}f;
+      p[i] = start + col + i < offset ? -INFINITY : scores[row][col+i]*{scale:e}f;
       next=max(next,p[i]);
     }}
     next=max(next,simd_shuffle_xor(next,1));
@@ -353,8 +355,8 @@ pub(super) fn emit(
     };
     let mut bindings = vec![(c"query", query), (c"key", key), (c"value", value)];
     if parallel && extra.is_empty() && can_tile(geometry) && builder.supports_tensor_ops()? {
-        // SAFETY: exact query and key tiles, with eight-column-aligned
-        // heads. Packed geometry bounds all offsets and output rows.
+        // SAFETY: exact query tiles, in-bounds key windows and eight-column
+        // aligned heads. Packed geometry bounds all offsets and output rows.
         return unsafe {
             builder.shader(
                 &tiled_source(geometry, scale, elem),
@@ -621,15 +623,17 @@ mod tests {
     }
 
     #[test]
-    fn dense_tiles_require_complete_unmasked_blocks() {
+    fn dense_tiles_allow_partial_key_blocks_only() {
         let mut geom = [2, 4, 2, 64, 128, 0, 40, 40, 0, 0, 0, 0, 0, 0, 0, 0];
         for layout in [0, 4] {
             geom[8] = layout;
-            assert!(can_tile(geom));
+            for keys in [32, 33, 77, 127, 128, 129] {
+                geom[4] = keys;
+                assert!(can_tile(geom));
+            }
             for (index, value) in [
                 (3, 63),
-                (4, 127),
-                (4, 129),
+                (4, 31),
                 (5, 1),
                 (7, 48),
                 (8, layout | 1),
@@ -723,6 +727,9 @@ mod tests {
                 }
             };
             for (dims, causal, right, sequence_first) in [
+                // The last block overlaps 31 and 19 keys respectively.
+                ([1, 2, 1, 8, 33, 8, 8], false),
+                ([2, 4, 2, 16, 77, 40, 40], false),
                 ([2, 4, 2, 16, 128, 40, 40], false),
                 ([1, 2, 2, 8, 160, 128, 128], false),
                 ([1, 8, 2, 8, 33, 256, 256], false),
