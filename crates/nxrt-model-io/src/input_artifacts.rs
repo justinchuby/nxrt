@@ -120,6 +120,12 @@ impl InputArtifacts {
         Ok(bytes)
     }
 
+    pub(crate) fn bindings(&self) -> impl ExactSizeIterator<Item = (&str, &[u8])> {
+        self.0
+            .iter()
+            .map(|(name, source)| (name.as_str(), source.bytes.as_slice()))
+    }
+
     pub(crate) fn value(&self, name: &str) -> Result<Value> {
         let source = self.0.get(name).ok_or_else(|| ModelIoError::InvalidArgument(format!(
             "workflow input {name:?} has no admitted artifact, load the selected package with its assets"

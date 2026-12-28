@@ -52,6 +52,25 @@ pub(crate) fn decoder_identity(
     Ok(hash.finalize().into())
 }
 
+pub(crate) fn hash_workflow_tokenizers(
+    hash: &mut Sha256,
+    models: &nxrt_model_io::PipelineAssets,
+) -> anyhow::Result<()> {
+    part(hash, b"shared-tokenizer");
+    if let Some(shared) = &models.shared_tokenizer {
+        hash.update([1]);
+        hash_loaded_tokenizer(hash, shared)?;
+    } else {
+        hash.update([0]);
+    }
+    hash.update((models.tokenizers.len() as u64).to_le_bytes());
+    for (name, loaded) in &models.tokenizers {
+        part(hash, name.as_bytes());
+        hash_loaded_tokenizer(hash, loaded)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn hash_loaded_tokenizer(
     hash: &mut Sha256,
     tokenizer: &Tokenizer,

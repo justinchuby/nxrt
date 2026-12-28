@@ -1301,3 +1301,66 @@ mod bundle;
 
 #[path = "package/mixed.rs"]
 mod mixed;
+
+#[test]
+fn checkpoint_matches_loaded_inputs_graphs_and_weights_across_storage() -> anyhow::Result<()> {
+    // Simulate a host mistakenly reusing the same deployment digest.
+    let scope = [13; 32];
+    let root = tempfile::tempdir()?;
+    let dir = root.path().join("unpacked");
+    let mut doc = write_package(&dir)?;
+    let w = &mut doc["pipeline"]["workflow"];
+    w["slot_groups"]["history"]["checkpoint"] =
+        json!({"adapter":"pkg.nxrt.state.slots","version":"1"});
+    let cell = &mut w["state"]["accumulator"];
+    cell["management"] = json!("workflow");
+    cell.as_object_mut().unwrap().remove("release_boundary");
+    artifact_seed(&dir, &mut doc)?;
+    let archive = root.path().join("original.nxrtpackage");
+    pack(&dir, &archive)?;
+    let open = |path: &Path| ManagedWorkflow::open_package(path, None, options(Arc::default())?);
+    let mut original = open(&dir)?;
+    let mut state = original.start(&[])?;
+    original.run_tensors(&mut state, inputs(1.)?)?;
+    let cut = original.checkpoint(&state)?;
+    let expected = original.run_tensors(&mut state, inputs(2.)?)?;
+    // The original admitted seed is independent of later path contents.
+    let initial = fs::read(dir.join("initial.f32"))?;
+    fs::write(dir.join("initial.f32"), [0; 8])?;
+    let mut file = Vec::new();
+    original.write_checkpoint(&cut, scope, &mut file, Default::default())?;
+    drop((cut, state, original));
+    let mut relocated = open(&archive)?;
+    let mut state = relocated.read_checkpoint(scope, &mut file.as_slice(), Default::default())?;
+    assert_eq!(state.turn(), 1);
+    let got = relocated.run_tensors(&mut state, inputs(2.)?)?;
+    assert_eq!(
+        got["average"].to_vec_f32()?,
+        expected["average"].to_vec_f32()?
+    );
+    let reject = |path: &Path| -> anyhow::Result<()> {
+        let program = open(path)?;
+        let mut remaining = file.as_slice();
+        let error = program
+            .read_checkpoint(scope, &mut remaining, Default::default())
+            .err()
+            .expect("changed content must not recover");
+        assert!(error.to_string().contains("package identity"), "{error:#}");
+        assert_eq!(remaining.len(), file.len() - 40);
+        Ok(())
+    };
+    reject(&dir)?;
+    fs::write(dir.join("initial.f32"), initial)?;
+    let weights = fs::read(dir.join("bias.bin"))?;
+    fs::write(dir.join("bias.bin"), [0; 8])?;
+    let changed = root.path().join("weights.nxrtpackage");
+    pack(&dir, &changed)?;
+    reject(&changed)?;
+    fs::write(dir.join("bias.bin"), weights)?;
+    let graph = dir.join("sum.onnx");
+    let mut model = nxrt_loader::proto::onnx::ModelProto::decode(fs::read(&graph)?.as_slice())?;
+    model.graph.as_mut().unwrap().node[0].op_type = "Sub".into();
+    fs::write(graph, model.encode_to_vec())?;
+    reject(&dir)?;
+    Ok(())
+}

@@ -318,8 +318,12 @@ next output and both slot histories. Reject a wrong deployment, slot,
 capacity, damaged payload, truncated file or trailing bytes. A failed
 save must preserve the previous file. A second case checks both KV
 histories, workflow-owned LSTM and RNG carries and refusal of private
-cells. Run the Native workflow file cases alongside them to check the
-shared envelope and output protocol.
+cells. A directory-to-ZIP test reuses one caller digest while varying a
+graph operator, external weight bytes and input tensor contents separately.
+Each mismatch must fail after the 40-byte marker and identity, before
+inventory lengths or payloads. The original ZIP must reproduce the next
+output even after replacing the directory seed. Run the Native workflow
+file cases alongside them to check the shared envelope and output protocol.
 
 ### Execution paths
 

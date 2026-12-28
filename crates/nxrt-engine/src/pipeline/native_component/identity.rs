@@ -1,6 +1,5 @@
 //! Immutable package identity for portable workflow participants.
 use super::NativeComponentSet;
-use crate::state_identity::hash_loaded_tokenizer;
 use anyhow::Context;
 use nxrt_model_io::PipelineAssets;
 use sha2::{Digest, Sha256};
@@ -51,18 +50,7 @@ impl NativeComponentSet {
                 &models.onnx_load_limits,
             )?;
         }
-        crate::state_identity::part(&mut hash, b"shared-tokenizer");
-        if let Some(shared) = &models.shared_tokenizer {
-            hash.update([1]);
-            hash_loaded_tokenizer(&mut hash, shared)?;
-        } else {
-            hash.update([0]);
-        }
-        hash.update((models.tokenizers.len() as u64).to_le_bytes());
-        for (name, loaded) in &models.tokenizers {
-            crate::state_identity::part(&mut hash, name.as_bytes());
-            hash_loaded_tokenizer(&mut hash, loaded)?;
-        }
+        crate::state_identity::hash_workflow_tokenizers(&mut hash, models)?;
         // This component loader currently uses Model precision. A future
         // configurable precision must bind its resolved value here too.
         crate::state_identity::part(&mut hash, b"native-cpu/model-precision");
