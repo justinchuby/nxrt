@@ -448,7 +448,36 @@ original reservation.
 ### Link fixed programs while keeping state resident
 
 The next device forward may consume both the previous frame and the
-opaque state. Use `stage_for_link` or `submit_for_link` to collect only
+opaque state. Choose the route before submitting the producer.
+
+**Direct device link.** When the next program can borrow every input,
+use the same ticket for both forwards and publish once.
+
+```text
+                ordinary output → pinned lane → named input
+fixed program A                                           fixed program B
+                state successor → shared bank → state input
+      └────────────── one write ticket ───────────────→ publish
+```
+
+```rust,ignore
+let first = encoder.plan_step(ticket)?.submit(&host, limits, &inputs)?;
+let links = [TensorLink { output: "features", input: "observation" }];
+let second = first.then_resident(&mut decoder, &links)?;
+let version = second.finish(&mut private_outputs)?.publish()?;
+```
+
+`then_resident` waits for the producer and rechecks the ticket before
+consumer submission. Bind every ordinary input once by name with the
+same shape and dtype. Both programs need named, authorized state slots.
+The provider must accept the physical layouts and retain both leases
+until the consumer retires, even after cancellation. The edge needs no
+additional payload storage. Allow a free destination bank and lane
+while the producer's bank and lane are pinned. A decline aborts the
+attempt. Retry from the committed version using a compatible route.
+
+**Host link.** For extra feeds or incompatible layouts, use
+`stage_for_link` or `submit_for_link` to collect only
 the ordinary outputs on Host. The ready step owns the device snapshot
 and those private tensors. Its `with_fixed` method binds the next inputs
 by name and negotiates state sharing separately. The programs can be

@@ -229,7 +229,7 @@ struct Lane {
     // no staging allocation. Their bindings come from the pinned base.
     inputs: Vec<Option<TensorData>>,
     outputs: Vec<HostOutput>,
-    _grant: Option<ResourceGrant>,
+    grant: Option<ResourceGrant>,
 }
 
 impl Lane {
@@ -492,7 +492,7 @@ impl PreparedFeedback {
             staging.push(Arc::new(Lane {
                 inputs: stage_inputs,
                 outputs: host_outputs,
-                _grant: grant,
+                grant,
             }));
         }
         let staging_bytes = budget.used;
@@ -552,6 +552,12 @@ fn available(banks: &mut [Arc<Bank>]) -> Result<&Arc<Bank>> {
     })
 }
 
+#[derive(Clone, Copy)]
+enum Inputs<'a> {
+    Host(&'a [TensorView<'a>]),
+    Resident(&'a Arc<Lane>, &'a [usize]),
+}
+
 struct Dispatch<'a> {
     program: Cow<'a, ane::Executable>,
     inputs: Vec<&'a TensorData>,
@@ -608,7 +614,7 @@ impl AneFeedback {
         inputs: &[TensorView],
         outputs: &mut [TensorMut],
     ) -> Result<AneFeedbackState> {
-        let dispatch = self.prepare(base, inputs)?;
+        let dispatch = self.prepare(base, Inputs::Host(inputs))?;
         dispatch.lane.validate(outputs, base.layout.dtype)?;
         dispatch
             .program
@@ -625,14 +631,16 @@ impl AneFeedback {
     fn prepare<'a>(
         &'a mut self,
         base: &'a AneFeedbackState,
-        inputs: &[TensorView],
+        inputs: Inputs<'a>,
     ) -> Result<Dispatch<'a>> {
         if !Arc::ptr_eq(&self.layout, &base.layout) {
             return Err(error(
                 "foreign ANE feedback state, read it back and seed the destination plan explicitly",
             ));
         }
-        if inputs.len() != self.prepared.input_count {
+        if let Inputs::Host(inputs) = inputs
+            && inputs.len() != self.prepared.input_count
+        {
             return Err(error(format!(
                 "expected {} ordinary inputs in graph order, got {}",
                 self.prepared.input_count,
@@ -645,9 +653,10 @@ impl AneFeedback {
         let bank = available(&mut self.banks)?;
         let mut feeds = Vec::with_capacity(self.prepared.feeds.len());
         for (feed, staging) in self.prepared.feeds.iter().zip(&lane.inputs) {
-            feeds.push(match self.prepared.inputs[feed.index] {
-                Port::State(slot) => base.field(slot),
-                Port::Host(i) => {
+            let surface = match (self.prepared.inputs[feed.index], inputs) {
+                (Port::State(slot), _) => base.field(slot),
+                (Port::Host(i), Inputs::Resident(source, order)) => &source.outputs[order[i]].data,
+                (Port::Host(i), Inputs::Host(inputs)) => {
                     let v = &inputs[i];
                     feed.validate(!v.is_absent(), v.dtype, v.shape)?;
                     let buf = staging.as_ref().expect("preallocated host feed");
@@ -660,7 +669,8 @@ impl AneFeedback {
                     funding_tests::record(|t| t.input += v.byte_size());
                     buf
                 }
-            });
+            };
+            feeds.push(surface);
         }
         let results = self
             .prepared
@@ -673,15 +683,19 @@ impl AneFeedback {
             .collect::<Vec<_>>();
         // The binding cache still checks every input/output IOSurface ID.
         // The peer pair only controls how long it is safe to keep it.
-        let program = if Arc::ptr_eq(&base.bank.home, &self.layout) {
+        let create = || {
+            let private = self.program.with_private_requests().map_err(error)?;
+            #[cfg(test)]
+            funding_tests::record(|t| t.private_caches += 1);
+            Ok(private)
+        };
+        let program = if matches!(inputs, Inputs::Resident(..)) {
+            // Neither the local cache nor a bank pair owns the borrowed
+            // lane. Keep its IOSurface mappings scoped to this submission.
+            Cow::Owned(create()?)
+        } else if Arc::ptr_eq(&base.bank.home, &self.layout) {
             Cow::Borrowed(&self.program)
         } else {
-            let create = || {
-                let private = self.program.with_private_requests().map_err(error)?;
-                #[cfg(test)]
-                funding_tests::record(|t| t.private_caches += 1);
-                Ok(private)
-            };
             Cow::Owned(Endpoint::get(
                 &base.bank.exported,
                 &mut self.imported,

@@ -1132,7 +1132,15 @@ Return all 96 bytes and release both banks before the final CPU call.
 Expect 211 and (96, 143), one published epoch and no intermediate receipt.
 
 The same M5 Ultra test links two separately bound ANE instances under a
-single Host ticket. From (5, 12) and input 2 the first submission uploads
+single Host ticket. For the direct route, cancel one attempt after the
+second submit. Check that both lanes and both candidate banks stay
+pinned until drain, then return to the pools. Retry from (5, 12) and
+input 2. Across both forwards, check 64 seed bytes, zero state readback,
+32 ordinary input bytes and 32 final output bytes before diagnostics.
+Only the final publication advances the epoch. Check state (28, 47)
+and output 68.
+
+For comparison, with Host staging the first submission uploads
 64 state bytes and 32 input bytes, returns 32 ordinary bytes and keeps the
 successor on ANE. The second submission borrows that bank and consumes
 the 32-byte result as its input. Check the EP's completed Host copy

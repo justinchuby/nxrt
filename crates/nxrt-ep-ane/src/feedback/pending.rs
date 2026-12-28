@@ -1,5 +1,5 @@
 //! Separate enqueue from completion without borrowing caller memory.
-use super::{AneFeedback, AneFeedbackState, Lane, Result, TensorMut, TensorView, error};
+use super::{AneFeedback, AneFeedbackState, Inputs, Lane, Result, TensorMut, TensorView, error};
 use std::{sync::Arc, time::Duration};
 
 /// Submitted work owns its input version, unpublished bank and staging lane.
@@ -14,6 +14,7 @@ pub struct PendingAneFeedback {
     _base: AneFeedbackState,
     candidate: AneFeedbackState,
     lane: Arc<Lane>,
+    _source_lane: Option<Arc<Lane>>,
 }
 
 impl AneFeedback {
@@ -24,13 +25,13 @@ impl AneFeedback {
         base: &AneFeedbackState,
         inputs: &[TensorView],
     ) -> Result<PendingAneFeedback> {
-        self.enqueue(base, inputs, None)
+        self.enqueue(base, Inputs::Host(inputs), None)
     }
 
-    fn enqueue(
+    pub(super) fn enqueue(
         &mut self,
         base: &AneFeedbackState,
-        inputs: &[TensorView],
+        inputs: Inputs<'_>,
         events: Option<&ane::ExecutionDescriptor<'_>>,
     ) -> Result<PendingAneFeedback> {
         let dispatch = self.prepare(base, inputs)?;
@@ -47,6 +48,10 @@ impl AneFeedback {
                 bank: dispatch.bank.clone(),
             },
             lane: dispatch.lane.clone(),
+            _source_lane: match inputs {
+                Inputs::Host(_) => None,
+                Inputs::Resident(source, _) => Some(source.clone()),
+            },
         })
     }
 }
@@ -98,6 +103,11 @@ impl PendingAneFeedback {
         Ok(self.candidate)
     }
 
+    pub(super) fn into_resident(mut self) -> Result<(AneFeedbackState, Arc<Lane>)> {
+        self.request.drain()?;
+        Ok((self.candidate, self.lane))
+    }
+
     /// Wait for completion without reading back or publishing any output.
     pub fn discard(mut self) -> Result<()> {
         self.request.drain()
@@ -135,7 +145,7 @@ mod tests {
         let mut lanes = [Arc::new(Lane {
             inputs: vec![],
             outputs: vec![],
-            _grant: None,
+            grant: None,
         })];
         let pending = PendingAneFeedback {
             request: Fence(Some(request)),
@@ -150,6 +160,7 @@ mod tests {
                 bank: banks[1].clone(),
             },
             lane: lanes[0].clone(),
+            _source_lane: None,
         };
         assert!(!pending.wait_timeout(Duration::ZERO));
         assert!(free(&mut banks).is_none() && free(&mut lanes).is_none());
@@ -225,7 +236,7 @@ mod tests {
         });
         let pending = plan.enqueue(
             &base,
-            &[],
+            Inputs::Host(&[]),
             Some(&ane::ExecutionDescriptor {
                 wait_events: &[(&event, fence)],
                 signal_events: &[],

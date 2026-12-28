@@ -128,6 +128,19 @@ impl HostPorts {
 }
 
 impl NamedPorts {
+    fn find(&self, name: &str, kind: &str) -> Result<(usize, &Field)> {
+        self.fields
+            .iter()
+            .enumerate()
+            .find(|(_, (port, _))| port == name)
+            .map(|(i, (_, field))| (i, field))
+            .ok_or_else(|| {
+                rejected(format!(
+                    "unknown fixed {kind} {name:?}, link an ordinary {kind}"
+                ))
+            })
+    }
+
     fn capture(
         source: &NativeStateGraph,
         kind: &str,
@@ -188,6 +201,33 @@ pub struct FixedOutputReadback {
 }
 
 impl FixedBundleProgram {
+    pub(super) fn resident_inputs(
+        &self,
+        source: &Origin,
+        links: &[crate::state::TensorLink<'_>],
+    ) -> Result<Vec<usize>> {
+        let inputs = self.origin.inputs.layout("input")?;
+        let outputs = source.outputs.layout("output")?;
+        let mut order = vec![None; inputs.fields.len()];
+        for &crate::state::TensorLink { output, input } in links {
+            let (i, dest) = inputs.find(input, "input")?;
+            let (j, src) = outputs.find(output, "output")?;
+            if dest.dtype != src.dtype || dest.shape != src.shape {
+                return Err(rejected(format!(
+                    "incompatible fixed link {output:?} to {input:?}, match both dtype and shape"
+                )));
+            }
+            if order[i].replace(j).is_some() {
+                return Err(rejected(format!(
+                    "duplicate fixed input {input:?}, link each input once"
+                )));
+            }
+        }
+        order.into_iter().zip(&inputs.fields).map(|(index, (name, _))| {
+            index.ok_or_else(|| rejected(format!("missing fixed input {name:?}, link every input or use submit_for_link with Host feeds")))
+        }).collect()
+    }
+
     // Borrow the allocation owners through submission. Only the small view
     // table is reordered. Both the direct feeds and links use one namespace.
     pub(in crate::state) fn with_host_inputs<'a, R>(

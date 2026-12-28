@@ -390,6 +390,65 @@ impl<Source, Destination> PendingFixedBundleStep<Source, Destination> {
 }
 
 impl<Source> PendingFixedBundleStep<Source> {
+    /// Wait for this forward and submit the next under the original ticket.
+    /// Require direct sharing for the complete state and all ordinary inputs.
+    /// On decline the attempt aborts. Choose submit_for_link up front for
+    /// Host staging or extra feeds. No automatic retry or publication.
+    pub fn then_resident(
+        self,
+        target: &mut FixedBundleProgram,
+        links: &[TensorLink<'_>],
+    ) -> Result<Self> {
+        if let Err(conflict) = self.ticket.ensure_active() {
+            self.discard()?;
+            return Err(conflict.into());
+        }
+        let indices = match target.resident_inputs(&self.pending.origin, links) {
+            Ok(indices) => indices,
+            Err(error) => {
+                self.discard()?;
+                return Err(error);
+            }
+        };
+        let PendingFixedBundle {
+            origin: source,
+            pending,
+        } = self.pending;
+        let unsupported = |reason: &str| {
+            rejected(format!(
+                "resident link from {} to {} declined: {reason}. Retry from the committed version with submit_for_link",
+                source.provider, target.origin.provider
+            ))
+        };
+        let result = pending
+            .finish_resident()
+            .map_err(|e| source.error("finish resident", e))?
+            .ok_or_else(|| unsupported("producer cannot export resident outputs"))?;
+        self.ticket.ensure_active()?;
+        let candidate = source.version(result.state);
+        let base = if target.owns(&candidate) {
+            candidate
+        } else {
+            target
+                .import_bank(&candidate)?
+                .ok_or_else(|| unsupported("incompatible state bank"))?
+        };
+        self.ticket.ensure_active()?;
+        let pending = target
+            .kernel
+            .submit_resident(&*base.value, &*result.outputs, &indices)
+            .map_err(|e| target.origin.error("submit resident", e))?
+            .ok_or_else(|| unsupported("consumer cannot bind these ordinary outputs directly"))?;
+        Ok(Self {
+            ticket: self.ticket,
+            pending: PendingFixedBundle {
+                origin: target.origin.clone(),
+                pending,
+            },
+            destination: (),
+        })
+    }
+
     /// Finish into private outputs. Skip output delivery if cancellation
     /// already won. The final publication still checks for racing cancels.
     pub fn finish(self, outputs: &mut [TensorMut]) -> Result<ReadyFixedBundleStep<Source>> {

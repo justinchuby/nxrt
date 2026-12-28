@@ -3845,6 +3845,62 @@ fn opaque_fp16_fields_share_one_publication() -> Result<()> {
         assert_eq!(host_head.version()?, *cut.version());
         books.check(bank + total);
     }
+    // Direct link: only the initial seed, first input and final result
+    // cross the Host boundary. Both producer leases survive until retirement.
+    {
+        use crate::feedback::funding_tests::take_traffic;
+        use nxrt_session::state::{ResidentTransferLimits, TensorLink};
+        books.limit(bank + total * 2);
+        let mut peer = prepared.bind(capacity, &bindings)?;
+        let branch = cut.fork();
+        let base = branch.pin()?;
+        let start = |next: &mut FixedBundleProgram| -> Result<_> {
+            let ticket = branch.reserve(base.version())?;
+            let receipt = ticket.receipt();
+            let first = next.plan_step_from_host(ticket)?.submit(
+                &host,
+                ResidentTransferLimits {
+                    host_staging: 0,
+                    device_inputs: 64,
+                },
+                &[view(&fill(2.))],
+            )?;
+            Ok((first, receipt))
+        };
+        let links = [TensorLink { output, input }];
+        let (first, receipt) = start(&mut next)?;
+        let second = first.then_resident(&mut peer, &links)?;
+        let drain = second
+            .cancel_into_drain()
+            .unwrap_or_else(|_| panic!("expected movable ANE drain"));
+        assert!(receipt.outcome().is_some());
+        assert_eq!(next.availability()?, slots(1, 0));
+        assert_eq!(peer.availability()?, slots(1, 0));
+        drain.wait()?;
+        assert_eq!(next.availability()?, slots(2, 1));
+        assert_eq!(peer.availability()?, slots(2, 1));
+        take_traffic();
+        let (first, receipt) = start(&mut next)?;
+        let second = first.then_resident(&mut peer, &links)?;
+        assert_eq!(next.availability()?, slots(1, 0));
+        assert_eq!(peer.availability()?, slots(1, 0));
+        let final_step = second.finish(&mut [out(&mut y)])?;
+        let copied = take_traffic();
+        assert_eq!(
+            (copied.seed, copied.read, copied.input, copied.output),
+            (64, 0, 32, 32)
+        );
+        assert_eq!(next.availability()?, slots(2, 1));
+        assert!(receipt.outcome().is_none());
+        assert!(std::ptr::eq(base.get(), branch.pin()?.get()));
+        let (writer, result) = final_step.publish_to_fixed()?;
+        assert_eq!(result.version().epoch(), 1);
+        result.get().read(&mut [out(&mut a), out(&mut b)])?;
+        assert_eq!((a, b, y), (fill(28.), fill(47.), fill(68.)));
+        drop((writer, result, peer));
+        books.check(bank + total);
+        books.limit(bank + total);
+    }
     // Transfer only the ordinary result between two fixed instances.
     // A state round trip cannot fit either edge's allowance.
     {
