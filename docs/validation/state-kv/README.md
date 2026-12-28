@@ -422,6 +422,38 @@ Metal runs before the budget check and one afterwards. Each run reported
 checks zero additional exports or imports on refusal. These are logical
 payloads for a synthetic FP32 stage. KV storage stays on the Host.
 
+#### Resume an active package without a checkpoint file
+
+The [live resume test](../../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/package/mixed.rs)
+starts on CPU in a directory and resumes from a separate load of the ZIP.
+Sharing the slot owners and processor allocation scope costs zero logical
+payload bytes at the first move. Pin the original branch and verify a
+private second page after the next call. When moving back, refuse a 55 B
+budget for 32 B of KV, 16 B of recurrent fields and 8 B of retained output.
+Fill the receiving page pool and fail the last import with a 56 B budget.
+Check the original state and retry on a fresh CPU row store. Compare turns,
+fields, KV and the next output against an uninterrupted dense CPU worker.
+
+For Metal use the same plugin setup and environment as the preceding
+pressure test. Select the exact case below under its built-in host lock.
+
+```sh
+NXRT_DRIFT_COMPILE_PARTITION=1 NXRT_DRIFT_METAL_TIMING=1 \
+  NXRT_DRIFT_METAL_TRANSFER_TIMING=1 \
+  bazel-bin/_nxrt-engine-test-state_kv_pages --ignored --exact \
+  invoke::slots::workflow::package::mixed::live_resume_from_cpu_through_metal_back_to_paged_rows \
+  --test-threads=1 --nocapture
+```
+
+On M5 Ultra with ORT disabled the middle call produced one Drift Metal run,
+40 B of Host inputs and 56 B of direct outputs. These are execution bytes,
+separate from the transfer budget. KV pages stayed on the Host.
+
+The [package identity test](../../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/package.rs)
+also compares canonical checkpoint bytes after resume, including output
+cursors. Change the loaded seed, external weights or graph independently.
+Each must fail before admitting the transfer.
+
 #### Reuse recovery copies during Device handoff
 
 The [resident standby tests](../../../crates/nxrt-session/src/state/feedback/resident/tests/growth/standby.rs)

@@ -27,7 +27,6 @@ const SESSION: &str = "managed";
 /// One immutable interpreter plan, with reusable component sessions.
 pub struct ManagedWorkflow {
     plan: ManagedPlan,
-    checkpoint_identity: Option<[u8; 32]>,
     graphs: ManagedComponents,
     tensors: BTreeMap<String, InferenceSession>,
     allocator: HostTensorAllocator,
@@ -63,6 +62,13 @@ impl WorkflowCheckpoint {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Transfer {
+    Handoff,
+    Migrate(u64),
+    Resume(u64),
+}
+
 /// An exclusive, checked handoff of one committed workflow boundary.
 /// Drop the plan to keep the source unchanged. Neither planning nor
 /// installation runs a graph or grants a second writer.
@@ -70,12 +76,13 @@ impl WorkflowCheckpoint {
 pub struct WorkflowHandoff<'a> {
     target: &'a ManagedWorkflow,
     state: &'a mut ManagedWorkflowState,
+    transfer: Transfer,
     host_copy_bytes: u64,
     migrations: BTreeMap<&'a str, nxrt_session::state::StateMigration<'a>>,
 }
 
 impl WorkflowHandoff<'_> {
-    /// Logical Host payload for cross-scope tensor carries and migrated slots.
+    /// Logical Host payload for cross-scope carries, resumed outputs and migrated slots.
     /// Excludes staging, descriptors, allocator overhead and store packing.
     pub fn host_copy_bytes(&self) -> u64 {
         self.host_copy_bytes
@@ -91,10 +98,13 @@ impl WorkflowHandoff<'_> {
     /// Stage all tensor carries and owner changes before transferring authority.
     /// A failed allocation or copy leaves the original state usable.
     pub fn install(mut self) -> Result<()> {
-        let runtime = self
-            .target
-            .plan
-            .worker_with_carries(&self.state.runtime, SESSION)?;
+        let plan = &self.target.plan;
+        let runtime = match self.transfer {
+            Transfer::Resume(_) => plan.fork(&self.state.runtime, SESSION)?,
+            Transfer::Handoff | Transfer::Migrate(_) => {
+                plan.worker_with_carries(&self.state.runtime, SESSION)?
+            }
+        };
         let slots = if self.migrations.is_empty() {
             self.state.slots.clone()
         } else {
@@ -149,7 +159,7 @@ impl ManagedWorkflowState {
     }
 
     /// Counts committed turns of the current workflow, including read-only turns.
-    /// A successful handoff starts a new workflow at turn zero.
+    /// Handoff and migration start at turn zero. Package resume preserves the turn.
     pub fn turn(&self) -> u64 {
         self.runtime.session_turn_version(SESSION)
     }
@@ -302,9 +312,17 @@ impl ManagedWorkflow {
         let Declaration {
             workflow: w,
             compiled,
-            policy,
+            mut policy,
             checkpoint,
         } = declaration;
+        policy.checkpoint = checkpoint.map(|h| {
+            let identity = h.finalize().into();
+            if assets.is_some() {
+                CheckpointIdentity::Package(identity)
+            } else {
+                CheckpointIdentity::Program(identity)
+            }
+        });
         for session in sessions.values_mut() {
             session.set_state_allocator(allocator.clone());
         }
@@ -417,7 +435,6 @@ impl ManagedWorkflow {
         }
         drop(signatures);
         Ok(Self {
-            checkpoint_identity: checkpoint.map(|h| h.finalize().into()),
             plan: ManagedPlan::new(w, compiled, scope, assets),
             graphs,
             tensors,
@@ -474,7 +491,7 @@ impl ManagedWorkflow {
         &'a self,
         state: &'a mut ManagedWorkflowState,
     ) -> Result<WorkflowHandoff<'a>> {
-        self.plan_transfer(state, None)
+        self.plan_transfer(state, Transfer::Handoff)
     }
 
     /// Like [Self::plan_handoff], but allow exact Host migration of foreign
@@ -485,13 +502,30 @@ impl ManagedWorkflow {
         state: &'a mut ManagedWorkflowState,
         max_host_bytes: u64,
     ) -> Result<WorkflowHandoff<'a>> {
-        self.plan_transfer(state, Some(max_host_bytes))
+        self.plan_transfer(state, Transfer::Migrate(max_host_bytes))
+    }
+
+    /// Move one committed run to another loading of the same package program.
+    /// Preserve its turn, output cursors and semantic cells, even for slots
+    /// initialized automatically at startup. Share owners or budget the exact
+    /// migration. Installation creates a fresh lineage and consumes the old
+    /// execution right. Fork first to keep a second writer.
+    ///
+    /// Both programs must permit portable checkpoints. The caller authorizes
+    /// the transfer within one deployment and isolation domain. Matching
+    /// package contents alone cannot establish that authorization.
+    pub fn plan_resume<'a>(
+        &'a self,
+        state: &'a mut ManagedWorkflowState,
+        max_host_bytes: u64,
+    ) -> Result<WorkflowHandoff<'a>> {
+        self.plan_transfer(state, Transfer::Resume(max_host_bytes))
     }
 
     fn plan_transfer<'a>(
         &'a self,
         state: &'a mut ManagedWorkflowState,
-        migration_budget: Option<u64>,
+        transfer: Transfer,
     ) -> Result<WorkflowHandoff<'a>> {
         let target = &self.graphs;
         ensure!(
@@ -503,7 +537,27 @@ impl ManagedWorkflow {
                 "handoff would grant branch access, use a destination that also denies branching",
             )?;
         }
-        let mut host_copy_bytes = self.plan.check_carries(&state.runtime, SESSION)?;
+        let migration_budget = match transfer {
+            Transfer::Handoff => None,
+            Transfer::Migrate(limit) | Transfer::Resume(limit) => Some(limit),
+        };
+        let resume = matches!(transfer, Transfer::Resume(_));
+        let mut host_copy_bytes = if resume {
+            let (Some(CheckpointIdentity::Package(from)), Some(CheckpointIdentity::Package(to))) =
+                (&state.policy.checkpoint, &target.policy.checkpoint)
+            else {
+                anyhow::bail!(
+                    "resume requires two checkpoint-enabled package programs, open both packages with branch access and pkg.nxrt.state.slots@1 or use explicit handoff"
+                );
+            };
+            ensure!(
+                from == to,
+                "package identity differs, resume the same workflow with its original graphs, weights and input assets"
+            );
+            self.plan.resume_copy_bytes(&state.runtime, SESSION)?
+        } else {
+            self.plan.check_carries(&state.runtime, SESSION)?
+        };
         let mut migrations = BTreeMap::new();
         let source = state.runtime.resolved_state_plan().opaque_slots();
         for group in source.groups().values() {
@@ -516,7 +570,7 @@ impl ManagedWorkflow {
         }
         for (id, (init, input)) in &target.slots {
             ensure!(
-                *init == SlotInitializer::Required,
+                resume || *init == SlotInitializer::Required,
                 "destination slot {id:?} starts automatically, declare a required initializer for handoff"
             );
             let value = state.slots.get(id).with_context(|| {
@@ -547,6 +601,7 @@ impl ManagedWorkflow {
         Ok(WorkflowHandoff {
             target: self,
             state,
+            transfer,
             host_copy_bytes,
             migrations,
         })
@@ -600,9 +655,11 @@ impl ManagedWorkflow {
             slots: &self.graphs.slots,
             allocator: &self.allocator,
             artifacts,
-            program: self.checkpoint_identity.context(
+            program: match self.graphs.policy.checkpoint.as_ref().context(
                 "missing checkpoint identity, reopen the workflow with checkpoint permission",
-            )?,
+            )? {
+                CheckpointIdentity::Program(id) | CheckpointIdentity::Package(id) => *id,
+            },
             limits,
         })
     }
