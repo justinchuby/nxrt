@@ -263,7 +263,7 @@ pub fn dump_session_ep_context(
     // can borrow its bytes / version for the duration of the dump.
     struct Owned {
         source: String,
-        ctx: EpContext,
+        ctx: EpContext<'static>,
         partition_name: String,
         covered_nodes: Vec<NodeId>,
     }

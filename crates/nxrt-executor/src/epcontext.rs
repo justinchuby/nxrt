@@ -1,13 +1,14 @@
 //! Restore compiled contexts on the providers that own their source keys.
 
 use std::collections::{HashMap, hash_map::Entry};
+use std::hash::{Hash, Hasher};
 use std::path::Path;
 
 use nxrt_ep_api::{
     EpContext, EpContextRegistry, EpError, EpId, ExecutionProvider, build_ep_context_registry,
 };
 use nxrt_ir::{Graph, NodeId};
-use nxrt_loader::{EpContextNode, ep_context_nodes, resolve_ep_context};
+use nxrt_loader::{EpContextBlob, EpContextNode, ep_context_nodes, resolve_ep_context};
 
 use crate::{PreparationError, Result};
 
@@ -105,11 +106,37 @@ pub fn bind_ep_context_nodes(
     Ok(())
 }
 
+// Keep one mapping or graph borrow per unique binary. A duplicate key
+// releases its mapping immediately. Storage kind and path do not participate
+// in equality, so an embedded primary can share with a sidecar.
+struct Payload<'g>(EpContextBlob<'g>);
+
+impl Hash for Payload<'_> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.0.bytes().hash(state);
+    }
+}
+
+impl PartialEq for Payload<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.bytes() == other.0.bytes()
+    }
+}
+
+impl Eq for Payload<'_> {}
+
+struct Pending<'a, 'g> {
+    ep: &'a dyn ExecutionProvider,
+    primary: &'a EpContextNode<'g>,
+    covered: Vec<NodeId>,
+    payload: Option<EpContextBlob<'g>>,
+}
+
 fn dispatch_contexts(
     graph: &Graph,
     model_dir: &Path,
     eps: &[(EpId, &dyn ExecutionProvider)],
-    mut dispatch: impl FnMut(&dyn ExecutionProvider, &EpContext) -> Result<()>,
+    mut dispatch: impl FnMut(&dyn ExecutionProvider, &EpContext<'_>) -> Result<()>,
 ) -> Result<EpContextPlacement> {
     let nodes: Vec<EpContextNode<'_>> = ep_context_nodes(graph).collect();
     if nodes.is_empty() {
@@ -130,29 +157,24 @@ fn dispatch_contexts(
     for node in nodes.iter().filter(|n| n.main_context) {
         let ep = claim_ep(&registry, &ep_by_id, node)?;
         node.validate_target()?;
-        let bytes = resolve_ep_context(model_dir, node)?.into_bytes();
-        let index = match payloads.entry((node.source, bytes)) {
+        let payload = Payload(resolve_ep_context(model_dir, node)?);
+        let index = match payloads.entry((node.source, payload)) {
             Entry::Vacant(entry) => {
                 let index = pending.len();
                 entry.insert(index);
-                pending.push((
+                pending.push(Pending {
                     ep,
-                    node,
-                    EpContext::new(
-                        ep.name(),
-                        node.sdk_version.unwrap_or_default(),
-                        Vec::new(),
-                        vec![node.node],
-                        node.hardware_architecture.unwrap_or_default(),
-                    ),
-                ));
+                    primary: node,
+                    covered: vec![node.node],
+                    payload: None,
+                });
                 index
             }
             Entry::Occupied(entry) => {
                 let index = *entry.get();
-                let (_, first, ctx) = &mut pending[index];
-                check_target(first, node)?;
-                ctx.covered_nodes.push(node.node);
+                let group = &mut pending[index];
+                check_target(group.primary, node)?;
+                group.covered.push(node.node);
                 index
             }
         };
@@ -182,16 +204,35 @@ fn dispatch_contexts(
             "reference {:?} has multiple binaries for source {:?} partition {:?}; use distinct partition names",
             node.node, node.source, node.partition_name
         )))?;
-        let (_, primary, ctx) = &mut pending[index];
-        check_target(primary, node)?;
-        ctx.covered_nodes.push(node.node);
+        let group = &mut pending[index];
+        check_target(group.primary, node)?;
+        group.covered.push(node.node);
         handled.push(node.node);
     }
 
-    for ((_, bytes), index) in payloads {
-        pending[index].2.data = bytes;
+    // Transfer the owners back into first-declaration order. All target
+    // and reference checks finish before the first provider callback.
+    for ((_, Payload(blob)), index) in payloads {
+        pending[index].payload = Some(blob);
     }
-    for (ep, _, ctx) in pending {
+    for Pending {
+        ep,
+        primary: node,
+        covered,
+        payload,
+    } in pending
+    {
+        let blob = payload.ok_or_else(|| PreparationError::Internal(format!(
+            "lost the resolved EPContext payload for primary {:?} before dispatch to {}. Report this executor error",
+            node.node, ep.name()
+        )))?;
+        let ctx = EpContext::new(
+            ep.name(),
+            node.sdk_version.unwrap_or_default(),
+            blob.bytes(),
+            covered,
+            node.hardware_architecture.unwrap_or_default(),
+        );
         dispatch(ep, &ctx)?;
     }
 

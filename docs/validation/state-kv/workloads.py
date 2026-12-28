@@ -148,6 +148,7 @@ CASES = {
         "layers::receipts::memory_waiter_revalidates_its_original_version_after_another_call_commits",
         "layers::sampling::cancelled_sample_after_two_of_four_matches_uninterrupted_generation",
         "layers::sparse::misaligned_checkpoints_restore_32_and_replay_only_the_verified_suffix",
+        "negotiation::restoring_a_compiled_context_borrows_inline_and_mapped_bytes",
         "negotiation::only_a_decline_allows_fallback_and_every_failed_stage_retains_its_parent",
         "replica::dispatch::chunks::nineteen_rows_publish_only_the_chosen_prefix",
         "replica::dispatch::import::incomplete_import_retires_its_pages_and_preserves_the_live_history",

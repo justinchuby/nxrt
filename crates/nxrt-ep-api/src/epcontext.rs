@@ -19,6 +19,7 @@
 //! registry maps key → EP. Adding a new compiled EP requires **no change** to
 //! loader/session dispatch code.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use crate::error::{EpError, Result};
@@ -33,14 +34,16 @@ use crate::provider::{EpId, ExecutionProvider};
 /// `EpContextNode`/`EpContextBlob` (which is the serialized, in-graph,
 /// tool-portable interchange form); the session maps between the two.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct EpContext {
+pub struct EpContext<'a> {
     /// Name of the EP that produced (and must consume) this context.
     pub ep_name: String,
     /// SDK/toolchain version that generated the context (maps to the node's
     /// `ep_sdk_version` attribute — used for invalidation / diagnostics).
     pub ep_version: String,
     /// Opaque compiled vendor blob (maps to the node's `ep_cache_context`).
-    pub data: Vec<u8>,
+    /// Restore may borrow from the graph or a read-only file mapping for
+    /// this call. Use [Self::into_owned] to retain bytes past the borrow.
+    pub data: Cow<'a, [u8]>,
     /// Nodes this context covers. During binding these are the graph-local
     /// EPContext occurrences for one binary, including resolved references.
     pub covered_nodes: Vec<nxrt_ir::NodeId>,
@@ -49,21 +52,33 @@ pub struct EpContext {
     pub device_fingerprint: String,
 }
 
-impl EpContext {
+impl<'a> EpContext<'a> {
     /// Construct a runtime context from its parts.
     pub fn new(
         ep_name: impl Into<String>,
         ep_version: impl Into<String>,
-        data: Vec<u8>,
+        data: impl Into<Cow<'a, [u8]>>,
         covered_nodes: Vec<nxrt_ir::NodeId>,
         device_fingerprint: impl Into<String>,
     ) -> Self {
         Self {
             ep_name: ep_name.into(),
             ep_version: ep_version.into(),
-            data,
+            data: data.into(),
             covered_nodes,
             device_fingerprint: device_fingerprint.into(),
+        }
+    }
+
+    /// Detach a context from its source. Move an owned payload without
+    /// copying and copy a borrowed payload only when the EP needs it.
+    pub fn into_owned(self) -> EpContext<'static> {
+        EpContext {
+            ep_name: self.ep_name,
+            ep_version: self.ep_version,
+            data: Cow::Owned(self.data.into_owned()),
+            covered_nodes: self.covered_nodes,
+            device_fingerprint: self.device_fingerprint,
         }
     }
 }
@@ -278,7 +293,7 @@ mod tests {
             self.source_keys.clone()
         }
 
-        fn save_context(&self) -> Result<EpContext> {
+        fn save_context(&self) -> Result<EpContext<'static>> {
             Ok(EpContext::new(
                 self.name(),
                 "1.2.3",
@@ -288,7 +303,7 @@ mod tests {
             ))
         }
 
-        fn load_context(&self, ctx: &EpContext) -> Result<()> {
+        fn load_context(&self, ctx: &EpContext<'_>) -> Result<()> {
             if ctx.data == Self::BLOB {
                 Ok(())
             } else {
@@ -481,6 +496,20 @@ mod tests {
     }
 
     #[test]
+    fn retaining_a_context_detaches_only_borrowed_payloads() {
+        let mut bytes = vec![0, 255, 42];
+        let view = EpContext::new("mock", "1", bytes.as_slice(), vec![], "cpu");
+        assert_eq!(view.data.as_ptr(), bytes.as_ptr());
+        let retained = view.into_owned();
+        bytes[0] = 1;
+        assert_eq!(retained.data.as_ref(), &[0, 255, 42]);
+
+        let ptr = bytes.as_ptr();
+        let saved = EpContext::new("mock", "1", bytes, vec![], "cpu");
+        assert_eq!(saved.into_owned().data.as_ptr(), ptr);
+    }
+
+    #[test]
     fn save_load_round_trip_preserves_bytes() {
         let mock = MockCompiledEp::new();
         let ctx = mock.save_context().unwrap();
@@ -493,7 +522,7 @@ mod tests {
 
         // A tampered blob is rejected.
         let mut bad = ctx.clone();
-        bad.data.push(0xFF);
+        bad.data.to_mut().push(0xFF);
         assert!(mock.load_context(&bad).is_err());
     }
 

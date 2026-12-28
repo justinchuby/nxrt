@@ -746,7 +746,7 @@ impl ExecutionProvider for QnnExecutionProvider {
         ]
     }
 
-    fn save_context(&self) -> nxrt_ep_api::Result<EpContext> {
+    fn save_context(&self) -> nxrt_ep_api::Result<EpContext<'static>> {
         self.serialize_context(self.identity.get_or_init_context()?.as_ref())
     }
 
@@ -755,7 +755,7 @@ impl ExecutionProvider for QnnExecutionProvider {
         graph: &Graph,
         nodes: &[NodeId],
         partition_name: &str,
-    ) -> nxrt_ep_api::Result<EpContext> {
+    ) -> nxrt_ep_api::Result<EpContext<'static>> {
         let invalid = || {
             EpError::KernelFailed(format!(
                 "QNN export requires one compiled node owned by this provider for partition {partition_name:?}; select the matching node and qnn_graph_name from the executable graph"
@@ -770,7 +770,7 @@ impl ExecutionProvider for QnnExecutionProvider {
         self.serialize_context(artifact.kernel.shared_context())
     }
 
-    fn load_context(&self, ctx: &EpContext) -> nxrt_ep_api::Result<()> {
+    fn load_context(&self, ctx: &EpContext<'_>) -> nxrt_ep_api::Result<()> {
         let mut binding = self
             .identity
             .context
@@ -798,7 +798,7 @@ impl ExecutionProvider for QnnExecutionProvider {
     fn bind_context(
         &self,
         graph: &Graph,
-        ctx: &EpContext,
+        ctx: &EpContext<'_>,
         session: Option<&SharedWeightSessionGuard>,
     ) -> nxrt_ep_api::Result<Vec<Node>> {
         self.bind_binary(graph, ctx, session).map_err(Into::into)
