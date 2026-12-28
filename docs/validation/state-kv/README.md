@@ -520,6 +520,11 @@ rejects the Host bridge before readback. With two free banks it stages
 a 64-byte checkpoint and produces the same 37. Discard that result
 without advancing the source. Compare both fields and the output of
 the shared path against a separate explicit checkpoint and upload.
+With a prepared independent input occupying one bank, submit with zero
+transfer allowance, release the caller's pin and cancel after completion.
+Check the original writer and both free destination banks. On a separate
+fork force a 64-byte checkpoint upload even though sharing is available.
+Compare both committed fields and the output with the reference.
 All grants return to zero. The IOSurface unit test also rejects a stride
 mismatch in just the second field and an allocation short by one byte.
 
@@ -568,6 +573,13 @@ Cancel a completed private step and reserve the same epoch again. Reject
 the old publication and publish the replacement with a Host standby after
 dropping its program. Check local drain refusal, discard and failed
 standby preparation all release the reservation.
+
+Simulate source loss after saving a Host checkpoint. Reject an insufficient
+upload limit, inject an upload failure and retry without another source
+read. Test explicit replicas with direct sharing, a retained Host copy
+and a fresh readback from the selected replica. Reject same-epoch siblings,
+stale cuts and foreign slot owners. The ANE tests exercise these transfer
+routes on one machine. Only the mock injects physical read failure.
 
 With three banks and one lane, hold a submission and seed the spare
 bank while the lane is busy. With two lanes, verify that even a completed

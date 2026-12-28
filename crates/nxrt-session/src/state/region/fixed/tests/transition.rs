@@ -10,12 +10,16 @@ const BOTH: ResidentTransferLimits = ResidentTransferLimits {
 #[derive(Default, Clone)]
 struct Source {
     reads: Rc<Cell<usize>>,
+    offline: Rc<Cell<bool>>,
     cancel: Rc<Cell<Option<WriteCancellation>>>,
 }
 
 impl FeedbackSnapshot for Source {
     fn read(&self, out: &mut [TensorMut]) -> EpResult<()> {
         self.reads.set(self.reads.get() + 1);
+        if self.offline.get() {
+            return Err(EpError::KernelFailed("source device lost".into()));
+        }
         for (t, value) in out.iter_mut().zip([1, 2]) {
             nxrt_ep_api::tensor::host::write_dense_bytes(t, &[value; 16])?;
         }
@@ -268,5 +272,152 @@ fn local_drain_releases_source_before_retirement() -> Result<()> {
     assert!(weak.upgrade().is_none());
     assert!(local.wait_timeout(Duration::ZERO));
     local.wait()?;
+    Ok(())
+}
+
+#[test]
+fn recover_from_saved_checkpoint_after_source_loss_and_failed_upload() -> Result<()> {
+    let (first, mut next, source) = pair()?;
+    let host = HostTensorAllocator::standalone();
+    let head = StateHandle::new(first.origin.version(Box::new(source.clone())));
+    let original = head.pin()?;
+    let saved = original.host_checkpoint(&host, 32)?;
+    drop(first);
+    source.offline.set(true);
+    let reserve = || head.reserve(original.version());
+    let mut outputs = [[0; 4]; 2];
+    let error = next
+        .plan_step(reserve()?)?
+        .submit(&host, BOTH, &[])
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("source device lost"), "{error}");
+    assert_eq!(source.reads.get(), 2);
+
+    let (_, mut foreign, _) = pair()?;
+    let error = foreign
+        .plan_step_from_checkpoint(reserve()?, &saved)
+        .err()
+        .unwrap();
+    assert!(
+        error.to_string().contains("foreign TensorBundle"),
+        "{error}"
+    );
+
+    let limits = ResidentTransferLimits {
+        host_staging: 0,
+        device_inputs: 32,
+    };
+    next.kernel = Box::new(Driver::new(
+        next.storage(),
+        Some(Box::new(|| {
+            Err(EpError::KernelFailed("upload fault".into()))
+        })),
+    ));
+    let plan = next.plan_step_from_checkpoint(reserve()?, &saved)?;
+    assert_eq!(
+        plan.transfer(),
+        ResidentTransfer::Checkpoint { upload_bytes: 32 }
+    );
+    assert!(plan.submit(&host, Default::default(), &[]).is_err());
+    let error = next
+        .plan_step_from_checkpoint(reserve()?, &saved)?
+        .submit(&host, limits, &[])
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("upload fault"), "{error}");
+    assert!(std::ptr::eq(head.pin()?.get(), original.get()));
+
+    let pending = next
+        .plan_step_from_checkpoint(reserve()?, &saved)?
+        .submit(&host, limits, &[])?;
+    drop(saved);
+    let ready = pending.finish(&mut outputs.each_mut().map(output))?;
+    assert_eq!(outputs, [[0x02020202; 4], [0x01010101; 4]]);
+    assert!(std::ptr::eq(head.pin()?.get(), original.get()));
+    let committed = ready.publish()?;
+    assert_eq!(committed.version().epoch(), 1);
+    next.check(committed.get())?;
+    assert_eq!(source.reads.get(), 2);
+    Ok(())
+}
+
+#[test]
+fn recover_from_replica_uses_only_the_selected_backing() -> Result<()> {
+    let (mut first, mut next, source) = pair()?;
+    let host = HostTensorAllocator::standalone();
+    let head = StateHandle::new(first.origin.version(Box::new(source.clone())));
+    let original = head.pin()?;
+    let saved = original.host_checkpoint(&host, 32)?;
+    let upload = FixedBundleUpload::DeviceOnly { max_bytes: 32 };
+    let bridge = first.replicate(&saved, upload)?;
+    let retained = first.replicate(&saved, FixedBundleUpload::KeepHost { max_bytes: 32 })?;
+    let local = next.replicate(&saved, upload)?;
+    drop((first, saved));
+    source.offline.set(true);
+    let reserve = || head.reserve(original.version());
+    let mut outputs = [[0; 4]; 2];
+    // Both copies have the opposite slot order. Only one has a standby.
+    let plan = next.plan_step_from_replica(reserve()?, &bridge)?;
+    assert!(matches!(plan.transfer(), ResidentTransfer::ViaHost { .. }));
+    drop(bridge);
+    let ready = plan.stage(&host, BOTH, &[], &mut outputs.each_mut().map(output))?;
+    assert_eq!(outputs, [[0x02020202; 4], [0x01010101; 4]]);
+    drop(ready);
+    let plan = next.plan_step_from_replica(reserve()?, &retained)?;
+    assert_eq!(
+        plan.transfer(),
+        ResidentTransfer::Checkpoint { upload_bytes: 32 }
+    );
+    drop(retained);
+    let limits = ResidentTransferLimits {
+        host_staging: 0,
+        device_inputs: 32,
+    };
+    drop(plan.submit(&host, limits, &[])?);
+    assert!(std::ptr::eq(head.pin()?.get(), original.get()));
+    let plan = next.plan_step_from_replica(reserve()?, &local)?;
+    assert_eq!(plan.transfer(), ResidentTransfer::Shared { bytes: 32 });
+    drop(local);
+    let step = plan.submit(&host, Default::default(), &[])?;
+    outputs = [[0; 4]; 2];
+    let committed = step
+        .finish(&mut outputs.each_mut().map(output))?
+        .publish()?;
+    assert_eq!(outputs, [[0x02020202; 4], [0x01010101; 4]]);
+    assert_eq!(committed.version().epoch(), 1);
+    assert_eq!(source.reads.get(), 1);
+    Ok(())
+}
+
+#[test]
+fn reject_foreign_and_stale_recovery_pins_before_dispatch() -> Result<()> {
+    let (first, mut next, source) = pair()?;
+    let host = HostTensorAllocator::standalone();
+    let head = StateHandle::new(first.origin.version(Box::new(source)));
+    let old = head.pin()?;
+    let saved = old.host_checkpoint(&host, 32)?;
+    let local = next.replicate(&saved, FixedBundleUpload::DeviceOnly { max_bytes: 32 })?;
+    let sibling = old.fork();
+    let version = sibling.version()?;
+    let reserve = || sibling.reserve(&version);
+    assert!(matches!(
+        next.plan_step_from_checkpoint(reserve()?, &saved),
+        Err(SessionError::StateConflict(StateConflict::Foreign))
+    ));
+    assert!(matches!(
+        next.plan_step_from_replica(reserve()?, &local),
+        Err(SessionError::StateConflict(StateConflict::Foreign))
+    ));
+    let new = head.reserve(old.version())?.restore(&old)?;
+    assert!(matches!(
+        next.plan_step_from_checkpoint(head.reserve(&new)?, &saved),
+        Err(SessionError::StateConflict(StateConflict::Stale { .. }))
+    ));
+    assert!(matches!(
+        next.plan_step_from_replica(head.reserve(&new)?, &local),
+        Err(SessionError::StateConflict(StateConflict::Stale { .. }))
+    ));
+    head.reserve(&new)?.ensure_active()?;
     Ok(())
 }

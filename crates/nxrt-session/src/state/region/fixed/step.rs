@@ -9,7 +9,7 @@ use crate::{
 enum Input {
     Shared(VersionPin<FixedBundleVersion>),
     Checkpoint(VersionPin<StateSlots>),
-    ViaHost,
+    ViaHost(VersionPin<FixedBundleVersion>),
 }
 
 /// A checked route for one fixed-bundle transition under an existing writer.
@@ -31,18 +31,59 @@ impl FixedBundleProgram {
         ticket: WriteTicket<FixedBundleVersion>,
     ) -> Result<FixedBundleStep<'_>> {
         ticket.ensure_active()?;
-        let source = ticket.base();
-        let input = if let Some(shared) = self.try_share(source)? {
-            Input::Shared(shared)
-        } else if let Some(saved) = source.host_standby() {
-            Input::Checkpoint(saved)
-        } else {
-            Input::ViaHost
-        };
+        let input = self.device_input(ticket.base())?;
         Ok(FixedBundleStep {
             target: self,
             ticket,
             input,
+        })
+    }
+
+    /// Recover from an exact Host pin even if the original device is
+    /// inaccessible. Skip physical sharing and readback. Budget the upload
+    /// and keep the original head until the first successful publication.
+    pub fn plan_step_from_checkpoint(
+        &mut self,
+        ticket: WriteTicket<FixedBundleVersion>,
+        checkpoint: &VersionPin<StateSlots>,
+    ) -> Result<FixedBundleStep<'_>> {
+        ticket.ensure_active()?;
+        checkpoint.version().check(ticket.base().version())?;
+        // Exact replicas retain the same logical schema. A permutation is
+        // valid because the checkpoint binds fields by slot name.
+        self.matches_slot_order(ticket.base().get())?;
+        Ok(FixedBundleStep {
+            target: self,
+            ticket,
+            input: Input::Checkpoint(checkpoint.clone()),
+        })
+    }
+
+    /// Select only the supplied replica for sharing, standby or readback.
+    /// The caller chooses a replica independent of the failed resource.
+    /// A matching version alone cannot prove physical independence.
+    pub fn plan_step_from_replica(
+        &mut self,
+        ticket: WriteTicket<FixedBundleVersion>,
+        replica: &VersionPin<FixedBundleVersion>,
+    ) -> Result<FixedBundleStep<'_>> {
+        ticket.ensure_active()?;
+        replica.version().check(ticket.base().version())?;
+        let input = self.device_input(replica)?;
+        Ok(FixedBundleStep {
+            target: self,
+            ticket,
+            input,
+        })
+    }
+
+    fn device_input(&self, source: &VersionPin<FixedBundleVersion>) -> Result<Input> {
+        Ok(if let Some(shared) = self.try_share(source)? {
+            Input::Shared(shared)
+        } else if let Some(saved) = source.host_standby() {
+            Input::Checkpoint(saved)
+        } else {
+            Input::ViaHost(source.clone())
         })
     }
 }
@@ -57,7 +98,7 @@ impl FixedBundleStep<'_> {
             Input::Checkpoint(_) => ResidentTransfer::Checkpoint {
                 upload_bytes: bytes,
             },
-            Input::ViaHost => ResidentTransfer::ViaHost {
+            Input::ViaHost(_) => ResidentTransfer::ViaHost {
                 bytes_per_direction: bytes,
                 peak_staging_bytes: bytes,
             },
@@ -132,11 +173,7 @@ impl FixedBundleStep<'_> {
         let base = match self.input {
             Input::Shared(pin) => pin,
             Input::Checkpoint(pin) => upload(pin)?,
-            Input::ViaHost => upload(
-                self.ticket
-                    .base()
-                    .host_checkpoint(host, limits.host_staging)?,
-            )?,
+            Input::ViaHost(source) => upload(source.host_checkpoint(host, limits.host_staging)?)?,
         };
         self.ticket.ensure_active()?;
         let result = run(self.target, base.get())?;
