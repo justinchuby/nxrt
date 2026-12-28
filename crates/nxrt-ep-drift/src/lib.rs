@@ -1069,6 +1069,35 @@ fn batch_specializable(node: &Node, opset: u64) -> bool {
         ) || dropout::Dropout::legacy_identity(node, opset))
 }
 
+// Only replace symbolic axes that enumerate independent rows. The
+// geometry parser still validates K, the weight, bias and static extents.
+// The runtime kernel repeats those checks on the actual input shapes.
+fn admission_input_shape(node: &Node, opset: u64, shapes: &[Shape]) -> Option<Vec<usize>> {
+    let shape = shapes.first()?;
+    if !batch_specializable(node, opset) || shape.iter().all(|d| d.as_static().is_some()) {
+        return as_static_shape(shape);
+    }
+    let prefix = if node.op_type == "Gemm" {
+        if shape.len() < 2
+            || (opset < nxrt_ir::gemm::ND_GEMM_OPSET && shape.len() != 2)
+            || node.attr("transA").is_some_and(|v| v.as_int() != Some(0))
+            || shapes
+                .get(2)
+                .is_some_and(|bias| bias.iter().rev().skip(1).any(|d| d.as_static() != Some(1)))
+        {
+            return None;
+        }
+        shape.len() - 1
+    } else {
+        1
+    };
+    shape
+        .iter()
+        .enumerate()
+        .map(|(i, d)| d.as_static().or_else(|| (i < prefix).then_some(1)))
+        .collect()
+}
+
 fn region_defaults() -> onnx_std::canonical::Canonicalization {
     onnx_std::canonical::Canonicalization {
         attributes: true,
@@ -1892,7 +1921,7 @@ impl ExecutionProvider for DriftProvider {
         } else if matches!(opcode(node, opset), Some(Lowering::Concat)) {
             Some((
                 concat::supports(node, shapes, dtypes),
-                "ML Drift Concat needs compatible rank 1–4 FP16, BF16, FP32 or INT64 inputs",
+                "ML Drift Concat needs compatible rank 1–4 BOOL, FP16, BF16, FP32 or INT64 inputs",
             ))
         } else if node.is_default_domain() && node.op_type == "RMSNormalization" {
             Some((
@@ -2036,28 +2065,12 @@ impl ExecutionProvider for DriftProvider {
                 KernelMatch::unsupported(reason)
             };
         }
-        // A symbolic leading batch does not affect window geometry, per-channel
-        // normalization or a row-wise linear layer. Validate one representative
-        // row here and bind the actual extent in get_kernel.
-        let batch_only = batch_specializable(node, opset)
-            && shapes
-                .first()
-                .and_then(|s| s.first())
-                .is_some_and(|d| d.as_static().is_none())
-            && (node.op_type != "Gemm"
-                || (shapes[0].len() == 2
-                    && node.attr("transA").is_none_or(|v| v.as_int() == Some(0))
-                    && shapes
-                        .get(2)
-                        .is_none_or(|s| s.len() < 2 || s[0].as_static() == Some(1))));
         let shapes = shapes
             .iter()
             .enumerate()
             .map(|(index, shape)| {
-                if batch_only && index == 0 {
-                    let mut dims = as_static_shape(&shape[1..])?;
-                    dims.insert(0, 1);
-                    Some(dims)
+                if index == 0 {
+                    admission_input_shape(node, opset, shapes)
                 } else {
                     as_static_shape(shape)
                 }
@@ -3247,6 +3260,28 @@ mod tests {
         assert!(bundled_backend(dir, None).unwrap_err().contains("Multiple"));
         assert_eq!(bundled_backend(dir, Some(b"opencl")).unwrap(), cl);
         assert_eq!(bundled_backend(dir, Some(b"metal")).unwrap(), metal);
+    }
+
+    #[test]
+    fn symbolic_gemm_only_specializes_independent_rows() {
+        use nxrt_ir::{Dim, SymbolId, static_shape};
+        let mut n = Node::new(NodeId(0), "Gemm", vec![], vec![]);
+        let seq = Dim::Symbolic(SymbolId(0));
+        let mut shapes = vec![
+            vec![Dim::Static(3), seq, Dim::Static(8)],
+            static_shape([8, 16]),
+            static_shape([1, 16]),
+        ];
+        assert_eq!(admission_input_shape(&n, 29, &shapes), Some(vec![3, 1, 8]));
+        assert_eq!(admission_input_shape(&n, 28, &shapes), None);
+        shapes[2] = static_shape([2, 16]);
+        assert_eq!(admission_input_shape(&n, 29, &shapes), None);
+        shapes.pop();
+        shapes[0][2] = seq;
+        assert_eq!(admission_input_shape(&n, 29, &shapes), None);
+        shapes[0][2] = Dim::Static(8);
+        n.attributes.insert("transA".into(), Attribute::Int(1));
+        assert_eq!(admission_input_shape(&n, 29, &shapes), None);
     }
 
     #[test]
