@@ -510,9 +510,10 @@ The writer starts at (1, 4) and moves twice without uploading either input.
 |3|Add|1|(6, 41)|42|
 
 Step 2 has one free destination bank. It goes to the private successor.
-Cancel a submission with input 3, finish it and reject its publication.
-The source still owns the exact original pair. Retry with input 2 and
-publish the first successful forward at epoch 2.
+Cancel a submission with input 3 and transfer the wait to a drain.
+Cancel a second submission and reserve its replacement before finishing
+the old one. Verify the cancelled finish leaves the sentinel output and
+the original pair untouched. Retry with input 2 and publish at epoch 2.
 
 A separate funding authority declines sharing. With one free bank it
 rejects the Host bridge before readback. With two free banks it stages
@@ -563,6 +564,10 @@ The CPU/mock matrix tests two slots in reversed port order. With a
 one spare bank prevents all reads. A retained checkpoint needs only
 32 bytes of input allowance. Cancellation during readback prevents
 upload, and cancellation during upload prevents forward dispatch.
+Cancel a completed private step and reserve the same epoch again. Reject
+the old publication and publish the replacement with a Host standby after
+dropping its program. Check local drain refusal, discard and failed
+standby preparation all release the reservation.
 
 With three banks and one lane, hold a submission and seed the spare
 bank while the lane is busy. With two lanes, verify that even a completed

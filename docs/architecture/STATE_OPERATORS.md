@@ -241,11 +241,12 @@ moving an idle writer without advancing it.
 
 ```rust,ignore
 let ticket = head.reserve(&expected)?;
-let step = destination.plan_step(&ticket)?;
+let cancel = ticket.cancellation(); // Can move to a different thread.
+let step = destination.plan_step(ticket)?;
 let limits = choose_limits(step.transfer())?;
 let pending = step.submit(&host, limits, &inputs)?;
 let candidate = pending.finish(&mut private_outputs)?;
-ticket.publish(candidate)?;
+let committed = candidate.publish()?;
 // The caller may now deliver the outputs.
 ```
 
@@ -263,11 +264,21 @@ Reordering uses slot names after checking the complete owner and schema
 set. No provider failure triggers another route.
 
 `step.stage` offers the same contract synchronously. A failed or discarded
-attempt leaves the head unchanged. The caller can retry with an active
-ticket or drop it. Check cancellation at transfer boundaries and at
-publication. A late device result still needs retirement. To retain a Host
-standby for the new version, call `candidate.with_host_standby` before
-publishing. Subsequent local steps can use the program directly.
+attempt leaves the head unchanged. The plan, pending submission and
+ready step each own the same ticket in turn. Cancellation and retry can
+target the same epoch. Keeping the ticket inside the step prevents the
+retry from publishing the cancelled result. Before dispatch,
+`step.into_ticket()` returns the reservation to try another plan.
+On failure or drop, reserve again against the expected version.
+
+Cancellation stops further transfers and prevents publication. A submitted
+forward can finish privately. If already cancelled on entry, `finish`
+discards the submission without writing outputs. Cancellation can still
+race output writes, so release outputs only after `publish` returns the
+committed pin. To retain a Host standby, call `candidate.with_host_standby`
+before publishing. For the same guard on local steps use `plan_step` on
+the original program. Direct program methods leave publication and
+matching results to reservations entirely to the caller.
 
 ### Cancelling a fixed bundle without blocking the caller
 
@@ -277,21 +288,24 @@ a Host standby while that work retires, it can give up the result and
 transfer just the wait to its own worker.
 
 ```rust,ignore
-drop(ticket);
-match pending.try_into_drain() {
+match pending.cancel_into_drain() {
     Ok(drain) => worker_queue.push(drain),
     Err(local) => local_queue.push(local),
 }
 ```
 
-Only the drain is guaranteed to be `Send`. It has no way to read outputs
-or publish state. A thread-affine provider can return the original
-submission intact. The caller chooses the queues, bounds outstanding
+The managed step cancels before attempting the transfer. Only the worker
+drain is `Send`. Neither drain exposes outputs or permits publication.
+A thread-affine provider returns a local drain. Both release the writer
+and its source pin immediately. Device loans survive until retirement.
+For raw program submissions cancel the separate ticket first and call
+`pending.try_into_drain()`. On refusal use `discard()` on the raw submission.
+The caller chooses the queues, bounds outstanding
 work and retains ownership on enqueue failure. NXRT starts no worker.
 
 Poll `drain.wait_timeout(duration)` or `local.wait_timeout(duration)`.
 Readiness includes failure. Consume a ready item with `drain.wait()?`
-or `local.discard()?` to observe the result. Dropping either item can
+or `local.wait()?` to observe the result. Dropping either item can
 block, so do this outside coordinator locks. A timeout leaves ownership
 unchanged. If completion remains unknown, keep the item isolated and
 budget its storage while admitting replacement work.

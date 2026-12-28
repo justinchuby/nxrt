@@ -38,6 +38,8 @@ CASES = {
         "state::region::fixed::tests::transition::admit_complete_bridge_before_read_and_reorder_by_name",
         "state::region::fixed::tests::transition::reuse_committed_checkpoint_without_read_or_host_staging",
         "state::region::fixed::tests::transition::cancellation_during_read_or_upload_stops_before_forward",
+        "state::region::fixed::tests::transition::cancelled_successor_cannot_advance_a_replacement_at_the_same_epoch",
+        "state::region::fixed::tests::transition::local_drain_releases_source_before_retirement",
         "state::feedback::resident::tests::cached_feedback_runs_on_matching_hardware_and_rebuilds_on_mismatch",
         "state::feedback::resident::tests::embedded_feedback_requires_the_exact_target_and_source_before_publication",
         "state::feedback::resident::tests::captured_banks_follow_actual_base_and_wait_for_readers",

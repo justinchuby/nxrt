@@ -178,10 +178,12 @@ impl FixedBundleKernel for Driver {
     }
     fn submit(
         &mut self,
-        _: &dyn FeedbackSnapshot,
+        base: &dyn FeedbackSnapshot,
         _: &[TensorView],
     ) -> EpResult<Box<dyn FeedbackSubmission>> {
-        panic!("foreign program reached the kernel")
+        Ok(Box::new(transition::Submitted(
+            self.share_snapshot(base).expect("driver input"),
+        )))
     }
 }
 
@@ -691,12 +693,11 @@ fn checkpoint_reorders_by_slot_and_requires_the_entire_authorized_set() -> Resul
     assert!(foreign.try_share(&pin).is_err());
     let mut reordered = bound(&["b", "a"], &[FixedBundleBinding { owner: &wrong, ..a }, b])?;
     let ticket = head.reserve(pin.version())?;
-    let err = reordered.plan_step(&ticket).err().unwrap();
+    let err = reordered.plan_step(ticket).err().unwrap();
     assert!(
         err.to_string().contains("left") && err.to_string().contains("foreign TensorBundle"),
         "{err}"
     );
-    drop(ticket);
     let reason = foreign
         .take_over_checkpoint(&head, &checkpoint, upload)
         .err()
