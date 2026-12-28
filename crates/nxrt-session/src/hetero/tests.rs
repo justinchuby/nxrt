@@ -4311,23 +4311,15 @@ fn partially_pinned_host_placement_keeps_pinned_regions_intact() {
         let first = provider(primary_offers, compile_only);
         let second = provider(vec![offer(&members[2..], 5)], false);
         let probes = crate::placement::SCORED_SOURCE_LEAF_PROBES.get();
-        let plan = PlacementPlanner::new(vec![
+        let mut planner = PlacementPlanner::new(vec![
             EpCandidate::new(EpId(0), first.clone(), hardware.clone()),
             EpCandidate::new(EpId(1), second.clone(), hardware.clone()),
         ])
-        .with_control(control)
-        .with_cost_model(model.clone())
-        .plan_for_session(
-            &graph,
-            Some(&weights),
-            &limits,
-            Some(crate::placement::SessionRegionPlanning {
-                model_path: None,
-                preparation: crate::PreparationOptions::Fixed,
-                weights: &weights,
-                compare_unpinned_covers: cost_requested,
-            }),
-        );
+        .with_control(control);
+        if cost_requested {
+            planner = planner.with_cost_model(model.clone());
+        }
+        let plan = planner.plan(&graph, Some(&weights), &limits);
         if can_compare && crate::session_build::hetero_placement_env_enabled(true) {
             let plan = plan.expect("the closed pinned region leaves unpinned alternatives open");
             let [prefix, tail] = plan.heterogeneous.partitions.as_slice() else {
@@ -4758,6 +4750,52 @@ fn fixed_host_placement_keeps_a_partial_pin_on_a_lone_provider_on_its_previous_p
     assert_eq!(
         session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
         [1., 0., 3., 0.]
+    );
+}
+
+#[test]
+fn public_placement_and_session_share_closed_host_admission() {
+    let graph = build_chain(&["Neg", "Relu"]);
+    let weights = weights();
+    let limits = OnnxLoadLimits::default();
+    let provider = linked_compile_only_cpu(&weights, limits);
+    let control = PlacementControl::new().require_exclusive(EpId(0));
+    let planner =
+        PlacementPlanner::new(vec![EpCandidate::from_provider(EpId(0), provider.clone())])
+            .with_control(control.clone());
+    let before = crate::placement::SCORED_SOURCE_LEAF_PROBES.get();
+    let mut session = crate::InferenceSession::builder()
+        .model_graph(graph.clone(), weights.clone())
+        .execution_provider(provider)
+        .placement_control(control)
+        .build()
+        .unwrap();
+    let expected = &session.placement_plan().unwrap().heterogeneous;
+    assert!(expected.is_compiled_host_cover());
+    for store in [Some(&weights), None] {
+        let report = planner.plan(&graph, store, &limits).unwrap();
+        assert!(report.heterogeneous.is_compiled_host_cover());
+        assert_eq!(report.heterogeneous.node_placement, expected.node_placement);
+        assert_eq!(
+            report.heterogeneous.partitions.len(),
+            expected.partitions.len()
+        );
+        for (actual, built) in report
+            .heterogeneous
+            .partitions
+            .iter()
+            .zip(&expected.partitions)
+        {
+            assert_eq!(actual.nodes, built.nodes);
+            assert_eq!(actual.inputs, built.inputs);
+            assert_eq!(actual.outputs, built.outputs);
+        }
+    }
+    assert_eq!(crate::placement::SCORED_SOURCE_LEAF_PROBES.get(), before);
+    let x = Tensor::from_f32(&[4], &[-2., 3., -4., 1.]).unwrap();
+    assert_eq!(
+        session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
+        [2., 0., 4., 0.]
     );
 }
 
@@ -6259,19 +6297,7 @@ fn host_cover_search_respects_effective_capacity_without_caller_ceilings() {
             provider,
         )
     };
-    let plan = |candidates| {
-        PlacementPlanner::new(candidates).plan_for_session(
-            &graph,
-            Some(&weights),
-            &limits,
-            Some(crate::placement::SessionRegionPlanning {
-                model_path: None,
-                weights: &weights,
-                preparation: crate::PreparationOptions::Fixed,
-                compare_unpinned_covers: false,
-            }),
-        )
-    };
+    let plan = |candidates| PlacementPlanner::new(candidates).plan(&graph, Some(&weights), &limits);
     for (capacity, remaining, effective, expected) in [
         (32, None, 32, EpId(1)),
         (31, Some(64), 31, EpId(2)),
@@ -6756,17 +6782,7 @@ fn exclusive_host_program_competes_with_mixed_covers_without_donating_regions() 
             .collect();
         let plan = PlacementPlanner::new(candidates)
             .with_cost_model(model.clone())
-            .plan_for_session(
-                &graph,
-                Some(&weights),
-                &limits,
-                Some(crate::placement::SessionRegionPlanning {
-                    model_path: None,
-                    preparation: crate::PreparationOptions::Fixed,
-                    weights: &weights,
-                    compare_unpinned_covers: true,
-                }),
-            );
+            .plan(&graph, Some(&weights), &limits);
         if let Some((owners, micros)) =
             expected.filter(|_| crate::session_build::hetero_placement_env_enabled(true))
         {
@@ -7373,7 +7389,7 @@ fn assigned_host_root_prepares_the_expanded_plan_without_changing_it() {
     let limits = OnnxLoadLimits::default();
     let plan = PlacementPlanner::new(vec![EpCandidate::from_provider(EpId(0), provider.clone())])
         .with_control(PlacementControl::new().require_exclusive(EpId(0)))
-        .plan(&graph, Some(weights.as_ref()), &limits)
+        .plan(&graph, Some(&weights), &limits)
         .unwrap();
     let expanded = plan
         .heterogeneous
@@ -9392,16 +9408,10 @@ fn controlled_host_placement_prices_only_complete_private_body_programs() {
             EpCandidate::new(EpId(0), first.clone(), hardware.clone()),
             EpCandidate::new(EpId(1), second.clone(), hardware.clone()),
         ]);
-        let plan = planner.plan_for_session(
+        let plan = planner.with_cost_model(PlacementCostModel::new()).plan(
             &graph,
             Some(&weights),
             &limits,
-            Some(crate::placement::SessionRegionPlanning {
-                model_path: None,
-                preparation: crate::PreparationOptions::Fixed,
-                weights: &weights,
-                compare_unpinned_covers: true,
-            }),
         );
         if let Some((ep, micros)) = winner {
             let plan = plan.expect("comparable closed programs do not need source leaf kernels");
@@ -13211,17 +13221,7 @@ fn unpriced_host_search_ignores_estimate_only_variants() {
     let weights = weights();
     let candidates = vec![EpCandidate::from_provider(EpId(0), provider.clone())];
     let plan = PlacementPlanner::new(candidates.clone())
-        .plan_for_session(
-            &graph,
-            Some(weights.as_ref()),
-            &OnnxLoadLimits::default(),
-            Some(crate::placement::SessionRegionPlanning {
-                model_path: None,
-                weights: &weights,
-                compare_unpinned_covers: false,
-                preparation: crate::PreparationOptions::Fixed,
-            }),
-        )
+        .plan(&graph, Some(&weights), &OnnxLoadLimits::default())
         .expect("repeated dead-end invocations must not hide a later closed split");
     // Explicit search normally compares prices, but optional rewrites make
     // these required-only reports inapplicable to the compiled program.
@@ -13453,17 +13453,7 @@ fn compile_only_host_placement_keeps_private_symbols_inside_selected_regions() {
             }
             let plan = PlacementPlanner::new(candidates)
                 .with_control(control)
-                .plan_for_session(
-                    &graph,
-                    Some(&weights),
-                    &limits,
-                    Some(crate::placement::SessionRegionPlanning {
-                        model_path: None,
-                        preparation: crate::PreparationOptions::Fixed,
-                        weights: &weights,
-                        compare_unpinned_covers: false,
-                    }),
-                )
+                .plan(&graph, Some(&weights), &limits)
                 .expect("fixed shape applies to region ports, not a private tensor");
             assert!(plan.heterogeneous.is_compiled_host_cover());
             assert_eq!(plan.heterogeneous.node_placement[&neg], EpId(0));
@@ -13620,17 +13610,7 @@ fn compile_only_host_placement_names_required_hardware_limits() {
     ] {
         let error = PlacementPlanner::new(slots)
             .with_control(control)
-            .plan_for_session(
-                &graph,
-                Some(&weights),
-                &limits,
-                Some(crate::placement::SessionRegionPlanning {
-                    model_path: None,
-                    preparation: crate::PreparationOptions::Fixed,
-                    weights: &weights,
-                    compare_unpinned_covers: false,
-                }),
-            )
+            .plan(&graph, Some(&weights), &limits)
             .expect_err("the required Host owner cannot admit rank-one tensors");
         let expected = format!(
             "source node #{} ({})",
@@ -13647,17 +13627,7 @@ fn compile_only_host_placement_names_required_hardware_limits() {
         );
     }
     let plan = PlacementPlanner::new(vec![restricted, unrestricted])
-        .plan_for_session(
-            &graph,
-            Some(&weights),
-            &limits,
-            Some(crate::placement::SessionRegionPlanning {
-                model_path: None,
-                preparation: crate::PreparationOptions::Fixed,
-                weights: &weights,
-                compare_unpinned_covers: false,
-            }),
-        )
+        .plan(&graph, Some(&weights), &limits)
         .expect("an unpinned hardware decline must leave the complete alternative available");
     assert!(plan.heterogeneous.is_compiled_host_cover());
     assert!(
@@ -13912,17 +13882,8 @@ fn cost_aware_host_placement_compares_private_symbolic_programs() {
             ),
             EpCandidate::new(EpId(1), second.clone(), hardware.clone()),
         ])
-        .plan_for_session(
-            &graph,
-            Some(&weights),
-            &limits,
-            Some(crate::placement::SessionRegionPlanning {
-                model_path: None,
-                preparation: crate::PreparationOptions::Fixed,
-                weights: &weights,
-                compare_unpinned_covers: true,
-            }),
-        );
+        .with_cost_model(PlacementCostModel::new())
+        .plan(&graph, Some(&weights), &limits);
         if let Some((ep, micros)) = expected
             .filter(|_| !exclusive || crate::session_build::hetero_placement_env_enabled(true))
         {
@@ -14015,17 +13976,7 @@ fn cost_aware_host_placement_keeps_split_offers_with_a_dead_symbolic_result() {
     let weights = weights();
     let plan = PlacementPlanner::new(candidates)
         .with_cost_model(model)
-        .plan_for_session(
-            &graph,
-            Some(&weights),
-            &OnnxLoadLimits::default(),
-            Some(crate::placement::SessionRegionPlanning {
-                model_path: None,
-                preparation: crate::PreparationOptions::Fixed,
-                weights: &weights,
-                compare_unpinned_covers: true,
-            }),
-        );
+        .plan(&graph, Some(&weights), &OnnxLoadLimits::default());
     if crate::session_build::hetero_placement_env_enabled(true) {
         let plan = plan.expect("the unused symbolic result never needs an independent boundary");
         assert!(plan.heterogeneous.is_compiled_host_cover());
@@ -14059,12 +14010,6 @@ fn fixed_host_placement_keeps_symbolic_intermediates_inside_static_ports() {
     legacy_capable.device = DeviceId::cpu();
     legacy_capable.host_model_paths = Some(ModelPathLog::default());
     let legacy_capable = Arc::new(legacy_capable);
-    let context = || crate::placement::SessionRegionPlanning {
-        model_path: None,
-        preparation: crate::PreparationOptions::Fixed,
-        weights: &weights,
-        compare_unpinned_covers: false,
-    };
     let budgeted = PlacementPlanner::new(
         providers
             .iter()
@@ -14076,7 +14021,7 @@ fn fixed_host_placement_keeps_symbolic_intermediates_inside_static_ports() {
             .require_exclusive(EpId(1))
             .max_device_bytes(EpId(1), 1 << 20),
     )
-    .plan_for_session(&graph, Some(&weights), &limits, Some(context()));
+    .plan(&graph, Some(&weights), &limits);
     assert!(matches!(budgeted, Err(SessionError::UnsupportedOp { .. })));
 
     for control in [
@@ -14088,9 +14033,7 @@ fn fixed_host_placement_keeps_symbolic_intermediates_inside_static_ports() {
             EpCandidate::new(EpId(1), providers[1].provider.clone(), hardware.clone()),
         ])
         .with_control(control.clone());
-        let plan = planner
-            .plan_for_session(&graph, Some(&weights), &limits, Some(context()))
-            .unwrap();
+        let plan = planner.plan(&graph, Some(&weights), &limits).unwrap();
         let [region] = plan.heterogeneous.partitions.as_slice() else {
             panic!("the selected region must own the symbolic intermediate");
         };
@@ -14123,7 +14066,7 @@ fn fixed_host_placement_keeps_symbolic_intermediates_inside_static_ports() {
             EpCandidate::new(EpId(1), legacy_capable.clone(), hardware.clone()),
         ])
         .with_control(control)
-        .plan_for_session(&exposed, Some(&weights), &limits, Some(context()))
+        .plan(&exposed, Some(&weights), &limits)
         .unwrap_err();
         assert!(error.to_string().contains("FixedOnly"), "{error}");
     }
@@ -14146,7 +14089,7 @@ fn fixed_host_placement_keeps_symbolic_intermediates_inside_static_ports() {
             )
             .pin_region(crate::RegionSelector::Nodes([neg].into()), EpId(0)),
     )
-    .plan_for_session(&graph, Some(&weights), &limits, Some(context()))
+    .plan(&graph, Some(&weights), &limits)
     .unwrap_err();
     assert!(error.to_string().contains("FixedOnly"), "{error}");
 }
@@ -23596,8 +23539,8 @@ fn guard_enabled_mixed_fails_closed() {
         "error should name the fallback op: {msg}"
     );
     assert!(
-        msg.contains("#603"),
-        "error should point at the deferred issue: {msg}"
+        msg.contains("whole-provider fallback") && msg.contains("NXRT_HETERO=0"),
+        "error should explain how to allow the fallback: {msg}"
     );
 }
 
@@ -26594,11 +26537,13 @@ fn check_fixed_device_policy_defers_admission() {
     let split = pins
         .clone()
         .pin_region(crate::RegionSelector::Nodes([second].into()), EpId(0));
-    for unfixed in [
-        PlacementControl::new(),
-        PlacementControl::new().pin_region(crate::RegionSelector::Nodes([first].into()), slot),
-        split.clone(),
-    ] {
+    let mixed = crate::session_build::hetero_placement_env_enabled(true);
+    let partial =
+        PlacementControl::new().pin_region(crate::RegionSelector::Nodes([first].into()), slot);
+    for unfixed in [PlacementControl::new(), split.clone()]
+        .into_iter()
+        .chain(mixed.then_some(partial.clone()))
+    {
         let undecided = build(graph.clone(), unfixed);
         assert!(matches!(undecided, Err(SessionError::UnsupportedOp { .. })));
         assert!(
@@ -26722,6 +26667,25 @@ fn check_fixed_device_policy_defers_admission() {
         );
         assert_eq!(stats()[3] - before, 2);
         assert!(probes.lock().unwrap().is_empty());
+    }
+    if !mixed {
+        // One pinned Device fixes ownership of both calls when splitting is disabled.
+        let before = stats()[3];
+        let mut session = build(graph, partial).unwrap();
+        let cover = session.heterogeneous_plan().unwrap();
+        assert_eq!(cover.partitions.len(), 2);
+        assert!(
+            cover
+                .partitions
+                .iter()
+                .all(|part| part.ep == slot && part.is_compiled_device())
+        );
+        assert_eq!(stats()[3] - before, 2);
+        assert!(probes.lock().unwrap().is_empty());
+        let x = Tensor::from_f32(&[1], &[3.]).unwrap();
+        assert_eq!(session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(), [5.]);
+        drop(session);
+        assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
     }
 }
 
@@ -27521,17 +27485,7 @@ fn fully_pinned_device_host_placement_uses_closed_offers() {
         ),
     ])
     .with_control(control.clone())
-    .plan_for_session(
-        &graph,
-        Some(&weights),
-        &limits,
-        Some(crate::placement::SessionRegionPlanning {
-            model_path: None,
-            weights: &weights,
-            preparation: crate::PreparationOptions::Fixed,
-            compare_unpinned_covers: false,
-        }),
-    )
+    .plan(&graph, Some(&weights), &limits)
     .expect_err("the pinned Device cannot bind rank-one tensors");
     assert!(
         matches!(&restricted, SessionError::HeterogeneousExecutionUnsupported { placement_summary }
@@ -27770,6 +27724,39 @@ fn host_plugin_refines_a_clean_full_source_decline() {
             )
             .placement_control(control)
     };
+    if !crate::session_build::hetero_placement_env_enabled(true) {
+        let before = stats();
+        for control in [full, partial.clone()] {
+            let error = builder(control)
+                .build()
+                .err()
+                .expect("a split Host cover is disabled");
+            assert!(
+                matches!(
+                    error,
+                    SessionError::UnsupportedOp { .. }
+                        | SessionError::HeterogeneousExecutionUnsupported { .. }
+                ),
+                "{error}"
+            );
+        }
+        let error = builder(partial)
+            .compiled_host_placement(|_| {
+                panic!("a disabled split must not reach resource admission")
+            })
+            .build()
+            .err()
+            .expect("the pinned Host plugin cannot own Relu");
+        assert!(
+            matches!(
+                error,
+                SessionError::HeterogeneousExecutionUnsupported { .. }
+            ),
+            "{error}"
+        );
+        assert_eq!(stats()[2], before[2], "a disabled split must not compile");
+        return;
+    }
     for (mode, control) in [
         ("fully pinned", full),
         ("partially pinned", partial.clone()),
@@ -28284,17 +28271,7 @@ fn partially_pinned_device_placement_does_not_require_a_host_pin() {
             EpCandidate::from_provider(EpId(1), cpu.clone()).with_remaining_device_bytes(1 << 20),
         ])
         .with_control(device_pin.clone())
-        .plan_for_session(
-            &all_device,
-            Some(&weights),
-            &limits,
-            Some(crate::placement::SessionRegionPlanning {
-                weights: &weights,
-                model_path: None,
-                preparation: crate::PreparationOptions::Fixed,
-                compare_unpinned_covers: false,
-            }),
-        );
+        .plan(&all_device, Some(&weights), &limits);
         assert!(matches!(profiled, Err(SessionError::UnsupportedOp { .. })));
         let error = build(
             all_device.clone(),
@@ -31629,17 +31606,7 @@ fn governed_device_cover_compares_effective_capacity_without_a_caller_ceiling() 
         ];
         let plan = PlacementPlanner::new(candidates)
             .with_cost_model(model.clone())
-            .plan_for_session(
-                &graph,
-                Some(&weights),
-                &limits,
-                Some(crate::placement::SessionRegionPlanning {
-                    weights: &weights,
-                    model_path: None,
-                    preparation: crate::PreparationOptions::Fixed,
-                    compare_unpinned_covers: true,
-                }),
-            )
+            .plan(&graph, Some(&weights), &limits)
             .expect("choose a complete cover using the tighter effective Device ceiling");
         let [region] = plan.heterogeneous.partitions.as_slice() else {
             panic!("the source has one whole region");
@@ -33551,27 +33518,17 @@ fn exclusive_standard_device_keeps_its_factory_and_reports_the_compiled_ordinal(
     chain.insert_node(tail);
     chain.set_outputs(vec![z]);
     let before = stats();
-    for (source, control) in [
-        (
-            graph.clone(),
-            PlacementControl::new()
-                .require_exclusive(slot)
-                .max_device_bytes(slot, 1 << 20),
-        ),
-        (
-            chain.clone(),
-            PlacementControl::new().pin_region(crate::RegionSelector::Nodes([writer].into()), slot),
-        ),
-    ] {
-        assert!(matches!(
-            build_with_control(source, plugin(self_enumerated, None), control),
-            Err(SessionError::UnsupportedOp { .. })
-        ));
-    }
+    let bounded = PlacementControl::new()
+        .require_exclusive(slot)
+        .max_device_bytes(slot, 1 << 20);
+    assert!(matches!(
+        build_with_control(graph.clone(), plugin(self_enumerated, None), bounded),
+        Err(SessionError::UnsupportedOp { .. })
+    ));
     assert_eq!(
         stats(),
         before,
-        "a memory ceiling or partial pin cannot admit whole compilation"
+        "a memory ceiling cannot admit whole compilation"
     );
     for hint in [None, Some(7)] {
         let before = stats();
@@ -33635,7 +33592,7 @@ fn exclusive_standard_device_keeps_its_factory_and_reports_the_compiled_ordinal(
     );
     let tagged = plugin(hardware(7), Some(7));
     let strict = crate::session_build::build_ordered_with_mode(
-        chain,
+        chain.clone(),
         weights(),
         crate::ExecutionProviderOrder::new(tagged),
         false,
@@ -33689,6 +33646,31 @@ fn exclusive_standard_device_keeps_its_factory_and_reports_the_compiled_ordinal(
         expected[0] += 1.;
         assert_eq!(output[0].shape, [values.len()]);
         assert_eq!(output[0].to_vec_f32(), expected);
+    }
+    let before = stats();
+    let partial =
+        PlacementControl::new().pin_region(crate::RegionSelector::Nodes([writer].into()), slot);
+    let decline = build_with_control(chain, plugin(self_enumerated, None), partial)
+        .err()
+        .expect("a partial whole claim cannot compile");
+    if crate::session_build::hetero_placement_env_enabled(true) {
+        assert!(
+            matches!(decline, SessionError::UnsupportedOp { .. }),
+            "{decline}"
+        );
+        assert_eq!(stats(), before);
+    } else {
+        // The pin forces the original factory to try the whole graph.
+        assert!(
+            matches!(
+                decline,
+                SessionError::Optimize(
+                    nxrt_ir::graph_rewrite::OptimizerError::ProviderDeclined { .. }
+                )
+            ),
+            "{decline}"
+        );
+        assert_eq!(stats(), [before[0] + 1, before[1] + 1, before[2]]);
     }
     // SAFETY: this callback only reads a fixture-global counter.
     assert_eq!(
@@ -33932,17 +33914,17 @@ fn selected_device_cover_prices_only_reported_lowered_work() {
         ),
         (crate::PreparationOptions::Provider, None),
     ] {
-        let report = planner.plan_for_session(
-            &graph,
-            Some(&weights),
-            &limits,
-            Some(crate::placement::SessionRegionPlanning {
-                model_path: None,
-                preparation,
-                weights: &weights,
-                compare_unpinned_covers: true,
-            }),
-        );
+        let report = planner
+            .plan_for_build(
+                &graph,
+                Some(&weights),
+                &limits,
+                Some(crate::placement::SessionRegionPlanning {
+                    model_path: None,
+                    preparation,
+                }),
+            )
+            .map(|(plan, _)| plan);
         if crate::session_build::hetero_placement_env_enabled(true) {
             let report = report.unwrap();
             let [device, host] = report.partitions.as_slice() else {

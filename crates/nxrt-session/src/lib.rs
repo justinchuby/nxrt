@@ -329,12 +329,7 @@ mod error {
         #[error(transparent)]
         ExecutionPolicy(Box<dyn std::error::Error + Send + Sync>),
 
-        #[error(
-            "the heterogeneous executor cannot run this graph or API safely: \
-             {placement_summary}. The first #603 execution slice supports fully-static, \
-             tensor-only acyclic graphs through ordinary run/run_outputs; set \
-             NXRT_HETERO=0 to disable automatic mixed numeric placement"
-        )]
+        #[error("heterogeneous execution unavailable: {placement_summary}")]
         HeterogeneousExecutionUnsupported { placement_summary: String },
 
         #[error(
@@ -1693,11 +1688,10 @@ impl SessionBuilder {
             PreparationOptions::Export
         } else if self.placement_cost_model.is_some()
             || self.compiled_host_placement.is_some()
-            || self.placement_control.as_ref().is_some_and(|c| {
-                !c.pinned_regions.is_empty()
-                    || !c.excluded_eps.is_empty()
-                    || c.require_exclusive.is_some()
-            })
+            || self
+                .placement_control
+                .as_ref()
+                .is_some_and(PlacementControl::fixes_source)
         {
             PreparationOptions::Fixed
         } else {
@@ -1898,20 +1892,16 @@ impl SessionBuilder {
             if let Some(guard) = &shared_weight_guard {
                 planner = planner.with_shared_weight_group(guard.group());
             }
-            let cost_model = self.placement_cost_model.take();
-            let compare_unpinned_covers = cost_model.is_some();
-            if let Some(cost_model) = cost_model {
+            if let Some(cost_model) = self.placement_cost_model.take() {
                 planner = planner.with_cost_model(cost_model);
             }
             let region_planning = placement::SessionRegionPlanning {
                 model_path: model_path.as_deref(),
-                weights: &weights,
-                compare_unpinned_covers,
                 preparation,
             };
             let (plan, pins) = planner.plan_for_build(
                 &graph,
-                Some(weights.as_ref()),
+                Some(&weights),
                 &self.load_limits,
                 can_plan_controlled_regions.then_some(region_planning),
             )?;
