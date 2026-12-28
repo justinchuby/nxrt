@@ -638,6 +638,34 @@ fn expand_guidance(g: &mut GraphBuilder, ids: &Value) -> Result<()> {
     g.output("guidance", &values)
 }
 
+/// Pick evenly spaced latent rows, including both ends of the clip.
+/// Build the mapping before denoising so invalid counts fail before the UNet.
+pub fn frame_selection(limits: Limits) -> Result<Graph> {
+    let mut g = GraphBuilder::new(limits);
+    let frames = g.input("frames", DataType::Int64, vec![])?;
+    let count = g.input("count", DataType::Int64, vec![])?;
+    let mut op = g.ops();
+    let frames = bounded_extent(&mut op, &frames, 2, 4096)?;
+    let count = bounded_extent(&mut op, &count, 2, 4096)?;
+    let fits = op.onnx("LessOrEqual", &[(&count).into(), (&frames).into()], &[])?;
+    let guard = valid_index(&mut op, &fits)?;
+    let count = op.add(&count, &guard)?;
+    let positions = op.onnx(
+        "Range",
+        &[Input::I64(0), (&count).into(), Input::I64(1)],
+        &[],
+    )?;
+    let span = op.onnx("Sub", &[(&frames).into(), Input::I64(1)], &[])?;
+    let intervals = op.onnx("Sub", &[(&count).into(), Input::I64(1)], &[])?;
+    let half = op.onnx("Div", &[(&intervals).into(), Input::I64(2)], &[])?;
+    let scaled = op.mul(&positions, &span)?;
+    let rounded = op.add(&scaled, &half)?;
+    let indices = op.div(&rounded, &intervals)?;
+    g.output("selected", &indices)?;
+    g.output("length", &count)?;
+    g.finish()
+}
+
 /// Select a single NCHW row for an independent spatial decoder, preserving rank.
 pub fn latent_row(limits: Limits, channels: usize) -> Result<Graph> {
     let mut g = GraphBuilder::new(limits);
@@ -649,7 +677,10 @@ pub fn latent_row(limits: Limits, channels: usize) -> Result<Graph> {
     ];
     let latent = g.input("latent", F, dims)?;
     let index = g.input("index", DataType::Int64, vec![])?;
+    let length = g.symbol("length")?;
+    let selected = g.input("selected", DataType::Int64, vec![length])?;
     let mut op = g.ops();
+    let index = op.onnx("Gather", &[(&selected).into(), (&index).into()], &[])?;
     let indices = op.reshape_to(&index, &[1])?;
     let row = op.onnx("Gather", &[(&latent).into(), (&indices).into()], &[])?;
     g.output("row", &row)?;

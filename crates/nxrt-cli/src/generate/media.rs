@@ -56,6 +56,9 @@ pub(crate) struct MediaArgs {
     /// Number of ordered frames for a video workflow.
     #[arg(long, requires="output", conflicts_with="batch", value_parser=clap::value_parser!(i64).range(1..))]
     frames: Option<i64>,
+    /// Uniformly select this many frames for decoding from the generated clip.
+    #[arg(long, requires="output", conflicts_with="batch", value_parser=clap::value_parser!(i64).range(2..))]
+    output_frames: Option<i64>,
     /// Playback frames per second for MP4 output only. Does not change sampling.
     #[arg(long, requires = "output")]
     fps: Option<f32>,
@@ -215,11 +218,22 @@ impl MediaArgs {
             _ => (None, None, None),
         };
         for (role, key, value, dimension) in [
-            (Role::MaxIterations, "steps", self.steps, None),
-            (Role::TextSequenceLength, "t5_tokens", self.t5_tokens, None),
-            (Role::BatchSize, "batch", self.batch.or(self.frames), batch),
-            (Role::Height, "height", self.height, h),
-            (Role::Width, "width", self.width, w),
+            (Some(Role::MaxIterations), "steps", self.steps, None),
+            (
+                Some(Role::TextSequenceLength),
+                "t5_tokens",
+                self.t5_tokens,
+                None,
+            ),
+            (
+                Some(Role::BatchSize),
+                "batch",
+                self.batch.or(self.frames),
+                batch,
+            ),
+            (Some(Role::Height), "height", self.height, h),
+            (Some(Role::Width), "width", self.width, w),
+            (None, "output_frames", self.output_frames, None),
         ] {
             let Some(value) = value else { continue };
             if let Some(Dim::Fixed(n)) = dimension {
@@ -335,8 +349,8 @@ pub(super) fn render(
         "workflow does not accept --negative-prompt"
     );
     ensure!(
-        video || options.frames.is_none(),
-        "--frames requires video output"
+        video || (options.frames.is_none() && options.output_frames.is_none()),
+        "--frames and --output-frames require video output"
     );
     let fps = playback_rate(path, video, options.fps)?;
     let mut request = options.bind(spec, &port.contract.shape, prompt)?;
@@ -659,6 +673,7 @@ mod tests {
                 Role::TextSequenceLength,
                 LiteralValue::Scalar(ScalarValue::Integer(64)),
             )
+            .application_input("kept", "output_frames", TensorContract::new("int64", []))
             .application_input("key", "seed", TensorContract::new("uint64", []))
             .build_unexpanded();
         let shape = [1, 3, 128, 192].map(Dim::Fixed);
@@ -687,8 +702,11 @@ mod tests {
         assert_eq!(request.inputs["count"].to_vec_i64()?, [2]);
         args.batch = None;
         args.frames = Some(5);
+        args.output_frames = Some(3);
         let request = args.bind(&workflow, &variable, text())?;
         assert_eq!(request.inputs["count"].to_vec_i64()?, [5]);
+        assert_eq!(request.inputs["kept"].to_vec_i64()?, [3]);
+        args.output_frames = None;
         args.frames = None;
         args.width = Some(128);
         assert!(args.bind(&workflow, &shape, text()).is_err());

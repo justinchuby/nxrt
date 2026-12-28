@@ -758,14 +758,19 @@ fn assemble(
             profile,
         )?,
     ));
+    let mut pixels = if dynamic {
+        spatial_contract(&image, "image", batch.dynamic())?
+    } else {
+        contract("float32", &image)?
+    };
+    if decode_rows {
+        pixels.shape[0] = TensorDimension::Symbol("decoded_frames".into());
+    }
+    let output_rows = pixels.shape[0].clone();
     let mut workflow = wf.output_raw(
         "image",
         rgb_output(
-            if dynamic {
-                spatial_contract(&image, "image", batch.dynamic())?
-            } else {
-                contract("float32", &image)?
-            },
+            pixels,
             motion.is_some()
                 || matches!(
                     o.noise,
@@ -830,6 +835,30 @@ fn assemble(
         ],
         [("next_state", "updated")],
     ));
+    if decode_rows {
+        stages.push(Stage::policy(
+            "frame_selection",
+            nxrt_mobius::models::diffusion::policy::frame_selection(limits)?,
+        ));
+        request = request
+            .optional_application_input(
+                "output_frames",
+                "output_frames",
+                contract("int64", &[])?,
+                "output_frames_present",
+            )
+            .step(choose(
+                "output_frames_present",
+                vec![],
+                vec![],
+                [("requested_frames", "output_frames", "actual_batch")],
+            ))
+            .step(invoke(
+                "frame_selection",
+                [("frames", "actual_batch"), ("count", "requested_frames")],
+                [("selected", "selected_frames"), ("length", "decode_count")],
+            ));
+    }
     // Append the common prompt steps after validation and before VAE encoding.
     for step in conditioned.steps {
         text_request = text_request.map(|wf| wf.step(step.clone()));
@@ -933,7 +962,11 @@ fn assemble(
     let input = if decode_rows {
         decode.push(invoke(
             "latent_row",
-            [("latent", "latent"), ("index", "row_index")],
+            [
+                ("latent", "latent"),
+                ("index", "row_index"),
+                ("selected", "selected_frames"),
+            ],
             [("row", "row_latent")],
         ));
         "row_latent"
@@ -957,9 +990,7 @@ fn assemble(
     };
     let rgb = if checked {
         let mut flags = contract("bool", &[b])?;
-        if batch.dynamic() {
-            flags.shape[0] = TensorDimension::Symbol("image_batch".into());
-        }
+        flags.shape[0] = output_rows;
         workflow = workflow.output("flagged", WorkflowOutputRole::Tensor, flags);
         decode.push(invoke(
             "checker",
@@ -973,7 +1004,7 @@ fn assemble(
     };
     decode.push(emit("image", rgb));
     if decode_rows {
-        workflow = workflow.step(counted_loop(decode, vec![], "actual_batch", "row_index")?);
+        workflow = workflow.step(counted_loop(decode, vec![], "decode_count", "row_index")?);
     } else {
         for step in decode {
             workflow = workflow.step(step);
