@@ -225,8 +225,8 @@ impl AneExecutionProvider {
         Ok((plan, dtype))
     }
 
-    /// Explicit FP16 compute with FP32 ports, BOOL masks and optional singleton INT64
-    /// feeds whose values are explicitly cast to FP32. Specializes a symbolic
+    /// Explicit FP16 compute with FP32 ports, BOOL masks and optional INT64
+    /// feeds explicitly cast to FP32 or BOOL. Specializes a symbolic
     /// leading batch to one and validates that contract on every invocation.
     pub fn compile_fp32_with_fp16_compute(&self, g: &Graph) -> Result<Box<dyn Kernel>> {
         probe()?;
@@ -427,51 +427,46 @@ impl FeedSpec {
         let i = self.index;
         let dense = host::dense_bytes(v)?;
         let bytes = dense.as_ref();
-        if self.dtype == DataType::Bool
-            || matches!(self.transform, Some(specialize::Transform::Mask(_)))
-        {
-            let mask = match &self.transform {
-                Some(specialize::Transform::Mask(m)) if self.dtype == DataType::Float32 => Some(m),
-                None if self.dtype == DataType::Bool => None,
-                _ => return Err(error("invalid mask binding")),
-            };
-            let write = |dst: &mut [f32]| -> Result<()> {
-                if let Some(m) = mask {
-                    return m.write(bytes, dst);
-                }
-                if dst.len() != bytes.len() {
-                    return Err(error("mask surface size mismatch"));
-                }
-                for (lane, &byte) in dst.iter_mut().zip(bytes) {
-                    *lane = f32::from(byte != 0);
-                }
-                Ok(())
-            };
+        if let Some(specialize::Transform::Mask(mask)) = &self.transform {
+            if self.dtype != DataType::Float32 {
+                return Err(error("invalid mask binding"));
+            }
             if !buf.spec().is_contiguous() {
                 let mut tmp = vec![0.; buf.spec().element_count()];
-                write(&mut tmp)?;
+                mask.write(bytes, &mut tmp)?;
                 return buf.write(&tmp).map_err(error);
             }
-            return write(&mut buf.as_f32_slice_mut().map_err(error)?);
+            return mask.write(bytes, &mut buf.as_f32_slice_mut().map_err(error)?);
         }
-        let converted;
-        let bytes = if self.dtype == DataType::Int64 {
-            let value = i64::from_ne_bytes(
-                bytes
-                    .try_into()
-                    .map_err(|_| error(format!("input {i} requires a single INT64 value")))?,
-            );
-            converted = (value as f32).to_ne_bytes();
-            &converted[..]
-        } else {
-            bytes
-        };
+        if self.transform.is_none() {
+            match self.dtype {
+                DataType::Bool => {
+                    return buf
+                        .write_f32_from(bytes, |&b| f32::from(b != 0))
+                        .map_err(error);
+                }
+                DataType::Int64 => {
+                    let (lanes, tail) = bytes.as_chunks::<8>();
+                    if !tail.is_empty() {
+                        return Err(error("incomplete INT64 input"));
+                    }
+                    return buf
+                        .write_f32_from(lanes, |&lane| i64::from_ne_bytes(lane) as f32)
+                        .map_err(error);
+                }
+                _ => {}
+            }
+        }
         if let Some(specialize::Transform::Fourier(transform)) = &self.transform {
-            let x = f32::from_ne_bytes(
-                bytes
-                    .try_into()
-                    .map_err(|_| error(format!("input {i} requires one Fourier coordinate")))?,
-            );
+            let invalid = || error(format!("input {i} requires one Fourier coordinate"));
+            let x = match self.dtype {
+                DataType::Int64 => {
+                    i64::from_ne_bytes(bytes.try_into().map_err(|_| invalid())?) as f32
+                }
+                DataType::Float32 => f32::from_ne_bytes(bytes.try_into().map_err(|_| invalid())?),
+                DataType::Bool if bytes.len() == 1 => f32::from(bytes[0] != 0),
+                _ => return Err(invalid()),
+            };
             let mut dst = buf
                 .as_f32_slice_mut()
                 .map_err(|e| error(format!("mapping Fourier input {i}: {e}")))?;

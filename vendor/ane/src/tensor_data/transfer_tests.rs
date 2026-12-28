@@ -42,6 +42,20 @@ fn logical_runs_match_scalar_addresses_and_leave_padding_untouched() {
             let mut dst = vec![MaybeUninit::uninit(); payload.len()];
             assert_eq!(tensor.read_bytes_into(&mut dst).unwrap(), payload);
             assert_eq!(&*tensor.read_bytes().unwrap(), payload);
+            let values: Vec<i64> = (0..spec.element_count()).map(|i| i as i64 - 7).collect();
+            if dtype == DataType::Float32 {
+                assert!(tensor.write_f32_from(&values[1..], |&x| x as f32).is_err());
+                tensor.write_f32_from(&values, |&x| x as f32).unwrap();
+                for (i, &x) in values.iter().enumerate() {
+                    let offset = spec.byte_offset(i).unwrap();
+                    expected[offset..offset + w].copy_from_slice(&(x as f32).to_ne_bytes());
+                }
+                // SAFETY: the fixture retains exclusive access to all initialized bytes.
+                unsafe { tensor.surface().read_bytes(&mut physical) }.unwrap();
+                assert_eq!(physical, expected);
+            } else {
+                assert!(tensor.write_f32_from(&values, |&x| x as f32).is_err());
+            }
         }
     }
 }

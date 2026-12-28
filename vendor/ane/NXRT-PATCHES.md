@@ -35,3 +35,6 @@ layout and skip padding. Keep the independent address and lease tests in
 To refresh, copy the upstream crates/ane/src directory, README.md and LICENSE
 from a reviewed revision, reapply the library root changes, reconcile
 the upstream Cargo manifests, and test nxrt-ep-ane on Apple Silicon.
+
+Expose TensorData::write_f32_from to convert dense input lanes directly
+into the logical runs of padded FP32 surfaces under a single write lease.
