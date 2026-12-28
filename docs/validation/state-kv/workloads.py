@@ -290,6 +290,11 @@ CASES = {
         "resident_window_pipeline_matches_serial_render_and_resets",
     ],
     "nxrt-kv-test": [
+        "paged_cache::error_bound_tests::boundary_matches_the_actual_stored_values_for_each_codec",
+        "paged_cache::error_bound_tests::reject_late_loss_before_cow_or_overwriting_any_layer",
+        "paged_cache::error_bound_tests::failed_layer_can_retry_or_discard_the_tentative_page",
+        "paged_cache::error_bound_tests::bounds_are_inclusive_and_reject_nonfinite_conversions",
+        "paged_cache::error_bound_tests::leased_pool_preserves_key_bound_and_refuses_unchecked_growth",
         "paged_cache::tests::scaled_kv_keeps_finite_extremes_through_fork_and_restore",
         "paged_cache::tests::precision_floors_preserve_range_and_mantissa_across_page_moves",
         "paged_cache::tests::precision_floors_preserve_mixed_sources_unless_explicitly_replaced",

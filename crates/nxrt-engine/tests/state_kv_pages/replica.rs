@@ -514,7 +514,7 @@ fn completed_replica_outlives_the_source_without_holding_its_grant() -> anyhow::
     let governor = LedgerGovernor::new(LeaseLedger::new(0, bytes, 0));
     let store = PagedKvStore::new(PagedKvCache::new_leased(
         16,
-        KvDType::F32,
+        quant,
         layers,
         1,
         &governor,

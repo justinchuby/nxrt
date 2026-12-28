@@ -33,7 +33,7 @@ pub(super) fn paged_pool(
     );
     let cache = nxrt_kv::PagedKvCache::new_leased(
         rows_per_page.get(),
-        nxrt_kv::KvDType::F32,
+        nxrt_kv::KvQuantConfig::homogeneous(nxrt_kv::KvDType::F32, 1),
         vec![geometry],
         initial_pages.get(),
         memory,

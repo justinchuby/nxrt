@@ -1,5 +1,8 @@
 //! Page table: maps sequences to physical pages.
 
+mod error_bound;
+pub use error_bound::KvErrorBound;
+
 use crate::{
     Device, KvError, SequenceId,
     fp8::{Fp8Format, decode_f32 as decode_fp8, encode_f32 as encode_fp8},
@@ -350,6 +353,16 @@ impl KvDType {
         }
     }
 
+    fn row_scale(self, values: &[f32]) -> f32 {
+        match self {
+            Self::Int8 => quant_scale(values, 127.),
+            Self::Fp8E4M3Fn | Self::Fp8E5M2 => {
+                quant_scale(values, self.fp8_format().expect("FP8 codec").max_finite())
+            }
+            Self::Fp8E4M3FnUnit | Self::F16 | Self::BF16 | Self::F32 => 1.,
+        }
+    }
+
     const fn is_quantized(self) -> bool {
         !matches!(self, Self::F32 | Self::BF16 | Self::F16)
     }
@@ -380,6 +393,7 @@ pub struct LayerKvDType {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KvQuantConfig {
     layers: Vec<LayerKvDType>,
+    bounds: [Option<KvErrorBound>; 2],
 }
 
 impl KvQuantConfig {
@@ -387,6 +401,7 @@ impl KvQuantConfig {
     pub fn paired(key: KvDType, value: KvDType, num_layers: usize) -> Self {
         Self {
             layers: vec![LayerKvDType { key, value }; num_layers],
+            bounds: [None; 2],
         }
     }
 
@@ -401,9 +416,17 @@ impl KvQuantConfig {
     pub fn with_policy(mut self, policy: &KvQuantPolicy) -> Result<Self, KvError> {
         policy.validate_axis()?;
         let num_layers = self.layers.len();
-        for layer in &mut self.layers {
-            layer.key = policy.key.default.unwrap_or(layer.key);
-            layer.value = policy.value.default.unwrap_or(layer.value);
+        if let Some((dtype, bound)) = policy.key.default {
+            self.bounds[0] = Some(bound);
+            for layer in &mut self.layers {
+                layer.key = dtype;
+            }
+        }
+        if let Some((dtype, bound)) = policy.value.default {
+            self.bounds[1] = Some(bound);
+            for layer in &mut self.layers {
+                layer.value = dtype;
+            }
         }
         apply_layer_overrides(&mut self.layers, &policy.key, num_layers, KvKind::Key)?;
         apply_layer_overrides(&mut self.layers, &policy.value, num_layers, KvKind::Value)?;
@@ -417,8 +440,38 @@ impl KvQuantConfig {
         Ok(self)
     }
 
+    /// A policy conversion must supply a bound. An unchanged source
+    /// component retains its original encoding contract.
+    pub fn error_bound(&self, kind: KvKind) -> Option<KvErrorBound> {
+        self.bounds[usize::from(kind == KvKind::Value)]
+    }
+
     pub fn layer(&self, layer: usize) -> Option<LayerKvDType> {
         self.layers.get(layer).copied()
+    }
+
+    pub(crate) fn has_bounds(&self) -> bool {
+        self.bounds != [None; 2]
+    }
+
+    fn validate_geometry(
+        &self,
+        page_size: usize,
+        layers: &[LayerTensorConfig],
+    ) -> Result<(), KvError> {
+        if self.num_layers() != layers.len() {
+            return Err(KvError::InvalidQuantizationConfig(format!(
+                "storage plan has {} layers for {} layer geometries, provide a K/V encoding pair for every layer",
+                self.num_layers(),
+                layers.len()
+            )));
+        }
+        if page_size == 0 || layers.is_empty() || !layers.iter().all(|layer| layer.validate()) {
+            return Err(KvError::InvalidTensorShape(
+                "provide a positive page size and at least one KV layer with positive head count and component widths",
+            ));
+        }
+        Ok(())
     }
 
     pub fn num_layers(&self) -> usize {
@@ -467,8 +520,9 @@ impl KvQuantPolicy {
 /// Storage precision policy for one KV component (keys or values).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct KvComponentPolicy {
-    /// Explicit storage choice, including any lossy conversion. Absent keeps the source encoding.
-    pub default: Option<KvDType>,
+    /// Explicit replacement encoding and maximum round-trip error.
+    /// None keeps the existing encoding and any existing bound.
+    pub default: Option<(KvDType, KvErrorBound)>,
     /// Per-layer minimum precision, applied over the default.
     pub per_layer: Vec<LayerPrecisionRule>,
 }
@@ -900,7 +954,7 @@ impl Page {
     /// previously-stored tokens in the page are never dequantized or
     /// requantized. This bounds the quantization error to a single round-trip
     /// per KV write regardless of how full the page is.
-    pub fn write_head_token(
+    pub(crate) fn write_head_token(
         &mut self,
         page_size: usize,
         component: usize,
@@ -950,19 +1004,19 @@ impl Page {
                 view.data[offset..offset + head_dim].copy_from_slice(values);
             }
             KvDType::Int8 => {
-                let scale = quant_scale(values, 127.0);
+                let scale = storage.dtype.row_scale(values);
                 view.quant_scales[storage.scale_offset + head * page_size + token_offset] = scale;
                 let offset = storage.quantized_offset + within;
                 for (output, value) in view.quantized_data[offset..offset + head_dim]
                     .iter_mut()
                     .zip(values)
                 {
-                    *output = (value / scale).round().clamp(-127.0, 127.0) as i8;
+                    *output = encode_int8(*value, scale);
                 }
             }
             KvDType::Fp8E4M3Fn | KvDType::Fp8E5M2 => {
                 let format = storage.dtype.fp8_format().expect("fp8 dtype");
-                let scale = quant_scale(values, format.max_finite());
+                let scale = storage.dtype.row_scale(values);
                 view.quant_scales[storage.scale_offset + head * page_size + token_offset] = scale;
                 let offset = storage.fp8_offset + within;
                 for (output, value) in view.fp8_data[offset..offset + head_dim]
@@ -980,7 +1034,7 @@ impl Page {
     /// token_offset)`, or `None` when this component is not stored as F32.
     ///
     /// F32 components lay each `(head, token)` row out contiguously in
-    /// [`HostPageStore::data`] (see [`Page::write_head_token`]), so a
+    /// [`HostPageStore::data`] (see `Page::write_head_token`), so a
     /// runtime-managed (paged) attention reader can attend over the page **in
     /// place** — no dequantization and no copy. A quantized component has no
     /// contiguous f32 row to borrow and returns `None`, so the caller must fall
@@ -1035,7 +1089,10 @@ fn quant_scale(values: &[f32], denominator: f32) -> f32 {
     }
 }
 
-/// The page table manages the mapping from logical sequences to physical pages.
+fn encode_int8(value: f32, scale: f32) -> i8 {
+    (value / scale).round().clamp(-127.0, 127.0) as i8
+}
+
 /// Cumulative KV page activity since the table was created.
 ///
 /// Counters rather than a timeline: what a user needs to know is whether the
@@ -1608,6 +1665,11 @@ impl PageTable {
                 "quantization layer count must match tensor config".to_owned(),
             ));
         }
+        if page_size != tensor_config.page_size || !tensor_config.validate() {
+            return Err(KvError::InvalidTensorShape(
+                "provide positive KV dimensions and a page size matching the tensor configuration",
+            ));
+        }
         Ok(Self::new_with_storage(
             page_size,
             num_gpu_pages,
@@ -1637,11 +1699,7 @@ impl PageTable {
         layer_configs: Vec<LayerTensorConfig>,
         quant_config: KvQuantConfig,
     ) -> Result<Self, KvError> {
-        if quant_config.num_layers() != layer_configs.len() {
-            return Err(KvError::InvalidQuantizationConfig(
-                "quantization layer count must match per-layer tensor config".to_owned(),
-            ));
-        }
+        quant_config.validate_geometry(page_size, &layer_configs)?;
         Ok(Self::new_with_layer_storage(
             page_size,
             num_gpu_pages,
@@ -1740,13 +1798,13 @@ impl PageTable {
     pub fn new_leased(
         page_size: usize,
         num_gpu_pages: usize,
-        dtype: KvDType,
+        quant_config: KvQuantConfig,
         layer_configs: Vec<LayerTensorConfig>,
         governor: &dyn nxrt_memory_governor::MemoryGovernor,
         tier: nxrt_memory_api::Tier,
         holder: nxrt_memory_governor::HolderId,
     ) -> Result<Self, KvError> {
-        let quant_config = KvQuantConfig::homogeneous(dtype, layer_configs.len());
+        quant_config.validate_geometry(page_size, &layer_configs)?;
         let planned = Self::planned_pool_bytes(
             page_size,
             num_gpu_pages,
@@ -1826,8 +1884,9 @@ impl PageTable {
         let Some(quant_config) = quant_config else {
             return 0;
         };
-        if layer_configs.is_empty() {
-            return 0;
+        if layer_configs.len() != quant_config.num_layers() {
+            // An incompatible plan has no admissible byte estimate.
+            return u64::MAX;
         }
         let f32_bytes = size_of::<f32>() as u64;
         let mut per_page = 0u64;
@@ -2633,6 +2692,7 @@ mod migration_tests {
 
     fn mixed_pool(pages: usize) -> (PageTable, PageId) {
         let quant = KvQuantConfig {
+            bounds: [None; 2],
             layers: vec![
                 LayerKvDType {
                     key: KvDType::F32,
@@ -3073,7 +3133,7 @@ mod pool_lease_tests {
         let mut table = PageTable::new_leased(
             16,
             1,
-            KvDType::F32,
+            KvQuantConfig::homogeneous(KvDType::F32, 2),
             configs(2),
             &governor,
             Tier::Host,
@@ -3111,7 +3171,7 @@ mod pool_lease_tests {
         let mut table = PageTable::new_leased(
             16,
             1,
-            KvDType::F32,
+            KvQuantConfig::homogeneous(KvDType::F32, 2),
             configs(2),
             &governor,
             Tier::Host,
@@ -3146,7 +3206,7 @@ mod pool_lease_tests {
         let table = PageTable::new_leased(
             16,
             4,
-            KvDType::F32,
+            KvQuantConfig::homogeneous(KvDType::F32, 2),
             configs(2),
             &governor,
             Tier::Device,
@@ -3166,7 +3226,7 @@ mod pool_lease_tests {
         let mut table = PageTable::new_leased(
             16,
             1,
-            KvDType::F32,
+            KvQuantConfig::homogeneous(KvDType::F32, 1),
             configs(1),
             &governor,
             Tier::Device,
@@ -3208,7 +3268,7 @@ mod pool_lease_tests {
         let error = PageTable::new_leased(
             16,
             4,
-            KvDType::F32,
+            KvQuantConfig::homogeneous(KvDType::F32, 2),
             configs(2),
             &governor,
             Tier::Device,
@@ -3236,7 +3296,7 @@ mod pool_lease_tests {
             let _table = PageTable::new_leased(
                 16,
                 4,
-                KvDType::F32,
+                KvQuantConfig::homogeneous(KvDType::F32, 2),
                 configs(2),
                 &governor,
                 Tier::Device,
@@ -3256,7 +3316,7 @@ mod pool_lease_tests {
         let _second = PageTable::new_leased(
             16,
             4,
-            KvDType::F32,
+            KvQuantConfig::homogeneous(KvDType::F32, 2),
             configs(2),
             &governor,
             Tier::Device,
@@ -3274,7 +3334,7 @@ mod pool_lease_tests {
         let _first = PageTable::new_leased(
             16,
             4,
-            KvDType::F32,
+            KvQuantConfig::homogeneous(KvDType::F32, 2),
             configs(2),
             &governor,
             Tier::Device,
@@ -3284,7 +3344,7 @@ mod pool_lease_tests {
         PageTable::new_leased(
             16,
             4,
-            KvDType::F32,
+            KvQuantConfig::homogeneous(KvDType::F32, 2),
             configs(2),
             &governor,
             Tier::Device,
@@ -3306,7 +3366,7 @@ mod pool_lease_tests {
         let table = PageTable::new_leased(
             16,
             4,
-            KvDType::F32,
+            KvQuantConfig::homogeneous(KvDType::F32, 2),
             configs(2),
             &governor,
             Tier::Device,
@@ -3344,7 +3404,7 @@ mod pool_lease_tests {
         PageTable::new_leased(
             16,
             4,
-            KvDType::F32,
+            KvQuantConfig::homogeneous(KvDType::F32, 2),
             configs(2),
             &governor,
             Tier::Host,

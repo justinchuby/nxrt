@@ -194,7 +194,7 @@ fn cache(
     let governor = LedgerGovernor::new(LeaseLedger::new(0, bytes + scratch, 0));
     Ok(PagedKvCache::new_leased(
         page_size,
-        KvDType::F32,
+        quant,
         layers,
         pages,
         &governor,

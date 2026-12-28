@@ -184,7 +184,7 @@ fn last_snapshot_owns_the_governor_grant_after_source_teardown() -> anyhow::Resu
     let governor = LedgerGovernor::new(LeaseLedger::new(0, bytes, 0));
     let pool = PagedKvStore::new(PagedKvCache::new_leased(
         4,
-        KvDType::F32,
+        quant,
         layers,
         1,
         &governor,

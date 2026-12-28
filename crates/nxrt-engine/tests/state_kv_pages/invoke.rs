@@ -903,7 +903,7 @@ fn limited_pool(pages: usize, layer: nxrt_kv::LayerTensorConfig) -> anyhow::Resu
     let governor = LedgerGovernor::new(LeaseLedger::new(0, bytes, 0));
     let cache = PagedKvCache::new_leased(
         2,
-        KvDType::F32,
+        quant,
         layers,
         pages,
         &governor,

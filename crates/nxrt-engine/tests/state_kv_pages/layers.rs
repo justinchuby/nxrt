@@ -22,7 +22,7 @@ fn store(pages: usize, scratch_pages: usize) -> anyhow::Result<PagedKvStore> {
     let governor = LedgerGovernor::new(LeaseLedger::new(0, bytes, 0));
     PagedKvStore::new(PagedKvCache::new_leased(
         2,
-        KvDType::F32,
+        nxrt_kv::KvQuantConfig::homogeneous(KvDType::F32, layers.len()),
         layers,
         pages,
         &governor,

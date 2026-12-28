@@ -51,7 +51,12 @@ pub struct PagedKvCache {
 }
 
 impl LayerKv<'_> {
-    fn check(&self, geom: LayerTensorConfig) -> Result<(), KvError> {
+    fn check(
+        &self,
+        geom: LayerTensorConfig,
+        index: usize,
+        table: &PageTable,
+    ) -> Result<(), KvError> {
         if self.key.len() != geom.f32_len_per_token(KvKind::Key)
             || self.value.len() != geom.f32_len_per_token(KvKind::Value)
         {
@@ -59,7 +64,10 @@ impl LayerKv<'_> {
                 "layer key/value length must be num_kv_heads times the corresponding component width",
             ));
         }
-        Ok(())
+        let plan = table
+            .quant_config()
+            .ok_or(KvError::TensorStorageNotConfigured)?;
+        plan.check_conversion(index, geom, self.key, self.value)
     }
 
     fn write(
@@ -118,7 +126,7 @@ impl TokenAppend<'_> {
         let geom = self.next_geometry().ok_or(KvError::InvalidTensorShape(
             "all layers already written, finish this token before appending another",
         ))?;
-        data.check(geom)?;
+        data.check(geom, self.written, &self.cache.page_table)?;
         let table = &mut self.cache.page_table;
         let page = table
             .pages
@@ -266,7 +274,7 @@ impl PagedKvCache {
     /// claimed KV that was never written.
     pub fn new_leased(
         page_size: usize,
-        dtype: crate::KvDType,
+        quant_config: KvQuantConfig,
         layer_configs: Vec<LayerTensorConfig>,
         num_gpu_pages: usize,
         governor: &dyn nxrt_memory_governor::MemoryGovernor,
@@ -277,7 +285,7 @@ impl PagedKvCache {
             page_table: PageTable::new_leased(
                 page_size,
                 num_gpu_pages,
-                dtype,
+                quant_config,
                 layer_configs,
                 governor,
                 tier,
@@ -839,8 +847,8 @@ impl PagedKvCache {
         if layers.len() != layer_configs.len() {
             return Err(KvError::InvalidTensorShape("wrong number of layers"));
         }
-        for (layer, geom) in layers.iter().zip(layer_configs) {
-            layer.check(*geom)?;
+        for (index, (layer, geom)) in layers.iter().zip(layer_configs).enumerate() {
+            layer.check(*geom, index, &self.page_table)?;
         }
         Ok(())
     }
@@ -1239,6 +1247,16 @@ impl KvCacheOps for PagedKvCache {
 
     fn append(&mut self, seq: SequenceId, num_tokens: usize) -> Result<(), KvError> {
         let length = self.len(seq)?;
+        if num_tokens != 0
+            && self
+                .page_table
+                .quant_config()
+                .is_some_and(KvQuantConfig::has_bounds)
+        {
+            return Err(KvError::InvalidTensorShape(
+                "count-only append cannot check KV error bounds, use append_token_kv or begin_token",
+            ));
+        }
         let page_size = self.page_table.page_size;
         for position in length..length + num_tokens {
             let retained_position = self.buffer_index(seq, position)?;
@@ -1292,6 +1310,9 @@ impl KvCacheOps for PagedKvCache {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod error_bound_tests;
 
 #[cfg(test)]
 mod tests {
@@ -2427,7 +2448,7 @@ mod tests {
         let governor = LedgerGovernor::new(Arc::clone(&ledger));
         let cache = PagedKvCache::new_leased(
             2,
-            KvDType::F32,
+            KvQuantConfig::homogeneous(KvDType::F32, 1),
             vec![LayerTensorConfig::new(1, 4)],
             pages,
             &governor,
@@ -2637,7 +2658,7 @@ mod tests {
         let governor = LedgerGovernor::new(Arc::clone(&ledger));
         let mut cache = PagedKvCache::new_leased(
             2,
-            KvDType::F32,
+            quant,
             layer_configs,
             1,
             &governor,
@@ -2689,7 +2710,7 @@ mod tests {
         let governor = LedgerGovernor::new(Arc::clone(&ledger));
         let mut cache = PagedKvCache::new_leased(
             2,
-            KvDType::F32,
+            quant,
             layer_configs,
             2,
             &governor,
@@ -2768,7 +2789,7 @@ mod tests {
         let governor = LedgerGovernor::new(Arc::clone(&ledger));
         let mut cache = PagedKvCache::new_leased(
             2,
-            KvDType::F32,
+            quant,
             layer_configs,
             2,
             &governor,
@@ -2939,7 +2960,7 @@ mod tests {
         let governor = LedgerGovernor::new(Arc::clone(&ledger));
         let mut cache = PagedKvCache::new_leased(
             1,
-            KvDType::F32,
+            KvQuantConfig::homogeneous(KvDType::F32, 1),
             vec![LayerTensorConfig::new(1, 4)],
             1,
             &governor,
@@ -3006,7 +3027,7 @@ mod tests {
         let governor = LedgerGovernor::new(Arc::clone(&ledger));
         let mut cache = PagedKvCache::new_leased(
             2,
-            KvDType::F32,
+            quant,
             layer_configs,
             1,
             &governor,
@@ -3052,7 +3073,7 @@ mod tests {
         let governor = LedgerGovernor::new(Arc::clone(&ledger));
         let mut cache = PagedKvCache::new_leased(
             4,
-            KvDType::F32,
+            quant,
             layer_configs,
             1,
             &governor,
@@ -3100,7 +3121,7 @@ mod tests {
         let governor = LedgerGovernor::new(Arc::clone(&ledger));
         let mut cache = PagedKvCache::new_leased(
             2,
-            KvDType::F32,
+            quant,
             layer_configs,
             1,
             &governor,
@@ -3466,7 +3487,7 @@ mod tests {
         );
         let policy = KvQuantPolicy {
             key: KvComponentPolicy {
-                default: Some(Int8),
+                default: Some((Int8, crate::KvErrorBound::EXACT)),
                 per_layer: vec![LayerPrecisionRule {
                     layers: vec![-1],
                     min_precision: F32,
@@ -3532,7 +3553,7 @@ mod tests {
     fn runtime_precision_policy_honors_overrides_and_high_precision_layers() {
         let policy = KvQuantPolicy {
             key: KvComponentPolicy {
-                default: Some(KvDType::Fp8E5M2),
+                default: Some((KvDType::Fp8E5M2, crate::KvErrorBound::EXACT)),
                 per_layer: vec![LayerPrecisionRule {
                     layers: vec![1],
                     min_precision: KvDType::F32,
