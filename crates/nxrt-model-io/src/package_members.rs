@@ -12,7 +12,7 @@ use onnx_model_package::{
 use onnx_std::ir::Graph;
 use std::{
     fs::File,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
 
@@ -117,57 +117,114 @@ pub fn open_package_graph_with_artifacts(
     limits: &OnnxLoadLimits,
     admission: Option<Arc<dyn ExternalMappingAdmission>>,
 ) -> Result<(Graph, Arc<WeightStore>, GraphArtifacts)> {
-    let root = path.canonicalize()?;
-    let limit = limits.text_bytes.get() as u64;
-    let invalid = |e: onnx_model_package::PackageError| {
-        ModelIoError::InvalidArgument(format!("select graph in {}: {e}", path.display()))
-    };
-    let load = |source, model: &Path| {
-        PackageGraphs::new(source, admission)
-            .source(model, &[], limits)
-            .map_err(|e| ModelIoError::InvalidArgument(format!("load {}: {e}", model.display())))
-    };
-    if root.is_dir() {
-        let package = ModelPackage::open_bounded(&root, limit).map_err(invalid)?;
-        let name = match component {
-            Some(name) => name,
-            None => package.manifest().model_component_name().map_err(invalid)?,
+    let mut source = PackageSource::open(path, limits)?;
+    let (model, artifacts) = source.select_graph(component, request)?;
+    let (graph, weights) = PackageGraphs::new(source.graph_root(), admission)
+        .source(&model, &[], limits)
+        .map_err(|e| ModelIoError::InvalidArgument(format!("load {}: {e}", model.display())))?;
+    Ok((graph, weights, artifacts))
+}
+
+/// One admitted directory or pinned archive. Graph reads and optional
+/// manifest selections use the same source and the original document limit.
+pub struct PackageSource {
+    pub(crate) root: PathBuf,
+    pub(crate) archive: Option<Arc<Members>>,
+    directory_index: Option<ModelPackage>,
+    document_limit: u64,
+}
+
+impl PackageSource {
+    pub(crate) fn open(path: &Path, limits: &OnnxLoadLimits) -> Result<Self> {
+        let root = path.canonicalize()?;
+        let archive = if root.is_dir() {
+            None
+        } else if root.is_file() {
+            Some(Arc::new(Members::open(File::open(&root)?)?))
+        } else {
+            return Err(ModelIoError::InvalidArgument(format!(
+                "expected a package directory or regular archive file at {}",
+                path.display()
+            )));
         };
-        let selected = package.select_index(name, request).map_err(invalid)?;
-        let (graph, weights) = load(
-            PackageRoot::Directory(root.into()),
-            &selected.model_path().map_err(invalid)?,
-        )?;
-        Ok((
-            graph,
-            weights,
-            GraphArtifacts(Source::Directory(Box::new(selected))),
-        ))
-    } else if root.is_file() {
-        let members = Arc::new(Members::open(File::open(&root)?)?);
-        let selected = members
-            .lock()
-            .map_err(|e| ModelIoError::InvalidArgument(e.to_string()))?
-            .select_graph_index(component, request, limit)
-            .map_err(invalid)?;
-        let model = root.join(selected.model_member());
-        let (graph, weights) = load(
-            PackageRoot::Members {
-                label: root.into(),
-                source: members.clone(),
+        Ok(Self {
+            root,
+            archive,
+            directory_index: None,
+            document_limit: limits.text_bytes.get() as u64,
+        })
+    }
+
+    /// Bind a shared mapping scope without reopening the package.
+    pub fn graph_root(&self) -> PackageRoot {
+        match &self.archive {
+            None => PackageRoot::Directory(self.root.as_path().into()),
+            Some(source) => PackageRoot::Members {
+                label: self.root.as_path().into(),
+                source: source.clone(),
             },
-            &model,
-        )?;
-        Ok((
-            graph,
-            weights,
-            GraphArtifacts(Source::Archive(Box::new(selected), members)),
-        ))
-    } else {
-        Err(ModelIoError::InvalidArgument(format!(
-            "expected a package directory or regular archive file at {}",
-            path.display()
-        )))
+        }
+    }
+
+    /// Select the optional artifact index for an invoked workflow component.
+    /// An explicit manifest selection must name the same graph as the workflow.
+    pub fn component_artifacts(
+        &mut self,
+        assets: &crate::PipelineAssets,
+        component: &str,
+        request: &SelectionRequest,
+    ) -> Result<GraphArtifacts> {
+        let expected = assets.directory.model_paths.get(component).ok_or_else(|| {
+            ModelIoError::InvalidArgument(format!(
+                "component {component:?} has no invoked ONNX graph, select a graph in this workflow"
+            ))
+        })?;
+        let (path, artifacts) = self.select_graph(Some(component), request)?;
+        if &path != expected {
+            return Err(ModelIoError::InvalidArgument(format!(
+                "manifest component {component:?} selects '{}' but the workflow invokes '{}', select a variant for the declared graph",
+                path.display(),
+                expected.display()
+            )));
+        }
+        Ok(artifacts)
+    }
+
+    fn select_graph(
+        &mut self,
+        component: Option<&str>,
+        request: &SelectionRequest,
+    ) -> Result<(PathBuf, GraphArtifacts)> {
+        let invalid = |e: PackageError| {
+            ModelIoError::InvalidArgument(format!("select graph in {}: {e}", self.root.display()))
+        };
+        if let Some(members) = &self.archive {
+            let selected = members
+                .lock()
+                .map_err(|e| ModelIoError::InvalidArgument(e.to_string()))?
+                .select_graph_index(component, request, self.document_limit)
+                .map_err(invalid)?;
+            Ok((
+                self.root.join(selected.model_member()),
+                GraphArtifacts(Source::Archive(Box::new(selected), members.clone())),
+            ))
+        } else {
+            let package = match &self.directory_index {
+                Some(package) => package,
+                None => self.directory_index.insert(
+                    ModelPackage::open_bounded(&self.root, self.document_limit).map_err(invalid)?,
+                ),
+            };
+            let name = match component {
+                Some(name) => name,
+                None => package.manifest().model_component_name().map_err(invalid)?,
+            };
+            let selected = package.select_index(name, request).map_err(invalid)?;
+            Ok((
+                selected.model_path().map_err(invalid)?,
+                GraphArtifacts(Source::Directory(Box::new(selected))),
+            ))
+        }
     }
 }
 

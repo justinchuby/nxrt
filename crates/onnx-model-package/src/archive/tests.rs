@@ -453,6 +453,23 @@ fn prepared_selection_checks_only_the_exact_member_before_approval() {
     let index = archive
         .select_graph_index(None, &SelectionRequest::default(), 4096)
         .unwrap();
+    let sibling = archive
+        .select_graph_index(
+            Some("model"),
+            &SelectionRequest::named("live"),
+            doc.len() as u64,
+        )
+        .unwrap();
+    assert_eq!(archive.manifest.strong_count(), 2);
+    assert!(
+        archive
+            .select_graph_index(None, &SelectionRequest::default(), doc.len() as u64 - 1)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("read limit")
+    );
+    drop(sibling);
     let miss = PreparedTarget {
         profile: crate::PreparedProfile {
             device: "d2".into(),
@@ -496,6 +513,8 @@ fn prepared_selection_checks_only_the_exact_member_before_approval() {
     let mut corrupt = open(bytes).unwrap();
     let error = load(&mut corrupt, 4, |_, _| panic!("corrupt payload")).unwrap_err();
     assert!(error.to_string().contains("assets/plan"), "{error}");
+    drop(index);
+    assert!(archive.manifest.upgrade().is_none());
 }
 
 const SHARED_EXECUTOR: &str = r#"{"model_file":"source.onnx","opaque_provider_option":[42,true]}"#;

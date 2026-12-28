@@ -115,6 +115,9 @@ struct Member {
 pub struct PackageArchive<R> {
     zip: ZipArchive<R>,
     members: BTreeMap<String, Member>,
+    // Share one parsed root while graph selections are live. Raw member
+    // readers should never keep a manifest alive on their own.
+    pub(super) manifest: std::sync::Weak<crate::Manifest>,
 }
 
 impl<R: Read + Seek> PackageArchive<R> {
@@ -224,7 +227,17 @@ impl<R: Read + Seek> PackageArchive<R> {
                 )));
             }
         }
-        Ok(Self { zip, members })
+        Ok(Self {
+            zip,
+            members,
+            manifest: Default::default(),
+        })
+    }
+
+    pub(super) fn shared_manifest(&self, limit: u64) -> Option<std::sync::Arc<crate::Manifest>> {
+        let manifest = self.manifest.upgrade()?;
+        // On a tighter limit let the regular reader report the size error.
+        (self.members.get(crate::MANIFEST_FILE)?.size <= limit).then_some(manifest)
     }
 
     /// Paths and logical lengths in bytes, in stable order.

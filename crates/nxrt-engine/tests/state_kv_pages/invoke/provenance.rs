@@ -159,20 +159,17 @@ fn new_graph_local_ids_preserve_the_source_versions() -> anyhow::Result<()> {
     Ok(())
 }
 
-#[test]
-fn projected_context_reads_the_pinned_package_only_after_row_decline() -> anyhow::Result<()> {
+pub(super) fn projected_context(
+    original: Graph,
+    capacity: std::num::NonZeroUsize,
+) -> anyhow::Result<(Vec<u8>, Vec<u8>, onnx_model_package::PreparedTarget)> {
     use nxrt_ir::{
         Attribute,
         state::{NativeKvInput, NativeStateGraph},
     };
     use nxrt_loader::{Model, encode_model};
-    use nxrt_session::{SessionResources, compute_stage_fingerprint};
-    use onnx_model_package::{PreparedTarget, SelectionRequest};
-    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
-
-    let original = dynamic()?;
-    let capacity = 8.try_into()?;
-    let source = encode_model(&Model::new(&original))?;
+    use nxrt_session::compute_stage_fingerprint;
+    use onnx_model_package::PreparedTarget;
     let input = NativeKvInput {
         input: original.inputs()[0],
         capacity,
@@ -220,6 +217,20 @@ fn projected_context_reads_the_pinned_package_only_after_row_decline() -> anyhow
             options: "default".into(),
         },
     };
+    Ok((expected, wrapper, target))
+}
+
+#[test]
+fn projected_context_reads_the_pinned_package_only_after_row_decline() -> anyhow::Result<()> {
+    use nxrt_loader::{Model, encode_model};
+    use nxrt_session::SessionResources;
+    use onnx_model_package::SelectionRequest;
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+    let original = dynamic()?;
+    let capacity = 8.try_into()?;
+    let source = encode_model(&Model::new(&original))?;
+    let (expected, wrapper, target) = projected_context(original, capacity)?;
     let (dir, archive) = native::write_package(&source, &wrapper, &target)?;
     for path in [dir.path(), archive.as_path()] {
         let (graph, weights, artifacts) = nxrt_model_io::open_package_graph_with_artifacts(

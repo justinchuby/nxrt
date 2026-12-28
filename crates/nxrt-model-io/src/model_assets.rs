@@ -557,7 +557,7 @@ impl crate::PipelineAssets {
         root: &Path,
         entrypoint: Option<&str>,
         limits: &nxrt_loader::OnnxLoadLimits,
-    ) -> Result<(Self, nxrt_loader::PackageRoot)> {
+    ) -> Result<(Self, crate::PackageSource)> {
         let (mut programs, source) = Self::load_entrypoints(root, &[entrypoint], limits)?;
         Ok((programs.pop().expect("one selected workflow"), source))
     }
@@ -569,7 +569,7 @@ impl crate::PipelineAssets {
         root: &Path,
         entrypoints: &[Option<&str>],
         limits: &nxrt_loader::OnnxLoadLimits,
-    ) -> Result<(Vec<Self>, nxrt_loader::PackageRoot)> {
+    ) -> Result<(Vec<Self>, crate::PackageSource)> {
         if entrypoints.is_empty() {
             return Err(ModelIoError::InvalidArgument(
                 "select at least one package workflow".into(),
@@ -595,7 +595,7 @@ impl crate::PipelineAssets {
         root: &Path,
         entrypoint: Option<&str>,
         limits: &nxrt_loader::OnnxLoadLimits,
-    ) -> Result<Option<(Self, nxrt_loader::PackageRoot)>> {
+    ) -> Result<Option<(Self, crate::PackageSource)>> {
         if let Some(key) = entrypoint {
             if !root.is_dir() && !Self::is_archive_path(root) {
                 return Err(ModelIoError::InvalidArgument(format!(
@@ -623,26 +623,16 @@ impl crate::PipelineAssets {
         entrypoints: &[Option<&str>],
         limits: &nxrt_loader::OnnxLoadLimits,
         managed_only: bool,
-    ) -> Result<Option<(Vec<Self>, nxrt_loader::PackageRoot)>> {
-        use crate::package_members::Members;
-        use nxrt_loader::{PackageMembers, PackageRoot};
+    ) -> Result<Option<(Vec<Self>, crate::PackageSource)>> {
+        use nxrt_loader::PackageMembers;
         use std::io::Read;
-        use std::sync::Arc;
         let invalid = ModelIoError::InvalidArgument;
-        let root = root.canonicalize()?;
-        let archive = if root.is_dir() {
-            None
-        } else if root.is_file() {
-            Some(Arc::new(Members::open(std::fs::File::open(&root)?)?))
-        } else {
-            return Err(invalid(format!(
-                "expected a model directory or .nxpkg at {}",
-                root.display()
-            )));
-        };
+        let package = crate::PackageSource::open(root, limits)?;
+        let root = package.root.clone();
+        let archive = &package.archive;
         let mut declared = Vec::new();
         for name in nxrt_metadata::METADATA_FILE_NAMES {
-            if match &archive {
+            if match archive {
                 Some(source) => source.contains(name)?,
                 None => root.join(name).is_file(),
             } {
@@ -667,7 +657,7 @@ impl crate::PipelineAssets {
                     "{field} {location:?} must use package-relative path segments"
                 )));
             }
-            if let Some(source) = &archive {
+            if let Some(source) = archive {
                 if !source.contains(location)? {
                     return Err(invalid(format!(
                         "missing {field} member {location:?}, include it in the package"
@@ -682,7 +672,7 @@ impl crate::PipelineAssets {
         let max = limits.text_bytes.get();
         let read_text = |name: &str, field: &str| -> Result<String> {
             let path = artifact(name, field)?;
-            let text = if let Some(source) = &archive {
+            let text = if let Some(source) = archive {
                 let bytes = source
                     .read(Path::new(name), max as u64)
                     .map_err(|e| invalid(format!("{name} under text_bytes limit {max}: {e}")))?;
@@ -757,7 +747,7 @@ impl crate::PipelineAssets {
             }
             let input_artifacts = inputs.load(&workflow, |location, field, size| {
                 let path = artifact(location, field)?;
-                if let Some(source) = &archive {
+                if let Some(source) = archive {
                     return source
                         .read(Path::new(location), size as u64)
                         .map_err(|e| invalid(e.to_string()));
@@ -774,8 +764,8 @@ impl crate::PipelineAssets {
             .and_then(|p| p.prompt_template.as_deref())
             .map(|path| read_text(path, "package.prompt_template").map(|source| (path, source)))
             .transpose()?;
-        let (package, tokenizer) = if let Some(source) = archive {
-            let tokenizer = shared.as_ref().map(|asset| {
+        let tokenizer = if let Some(source) = archive {
+            shared.as_ref().map(|asset| {
                 if !asset.format.is_standalone_json() {
                     return Err(invalid(
                         "include a standalone JSON tokenizer in the archive, or use directory storage for GGUF".into()
@@ -784,37 +774,27 @@ impl crate::PipelineAssets {
                 let member = asset.path.strip_prefix(&root).map_err(|e| invalid(e.to_string()))?;
                 let bytes = source.read(member,max as u64).map_err(|e| invalid(e.to_string()))?;
                 crate::Tokenizer::from_json_bytes(&bytes,&asset.path.display().to_string())
-            }).transpose()?;
-            (
-                PackageRoot::Members {
-                    label: root.clone().into(),
-                    source,
-                },
-                tokenizer,
-            )
+            }).transpose()?
         } else {
-            (
-                PackageRoot::Directory(root.clone().into()),
-                shared
-                    .as_ref()
-                    .map(|asset| {
-                        if !asset.format.is_standalone_json() {
-                            return asset.load();
-                        }
-                        let mut bytes = Vec::new();
-                        std::fs::File::open(&asset.path)?
-                            .take((max as u64).saturating_add(1))
-                            .read_to_end(&mut bytes)?;
-                        if bytes.len() > max {
-                            return Err(invalid(format!(
-                                "tokenizer {} exceeds text_bytes limit {max}",
-                                asset.path.display()
-                            )));
-                        }
-                        crate::Tokenizer::from_json_bytes(&bytes, &asset.path.display().to_string())
-                    })
-                    .transpose()?,
-            )
+            shared
+                .as_ref()
+                .map(|asset| {
+                    if !asset.format.is_standalone_json() {
+                        return asset.load();
+                    }
+                    let mut bytes = Vec::new();
+                    std::fs::File::open(&asset.path)?
+                        .take((max as u64).saturating_add(1))
+                        .read_to_end(&mut bytes)?;
+                    if bytes.len() > max {
+                        return Err(invalid(format!(
+                            "tokenizer {} exceeds text_bytes limit {max}",
+                            asset.path.display()
+                        )));
+                    }
+                    crate::Tokenizer::from_json_bytes(&bytes, &asset.path.display().to_string())
+                })
+                .transpose()?
         };
         let prompt_template = template.map(|(path,source)| {
             let special = metadata.package.as_ref().and_then(|p| p.tokenizer.as_ref()).and_then(|t| t.special_tokens.as_ref());

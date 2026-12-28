@@ -878,6 +878,11 @@ impl SessionResources {
         self
     }
 
+    /// Check for an existing authorization policy before binding a resolver.
+    pub fn has_ep_context_resolver(&self) -> bool {
+        self.resolve_context.is_some()
+    }
+
     /// Resolve a trusted artifact once per tensor stage preparation. Includes
     /// lazy projections and sibling components. Native row dispatch never
     /// needs to lower a graph just to attempt a lookup.

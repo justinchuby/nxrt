@@ -257,3 +257,107 @@ fn round_trip(providers: ExecutionProviderOrder) -> anyhow::Result<()> {
     assert_eq!(pages.live_page_counts()?, (0, 0));
     Ok(())
 }
+
+#[test]
+fn managed_package_context_matches_the_invoked_graph_and_restores_opaque_updates()
+-> anyhow::Result<()> {
+    use nxrt_engine::{EpContextApproval, managed::ManagedEpContext};
+    use onnx_model_package::SelectionRequest;
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("source");
+    fs::create_dir(&root)?;
+    let (graph, input) = native::reload()?;
+    fs::write(
+        root.join("step.onnx"),
+        nxrt_loader::encode_model(&nxrt_loader::Model::new(&graph))?,
+    )?;
+    save(&root, &manifest()?)?;
+    let (_, wrapper, mut target) = provenance::projected_context(graph.clone(), input.capacity)?;
+    target.profile.shape = "one-row".into();
+    fs::write(root.join("replay.onnx"), &wrapper)?;
+    let variant = |model| {
+        json!({"variant_directory": ".", "executor_info": {"nxrt": {
+            "model_file": model, "prepared_v1": [{"target": target, "file": "replay.onnx"}]
+        }}})
+    };
+    fs::write(
+        root.join("manifest.json"),
+        serde_json::to_vec(&json!({
+            "schema_version":"1.0",
+            "components":{"step":{"component_name":"step","variants":{
+                "source":variant("step.onnx"), "wrong":variant("replay.onnx")
+            }}}
+        }))?,
+    )?;
+    let zip = temp.path().join("branch.nxrtpackage");
+    pack(&root, &zip)?;
+    for path in [&root, &zip] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = calls.clone();
+        let expected = target.clone();
+        let bytes = wrapper.clone();
+        let policy = ManagedEpContext {
+            selection: SelectionRequest::named("wrong"),
+            profile: target.profile.clone(),
+            byte_limit: wrapper.len() as u64,
+            authorize: Arc::new(move |actual, payload| {
+                assert_eq!(actual, &expected);
+                assert_eq!(payload, bytes);
+                anyhow::ensure!(
+                    seen.fetch_add(1, Ordering::Relaxed) > 0,
+                    "blocked by test host"
+                );
+                Ok(EpContextApproval::Native)
+            }),
+        };
+        let chosen = nxrt_session::SessionResources::from(negotiation::replay_concat()?);
+        let conflicting = chosen
+            .clone()
+            .ep_context_resolver(|_, _| panic!("shadowed resolver"));
+        let mut entry = ManagedEntrypoint::default();
+        let load = |entry: &ManagedEntrypoint<'_>| {
+            ManagedWorkflow::open_package_group(
+                path,
+                std::slice::from_ref(entry),
+                options(Arc::default())?,
+            )
+        };
+        // Explicit policy for another graph or an uninvoked component must
+        // fail before any payload is offered to the host.
+        entry.prepared.insert("absent", policy);
+        let err = load(&entry).err().expect("unknown component");
+        assert!(format!("{err:#}").contains("absent"), "{err:#}");
+        let policy = entry.prepared.remove("absent").unwrap();
+        entry.prepared.insert("step", policy);
+        let err = load(&entry).err().expect("wrong graph");
+        assert!(format!("{err:#}").contains("workflow invokes"), "{err:#}");
+        entry.prepared.get_mut("step").unwrap().selection = SelectionRequest::named("source");
+        entry.resources = Some(&conflicting);
+        let err = load(&entry).err().expect("two resolvers");
+        assert!(
+            format!("{err:#}").contains("two context resolvers"),
+            "{err:#}"
+        );
+        entry.components.insert("step", &chosen);
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+        let err = load(&entry).err().expect("host veto");
+        assert!(
+            format!("{err:#}").contains("blocked by test host"),
+            "{err:#}"
+        );
+        let mut program = load(&entry)?.pop().unwrap();
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        let mut raw = InvocationSession::new(
+            graph.clone(),
+            Arc::default(),
+            cpu()?,
+            &[("kv_tensor_0", KvOwner::dense(input.capacity))],
+        )?;
+        let mut state = program.start(&[])?;
+        let empty = raw.empty("kv_tensor_0")?;
+        let prefix = compare(&mut raw, &empty, &mut program, &mut state, &[1.])?;
+        compare(&mut raw, &prefix, &mut program, &mut state, &[1., 3.])?;
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+    }
+    Ok(())
+}

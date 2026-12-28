@@ -2,9 +2,47 @@
 use super::*;
 use nxrt_loader::{OnnxLoadLimits, PackageGraphs};
 use nxrt_memory_api::source_mapping::ExternalMappingAdmission;
-use nxrt_model_io::PipelineAssets;
+use nxrt_model_io::{PackageSource, PipelineAssets};
 use nxrt_session::{ExecutionProviderOrder, SessionResources, state::StateOwner};
+use onnx_model_package::{PreparedProfile, PreparedTarget, SelectionRequest};
 use std::path::Path;
+
+type AuthorizeContext =
+    dyn Fn(&PreparedTarget, &[u8]) -> Result<crate::EpContextApproval> + Send + Sync;
+
+/// Host policy for one invoked ONNX component. Select a manifest variant
+/// for the same graph and authenticate its exact target and wrapper bytes.
+/// See [`crate::packaged_ep_context`] for the authorization contract.
+pub struct ManagedEpContext {
+    pub selection: SelectionRequest,
+    pub profile: PreparedProfile,
+    pub byte_limit: u64,
+    pub authorize: Arc<AuthorizeContext>,
+}
+
+impl ManagedEpContext {
+    fn bind(
+        &self,
+        source: &mut PackageSource,
+        assets: &PipelineAssets,
+        id: &str,
+        resources: &SessionResources,
+    ) -> Result<SessionResources> {
+        ensure!(
+            !resources.has_ep_context_resolver(),
+            "two context resolvers, choose either a package policy or a session resolver"
+        );
+        let artifacts = source.component_artifacts(assets, id, &self.selection)?;
+        let authorize = self.authorize.clone();
+        let resolve = crate::packaged_ep_context(
+            artifacts,
+            self.profile.clone(),
+            self.byte_limit,
+            move |target, bytes| authorize(target, bytes),
+        );
+        Ok(resources.clone().ep_context_resolver(resolve))
+    }
+}
 
 /// One occurrence of a workflow in a package load. The caller can bind
 /// the same workflow multiple times with different session resources.
@@ -16,9 +54,20 @@ pub struct ManagedEntrypoint<'a> {
     pub resources: Option<&'a SessionResources>,
     /// Replace the workflow choice for specific invoked ONNX component IDs.
     pub components: BTreeMap<&'a str, &'a SessionResources>,
+    /// Opt individual components into this package's manifest. The effective
+    /// resources for each selected component must have no other resolver.
+    pub prepared: BTreeMap<&'a str, ManagedEpContext>,
 }
 
 impl<'a> ManagedEntrypoint<'a> {
+    fn resources_for(&self, id: &str, options: &'a ManagedLoadOptions) -> &'a SessionResources {
+        self.components
+            .get(id)
+            .copied()
+            .or(self.resources)
+            .unwrap_or(&options.resources)
+    }
+
     pub fn new(name: Option<&'a str>) -> Self {
         Self {
             name,
@@ -119,7 +168,7 @@ impl ManagedLoadOptions {
 /// limits. Move it into an owner thread after inspecting the request contract.
 pub struct PreparedWorkflowPackage {
     assets: PipelineAssets,
-    source: nxrt_loader::PackageRoot,
+    source: PackageSource,
     config: crate::EngineConfig,
 }
 
@@ -127,6 +176,7 @@ struct PackagePlan {
     workflow: nxrt_metadata::WorkflowSpec,
     compiled: nxrt_metadata::lowering::CompiledWorkflow,
     weights: crate::keyed_weights::GraphWeightFiles,
+    prepared: BTreeMap<String, SessionResources>,
 }
 
 impl PreparedWorkflowPackage {
@@ -347,12 +397,13 @@ impl ManagedWorkflow {
             workflow: w,
             compiled,
             weights,
+            prepared: BTreeMap::new(),
         })
     }
 
     fn bind_packages<'a>(
         programs: impl IntoIterator<Item = (PipelineAssets, &'a ManagedEntrypoint<'a>)>,
-        root_source: nxrt_loader::PackageRoot,
+        mut root_source: PackageSource,
         mut options: ManagedLoadOptions,
         driver: Driver,
     ) -> Result<Vec<Self>> {
@@ -366,7 +417,15 @@ impl ManagedWorkflow {
                         entry.name
                     );
                 }
-                let plan = Self::prepare_package(&assets, driver)?;
+                let mut plan = Self::prepare_package(&assets, driver)?;
+                for (&id, policy) in &entry.prepared {
+                    let resources = policy.bind(
+                        &mut root_source, &assets, id, entry.resources_for(id, &options),
+                    ).with_context(|| format!(
+                        "select prepared graph for component {id:?} in workflow {:?}", entry.name
+                    ))?;
+                    plan.prepared.insert(id.to_owned(), resources);
+                }
                 Ok((assets, plan, entry))
             })
             .collect::<Result<Vec<_>>>()?;
@@ -402,7 +461,8 @@ impl ManagedWorkflow {
             "unknown owner overrides {:?}, bind only slots in the selected workflows",
             options.owners.keys()
         );
-        let mut source = PackageGraphs::new(root_source, options.mapping_admission.take());
+        let mut source =
+            PackageGraphs::new(root_source.graph_root(), options.mapping_admission.take());
         plans
             .into_iter()
             .map(|(assets, plan, entry)| {
@@ -423,6 +483,7 @@ impl ManagedWorkflow {
             workflow: w,
             compiled,
             weights,
+            prepared,
         } = plan;
         let directory = &assets.directory;
         let slots = compiled.state_plan().opaque_slots();
@@ -444,12 +505,9 @@ impl ManagedWorkflow {
                     path.display()
                 )
             };
-            let resources = entry
-                .components
-                .get(id.as_str())
-                .copied()
-                .or(entry.resources)
-                .unwrap_or(&options.resources);
+            let resources = prepared
+                .get(id)
+                .unwrap_or_else(|| entry.resources_for(id, options));
             if inputs.is_empty() {
                 let (graph, store) = source
                     .executable(path, files, &options.limits)

@@ -60,8 +60,15 @@ impl<R: Read + Seek> PackageArchive<R> {
         request: &SelectionRequest,
         limit: u64,
     ) -> Result<ArchiveGraphIndex, PackageError> {
-        let manifest: Manifest = self.document(MANIFEST_FILE, limit)?;
-        manifest.validate_index()?;
+        let manifest = if let Some(shared) = self.shared_manifest(limit) {
+            shared
+        } else {
+            let parsed: Manifest = self.document(MANIFEST_FILE, limit)?;
+            parsed.validate_index()?;
+            let shared = std::sync::Arc::new(parsed);
+            self.manifest = std::sync::Arc::downgrade(&shared);
+            shared
+        };
         let name = match component {
             Some(name) => name,
             None => manifest.model_component_name()?,
@@ -242,7 +249,7 @@ pub struct ArchiveGraphIndex {
     base: String,
     variant: String,
     executor: ExecutorInfo,
-    manifest: Manifest,
+    manifest: std::sync::Arc<Manifest>,
 }
 
 impl ArchiveGraphIndex {

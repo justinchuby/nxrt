@@ -850,6 +850,47 @@ For stages with different policies, supply a custom
 `Ok(None)` for unrelated graphs. Hosts using only the session and package
 crates can pass admitted bytes to `build_with_embedded_ep_context` directly.
 
+#### Managed workflow components
+
+A workflow may ship both `inference_metadata.json` (or YAML) and
+`manifest.json`. The workflow declares which graphs run. A host can opt
+individual components into manifest lookup without opening the package a
+second time. For example, an invoked component named `step` can use a
+variant whose `model_file` resolves to the same `step.onnx` that the
+workflow invokes. Put its wrappers in that variant's `prepared_v1` index.
+
+```rust,ignore
+use nxrt_engine::managed::{ManagedEntrypoint, ManagedEpContext, ManagedWorkflow};
+use onnx_model_package::SelectionRequest;
+use std::sync::Arc;
+
+let mut entry = ManagedEntrypoint::new(Some("next"));
+entry.prepared.insert("step", ManagedEpContext {
+    selection: SelectionRequest::named("source"),
+    profile: host.execution_profile()?,
+    byte_limit: max_bytes,
+    authorize: Arc::new(move |target, bytes| host.authenticate(target, bytes)),
+});
+let programs = ManagedWorkflow::open_package_group(root, &[entry], options)?;
+```
+
+The host returns [explicit approval](#binding-embedded-epcontext-wrappers)
+or an error. The policy applies only to that entry and component. Provider
+order and weight sharing come from the effective session resources. Remove
+any existing resolver on those resources before adding a package policy.
+
+Selection validates the component ID, variant and graph path before mapping
+weights. An explicit request requires that manifest selection to exist.
+A missing `prepared_v1` or incompatible target still permits ordinary planning.
+Tensor stages, including deferred projections of opaque graphs, authorize
+only an exact match. The source graph retains all state ownership rules.
+
+Without an explicit policy the managed loader skips the manifest. CLI and
+server discovery do not grant permission to execute packaged wrappers.
+Low-level callers of `PipelineAssets::load_entrypoints` receive a
+`PackageSource`. Use its `graph_root()` for `PackageGraphs` and
+`component_artifacts` for selected indexes from the same immutable source.
+
 #### Repacking after warmup
 
 When a host chooses to distribute a warmed artifact, keep the source graph
