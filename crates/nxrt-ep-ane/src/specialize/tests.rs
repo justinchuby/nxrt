@@ -6411,3 +6411,100 @@ fn native_offset_tables_share_indices_without_rounding() {
         assert_eq!(actual, &expected);
     }
 }
+
+fn length_visibility() -> (Graph, ValueId, ValueId) {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let lengths = g.create_value(DataType::Int64, static_shape([2]));
+    g.add_input(lengths);
+    let axis = weight(&mut g, DataType::Int64, &[1], &[-1i64]);
+    let limit = op(&mut g, "Unsqueeze", &[lengths, axis], &[2, 1], &[]);
+    g.value_mut(limit).set_dtype(DataType::Int64);
+    let ids = weight(&mut g, DataType::Int64, &[4], &[-1i64, 0, 2048, 2049]);
+    let mask = op(&mut g, "Less", &[ids, limit], &[2, 4], &[]);
+    g.value_mut(mask).set_dtype(DataType::Bool);
+    let y = op(
+        &mut g,
+        "Cast",
+        &[mask],
+        &[2, 4],
+        &[("to", Attribute::Int(1))],
+    );
+    g.add_output(y);
+    let choose = weight(&mut g, DataType::Bool, &[4], &[1u8, 0, 0, 1]);
+    let selected = op(&mut g, "Where", &[choose, limit, ids], &[2, 4], &[]);
+    g.value_mut(selected).set_dtype(DataType::Int64);
+    let tail = weight(&mut g, DataType::Int64, &[2, 1], &[7i64, 8]);
+    let positions = op(
+        &mut g,
+        "Concat",
+        &[selected, tail],
+        &[2, 5],
+        &[("axis", Attribute::Int(-1))],
+    );
+    g.value_mut(positions).set_dtype(DataType::Int64);
+    let z = op(
+        &mut g,
+        "Cast",
+        &[positions],
+        &[2, 5],
+        &[("to", Attribute::Int(1))],
+    );
+    g.add_output(z);
+    (g, ids, selected)
+}
+
+#[test]
+fn length_visibility_compares_before_cast_and_rejects_integer_math() {
+    let (mut g, ids, selected) = length_visibility();
+    let p = build(&g).unwrap();
+    let mask = p
+        .inputs
+        .values()
+        .find_map(|(_, t)| match t {
+            Some(Transform::Mask(m)) => Some(m),
+            _ => None,
+        })
+        .unwrap();
+    let mut out = [0.; 8];
+    mask.write(bytemuck::cast_slice(&[2049i64, 0]), &mut out)
+        .unwrap();
+    assert_eq!(out, [1., 1., 1., 0., 1., 0., 0., 0.]);
+    mask.write(bytemuck::cast_slice(&[i64::MIN, i64::MAX]), &mut out)
+        .unwrap();
+    assert_eq!(out, [0., 0., 0., 0., 1., 1., 1., 1.]);
+    let sum = op(&mut g, "Add", &[selected, ids], &[2, 4], &[]);
+    g.value_mut(sum).set_dtype(DataType::Int64);
+    let leaked = op(
+        &mut g,
+        "Cast",
+        &[sum],
+        &[2, 4],
+        &[("to", Attribute::Int(1))],
+    );
+    g.add_output(leaked);
+    assert!(build(&g).is_err());
+    let (mut g, ids, _) = length_visibility();
+    g.add_input(ids);
+    assert!(build(&g).is_err());
+}
+
+#[test]
+#[ignore = "requires Apple Neural Engine"]
+fn native_length_visibility_separates_predicates_and_positions() {
+    let y = run_native_inputs(
+        length_visibility().0,
+        &[],
+        Some(bytemuck::cast_slice(&[2049i64, 0])),
+    );
+    assert_eq!(y[0], [1., 1., 1., 0., 1., 0., 0., 0.]);
+    // The position output is FP16 compute. The Less predicate above must
+    // still distinguish 2048 from 2049 before any narrowing.
+    // 2049 is exactly halfway between adjacent FP16 values.
+    let rounded = y[1][0];
+    assert!(rounded == 2048. || rounded == 2050.);
+    assert_eq!(
+        y[1],
+        [rounded, 0., 2048., rounded, 7., 0., 0., 2048., 0., 8.]
+    );
+}
