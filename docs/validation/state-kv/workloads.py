@@ -290,6 +290,9 @@ CASES = {
         "resident_window_pipeline_matches_serial_render_and_resets",
     ],
     "nxrt-kv-test": [
+        "tiered_prefix_store::tests::prefetch_limits_the_pair_and_never_promotes_or_touches_hot_data",
+        "tiered_prefix_store::tests::queued_prefetch_yields_to_cancellation_pressure_and_demand_io",
+        "tiered_prefix_store::tests::prefetch_stops_between_reads_and_accounts_for_the_inflight_chunk",
         "tiered_prefix_store::tests::host_pressure_falls_back_to_a_shorter_cut_without_losing_the_deeper_pair",
         "tiered_prefix_store::tests::pending_write_and_reader_share_the_original_grant_until_the_final_drop",
         "tiered_prefix_store::tests::publication_rejects_foreign_or_partial_host_grants_before_insertion",

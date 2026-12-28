@@ -231,6 +231,16 @@ with the same output. The store tests isolate three cases.
 These checks cover governed payload bytes. File-system page cache,
 allocator overhead and kernel I/O buffers are outside that measurement.
 
+## Optional SSD prefetch
+
+A real worker warms the primary frame plus seven bytes of its sidecar,
+then a normal lookup still reads and verifies the pair. A controlled
+queue holds one hint ahead of 64 accepted writes. Dropping the handle,
+demand I/O and Host pressure each signal cancellation. A scripted reader
+cancels during its first 64 KiB read and verifies no second read starts.
+The file byte counter measures completed reads including partial work.
+These cases do not establish physical SSD traffic or latency savings.
+
 ## Cancelling a tiered restore
 
 A named session can append three rows by restoring a six-row checkpoint.

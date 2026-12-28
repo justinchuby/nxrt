@@ -22,9 +22,9 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, SyncSender, TrySendError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::thread::JoinHandle;
 use std::time::UNIX_EPOCH;
 
@@ -202,6 +202,8 @@ pub struct TieredPrefixStats {
     pub corrupt_rejections: u64,
     /// Cold reads skipped on Host pressure. The SSD entry remains usable.
     pub read_admission_misses: u64,
+    /// File bytes read by completed hints, including partial and cancelled reads.
+    pub prefetched_bytes: u64,
     pub ram_bytes: u64,
     pub ssd_bytes: u64,
     pub ram_blocks: usize,
@@ -250,6 +252,10 @@ struct StoreState {
     ram_bytes: u64,
     pending: HashMap<PrefixBlockHash, TieredPrefixPin>,
     pending_bytes: u64,
+    // Only admitted reads and flushes can clone this pin. No lock is
+    // needed to relinquish priority on completion or an early error.
+    demand: Arc<()>,
+    prefetch: Weak<AtomicBool>,
     ssd: HashMap<PrefixBlockHash, SsdEntry>,
     ssd_bytes: u64,
     stats: TieredPrefixStats,
@@ -272,6 +278,7 @@ impl PressureResponder for SharedState {
         let Ok(mut state) = self.0.try_lock() else {
             return Ok(0);
         };
+        cancel_prefetch(&state.prefetch);
         let mut released = 0u64;
         while released < want {
             // No weak pins escape. Only a sole hot-tier owner can free bytes.
@@ -294,6 +301,11 @@ impl PressureResponder for SharedState {
 }
 
 impl StoreState {
+    fn demand_io(&self) -> Arc<()> {
+        cancel_prefetch(&self.prefetch);
+        self.demand.clone()
+    }
+
     fn evict_ram(&mut self, hash: PrefixBlockHash) -> RamEntry {
         let victim = self.ram.remove(&hash).expect("selected RAM entry");
         self.ram_bytes -= victim.bytes;
@@ -358,12 +370,36 @@ impl StoreState {
     }
 }
 
+/// Keep the hint alive while its data would still be useful. Dropping it
+/// requests cancellation at the next read boundary without waiting for I/O.
+#[must_use = "dropping the handle cancels the prefetch"]
+pub struct TieredPrefixPrefetch(Weak<AtomicBool>);
+
+impl Drop for TieredPrefixPrefetch {
+    fn drop(&mut self) {
+        cancel_prefetch(&self.0);
+    }
+}
+
+fn cancel_prefetch(signal: &Weak<AtomicBool>) {
+    if let Some(cancelled) = signal.upgrade() {
+        cancelled.store(true, Ordering::Release);
+    }
+}
+
+fn writer_channel() -> (SyncSender<WriterMessage>, mpsc::Receiver<WriterMessage>) {
+    // One outstanding hint can never take a write slot.
+    mpsc::sync_channel(WRITER_QUEUE_CAPACITY + 1)
+}
+
 enum WriterMessage {
     Write {
         hash: PrefixBlockHash,
         block: TieredPrefixPin,
     },
     Prefetch {
+        cancelled: Arc<AtomicBool>,
+        limit: u64,
         kv_rel: PathBuf,
         sidecar_rel: Option<PathBuf>,
     },
@@ -518,6 +554,8 @@ impl TieredPrefixStore {
             ram_bytes: 0,
             pending: HashMap::new(),
             pending_bytes: 0,
+            demand: Arc::new(()),
+            prefetch: Weak::new(),
             ssd: HashMap::new(),
             ssd_bytes: 0,
             stats: TieredPrefixStats::default(),
@@ -537,7 +575,7 @@ impl TieredPrefixStore {
         };
 
         let state = Arc::new(SharedState(Mutex::new(initial)));
-        let registration = if config.ram_max_bytes != 0
+        let registration = if (config.ram_max_bytes != 0 || ssd_enabled)
             && let Some(registry) = memory.pressure_registry(Tier::Host)
         {
             registry
@@ -553,7 +591,7 @@ impl TieredPrefixStore {
             None
         };
         let (writer_tx, writer_handle) = if let Some(root) = ssd_root.as_ref().map(Arc::clone) {
-            let (tx, rx) = mpsc::sync_channel::<WriterMessage>(WRITER_QUEUE_CAPACITY);
+            let (tx, rx) = writer_channel();
             let state_bg = Arc::clone(&state);
             let ssd_limit = config.ssd_max_bytes;
             let handle = std::thread::Builder::new()
@@ -638,6 +676,7 @@ impl TieredPrefixStore {
             {
                 if guard.pending_bytes.saturating_add(bytes) <= self.config.max_pending_write_bytes
                 {
+                    cancel_prefetch(&guard.prefetch);
                     guard.pending.insert(hash, block.clone());
                     guard.pending_bytes = guard.pending_bytes.saturating_add(bytes);
                     true
@@ -708,14 +747,15 @@ impl TieredPrefixStore {
             let stamp = guard.tick();
             if let Some(entry) = guard.ssd.get_mut(&hash) {
                 entry.last_access = stamp;
-                Some(entry.clone())
+                let candidate = entry.clone();
+                Some((candidate, guard.demand_io()))
             } else {
                 guard.stats.misses += 1;
                 None
             }
         };
 
-        let entry = ssd_candidate?;
+        let (entry, _read) = ssd_candidate?;
         let root = self.ssd_root.as_ref()?;
         let sidecar_rel = match require_sidecar_sig {
             Some(sig) => {
@@ -810,28 +850,35 @@ impl TieredPrefixStore {
         None
     }
 
-    /// Asynchronously warm the OS page cache for a cold SSD block without
-    /// blocking the caller.
-    pub fn prefetch(&self, hash: PrefixBlockHash) {
-        let Some(tx) = &self.writer_tx else {
-            return;
-        };
-        let candidate = {
-            let guard = self.state.lock();
-            if guard.ram.contains_key(&hash) || guard.pending.contains_key(&hash) {
-                return;
-            }
-            guard
-                .ssd
-                .get(&hash)
-                .map(|e| (e.kv_rel.clone(), e.sidecar_rel.clone()))
-        };
-        if let Some((kv_rel, sidecar_rel)) = candidate {
-            let _ = tx.try_send(WriterMessage::Prefetch {
-                kv_rel,
-                sidecar_rel,
-            });
+    /// Warm up to max_bytes across the primary and optional sidecar, including
+    /// headers. Only one hint can occupy the worker. Busy, hot and missing
+    /// candidates are skipped. Demand reads and writes supersede the hint.
+    pub fn prefetch(&self, hash: PrefixBlockHash, max_bytes: u64) -> Option<TieredPrefixPrefetch> {
+        let tx = self.writer_tx.as_ref()?;
+        let mut state = self.state.0.try_lock().ok()?;
+        if max_bytes == 0
+            || Arc::strong_count(&state.demand) != 1
+            || !state.pending.is_empty()
+            || state.prefetch.strong_count() != 0
+            || state.ram.contains_key(&hash)
+        {
+            return None;
         }
+        let entry = state.ssd.get(&hash)?;
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let handle = Arc::downgrade(&cancelled);
+        tx.try_send(WriterMessage::Prefetch {
+            cancelled,
+            limit: max_bytes
+                .min(entry.bytes)
+                .min(self.config.ssd_max_bytes)
+                .min(MAX_SINGLE_FRAME_BYTES),
+            kv_rel: entry.kv_rel.clone(),
+            sidecar_rel: entry.sidecar_rel.clone(),
+        })
+        .ok()?;
+        state.prefetch = handle.clone();
+        Some(TieredPrefixPrefetch(handle))
     }
 
     /// Block until all previously enqueued background SSD writes have finished.
@@ -839,6 +886,7 @@ impl TieredPrefixStore {
         let Some(tx) = &self.writer_tx else {
             return;
         };
+        let _flush = self.state.lock().demand_io();
         let (ack_tx, ack_rx) = mpsc::channel();
         if tx.send(WriterMessage::Flush(ack_tx)).is_ok() {
             let _ = ack_rx.recv();
@@ -848,6 +896,7 @@ impl TieredPrefixStore {
 
 impl Drop for TieredPrefixStore {
     fn drop(&mut self) {
+        cancel_prefetch(&self.state.lock().prefetch);
         drop(self.writer_tx.take());
         if let Some(handle) = self.writer_handle.take() {
             let _ = handle.join();
@@ -1205,13 +1254,23 @@ fn read_ssd_block(
     })))
 }
 
+fn warm_file(file: impl Read, remaining: &mut u64, cancelled: &AtomicBool) {
+    let mut buf = [0u8; 64 * 1024];
+    let mut limited = file.take(*remaining);
+    while *remaining != 0 && !cancelled.load(Ordering::Acquire) {
+        match limited.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => *remaining -= n as u64,
+        }
+    }
+}
+
 fn writer_loop(
     root: Arc<Dir>,
     ssd_limit: u64,
     state: Arc<SharedState>,
     rx: mpsc::Receiver<WriterMessage>,
 ) {
-    let max_prefetch_bytes = ssd_limit.min(MAX_SINGLE_FRAME_BYTES);
     while let Ok(msg) = rx.recv() {
         match msg {
             WriterMessage::Write { hash, block } => {
@@ -1287,22 +1346,25 @@ fn writer_loop(
                 }
             }
             WriterMessage::Prefetch {
+                cancelled,
+                limit,
                 kv_rel,
                 sidecar_rel,
             } => {
-                // Bounded sequential read through a no-follow regular-file fd
-                // warms the OS page cache without risking FIFO hangs or OOM.
-                let mut buf = [0u8; 64 * 1024];
+                let mut remaining = limit;
                 for rel in std::iter::once(kv_rel).chain(sidecar_rel) {
+                    if remaining == 0 || cancelled.load(Ordering::Acquire) {
+                        break;
+                    }
                     if let Ok((file, _)) = open_regular_file_confined(&root, &rel) {
-                        let mut limited = file.take(max_prefetch_bytes);
-                        while let Ok(n) = limited.read(&mut buf) {
-                            if n == 0 {
-                                break;
-                            }
-                        }
+                        warm_file(file, &mut remaining, &cancelled);
                     }
                 }
+                let mut guard = state.lock();
+                guard.stats.prefetched_bytes = guard
+                    .stats
+                    .prefetched_bytes
+                    .saturating_add(limit - remaining);
             }
             WriterMessage::Flush(ack) => {
                 let _ = ack.send(());
@@ -1496,6 +1558,132 @@ mod tests {
             recurrent_sidecar: Some(vec![2; 16]),
             sidecar_sig: "hybrid".into(),
         }
+    }
+
+    #[test]
+    fn prefetch_limits_the_pair_and_never_promotes_or_touches_hot_data() {
+        let dir = temp_dir("bounded-hint");
+        let config = TieredPrefixConfig {
+            cache_dir: Some(dir.clone()),
+            ..Default::default()
+        };
+        let key = PrefixBlockHash([1; 32]);
+        {
+            let store = open_store(config.clone()).unwrap();
+            put(&store, key, hybrid(2));
+            store.flush();
+            assert!(store.prefetch(key, 10).is_none());
+        }
+        let store = open_store(config).unwrap();
+        assert!(store.prefetch(key, 0).is_none());
+        let limit = KV_HEADER_LEN as u64 + 32 + 7;
+        let hint = store.prefetch(key, limit).unwrap();
+        // Observe worker completion without requesting cancellation via flush.
+        let (tx, rx) = mpsc::channel();
+        store
+            .writer_tx
+            .as_ref()
+            .unwrap()
+            .send(WriterMessage::Flush(tx))
+            .unwrap();
+        rx.recv().unwrap();
+        drop(hint);
+        assert_eq!(store.stats().prefetched_bytes, limit);
+        assert_eq!(store.stats().ram_bytes, 0);
+        assert_eq!(store.stats().lookups, 0);
+        assert_eq!(store.memory.used(Tier::Host), 0);
+        let (pin, tier) = store.get(key, Some("hybrid")).unwrap();
+        assert_eq!(*pin, hybrid(2));
+        assert_eq!(tier, TieredPrefixHitTier::Ssd);
+        assert!(store.prefetch(key, 10).is_none());
+        drop(store);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn queued_prefetch_yields_to_cancellation_pressure_and_demand_io() {
+        let dir = temp_dir("hint-priority");
+        let mut store = open_store(TieredPrefixConfig {
+            ram_max_bytes: 0,
+            cache_dir: Some(dir.clone()),
+            ..Default::default()
+        })
+        .unwrap();
+        let key = PrefixBlockHash([1; 32]);
+        put(&store, key, hybrid(2));
+        store.flush();
+        // Hold the worker queue at a deterministic boundary before its first read.
+        let (tx, rx) = writer_channel();
+        drop(store.writer_tx.replace(tx));
+        store.writer_handle.take().unwrap().join().unwrap();
+        let next = || {
+            let handle = store.prefetch(key, 32).unwrap();
+            let WriterMessage::Prefetch { cancelled, .. } = rx.try_recv().unwrap() else {
+                panic!("missing hint")
+            };
+            assert!(!cancelled.load(Ordering::Acquire));
+            (handle, cancelled)
+        };
+        {
+            let _demand = store.state.lock().demand_io();
+            assert!(store.prefetch(key, 10).is_none());
+            let _locked = store.state.lock();
+            assert!(store.prefetch(key, 10).is_none());
+        }
+        {
+            let (handle, cancelled) = next();
+            drop(handle);
+            assert!(cancelled.load(Ordering::Acquire));
+            assert!(store.prefetch(key, 10).is_none());
+        }
+        {
+            let (_handle, cancelled) = next();
+            let registry = store.memory.pressure_registry(Tier::Host).unwrap();
+            assert_eq!(registry.reclaim(1).unwrap(), 0);
+            assert!(cancelled.load(Ordering::Acquire));
+        }
+        {
+            let (_handle, cancelled) = next();
+            assert_eq!(*store.get(key, Some("hybrid")).unwrap().0, hybrid(2));
+            assert!(cancelled.load(Ordering::Acquire));
+        }
+        let _hint = store.prefetch(key, 32).unwrap();
+        for _ in 0..WRITER_QUEUE_CAPACITY {
+            assert!(store.prefetch(key, 32).is_none());
+        }
+        for i in 0..WRITER_QUEUE_CAPACITY {
+            put(&store, PrefixBlockHash([(i + 2) as u8; 32]), hybrid(1));
+        }
+        let WriterMessage::Prefetch { cancelled, .. } = rx.try_recv().unwrap() else {
+            panic!("missing hint")
+        };
+        assert!(cancelled.load(Ordering::Acquire));
+        drop(cancelled);
+        assert!(store.prefetch(key, 32).is_none());
+        assert_eq!(store.stats().ssd_writes_dropped, 0);
+        assert_eq!(rx.try_iter().count(), WRITER_QUEUE_CAPACITY);
+        drop(store);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn prefetch_stops_between_reads_and_accounts_for_the_inflight_chunk() {
+        struct CancelOnRead<'a>(&'a AtomicBool);
+        impl Read for CancelOnRead<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                assert!(
+                    !self.0.swap(true, Ordering::AcqRel),
+                    "read after cancellation"
+                );
+                Ok(buf.len())
+            }
+        }
+        let cancelled = AtomicBool::new(false);
+        let mut remaining = 256 * 1024;
+        warm_file(CancelOnRead(&cancelled), &mut remaining, &cancelled);
+        assert_eq!(remaining, 192 * 1024);
+        warm_file(CancelOnRead(&cancelled), &mut remaining, &cancelled);
+        assert_eq!(remaining, 192 * 1024);
     }
 
     #[test]
