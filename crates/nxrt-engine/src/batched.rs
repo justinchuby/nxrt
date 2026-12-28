@@ -19,10 +19,12 @@ use nxrt_metadata::decoder_workflow::{CONTINUOUS_BATCH_CONTRACT, IterationPolicy
 use nxrt_model_io::DataType;
 use nxrt_model_io::Tokenizer;
 use nxrt_model_io::Value;
+use nxrt_scheduler::policy::{AdmissionExpired, AdmissionOptions, AdmissionQueue};
 use nxrt_scheduler::prefill::{DecodeRepayPacer, PrefillChunk};
 use nxrt_scheduler::{PreemptionPolicy, Priority, PriorityPolicy, Scheduler};
 use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
+use std::time::Instant;
 
 use crate::pipeline::generation::CONTINUOUS_BATCH_CONTRACTS;
 use crate::pipeline::{
@@ -268,7 +270,7 @@ pub struct ContinuousBatchManager<'a> {
     end_tokens: crate::engine::EndTokenPolicy,
     metadata_max_context: Option<usize>,
     static_max_len: usize,
-    queue: VecDeque<PendingContinuousRequest>,
+    queue: AdmissionQueue<PendingContinuousRequest>,
     rows: Vec<Option<ContinuousBatchRow>>,
     admissions: VecDeque<ContinuousBatchAdmission>,
     events: VecDeque<ContinuousBatchEvent>,
@@ -438,7 +440,7 @@ impl<'a> ContinuousBatchManager<'a> {
             end_tokens,
             metadata_max_context,
             static_max_len,
-            queue: VecDeque::new(),
+            queue: AdmissionQueue::default(),
             rows: (0..max_batch).map(|_| None).collect(),
             admissions: VecDeque::new(),
             events: VecDeque::new(),
@@ -467,6 +469,28 @@ impl<'a> ContinuousBatchManager<'a> {
 
     /// Queue a request for the next available decode row.
     pub fn submit(&mut self, request: GenerateRequest) -> anyhow::Result<ContinuousBatchHandle> {
+        self.submit_with_admission(request, AdmissionOptions::default())
+    }
+
+    /// Queue a request with a priority and optional latest start time.
+    /// A missed deadline before submission returns AdmissionExpired. A
+    /// queued timeout emits one Rejected admission when the manager runs.
+    /// Once selected, a row runs under the usual commit and cancel rules.
+    pub fn submit_with_admission(
+        &mut self,
+        request: GenerateRequest,
+        admission: AdmissionOptions,
+    ) -> anyhow::Result<ContinuousBatchHandle> {
+        let check_deadline = || -> Result<(), AdmissionExpired> {
+            if admission
+                .start_before
+                .is_some_and(|limit| Instant::now() >= limit)
+            {
+                return Err(AdmissionExpired);
+            }
+            Ok(())
+        };
+        check_deadline()?;
         let handle = ContinuousBatchHandle {
             id: self.next_handle,
         };
@@ -526,6 +550,7 @@ impl<'a> ContinuousBatchManager<'a> {
         .map_err(crate::ProcessorConfigurationError::classify)?;
         chain.bind_publication_preparation(preparation)?;
         chain.bind_text_execution(text_execution)?;
+        check_deadline()?;
         if reached_context_limit(prompt_tokens.len(), max_context) {
             self.admissions
                 .push_back(ContinuousBatchAdmission::Assigned { handle });
@@ -544,13 +569,16 @@ impl<'a> ContinuousBatchManager<'a> {
             });
             return Ok(handle);
         }
-        self.queue.push_back(PendingContinuousRequest {
-            handle,
-            prompt_tokens,
-            options,
-            chain,
-            max_context,
-        });
+        self.queue.push(
+            admission,
+            PendingContinuousRequest {
+                handle,
+                prompt_tokens,
+                options,
+                chain,
+                max_context,
+            },
+        );
         Ok(handle)
     }
 
@@ -968,15 +996,7 @@ impl<'a> ContinuousBatchManager<'a> {
     }
 
     pub fn cancel_pending(&mut self, handle: ContinuousBatchHandle) -> bool {
-        let Some(index) = self
-            .queue
-            .iter()
-            .position(|pending| pending.handle == handle)
-        else {
-            return false;
-        };
-        self.queue.remove(index);
-        true
+        self.queue.cancel(|pending| pending.handle == handle)
     }
 
     /// Cancel a queued request or atomically abort an admitted row.
@@ -1008,7 +1028,7 @@ impl<'a> ContinuousBatchManager<'a> {
     }
 
     pub fn pending_len(&self) -> usize {
-        self.queue.len()
+        self.queue.iter().len()
     }
 
     pub fn active_len(&self) -> usize {
@@ -1016,7 +1036,7 @@ impl<'a> ContinuousBatchManager<'a> {
     }
 
     pub fn has_pending_work(&self) -> bool {
-        !self.queue.is_empty() || self.active_len() > 0
+        self.pending_len() > 0 || self.active_len() > 0
     }
 
     pub fn is_idle(&self) -> bool {
@@ -1154,11 +1174,22 @@ impl<'a> ContinuousBatchManager<'a> {
     }
 
     fn admit_available_rows(&mut self) {
-        while !self.queue.is_empty() {
-            let Some(row_index) = self.rows.iter().position(|row| row.is_none()) else {
+        self.admit_with_clock(Instant::now);
+    }
+
+    fn admit_with_clock(&mut self, mut clock: impl FnMut() -> Instant) {
+        while self.pending_len() > 0 {
+            let row = self.rows.iter().position(Option::is_none);
+            let Some(pending) = self.queue.poll(row.is_some(), &mut clock, |expired| {
+                self.admissions
+                    .push_back(ContinuousBatchAdmission::Rejected {
+                        handle: expired.handle,
+                        error: AdmissionExpired.into(),
+                    });
+            }) else {
                 break;
             };
-            let pending = self.queue.pop_front().expect("queue checked non-empty");
+            let row_index = row.expect("selection requires a free row");
             let handle = pending.handle;
             match self.admit_pending_into_row(pending, row_index) {
                 Ok(()) => self
@@ -1414,7 +1445,7 @@ impl<'a> ContinuousBatchManager<'a> {
             seam,
             rows,
             max_batch = self.occupancy.max_batch,
-            queued = self.queue.len(),
+            queued = self.queue.iter().len(),
             step = self.occupancy.steps,
             "continuous batch forward"
         );
@@ -4835,6 +4866,90 @@ mod tests {
             chunks.len() + steps.borrow().len()
         );
         (finished, chunks.iter().map(|&(row, _, _)| row).collect())
+    }
+
+    #[test]
+    fn batch_admission_expires_waiters_without_touching_live_rows() -> anyhow::Result<()> {
+        let tokenizer = test_tokenizer();
+        let mut logits = vec![0.0; 8];
+        logits[2] = 5.0;
+        let backend = ScriptedChunkedDecode::new(vec![logits], 8, 0);
+        let mut manager = ContinuousBatchManager::new(
+            Box::new(backend),
+            &tokenizer,
+            crate::engine::EndTokenPolicy::new(Vec::new(), None)?,
+            None,
+            Some(8),
+            1,
+            batch_runtime(),
+            crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+        )?;
+        let request = || {
+            let mut request = GenerateRequest::new(GeneratePrompt::TokenIds(vec![1; 16]));
+            request.options.greedy = true;
+            request.options.max_new_tokens = 1;
+            request
+        };
+        let due = Instant::now() + std::time::Duration::from_secs(3600);
+        let urgent = AdmissionOptions {
+            priority: Priority::High,
+            start_before: Some(due),
+        };
+        let late = AdmissionOptions {
+            start_before: Some(Instant::now()),
+            ..urgent
+        };
+        assert!(
+            manager
+                .submit_with_admission(request(), late)
+                .unwrap_err()
+                .is::<AdmissionExpired>()
+        );
+        let first = manager.submit(request())?;
+        let live = manager.submit_with_admission(request(), urgent)?;
+        let expired = manager.submit_with_admission(request(), urgent)?;
+        let cancelled = manager.submit_with_admission(request(), urgent)?;
+        manager.admit_pending();
+        assert!(matches!(manager.poll_admissions().as_slice(),
+            [ContinuousBatchAdmission::Assigned { handle }] if *handle == live));
+        assert!(manager.cancel_pending(cancelled));
+        // All slots busy. The already assigned row may finish after its start deadline.
+        manager.admit_with_clock(|| due);
+        assert!(matches!(manager.poll_admissions().as_slice(),
+            [ContinuousBatchAdmission::Rejected { handle, error }]
+            if *handle == expired && error.is::<AdmissionExpired>()));
+        assert_eq!(manager.active_len(), 1);
+        assert_eq!(manager.pending_len(), 1);
+        assert!(manager.poll().is_empty());
+        let later = manager.submit_with_admission(
+            request(),
+            AdmissionOptions {
+                priority: Priority::High,
+                start_before: None,
+            },
+        )?;
+        let mut finished = Vec::new();
+        while manager.has_pending_work() {
+            manager.step()?;
+            for event in manager.poll() {
+                match event {
+                    ContinuousBatchEvent::Finished { handle, result } => {
+                        assert_eq!(result.token_ids, [2]);
+                        finished.push(handle);
+                    }
+                    ContinuousBatchEvent::Aborted { error, .. } => panic!("{error}"),
+                    ContinuousBatchEvent::Token { handle, .. } => {
+                        assert!([live, first, later].contains(&handle))
+                    }
+                }
+            }
+        }
+        manager.drain()?;
+        assert_eq!(finished, [live, first, later]);
+        assert!(matches!(manager.poll_admissions().as_slice(),
+            [ContinuousBatchAdmission::Assigned { handle: a }, ContinuousBatchAdmission::Assigned { handle: b }]
+            if *a == first && *b == later));
+        Ok(())
     }
 
     #[test]

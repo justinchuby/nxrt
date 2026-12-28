@@ -1,6 +1,9 @@
 //! Scheduling policy implementations.
 
 use crate::Priority;
+use std::cmp::Reverse;
+use std::collections::VecDeque;
+use std::time::Instant;
 
 const CLASS_COUNT: usize = 3;
 
@@ -117,11 +120,139 @@ fn priority_from_index(index: usize) -> Priority {
 }
 
 // TODO: Implement preemption policies (recompute vs swap)
-// TODO: SLA-aware deadline scheduling
+
+/// Controls selection of waiting work. An admission deadline is exclusive
+/// and ends at selection. Running work has its own cancellation protocol.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AdmissionOptions {
+    pub priority: Priority,
+    pub start_before: Option<Instant>,
+}
+
+impl Default for AdmissionOptions {
+    fn default() -> Self {
+        Self {
+            priority: Priority::Normal,
+            start_before: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, thiserror::Error)]
+#[error("request expired before admission; extend the start deadline or reduce the backlog")]
+pub struct AdmissionExpired;
+
+/// Give the oldest waiter at least every other selection. The other
+/// selection prefers higher priority, then earlier deadlines, then FIFO.
+/// Ordinary FIFO needs neither a clock read nor a queue scan.
+pub struct AdmissionQueue<T> {
+    waiting: VecDeque<(AdmissionOptions, T)>,
+    scheduled: usize,
+    oldest_next: bool,
+    check_at: Option<Instant>,
+}
+
+impl<T> Default for AdmissionQueue<T> {
+    fn default() -> Self {
+        Self {
+            waiting: VecDeque::new(),
+            scheduled: 0,
+            oldest_next: false,
+            check_at: None,
+        }
+    }
+}
+
+impl<T> AdmissionQueue<T> {
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = &T> {
+        self.waiting.iter().map(|(_, item)| item)
+    }
+
+    pub fn push(&mut self, options: AdmissionOptions, item: T) {
+        if let Some(deadline) = options.start_before {
+            self.check_at = Some(self.check_at.map_or(deadline, |old| old.min(deadline)));
+        }
+        self.scheduled += usize::from(options != AdmissionOptions::default());
+        self.waiting.push_back((options, item));
+    }
+
+    pub fn cancel(&mut self, matches: impl FnMut(&T) -> bool) -> bool {
+        let Some(index) = self.iter().position(matches) else {
+            return false;
+        };
+        self.remove(index);
+        true
+    }
+
+    fn remove(&mut self, index: usize) -> T {
+        let (options, item) = self.waiting.remove(index).expect("selected waiting item");
+        self.scheduled -= usize::from(options != AdmissionOptions::default());
+        if index == 0 {
+            self.oldest_next = false;
+        }
+        // A stale lower bound can only cause one early expiry scan.
+        if self.scheduled == 0 {
+            self.check_at = None;
+        }
+        item
+    }
+
+    /// Reject expired waiters even when all slots are occupied. Call once
+    /// per admission decision so a slow assignment cannot hide a timeout.
+    pub fn poll(
+        &mut self,
+        available: bool,
+        clock: impl FnOnce() -> Instant,
+        mut expired: impl FnMut(&T),
+    ) -> Option<T> {
+        if let Some(check_at) = self.check_at {
+            let now = clock();
+            if now >= check_at {
+                self.check_at = None;
+                self.waiting.retain(|(options, item)| {
+                    let Some(deadline) = options.start_before else {
+                        return true;
+                    };
+                    if deadline <= now {
+                        expired(item);
+                        self.scheduled -= 1;
+                        return false;
+                    }
+                    self.check_at = Some(self.check_at.map_or(deadline, |old| old.min(deadline)));
+                    true
+                });
+                if self.waiting.is_empty() {
+                    self.oldest_next = false;
+                }
+            }
+        }
+        if !available || self.waiting.is_empty() {
+            return None;
+        }
+        let index = if self.scheduled == 0 || self.oldest_next {
+            0
+        } else {
+            self.waiting
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, (options, _))| {
+                    (
+                        Reverse(options.priority),
+                        options.start_before.is_none(),
+                        options.start_before,
+                    )
+                })?
+                .0
+        };
+        self.oldest_next = index != 0;
+        Some(self.remove(index))
+    }
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     fn dispatch_counts(
         policy: &mut FairSharePolicy,
@@ -222,5 +353,70 @@ mod tests {
         );
 
         assert_eq!(counts, [1_000, 1_000, 1_000]);
+    }
+
+    #[test]
+    fn admission_bounds_bypass_under_continuous_priority_arrivals() {
+        let mut queue = AdmissionQueue::default();
+        let no_clock = || panic!("untimed work read the clock");
+        for i in 0..32 {
+            queue.push(
+                AdmissionOptions {
+                    priority: Priority::Low,
+                    start_before: None,
+                },
+                i,
+            );
+        }
+        for i in 0..32 {
+            queue.push(
+                AdmissionOptions {
+                    priority: Priority::High,
+                    start_before: None,
+                },
+                100 + i,
+            );
+            assert_eq!(queue.poll(true, no_clock, |_| panic!()), Some(100 + i));
+            queue.push(AdmissionOptions::default(), 200 + i);
+            assert_eq!(queue.poll(true, no_clock, |_| panic!()), Some(i));
+        }
+        for i in 0..32 {
+            assert_eq!(queue.poll(true, no_clock, |_| panic!()), Some(200 + i));
+        }
+    }
+
+    #[test]
+    fn admission_deadlines_order_ties_and_expire_without_capacity() {
+        let mut queue = AdmissionQueue::default();
+        let now = Instant::now();
+        let at = |secs| AdmissionOptions {
+            priority: Priority::Normal,
+            start_before: Some(now + Duration::from_secs(secs)),
+        };
+        queue.push(AdmissionOptions::default(), 0);
+        queue.push(at(4), 1);
+        queue.push(at(3), 2);
+        queue.push(at(3), 3);
+        queue.push(at(1), 4);
+        queue.push(at(2), 5);
+        assert!(queue.cancel(|&n| n == 4));
+        let mut expired = Vec::new();
+        for sec in 1..=2 {
+            assert_eq!(
+                queue.poll(
+                    false,
+                    || now + Duration::from_secs(sec),
+                    |&id| expired.push(id)
+                ),
+                None
+            );
+        }
+        assert_eq!(expired, [5]);
+        for id in [2, 0, 3, 1] {
+            assert_eq!(
+                queue.poll(true, || now + Duration::from_secs(2), |_| panic!()),
+                Some(id)
+            );
+        }
     }
 }

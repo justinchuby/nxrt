@@ -322,7 +322,12 @@ CASES = {
         "value::reference_owner_tests::deferred_int64_validates_the_owner_and_only_materializes_on_data_access",
         "value::reference_owner_tests::invalid_deferred_int64_cannot_expose_a_pointer_even_through_a_window",
     ],
+    "nxrt-scheduler-test": [
+        "policy::tests::admission_bounds_bypass_under_continuous_priority_arrivals",
+        "policy::tests::admission_deadlines_order_ties_and_expire_without_capacity",
+    ],
     "nxrt-engine-test": [
+        "batched::tests::batch_admission_expires_waiters_without_touching_live_rows",
         "native_decode::shared_state_pool::tests::peer_claim_reclaims_idle_outputs_without_touching_live_state",
         "native_decode::shared_state_pool::tests::pressure_skips_busy_pools_and_drops_only_requested_spares_outside_the_lock",
         "batched::tests::tiered_batch_publishes_committed_prefixes_across_slots_and_sessions",
