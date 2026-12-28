@@ -38,8 +38,16 @@ impl ResidentState {
         matches!(self.layout.stream.is_quarantined(), Ok(true)).then_some(saved)
     }
 
-    fn checkpoint_source(&self) -> &Self {
-        self.preferred_standby(None).map_or(self, Arc::as_ref)
+    fn checkpoint_readback<'a>(
+        &'a self,
+        host: &'a HostTensorAllocator,
+    ) -> (&'a Self, Readback<'a>) {
+        let source = self.preferred_standby(None).map_or(self, Arc::as_ref);
+        let mut readback = source.readback(host);
+        if let Some(Recovery::Host(saved)) = &self.recovery {
+            readback.saved = Some(saved);
+        }
+        (source, readback)
     }
 
     /// Retained Host payload for a complete checkpoint, excluding allocator overhead.
@@ -93,16 +101,18 @@ impl ResidentPin {
     }
 
     /// Check the byte limit and reserve every final Host tensor before
-    /// reading any state. A Device standby supplies the snapshot if the
-    /// primary is already quarantined. The resulting pin retains neither
-    /// the source allocations nor the Device plan.
+    /// reading any state. Copy a committed Host standby when present.
+    /// Otherwise use the primary or, after quarantine, a Device standby.
+    /// For the existing allocation without a copy, use [Self::host_standby].
     pub fn host_checkpoint(
         &self,
         host: &HostTensorAllocator,
         host_limit: usize,
     ) -> Result<VersionPin<TensorState>> {
         self.get().admit_checkpoint(host_limit)?;
-        Ok(self.verified_replica(self.get().checkpoint_source().download(host)?))
+        let (source, readback) = self.get().checkpoint_readback(host);
+        let slots = readback.complete(source, || Ok(()))?;
+        Ok(self.verified_replica(source.finish_readback(slots)))
     }
 
     /// Start capturing the current head one slot at a time. A new commit,
@@ -116,12 +126,12 @@ impl ResidentPin {
     ) -> Result<PendingHostCheckpoint<'a>> {
         head.check_replica_source(self)?;
         self.get().admit_checkpoint(host_limit)?;
-        let source = self.get().checkpoint_source();
+        let (source, readback) = self.get().checkpoint_readback(host);
         Ok(PendingHostCheckpoint {
             head,
             expected: self,
             source,
-            readback: source.readback(host),
+            readback,
         })
     }
 }

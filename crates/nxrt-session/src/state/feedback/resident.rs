@@ -114,6 +114,7 @@ impl ResidentState {
     fn readback<'a>(&self, host: &'a HostTensorAllocator) -> Readback<'a> {
         Readback {
             host,
+            saved: None,
             pending: Vec::with_capacity(self.values.len()),
         }
     }
@@ -136,10 +137,53 @@ impl ResidentState {
 // check. Dropping an incomplete readback refunds them without pooling.
 struct Readback<'a> {
     host: &'a HostTensorAllocator,
+    saved: Option<&'a TensorState>,
     pending: Vec<PendingHostTensor>,
 }
 
-impl Readback<'_> {
+impl<'a> Readback<'a> {
+    // The saved representation and its allocator can outlive the Device.
+    // A new checkpoint belongs to the requested allocator, even on a hit.
+    fn reserve<'s>(
+        &self,
+        source: &'s ResidentState,
+        i: usize,
+    ) -> Result<impl FnOnce() -> Result<PendingHostTensor> + 's>
+    where
+        'a: 's,
+    {
+        enum SlotRead<'b, F> {
+            Device(F),
+            Host(&'b Tensor, PendingHostTensor),
+        }
+        let copy = match self.saved {
+            None => SlotRead::Device(source.reserve_slot(self.host, i)?),
+            Some(saved) => {
+                let value = &saved.values[i];
+                let output = match self.host.zeros(value.dtype, value.shape.clone()) {
+                    Ok(tensor) => tensor,
+                    Err(error) => {
+                        return Err(crate::SessionError::CheckpointAllocation {
+                            index: i,
+                            bytes: source.checkpoint_bytes()?,
+                            source: error,
+                        });
+                    }
+                };
+                SlotRead::Host(value, PendingHostTensor::new(output))
+            }
+        };
+        Ok(move || match copy {
+            SlotRead::Device(read) => read(),
+            SlotRead::Host(value, mut output) => {
+                output
+                    .unique_host_bytes_mut()?
+                    .copy_from_slice(value.try_as_host_bytes()?);
+                Ok(output)
+            }
+        })
+    }
+
     fn next_slot<'s>(&self, source: &'s ResidentState) -> (&'s str, usize) {
         let i = self.pending.len();
         (
@@ -158,7 +202,7 @@ impl Readback<'_> {
         let reads = (self.pending.len()..source.values.len())
             .map(|i| {
                 check()?;
-                source.reserve_slot(self.host, i)
+                self.reserve(source, i)
             })
             .collect::<Result<Vec<_>>>()?;
         for read in reads {
@@ -177,7 +221,7 @@ impl Readback<'_> {
         // Explicit prefetch can yield indefinitely. Fund just the requested
         // slot and keep the remaining capacity available to other work.
         check()?;
-        let read = source.reserve_slot(self.host, self.pending.len())?;
+        let read = self.reserve(source, self.pending.len())?;
         check()?;
         self.pending.push(read()?);
         check()?;
