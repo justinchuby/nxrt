@@ -366,6 +366,36 @@ fn check_dtype(dtype: DataType) -> Result<DataType> {
     }
 }
 
+// Classifier-free guidance places the negative group before the positive one.
+fn cfg_rows(op: &mut OpBuilder<'_>, scale: &Value, prompts: Input<'_>) -> Result<(Value, Value)> {
+    let enabled = op.onnx("Greater", &[scale.into(), Input::F32(1.)], &[])?;
+    let offset = op.onnx("Where", &[(&enabled).into(), Input::I64(0), prompts], &[])?;
+    let end = op.onnx("Add", &[prompts, prompts], &[])?;
+    let indices = op.onnx(
+        "Range",
+        &[(&offset).into(), (&end).into(), Input::I64(1)],
+        &[],
+    )?;
+    Ok((enabled, indices))
+}
+
+/// Select active rows from paired token and global contexts before sampling.
+pub fn select_context(limits: Limits) -> Result<Graph> {
+    let mut g = GraphBuilder::new(limits);
+    let n = g.symbol("groups")?;
+    let indices = g.input("indices", DataType::Int64, vec![n])?;
+    for (name, out) in [("context", "text"), ("global", "timing")] {
+        let rows = g.symbol(&format!("{name}_rows"))?;
+        let width = g.symbol(&format!("{name}_width"))?;
+        let pair = g.input(name, F, vec![2.into(), rows, width])?;
+        let selected = g
+            .ops()
+            .onnx("Gather", &[(&pair).into(), (&indices).into()], &[])?;
+        g.output(out, &selected)?;
+    }
+    g.finish()
+}
+
 // Resolve the batch before drawing noise and validate it against supplied noise
 // before encoding text. A single prompt pair is independent of the image count.
 fn prompt_rows(g: &mut GraphBuilder, dual_encoder: bool) -> Result<(Value, Option<Value>)> {
@@ -453,22 +483,9 @@ pub fn guidance_rows(
         )?,
         geometry::PromptLayout::NegativeFirst => {
             let scale = g.input("scale", F, vec![])?;
-            let enabled = g
-                .ops()
-                .onnx("Greater", &[(&scale).into(), Input::F32(1.)], &[])?;
+            let (enabled, indices) = cfg_rows(&mut g.ops(), &scale, (&prompts).into())?;
             g.output("enabled", &enabled)?;
-            let mut op = g.ops();
-            let offset = op.onnx(
-                "Where",
-                &[(&enabled).into(), Input::I64(0), (&prompts).into()],
-                &[],
-            )?;
-            let end = op.add(&prompts, &prompts)?;
-            op.onnx(
-                "Range",
-                &[(&offset).into(), (&end).into(), Input::I64(1)],
-                &[],
-            )?
+            indices
         }
     };
     let mut op = g.ops();

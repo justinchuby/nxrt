@@ -623,6 +623,9 @@ maximum length. Set `--t5-tokens` at export to shorten its padded context.
 The package accepts one prompt per request. Explicit negative prompts reuse
 the same T5 component. Omission skips that encoder call and zeros the
 negative cross-attention context while preserving global timing.
+For text requests, a finite `guidance_scale` at or below 1 skips negative
+encoding and runs one transformer row per step. A scale above 1 selects
+both rows and combines their predictions. The default is 7.
 
 The workflow accepts optional INT64 scalar `start_sample` (zero by default)
 and `audio_samples` (length per channel). An explicit interval must fit the

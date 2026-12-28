@@ -386,6 +386,7 @@ pub fn audio_window(
     let count = g.input("audio_samples", DataType::Int64, vec![])?;
     let supplied = g.input("samples_present", DataType::Bool, vec![])?;
     let scale = g.input("guidance_scale", F, vec![])?;
+    let negative = g.input("negative_present", DataType::Bool, vec![])?;
     let mut op = g.ops();
     let start = bounded_extent(&mut op, &start, 0, decoded - 1)?;
     // Compare against available space before adding untrusted offsets.
@@ -408,7 +409,8 @@ pub fn audio_window(
     )?;
     let end = op.add(&end, &guard)?;
     // Diffusers disables classifier-free guidance for scales <= 1.
-    let effective = op.onnx("Max", &[(&scale).into(), Input::F32(1.)], &[])?;
+    let (enabled, indices) = cfg_rows(&mut op, &scale, Input::I64(1))?;
+    let encode = op.onnx("And", &[(&negative).into(), (&enabled).into()], &[])?;
     let visible = op.onnx("Greater", &[(&ids).into(), Input::I64(0)], &[])?;
     let mask = op.cast(&visible, DataType::Int64)?;
     for (i, tokens, attention) in [(0, "neg_ids", "neg_mask"), (1, "pos_ids", "pos_mask")] {
@@ -420,7 +422,9 @@ pub fn audio_window(
         op = g.ops();
     }
     g.output("mask", &mask)?;
-    g.output("scale", &effective)?;
+    g.output("enabled", &enabled)?;
+    g.output("indices", &indices)?;
+    g.output("encode_negative", &encode)?;
     g.output("start", &start)?;
     g.output("end", &end)?;
     g.finish()

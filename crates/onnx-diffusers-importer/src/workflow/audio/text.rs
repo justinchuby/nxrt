@@ -231,6 +231,10 @@ impl TextTower {
             self.stage,
             Stage::learned("projection_model", projection)?,
             Stage::policy("crop", crop_audio(limits, decoder.channels)?),
+            Stage::policy(
+                "select_context",
+                nxrt_mobius::models::diffusion::policy::select_context(limits)?,
+            ),
         ];
         let mut wf = WorkflowBuilder::new()
             .application_input(
@@ -272,9 +276,12 @@ impl TextTower {
                     ("audio_samples", "requested_audio_samples"),
                     ("samples_present", "samples_present"),
                     ("guidance_scale", "guidance_scale"),
+                    ("negative_present", "negative_present"),
                 ],
                 [
-                    ("scale", "effective_guidance"),
+                    ("enabled", "cfg_enabled"),
+                    ("indices", "context_indices"),
+                    ("encode_negative", "encode_negative"),
                     ("neg_ids", "neg_ids"),
                     ("neg_mask", "neg_mask"),
                     ("pos_ids", "pos_ids"),
@@ -289,31 +296,16 @@ impl TextTower {
                 [("input_ids", "pos_ids"), ("attention_mask", "pos_mask")],
                 [(self.output.as_str(), "positive")],
             ))
-            .step(WorkflowStep::Branch {
-                predicate: "negative_present".into(),
-                cases: BTreeMap::from([
-                    (
-                        "true".into(),
-                        invoke(
-                            "t5",
-                            [("input_ids", "neg_ids"), ("attention_mask", "neg_mask")],
-                            [(self.output.as_str(), "encoded_negative")],
-                        ),
-                    ),
-                    ("false".into(), WorkflowStep::Sequence { steps: vec![] }),
-                ]),
-                default: None,
-                outputs: BTreeMap::from([(
-                    "negative".into(),
-                    nxrt_metadata::WorkflowBranchOutput {
-                        cases: BTreeMap::from([
-                            ("true".into(), "encoded_negative".into()),
-                            ("false".into(), "positive".into()),
-                        ]),
-                        default: None,
-                    },
-                )]),
-            })
+            .step(choose(
+                "encode_negative",
+                vec![invoke(
+                    "t5",
+                    [("input_ids", "neg_ids"), ("attention_mask", "neg_mask")],
+                    [(self.output.as_str(), "encoded_negative")],
+                )],
+                vec![],
+                [("negative", "encoded_negative", "positive")],
+            ))
             .step(invoke(
                 "projection_model",
                 [
@@ -324,9 +316,24 @@ impl TextTower {
                     ("start", "start"),
                     ("end", "end"),
                 ],
+                [("context", "paired_text"), ("global", "paired_timing")],
+            ))
+            // Pass through the paired values without an extra gather in guided mode.
+            .step(choose(
+                "cfg_enabled",
+                vec![],
+                vec![invoke(
+                    "select_context",
+                    [
+                        ("context", "paired_text"),
+                        ("global", "paired_timing"),
+                        ("indices", "context_indices"),
+                    ],
+                    [("text", "single_text"), ("timing", "single_timing")],
+                )],
                 [
-                    ("context", "encoder_hidden_states"),
-                    ("global", "global_hidden_states"),
+                    ("encoder_hidden_states", "paired_text", "single_text"),
+                    ("global_hidden_states", "paired_timing", "single_timing"),
                 ],
             ));
         Ok((stages, self.assets, wf))

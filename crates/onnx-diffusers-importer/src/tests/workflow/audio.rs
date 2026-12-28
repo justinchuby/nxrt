@@ -628,7 +628,30 @@ fn stable_audio_text_and_window_share_the_sampler() -> Result<()> {
     let gain = |v| -> Result<_> {
         Ok(request("ab")?.with_input("guidance_scale", Tensor::from_slice_f32(&[v], &[])?))
     };
-    assert_eq!(render(gain(0.)?)?, render(gain(1.)?)?);
+    let positive = render(gain(1.)?)?;
+    assert_ne!(positive, full);
+    for scale in [-2., 0., 1.] {
+        assert_eq!(render(gain(scale)?.with_negative_prompt("b"))?, positive);
+    }
+    for scale in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let err = render(gain(scale)?).unwrap_err();
+        assert!(format!("{err:#}").contains("finite"), "{err:#}");
+    }
+    // An out-of-vocabulary negative row makes an accidental second T5
+    // invocation observable even when the guidance result is discarded.
+    let ids = |scale| -> Result<_> {
+        Ok(gain(scale)?.with_input(
+            "input_ids",
+            Tensor::from_slice_i64(
+                &[12345, 1, 0, 0, 0, 0, 0, 0, 3, 4, 1, 0, 0, 0, 0, 0],
+                &[2, 8],
+            )?,
+        ))
+    };
+    assert_eq!(render(ids(1.)?)?, positive);
+    assert!(render(ids(2.)?).is_err());
+    assert_eq!(render(gain(7.)?)?, full);
+    assert_eq!(render(gain(1.)?)?, positive);
     assert_eq!(render(window(45, 46)?)?.len(), 2);
     assert!(render(window(0, 47)?).is_err());
     Ok(())
