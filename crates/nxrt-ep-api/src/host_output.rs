@@ -93,6 +93,10 @@ impl HostAllocation {
         Ok(())
     }
 
+    pub(crate) fn provider(&self) -> &Arc<dyn crate::ExecutionProvider> {
+        &self.ep
+    }
+
     pub(crate) fn buffer(&self) -> &crate::DeviceBuffer {
         self.buffer.as_ref().expect("live Host output")
     }

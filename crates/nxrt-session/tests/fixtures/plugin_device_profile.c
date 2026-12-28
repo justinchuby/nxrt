@@ -1384,6 +1384,7 @@ OrtStatus *CreateEpFactories(const char *name, const OrtApiBase *base,
                    name && !strcmp(name, "feedback-read-failure") ? 4 : 0;
     growth_fail_fence_at = name && !strcmp(name, "growth-fence-failure") ? 1 :
                            name && !strcmp(name, "growth-late-failure") ? 2 : 0;
+    if (name && !strcmp(name, "growth-first-upload-failure")) fail_copy_at = 1;
     if (name && !strcmp(name, "growth-upload-failure")) fail_copy_at = 2;
     if (name && !strcmp(name, "growth-read-failure")) fail_copy_at = 4;
     refuse_second_growth_allocation = name && !strcmp(name, "growth-allocation-failure");
