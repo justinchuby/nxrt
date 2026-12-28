@@ -590,6 +590,20 @@ used for parking and its clones can restore that cut. They share one
 encoded payload, one grant and one right to resume. A second export
 cannot bring the old owner back. No session lease spans the wait.
 
+A fork or parked resume needs one vacant registry slot. The driver
+counts competing forks and resumes before enqueueing private work, across
+all workers. For example, with one vacancy and four simultaneous resumes,
+three can return `NoVacancy` before reading a checkpoint. Queue retries
+in the host and retry when a session parks or closes, or an import fails.
+Cancelling before dispatch returns the credit. After dispatch the worker
+owns it through the publication decision. Moving a live session reuses
+its slot.
+
+The credit does not reserve a name or prevent ordinary session creation.
+The worker rechecks the name and live capacity under the registry lock
+and discards a private destination that lost the race. No registry lock
+spans a queue wait or checkpoint I/O.
+
 Resume on a live worker of a compatible model. The original name must be
 free. An occupied name, a full registry or a failed import leaves the
 point parked. Resume never overwrites or evicts another session.

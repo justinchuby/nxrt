@@ -122,3 +122,59 @@ The second command selects two tests. The historical measurements used
 the same test additions on 530295d26 before the scheduling change. Both
 fairness assertions failed there. The current tests print completion steps
 in submission order and check the bounded service and rotation properties.
+
+## Four interleaved clients on Native CPU
+
+The [serving tests](../../../crates/nxrt-serving/src/driver/tests/admission_tests/bursts.rs)
+exercise the registry and real worker queues separately from the scripted
+scheduler above. To reproduce the traces from the repository root, run
+
+```sh
+bazelisk build //:nxrt-serving-test
+(
+  bin="$PWD/bazel-bin/_nxrt-serving-test"
+  cd crates/nxrt-serving || exit 1
+  export NXRT_ORT_LIB=/nonexistent/nxrt-no-ort RUST_MIN_STACK=16777216
+  for trial in 1 2 3 4 5
+  do
+    "$bin" interleaved_resumes_match_resident_histories --nocapture || exit 1
+  done
+)
+```
+
+Apple M5 Ultra, macOS 27.2.1, Bazel fastbuild, tiny-llm, two CPU workers,
+one Native session per worker, two registry slots and a 64 MiB Host limit.
+Each client starts with an independent parked history. All four become
+ready together. The caller rotates the starting client each round and
+uses both workers in the same order in both arms. Serial waits for each
+turn to park. Paired starts two turns together and waits for both to park
+before starting the next pair. This tests a caller policy. The registry
+does not queue retries or promise FIFO service.
+
+Each fresh process ran serial, paired, paired, serial under a cooperative
+host lock. Each arm supplied 40 bursts and 160 turns in total. Each turn
+restored one checkpoint, consumed one new input ID, emitted two tokens,
+checked the cursor, then exported and parked. All four histories matched
+uninterrupted resident execution. No live sessions or leases remained
+between bursts. The four parked payloads totaled 4,161–8,874 bytes.
+
+|Measure in µs, nearest-rank p50 / p95 / p99|Serial|Paired|
+|---|---:|---:|
+|Caller wait before restore|2570 / 5101 / 6624|12 / 2172 / 2501|
+|Restore through publication|69 / 98 / 140|90 / 112 / 126|
+|Burst start to first driver token|3487 / 5927 / 7359|1447 / 3302 / 3714|
+|Burst through last park|5850 / 7926 / 8006|3542 / 4269 / 4632|
+
+Resident single-turn first token was 754 / 1006 / 1134 µs across 80
+observations after initial prompts. Serial delivered 1,313 generated
+tokens/s and paired 2,162, dividing 320 tokens by summed burst time for
+each arm. The last pair waited a median 4,114 vs 1,811 µs. Individual
+client first-token medians ranged from 2,490 to 3,499 µs serial and 1,257
+to 1,447 µs paired. Pairing reduced queue delay even though median restore
+cost increased. The comparison measures overlap with the same admission
+code. It excludes tool time, journaling, rendering and network delivery.
+
+A separate gated test blocks one worker with the only vacancy claimed.
+The other three restores must return before dispatch to an available peer.
+Each retries successfully after its predecessor closes. Cancellation while
+the command queue is full and a damaged checkpoint both release capacity.

@@ -163,10 +163,15 @@ impl SavedSession {
         binding: ModelSessionPlacement,
         revision: nxrt_engine::SessionRevision,
         branch: Result<(), nxrt_engine::SessionForkError>,
+        resume: Option<crate::session::PendingBinding>,
     ) -> anyhow::Result<()> {
         let mut owner = self.publication_owner(source)?;
-        if owner.revision.is_none() {
-            self.registry.prepare_binding(self.client_id.clone())?(binding.clone());
+        anyhow::ensure!(
+            owner.revision.is_none() == resume.is_some(),
+            "checkpoint ownership changed before import, inspect placement and retry"
+        );
+        if let Some(slot) = resume {
+            slot.publish(binding.clone(), || false)?;
         } else {
             self.registry
                 .publish_migration(&self.client_id, source, binding.clone())?;
@@ -1046,7 +1051,7 @@ impl EngineDriver {
     ) -> anyhow::Result<()> {
         self.validate_session_binding(source.binding())?;
         registry.validate_source(&source)?;
-        registry.check_binding(&child_id)?;
+        let child = registry.admit_binding(child_id)?;
         let worker = source.placement().worker;
         let reservation = self.workers.reserve_session_on(worker)?;
         let (response, rx) = oneshot::channel();
@@ -1056,8 +1061,7 @@ impl EngineDriver {
                 source,
                 position,
                 reservation,
-                registry,
-                child_id,
+                child,
                 response,
             })
             .await
@@ -1279,11 +1283,7 @@ impl EngineDriver {
 
     /// Take the exact owner lease before trusting the revision. A live
     /// transfer holds it through publication just like a fresh export.
-    fn lease_checkpoint(
-        &self,
-        point: &SessionRecoveryPoint,
-        action: &SessionImport,
-    ) -> anyhow::Result<SessionLeaseGuard> {
+    fn lease_checkpoint(&self, point: &SessionRecoveryPoint) -> anyhow::Result<SessionLeaseGuard> {
         let point = &point.0;
         let owner = point.owner()?;
         self.validate_session_binding(&owner.binding)?;
@@ -1298,10 +1298,6 @@ impl EngineDriver {
             owner.is_current(),
             "session checkpoint is stale. Use a point for the last committed revision or rebuild the session"
         );
-        if let SessionImport::Fork { child_id } = action {
-            owner.branch.clone()?;
-            point.registry.check_binding(child_id)?;
-        }
         Ok(source)
     }
 
@@ -1316,7 +1312,7 @@ impl EngineDriver {
         point: &SessionRecoveryPoint,
     ) -> Result<(), SessionMigrationError> {
         let prepare = async {
-            let source = self.lease_checkpoint(point, &SessionImport::Move)?;
+            let source = self.lease_checkpoint(point)?;
             let placement = source.placement();
             let accounting = self
                 .workers
@@ -1372,12 +1368,12 @@ impl EngineDriver {
             let source = saved
                 .registry
                 .acquire_unpublished(owner.binding.clone(), &saved.client_id)?;
-            saved.registry.check_binding(&saved.client_id)?;
-            Ok((source, self.workers.reserve_session_on(target)?))
+            let slot = saved.registry.admit_binding(saved.client_id.clone())?;
+            Ok((source, self.workers.reserve_session_on(target)?, slot))
         };
-        let (source, reservation) = prepare().map_err(SessionMigrationError::Refused)?;
+        let (source, reservation, slot) = prepare().map_err(SessionMigrationError::Refused)?;
         let (_, placement) = self
-            .import_session(point, source, reservation, SessionImport::Move)
+            .import_session(point, source, reservation, SessionImport::Resume(slot))
             .await?;
         Ok(placement)
     }
@@ -1395,20 +1391,21 @@ impl EngineDriver {
         target: WorkerId,
         child_id: String,
     ) -> Result<SessionPlacement, SessionMigrationError> {
-        let action = SessionImport::Fork { child_id };
         let prepare = || -> anyhow::Result<_> {
-            let source = self.lease_checkpoint(point, &action)?;
+            let source = self.lease_checkpoint(point)?;
+            point.0.live_owner(&source)?.branch.clone()?;
+            let child = point.0.registry.admit_binding(child_id)?;
             anyhow::ensure!(
                 source.placement().worker != target,
                 "checkpoint fork needs a peer worker, use fork_session for a local child"
             );
             self.session_commands(source.placement())
                 .context("recover the failed source before branching from its checkpoint")?;
-            Ok((source, self.workers.reserve_session_on(target)?))
+            Ok((source, self.workers.reserve_session_on(target)?, child))
         };
-        let (source, reservation) = prepare().map_err(SessionMigrationError::Refused)?;
+        let (source, reservation, child) = prepare().map_err(SessionMigrationError::Refused)?;
         let (_, placement) = self
-            .import_session(point, source, reservation, action)
+            .import_session(point, source, reservation, SessionImport::Fork(child))
             .await?;
         Ok(placement)
     }
@@ -1424,7 +1421,7 @@ impl EngineDriver {
         target: WorkerId,
     ) -> Result<SessionPlacement, SessionMigrationError> {
         let prepare = || -> anyhow::Result<_> {
-            let source = self.lease_checkpoint(point, &SessionImport::Move)?;
+            let source = self.lease_checkpoint(point)?;
             let from = source.placement().worker;
             anyhow::ensure!(
                 from != target,
@@ -1497,7 +1494,7 @@ impl EngineDriver {
                 client_id,
                 ..
             } => self.lease_session(registry, client_id),
-            LiveMigration::Checkpoint(point) => self.lease_checkpoint(point, &SessionImport::Move).and_then(|source| {
+            LiveMigration::Checkpoint(point) => self.lease_checkpoint(point).and_then(|source| {
                 // Retirement needs a reachable owner. Only recovery can
                 // bypass this check after confirmed thread exit.
                 self.session_commands(source.placement()).context(

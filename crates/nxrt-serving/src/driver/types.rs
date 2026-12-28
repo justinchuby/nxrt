@@ -240,7 +240,8 @@ pub struct GenerationSession {
 /// Publication intent for a private, restored session.
 pub enum SessionImport {
     Move,
-    Fork { child_id: String },
+    Resume(crate::session::PendingBinding),
+    Fork(crate::session::PendingBinding),
 }
 
 pub enum DriverCommand {
@@ -265,8 +266,7 @@ pub enum DriverCommand {
         source: SessionLeaseGuard,
         position: nxrt_engine::SessionPosition,
         reservation: SessionPlacementReservation,
-        registry: crate::session::SessionRegistry,
-        child_id: String,
+        child: crate::session::PendingBinding,
         response: oneshot::Sender<anyhow::Result<()>>,
     },
     PromoteNativeSession {

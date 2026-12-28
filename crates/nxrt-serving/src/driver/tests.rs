@@ -715,6 +715,20 @@ mod admission_tests {
         id: &str,
         prompt: Vec<u32>,
     ) -> anyhow::Result<Vec<u32>> {
+        Ok(
+            observe_turn(driver, registry, id, prompt, GenerationDelivery::Buffered)
+                .await?
+                .0,
+        )
+    }
+
+    async fn observe_turn(
+        driver: &EngineDriver,
+        registry: &SessionRegistry,
+        id: &str,
+        prompt: Vec<u32>,
+        delivery: GenerationDelivery,
+    ) -> anyhow::Result<(Vec<u32>, Option<Instant>)> {
         let lease = registry.acquire(registry.get(id)?.context("missing test session")?, id)?;
         let mut request = GenerateRequest::new(nxrt_engine::GeneratePrompt::TokenIds(prompt));
         request.options.max_new_tokens = 2;
@@ -725,16 +739,18 @@ mod admission_tests {
                 request,
                 ToolCallPolicy::Disabled,
                 None,
-                GenerationDelivery::Buffered,
+                delivery,
                 None,
             )
             .await
             .map_err(|error| anyhow::anyhow!("submit session turn: {error:?}"))?;
         generation.admission.await??;
+        let mut first = None;
         while let Some(event) = generation.events.recv().await {
             match event {
+                DriverEvent::Token(_) if first.is_none() => first = Some(Instant::now()),
                 DriverEvent::Finished(result) => {
-                    return Ok(result.token_ids.into_iter().collect());
+                    return Ok((result.token_ids.into_iter().collect(), first));
                 }
                 DriverEvent::Error(error) => return Err(error.into()),
                 _ => {}
@@ -1429,6 +1445,8 @@ mod admission_tests {
         driver.shutdown();
         Ok(())
     }
+
+    mod bursts;
 
     #[tokio::test]
     async fn portable_park_releases_the_only_slot_for_peer_work_and_retries() -> anyhow::Result<()>
@@ -4681,7 +4699,7 @@ mod native_fork_publication_tests {
             result = &mut pending => panic!("unexpected publication: {result:?}"),
             _ = tokio::task::yield_now() => {}
         }
-        let gate = state.sessions.prepare_binding("gate".into())?;
+        let gate = state.sessions.block_publication()?;
         release.send(()).unwrap();
         tokio::time::timeout(Duration::from_secs(10), async {
             while live() != 2 {
