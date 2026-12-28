@@ -3506,6 +3506,44 @@ fn fixed_banks_cross_compiled_transitions_under_one_authority() -> Result<()> {
     // The target has room for one successor but no additional input.
     let neighbor = mul.seed(&[view(&fill(0.)), view(&fill(1.))])?;
     assert_eq!(mul.availability()?.unwrap().free_banks, 1);
+    // Finish a real asynchronous write before the caller cancels. A
+    // retry must replace the output and state together using the sole
+    // free bank, without reading the old ordinary output as an input.
+    {
+        let branch = old.fork();
+        let initial = branch.pin()?;
+        let limits = ResidentTransferLimits {
+            host_staging: 32,
+            device_inputs: 0,
+        };
+        let mut outputs = [allocator.zeros(nxrt_ir::DataType::Float16, vec![1, 16])?];
+        let ticket = branch.reserve(initial.version())?;
+        let cancel = ticket.cancellation();
+        let ready = mul
+            .plan_step(ticket)?
+            .submit_preserving(&allocator, limits, &[view(&fill(3.))], &mut outputs)?
+            .finish()?;
+        cancel.cancel();
+        assert!(matches!(
+            ready.publish(),
+            Err(nxrt_session::SessionError::StateConflict(
+                StateConflict::Cancelled
+            ))
+        ));
+        assert!(std::ptr::eq(branch.pin()?.get(), initial.get()));
+        assert_eq!(outputs[0].try_as_host_bytes()?, &[0; 32]);
+        let committed = mul
+            .plan_step(branch.reserve(initial.version())?)?
+            .stage_preserving(&allocator, limits, &[view(&fill(2.))], &mut outputs)?
+            .publish()?;
+        committed.get().read(&mut [out(&mut a), out(&mut b)])?;
+        assert_eq!((a, b), (expected_a, expected_b));
+        assert_eq!(
+            outputs[0].try_as_host_bytes()?,
+            bytemuck::cast_slice::<_, u8>(&expected_y)
+        );
+    }
+    assert_eq!(mul.availability()?.unwrap().free_banks, 1);
     let ticket = head.reserve(old.version())?;
     let receipt = ticket.receipt();
     let discarded =

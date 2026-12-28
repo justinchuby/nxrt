@@ -532,3 +532,145 @@ fn private_bank_chain_checks_each_bridge_and_commits_only_the_last_step() -> Res
     assert!(end.host_standby().is_none());
     Ok(())
 }
+
+#[test]
+fn protected_outputs_share_the_budget_and_commit_with_the_ticket() -> Result<()> {
+    let (first, mut next, source) = pair()?;
+    let head = StateHandle::new(first.origin.version(Box::new(source.clone())));
+    let old = head.pin()?;
+    let host = HostTensorAllocator::standalone();
+    let mut outputs = [host.zeros(Float32, vec![4])?, host.zeros(Float32, vec![4])?];
+    let address = |t: &crate::Tensor| t.try_as_host_bytes().unwrap().as_ptr();
+    let original = outputs.each_ref().map(address);
+    let unchanged = |outputs: &[crate::Tensor; 2]| {
+        assert_eq!(outputs.each_ref().map(address), original);
+        for tensor in outputs {
+            assert_eq!(tensor.try_as_host_bytes().unwrap(), &[0; 16]);
+        }
+    };
+    let reserve = || head.reserve(old.version());
+    let limits = ResidentTransferLimits {
+        host_staging: 64,
+        ..BOTH
+    };
+    let err = next
+        .plan_step(reserve()?)?
+        .submit_preserving(
+            &host,
+            ResidentTransferLimits {
+                host_staging: 63,
+                ..limits
+            },
+            &[],
+            &mut outputs,
+        )
+        .err()
+        .unwrap();
+    assert!(err.to_string().contains("64 Host staging bytes"), "{err}");
+    // An invalid public descriptor must not expand the initialized prefix
+    // or allow a submission before validation of the last output.
+    outputs[1].shape[0] = 5;
+    assert!(matches!(
+        next.plan_step(reserve()?)?
+            .submit_preserving(&host, limits, &[], &mut outputs),
+        Err(SessionError::FixedOutputStaging { index: 1, .. })
+    ));
+    outputs[1].shape[0] = 4;
+    let (cpu, _, _, memory) = crate::host_tensor_tests::fixture(16);
+    let small = HostTensorAllocator::new(cpu)?;
+    assert!(matches!(
+        next.plan_step(reserve()?)?
+            .stage_preserving(&small, limits, &[], &mut outputs),
+        Err(SessionError::FixedOutputStaging { index: 1, .. })
+    ));
+    assert_eq!(memory.retained_bytes(), 0);
+    assert_eq!(source.reads.get(), 0);
+    unchanged(&outputs);
+
+    let ticket = reserve()?;
+    let cancel = ticket.cancellation();
+    let ready = next
+        .plan_step(ticket)?
+        .stage_preserving(&host, limits, &[], &mut outputs)?;
+    assert_eq!(cancel.cancel(), WriteOutcome::Aborted);
+    let retry = reserve()?;
+    assert!(matches!(
+        ready.publish(),
+        Err(SessionError::StateConflict(StateConflict::Cancelled))
+    ));
+    unchanged(&outputs);
+    let pending = next
+        .plan_step(retry)?
+        .submit_preserving(&host, limits, &[], &mut outputs)?;
+    assert!(pending.wait_timeout(Duration::ZERO));
+    assert!(pending.finish()?.with_host_standby(&host, 31).is_err());
+    unchanged(&outputs);
+    assert!(std::ptr::eq(old.get(), head.pin()?.get()));
+
+    let pending =
+        next.plan_step(reserve()?)?
+            .submit_preserving(&host, limits, &[], &mut outputs)?;
+    pending.discard()?;
+    unchanged(&outputs);
+    let pending =
+        next.plan_step(reserve()?)?
+            .submit_preserving(&host, limits, &[], &mut outputs)?;
+    let drain = pending.cancel_into_drain().err().unwrap();
+    unchanged(&outputs);
+    let retry = reserve()?;
+    drain.wait()?;
+    let ready = next
+        .plan_step(retry)?
+        .submit_preserving(&host, limits, &[], &mut outputs)?
+        .finish()?
+        .with_host_standby(&host, 32)?;
+    let published = ready.publish()?;
+    assert_eq!(published.version().epoch(), 1);
+    assert!(published.host_standby().is_some());
+    assert_eq!(outputs[0].try_as_host_bytes()?, &[2; 16]);
+    assert_eq!(outputs[1].try_as_host_bytes()?, &[1; 16]);
+    Ok(())
+}
+
+#[test]
+fn protected_outputs_discard_partial_provider_writes_and_move_the_host_writer() -> Result<()> {
+    struct Partial;
+    impl FeedbackSnapshot for Partial {
+        fn read(&self, out: &mut [TensorMut]) -> EpResult<()> {
+            nxrt_ep_api::tensor::host::write_dense_bytes(&mut out[0], &[9; 16])?;
+            Err(EpError::KernelFailed("second output failed".into()))
+        }
+    }
+    let (first, mut next, source) = pair()?;
+    let host = HostTensorAllocator::standalone();
+    let head = StateHandle::new(first.origin.version(Box::new(source)));
+    let saved = head.pin()?.host_checkpoint(&host, 32)?;
+    let writer = saved.take_over_fixed(&head)?;
+    let reserve = || writer.reserve(saved.version());
+    let mut outputs = [host.zeros(Float32, vec![4])?, host.zeros(Float32, vec![4])?];
+    let mut driver = Driver::new(next.storage(), None);
+    driver.next_result = Some(Box::new(Partial));
+    next.kernel = Box::new(driver);
+    let failed = next
+        .plan_step_from_host(reserve()?)?
+        .submit_preserving(&host, BOTH, &[], &mut outputs)?
+        .finish()
+        .err()
+        .unwrap();
+    assert!(
+        failed.to_string().contains("second output failed"),
+        "{failed}"
+    );
+    assert_eq!(outputs[0].try_as_host_bytes()?, &[0; 16]);
+    assert_eq!(outputs[1].try_as_host_bytes()?, &[0; 16]);
+    assert!(std::ptr::eq(writer.pin()?.get(), saved.get()));
+    let ready =
+        next.plan_step_from_host(reserve()?)?
+            .stage_preserving(&host, BOTH, &[], &mut outputs)?;
+    let (new, published) = ready.publish_to_fixed()?;
+    assert_eq!(new.version()?, *published.version());
+    assert_eq!(writer.version(), Err(StateConflict::Revoked));
+    assert_eq!(outputs[0].try_as_host_bytes()?, &[2; 16]);
+    assert_eq!(outputs[1].try_as_host_bytes()?, &[1; 16]);
+    Ok(())
+}

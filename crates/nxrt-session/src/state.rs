@@ -53,7 +53,8 @@ mod region;
 pub use region::{
     FixedBundleBinding, FixedBundleDrain, FixedBundleProgram, FixedBundleStep, FixedBundleUpload,
     FixedBundleVersion, LocalFixedBundleDrain, PendingFixedBundle, PendingFixedBundleStep,
-    PreparedFixedBundle, ReadyFixedBundleStep, StateDecline, StateProgram, StateSelection,
+    PreparedFixedBundle, PreservedFixedBundleStep, ReadyFixedBundleStep, StateDecline,
+    StateProgram, StateSelection,
 };
 mod publication;
 pub use publication::{

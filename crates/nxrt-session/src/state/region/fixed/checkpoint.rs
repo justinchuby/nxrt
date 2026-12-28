@@ -27,7 +27,7 @@ pub enum FixedBundleUpload {
     KeepHost { max_bytes: usize },
 }
 
-struct Field {
+pub(super) struct Field {
     dtype: DataType,
     shape: Vec<usize>,
     strides: Vec<i64>,
@@ -36,7 +36,23 @@ struct Field {
 // Tie the raw EP view's lifetime to the actual Host allocation as well as
 // the shape. The EP may only access this storage during the call.
 impl Field {
-    fn destination<'a>(&'a self, tensor: &'a mut PendingHostTensor) -> Result<TensorMut<'a>> {
+    pub(super) fn output(index: usize, tensor: &Tensor) -> Result<Self> {
+        let strides = compute_contiguous_strides(&tensor.shape).map_err(|error| {
+            rejected(format!(
+                "cannot lay out fixed output #{index}: {error}. Use a smaller dense Host tensor"
+            ))
+        })?;
+        Ok(Self {
+            dtype: tensor.dtype,
+            shape: tensor.shape.clone(),
+            strides,
+        })
+    }
+
+    pub(super) fn destination<'a>(
+        &'a self,
+        tensor: &'a mut PendingHostTensor,
+    ) -> Result<TensorMut<'a>> {
         let device = tensor.tensor().device();
         let ptr = tensor.unique_host_bytes_mut()?.as_mut_ptr();
         Ok(TensorMut::new(
