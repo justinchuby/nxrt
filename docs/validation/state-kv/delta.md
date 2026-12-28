@@ -205,13 +205,23 @@ original conditioning identity and map, leaving prepared forks valid.
 ## Extending a saved recurrent prefix
 
 A caller can set `semantic_prefix_len` to request a checkpoint before the
-last prompt row. When the current cursor cannot serve an edit, Native looks
-for the longest compatible complete checkpoint up to that boundary. It
+last prompt row. If the live cursor already covers the boundary and still
+matches, Native keeps it without a lookup. Otherwise it compares the
+reusable live rows with the longest compatible complete checkpoint up to
+that boundary. Only a longer saved prefix can replace the live one. Native
 validates the key length, model and conditioning identities, physical owner
 and snapshot before restoring. A checkpoint past the requested boundary
 cannot be truncated. The normal policy, cold-start and hidden-state guards
 still apply. The Host reservation includes the full key even if its token
 spans are currently shared in the index.
+
+An append can become a physical replacement. Before switching from three
+live rows to five saved by another session, Native pins the exact original
+cut or reserves a complete undo snapshot. If Host capacity is exhausted it
+keeps the three rows and their append undo. Cancellation or failed restore
+must leave the original version, bytes and storage ownership intact. A
+successful seven-row request with a boundary at six evaluates two rows.
+Only commit exposes the new six-row checkpoint to another stream.
 
 For a seven-row prompt, the [Native CPU regression](../../../crates/nxrt-engine/src/engine/runtime/tests/native_delta.rs)
 first saves three rows. It cancels a capture at five rows before commit and

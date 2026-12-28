@@ -351,8 +351,9 @@ pub struct GenerateOptions {
     pub cold_start: bool,
     /// Token length of a declared semantic prefix boundary, such as the end of a
     /// system prompt. Native hybrid decoders may snapshot loop-carried state at
-    /// this boundary. They can restore the longest compatible saved cut
-    /// up to this boundary and evaluate only the gap before taking a new snapshot.
+    /// this boundary. A longer compatible checkpoint up to the boundary can
+    /// replace the live prefix if rollback is funded. A shorter checkpoint
+    /// never rewinds a reusable live prefix.
     pub semantic_prefix_len: Option<usize>,
 }
 

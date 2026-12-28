@@ -1354,6 +1354,207 @@ fn recurrent_radix_releases_multiple_idle_cuts_for_a_host_claim_but_keeps_pins()
 }
 
 #[test]
+fn recurrent_live_prefix_keeps_append_undo_under_pressure_and_can_use_a_pin() -> anyhow::Result<()>
+{
+    let dir = tempfile::tempdir()?;
+    let mut engine = compressed_native_engine(dir.path(), true)?;
+    let original = [1, 2, 3, 4, 5, 6, 7];
+    let mut full = request(original.to_vec(), SessionPromptMode::Full);
+    full.options.semantic_prefix_len = Some(5);
+    let source = engine.create_session()?;
+    engine.generate_in_session(source, full.clone())?;
+    let id = engine.create_session()?;
+    engine.generate_in_session(id, request(original[..3].to_vec(), SessionPromptMode::Full))?;
+    let version = engine.native_session_version(id)?;
+    let memory = engine.governor.memory().clone();
+    let target = NativeSessionTarget::Conversation(id);
+    let key = native_semantic_prefix_key(
+        engine.native_session.as_ref().unwrap(),
+        None,
+        &original[..5],
+    );
+    let (_, peer) = engine.prefix_cache.lookup(&key).unwrap();
+    let before = engine
+        .native_session
+        .as_mut()
+        .unwrap()
+        .snapshot_past()?
+        .host_contents();
+    for pinned in [false, true] {
+        let pin = pinned
+            .then(|| engine.checkpoint_native_session(id))
+            .transpose()?;
+        let mut turn = NativeDecoderTurnParticipant::admit(&mut engine, target, &original)?;
+        let pressure = crate::engine::native_session_snapshot::reserve(
+            &memory,
+            engine.governor.snapshot().host_ram.headroom,
+        )?;
+        let prepared = engine.prepare_native_session_prompt(
+            target,
+            &mut turn,
+            &original,
+            &full.options,
+            None,
+        )?;
+        assert_eq!(prepared.prefix.tokens(), if pinned { 5 } else { 3 });
+        assert_eq!(
+            matches!(turn.baseline, NativeTurnBaseline::Pinned { .. }),
+            pinned
+        );
+        assert!(prepared.pending_prefix.is_none());
+        drop(pressure);
+        turn.abort(&mut engine, crate::pipeline::TurnAbortReason::Cancellation)?;
+        drop(pin);
+        assert_eq!(engine.native_session_version(id)?, version);
+        assert!(
+            engine
+                .native_session
+                .as_mut()
+                .unwrap()
+                .snapshot_past()?
+                .host_contents()
+                == before
+        );
+        assert_eq!(peer.snapshot.len(), 5);
+    }
+    Ok(())
+}
+
+#[test]
+fn recurrent_live_prefix_stream_uses_the_longer_cut_in_both_directions() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut engine = compressed_native_engine(dir.path(), true)?;
+    let prompt = [1, 2, 3, 4, 5, 6, 7];
+    let mut full = request(prompt.to_vec(), SessionPromptMode::Full);
+    full.options.semantic_prefix_len = Some(3);
+    let source = engine.create_session()?;
+    let expected = engine.generate_in_session(source, full.clone())?;
+    full.options.semantic_prefix_len = Some(6);
+
+    // The first stream extends its live five rows past a shorter shared
+    // checkpoint. Only after commit can the second stream reuse all six.
+    for (live, reused, hits) in [(5, 5, 0), (3, 6, 1)] {
+        let id = engine.create_session()?;
+        engine.generate_in_session(
+            id,
+            request(prompt[..live].to_vec(), SessionPromptMode::Full),
+        )?;
+        let result = engine.generate_committed_stream_with_tool_policy_callbacks(
+            Some(id),
+            full.clone(),
+            ToolCallPolicy::Disabled,
+            crate::pipeline::StreamingGenerationControl::new(),
+            None,
+            None,
+        )?;
+        assert_eq!(result.token_ids, expected.token_ids);
+        assert_eq!(result.prefix_cache_hit_len, reused);
+        let timings = result.timings.unwrap();
+        assert_eq!(
+            (timings.cached_prompt_tokens, timings.prompt_tokens),
+            (reused, prompt.len() - reused)
+        );
+        assert_eq!(engine.native_recurrent_prefix_stats.hits, hits);
+        assert_eq!(engine.native_recurrent_prefix_stats.stores, 2);
+    }
+    Ok(())
+}
+
+#[test]
+fn recurrent_live_prefix_competes_with_longer_peer_checkpoints() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut engine = compressed_native_engine(dir.path(), true)?;
+    let original = [1, 2, 3, 4, 5, 6, 7];
+    let full = |tokens: &[TokenId], boundary| {
+        let mut r = request(tokens.to_vec(), SessionPromptMode::Full);
+        r.options.semantic_prefix_len = Some(boundary);
+        r
+    };
+    let source = engine.create_session()?;
+    engine.generate_in_session(source, full(&original, 5))?;
+    let source_version = engine.native_session_version(source)?;
+    let id = engine.create_session()?;
+    engine.generate_in_session(id, request(original[..3].to_vec(), SessionPromptMode::Full))?;
+    let base = engine.native_session_version(id)?;
+    let before = engine
+        .native_session
+        .as_mut()
+        .unwrap()
+        .snapshot_past()?
+        .host_contents();
+    let cancel = crate::GenerationControl::new();
+    let stop = cancel.clone();
+    let control = cancel.with_checkpoint(move |boundary| {
+        if boundary == crate::GenerationBoundary::BeforeSemanticCommit {
+            assert!(stop.cancel());
+        }
+        Ok(())
+    });
+    let error = engine
+        .generate_native_at_version(base, full(&original, 6), Some(control))
+        .unwrap_err();
+    assert!(error.is::<crate::GenerationCancelled>(), "{error:#}");
+    assert_eq!(engine.native_recurrent_prefix_stats.restored_tokens, 5);
+    assert_eq!(engine.native_recurrent_prefix_stats.stores, 1);
+    assert_eq!(engine.native_session_version(id)?, base);
+    let native = engine.native_session.as_mut().unwrap();
+    assert_eq!(native.current_len(), 3);
+    assert!(native.snapshot_past()?.host_contents() == before);
+    assert!(native.snapshot_funding().is_none());
+
+    // A failure after writing the target must still restore the live cut.
+    native.fail_past_restores_for_test(1);
+    let error = engine
+        .generate_native_at_version(base, full(&original, 6), None)
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("injected native state restore failure"),
+        "{error:#}"
+    );
+    assert_eq!(engine.native_session_version(id)?, base);
+    assert!(
+        engine
+            .native_session
+            .as_mut()
+            .unwrap()
+            .snapshot_past()?
+            .host_contents()
+            == before
+    );
+    assert_eq!(engine.native_recurrent_prefix_stats.stores, 1);
+
+    let result = engine.generate_native_at_version(base, full(&original, 6), None)?;
+    assert_eq!(result.prefix_cache_hit_len, 5);
+    let timings = result.timings.unwrap();
+    assert_eq!(
+        (timings.cached_prompt_tokens, timings.prompt_tokens),
+        (5, 2)
+    );
+    assert_eq!(engine.native_recurrent_prefix_stats.stores, 2);
+    assert_eq!(engine.native_session_version(source)?, source_version);
+
+    let reference_dir = tempfile::tempdir()?;
+    let mut oracle = compressed_native_engine(reference_dir.path(), true)?;
+    let fresh = oracle.generate(request(original.to_vec(), SessionPromptMode::Full))?;
+    assert_eq!(result.token_ids, fresh.token_ids);
+    let native = oracle.native_session.as_mut().unwrap();
+    native.reset()?;
+    for chunk in [&original[..5], &original[5..6], &original[6..]] {
+        native.prefill_prefix(chunk)?;
+    }
+    assert!(
+        engine
+            .native_session
+            .as_mut()
+            .unwrap()
+            .snapshot_past()?
+            .host_contents()
+            == native.snapshot_past()?.host_contents()
+    );
+    Ok(())
+}
+
+#[test]
 fn recurrent_radix_replays_only_the_gap_after_the_longest_saved_cut() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let reference_dir = tempfile::tempdir()?;

@@ -253,11 +253,12 @@ impl Engine {
     pub(super) fn prepare_native_session_prompt(
         &mut self,
         target: NativeSessionTarget,
-        identity: crate::native_decode::NativeLogicalStateIdentity,
+        turn: &mut NativeDecoderTurnParticipant,
         prompt_tokens: &[TokenId],
         options: &GenerateOptions,
         control: Option<&crate::pipeline::GenerationControl>,
     ) -> anyhow::Result<NativePreparedSessionPrompt> {
+        let identity = turn.identity;
         let retained_owner = self.prepare_native_semantic_owner(target, identity)?;
         self.establish_native_request_conditioning()?;
         let session_id = target.id();
@@ -327,10 +328,10 @@ impl Engine {
         let mut prepared_boundary = false;
         let mut evaluated_semantic_prefix = None;
         let mut semantic_key = None;
-        if resume_from == 0
+        if let Some(boundary) = semantic_prefix_len
+            && resume_from < boundary
             && !options.cold_start
             && prefix_reuse_permitted
-            && let Some(boundary) = semantic_prefix_len
             && native.has_recurrent_state()
             && native.supports_past_snapshots()
             // Token and conditioning identity cannot prove hidden kernel
@@ -342,6 +343,7 @@ impl Engine {
         {
             let key = native_semantic_prefix_key(native, scope, &prompt_tokens[..boundary]);
             self.native_recurrent_prefix_stats.lookups += 1;
+            let mut saved = 0;
             if let Some((matched, snapshot)) = self.prefix_cache.lookup(&key) {
                 // The key begins with framed scope, artifact and conditioning IDs.
                 // A partial match must cover that header and exactly one
@@ -355,19 +357,32 @@ impl Engine {
                             == native.conditioning_identity(),
                     "Native semantic prefix snapshot differs in length, loaded artifact or conditioning source; discard the cache before retrying"
                 );
-                native.restore_affine_host_snapshot(&snapshot.snapshot, &snapshot.origin)
-                    .context("restore an already funded Native semantic prefix; discard the cache if its origin or state is invalid")?;
-                self.native_recurrent_prefix_stats.hits += 1;
-                self.native_recurrent_prefix_stats.restored_tokens += restored as u64;
-                resume_from = restored;
-                prepared_boundary = true;
+                saved = restored;
+                // A longer cut replaces the current map, even when the
+                // logical request only appends. Never rewind to a shorter hit.
+                if restored > resume_from && turn.admit_prefix_restore(self)? {
+                    let native = self
+                        .native_session
+                        .as_mut()
+                        .context("Native prefix restore lost the decoder, reload the model")?;
+                    native.restore_affine_host_snapshot(&snapshot.snapshot, &snapshot.origin)
+                        .context("restore an already funded Native semantic prefix; discard the cache if its origin or state is invalid")?;
+                    self.native_recurrent_prefix_stats.hits += 1;
+                    self.native_recurrent_prefix_stats.restored_tokens += restored as u64;
+                    resume_from = restored;
+                    prepared_boundary = true;
+                }
             }
-            if resume_from < boundary {
+            if saved < boundary {
                 semantic_key = Some((boundary, key));
             }
         }
 
         if let Some((boundary, key)) = semantic_key {
+            let native = self
+                .native_session
+                .as_mut()
+                .context("Native semantic prefill lost the decoder, reload the model")?;
             if let Some(control) = control {
                 control.report_prompt_progress(crate::pipeline::PromptProgress {
                     total: prompt_tokens.len(),
@@ -904,7 +919,7 @@ impl Engine {
             } else {
                 self.prepare_native_session_prompt(
                     target,
-                    identity,
+                    &mut turn,
                     prompt_tokens,
                     &options,
                     control,
