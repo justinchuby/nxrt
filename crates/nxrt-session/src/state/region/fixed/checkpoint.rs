@@ -330,6 +330,22 @@ impl FixedBundleVersion {
         Ok(self)
     }
 
+    pub(super) fn into_slots(self, host: &HostTensorAllocator, limit: usize) -> Result<StateSlots> {
+        let layout = self.origin.transfer(limit)?;
+        if let Some(saved) = self.standby {
+            return Ok(Arc::unwrap_or_clone(saved));
+        }
+        self.read_slots(host, layout)
+    }
+
+    pub(super) fn checkpoint(
+        &self,
+        host: &HostTensorAllocator,
+        limit: usize,
+    ) -> Result<StateSlots> {
+        self.read_slots(host, self.origin.transfer(limit)?)
+    }
+
     fn read_slots(&self, host: &HostTensorAllocator, layout: &Slots) -> Result<StateSlots> {
         // Acquire the whole cut before the first provider read. A late
         // allocation or read failure must release even already-filled fields.
@@ -388,8 +404,7 @@ impl VersionPin<FixedBundleVersion> {
         host: &HostTensorAllocator,
         limit: usize,
     ) -> Result<VersionPin<StateSlots>> {
-        let layout = self.get().origin.transfer(limit)?;
-        Ok(self.verified_replica(self.get().read_slots(host, layout)?))
+        Ok(self.verified_replica(self.get().checkpoint(host, limit)?))
     }
 }
 
@@ -426,10 +441,20 @@ impl FixedBundleProgram {
         &self,
         source: &VersionPin<FixedBundleVersion>,
     ) -> Result<Option<VersionPin<FixedBundleVersion>>> {
-        let base = source.get();
-        if Arc::ptr_eq(&base.origin, &self.origin) {
+        if self.owns(source.get()) {
             return Ok(Some(source.clone()));
         }
+        Ok(self
+            .import_bank(source.get())?
+            .map(|shared| source.verified_replica(shared)))
+    }
+
+    // Private candidates have no public version. Import their storage with
+    // exactly the same checks as an already committed snapshot.
+    pub(super) fn import_bank(
+        &self,
+        base: &FixedBundleVersion,
+    ) -> Result<Option<FixedBundleVersion>> {
         let order = self.field_order(base)?;
         if self.device() != base.origin.device {
             return Ok(None);
@@ -440,7 +465,7 @@ impl FixedBundleProgram {
             .map(|shared| {
                 let mut replica = self.origin.version(shared);
                 replica.standby = base.standby.clone();
-                source.verified_replica(replica)
+                replica
             }))
     }
 
@@ -457,7 +482,18 @@ impl FixedBundleProgram {
             FixedBundleUpload::DeviceOnly { max_bytes }
             | FixedBundleUpload::KeepHost { max_bytes } => max_bytes,
         };
-        let slots = source.get();
+        let mut replica = self.upload(source.get(), max_bytes)?;
+        if matches!(upload, FixedBundleUpload::KeepHost { .. }) {
+            replica.standby = Some(source.shared_value().clone());
+        }
+        Ok(source.verified_replica(replica))
+    }
+
+    pub(super) fn upload(
+        &mut self,
+        slots: &StateSlots,
+        max_bytes: usize,
+    ) -> Result<FixedBundleVersion> {
         let layout = self.origin.upload_layout(slots, max_bytes)?;
         // Borrow dense checkpoint fields directly. A retargeted plan may
         // have a different input order. Never discard an unrelated slot.
@@ -473,11 +509,7 @@ impl FixedBundleProgram {
             .kernel
             .seed(&inputs)
             .map_err(|e| self.origin.error("checkpoint upload", e))?;
-        let mut replica = self.origin.version(value);
-        if matches!(upload, FixedBundleUpload::KeepHost { .. }) {
-            replica.standby = Some(source.shared_value().clone());
-        }
-        Ok(source.verified_replica(replica))
+        Ok(self.origin.version(value))
     }
 
     /// Move an idle Host or fixed writer onto a completed replica of its

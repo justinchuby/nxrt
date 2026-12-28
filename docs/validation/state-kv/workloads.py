@@ -41,6 +41,8 @@ CASES = {
         "state::publication::tests::cancellation_racing_a_typed_move_leaves_exactly_one_writer",
         "state::publication::tests::replay_separates_the_retained_cut_from_the_parent_compare_and_swap",
         "state::region::fixed::tests::host::fixed_return_rejects_partial_groups_and_cancellation_before_moving_host",
+        "state::region::fixed::tests::host::host_and_fixed_calls_can_return_to_the_original_writer_atomically",
+        "state::region::fixed::tests::transition::private_bank_chain_checks_each_bridge_and_commits_only_the_last_step",
         "state::region::fixed::tests::host::host_chain_moves_writer_once_and_preserves_untouched_slots",
         "state::region::fixed::tests::host::failed_host_attempt_never_retires_the_fixed_head",
         "state::region::fixed::tests::host::promote_across_placements_preserves_direct_edges_and_selected_cuts",

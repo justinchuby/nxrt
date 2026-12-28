@@ -336,3 +336,95 @@ fn promotion_checks_the_complete_group_and_original_parent() -> Result<()> {
     assert_eq!(head.version()?.epoch(), 1);
     Ok(())
 }
+
+#[test]
+fn host_and_fixed_calls_can_return_to_the_original_writer_atomically() -> Result<()> {
+    let owner = BundleOwner::new();
+    let device = initial(&owner)?;
+    let host = HostTensorAllocator::standalone();
+    let saved = device.pin()?.host_checkpoint(&host, 32)?;
+    let head = saved.fork();
+    let alias = head.clone();
+    let base = head.pin()?;
+    let mut cpu = invocation(&owner, "a")?;
+    let bindings = ["a", "b"].map(|input| FixedBundleBinding {
+        input,
+        slot: input,
+        owner: &owner,
+    });
+    let mut program = bound(&["b", "a"], &bindings)?;
+    let limits = ResidentTransferLimits {
+        host_staging: 0,
+        device_inputs: 32,
+    };
+    let mut outputs = [[0; 4]; 2];
+    let mut stage = || -> Result<_> {
+        let ticket = head.reserve(base.version())?;
+        let receipt = ticket.receipt();
+        let cancel = ticket.cancellation();
+        let ready = cpu
+            .stage(ticket, &[])?
+            .plan_fixed(&mut program)?
+            .submit(&host, limits, &[])?
+            .finish(&mut outputs.each_mut().map(output))?;
+        assert_eq!(outputs, [[7; 4], [0; 4]]);
+        Ok((ready, receipt, cancel))
+    };
+    let (ready, receipt, _) = stage()?;
+    let err = ready.into_host(&host, 31).err().unwrap();
+    assert!(err.to_string().contains("limit 31"), "{err}");
+    assert_eq!(receipt.outcome(), Some(&WriteOutcome::Aborted));
+    let (ready, receipt, cancel) = stage()?;
+    let late = ready.into_host(&host, 32)?;
+    cancel.cancel();
+    let (ready, winner, _) = stage()?;
+    assert!(matches!(
+        late.publish(),
+        Err(SessionError::StateConflict(StateConflict::Cancelled))
+    ));
+    assert_eq!(receipt.outcome(), Some(&WriteOutcome::Aborted));
+    let pending = ready
+        .with_host_standby(&host, 32)?
+        .into_host(&host, 32)?
+        .then(&mut cpu, &[], &[])?;
+    assert!(pending.inspect()?.is_empty());
+    assert!(winner.outcome().is_none());
+    assert!(std::ptr::eq(alias.pin()?.get(), base.get()));
+    let result = pending.publish()?;
+    assert_eq!(alias.version()?.epoch(), 1);
+    assert_eq!(
+        winner.outcome(),
+        Some(&WriteOutcome::Published(alias.version()?))
+    );
+    assert_eq!(
+        result.state.get().get("a")?.export_fields()?[0]
+            .1
+            .try_as_host_bytes()?,
+        &[0; 16]
+    );
+
+    // Reverse direction. The old fixed writer remains authoritative through
+    // CPU recovery and the next fixed upload, including a failed upload.
+    let reserve = || device.reserve(saved.version());
+    let mut partial = bound(&["a"], &bindings[..1])?;
+    let err = cpu
+        .stage_from_fixed(reserve()?, &saved, &[])?
+        .plan_fixed(&mut partial)
+        .err()
+        .unwrap();
+    assert!(err.to_string().contains("entire atomic group"), "{err}");
+    let attempt = cpu
+        .stage_from_fixed(reserve()?, &saved, &[])?
+        .plan_fixed(&mut program)?;
+    assert!(attempt.submit(&host, Default::default(), &[]).is_err());
+    let restored = cpu
+        .stage_from_fixed(reserve()?, &saved, &[])?
+        .plan_fixed(&mut program)?
+        .stage(&host, limits, &[], &mut outputs.each_mut().map(output))?;
+    assert_eq!(device.version()?, *saved.version());
+    let committed = restored.publish()?;
+    assert_eq!(device.version()?.epoch(), 1);
+    assert_eq!(committed.version(), &device.version()?);
+    assert_eq!(outputs, [[7; 4], [0; 4]]);
+    Ok(())
+}

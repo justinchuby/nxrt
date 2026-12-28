@@ -3417,6 +3417,64 @@ fn opaque_fp16_fields_share_one_publication() -> Result<()> {
         successor: Some("next"),
     }])?;
     let x = host.from_raw(Float16, vec![1, 16], bytemuck::cast_slice(&fill(2.)))?;
+    // A CPU → ANE → ANE → CPU chain on a fork uses a single Host
+    // reservation. The upload and both device results remain private.
+    {
+        use nxrt_session::state::{ResidentTransfer, ResidentTransferLimits, WriteOutcome};
+        let branch = cut.fork();
+        let base = branch.pin()?;
+        let ticket = branch.reserve(base.version())?;
+        let receipt = ticket.receipt();
+        let stage = invocation
+            .stage(ticket, &[(input, &x)])?
+            .plan_fixed(&mut next)?;
+        assert_eq!(
+            stage.transfer(),
+            ResidentTransfer::Checkpoint { upload_bytes: 64 }
+        );
+        let pending = stage.submit(
+            &host,
+            ResidentTransferLimits {
+                host_staging: 0,
+                device_inputs: 64,
+            },
+            &[view(&fill(2.))],
+        )?;
+        assert_eq!(next.availability()?, slots(0, 0));
+        let first = pending.finish(&mut [out(&mut y)])?;
+        assert_eq!(y, fill(30.));
+        assert_eq!(next.availability()?, slots(1, 1));
+        let stage = first.plan_fixed(&mut next)?;
+        assert_eq!(stage.transfer(), ResidentTransfer::Shared { bytes: 64 });
+        let last = stage.stage(
+            &host,
+            Default::default(),
+            &[view(&fill(2.))],
+            &mut [out(&mut y)],
+        )?;
+        assert_eq!(y, fill(41.));
+        let pending = last
+            .into_host(&host, 64)?
+            .then(&mut invocation, &[], &[(input, &x)])?;
+        assert_eq!(next.availability()?, slots(2, 1));
+        assert!(receipt.outcome().is_none());
+        assert!(std::ptr::eq(base.get(), branch.pin()?.get()));
+        let result = pending.publish()?;
+        assert_eq!(result.state.version().epoch(), 1);
+        assert_eq!(
+            receipt.outcome(),
+            Some(&WriteOutcome::Published(branch.version()?))
+        );
+        assert_eq!(
+            result.outputs[output]
+                .as_tensor()
+                .unwrap()
+                .try_as_host_bytes()?,
+            bytemuck::cast_slice::<_, u8>(&fill(54.))
+        );
+        assert_eq!(host_head.version()?, *cut.version());
+        books.check(bank + total);
+    }
     let result = invocation.run(host_head.reserve(cut.version())?, &[(input, &x)])?;
     assert_eq!(
         result.outputs[output]

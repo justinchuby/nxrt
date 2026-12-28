@@ -628,6 +628,23 @@ grant and restores both destination banks and the lane.
 
 The CPU/mock matrix races cancellation against a writer change 64 times.
 Check that exactly one handle can advance and that the receipt agrees.
+
+The [mixed chain](../../architecture/STATE_OPERATORS.md#one-commit-for-a-chain-of-host-and-fixed-programs)
+in `opaque_fp16_fields_share_one_publication` starts a Host fork at (5, 12)
+on M5 Ultra. CPU, asynchronous ANE, synchronous ANE and CPU each use
+input 2. The ANE outputs are 30 and 41 and the final CPU output is 54. One 64-byte
+upload seeds the chain. The second ANE step shares the first result without
+transfer allowance. A 64-byte readback releases the final bank. Both banks
+and the lane are free before publication. The fork advances once and the
+original writer remains unchanged.
+
+The deterministic tests also refuse a short readback limit, a partial
+group and a second transfer without allowance. Inject source loss,
+cancellation during readback and failure while finishing the second
+submission. Check that the old head is still pinned, retry at the same
+epoch and publish only the final result. A private standby must allow
+the retry's next transfer even after its producer goes offline.
+
 Run two Host invocations under one fixed reservation and preserve an
 untouched slot. Reject stale or foreign checkpoints, missing slots and
 partial device returns. Cancel during upload and after dispatch, then

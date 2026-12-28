@@ -110,6 +110,7 @@ impl FixedBundleCompiler for Offer {
 
 struct Driver {
     storage: FeedbackStorage,
+    next_result: Option<Box<dyn FeedbackSnapshot>>,
     on_seed: Option<Box<dyn FnOnce() -> EpResult<()>>>,
     reports: std::vec::IntoIter<FeedbackAvailability>,
 }
@@ -117,9 +118,17 @@ impl Driver {
     fn new(storage: FeedbackStorage, on_seed: Option<Box<dyn FnOnce() -> EpResult<()>>>) -> Self {
         Self {
             storage,
+            next_result: None,
             on_seed,
             reports: Default::default(),
         }
+    }
+
+    fn successor(&mut self, base: &dyn FeedbackSnapshot) -> Box<dyn FeedbackSnapshot> {
+        self.next_result.take().unwrap_or_else(|| {
+            self.share_snapshot(base, &FeedbackFieldOrder::default())
+                .expect("driver input")
+        })
     }
 }
 struct Repeat(FeedbackStorage);
@@ -183,19 +192,14 @@ impl FixedBundleKernel for Driver {
     ) -> EpResult<Box<dyn FeedbackSnapshot>> {
         assert!(!outputs.is_empty(), "unexpected forward reached the kernel");
         base.read(outputs)?;
-        Ok(self
-            .share_snapshot(base, &FeedbackFieldOrder::default())
-            .expect("driver input"))
+        Ok(self.successor(base))
     }
     fn submit(
         &mut self,
         base: &dyn FeedbackSnapshot,
         _: &[TensorView],
     ) -> EpResult<Box<dyn FeedbackSubmission>> {
-        Ok(Box::new(transition::Submitted(
-            self.share_snapshot(base, &FeedbackFieldOrder::default())
-                .expect("driver input"),
-        )))
+        Ok(Box::new(transition::Submitted(self.successor(base))))
     }
 }
 

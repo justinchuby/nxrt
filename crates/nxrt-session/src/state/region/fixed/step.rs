@@ -1,15 +1,34 @@
-//! A target input is private to the first forward. The original writer
-//! publishes only a completed successor, never an intermediate upload.
+//! Every transfer and forward in a chain stays private to the original
+//! write attempt. Only the chosen final successor acquires a version.
 use super::*;
 use crate::{
     HostTensorAllocator,
-    state::{ResidentTransfer, ResidentTransferLimits, StateHandle, VersionPin, WriteTicket},
+    state::{
+        PendingInvocation, ResidentTransfer, ResidentTransferLimits, StateHandle, VersionPin,
+        WriteTicket,
+    },
 };
 
+// Carry backing only. Version checks apply at entry from a published pin,
+// while private successors always travel with the same consuming ticket.
+enum Backing<T> {
+    Pinned(Arc<T>),
+    Private(T),
+}
+
+impl<T> Backing<T> {
+    fn get(&self) -> &T {
+        match self {
+            Self::Pinned(pin) => pin,
+            Self::Private(value) => value,
+        }
+    }
+}
+
 enum Input {
-    Shared(VersionPin<FixedBundleVersion>),
-    Checkpoint(VersionPin<StateSlots>),
-    ViaHost(VersionPin<FixedBundleVersion>),
+    Shared(Backing<FixedBundleVersion>),
+    Checkpoint(Backing<StateSlots>),
+    ViaHost(Backing<FixedBundleVersion>),
 }
 
 /// A checked route for one fixed-bundle transition under an existing writer.
@@ -30,13 +49,8 @@ impl FixedBundleProgram {
         &mut self,
         ticket: WriteTicket<FixedBundleVersion>,
     ) -> Result<FixedBundleStep<'_>> {
-        ticket.ensure_active()?;
-        let input = self.device_input(ticket.base())?;
-        Ok(FixedBundleStep {
-            target: self,
-            ticket,
-            input,
-        })
+        let base = Backing::Pinned(ticket.base().shared_value().clone());
+        self.plan_device(ticket, base)
     }
 
     /// Upload the entire Host slot group and run privately. The Host
@@ -46,12 +60,29 @@ impl FixedBundleProgram {
         &mut self,
         ticket: WriteTicket<StateSlots>,
     ) -> Result<FixedBundleStep<'_, StateSlots>> {
+        let base = ticket.base().shared_value().clone();
+        self.plan_host(ticket, Backing::Pinned(base))
+    }
+
+    pub(in crate::state) fn plan_private_host<T>(
+        &mut self,
+        ticket: WriteTicket<T>,
+        slots: StateSlots,
+    ) -> Result<FixedBundleStep<'_, T>> {
+        self.plan_host(ticket, Backing::Private(slots))
+    }
+
+    fn plan_host<T>(
+        &mut self,
+        ticket: WriteTicket<T>,
+        slots: Backing<StateSlots>,
+    ) -> Result<FixedBundleStep<'_, T>> {
         ticket.ensure_active()?;
         self.origin
-            .upload_layout(ticket.base().get(), self.storage.state_bytes)?;
+            .upload_layout(slots.get(), self.storage.state_bytes)?;
         Ok(FixedBundleStep {
             target: self,
-            input: Input::Checkpoint(ticket.base().clone()),
+            input: Input::Checkpoint(slots),
             ticket,
         })
     }
@@ -69,11 +100,7 @@ impl FixedBundleProgram {
         // Exact replicas retain the same logical schema. A permutation is
         // valid because the checkpoint binds fields by slot name.
         self.field_order(ticket.base().get())?;
-        Ok(FixedBundleStep {
-            target: self,
-            ticket,
-            input: Input::Checkpoint(checkpoint.clone()),
-        })
+        self.plan_host(ticket, Backing::Pinned(checkpoint.shared_value().clone()))
     }
 
     /// Select only the supplied replica for sharing, standby or readback.
@@ -86,21 +113,28 @@ impl FixedBundleProgram {
     ) -> Result<FixedBundleStep<'_>> {
         ticket.ensure_active()?;
         replica.version().check(ticket.base().version())?;
-        let input = self.device_input(replica)?;
+        self.plan_device(ticket, Backing::Pinned(replica.shared_value().clone()))
+    }
+
+    fn plan_device<T>(
+        &mut self,
+        ticket: WriteTicket<T>,
+        source: Backing<FixedBundleVersion>,
+    ) -> Result<FixedBundleStep<'_, T>> {
+        ticket.ensure_active()?;
+        let input = if self.owns(source.get()) {
+            Input::Shared(source)
+        } else if let Some(shared) = self.import_bank(source.get())? {
+            Input::Shared(Backing::Private(shared))
+        } else if let Some(saved) = &source.get().standby {
+            Input::Checkpoint(Backing::Pinned(saved.clone()))
+        } else {
+            Input::ViaHost(source)
+        };
         Ok(FixedBundleStep {
             target: self,
             ticket,
             input,
-        })
-    }
-
-    fn device_input(&self, source: &VersionPin<FixedBundleVersion>) -> Result<Input> {
-        Ok(if let Some(shared) = self.try_share(source)? {
-            Input::Shared(shared)
-        } else if let Some(saved) = source.host_standby() {
-            Input::Checkpoint(saved)
-        } else {
-            Input::ViaHost(source.clone())
         })
     }
 }
@@ -122,7 +156,8 @@ impl<Source> FixedBundleStep<'_, Source> {
         }
     }
 
-    /// Recover the reservation before dispatch to select an alternative.
+    /// Recover the original reservation before dispatch to restart from
+    /// its base. This discards all private work in the chain.
     pub fn into_ticket(self) -> WriteTicket<Source> {
         self.ticket
     }
@@ -178,19 +213,16 @@ impl<Source> FixedBundleStep<'_, Source> {
             )));
         }
         self.ticket.ensure_active()?;
-        let mut upload = |checkpoint: VersionPin<StateSlots>| {
+        let mut upload = |checkpoint: &StateSlots| {
             self.ticket.ensure_active()?;
-            self.target.replicate(
-                &checkpoint,
-                FixedBundleUpload::DeviceOnly {
-                    max_bytes: limits.device_inputs,
-                },
-            )
+            self.target
+                .upload(checkpoint, limits.device_inputs)
+                .map(Backing::Private)
         };
         let base = match self.input {
-            Input::Shared(pin) => pin,
-            Input::Checkpoint(pin) => upload(pin)?,
-            Input::ViaHost(source) => upload(source.host_checkpoint(host, limits.host_staging)?)?,
+            Input::Shared(bank) => bank,
+            Input::Checkpoint(slots) => upload(slots.get())?,
+            Input::ViaHost(source) => upload(&source.get().checkpoint(host, limits.host_staging)?)?,
         };
         self.ticket.ensure_active()?;
         let result = run(self.target, base.get())?;
@@ -263,6 +295,29 @@ pub struct ReadyFixedBundleStep<Source = FixedBundleVersion> {
 }
 
 impl<Source> ReadyFixedBundleStep<Source> {
+    /// Continue on this or another program without publishing the intermediate
+    /// bank. Inspect and admit the next transfer as for the initial step.
+    pub fn plan_fixed(
+        self,
+        target: &mut FixedBundleProgram,
+    ) -> Result<FixedBundleStep<'_, Source>> {
+        target.plan_device(self.ticket, Backing::Private(self.candidate))
+    }
+
+    /// Return the complete private successor to Host under the same ticket.
+    /// The limit covers all fields, including an existing standby. Reuse
+    /// that standby when available. Fixed outputs stay with their caller.
+    pub fn into_host(
+        self,
+        host: &HostTensorAllocator,
+        limit: usize,
+    ) -> Result<PendingInvocation<Source>> {
+        self.ticket.ensure_active()?;
+        let slots = self.candidate.into_slots(host, limit)?;
+        self.ticket.ensure_active()?;
+        Ok(PendingInvocation::from_fixed(self.ticket, slots))
+    }
+
     /// Prepare a complete recovery copy under the same reservation.
     pub fn with_host_standby(self, host: &HostTensorAllocator, limit: usize) -> Result<Self> {
         self.ticket.ensure_active()?;
@@ -275,8 +330,8 @@ impl<Source> ReadyFixedBundleStep<Source> {
 }
 
 impl ReadyFixedBundleStep<StateSlots> {
-    /// Atomically retire the Host writer and publish the first device
-    /// successor. The uploaded input is never a visible intermediate head.
+    /// Atomically retire the Host writer and publish the final device
+    /// successor. No intermediate step becomes visible.
     pub fn publish_to_fixed(
         self,
     ) -> Result<(
