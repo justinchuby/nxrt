@@ -261,7 +261,8 @@ fn decode_inline_refuses_to_fork_the_scan_body_random_stream() {
     let next =
         |plan: &mut crate::session_plan::SessionPlan| plan.run(&feeds).unwrap()[1].to_vec_f32();
     assert_eq!(next(&mut main), next(&mut reference));
-    let Err(error) = session_build::build_decode_inline_sibling(&main, Default::default(), None)
+    let Err(error) =
+        session_build::build_decode_inline_sibling(&mut main, Default::default(), None)
     else {
         panic!("an inline sibling would start its own random stream");
     };
@@ -276,7 +277,7 @@ fn decode_inline_refuses_to_fork_the_scan_body_random_stream() {
 fn decode_inline_sibling_is_byte_exact_with_scan_and_preserves_state() {
     const W: usize = 3;
     let mut main = build_main_exec(recurrent_state_graph());
-    let mut sib = session_build::build_decode_inline_sibling(&main, Default::default(), None)
+    let mut sib = session_build::build_decode_inline_sibling(&mut main, Default::default(), None)
         .unwrap()
         .expect("recurrent single-trip Scan must yield a decode-inline sibling");
 
@@ -359,7 +360,7 @@ fn decode_inline_sibling_preserves_persistent_state_across_prefill_handoff() {
 
     // Handoff: prefill on main, decode on the sibling — same persistent buffer.
     let mut main = build_main_exec(recurrent_state_graph());
-    let mut sib = session_build::build_decode_inline_sibling(&main, Default::default(), None)
+    let mut sib = session_build::build_decode_inline_sibling(&mut main, Default::default(), None)
         .unwrap()
         .unwrap();
     let mut binding = main
@@ -400,8 +401,8 @@ fn decode_inline_sibling_preserves_persistent_state_across_prefill_handoff() {
 /// runs that inference, so a converged build is the proof).
 #[test]
 fn decode_inline_sibling_preserves_state_output_order_and_resolves_shapes() {
-    let main = build_main_exec(recurrent_state_graph());
-    let sib = session_build::build_decode_inline_sibling(&main, Default::default(), None)
+    let mut main = build_main_exec(recurrent_state_graph());
+    let sib = session_build::build_decode_inline_sibling(&mut main, Default::default(), None)
         .unwrap()
         .unwrap();
 
@@ -456,9 +457,9 @@ fn decode_inline_sibling_none_for_dense_graph() {
     g.insert_node(Node::new(NodeId(0), "Relu", vec![Some(x)], vec![y]));
     g.add_output(y);
 
-    let main = build_main_exec(g);
+    let mut main = build_main_exec(g);
     assert!(
-        session_build::build_decode_inline_sibling(&main, Default::default(), None)
+        session_build::build_decode_inline_sibling(&mut main, Default::default(), None)
             .unwrap()
             .is_none(),
         "a dense decoder must not build a decode-inline sibling"

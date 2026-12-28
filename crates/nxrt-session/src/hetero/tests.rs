@@ -22940,6 +22940,36 @@ fn async_transfer_failures_retain_both_endpoints_until_retry() {
 }
 
 #[test]
+fn retryable_contexts_wait_for_the_previous_transfer_before_binding() {
+    let (mut plan, _, dest) = transfer_fixture(&build_chain(&["Relu", "Neg"]));
+    let x = Tensor::from_f32(&[4], &[3.; 4]).unwrap();
+    *dest.fault.lock().unwrap() = Some(CopyFault::Completion);
+    assert!(plan.run(&[("x", &x)]).is_err());
+
+    // The fixture cannot certify an empty state inventory. Its rejection
+    // must not mask an earlier transfer failure or strand the loans.
+    let writers = [[("pk", "nk"), ("pv", "nv")]];
+    let bind_error = |plan: &mut SessionPlan| {
+        SessionExecutionLane::new(plan)
+            .bind_fixed_append(&writers, 1)
+            .err()
+            .expect("the transfer fixture has no writer")
+            .to_string()
+    };
+    let error = bind_error(&mut plan);
+    assert!(error.contains("quarantined"), "{error}");
+    assert_eq!(dest.pending.lock().unwrap().len(), 1);
+    *dest.fault.lock().unwrap() = None;
+    let error = bind_error(&mut plan);
+    assert!(
+        error.contains("cannot certify stateless execution"),
+        "{error}"
+    );
+    assert!(dest.pending.lock().unwrap().is_empty());
+    assert_eq!(plan.run(&[("x", &x)]).unwrap()[0].to_vec_f32(), [-3.; 4]);
+}
+
+#[test]
 fn region_capture_awaits_transfer_recovery_before_allowing_eager_retry() {
     let (mut plan, _, dest) = transfer_fixture(&build_chain(&["Relu", "Neg"]));
     let x = Tensor::from_f32(&[4], &[3.; 4]).unwrap();

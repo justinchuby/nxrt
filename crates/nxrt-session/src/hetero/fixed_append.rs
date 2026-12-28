@@ -46,7 +46,7 @@ impl<'a> SessionExecutionLane<'a> {
         writers: &[[(&str, &str); 2]],
         maximum_rows: usize,
     ) -> Result<FixedAppendLane<'a>> {
-        self.plan.require_stateless_regions().map_err(rejected)?;
+        self.plan.prepare_stateless_context()?;
         let Some((execution, native)) = self.plan.routed_mut() else {
             return Err(rejected("this session has no Device region plan"));
         };
@@ -740,6 +740,19 @@ mod tests {
             "unconfirmed reader must prevent another upload"
         );
         drop(lane);
+        // The compiled call owns the failed fence even after the lane dies.
+        let retained = ledger.used(Tier::Device);
+        let error = session
+            .execution_lane()
+            .bind_fixed_append(&[PAIRS, SECOND], 1)
+            .err()
+            .expect("a new lane cannot clear a failed writer fence");
+        assert!(
+            error.to_string().to_lowercase().contains("quarantin"),
+            "{error}"
+        );
+        assert_eq!(ledger.used(Tier::Device), retained);
+        assert_eq!(counts(), stopped);
         drop(session);
         assert!(ledger.used(Tier::Device) > 0);
         // Quarantine is local to the reader's runtime.

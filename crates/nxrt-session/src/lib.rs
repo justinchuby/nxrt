@@ -3317,7 +3317,7 @@ impl InferenceSession {
     pub fn enable_decode_inline(&mut self) -> Result<bool> {
         if self.decode_inline_exec.is_none() {
             self.decode_inline_exec = session_build::build_decode_inline_sibling(
-                &self.exec,
+                &mut self.exec,
                 self.runtime_policy,
                 self.sibling_storage.as_ref(),
             )?;

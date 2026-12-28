@@ -1305,7 +1305,7 @@ fn selected_options(
 /// Specialize a private graph only when a recurrent Scan was actually
 /// lowered. A routed plan with no Scan needs no direct executor to decline.
 pub(crate) fn build_decode_inline_sibling(
-    plan: &SessionPlan,
+    plan: &mut SessionPlan,
     runtime_policy: crate::SessionRuntimePolicy,
     storage: Option<&crate::SiblingStoragePolicy>,
 ) -> Result<Option<crate::sibling_storage::OwnedSibling>> {
@@ -1313,8 +1313,7 @@ pub(crate) fn build_decode_inline_sibling(
     if scans_before == 0 {
         return Ok(None);
     }
-    let selected = plan.require_persistent("decode-inline sibling")?;
-    let graph = nxrt_ir::inline_single_trip_scan_bodies(selected.graph());
+    let graph = nxrt_ir::inline_single_trip_scan_bodies(plan.graph());
     // The transform is a structural no-op unless it actually lowered an
     // eligible Scan; if nothing changed there is no decode-inline plan to
     // build (the model is not on the hybrid single-trip Scan path).
@@ -1322,8 +1321,8 @@ pub(crate) fn build_decode_inline_sibling(
         return Ok(None);
     }
 
-    plan.ensure_original_host_arena()?;
-    plan.require_stateless_regions()?;
+    plan.prepare_stateless_context()?;
+    let selected = plan.require_persistent("decode-inline sibling")?;
     build_funded_sibling(selected, graph, runtime_policy, storage).map(Some)
 }
 
@@ -1337,8 +1336,7 @@ pub(crate) fn build_verify_sibling(
 ) -> Result<crate::sibling_storage::OwnedSibling> {
     // Verification can reject the whole step. Never fork an implicit
     // cursor, even when the original plan consists of one Native region.
-    plan.prepare_context()?;
-    plan.require_stateless_regions()?;
+    plan.prepare_stateless_context()?;
     if let Some(selected) = plan.single() {
         let mut sibling =
             build_funded_sibling(selected, selected.graph().clone(), runtime_policy, storage)?;
