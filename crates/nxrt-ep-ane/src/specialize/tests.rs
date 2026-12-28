@@ -5442,3 +5442,106 @@ fn native_fixed_gather_preserves_run_order_and_duplicates() {
     let y = run_native(fixed_gather(&[1, 2, -3, 1]), &[&data]);
     assert_eq!(y[0], [&data[7..], &data[..14]].concat());
 }
+
+fn scalar_visibility(index: i64) -> Graph {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let feed = g.create_value(DataType::Float32, static_shape([2]));
+    g.add_input(feed);
+    let i = weight(&mut g, DataType::Int64, &[], &[index]);
+    let t = op(&mut g, "Gather", &[feed, i], &[], &[]);
+    let limit = weight(&mut g, DataType::Float32, &[], &[1f32]);
+    let flag = g.create_value(DataType::Bool, static_shape([]));
+    g.insert_node(Node::new(
+        NodeId(0),
+        "Less",
+        vec![Some(t), Some(limit)],
+        vec![flag],
+    ));
+    let a = weight(&mut g, DataType::Float32, &[1, 4], &[2f32; 4]);
+    let b = weight(&mut g, DataType::Float32, &[1, 4], &[-1f32; 4]);
+    let y = op(&mut g, "Where", &[flag, a, b], &[1, 4], &[]);
+    g.add_output(y);
+    g
+}
+
+#[test]
+fn scalar_visibility_compares_before_narrowing() {
+    let g = scalar_visibility(-1);
+    let plan = borrowed_plan(&g, &HashMap::new()).unwrap();
+    let mask = plan
+        .inputs
+        .values()
+        .find_map(|(_, transform)| match transform {
+            Some(Transform::Mask(mask)) => Some(mask),
+            _ => None,
+        })
+        .unwrap();
+    for (value, expected) in [
+        (1f32.next_down(), 1.),
+        (1., 0.),
+        (1f32.next_up(), 0.),
+        (f32::NAN, 0.),
+    ] {
+        let mut dst = [-1.];
+        mask.write(bytemuck::cast_slice(&[0f32, value]), &mut dst)
+            .unwrap();
+        assert_eq!(dst, [expected]);
+    }
+    assert!(mask.write(&[0; 4], &mut [0.]).is_err());
+    for bad in [-3, 2] {
+        assert!(build(&scalar_visibility(bad)).is_err());
+    }
+}
+
+#[test]
+#[ignore = "requires Apple Neural Engine"]
+fn native_scalar_visibility_selects_on_full_precision() {
+    for (value, expected) in [(1f32.next_down(), 2.), (1., -1.)] {
+        assert_eq!(
+            run_native(scalar_visibility(-1), &[&[1., value]])[0],
+            [expected; 4]
+        );
+    }
+}
+
+fn causal_visibility() -> Graph {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let x = g.create_value(DataType::Float32, static_shape([3, 3]));
+    g.add_input(x);
+    let positions = weight(&mut g, DataType::Int64, &[3], &[2048i64, 2049, 2050]);
+    let axes = weight(&mut g, DataType::Int64, &[1], &[1i64]);
+    let column = g.create_value(DataType::Int64, static_shape([3, 1]));
+    g.insert_node(Node::new(
+        NodeId(0),
+        "Unsqueeze",
+        vec![Some(positions), Some(axes)],
+        vec![column],
+    ));
+    let pred = g.create_value(DataType::Bool, static_shape([3, 3]));
+    g.insert_node(Node::new(
+        NodeId(0),
+        "Greater",
+        vec![Some(positions), Some(column)],
+        vec![pred],
+    ));
+    let zero = weight(&mut g, DataType::Float32, &[1], &[0f32]);
+    let y = op(&mut g, "Where", &[pred, x, zero], &[3, 3], &[]);
+    g.add_output(y);
+    g
+}
+#[test]
+fn causal_visibility_folds_privately() {
+    let g = causal_visibility();
+    assert_eq!(borrowed_plan(&g, &HashMap::new()).unwrap().inputs.len(), 1);
+    assert_eq!(g.num_nodes(), 3);
+}
+#[test]
+#[ignore = "requires Apple Neural Engine"]
+fn native_causal_visibility_preserves_integer_order() {
+    assert_eq!(
+        run_native(causal_visibility(), &[&[1.; 9]])[0],
+        [0., 1., 1., 0., 0., 1., 0., 0., 0.]
+    );
+}

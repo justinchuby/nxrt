@@ -1,7 +1,7 @@
 //! Lower static indexing metadata to MIL without host-side activation copies.
 use super::*;
 
-fn axis(n: &Node, rank: usize) -> Result<usize> {
+pub(super) fn axis(n: &Node, rank: usize) -> Result<usize> {
     n.attr("axis")
         .map_or(Some(0), |a| a.as_int())
         .and_then(|v| nxrt_ir::try_resolve_axis(v, rank))
