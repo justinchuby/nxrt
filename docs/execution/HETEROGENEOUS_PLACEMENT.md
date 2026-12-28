@@ -392,9 +392,9 @@ ran. An exclusive provider may
 use a complete cover of its own regions, but never enters mixed discovery.
 A successful ordinary program still wins; a failed accepted compile does not retry.
 For eligible unprepared graphs without live calls, a sole compile-only Host
-accelerator without a configured or provider-selected fallback skips
-standalone discovery on the implicit CPU. That CPU cannot form a split on
-its own.
+accelerator without a configured or provider-selected fallback checks the
+source expansion limit without constructing an implicit CPU for placement.
+That CPU cannot form a split on its own.
 With mixed placement enabled, a caller-configured CPU can complete an
 eligible graph's closed Host cover after a compile-only primary declines
 whole preparation. On flat source without live calls, a compile-only CPU
@@ -1010,11 +1010,13 @@ selection, not a second pricing pass, residency, or measured latency.
 The cover keeps the exact source, weights,
 and provider instances alive. `into_session()` compiles only its chosen offers
 and reuses those executables across calls to `run`; it does not rerun placement
-or require that the discovery snapshot stay alive. Use
-`into_session_with_resources()` to pass the same prepared resource envelope
+or require that the discovery snapshot stay alive. The first selected
+provider in candidate order owns session-level Host allocations, including
+byte-backed forwarded and repeated outputs. Only a forwarding-only graph
+uses a separate CPU owner and requires unscoped construction.
+Use `into_session_with_resources()` to pass the same prepared resource envelope
 to every selected Host region. Domain mismatches fail before any region
-compiles; the first selected provider in candidate order owns session-level
-Host allocations, including byte-backed forwarded and repeated outputs.
+compiles.
 This explicit search does not change ordinary session placement.
 
 `SessionBuilder::compiled_host_placement(admit_resources)` opts into this
@@ -1106,7 +1108,9 @@ as a split cover. It skips the ordinary preparation probe. Only plans with
 extracted regions retain a separate fallback for those regions. Providers that
 also support ordinary preparation can try a private graph copy with shared
 weights first. A clean coverage or admission decline can use the reserved
-offer without rediscovery. Kernel build and rollback errors remain terminal.
+offer without rediscovery. Starting a fresh search requires an explicit
+provider decline during preparation. Kernel build and rollback errors remain
+terminal.
 Eligible CPU fallback regions reuse the configured provider's installed
 compiler or a compiling facade over the same allocation context. The
 compiler must honor the session's source initializer resolver and resources.

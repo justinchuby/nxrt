@@ -11050,7 +11050,13 @@ fn host_cover_search_prices_linked_cpu_completion_against_its_whole_offer() {
                 .is_some_and(|cost| !cost.is_lower_bound)
         );
         assert!(accelerator.compiled_host_claims.lock().unwrap().is_empty());
+        let first = &selected.providers[0];
+        assert_eq!(first.ep, expected[0]);
+        let owner = first.provider.clone();
         let mut session = selected.into_session().unwrap();
+        assert!(Arc::ptr_eq(session.exec.allocation_provider(), &owner));
+        let allocator = session.exec.routing().unwrap().output_allocator().unwrap();
+        assert!(Arc::ptr_eq(allocator.provider(), &owner));
         let x = Tensor::from_f32(&[4], &[2., 2., -15., 25.]).unwrap();
         assert_eq!(
             session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
@@ -19493,6 +19499,7 @@ fn sole_compile_only_accelerator_skips_implicit_cpu_leaf_discovery() {
         )
     };
     let before = SOURCE_LEAF_DISCOVERY_CALLS.get();
+    let fallback_builds = crate::session_build::IMPLICIT_CPU_FALLBACK_BUILDS.get();
     let limited = OnnxLoadLimits {
         expanded_nodes: std::num::NonZeroUsize::new(1).unwrap(),
         ..Default::default()
@@ -19504,6 +19511,10 @@ fn sole_compile_only_accelerator_skips_implicit_cpu_leaf_discovery() {
             ..
         }))
     ));
+    assert_eq!(
+        crate::session_build::IMPLICIT_CPU_FALLBACK_BUILDS.get(),
+        fallback_builds
+    );
     assert!(
         provider
             .host_model_paths
@@ -19514,6 +19525,10 @@ fn sole_compile_only_accelerator_skips_implicit_cpu_leaf_discovery() {
             .is_empty()
     );
     let mut session = build(&OnnxLoadLimits::default()).unwrap();
+    assert_eq!(
+        crate::session_build::IMPLICIT_CPU_FALLBACK_BUILDS.get(),
+        fallback_builds
+    );
     assert_eq!(SOURCE_LEAF_DISCOVERY_CALLS.get(), before);
     assert_eq!(provider.compiled_host_claims.lock().unwrap().len(), 2);
     let plan = &session.routing().unwrap().program.plan;

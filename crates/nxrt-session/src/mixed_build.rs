@@ -491,17 +491,31 @@ fn allows_host_region_selection(mode: BuildPlacement, selected: &BuildEnvironmen
         && selected.shared_weights.is_none()
 }
 
+pub(super) enum HostPreparation<'a> {
+    Sole,
+    WithFallback(&'a Arc<dyn ExecutionProvider>),
+    ReservedOffer,
+}
+
+/// Only a clean provider decline can start a new search. A previously
+/// accepted whole offer can also cover missing ordinary kernels. Once
+/// preparation succeeds, all later failures belong to the selected plan.
 pub(super) fn probe_ordinary_host_candidate(
     graph: &Arc<Graph>,
     weights: &Arc<WeightStore>,
     provider: &Arc<dyn ExecutionProvider>,
     mode: BuildPlacement,
     selected: &BuildEnvironment,
-    fallback: Option<&Arc<dyn ExecutionProvider>>,
-) -> std::result::Result<Executor, SelectedBuildFailure> {
+    preparation: HostPreparation<'_>,
+) -> Result<ControlFlow<SessionPlan, SessionError>> {
+    let fallback = match preparation {
+        HostPreparation::Sole => None,
+        HostPreparation::WithFallback(ep) => Some(ep),
+        HostPreparation::ReservedOffer => selected.fallback_ep.as_ref(),
+    };
     // Let ordinary preparation mutate a private copy without changing the
     // original coordinates needed for closed Host offers.
-    build_selected_for_session_with_failure_phase(
+    let ordinary = build_selected_for_session_with_failure_phase(
         graph.as_ref().clone(),
         Arc::clone(weights),
         Arc::clone(provider),
@@ -514,7 +528,23 @@ pub(super) fn probe_ordinary_host_candidate(
             model_path: selected.model_path.clone(),
             shared_weights: selected.shared_weights.clone(),
         },
-    )
+    );
+    let decline = match ordinary {
+        Ok(executor) => return Ok(ControlFlow::Break(SessionPlan::direct(executor))),
+        Err(SelectedBuildFailure::ProviderPreparation(error)) => SessionError::from(error),
+        Err(failure) => return Err(failure.into_error().into()),
+    };
+    let reserved = matches!(preparation, HostPreparation::ReservedOffer);
+    if reserved && provider.device_type() == DeviceType::Cuda {
+        return Err(decline);
+    }
+    match &decline {
+        SessionError::Optimize(nxrt_ir::graph_rewrite::OptimizerError::ProviderDeclined {
+            ..
+        }) => Ok(ControlFlow::Continue(decline)),
+        SessionError::UnsupportedOp { .. } if reserved => Ok(ControlFlow::Continue(decline)),
+        _ => Err(decline),
+    }
 }
 
 fn build_whole_host_with_offer(
@@ -525,60 +555,45 @@ fn build_whole_host_with_offer(
     mode: BuildPlacement,
     selected: &BuildEnvironment,
 ) -> Result<SessionPlan> {
-    let ordinary = probe_ordinary_host_candidate(
+    let decline = match probe_ordinary_host_candidate(
         graph,
         weights,
         &provider.provider,
         mode,
         selected,
-        selected.fallback_ep.as_ref(),
-    );
-    match ordinary {
-        Ok(executor) => Ok(SessionPlan::direct(executor)),
-        Err(SelectedBuildFailure::ProviderPreparation(error)) => {
-            let decline = SessionError::from(error);
-            if provider.provider.device_type() == DeviceType::Cuda
-                || !matches!(
-                    &decline,
-                    SessionError::UnsupportedOp { .. }
-                        | SessionError::Optimize(
-                            nxrt_ir::graph_rewrite::OptimizerError::ProviderDeclined { .. }
-                        )
-                )
-            {
-                return Err(decline);
-            }
-            tracing::trace!(%decline, "trying the complete Host offer after ordinary whole-provider admission declined");
-            let providers = std::slice::from_ref(provider);
-            let plan = match bind_discovered_host_cover(
-                graph,
-                vec![offer],
-                providers,
-                weights,
-                selected.model_path.as_deref(),
-                Some(mode.preparation),
-            ) {
-                Ok(plan) => plan,
-                Err(error @ SessionError::HeterogeneousExecutionUnsupported { .. }) => {
-                    tracing::trace!(%error, "the reserved whole Host offer cannot be bound");
-                    return Err(decline);
-                }
-                Err(error) => return Err(error),
-            };
-            build_host_candidate(
-                plan,
-                graph,
-                weights,
-                providers,
-                None,
-                mode.log_growing_symbols,
-                mode.preparation,
-                selected,
-            )?
-            .ok_or(decline)
+        HostPreparation::ReservedOffer,
+    )? {
+        ControlFlow::Break(plan) => return Ok(plan),
+        ControlFlow::Continue(decline) => decline,
+    };
+    tracing::trace!(%decline, "trying the complete Host offer after ordinary whole-provider admission declined");
+    let providers = std::slice::from_ref(provider);
+    let plan = match bind_discovered_host_cover(
+        graph,
+        vec![offer],
+        providers,
+        weights,
+        selected.model_path.as_deref(),
+        Some(mode.preparation),
+    ) {
+        Ok(plan) => plan,
+        Err(error @ SessionError::HeterogeneousExecutionUnsupported { .. }) => {
+            tracing::trace!(%error, "the reserved whole Host offer cannot be bound");
+            return Err(decline);
         }
-        Err(failure) => Err(failure.into_error().into()),
-    }
+        Err(error) => return Err(error),
+    };
+    build_host_candidate(
+        plan,
+        graph,
+        weights,
+        providers,
+        None,
+        mode.log_growing_symbols,
+        mode.preparation,
+        selected,
+    )?
+    .ok_or(decline)
 }
 
 #[allow(
@@ -786,22 +801,18 @@ fn build_sole_host_with_recovery(
     mode: BuildPlacement,
     selected: &BuildEnvironment,
 ) -> Result<SessionPlan> {
-    match probe_ordinary_host_candidate(graph, weights, &slot.provider, mode, selected, None) {
-        Ok(executor) => Ok(SessionPlan::direct(executor)),
-        Err(SelectedBuildFailure::ProviderPreparation(error)) => {
-            let decline = SessionError::from(error);
-            if !matches!(
-                decline,
-                SessionError::Optimize(
-                    nxrt_ir::graph_rewrite::OptimizerError::ProviderDeclined { .. }
-                )
-            ) {
-                return Err(decline);
-            }
-            recover_sole_host_cover(graph, weights, slot, mode, selected, decline)
-        }
-        Err(failure) => Err(failure.into_error().into()),
-    }
+    let decline = match probe_ordinary_host_candidate(
+        graph,
+        weights,
+        &slot.provider,
+        mode,
+        selected,
+        HostPreparation::Sole,
+    )? {
+        ControlFlow::Break(plan) => return Ok(plan),
+        ControlFlow::Continue(decline) => decline,
+    };
+    recover_sole_host_cover(graph, weights, slot, mode, selected, decline)
 }
 
 fn build_explicit_host_pair(
@@ -821,49 +832,44 @@ fn build_explicit_host_pair(
         nxrt_loader::function_inline::IrFunctionExpansionBudget::new(&selected.load_limits)
             .graph(graph, 0)?;
     }
-    match probe_ordinary_host_candidate(graph, weights, &provider, mode, &selected, Some(&fallback))
-    {
-        Ok(executor) => Ok(SessionPlan::direct(executor)),
-        Err(SelectedBuildFailure::ProviderPreparation(error)) => {
-            let decline = SessionError::from(error);
-            if !matches!(
-                decline,
-                SessionError::Optimize(
-                    nxrt_ir::graph_rewrite::OptimizerError::ProviderDeclined { .. }
-                )
-            ) {
-                return Err(decline);
-            }
-            selected.execution_resources = crate::executor::bind_execution_resources(
-                provider.as_ref(),
-                weights,
-                selected.execution_resources.as_ref(),
-            )?;
-            let slots = [
-                ProviderPlacement {
-                    ep: EpId(0),
-                    provider,
-                },
-                ProviderPlacement {
-                    ep: EpId(1),
-                    provider: fallback.clone(),
-                },
-            ];
-            try_build_ordered_host_cover(
-                graph,
-                weights,
-                &slots,
-                &fallback,
-                mode.preparation,
-                mode.log_growing_symbols,
-                &selected,
-                false,
-                &std::cell::OnceCell::new(),
-            )?
-            .ok_or(decline)
-        }
-        Err(failure) => Err(failure.into_error().into()),
-    }
+    let decline = match probe_ordinary_host_candidate(
+        graph,
+        weights,
+        &provider,
+        mode,
+        &selected,
+        HostPreparation::WithFallback(&fallback),
+    )? {
+        ControlFlow::Break(plan) => return Ok(plan),
+        ControlFlow::Continue(decline) => decline,
+    };
+    selected.execution_resources = crate::executor::bind_execution_resources(
+        provider.as_ref(),
+        weights,
+        selected.execution_resources.as_ref(),
+    )?;
+    let slots = [
+        ProviderPlacement {
+            ep: EpId(0),
+            provider,
+        },
+        ProviderPlacement {
+            ep: EpId(1),
+            provider: fallback.clone(),
+        },
+    ];
+    try_build_ordered_host_cover(
+        graph,
+        weights,
+        &slots,
+        &fallback,
+        mode.preparation,
+        mode.log_growing_symbols,
+        &selected,
+        false,
+        &std::cell::OnceCell::new(),
+    )?
+    .ok_or(decline)
 }
 
 pub(super) fn recover_sole_host_cover(
@@ -1514,13 +1520,6 @@ fn try_build(
     if !discover_host && !legacy_source_is_eligible(&mut environment.placement_mode)? {
         return Ok(None);
     }
-    let cpu = match host_fallback {
-        Some(cpu) => {
-            validate_cpu_fallback(cpu.as_ref())?;
-            cpu
-        }
-        None => resolve_cpu_fallback(environment.selected.fallback_ep.as_ref())?,
-    };
     let sole_closed_host = !discover_host
         && environment.selected.fallback_ep.is_none()
         && ep.device_type() != DeviceType::Cuda
@@ -1536,6 +1535,13 @@ fn try_build(
         .graph(graph, 0)?;
         return Ok(None);
     }
+    let cpu = match host_fallback {
+        Some(cpu) => {
+            validate_cpu_fallback(cpu.as_ref())?;
+            cpu
+        }
+        None => resolve_cpu_fallback(environment.selected.fallback_ep.as_ref())?,
+    };
     let installed_host_compiler = discover_host && cpu.host_region_compiler().is_some();
     let original_resources = if installed_host_compiler {
         environment.selected.execution_resources.clone()

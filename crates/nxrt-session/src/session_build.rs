@@ -1,5 +1,6 @@
 //! Session composition over the selected executor.
 
+use std::ops::ControlFlow;
 use std::sync::Arc;
 
 use nxrt_ep_api::{DeviceGraphSlot, DeviceType, EpId, ExecutionProvider};
@@ -83,23 +84,19 @@ pub(crate) fn build_selected_host_cover(
     limits: &nxrt_loader::OnnxLoadLimits,
     resources: Option<Arc<nxrt_ep_api::resources::ExecutionResources>>,
 ) -> Result<SessionPlan> {
-    let owner = if resources.is_some() {
-        let provider = providers.first().ok_or_else(|| {
-            SessionError::HeterogeneousExecutionUnsupported {
-                placement_summary: "a scoped Host cover needs a selected allocation provider; select a nonempty cover or build the forwarding-only graph without execution resources".into(),
-            }
-        })?;
-        Arc::clone(&provider.provider)
-    } else {
-        new_cpu_provider()?
+    // Discovery retains only the chosen Host compilers in candidate order.
+    // A forwarding-only graph has no regions to supply an allocation owner.
+    let owner = match providers.first() {
+        Some(slot) => Arc::clone(&slot.provider),
+        None if resources.is_none() => new_cpu_provider()?,
+        None => return Err(SessionError::HeterogeneousExecutionUnsupported {
+            placement_summary: "a scoped Host cover needs a selected allocation provider; select a nonempty cover or build the forwarding-only graph without execution resources".into(),
+        }),
     };
-    let allocator = resources
-        .as_ref()
-        .map(|_| crate::HostTensorAllocator::new(Arc::clone(&owner)))
-        .transpose()?;
+    let allocator = crate::HostTensorAllocator::new(Arc::clone(&owner))?;
     let mut execution =
         SessionPlan::build(plan, graph, weights, providers, &owner, resources, limits)?;
-    if let (Some((routes, _)), Some(allocator)) = (execution.routed_mut(), allocator) {
+    if let Some((routes, _)) = execution.routed_mut() {
         routes.set_host_output_allocator(allocator);
     }
     Ok(execution)
@@ -228,6 +225,11 @@ pub fn cpu_allocator() -> Arc<dyn ExecutionProvider> {
     .clone()
 }
 
+#[cfg(test)]
+std::thread_local! {
+    pub(crate) static IMPLICIT_CPU_FALLBACK_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn resolve_cpu_fallback(
     configured: Option<&Arc<dyn ExecutionProvider>>,
 ) -> Result<Arc<dyn ExecutionProvider>> {
@@ -236,7 +238,11 @@ fn resolve_cpu_fallback(
             validate_cpu_fallback(provider.as_ref())?;
             Ok(Arc::clone(provider))
         }
-        None => auto_detect_cpu_ep(),
+        None => {
+            #[cfg(test)]
+            IMPLICIT_CPU_FALLBACK_BUILDS.set(IMPLICIT_CPU_FALLBACK_BUILDS.get() + 1);
+            auto_detect_cpu_ep()
+        }
     }
 }
 
@@ -928,22 +934,11 @@ fn build_ordered_with_policy(
                                 &cpu,
                                 whole(Selection::Automatic),
                                 &selected,
-                                None,
-                            ) {
-                                Ok(executor) => return Ok(SessionPlan::direct(executor)),
-                                Err(SelectedBuildFailure::ProviderPreparation(error)) => {
-                                    SessionError::from(error)
-                                }
-                                Err(failure) => return Err(failure.into_error().into()),
+                                mixed::HostPreparation::Sole,
+                            )? {
+                                ControlFlow::Break(plan) => return Ok(plan),
+                                ControlFlow::Continue(decline) => decline,
                             };
-                            if !matches!(
-                                decline,
-                                SessionError::Optimize(
-                                    nxrt_ir::graph_rewrite::OptimizerError::ProviderDeclined { .. }
-                                )
-                            ) {
-                                return Err(decline);
-                            }
                             if let Some(exec) = try_device_cover(false)? {
                                 return Ok(exec);
                             }
