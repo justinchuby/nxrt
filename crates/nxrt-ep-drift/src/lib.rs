@@ -1084,21 +1084,37 @@ fn direct_port_conversion(node: &Node, opset: u64) -> bool {
         || dropout::Dropout::legacy_identity(node, opset)
 }
 
-fn batch_specializable(node: &Node, opset: u64) -> bool {
-    node.is_default_domain()
-        && (matches!(
-            node.op_type.as_str(),
-            "BatchNormalization" | "MaxPool" | "AveragePool" | "LpPool" | "Gemm"
-        ) || dropout::Dropout::legacy_identity(node, opset))
+fn channel_normalization(node: &Node) -> bool {
+    matches!(
+        node.op_type.as_str(),
+        "BatchNormalization" | "GroupNormalization" | "InstanceNormalization"
+    )
 }
 
-// Only replace symbolic axes that enumerate independent rows. The
-// geometry parser still validates K, the weight, bias and static extents.
+fn batch_specializable(node: &Node, opset: u64) -> bool {
+    node.is_default_domain()
+        && (channel_normalization(node)
+            || matches!(
+                node.op_type.as_str(),
+                "MaxPool" | "AveragePool" | "LpPool" | "Gemm"
+            )
+            || dropout::Dropout::legacy_identity(node, opset))
+}
+
+// Use representative dimensions only where they cannot change parameter
+// compatibility. Keep channel counts and Gemm contraction widths fixed.
 // The runtime kernel repeats those checks on the actual input shapes.
 fn admission_input_shape(node: &Node, opset: u64, shapes: &[Shape]) -> Option<Vec<usize>> {
     let shape = shapes.first()?;
     if !batch_specializable(node, opset) || shape.iter().all(|d| d.as_static().is_some()) {
         return as_static_shape(shape);
+    }
+    if channel_normalization(node) {
+        return shape
+            .iter()
+            .enumerate()
+            .map(|(axis, d)| d.as_static().or_else(|| (axis != 1).then_some(1)))
+            .collect();
     }
     let prefix = if node.op_type == "Gemm" {
         if shape.len() < 2
@@ -3283,6 +3299,26 @@ mod tests {
         assert!(bundled_backend(dir, None).unwrap_err().contains("Multiple"));
         assert_eq!(bundled_backend(dir, Some(b"opencl")).unwrap(), cl);
         assert_eq!(bundled_backend(dir, Some(b"metal")).unwrap(), metal);
+    }
+
+    #[test]
+    fn channel_normalization_specializes_batch_and_spatial_axes_only() {
+        use nxrt_ir::{Dim, SymbolId};
+        let sym = Dim::Symbolic(SymbolId(0));
+        for op in [
+            "BatchNormalization",
+            "GroupNormalization",
+            "InstanceNormalization",
+        ] {
+            let node = Node::new(NodeId(0), op, vec![], vec![]);
+            let mut shapes = [vec![sym, Dim::Static(4), sym, Dim::Static(8)]];
+            assert_eq!(
+                admission_input_shape(&node, 29, &shapes),
+                Some(vec![1, 4, 1, 8])
+            );
+            shapes[0][1] = sym;
+            assert_eq!(admission_input_shape(&node, 29, &shapes), None);
+        }
     }
 
     #[test]
