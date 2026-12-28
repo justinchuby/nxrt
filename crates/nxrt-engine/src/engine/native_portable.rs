@@ -109,14 +109,14 @@ impl<R: Read> Read for PayloadReader<'_, R> {
 }
 
 impl Engine {
-    pub(super) fn write_native_boundary(
+    pub(super) fn write_native_boundary<W: std::io::Write>(
         &self,
         state: &NativePastSnapshot,
         proposer: &NativeProposerState,
         tokens: &[TokenId],
-        writer: &mut impl Write,
+        writer: impl FnOnce(u64) -> anyhow::Result<W>,
         limits: NativeStateFileLimits,
-    ) -> anyhow::Result<u64> {
+    ) -> anyhow::Result<(u64, W)> {
         limits.validate()?;
         self.require_native_file_participants()?;
         let native = self
@@ -158,6 +158,7 @@ impl Engine {
             "complete Native state requires {total} bytes but max_bytes is {}; increase the explicit bound or reduce target/proposer state",
             limits.max_bytes
         );
+        let mut writer = writer(total)?;
         let _scratch = reserve(self.governor.memory(), raw_metadata_bound(json_bytes)?)?;
         let mut json = Vec::new();
         json.try_reserve_exact(usize::try_from(json_bytes)?)
@@ -178,7 +179,7 @@ impl Engine {
         writer.write_all(&header).context("write complete Native state header; check storage space and permissions, discard the partial staged file and retry")?;
         writer.write_all(&json).context("write complete Native manifest; check storage space and permissions, discard the partial staged file and retry")?;
         let mut stream = PayloadWriter {
-            output: writer,
+            output: &mut writer,
             hash,
             remaining: target_bytes,
         };
@@ -195,7 +196,7 @@ impl Engine {
         );
         let digest = stream.hash.finalize();
         writer.write_all(&digest).context("write complete Native state checksum; check storage space and permissions, discard the partial staged file and retry")?;
-        Ok(total)
+        Ok((total, writer))
     }
 
     pub(super) fn read_complete_native_boundary(

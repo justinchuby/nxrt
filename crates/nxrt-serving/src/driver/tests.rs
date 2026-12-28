@@ -864,6 +864,139 @@ mod admission_tests {
         verify_session_recovery(portable_decoder(2)?).await
     }
 
+    #[tokio::test]
+    async fn portable_host_checkpoint_clones_share_one_grant_until_last_drop() -> anyhow::Result<()>
+    {
+        for driver in [portable_decoder(2)?, portable_driver(2)?] {
+            let registry = SessionRegistry::new(1);
+            let source = driver.open_session(Some(WorkerId::PRIMARY), None).await?;
+            registry.insert("moving".into(), driver.binding(source))?;
+            session_turn(&driver, &registry, "moving", vec![1]).await?;
+            let save = |storage| {
+                driver.checkpoint_session(
+                    registry.clone(),
+                    "moving".into(),
+                    SessionTransferLimits {
+                        storage,
+                        ..Default::default()
+                    },
+                )
+            };
+            let err = save(SessionTransferStorage::Disk)
+                .await
+                .err()
+                .context("Disk must require authorization")?;
+            assert!(format!("{err:#}").contains("disk_spill_limit"), "{err:#}");
+            let baseline = driver.resource_snapshot().await?.host_ram.used;
+            let point = save(SessionTransferStorage::Host).await?;
+            assert_eq!(point.storage(), SessionTransferStorage::Host);
+            let bytes = point.retained_bytes();
+            assert!(bytes > 0);
+            let copy = point.clone();
+            drop(point);
+            assert_eq!(
+                driver.resource_snapshot().await?.host_ram.used,
+                baseline + bytes
+            );
+            let other = save(SessionTransferStorage::Host).await?;
+            assert_eq!(
+                driver.resource_snapshot().await?.host_ram.used,
+                baseline + 2 * bytes
+            );
+            drop(other);
+            drop(copy);
+            assert_eq!(driver.resource_snapshot().await?.host_ram.used, baseline);
+            driver.shutdown();
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn portable_disk_checkpoint_refuses_overcommit_and_survives_owner_exit()
+    -> anyhow::Result<()> {
+        let start = |limit| {
+            let mut config = nxrt_engine::EngineConfig {
+                native_state_files: nxrt_engine::NativeStateFilePolicy::Required,
+                ..Default::default()
+            };
+            config.limits.disk_spill_limit = Some(ResourceLimit::Bytes(limit));
+            decoder_workers_with_config(2, config)
+        };
+        let mut limit = 1024 * 1024;
+        for tight in [false, true] {
+            let driver = start(limit)?;
+            let registry = SessionRegistry::new(2);
+            let from = WorkerId::new(1);
+            let source = driver.open_session(Some(from), None).await?;
+            registry.insert("moving".into(), driver.binding(source))?;
+            let mut prompt = vec![1];
+            prompt.extend(session_turn(&driver, &registry, "moving", vec![1]).await?);
+            prompt.push(1);
+            let save = || {
+                driver.checkpoint_session(
+                    registry.clone(),
+                    "moving".into(),
+                    SessionTransferLimits {
+                        storage: SessionTransferStorage::Disk,
+                        ..Default::default()
+                    },
+                )
+            };
+            let mut point = save().await?;
+            assert_eq!(point.storage(), SessionTransferStorage::Disk);
+            let bytes = point.retained_bytes();
+            assert_eq!(
+                driver.resource_snapshot().await?.disk_spill.unwrap().used,
+                bytes
+            );
+            if !tight {
+                limit = bytes;
+                Arc::get_mut(&mut point.0).unwrap().payload.truncate(1)?;
+                assert!(
+                    driver
+                        .migrate_checkpoint(&point, WorkerId::PRIMARY)
+                        .await
+                        .is_err()
+                );
+                assert_eq!(
+                    registry.inspect_placement("moving")?,
+                    Some(driver.binding(source))
+                );
+            } else {
+                assert_eq!(bytes, limit);
+                let refusal = save()
+                    .await
+                    .err()
+                    .context("second checkpoint exceeded Disk budget")?;
+                assert!(
+                    format!("{refusal:#}").contains("disk_spill_limit"),
+                    "{refusal:#}"
+                );
+                assert_eq!(
+                    driver.resource_snapshot().await?.disk_spill.unwrap().used,
+                    bytes
+                );
+                drop(point);
+                point = save().await?;
+                fail_owner(&driver, from).await?;
+                driver.recover_session(&point, WorkerId::PRIMARY).await?;
+                let control = driver.open_session(Some(WorkerId::PRIMARY), None).await?;
+                registry.insert("control".into(), driver.binding(control))?;
+                assert_eq!(
+                    session_turn(&driver, &registry, "moving", prompt.clone()).await?,
+                    session_turn(&driver, &registry, "control", prompt).await?
+                );
+            }
+            drop(point);
+            assert_eq!(
+                driver.resource_snapshot().await?.disk_spill.unwrap().used,
+                0
+            );
+            driver.shutdown();
+        }
+        Ok(())
+    }
+
     fn portable_decoder(workers: usize) -> anyhow::Result<EngineDriver> {
         decoder_workers(workers, nxrt_engine::NativeStateFilePolicy::Required)
     }
@@ -1120,8 +1253,8 @@ mod admission_tests {
         let point = save().await?;
         let retained = point.clone();
         let unrelated = save().await?;
-        let damaged = save().await?;
-        damaged.0.file.set_len(1)?;
+        let mut damaged = save().await?;
+        Arc::get_mut(&mut damaged.0).unwrap().payload.truncate(1)?;
         assert!(matches!(
             driver.migrate_checkpoint(&damaged, target).await,
             Err(SessionMigrationError::Refused(_))
@@ -1395,14 +1528,14 @@ mod admission_tests {
         }
         let old = stale.unwrap();
         let current = save().await?;
-        let damaged = save().await?;
+        let mut damaged = save().await?;
         let count = driver.session_token_count(first).await?;
         let err = driver.recover_session(&current, target).await.unwrap_err();
         assert!(err.to_string().contains("has not failed and exited"));
         fail_owner(&driver, failed).await?;
         let err = driver.recover_session(&old, target).await.unwrap_err();
         assert!(err.to_string().contains("checkpoint is stale"));
-        damaged.0.file.set_len(1)?;
+        Arc::get_mut(&mut damaged.0).unwrap().payload.truncate(1)?;
         assert!(matches!(
             driver.recover_session(&damaged, target).await,
             Err(SessionMigrationError::Refused(_))
@@ -1474,6 +1607,7 @@ mod admission_tests {
                     "moving".into(),
                     second.worker,
                     SessionTransferLimits {
+                        storage: SessionTransferStorage::Host,
                         native: nxrt_engine::NativeStateFileLimits {
                             max_bytes: 1,
                             ..Default::default()
@@ -1490,7 +1624,7 @@ mod admission_tests {
         assert_eq!(registry.inspect_placement("moving")?, Some(binding.clone()));
         let count = driver.session_token_count(first).await?;
         assert!(count > 0);
-        let (lease, damaged) = driver
+        let (lease, mut damaged) = driver
             .export_session(
                 registry.clone(),
                 "moving".into(),
@@ -1498,7 +1632,7 @@ mod admission_tests {
                 Default::default(),
             )
             .await?;
-        damaged.0.file.set_len(0)?;
+        Arc::get_mut(&mut damaged.0).unwrap().payload.truncate(0)?;
         assert!(matches!(
             driver
                 .import_session(

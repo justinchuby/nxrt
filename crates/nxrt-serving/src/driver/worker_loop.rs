@@ -1065,13 +1065,14 @@ pub(super) fn handle_driver_command(
             response,
         } => {
             let result = (|| {
-                let mut file =
-                    tempfile::tempfile().context("open private session migration scratch file")?;
+                let scope = engine.external_host_allocation_scope()?;
+                let prepare = |bytes| CheckpointPayload::new(&scope, limits.storage, bytes);
                 let id = source.placement().engine_session_id;
-                let (archive, revision) = if engine.has_native_decode_session() {
-                    let (revision, scope) =
-                        engine.write_native_session_checkpoint(id, &mut file, limits.native)?;
+                let (payload, archive, revision) = if engine.has_native_decode_session() {
+                    let (payload, revision, scope) =
+                        engine.write_native_session_checkpoint(id, prepare, limits.native)?;
                     (
+                        payload,
                         SessionArchive::Native {
                             limits: limits.native,
                             scope,
@@ -1079,14 +1080,14 @@ pub(super) fn handle_driver_command(
                         revision,
                     )
                 } else {
-                    let revision =
-                        engine.write_workflow_session_checkpoint(id, &mut file, limits.workflow)?;
-                    (SessionArchive::Workflow(limits.workflow), revision)
+                    let (payload, revision) =
+                        engine.write_workflow_session_checkpoint(id, prepare, limits.workflow)?;
+                    (payload, SessionArchive::Workflow(limits.workflow), revision)
                 };
                 let point = SessionRecoveryPoint(Arc::new(SavedSession {
                     registry,
                     client_id,
-                    file,
+                    payload: payload.complete()?,
                     archive,
                     owner: Mutex::new(RecoveryOwner {
                         binding: source.binding().clone(),
@@ -1104,12 +1105,8 @@ pub(super) fn handle_driver_command(
             response,
         } => {
             let result = (|| {
-                use std::io::Seek;
-                // The exact source lease serializes access to the shared file
-                // offset, including retries after a dropped receiver.
-                let mut file = &point.0.file;
-                file.rewind()
-                    .context("rewind session checkpoint before import")?;
+                // The exact source lease serializes retries on a Disk cursor.
+                let mut file = point.0.payload.reader()?;
                 let worker = reservation.worker();
                 let committed = reservation.commit()?;
                 let session = match point.0.archive {

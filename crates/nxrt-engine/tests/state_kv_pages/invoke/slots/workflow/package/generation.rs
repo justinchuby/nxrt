@@ -415,7 +415,9 @@ fn managed_session_file_rebinds_history_without_publishing_failed_imports() -> a
     let old = history(&peer, to.to_string())?;
     assert_ne!(old, expected);
     let watch = |engine: &mut Engine| {
-        engine.write_workflow_session_checkpoint(to, &mut std::io::sink(), Default::default())
+        engine
+            .write_workflow_session_checkpoint(to, |_| Ok(std::io::sink()), Default::default())
+            .map(|(_, revision)| revision)
     };
     let original = watch(&mut peer)?;
     let mut damaged = file.clone();

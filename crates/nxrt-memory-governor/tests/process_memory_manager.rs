@@ -3390,3 +3390,55 @@ fn external_capacity_split_preserves_delegated_process_coverage() {
             .is_empty()
     );
 }
+
+#[test]
+fn external_disk_capacity_uses_the_shared_ledger_without_authorizing_host_allocations() {
+    let fixture = Fixture::new(
+        DeviceKey::HOST,
+        9,
+        ProcessMemoryLimits {
+            disk_bytes: 7,
+            ..unlimited()
+        },
+    );
+    let reserve = |f: &Fixture, bytes| {
+        f.manager.reserve_external_capacity(
+            &f.authority,
+            &f.holder,
+            Tier::Disk,
+            MemoryRole::KvCache,
+            bytes,
+        )
+    };
+    let disk = reserve(&fixture, 7).unwrap();
+    assert!(reserve(&fixture, 1).is_err());
+    assert_eq!(fixture.manager.process_used(Tier::Disk), 7);
+    assert_eq!(fixture.governor.used(Tier::Disk), 7);
+    assert_eq!(fixture.manager.process_used(Tier::Host), 0);
+    assert_eq!(fixture.governor.used(Tier::Host), 0);
+    drop(disk);
+    assert_eq!(fixture.manager.process_used(Tier::Disk), 0);
+    assert_eq!(fixture.governor.used(Tier::Disk), 0);
+    fixture.manager.set_process_limit(Tier::Disk, 20).unwrap();
+    assert!(reserve(&fixture, 10).is_err());
+    assert_eq!(fixture.manager.process_used(Tier::Disk), 0);
+
+    let binding = fixture.manager.bind_registered(&fixture.mechanism).unwrap();
+    assert!(
+        binding
+            .allocate(
+                AllocationRequest::managed(
+                    1,
+                    64,
+                    Tier::Disk,
+                    MemoryRole::KvCache,
+                    fixture.holder.clone(),
+                    1
+                ),
+                AllocationPublication::exclusive(1, 1, 1),
+            )
+            .is_err()
+    );
+    assert_eq!(fixture.allocator.allocations.load(Ordering::Relaxed), 0);
+    assert!(reserve(&Fixture::new(DeviceKey::device(0), 20, unlimited()), 1).is_err());
+}

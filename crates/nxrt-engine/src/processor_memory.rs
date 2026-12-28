@@ -94,11 +94,12 @@ impl ProcessFallbackDomain {
     }
     fn reserve(
         &self,
+        tier: Tier,
         bytes: u64,
         role: ProcessorAllocationRole,
     ) -> anyhow::Result<ProcessorPayloadGrant> {
-        let reservation=self.manager.reserve_external_capacity(&self.authority,&self.holder,Tier::Host,role.holder().role(),bytes)
-            .with_context(||format!("admit {role:?} processor fallback payload of {bytes} bytes against shared Host/process capacity before allocation; release retained state or increase configured headroom"))?;
+        let reservation=self.manager.reserve_external_capacity(&self.authority,&self.holder,tier,role.holder().role(),bytes)
+            .with_context(||format!("admit {role:?} processor fallback payload of {bytes} bytes against shared {tier:?}/process capacity before allocation; release retained state or increase configured headroom"))?;
         Ok(ProcessorPayloadGrant::Process {
             _reservation: reservation,
         })
@@ -253,6 +254,26 @@ impl ProcessorAllocationScope {
             _scope: self.clone(),
         })
     }
+    /// Admit a private spill file against both the Engine's Disk ledger and
+    /// process quota. Drop the file before releasing the returned admission.
+    pub fn reserve_checkpoint_disk(
+        &self,
+        bytes: u64,
+    ) -> anyhow::Result<ProcessorExternalAdmission> {
+        let manager =
+            self.inner.manager.as_ref().context(
+                "checkpoint spill requires an Engine allocation scope with a Disk budget",
+            )?;
+        let domain = self.process_fallback_domain(manager)?;
+        let grant = domain.reserve(Tier::Disk, bytes, ProcessorAllocationRole::SemanticState)
+            .context("admit session checkpoint on Disk, enable disk_spill_limit with enough capacity or choose Host storage")?;
+        Ok(ProcessorExternalAdmission {
+            bytes,
+            _grant: Some(grant),
+            _scope: self.clone(),
+        })
+    }
+
     /// Cold metadata admission in this scope's original Host/process domain.
     /// Callers binding this capability to an EP must match its actual ordinary
     /// Host allocation proof before allocating backing. This is not a complete
@@ -309,7 +330,7 @@ impl ProcessorAllocationScope {
         }
         let grant = if let Some(manager) = &self.inner.manager {
             let domain = self.process_fallback_domain(manager)?;
-            domain.reserve(bytes, role)?
+            domain.reserve(Tier::Host, bytes, role)?
         } else {
             let holder = role.holder();
             ProcessorPayloadGrant::Standalone {_lease:self.inner.memory.reserve(Tier::Host,bytes,holder.role(),holder.id())

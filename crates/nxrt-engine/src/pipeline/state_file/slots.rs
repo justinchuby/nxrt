@@ -354,14 +354,14 @@ impl SlotFile<'_> {
 }
 
 impl WorkflowRuntime {
-    pub(crate) fn write_slot_file(
+    pub(crate) fn write_slot_file<W: std::io::Write>(
         &self,
         session: &str,
         frame: &StateSlots,
         logical_tokens: usize,
         file: SlotFile<'_>,
-        writer: &mut impl Write,
-    ) -> anyhow::Result<WorkflowStateFileSummary> {
+        writer: impl FnOnce(u64) -> anyhow::Result<W>,
+    ) -> anyhow::Result<(WorkflowStateFileSummary, W)> {
         let contract = file.contract(self)?;
         let scope = &self.worker.session_allocation_scope;
         let bound = add(self.metadata_bound(session)?, file.metadata_bound()?)?;

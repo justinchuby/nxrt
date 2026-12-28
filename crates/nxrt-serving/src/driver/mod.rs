@@ -47,10 +47,15 @@ pub use types::{DriverSpeechStream, SessionMigrationError, SpeechEvent};
 pub use worker_loop::handle_or_defer_during_batch;
 use worker_loop::*;
 
-/// File bounds for either execution path. The source worker chooses the
-/// applicable contract from the loaded session, never from file contents.
+mod checkpoint;
+use checkpoint::CheckpointPayload;
+pub use checkpoint::SessionTransferStorage;
+
+/// Storage and encoded bounds for either execution path. The source worker
+/// chooses the applicable contract from the loaded session.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SessionTransferLimits {
+    pub storage: SessionTransferStorage,
     pub native: nxrt_engine::NativeStateFileLimits,
     pub workflow: nxrt_engine::WorkflowStateFileLimits,
 }
@@ -73,8 +78,8 @@ enum LiveMigration {
 }
 
 /// An opt-in, in-process backup of exactly one registered session revision.
-/// Clones share one private file and follow moves made through this point.
-/// The last handle releases the file. No worker or session lease is retained.
+/// Clones share one payload and follow moves made through this point.
+/// The last handle releases its capacity. No worker or session lease is retained.
 /// Only the originating model instance may use it for migration or recovery.
 #[derive(Clone)]
 pub struct SessionRecoveryPoint(Arc<SavedSession>);
@@ -82,7 +87,7 @@ pub struct SessionRecoveryPoint(Arc<SavedSession>);
 struct SavedSession {
     registry: crate::session::SessionRegistry,
     client_id: String,
-    file: std::fs::File,
+    payload: CheckpointPayload,
     archive: SessionArchive,
     // Hold only for lease acquisition or the final routing decision.
     // Always lock the point before the registry, never during I/O.
