@@ -472,6 +472,11 @@ fn fp32_ports_require_session_opt_in() -> Result<(), Box<dyn std::error::Error>>
         vec![z],
     ));
     graph.insert_node(Node::new(NodeId(0), "Sigmoid", vec![Some(z)], vec![y]));
+    let variable = nxrt_ir::Dim::Symbolic(graph.intern_symbol("width"));
+    let mut dynamic = graph.clone();
+    for id in [x, y, z] {
+        dynamic.value_mut(id).set_dim(3, variable);
+    }
     let build = |setting: Option<&str>| -> Result<InferenceSession, Box<dyn std::error::Error>> {
         let options = PluginSessionOptions::new(
             setting.map(|v| ("ep.ane.allow_fp16_compute".into(), v.to_owned())),
@@ -503,6 +508,28 @@ fn fp32_ports_require_session_opt_in() -> Result<(), Box<dyn std::error::Error>>
     assert_eq!(result[0].dtype, DataType::Float32);
     for (actual, x) in result[0].to_vec_f32().into_iter().zip(data) {
         assert!((actual - 1. / (1. + x.exp())).abs() < 0.002);
+    }
+    // Exercise the same immutable filter across alternating spatial extents.
+    let provider = exclusive_ane(PluginSessionOptions::new([(
+        "ep.ane.allow_fp16_compute".into(),
+        "1".into(),
+    )])?)?;
+    let mut dynamic = InferenceSession::builder()
+        .model_graph(dynamic, Arc::new(Default::default()))
+        .execution_provider(provider)
+        .build()?;
+    assert!(dynamic.graph().nodes().values().all(is_plugin_fused_node));
+    for width in [3, 7, 3] {
+        let shape = [1, 16, 1, width];
+        let values = (0..16 * width)
+            .map(|i| (i % 11) as f32 / 2. - 2.)
+            .collect::<Vec<_>>();
+        let input = Tensor::from_f32(&shape, &values)?;
+        let result = dynamic.run(&[("x", &input)])?;
+        assert_eq!(result[0].shape, shape);
+        for (actual, x) in result[0].to_vec_f32().into_iter().zip(values) {
+            assert!((actual - 1. / (1. + x.exp())).abs() < 0.002);
+        }
     }
     Ok(())
 }

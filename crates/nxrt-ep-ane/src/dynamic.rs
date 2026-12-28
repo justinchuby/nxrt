@@ -1,0 +1,244 @@
+//! Shape-specialized ANE programs for opt-in FP32 ports.
+use super::*;
+use nxrt_ep_api::{TensorMetadata, provider::PartitionWeights};
+use nxrt_ir::{Dim, SymbolId};
+use std::{cell::RefCell, collections::HashMap};
+
+type Bindings = HashMap<SymbolId, usize>;
+
+pub(super) fn needed(g: &Graph) -> bool {
+    g.inputs()
+        .iter()
+        .any(|&v| !nxrt_ir::is_fully_static(g.value(v).shape()))
+}
+
+// Discovery checks the operator set at unit extents. Never publish this
+// geometry or use it in place of the invocation's actual input dimensions.
+pub(super) fn probe_shape(g: &Graph) -> Result<Graph> {
+    let mut bindings = Bindings::new();
+    for &v in g.inputs() {
+        for &d in g.value(v).shape() {
+            if let Dim::Symbolic(s) = d {
+                bind(g, &mut bindings, s, 1)?;
+            }
+        }
+    }
+    concrete(g, &bindings)
+}
+
+fn bind(g: &Graph, bindings: &mut Bindings, symbol: SymbolId, n: usize) -> Result<()> {
+    if n == 0
+        || n > i32::MAX as usize
+        || g.symbol_constraints
+            .get(&symbol)
+            .is_some_and(|c| !c.accepts(n))
+        || *bindings.entry(symbol).or_insert(n) != n
+    {
+        return Err(error(format!(
+            "inconsistent or unsupported ANE dimension {symbol:?} = {n}"
+        )));
+    }
+    Ok(())
+}
+
+fn concrete(source: &Graph, bindings: &Bindings) -> Result<Graph> {
+    let mut graph = source.clone();
+    for mut v in graph.values_mut() {
+        v.map_shape_dims(|d| match d {
+            Dim::Symbolic(s) => bindings.get(&s).copied().map_or(d, Dim::Static),
+            _ => d,
+        });
+    }
+    nxrt_ep_ops::optimize::fold_static_partition(&mut graph, "ane").map_err(error)?;
+    Ok(graph)
+}
+
+struct Entry {
+    bindings: Bindings,
+    graph: Graph,
+    partition: Option<Partition>,
+}
+
+pub(super) struct Dynamic {
+    source: Graph,
+    weights: Vec<usize>,
+    constants: Vec<bool>,
+    entries: RefCell<Vec<Entry>>,
+}
+
+impl Dynamic {
+    pub(super) fn new(graph: &Graph, weights: &PartitionWeights<'_>) -> Self {
+        Self {
+            source: graph.clone(),
+            weights: graph
+                .inputs()
+                .iter()
+                .enumerate()
+                .filter_map(|(i, id)| weights.contains_key(id).then_some(i))
+                .collect(),
+            constants: vec![],
+            entries: RefCell::default(),
+        }
+    }
+
+    fn select<'a, T>(
+        &self,
+        inputs: impl ExactSizeIterator<Item = TensorMetadata<'a>>,
+        f: impl FnOnce(&mut Entry) -> Result<T>,
+    ) -> Result<T> {
+        let g = &self.source;
+        if inputs.len() != g.inputs().len() {
+            return Err(error("wrong ANE partition input count"));
+        }
+        let mut bindings = Bindings::new();
+        for (&id, input) in g.inputs().iter().zip(inputs) {
+            let v = g.value(id);
+            if !input.present || v.dtype() != input.dtype || v.shape().len() != input.shape.len() {
+                return Err(error(format!("invalid ANE partition input {id:?}")));
+            }
+            for (&d, &n) in v.shape().iter().zip(input.shape) {
+                match d {
+                    Dim::Symbolic(s) => bind(g, &mut bindings, s, n)?,
+                    Dim::Static(k) if k != n => {
+                        return Err(error(format!("wrong ANE input extent {n}, expected {k}")));
+                    }
+                    _ => (),
+                }
+            }
+        }
+        // Keep the two most recent shapes for alternating requests. Each
+        // program owns its own IOSurfaces and immutable feed residency.
+        let mut entries = self.entries.borrow_mut();
+        if let Some(i) = entries.iter().position(|e| e.bindings == bindings) {
+            entries[..=i].rotate_right(1);
+        } else {
+            let graph = concrete(g, &bindings)?;
+            entries.truncate(1);
+            entries.insert(
+                0,
+                Entry {
+                    bindings,
+                    graph,
+                    partition: None,
+                },
+            );
+        }
+        f(&mut entries[0])
+    }
+}
+
+impl Kernel for Dynamic {
+    fn supports_metadata_output_shapes(&self) -> bool {
+        true
+    }
+
+    fn resolve_output_shapes(
+        &self,
+        inputs: &[TensorMetadata<'_>],
+    ) -> Result<Option<Vec<Vec<usize>>>> {
+        self.select(inputs.iter().copied(), |e| {
+            e.graph
+                .outputs()
+                .iter()
+                .map(|&id| {
+                    nxrt_ir::as_static_shape(e.graph.value(id).shape())
+                        .ok_or_else(|| error("unresolved ANE output shape"))
+                })
+                .collect::<Result<Vec<_>>>()
+                .map(Some)
+        })
+    }
+
+    fn set_constant_inputs(&mut self, flags: &[bool]) {
+        self.constants = flags.to_vec();
+        self.entries.get_mut().clear();
+    }
+
+    fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
+        self.select(
+            inputs
+                .iter()
+                .map(|v| TensorMetadata::new(v.dtype, v.shape, true)),
+            |e| {
+                if e.partition.is_none() {
+                    // Only certified initializer slots can be embedded. Reborrow
+                    // from this invocation, never retain discovery pointers.
+                    let bytes = self
+                        .weights
+                        .iter()
+                        .map(|&slot| {
+                            if self.constants.get(slot) != Some(&true) {
+                                return Err(error("ANE initializer is not immutable"));
+                            }
+                            host::dense_bytes(&inputs[slot])
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    let weights = self
+                        .weights
+                        .iter()
+                        .zip(&bytes)
+                        .map(|(&slot, data)| (e.graph.inputs()[slot], data.as_ref()))
+                        .collect();
+                    let plan = specialize::borrowed_plan(&e.graph, &weights)?;
+                    validate_targets(&plan)?;
+                    let mut p = compile(&e.graph, &plan, DataType::Float32, false)?;
+                    p.set_constant_inputs(&self.constants);
+                    e.partition = Some(p);
+                }
+                e.partition
+                    .as_ref()
+                    .ok_or_else(|| error("missing specialized ANE partition"))?
+                    .execute(inputs, outputs)
+            },
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nxrt_ir::NodeId;
+
+    #[test]
+    fn shared_dimensions_and_lru_are_resolved_without_device_or_payloads() -> Result<()> {
+        let mut g = Graph::new();
+        g.set_opset_import("", 29);
+        let b = g.intern_symbol("batch");
+        let t = g.intern_symbol("time");
+        let [x, y, z] = std::array::from_fn(|_| {
+            g.create_value(
+                DataType::Float32,
+                vec![Dim::Symbolic(b), Dim::Symbolic(t), Dim::Static(8)],
+            )
+        });
+        g.set_inputs(vec![x, y]);
+        g.set_outputs(vec![z]);
+        g.insert_node(Node::new(NodeId(0), "Add", vec![Some(x), Some(y)], vec![z]));
+        let kernel = Dynamic::new(&g, &Default::default());
+        let resolve = |a: &[usize], b: &[usize]| {
+            kernel.resolve_output_shapes(&[
+                TensorMetadata::new(DataType::Float32, a, true),
+                TensorMetadata::new(DataType::Float32, b, true),
+            ])
+        };
+        for n in [3, 7, 3, 5] {
+            let shape = [2, n, 8];
+            assert_eq!(resolve(&shape, &shape)?, Some(vec![shape.to_vec()]));
+        }
+        for bad in [&[1, 5, 8][..], &[2, 4, 8], &[2, 5, 7], &[2, 5]] {
+            assert!(resolve(&[2, 5, 8], bad).is_err());
+        }
+        assert!(resolve(&[2, 0, 8], &[2, 0, 8]).is_err());
+        assert_eq!(
+            kernel
+                .entries
+                .borrow()
+                .iter()
+                .map(|e| e.bindings[&t])
+                .collect::<Vec<_>>(),
+            [5, 3]
+        );
+        assert!(needed(&kernel.source));
+        Ok(())
+    }
+}
