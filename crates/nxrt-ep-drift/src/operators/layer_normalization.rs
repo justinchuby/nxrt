@@ -1677,7 +1677,24 @@ pub(crate) fn packed_source(
   float2 partial = (lane & 31)<8 ? sums[lane & 31] : float2(0.0f);
   float2 averages = simd_sum(partial) / float({width});
   float mean = averages.x;
-  float stddev = sqrt((averages.y - mean*mean) + {epsilon:e}f);
+  float variance = averages.y - mean*mean;
+  // When subtraction loses ten or more bits, FP32 moments leave
+  // little headroom over half precision. All simdgroups reduce the
+  // same eight partials, so the retry is uniform across the row.
+  threadgroup float deviations[8];
+  if (variance <= averages.y * 0x1p-10f) {{
+    float ss = 0.0f;
+    for (int col=lane; col<{width}; col+={threads}) {{
+      float d = {load} - mean;
+      ss += d*d;
+    }}
+    ss = simd_sum(ss);
+    if ((lane & 31)==0) deviations[lane >> 5] = ss;
+    ucl::SyncThreads<WorkGroup, Local>();
+    float part = (lane & 31)<8 ? deviations[lane & 31] : 0.0f;
+    variance = simd_sum(part) / float({width});
+  }}
+  float stddev = sqrt(variance + {epsilon:e}f);
 "#
             ),
             format!("((start + col) / {}) % {}", input[3], input[2]),
@@ -1794,7 +1811,10 @@ fn compile(api: &Api, kind: &Kind, g: &Descriptor) -> Result<crate::drift::HostE
         let residual = reduce_mean(&mut builder, centered)?;
         centered = broadcast(&mut builder, Binary::Sub, centered, residual)?;
     }
-    let square_input = if group { compute } else { centered };
+    // Keep the specified intermediate rounding for low precision stash.
+    // FP32 statistics can reuse the centered values, as in whole graphs.
+    let raw_moments = group && g.stash != 0;
+    let square_input = if raw_moments { compute } else { centered };
     let squares = builder.elementwise(
         Binary::Mul,
         square_input,
@@ -1803,8 +1823,7 @@ fn compile(api: &Api, kind: &Kind, g: &Descriptor) -> Result<crate::drift::HostE
     )?;
     let squares = round(&mut builder, squares, g.stash)?;
     let mut variance = reduce_mean(&mut builder, squares)?;
-    if group {
-        // GroupNormalization defines variance as E[X²] - E[X]².
+    if raw_moments {
         let mean = mean.ok_or_else(|| failure("missing group mean"))?;
         let mean_square = builder.elementwise(Binary::Mul, mean, mean, mean.shape())?;
         let mean_square = round(&mut builder, mean_square, g.stash)?;

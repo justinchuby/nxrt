@@ -19875,14 +19875,35 @@ fn metal_packed_nearest_preserves_bits_across_rows() -> anyhow::Result<()> {
 }
 
 #[cfg(test)]
-fn grouped_resize_graph() -> Graph {
-    use nxrt_ir::{Attribute, TensorData, static_shape};
+fn group_graph(dtype: DataType, shape: &[usize], eps: f32) -> Graph {
+    use nxrt_ir::{Attribute, static_shape};
     let mut g = Graph::new();
     g.set_opset_import("", 29);
-    let [x, y, z] =
-        std::array::from_fn(|_| g.create_value(DataType::Float32, static_shape([2, 4, 1, 3])));
-    let [scale, bias] =
-        std::array::from_fn(|_| g.create_value(DataType::Float32, static_shape([4])));
+    let [x, y] =
+        std::array::from_fn(|_| g.create_value(dtype, static_shape(shape.iter().copied())));
+    let [scale, bias] = std::array::from_fn(|_| g.create_value(dtype, static_shape([4])));
+    let mut norm = Node::new(
+        NodeId(0),
+        "GroupNormalization",
+        vec![Some(x), Some(scale), Some(bias)],
+        vec![y],
+    );
+    norm.attributes
+        .insert("num_groups".into(), Attribute::Int(2));
+    norm.attributes
+        .insert("epsilon".into(), Attribute::Float(eps));
+    g.insert_node(norm);
+    g.set_inputs(vec![x, scale, bias]);
+    g.set_outputs(vec![y]);
+    g
+}
+
+#[cfg(test)]
+fn grouped_resize_graph() -> Graph {
+    use nxrt_ir::{Attribute, TensorData, static_shape};
+    let mut g = group_graph(DataType::Float32, &[2, 4, 1, 3], 1e-5);
+    let y = g.outputs()[0];
+    let z = g.create_value(DataType::Float32, static_shape([2, 4, 1, 3]));
     let out = g.create_value(DataType::Float32, static_shape([2, 4, 2, 9]));
     let sizes = g.create_value(DataType::Int64, static_shape([2]));
     g.set_initializer(
@@ -19896,15 +19917,6 @@ fn grouped_resize_graph() -> Graph {
             .into(),
         ),
     );
-    let mut norm = Node::new(
-        NodeId(0),
-        "GroupNormalization",
-        vec![Some(x), Some(scale), Some(bias)],
-        vec![y],
-    );
-    norm.attributes
-        .insert("num_groups".into(), Attribute::Int(2));
-    g.insert_node(norm);
     g.insert_node(Node::new(NodeId(1), "Tanh", vec![Some(y)], vec![z]));
     let mut resize = Node::new(
         NodeId(2),
@@ -19916,7 +19928,6 @@ fn grouped_resize_graph() -> Graph {
         .attributes
         .insert("axes".into(), Attribute::Ints(vec![-1, 2]));
     g.insert_node(resize);
-    g.set_inputs(vec![x, scale, bias]);
     g.set_outputs(vec![out]);
     g
 }
@@ -20063,6 +20074,83 @@ fn metal_grouped_resize_preserves_batches_and_affine_channels() -> anyhow::Resul
             (actual - expected).abs() < 2e-5,
             "{i}: {actual} vs {expected}"
         );
+    }
+    Ok(())
+}
+
+#[test]
+fn grouped_channel_layouts_are_admitted() {
+    for shape in [&[2, 4, 8][..], &[2, 4, 2, 4]] {
+        assert!(admits_source(&group_graph(DataType::Float32, shape, 0.25)));
+    }
+}
+
+#[test]
+#[ignore = "requires the native Drift Metal backend"]
+fn metal_group_affine_uses_centered_statistics_per_batch_and_group() -> anyhow::Result<()> {
+    let gain = [1.3f32, -0.7, 2.5, 0.1];
+    let bias = [-0.2, 0.5, 1.5, 0.8];
+    let offsets = [8192., -8192., 4096., -4096.];
+    let mut data = Vec::new();
+    let mut expected = Vec::new();
+    for (row, offset) in offsets.into_iter().enumerate() {
+        let d = (row + 1) as f32;
+        for (side, delta) in [-d, d].into_iter().enumerate() {
+            let channel = row % 2 * 2 + side;
+            data.extend([offset + delta; 8]);
+            let normalized = delta * (d * d + 0.25).sqrt().recip();
+            expected.extend([normalized * gain[channel] + bias[channel]; 8]);
+        }
+    }
+    for shape in [&[2, 4, 8][..], &[2, 4, 2, 4]] {
+        let actual = run_static_metal(
+            &group_graph(DataType::Float32, shape, 0.25),
+            &[&data, &gain, &bias],
+        )?;
+        assert_eq!(actual.len(), expected.len());
+        for (i, (a, e)) in actual.iter().zip(&expected).enumerate() {
+            assert!((a - e).abs() < 2e-5, "{shape:?} index {i}: {a} vs {e}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the native Drift Metal backend"]
+fn metal_packed_group_retains_small_variance_at_large_offsets() -> anyhow::Result<()> {
+    for (dtype, step) in [(DataType::Float16, 1.), (DataType::BFloat16, 8.)] {
+        let bits = |v| {
+            if dtype == DataType::Float16 {
+                half::f16::from_f32(v).to_bits()
+            } else {
+                half::bf16::from_f32(v).to_bits()
+            }
+        };
+        // One ULP above the common value in the first group. Raw moments
+        // round away part or all of the variance, even in FP32.
+        let width = 64;
+        let graph = group_graph(dtype, &[1, 4, width / 2], 0.0625);
+        let mut data = vec![bits(1024.); width * 2];
+        data[0] = bits(1024. + step);
+        let out = run_typed_metal(
+            &graph,
+            &[&data, &[bits(1.); 4], &[bits(0.); 4]],
+            dtype,
+            0xdead,
+        )?;
+        assert_eq!(out.len(), data.len());
+        let delta = step / width as f32;
+        let std = (delta * (step - delta) + 0.0625).sqrt();
+        for (i, &value) in out.iter().enumerate() {
+            let expected = if i == 0 {
+                (step - delta) / std
+            } else if i < width {
+                -delta / std
+            } else {
+                0.
+            };
+            assert_eq!(value, bits(expected), "{dtype:?} at {i}");
+        }
     }
     Ok(())
 }
