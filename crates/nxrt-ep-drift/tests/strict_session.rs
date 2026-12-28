@@ -27694,12 +27694,20 @@ fn strict_projection_after_variable_slice_rebinds_rows() -> anyhow::Result<()> {
 #[test]
 #[ignore = "requires built Drift plugin and native backend libraries"]
 fn strict_fork_join_reuses_scratch_without_crossing_dependencies() -> anyhow::Result<()> {
+    // The same 287 dispatches fit the deferred reuse budget at width 16
+    // and exceed it at width 32. Check both schedules across new bindings.
+    for width in [16, 32] {
+        check_scratch_reuse(width)?;
+    }
+    Ok(())
+}
+
+fn check_scratch_reuse(width: usize) -> anyhow::Result<()> {
     // Every round reads the previous result four times. The independent
     // masks select complementary columns, so the join restores each row.
     // Reusing a scratch span before all reads finish corrupts later rounds.
-    const WIDTH: usize = 16;
     const ROUNDS: usize = 41;
-    let shape = [WIDTH, WIDTH];
+    let shape = [width, width];
     let mut g = Graph::new();
     g.set_opset_import("", 29);
     let mut port = |name| g.create_named_value(name, DataType::Float32, static_shape(shape));
@@ -27723,14 +27731,14 @@ fn strict_fork_join_reuses_scratch_without_crossing_dependencies() -> anyhow::Re
     let mut session = strict_test_builder()?(g)?;
     for shift in [1, 7, 0, 3, 15, 2] {
         let mask = |lane| {
-            let mut weights = [0.; WIDTH * WIDTH];
-            for col in (lane..WIDTH * WIDTH).step_by(4) {
-                weights[(col + shift) % (WIDTH * WIDTH)] = 1.;
+            let mut weights = vec![0.; width * width];
+            for col in (lane..width * width).step_by(4) {
+                weights[(col + shift) % (width * width)] = 1.;
             }
             Tensor::from_f32(&shape, &weights)
         };
         let (a, b, c, d) = (mask(0)?, mask(1)?, mask(2)?, mask(3)?);
-        let values: Vec<_> = (0..WIDTH * WIDTH)
+        let values: Vec<_> = (0..width * width)
             .map(|i| i as f32 - shift as f32)
             .collect();
         let input = Tensor::from_f32(&shape, &values)?;

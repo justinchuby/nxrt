@@ -249,6 +249,8 @@ jobs:
             strict_fork_join_reuses_scratch_without_crossing_dependencies --exact --ignored --nocapture \
             2>&1 | tee drift-artifacts/fork-join.log
           grep -F '1 passed; 0 failed' drift-artifacts/fork-join.log
+          grep -E 'drift-metal-buffer-plan .*deferred=1' drift-artifacts/fork-join.log
+          grep -E 'drift-metal-buffer-plan .*deferred=0' drift-artifacts/fork-join.log
           grep -E 'drift-metal-concurrent .*parallel=[1-9]' drift-artifacts/fork-join.log
           NXRT_DRIFT_METAL_TIMING=1 cargo test --locked --release \
             -p nxrt-ep-drift --test strict_session -- \

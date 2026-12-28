@@ -13,6 +13,15 @@ stages a local pixel tile in matching tap order and accumulates in FP32.
 This changes reduction order, so results can differ from the scalar path.
 No transformed filter or full im2col buffer is required.
 
+For compact Metal graphs, immediately recycling scratch buffers can
+force independent branches to wait for a previous read. The automatic
+scheduler delays reuse by up to 16 dispatches if all aligned scratch
+records together fit within 1 MiB. The planner still checks actual
+buffer spans before running dispatches concurrently. With
+`NXRT_DRIFT_METAL_TIMING=1`, `deferred=1` in the buffer plan reports
+the longer lifetimes. A separate `drift-metal-concurrent` line reports
+when the resulting schedule has enough parallel work to enable it.
+
 ## Build on macOS
 
 Use the ML Drift revision pinned in the [build workflow](../../.github/workflows/drift-ep.yml).

@@ -82,7 +82,15 @@
  #include <cstdint>
  #include <cstring>
  #include <vector>
-@@ -129,7 +135,17 @@
+@@ -123,13 +129,24 @@
+ absl::Status InferenceContext::InitFromGpuModel(
+     const CreateGpuModelInfo& create_info, GpuModel* gpu_model,
+-    Environment* environment, std::vector<uint8_t>* serialized_model) {
++    Environment* environment, std::vector<uint8_t>* serialized_model,
++    bool compact_schedule) {
+   device_ = environment->device();
+   flatbuffers::FlatBufferBuilder builder;
+   flatbuffers::Offset<ml_drift::data::GpuModel> gpu_model_fb;
    if (serialized_model) {
      gpu_model_fb = ml_drift::Encode(*gpu_model, &builder);
    }
@@ -100,9 +108,13 @@
  
    ExternalTensorsInfo external_tensors;
    external_tensors.immutable_tensors = create_info.external_immutable_tensors;
-@@ -139,11 +155,22 @@
+@@ -137,13 +154,25 @@
+   std::vector<std::unique_ptr<MetalSpatialTensor>> external_mutable_tensors_allocated_temporarily;
+   ABSL_ASSIGN_OR_RETURN(
        model_id_, memory_manager_.AllocateMemory(*environment, *gpu_model, external_tensors,
-                                                 external_mutable_tensors_allocated_temporarily));
+-                                                external_mutable_tensors_allocated_temporarily));
++                                                external_mutable_tensors_allocated_temporarily,
++                                                compact_schedule));
  
 +  const double memory_ms = elapsed();
    GetMutableNodes(create_info.external_mutable_tensors);
@@ -123,7 +135,7 @@
  
    for (auto& external_tensor : create_info.external_mutable_tensors) {
      ABSL_RETURN_IF_ERROR(memory_manager_.SetExternalTensor(GetKey(external_tensor.first), nullptr));
-@@ -274,9 +301,32 @@
+@@ -274,9 +303,32 @@
  }
  
  absl::Status InferenceContext::CompileOperations(Environment* env) {
@@ -158,7 +170,7 @@
    return absl::OkStatus();
  }
  
-@@ -360,7 +410,12 @@
+@@ -360,7 +412,12 @@
  
  void InferenceContext::EncodeWithEncoder(
      id<MTLComputeCommandEncoder> command_encoder) {
@@ -174,14 +186,25 @@
        continue;
 --- a/ml_drift/metal/memory_manager.h
 +++ b/ml_drift/metal/memory_manager.h
-@@ -101,6 +101,7 @@
+@@ -49,7 +49,7 @@
+       const Environment& env, const GpuModel& gpu_model,
+       const ExternalTensorsInfo& external_tensors,
+       std::vector<std::unique_ptr<MetalSpatialTensor>>&
+-          external_mutable_tensors);
++          external_mutable_tensors, bool compact_schedule = false);
+   MetalSpatialTensor* GetSpatialTensor(Key key);
+   // Can be used only with ids from mutable_tensors in external_tensors
+   // Must be called after initialization and before execution
+@@ -101,7 +101,8 @@
                                               const Environment& env);
    absl::Status AllocateMemoryForBuffers(
        ModelId model_id, const Environment& env,
+-      const std::map<ValueId, int2>& buffer_usages);
 +      const GpuModel& gpu_model,
-       const std::map<ValueId, int2>& buffer_usages);
++      const std::map<ValueId, int2>& buffer_usages, bool compact_schedule);
    absl::Status AllocateMemoryForTextures(
        ModelId model_id, const Environment& env,
+       const std::map<ValueId, int2>& texture_usages);
 --- a/ml_drift/metal/memory_manager.mm
 +++ b/ml_drift/metal/memory_manager.mm
 @@ -14,9 +14,15 @@
@@ -313,10 +336,12 @@
  // returns true if actual memory for this storage type is buffer
  bool IsBufferBased(const GpuInfo& gpu_info, const TensorStorageType& type) {
    const bool family_apple1 =
-@@ -138,18 +250,34 @@
+@@ -138,18 +250,36 @@
  absl::StatusOr<MemoryManager::ModelId> MemoryManager::AllocateMemory(
      const Environment& env, const GpuModel& gpu_model, const ExternalTensorsInfo& external_tensors,
-     std::vector<std::unique_ptr<MetalSpatialTensor>>& external_mutable_tensors) {
+-    std::vector<std::unique_ptr<MetalSpatialTensor>>& external_mutable_tensors) {
++    std::vector<std::unique_ptr<MetalSpatialTensor>>& external_mutable_tensors,
++    bool compact_schedule) {
 +  using Clock = std::chrono::steady_clock;
 +  auto begin = Clock::now();
 +  const auto elapsed = [&] {
@@ -340,7 +365,8 @@
        CollectUsageInformation(model_id, gpu_model, env.GetInfo(), &buffer_usages, &texture_usages));
 -  ABSL_RETURN_IF_ERROR(AllocateMemoryForBuffers(model_id, env, buffer_usages));
 +  const double usage_ms = elapsed();
-+  ABSL_RETURN_IF_ERROR(AllocateMemoryForBuffers(model_id, env, gpu_model, buffer_usages));
++  ABSL_RETURN_IF_ERROR(AllocateMemoryForBuffers(
++      model_id, env, gpu_model, buffer_usages, compact_schedule));
 +  const double buffers_ms = elapsed();
 +  if (std::getenv("NXRT_DRIFT_METAL_TIMING")) {
 +    std::fprintf(stderr, "drift-metal-memory external_ms=%.3f constants_ms=%.3f usage_ms=%.3f buffers_ms=%.3f\n",
@@ -349,15 +375,18 @@
    ABSL_RETURN_IF_ERROR(AllocateMemoryForTextures(model_id, env, texture_usages));
    return model_id;
  }
-@@ -267,6 +395,7 @@
+@@ -267,7 +397,9 @@
  }
  
  absl::Status MemoryManager::AllocateMemoryForBuffers(ModelId model_id, const Environment& env,
+-                                                     const std::map<ValueId, int2>& buffer_usages) {
 +                                                     const GpuModel& gpu_model,
-                                                      const std::map<ValueId, int2>& buffer_usages) {
++                                                     const std::map<ValueId, int2>& buffer_usages,
++                                                     bool compact_schedule) {
    // From Apple documentation:
    // For buffers in the device address space, align the offset to the data type
-@@ -318,18 +447,94 @@
+   // consumed by the compute function (which is always less than or equal to 16
+@@ -318,18 +450,116 @@
    }
  
    ObjectsAssignment<size_t> buffer_assignment;
@@ -369,6 +398,28 @@
 -                                              &offset_assignment, min_common_alignment));
 +  const size_t offset_limit = std::min<size_t>(
 +      kMaxTotalOffsetSizeToEnableOffsetAssignment, env.GetInfo().GetMaxBufferSize());
++  // Premature scratch reuse adds write-after-read dependencies between
++  // independent branches. Delay reuse for two batches of eight dispatches
++  // only when even a fully disjoint, aligned layout fits the small budget.
++  const auto fits = [&] {
++    size_t remaining = std::min<size_t>(offset_limit, 1 << 20);
++    for (const auto& record : buffer_usage_records) {
++      if (record.tensor_size > remaining) return false;
++      const size_t bytes = AlignByN(record.tensor_size, min_common_alignment);
++      if (bytes > remaining) return false;
++      remaining -= bytes;
++    }
++    return true;
++  };
++  const bool deferred = compact_schedule && fits();
++  if (deferred) {
++    const TaskId end = gpu_model.nodes.size();
++    for (auto& record : buffer_usage_records) {
++      if (record.last_task < end) {
++        record.last_task += std::min<TaskId>(16, end - record.last_task);
++      }
++    }
++  }
 +  static OffsetPlanCache offset_cache;
 +  const bool reused = buffer_usage_records.size() <= OffsetPlanCache::kMaxRecords &&
 +      offset_cache.Find(buffer_usage_records, min_common_alignment, offset_limit,
@@ -407,10 +458,10 @@
 +  }
 +  if (std::getenv("NXRT_DRIFT_METAL_TIMING")) {
 +    std::fprintf(stderr,
-+                 "drift-metal-buffer-plan records=%zu offset_reused=%d offset_search=%d offset_bytes=%zu offset_used=%d fast=%d fast_bytes=%zu live_peak=%zu\n",
++                 "drift-metal-buffer-plan records=%zu offset_reused=%d offset_search=%d offset_bytes=%zu offset_used=%d fast=%d fast_bytes=%zu live_peak=%zu deferred=%d\n",
 +                 buffer_usage_records.size(), reused, try_offsets && !fast,
 +                 use_offset_assignment ? offset_assignment.total_size : size_t{0},
-+                 use_offset_assignment, fast, fast_bytes, peak);
++                 use_offset_assignment, fast, fast_bytes, peak, deferred);
 +  }
  
 -  bool use_offset_assignment = false;
@@ -462,7 +513,7 @@
    }
  
    std::vector<const Buffer*> mtl_buffers;
-@@ -368,9 +573,6 @@
+@@ -368,9 +598,6 @@
  
    for (auto& usage : buffer_usages) {
      const auto& td = tensors_descs_[Key(model_id, usage.first)];
@@ -472,7 +523,7 @@
      auto& tensor = value_id_to_buffer_[Key(model_id, usage.first)];
      uint64_t base_buffer_offset = 0;
      const Buffer* selected_buffer = nullptr;
-@@ -380,6 +582,8 @@
+@@ -380,6 +607,8 @@
            offset_assignment
                .offsets[value_id_to_shared_buffer_tensors[usage.first]];
      } else {
@@ -483,7 +534,17 @@
      }
 --- a/ml_drift/metal/inference_context.h
 +++ b/ml_drift/metal/inference_context.h
-@@ -88,6 +88,9 @@
+@@ -74,7 +74,8 @@
+       std::vector<uint8_t>* serialized_model = nullptr);
+   absl::Status InitFromGpuModel(
+       const CreateGpuModelInfo& create_info, GpuModel* gpu_model,
+-      Environment* env, std::vector<uint8_t>* serialized_model = nullptr);
++      Environment* env, std::vector<uint8_t>* serialized_model = nullptr,
++      bool compact_schedule = false);
+
+   absl::Status RestoreDeserialized(
+       const absl::Span<const uint8_t> serialized_model, id<MTLDevice> device_id,
+@@ -88,6 +89,9 @@
    ///             with the same device which has been used in
    ///             compileModelWithDevice() method.
    void EncodeWithEncoder(id<MTLComputeCommandEncoder> command_encoder);
