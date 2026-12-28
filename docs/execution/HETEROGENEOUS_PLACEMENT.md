@@ -1615,7 +1615,10 @@ let outputs = lane.run(RegionInputs::Tensors(&feeds))?;
 ```
 
 Each compiled Device writer must authorize private, in-place updates of
-both buffers. Omit past tensors from the feeds. Each writer checks its own
+both buffers. The ordinary binding plan tracks both ends of each pair.
+Omit past tensors from the feeds. Supplying a private input a second time
+fails before any upload or writer runs. Private results occupy their original
+output slots and return `None`. Each writer checks its own
 positions against its committed length. Supply the same contiguous range to
 each. When writers share one position input, the first uploads and seals it
 once. Later writers borrow that exact read-only Device allocation after its
