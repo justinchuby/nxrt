@@ -967,6 +967,8 @@ pub enum RuntimeInputRole {
     PromptTokens,
     NegativePromptText,
     NegativePromptTokens,
+    /// True for supplied negative text (including "") or complete caller-provided token rows.
+    NegativePromptPresent,
     Media,
     MaxIterations,
     MaxOutputTokens,

@@ -284,6 +284,42 @@ fn check_dtype(dtype: DataType) -> Result<DataType> {
     }
 }
 
+/// Preserve all positive rows. Zero the negative half of both conditioning
+/// outputs when the caller omitted the corresponding text.
+pub fn mask_negative_conditioning(
+    op: &mut OpBuilder<'_>,
+    present: &Value,
+    context: &Value,
+    pooled: &Value,
+) -> Result<(Value, Value)> {
+    // Treat the two contiguous halves as groups, regardless of batch,
+    // sequence length, projection width or conditioning rank.
+    let present = op.reshape_to(present, &[1, 1])?;
+    let keep = op.onnx(
+        "Concat",
+        &[
+            (&present).into(),
+            Input::Tensor(&nxrt_ir::TensorData::from_raw(
+                DataType::Bool,
+                vec![1, 1],
+                vec![1],
+            )),
+        ],
+        &[("axis", Attribute::Int(0))],
+    )?;
+    let mut mask = |tensor: &Value| -> Result<Value> {
+        let shape = op.onnx("Shape", &[tensor.into()], &[])?;
+        let groups = op.reshape_to(tensor, &[2, -1])?;
+        let selected = op.onnx(
+            "Where",
+            &[(&keep).into(), (&groups).into(), Input::F32(0.)],
+            &[],
+        )?;
+        op.reshape(&selected, &shape)
+    };
+    Ok((mask(context)?, mask(pooled)?))
+}
+
 /// Broadcast one request scalar for a denoiser with a per-sample input.
 /// Run once before sampling. Derive the batch from the conditioning tensor.
 pub fn batch_guidance(limits: Limits) -> Result<Graph> {

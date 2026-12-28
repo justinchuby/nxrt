@@ -100,7 +100,9 @@ pub(super) fn workflow_request_value(
         RuntimeInputRole::PromptText => {
             anyhow::bail!("prompt_text request binding requires a versioned tokenizer adapter")
         }
-        RuntimeInputRole::NegativePromptText
+        // Presence is resolved together with application token overrides during binding.
+        RuntimeInputRole::NegativePromptPresent
+        | RuntimeInputRole::NegativePromptText
         | RuntimeInputRole::NegativePromptTokens
         | RuntimeInputRole::GuidanceScale
         | RuntimeInputRole::Width

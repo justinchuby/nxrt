@@ -124,7 +124,31 @@ pub(super) fn validate_program_companion_roles(
 }
 
 fn validate_text_inputs(metadata: &InferenceMetadata, errors: &mut Vec<String>) {
-    use crate::schema::{TensorDimension::Fixed, TextRow, WorkflowInputSource};
+    use crate::schema::{
+        RuntimeInputRole, SemanticInputRole, TensorDimension::Fixed, TextRow, WorkflowInputSource,
+    };
+    if let Some(pipeline) = &metadata.pipeline {
+        for (name, input) in &pipeline.workflow.inputs {
+            if matches!(
+                input.role,
+                SemanticInputRole::Runtime {
+                    role: RuntimeInputRole::NegativePromptPresent,
+                    ..
+                }
+            ) && !(matches!(input.source, WorkflowInputSource::Request)
+                && input.required
+                && input.contract.dtype == "bool"
+                && input.contract.shape.is_empty()
+                && metadata.preprocessing.as_ref().is_some_and(|p| {
+                    p.text
+                        .values()
+                        .any(|binding| binding.rows.contains(&TextRow::NegativePrompt))
+                }))
+            {
+                errors.push(format!("input '{name}' for negative_prompt_present requires a required bool request scalar and declared negative_prompt rows"));
+            }
+        }
+    }
     let Some(spec) = &metadata.preprocessing else {
         return;
     };

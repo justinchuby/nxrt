@@ -4638,6 +4638,11 @@
           "type": "string"
         },
         {
+          "const": "negative_prompt_present",
+          "description": "True for supplied negative text (including \"\") or complete caller-provided token rows.",
+          "type": "string"
+        },
+        {
           "const": "eos_token_ids",
           "description": "Token ids that end generation.\n\nThe request value overrides\n`package.tokenizer.special_tokens.eos_token_id`. It never carries an\nauthored package default.",
           "type": "string"

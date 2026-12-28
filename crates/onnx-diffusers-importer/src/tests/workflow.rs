@@ -870,6 +870,98 @@ fn write_clip_tokenizers(path: &Path) -> Result<()> {
 }
 
 #[test]
+fn omitted_negative_zeros_both_conditioning_outputs_only_when_declared() -> Result<()> {
+    use nxrt_metadata::{
+        TensorContract, TensorDimension, WorkflowEmitMode, WorkflowOutputRole, WorkflowStep,
+    };
+    let root = snapshot(true);
+    let path = root.path();
+    write_clip_tokenizers(path)?;
+    let mut index: Value = read_json(&path.join("model_index.json"), Limits::default())?;
+    index["force_zeros_for_empty_prompt"] = json!(true);
+    write(path, "model_index.json", index);
+    let mut options = media_options(NoiseInput::Supplied, 1, 2);
+    options.guidance_scale = Some(2.);
+    let model = import_diffusers(path, Arc::new(Admission), options)?;
+    let mut bundle = WorkflowPackage::from_assembly(&model)?;
+    let mut invalid = bundle.metadata.clone();
+    for binding in invalid.preprocessing.as_mut().unwrap().text.values_mut() {
+        binding.rows[0] = nxrt_metadata::schema::TextRow::Empty;
+    }
+    assert!(
+        nxrt_metadata::validate_metadata(&invalid)
+            .unwrap_err()
+            .iter()
+            .any(|e| e.contains("negative_prompt_present"))
+    );
+    let wf = &mut bundle.metadata.pipeline.as_mut().unwrap().workflow;
+    for (value, shape) in [("context", vec![2, 3, 24]), ("pooled", vec![2, 16])] {
+        let mut port = wf.outputs["image"].clone();
+        port.role = WorkflowOutputRole::Tensor;
+        port.value_range = None;
+        port.contract =
+            TensorContract::new("float32", shape.into_iter().map(TensorDimension::Fixed));
+        let output = format!("{value}_trace");
+        wf.outputs.insert(output.clone(), port);
+        wf.steps.push(WorkflowStep::Emit {
+            output,
+            value: value.into(),
+            mode: WorkflowEmitMode::Replace,
+            axis: None,
+            when: None,
+            valid_length: None,
+            stream: None,
+        });
+    }
+    let dir = path.join("bundle");
+    bundle.write(&dir, ModelFormat::Binary, WeightExport::External)?;
+    let mut engine = open_engine(&dir)?;
+    let request = || -> Result<_> {
+        Ok(
+            PipelineGenerateRequest::new(GenerateRequest::new(GeneratePrompt::Text("ab".into())))
+                .with_input("noise", Tensor::from_slice_f32(&data(60), &[1, 4, 3, 5])?),
+        )
+    };
+    let mut run = |req| -> Result<_> {
+        let result = engine.run_pipeline_outputs(req)?;
+        Ok([
+            result.aggregate("context_trace").unwrap().to_vec_f32()?,
+            result.aggregate("pooled_trace").unwrap().to_vec_f32()?,
+        ])
+    };
+    let spoofed = request()?.with_input(
+        "negative_present",
+        Tensor::from_raw_bytes(vec![1], &[], nxrt_model_io::DataType::Bool)?,
+    );
+    assert!(format!("{:#}", run(spoofed).unwrap_err()).contains("cannot be supplied directly"));
+    let omitted = run(request()?)?;
+    let empty = run(request()?.with_negative_prompt(""))?;
+    for (zero, encoded) in omitted.iter().zip(&empty) {
+        let n = zero.len() / 2;
+        assert!(zero[..n].iter().all(|&x| x == 0.));
+        assert!(encoded[..n].iter().any(|&x| x != 0.));
+        assert_eq!(zero[n..], encoded[n..]);
+    }
+    let raw = request()?.with_input(
+        "input_ids",
+        Tensor::from_slice_i64(&[1, 2, 2, 1, 6, 2], &[2, 3])?,
+    );
+    assert!(run(raw).is_err());
+    let raw = request()?
+        .with_input(
+            "input_ids",
+            Tensor::from_slice_i64(&[1, 2, 2, 1, 6, 2], &[2, 3])?,
+        )
+        .with_input(
+            "input_ids_2",
+            Tensor::from_slice_i64(&[1, 2, 0, 1, 6, 2], &[2, 3])?,
+        );
+    assert_eq!(run(raw)?, empty);
+    assert_eq!(run(request()?)?, omitted);
+    Ok(())
+}
+
+#[test]
 fn negative_text_matches_explicit_rows_and_is_request_local() -> Result<()> {
     for xl in [false, true] {
         let root = snapshot(xl);
