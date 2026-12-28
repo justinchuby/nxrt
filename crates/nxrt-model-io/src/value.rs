@@ -40,10 +40,14 @@ impl<T> std::ops::DerefMut for OwnedBuffer<T> {
     }
 }
 
+// Box the lazy state so eager tensors keep their existing inline size.
+type DeferredI64 = std::cell::LazyCell<OwnedBuffer<i64>, Box<dyn FnOnce() -> OwnedBuffer<i64>>>;
+
 enum TensorBacking {
     F32(OwnedBuffer<f32>),
     F16(OwnedBuffer<u16>),
     I64(OwnedBuffer<i64>),
+    DeferredI64(Box<DeferredI64>),
     /// Raw little-endian element bytes for a tensor of arbitrary dtype (used by
     /// the backend-neutral component-session seam, which carries host tensors as
     /// opaque bytes).
@@ -542,6 +546,30 @@ impl Value {
         })
     }
 
+    /// Bind a host Int64 tensor whose producer owns its inputs until first use.
+    /// Shape, dtype, placement and aliasing never run the producer. All views
+    /// resolve the same allocation, checked against the full owner shape
+    /// before any pointer can escape.
+    pub fn from_deferred_i64(
+        shape: &[i64],
+        produce: impl FnOnce() -> Vec<i64> + 'static,
+    ) -> Result<Self> {
+        let len = validate_shape(shape, None)?;
+        std::alloc::Layout::array::<i64>(len).map_err(|_| {
+            ModelIoError::InvalidArgument(format!(
+                "Int64 storage exceeds the address space for shape {shape:?}"
+            ))
+        })?;
+        let data = DeferredI64::new(Box::new(move || OwnedBuffer::new(produce())));
+        Ok(Self {
+            retained_owner: None,
+            reference_view: Mutex::new(None),
+            shape: shape.to_vec(),
+            dtype: DataType::Int64,
+            backing: TensorBacking::DeferredI64(Box::new(data)),
+        })
+    }
+
     /// Create a CPU tensor from raw little-endian element bytes of any dtype.
     ///
     /// This is the construction primitive for the backend-neutral
@@ -859,6 +887,13 @@ impl Value {
             TensorBacking::F32(data) => data.raw_ptr().cast(),
             TensorBacking::F16(data) => data.raw_ptr().cast(),
             TensorBacking::I64(data) => data.raw_ptr().cast(),
+            TensorBacking::DeferredI64(data) => {
+                let buffer = DeferredI64::force(data);
+                if buffer.data.len() != self.numel() {
+                    validate_shape(&self.shape, Some(buffer.data.len()))?;
+                }
+                buffer.raw_ptr().cast()
+            }
             TensorBacking::Bytes(data) => {
                 debug_assert_eq!(data.len(), self.numel() * self.dtype.byte_size());
                 data.as_ptr().cast()
@@ -1178,7 +1213,10 @@ impl Value {
                     )));
                 }
             },
-            TensorBacking::I64(_) | TensorBacking::Bytes(_) | TensorBacking::Alias { .. } => {
+            TensorBacking::I64(_)
+            | TensorBacking::DeferredI64(_)
+            | TensorBacking::Bytes(_)
+            | TensorBacking::Alias { .. } => {
                 return Err(ModelIoError::InvalidArgument(
                     "cannot zero row for non-owned or non-KV tensor".into(),
                 ));
@@ -1276,7 +1314,10 @@ impl Value {
                     )));
                 }
             },
-            TensorBacking::I64(_) | TensorBacking::Bytes(_) | TensorBacking::Alias { .. } => {
+            TensorBacking::I64(_)
+            | TensorBacking::DeferredI64(_)
+            | TensorBacking::Bytes(_)
+            | TensorBacking::Alias { .. } => {
                 return Err(ModelIoError::InvalidArgument(
                     "cannot pack rows for non-owned or non-KV tensor".into(),
                 ));
@@ -1864,6 +1905,49 @@ mod argmax_tests {
 mod reference_owner_tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    #[expect(
+        clippy::arc_with_non_send_sync,
+        reason = "alias_with_offset takes Arc<Value> for a thread-local view"
+    )]
+    fn deferred_int64_validates_the_owner_and_only_materializes_on_data_access() -> Result<()> {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let source = Arc::clone(&calls);
+        let value = Arc::new(Value::from_deferred_i64(&[1, 3], move || {
+            source.fetch_add(1, Ordering::SeqCst);
+            vec![7, 11, 13]
+        })?);
+        let view = Value::alias_with_offset(Arc::clone(&value), 1, &[2])?;
+        let peer = view.try_alias_clone().unwrap()?;
+        assert_eq!(peer.shape(), &[2]);
+        assert_eq!(peer.dtype(), DataType::Int64);
+        assert!(peer.is_host_resident()?);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(peer.to_vec_i64()?, [11, 13]);
+        assert_eq!(view.data_ptr_addr()?, peer.data_ptr_addr()?);
+        assert_eq!(value.to_vec_i64()?, [7, 11, 13]);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        Ok(())
+    }
+
+    #[test]
+    #[expect(
+        clippy::arc_with_non_send_sync,
+        reason = "alias_with_offset takes Arc<Value> for a thread-local view"
+    )]
+    fn invalid_deferred_int64_cannot_expose_a_pointer_even_through_a_window() -> Result<()> {
+        assert!(Value::from_deferred_i64(&[-1], Vec::new).is_err());
+        assert!(Value::from_deferred_i64(&[i64::MAX], Vec::new).is_err());
+        for data in [vec![1], vec![1, 2, 3]] {
+            let owner = Arc::new(Value::from_deferred_i64(&[2], move || data)?);
+            let view = Value::alias_with_offset(owner, 1, &[1])?;
+            assert!(view.data_ptr_addr().is_err());
+            assert!(view.to_vec_i64().is_err());
+        }
+        Ok(())
+    }
+
     struct Reference(Arc<AtomicUsize>);
     impl Drop for Reference {
         fn drop(&mut self) {

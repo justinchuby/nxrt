@@ -292,7 +292,12 @@ CASES = {
         "local_tiered::tests::prefix_scope_partitions_physical_pages_for_identical_chunks",
         "prefix_cache::tests::radix_pressure_skips_pinned_and_foreign_snapshots_and_stops_at_budget",
     ],
+    "nxrt-model-io-test": [
+        "value::reference_owner_tests::deferred_int64_validates_the_owner_and_only_materializes_on_data_access",
+        "value::reference_owner_tests::invalid_deferred_int64_cannot_expose_a_pointer_even_through_a_window",
+    ],
     "nxrt-engine-test": [
+        "pipeline::workflow::tests::workflow_sampling_binding_tests::deferred_prompt_carry_reads_the_verified_prefix_once_after_a_yield",
         "engine::session_fork::native::tests::native_promotion_checks_live_versions_before_capture_and_shares_a_dormant_cut",
         "engine::session_fork::native::tests::native_promotion_rolls_back_live_install_and_can_retry",
         "engine::session_fork::native::tests::native_restore_reuses_both_pinned_owners_only_after_commit",

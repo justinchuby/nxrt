@@ -60,10 +60,17 @@ history staging. All four arms bind 3,322,250 IDs across the 100 turns.
 setup copied the decoder prompt into a request (13,289,000 bytes), then
 copied the converted Int64 buffer into the tensor (26,578,000 bytes).
 The test counts borrowed IDs and checks allocation identity at handoff.
-The decoder now lends the input slice and the tensor takes the converted
-buffer. The declared full prompt still costs 26,578,000 bytes of Int64
-writes per arm. A workflow can read it again on any iteration, even when
-the decoder only needs the latest token.
+[Borrowing the decoder input](https://github.com/justinchuby/nxrt/commit/f1d4a7eeb)
+removed those copies. Converting the full prompt still wrote 26,578,000
+bytes of Int64 data per arm.
+
+With staged history the workflow binds the full shape immediately. Its
+read-only loop initializer shares the same tensor. The first data reader
+converts the original prompt once, even if the cursor has since advanced.
+The Native decoder in this trace uses its own tokens and never reads those
+bytes. The conversion counter records zero IDs on both delta arms. Fresh
+and full-input reuse still convert 3,322,250 IDs each. Plain slices and
+speculative calls without retained history still materialize at binding.
 
 ## Streaming one response after a 32K prompt
 
@@ -74,6 +81,12 @@ write counter measured 1,049,104 token IDs (4,196,416 bytes) on
 [the previous implementation](https://github.com/justinchuby/nxrt/commit/83bb679a22f39d2d1362b51121481cc5c72a7261).
 Writing the first history once and extending it for the next 31 commits
 takes 32,800 IDs (131,200 bytes).
+
+The next request appends two IDs and emits another 32. The previous
+allocation was full. One growth plus the suffix costs 32,834 ID writes
+and checks, with no Int64 conversion. A suspended reader releases its own
+pin before staging and resumes on the verified original prompt prefix.
+Independent pins still force a private allocation.
 
 The first commit can replace the whole conversation. Later commits can
 write beyond its visible end only on an exclusive, compatible allocation.

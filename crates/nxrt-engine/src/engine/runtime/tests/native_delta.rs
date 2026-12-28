@@ -267,12 +267,19 @@ fn trace(dir: &Path, route: Route) -> anyhow::Result<()> {
     };
     assert_eq!(input_bytes, input * size_of::<TokenId>());
     eprintln!(
-        "{route:?} bound {} workflow IDs, recopied {}",
+        "{route:?} converted {} workflow IDs, recopied {}",
         WORKFLOW_PROMPT_IDS.get(),
         WORKFLOW_PROMPT_COPIES.get()
     );
     assert_eq!(WORKFLOW_BORROWED_IDS.get(), all);
-    assert_eq!(WORKFLOW_PROMPT_IDS.get(), all);
+    assert_eq!(
+        WORKFLOW_PROMPT_IDS.get(),
+        if matches!(route, Route::Delta | Route::Stream) {
+            0
+        } else {
+            all
+        }
+    );
     assert_eq!(WORKFLOW_PROMPT_COPIES.get(), 0);
     assert_eq!(evaluated + reused, all);
     assert_eq!(
@@ -444,6 +451,30 @@ fn streaming_writes_the_32k_history_once_across_committed_tokens() -> anyhow::Re
     assert_causal_state(&engine, id, &history, pending);
     assert_eq!(writes, INITIAL + OUTPUT);
     assert_eq!(STREAM_HISTORY_CHECKS.get(), INITIAL + OUTPUT);
+
+    // The first turn filled its allocation. Grow once, then reuse the slack.
+    history.push(pending);
+    let mut append = request(vec![1, 0], SessionPromptMode::Append);
+    append.options.max_new_tokens = OUTPUT;
+    HISTORY_WRITES.set(0);
+    STREAM_HISTORY_CHECKS.set(0);
+    crate::pipeline::WORKFLOW_PROMPT_IDS.set(0);
+    let result = engine.generate_committed_stream_with_tool_policy_callbacks(
+        Some(id),
+        append,
+        ToolCallPolicy::Disabled,
+        crate::pipeline::StreamingGenerationControl::new(),
+        None,
+        None,
+    )?;
+    assert_eq!(result.token_ids.len(), OUTPUT);
+    history.extend([1, 0]);
+    history.extend_from_slice(&result.token_ids);
+    let pending = history.pop().unwrap();
+    assert_causal_state(&engine, id, &history, pending);
+    assert_eq!(HISTORY_WRITES.get(), INITIAL + OUTPUT + 2 + OUTPUT);
+    assert_eq!(STREAM_HISTORY_CHECKS.get(), INITIAL + OUTPUT + 2 + OUTPUT);
+    assert_eq!(crate::pipeline::WORKFLOW_PROMPT_IDS.get(), 0);
     Ok(())
 }
 

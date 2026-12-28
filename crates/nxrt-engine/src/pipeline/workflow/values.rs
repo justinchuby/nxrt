@@ -3,7 +3,7 @@ use super::*;
 #[derive(Clone, Copy)]
 pub(super) enum PromptView<'a> {
     Text(&'a str),
-    TokenIds(&'a [TokenId]),
+    TokenIds(DecoderPrompt<'a>),
     TokenRows(&'a [Vec<TokenId>]),
 }
 
@@ -26,7 +26,7 @@ impl<'a> From<&'a GenerateRequest> for RequestView<'a> {
     fn from(request: &'a GenerateRequest) -> Self {
         let prompt = match &request.prompt {
             GeneratePrompt::Text(text) => PromptView::Text(text),
-            GeneratePrompt::TokenIds(tokens) => PromptView::TokenIds(tokens),
+            GeneratePrompt::TokenIds(tokens) => PromptView::TokenIds(DecoderPrompt::Slice(tokens)),
             GeneratePrompt::TokenRows(rows) => PromptView::TokenRows(rows),
         };
         Self {
@@ -93,29 +93,39 @@ pub(super) fn workflow_request_value<'a>(
     };
     match field {
         RuntimeInputRole::PromptTokens => match request.prompt {
-            PromptView::TokenIds(tokens) => {
-                let data = tokens
-                    .iter()
-                    .map(|token| i64::from(*token))
-                    .collect::<Vec<_>>();
+            PromptView::TokenIds(prompt) => {
+                let len = i64::try_from(prompt.tokens().len())?;
                 let shape = match contract.rank() {
-                    1 => vec![data.len() as i64],
-                    2 => vec![1, data.len() as i64],
+                    1 => vec![len],
+                    2 => vec![1, len],
                     rank => anyhow::bail!(
                         "prompt token workflow input must have rank 1 or 2, got {rank}"
                     ),
                 };
-                #[cfg(test)]
-                let storage = data.as_ptr().cast::<u8>();
-                let result = Value::from_vec_i64(data, &shape)?;
-                #[cfg(test)]
-                {
+                let convert = |tokens: &[TokenId]| {
+                    #[cfg(test)]
                     WORKFLOW_PROMPT_IDS.set(WORKFLOW_PROMPT_IDS.get() + tokens.len());
-                    if result.as_raw_bytes()?.as_ptr() != storage {
-                        WORKFLOW_PROMPT_COPIES.set(WORKFLOW_PROMPT_COPIES.get() + tokens.len());
+                    tokens.iter().copied().map(i64::from).collect::<Vec<_>>()
+                };
+                let value = match prompt {
+                    DecoderPrompt::Slice(tokens) => {
+                        let data = convert(tokens);
+                        #[cfg(test)]
+                        let storage = data.as_ptr().cast::<u8>();
+                        let result = Value::from_vec_i64(data, &shape)?;
+                        #[cfg(test)]
+                        if result.as_raw_bytes()?.as_ptr() != storage {
+                            WORKFLOW_PROMPT_COPIES.set(WORKFLOW_PROMPT_COPIES.get() + tokens.len());
+                        }
+                        result
                     }
-                }
-                Ok(Some(result))
+                    DecoderPrompt::History(history) => {
+                        Value::from_deferred_i64(&shape, history.defer(convert))?
+                    }
+                };
+                // The input is immutable. Carry initializers and repeated
+                // reads share the same allocation, even before the first read.
+                Ok(Some(Value::into_alias_with_shape(value, &shape)?))
             }
             PromptView::TokenRows(rows) => {
                 anyhow::ensure!(

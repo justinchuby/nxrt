@@ -46,6 +46,7 @@ impl std::ops::Deref for StreamPrompt {
 
 pub(crate) struct NativeGenerationCursor {
     prompt: StreamPrompt,
+    prompt_reader: crate::generation_payload::history::PromptReader,
     workflow: Option<WorkflowGenerationCursor>,
     backend: NativeLoopState,
     state: DecodeLoopState,
@@ -169,7 +170,10 @@ impl NativeGenerationCursor {
             workflow
         } else {
             let request = crate::pipeline::WorkflowRequest::Decoder {
-                tokens: &prompt_tokens,
+                prompt: match &prompt_tokens {
+                    StreamPrompt::Append(staged) => crate::pipeline::DecoderPrompt::History(staged),
+                    _ => crate::pipeline::DecoderPrompt::Slice(&prompt_tokens),
+                },
                 options: &options,
             };
             let mut backend = NativeLoopAdapter {
@@ -220,6 +224,10 @@ impl NativeGenerationCursor {
         Ok(Self {
             workflow: Some(workflow),
             backend: backend_state,
+            prompt_reader: match &prompt_tokens {
+                StreamPrompt::Append(staged) => staged.reader(),
+                _ => Default::default(),
+            },
             prompt: prompt_tokens,
             state,
             options,
@@ -516,6 +524,12 @@ impl PendingNativeQuantum {
             .len()
             .saturating_add(options.max_new_tokens)
             .min(options.max_context.unwrap_or(usize::MAX));
+        // The interpreter is suspended and cannot read until successful
+        // publication. Release its pin along with the cursor's own view so
+        // only independent readers force COW. An error consumes this cursor.
+        if matches!(self.disposition, PendingDisposition::Continue) {
+            self.cursor.prompt_reader.release();
+        }
         let prompt = std::mem::replace(&mut self.cursor.prompt, StreamPrompt::Full(Vec::new()));
         match prompt {
             StreamPrompt::Full(ids) => {
@@ -592,6 +606,7 @@ impl PendingNativeQuantum {
         if matches!(self.disposition, PendingDisposition::Continue) {
             let mut view = history.clone();
             view.truncate(prompt_len);
+            self.cursor.prompt_reader.resume(&view);
             self.cursor.prompt = StreamPrompt::Published(view);
         }
         let map = match self.cursor.speculation.take() {

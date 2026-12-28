@@ -691,10 +691,11 @@ impl Engine {
                 options.max_context,
             )?)
         };
-        let prompt_tokens = match &append {
-            Some(history) => history.tokens(),
-            None => supplied.as_slice(),
+        let prompt = match &append {
+            Some(history) => crate::pipeline::DecoderPrompt::History(history),
+            None => crate::pipeline::DecoderPrompt::Slice(&supplied),
         };
+        let prompt_tokens = prompt.tokens();
         let mut tool_observer =
             self.tool_call_observer(&tool_call_policy, &options, chain.text_execution())?;
         let speculation = tool_observer
@@ -1043,7 +1044,7 @@ impl Engine {
                 } else {
                     native
                         .generate_incremental_with_callback_and_staged_observer(
-                            prompt_tokens,
+                            prompt,
                             prepared.prefix,
                             &options,
                             &chain,

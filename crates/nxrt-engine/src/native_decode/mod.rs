@@ -4189,7 +4189,7 @@ impl NativeDecodeSession {
             runtime,
             &mut backend,
             &mut state,
-            prompt_tokens,
+            crate::pipeline::DecoderPrompt::Slice(prompt_tokens),
             GenerationRequest {
                 control,
                 options,
@@ -4287,7 +4287,7 @@ impl NativeDecodeSession {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn generate_incremental_with_callback_and_staged_observer(
         &mut self,
-        prompt_tokens: &[TokenId],
+        prompt: crate::pipeline::DecoderPrompt<'_>,
         prefix: PreparedPrompt,
         options: &GenerateOptions,
         chain: &ProcessorChain,
@@ -4299,6 +4299,7 @@ impl NativeDecodeSession {
         callback: Option<&mut GenerateTokenCallback<'_>>,
         resident: Option<&mut resident::ResidentCandidate>,
     ) -> anyhow::Result<GenerateResult> {
+        let prompt_tokens = prompt.tokens();
         if prompt_tokens.is_empty() {
             bail!("native generation requires at least one prompt token");
         }
@@ -4377,7 +4378,7 @@ impl NativeDecodeSession {
             runtime,
             &mut backend,
             &mut state,
-            prompt_tokens,
+            prompt,
             GenerationRequest {
                 control,
                 options,
