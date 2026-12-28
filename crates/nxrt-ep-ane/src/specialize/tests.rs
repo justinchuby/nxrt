@@ -1259,7 +1259,9 @@ fn fourier_scaling_preserves_order_and_rejects_runtime_factors() {
         let plan = build(&g).unwrap();
         let mut count = 0;
         for (slot, f) in plan.inputs.values() {
-            let Some(f) = f else { continue };
+            let Some(Transform::Fourier(f)) = f else {
+                continue;
+            };
             assert_eq!(*slot, 0);
             let mut dst = [0.; 6];
             f.write(0.43123, &mut dst);
@@ -3680,4 +3682,113 @@ fn native_channel_bias_preserves_each_projection_lane() {
         let y = run_native(biased_projection(reverse, 16).0, &[&x]);
         assert_eq!(y[0], expected);
     }
+}
+
+fn fixed_angles(runtime: bool) -> Graph {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let x = g.create_value(DataType::Float32, static_shape([3, 2]));
+    g.add_input(x);
+    let ids = weight(&mut g, DataType::Float32, &[3], &[0f32, 17000., 31000.]);
+    if runtime {
+        g.add_input(ids);
+    }
+    let axis = weight(&mut g, DataType::Int64, &[1], &[1i64]);
+    let rows = op(&mut g, "Unsqueeze", &[ids, axis], &[3, 1], &[]);
+    let w = weight(&mut g, DataType::Float32, &[2], &[1f32, 0.099999994]);
+    let phase = op(&mut g, "Mul", &[w, rows], &[3, 2], &[]);
+    for name in ["Sin", "Cos"] {
+        let t = op(&mut g, name, &[phase], &[3, 2], &[]);
+        let y = op(&mut g, "Add", &[x, t], &[3, 2], &[]);
+        g.add_output(y);
+    }
+    g
+}
+
+#[test]
+fn immutable_phase_requires_fixed_coordinates() {
+    for runtime in [true, false] {
+        let graph = fixed_angles(runtime);
+        let g = Source::from(&graph);
+        let b = Builder::new();
+        for n in g
+            .nodes()
+            .values()
+            .filter(|n| matches!(n.op_type.as_str(), "Sin" | "Cos"))
+        {
+            assert_eq!(
+                fourier::fixed(&g, &b, n, n.outputs()[0].unwrap())
+                    .transpose()
+                    .unwrap()
+                    .is_some(),
+                !runtime
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires Apple Neural Engine"]
+fn native_immutable_phase_preserves_large_positions() {
+    let out = run_native(fixed_angles(false), &[&[0.; 6]]);
+    for (i, p) in [0f32, 17000., 31000.].into_iter().enumerate() {
+        for (j, f) in [1., 0.099999994].into_iter().enumerate() {
+            let (s, c) = (p * f).sin_cos();
+            for (row, expected) in out.iter().zip([s, c]) {
+                assert!(
+                    (row[i * 2 + j] - expected).abs() < 0.001,
+                    "{row:?} vs {expected}"
+                );
+            }
+        }
+    }
+}
+
+fn cast_visibility() -> Graph {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let x = g.create_value(DataType::Float32, static_shape([2, 2]));
+    g.add_input(x);
+    let pads = weight(&mut g, DataType::Int64, &[4], &[0i64, 1, 0, 2]);
+    let fill = weight(&mut g, DataType::Float32, &[], &[1f32]);
+    let padded = op(&mut g, "Pad", &[x, pads, fill], &[2, 5], &[]);
+    let m = g.create_value(DataType::Bool, static_shape([2, 5]));
+    let mut cast = Node::new(NodeId(0), "Cast", vec![Some(padded)], vec![m]);
+    cast.attributes
+        .insert("to".into(), Attribute::Int(DataType::Bool.to_onnx().into()));
+    g.insert_node(cast);
+    let a = weight(&mut g, DataType::Float32, &[2, 5], &[2f32; 10]);
+    let b = weight(&mut g, DataType::Float32, &[1], &[-1f32]);
+    let y = op(&mut g, "Where", &[m, a, b], &[2, 5], &[]);
+    g.add_output(y);
+    g
+}
+
+#[test]
+fn cast_visibility_keeps_fp32_nonzero_semantics() {
+    let g = cast_visibility();
+    let plan = build(&g).unwrap();
+    let m = plan
+        .inputs
+        .values()
+        .find_map(|(_, t)| {
+            if let Some(Transform::Mask(m)) = t {
+                Some(m)
+            } else {
+                None
+            }
+        })
+        .unwrap();
+    let bytes = bytemuck::cast_slice(&[0f32, -1e-30, f32::NAN, -0.]);
+    let mut dst = [0.; 10];
+    m.write(bytes, &mut dst).unwrap();
+    assert_eq!(dst, [1., 0., 1., 1., 1., 1., 1., 0., 1., 1.]);
+    assert!(m.write(bytes, &mut dst[..9]).is_err());
+}
+
+#[test]
+#[ignore = "requires Apple Neural Engine"]
+fn native_cast_visibility_fills_both_edges() {
+    let out = run_native(cast_visibility(), &[&[0., -1e-30, f32::NAN, -0.]]);
+    assert_eq!(out[0], [2., -1., 2., 2., 2., 2., 2., -1., 2., 2.]);
 }

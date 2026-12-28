@@ -48,13 +48,13 @@ impl FixedBundleCompiler for AneExecutionProvider {
         };
         let mut bound = vec![false; links.len()];
         for (feed, (_, shape, ty)) in program.feed_tensors().iter().zip(program.inputs()) {
-            let Some((index, fourier)) = plan.inputs.get(feed) else {
+            let Some((index, transform)) = plan.inputs.get(feed) else {
                 // Dry lowering may stand in a placeholder for an inline constant.
                 continue;
             };
             match inputs[*index] {
                 Port::State(slot) => {
-                    if fourier.is_some()
+                    if transform.is_some()
                         || graph.value(graph.inputs()[*index]).dtype() != dtype
                         || std::mem::replace(&mut bound[slot], true)
                     {

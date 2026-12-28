@@ -11,7 +11,7 @@ pub(super) use tree::needs_nan_restore;
 
 pub(super) struct Plan {
     pub graph: Builder,
-    pub inputs: HashMap<Tensor, (usize, Option<super::specialize::Fourier>)>,
+    pub inputs: HashMap<Tensor, (usize, Option<super::specialize::Transform>)>,
     pub outputs: Vec<Tensor>,
     pub output_shapes: Vec<Vec<usize>>,
 }

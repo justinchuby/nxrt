@@ -101,3 +101,53 @@ impl Fourier {
         }
     }
 }
+
+// A large position or a rounded frequency can shift an angle by multiple
+// radians. Evaluate small immutable outer products before packing the table.
+// Ordinary lowering has already validated the reshapes and broadcast.
+pub(super) fn fixed(g: &Source, b: &Builder, n: &Node, out: ValueId) -> Option<Result<Tensor>> {
+    if !matches!(n.op_type.as_str(), "Sin" | "Cos") {
+        return None;
+    }
+    let shape = dims(g, out).ok()?;
+    let [rows, columns] = shape[..] else {
+        return None;
+    };
+    if rows.checked_mul(columns)? > 65536 {
+        return None;
+    }
+    let phase = input(n, 0).ok()?;
+    let mul = g.node(g.value(phase).producer()?);
+    if mul.op_type != "Mul" || mul.inputs().len() != 2 || dims(g, phase).ok()? != shape {
+        return None;
+    }
+    let mut x = input(mul, 0).ok()?;
+    let mut w = input(mul, 1).ok()?;
+    if g.is_constant_initializer(x) {
+        std::mem::swap(&mut x, &mut w);
+    }
+    let view = g.node(g.value(x).producer()?);
+    if !matches!(view.op_type.as_str(), "Unsqueeze" | "Reshape") || dims(g, x).ok()? != [rows, 1] {
+        return None;
+    }
+    let coords = floats(g, input(view, 0).ok()?).ok()?;
+    let freq = floats(g, w).ok()?;
+    if coords.len() != rows
+        || freq.len() != columns
+        || !matches!(dims(g, w).ok()?.as_slice(), [_] | [1, _])
+    {
+        return None;
+    }
+    let trig = if n.op_type == "Sin" {
+        f32::sin
+    } else {
+        f32::cos
+    };
+    Some(embed(
+        b,
+        &shape,
+        coords
+            .iter()
+            .flat_map(|&p| freq.iter().map(move |&f| trig(p * f))),
+    ))
+}
