@@ -50,7 +50,8 @@ pub struct TokenPipelineOptions {
     pub steps: usize,
     /// Required for FLUX only. Includes all padding tokens.
     pub t5_tokens: Option<std::num::NonZeroUsize>,
-    /// Enable CFG for SD or supply distilled flow guidance. The value is a request default.
+    /// Default guidance scale. Dynamic SD text packages default to 1 (positive only).
+    /// Fixed profiles use Some to enable guidance or supply distilled flow guidance.
     pub guidance_scale: Option<f32>,
 }
 
@@ -235,7 +236,7 @@ pub fn import_animatediff(
 fn assemble(
     root: &Path,
     admission: Arc<dyn ExternalMappingAdmission>,
-    o: TokenPipelineOptions,
+    mut o: TokenPipelineOptions,
     with_assets: bool,
     motion: Option<(&Path, VideoCompute)>,
 ) -> Result<ModelArtifact<WeightStore>> {
@@ -260,7 +261,16 @@ fn assemble(
         "unsupported pipeline or required output processing: {:?}",
         i.requirements
     );
+    let dynamic = !flow && motion.is_none() && !checked && matches!(o.noise, NoiseInput::Supplied);
+    let switchable = dynamic && with_assets;
+    if switchable {
+        o.guidance_scale.get_or_insert(1.);
+    }
     let guided = !flow && o.guidance_scale.is_some();
+    let rows = o
+        .batch
+        .checked_mul(if guided { 2 } else { 1 })
+        .context("conditioning batch overflow")?;
     if flow {
         let embedded = i.components[&Role::Denoiser].config["guidance_embeds"]
             .as_bool()
@@ -270,12 +280,12 @@ fn assemble(
             "supply finite guidance exactly when the transformer requires an embedding"
         );
     } else if let Some(scale) = o.guidance_scale {
+        ensure!(scale.is_finite(), "guidance scale must be finite");
         ensure!(
-            scale.is_finite() && scale > 1.,
+            switchable || scale > 1.,
             "use None for unguided generation or a finite scale greater than one"
         );
     }
-    let dynamic = !flow && motion.is_none() && !checked && matches!(o.noise, NoiseInput::Supplied);
     let default_axis = |axis: usize| {
         ensure!(
             dynamic,
@@ -445,8 +455,7 @@ fn assemble(
         channels: c,
         expansion: factor,
         max_pixels: o.max_output_pixels,
-        time_id_rows: (i.pipeline == Pipeline::StableDiffusionXLPipeline)
-            .then_some(b * if guided { 2 } else { 1 }),
+        time_id_rows: (i.pipeline == Pipeline::StableDiffusionXLPipeline).then_some(rows),
     });
     let cell = state_cell(
         if dynamic {
@@ -482,15 +491,18 @@ fn assemble(
             i.checker(image, &o, admission.clone())?,
         )?);
     }
-    let mut body = vec![invoke(
-        "prepare",
-        [
-            ("state", "state"),
-            ("schedule", "schedule"),
-            ("step", "index"),
-        ],
-        [("sample", "sample"), ("timestep", "time")],
-    )];
+    let prepare = |name| {
+        invoke(
+            name,
+            [
+                ("state", "state"),
+                ("schedule", "schedule"),
+                ("step", "index"),
+            ],
+            [("sample", "sample"), ("timestep", "time")],
+        )
+    };
+    let mut body = vec![prepare("prepare")];
     let (request, noise_stage) = if let Some(profile) = profile {
         noise::spatial(limits, latent, profile)?
     } else {
@@ -503,6 +515,8 @@ fn assemble(
         &o,
         admission,
         TextConditioning {
+            switchable,
+            rows,
             image: (!dynamic).then_some(image),
             zero_omitted: with_assets && guided && i.force_zeros_for_empty_prompt == Some(true),
         },
@@ -530,7 +544,7 @@ fn assemble(
                 ),
         ),
     );
-    body.push(prediction);
+    body.push(prediction.clone());
     let estimate = if guided {
         stages.push(Stage::policy("guidance", shape.guidance(limits, f)?));
         body.push(invoke(
@@ -541,7 +555,38 @@ fn assemble(
             ],
             [("estimate", "guided")],
         ));
-        "guided"
+        if switchable {
+            stages.push(Stage::policy(
+                "prepare_positive",
+                shape.prepare(limits, false, f)?,
+            ));
+            body = vec![WorkflowStep::Branch {
+                predicate: "cfg_enabled".into(),
+                cases: BTreeMap::from([
+                    ("true".into(), WorkflowStep::Sequence { steps: body }),
+                    (
+                        "false".into(),
+                        WorkflowStep::Sequence {
+                            steps: vec![prepare("prepare_positive"), prediction],
+                        },
+                    ),
+                ]),
+                default: None,
+                outputs: BTreeMap::from([(
+                    "selected_estimate".into(),
+                    nxrt_metadata::WorkflowBranchOutput {
+                        cases: BTreeMap::from([
+                            ("true".into(), "guided".into()),
+                            ("false".into(), "prediction".into()),
+                        ]),
+                        default: None,
+                    },
+                )]),
+            }];
+            "selected_estimate"
+        } else {
+            "guided"
+        }
     } else {
         "prediction"
     };
@@ -750,6 +795,8 @@ fn assemble(
 }
 
 struct TextConditioning {
+    switchable: bool,
+    rows: usize,
     image: Option<[usize; 4]>,
     zero_omitted: bool,
 }
@@ -761,6 +808,8 @@ fn conditioning(
     o: &TokenPipelineOptions,
     admission: Arc<dyn ExternalMappingAdmission>,
     TextConditioning {
+        switchable,
+        rows,
         image,
         zero_omitted,
     }: TextConditioning,
@@ -768,13 +817,9 @@ fn conditioning(
     stages: &mut Vec<Stage>,
 ) -> Result<(WorkflowBuilder, Stage, WorkflowStep)> {
     let xl = i.pipeline == Pipeline::StableDiffusionXLPipeline;
-    let guided = o.t5_tokens.is_none() && o.guidance_scale.is_some();
     let b = o.batch;
     let limits = o.graph_limits;
     let f = DataType::Float32;
-    let rows = b
-        .checked_mul(if guided { 2 } else { 1 })
-        .context("batch overflow")?;
     let text_options = || ImportOptions {
         graph_limits: limits,
         context_limit: None,
@@ -842,7 +887,31 @@ fn conditioning(
             LiteralValue::Scalar(ScalarValue::Float(scale.into())),
         );
     }
-    let first_ids = [("input_ids", "input_ids"), ("attention_mask", "mask")];
+    let (ids, mask, ids2, geometry) = if switchable {
+        let mut feeds = vec![
+            ("scale", "guidance_scale"),
+            ("ids", "input_ids"),
+            ("mask", "mask"),
+        ];
+        let mut results = vec![
+            ("enabled", "cfg_enabled"),
+            ("tokens", "clip_ids"),
+            ("attention", "clip_mask"),
+        ];
+        if xl {
+            feeds.extend([("ids_2", "input_ids_2"), ("time_ids", "geometry")]);
+            results.extend([("tokens_2", "clip_ids_2"), ("geometry", "clip_geometry")]);
+        }
+        stages.push(Stage::policy(
+            "guidance_rows",
+            nxrt_mobius::models::diffusion::policy::guidance_rows(limits, xl)?,
+        ));
+        workflow = workflow.step(invoke("guidance_rows", feeds, results));
+        ("clip_ids", "clip_mask", "clip_ids_2", "clip_geometry")
+    } else {
+        ("input_ids", "mask", "input_ids_2", "geometry")
+    };
+    let first_ids = [("input_ids", ids), ("attention_mask", mask)];
     let mut inputs = BTreeMap::from([
         ("sample".into(), "sample".into()),
         ("timestep".into(), "time".into()),
@@ -906,9 +975,10 @@ fn conditioning(
             "SDXL needs matching CLIP sequence lengths and a projected second tower"
         );
         let mut join = GraphBuilder::new(limits);
+        let row_dim = join.symbol("rows")?;
         let mut input = |name: &str, role: Role| -> Result<_> {
             let width = usize::try_from(i.components[&role].dimension("hidden_size")?)?;
-            Ok(join.input(name, f, vec![rows.into(), seq.into(), width.into()])?)
+            Ok(join.input(name, f, vec![row_dim, seq.into(), width.into()])?)
         };
         let a = input("first", Role::TextEncoder)?;
         let b = input("second", Role::SecondTextEncoder)?;
@@ -928,13 +998,14 @@ fn conditioning(
             );
             let present = join.input("present", DataType::Bool, vec![])?;
             let width = second.projected_width.context("missing projection width")?;
-            let pooled = join.input("projection", f, vec![rows.into(), width.into()])?;
+            let pooled = join.input("projection", f, vec![row_dim, width.into()])?;
             let (masked, projection) =
                 nxrt_mobius::models::diffusion::policy::mask_negative_conditioning(
                     &mut join.ops(),
                     &present,
                     &context,
                     &pooled,
+                    o.batch,
                 )?;
             join.output("pooled", &projection)?;
             pooled_output = "projection_rows";
@@ -975,7 +1046,7 @@ fn conditioning(
             .step(invoke("clip", first_ids, [("hidden_states", "first_rows")]))
             .step(invoke(
                 "clip2",
-                [("input_ids", "input_ids_2"), ("attention_mask", "mask")],
+                [("input_ids", ids2), ("attention_mask", mask)],
                 [
                     ("hidden_states", "second_rows"),
                     ("text_embeds", pooled_output),
@@ -983,7 +1054,7 @@ fn conditioning(
             ))
             .step(invoke("join_text", join_inputs, join_outputs));
         inputs.insert("text_embeds".into(), "pooled".into());
-        inputs.insert("time_ids".into(), "geometry".into());
+        inputs.insert("time_ids".into(), geometry.into());
     } else {
         workflow = workflow.step(invoke(
             "clip",

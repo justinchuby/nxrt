@@ -737,27 +737,33 @@ fn noise_choice_replays_seed_and_explicit_latents() -> Result<()> {
         first
     );
     assert_eq!(engine.native_component_run_count(), Some(2 * count - 1));
-    for invalid in [
-        request(),
-        seeded(42)?.with_input("noise", explicit()?),
-        seeded(42)?.with_negative_prompt("unused"),
-    ] {
+    for invalid in [request(), seeded(42)?.with_input("noise", explicit()?)] {
         assert!(engine.run_pipeline_outputs(invalid).is_err());
         assert_eq!(engine.native_component_run_count(), Some(2 * count - 1));
     }
-    for key in [0, 42 + (1 << 32), u64::MAX] {
+    assert_eq!(
+        sample(&mut engine, seeded(42)?.with_negative_prompt("unused"))?,
+        first
+    );
+    let raw_request = |key| -> Result<_> {
         let stream = PhiloxSeed::new(key)
             .root()
             .into_iter()
             .flat_map(u32::to_le_bytes)
             .collect();
-        let expected = sample(
-            &mut raw,
-            request().with_input(
-                "stream",
-                Tensor::from_raw_bytes(stream, &[6], nxrt_model_io::DataType::Uint32)?,
-            ),
-        )?;
+        Ok(request().with_input(
+            "stream",
+            Tensor::from_raw_bytes(stream, &[6], nxrt_model_io::DataType::Uint32)?,
+        ))
+    };
+    let before = raw.native_component_run_count();
+    assert!(
+        raw.run_pipeline_outputs(raw_request(0)?.with_negative_prompt("unused"))
+            .is_err()
+    );
+    assert_eq!(before, raw.native_component_run_count());
+    for key in [0, 42 + (1 << 32), u64::MAX] {
+        let expected = sample(&mut raw, raw_request(key)?)?;
         assert_eq!(sample(&mut engine, seeded(key)?)?, expected);
         assert_ne!(sample(&mut engine, seeded(key)?)?.1, first.1);
     }
@@ -1965,6 +1971,76 @@ fn checkpoint_grid_defaults_are_baked_into_requests() -> Result<()> {
             result.aggregate("image").unwrap().shape(),
             [1, 3, 6, expected]
         );
+    }
+    Ok(())
+}
+
+#[test]
+fn cfg_switch_matches_fixed_branches_and_restores_positive_default() -> Result<()> {
+    for xl in [false, true] {
+        let root = snapshot(xl);
+        let path = root.path();
+        write_clip_tokenizers(path)?;
+        if xl {
+            let mut index: Value = read_json(&path.join("model_index.json"), Limits::default())?;
+            index["force_zeros_for_empty_prompt"] = json!(true);
+            write(path, "model_index.json", index);
+        }
+        let build = |noise, scale| -> Result<_> {
+            let mut options = media_options(noise, 2, 2);
+            options.guidance_scale = scale;
+            import_diffusers(path, Arc::new(Admission), options)
+        };
+        let mut dynamic = package(path, build(NoiseInput::Supplied, None)?)?;
+        let request = || {
+            PipelineGenerateRequest::new(GenerateRequest::new(GeneratePrompt::Text("ab".into())))
+        };
+        let seeded = || -> Result<_> {
+            Ok(request().with_input(
+                "seed",
+                Tensor::from_raw_bytes(
+                    42u64.to_le_bytes().to_vec(),
+                    &[],
+                    nxrt_model_io::DataType::Uint64,
+                )?,
+            ))
+        };
+        let render = |engine: &mut Engine, req| -> Result<_> {
+            let result = engine.run_pipeline_outputs(req)?;
+            let image = result.aggregate("image").unwrap();
+            assert_eq!(image.shape(), [2, 3, 6, 10]);
+            Ok(image.to_vec_f32()?)
+        };
+        let fixed = |scale| -> Result<_> {
+            let dir = tempdir()?;
+            let mut engine = package(dir.path(), build(NoiseInput::Philox, scale)?)?;
+            let words = PhiloxSeed::new(42)
+                .root()
+                .into_iter()
+                .flat_map(u32::to_le_bytes)
+                .collect();
+            render(
+                &mut engine,
+                request().with_input(
+                    "stream",
+                    Tensor::from_raw_bytes(words, &[6], nxrt_model_io::DataType::Uint32)?,
+                ),
+            )
+        };
+        let positive = fixed(None)?;
+        let guided = fixed(Some(3.))?;
+        assert_ne!(positive, guided);
+        assert_eq!(render(&mut dynamic, seeded()?)?, positive);
+        for scale in [3., 1., 0., -1., 3.] {
+            let mut req =
+                seeded()?.with_input("guidance_scale", Tensor::from_slice_f32(&[scale], &[])?);
+            if scale <= 1. {
+                req = req.with_negative_prompt("b");
+            }
+            let expected = if scale > 1. { &guided } else { &positive };
+            assert_eq!(&render(&mut dynamic, req)?, expected);
+        }
+        assert_eq!(render(&mut dynamic, seeded()?)?, positive);
     }
     Ok(())
 }
