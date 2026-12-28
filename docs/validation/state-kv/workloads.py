@@ -272,6 +272,7 @@ CASES = {
     "nxrt-engine-test": [
         "engine::session_fork::native::tests::native_promotion_checks_live_versions_before_capture_and_shares_a_dormant_cut",
         "engine::session_fork::native::tests::native_promotion_rolls_back_live_install_and_can_retry",
+        "engine::session_fork::native::tests::native_restore_reuses_both_pinned_owners_only_after_commit",
         "engine::session_fork::native::tests::native_promotion_selects_nested_pin_without_replaying_or_stealing_the_live_lane",
         "engine::session_fork::native::tests::native_promotion_rejects_stale_and_foreign_cuts_before_installing_the_winner",
         "engine::session_fork::native::tests::native_promotion_revokes_replaced_history_only_after_commit",
