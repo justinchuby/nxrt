@@ -272,14 +272,19 @@ impl Compiler<'_> {
         if let Some(&v) = self.values.get(&id) {
             return Ok(v);
         }
-        let v = embed(
-            &self.b,
-            &lower::constant_shape(self.g, id, dims(self.g, id)?),
-            constant(self.g, id, DataType::Float32)?
-                .data
-                .chunks_exact(4)
-                .map(|bytes| f32::from_le_bytes(bytes.try_into().unwrap())),
-        )?;
+        let shape = lower::constant_shape(self.g, id, dims(self.g, id)?);
+        let v = if self.g.value(id).dtype() == DataType::Float16 {
+            projection::projection_constant(self.g, &self.b, id, &shape, false)?
+        } else {
+            embed(
+                &self.b,
+                &shape,
+                constant(self.g, id, DataType::Float32)?
+                    .data
+                    .chunks_exact(4)
+                    .map(|bytes| f32::from_le_bytes(bytes.try_into().unwrap())),
+            )?
+        };
         self.values.insert(id, v);
         Ok(v)
     }
@@ -669,6 +674,12 @@ impl Compiler<'_> {
 }
 
 pub(super) fn plan(g: &Graph) -> nxrt_ep_api::Result<lower::Plan> {
+    if g.outputs()
+        .iter()
+        .any(|&id| g.value(id).dtype() != DataType::Float32)
+    {
+        return Err(error("expected FP32 graph outputs"));
+    }
     build(g).map_err(error)
 }
 // Only explicit low-precision projection chains may use FP16 compute.
@@ -815,7 +826,7 @@ pub(super) fn borrowed_plan(
             .values()
             .any(|n| n.domain().is_empty() && matches!(n.op_type.as_str(), "Shape" | "Size"));
     if weights.is_empty() && !shape_program {
-        return plan(g);
+        return build(g).map_err(error);
     }
     let mut private = g.clone();
     let mut slots = Vec::new();
@@ -839,10 +850,25 @@ pub(super) fn borrowed_plan(
     }
     Ok(plan)
 }
+// Mixed feeds use the plugin's static specialization. Dynamic programs
+// and the explicit FP32 API still require FP32 outputs.
+pub(super) fn mixed_ports(g: &Graph) -> bool {
+    !super::dynamic::needed(g)
+        && g.inputs()
+            .iter()
+            .any(|&id| g.value(id).dtype() == DataType::Float32)
+        && !g.outputs().is_empty()
+        && g.outputs().iter().all(|&id| {
+            g.value(id).dtype() == DataType::Float16
+                && nxrt_ir::is_fully_static(g.value(id).shape())
+        })
+}
+
 fn build_source(g: &Source) -> Result<lower::Plan> {
     if g.inputs().is_empty() || g.outputs().is_empty() {
         return Err("provide a graph with runtime inputs and computed outputs".into());
     }
+    let half_output = mixed_ports(g);
     let order = g.topological_order()?;
     let masks = order
         .iter()
@@ -868,6 +894,7 @@ fn build_source(g: &Source) -> Result<lower::Plan> {
             || n.outputs().iter().any(|o| {
                 o.is_none_or(|v| {
                     g.value(v).dtype() != DataType::Float32
+                        && !(half_output && g.value(v).dtype() == DataType::Float16)
                         && !promoted.contains(&v)
                         && !projection_result(g, n, v)
                 })
@@ -956,6 +983,12 @@ fn build_source(g: &Source) -> Result<lower::Plan> {
                 _ => return Err("expected vector or matrix indices".into()),
             };
             inputs.insert(port, (slot, Some(Transform::Indices(rows))));
+            c.values.insert(id, port);
+            continue;
+        }
+        if half_output && g.value(id).dtype() == DataType::Float16 {
+            let port = lower::source(&c.b, &dims(g, id)?, None)?;
+            inputs.insert(port, (slot, None));
             c.values.insert(id, port);
             continue;
         }

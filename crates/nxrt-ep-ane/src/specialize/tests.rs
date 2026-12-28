@@ -4818,3 +4818,123 @@ fn native_embedding_indices_cover_every_admitted_row() {
         }
     }
 }
+
+fn mixed_surface_graph() -> Graph {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let mut half = || g.create_value(DataType::Float16, static_shape([1, 16]));
+    let x = half();
+    let narrow = half();
+    let sum = half();
+    let y = half();
+    let t = g.create_value(DataType::Float32, static_shape([1, 16]));
+    g.set_inputs(vec![x, t]);
+    let mut cast = Node::new(NodeId(0), "Cast", vec![Some(t)], vec![narrow]);
+    cast.attributes.insert("to".into(), Attribute::Int(10));
+    g.insert_node(cast);
+    g.insert_node(Node::new(
+        NodeId(0),
+        "Add",
+        vec![Some(x), Some(narrow)],
+        vec![sum],
+    ));
+    let w = weight(
+        &mut g,
+        DataType::Float16,
+        &[1, 16],
+        &[f16::from_f32(2.); 16],
+    );
+    g.insert_node(Node::new(
+        NodeId(0),
+        "Mul",
+        vec![Some(sum), Some(w)],
+        vec![y],
+    ));
+    g.set_outputs(vec![y]);
+    g
+}
+
+#[test]
+fn mixed_ports_require_opt_in_and_uniform_half_outputs() {
+    let mut g = mixed_surface_graph();
+    let provider = crate::AneExecutionProvider {
+        allow_fp16_compute: true,
+        ..Default::default()
+    };
+    let weights = Default::default();
+    assert!(
+        crate::AneExecutionProvider::default()
+            .partition_plan(&g, &weights, false)
+            .is_err()
+    );
+    assert!(plan(&g).is_err());
+    let (p, dtype) = provider.partition_plan(&g, &weights, false).unwrap();
+    assert_eq!(dtype, DataType::Float16);
+    assert_eq!(p.inputs.len(), 2);
+    // MIL computes in FP16. Check physical feed types before the input cast.
+    let program = p
+        .graph
+        .program(&p.outputs, &[ane::DataType::Float16])
+        .unwrap();
+    assert_eq!(program.inputs().len(), 2);
+    for (tensor, (_, _, surface)) in program.feed_tensors().iter().zip(program.inputs()) {
+        let slot = p.inputs[tensor].0;
+        assert_eq!(
+            *surface,
+            crate::surface_dtype(g.value(g.inputs()[slot]).dtype())
+        );
+    }
+    let t = g.inputs()[1];
+    let extra = op(&mut g, "Relu", &[t], &[1, 16], &[]);
+    g.set_outputs(vec![g.outputs()[0], extra]);
+    assert!(provider.partition_plan(&g, &weights, false).is_err());
+}
+
+#[test]
+#[ignore = "requires Apple Neural Engine"]
+fn native_mixed_ports_preserve_f16_output() {
+    use nxrt_ep_api::{DevicePtr, DevicePtrMut, Kernel, TensorMut, TensorView};
+    use nxrt_ir::DeviceId;
+    let g = mixed_surface_graph();
+    let provider = crate::AneExecutionProvider {
+        allow_fp16_compute: true,
+        ..Default::default()
+    };
+    let (p, dtype) = provider
+        .partition_plan(&g, &Default::default(), true)
+        .unwrap();
+    let k = crate::compile(&g, &p, dtype, false).unwrap();
+    let x = [f16::from_f32(1.); 16];
+    for delta in [0.5_f32, -1.5] {
+        let t = [delta; 16];
+        let mut y = [f16::ZERO; 16];
+        let inputs = [
+            TensorView::new(
+                DevicePtr(x.as_ptr().cast()),
+                DataType::Float16,
+                &[1, 16],
+                &[16, 1],
+                DeviceId::cpu(),
+            ),
+            TensorView::new(
+                DevicePtr(t.as_ptr().cast()),
+                DataType::Float32,
+                &[1, 16],
+                &[16, 1],
+                DeviceId::cpu(),
+            ),
+        ];
+        k.execute(
+            &inputs,
+            &mut [TensorMut::new(
+                DevicePtrMut(y.as_mut_ptr().cast()),
+                DataType::Float16,
+                &[1, 16],
+                &[16, 1],
+                DeviceId::cpu(),
+            )],
+        )
+        .unwrap();
+        assert_eq!(y, [f16::from_f32(2. * (1. + delta)); 16]);
+    }
+}
