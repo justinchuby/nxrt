@@ -2622,6 +2622,69 @@ fn check_high_rank_transpose(
 
 #[test]
 #[ignore = "requires built Drift plugin and native backend libraries"]
+fn strict_residual_group_swish() -> anyhow::Result<()> {
+    let build = strict_test_builder()?;
+    for dtype in [DataType::Float16, DataType::BFloat16] {
+        for (dense, width) in [(true, 33), (false, 33), (false, 3)] {
+            let shape = [2, 4, width];
+            let rhs_shape = if dense { shape } else { [2, 4, 1] };
+            let x = elementary_contrib_tensor(
+                dtype,
+                &shape,
+                &[0.125, 0.25, 0.5, -1.].repeat(2 * width),
+            )?;
+            let rhs = elementary_contrib_tensor(
+                dtype,
+                &rhs_shape,
+                &[0.03173, 0.06312, -0.27, 0.5, 0.125, -0.125, 1., -1.].repeat(rhs_shape[2]),
+            )?;
+            let scale = elementary_contrib_tensor(dtype, &[4], &[1., 2., -1., 0.5])?;
+            let bias = elementary_contrib_tensor(dtype, &[4], &[0., 1., 0.125, -0.5])?;
+            let run = |visible| -> anyhow::Result<_> {
+                let mut g = Graph::new();
+                g.set_opset_import("", 29);
+                let x_id = g.create_named_value("x", dtype, static_shape(shape));
+                let r = g.create_named_value("r", dtype, static_shape(rhs_shape));
+                let w = g.create_named_value("w", dtype, static_shape([4]));
+                let b = g.create_named_value("b", dtype, static_shape([4]));
+                let [sum, mid, y] = ["sum", "mid", "y"]
+                    .map(|name| g.create_named_value(name, dtype, static_shape(shape)));
+                g.set_inputs(vec![x_id, r, w, b]);
+                g.insert_node(Node::new(
+                    NodeId(0),
+                    "Add",
+                    vec![Some(x_id), Some(r)],
+                    vec![sum],
+                ));
+                let mut norm = Node::new(
+                    NodeId(1),
+                    "GroupNormalization",
+                    vec![Some(sum), Some(w), Some(b)],
+                    vec![mid],
+                );
+                norm.attributes
+                    .insert("num_groups".into(), Attribute::Int(2));
+                g.insert_node(norm);
+                g.insert_node(Node::new(NodeId(2), "Swish", vec![Some(mid)], vec![y]));
+                g.add_output(y);
+                if visible {
+                    g.add_output(sum);
+                }
+                let out = build(g)?.run(&[("x", &x), ("r", &rhs), ("w", &scale), ("b", &bias)])?;
+                Ok(out[0].as_bytes().to_vec())
+            };
+            assert_eq!(
+                run(false)?,
+                run(true)?,
+                "{dtype:?} dense={dense} width={width}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
 fn strict_dynamic_channel_normalization() -> anyhow::Result<()> {
     let build = strict_test_builder()?;
     for op in [
