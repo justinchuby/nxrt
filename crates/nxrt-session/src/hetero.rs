@@ -8465,11 +8465,7 @@ impl NativeRegionBuild {
             Arc::clone(weights),
             leaf,
             self.preparation,
-            crate::SessionRuntimePolicy {
-                require_cuda: provider.device_type() == nxrt_ir::DeviceType::Cuda,
-                log_growing_symbols: self.log_growing_symbols,
-            },
-            nxrt_ep_api::TensorBodyOutputStorage::CallerProvided,
+            self.log_growing_symbols,
             crate::executor::BuildEnvironment {
                 load_limits: self.limits,
                 fallback_ep,

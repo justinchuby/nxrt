@@ -140,6 +140,38 @@ fn if_graph() -> (Graph, NodeId) {
 }
 
 #[test]
+fn rebuilt_host_sibling_keeps_private_children_without_reentering_placement() {
+    use nxrt_ep_api::GraphKernelCompiler;
+
+    let (graph, _) = if_graph();
+    let weights = Arc::new(WeightStore::new());
+    let cpu = provider(weights.clone());
+    let compiler = NativeGraphCompiler::new(weights, Default::default());
+    let context = nxrt_ir::graph_rewrite::PassContext::new();
+    let offer = compiler
+        .offer_host_root(&graph, cpu.fork_for_native_execution().unwrap())
+        .unwrap()
+        .expect("complete Host offer");
+    let mut parent = compiler.compile_host_root(&graph, offer, &context).unwrap();
+    let mut sibling = parent
+        .rebuild_sibling(parent.graph().clone(), context, false, &|| {
+            panic!("private children must never reopen session placement")
+        })
+        .unwrap();
+    assert_ne!(parent.instance_id(), sibling.instance_id());
+    assert!(!std::ptr::eq(parent.graph(), sibling.graph()));
+    let noise = Tensor::from_f32(&[2], &[0., 0.]).unwrap();
+    let x = Tensor::from_f32(&[4], &[1., -1., 0., 3.]).unwrap();
+    for flag in [true, false, true] {
+        let condition = Tensor::from_raw(DataType::Bool, vec![], &[u8::from(flag)]).unwrap();
+        let inputs = [("condition", &condition), ("bank", &x), ("noise", &noise)];
+        let expected = parent.run(&inputs).unwrap();
+        let actual = sibling.run(&inputs).unwrap();
+        assert_eq!(actual[0].to_vec_f32(), expected[0].to_vec_f32());
+    }
+}
+
+#[test]
 fn whole_host_compilation_preserves_private_leaf_and_default_boundaries() {
     use nxrt_ep_api::GraphKernelCompiler;
 

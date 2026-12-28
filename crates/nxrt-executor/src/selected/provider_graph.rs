@@ -49,6 +49,7 @@ fn optimize_candidate(
     execution_resources: Option<&Arc<ExecutionResources>>,
     artifacts: ArtifactScope,
     inherits_node_state: bool,
+    ordered_probe: bool,
 ) -> Result<()> {
     // The provider always runs on its private candidate, even when optional
     // rewrites are disabled, so it can establish the versions it executes.
@@ -65,11 +66,11 @@ fn optimize_candidate(
             inherits_node_state,
         },
     )
-    .map_err(|error| candidate_preparation_error(error.into(), options.ordered_probe))?;
+    .map_err(|error| candidate_preparation_error(error.into(), ordered_probe))?;
     if let Err(error) = nxrt_loader::validate_native_operators(graph) {
         // A later provider may support a newer schema for these operands.
         // Shared structural errors were already rejected before placement.
-        if options.ordered_probe {
+        if ordered_probe {
             return Err(RuntimeError::OrderedProviderDeclined {
                 reason: format!("{}: {error}", ep.name()),
             });
@@ -86,7 +87,7 @@ pub(super) fn prepare(
     artifacts: ArtifactScope,
     environment: BuildEnvironment,
     options: SelectedBuildOptions,
-    admission: RegionAdmission,
+    boundary: RegionBoundary<'_>,
 ) -> Result<PreparedProviderGraph> {
     let BuildEnvironment {
         load_limits,
@@ -99,6 +100,14 @@ pub(super) fn prepare(
     let execution_resources =
         bind_execution_resources(ep.as_ref(), &weights, execution_resources.as_ref())?;
 
+    let (admission, ordered_probe, child_compiler) = match boundary {
+        RegionBoundary::CallerProvided => (RegionAdmission::Direct, false, None),
+        RegionBoundary::KernelOwned {
+            admission,
+            ordered_probe,
+            child_compiler,
+        } => (admission, ordered_probe, Some(child_compiler)),
+    };
     let has_source_bodies = !graph.subgraphs().is_empty();
     let (selection, evidence) = place_graph(
         &mut graph,
@@ -112,6 +121,7 @@ pub(super) fn prepare(
         execution_resources.as_ref(),
         node_state_scope.is_some(),
         admission,
+        ordered_probe,
     )?;
     // Provider preparation may change overridable initializers.
     ensure_provider_supports_initializer_defaults(&graph, ep.as_ref())?;
@@ -119,7 +129,9 @@ pub(super) fn prepare(
     let child_context = if graph.subgraphs().is_empty() {
         None
     } else {
-        let compiler = if options.preallocated_outputs {
+        let compiler = if let Some(create) = child_compiler {
+            create()
+        } else {
             if !has_source_bodies || !fixed_host_boundary(&graph, ep.as_ref()) {
                 return Err(RuntimeError::UnsupportedRegionBoundary {
                     reason: "caller-bound control flow requires an admitted Host body and fixed tensor ports. Preserve the source scopes and their boundary".into(),
@@ -131,8 +143,6 @@ pub(super) fn prepare(
             )
             .map_err(|reason| RuntimeError::UnsupportedRegionBoundary { reason })?;
             fixed_host_child_compiler(true)
-        } else {
-            options.child_compiler
         };
         Some(Arc::new(ChildBuildContext {
             compiler,
@@ -190,12 +200,9 @@ fn place_graph(
     execution_resources: Option<&Arc<ExecutionResources>>,
     inherits_node_state: bool,
     admission: RegionAdmission,
+    ordered_probe: bool,
 ) -> Result<(ProviderSelection, CoverageEvidence)> {
-    let &SelectedBuildOptions {
-        ordered_probe,
-        preserve_single_opset,
-        ..
-    } = options;
+    let preserve_single_opset = options.preserve_single_opset;
     let mut placement_span = trace_span("session.node_placement", "session");
     let requested_provider = placement_span.as_ref().map(|_| ep.name().to_string());
     let requested_device = placement_span
@@ -209,6 +216,7 @@ fn place_graph(
         execution_resources,
         artifacts,
         inherits_node_state,
+        ordered_probe,
     )?;
     if !options.pass_context.required_only() {
         ep.prepare_weights(&options.pass_context, &mut |scope| {

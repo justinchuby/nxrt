@@ -843,17 +843,25 @@ pub(super) fn fixed_host_boundary(graph: &Graph, provider: &dyn ExecutionProvide
         })
 }
 
+/// A caller-bound region is final. Its parent owns the output bindings
+/// and its control flow must stay within the selected Host compiler.
+/// A kernel-owned program can inject child selection. Borrow the factory
+/// only during preparation so a flat program needs no child compiler.
+pub enum RegionBoundary<'a> {
+    CallerProvided,
+    KernelOwned {
+        admission: RegionAdmission,
+        ordered_probe: bool,
+        child_compiler: &'a dyn Fn() -> ChildCompiler,
+    },
+}
+
 pub struct SelectedBuildOptions {
-    /// The parent supplies independent, contiguous numeric output buffers for
-    /// this region. Validate each actual kernel before cache publication.
-    pub preallocated_outputs: bool,
     /// Cold initializer access and caller constraints for the selected EP.
     /// The EP's `optimize_graph` always runs with it.
     pub pass_context: nxrt_ir::graph_rewrite::PassContext,
     pub log_growing_symbols: bool,
-    pub ordered_probe: bool,
     pub preserve_single_opset: bool,
-    pub child_compiler: ChildCompiler,
     pub default_host_provider: Option<DefaultHostProvider>,
 }
 
@@ -1020,17 +1028,18 @@ impl Executor {
                 shared_weights: policy.shared_weights,
             },
             SelectedBuildOptions {
-                preallocated_outputs: false,
                 pass_context: pass_context.cloned().unwrap_or_else(|| {
                     nxrt_ir::graph_rewrite::PassContext::new().with_required_only()
                 }),
                 log_growing_symbols: false,
-                ordered_probe: false,
                 preserve_single_opset: false,
-                child_compiler: fixed_host_child_compiler(policy.tensor_only_children),
                 default_host_provider: None,
             },
-            RegionAdmission::Direct,
+            RegionBoundary::KernelOwned {
+                admission: RegionAdmission::Direct,
+                ordered_probe: false,
+                child_compiler: &|| fixed_host_child_compiler(policy.tensor_only_children),
+            },
         )
     }
 
@@ -1040,9 +1049,9 @@ impl Executor {
         ep: Arc<dyn ExecutionProvider>,
         environment: BuildEnvironment,
         options: SelectedBuildOptions,
-        admission: RegionAdmission,
+        boundary: RegionBoundary<'_>,
     ) -> Result<Self> {
-        Self::build_selected_with_failure_phase(graph, weights, ep, environment, options, admission)
+        Self::build_selected_with_failure_phase(graph, weights, ep, environment, options, boundary)
             .map_err(SelectedBuildFailure::into_error)
     }
 
@@ -1053,35 +1062,72 @@ impl Executor {
         ep: Arc<dyn ExecutionProvider>,
         environment: BuildEnvironment,
         options: SelectedBuildOptions,
-        admission: RegionAdmission,
+        boundary: RegionBoundary<'_>,
     ) -> std::result::Result<Self, SelectedBuildFailure> {
         ensure_provider_supports_initializer_defaults(&graph, ep.as_ref())
             .map_err(SelectedBuildFailure::Build)?;
-        Self::build_transaction(ep, options.preallocated_outputs, |ep, artifacts| {
-            provider_graph::prepare(
-                graph,
-                weights,
-                ep,
-                artifacts,
-                environment,
-                options,
-                admission,
-            )
-        })
+        Self::build_transaction(
+            ep,
+            matches!(&boundary, RegionBoundary::CallerProvided),
+            |ep, artifacts| {
+                provider_graph::prepare(
+                    graph,
+                    weights,
+                    ep,
+                    artifacts,
+                    environment,
+                    options,
+                    boundary,
+                )
+            },
+        )
     }
 
     /// Preserve the selected leaf's exact authorities when preparing a
     /// different graph for an independent lane. Never fork live node state.
     #[doc(hidden)]
-    pub fn sibling_environment(&self) -> BuildEnvironment {
-        BuildEnvironment {
+    pub fn rebuild_sibling(
+        &self,
+        mut graph: Graph,
+        pass_context: nxrt_ir::graph_rewrite::PassContext,
+        log_growing_symbols: bool,
+        child_compiler: &dyn Fn() -> ChildCompiler,
+    ) -> Result<Self> {
+        if let Some(fallback) = &self.fallback_ep {
+            validate_cpu_fallback(fallback.as_ref())?;
+        }
+        prepare_execution(&mut graph)?;
+        let environment = BuildEnvironment {
             load_limits: self.load_limits,
             node_state_scope: None,
             fallback_ep: self.fallback_ep.clone(),
             execution_resources: self.execution_resources.clone(),
             model_path: None,
             shared_weights: self.graph.shared_weights().cloned(),
-        }
+        };
+        Self::build_selected(
+            graph,
+            self.weights().clone(),
+            self.ep.clone(),
+            environment,
+            SelectedBuildOptions {
+                pass_context: pass_context.with_required_only(),
+                log_growing_symbols,
+                preserve_single_opset: false,
+                default_host_provider: None,
+            },
+            RegionBoundary::KernelOwned {
+                admission: RegionAdmission::Direct,
+                ordered_probe: false,
+                // A new mutable lane does not revoke the private compiler's
+                // ownership of the original Host root and its lexical scopes.
+                child_compiler: if self.adopted_host_program {
+                    &|| fixed_host_child_compiler(false)
+                } else {
+                    child_compiler
+                },
+            },
+        )
     }
 
     /// A verified Host program can lend the selected source to a

@@ -447,6 +447,84 @@ fn if_graph() -> Graph {
 }
 
 #[test]
+fn region_boundary_creates_one_compiler_only_for_retained_bodies() {
+    let mut cpu = CpuExecutionProvider::new().unwrap();
+    cpu.initialize(&EpConfig::default()).unwrap();
+    let ep = Arc::new(cpu);
+    let build = |mut graph: Graph, boundary| {
+        prepare_execution(&mut graph)?;
+        Executor::build_selected(
+            graph,
+            Arc::new(WeightStore::new()),
+            ep.clone(),
+            BuildEnvironment {
+                load_limits: Default::default(),
+                node_state_scope: None,
+                fallback_ep: None,
+                execution_resources: None,
+                model_path: None,
+                shared_weights: None,
+            },
+            SelectedBuildOptions {
+                pass_context: nxrt_ir::graph_rewrite::PassContext::new().with_required_only(),
+                log_growing_symbols: false,
+                preserve_single_opset: false,
+                default_host_provider: None,
+            },
+            boundary,
+        )
+    };
+    let created = std::cell::Cell::new(0);
+    let compiler = || {
+        created.set(created.get() + 1);
+        test_build::child_compiler(false)
+    };
+    let normal = || RegionBoundary::KernelOwned {
+        admission: RegionAdmission::Direct,
+        ordered_probe: false,
+        child_compiler: &compiler,
+    };
+    let mut flat = Graph::new();
+    flat.set_opset_import("", 29);
+    let [x, y] =
+        ["x", "y"].map(|name| flat.create_named_value(name, DataType::Float32, static_shape([2])));
+    flat.add_input(x);
+    flat.add_output(y);
+    flat.insert_node(Node::new(NodeId(0), "Neg", vec![Some(x)], vec![y]));
+    let mut exec = build(flat, normal()).unwrap();
+    let input = Tensor::from_f32(&[2], &[3., -4.]).unwrap();
+    assert_eq!(
+        exec.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
+        [-3., 4.]
+    );
+    assert_eq!(created.get(), 0);
+
+    // A dynamic output cannot take a fixed caller binding. The ordinary
+    // selection below may specialize its private If branches independently.
+    let error = build(if_graph(), RegionBoundary::CallerProvided)
+        .err()
+        .expect("the selected body needs fixed ports");
+    assert!(
+        matches!(error, RuntimeError::UnsupportedRegionBoundary { ref reason }
+        if reason.contains("fixed tensor ports")),
+        "{error}"
+    );
+    let mut exec = build(if_graph(), normal()).unwrap();
+    assert_eq!(created.get(), 1);
+    for flag in [true, false, true] {
+        let condition = Tensor::from_raw(DataType::Bool, vec![], &[u8::from(flag)]).unwrap();
+        let output = exec
+            .run(&[("x", &input), ("condition", &condition)])
+            .unwrap();
+        assert_eq!(
+            output[0].to_vec_f32(),
+            [3., -4.].repeat(if flag { 1 } else { 2 })
+        );
+    }
+    assert_eq!(created.get(), 1);
+}
+
+#[test]
 fn final_coverage_drives_kernel_ownership_and_workspace_without_a_second_probe() {
     for (probe, reject) in [(false, false), (true, false), (false, true), (true, true)] {
         let mut provider = PatternGraphEp::new(false);

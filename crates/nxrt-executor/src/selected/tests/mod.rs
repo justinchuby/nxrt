@@ -6470,15 +6470,16 @@ fn capacity_append_final_coverage_checks_the_lowered_graph() {
                 shared_weights: None,
             },
             SelectedBuildOptions {
-                preallocated_outputs: false,
                 pass_context: nxrt_ir::graph_rewrite::PassContext::new(),
                 log_growing_symbols: false,
-                ordered_probe: true,
                 preserve_single_opset: false,
-                child_compiler: test_build::child_compiler(false),
                 default_host_provider: None,
             },
-            admission,
+            RegionBoundary::KernelOwned {
+                admission,
+                ordered_probe: true,
+                child_compiler: &|| test_build::child_compiler(false),
+            },
         )
         .err()
         .expect("the selected program must decline before execution");

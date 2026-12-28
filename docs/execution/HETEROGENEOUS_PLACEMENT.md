@@ -1410,6 +1410,16 @@ nested probes contribute no entries. A child or independently prepared
 verification lane resolves its own contracts. A deferred symbolic check
 still uses the workspace metadata path.
 
+A caller-provided region has a final owner. Its boundary carries no
+candidate probe or session child compiler. If control flow survives private
+preparation, the executor validates fixed tensor ports and keeps those bodies
+on the selected Host compiler. Kernel-owned programs borrow a compiler
+factory during preparation and instantiate it once only when the final
+graph retains bodies. Flat graphs retain no child selection state.
+A recompiled sibling of an adopted Host root keeps private child compilation
+even when it cannot borrow the original graph. The new executor owns its
+child cache and mutable state.
+
 A provider requests concrete kernel checks with
 `requires_candidate_kernel_probe`. The default skips speculative creation.
 The native CUDA provider opts in. A Host plugin carrying the CUDA label
