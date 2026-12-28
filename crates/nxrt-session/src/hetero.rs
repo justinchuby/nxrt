@@ -981,22 +981,24 @@ pub fn plan_with_host_region_discovery(
 }
 
 pub(crate) enum AutomaticHostCover {
-    Split(HeterogeneousPlan),
-    // Keep an offered primary region in reserve for a clean whole-provider decline.
-    Whole(Option<Partition>),
+    // Any number of regions, including one complete closed source claim.
+    Regions(HeterogeneousPlan),
+    // Ordinary preparation remains eligible. Keep any complete offer in
+    // reserve for a clean provider decline.
+    Ordinary(Option<Partition>),
     NoRetainedRegion,
 }
 
 impl AutomaticHostCover {
-    pub(crate) fn into_split(self) -> Option<HeterogeneousPlan> {
+    pub(crate) fn into_plan(self) -> Option<HeterogeneousPlan> {
         match self {
-            Self::Split(plan) => Some(plan),
-            Self::Whole(_) | Self::NoRetainedRegion => None,
+            Self::Regions(plan) => Some(plan),
+            Self::Ordinary(_) | Self::NoRetainedRegion => None,
         }
     }
 }
 
-pub(crate) fn plan_automatic_host_split(
+pub(crate) fn plan_automatic_host_cover(
     graph: &Arc<Graph>,
     providers: &mut [ProviderPlacement],
     weights: &Arc<WeightStore>,
@@ -1021,10 +1023,16 @@ pub(crate) fn plan_automatic_host_split(
     if !regions.iter().any(|region| {
         region.ep == primary && matches!(region.execution, PartitionExecution::CompiledHost(_))
     }) {
-        return Ok(AutomaticHostCover::Whole(None));
+        return Ok(AutomaticHostCover::Ordinary(None));
     }
-    if regions.len() == 1 {
-        return Ok(AutomaticHostCover::Whole(regions.into_iter().next()));
+    // A provider requiring closed source regions has already admitted
+    // the whole graph. Use the same binding and compilation as a split
+    // cover, without re-entering ordinary preparation on that source.
+    if regions.len() == 1
+        && !(providers[0].provider.requires_closed_source_regions()
+            && is_unprepared_region_source(graph))
+    {
+        return Ok(AutomaticHostCover::Ordinary(regions.into_iter().next()));
     }
     bind_discovered_host_cover(
         graph,
@@ -1034,7 +1042,7 @@ pub(crate) fn plan_automatic_host_split(
         model_path,
         Some(preparation),
     )
-    .map(AutomaticHostCover::Split)
+    .map(AutomaticHostCover::Regions)
 }
 
 pub(crate) type PrepareHostFallback<'a> =
@@ -7863,7 +7871,16 @@ impl SessionPlan {
             model_path: plan.host_model_path.clone(),
             execution_resources,
             shared_weights,
-            legacy_host_fallback: legacy_host_fallback.cloned(),
+            // Verification can only need this extra owner when a source
+            // partition still has to be extracted. Closed regions have
+            // already selected all their providers.
+            legacy_host_fallback: legacy_host_fallback
+                .filter(|_| {
+                    plan.partitions
+                        .iter()
+                        .any(|part| part.execution == PartitionExecution::Extracted)
+                })
+                .cloned(),
             fallback: providers
                 .iter()
                 .find(|entry| {

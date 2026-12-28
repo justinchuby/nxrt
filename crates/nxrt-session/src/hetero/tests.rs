@@ -13264,7 +13264,7 @@ fn compiled_host_split_passes_the_source_path_and_provider_policy() {
     let limits = OnnxLoadLimits::default();
     let model_path = std::path::absolute("selected-host-source.onnx").unwrap();
     let preparation = crate::PreparationOptions::Provider;
-    let plan = plan_automatic_host_split(
+    let plan = plan_automatic_host_cover(
         &Arc::new(graph.clone()),
         &mut providers,
         &weights,
@@ -13274,7 +13274,7 @@ fn compiled_host_split_passes_the_source_path_and_provider_policy() {
         None,
     )
     .unwrap()
-    .into_split()
+    .into_plan()
     .expect("a compiled Add followed by a CPU Relu must split");
     let Err(error) = SessionPlan::build_with_logging(
         plan,
@@ -14598,7 +14598,7 @@ fn shared_host_boundary_requires_the_same_fallback_instance_at_build() {
     graph.set_opset_import("", 29);
     let weights = Arc::new(WeightStore::new());
     let limits = OnnxLoadLimits::default();
-    let shared = plan_automatic_host_split(
+    let shared = plan_automatic_host_cover(
         &Arc::new(graph.clone()),
         &mut [host.clone(), cpu.clone()],
         &weights,
@@ -14608,7 +14608,7 @@ fn shared_host_boundary_requires_the_same_fallback_instance_at_build() {
         None,
     )
     .unwrap()
-    .into_split()
+    .into_plan()
     .unwrap();
     assert!(shared.transfers.is_empty());
 
@@ -14630,7 +14630,7 @@ fn shared_host_boundary_requires_the_same_fallback_instance_at_build() {
     assert_eq!(replacement.provider.device_id(), cpu.provider.device_id());
     assert!(!Arc::ptr_eq(&replacement.provider, &cpu.provider));
     let mut providers = [host, replacement];
-    let copied = plan_automatic_host_split(
+    let copied = plan_automatic_host_cover(
         &Arc::new(graph.clone()),
         &mut providers,
         &weights,
@@ -14640,7 +14640,7 @@ fn shared_host_boundary_requires_the_same_fallback_instance_at_build() {
         None,
     )
     .unwrap()
-    .into_split()
+    .into_plan()
     .unwrap();
     assert!(shared::private_edges(&graph, &copied).is_empty());
     assert_eq!(copied.transfers.len(), 1);
@@ -17413,7 +17413,7 @@ fn priority_host_covers_skip_unusable_overlapping_offers() {
                     None,
                 )
             } else {
-                plan_automatic_host_split(
+                plan_automatic_host_cover(
                     &graph,
                     &mut providers,
                     &weights,
@@ -17422,7 +17422,7 @@ fn priority_host_covers_skip_unusable_overlapping_offers() {
                     Default::default(),
                     None,
                 )
-                .map(AutomaticHostCover::into_split)
+                .map(AutomaticHostCover::into_plan)
             }
             .unwrap_or_else(|error| panic!("ordered={ordered}, cut={cut:?}: {error}"))
             .expect("complete compiled Host cover");
@@ -17437,7 +17437,7 @@ fn priority_host_covers_skip_unusable_overlapping_offers() {
         let mut providers = [provider(0, vec![bad]), providers[1].clone()];
         let prepare = || panic!("a rejected {cut:?} offer cannot request fallback preparation");
         assert!(matches!(
-            plan_automatic_host_split(
+            plan_automatic_host_cover(
                 &graph,
                 &mut providers,
                 &weights,
@@ -17537,7 +17537,7 @@ fn priority_host_cover_recovers_from_an_incomplete_greedy_prefix() {
                 Some(&prepare),
             )
         } else {
-            plan_automatic_host_split(
+            plan_automatic_host_cover(
                 &graph,
                 &mut providers,
                 &weights,
@@ -17546,7 +17546,7 @@ fn priority_host_cover_recovers_from_an_incomplete_greedy_prefix() {
                 Default::default(),
                 Some(&prepare),
             )
-            .map(AutomaticHostCover::into_split)
+            .map(AutomaticHostCover::into_plan)
         };
         if alternate == Some(0) && !exclusive && independent_tail {
             let plan = result
@@ -17959,6 +17959,8 @@ fn ordered_session_accepts_a_whole_host_offer_after_legacy_probes_decline() {
 #[test]
 fn automatic_whole_host_offer_is_kept_for_a_clean_whole_provider_decline() {
     enum Attempt {
+        ClosedOffer,
+        ClosedCompileError,
         CoverageDecline,
         PreparationDecline,
         OrdinarySuccess,
@@ -17980,6 +17982,8 @@ fn automatic_whole_host_offer_is_kept_for_a_clean_whole_provider_decline() {
     let input = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
     for hetero_enabled in [true, false] {
         for attempt in [
+            Attempt::ClosedOffer,
+            Attempt::ClosedCompileError,
             Attempt::CoverageDecline,
             Attempt::PreparationDecline,
             Attempt::OrdinarySuccess,
@@ -18008,13 +18012,22 @@ fn automatic_whole_host_offer_is_kept_for_a_clean_whole_provider_decline() {
             provider.host_model_paths = Some(ModelPathLog::default());
             provider.host_source_addresses = Some(Mutex::default());
             provider.host_offers = Some(vec![offer.clone()]);
-            provider.return_host_artifact = !matches!(attempt, Attempt::OfferCompileError);
+            let closed = matches!(attempt, Attempt::ClosedOffer | Attempt::ClosedCompileError);
+            provider.compiled_regions_only = closed;
+            provider.host_search_events = Some(Mutex::default());
+            provider.return_host_artifact = !matches!(
+                attempt,
+                Attempt::OfferCompileError | Attempt::ClosedCompileError
+            );
             provider.unavailable_kernel =
                 matches!(attempt, Attempt::KernelError("not initialized"));
             provider.missing_leaf_handler = matches!(attempt, Attempt::KernelError("no handler"));
             provider.legacy_optimizer_decline = matches!(
                 attempt,
-                Attempt::PreparationDecline | Attempt::RollbackError
+                Attempt::PreparationDecline
+                    | Attempt::RollbackError
+                    | Attempt::ClosedOffer
+                    | Attempt::ClosedCompileError
             )
             .then_some("provider cannot prepare the whole source");
             provider.host_rollback_failure = matches!(attempt, Attempt::RollbackError);
@@ -18031,10 +18044,25 @@ fn automatic_whole_host_offer_is_kept_for_a_clean_whole_provider_decline() {
                 &limits,
             );
             assert_eq!(forks.load(Ordering::Relaxed), 0);
-            let use_offer = matches!(
-                attempt,
-                Attempt::CoverageDecline | Attempt::PreparationDecline | Attempt::OfferCompileError
-            );
+            if closed {
+                let events = provider
+                    .host_search_events
+                    .as_ref()
+                    .unwrap()
+                    .lock()
+                    .unwrap();
+                assert!(
+                    !events.contains(&"whole decline"),
+                    "closed Host candidate re-entered ordinary source preparation: {events:?}"
+                );
+            }
+            let use_offer = closed
+                || matches!(
+                    attempt,
+                    Attempt::CoverageDecline
+                        | Attempt::PreparationDecline
+                        | Attempt::OfferCompileError
+                );
             assert_eq!(
                 provider
                     .host_model_paths
@@ -18070,7 +18098,9 @@ fn automatic_whole_host_offer_is_kept_for_a_clean_whole_provider_decline() {
             }
             let expected_error = match attempt {
                 Attempt::KernelError(reason) => Some(reason),
-                Attempt::OfferCompileError => Some("recorded model source path"),
+                Attempt::OfferCompileError | Attempt::ClosedCompileError => {
+                    Some("recorded model source path")
+                }
                 _ => None,
             };
             if let Some(reason) = expected_error {
@@ -18090,6 +18120,7 @@ fn automatic_whole_host_offer_is_kept_for_a_clean_whole_provider_decline() {
                 );
             } else {
                 let routes = plan.routing().expect("reuse the complete Host offer");
+                assert!(routes.program.build.legacy_host_fallback.is_none());
                 let source = routes.program.plan.legalized_graph.as_ref().unwrap();
                 let address = std::ptr::from_ref(source.as_ref()).addr();
                 assert_eq!(
