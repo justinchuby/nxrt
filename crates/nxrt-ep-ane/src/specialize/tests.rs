@@ -4354,6 +4354,72 @@ fn native_video_patch_preserves_filter_and_frame_order() {
     }
 }
 
+fn transposed_activation_graph(trans_b: bool, n: usize) -> Graph {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let x = g.create_value(DataType::Float32, static_shape([2, 3, 5]));
+    g.add_input(x);
+    let shape = if trans_b { [n, 3] } else { [3, n] };
+    let weights = (0..n * 3)
+        .map(|i| {
+            let (k, c) = if trans_b {
+                (i % 3, i / 3)
+            } else {
+                (i / n, i % n)
+            };
+            if k == c % 3 { 1. } else { 0. }
+        })
+        .collect::<Vec<f32>>();
+    let w = weight(&mut g, DataType::Float32, &shape, &weights);
+    let bias = weight(&mut g, DataType::Float32, &[n], &vec![0.5f32; n]);
+    let y = op(
+        &mut g,
+        "Gemm",
+        &[x, w, bias],
+        &[2, 5, n],
+        &[
+            ("transA", Attribute::Int(1)),
+            ("transB", Attribute::Int(trans_b.into())),
+        ],
+    );
+    g.add_output(y);
+    g
+}
+
+#[test]
+fn transposed_activation_does_not_match_an_ordinary_linear() {
+    for trans_b in [false, true] {
+        let mut g = transposed_activation_graph(trans_b, 4);
+        plan(&g).unwrap();
+        let id = g.value(g.outputs()[0]).producer().unwrap();
+        assert_eq!(nxrt_ir::gemm::linear_trans_b(&g, g.node(id)), None);
+        g.node_mut(id)
+            .attributes_mut()
+            .insert("transA".into(), Attribute::Int(2));
+        assert!(plan(&g).is_err());
+    }
+}
+
+#[test]
+#[ignore = "requires Apple Neural Engine"]
+fn native_transposed_activation_preserves_batch_and_channel_order() {
+    let data = (0..30).map(|i| i as f32).collect::<Vec<_>>();
+    for trans_b in [false, true] {
+        for n in [1, 4] {
+            let y = run_native(transposed_activation_graph(trans_b, n), &[&data]);
+            assert_eq!(y[0].len(), 10 * n);
+            for (i, &value) in y[0].iter().enumerate() {
+                let index = i / n / 5 * 15 + (i % n % 3) * 5 + i / n % 5;
+                assert_eq!(
+                    value,
+                    data[index] + 0.5,
+                    "lane {i}, n={n}, transB={trans_b}"
+                );
+            }
+        }
+    }
+}
+
 fn head_projection(trans_b: bool) -> Graph {
     let mut g = Graph::new();
     g.set_opset_import("", 29);
