@@ -303,6 +303,82 @@ fn whole_host_offer_checks_source_tensor_metadata_and_output_owners() {
 }
 
 #[test]
+fn native_compiler_privately_upgrades_legacy_if_bodies_before_admission() {
+    let ep = provider(Arc::new(WeightStore::new()));
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 10);
+    let condition = graph.create_named_value("condition", DataType::Bool, static_shape([]));
+    let x = graph.create_named_value("x", DataType::Float32, static_shape([2]));
+    graph.add_input(condition);
+    graph.add_input(x);
+    let output = graph.create_named_value("output", DataType::Float32, static_shape([1, 2]));
+    graph.add_output(output);
+    let node = graph.insert_node(Node::new(
+        NodeId(0),
+        "If",
+        vec![Some(condition)],
+        vec![output],
+    ));
+    for (name, op) in [("then_branch", "Relu"), ("else_branch", "Neg")] {
+        let mut body = Graph::new();
+        let input = body.create_named_value("x", DataType::Float32, static_shape([2]));
+        // Scatter-10 has no standalone CPU handler. Its private replacement
+        // ScatterElements consumes the same inputs, while Unsqueeze gains axes.
+        let indices = body.create_named_value("indices", DataType::Int64, static_shape([2]));
+        body.set_initializer(
+            indices,
+            WeightRef::Inline(
+                TensorData::from_raw(
+                    DataType::Int64,
+                    vec![2],
+                    [1i64, 0].into_iter().flat_map(i64::to_le_bytes).collect(),
+                )
+                .into(),
+            ),
+        );
+        let reversed = body.create_named_value("reversed", DataType::Float32, static_shape([2]));
+        body.insert_node(Node::new(
+            NodeId(0),
+            "Scatter",
+            vec![Some(input), Some(indices), Some(input)],
+            vec![reversed],
+        ));
+        let row = body.create_named_value("row", DataType::Float32, static_shape([1, 2]));
+        let y = body.create_named_value("y", DataType::Float32, static_shape([1, 2]));
+        let mut unsqueeze = Node::new(NodeId(0), "Unsqueeze", vec![Some(reversed)], vec![row]);
+        unsqueeze
+            .attributes
+            .insert("axes".into(), Attribute::Ints(vec![0]));
+        body.insert_node(unsqueeze);
+        body.insert_node(Node::new(NodeId(0), op, vec![Some(row)], vec![y]));
+        body.add_output(y);
+        graph.set_subgraph(node, name, body);
+    }
+    let kernel = compile(&graph, node, &ep);
+    assert_eq!(graph.effective_opset(graph.node(node)), Some(10));
+    for body in graph.subgraphs().values() {
+        assert_eq!(body.node(NodeId(0)).op_type, "Scatter");
+        let original = body.node(NodeId(1));
+        assert_eq!(original.inputs().len(), 1);
+        assert!(original.attributes.contains_key("axes"));
+    }
+    drop(graph);
+    let input = Tensor::from_f32(&[2], &[-3., 2.]).unwrap();
+    for (flag, expected) in [(1, [2., 0.]), (0, [-2., 3.])] {
+        let condition = Tensor::from_raw(DataType::Bool, vec![], &[flag]).unwrap();
+        let outputs = kernel
+            .execute_kernel_sized(
+                &[view(&condition, &[]), view(&input, &[1])],
+                &[true],
+                nxrt_ep_api::resources::KernelExecutionContext::new(None, None),
+            )
+            .unwrap();
+        assert_eq!(outputs[0].as_ref().unwrap().shape, [1, 2]);
+        assert_eq!(floats(&outputs), expected);
+    }
+}
+
+#[test]
 fn native_compiler_executes_arbitrary_if_bodies_and_rebinds_dynamic_inputs() {
     let weights = Arc::new(WeightStore::new());
     let ep = provider(weights.clone());
@@ -515,7 +591,7 @@ fn native_compiler_executes_loop_and_scan_with_the_same_leaf_and_weight_store() 
 }
 
 #[test]
-fn selected_host_loop_checks_actual_scan_extent_before_publication() {
+fn host_loop_checks_actual_scan_extent_before_publication() {
     use nxrt_ep_api::{GraphKernelCompiler, TensorBodyOutputStorage};
 
     let weights = Arc::new(WeightStore::new());
@@ -567,23 +643,25 @@ fn selected_host_loop_checks_actual_scan_extent_before_publication() {
     let condition = Tensor::from_raw(DataType::Bool, vec![], &[1]).unwrap();
     let carry = Tensor::from_f32(&[2], &[0., 0.]).unwrap();
     let bank = Tensor::from_f32(&[2], &[1., 2.]).unwrap();
-    for trips in [3_i64, 1, 3] {
-        let count = Tensor::from_raw(DataType::Int64, vec![], &trips.to_le_bytes()).unwrap();
-        let result = kernel.execute_kernel_sized(
-            &[
-                view(&count, &[]),
-                view(&condition, &[]),
-                view(&carry, &[1]),
-                view(&bank, &[1]),
-            ],
-            &[true, true],
-            nxrt_ep_api::resources::KernelExecutionContext::new(None, None),
-        );
-        if trips == 3 {
-            assert_eq!(result.unwrap()[1].as_ref().unwrap().shape, [3, 2]);
-        } else {
-            let error = result.unwrap_err().to_string();
-            assert!(error.contains("output slot 1 shape [1, 2]"), "{error}");
+    for kernel in [kernel, compile(&graph, node, &cpu)] {
+        for trips in [3_i64, 1, 3] {
+            let count = Tensor::from_raw(DataType::Int64, vec![], &trips.to_le_bytes()).unwrap();
+            let result = kernel.execute_kernel_sized(
+                &[
+                    view(&count, &[]),
+                    view(&condition, &[]),
+                    view(&carry, &[1]),
+                    view(&bank, &[1]),
+                ],
+                &[true, true],
+                nxrt_ep_api::resources::KernelExecutionContext::new(None, None),
+            );
+            if trips == 3 {
+                assert_eq!(result.unwrap()[1].as_ref().unwrap().shape, [3, 2]);
+            } else {
+                let error = result.unwrap_err().to_string();
+                assert!(error.contains("output slot 1 shape [1, 2]"), "{error}");
+            }
         }
     }
 }
@@ -617,6 +695,7 @@ fn whole_host_discovery_declines_when_a_required_rewrite_cannot_run() {
         Err(nxrt_ir::graph_rewrite::OptimizerError::RequiredRewrite { .. })
     ));
     assert!(claim(&graph).unwrap().is_empty());
+    assert!(!cpu.claim_graph(&graph).unwrap().contains(&node));
 }
 
 #[test]

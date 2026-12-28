@@ -141,15 +141,31 @@ impl<E: ScopedHostGraph> NativeGraphKernel<E> {
 
     pub(crate) fn with_source_shapes(
         mut self,
-        source_shapes: SourceHostShapes,
+        mut source_shapes: SourceHostShapes,
     ) -> nxrt_ep_api::Result<Self> {
         if self.output_storage != TensorBodyOutputStorage::KernelOwned
-            || source_shapes.inputs.len() != self.input_slots
+            || source_shapes.inputs.len() != self.inputs.len()
             || source_shapes.outputs.len() != self.output_slots
         {
             return Err(EpError::KernelFailed(
                 "source shape validation needs a matching kernel-owned Host boundary; preserve its complete ordered input and output slots".into(),
             ));
+        }
+        // A control-flow kernel can have omitted slots, immutable captures or
+        // repeated operands. Bind each runtime port to its original ABI slot
+        // once so validation follows the same mapping as execution.
+        if self.input_slots != self.inputs.len()
+            || self
+                .inputs
+                .iter()
+                .enumerate()
+                .any(|(i, (_, slot))| i != *slot)
+        {
+            let mut slots = vec![None; self.input_slots];
+            for ((_, slot), shape) in self.inputs.iter().zip(source_shapes.inputs) {
+                slots[*slot] = shape;
+            }
+            source_shapes.inputs = slots;
         }
         self.source_shapes = Some(Box::new(source_shapes));
         Ok(self)
@@ -350,6 +366,45 @@ mod tests {
         assert_eq!(output.bytes.as_ref(), &[3, 5]);
         assert_eq!(output.bytes.as_ref().as_ptr().cast(), original);
         assert!(execute(false).unwrap()[0].is_none());
+    }
+
+    #[test]
+    fn source_shapes_follow_the_bound_abi_slot_after_an_omitted_input() {
+        let mut source = Graph::new();
+        let input = source.create_named_value("input", DataType::Uint8, vec![2.into()]);
+        let graph = NativeGraphKernel::new(
+            Outputs(VecDeque::from([Tensor::from_raw(
+                DataType::Uint8,
+                vec![2],
+                &[3, 5],
+            )
+            .unwrap()])),
+            None,
+            vec![("input".into(), 1)],
+            2,
+            1,
+            TensorBodyOutputStorage::KernelOwned,
+        )
+        .unwrap()
+        .with_source_shapes(SourceHostShapes::new(&source, &[input], &[input]))
+        .unwrap();
+        let bytes = [3_u8, 5];
+        let input = TensorView::new(
+            nxrt_ep_api::DevicePtr(bytes.as_ptr().cast()),
+            DataType::Uint8,
+            &[2],
+            &[1],
+            nxrt_ep_api::DeviceId::cpu(),
+        );
+        let missing = TensorView::absent(DataType::Uint8);
+        let result = graph
+            .execute_kernel_sized(
+                &[missing, input],
+                &[true],
+                KernelExecutionContext::new(None, None),
+            )
+            .unwrap();
+        assert_eq!(result[0].as_ref().unwrap().shape, [2]);
     }
 
     #[test]
