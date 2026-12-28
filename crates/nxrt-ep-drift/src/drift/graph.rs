@@ -36,6 +36,7 @@ use super::{
 mod affine_projection;
 mod append;
 mod flat_swiglu;
+mod group;
 mod half_attention;
 mod half_causal;
 mod half_layer;
@@ -296,13 +297,13 @@ enum CenteredNorm {
     Group,
 }
 
-fn normalize_centered(
+fn centered_statistics(
     builder: &mut Builder,
     x: &Value,
     mask: u32,
     eps: f32,
     kind: CenteredNorm,
-) -> Result<Value> {
+) -> Result<(Value, Value)> {
     let mean = builder.reduce(crate::drift::builder::Reduction::Mean, x, mask)?;
     let centered = builder.binary(Binary::Sub, x, &mean)?;
     // Match the channel kernel's residual-mean correction for large offsets.
@@ -317,16 +318,18 @@ fn normalize_centered(
     let eps_c = builder.constant(Tensor::new([1; 4], Scalar::F32)?, &eps.to_le_bytes())?;
     let var_eps = builder.binary(Binary::Add, &var, &eps_c)?;
     let std = builder.unary(Unary::Sqrt, &var_eps)?;
-    if matches!(kind, CenteredNorm::Group) {
-        // Match RegionProgram::normalize_rows, including the rounding
-        // of the inverse before multiplication on deep residual paths.
-        let one = builder.constant(Tensor::new([1; 4], Scalar::F32)?, &1f32.to_le_bytes())?;
-        let one = expand_wire(builder, &one, std.shape())?;
-        let inverse = builder.binary(Binary::Div, &one, &std)?;
-        builder.binary(Binary::Mul, &centered, &inverse)
-    } else {
-        builder.binary(Binary::Div, &centered, &std)
-    }
+    Ok((centered, std))
+}
+
+fn normalize_centered(
+    builder: &mut Builder,
+    x: &Value,
+    mask: u32,
+    eps: f32,
+    kind: CenteredNorm,
+) -> Result<Value> {
+    let (centered, std) = centered_statistics(builder, x, mask, eps, kind)?;
+    builder.binary(Binary::Div, &centered, &std)
 }
 
 fn graph_channel_norm(graph: &Graph, node: &Node, version: u64) -> Option<f32> {
@@ -12202,8 +12205,6 @@ MAIN_FUNCTION($0) {{
             let mut affine = [1; 4];
             affine[channel_axis] = x.shape()[channel_axis];
             let mask = (0b1111 << (channel_axis + 1)) & 0b1111;
-            let scale = builder.reshape(scale, affine)?;
-            let bias = builder.reshape(bias, affine)?;
             let normed = if node.op_type == "GroupNormalization" {
                 // Normalize a contiguous row per (batch, group), then
                 // restore logical channels before the per-channel affine.
@@ -12212,12 +12213,24 @@ MAIN_FUNCTION($0) {{
                     .and_then(|spec| spec.group_matrix())
                     .ok_or_else(|| unsupported(node, "invalid grouped normalization geometry"))?;
                 let rows = builder.reshape(x, matrix)?;
-                let normalized =
-                    normalize_centered(builder, &rows, 0b1000, eps, CenteredNorm::Group)?;
+                let (centered, std) =
+                    centered_statistics(builder, &rows, 0b1000, eps, CenteredNorm::Group)?;
+                // Match RegionProgram::normalize_rows, including rounding
+                // the inverse before multiplication on deep residual paths.
+                let one =
+                    builder.constant(Tensor::new([1; 4], Scalar::F32)?, &1f32.to_le_bytes())?;
+                let one = expand_wire(builder, &one, std.shape())?;
+                let inverse = builder.binary(Binary::Div, &one, &std)?;
+                if subgroup && rank == 4 && group::aligned(x.shape(), matrix) {
+                    return group::emit(builder, x.shape(), &centered, &inverse, scale, bias);
+                }
+                let normalized = builder.binary(Binary::Mul, &centered, &inverse)?;
                 builder.reshape(&normalized, x.shape())?
             } else {
                 normalize_centered(builder, x, mask, eps, CenteredNorm::Instance)?
             };
+            let scale = builder.reshape(scale, affine)?;
+            let bias = builder.reshape(bias, affine)?;
             let scaled = builder.binary(Binary::Mul, &normed, &scale)?;
             builder.binary(Binary::Add, &scaled, &bias)
         }
