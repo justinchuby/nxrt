@@ -261,10 +261,13 @@ impl Visibility {
         if g.value(*out).dtype() != DataType::Bool || g.value(x).dtype() != DataType::Float32 {
             return None;
         }
-        let [rows, total]: [usize; 2] = dims(g, *out).ok()?.try_into().ok()?;
-        if dims(g, x).ok()? != [rows, total] {
+        if dims(g, x).ok()? != dims(g, *out).ok()? {
             return None;
         }
+        let x = unsqueezed_source(g, x).unwrap_or(x);
+        let [rows, total] = dims(g, x).ok()?[..] else {
+            return None;
+        };
         let (src, left, right, fill) = if let Some(id) = g.value(x).producer() {
             let pad = g.node(id);
             let ([0, 0, left, right], fill) = movement::constant_padding(g, pad).ok()? else {

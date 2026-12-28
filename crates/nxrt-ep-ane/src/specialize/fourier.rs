@@ -10,6 +10,7 @@ const MAX_FEATURES: usize = 16_384;
 pub(crate) struct Fourier {
     frequencies: Arc<[f32]>,
     sin_first: bool,
+    truncate_input: bool,
     coordinate_scale: Option<f32>,
     phase_scale: Option<f32>,
     pub(crate) fixed_features: Vec<f32>,
@@ -91,6 +92,7 @@ impl Fourier {
         let mut suffix: &[f32] = &[];
         let mut coordinate_scale = None;
         let mut subtract = None;
+        let mut truncate_input = false;
         while dims(g, x)
             .ok()?
             .iter()
@@ -101,6 +103,7 @@ impl Fourier {
                 let mut result = Self {
                     frequencies: frequencies.into(),
                     sin_first,
+                    truncate_input,
                     coordinate_scale,
                     phase_scale,
                     subtract,
@@ -117,7 +120,8 @@ impl Fourier {
             // An intervening nonzero test or narrowing changes the coordinate, even
             // when a later Cast restores its original floating type.
             if node.op_type == "Cast" && !casts_to_fp32(node) {
-                return None;
+                truncating_feed(g, node)?;
+                truncate_input = true;
             }
             // Appended reference coordinates bypass the scale on the live
             // branch. Precompute their rows once to avoid an ANE concat.
@@ -172,6 +176,11 @@ impl Fourier {
     }
 
     pub(crate) fn write(&self, coordinate: f32, dst: &mut [f32]) {
+        let coordinate = if self.truncate_input {
+            truncate(coordinate)
+        } else {
+            coordinate
+        };
         let coordinate = self
             .coordinate_scale
             .map_or(coordinate, |scale| coordinate * scale);

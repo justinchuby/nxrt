@@ -11,6 +11,7 @@ mod mask;
 #[derive(Clone)]
 pub(super) enum Transform {
     Fourier(Fourier),
+    Truncate,
     Coordinates(fourier::Coordinates),
     Indices(usize),
     RowSelector { last: bool },
@@ -362,7 +363,7 @@ impl Compiler<'_> {
                 let x = self.value(id)?;
                 return movement::gather_runs(g, &self.b, n, x);
             }
-            return movement::gather(g, &self.b, n);
+            return movement::gather(g, &self.b, n, &dims(g, out)?);
         }
         if let Some(view) = self.filters.get(&out) {
             return view.bind(g, &self.b, out);
@@ -828,6 +829,56 @@ fn casts_to(n: &Node, dtype: DataType) -> bool {
         && n.attributes.len() == 1
         && n.attr("to").and_then(|a| a.as_int()) == Some(dtype.to_onnx().into())
 }
+fn private_fp32_consumers(g: &Graph, out: ValueId) -> bool {
+    !g.value(out).is_graph_output()
+        && !g.uses(out).is_empty()
+        && g.uses(out).iter().all(|&(id, slot)| {
+            let next = g.node(id);
+            slot == 0
+                && next.op_type == "Cast"
+                && casts_to_fp32(next)
+                && matches!(next.outputs(), [Some(y)] if g.value(*y).dtype() == DataType::Float32)
+        })
+}
+
+fn unsqueezed_source(g: &Source, out: ValueId) -> Option<ValueId> {
+    let view = producer(g, out, "Unsqueeze").ok()?;
+    let [Some(src), Some(axes)] = *view.inputs() else {
+        return None;
+    };
+    let values = ints(g, axes).ok()?;
+    (view.attributes.is_empty()
+        && g.value(src).dtype() == g.value(out).dtype()
+        && dims(g, axes).ok()? == [values.len()]
+        && nxrt_ir::shape_transform::unsqueeze(&dims(g, src).ok()?, &values, 1).ok()?
+            == dims(g, out).ok()?)
+    .then_some(src)
+}
+
+// Read the original FP32 surface before FP16 rounding. Only an explicit
+// return to FP32 can consume the resulting private integer value.
+fn truncating_feed(g: &Graph, n: &Node) -> Option<(ValueId, usize)> {
+    if n.op_type != "Cast" || !casts_to(n, DataType::Int64) {
+        return None;
+    }
+    let [Some(out)] = *n.outputs() else {
+        return None;
+    };
+    let x = n.inputs()[0]?;
+    if g.value(x).dtype() != DataType::Float32
+        || g.value(out).dtype() != DataType::Int64
+        || !private_fp32_consumers(g, out)
+        || dims(g, x).ok()? != dims(g, out).ok()?
+    {
+        return None;
+    }
+    Some((out, g.inputs().iter().position(|&v| v == x)?))
+}
+
+pub(super) fn truncate(x: f32) -> f32 {
+    (x as i64) as f32
+}
+
 fn promoted_inputs(
     g: &Source,
     order: &[nxrt_ir::NodeId],
@@ -1050,6 +1101,10 @@ fn build_source(g: &Source) -> Result<lower::Plan> {
     let half_output = mixed_ports(g);
     let order = g.topological_order()?;
     let mut captured = HashSet::new();
+    let truncated = order
+        .iter()
+        .filter_map(|&id| truncating_feed(g, g.node(id)))
+        .collect::<HashMap<_, _>>();
     let masks = order
         .iter()
         .filter_map(|&id| mask::Visibility::detect(g, g.node(id), &mut captured))
@@ -1091,6 +1146,7 @@ fn build_source(g: &Source) -> Result<lower::Plan> {
                     g.value(v).dtype() != DataType::Float32
                         && !(half_output && g.value(v).dtype() == DataType::Float16)
                         && !captured.contains(&v)
+                        && !truncated.contains_key(&v)
                         && !promoted.contains(&v)
                         && !selectors.contains_key(&v)
                         && !projection_result(g, n, v)
@@ -1140,8 +1196,8 @@ fn build_source(g: &Source) -> Result<lower::Plan> {
         if !live.contains(&out) {
             continue;
         }
-        if masks.contains_key(&out) || offsets.contains_key(&out) {
-            // The feed packs the mask directly. Other uses keep Pad live.
+        if masks.contains_key(&out) || offsets.contains_key(&out) || truncated.contains_key(&out) {
+            // Only the transformed branch skips the original feed.
             continue;
         }
         if let Some(r) =
@@ -1149,7 +1205,7 @@ fn build_source(g: &Source) -> Result<lower::Plan> {
         {
             live.extend(r.sources());
             regions.insert(out, r);
-        } else if matches!(n.op_type.as_str(), "Reshape" | "Transpose")
+        } else if matches!(n.op_type.as_str(), "Reshape" | "Transpose" | "Unsqueeze")
             && let Some(view) = projection::FilterView::detect(g, out)
         {
             filters.insert(out, view);
@@ -1265,6 +1321,23 @@ fn build_source(g: &Source) -> Result<lower::Plan> {
         if !live.contains(&out) {
             continue;
         }
+        if let Some(&slot) = truncated.get(&out) {
+            let shape = dims(g, out)?;
+            let port = c.b.placeholder(
+                [nxrt_ir::checked_numel(&shape).ok_or("invalid cast dimensions")?],
+                Float32,
+            )?;
+            inputs.insert(port, (slot, Some(Transform::Truncate)));
+            c.values.insert(
+                out,
+                if shape.len() <= 1 {
+                    port
+                } else {
+                    reshape(&c.b, &port, &shape)?
+                },
+            );
+            continue;
+        }
         if let Some(&(slot, batch, last)) = selectors.get(&out) {
             let port = c.b.placeholder([batch], ane::DataType::UInt16)?;
             inputs.insert(port, (slot, Some(Transform::RowSelector { last })));
@@ -1281,6 +1354,14 @@ fn build_source(g: &Source) -> Result<lower::Plan> {
         if let Some((slot, mask)) = masks.get(&out) {
             let (port, visibility) = mask.bind(&c.b)?;
             inputs.insert(port, (*slot, Some(Transform::Mask(mask.clone()))));
+            let target = dims(g, out)?;
+            let visibility = if matches!(mask, mask::Visibility::Nonzero { .. })
+                && visibility.shape() != target
+            {
+                reshape(&c.b, &visibility, &target)?
+            } else {
+                visibility
+            };
             c.values.insert(out, visibility);
             continue;
         }

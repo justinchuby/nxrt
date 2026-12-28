@@ -469,6 +469,17 @@ impl FeedSpec {
         let i = self.index;
         let dense = host::dense_bytes(v)?;
         let bytes = dense.as_ref();
+        if let Some(specialize::Transform::Truncate) = self.transform {
+            let (lanes, tail) = bytes.as_chunks::<4>();
+            if self.dtype != DataType::Float32 || !tail.is_empty() {
+                return Err(error("expected FP32 input for INT64 cast"));
+            }
+            return buf
+                .write_f32_from(lanes, |&lane| {
+                    specialize::truncate(f32::from_ne_bytes(lane))
+                })
+                .map_err(error);
+        }
         if let Some(specialize::Transform::Coordinates(bank)) = &self.transform {
             return write_features(buf, |dst| bank.write(bytes, dst));
         }

@@ -300,8 +300,9 @@ with optional bias, history, SiLU and a raw input history output.
 
 RotaryEmbedding supports packed and head-major inputs with per-token
 sine and cosine tables, including partial and interleaved rotation. Static
-rank-two Gather indices select rows or columns from immutable matrices at
-compile time. Grouped Attention accepts explicit zero softcap and internal
+vector or matrix Gather indices select slices of immutable FP32 tensors
+at compile time. A following filter-only Reshape or Unsqueeze folds into
+the same constant, including repeated or negative kernel indices. Grouped Attention accepts explicit zero softcap and internal
 FP16 or BF16 projections with matching operand types. Positive softcap and
 runtime position IDs remain unsupported.
 
@@ -418,7 +419,9 @@ branches concatenated along the last axis. Computing the angles in FP32
 avoids rounding the phase before evaluating the periodic functions. The
 EP writes the bounded feature row directly into the input IOSurface and
 shares that binding within a wave. Other live consumers retain their
-original graph dependencies. The compiled graph still uses FP16 compute.
+original graph dependencies. For FP32 feeds cast to INT64 and back, the EP
+truncates before scaling or staging to FP16. Boolean masks lifted through
+static Unsqueeze test the original FP32 values for nonzero. The compiled graph still uses FP16 compute.
 
 To replay the 512 × 512 image regression from the repository root, set
 `SD` to the export above and use a fresh fixture directory. The generator

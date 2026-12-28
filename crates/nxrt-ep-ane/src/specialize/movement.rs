@@ -485,42 +485,51 @@ pub(super) fn gather_runs(g: &Source, b: &Builder, n: &Node, x: Tensor) -> Resul
 
 /// Fold an immutable bias table at compilation. MIL only accepts dynamic
 /// UInt16 gather indices, so embed the selected values in the program.
-pub(super) fn gather(g: &Source, b: &Builder, n: &Node) -> Result<Tensor> {
+// Stream the selected slices into their final constant, including any
+// filter view. No expanded checkpoint or runtime Gather is needed.
+pub(super) fn gather(g: &Source, b: &Builder, n: &Node, target: &[usize]) -> Result<Tensor> {
     let data = input(n, 0)?;
-    let [rows, width] = dims(g, data)?[..] else {
-        return Err("expected a matrix for static Gather".into());
-    };
+    let source = dims(g, data)?;
     let id = input(n, 1)?;
     let index_shape = dims(g, id)?;
-    if !matches!(index_shape.len(), 1 | 2) {
-        return Err("expected vector or matrix Gather indices".into());
+    if n.inputs().len() != 2
+        || !n.attributes.keys().all(|k| k == "axis")
+        || !matches!(index_shape.len(), 1 | 2)
+    {
+        return Err("expected static Gather with vector or matrix indices".into());
     }
-    let axis = axis(n, 2)?;
-    let (bound, shape) = if axis == 0 {
-        (rows, [index_shape.as_slice(), &[width]].concat())
-    } else {
-        (width, [&[rows], index_shape.as_slice()].concat())
-    };
-    if dims(g, n.outputs()[0].unwrap())? != shape {
+    let axis = axis(n, source.len())?;
+    let suffix = &source[axis + 1..];
+    let shape = [&source[..axis], index_shape.as_slice(), suffix].concat();
+    if dims(
+        g,
+        n.outputs()
+            .first()
+            .copied()
+            .flatten()
+            .ok_or("missing Gather output")?,
+    )? != shape
+        || nxrt_ir::checked_numel(&shape).ok_or("Gather size overflow")?
+            != nxrt_ir::checked_numel(target).ok_or("Gather target overflow")?
+    {
         return Err(format!("expected Gather axis {axis} output {shape:?}").into());
     }
+    let bound = source[axis];
+    let stride = nxrt_ir::checked_numel(suffix).ok_or("Gather stride overflow")?;
+    let group = bound
+        .checked_mul(stride)
+        .filter(|&n| n > 0)
+        .ok_or("invalid Gather extent")?;
     let values = floats(g, data)?;
     let indices = fixed_indices(g, id, bound)?.collect::<Result<Vec<_>>>()?;
-    if axis == 0 {
-        return embed(
-            b,
-            &shape,
-            indices
-                .into_iter()
-                .flat_map(|i| values[i * width..(i + 1) * width].iter().copied()),
-        );
-    }
     embed(
         b,
-        &shape,
-        values
-            .chunks_exact(width)
-            .flat_map(|row| indices.iter().map(move |&i| row[i])),
+        target,
+        values.chunks_exact(group).flat_map(|row| {
+            indices
+                .iter()
+                .flat_map(move |&i| row[i * stride..(i + 1) * stride].iter().copied())
+        }),
     )
 }
 

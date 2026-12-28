@@ -6677,3 +6677,157 @@ fn native_bf16_round_trip() {
         assert_eq!(v, wanted, "{a}");
     }
 }
+
+fn feed_cast(g: &mut Graph, x: ValueId, y: ValueId) {
+    let mut cast = Node::new(NodeId(0), "Cast", vec![Some(x)], vec![y]);
+    cast.attributes.insert(
+        "to".into(),
+        Attribute::Int(g.value(y).dtype().to_onnx().into()),
+    );
+    g.insert_node(cast);
+}
+
+fn truncated_coordinates(fourier: bool) -> (Graph, ValueId) {
+    let mut g = if fourier {
+        fourier_rows(false, Some(false), 4, false)
+    } else {
+        let mut g = Graph::new();
+        g.set_opset_import("", 29);
+        let coord = g.create_value(DataType::Float32, static_shape([4]));
+        g.add_input(coord);
+        let neg = op(&mut g, "Neg", &[coord], &[4], &[]);
+        g.add_output(neg);
+        g
+    };
+    let coord = g.inputs()[0];
+    let input = g.create_value(DataType::Float32, static_shape([4]));
+    g.set_inputs(vec![input]);
+    let integer = g.create_value(DataType::Int64, static_shape([4]));
+    feed_cast(&mut g, input, integer);
+    feed_cast(&mut g, integer, coord);
+    let neg = op(&mut g, "Neg", &[input], &[4], &[]);
+    g.add_output(neg);
+    (g, integer)
+}
+
+#[test]
+fn truncate_before_fourier_scaling_only_on_private_branch() {
+    let (mut g, integer) = truncated_coordinates(true);
+    let p = build(&g).unwrap();
+    assert!(p.inputs.values().any(|(slot, t)| *slot == 0 && t.is_none()));
+    let mut count = 0;
+    for (_, transform) in p.inputs.values() {
+        if let Some(Transform::Fourier(f)) = transform {
+            for (val, expected) in [(1.99999, 1f32), (-1.99999, -1.), (-0.99999, 0.)] {
+                let mut dst = [0.; 6];
+                f.write(val, &mut dst);
+                let (s, c) = (expected * 1000. * 0.94537).sin_cos();
+                assert!([(s, c), (c, s)].contains(&(dst[0], dst[3])));
+            }
+            count += 1;
+        }
+    }
+    assert_eq!(count, 2);
+    g.add_output(integer);
+    assert!(build(&g).is_err());
+}
+
+#[test]
+#[ignore = "requires Apple Neural Engine"]
+fn native_truncation_does_not_round_or_change_siblings() {
+    let (g, _) = truncated_coordinates(false);
+    let out = run_native(g, &[&[1.99999, -1.99999, -0.99999, 2.5]]);
+    assert_eq!(out[0], [-1., 1., 0., -2.]);
+    assert_eq!(out[1], [-2., 2., 1., -2.5]);
+}
+
+fn lifted_mask() -> (Graph, ValueId) {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let x = g.create_value(DataType::Float32, static_shape([2, 2]));
+    g.add_input(x);
+    let axes = weight(&mut g, DataType::Int64, &[2], &[1i64, -2]);
+    let shape = [2, 1, 1, 2];
+    let view = op(&mut g, "Unsqueeze", &[x, axes], &shape, &[]);
+    let m = g.create_value(DataType::Bool, static_shape(shape));
+    feed_cast(&mut g, view, m);
+    let a = weight(&mut g, DataType::Float32, &shape, &[2f32; 4]);
+    let b = weight(&mut g, DataType::Float32, &[1], &[-1f32]);
+    let y = op(&mut g, "Where", &[m, a, b], &shape, &[]);
+    g.add_output(y);
+    (g, axes)
+}
+
+#[test]
+fn lifted_visibility_requires_fixed_axes() {
+    let (mut g, axes) = lifted_mask();
+    assert!(
+        build(&g)
+            .unwrap()
+            .inputs
+            .values()
+            .any(|(_, t)| matches!(t, Some(Transform::Mask(_))))
+    );
+    g.add_input(axes);
+    assert!(build(&g).is_err());
+}
+
+#[test]
+#[ignore = "requires Apple Neural Engine"]
+fn native_lifted_visibility_keeps_tiny_nonzero() {
+    let out = run_native(lifted_mask().0, &[&[0., -1e-30, 1e-30, -0.]]);
+    assert_eq!(out[0], [-1., 2., 2., -1.]);
+}
+
+fn gathered_filter(last: i64) -> (Graph, ValueId) {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let x = g.create_value(DataType::Float32, static_shape([1, 2, 3, 2]));
+    g.add_input(x);
+    let w = weight(
+        &mut g,
+        DataType::Float32,
+        &[2, 2, 2],
+        &[1f32, 2., 3., 4., 5., 6., 7., 8.],
+    );
+    let ids = weight(&mut g, DataType::Int64, &[3], &[-1i64, 0, last]);
+    let taps = op(
+        &mut g,
+        "Gather",
+        &[w, ids],
+        &[2, 2, 3],
+        &[("axis", Attribute::Int(-1))],
+    );
+    let axis = weight(&mut g, DataType::Int64, &[1], &[3i64]);
+    let filter = op(&mut g, "Unsqueeze", &[taps, axis], &[2, 2, 3, 1], &[]);
+    let y = op(&mut g, "Conv", &[x, filter], &[1, 2, 1, 2], &[]);
+    g.add_output(y);
+    (g, ids)
+}
+
+#[test]
+fn gathered_filter_is_one_constant_and_requires_fixed_valid_taps() {
+    let (mut g, ids) = gathered_filter(1);
+    let p = build(&g).unwrap();
+    let mil = p
+        .graph
+        .program(&p.outputs, &[Float32])
+        .unwrap()
+        .mil()
+        .unwrap();
+    assert_eq!(mil.text.matches(" = const(").count(), 1);
+    assert!(!mil.text.contains("gather(") && !mil.text.contains("reshape("));
+    g.add_input(ids);
+    assert!(build(&g).is_err());
+    assert!(build(&gathered_filter(2).0).is_err());
+}
+
+#[test]
+#[ignore = "requires Apple Neural Engine"]
+fn native_gathered_filter_keeps_repeated_negative_taps() {
+    let out = run_native(
+        gathered_filter(1).0,
+        &[&[1., 0., 0., 1., 2., 0., 0., 1., 1., 0., 0., 2.]],
+    );
+    assert_eq!(out[0], [9., 13., 25., 29.]);
+}
