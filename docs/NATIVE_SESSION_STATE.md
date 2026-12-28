@@ -172,10 +172,15 @@ The snapshot must match the prefix tokens, length, model, physical origin
 and conditioning. This cache skips graphs with hidden kernel progression or
 private proposer state requiring owner retention.
 
-Native recurrent checkpoints reserve Host bytes for the payload and full
-radix key before copying state. The first published checkpoint registers
-the cache with its Host memory authority. Under pressure, any claim on
-that authority can reclaim idle snapshots in least-recently-used order.
+Native recurrent checkpoints share completed, immutable Host tensors
+with their decoder and copy mutable bindings. Before capture, reserve the
+full radix key and any payload without matching Host and process grants.
+The key belongs to the index. The payload quota follows the restored state
+until its last owner drops, even if the index evicts the entry first.
+
+The first published checkpoint registers the cache with its Host memory
+authority. Under pressure, any claim on that authority can reclaim idle
+snapshots in least-recently-used order.
 An in-flight restore pins its snapshot. The governor checks actual free
 capacity again before granting the claim. Eviction can increase replay
 work on the next prompt but leaves committed sessions unchanged.

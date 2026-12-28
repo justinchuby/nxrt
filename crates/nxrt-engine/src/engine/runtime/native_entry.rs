@@ -405,27 +405,7 @@ impl Engine {
                 resume_from = boundary;
                 prepared_boundary = true;
             }
-            // Charge the full key even when an ancestor shares a radix edge.
-            // Reserve before copying tensors. The governor can ask idle caches
-            // for the shortfall and rechecks the actual ledger after release.
-            let capture = (|| -> anyhow::Result<_> {
-                let bytes = native.snapshot_reservation_bytes()?
-                    .checked_add(u64::try_from(std::mem::size_of_val(key.as_slice()))?)
-                    .context("Native prefix key and snapshot exceed the Host byte limit, shorten the semantic prefix")?;
-                let lease = nxrt_memory_governor::MemoryGovernor::reserve(
-                    self.governor.memory(),
-                    nxrt_memory_api::Tier::Host,
-                    bytes,
-                    Holder::RecurrentPrefixSnapshot.role(),
-                    Holder::RecurrentPrefixSnapshot.id(),
-                )?;
-                Ok(NativePrefixSnapshot {
-                    snapshot: native.snapshot_past()?,
-                    loaded_identity: native.state_identity,
-                    origin: Arc::clone(native.physical_output_origin()),
-                    lease,
-                })
-            })();
+            let capture = NativePrefixSnapshot::capture(native, self.governor.memory(), &key);
             match capture {
                 Ok(snapshot) => {
                     pending_prefix = Some(PendingNativePrefix::Recurrent(key, Arc::new(snapshot)))
