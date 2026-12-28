@@ -284,13 +284,30 @@ fn controlled_device_covers_create_only_the_selected_host_compiler() {
     assert_eq!(forks.load(Ordering::Relaxed), 0);
     assert_eq!(stats()[3], 1);
     drop(whole);
-    let split = build(mixed);
+    let mut session = build(mixed).unwrap();
     if !crate::session_build::hetero_placement_env_enabled(true) {
-        assert!(split.is_err());
+        // Without pins this registration can still execute the entire
+        // graph using its standalone CPU kernels.
+        let placement = &session
+            .placement_plan()
+            .unwrap()
+            .heterogeneous
+            .node_placement;
+        assert_eq!(placement.len(), 3);
+        assert!(
+            placement.values().all(|owner| *owner == EpId(1)),
+            "{placement:?}"
+        );
+        assert_eq!(
+            session.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
+            [-3.]
+        );
         assert_eq!(stats()[3], 1);
+        assert!(issuer.compiled_host_claims.lock().unwrap().is_empty());
+        drop(session);
+        assert_eq!(group.stats().active_sessions, 0);
         return;
     }
-    let mut session = split.unwrap();
     assert_eq!(forks.load(Ordering::Relaxed), 1);
     assert_eq!(stats()[3], 3);
     let plan = session.heterogeneous_plan().unwrap();
