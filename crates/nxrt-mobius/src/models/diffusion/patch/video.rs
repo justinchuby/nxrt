@@ -2,6 +2,7 @@
 use super::super::{StreamAttention, TimeEmbedding, attend};
 use super::*;
 use crate::nn::RmsNorm;
+pub mod animation;
 mod dual;
 pub use dual::{DualTime, History};
 
@@ -124,7 +125,7 @@ fn prefix_attention(
 
 impl VideoTransformer {
     pub fn build(&self, limits: Limits) -> Result<Graph> {
-        self.build_inner(limits, None)
+        self.build_inner(limits, None, None)
     }
     pub fn build_dual(&self, limits: Limits, dual: &DualTime) -> Result<Graph> {
         if self.patch[0] != 1
@@ -136,9 +137,21 @@ impl VideoTransformer {
                 "dual time requires per-frame square patches without control blocks",
             ));
         }
-        self.build_inner(limits, Some(dual))
+        self.build_inner(limits, Some(dual), None)
     }
-    fn build_inner(&self, limits: Limits, dual: Option<&DualTime>) -> Result<Graph> {
+    pub fn build_animation(
+        &self,
+        limits: Limits,
+        animation: &animation::Animation,
+    ) -> Result<Graph> {
+        self.build_inner(limits, None, Some(animation))
+    }
+    fn build_inner(
+        &self,
+        limits: Limits,
+        dual: Option<&DualTime>,
+        animation: Option<&animation::Animation>,
+    ) -> Result<Graph> {
         let d = self.output.input_width();
         let b = self.batch;
         let bad = || invalid("invalid video patch, frame group or attention geometry");
@@ -242,6 +255,7 @@ impl VideoTransformer {
         let delta = dual
             .map(|m| g.input("r_timestep", F, tshape).map(|r| (m, r)))
             .transpose()?;
+        let animation = animation.map(|a| a.inputs(&mut g, self)).transpose()?;
         let inputs = if let Some(c) = &self.control {
             let z = g.input(
                 "control_hidden_states",
@@ -313,6 +327,14 @@ impl VideoTransformer {
             [&self.projection[0], &self.projection[1]],
             self.patch,
         )?;
+        let face = if let Some((a, pose, pixels)) = animation {
+            let offset = project(op, pose, [&a.pose[0], &a.pose[1]], self.patch)?;
+            let offset = animation::prepend(op, &offset, 1, (h * w) as i64)?;
+            x = op.add(&x, &offset)?;
+            Some((a, a.encode(op, pixels, self)?))
+        } else {
+            None
+        };
         if let Some(past) = prefix {
             x = op.onnx(
                 "Concat",
@@ -444,6 +466,11 @@ impl VideoTransformer {
         // control state, never the updated backbone or the previous scaled hint.
         for (i, block) in self.blocks.iter().enumerate() {
             x = apply(op, block, x)?;
+            if let Some((a, context)) = &face
+                && i.is_multiple_of(a.interval)
+            {
+                x = a.inject(op, self, i, x, context)?;
+            }
             if let Some((state, scales, stages)) = &mut control
                 && let Some((index, stage)) = stages.next_if(|(_, stage)| stage.layer == i)
             {

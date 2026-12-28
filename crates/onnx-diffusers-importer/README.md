@@ -444,6 +444,16 @@ image_dim]. The graph combines the two rows per sample before adding the
 original learned positions. Image and caption attention share the query
 projection and normalize scores independently.
 
+For Wan Animate use `VideoDenoiser::WanAnimate { extent, face_frames }`.
+The leading reference frame counts toward the latent extent. Provide FP32
+`pose_hidden_states` [batch, latent_channels, frames - 1, height, width] and
+`face_pixel_values` [batch, 3, face_frames, size, size] at the configured
+motion encoder resolution. Use single-frame patches and choose face_frames
+so ceil(face_frames / 4) equals frames - 1. The graph includes batched RGB
+motion encoding, reduced QR synthesis from the original checkpoint, causal
+face encoding and frame-local adapters. Supply already encoded pose latents
+and the configured caption and image embeddings.
+
 For Wan VACE use `VideoDenoiser::WanVace { extent, control_frames }` with the
 same video and caption inputs. Add FP32 `control_hidden_states`
 [batch, vace_in_channels, control_frames, height, width] and a rank-one

@@ -1,4 +1,5 @@
 use super::*;
+mod animate;
 
 fn snapshot(model: VideoDenoiser, depth: usize) -> TempDir {
     fixture(model, depth, false)
@@ -8,6 +9,7 @@ fn fixture(model: VideoDenoiser, depth: usize, image: bool) -> TempDir {
     checkpoint(model, depth, image, None)
 }
 fn checkpoint(model: VideoDenoiser, depth: usize, image: bool, gain: Option<usize>) -> TempDir {
+    let animate = matches!(model, VideoDenoiser::WanAnimate { .. });
     let helios = matches!(model, VideoDenoiser::Helios { .. });
     let far = matches!(model, VideoDenoiser::AnyFlowFar { .. });
     let dual = far || matches!(model, VideoDenoiser::AnyFlow { .. });
@@ -17,7 +19,9 @@ fn checkpoint(model: VideoDenoiser, depth: usize, image: bool, gain: Option<usiz
     let vace = matches!(model, VideoDenoiser::WanVace { .. });
     let root = tempdir().unwrap();
     let t = if helios || dual || sky || image { 1 } else { 2 };
-    let name = if helios {
+    let name = if animate {
+        "WanAnimateTransformer3DModel"
+    } else if helios {
         "HeliosTransformer3DModel"
     } else if far {
         "AnyFlowFARTransformer3DModel"
@@ -36,6 +40,19 @@ fn checkpoint(model: VideoDenoiser, depth: usize, image: bool, gain: Option<usiz
  "in_channels":2,"out_channels":1,"text_dim":10,"freq_dim":8,"ffn_dim":24,"num_layers":depth,
  "cross_attn_norm":!sky,"qk_norm":"rms_norm_across_heads","eps":1e-6,"image_dim":null,
  "added_kv_proj_dim":null,"rope_max_seq_len":16,"pos_embed_seq_len":null});
+    if animate {
+        cfg["in_channels"] = json!(8);
+        cfg["latent_channels"] = json!(2);
+        cfg["motion_encoder_channel_sizes"] = json!({"4":5,"8":4});
+        cfg["motion_encoder_size"] = json!(8);
+        cfg["motion_style_dim"] = json!(6);
+        cfg["motion_dim"] = json!(3);
+        cfg["motion_encoder_dim"] = json!(8);
+        cfg["face_encoder_hidden_dim"] = json!(6);
+        cfg["face_encoder_num_heads"] = json!(2);
+        cfg["inject_face_latents_blocks"] = json!(1);
+        cfg["motion_encoder_batch_size"] = json!(3);
+    }
     if helios {
         cfg.as_object_mut().unwrap().remove("rope_max_seq_len");
         cfg["rope_dim"] = json!([4, 2, 2]);
@@ -89,15 +106,26 @@ fn checkpoint(model: VideoDenoiser, depth: usize, image: bool, gain: Option<usiz
         &root
             .path()
             .join("transformer/diffusion_pytorch_model.safetensors"),
-        "F32",
+        if animate { "F16" } else { "F32" },
         |name, n| {
-            if helios {
+            if animate {
+                let mut w = distinct_weights(name, n);
+                if name.starts_with("motion_encoder.") && name.ends_with("weight") {
+                    for x in &mut w {
+                        *x *= 7.;
+                    }
+                }
+                w
+            } else if helios {
                 distinct_weights(name, n)
             } else {
                 weight_values(name.strip_prefix("vace_").unwrap_or(name), n)
             }
         },
         |tensor| {
+            if animate {
+                animate::weights(tensor);
+            }
             if paired {
                 tensor("condition_embedder.image_embedder.pos_embed", &[1, 6, 12]);
             }
@@ -152,7 +180,10 @@ fn checkpoint(model: VideoDenoiser, depth: usize, image: bool, gain: Option<usiz
                 pair("patch_mid", &[16, 2, 2, 4, 4]);
                 pair("patch_long", &[16, 2, 4, 8, 8]);
             }
-            pair("patch_embedding", &[16, 2, t, 2, 2]);
+            pair(
+                "patch_embedding",
+                &[16, if animate { 8 } else { 2 }, t, 2, 2],
+            );
             if vace {
                 pair("vace_patch_embedding", &[16, 3, t, 2, 2]);
                 pair("vace_blocks.0.proj_in", &[16, 16]);
