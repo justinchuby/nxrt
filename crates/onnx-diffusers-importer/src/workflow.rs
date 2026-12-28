@@ -424,23 +424,7 @@ fn assemble(
     let h = o.latent_height.map_or_else(|| default_axis(0), Ok)?;
     let w = o.latent_width.map_or_else(|| default_axis(1), Ok)?;
     let (b, c) = (o.batch, usize::try_from(i.latent_channels)?);
-    let levels = i.components[&Role::Autoencoder].config["block_out_channels"]
-        .as_array()
-        .context("missing VAE resolutions")?
-        .len();
-    ensure!(
-        (1..=16).contains(&levels),
-        "expected 1 to 16 VAE resolutions"
-    );
-    let expansion = 1usize << (levels - 1);
-    let pixels = [b, h, w, expansion, expansion]
-        .into_iter()
-        .try_fold(1usize, usize::checked_mul)
-        .context("output pixel count overflow")?;
-    ensure!(
-        pixels > 0 && pixels <= o.max_output_pixels && pixels <= isize::MAX as usize / 12,
-        "requested {pixels} output pixels exceeds the image budget or has invalid geometry"
-    );
+    let factor = image_expansion(&i.components[&Role::Autoencoder], &o, h, w)?;
     let spatial = LatentShape::Spatial {
         batch: b,
         channels: c,
@@ -559,7 +543,7 @@ fn assemble(
         matches!(o.noise, NoiseInput::ImageEdit { .. }),
         Some(f),
     )?;
-    let factor = decoder.spatial_factor;
+
     let image = [
         b,
         3,
@@ -671,17 +655,6 @@ fn assemble(
         ));
     }
     stages.extend(checker);
-    let prepare = |name| {
-        invoke(
-            name,
-            [
-                ("state", "state"),
-                ("schedule", "schedule"),
-                ("step", "index"),
-            ],
-            [("sample", "sample"), ("timestep", "time")],
-        )
-    };
     // Only the request front end and latent initialization depend on the mode.
     // Build the learned stages and sampling loop once, even for edit packages.
     let mut text_request = None;
@@ -825,16 +798,7 @@ fn assemble(
     } else {
         ("state", estimate)
     };
-    body.push(invoke(
-        "solver",
-        [
-            ("state", base),
-            ("estimate", estimate),
-            ("step", "index"),
-            ("schedule", "schedule"),
-        ],
-        [("next_state", "updated")],
-    ));
+    body.push(solve(base, estimate));
     if decode_rows {
         stages.push(Stage::policy(
             "frame_selection",
@@ -1479,6 +1443,29 @@ fn register_stages(
     Ok((workflow, model))
 }
 
+fn image_expansion(vae: &Component, o: &TokenPipelineOptions, h: usize, w: usize) -> Result<usize> {
+    let levels = vae.config["block_out_channels"]
+        .as_array()
+        .context("missing VAE resolutions")?
+        .len();
+    ensure!(
+        (1..=16).contains(&levels),
+        "expected 1 to 16 VAE resolutions"
+    );
+    let expansion = 1usize << (levels - 1);
+    let pixels = [o.batch, h, w, expansion, expansion]
+        .into_iter()
+        .try_fold(1usize, usize::checked_mul)
+        .context("output pixel count overflow")?;
+    ensure!(
+        pixels > 0 && pixels <= o.max_output_pixels && pixels <= isize::MAX as usize / 12,
+        "requested {pixels} output pixels exceeds the image budget or has invalid geometry"
+    );
+    Ok(expansion)
+}
+
+mod image_flow;
+pub use image_flow::import_conditioned_image_flow;
 pub(super) mod pixel;
 fn scheduled(
     wf: WorkflowBuilder,
@@ -1572,6 +1559,46 @@ fn guidance_control(wf: WorkflowBuilder, scale: f32) -> Result<WorkflowBuilder> 
         nxrt_metadata::RuntimeInputRole::GuidanceScale,
         LiteralValue::Scalar(ScalarValue::Float(scale.into())),
     ))
+}
+
+fn prepare(name: &str) -> WorkflowStep {
+    invoke(
+        name,
+        [
+            ("state", "state"),
+            ("schedule", "schedule"),
+            ("step", "index"),
+        ],
+        [("sample", "sample"), ("timestep", "time")],
+    )
+}
+
+fn solve(base: &str, estimate: &str) -> WorkflowStep {
+    invoke(
+        "solver",
+        [
+            ("state", base),
+            ("estimate", estimate),
+            ("step", "index"),
+            ("schedule", "schedule"),
+        ],
+        [("next_state", "updated")],
+    )
+}
+
+fn first_order_loop(prediction: WorkflowStep, guided: bool) -> Result<WorkflowStep> {
+    let (mut body, estimate) = if guided {
+        guided_prediction(prepare("prepare"), prediction, None, [])
+    } else {
+        (vec![prepare("prepare"), prediction], "prediction")
+    };
+    body.push(solve("state", estimate));
+    let carry = WorkflowCarry {
+        cell: "state".into(),
+        initial: Some("initial_noise".into()),
+        next: "updated".into(),
+    };
+    sampling_loop(body, vec![carry])
 }
 
 fn guided_prediction(

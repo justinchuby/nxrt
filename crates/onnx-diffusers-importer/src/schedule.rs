@@ -55,6 +55,18 @@ struct Flow {
     num_train_timesteps: usize,
     shift: f64,
     use_dynamic_shifting: bool,
+    #[serde(default)]
+    invert_sigmas: bool,
+    shift_terminal: Option<f64>,
+    #[serde(default)]
+    use_karras_sigmas: bool,
+    #[serde(default)]
+    use_exponential_sigmas: bool,
+    #[serde(default)]
+    use_beta_sigmas: bool,
+    time_shift_type: Option<String>,
+    #[serde(default)]
+    stochastic_sampling: bool,
     base_image_seq_len: Option<usize>,
     max_image_seq_len: Option<usize>,
     base_shift: Option<f64>,
@@ -243,12 +255,50 @@ impl Discrete {
     }
 }
 
+impl Component {
+    pub(super) fn training_flow(&self, normalized: bool) -> Result<Grid> {
+        let cfg: Flow = serde_json::from_value(self.config.clone())
+            .context("scheduler/scheduler_config.json")?;
+        cfg.validate()?;
+        ensure!(
+            !cfg.use_dynamic_shifting,
+            "training-endpoint flow requires a fixed shift"
+        );
+        FlowShift::Fixed(cfg.shift).at(None)?;
+        Ok(Grid::FlowLinspace {
+            shift: cfg.shift,
+            training_steps: cfg.num_train_timesteps,
+            time_scale: if normalized {
+                1.
+            } else {
+                cfg.num_train_timesteps as f32
+            },
+        })
+    }
+}
+
 impl Flow {
-    fn grid(&self) -> Result<Grid> {
+    fn validate(&self) -> Result<()> {
+        ensure!(
+            !self.invert_sigmas
+                && self.shift_terminal.is_none()
+                && !self.use_karras_sigmas
+                && !self.use_exponential_sigmas
+                && !self.use_beta_sigmas
+                && !self.stochastic_sampling
+                && matches!(self.time_shift_type.as_deref(), None | Some("exponential")),
+            "unsupported flow shift, sigma conversion or stochastic sampling"
+        );
         ensure!(
             self.num_train_timesteps == 1000,
-            "expected 1000 FLUX training timesteps"
+            "expected 1000 flow training timesteps"
         );
+        Ok(())
+    }
+
+    fn grid(&self) -> Result<Grid> {
+        self.validate()?;
+
         let shift = if self.use_dynamic_shifting {
             let lo = self
                 .base_image_seq_len
