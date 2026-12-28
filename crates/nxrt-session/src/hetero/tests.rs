@@ -36896,7 +36896,7 @@ fn ordinary_governed_feedback_preserves_group_and_publication() {
     let seed = spec
         .initial(vec![("counter", Tensor::from_f32(&[1], &[4.]).unwrap())])
         .unwrap();
-    let head = feedback.start(&seed).unwrap();
+    let head = feedback.start(seed).unwrap();
     let version = head.version().unwrap();
     let before = stats();
     let step = || {

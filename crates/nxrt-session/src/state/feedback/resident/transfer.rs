@@ -250,7 +250,7 @@ impl<'a> Transfers<'a> {
         } else {
             // A zero staging limit permits only sharing or direct pinned upload.
             match source {
-                HandoffInput::Host(pin) => target.upload_pinned_slot(pin, i, &mut loan),
+                HandoffInput::Host(pin) => target.upload_slot(i, pin.retained_slot(i), &mut loan),
                 HandoffInput::Device(state) => {
                     target
                         .stream()

@@ -1002,7 +1002,7 @@ fn synchronous_device_copies_reserve_every_input_before_io() {
         assert_eq!(dst.bytes(), if capacity == 2 { 20 } else { 36 }, "{label}");
     };
     exercise("fund-seed", 2, &|dst, _| {
-        dst.plan.start(&initial_bundle(&spec)).map(drop)
+        dst.plan.start(initial_bundle(&spec)).map(drop)
     });
     exercise("fund-upload", 2, &|dst, _| {
         let checkpoint = StateHandle::new(initial_bundle(&spec)).pin().unwrap();

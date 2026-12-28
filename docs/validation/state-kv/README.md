@@ -651,6 +651,10 @@ The same test also recovers directly from both uploaded and computed
 MLX arrays without a Host checkpoint. The CPU session funds its own
 36 B inputs. The C fixture supplies the lost fence and transfer byte counter.
 
+Restart from a downloaded two-slot state with all 20 B of the shared Host
+grant in use. Trim idle memory after upload and verify the first committed
+Metal step reads the original values without the Host allocations.
+
 Also run eight recurrent forwards without intermediate Host readback.
 At each commit, a fork prevents reclamation of the previous input pair.
 Drop the fork and use those allocations for the next pair of outputs.
@@ -1339,6 +1343,7 @@ completed invocation from the caller's decision to publish it.
 |Delayed tool result|Reject the old version even after slot reuse.|
 |Cancel after sampling|Accept two of four candidates. Retry and compare with uninterrupted generation.|
 |Sibling failure or veto|Retain the published output and state together. A lost transfer quarantines both endpoints.|
+|Owned Device startup|Fill the entire 20 B Host grant with a 4 B slot and a 16 B slot. Verify the plugin reads the original address, transfers 20 B and starts at epoch zero with exact values. After trimming idle memory, expect 0 B on success and only the second 16 B slot retained after losing its upload fence. A failed upload from a shared checkpoint instead retains its whole 20 B pin.|
 |Device allocation refusal|Let the payload limit pass, then reject the second Device input during startup, checkpoint upload, cross-runtime handoff, standby publication and growth. Expect zero bytes transferred in either direction, no retained inputs, the original version and a successful retry.|
 |Host checkpoint before commit|Read a 4-byte slot then a 16-byte slot. Stop before either read or after both. Check no later transfer, no retained provisional storage and an intact replacement writer. Refuse the second allocation under a 19-byte grant with zero Device reads for synchronous capture and publication. Check that a lost fence prevents a previously reserved read and that only the uncertain transfer retains funding. After growth, lose the Device fence before publication and retry on the original runtime.|
 |Capture from a committed Host backup|Charge an independent 20-byte destination, refuse a 19-byte grant, cancel between slots and reject a same-epoch rebind. Lose the primary fence between copies. Complete scheduled and historical snapshots with zero Device transfer and compare both fields byte for byte.|
