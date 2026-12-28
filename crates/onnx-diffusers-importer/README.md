@@ -45,10 +45,14 @@ let request = request.with_input(
 let outputs = engine.run_pipeline_outputs(request)?;
 ```
 
-Supply a finite value. This override preserves the exported conditioning
-layout. Guided SD and SDXL still require negative and positive rows.
-FLUX expands the scalar once per request to one value per batch row.
-Unguided profiles have no guidance input.
+Supply a finite value. Dynamic SD and SDXL still-image text packages
+default to 1 unless overridden at export. Values above 1 enable classifier-free
+guidance (CFG). At or below 1, only the positive rows reach the text encoders
+and UNet. Explicit token matrices for these packages always contain both
+groups, negative first. The workflow selects rows before running CLIP.
+Fixed profiles retain their exported layout and expose the input only
+when guidance is enabled. FLUX expands distilled guidance once per request
+to one value per batch row.
 
 SD and SDXL still-image text workflows without a safety checker accept
 optional scalar INT64 `width` and `height` in pixels. With a seed, omitted

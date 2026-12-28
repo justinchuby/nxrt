@@ -323,40 +323,75 @@ fn check_dtype(dtype: DataType) -> Result<DataType> {
     }
 }
 
-/// Preserve all positive rows. Zero the negative half of both conditioning
-/// outputs when the caller omitted the corresponding text.
+/// Select the positive suffix or both prompt groups before either text tower runs.
+/// The same scalar drives the denoising loop and all row-aligned conditioning.
+pub fn guidance_rows(limits: Limits, dual_encoder: bool) -> Result<Graph> {
+    let mut g = GraphBuilder::new(limits);
+    let scale = g.input("scale", F, vec![])?;
+    let rows = g.symbol("rows")?;
+    let seq = g.symbol("tokens")?;
+    let ids = g.input("ids", DataType::Int64, vec![rows, seq])?;
+    let mut op = g.ops();
+    let enabled = op.onnx("Greater", &[(&scale).into(), Input::F32(1.)], &[])?;
+    let size = op.onnx("Shape", &[(&ids).into()], &[("end", Attribute::Int(1))])?;
+    let half = op.onnx("Div", &[(&size).into(), Input::I64(2)], &[])?;
+    let start = op.onnx(
+        "Where",
+        &[(&enabled).into(), Input::I64(0), (&half).into()],
+        &[],
+    )?;
+    g.output("enabled", &enabled)?;
+    let select = |g: &mut GraphBuilder, name: &str, value: &Value| -> Result<()> {
+        let selected = g.ops().onnx(
+            "Slice",
+            &[value.into(), (&start).into(), (&size).into()],
+            &[],
+        )?;
+        g.output(name, &selected)
+    };
+    select(&mut g, "tokens", &ids)?;
+    for (name, output, dtype, width) in [
+        ("mask", "attention", DataType::Int64, seq),
+        ("ids_2", "tokens_2", DataType::Int64, seq),
+        ("time_ids", "geometry", F, 6usize.into()),
+    ]
+    .into_iter()
+    .take(if dual_encoder { 3 } else { 1 })
+    {
+        let value = g.input(name, dtype, vec![rows, width])?;
+        select(&mut g, output, &value)?;
+    }
+    g.finish()
+}
+
+/// Preserve the last batch of positive rows, including when it is the only group.
 pub fn mask_negative_conditioning(
     op: &mut OpBuilder<'_>,
     present: &Value,
     context: &Value,
     pooled: &Value,
+    batch: usize,
 ) -> Result<(Value, Value)> {
-    // Treat the two contiguous halves as groups, regardless of batch,
-    // sequence length, projection width or conditioning rank.
-    let present = op.reshape_to(present, &[1, 1])?;
-    let keep = op.onnx(
-        "Concat",
-        &[
-            (&present).into(),
-            Input::Tensor(&nxrt_ir::TensorData::from_raw(
-                DataType::Bool,
-                vec![1, 1],
-                vec![1],
-            )),
-        ],
-        &[("axis", Attribute::Int(0))],
+    let shape = op.onnx("Shape", &[context.into()], &[])?;
+    let rows = column(op, &shape, 0)?;
+    let batch = i64::try_from(batch).map_err(|_| invalid("conditioning batch overflow"))?;
+    let start = op.onnx("Sub", &[(&rows).into(), Input::I64(batch)], &[])?;
+    let indices = op.onnx(
+        "Range",
+        &[Input::I64(0), (&rows).into(), Input::I64(1)],
+        &[],
     )?;
-    let mut mask = |tensor: &Value| -> Result<Value> {
-        let shape = op.onnx("Shape", &[tensor.into()], &[])?;
-        let groups = op.reshape_to(tensor, &[2, -1])?;
-        let selected = op.onnx(
+    let positive = op.onnx("GreaterOrEqual", &[(&indices).into(), (&start).into()], &[])?;
+    let keep = op.onnx("Or", &[present.into(), (&positive).into()], &[])?;
+    let mut mask = |tensor: &Value, shape: &[i64]| -> Result<Value> {
+        let keep = op.reshape_to(&keep, shape)?;
+        op.onnx(
             "Where",
-            &[(&keep).into(), (&groups).into(), Input::F32(0.)],
+            &[(&keep).into(), tensor.into(), Input::F32(0.)],
             &[],
-        )?;
-        op.reshape(&selected, &shape)
+        )
     };
-    Ok((mask(context)?, mask(pooled)?))
+    Ok((mask(context, &[-1, 1, 1])?, mask(pooled, &[-1, 1])?))
 }
 
 /// Broadcast one request scalar for a denoiser with a per-sample input.

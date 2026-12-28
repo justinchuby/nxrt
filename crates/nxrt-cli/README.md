@@ -36,8 +36,9 @@ from UNet `sample_size`. Override either axis in latent cells at import or
 use `--height` and `--width` in pixels at generation. Fixed grids require
 both latent dimensions at import. Batch and FLUX `--t5-tokens` remain fixed.
 `--steps` sets the default for the request's scalar `steps` input (20 if omitted).
-For guided pipelines, `--guidance-scale` sets the default for the scalar
-`guidance_scale` input on each pipeline request. See the [pipeline contract](../onnx-diffusers-importer/README.md).
+For dynamic SD and SDXL text packages, `--guidance-scale` defaults to 1.
+Each request can enable CFG with a value above 1 or disable it with a
+finite value at or below 1. See the [pipeline contract](../onnx-diffusers-importer/README.md).
 Use `--exclude-weights` with Transformers, Diffusers or GGUF to keep only external
 initializer names, types and shapes alongside inline graph constants. Supply
 the original containers via Native `keyed_weight_file` when loading the graph.
@@ -70,20 +71,18 @@ to use the default root. Selecting a key locally creates no HTTP endpoint.
 
 ### Generate a PNG from an exported workflow
 
-For a local SDXL pipeline with an 8× VAE expansion, export a default
-128 × 128 profile and reuse the same package for each request.
+Export a local SDXL text pipeline without a safety checker once and reuse it for both requests.
 
 ```sh
-nxrt import ./pipeline --package-dir exported --latent-height 16 --latent-width 16 --steps 20 --guidance-scale 5
+nxrt import ./pipeline --package-dir exported
 nxrt generate ./exported "A mountain at sunset" --seed 42 --output sunset.png
-nxrt generate ./exported "A mountain at sunset" --width 192 --height 128 --steps 30 --guidance-scale 7.5 --negative-prompt "fog" --seed 42 --output sunset-30.png
+nxrt generate ./exported "A mountain at sunset" --width 1024 --height 768 --steps 30 --guidance-scale 7.5 --negative-prompt "fog" --seed 42 --output sunset-30.png
 ```
 
 `--output` selects the root image workflow and writes one PNG to a new file.
 The package supplies the tokenizer bindings, sampling defaults and pixel
 range. Supply a UINT64 seed for these exports. The programmatic API also
-accepts explicit noise. Width and height use pixels and must match fixed
-dimensions. An unsupported override fails. This path accepts text input
+accepts explicit noise. Width and height use pixels. Fixed profiles require their exported dimensions. An unsupported override fails. This path accepts text input
 only and does not apply chat templates.
 
 ### Text prompts
