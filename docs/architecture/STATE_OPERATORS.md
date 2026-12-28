@@ -3411,6 +3411,53 @@ retains four versions through reuse of both primary banks. The default
 tests use C plugins. With a trusted CUDA plugin in `NXRT_CUDA_PLUGIN_PATH`,
 run `cargo test --locked -p nxrt-session --lib cuda_captured_standby_preserves_old_versions -- --ignored`.
 
+### Move the tensor writer with the first successful forward
+
+A transfer proves the old state is readable at the destination. Only a
+forward exercises ordinary inputs, scratch, the output mapping and the
+completion fence. Use a [first-step move](../../crates/nxrt-session/src/state/feedback/resident/transition.rs)
+when failure at any of those points must leave the old session in charge.
+
+```text
+Host n ─ reserve ─ upload or share ─ Device forward ─ fence ─ optional Host backup
+   │                         all private                              │
+   ├─ failure, veto or cancellation → retry on Host n                  │
+   └────────────────────── one commit ──────────────────────────── Device n+1
+                                                                      │
+Host n+2 ◄── publish once ◄── accept Host forward ◄── checkpoint n+1 ───┘
+```
+
+```rust
+let ticket = host_head.reserve(&expected)?;
+let inputs = target.stage_from_host(ticket, limits)?;
+let pending = inputs.enqueue(&feeds, &mut outputs, &mut scratch)?;
+let ready = pending.finish()?;
+// Optional bounded inspection via ready.candidate()?.with_readback(...).
+// Drop ready to abort. Use publish_to_device() if no backup is needed.
+let (device, committed) =
+    ready.publish_to_device_with_checkpoint(&allocator, checkpoint_limit)?;
+let saved = committed.state.host_standby().unwrap();
+let result = cpu.run_from_resident(
+    device.reserve(saved.version())?, &saved, host_feeds,
+    |_outputs| Ok(StateDecision::Publish),
+)?;
+```
+
+Both programs bind the same tensor spec and weight scope. Use
+`plan_upload(&pin)?.transfer()` to inspect the full input budget. For
+a prefetched pin, `stage_from_host_replica(ticket, &replica)` requires
+the exact version on the destination runtime and shares its buffers.
+The checkpoint budget covers the **new** epoch. A short grant or a lost
+fence aborts the move. The original Host state remains usable.
+
+The reverse call reads only the exact Host pin, even after Device loss.
+The decision sees all graph outputs in order. Abort returns `None`.
+Success returns the new Host handle and a `PublishedStep` containing
+the committed pin and ordinary outputs. In either direction, the old
+aliases retire only on publication. Keep the original receipt to resolve
+a racing cancellation. Use the same-epoch takeover below when no forward
+should run as part of the move.
+
 ### Continue on Host when no replacement device is available
 
 An application can explicitly move the right to advance a fixed tensor

@@ -396,18 +396,31 @@ impl FeedbackSession {
         inputs: impl Into<StateInputs<'a>>,
         decide: impl FnOnce(&[Tensor]) -> Result<StateDecision>,
     ) -> Result<Option<PublishedStep>> {
-        ticket.ensure_active()?;
-        let result = self.evaluate(ticket.base().get(), inputs.into())?;
-        ticket.ensure_active()?;
-        if matches!(decide(&result)?, StateDecision::Abort) {
+        let Some(staged) = self.decide_step(&ticket, ticket.base().get(), inputs.into(), decide)?
+        else {
             return Ok(None);
-        }
-        let staged = self.collect_feedback(result)?;
+        };
         let state = ticket.publish_pinned(staged.state)?;
         Ok(Some(PublishedStep {
             outputs: staged.outputs,
             state,
         }))
+    }
+
+    fn decide_step<T, G>(
+        &mut self,
+        ticket: &WriteTicket<T, G>,
+        base: &TensorState,
+        inputs: StateInputs<'_>,
+        decide: impl FnOnce(&[Tensor]) -> Result<StateDecision>,
+    ) -> Result<Option<StagedFeedback>> {
+        ticket.ensure_active()?;
+        let result = self.evaluate(base, inputs)?;
+        ticket.ensure_active()?;
+        if matches!(decide(&result)?, StateDecision::Abort) {
+            return Ok(None);
+        }
+        self.collect_feedback(result).map(Some)
     }
 
     /// Compose feedback with other work under one outer write ticket. This

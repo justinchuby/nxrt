@@ -3,6 +3,7 @@ use crate::state::PrefixGrowth;
 use nxrt_memory_api::Tier;
 use nxrt_memory_governor::MemoryGovernor;
 
+mod moves;
 mod standby;
 
 const LIMITS: ResidentTransferLimits = ResidentTransferLimits {

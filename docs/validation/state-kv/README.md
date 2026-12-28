@@ -478,6 +478,20 @@ next Philox block. Reject a short copy budget and invalid feed, rewind a
 move, accept only the local prefix and commit a round trip. Verify that
 only a published move retires prior replay and parent promotion rights.
 
+#### Move a writer on its first forward
+
+The [two-way tests](../../../crates/nxrt-session/src/state/feedback/resident/tests/growth/moves.rs)
+use the C plugin and Native CPU. Upload 20 B, commit a 20 B Host backup
+with the first Device result, then lose the next fence. Reject stale and
+foreign pins. Veto and cancel separate CPU attempts before committing
+epoch 2 from the backup. Verify epoch 3 on CPU without another Device read.
+
+Inject upload, first-fence and backup-read failures. Lose a sibling fence
+after a successful forward. Refuse a 19 B input limit and a 19 B Host
+allocation grant. Each failure leaves the original writer available.
+Retry a cancelled move from one pre-uploaded pin. Check ordinary outputs
+and feedback separately on both sides of the switch.
+
 #### Reuse recovery copies during Device handoff
 
 The [resident standby tests](../../../crates/nxrt-session/src/state/feedback/resident/tests/growth/standby.rs)
