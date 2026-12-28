@@ -19532,10 +19532,7 @@ fn explicit_cpu_completion_preserves_the_prepared_host_scope() {
     let linked = |memory| {
         CpuExecutionProvider::initialized_with_resources(memory)
             .unwrap()
-            .with_host_region_compiler(Arc::new(nxrt_executor::NativeGraphCompiler::new(
-                weights.clone(),
-                limits,
-            )))
+            .with_host_region_compiler(caller_bound_compiler(&weights, limits))
     };
     let mut primary = AcceleratorEp::new(vec!["Neg"]);
     primary.inner = linked(shared.clone());
