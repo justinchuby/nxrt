@@ -11055,7 +11055,7 @@ fn host_cover_search_prices_linked_cpu_completion_against_its_whole_offer() {
         let owner = first.provider.clone();
         let mut session = selected.into_session().unwrap();
         assert!(Arc::ptr_eq(session.exec.allocation_provider(), &owner));
-        let allocator = session.exec.routing().unwrap().output_allocator().unwrap();
+        let allocator = &session.exec.routing().unwrap().host_output_allocator;
         assert!(Arc::ptr_eq(allocator.provider(), &owner));
         let x = Tensor::from_f32(&[4], &[2., 2., -15., 25.]).unwrap();
         assert_eq!(

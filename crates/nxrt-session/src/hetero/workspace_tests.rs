@@ -383,6 +383,27 @@ fn region_arena_isolates_serial_scratch_storage_and_bound_outputs() {
     )
     .unwrap();
     let mut forwarded = crate::InferenceSession::from_region_plan(regions);
+    let check_ordinary = |session: &mut crate::InferenceSession| {
+        for outputs in [
+            session.run_scoped_host_inputs(&inputs).unwrap(),
+            session.run(&[("x", &x)]).unwrap(),
+        ] {
+            assert_eq!(outputs[1].as_bytes(), bytes);
+            assert_eq!(outputs[2].as_bytes(), expected[0].as_bytes());
+            let allocations = ids();
+            for index in [1, 2] {
+                let id = outputs[index]
+                    .managed_allocation_identity()
+                    .expect("forwarded and repeated copies must use the selected Host budget");
+                assert!(allocations.contains(&id));
+            }
+            assert_ne!(
+                outputs[0].managed_allocation_identity(),
+                outputs[2].managed_allocation_identity()
+            );
+        }
+    };
+    check_ordinary(&mut forwarded);
     let ticket = forwarded.begin_temporary_host_arena(&funding, 1).unwrap();
     let outputs = forwarded
         .run_in_temporary_host_arena(&ticket, &inputs)
@@ -399,4 +420,5 @@ fn region_arena_isolates_serial_scratch_storage_and_bound_outputs() {
     assert!(owners.is_subset(&ids()));
     drop(outputs);
     assert!(owners.is_disjoint(&ids()));
+    check_ordinary(&mut forwarded);
 }

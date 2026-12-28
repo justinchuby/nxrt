@@ -38,20 +38,22 @@ impl SessionPlan {
         }
     }
 
-    pub(crate) fn routed(
-        native: smallvec::SmallVec<Executor, 1>,
-        routes: RegionRouting,
-        memory_owner: Arc<dyn ExecutionProvider>,
-    ) -> Self {
+    pub(crate) fn routed(native: smallvec::SmallVec<Executor, 1>, routes: RegionRouting) -> Self {
         Self {
+            // Retain the owner through teardown of both routes and executors.
+            memory_owner: routes.host_output_allocator.provider().clone(),
             native,
             routes: Some(Box::new(routes)),
-            memory_owner,
         }
     }
 
-    pub(crate) fn inherit_root_owner(&mut self, parent: &Self) {
+    pub(crate) fn inherit_root_owner(&mut self, parent: &Self) -> Result<()> {
+        if let Some(routes) = &mut self.routes {
+            routes.host_output_allocator =
+                crate::HostTensorAllocator::new(parent.memory_owner.clone())?;
+        }
         self.memory_owner = parent.memory_owner.clone();
+        Ok(())
     }
 
     pub(crate) fn routing(&self) -> Option<&RegionRouting> {
@@ -247,14 +249,14 @@ impl SessionPlan {
     pub(crate) fn validate_temporary_host_arena(
         &self,
         funding: &nxrt_ep_api::resources::ResourceFunding,
-    ) -> Result<Option<crate::HostTensorAllocator>> {
+    ) -> Result<()> {
         for region in &self.native {
             region.validate_temporary_host_arena_funding(funding)?;
         }
-        self.routes
-            .as_ref()
-            .map(|routes| routes.private_output_allocator(&self.native, funding))
-            .transpose()
+        if let Some(routes) = &self.routes {
+            routes.validate_private_outputs(&self.native, funding)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn begin_temporary_host_arena(
@@ -262,7 +264,7 @@ impl SessionPlan {
         funding: &nxrt_ep_api::resources::ResourceFunding,
         maximum_runs: usize,
     ) -> Result<crate::HostArenaTicket> {
-        let outputs = self.validate_temporary_host_arena(funding)?;
+        self.validate_temporary_host_arena(funding)?;
         let ticket = crate::executor::HostArenaTicket::begin(
             self.instance_id(),
             &mut self.native,
@@ -270,7 +272,7 @@ impl SessionPlan {
             maximum_runs,
         )?;
         if let Some(routes) = &mut self.routes {
-            routes.private_outputs = outputs;
+            routes.private_arena = true;
         }
         Ok(crate::HostArenaTicket(ticket))
     }
@@ -281,7 +283,7 @@ impl SessionPlan {
     ) -> Result<()> {
         ticket.0.finish(self.instance_id(), &mut self.native)?;
         if let Some(routes) = &mut self.routes {
-            routes.private_outputs = None;
+            routes.private_arena = false;
         }
         Ok(())
     }

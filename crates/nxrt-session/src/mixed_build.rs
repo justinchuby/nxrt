@@ -643,12 +643,6 @@ pub(super) fn build_host_candidate(
             _ => cpu,
         }
     };
-    if let Some(resources) = &selected.execution_resources {
-        resources.validate_provider(owner.as_ref())?;
-    }
-    let allocator = winner
-        .map(|_| crate::HostTensorAllocator::new(Arc::clone(owner)))
-        .transpose()?;
     match SessionPlan::build_with_logging(
         plan,
         graph,
@@ -662,12 +656,7 @@ pub(super) fn build_host_candidate(
         None,
         fallback,
     ) {
-        Ok(mut execution) => {
-            if let (Some((routes, _)), Some(allocator)) = (execution.routed_mut(), allocator) {
-                routes.set_host_output_allocator(allocator);
-            }
-            Ok(Some(execution))
-        }
+        Ok(execution) => Ok(Some(execution)),
         Err(SessionError::LegacyHostBoundaryDeclined { reason }) => {
             // Ordinary placement may select different boundaries. No accepted
             // Host offer has been compiled in this abandoned attempt.

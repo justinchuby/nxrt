@@ -3127,7 +3127,7 @@ impl InferenceSession {
         &self,
         funding: &nxrt_ep_api::resources::ResourceFunding,
     ) -> Result<()> {
-        self.exec.validate_temporary_host_arena(funding).map(drop)
+        self.exec.validate_temporary_host_arena(funding)
     }
     /// Prepare a bounded synchronous Host storage transaction. Preserve
     /// every participating region's activation containers by move.

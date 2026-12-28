@@ -1521,6 +1521,14 @@ empty. The result list keeps the original indices without rebuilding an
 output permutation per invocation. Each unique Device output is read back
 at most once during publication, including fixed-sequence replay.
 
+Routed plans use their admitted session allocation owner for Device
+readback and byte-backed copies of repeated outputs, forwarded inputs
+and initializers. A private compiler fork can execute a region without
+becoming the session's allocation owner. Verify shares the same authority.
+Temporary Host replay checks its funding before replacing workspace and
+keeps the original output allocator. Exhausting its budget fails the call
+without redirecting allocations to standalone Host memory.
+
 The executor and the mixed scheduler publish directly into the requested
 tensor, typed value or externally bound result collection. A synchronous
 Host region with every output bound needs no result list. A lexical body

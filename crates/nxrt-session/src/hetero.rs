@@ -7494,10 +7494,11 @@ pub(crate) struct RegionRouting {
     persistent_aliases: HashSet<(ValueId, ValueId)>,
     // Only port identities and empty binding capacity survive a call.
     scratch_bindings: HostBindings<'static>,
-    host_output_allocator: Option<crate::HostTensorAllocator>,
+    // The session-facing owner can differ from every private compiler.
+    pub(crate) host_output_allocator: crate::HostTensorAllocator,
     leases: BoundaryLeases,
     // Stays set after failed retirement, even if a prefix was restored.
-    pub(crate) private_outputs: Option<crate::HostTensorAllocator>,
+    pub(crate) private_arena: bool,
     last_transfer_count: usize,
     #[cfg(test)]
     last_release_counts: HashMap<(ValueId, EpId), usize>,
@@ -7830,6 +7831,12 @@ impl SessionPlan {
             }
         }
 
+        // The owner can be a separate authority even on an all-Device plan.
+        // A compiler's domain alone does not admit the session's output copies.
+        if let Some(resources) = &execution_resources {
+            resources.validate_provider(memory_owner.as_ref())?;
+        }
+        let host_output_allocator = crate::HostTensorAllocator::new(memory_owner.clone())?;
         let bound_partitions = plan
             .partitions
             .iter()
@@ -8042,12 +8049,12 @@ impl SessionPlan {
             steps,
             device_scratch_bytes,
         });
-        let routes = RegionRouting::new(program, &native, None)?;
+        let routes = RegionRouting::new(program, &native, host_output_allocator)?;
         eprintln!(
             "[onnx-genai-info] heterogeneous placement: {}",
             routes.placement_report()
         );
-        Ok(Self::routed(native, routes, memory_owner.clone()))
+        Ok(Self::routed(native, routes))
     }
 }
 
@@ -8055,14 +8062,14 @@ impl RegionRouting {
     fn new(
         program: Arc<RegionProgram>,
         native: &[Executor],
-        host_output_allocator: Option<crate::HostTensorAllocator>,
+        host_output_allocator: crate::HostTensorAllocator,
     ) -> Result<Self> {
         Ok(Self {
             instance: nxrt_executor::issue_executor_instance_id()?,
             workspace_locations: Default::default(),
             workspaces: nxrt_executor::selected::RegionWorkspaces::plan(native),
             leases: BoundaryLeases::default(),
-            private_outputs: None,
+            private_arena: false,
             transfers: TransferRecovery::default(),
             inputs: program.inputs.arguments(),
             private_feed: program.steps.iter().find_map(|part| {
@@ -8092,7 +8099,6 @@ impl RegionRouting {
     pub(crate) fn verify_context(
         &self,
         native_count: usize,
-        memory_owner: Arc<dyn ExecutionProvider>,
         header: crate::sibling_storage::SiblingHeaderCredit,
     ) -> Result<crate::sibling_storage::OwnedSibling> {
         let program = &self.program;
@@ -8126,7 +8132,7 @@ impl RegionRouting {
         }
         let routes = Self::new(program.clone(), &native, self.host_output_allocator.clone())?;
         let mut sibling = crate::sibling_storage::OwnedSibling::try_new(
-            SessionPlan::routed(native, routes, memory_owner),
+            SessionPlan::routed(native, routes),
             header,
         )?;
         if self.leases.warmed() {
@@ -8138,16 +8144,16 @@ impl RegionRouting {
         Ok(sibling)
     }
 
-    pub(crate) fn private_output_allocator(
+    pub(crate) fn validate_private_outputs(
         &self,
         native: &[Executor],
         funding: &nxrt_ep_api::resources::ResourceFunding,
-    ) -> Result<crate::HostTensorAllocator> {
+    ) -> Result<()> {
         // A pending transfer could keep a private owner past restoration.
         // Every boundary here must be consumed synchronously in place.
-        let Some(first) = native.first() else {
+        if native.is_empty() {
             return Err(SessionError::UnsupportedModel { reason: "private Host replay needs an owning Native region. Use ordinary execution for a forwarding-only graph".into() });
-        };
+        }
         if self.program.first_device.is_some()
             || !self.program.plan.transfers.is_empty()
             || self
@@ -8171,14 +8177,9 @@ impl RegionRouting {
                 reason: "private Host replay requires synchronous tensor regions with fixed-width outputs, immutable initializers and no asynchronous transfer owners. Use ordinary session execution for this plan".into(),
             });
         }
-        // Repeated and forwarded outputs must also use an admitted owner.
-        // Without a configured copy allocator, use the first validated
-        // participant instead of constructing standalone Host tensors.
-        let allocator = match &self.host_output_allocator {
-            Some(allocator) => allocator.clone(),
-            None => crate::HostTensorAllocator::new(first.provider().clone())?,
-        };
-        if !allocator
+        // Replay may replace scratch, never the authority for output copies.
+        if !self
+            .host_output_allocator
             .host_payload_funding()
             .is_some_and(|proof| funding.matches_host_payload(&proof))
         {
@@ -8186,7 +8187,7 @@ impl RegionRouting {
                 reason: "private output copies require the same Host funding as the region buffers. Bind the session's original Host authority".into(),
             });
         }
-        Ok(allocator)
+        Ok(())
     }
 
     // Routed recordings belong to an exclusive execution lane. A session
@@ -8281,19 +8282,6 @@ impl RegionRouting {
         self.program
             .primary
             .map_or_else(DeviceId::cpu, |ep| self.program.providers[&ep].device_id())
-    }
-
-    // device_cover_providers puts the Host allocator first even when the
-    // Device slot is zero or all regions are compiled for the accelerator.
-    fn readback_owner(&self) -> &Arc<dyn ExecutionProvider> {
-        &self.program.providers[&self
-            .program
-            .primary
-            .expect("Device cover has a Host allocator")]
-    }
-
-    pub(super) fn set_host_output_allocator(&mut self, allocator: crate::HostTensorAllocator) {
-        self.host_output_allocator = Some(allocator);
     }
 
     #[cfg(test)]
@@ -8564,7 +8552,7 @@ impl RegionRouting {
             let shape = as_static_shape(metadata.shape()).expect("validated static shape");
             // A warmed boundary belongs to the ordinary plan. Never lend
             // its bytes to a private replay, including on a failing turn.
-            let resident = if self.private_outputs.is_some() {
+            let resident = if self.private_arena {
                 let mut fresh =
                     ResidentValue::allocate(metadata.dtype(), shape, Arc::clone(owner))?;
                 fresh.buffer_mut().require_backing_release();
@@ -8795,7 +8783,7 @@ impl RegionRouting {
                 index,
                 &part.input_feeds,
                 run.extents,
-                self.readback_owner(),
+                self.host_output_allocator.provider(),
                 |input| self.device_input_bytes(input, run.inputs, run.residents, &mut transfers),
             )?;
             self.last_transfer_count += transfers;
@@ -8827,7 +8815,7 @@ impl RegionRouting {
             let outputs = invocation.run_in(
                 inputs,
                 invocation.requires_extents().then_some(run.extents),
-                self.readback_owner(),
+                self.host_output_allocator.provider(),
                 ports,
             )?;
             if outputs.len() != part.output_values.len() {
@@ -9273,31 +9261,20 @@ impl RegionRouting {
         self.copy_host_output_bytes(metadata.dtype(), shape, bytes)
     }
 
-    fn output_allocator(&self) -> Option<&crate::HostTensorAllocator> {
-        self.private_outputs
-            .as_ref()
-            .or(self.host_output_allocator.as_ref())
-    }
-
     fn copy_host_output_bytes(
         &self,
         dtype: DataType,
         shape: Vec<usize>,
         bytes: &[u8],
     ) -> Result<Tensor> {
-        Ok(match self.output_allocator() {
-            Some(allocator) => allocator.from_raw(dtype, shape, bytes)?,
-            None => Tensor::from_raw(dtype, shape, bytes)?,
-        })
+        Ok(self.host_output_allocator.from_raw(dtype, shape, bytes)?)
     }
 
     fn copy_host_output(&self, tensor: &Tensor) -> nxrt_executor::RuntimeResult<Tensor> {
-        if let Some(allocator) = self.output_allocator()
-            && tensor.dtype != DataType::String
-        {
-            Ok(allocator.copy_tensor(tensor)?)
-        } else {
+        if tensor.dtype == DataType::String {
             Ok(tensor.try_clone()?)
+        } else {
+            Ok(self.host_output_allocator.copy_tensor(tensor)?)
         }
     }
 
@@ -9447,9 +9424,7 @@ impl RegionRouting {
     ) -> Result<()> {
         // Only a successful ticket entry can open the common permit.
         // If even one retirement failed, refuse before any writer runs.
-        if self.private_outputs.is_some()
-            && !native.first().is_some_and(Executor::in_private_host_arena)
-        {
+        if self.private_arena && !native.first().is_some_and(Executor::in_private_host_arena) {
             return Err(SessionError::Internal(
                 "private Host storage is active or unsettled. Use the issuing ticket or reload after failed cleanup".into()
             ));
@@ -9522,7 +9497,7 @@ impl RegionRouting {
         }
 
         let mark_output = |mut tensor: Tensor| {
-            if self.private_outputs.is_some() {
+            if self.private_arena {
                 tensor.require_backing_release();
             }
             tensor
@@ -9604,7 +9579,7 @@ impl RegionRouting {
                             let output = Self::device_readback(
                                 &mut source,
                                 lane,
-                                self.readback_owner(),
+                                self.host_output_allocator.provider(),
                                 metadata.dtype(),
                                 shape,
                             )?;
