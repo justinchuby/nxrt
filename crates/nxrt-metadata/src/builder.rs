@@ -693,7 +693,14 @@ impl WorkflowBuilder {
         app_name: impl Into<String>,
         contract: TensorContract,
     ) -> Self {
-        self.application_binding(name, app_name, contract, None, None)
+        self.application_binding(
+            name,
+            app_name,
+            contract,
+            SemanticInputRole::Opaque,
+            None,
+            None,
+        )
     }
 
     /// Declare an application input whose literal is used only when omitted.
@@ -704,7 +711,14 @@ impl WorkflowBuilder {
         contract: TensorContract,
         default: LiteralValue,
     ) -> Self {
-        self.application_binding(name, app_name, contract, Some(default), None)
+        self.application_binding(
+            name,
+            app_name,
+            contract,
+            SemanticInputRole::Opaque,
+            Some(default),
+            None,
+        )
     }
 
     /// Declare an optional tensor guarded by a named boolean presence value.
@@ -715,7 +729,36 @@ impl WorkflowBuilder {
         contract: TensorContract,
         present_as: impl Into<String>,
     ) -> Self {
-        self.application_binding(name, app_name, contract, None, Some(present_as.into()))
+        self.application_binding(
+            name,
+            app_name,
+            contract,
+            SemanticInputRole::Opaque,
+            None,
+            Some(present_as.into()),
+        )
+    }
+
+    /// Keep the application alias while exposing a versioned control to serving clients.
+    pub fn application_control(
+        self,
+        name: impl Into<String>,
+        app_name: impl Into<String>,
+        contract: TensorContract,
+        role: RuntimeInputRole,
+        default: LiteralValue,
+    ) -> Self {
+        self.application_binding(
+            name,
+            app_name,
+            contract,
+            SemanticInputRole::Runtime {
+                version: "1.0".into(),
+                role,
+            },
+            Some(default),
+            None,
+        )
     }
 
     fn application_binding(
@@ -723,6 +766,7 @@ impl WorkflowBuilder {
         name: impl Into<String>,
         app_name: impl Into<String>,
         contract: TensorContract,
+        role: SemanticInputRole,
         default: Option<LiteralValue>,
         present_as: Option<String>,
     ) -> Self {
@@ -730,7 +774,7 @@ impl WorkflowBuilder {
             name.into(),
             WorkflowInput {
                 contract,
-                role: SemanticInputRole::Opaque,
+                role,
                 source: WorkflowInputSource::Application {
                     name: app_name.into(),
                 },

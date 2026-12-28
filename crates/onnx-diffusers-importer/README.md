@@ -21,7 +21,10 @@ adds a retry. Edits must retain at least one step at the exported strength.
 The default is restored on the next request that omits this input.
 
 On a guided pipeline the export value is the default for an optional
-FP32 scalar application input. Override it per request on the same engine.
+finite FP32 scalar application input. Override it per request on the same engine.
+Clients can discover `steps` and `guidance_scale` by their `max_iterations`
+and `guidance_scale` roles. The scheduler converts requested steps into
+the actual number of denoiser evaluations.
 
 ```rust,ignore
 // Start with a text prompt. A seed selects the graph's noise generator.

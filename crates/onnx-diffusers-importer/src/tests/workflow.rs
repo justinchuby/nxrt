@@ -403,6 +403,16 @@ fn step_defaults_change_only_metadata() -> Result<()> {
             let mut metadata = model.metadata().unwrap().clone();
             let inputs = &mut metadata.pipeline.as_mut().unwrap().workflow.inputs;
             let input = inputs.get_mut("steps").unwrap();
+            assert!(matches!(
+                input.role,
+                nxrt_metadata::SemanticInputRole::Runtime {
+                    role: nxrt_metadata::RuntimeInputRole::MaxIterations,
+                    ..
+                }
+            ));
+            assert!(
+                matches!(&input.source, nxrt_metadata::WorkflowInputSource::Application { name } if name == "steps")
+            );
             assert_eq!(
                 input.default.take(),
                 Some(nxrt_metadata::LiteralValue::Scalar(
@@ -1001,6 +1011,13 @@ fn packaged_text_assets_prepare_independent_clip_rows() -> Result<()> {
     };
     let baseline = render(None)?;
     assert_eq!(baseline, render(Some(2.0))?);
+    for invalid in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let message = format!("{:#}", render(Some(invalid)).unwrap_err());
+        assert!(
+            message.contains("guidance_scale") && message.contains("finite"),
+            "{message}"
+        );
+    }
     let changed = render(Some(6.0))?;
     assert!(changed.iter().all(|x| x.is_finite()));
     assert_ne!(baseline, changed);
