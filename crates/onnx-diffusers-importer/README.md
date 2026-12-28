@@ -14,7 +14,7 @@ select `import_animatediff` with checkpoint precision. See the
 
 The CLI calls `import_diffusers` for supported SD, SDXL and FLUX snapshots
 with tokenizer assets and a choice of seed or explicit noise.
-For SD and SDXL still images without a safety checker, omit either or both
+For SD and SDXL still images, omit either or both
 latent dimensions to use the corresponding UNet `sample_size` defaults
 (square integer or height/width pair). Supply missing axes explicitly in
 latent cells before VAE decoding. Dynamic FLUX exports default each omitted axis to 128 latent cells.
@@ -60,7 +60,7 @@ groups, negative first. The workflow selects rows before running CLIP.
 Fixed profiles retain their exported layout and expose the input only
 when guidance is enabled. Dynamic FLUX shares the distilled guidance value across images.
 
-SD and SDXL still-image text and token workflows without a safety checker accept
+SD and SDXL still-image text and token workflows accept
 optional scalar INT64 `width` and `height` in pixels. With a seed, omitted
 axes default to the exported grid times the VAE expansion. With explicit
 noise, omitted axes follow the tensor and supplied axes must agree with it.
@@ -83,7 +83,7 @@ case both must agree. Seeded requests default to the exported batch size.
 The batch times the package T5 capacity must fit 1,048,576 tokens.
 
 AnimateDiff uses the same batch control for ordered frames.
-Other profiles retain fixed batch. Checked images, frame walks,
+Other profiles retain fixed batch. Frame walks,
 editing and explicit stream profiles still require their exported dimensions.
 
 `--model-format binary|textproto|json` applies to every graph. Use
@@ -227,6 +227,13 @@ and ordinary concept thresholds and emits a Boolean `flagged` vector.
 Only the checked full-resolution image is published. Flagged rows become
 black, and other rows preserve their floating pixel values. The supported
 profile requires an FP32 checker and equal scalar resize and crop sizes.
+
+For dynamic packages the checker builds bicubic sampling tables at the
+requested size. The same checked package can process rectangular images
+and changing batch sizes. Each source axis is limited to 65,536 pixels.
+The output pixel budget also limits the number of square checker crops,
+with capacity for at least the exported batch. For video, each position
+in `flagged` corresponds to one ordered frame.
 
 For SDXL, supply a second padded batch in `input_ids_2` with the same row
 ordering and sequence length. Both towers contribute their penultimate
@@ -436,11 +443,11 @@ the tokenizer, CLIP, scheduler, VAE, optional checker and original UNet
 configuration. Only the combined motion directory supplies UNet weights.
 Set `options.batch` to the default frame count (2 through the smaller of 4096 and
 the checkpoint capacity). Use supplied TCHW noise or a Philox stream.
-With `NoiseInput::Supplied` and no checker, the workflow binds the frame
+With `NoiseInput::Supplied`, the workflow binds the frame
 count through the `batch` input (CLI `--frames`). Explicit noise can supply
 the count. Width, height, steps and guidance follow the SD request contract.
 The motion position capacity and the whole-clip pixel and token budgets
-apply to each request. Checked and explicit stream profiles use fixed grids.
+apply to each request. Explicit stream profiles use fixed grids.
 Pass raw prompt text or explicit token rows in the same order as SD.
 The output key `image` carries a video of shape [frames,3,height,width]
 in [0,1]. Choose the playback rate and container in the application.

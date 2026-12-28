@@ -48,6 +48,7 @@ pub struct ImageGeometry {
     pub patch: std::num::NonZeroUsize,
     pub expansion: usize,
     pub max_pixels: usize,
+    pub max_side: Option<usize>,
     pub time_id_rows: Option<usize>,
 }
 
@@ -93,6 +94,13 @@ impl ImageGeometry {
         let valid = op.onnx("And", &[(&valid).into(), (&pos_w).into()], &[])?;
         let valid = op.onnx("And", &[(&valid).into(), (&within).into()], &[])?;
         let mut valid = valid;
+        if let Some(max_side) = self.max_side {
+            let cap = i64::try_from(max_side / self.expansion)
+                .map_err(|_| invalid("pixel side bound overflow"))?;
+            let longest = op.onnx("Max", &[h.into(), w.into()], &[])?;
+            let fits = op.onnx("LessOrEqual", &[(&longest).into(), Input::I64(cap)], &[])?;
+            valid = op.onnx("And", &[(&valid).into(), (&fits).into()], &[])?;
+        }
         if self.patch.get() > 1 {
             let patch =
                 i64::try_from(self.patch.get()).map_err(|_| invalid("patch extent overflow"))?;

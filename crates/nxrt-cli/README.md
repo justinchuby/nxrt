@@ -30,7 +30,7 @@ independent file and reads EOS IDs from `config.json`. Tokenizer
 assets are separate. A GGUF decoder can be a single file or any member of a
 complete numbered split set. Its workflow uses embedded tokenizer facts.
 A Diffusers directory with `model_index.json` exports multiple graphs and
-tokenizer assets. For SD and SDXL still images without a safety checker,
+tokenizer assets. For SD and SDXL still images,
 `nxrt import ./pipeline --package-dir exported` reads default latent dimensions
 from UNet `sample_size`. Override either axis in latent cells at import or
 use `--height` and `--width` in pixels at generation. Fixed grids require
@@ -78,7 +78,7 @@ to use the default root. Selecting a key locally creates no HTTP endpoint.
 
 ### Generate a PNG from an exported workflow
 
-Export a local SDXL text pipeline without a safety checker once and reuse it for both requests.
+Export a local SDXL text pipeline once and reuse it for both requests.
 
 ```sh
 nxrt import ./pipeline --package-dir exported
@@ -111,10 +111,10 @@ nxrt generate ./pixels --seed 42 --output sample.png
 
 AnimateDiff needs a complete UNetMotionModel with the motion weights already
 combined. The SD base supplies configuration, tokenizer, CLIP and VAE.
-For bases without a safety checker, the export sets defaults. Each request
+The export sets defaults. Each request
 can set `--frames` from 2 through the smaller of 4096 and the motion
 position capacity, subject to the token and pixel budgets. Use `--frames`
-instead of `--batch` for video. Checked profiles retain fixed dimensions.
+instead of `--batch` for video. Declared safety checks run on every frame.
 The output is a new
 directory of ordered PNGs starting at `0000.png`. Choose the frame rate
 and container when assembling the clip.

@@ -1,6 +1,6 @@
 use super::*;
 
-fn install(path: &Path, special: f32, ordinary: f32) -> Result<()> {
+pub(super) fn install(path: &Path, special: f32, ordinary: f32) -> Result<()> {
     let mut index: Value = read_json(&path.join("model_index.json"), Limits::default())?;
     index["safety_checker"] = json!(["stable_diffusion", "StableDiffusionSafetyChecker"]);
     index["feature_extractor"] = json!(["transformers", "CLIPImageProcessor"]);
@@ -75,21 +75,10 @@ fn declared_checker_filters_before_rgb_publication() -> Result<()> {
         let root = snapshot(false);
         let path = root.path();
         install(path, special, threshold)?;
-        let options = || TokenPipelineOptions {
-            noise: NoiseInput::Supplied,
-            t5_tokens: None,
-            config_limits: Limits::default(),
-            weight_limits: WeightLimits::default(),
-            graph_limits: nxrt_mobius::builder::Limits {
-                max_nodes: 2048,
-                max_inline_bytes: 65536,
-            },
-            max_output_pixels: 60,
-            batch: 1,
-            latent_height: Some(3),
-            latent_width: Some(5),
-            steps: 2,
-            guidance_scale: None,
+        let options = || {
+            let mut options = media_options(NoiseInput::Supplied, 1, 2);
+            options.max_output_pixels = 180;
+            options
         };
         let model = import_token_pipeline(path, Arc::new(Admission), options())?;
         let mut engine = package(path, model)?;
@@ -113,6 +102,36 @@ fn declared_checker_filters_before_rgb_publication() -> Result<()> {
             let unfiltered = package(baseline.path(), model)?.run_pipeline_outputs(request()?)?;
             assert_eq!(image, unfiltered.aggregate("image").unwrap().to_vec_f32()?);
         }
+        // The same checker must filter every member of an inferred batch,
+        // preserve the full rectangular output, and recover after rejection.
+        for (b, h, w) in [(2, 5, 3), (3, 2, 2)] {
+            let request = media_request(1)?.with_input(
+                "noise",
+                Tensor::from_slice_f32(&data((b * 4 * h * w) as usize), &[b, 4, h, w])?,
+            );
+            let outputs = engine.run_pipeline_outputs(request)?;
+            assert_eq!(
+                outputs.aggregate("flagged").unwrap().to_vec_bool()?,
+                vec![flag; b as usize]
+            );
+            let rgb = outputs.aggregate("image").unwrap();
+            assert_eq!(rgb.shape(), [b, 3, 2 * h, 2 * w]);
+            for row in rgb.to_vec_f32()?.chunks_exact((12 * h * w) as usize) {
+                assert_eq!(row.iter().all(|&x| x == 0.), flag);
+            }
+        }
+        // At 2x2 pixels the decoded batch fits but 12 checker crops do not.
+        let over = media_request(1)?
+            .with_input("noise", Tensor::from_slice_f32(&data(48), &[12, 4, 1, 1])?);
+        assert!(engine.run_pipeline_outputs(over).is_err());
+        assert_eq!(
+            engine
+                .run_pipeline_outputs(request()?)?
+                .aggregate("image")
+                .unwrap()
+                .to_vec_f32()?,
+            image
+        );
         let mut cfg: Value = read_json(
             &path.join("feature_extractor/preprocessor_config.json"),
             Limits::default(),
