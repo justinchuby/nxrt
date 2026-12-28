@@ -123,6 +123,26 @@ target/debug/examples/state_kv_probe target/state-kv/portable.onnx --handoff \
     "$DRIFT/libnxrt_ep_drift_plugin.dylib"
 ```
 
+### Two sessions from one opaque package
+
+The [managed round trip](../../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/package/branch.rs)
+loads one entry twice after removing the source directory. A CPU row reader
+forks a one-row prefix, an exclusive Metal session appends a second row, and
+the CPU continues both the returned branch and its untouched sibling. Both
+handoff plans report zero host copy bytes. Tensor execution can still move
+data. The test compares both attention results against FP64 within 2e-5,
+checks all K/V values exactly and requires the page pool to drain.
+
+This passed on M5 Ultra with the plugin and bridge hashes in
+[Distributing Metal pipeline archives](#distributing-metal-pipeline-archives).
+Use that section's Bazel build and environment, then run
+
+```sh
+bazel-bin/_nxrt-engine-test-state_kv_pages --ignored --exact \
+  invoke::slots::workflow::package::branch::repeated_entrypoint_round_trip_on_metal \
+  --test-threads=1
+```
+
 ## Import baselines on the same host
 
 The paired Llama fixture uses equivalent FP32 weights and independently

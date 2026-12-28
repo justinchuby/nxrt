@@ -13,7 +13,7 @@ use nxrt_metadata::{
     WorkflowPublicationMode, WorkflowStep,
 };
 use nxrt_session::InferenceSession;
-pub use package::{ManagedLoadOptions, PreparedWorkflowPackage};
+pub use package::{ManagedEntrypoint, ManagedLoadOptions, PreparedWorkflowPackage};
 use std::collections::BTreeSet;
 
 // Each private worker owns exactly one session. This key never crosses

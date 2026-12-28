@@ -1449,14 +1449,27 @@ weights. It creates one owner per slot ID or uses the supplied
 `ManagedLoadOptions::owners` override. Separate loads can also hand off
 history when the caller supplies matching owners.
 
-Package entrypoints already share source mappings in one load. To also
-share immutable weights with explicitly constructed siblings, set
-`ManagedLoadOptions::resources` to their `SessionResources`. The loader
-applies it to ordinary components and every prepared tensor stage of an
-opaque component. The package cannot request group membership.
+Source mappings belong to the load. Execution choices belong to the caller.
+Each `ManagedEntrypoint` selects one occurrence of a workflow. Two entries
+can name the same workflow and use different EPs. For each invoked ONNX
+component the loader takes the first complete `SessionResources` it finds
+in the component overrides, the entry default and `ManagedLoadOptions::resources`.
+The choice covers provider order, immutable weight group and prepared context
+resolver together. To share a weight group with a sibling, explicitly include
+it in both choices. Ordinary graphs and opaque graphs follow the same rule,
+including any tensor stages prepared later.
+
+The loader rejects overrides for unused or non-ONNX components before
+mapping weights. The package cannot authorize a provider or a weight group.
+Selection leaves the shared slot owners and the handoff checks unchanged.
+Zero host copy at handoff does not guarantee zero transfers during execution.
 
 ```rust,ignore
-let programs = ManagedWorkflow::open_package_group(root, &[None, Some("next")], options)?;
+let mut next = ManagedEntrypoint::new(Some("next"));
+next.resources = Some(&next_resources);
+next.components.insert("encoder", &encoder_resources);
+let entries = [ManagedEntrypoint::default(), next];
+let programs = ManagedWorkflow::open_package_group(root, &entries, options)?;
 let mut programs = programs.into_iter();
 let mut producer = programs.next().unwrap();
 let mut consumer = programs.next().unwrap();
