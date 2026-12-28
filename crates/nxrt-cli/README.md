@@ -104,8 +104,18 @@ as a PNG to a new file.
 For multiple images, the path must be a new directory. Each image is
 written in batch order as `0000.png`, `0001.png` and so on.
 The package supplies the tokenizer bindings, sampling defaults and pixel
-range. Supply a UINT64 seed for these exports. The programmatic API also
-accepts explicit noise. Width and height use pixels. Fixed profiles require their exported dimensions. An unsupported override fails. Text prompts use the package's preprocessing without a chat template.
+range. Supply a UINT64 seed or use `--noise` with a SafeTensors file
+containing a finite FP32 tensor named `noise`. The flags are mutually
+exclusive. The CLI reads only the selected tensor (256 MiB limit, 1 MiB
+header limit). Use the package's noise shape before scheduler scaling.
+For SDXL, a single 1024×1024 image with 8× VAE expansion uses
+`[1, 4, 128, 128]`, including when guidance is enabled.
+
+```sh
+nxrt generate ./exported "A mountain at sunset" --noise latents.safetensors --steps 20 --output replay.png
+```
+
+Width and height use pixels. Fixed profiles require their exported dimensions. An unsupported override fails. Text prompts use the package's preprocessing without a chat template.
 Omit the prompt for unconditional generation.
 
 ### Video frames and audio
