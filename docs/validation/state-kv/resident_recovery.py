@@ -13,6 +13,7 @@ from typed_stream import digest, quiet_host
 TEST = "state::feedback::resident::tests::growth::recovery_probe::two_steps"
 ROUTES = ("local", "bridge", "checkpoint", "standby")
 WIDTHS = (8192, 1048576)
+FLOOR = "NXRT_HOST_ALLOC_CACHE_FLOOR_BYTES"
 PHASES = ("first", "save", "resume", "total")
 
 
@@ -30,13 +31,13 @@ def run(artifacts, route, width, log, observe):
         NXRT_ORT_LIB="/nonexistent/nxrt-no-ort",
         NXRT_MLX_PLUGIN_PATH=str(plugin),
         ONNXRUNTIME_EP_MLX_DEVICE_TENSORS="1",
-        # Pin the Darwin fallback so a one-time allocator calibration
-        # (up to a 256 MiB test allocation) cannot dominate peak RSS.
-        NXRT_HOST_ALLOC_CACHE_FLOOR_BYTES="1048576",
         NXRT_RECOVERY_ROUTE=route,
         NXRT_RECOVERY_WIDTH=str(width),
         RUST_MIN_STACK="16777216",
     )
+    # Allow an explicit fixed-floor control against normal first use.
+    if FLOOR in os.environ:
+        env[FLOOR] = str(int(os.environ[FLOOR]))
     if observe:
         env["NXRT_RECOVERY_OBSERVE"] = "1"
     idle = quiet_host()
@@ -93,6 +94,9 @@ def run(artifacts, route, width, log, observe):
 
 
 def sweep(binary, plugin, folder):
+    if FLOOR in os.environ and not 0 <= int(os.environ[FLOOR]) < 2**64:
+        raise ValueError(f"Expected an unsigned byte count in {FLOOR}")
+    print(FLOOR, os.environ.get(FLOOR, "auto"), flush=True)
     folder.mkdir()
     artifacts = {p: digest(p) for p in (binary, plugin)}
     for path, sha in artifacts.items():

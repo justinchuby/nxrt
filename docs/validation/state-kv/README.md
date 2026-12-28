@@ -740,7 +740,7 @@ tell us how many bytes moved through DRAM.
 | Checkpoint | Read A to Host | Upload checkpoint to B |
 | Standby | Read A to Host, upload to B | B shares |
 
-[Raw runs](resident_recovery.csv). Medians across four rotated processes
+[Fixed-floor control](resident_recovery.csv). Medians across four rotated processes
 per row, 8 warmups then 64 samples per process, observations disabled.
 Times in µs. Each column aggregates independently. RSS is the process
 high-water mark in MiB including setup, validation and both sessions.
@@ -762,14 +762,32 @@ when resume latency matters and the next session is known. The smaller
 case has substantial run-to-run noise. This measures planned handoff on
 a healthy device. The fault fixtures above cover failed completion.
 
-The [runner](resident_recovery.py) pins the ordinary Host allocation
-cache floor to the Darwin fallback (1 MiB). With automatic calibration
-the large local control reached ~607 MiB RSS. In a separate diagnostic
-process RSS rose from 26 to 545 MiB during Host seed construction,
-before any forward. With the fixed floor it rose from 26 to 43 MiB.
-The production default is unchanged. Separately, the managed checkpoint
-allocator retained B idle bytes after the last checkpoint and zero on
-the other routes. Trimming released all remaining grants.
+##### Automatic Host cache calibration
+
+The [runner](resident_recovery.py) now uses the production default.
+Set `NXRT_HOST_ALLOC_CACHE_FLOOR_BYTES=1048576` for the control above.
+[Automatic runs](resident_recovery_auto.csv) use the same protocol,
+including independent callback checks. For the 8,388,612 B state:
+
+| Route | Resume p50 (µs) | Total p50 (µs) | Peak RSS (MiB) |
+| --- | ---: | ---: | ---: |
+| Local | 231 | 581 | 114 |
+| Bridge | 499 | 858 | 131 |
+| Checkpoint | 346 | 853 | 139 |
+| Standby | 239 | 858 | 139 |
+
+Before bounding first touches, the large local control with automatic
+calibration reached ~607 MiB RSS. In an observation process the peak rose
+from 26 to 545 MiB while building the Host seed, before any forward. It
+now rises from 26 to 49 MiB. The allocator still sees requests up to
+256 MiB. The [probe](../../../crates/nxrt-memory-governor/src/large_alloc_cache.rs)
+writes at most 256 locations in the first MiB of each allocation. This
+bounds explicit touches. Allocators that eagerly commit memory may
+still see higher peaks.
+
+The managed checkpoint allocator separately retained B idle bytes after
+the last checkpoint and zero on the other routes. Trimming released all
+remaining grants. Run with `MLX_PREFIX` set as above.
 
 ```sh
 bazelisk build -c opt --repo_env=MLX_PREFIX //:_nxrt-session-test //:nxrt-ep-mlx-cdylib

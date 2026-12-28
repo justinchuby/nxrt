@@ -377,7 +377,7 @@ const CALIBRATION_START_BYTES: usize = if cfg!(target_os = "windows") {
 ///
 /// # What is being measured
 ///
-/// One `alloc` → first-touch every page → `free` cycle, repeated. The
+/// One `alloc` → sample first touches → `free` cycle, repeated. The
 /// first-touch is the whole point: a fresh `mmap` is cheap to *obtain* and
 /// expensive to *use*, because each page traps on its first store so the kernel
 /// can zero it. Timing an allocation without touching it measures nothing.
@@ -398,18 +398,12 @@ const CALIBRATION_START_BYTES: usize = if cfg!(target_os = "windows") {
 ///
 /// # Cost and failure
 ///
-/// The ladder is geometric and bounded by [`PROBE_BUDGET`], checked between
-/// cycles; automatic calibration runs once per process. If the ladder is
-/// exhausted without a clear cliff — a plausible outcome on a heavily contended machine, or with an
-/// allocator that recycles everything — the answer is [`FALLBACK_FLOOR_BYTES`],
-/// which is never worse than the previous hardcoded behaviour.
-/// Hard stop, so a pathological machine cannot make first use hang.
-///
-/// Checked between cycles rather than inside one, so the probe can exceed this
-/// by whatever the cycle in flight costs. That matters more than it sounds: the
-/// ladder's top rung touches 256 MiB, measured at ~20 ms on an idle Apple M
-/// series machine, so the real ceiling is this budget plus the largest rung
-/// reached — not this budget.
+/// Probe the full allocation sizes so adaptive allocators see the same
+/// requests and frees. Touch only a bounded prefix per cycle. Otherwise a
+/// small tensor can make hundreds of MiB resident before its first use.
+/// An allocator may itself commit the full layout. The deadline is checked
+/// between cycles, so the last cycle can run past it. Allocation failure,
+/// timeout and an inconclusive ladder all use [`FALLBACK_FLOOR_BYTES`].
 pub fn calibrate_floor_bytes() -> usize {
     /// Past this the cache is unconditionally worthwhile on every allocator
     /// examined, so there is nothing left to learn by probing further.
@@ -422,9 +416,7 @@ pub fn calibrate_floor_bytes() -> usize {
     /// does not sit near the boundary on any machine measured.
     const FAULTING_NS_PER_PAGE: f64 = 60.0;
 
-    // Miri interprets every store, so touching a 256 MiB ladder rung page by
-    // page would take minutes, and its modelled allocator has none of the
-    // adaptive behaviour the probe exists to detect. Report the static floor.
+    // Miri's modelled allocator has no adaptive behaviour to detect.
     // On Windows, NT's backend heap handles allocations > 16 KiB (above LFH)
     // and decommits multi-64 KiB segments under multi-tensor working-set churn
     // (which a short single-size probe cannot reliably trigger), causing severe
@@ -442,22 +434,25 @@ pub fn calibrate_floor_bytes() -> usize {
         // One untimed cycle first: it is this free that lets an adaptive
         // allocator raise its threshold, and measuring before it would report
         // every size as faulting.
-        touch_cycle(size);
+        let Some(stores) = touch_cycle(size) else {
+            return FALLBACK_FLOOR_BYTES;
+        };
+        if started.elapsed() > PROBE_BUDGET {
+            return FALLBACK_FLOOR_BYTES;
+        }
         let mut samples = [0f64; SAMPLES];
         for sample in &mut samples {
             let start = std::time::Instant::now();
-            touch_cycle(size);
+            if touch_cycle(size).is_none() {
+                return FALLBACK_FLOOR_BYTES;
+            }
             *sample = start.elapsed().as_nanos() as f64;
-            // Checked per sample, not per rung: one rung near the top of the
-            // ladder touches 256 MiB six times, which on an allocator that stays
-            // resident all the way up would otherwise overrun the budget before
-            // the next rung's check could stop it.
             if started.elapsed() > PROBE_BUDGET {
                 return FALLBACK_FLOOR_BYTES;
             }
         }
         samples.sort_by(|a, b| a.partial_cmp(b).expect("durations are never NaN"));
-        let pages = (size / 4096).max(1) as f64;
+        let pages = stores as f64;
         if samples[SAMPLES / 2] / pages >= FAULTING_NS_PER_PAGE {
             return size;
         }
@@ -466,25 +461,31 @@ pub fn calibrate_floor_bytes() -> usize {
     FALLBACK_FLOOR_BYTES
 }
 
-/// One allocate → touch every page → free cycle through the global allocator.
-fn touch_cycle(bytes: usize) {
+/// Keep the same 4 KiB sampling stride and time per store at every rung.
+/// A 1 MiB prefix gives 256 samples for large layouts. Revisiting that
+/// prefix lets recycled pages stay warm across cycles.
+fn probe_offsets(bytes: usize) -> impl ExactSizeIterator<Item = usize> {
+    (0..bytes.min(1024 * 1024)).step_by(4096)
+}
+
+fn touch_cycle(bytes: usize) -> Option<usize> {
+    let offsets = probe_offsets(bytes);
+    let stores = offsets.len();
     let layout = std::alloc::Layout::from_size_align(bytes, 64).expect("probe layout is valid");
     // SAFETY: `layout` has a non-zero size, and the block is written only within
     // `bytes` and freed exactly once with the layout it was taken with.
     unsafe {
         let ptr = std::alloc::alloc(layout);
         if ptr.is_null() {
-            return;
+            return None;
         }
-        let mut off = 0;
-        while off < bytes {
-            // Volatile so the loop cannot be optimised away: the fault it
-            // provokes *is* the measurement.
+        for off in offsets {
+            // Volatile so the fault stays observable.
             std::ptr::write_volatile(ptr.add(off), 0x5Au8);
-            off += 4096;
         }
         std::alloc::dealloc(ptr, layout);
     }
+    Some(stores)
 }
 
 fn shard_index(bytes: usize, align: usize) -> usize {
@@ -1351,6 +1352,17 @@ mod tests {
         unsafe { assert!((cache.release(held, bytes, 64)).is_complete()) };
     }
 
+    #[test]
+    fn calibration_samples_a_bounded_prefix_at_every_rung() {
+        let mut bytes = CALIBRATION_START_BYTES;
+        while bytes <= 256 * 1024 * 1024 {
+            let offsets = probe_offsets(bytes);
+            assert_eq!(offsets.len(), (bytes / 4096).min(256));
+            assert!(offsets.eq((0..bytes).step_by(4096).take(256)));
+            bytes *= 2;
+        }
+    }
+
     /// Calibration must return something a cache can actually be built with, on
     /// whatever allocator the test host happens to link.
     #[test]
@@ -1383,13 +1395,7 @@ mod tests {
     /// `Rust coverage (macOS arm64)` at 311 ms while asserting 250 ms, and a
     /// pass told you only that nothing else was scheduled that instant.
     ///
-    /// The envelope is empirical, not derived. `calibrate_floor_bytes` measures
-    /// ~30 ms idle on an Apple M series machine against its own 50 ms
-    /// `PROBE_BUDGET`, and that budget is checked between cycles, so the ceiling
-    /// is the budget plus the largest rung reached. A hosted runner is several
-    /// times slower than a developer machine, which is how a single sample
-    /// reached 311 ms without anything being wrong. With the minimum taken
-    /// instead, a failure here means calibration itself got slower.
+    /// Allow scheduling noise and a final cycle crossing PROBE_BUDGET.
     #[test]
     fn calibration_has_bounded_first_use_cost() {
         const ROUNDS: usize = 5;
