@@ -161,7 +161,7 @@ pub struct ManagedEngineBindings<'a> {
     /// Opt in to the selected manifest for individual ONNX components.
     pub prepared: BTreeMap<&'a str, ManagedPreparation>,
     /// Keyed by logical KV slot, never by component or graph port. External
-    /// stores retain their own memory grants. Unbound slots use Host defaults.
+    /// stores retain their own memory grants. Unbound slots use `EngineConfig::managed_kv`.
     pub kv_stores: BTreeMap<&'a str, Arc<dyn nxrt_session::state::KvRowStore>>,
     capacity: NonZeroUsize,
     memory: crate::memory_authority::EngineMemoryGovernor,
@@ -183,25 +183,7 @@ impl ManagedEngineBindings<'_> {
         rows_per_page: NonZeroUsize,
         initial_pages: NonZeroUsize,
     ) -> Result<crate::native_decode::PagedKvStore> {
-        ensure!(
-            geometry.validate() && nxrt_kv::PageId::try_from(initial_pages.get()).is_ok(),
-            "invalid paged KV geometry {geometry:?} or page count {initial_pages}, use positive dimensions and a 32-bit page count"
-        );
-        let cache = nxrt_kv::PagedKvCache::new_leased(
-            rows_per_page.get(),
-            nxrt_kv::KvDType::F32,
-            vec![geometry],
-            initial_pages.get(),
-            &self.memory,
-            nxrt_memory_api::Tier::Host,
-            crate::engine::Holder::PipelineKvPool.id(),
-        )
-        .with_context(|| {
-            format!(
-                "reserve {initial_pages} Host KV pages of {rows_per_page} rows for {geometry:?}, check geometry and Host memory budget"
-            )
-        })?;
-        crate::native_decode::PagedKvStore::new(cache)
+        storage::paged_pool(&self.memory, geometry, rows_per_page, initial_pages)
     }
 
     /// Charge each new FP32 Host bank to this engine, including COW forks.
@@ -220,6 +202,14 @@ pub struct PreparedWorkflowPackage {
     assets: PipelineAssets,
     source: PackageSource,
     config: crate::EngineConfig,
+}
+
+/// Engine-only defaults. Explicit entrypoints already supply their own
+/// per-component resources and state authorities.
+struct EngineDefaults<'a> {
+    placement: Option<&'a dyn HostPlacement>,
+    weights: Option<&'a nxrt_session::SharedWeightGroup>,
+    kv: Option<Arc<dyn nxrt_session::state::KvRowStore>>,
 }
 
 struct PackagePlan {
@@ -378,6 +368,16 @@ impl PreparedWorkflowPackage {
         if let Some(group) = bindings.weights {
             options.resources = options.resources.weight_sharing_group(group);
         }
+        let kv: Option<Arc<dyn nxrt_session::state::KvRowStore>> = match self.config.managed_kv {
+            ManagedKvStorage::Dense => None,
+            ManagedKvStorage::Contiguous => Some(Arc::new(bindings.contiguous_kv())),
+            ManagedKvStorage::Paged => Some(Arc::new(storage::HistoryPages {
+                memory: bindings.memory.clone(),
+                rows: NonZeroUsize::new(self.config.page_size).context(
+                    "managed paged KV requires a positive page_size, choose at least one row",
+                )?,
+            })),
+        };
         for (slot, store) in bindings.kv_stores {
             let owner = nxrt_session::state::KvOwner::with_store(options.capacity, store);
             options.owners.insert(slot.to_owned(), owner.into());
@@ -393,11 +393,11 @@ impl PreparedWorkflowPackage {
             [(self.assets, &entry)],
             self.source,
             options,
-            Driver::Engine,
-            self.config
-                .host_placement
-                .as_deref()
-                .map(|p| (p, bindings.weights)),
+            Some(EngineDefaults {
+                placement: self.config.host_placement.as_deref(),
+                weights: bindings.weights,
+                kv,
+            }),
         )?
         .pop()
         .expect("one bound workflow");
@@ -478,13 +478,7 @@ impl ManagedWorkflow {
             .collect::<Vec<_>>();
         let (programs, source) = PipelineAssets::load_entrypoints(root, &names, &options.limits)
             .with_context(|| format!("load workflows {names:?} under '{}'", root.display()))?;
-        Self::bind_packages(
-            programs.into_iter().zip(entrypoints),
-            source,
-            options,
-            Driver::Explicit,
-            None,
-        )
+        Self::bind_packages(programs.into_iter().zip(entrypoints), source, options, None)
     }
 
     fn prepare_package(assets: &PipelineAssets, driver: Driver) -> Result<PackagePlan> {
@@ -545,9 +539,13 @@ impl ManagedWorkflow {
         programs: impl IntoIterator<Item = (PipelineAssets, &'a ManagedEntrypoint<'a>)>,
         mut root_source: PackageSource,
         mut options: ManagedLoadOptions,
-        driver: Driver,
-        placement: Option<(&dyn HostPlacement, Option<&nxrt_session::SharedWeightGroup>)>,
+        engine: Option<EngineDefaults<'_>>,
     ) -> Result<Vec<Self>> {
+        let driver = if engine.is_some() {
+            Driver::Engine
+        } else {
+            Driver::Explicit
+        };
         let plans = programs
             .into_iter()
             .map(|(assets, entry)| {
@@ -559,8 +557,10 @@ impl ManagedWorkflow {
                     );
                 }
                 let mut plan = Self::prepare_package(&assets, driver)?;
-                if let Some((policy, group)) = placement {
-                    plan.place(policy, group, &assets, &options)?;
+                if let Some(binding) = &engine
+                    && let Some(policy) = binding.placement
+                {
+                    plan.place(policy, binding.weights, &assets, &options)?;
                 }
                 for (&id, policy) in &entry.prepared {
                     let effective = plan
@@ -596,11 +596,26 @@ impl ManagedWorkflow {
             }
         }
         let mut owners = BTreeMap::new();
+        let default_store = engine.and_then(|e| e.kv);
+        let mut governed = Vec::new();
         for (id, ty) in types {
             let owner = match options.owners.remove(id) {
                 Some(owner) => owner,
-                None => StateOwner::host(&ty.domain, &ty.name, options.capacity)
-                    .with_context(|| format!("resolve state owner for slot {id:?}"))?,
+                None => {
+                    let owner = StateOwner::host(&ty.domain, &ty.name, options.capacity)
+                        .with_context(|| format!("resolve state owner for slot {id:?}"))?;
+                    match (&default_store, owner) {
+                        (Some(store), StateOwner::Kv(_)) => {
+                            governed.push((id.to_owned(), store.as_ref()));
+                            nxrt_session::state::KvOwner::with_store(
+                                options.capacity,
+                                store.clone(),
+                            )
+                            .into()
+                        }
+                        (_, owner) => owner,
+                    }
+                }
             };
             owners.insert(id.to_owned(), owner);
         }
@@ -614,7 +629,15 @@ impl ManagedWorkflow {
         plans
             .into_iter()
             .map(|(assets, plan, entry)| {
-                Self::bind_program(assets, plan, &owners, &mut source, &options, entry)
+                Self::bind_program(
+                    assets,
+                    plan,
+                    &owners,
+                    &mut source,
+                    &options,
+                    entry,
+                    &governed,
+                )
             })
             .collect()
     }
@@ -626,6 +649,7 @@ impl ManagedWorkflow {
         source: &mut PackageGraphs,
         options: &ManagedLoadOptions,
         entry: &ManagedEntrypoint<'_>,
+        governed: &[(String, &dyn nxrt_session::state::KvRowStore)],
     ) -> Result<Self> {
         let PackagePlan {
             workflow: w,
@@ -695,6 +719,17 @@ impl ManagedWorkflow {
             options.scope.clone(),
             Some(assets),
         )?;
+        // Check the intersection across every consumer before committing
+        // component placements. No physical pages or banks are needed yet.
+        for (id, store) in governed {
+            let (_, input) = &program.graphs.slots[id];
+            let history = input.kv_requirements()?.empty_history().with_context(|| {
+                format!("cannot infer empty managed KV slot {id:?}, supply graph dimensions or use an explicit initializer")
+            })?;
+            store.check_exact_import(history).with_context(|| {
+                format!("cannot bind managed KV storage for slot {id:?}, use dense storage or a compatible store")
+            })?;
+        }
         // Commit only the executable actually prepared. A store-only update
         // or a split row program has no whole optimized graph to admit.
         for (id, placement) in &placements {

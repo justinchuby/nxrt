@@ -321,6 +321,18 @@ prefix bytes on first extension and 80 bytes when the second branch
 diverges. The paged case shares the two sealed pages, grows past four
 initial pages and releases its grant when the last pool handle drops.
 
+The same ZIP runs with the engine's paged or contiguous policy and no
+slot overrides. Close the parent, check the child's K and V, extend it and
+verify that closing the last branch releases the backing grant. Reject
+zero and overflowing page sizes at load. An addressable 32 MiB page on a
+16 MiB budget fails on first use without publishing history. A smaller
+explicit contiguous bank for that slot admits the same request.
+
+The [HTTP checks](../../../crates/nxrt-server/src/tests/managed_package.rs)
+run the default and paged policies on the relocated archive, then run
+contiguous storage on the expanded directory. Each checks session forks,
+request isolation and streaming through the owner thread.
+
 With a dedicated seven-page budget two independent sessions pin six pages.
 Refuse a private append that needs two more. Verify the cursor, both
 history tensors and page count, reset the peer, then compare the retry

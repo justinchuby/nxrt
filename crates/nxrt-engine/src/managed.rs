@@ -2,6 +2,8 @@
 //! selects the component and supplies tensor arguments. This API does not
 //! interpret workflow steps or authorize package entrypoints. Use
 //! [ManagedWorkflow] to run an authored program with these same bindings.
+mod storage;
+pub use storage::ManagedKvStorage;
 mod workflow;
 use anyhow::{Context, Result, ensure};
 use nxrt_metadata::{BranchAccess, SlotInitializer, WorkflowView};
