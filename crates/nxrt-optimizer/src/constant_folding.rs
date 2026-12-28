@@ -92,6 +92,97 @@ const MAX_WEIGHT_FOLD_ELEMS: usize = 1 << 30;
 pub struct ConstantFolding;
 
 impl ConstantFolding {
+    /// Finish static coordinate arithmetic after private shape inference.
+    /// Ordinary constant folding deliberately does not evaluate FP32 math.
+    pub fn fold_static_indices(graph: &mut Graph) {
+        let mut needed = graph
+            .nodes()
+            .values()
+            .filter(|n| {
+                n.is_default_domain()
+                    && matches!(n.op_type.as_str(), "Gather" | "GatherND" | "GatherElements")
+            })
+            .filter_map(|n| n.inputs().get(1).copied().flatten())
+            .filter(|&v| graph.value(v).producer().is_some())
+            .collect::<HashSet<_>>();
+        if needed.is_empty() {
+            return;
+        }
+        let Ok(order) = graph.topological_order() else {
+            return;
+        };
+        for &id in order.iter().rev() {
+            let node = graph.node(id);
+            if node.output_values().any(|v| needed.contains(&v))
+                && node.is_default_domain()
+                && matches!(
+                    node.op_type.as_str(),
+                    "Cast"
+                        | "Add"
+                        | "Mul"
+                        | "Sub"
+                        | "Div"
+                        | "Max"
+                        | "Min"
+                        | "Greater"
+                        | "Less"
+                        | "Where"
+                        | "Abs"
+                        | "Neg"
+                        | "Log"
+                        | "Floor"
+                )
+            {
+                needed.extend(node.input_values());
+            }
+        }
+        let mut budget = DENSE_FOLD_PASS_ELEMS;
+        for id in order {
+            let n = graph.node(id);
+            let [Some(out)] = *n.outputs() else { continue };
+            if !needed.contains(&out)
+                || graph.value(out).is_graph_output()
+                || !n.is_default_domain()
+                || n.has_runtime_artifact()
+                || !n.overload.is_empty()
+                || !graph
+                    .effective_opset(n)
+                    .is_some_and(|v| (13..=29).contains(&v))
+            {
+                continue;
+            }
+            let dtype = graph.value(out).dtype();
+            if budget == 0 {
+                break;
+            }
+            let t = match n.op_type.as_str() {
+                "Cast" if dtype == DataType::Int64 => static_indices(graph, n, &mut budget),
+                "Cast" if dtype == DataType::Float32 => fold_integer_cast(graph, n, budget),
+                "Where" => fold_where(graph, n, budget),
+                "Neg" | "Abs" if n.attributes.is_empty() => fold_signed_unary(graph, n, budget),
+                "Add" | "Mul" | "Sub" | "Div" | "Max" | "Min" | "Greater" | "Less"
+                    if n.attributes.is_empty() && dtype != DataType::Float32 =>
+                {
+                    fold_binary_with_limits(graph, n, budget, budget)
+                }
+                _ => None,
+            };
+            if let Some(t) = t
+                && t.dtype == dtype
+                && t.dims.len() == graph.value(out).shape().len()
+                && graph
+                    .value(out)
+                    .shape()
+                    .iter()
+                    .zip(&t.dims)
+                    .all(|(d, &size)| !matches!(d, nxrt_ir::Dim::Static(k) if *k != size))
+            {
+                budget = budget.saturating_sub(t.data.len() / dtype.byte_size());
+                replace_with_initializer(graph, id, out, t);
+            }
+        }
+    }
+
     /// Materialize only selected static `Shape` expressions. This lets a
     /// region compiler establish a metadata operand without enabling other
     /// constant folds or changing the authored graph.
@@ -350,20 +441,7 @@ fn fold_node(
     match node.op_type.as_str() {
         "Constant" => eval_constant(node),
         "Neg" | "Abs" if graph.effective_opset(node)? >= 6 && node.attributes.is_empty() => {
-            let [Some(id)] = node.inputs() else {
-                return None;
-            };
-            let x = inline_const(graph, *id)?;
-            let unary = if node.op_type == "Abs" {
-                i64::checked_abs
-            } else {
-                i64::checked_neg
-            };
-            let values = read_bounded_int(x)?
-                .into_iter()
-                .map(unary)
-                .collect::<Option<Vec<_>>>()?;
-            encode_int(x.dtype, x.dims.clone(), values)
+            fold_signed_unary(graph, node, MAX_FOLD_ELEMS)
         }
         "Shape" => fold_shape(graph, node),
         "Identity" => {
@@ -384,7 +462,7 @@ fn fold_node(
         "And" => fold_dense(fold_and),
         "CumSum" => fold_dense(fold_cumsum),
         "GatherElements" | "ScatterElements" => fold_dense(fold_indexed_elements),
-        "Where" => fold_where(graph, node),
+        "Where" => fold_where(graph, node, MAX_FOLD_ELEMS),
         "ConstantOfShape" => fold_dense(fold_constant_of_shape),
         "Expand" => fold_dense(fold_expand),
         "Slice" => fold_slice(graph, node),
@@ -667,8 +745,34 @@ fn broadcast_offset(shape: &[usize], output: &[usize], mut index: usize) -> usiz
 
 type IntegerBinary = fn(i64, i64) -> Option<i64>;
 
+fn fold_signed_unary(graph: &Graph, node: &nxrt_ir::Node, limit: usize) -> Option<TensorData> {
+    let [Some(id)] = node.inputs() else {
+        return None;
+    };
+    let x = inline_const(graph, *id)?;
+    let unary = if node.op_type == "Abs" {
+        i64::checked_abs
+    } else {
+        i64::checked_neg
+    };
+    let values = read_dense_int(x, limit)?
+        .into_iter()
+        .map(unary)
+        .collect::<Option<Vec<_>>>()?;
+    encode_int(x.dtype, x.dims.clone(), values)
+}
+
 /// Fold checked integer arithmetic and comparisons in a bounded shape cone.
 fn fold_binary_int(graph: &Graph, node: &nxrt_ir::Node, limit: usize) -> Option<TensorData> {
+    fold_binary_with_limits(graph, node, MAX_FOLD_ELEMS, limit)
+}
+
+fn fold_binary_with_limits(
+    graph: &Graph,
+    node: &nxrt_ir::Node,
+    input_limit: usize,
+    limit: usize,
+) -> Option<TensorData> {
     let [Some(a), Some(b)] = node.inputs() else {
         return None;
     };
@@ -719,9 +823,12 @@ fn fold_binary_int(graph: &Graph, node: &nxrt_ir::Node, limit: usize) -> Option<
         }
         _ => return None,
     };
-    let (left, right) = (read_bounded_int(a)?, read_bounded_int(b)?);
     let output = broadcast_shapes(&a.dims, &b.dims).ok()?;
     let count = bounded_dense_numel(&output, limit)?;
+    let (left, right) = (
+        read_dense_int(a, input_limit)?,
+        read_dense_int(b, input_limit)?,
+    );
     let mut bytes = Vec::with_capacity(count * dtype.byte_size());
     for i in 0..count {
         let lhs = left[broadcast_offset(&a.dims, &output, i)];
@@ -738,7 +845,7 @@ fn fold_binary_int(graph: &Graph, node: &nxrt_ir::Node, limit: usize) -> Option<
 }
 
 /// Select integer values with a constant boolean condition and ONNX broadcast.
-fn fold_where(graph: &Graph, node: &nxrt_ir::Node) -> Option<TensorData> {
+fn fold_where(graph: &Graph, node: &nxrt_ir::Node, limit: usize) -> Option<TensorData> {
     if graph.effective_opset(node)? < 9 || !node.attributes.is_empty() {
         return None;
     }
@@ -751,16 +858,16 @@ fn fold_where(graph: &Graph, node: &nxrt_ir::Node) -> Option<TensorData> {
     if condition.dtype != DataType::Bool || left.dtype != right.dtype {
         return None;
     }
-    if bounded_numel(&condition.dims)? != condition.data.len()
+    if bounded_dense_numel(&condition.dims, limit)? != condition.data.len()
         || condition.data.iter().any(|&value| value > 1)
     {
         return None;
     }
-    bounded_int_numel(left)?;
-    bounded_int_numel(right)?;
+    bounded_dense_int_numel(left, limit)?;
+    bounded_dense_int_numel(right, limit)?;
     let output = broadcast_shapes(&left.dims, &right.dims).ok()?;
     let output = broadcast_shapes(&condition.dims, &output).ok()?;
-    let count = bounded_numel(&output)?;
+    let count = bounded_dense_numel(&output, limit)?;
     let width = left.dtype.byte_size();
     let mut bytes = Vec::with_capacity(count * width);
     for i in 0..count {
@@ -898,6 +1005,109 @@ fn fold_and(graph: &Graph, node: &nxrt_ir::Node, limit: usize) -> Option<TensorD
         })
         .collect();
     Some(TensorData::from_raw(DataType::Bool, shape, bytes))
+}
+
+/// Evaluate a bounded FP32 coordinate expression only at an integer boundary.
+/// Keep every intermediate in its declared precision. Log carries adjacent
+/// results until rounding so an unstable bucket boundary declines the fold.
+fn static_indices(graph: &Graph, cast: &nxrt_ir::Node, budget: &mut usize) -> Option<TensorData> {
+    if cast.attributes.len() != 1
+        || cast.attr("to")?.as_int()? != i64::from(DataType::Int64.to_onnx())
+    {
+        return None;
+    }
+    let [Some(mut id)] = *cast.inputs() else {
+        return None;
+    };
+    let mut steps = Vec::new();
+    let base = loop {
+        if graph.value(id).dtype() != DataType::Float32 {
+            return None;
+        }
+        if let Some(t) = inline_const(graph, id) {
+            break t;
+        }
+        if steps.len() >= 16 {
+            return None;
+        }
+        let n = graph.node(graph.value(id).producer()?);
+        if !n.is_default_domain()
+            || n.has_runtime_artifact()
+            || !n.overload.is_empty()
+            || !n.attributes.is_empty()
+            || !(7..=29).contains(&graph.effective_opset(n)?)
+            || n.outputs() != [Some(id)]
+        {
+            return None;
+        }
+        let (src, k) = match (n.op_type.as_str(), n.inputs()) {
+            ("Log" | "Floor", [Some(x)]) => (*x, 0.),
+            ("Add" | "Mul" | "Div" | "Sub", [Some(x), Some(c)]) => {
+                let t = inline_const(graph, *c)?;
+                if t.dtype != DataType::Float32 || !t.dims.is_empty() {
+                    return None;
+                }
+                let k = f32::from_le_bytes(t.data.as_ref().try_into().ok()?);
+                if !k.is_finite() {
+                    return None;
+                }
+                (*x, k)
+            }
+            _ => return None,
+        };
+        steps.push((n.op_type.as_str(), k));
+        id = src;
+    };
+    if steps.is_empty()
+        || base.dtype != DataType::Float32
+        || base.checked_expected_bytes()? != base.data.len()
+    {
+        return None;
+    }
+    let count = bounded_dense_numel(&base.dims, *budget)?;
+    // Reserve room for the final Cast, charged by the caller on success.
+    let work = count.checked_mul(steps.len())?;
+    if work.checked_add(count)? > *budget {
+        return None;
+    }
+    *budget -= work;
+    let mut data = Vec::with_capacity(count * 8);
+    for bytes in base.data.chunks_exact(4) {
+        let x = f32::from_le_bytes(bytes.try_into().ok()?);
+        if !x.is_finite() {
+            return None;
+        }
+        let mut bounds = [x, x];
+        for &(op, k) in steps.iter().rev() {
+            let eval = |x: f32| match op {
+                "Add" => x + k,
+                "Sub" => x - k,
+                "Mul" => x * k,
+                "Div" => x / k,
+                "Log" => x.ln(),
+                "Floor" => x.floor(),
+                _ => unreachable!(),
+            };
+            let [a, b] = bounds.map(eval);
+            if !a.is_finite() || !b.is_finite() {
+                return None;
+            }
+            bounds = [a.min(b), a.max(b)];
+            if op == "Log" && bounds != [0., 0.] {
+                bounds = [bounds[0].next_down(), bounds[1].next_up()];
+            }
+        }
+        let [lo, hi] = bounds.map(f32::trunc);
+        if lo != hi || lo < i64::MIN as f32 || lo >= -(i64::MIN as f32) {
+            return None;
+        }
+        data.extend_from_slice(&(lo as i64).to_le_bytes());
+    }
+    Some(TensorData::from_raw(
+        DataType::Int64,
+        base.dims.clone(),
+        data,
+    ))
 }
 
 fn fold_integer_cast(graph: &Graph, node: &nxrt_ir::Node, limit: usize) -> Option<TensorData> {
@@ -1269,10 +1479,6 @@ fn normalize_axis(axis: i64, rank: usize) -> Option<usize> {
     let r = rank as i64;
     let a = if axis < 0 { axis + r } else { axis };
     (0..r).contains(&a).then_some(a as usize)
-}
-
-fn bounded_numel(shape: &[usize]) -> Option<usize> {
-    bounded_dense_numel(shape, MAX_FOLD_ELEMS)
 }
 
 fn bounded_dense_numel(shape: &[usize], limit: usize) -> Option<usize> {
@@ -2240,6 +2446,148 @@ mod tests {
         let output = inline_const(&graph, output).unwrap();
         assert_eq!(output.dims, [2, 3]);
         assert_eq!(read_i64(output).unwrap(), [3, 99, 99, 3, 4, 99]);
+    }
+
+    fn log_indices(values: &[f32]) -> (Graph, ValueId, ValueId) {
+        let mut g = Graph::new();
+        g.set_opset_import("", 29);
+        let mut literal = |shape: Vec<usize>, v: &[f32]| {
+            let id = g.create_value(DataType::Float32, static_shape(shape.clone()));
+            let bytes = v.iter().flat_map(|x| x.to_le_bytes()).collect();
+            g.set_initializer(
+                id,
+                WeightRef::Inline(TensorData::from_raw(DataType::Float32, shape, bytes).into()),
+            );
+            id
+        };
+        let source = literal(vec![values.len()], values);
+        let two = literal(vec![], &[2.]);
+        let mut x = source;
+        for (op, rhs) in [
+            ("Div", true),
+            ("Log", false),
+            ("Mul", true),
+            ("Floor", false),
+            ("Add", true),
+        ] {
+            let y = g.create_value(DataType::Float32, static_shape([values.len()]));
+            let mut args = vec![Some(x)];
+            if rhs {
+                args.push(Some(two));
+            }
+            g.insert_node(Node::new(NodeId(0), op, args, vec![y]));
+            x = y;
+        }
+        let ids = g.create_value(DataType::Int64, static_shape([values.len()]));
+        let mut cast = Node::new(NodeId(0), "Cast", vec![Some(x)], vec![ids]);
+        cast.attributes.insert(
+            "to".into(),
+            Attribute::Int(DataType::Int64.to_onnx().into()),
+        );
+        g.insert_node(cast);
+        let matrix = g.create_value(DataType::Float32, static_shape([16, 8]));
+        let selected = g.create_value(DataType::Float32, static_shape([values.len(), 8]));
+        g.add_input(matrix);
+        g.insert_node(Node::new(
+            NodeId(0),
+            "Gather",
+            vec![Some(matrix), Some(ids)],
+            vec![selected],
+        ));
+        g.add_output(selected);
+        (g, source, ids)
+    }
+
+    #[test]
+    fn static_indices_preserve_rounding_and_only_fold_private_immutable_coordinates() {
+        let values = [1., 2., 3., 4., 8.].repeat(300);
+        let (mut g, source, ids) = log_indices(&values);
+        ConstantFolding.run(&mut g, &PassContext::new()).unwrap();
+        assert!(inline_const(&g, ids).is_none());
+        for public in [source, ids] {
+            let mut copy = g.clone();
+            if public == source {
+                copy.add_input(source)
+            } else {
+                copy.add_output(ids)
+            }
+            ConstantFolding::fold_static_indices(&mut copy);
+            assert!(inline_const(&copy, ids).is_none());
+        }
+        ConstantFolding::fold_static_indices(&mut g);
+        assert_eq!(
+            read_dense_int(inline_const(&g, ids).unwrap(), values.len()).unwrap(),
+            [0, 2, 2, 3, 4].repeat(300)
+        );
+        g.validate().unwrap();
+    }
+
+    #[test]
+    fn dense_coordinate_tables_remain_scoped_to_index_consumers() {
+        let mut g = Graph::new();
+        g.set_opset_import("", 29);
+        let positions = (0..77).collect::<Vec<i64>>();
+        let cols = const_init(&mut g, "cols", vec![77], &positions);
+        let rows = const_init(&mut g, "rows", vec![77, 1], &positions);
+        let delta = g.create_value(DataType::Int64, static_shape([77, 77]));
+        let absolute = g.create_value(DataType::Int64, static_shape([77, 77]));
+        let other = g.create_value(DataType::Int64, static_shape([77, 77]));
+        for output in [delta, other] {
+            g.insert_node(Node::new(
+                NodeId(0),
+                "Sub",
+                vec![Some(cols), Some(rows)],
+                vec![output],
+            ));
+        }
+        g.insert_node(Node::new(
+            NodeId(0),
+            "Abs",
+            vec![Some(delta)],
+            vec![absolute],
+        ));
+        let data = g.create_value(DataType::Float32, static_shape([77]));
+        g.add_input(data);
+        let out = g.create_value(DataType::Float32, static_shape([77, 77]));
+        g.insert_node(Node::new(
+            NodeId(0),
+            "Gather",
+            vec![Some(data), Some(absolute)],
+            vec![out],
+        ));
+        g.add_output(out);
+        ConstantFolding::fold_static_indices(&mut g);
+        let v = read_dense_int(inline_const(&g, absolute).unwrap(), 77 * 77).unwrap();
+        assert!(
+            v.iter()
+                .enumerate()
+                .all(|(i, &d)| d == (i / 77).abs_diff(i % 77) as i64)
+        );
+        assert!(inline_const(&g, other).is_none());
+    }
+
+    #[test]
+    fn static_indices_decline_invalid_log_ambiguous_rounding_and_exhausted_budget() {
+        for x in [0., -1., f32::INFINITY, f32::NAN, 2. * std::f32::consts::E] {
+            let (mut g, _, ids) = log_indices(&[x]);
+            ConstantFolding::fold_static_indices(&mut g);
+            assert!(inline_const(&g, ids).is_none(), "{x}");
+        }
+        let (g, _, ids) = log_indices(&[2., 4.]);
+        let cast = g.node(g.value(ids).producer().unwrap());
+        assert!(static_indices(&g, cast, &mut 1).is_none());
+        assert!(static_indices(&g, cast, &mut 10).is_none());
+        let add = g.value(cast.inputs()[0].unwrap()).producer().unwrap();
+        let mut g = g;
+        let huge = g.create_value(DataType::Float32, vec![]);
+        let bytes = (i64::MAX as f32).to_le_bytes().to_vec();
+        g.set_initializer(
+            huge,
+            WeightRef::Inline(TensorData::from_raw(DataType::Float32, vec![], bytes).into()),
+        );
+        g.replace_input(add, 1, Some(huge));
+        ConstantFolding::fold_static_indices(&mut g);
+        assert!(inline_const(&g, ids).is_none());
     }
 
     #[test]

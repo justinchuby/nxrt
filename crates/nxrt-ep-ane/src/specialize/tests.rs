@@ -5363,3 +5363,45 @@ fn constant_matrix_gather_accepts_vector_positions() {
     g.add_output(y);
     plan(&g).unwrap();
 }
+
+fn infinite_attention_bias(hidden: f32) -> Graph {
+    let mut g = visibility_graph(DataType::Bool);
+    let attn = g.value(g.outputs()[0]).producer().unwrap();
+    let mask = g.node(attn).inputs()[3].unwrap();
+    let bias = weight(
+        &mut g,
+        DataType::Float32,
+        &[1, 1, 2, 3],
+        &[0f32, 1., 0., 0., 0., 0.],
+    );
+    let blocked = weight(&mut g, DataType::Float32, &[], &[hidden]);
+    let selected = op(&mut g, "Where", &[mask, bias, blocked], &[1, 1, 2, 3], &[]);
+    g.replace_input(attn, 3, Some(selected));
+    g
+}
+
+#[test]
+fn infinite_attention_bias_does_not_narrow_a_finite_sentinel() {
+    plan(&infinite_attention_bias(f32::NEG_INFINITY)).unwrap();
+    assert!(plan(&infinite_attention_bias(f32::MIN)).is_err());
+}
+
+#[test]
+#[ignore = "requires Apple Neural Engine"]
+fn native_infinite_attention_bias_keeps_hidden_rows_zero() {
+    let values = [[2.; 8], [8.; 8], [4.; 8]].concat();
+    let out = run_native_inputs(
+        infinite_attention_bias(f32::NEG_INFINITY),
+        &[&[0.; 32], &[0.; 24], &values],
+        Some(&[1, 1, 0, 0, 0, 0]),
+    );
+    let e = std::f32::consts::E;
+    for head in out[0].chunks_exact(16) {
+        let expected = (2. + 8. * e) / (1. + e);
+        assert!(
+            head[..8].iter().all(|v| (v - expected).abs() < 0.01),
+            "{head:?}"
+        );
+        assert_eq!(head[8..], [0.; 8]);
+    }
+}

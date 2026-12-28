@@ -412,8 +412,18 @@ impl Compiler<'_> {
                         .skip(1)
                         .all(|v| g.value(v).dtype() == DataType::Float32) =>
             {
-                let yes = self.value(input(n, 1)?)?;
-                let no = self.value(input(n, 2)?)?;
+                let mut branch = |slot| -> Result<Tensor> {
+                    let v = input(n, slot)?;
+                    // A literal -inf is exactly representable in FP16. Keep
+                    // finite sentinels on their distinct masked-softmax path.
+                    if scalar_float(g, v).ok() == Some(f32::NEG_INFINITY) {
+                        Ok(self.b.constant(&[f32::NEG_INFINITY], [1])?)
+                    } else {
+                        self.value(v)
+                    }
+                };
+                let yes = branch(1)?;
+                let no = branch(2)?;
                 Ok(self
                     .b
                     .select(&self.b.greater_than(&x, &scalar(&self.b, 0.)?)?, &yes, &no)?)
