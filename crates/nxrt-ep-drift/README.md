@@ -7,9 +7,13 @@ Graph kernels use the same typed lookup during partitioning and compilation.
 The [native bridge](native) exposes ML Drift primitives through
 [`mldrift.h`](../nxrt-mldrift-sys/include/mldrift.h).
 
-On supported Metal devices, aligned dense FP16 and BF16 3×3 convolutions
+On supported Metal devices, dense FP16 and BF16 3×3 convolutions with
+unit stride and dilation, one-pixel padding and channel counts divisible by 32
 read the original OIHW filter in blocks of 16 input channels. The kernel
-stages a local pixel tile in matching tap order and accumulates in FP32.
+stages four eight-pixel fragments per tile and accumulates in FP32.
+Fragments can come from different rows. Each one checks its own left
+and right boundaries. Rows that end inside a four-element vector use
+individual half elements from the original packed buffer.
 This changes reduction order, so results can differ from the scalar path.
 No transformed filter or full im2col buffer is required.
 
