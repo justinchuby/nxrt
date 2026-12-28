@@ -340,13 +340,22 @@ impl GraphKernelCompiler for NativeGraphCompiler {
         let Some(private) = self.prepare_host_root(graph, leaf.as_ref())? else {
             return Ok(None);
         };
-        Ok(Some(HostRootOffer {
+        let offer = HostRootOffer {
             claim,
             region: NativeHostRegion {
                 graph: Box::new(private),
                 leaf,
             },
-        }))
+        };
+        if let Some(id) = offer.changed_tensor_port(graph) {
+            tracing::trace!(
+                provider = offer.region.leaf.name(),
+                ?id,
+                "declining Host lowering with a changed tensor port"
+            );
+            return Ok(None);
+        }
+        Ok(Some(offer))
     }
 
     fn claim_host_regions(
@@ -601,6 +610,7 @@ impl NativeGraphCompiler {
         offer: HostRootOffer,
         pass_context: &PassContext,
     ) -> Result<Executor> {
+        let changed_port = offer.changed_tensor_port(graph);
         let HostRootOffer { claim, region } = offer;
         let NativeHostRegion {
             graph: private,
@@ -626,7 +636,7 @@ impl NativeGraphCompiler {
                 "selected Host leaf '{}' changed weight namespace {namespace}. Keep the registration that owns the admitted weights", leaf.name()
             )).into());
         }
-        if let Some(id) = NativeHostRegion::changed_tensor_port(graph, &private) {
+        if let Some(id) = changed_port {
             return Err(RuntimeError::UnsupportedModel {
                 reason: format!(
                     "Host root on '{}' changed tensor port {id:?}. Preserve source IDs, dtype, shape and layout during private lowering",
@@ -827,7 +837,7 @@ impl NativeGraphCompiler {
         graph: &Graph,
         leaf: &dyn ExecutionProvider,
     ) -> nxrt_ep_api::Result<Option<Graph>> {
-        let lowered = match leaf.lower_closed_region(graph) {
+        let mut lowered = match leaf.lower_closed_region(graph) {
             Ok(lowered) => lowered,
             Err(
                 error @ (nxrt_ir::graph_rewrite::OptimizerError::ProviderDeclined { .. }
@@ -843,7 +853,25 @@ impl NativeGraphCompiler {
                 )));
             }
         };
-        if let Some(lowered) = &lowered {
+        if let Some(lowered) = &mut lowered {
+            // Conversion can infer a fresh symbol or a branch-local constant.
+            // Keep the caller's symbolic axes on computed model outputs before
+            // querying capabilities. Never repair a rank or static conflict.
+            for &id in graph.outputs() {
+                let source = graph.value(id);
+                if source.producer().is_some()
+                    && let Some(declared) = source.tensor_shape()
+                    && let Some(local) = lowered.try_value(id).and_then(|v| v.tensor_shape())
+                    && declared.len() == local.len()
+                    && declared != local
+                    && declared
+                        .iter()
+                        .zip(local)
+                        .all(|(a, b)| !a.is_static() || a == b)
+                {
+                    lowered.value_mut(id).set_shape(declared.clone());
+                }
+            }
             let validated = Self::validate_tensor_program(lowered, TensorProgramPolicy::Root)
                 .and_then(|()| Self::root_private_managed_values(lowered));
             if let Err(reason) = validated {

@@ -306,7 +306,10 @@ private graph and its execution leaf into the selected executor. The
 optimizer receives the converted graph, so it can reuse mandatory opset
 rewrites. A current source still gets a private copy before optimization.
 The Native compiler checks the claim and tensor facts against the original
-graph. A root also preserves the backing of overridable input defaults.
+graph. A root preserves the backing of overridable input defaults and
+keeps declared symbolic output axes even when conversion infers a
+branch-local constant. Conversion may discover the rank of a previously
+unranked computed model output. Routed boundaries retain exact ranks.
 The session retains the source, prepared resources and rewrite policy.
 The claim lists computed outputs. The public interface also preserves
 forwarded ports and overridable initializer defaults in source order.

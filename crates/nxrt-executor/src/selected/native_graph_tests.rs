@@ -319,6 +319,12 @@ fn whole_host_offer_checks_source_tensor_metadata_and_output_owners() {
         let offer = issuer.offer_host_root(&source, leaf.clone()).unwrap();
         assert_eq!(offer.is_some(), accepted);
         if let Some(offer) = offer {
+            for &id in source.outputs() {
+                assert_eq!(
+                    offer.region.graph.value(id).tensor_shape(),
+                    source.value(id).tensor_shape()
+                );
+            }
             let root = compiler
                 .compile_host_root(&source, offer, &context)
                 .unwrap();

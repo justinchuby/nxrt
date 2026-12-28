@@ -1495,6 +1495,10 @@ impl NativeHostRegion {
     /// Both graphs use source value IDs for the external tensor boundary.
     /// Check tensor facts independently of the selected port order and names.
     pub fn changed_tensor_port(source: &Graph, private: &Graph) -> Option<ValueId> {
+        Self::changed_port(source, private, false)
+    }
+
+    fn changed_port(source: &Graph, private: &Graph, infer_output_rank: bool) -> Option<ValueId> {
         private
             .inputs()
             .iter()
@@ -1506,8 +1510,13 @@ impl NativeHostRegion {
                     return true;
                 };
                 original.tensor_dtype() != local.tensor_dtype()
-                    || original.tensor_shape() != local.tensor_shape()
                     || original.layout != local.layout
+                    || (original.tensor_shape() != local.tensor_shape()
+                        && !(infer_output_rank
+                            && original.tensor_shape().is_none()
+                            && original.producer().is_some()
+                            && original.is_graph_output()
+                            && !original.is_graph_input()))
             })
     }
 }
@@ -1785,6 +1794,14 @@ pub enum NestedGraphPolicy {
 pub struct HostRootOffer {
     pub claim: SourceRegionClaim,
     pub region: NativeHostRegion,
+}
+
+impl HostRootOffer {
+    /// An unranked, computed model output may acquire a rank during
+    /// conversion. No external region has yet bound storage for it.
+    pub fn changed_tensor_port(&self, source: &Graph) -> Option<ValueId> {
+        NativeHostRegion::changed_port(source, &self.region.graph, true)
+    }
 }
 
 /// Optional whole-graph compiler injected by the host runtime. The provider
