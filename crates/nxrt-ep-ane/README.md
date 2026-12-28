@@ -169,10 +169,15 @@ cache the session program's `prepared()` value and bind fresh instances.
 The loaded executable and original funding domain stay live. Each binding
 gets a fresh request cache and reserves its own banks and staging lanes.
 Changing bank and lane counts does not recompile the static projection.
+With matching named bindings, `destination.try_share(&pin)?` can reuse a
+completed input bank from the same prepared projection. Its home grant
+remains live through the last submission. A borrowed input uses a private
+request mapping so the destination cache cannot retain the source surfaces.
+The next output occupies a destination bank.
 
 `storage()` separates logical state bytes from allocated bank and staging
 bytes. The limit covers these IOSurfaces. Model, driver and caller memory
-need their own budgets. To transfer a version to a different plan, check
+need their own budgets. To transfer across independent compilations, check
 its semantics, call `read` on the state, then `seed` the destination.
 See the [replay and fork checks](../../docs/validation/state-kv/README.md#ane-feedback-banks).
 

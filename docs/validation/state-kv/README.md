@@ -502,8 +502,18 @@ but the minimum staging and bank allocations exceed it. With sufficient
 space, discard a completed request, then publish two asynchronous steps.
 Check the previous pair before each publication and read the final pair
 after dropping the program. Reject a 63-byte transfer limit for the
-64-byte pair. In a second compiled plan, give one bank to another request
-and upload the same epoch into the last bank. Check that the free bank
+64-byte pair. An independent compilation with the same slots and shape
+declines sharing. Bind a sibling from the original prepared projection
+after dropping the producer. Give one bank to another request. Share the
+original pair (5, 12) without taking the last free destination bank.
+Both synchronous and asynchronous calls with input 2 produce output 21.
+The private successor contains (7, 19). Discard it and verify the old
+epoch is unchanged. This avoids the explicit 64-byte upload and keeps
+one bank available for the output. These are logical payloads and bank
+counts. The test also exports a Host checkpoint for the independent
+transfer path and does not measure bus traffic or elapsed time.
+
+Upload the same epoch into the last bank. Check that the free bank
 count falls from two to zero while the lane stays free. Verify that
 another upload fails. Transfer the writer onto the prepared bank,
 move to Host and return to that bank at the same epoch. Check snapshot
@@ -519,7 +529,10 @@ child into the freed ANE bank and verify (11, 39) while the parent
 remains at epoch 4. Promote to epoch 5 and verify the Host allocation
 is shared. Reject takeover by the child or the stale parent. Resume from
 the promoted standby and check CPU output 54 at epoch 6. The old pin
-still reads (5, 12).
+still reads (5, 12). Submit it through a shared pin and drop both pins.
+The outstanding drain retains the original 32,768-byte bank alongside
+98,304 destination bytes. Waiting on the drain releases the original
+grant and restores both destination banks and the lane.
 
 With three banks and one lane, hold a submission and seed the spare
 bank while the lane is busy. With two lanes, verify that even a completed

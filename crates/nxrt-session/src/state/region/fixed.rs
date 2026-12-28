@@ -41,7 +41,7 @@ impl Origin {
 }
 
 /// One immutable snapshot. Keep it in a StateHandle or retain a pin across
-/// plan destruction. Read and seed explicitly to cross program boundaries.
+/// plan destruction. Cross program boundaries by explicit sharing or transfer.
 pub struct FixedBundleVersion {
     origin: Arc<Origin>,
     value: Box<dyn FeedbackSnapshot>,

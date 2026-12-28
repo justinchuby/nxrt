@@ -127,7 +127,8 @@ A size mismatch fails selection before the program can seed or dispatch.
 The selected program owns execution resources. The caller owns each
 immutable version and publishes through a separate write ticket. Even
 identical programs on the same provider cannot exchange a snapshot
-implicitly. Use a named checkpoint to move a live writer between programs.
+implicitly. Use an explicitly shared pin or a named checkpoint to move a
+live writer between programs.
 An asynchronous submission owns its input and output storage until drained.
 Cancellation can revoke publication while a complete forward finishes.
 See the [ANE implementation](../../crates/nxrt-ep-ane/README.md#fixed-feedback-on-iosurfaces).
@@ -195,15 +196,35 @@ if let Some(prepared) = first.prepared() {
 The prepared object carries no checkpoint owner, live state, request
 mapping or write authority. Bind each request with its own slots and
 owners, or pass an empty list for local use. A local-only preparation
-cannot grant Host transfer rights. Even a sibling with the same slots
-needs an explicit checkpoint to import live state. Rebinding rechecks
+cannot grant Host transfer rights. Rebinding rechecks
 capacity and the provider's storage report. Providers can reject a new
 capacity if their compiled code depends on it.
 
-On ANE this reuses the loaded model and procedure, avoiding a second
-lowering and system cache lookup. Request mappings and IOSurfaces have
-instance lifetime. A prepared object is process-local. Distribution of
-target-specific files requires a separately supported artifact format.
+When the destination has just one free bank, uploading the input would
+leave no room for the next output. Ask the destination to pin the existing
+input bank. This keeps the source allocation charged until its last reader
+finishes. It creates no independent recovery copy.
+
+```rust,ignore
+let current = head.pin()?;
+if let Some(shared) = second.try_share(&current)? {
+    // For independent futures use shared.fork() instead.
+    let moved = second.take_over_replica(&head, &shared)?;
+    // Run the next step on second, with moved as the writer.
+}
+```
+
+Sharing across programs requires the complete ordered slot list, identical
+owners and compatible schemas. Local input names may differ. A missing
+binding or logical mismatch is an error. Reordered slots need a named
+checkpoint. If devices differ or the EP declines physical sharing,
+`try_share` returns `None` without transferring anything. The caller can
+budget a checkpoint transfer. A shared pin keeps any existing Host standby.
+
+ANE accepts banks from bindings of the same loaded projection, including
+after the producer is dropped. The destination maps the borrowed surfaces
+only for that dispatch. Its own banks keep using cached requests.
+Distribution of target-specific files requires a separate artifact format.
 
 ### Cancelling a fixed bundle without blocking the caller
 

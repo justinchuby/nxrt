@@ -119,11 +119,13 @@ mod tests {
         let result = Arc::new(Default::default());
         let request = ane::Submission::new(Arc::clone(&result), Box::default());
         let layout = Arc::new(Layout {
+            projection: Arc::new(()),
             dtype: Float16,
             shapes: vec![],
         });
         let mut banks: [Arc<Bank>; 2] = std::array::from_fn(|_| {
             Arc::new(Bank {
+                home: layout.clone(),
                 fields: vec![],
                 _grant: None,
             })
