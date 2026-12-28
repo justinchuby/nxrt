@@ -6,10 +6,10 @@ use std::sync::{Arc, OnceLock};
 #[cfg(test)]
 use nxrt_ep_api::abi::plugin_shape_graph;
 use nxrt_ep_api::abi::{
-    NativePluginSpec, PLUGIN_FUSED_DOMAIN, PLUGIN_FUSED_OP, PluginDeviceGeometry, PluginLibrary,
-    PluginOutputDisposition, PluginPartitionArtifact, PreparedDeviceInvocation, StrictDeviceProbe,
-    StrictDeviceRegionDiscovery, SubgraphClaim, is_plugin_fused_node as is_plugin_fused,
-    shared_tensor::PluginSharedTensorAllocator,
+    ExternalDeviceInvocation, NativePluginSpec, PLUGIN_FUSED_DOMAIN, PLUGIN_FUSED_OP,
+    PluginDeviceGeometry, PluginLibrary, PluginOutputDisposition, PluginPartitionArtifact,
+    PreparedDeviceInvocation, StrictDeviceProbe, StrictDeviceRegionDiscovery, SubgraphClaim,
+    is_plugin_fused_node as is_plugin_fused, shared_tensor::PluginSharedTensorAllocator,
 };
 use nxrt_ep_api::{
     CaptureRegionShapeStatus, DeviceBuffer, EpConfig, EpError, ExecutionProvider, Fence,
@@ -125,10 +125,7 @@ impl<'a> ResidentProgram<'a> {
         if !self.session.inputs().iter().any(|port| port.name == input) {
             return Err(crate::SessionError::InputNotFound { name: input.into() });
         }
-        self.kernel.require_external_device_invocation()?;
-        Ok(ExternalDeviceInvocation {
-            kernel: self.kernel.clone(),
-        })
+        Ok(self.kernel.prepare_external_device_invocation()?)
     }
 }
 
@@ -600,39 +597,6 @@ impl PluginIdentity {
         PluginFunctionMatcher::load(self.library().ok()?, &self.spec)
     }
 }
-/// Immutable execution authority for a one-input, one-output trusted Device session.
-pub struct ExternalDeviceInvocation {
-    kernel: PluginCompiledKernel,
-}
-
-impl ExternalDeviceInvocation {
-    /// Acquire the input and synchronously read the completed output to Host.
-    ///
-    /// # Safety
-    /// The producer and caller must uphold the contract of [`Self::run`].
-    pub unsafe fn run_to_host(
-        &self,
-        producer: impl FnMut(usize) -> nxrt_ep_api::Result<usize> + 'static,
-    ) -> crate::Result<Vec<u8>> {
-        Ok(unsafe { self.kernel.execute_external_to_host(Box::new(producer)) }?)
-    }
-
-    /// Acquire the input on the invocation stream and return its completed resident output.
-    /// Call without holding a Session mutex or another lock the producer may reenter.
-    ///
-    /// # Safety
-    /// The producer must order all writes on the supplied native stream and return
-    /// a correctly typed and aligned, immutable, nonaliasing view matching the
-    /// named input. The callback must own the backing and deleter code image
-    /// through retirement, including when acquisition returns an error.
-    pub unsafe fn run(
-        &self,
-        producer: impl FnMut(usize) -> nxrt_ep_api::Result<usize> + 'static,
-    ) -> crate::Result<nxrt_ep_api::abi::PluginDeviceTensor> {
-        Ok(unsafe { self.kernel.execute_external_to_device(Box::new(producer)) }?)
-    }
-}
-
 fn artifact_kernel(
     node: &Node,
     provider: &Arc<PluginIdentity>,
@@ -3736,7 +3700,7 @@ pub(crate) mod domain_tests {
             let kernel = artifact_kernel(node, &staged.identity).unwrap();
             assert!(kernel.supports_device_stream());
             for error in [
-                kernel.require_external_device_invocation().unwrap_err(),
+                kernel.prepare_external_device_invocation().err().unwrap(),
                 kernel
                     .prepare_device_invocation(&[PluginOutputDisposition::Resident])
                     .err()
@@ -4493,8 +4457,9 @@ pub(crate) mod domain_tests {
         let kernel = artifact_kernel(fused, &staged.identity).unwrap();
         assert!(
             kernel
-                .require_external_device_invocation()
-                .unwrap_err()
+                .prepare_external_device_invocation()
+                .err()
+                .unwrap()
                 .to_string()
                 .contains("staged Device partitions")
         );
@@ -4530,24 +4495,20 @@ pub(crate) mod domain_tests {
             .unwrap();
         assert_eq!(program.source().num_nodes(), 2);
         assert_eq!(stats(), before.map(|value| value + 1));
-        let invocation = program
-            .prepare(&[PluginOutputDisposition::Resident])
-            .unwrap();
+        for error in [
+            program
+                .prepare(&[PluginOutputDisposition::Resident])
+                .err()
+                .unwrap()
+                .to_string(),
+            program.prepare_external("x").err().unwrap().to_string(),
+        ] {
+            assert!(error.contains("stream-aware plugin"), "{error}");
+        }
+        let invocation = program.prepare(&[PluginOutputDisposition::Host]).unwrap();
         assert!(invocation.try_open_device_stream().unwrap().is_none());
         assert!(invocation.open_device_stream().is_err());
-        assert!(
-            invocation
-                .run(
-                    vec![
-                        nxrt_ep_api::abi::PluginDeviceInput::Host(&5.0f32.to_ne_bytes()),
-                        nxrt_ep_api::abi::PluginDeviceInput::Host(&2.0f32.to_ne_bytes()),
-                    ],
-                    None
-                )
-                .is_err()
-        );
         assert_eq!(session.device_id(), DeviceId::cpu());
-        assert!(program.prepare_external("x").is_err());
         let x = crate::Tensor::from_f32(&[1], &[5.]).unwrap();
         let y = crate::Tensor::from_f32(&[1], &[2.]).unwrap();
         let outputs = session.run(&[("x", &x), ("y", &y)]).unwrap();

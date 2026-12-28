@@ -748,7 +748,7 @@ impl ResolvedDeviceInvocation<'_> {
 }
 
 impl PreparedDeviceInvocation {
-    fn geometry(&self) -> &super::device::DeviceGeometry {
+    pub(super) fn geometry(&self) -> &super::device::DeviceGeometry {
         self.kernel
             .shared
             .ports
@@ -1195,65 +1195,6 @@ impl PreparedDeviceInvocation {
 }
 
 impl PluginCompiledKernel {
-    /// Like `execute_external_to_device`, with explicit synchronous Host readback.
-    ///
-    /// # Safety
-    /// The producer must uphold the contract of `execute_external_to_device`.
-    #[doc(hidden)]
-    pub unsafe fn execute_external_to_host(
-        &self,
-        producer: Box<dyn FnMut(usize) -> Result<usize>>,
-    ) -> Result<Vec<u8>> {
-        let contract = self.external_partition()?;
-        super::device::execute_external_to_host(&self.shared, contract, producer)
-    }
-
-    /// Check that a Session can prepare a single-input external invocation.
-    #[doc(hidden)]
-    pub fn require_external_device_invocation(&self) -> Result<()> {
-        self.external_partition().map(|_| ())
-    }
-
-    fn external_partition(&self) -> Result<&super::device::Partition> {
-        self.require_stateless_semantic_inventory()?;
-        let contract = self.shared.resident_geometry()?.static_partition()?;
-        if contract.input_count() != 1 || contract.output_count() != 1 {
-            return Err(super::device::kernel_error(
-                "external producer requires exactly one compiled input and output",
-            ));
-        }
-        // Reject before a producer can enqueue work on a stream that
-        // cannot validate its range. The actual pointer is checked at use.
-        if self
-            .shared
-            .runtime
-            .lib
-            .extensions()
-            .validate_external_device_range
-            .is_none()
-        {
-            return Err(super::device::kernel_error(
-                "plugin lacks external device range validation v1; use plugin-owned storage",
-            ));
-        }
-        Ok(contract)
-    }
-
-    /// Submit one external input on this stateless Device kernel's exact stream.
-    ///
-    /// # Safety
-    /// The producer must keep its allocation and deleter image in the callback
-    /// owner, order its accesses on the supplied stream, and return immutable,
-    /// nonaliasing storage of the compiled input's shape, alignment and dtype.
-    #[doc(hidden)]
-    pub unsafe fn execute_external_to_device(
-        &self,
-        producer: Box<dyn FnMut(usize) -> Result<usize>>,
-    ) -> Result<super::PluginDeviceTensor> {
-        let contract = self.external_partition()?;
-        super::device::execute_external_to_device(&self.shared, contract, producer)
-    }
-
     /// Attach the session's prepared scopes before publishing this strict
     /// Device kernel. A cloned kernel, prepared call or replay cannot be rebound.
     pub fn bind_device_resources(
@@ -1302,6 +1243,11 @@ impl PluginCompiledKernel {
                 "expected {output_count} output dispositions, got {}; specify one disposition per compiled port",
                 dispositions.len(),
             )));
+        }
+        if !self.supports_device_stream()
+            && dispositions.contains(&super::PluginOutputDisposition::Resident)
+        {
+            return Err(super::device::requires_stream());
         }
         Ok(PreparedDeviceInvocation {
             kernel: self.clone(),

@@ -35435,7 +35435,7 @@ fn ordinary_governed_feedback_preserves_group_and_publication() {
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn synchronous_device_regions_bind_all_ports_and_publish_only_after_readback() {
-    use nxrt_ep_api::abi::{PluginDeviceInput, PluginOutputDisposition};
+    use nxrt_ep_api::abi::PluginOutputDisposition;
     use nxrt_memory_api::Tier;
     for (mixed, fail) in [(false, false), (true, false), (true, true)] {
         let label = format!("sync-ports-{mixed}-{fail}");
@@ -35516,18 +35516,14 @@ fn synchronous_device_regions_bind_all_ports_and_publish_only_after_readback() {
         assert_eq!(plan.transfers.len(), if mixed { 2 } else { 0 });
         assert_eq!(plan.partitions[usize::from(mixed)].nodes, [writer]);
         if !mixed {
-            let invocation = session
-                .resident_program()
-                .unwrap()
+            let program = session.resident_program().unwrap();
+            let error = program
                 .prepare(&[
                     PluginOutputDisposition::Host,
                     PluginOutputDisposition::Resident,
                 ])
-                .unwrap();
-            let error = invocation
-                .run(vec![PluginDeviceInput::Host(&3f32.to_ne_bytes())], None)
                 .err()
-                .unwrap()
+                .expect("inline Compute cannot publish a resident port")
                 .to_string();
             assert!(error.contains("request every output on Host"), "{error}");
             assert_eq!(stats()[1..], [0, 0, 1]);

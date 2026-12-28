@@ -1751,10 +1751,26 @@ impl ReadbackTarget for &Arc<dyn crate::ExecutionProvider> {
     }
 }
 
+// A blocking Host call keeps its synchronous upload contract. Streamed
+// calls use the invocation stream even when every output needs readback.
+// An empty readback list leaves all the completed outputs on Device.
 enum SubmissionCompletion {
-    Readback(Vec<HostOrtValue>),
-    Resident,
-    Selective(Vec<(usize, HostOrtValue)>),
+    Blocking(Vec<HostOrtValue>),
+    Streamed(Vec<(usize, HostOrtValue)>),
+}
+
+impl SubmissionCompletion {
+    fn streamed(
+        contract: &Partition,
+        host_slots: &[usize],
+        target: impl ReadbackTarget,
+    ) -> Result<Self> {
+        let staging = host_slots
+            .iter()
+            .map(|&index| Ok((index, target.prepare_readback(&contract.outputs[index])?)))
+            .collect::<Result<_>>()?;
+        Ok(Self::Streamed(staging))
+    }
 }
 
 fn staged_value(
@@ -1860,9 +1876,10 @@ fn submit(
     mut completion: SubmissionCompletion,
     before_readback: impl FnOnce(&mut [HostOrtValue]) -> Result<()>,
 ) -> Result<Vec<HostOrtValue>> {
-    let legacy_readback = matches!(completion, SubmissionCompletion::Readback(_));
-    let readback = legacy_readback
-        || matches!(&completion, SubmissionCompletion::Selective(staging) if !staging.is_empty());
+    let (blocking, readback) = match &completion {
+        SubmissionCompletion::Blocking(_) => (true, true),
+        SubmissionCompletion::Streamed(slots) => (false, !slots.is_empty()),
+    };
     let runtime = &shared.runtime;
     let boundary = runtime.device.as_ref().expect("device runtime");
     let mut producers = Vec::new();
@@ -1904,7 +1921,7 @@ fn submit(
         };
         device_inputs.push(Some(value));
     }
-    let upload_action = if legacy_readback {
+    let upload_action = if blocking {
         "Host-to-device upload"
     } else {
         "resident Host upload"
@@ -2013,7 +2030,7 @@ fn submit(
                     context.device_inputs_mut()[*index]
                         .as_mut()
                         .expect("required input"),
-                    (!legacy_readback).then_some(stream.as_ref()),
+                    (!blocking).then_some(stream.as_ref()),
                 )?;
         }
         state.compute_and_flush(&mut context)?;
@@ -2027,18 +2044,17 @@ fn submit(
             )
         };
         match &mut completion {
-            SubmissionCompletion::Readback(staging) => {
+            SubmissionCompletion::Blocking(staging) => {
                 before_readback(staging)?;
                 for (src, dst) in written.iter().zip(staging) {
                     copy(src, dst)?;
                 }
             }
-            SubmissionCompletion::Selective(staging) => {
+            SubmissionCompletion::Streamed(staging) => {
                 for (index, dst) in staging {
                     copy(&written[*index], dst)?;
                 }
             }
-            SubmissionCompletion::Resident => {}
         }
         Ok(())
     })();
@@ -2054,9 +2070,8 @@ fn submit(
     drop(state);
     drop(transfer);
     Ok(match completion {
-        SubmissionCompletion::Readback(staging) => staging,
-        SubmissionCompletion::Resident => context.take_device_outputs(),
-        SubmissionCompletion::Selective(staging) => {
+        SubmissionCompletion::Blocking(staging) => staging,
+        SubmissionCompletion::Streamed(staging) => {
             let mut outputs = context.take_device_outputs();
             for (index, host) in staging {
                 outputs[index] = host;
@@ -2448,24 +2463,16 @@ pub(super) fn execute_prepared_device<T: ReadbackTarget>(
         .expect("Device boundary")
         .stream_aware
     {
-        if !host_slots.iter().copied().eq(0..contract.output_count()) {
-            return Err(requires_stream());
-        }
-        SubmissionCompletion::Readback(
+        debug_assert!(host_slots.iter().copied().eq(0..contract.output_count()));
+        SubmissionCompletion::Blocking(
             contract
                 .outputs
                 .iter()
                 .map(|spec| target.prepare_readback(spec))
                 .collect::<Result<_>>()?,
         )
-    } else if host_slots.is_empty() {
-        SubmissionCompletion::Resident
     } else {
-        let staging = host_slots
-            .iter()
-            .map(|&index| Ok((index, target.prepare_readback(&contract.outputs[index])?)))
-            .collect::<Result<Vec<_>>>()?;
-        SubmissionCompletion::Selective(staging)
+        SubmissionCompletion::streamed(contract, host_slots, target)?
     };
     let values = submit_device_inputs(shared, contract, inputs, completion, ports, |_| Ok(()))?;
     Ok(values
@@ -2516,7 +2523,7 @@ fn submit_device_inputs(
         }
     }
     if inline {
-        let SubmissionCompletion::Readback(readbacks) = completion else {
+        let SubmissionCompletion::Blocking(readbacks) = completion else {
             return Err(requires_stream());
         };
         return bound::run_inline(shared, contract, inputs, readbacks, ports, before_readback);
@@ -2536,42 +2543,87 @@ fn submit_device_inputs(
     submit(shared, contract, inputs, completion, before_readback)
 }
 
-fn requires_stream() -> EpError {
+pub(super) fn requires_stream() -> EpError {
     kernel_error(
         "resident or external Device bindings require a stream-aware plugin with Flush; supply Host inputs and request every output on Host",
     )
 }
 
-pub(super) fn execute_external_to_device(
-    shared: &Arc<PluginKernelShared>,
-    contract: &Partition,
-    producer: Box<dyn FnMut(usize) -> Result<usize>>,
-) -> Result<PluginDeviceTensor> {
-    submit(
-        shared,
-        contract,
-        vec![SubmissionInput::External(producer)],
-        SubmissionCompletion::Resident,
-        |_| Ok(()),
-    )
-    .map(|mut outputs| resident_output(outputs.pop().expect("one compiled output")))
+/// A prepared, stateless, single-port Device call accepting an external producer.
+/// Owns the compiled runtime independently of the session lock.
+pub struct ExternalDeviceInvocation(super::PreparedDeviceInvocation);
+
+impl super::PluginCompiledKernel {
+    /// Require a static, stream-aware invocation with a checked external input.
+    /// Use the session's resident program to validate a named input.
+    pub fn prepare_external_device_invocation(&self) -> Result<ExternalDeviceInvocation> {
+        let invocation = self.prepare_device_invocation(&[PluginOutputDisposition::Resident])?;
+        let contract = invocation.geometry().static_partition()?;
+        if contract.input_count() != 1 {
+            return Err(kernel_error(format!(
+                "external producer requires one compiled input, got {}; use explicit Device bindings for multiple ports",
+                contract.input_count()
+            )));
+        }
+        if self
+            .shared
+            .runtime
+            .lib
+            .extensions()
+            .validate_external_device_range
+            .is_none()
+        {
+            return Err(kernel_error(
+                "plugin lacks external device range validation v1; use plugin-owned storage",
+            ));
+        }
+        Ok(ExternalDeviceInvocation(invocation))
+    }
 }
 
-pub(super) fn execute_external_to_host(
-    shared: &Arc<PluginKernelShared>,
-    contract: &Partition,
-    producer: Box<dyn FnMut(usize) -> Result<usize>>,
-) -> Result<Vec<u8>> {
-    let spec = &contract.outputs[0];
-    let staging = spec.value(HostOrtValueStorage::Staging(HostStaging::new(spec)?))?;
-    let mut values = submit(
-        shared,
-        contract,
-        vec![SubmissionInput::External(producer)],
-        SubmissionCompletion::Selective(vec![(0, staging)]),
-        |_| Ok(()),
-    )?;
-    Ok(StagedReadback.finish(values.pop().expect("one checked output")))
+impl ExternalDeviceInvocation {
+    /// Acquire the input on this invocation's stream and return a fenced Device output.
+    /// Release any session or producer locks before entering the callback.
+    ///
+    /// # Safety
+    /// The producer must order its writes on the supplied stream, return immutable
+    /// nonaliasing storage of the compiled input's shape, alignment and dtype, and
+    /// retain its backing and deleter image through retirement even on failure.
+    pub unsafe fn run(
+        &self,
+        producer: impl FnMut(usize) -> Result<usize> + 'static,
+    ) -> Result<PluginDeviceTensor> {
+        self.submit(Box::new(producer), &[]).map(resident_output)
+    }
+
+    /// Acquire the input and synchronously read the completed output to Host.
+    ///
+    /// # Safety
+    /// The producer and caller must uphold the contract of [`Self::run`].
+    pub unsafe fn run_to_host(
+        &self,
+        producer: impl FnMut(usize) -> Result<usize> + 'static,
+    ) -> Result<Vec<u8>> {
+        self.submit(Box::new(producer), &[0])
+            .map(|value| StagedReadback.finish(value))
+    }
+
+    fn submit(
+        &self,
+        producer: Box<dyn FnMut(usize) -> Result<usize>>,
+        host_slots: &[usize],
+    ) -> Result<HostOrtValue> {
+        let contract = self.0.geometry().static_partition()?;
+        let completion = SubmissionCompletion::streamed(contract, host_slots, StagedReadback)?;
+        let mut outputs = submit(
+            &self.0.kernel().shared,
+            contract,
+            vec![SubmissionInput::External(producer)],
+            completion,
+            |_| Ok(()),
+        )?;
+        Ok(outputs.pop().expect("one prepared external output"))
+    }
 }
 
 pub(super) fn execute(
@@ -2659,7 +2711,7 @@ pub(super) fn execute(
         shared,
         contract,
         host_inputs,
-        SubmissionCompletion::Readback(staging),
+        SubmissionCompletion::Blocking(staging),
         &mut PluginDevicePorts::default(),
         before_readback,
     )?;
@@ -5561,11 +5613,19 @@ mod tests {
                 let mut value = Rc::new(42_u32);
                 let address = Rc::get_mut(&mut value).unwrap() as *mut u32;
                 let weak = Rc::downgrade(&value);
-                let nested = shared.clone();
-                let producer = SubmissionInput::External(Box::new(move |handle| {
+                let plan = Rc::new(
+                    super::super::PluginCompiledKernel { shared }
+                        .prepare_external_device_invocation()
+                        .unwrap(),
+                );
+                let nested = plan.clone();
+                let producer = move |handle: usize| {
                     assert_eq!(*value, 42);
                     assert_eq!(
                         *nested
+                            .0
+                            .kernel()
+                            .shared
                             .runtime
                             .device
                             .as_ref()
@@ -5575,15 +5635,11 @@ mod tests {
                             .unwrap(),
                         DeviceTransaction::Acquiring,
                     );
-                    let nested_error = submit(
-                        &nested,
-                        nested.ports.device().unwrap().static_partition().unwrap(),
-                        vec![],
-                        SubmissionCompletion::Resident,
-                        |_| Ok(()),
-                    )
-                    .err()
-                    .expect("nested submission must reject the busy stream");
+                    // SAFETY: reentry must decline before the callback.
+                    let nested_error =
+                        unsafe { nested.run(|_| panic!("unexpected nested producer")) }
+                            .err()
+                            .expect("nested submission must reject the busy stream");
                     assert!(
                         nested_error
                             .to_string()
@@ -5595,15 +5651,10 @@ mod tests {
                     } else {
                         Ok(address as usize)
                     }
-                }));
+                };
                 FAIL_FLUSH.store(fail_fence, std::sync::atomic::Ordering::Relaxed);
-                let result = submit(
-                    &shared,
-                    shared.ports.device().unwrap().static_partition().unwrap(),
-                    vec![producer],
-                    SubmissionCompletion::Resident,
-                    |_| Ok(()),
-                );
+                // SAFETY: the callback owns the aligned u32 until stream retirement.
+                let result = unsafe { plan.run(producer) };
                 FAIL_FLUSH.store(false, std::sync::atomic::Ordering::Relaxed);
                 assert_eq!(
                     *exact.device.as_ref().unwrap().transaction.lock().unwrap(),
@@ -5629,11 +5680,25 @@ mod tests {
                         );
                     }
                 } else {
-                    let outputs = result.unwrap();
-                    let HostOrtValueStorage::Device(buffer) = &outputs[0].storage else {
+                    let output = result.unwrap();
+                    let HostOrtValueStorage::Resident(buffer) = &output.0.storage else {
                         unreachable!()
                     };
                     assert_eq!(unsafe { *buffer.token.cast::<u32>() }, 43);
+                }
+                if fail_fence {
+                    // SAFETY: no pointer is returned. Quarantine must precede acquisition.
+                    let blocked = unsafe {
+                        plan.run_to_host(|_| panic!("quarantined runtime acquired a new producer"))
+                    }
+                    .unwrap_err();
+                    assert!(blocked.to_string().contains("Quarantined"), "{blocked}");
+                } else {
+                    // SAFETY: this independent producer owns its current input.
+                    let next = Box::new([7_u32]);
+                    let bytes =
+                        unsafe { plan.run_to_host(move |_| Ok(next.as_ptr() as usize)) }.unwrap();
+                    assert_eq!(bytes, 8_u32.to_ne_bytes());
                 }
             }
         }

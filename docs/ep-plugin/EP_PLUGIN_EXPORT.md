@@ -674,9 +674,14 @@ invocation fences. An acquisition error still fences; if completion cannot be
 proved, the submission quarantines the producer and stream.
 Rust callers can opt in through `ResidentProgram::prepare_external`
 for a named input of a trusted, stateless Device partition covering a complete
-one-input, one-output session. The returned plan retains the compiled runtime
-and can run outside the Session lock. The restricted Python Session path uses
-this extension; eager Python DLPack does not.
+one-input, one-output session. Preparation checks the same resident output
+contract as a region call, then requires a static boundary and the range
+validator. A synchronous factory without a stream can prepare only Host
+outputs. The returned `ExternalDeviceInvocation` pins the compiled runtime
+and runs outside the session lock. Every call acquires the current input,
+checks its address on the invocation stream and fences before returning.
+The restricted Python Session path uses this extension. Eager Python DLPack
+has its own input contract.
 
 ## Optional standalone CUDA legacy-stream fence (Native host)
 
