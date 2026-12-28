@@ -1164,6 +1164,103 @@ fn prefix_scope_partitions_ram_and_reopened_ssd_blocks() -> anyhow::Result<()> {
 }
 
 #[test]
+fn fork_inherited_prefix_survives_a_longer_radix_hit() -> anyhow::Result<()> {
+    verify_fork_prefix_origin(false)
+}
+
+#[test]
+fn fork_inherited_prefix_survives_a_longer_ssd_hit() -> anyhow::Result<()> {
+    verify_fork_prefix_origin(true)
+}
+
+fn verify_fork_prefix_origin(tiered: bool) -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut engine = compressed_native_engine(dir.path(), true)?;
+    let parent = engine.create_session()?;
+    let initial =
+        engine.generate_in_session(parent, request(vec![1, 2, 3], SessionPromptMode::Full))?;
+    let base = engine.native_session_version(parent)?;
+    let position = engine.session_position(parent)?;
+    assert_eq!(position.get(), 4);
+    let plan = engine.prepare_session_fork(parent, position)?;
+    let child = engine.fork_session(plan)?;
+    let plan = engine.prepare_session_fork(parent, position)?;
+    let sibling = engine.fork_session(plan)?;
+
+    // Pre-populate equal and edited histories outside this fork family.
+    let cache = dir.path().join("cache");
+    if tiered {
+        engine.tiered_prefix_store = Some(tiered_store(&cache)?);
+    }
+    let full = |pending| {
+        let mut req = request(vec![1, 2, 3, pending, 5, 6, 7], SessionPromptMode::Full);
+        req.options.semantic_prefix_len = (!tiered).then_some(6);
+        req
+    };
+    let pending = initial.token_ids[0];
+    for token in [pending, pending ^ 1] {
+        let peer = engine.create_session()?;
+        engine.generate_in_session(peer, full(token))?;
+        engine.close_session(peer)?;
+    }
+    if tiered {
+        engine.flush_tiered_prefix_cache();
+        engine.tiered_prefix_store = Some(tiered_store(&cache)?);
+    }
+    // The fork can export its own longer boundary for unrelated readers.
+    let extended = || {
+        let mut req = request(
+            vec![1, 2, 3, pending, 5, 6, 7, 8, 9, 10],
+            SessionPromptMode::Full,
+        );
+        req.options.semantic_prefix_len = (!tiered).then_some(9);
+        req
+    };
+    let result = engine.generate_committed_stream_with_tool_policy_callbacks(
+        Some(child),
+        extended(),
+        ToolCallPolicy::Disabled,
+        crate::pipeline::StreamingGenerationControl::new(),
+        None,
+        None,
+    )?;
+    let selected = engine.checkpoint_native_session(child)?;
+    assert!(selected.fork_point.is_some());
+    assert_eq!(
+        result.prefix_cache_hit_len, 3,
+        "must extend the inherited physical state"
+    );
+    assert_eq!(engine.native_recurrent_prefix_stats.restored_tokens, 0);
+    if let Some(store) = &engine.tiered_prefix_store {
+        assert_eq!(store.stats().restored_tokens, 0);
+        assert_eq!(store.stats().ssd_hits, 0);
+    }
+
+    // Editing only the pending token breaks ancestry. The sibling can
+    // still use the unrelated six-row cut, but it cannot be promoted.
+    let replacement = engine.generate_in_session(sibling, full(pending ^ 1))?;
+    assert_eq!(replacement.prefix_cache_hit_len, 6);
+    let edited = engine.checkpoint_native_session(sibling)?;
+    assert!(edited.fork_point.is_none());
+    assert!(
+        engine
+            .promote_native_session_checkpoint(base, &edited)
+            .is_err()
+    );
+    assert_eq!(engine.native_session_version(parent)?, base);
+    let next = engine.promote_native_session_checkpoint(base, &selected)?;
+    assert_ne!(next, base);
+    let adopted = engine.checkpoint_native_session(parent)?;
+    assert_eq!(adopted.tokens.as_slice(), selected.tokens.as_slice());
+    assert_eq!(engine.native_session_version(sibling)?, edited.version());
+    let reader = engine.create_session()?;
+    let reuse = engine.generate_in_session(reader, extended())?;
+    assert_eq!(reuse.prefix_cache_hit_len, 9);
+    assert_eq!(reuse.token_ids, result.token_ids);
+    Ok(())
+}
+
+#[test]
 fn tiered_prefix_respects_group_denial_even_with_a_recurrent_sidecar() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let mut engine = compressed_native_engine(dir.path(), false)?;

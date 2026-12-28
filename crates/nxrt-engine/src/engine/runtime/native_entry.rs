@@ -325,6 +325,12 @@ impl Engine {
                 || prompt_tokens.get(pending.clone()) != state.tokens.as_slice().get(pending)
         });
 
+        // A cache key proves input equivalence, never descent from the
+        // parent's committed version. Keep extending the inherited state
+        // while this branch can still be promoted. An edit that already
+        // breaks ancestry can reuse a matching checkpoint normally.
+        let preserve_inherited_state = state.fork_point.is_some() && !breaks_fork;
+
         let mut prepared_boundary = false;
         let mut evaluated_semantic_prefix = None;
         let mut semantic_key = None;
@@ -360,7 +366,10 @@ impl Engine {
                 saved = restored;
                 // A longer cut replaces the current map, even when the
                 // logical request only appends. Never rewind to a shorter hit.
-                if restored > resume_from && turn.admit_prefix_restore(self)? {
+                if !preserve_inherited_state
+                    && restored > resume_from
+                    && turn.admit_prefix_restore(self)?
+                {
                     let native = self
                         .native_session
                         .as_mut()
@@ -432,7 +441,8 @@ impl Engine {
         }
 
         self.connector.reset_stats();
-        if resume_from == 0
+        if !preserve_inherited_state
+            && resume_from == 0
             && prefix_reuse_permitted
             && !options.cold_start
             && self.connector.is_active()
@@ -475,8 +485,11 @@ impl Engine {
                     store.block_tokens(),
                 )
             };
-            if let Some((matched, block, tier)) =
-                store.find_longest_prefix(&chain, resume_from, sidecar_sig.as_deref())
+            // A protected fork can still publish a new cut derived from
+            // its own execution. Avoid fetching an unusable SSD block.
+            if !preserve_inherited_state
+                && let Some((matched, block, tier)) =
+                    store.find_longest_prefix(&chain, resume_from, sidecar_sig.as_deref())
             {
                 let native = self
                     .native_session
