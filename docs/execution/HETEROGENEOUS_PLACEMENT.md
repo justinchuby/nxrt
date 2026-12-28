@@ -1847,10 +1847,13 @@ the copy path. Caller inputs and initializers retain their original owners.
   A lane borrows the session exclusively and retains the Device stream across
   runs on the same thread. Retained lanes reclaim exact-size eager port
   allocations after the last consumer or readback and recheck dynamic scratch
-  requests on every call. A streamed Device result consumed privately by
-  Native regions can reuse a Host readback port on this lane. Eager and
-  fixed-sequence downloads borrow only exact-size backing from the same
-  allocating provider. The transfer owns it through the fence. The final
+  requests on every call. A Device result consumed privately by Native
+  regions can reuse a Host readback port on this lane. For a synchronous
+  kernel the planner binds a private result with one Host destination
+  directly to that destination during Compute. Several readers on the
+  same provider share it. Public results and multiple destinations keep
+  the normal publication path. Synchronous, streamed and fixed-sequence
+  downloads borrow only exact-size backing from the same provider. The transfer owns it through the fence. The final
   reader returns it to the lane, a size or owner miss releases incompatible
   idle ports, and an ambiguous transfer quarantines the loan. A graph result
   keeps independent backing even if it is also a Host input. Host-only plans

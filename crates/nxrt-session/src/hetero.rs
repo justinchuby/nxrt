@@ -7260,10 +7260,55 @@ struct FixedSpan {
     last: usize,
 }
 
+#[derive(Clone, Copy)]
+struct InlineDestination {
+    slot: RegionSlot,
+    owner: EpId,
+}
+
 struct DevicePorts {
+    inline: Box<[Option<InlineDestination>]>,
     producers: Box<[Option<ProducerPort>]>,
     fixed: Option<FixedSpan>,
     fixed_readbacks: Box<[usize]>,
+}
+
+// Synchronous kernels download all outputs during Compute. Bind a private
+// download straight to its one Host realization. Materialize occurs only
+// on the first reader per destination, so later readers share that slot.
+fn plan_inline_destinations(graph: &Graph, steps: &mut [RegionStep]) {
+    let mut destinations = HashMap::new();
+    for (index, step) in steps.iter().enumerate() {
+        for (feed, input) in step.input_feeds.iter().enumerate() {
+            if let InputSource::Materialize(_, source) = input.source
+                && !graph.value(input.value).is_graph_output()
+            {
+                destinations
+                    .entry(source.0)
+                    .and_modify(|single| *single = None)
+                    .or_insert(Some((index, feed)));
+            }
+        }
+    }
+    for index in 0..steps.len() {
+        let (step, later) = steps[index..].split_first_mut().expect("in bounds");
+        let RegionTarget::Device(call) = &mut step.runner else {
+            continue;
+        };
+        call.ports.inline = step
+            .output_slots
+            .iter()
+            .map(|source| {
+                let (consumer, feed) = destinations.remove(&source.0)??;
+                let input = &mut later[consumer - index - 1].input_feeds[feed];
+                input.source = InputSource::Resident;
+                Some(InlineDestination {
+                    slot: input.slot,
+                    owner: input.owner,
+                })
+            })
+            .collect();
+    }
 }
 
 impl DevicePorts {
@@ -7288,6 +7333,7 @@ impl DevicePorts {
         }
         Self {
             producers,
+            inline: Box::default(),
             fixed_readbacks: Box::default(),
             fixed: Some(FixedSpan {
                 first: region,
@@ -8347,12 +8393,15 @@ impl SessionPlan {
         }
 
         let outputs = plan_outputs(&graph, &steps, &slots)?;
+        let layouts = BoundaryLayouts::plan(&graph, &steps, slots.len())?;
+        if device_disposition == Some(PluginOutputDisposition::Host) {
+            plan_inline_destinations(&graph, &mut steps);
+        }
         plan_releases(&outputs, &mut steps);
         if device_disposition == Some(PluginOutputDisposition::Resident) {
             plan_fixed_spans(&mut steps, &device_ports);
             plan_device_submissions(&plan, &mut steps, &native);
         }
-        let layouts = BoundaryLayouts::plan(&graph, &steps, slots.len())?;
         let program = Arc::new(RegionProgram {
             resident_count: slots.len(),
             #[cfg(test)]
@@ -9160,7 +9209,7 @@ impl RegionRouting {
             return Ok(CompletedBatch::PrivatePorts(1));
         }
         let Some(stream) = &lane.stream else {
-            use nxrt_ep_api::abi::{PluginDeviceInput, PluginDeviceOutput};
+            use nxrt_ep_api::abi::PluginDeviceInput;
             let part = &self.program.steps[index];
             let RegionTarget::Device(call) = &part.runner else {
                 unreachable!("selected Device region");
@@ -9180,13 +9229,14 @@ impl RegionRouting {
                 .workspace
                 .as_mut()
                 .map_or(&mut temporary, |workspace| &mut workspace.bindings.ports);
-            let outputs = invocation.run_in(
+            let outputs = invocation.run_with_host_ports(
                 inputs,
                 invocation
                     .requires_extents()
                     .then_some(self.inputs.extents()),
                 self.host_output_allocator.provider(),
                 ports,
+                |slot| call.ports.inline[slot].map(|dest| &self.program.providers[&dest.owner]),
             )?;
             if outputs.len() != part.output_values.len() {
                 return Err(SessionError::Internal(format!(
@@ -9195,15 +9245,22 @@ impl RegionRouting {
                     part.output_values.len()
                 )));
             }
-            for (slot, (&value, output)) in part.output_values.iter().zip(outputs).enumerate() {
-                let PluginDeviceOutput::Host(bytes) = output else {
-                    return Err(SessionError::Internal(format!(
-                        "synchronous Device region {index} returned a resident output #{}. Request all outputs on Host",
-                        value.0
-                    )));
-                };
-                run.residents
-                    .insert(part.output_slots[slot], RegionValue::Readback(bytes))?;
+            for (slot, output) in outputs.into_iter().enumerate() {
+                if let Some(dest) = call.ports.inline[slot] {
+                    let mirror = ResidentValue::mirror(
+                        output,
+                        &self.program.providers[&dest.owner],
+                        self.program.layouts.get(dest.slot)?,
+                    )?;
+                    run.residents
+                        .insert(dest.slot, RegionValue::Buffer(mirror))?;
+                    transfers += 1;
+                } else {
+                    run.residents.insert(
+                        part.output_slots[slot],
+                        RegionValue::Readback(output.into_output()),
+                    )?;
+                }
             }
             self.last_transfer_count += transfers;
             return Ok(CompletedBatch::Ordinary(1));

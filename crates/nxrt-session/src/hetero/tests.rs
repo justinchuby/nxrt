@@ -37975,14 +37975,16 @@ fn ordinary_governed_feedback_preserves_group_and_publication() {
 fn synchronous_device_regions_bind_all_ports_and_publish_only_after_readback() {
     use nxrt_ep_api::abi::PluginOutputDisposition;
     use nxrt_memory_api::Tier;
-    for (kind, mixed, fail) in [
-        (DeviceType::Custom(42), false, false),
-        (DeviceType::Custom(42), true, false),
-        (DeviceType::Custom(42), true, true),
-        (DeviceType::Mlx, true, false),
-        (DeviceType::Mlx, true, true),
+    for (kind, mixed, fail, private) in [
+        (DeviceType::Custom(42), false, false, false),
+        (DeviceType::Custom(42), true, false, false),
+        (DeviceType::Custom(42), true, true, false),
+        (DeviceType::Custom(42), true, false, true),
+        (DeviceType::Custom(42), true, true, true),
+        (DeviceType::Mlx, true, false, false),
+        (DeviceType::Mlx, true, true, false),
     ] {
-        let label = format!("sync-ports-{kind:?}-{mixed}-{fail}");
+        let label = format!("sync-ports-{kind:?}-{mixed}-{fail}-{private}");
         let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
             &label,
             "plugin_ordered_regions.c",
@@ -38027,7 +38029,11 @@ fn synchronous_device_regions_bind_all_ports_and_publish_only_after_readback() {
         let writer = graph.insert_node(node);
         if mixed {
             neg(&mut graph, y, z);
-            graph.set_outputs(vec![x, y, z, w]);
+            graph.set_outputs(if private {
+                vec![x, z, w]
+            } else {
+                vec![x, y, z, w]
+            });
         } else {
             graph.set_outputs(vec![y, w]);
         }
@@ -38074,6 +38080,7 @@ fn synchronous_device_regions_bind_all_ports_and_publish_only_after_readback() {
             assert_eq!(stats()[1..], [0, 0, 1]);
         }
         let mut lane = session.execution_lane();
+        let mut mirror = None;
         for (step, x) in [3., -7., 5.].into_iter().enumerate() {
             let input = Tensor::from_f32(&[1], &[x]).unwrap();
             let inputs = [("x", &input)];
@@ -38116,7 +38123,13 @@ fn synchronous_device_regions_bind_all_ports_and_publish_only_after_readback() {
                 assert_ne!(results[0].device_ptr(), input.device_ptr());
             }
             drop(input);
-            assert_eq!(results[usize::from(mixed)].device_ptr().addr(), address(1));
+            if private {
+                // The first download feeds Neg. The second is published.
+                assert_eq!(*mirror.get_or_insert(address(1)), address(1));
+                assert_ne!(address(1), address(0));
+            } else {
+                assert_eq!(results[usize::from(mixed)].device_ptr().addr(), address(1));
+            }
             assert_eq!(results.last().unwrap().device_ptr().addr(), address(0));
             let values = results
                 .iter()
@@ -38125,7 +38138,9 @@ fn synchronous_device_regions_bind_all_ports_and_publish_only_after_readback() {
             let workspace = lane.device.workspace.as_ref().unwrap();
             assert_eq!(workspace.bindings.ports.len(), 3);
             assert!(workspace.region_scratch.is_empty());
-            if mixed {
+            if private {
+                assert_eq!(values, [x, x - 1., 2. - x]);
+            } else if mixed {
                 assert_eq!(values, [x, 1. - x, x - 1., 2. - x]);
             } else {
                 assert_eq!(values, [x + 1., x + 2.]);
@@ -39338,15 +39353,27 @@ fn fixed_sequence_refills_late_ingress_and_forwards_private_outputs() {
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn retained_lane_reuses_private_host_readback_after_the_last_consumer() {
+    check_private_host_readback("record");
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn synchronous_lane_reuses_private_host_readback_after_the_last_consumer() {
+    check_private_host_readback("synchronous");
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn check_private_host_readback(profile: &str) {
     use nxrt_memory_api::Tier;
+    let label = format!("lane-private-readback-{profile}");
     let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
-        "lane-private-readback",
+        &label,
         "plugin_ordered_regions.c",
     );
     // SAFETY: this test exclusively controls the fixture image and calls the
     // no-argument failure hook only between completed runs.
     let image = unsafe { libloading::Library::new(&path).unwrap() };
-    let (provider, ledger, stats) = deferred_region_provider(path, "record");
+    let (provider, ledger, stats) = deferred_region_provider(path, profile);
     let (graph, [writer, relu]) = deferred_device_host_relu_graph();
     let limits = OnnxLoadLimits::default();
     let weights = weights();
@@ -39396,7 +39423,10 @@ fn retained_lane_reuses_private_host_readback_after_the_last_consumer() {
             );
         }
         assert_eq!(snapshots[0][0].to_vec_f32(), [4.]);
-        assert_eq!(lane.captured_device_sequence_count(), usize::from(capture));
+        assert_eq!(
+            lane.captured_device_sequence_count(),
+            usize::from(capture && profile == "record")
+        );
         drop(lane);
         assert_eq!(ledger.used(Tier::Device), 0);
         drop(snapshots);

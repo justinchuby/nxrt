@@ -26,6 +26,18 @@ pub struct PluginDevicePorts {
 pub struct PluginHostReadback(crate::host_output::HostAllocation);
 
 impl PluginHostReadback {
+    fn completed(value: HostOrtValue) -> Self {
+        let HostOrtValueStorage::Output(storage) = value.storage else {
+            unreachable!("owned Host port")
+        };
+        Self(storage)
+    }
+
+    /// Publish this download permanently outside the lane's recycle pool.
+    pub fn into_output(self) -> crate::HostOutputBytes {
+        crate::HostOutputBytes::from_allocation(self.0)
+    }
+
     pub fn buffer(&self) -> &crate::DeviceBuffer {
         self.0.buffer()
     }
@@ -75,6 +87,36 @@ impl PluginDevicePorts {
             old.0.release()?;
         }
         crate::host_output::HostAllocation::new(owner, len)
+    }
+
+    pub(in crate::abi) fn submit_inline<'a>(
+        &mut self,
+        shared: &Arc<PluginKernelShared>,
+        contract: &Partition,
+        inputs: Vec<PluginDeviceInput<'_>>,
+        public: &HostProvider,
+        private: impl Fn(usize) -> Option<&'a HostProvider>,
+    ) -> Result<Vec<PluginHostReadback>> {
+        let prepare = |ports: &mut Self| {
+            contract
+                .outputs
+                .iter()
+                .enumerate()
+                .map(|(slot, spec)| {
+                    let Some(owner) = private(slot) else {
+                        return public.prepare_readback(spec, &shared.host_provider);
+                    };
+                    spec.value(HostOrtValueStorage::Output(
+                        ports.take_readback(owner, spec.len)?,
+                    ))
+                })
+                .collect::<Result<_>>()
+        };
+        let values = run_inline(shared, contract, inputs, prepare, self, |_| Ok(()))?;
+        Ok(values
+            .into_iter()
+            .map(PluginHostReadback::completed)
+            .collect())
     }
 
     /// Release all idle ports before changing the lane's binding policy.
@@ -1039,10 +1081,7 @@ impl PluginDeviceStream {
                 ports.take_readback(owner, spec.len)?,
             ))
         })?;
-        let HostOrtValueStorage::Output(storage) = result.storage else {
-            unreachable!("owned Host port")
-        };
-        Ok(PluginHostReadback(storage))
+        Ok(PluginHostReadback::completed(result))
     }
 
     /// Fund the final Host destination now and return a single-use synchronous
@@ -1664,7 +1703,7 @@ pub(super) fn run_inline(
     shared: &Arc<PluginKernelShared>,
     contract: &Partition,
     inputs: Vec<PluginDeviceInput<'_>>,
-    mut readbacks: Vec<HostOrtValue>,
+    prepare: impl FnOnce(&mut PluginDevicePorts) -> Result<Vec<HostOrtValue>>,
     ports: &mut PluginDevicePorts,
     before_readback: impl FnOnce(&mut [HostOrtValue]) -> Result<()>,
 ) -> Result<Vec<HostOrtValue>> {
@@ -1672,6 +1711,10 @@ pub(super) fn run_inline(
     let boundary = runtime.device.as_ref().expect("Device boundary");
     let mut reservation =
         DispatchReservation::acquire(boundary, DeviceTransaction::PreparingDispatch)?;
+    validate_device_inputs(contract, &inputs, true)?;
+    // A poisoned runtime must reject retries before borrowing or allocating
+    // any new Host destination.
+    let mut readbacks = prepare(ports)?;
     let resources = match &ports.inline {
         Some(owner) if Arc::ptr_eq(&owner.allocator.runtime, runtime) => owner.clone(),
         Some(_) => {
@@ -2128,7 +2171,16 @@ fn readback_ports_require_exclusive_matching_host_storage() {
     let shorter = ports.take_readback(&b, 8).unwrap();
     assert_eq!(shorter.buffer().len(), 8);
     assert!(ports.readbacks.is_empty());
+    let longer = ports.take_readback(&b, 16).unwrap();
+    let (small, large) = (shorter.buffer().as_ptr(), longer.buffer().as_ptr());
     ports.reclaim_readback(PluginHostReadback(shorter));
+    ports.reclaim_readback(PluginHostReadback(longer));
+    let shorter = ports.take_readback(&b, 8).unwrap();
+    let longer = ports.take_readback(&b, 16).unwrap();
+    assert_eq!(shorter.buffer().as_ptr(), small);
+    assert_eq!(longer.buffer().as_ptr(), large);
+    ports.reclaim_readback(PluginHostReadback(shorter));
+    ports.reclaim_readback(PluginHostReadback(longer));
     ports.clear();
     assert!(ports.readbacks.is_empty());
 }
