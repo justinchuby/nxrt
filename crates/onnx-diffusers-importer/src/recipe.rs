@@ -212,6 +212,15 @@ impl Index {
 
 impl Component {
     pub(super) fn read(dir: PathBuf, role: Role, class: String, limits: Limits) -> Result<Self> {
+        Self::read_one_of(dir, role, &[&class], limits)
+    }
+
+    pub(super) fn read_one_of(
+        dir: PathBuf,
+        role: Role,
+        classes: &[&str],
+        limits: Limits,
+    ) -> Result<Self> {
         use Role::*;
         ensure!(
             fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()),
@@ -244,19 +253,23 @@ impl Component {
                 .and_then(|a| a[0].as_str()),
             _ => config["_class_name"].as_str(),
         };
-        let compatible = match (class.as_str(), declared) {
-            ("T5TokenizerFast", Some("T5Tokenizer"))
-            | ("CLIPImageProcessor", Some("CLIPFeatureExtractor")) => true,
-            _ => declared == Some(class.as_str()),
-        };
-        ensure!(
-            compatible,
-            "{} declares {declared:?}, expected {class}; use matching component files",
-            config_path.display()
-        );
-
+        let class = classes
+            .iter()
+            .copied()
+            .find(|&class| match (class, declared) {
+                ("T5TokenizerFast", Some("T5Tokenizer"))
+                | ("CLIPImageProcessor", Some("CLIPFeatureExtractor")) => true,
+                _ => declared == Some(class),
+            })
+            .with_context(|| {
+                format!(
+                    "{} declares {declared:?}, expected {}; use matching component files",
+                    config_path.display(),
+                    classes.join(" or ")
+                )
+            })?;
         Ok(Self {
-            class,
+            class: class.into(),
             config_path,
             config,
         })

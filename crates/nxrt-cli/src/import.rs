@@ -61,7 +61,7 @@ struct DiffusionArgs {
     /// Raise the audio sample limit per channel, including the denoiser alignment.
     #[arg(long, conflicts_with = "motion_dir")]
     max_audio_samples: Option<std::num::NonZeroUsize>,
-    /// Complete AnimateDiff UNetMotionModel directory for a Stable Diffusion base.
+    /// Diffusers MotionAdapter or complete UNetMotionModel directory for a Stable Diffusion base.
     #[arg(long, requires="frames", conflicts_with_all=["t5_tokens","batch"])]
     motion_dir: Option<PathBuf>,
     /// Default frames in the generated clip, within the motion checkpoint's capacity.

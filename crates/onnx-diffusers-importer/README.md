@@ -462,7 +462,13 @@ the prediction and the sampled trajectory.
 Use `import_animatediff(base, motion, compute, admission, options)` to build
 a text-to-video workflow. The Stable Diffusion base directory provides
 the tokenizer, CLIP, scheduler, VAE, optional checker and original UNet
-configuration. Only the combined motion directory supplies UNet weights.
+configuration. For a Diffusers `MotionAdapter`, the importer reads spatial
+weights from the base UNet and temporal weights from the adapter. Both
+checkpoints must use the same storage dtype, block widths, layer counts and
+normalization groups. Adapters that replace the input convolution are
+unsupported. With `--exclude-weights`, supply both original sets of files
+for the UNet graph when loading. A complete `UNetMotionModel` supplies all
+UNet weights on its own.
 Set `options.batch` to the default frame count (2 through the smaller of 4096 and
 the checkpoint capacity). Use supplied TCHW noise or a Philox stream.
 With `NoiseInput::Supplied`, the workflow binds the frame

@@ -252,8 +252,41 @@ fn render_clip(guidance: Option<f32>) -> Result<()> {
     named_weights(&dir.join(file), "F32", distinct_weights, |t| {
         weights(t, false, Profile::Pipeline)
     });
-    // Package only the motion checkpoint. The base supplies the CLIP, scheduler and VAE.
-    fs::remove_file(path.join("unet").join(file))?;
+    let adapter = path.join("adapter");
+    let split = guidance.is_some();
+    if split {
+        let base = path.join("unet");
+        let mut base_config: Value = read_json(&base.join("config.json"), Limits::default())?;
+        base_config["block_out_channels"] = json!([32, 32]);
+        base_config["attention_head_dim"] = json!(4);
+        base_config["norm_num_groups"] = json!(32);
+        write(&base, "config.json", base_config);
+        write(
+            &adapter,
+            "config.json",
+            json!({
+                "_class_name":"MotionAdapter", "block_out_channels":[32,32],
+                "motion_layers_per_block":1, "motion_num_attention_heads":2,
+                "motion_norm_num_groups":32, "motion_max_seq_length":5, "use_motion_mid_block":true
+            }),
+        );
+        for (root, temporal) in [(&base, false), (&adapter, true)] {
+            named_weights(&root.join(file), "F32", distinct_weights, |t| {
+                weights(
+                    &mut |key, shape| {
+                        if key.contains(".motion_modules.") == temporal {
+                            t(key, shape);
+                        }
+                    },
+                    false,
+                    Profile::Pipeline,
+                )
+            });
+        }
+    } else {
+        // A complete motion checkpoint does not need the base UNet weights.
+        fs::remove_file(path.join("unet").join(file))?;
+    }
     let export = |noise, frames, h, w, guidance| {
         let mut options = media_options(noise, frames, 2);
         options.max_output_pixels = 256;
@@ -262,7 +295,11 @@ fn render_clip(guidance: Option<f32>) -> Result<()> {
         options.guidance_scale = guidance;
         import_animatediff(
             path,
-            &dir,
+            if split && matches!(noise, NoiseInput::Supplied) {
+                &adapter
+            } else {
+                &dir
+            },
             VideoCompute::Checkpoint,
             Arc::new(Admission),
             options,
@@ -271,6 +308,23 @@ fn render_clip(guidance: Option<f32>) -> Result<()> {
     let build = |frames| export(NoiseInput::Supplied, frames, 2, 4, guidance);
     assert!(build(1).is_err());
     assert!(build(6).is_err());
+    if split {
+        let config: Value = read_json(&adapter.join("config.json"), Limits::default())?;
+        for (key, bad) in [
+            ("block_out_channels", json!([32, 64])),
+            ("motion_layers_per_block", json!(2)),
+            ("motion_norm_num_groups", json!(8)),
+            ("conv_in_channels", json!(9)),
+            ("motion_num_attention_heads", json!(3)),
+            ("unrecognized_field", json!(true)),
+        ] {
+            let mut incompatible = config.clone();
+            incompatible[key] = bad;
+            write(&adapter, "config.json", incompatible);
+            assert!(build(3).is_err(), "{key}");
+        }
+        write(&adapter, "config.json", config);
+    }
     let model = build(3)?;
     let output = &model
         .metadata()
@@ -281,7 +335,23 @@ fn render_clip(guidance: Option<f32>) -> Result<()> {
         .workflow
         .outputs["image"];
     assert_eq!(output.role, nxrt_metadata::WorkflowOutputRole::Video);
-    let mut engine = package(path, model)?;
+    let mut engine = if split {
+        let bundle = path.join("bundle");
+        WorkflowPackage::from_assembly(&model)?.write(
+            &bundle,
+            ModelFormat::Binary,
+            WeightExport::ByName,
+        )?;
+        isolation::bind_weights(
+            path,
+            &bundle,
+            Pipeline::StableDiffusionPipeline,
+            ModelFormat::Binary,
+        )?;
+        open_engine(&bundle)?
+    } else {
+        package(path, model)?
+    };
     let seeded = || -> Result<_> {
         Ok(
             PipelineGenerateRequest::new(GenerateRequest::new(GeneratePrompt::Text("ab".into())))

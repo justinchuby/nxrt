@@ -1,7 +1,12 @@
 use super::*;
 
 // Model a deployment that provides the original named weights after export.
-fn bind_weights(root: &Path, bundle: &Path, pipeline: Pipeline, format: ModelFormat) -> Result<()> {
+pub(super) fn bind_weights(
+    root: &Path,
+    bundle: &Path,
+    pipeline: Pipeline,
+    format: ModelFormat,
+) -> Result<()> {
     let variant = bundle.join("portable");
     let path = variant.join("inference_metadata.json");
     let mut metadata: Value = serde_json::from_slice(&fs::read(&path)?)?;
@@ -25,6 +30,20 @@ fn bind_weights(root: &Path, bundle: &Path, pipeline: Pipeline, format: ModelFor
         if pipeline == Pipeline::StableDiffusionXLPipeline {
             bind("clip2", "text_encoder_2/model.safetensors")?;
         }
+    }
+    if variant
+        .join(format!("checker.{}", format.extension()))
+        .exists()
+    {
+        bind("checker", "safety_checker/model.safetensors")?;
+    }
+    let adapter = root.join("adapter/diffusion_pytorch_model.safetensors");
+    if adapter.is_file() {
+        fs::hard_link(adapter, variant.join("adapter.safetensors"))?;
+        metadata["graph_weights"][format!("unet.{}", format.extension())]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"path":"adapter.safetensors","format":"safetensors"}));
     }
     let encoder = format!("encoder.{}", format.extension());
     if variant.join(&encoder).is_file() {
