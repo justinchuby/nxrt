@@ -436,8 +436,17 @@ fn retained_grouped_replacement<'g>(
         .then_some((producer, replacement))
 }
 
+// ONNX feeds use one byte per BOOL. Drift's internal predicates are
+// normalized I32 words for both constants and runtime input ports.
+fn bool_word(byte: u8) -> [u8; 4] {
+    i32::from(byte != 0).to_le_bytes()
+}
+
 fn admits_source_port(graph: &Graph, id: ValueId) -> bool {
     let value = graph.value(id);
+    if value.dtype() == DataType::Bool {
+        return value.tensor_shape().is_some() && !value.is_graph_output();
+    }
     // Packed byte banks are bound as complete 32-bit words in a whole
     // graph. The standalone packed kernels can stage a partial final word.
     if value.dtype() == DataType::Uint8 {
@@ -3050,13 +3059,12 @@ fn compile_graph(
         graph
     };
     if graph
-        .inputs()
+        .outputs()
         .iter()
-        .chain(graph.outputs())
         .any(|&id| graph.value(id).dtype() == DataType::Bool)
     {
         return Err(invalid(
-            "whole graph BOOL masks use internal word storage and cannot be boundary tensors",
+            "whole graph BOOL results cannot expose internal word storage",
         ));
     }
     let order = graph
@@ -7999,11 +8007,7 @@ fn bind_value(
     };
     let descriptor = tensor(graph, id)?;
     let value = if data.dtype == DataType::Bool {
-        let words: Vec<_> = data
-            .data
-            .iter()
-            .flat_map(|&byte| i32::from(byte != 0).to_le_bytes())
-            .collect();
+        let words: Vec<_> = data.data.iter().copied().flat_map(bool_word).collect();
         builder.constant(descriptor, &words)?
     } else if has_half_word_padding(data.dtype, data.data.len())
         && data.checked_expected_bytes() == Some(data.data.len())
@@ -14846,10 +14850,12 @@ fn prepare_graph_kernel(
         compile_aliased,
         row_compiler,
     )?;
-    let padded_inputs: Vec<_> = input_shapes
+    let staged_inputs: Vec<_> = input_shapes
         .iter()
         .zip(&input_bytes)
-        .map(|((dtype, _), &bytes)| has_half_word_padding(*dtype, bytes))
+        .map(|((dtype, _), &bytes)| {
+            *dtype == DataType::Bool || has_half_word_padding(*dtype, bytes)
+        })
         .collect();
     for (port, (slot, range)) in bindings.iter().enumerate() {
         if row_bindings
@@ -14860,8 +14866,16 @@ fn prepare_graph_kernel(
         }
 
         let bytes = input_bytes[*slot];
+        if input_shapes[*slot].0 == DataType::Bool {
+            if range.start != 0 || bytes.checked_mul(4) != Some(range.end) {
+                return Err(invalid(
+                    "whole graph BOOL inputs require one word per element",
+                ));
+            }
+            continue;
+        }
         if range.end > bytes
-            && !(padded_inputs[*slot]
+            && !(staged_inputs[*slot]
                 && range.start == 0
                 && range.end.checked_sub(bytes) == Some(2))
         {
@@ -14887,7 +14901,7 @@ fn prepare_graph_kernel(
         mapped_weight_slots(compile_target)
             .into_iter()
             .filter(|slot| {
-                !padded_inputs[*slot]
+                !staged_inputs[*slot]
                     && bindings
                         .binary_search_by_key(slot, |(bound, _)| *bound)
                         .is_ok()
@@ -14982,7 +14996,7 @@ fn prepare_graph_kernel(
         constants: vec![false; input_shapes.len()],
         input_shapes,
         input_bytes,
-        padded_inputs,
+        staged_inputs,
         output_shapes,
         output_bytes,
         active_outputs,
@@ -15042,7 +15056,7 @@ struct GraphKernel {
     constants: Vec<bool>,
     input_shapes: Vec<(DataType, Vec<usize>)>,
     input_bytes: Vec<usize>,
-    padded_inputs: Vec<bool>,
+    staged_inputs: Vec<bool>,
     output_shapes: Vec<(DataType, Vec<usize>)>,
     output_bytes: Vec<usize>,
     active_outputs: Vec<usize>,
@@ -15510,7 +15524,7 @@ impl Kernel for GraphKernel {
                     || self.constants[slot]
                     || imported.is_some()
                     || input.byte_size() == 0
-                    || self.padded_inputs[slot]
+                    || self.staged_inputs[slot]
                     || self.is_compact_bank[slot]
                     || self
                         .bindings
@@ -15561,7 +15575,7 @@ impl Kernel for GraphKernel {
             } else {
                 let end = range.end.min(self.input_bytes[*slot]);
                 // SAFETY: compilation validated the host range. Its only
-                // permitted overrun is the internal half-word padding.
+                // wire expansion is half-word padding or BOOL widening.
                 unsafe {
                     std::slice::from_raw_parts(
                         inputs[*slot].data_ptr::<u8>().add(range.start),
@@ -15569,6 +15583,15 @@ impl Kernel for GraphKernel {
                     )
                 }
             };
+            if self.input_shapes[*slot].0 == DataType::Bool {
+                // Widen into the reusable device allocation directly. A
+                // byte-addressed feed cannot be borrowed as an I32 port.
+                for (dst, &v) in buffer.host_bytes()?.chunks_exact_mut(4).zip(bytes) {
+                    dst.copy_from_slice(&bool_word(v));
+                }
+                constant_resident[port] = self.constants[*slot];
+                continue;
+            }
             let (data, padding) = buffer.host_bytes()?.split_at_mut(bytes.len());
             if self.constants[*slot] && self.weight_inputs[*slot] {
                 transfer::stage_weight(data, bytes);
@@ -17222,6 +17245,77 @@ fn whole_graph_requires_matching_outer_product_axes() {
     for rhs in [[3, 2, 4, 1], [2, 1, 4, 1], [2, 3, 5, 1]] {
         assert!(!admits_source(&channel_product(rhs)));
     }
+}
+
+#[cfg(test)]
+fn mask_cast_graph() -> Graph {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let x = g.create_value(DataType::Bool, nxrt_ir::static_shape([1, 3]));
+    let y = g.create_value(DataType::Float32, nxrt_ir::static_shape([1, 3]));
+    g.add_input(x);
+    g.add_output(y);
+    let mut cast = Node::new(NodeId(0), "Cast", vec![Some(x)], vec![y]);
+    cast.attributes.insert(
+        "to".into(),
+        nxrt_ir::Attribute::Int(DataType::Float32.to_onnx().into()),
+    );
+    g.insert_node(cast);
+    g
+}
+
+#[test]
+fn bool_feeds_use_words_only_inside_the_graph() {
+    let mut g = mask_cast_graph();
+    assert!(admits_source(&g));
+    assert_eq!(
+        [0, 1, 255].map(bool_word).map(i32::from_le_bytes),
+        [0, 1, 1]
+    );
+    g.add_output(g.inputs()[0]);
+    assert!(!admits_source(&g));
+}
+
+#[test]
+#[ignore = "requires the Metal backend"]
+fn metal_bool_feed_updates_an_odd_byte_view() -> anyhow::Result<()> {
+    use nxrt_ep_api::{DevicePtr, DevicePtrMut};
+    use nxrt_ir::DeviceId;
+    let path =
+        std::env::var_os(crate::BACKEND_PATH).ok_or_else(|| anyhow::anyhow!("select Metal"))?;
+    let backend = crate::Backend::load(std::path::Path::new(&path))?;
+    let kernel = prepare(backend.primitive_api.clone(), &mask_cast_graph())?;
+    for data in [[9u8, 0, 1, 255], [9, 1, 0, 0]] {
+        let feed = TensorView::new(
+            DevicePtr(data.as_ptr().cast()),
+            DataType::Bool,
+            &[1, 3],
+            &[3, 1],
+            DeviceId::cpu(),
+        )
+        .with_byte_offset(1);
+        let mut y = [-1f32; 4];
+        kernel.execute(
+            &[feed],
+            &mut [TensorMut::new(
+                DevicePtrMut(y.as_mut_ptr().cast()),
+                DataType::Float32,
+                &[1, 3],
+                &[3, 1],
+                DeviceId::cpu(),
+            )],
+        )?;
+        assert_eq!(
+            y,
+            [
+                f32::from(data[1] != 0),
+                f32::from(data[2] != 0),
+                f32::from(data[3] != 0),
+                -1.
+            ]
+        );
+    }
+    Ok(())
 }
 
 #[cfg(test)]
