@@ -13,6 +13,109 @@ fn ready(primary: &Fixture, ticket: ResidentTicket) -> ReadyResidentStep {
 }
 
 #[test]
+fn replica_takeover_preserves_the_committed_host_standby() {
+    let (group, spec) = profiles();
+    let (_a, a) = fixture("retain-roundtrip", "growth-late-failure", &group, &spec, 2);
+    let mut cpu = host_profile(&group, &spec, 2);
+    let head = start(&a.plan, &spec);
+    let (step, saved) = ready(&a, reserve(&head))
+        .publish_with_checkpoint(&HostTensorAllocator::standalone(), 20, |_| {
+            Ok(StateDecision::Publish)
+        })
+        .unwrap()
+        .unwrap();
+    let version = saved.version().clone();
+    let copy = Arc::downgrade(&saved.shared_value());
+    let before = (a.bytes(), a.live_allocations());
+    let host = cpu.take_over_checkpoint(&head, &saved).unwrap();
+    let active = a.plan.take_over_replica(&host, &step.state).unwrap();
+    assert_eq!((a.bytes(), a.live_allocations()), before);
+    drop((host, saved, step));
+    assert!(
+        a.plan
+            .warmup(reserve(&active), &[], &mut a.outputs(), 65536)
+            .is_err()
+    );
+    assert!(a.plan.stream().ensure_idle().is_err());
+    let saved = active
+        .pin()
+        .unwrap()
+        .host_standby()
+        .expect("lost the Host standby on takeover");
+    assert_eq!(saved.version(), &version);
+    assert!(Arc::ptr_eq(&copy.upgrade().unwrap(), &saved.shared_value()));
+    let resumed = cpu.take_over_checkpoint(&active, &saved).unwrap();
+    let next = cpu.run(resumed.reserve(&version).unwrap(), &[]).unwrap();
+    assert_eq!(next.state.version().epoch(), 2);
+    assert_eq!(next.state.get().get("v").unwrap().to_vec_f32(), [8.]);
+    assert_eq!(a.bytes(), before.0);
+}
+
+#[test]
+fn promoted_host_snapshot_can_recover_after_the_first_device_failure() {
+    let (group, spec) = profiles();
+    let mut cpu = host_profile(&group, &spec, 2);
+    let (_a, a) = fixture("promote-upload", "growth-fence-failure", &group, &spec, 2);
+    let parent = start(&a.plan, &spec);
+    let base = parent
+        .pin()
+        .unwrap()
+        .host_checkpoint(&HostTensorAllocator::standalone(), 20)
+        .unwrap();
+    let (branch, point) = base.fork_for_promotion();
+    let selected = cpu
+        .run(branch.reserve(&branch.version().unwrap()).unwrap(), &[])
+        .unwrap()
+        .state;
+    let newer = cpu
+        .run(branch.reserve(selected.version()).unwrap(), &[])
+        .unwrap()
+        .state;
+    let route = || a.plan.plan_upload(&selected).unwrap().keep_host();
+    let before = a.bytes();
+    assert!(route().replicate(Default::default()).is_err());
+    assert!(matches!(
+        route().stage(&branch, COPY),
+        Err(SessionError::StateConflict(StateConflict::Stale { .. }))
+    ));
+    assert_eq!(a.bytes(), before);
+    let candidate = route().replicate(COPY).unwrap();
+    assert_eq!(a.bytes(), before + 20);
+    let winner = reserve(&parent).promote(&point, &candidate).unwrap();
+    assert_eq!(branch.version().unwrap(), *newer.version());
+    assert!(matches!(
+        cpu.take_over_checkpoint(&parent, &selected),
+        Err(SessionError::StateConflict(StateConflict::Foreign))
+    ));
+    let copy = Arc::downgrade(&selected.shared_value());
+    drop((branch, selected, candidate, winner));
+    assert!(
+        a.plan
+            .warmup(reserve(&parent), &[], &mut a.outputs(), 65536)
+            .is_err()
+    );
+    assert!(a.plan.stream().ensure_idle().is_err());
+    let checkpoint = parent.pin().unwrap().host_standby().unwrap();
+    assert_eq!(checkpoint.version(), &parent.version().unwrap());
+    assert!(Arc::ptr_eq(
+        &copy.upgrade().unwrap(),
+        &checkpoint.shared_value()
+    ));
+    let recovered = cpu.take_over_checkpoint(&parent, &checkpoint).unwrap();
+    let resumed = cpu
+        .run(recovered.reserve(checkpoint.version()).unwrap(), &[])
+        .unwrap()
+        .state;
+    for slot in ["v", "x"] {
+        assert_eq!(
+            resumed.get().get(slot).unwrap().as_bytes(),
+            newer.get().get(slot).unwrap().as_bytes()
+        );
+    }
+    assert_eq!(a.bytes(), before + 20);
+}
+
+#[test]
 fn lost_publish_result_keeps_host_checkpoint_through_primary_failure() {
     let (group, spec) = profiles();
     let (_a, a) = fixture("lost-result-host", "growth-late-failure", &group, &spec, 2);
@@ -543,7 +646,7 @@ fn host_prefetch_yields_to_a_writer_and_only_transfers_complete_versions() {
     let host = StateHandle::new(initial_bundle(&spec));
     let alias = host.clone();
     let pin = host.pin().unwrap();
-    let plan = || dst.plan.plan_upload(&pin).unwrap();
+    let plan = || dst.plan.plan_upload(&pin).unwrap().keep_host();
     let limits = ResidentTransferLimits {
         host_staging: 0,
         device_inputs: 20,
@@ -620,15 +723,32 @@ fn host_prefetch_yields_to_a_writer_and_only_transfers_complete_versions() {
     drop(writer);
     assert_eq!(alias.version().unwrap(), *next.version());
     assert_eq!(dst.live_allocations(), baseline);
-    let complete = stage();
+    let complete = dst
+        .plan
+        .plan_upload(&next)
+        .unwrap()
+        .keep_host()
+        .prefetch(&host, limits)
+        .unwrap()
+        .advance()
+        .unwrap()
+        .continue_value()
+        .unwrap()
+        .advance()
+        .unwrap()
+        .break_value()
+        .unwrap();
     let before = (dst.bytes(), dst.live_allocations());
     let active = complete.take_over(&host).unwrap();
+    let copy = active.pin().unwrap().host_standby().unwrap();
+    assert!(std::ptr::eq(copy.get(), next.get()));
     assert_eq!((dst.bytes(), dst.live_allocations()), before);
     assert_eq!(alias.version(), Err(StateConflict::Revoked));
     assert_eq!(active.version().unwrap(), *next.version());
     check_values(&active.pin().unwrap(), &[3., 93., 1., 94.], 4.);
     let committed = ready(&dst, reserve(&active)).publish().unwrap();
     assert_eq!(committed.state.version().epoch(), 2);
+    assert!(committed.state.host_standby().is_none());
     check_values(&committed.state, &[7., 97., 5., 98.], 8.);
 }
 
@@ -680,6 +800,7 @@ fn returning_to_the_same_device_buffers_cannot_revive_an_old_installation() {
     let host = StateHandle::new(initial_bundle(&spec));
     let pin = host.pin().unwrap();
     let saved = b.plan.upload_checkpoint(&pin, COPY).unwrap();
+    assert!(saved.host_standby().is_none());
     assert!(matches!(
         b.plan.take_over_replica(&pin.fork(), &saved),
         Err(SessionError::StateConflict(StateConflict::Foreign))
