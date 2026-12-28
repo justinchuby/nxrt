@@ -138,10 +138,10 @@ let programs = ManagedWorkflow::open_package_group(path, &[entry], options)?;
   These limits apply per invocation. Bank capacity is separate. Managed
   workflows use their own Host allocator for results.
 - Only an exact match on **every** immutable input snapshot can reuse the
-  last bank. A fork may share that cut. Restoring a different cut or
-  replacing even one slot requires a fresh upload. The session keeps weak
-  identities and at most one movable bank across Host cuts. A thread-local
-  snapshot stays within a private run and requires upload on the next turn.
+  corresponding bank. Each session keeps weak snapshot identities and at
+  most one movable bank across Host cuts. A thread-local snapshot stays
+  within a private run. A fork may reuse a replica while the entire tuple
+  matches. Without one complete match the receiver uploads all fields.
 
 `InvocationSession::invoke` and `BoundInvocation::apply` return exact Host
 state after each call. The managed interpreter uses `SlotFrame` to delay
@@ -170,7 +170,16 @@ EP decline takes the Host path. A conflicting owner or schema fails the
 call. An allocation or dispatch failure after acceptance aborts the frame
 without replay. Partial updates use ordinary per-call execution.
 
-Each forward validates its named inputs. Dropping the frame releases its private bank without reading it.
+The same rule applies between turns. At a Host boundary a fixed writer
+prefers its local replica. On a miss it checks the other fixed writers in
+the frame for a single exact match in producer slot order. An unrelated
+component, a new value with identical bytes or a mixture of two versions
+cannot supply that match. Only the caller's Host slots select the version.
+The receiver borrows the bank for one forward and reserves its own Host
+destinations. Dropping the receiver leaves the producer's replica usable.
+
+Each forward validates its named inputs. Dropping the frame releases its
+private bank without reading it.
 A failed final transfer aborts the turn before any participant publishes.
 
 ```rust

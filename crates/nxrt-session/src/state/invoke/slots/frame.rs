@@ -1,6 +1,6 @@
 //! A private sequence of bound calls. Only a complete Host cut can leave it.
 use super::*;
-use crate::state::region::{FixedBase, FixedStep};
+use crate::state::region::{FixedBase, FixedInvocation, FixedStep};
 use std::collections::BTreeMap;
 
 /// Borrow the component set exclusively while advancing one private cut.
@@ -30,25 +30,36 @@ impl<'a> SlotFrame<'a> {
     }
 
     fn switch(&mut self, name: &str) -> Result<()> {
-        let Some((prior, step)) = self.pending.as_mut() else {
-            return Ok(());
-        };
-        if prior == name {
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|(prior, _)| prior == name)
+        {
             return Ok(());
         }
         let target = self.components.get(name).ok_or_else(|| unknown(name))?;
-        if let Execution::Fixed(plan) = &target.session.execution
-            && target.selected.len() == target.bindings.len()
-            && plan.try_share(
+        let Some(program) = target.fixed_writer() else {
+            return self.flush();
+        };
+        if let Some((prior, step)) = self.pending.as_mut() {
+            if !program.try_share(
                 step,
                 self.components[prior.as_str()].fixed_allocator(),
                 target.fixed_allocator(),
-            )?
-        {
+            )? {
+                return self.flush();
+            }
             name.clone_into(prior);
-            return Ok(());
+        } else if self.components.len() > 1 {
+            let peers = self
+                .components
+                .values()
+                .filter_map(BoundInvocation::fixed_writer);
+            if let Some(step) = program.resume(&self.slots, peers, target.fixed_allocator())? {
+                self.pending = Some((name.to_owned(), step));
+            }
         }
-        self.flush()
+        Ok(())
     }
 
     fn flush(&mut self) -> Result<()> {
@@ -83,19 +94,20 @@ impl<'a> SlotFrame<'a> {
         let call = self.components.get_mut(name).ok_or_else(|| unknown(name))?;
         // Only a whole replacement can be fed back without merging
         // the previous Host cut. Fixed admission proves the source links.
+        let complete = call.replaces_all();
         let outputs = if let Execution::Fixed(plan) = &mut call.session.execution
-            && call.selected.len() == call.bindings.len()
+            && complete
         {
-            let mut values = HashMap::new();
+            let roots;
             let (key, source) = match self.pending.take() {
                 Some((key, step)) => (key, FixedBase::Step(step)),
                 None => {
-                    for b in &call.bindings {
-                        let input = &call.session.inputs[call.session.by_name[&b.input]];
-                        let value = self.slots.get(&b.slot)?;
-                        values.insert(input.id, value);
-                    }
-                    (name.to_owned(), FixedBase::Roots(&values))
+                    roots = plan
+                        .program
+                        .slot_names()
+                        .map(|slot| self.slots.get(slot))
+                        .collect::<Result<Vec<_>>>()?;
+                    (name.to_owned(), FixedBase::Roots(roots.iter().copied()))
                 }
             };
             let allocator = call
@@ -103,7 +115,9 @@ impl<'a> SlotFrame<'a> {
                 .state_allocator
                 .as_ref()
                 .expect("fixed Host allocator");
-            let (outputs, step) = plan.stage(allocator, tensors.into(), source)?;
+            let (outputs, step) =
+                plan.program
+                    .stage(allocator, fixed::feeds(tensors.into()), source)?;
             self.pending = Some((key, step));
             outputs
         } else {
@@ -120,6 +134,17 @@ impl<'a> SlotFrame<'a> {
 }
 
 impl BoundInvocation {
+    fn replaces_all(&self) -> bool {
+        self.selected.len() == self.bindings.len()
+    }
+
+    fn fixed_writer(&self) -> Option<&FixedInvocation> {
+        match &self.session.execution {
+            Execution::Fixed(plan) if self.replaces_all() => Some(&plan.program),
+            _ => None,
+        }
+    }
+
     fn fixed_allocator(&self) -> &crate::HostTensorAllocator {
         self.session
             .state_allocator

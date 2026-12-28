@@ -709,10 +709,9 @@ fn run_fixed_package(switched: bool) -> anyhow::Result<()> {
         let out = program.run_tensors(&mut state, feeds()?)?;
         assert_eq!(out["total"].to_vec_f32()?, [expected]);
     }
-    assert_eq!(
-        counter.seeds.load(Ordering::Relaxed),
-        if switched { 2 } else { 1 }
-    );
+    // Reversing slot order at both the component and turn boundaries
+    // costs no new seed while the complete cut is still available.
+    assert_eq!(counter.seeds.load(Ordering::Relaxed), 1);
     assert_eq!(counter.stages.load(Ordering::Relaxed), 4);
     assert_eq!(counter.reads.load(Ordering::Relaxed), 2);
     counter.fail.store(true, Ordering::Relaxed);
@@ -730,13 +729,12 @@ fn run_fixed_package(switched: bool) -> anyhow::Result<()> {
     );
     assert_eq!(state.export_fields("carry")?[0].1.to_vec_f32(), [36.]);
     assert_eq!(state.export_fields("aux")?[0].1.to_vec_f32(), [45.]);
-    assert_eq!(
-        counter.seeds.load(Ordering::Relaxed),
-        if switched { 4 } else { 2 }
-    );
+    // The failed final forward displaced the previous replica. Only
+    // retry needs a new upload, from the unchanged published cut.
+    assert_eq!(counter.seeds.load(Ordering::Relaxed), 2);
     assert_eq!(
         counter.offers.load(Ordering::Relaxed),
-        if switched { 4 } else { 0 }
+        if switched { 6 } else { 0 }
     );
     assert_eq!(counter.reads.load(Ordering::Relaxed), 4);
     assert_eq!(counter.stages.load(Ordering::Relaxed), 8);
@@ -816,14 +814,17 @@ fn private_slot_frame_flushes_at_consumer_changes_and_discards_failed_chains() -
     Ok(())
 }
 
-#[test]
-fn fixed_frame_checks_group_authority_and_receiver_budget_before_dispatch() -> anyhow::Result<()> {
+fn fixed_frame_group(
+    pool: &crate::negotiation::fixed::Counter,
+    other: &crate::negotiation::fixed::Counter,
+    limited: HostTensorAllocator,
+) -> anyhow::Result<(
+    BTreeMap<String, nxrt_session::state::BoundInvocation>,
+    Arc<nxrt_session::state::StateSlots>,
+)> {
     use crate::negotiation::fixed::Counter;
-    use nxrt_session::state::{SlotBinding, SlotFrame, StateSlots};
-    use std::sync::atomic::Ordering::Relaxed;
+    use nxrt_session::state::{SlotBinding, StateSlots};
     let owner = BundleOwner::new();
-    let pool = Counter::default();
-    let other = Counter::default();
     let bind = |ep: &Counter, second: &str, right: &BundleOwner, host| -> anyhow::Result<_> {
         Ok(InvocationSession::new(
             fixed_pair_graph()?,
@@ -845,7 +846,7 @@ fn fixed_frame_checks_group_authority_and_receiver_budget_before_dispatch() -> a
         ])?)
     };
     let host = HostTensorAllocator::standalone();
-    let source = bind(&pool, "b", &owner, host.clone())?;
+    let source = bind(pool, "b", &owner, host.clone())?;
     let seed = |n| -> anyhow::Result<_> {
         Ok(source
             .session()
@@ -856,17 +857,29 @@ fn fixed_frame_checks_group_authority_and_receiver_budget_before_dispatch() -> a
         ("b", seed(10.)?),
         ("c", seed(100.)?),
     ])?);
-    let (limited, _, memory) = staging_allocator(4)?;
-    let mut components = BTreeMap::from([
+    let components = BTreeMap::from([
         ("src".into(), source),
+        ("peer".into(), bind(pool, "b", &owner, host.clone())?),
         (
             "foreign".into(),
-            bind(&pool, "b", &BundleOwner::new(), host.clone())?,
+            bind(pool, "b", &BundleOwner::new(), host.clone())?,
         ),
-        ("limited".into(), bind(&pool, "b", &owner, limited)?),
-        ("overlap".into(), bind(&pool, "c", &owner, host.clone())?),
-        ("decline".into(), bind(&other, "b", &owner, host)?),
+        ("limited".into(), bind(pool, "b", &owner, limited)?),
+        ("overlap".into(), bind(pool, "c", &owner, host.clone())?),
+        ("decline".into(), bind(other, "b", &owner, host)?),
     ]);
+    Ok((components, base))
+}
+
+#[test]
+fn fixed_frame_checks_group_authority_and_receiver_budget_before_dispatch() -> anyhow::Result<()> {
+    use crate::negotiation::fixed::Counter;
+    use nxrt_session::state::SlotFrame;
+    use std::sync::atomic::Ordering::Relaxed;
+    let pool = Counter::default();
+    let other = Counter::default();
+    let (limited, _, memory) = staging_allocator(4)?;
+    let (mut components, base) = fixed_frame_group(&pool, &other, limited)?;
     let x = Tensor::from_f32(&[1], &[2.])?;
     let feeds = [("x", &x)];
     let mut run = |name: &str| -> anyhow::Result<_> {
@@ -905,5 +918,84 @@ fn fixed_frame_checks_group_authority_and_receiver_budget_before_dispatch() -> a
     assert_eq!(other.reads.load(Relaxed), 1);
     assert_eq!(cut.get("b")?.export_fields()?[0].1.to_vec_f32(), [14.]);
     assert_eq!(base.get("b")?.export_fields()?[0].1.to_vec_f32(), [10.]);
+    Ok(())
+}
+
+#[test]
+fn fixed_frame_resumes_only_exact_peer_snapshots_across_turns() -> anyhow::Result<()> {
+    use crate::negotiation::fixed::Counter;
+    use nxrt_session::state::{SlotFrame, StateSlots};
+    use std::sync::atomic::Ordering::Relaxed;
+    let pool = Counter::default();
+    let other = Counter::default();
+    let (limited, _, memory) = staging_allocator(4)?;
+    let (mut components, base) = fixed_frame_group(&pool, &other, limited)?;
+    let x = Tensor::from_f32(&[1], &[2.])?;
+    let feeds = [("x", &x)];
+    let (first, _) = SlotFrame::new(&mut components, base.clone()).apply("src", &feeds)?;
+    let cut = first.finish()?;
+    // A foreign reader cannot use the matching names to access the bank.
+    let err = SlotFrame::new(&mut components, cut.clone())
+        .apply("foreign", &feeds)
+        .err()
+        .unwrap();
+    assert!(
+        err.to_string().contains("foreign TensorBundle owner"),
+        "{err}"
+    );
+    assert_eq!(pool.offers.load(Relaxed), 0);
+    let err = SlotFrame::new(&mut components, cut.clone())
+        .apply("limited", &feeds)
+        .err()
+        .unwrap();
+    assert!(
+        matches!(
+            err,
+            nxrt_session::SessionError::CheckpointAllocation { index: 1, .. }
+        ),
+        "{err}"
+    );
+    assert_eq!(memory.retained_bytes(), 0);
+    assert_eq!(pool.offers.load(Relaxed), 1);
+    assert_eq!(pool.stages.load(Relaxed), 1);
+
+    // Preserve the producer across a dropped receiver and a retry from a
+    // separate slot map sharing the exact same immutable snapshots.
+    let fork = Arc::new((*cut).clone());
+    drop(SlotFrame::new(&mut components, fork).apply("peer", &feeds)?);
+    assert_eq!(pool.reads.load(Relaxed), 1);
+    let retry = SlotFrame::new(&mut components, cut.clone())
+        .apply("peer", &feeds)?
+        .0
+        .finish()?;
+    assert_eq!(retry.get("b")?.export_fields()?[0].1.to_vec_f32(), [14.]);
+    assert_eq!(pool.seeds.load(Relaxed), 1);
+    assert_eq!(pool.offers.load(Relaxed), 3);
+    assert_eq!(pool.reads.load(Relaxed), 2);
+
+    // No single bank stands for this tuple. The receiver has b and the
+    // producer has a. Neither authorizes reuse of the other field.
+    let mixed = Arc::new(StateSlots::new(&[
+        ("a", cut.get("a")?.clone()),
+        ("b", retry.get("b")?.clone()),
+    ])?);
+    let next = SlotFrame::new(&mut components, mixed)
+        .apply("peer", &feeds)?
+        .0
+        .finish()?;
+    assert_eq!(pool.seeds.load(Relaxed), 2);
+    assert_eq!(pool.offers.load(Relaxed), 3);
+    assert_eq!(next.get("a")?.export_fields()?[0].1.to_vec_f32(), [5.]);
+    assert_eq!(next.get("b")?.export_fields()?[0].1.to_vec_f32(), [16.]);
+
+    // A different pool may decline. Seed from the requested Host cut.
+    let declined = SlotFrame::new(&mut components, cut.clone())
+        .apply("decline", &feeds)?
+        .0
+        .finish()?;
+    assert_eq!(other.offers.load(Relaxed), 1);
+    assert_eq!(other.seeds.load(Relaxed), 1);
+    assert_eq!(declined.get("b")?.export_fields()?[0].1.to_vec_f32(), [14.]);
+    assert_eq!(cut.get("b")?.export_fields()?[0].1.to_vec_f32(), [12.]);
     Ok(())
 }

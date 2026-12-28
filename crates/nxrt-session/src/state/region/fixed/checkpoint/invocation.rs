@@ -8,6 +8,15 @@ struct Replica {
     bank: Box<dyn FeedbackSnapshot + Send>,
 }
 
+impl Replica {
+    fn matches<'a>(&self, values: impl ExactSizeIterator<Item = Option<&'a StateValue>>) -> bool {
+        self.keys.len() == values.len()
+            && values
+                .zip(&self.keys)
+                .all(|(value, key)| value.is_some_and(|v| key.matches(v)))
+    }
+}
+
 pub(in crate::state) struct FixedInvocation {
     origin: Arc<Origin>,
     kernel: Box<dyn FixedBundleKernel + Send>,
@@ -63,7 +72,7 @@ impl FixedInvocation {
         }
     }
 
-    pub(in crate::state) fn slot_names(&self) -> impl Iterator<Item = &str> {
+    pub(in crate::state) fn slot_names(&self) -> impl ExactSizeIterator<Item = &str> {
         self.origin
             .slots
             .as_ref()
@@ -71,6 +80,47 @@ impl FixedInvocation {
             .slots
             .iter()
             .map(|slot| slot.name.as_str())
+    }
+
+    fn exact_replica(&self, slots: &StateSlots) -> Option<&Replica> {
+        // Match in producer order even when the receiver reverses ports.
+        self.replica
+            .as_ref()
+            .filter(|r| r.matches(self.slot_names().map(|name| slots.lookup(name))))
+    }
+
+    /// Borrow a peer's completed replica for one synchronous forward.
+    /// Only the supplied Host cut authorizes reuse. An abandoned child
+    /// can never authorize itself through component or branch identity.
+    pub(in crate::state) fn resume<'a>(
+        &self,
+        slots: &StateSlots,
+        peers: impl Iterator<Item = &'a Self>,
+        host: &HostTensorAllocator,
+    ) -> Result<Option<FixedStep>> {
+        // stage consumes an exact local hit without consulting any EP.
+        if self.exact_replica(slots).is_some() {
+            return Ok(None);
+        }
+        let layout = self.origin.bindings()?;
+        for peer in peers {
+            let Some(replica) = peer.exact_replica(slots) else {
+                continue;
+            };
+            let Some(order) = layout.match_order(peer.origin.bindings()?)? else {
+                continue;
+            };
+            if let Some(candidate) =
+                self.origin
+                    .import_bank(&*self.kernel, &peer.origin, &*replica.bank, &order)
+            {
+                return Ok(Some(FixedStep {
+                    candidate,
+                    fields: layout.reserve(host)?,
+                }));
+            }
+        }
+        Ok(None)
     }
 
     /// Declining leaves the source intact for ordinary Host handoff.
@@ -85,10 +135,12 @@ impl FixedInvocation {
         let Some(order) = layout.match_order(step.candidate.origin.bindings()?)? else {
             return Ok(false);
         };
-        let Some(candidate) = self
-            .origin
-            .import_bank(&*self.kernel, &step.candidate, &order)
-        else {
+        let Some(candidate) = self.origin.import_bank(
+            &*self.kernel,
+            &step.candidate.origin,
+            &*step.candidate.value,
+            &order,
+        ) else {
             return Ok(false);
         };
         // The result destinations are still empty. Honor the destination
@@ -135,12 +187,10 @@ impl FixedInvocation {
                         roots.len()
                     )));
                 }
-                let cached = self.replica.take().filter(|r| {
-                    roots
-                        .clone()
-                        .zip(&r.keys)
-                        .all(|(value, key)| key.matches(value))
-                });
+                let cached = self
+                    .replica
+                    .take()
+                    .filter(|r| r.matches(roots.clone().map(Some)));
                 // On a miss the stale bank must be free before seed (two banks suffice).
                 let base: Box<dyn FeedbackSnapshot> = match cached {
                     Some(replica) => replica.bank,

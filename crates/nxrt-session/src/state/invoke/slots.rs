@@ -78,8 +78,12 @@ impl StateSlots {
         Ok(Self(slots))
     }
 
+    pub(in crate::state) fn lookup(&self, slot: &str) -> Option<&StateValue> {
+        self.0.get(slot)
+    }
+
     pub fn get(&self, slot: &str) -> Result<&StateValue> {
-        self.0.get(slot).ok_or_else(|| {
+        self.lookup(slot).ok_or_else(|| {
             rejected(format!(
                 "missing slot {slot:?}, initialize it before running this entrypoint"
             ))
