@@ -62,8 +62,8 @@ pub use telemetry::{
 pub use tiered::{RuntimeTieringPolicy, StateStorageDisposition};
 pub use tiered_prefix_store::{
     DEFAULT_PREFIX_BLOCK_TOKENS, PrefixBlockHash, TieredPrefixBlock, TieredPrefixConfig,
-    TieredPrefixHitTier, TieredPrefixPin, TieredPrefixStats, TieredPrefixStore,
-    compute_prefix_block_chain,
+    TieredPrefixHitTier, TieredPrefixPin, TieredPrefixPrefetch, TieredPrefixStats,
+    TieredPrefixStore, compute_prefix_block_chain,
 };
 
 /// Sequence identifier.

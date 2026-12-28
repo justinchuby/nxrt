@@ -13,7 +13,7 @@ tags:
 status: maintained
 lang: zh-CN
 created: 2026-12-15
-updated: 2026-12-15
+updated: 2026-12-28
 ---
 
 # Tiered KV Prefix Cache
@@ -66,8 +66,9 @@ updated: 2026-12-15
 
 ```mermaid
 flowchart LR
-    PUT[put hash, block] --> RAM[RAM hot tier<br/>bounded LRU map]
-    PUT -- try_send non-blocking --> QUEUE[pending map + sync_channel<br/>cap=64 · max_pending_write_bytes]
+    PUT[put hash, block, Host lease] --> RAM[RAM hot tier<br/>bounded LRU map]
+    PUT -- try_send non-blocking --> QUEUE[pending map + sync_channel<br/>cap=64+1 · max_pending_write_bytes]
+    HINT[One cancellable prefetch] -. idle only .-> QUEUE
     QUEUE --> BG[nxrt-kv-ssd-writer thread<br/>sidecar first, then .nxkv]
     BG --> SSD[SSD cold tier<br/>&lt;root&gt;/&lt;hex0..2&gt;/&lt;hash&gt;.nxkv<br/>_recurrent_sidecars/&lt;sig&gt;/&lt;hash&gt;.nxrec]
 
@@ -77,25 +78,26 @@ flowchart LR
     SSD -- sync read, verify & promote --> RAM
 ```
 
-- **写路径（`put`）**：获取内部状态互斥锁后立即更新受 `ram_max_bytes` 约束的 RAM LRU 热层
-  （单块 `total_bytes`——即 KV 与可选 sidecar 的载荷字节之和，不含帧头——大于 `ram_max_bytes`
-  或上限为 `0` 时不驻留 RAM；超出上限时按最小 `last_access` 淘汰并递增 `ram_evictions`）。
-  - 当 SSD 已启用、载荷 `bytes <= ssd_max_bytes`、且该 `hash` 既不在 `ssd` 也不在 `pending` 中时，
-    若加入后不超过 `max_pending_write_bytes`（默认 `1 GiB`），便记入 `pending` 并通过有界
-    `sync_channel`（`WRITER_QUEUE_CAPACITY = 64`）以非阻塞 `try_send` 投递给后台线程
-    `nxrt-kv-ssd-writer`；不满足入队前提（如未开 SSD、单块超限或已存在）则静默跳过，
-    超过 pending 上限或通道已满/断开时回滚 `pending` 记账并递增 `ssd_writes_dropped`，
-    **不在入队侧等待磁盘 I/O 或通道空位**。
-- **读路径（`get`）**：加锁按 `RAM → pending → SSD` 依次查询：
-  - 命中 `RAM` 或尚未落盘的 `pending`（在 `require_sidecar_sig = Some(sig)` 时要求存在
-    `recurrent_sidecar` 且原始 `sidecar_sig == sig`）直接返回 `Ram` 或 `PendingWrite`（后一
-    路径在满足 `ram_max_bytes` 约束时同步回填 RAM）。
-  - 命中 `SSD` 索引时，调用方线程**同步**从受限目录句柄读取并校验完整帧；校验通过后按
-    `ram_max_bytes` 策略尝试晋升到 RAM 并返回 `TieredPrefixHitTier::Ssd`。
-- **异步页缓存预热（`prefetch`）**：仅对已在 `ssd` 索引且不在 `RAM`/`pending` 中的块以
-  `try_send` 投递 best-effort 预热消息（发送失败忽略）；后台线程以 64 KiB 缓冲对每个文件
-  顺序读取最多 `min(ssd_max_bytes, 4 GiB)`（含帧头）以预热 OS page cache，既不做帧校验
-  也不晋升到 RAM。
+- **共享内存额度**。打开 store 时传入 Host governor 和 holder。
+  `put` 接收编码时取得的 `KvCache` 租约，核实来源、层级、用途、持有者和字节数。
+  RAM、后台写入和读取者共享一个 `TieredPrefixPin` 的底层数据。最后一个持有者
+  释放时才归还额度。Host 内存紧张时按 LRU 回收只剩 RAM 缓存持有的条目。
+- **写入**。RAM 按 `ram_max_bytes` 保留最近使用的块，统计 KV 和可选 sidecar 的
+  载荷字节，不含帧头。单块超过限额或限额为 0 时跳过 RAM。SSD 启用且单块载荷
+  不超过 `ssd_max_bytes` 时，只有尚未落盘、也未排队的块才会尝试异步写入。
+  `max_pending_write_bytes` 默认为 1 GiB。超过此上限或 `try_send` 失败时，
+  放弃本次写入、撤销相应的 pending 记账并递增 `ssd_writes_dropped`。
+  通道在原来的 64 个位置上增加一个位置，最多容纳一个预取请求。
+- **读取**。`get` 依次查询 RAM、待写块和 SSD。要求 sidecar 时核对签名。
+  待写块和校验通过的 SSD 块可回填 RAM。SSD 恢复先读取两个帧头，再为合计载荷申请
+  Host 额度。额度不足时递增 `read_admission_misses`，保留磁盘文件，允许
+  `find_longest_prefix` 继续尝试较短前缀。
+- **异步预热**。调用方用 `prefetch(hash, max_bytes)` 显式请求预热冷块的系统页缓存，
+  并在仍需要预取时保留返回的句柄。主文件与 sidecar 共用一个读取上限，计入帧头，
+  取调用方预算、索引大小、SSD 限额和 4 GiB 中的最小值。忙碌时直接跳过。
+  释放句柄、前台 SSD 读写、`flush` 或 Host 压力可取消预取。后台线程在每次最多
+  64 KiB 的读取之间检查取消信号。`prefetched_bytes` 记录实际读取字节，含取消前
+  完成的部分。预热不会把数据发布到 RAM，也不替代正常读取时的完整性校验。
 
 ## 四、混合架构 Recurrent Sidecar 与单文件原子发布 + 读时配对校验
 
@@ -154,12 +156,11 @@ flowchart LR
    - **非 Unix 平台**：通过路径 `symlink_metadata` 检查或 `create_dir_all` 后再调用
      `Dir::open_ambient_dir`，不具备同等的无 TOCTOU 窗口、`O_NOFOLLOW`/`O_NONBLOCK` 或
      `uid`/`0o022` 权限校验。
-2. **有界单帧读取与尾部探测**：`read_framed_bounded` 对单个帧的声明载荷实施
+2. **有界单帧读取与尾部探测**：`open_frame` 对单个帧的声明载荷实施
    `min(ssd_max_bytes, MAX_SINGLE_FRAME_BYTES)`（`4 GiB`）上限，检查整数转换与
    `header_len + payload_len == meta.len()`，经 `Vec::try_reserve_exact` 失败安全预留，并在
    `read_exact` 后再探测 1 字节拒绝 EOF 处可见的多余尾部字节。该上限约束单个被读取帧的载荷
-   分配（写入路径不额外施加 4 GiB 限制），而并发读取或同时持有的 KV + sidecar 载荷总内存仍由
-   进程整体内存与 `ssd_max_bytes` 预算控制。
+   分配（写入路径不额外施加 4 GiB 限制）。并发读取的 KV 和 sidecar 载荷还要共同满足 Host 额度。
 3. **重启扫描与 best-effort 孤立 sidecar 清理**：`TieredPrefixStore::open` 通过
    `scan_existing_ssd_dir` 扫描非符号链接的 2 位十六进制分片目录与 `_recurrent_sidecars`
    下的普通文件，跳过文件名含 `.tmp.` 的暂存文件。扫描仅按文件名重建候选配对（不解析帧内容，
