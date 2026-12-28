@@ -2323,7 +2323,7 @@ impl WorkflowRuntime {
 
     pub(super) fn bind_workflow_inputs(
         &self,
-        request: &GenerateRequest,
+        request: RequestView<'_>,
         negative_prompt: Option<&str>,
         mut provided: PipelineTensors,
         host_supplied: &std::collections::HashSet<String>,
@@ -2347,7 +2347,7 @@ impl WorkflowRuntime {
             ))
         });
         let negative_present =
-            negative_prompt_presence(&request.prompt, negative_prompt, negative_rows)?;
+            negative_prompt_presence(request.prompt, negative_prompt, negative_rows)?;
         if let Some(service) = self.plan.adapter_service.as_ref() {
             let selection = service.selection.workflow_ports().context("workflow input binding requires selection.kind: workflow_ports; do not pass unresolved Native request selection through portable SSA inputs")?;
             let selection_names = [
@@ -2365,10 +2365,7 @@ impl WorkflowRuntime {
                 "adapter selection has two sources: GenerateOptions.adapter_selection and explicit workflow selection tensors; provide exactly one"
             );
             if !supplied {
-                let rows = match &request.prompt {
-                    GeneratePrompt::TokenRows(rows) => rows.len(),
-                    _ => 1,
-                };
+                let rows = request.prompt.rows();
                 let base;
                 let selection = if let Some(selection) = request.options.adapter_selection.as_ref()
                 {
@@ -2470,7 +2467,7 @@ impl WorkflowRuntime {
                             .transpose()?
                     }
                     WorkflowInputSource::Application { .. }
-                        if let GeneratePrompt::Text(text) = &request.prompt
+                        if let PromptView::Text(text) = request.prompt
                             && let Some(tokens) = assets.encode_prompt_input(
                                 name,
                                 text,
@@ -2569,12 +2566,12 @@ impl WorkflowRuntime {
 /// Partial token overrides have no single presence value. Workflows without a
 /// shared presence predicate may still bind those inputs independently.
 fn negative_prompt_presence<'a>(
-    prompt: &GeneratePrompt,
+    prompt: PromptView<'_>,
     negative: Option<&str>,
     rows: impl Iterator<Item = (&'a str, bool)>,
 ) -> anyhow::Result<Option<bool>> {
     anyhow::ensure!(
-        negative.is_none() || matches!(prompt, GeneratePrompt::Text(_)),
+        negative.is_none() || matches!(prompt, PromptView::Text(_)),
         "negative_prompt requires a text prompt"
     );
     let mut matrices = 0;

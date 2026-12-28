@@ -893,12 +893,12 @@ impl WorkflowGenerationCursor {
         hosted: &[&str],
         host: &mut Option<&mut dyn WorkflowNodeHost>,
     ) -> anyhow::Result<Self> {
-        Self::start_with_journal(runtime, request, hosted, host, None)
+        Self::start_with_journal(runtime, request.into(), hosted, host, None)
     }
 
     pub(crate) fn start_native_publications(
         runtime: &WorkflowRuntime,
-        request: PipelineGenerateRequest,
+        request: WorkflowRequest<'_>,
         hosted: &[&str],
         host: &mut Option<&mut dyn WorkflowNodeHost>,
         publication_destination: &WorkflowRuntime,
@@ -909,7 +909,7 @@ impl WorkflowGenerationCursor {
         publication_destination.discard_committed_output_publications();
         Self::validate_native_publications(runtime)?;
         anyhow::ensure!(
-            request.session_id.is_none(),
+            request.session_id().is_none(),
             "Native response output publication requires a stateless workflow binding; named Native history is owned by the decoder participant, not a guessed generic output session baseline"
         );
         let transaction = TurnTransaction::admit(
@@ -948,7 +948,7 @@ impl WorkflowGenerationCursor {
         )?;
         journal.prepare_stream_storage(
             &mut destination.queue.borrow_mut(),
-            request.request.options.max_new_tokens,
+            request.options().max_new_tokens,
         )?;
         let turn = NativeResponsePublicationTurn {
             transaction,
@@ -963,7 +963,7 @@ impl WorkflowGenerationCursor {
 
     fn start_with_journal(
         runtime: &WorkflowRuntime,
-        request: PipelineGenerateRequest,
+        request: WorkflowRequest<'_>,
         hosted: &[&str],
         host: &mut Option<&mut dyn WorkflowNodeHost>,
         mut publication_journal: Option<OutputPublicationJournal>,

@@ -188,6 +188,10 @@ fn trace(dir: &Path, route: Route) -> anyhow::Result<()> {
     let mut input_bytes = 0;
     let mut evaluated = 0;
     let mut reused = 0;
+    use crate::pipeline::{WORKFLOW_BORROWED_IDS, WORKFLOW_PROMPT_COPIES, WORKFLOW_PROMPT_IDS};
+    WORKFLOW_BORROWED_IDS.set(0);
+    WORKFLOW_PROMPT_IDS.set(0);
+    WORKFLOW_PROMPT_COPIES.set(0);
     crate::generation_payload::history::HISTORY_WRITES.set(0);
     crate::generation_payload::history::STREAM_HISTORY_CHECKS.set(0);
     for turn in 0..TURNS {
@@ -262,6 +266,14 @@ fn trace(dir: &Path, route: Route) -> anyhow::Result<()> {
         all
     };
     assert_eq!(input_bytes, input * size_of::<TokenId>());
+    eprintln!(
+        "{route:?} bound {} workflow IDs, recopied {}",
+        WORKFLOW_PROMPT_IDS.get(),
+        WORKFLOW_PROMPT_COPIES.get()
+    );
+    assert_eq!(WORKFLOW_BORROWED_IDS.get(), all);
+    assert_eq!(WORKFLOW_PROMPT_IDS.get(), all);
+    assert_eq!(WORKFLOW_PROMPT_COPIES.get(), 0);
     assert_eq!(evaluated + reused, all);
     assert_eq!(
         evaluated,

@@ -3313,10 +3313,10 @@ impl NativeSpeculativeBlockHost<'_, '_, '_, '_> {
         runtime: &crate::pipeline::WorkflowRuntime,
         publication_destination: &crate::pipeline::WorkflowRuntime,
     ) -> anyhow::Result<crate::pipeline::WorkflowGenerationCursor> {
-        let request = crate::pipeline::PipelineGenerateRequest::new(crate::GenerateRequest {
-            prompt: crate::GeneratePrompt::TokenIds(self.block.prompt_tokens.to_vec()),
-            options: self.block.options.clone(),
-        });
+        let request = crate::pipeline::WorkflowRequest::Decoder {
+            tokens: self.block.prompt_tokens,
+            options: self.block.options,
+        };
         let mut node: Option<&mut dyn crate::pipeline::WorkflowNodeHost> = Some(self);
         crate::pipeline::WorkflowGenerationCursor::start_native_publications(
             runtime,

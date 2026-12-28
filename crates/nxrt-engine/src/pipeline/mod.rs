@@ -72,6 +72,13 @@ pub(crate) mod token_policy;
 mod tool_protocol;
 mod turn_transaction;
 mod workflow;
+
+#[cfg(test)]
+std::thread_local! {
+    pub(crate) static WORKFLOW_BORROWED_IDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static WORKFLOW_PROMPT_IDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static WORKFLOW_PROMPT_COPIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 pub(crate) use workflow::literal_element_bytes;
 pub(crate) use workflow::workflow_value_dtype;
 
@@ -571,6 +578,40 @@ pub struct WorkflowSessionCheckpoint {
 
 use committed_state::CommittedWorkflowSessionState;
 pub(crate) use session_snapshot::WorkflowSessionSnapshot;
+
+/// A decoder already holds the full prompt. Borrow it until the workflow
+/// has bound its declared inputs. Only a pipeline call can supply a workflow
+/// session, application inputs, or component overrides.
+#[allow(clippy::large_enum_variant)] // Keep the owned request inline on this synchronous path.
+pub(crate) enum WorkflowRequest<'a> {
+    Pipeline(PipelineGenerateRequest),
+    Decoder {
+        tokens: &'a [TokenId],
+        options: &'a crate::GenerateOptions,
+    },
+}
+
+impl From<PipelineGenerateRequest> for WorkflowRequest<'_> {
+    fn from(request: PipelineGenerateRequest) -> Self {
+        Self::Pipeline(request)
+    }
+}
+
+impl WorkflowRequest<'_> {
+    fn options(&self) -> &crate::GenerateOptions {
+        match self {
+            Self::Pipeline(request) => &request.request.options,
+            Self::Decoder { options, .. } => options,
+        }
+    }
+
+    fn session_id(&self) -> Option<&str> {
+        match self {
+            Self::Pipeline(request) => request.session_id.as_deref(),
+            Self::Decoder { .. } => None,
+        }
+    }
+}
 
 /// A request for the universal workflow interpreter.
 pub struct PipelineGenerateRequest {

@@ -54,9 +54,16 @@ engine identity, aborted publication and a peer's intervening commit.
 The figures exclude allocator initialization, request descriptors, rendering,
 tokenization, processor scratch and validation exports. The fixture writes
 dense present tensors separately. This trace measures neither total Host
-traffic nor interactive latency or model quality. The workflow still builds
-an owned request and the declared prompt tensor. Neither is counted as
-logical history staging.
+traffic nor interactive latency or model quality. Workflow setup is measured separately from logical
+history staging. All four arms bind 3,322,250 IDs across the 100 turns.
+[Previously](https://github.com/justinchuby/nxrt/commit/6a11d4dd7),
+setup copied the decoder prompt into a request (13,289,000 bytes), then
+copied the converted Int64 buffer into the tensor (26,578,000 bytes).
+The test counts borrowed IDs and checks allocation identity at handoff.
+The decoder now lends the input slice and the tensor takes the converted
+buffer. The declared full prompt still costs 26,578,000 bytes of Int64
+writes per arm. A workflow can read it again on any iteration, even when
+the decoder only needs the latest token.
 
 ## Streaming one response after a 32K prompt
 

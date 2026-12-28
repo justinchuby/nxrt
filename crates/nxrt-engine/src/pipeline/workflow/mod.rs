@@ -651,11 +651,12 @@ impl<'a> WorkflowExecutionPlan<'a> {
     /// and demanding it of the request would be asking for a second answer to a
     /// question the executor has already answered. An input any generically
     /// executed component reads stays required.
-    pub(crate) fn new_hosted(
+    pub(crate) fn new_hosted<'r>(
         engine: &'a WorkflowRuntime,
-        request: PipelineGenerateRequest,
+        request: impl Into<WorkflowRequest<'r>>,
         hosted: &[&str],
     ) -> anyhow::Result<Self> {
+        let request = request.into();
         engine.require_execution_admitted()?;
         if let Some(native) = &engine.backend.native_components {
             native
@@ -665,36 +666,48 @@ impl<'a> WorkflowExecutionPlan<'a> {
         if engine.plan.workflow.storage_policy == nxrt_metadata::WorkflowStoragePolicy::PrivateHost
         {
             anyhow::ensure!(
-                request.session_id.is_none(),
+                request.session_id().is_none(),
                 "private tensor workflow execution cannot borrow session state; submit a stateless head request"
             );
             engine.validate_private_workflow_capability()?;
         }
-        let PipelineGenerateRequest {
-            request,
-            negative_prompt,
-            generation_control,
-            inputs,
-            session_id,
-            component_overrides,
-            ..
-        } = request;
         let workflow = &engine.plan.workflow;
-        anyhow::ensure!(
-            session_id.is_none()
-                || engine.plan.adapter_service.is_none()
-                || engine.supports_adapter_sessions(),
-            "adapter requests cannot reuse session-scoped tensors beyond replayed token history; send the full conversation as a stateless request or declare invocation-scoped adapter-dependent state"
-        );
-        validate_component_overrides(workflow, &component_overrides)?;
-        // A conversation the package declares as a prompt prefix rejoins here,
-        // before anything is bound: every input derived from the prompt — the
-        // token tensor, its length, the mask the initializer builds from it —
-        // is then derived from the *whole* conversation, exactly as it would be
-        // for a caller who sent it in one request. Rewriting the bound tensors
-        // afterwards would leave the derived ones describing only this turn.
-        let (request, continued_prompt) =
-            engine.continue_session_prompt(request, session_id.as_deref())?;
+        let mut session_id = None;
+        let mut negative_prompt = None;
+        let mut generation_control = None;
+        let mut inputs = PipelineTensors::new();
+        let mut component_overrides = HashMap::new();
+        let mut continued_prompt = None;
+        let owned;
+        let request = match request {
+            WorkflowRequest::Decoder { tokens, options } => {
+                #[cfg(test)]
+                WORKFLOW_BORROWED_IDS.set(WORKFLOW_BORROWED_IDS.get() + tokens.len());
+                RequestView {
+                    prompt: PromptView::TokenIds(tokens),
+                    options,
+                }
+            }
+            WorkflowRequest::Pipeline(call) => {
+                anyhow::ensure!(
+                    call.session_id.is_none()
+                        || engine.plan.adapter_service.is_none()
+                        || engine.supports_adapter_sessions(),
+                    "adapter requests cannot reuse session-scoped tensors beyond replayed token history; send the full conversation as a stateless request or declare invocation-scoped adapter-dependent state"
+                );
+                validate_component_overrides(workflow, &call.component_overrides)?;
+                session_id = call.session_id;
+                negative_prompt = call.negative_prompt;
+                generation_control = call.generation_control;
+                inputs = call.inputs;
+                component_overrides = call.component_overrides;
+                // Expand before binding so the prompt, length and any derived
+                // mask all describe the same conversation.
+                (owned, continued_prompt) =
+                    engine.continue_session_prompt(call.request, session_id.as_deref())?;
+                RequestView::from(&owned)
+            }
+        };
         let host_supplied = if hosted.is_empty() {
             std::collections::HashSet::new()
         } else {
@@ -707,7 +720,7 @@ impl<'a> WorkflowExecutionPlan<'a> {
         );
         let serving_controls = super::generation::serving_control_seeds(workflow);
         let (mut values, from_literal) = engine.bind_workflow_inputs(
-            &request,
+            request,
             negative_prompt.as_deref(),
             inputs,
             &host_supplied,
