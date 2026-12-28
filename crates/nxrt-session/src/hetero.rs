@@ -1930,7 +1930,7 @@ impl crate::InferenceSession {
                 scratch_bytes_per_region,
                 &DeviceBuild::explicit(limits),
                 DeviceCoverPolicy::SuppliedHostCompiler,
-                crate::plugin_provider::WholeDeviceAdmission::Probe,
+                DeviceSearch::Probe,
             )?
         };
         Ok(execution.map(Self::from_region_plan))
@@ -2156,6 +2156,59 @@ fn mixed_cover_key(plan: &HeterogeneousPlan) -> MixedCoverKey {
             )
         })
         .collect()
+}
+
+/// A single ordered search first admits Device-only covers. If the caller
+/// permits Host completion later, it resumes the same source claims. Keep
+/// admission metadata only, never a resolver, graph projection or kernel.
+pub(crate) enum DeviceSearch<'a> {
+    Probe,
+    Record(&'a mut Option<Box<OrderedDeviceOffers>>),
+    Resume(&'a OrderedDeviceOffers),
+}
+
+pub(crate) struct OrderedDeviceOffers {
+    source: Weak<Graph>,
+    weights: Weak<WeightStore>,
+    device: Weak<dyn ExecutionProvider>,
+    slot: EpId,
+    model_path: Option<PathBuf>,
+    decline: String,
+    // None means the first pass could probe only a whole program. An empty
+    // batch means it searched for cuts and found none.
+    cuts: Option<OrderedCuts>,
+}
+
+struct OrderedCuts {
+    initial_count: usize,
+    admissions: Vec<Arc<StrictDeviceAdmission>>,
+}
+
+impl OrderedDeviceOffers {
+    fn check(
+        &self,
+        source: &RegionSource<'_>,
+        weights: &Arc<WeightStore>,
+        device: &Arc<dyn ExecutionProvider>,
+        policy: DeviceCoverPolicy,
+        model_path: Option<&Path>,
+    ) -> Result<()> {
+        if !matches!(source, RegionSource::Session(graph) if self.source.ptr_eq(&Arc::downgrade(graph)))
+            || !self.weights.ptr_eq(&Arc::downgrade(weights))
+            || !self.device.ptr_eq(&Arc::downgrade(device))
+            || self.slot != policy.device_slot()
+            || self.model_path.as_deref() != model_path
+            || !matches!(
+                policy,
+                DeviceCoverPolicy::AllowHostCompilerFork { optional: true, .. }
+            )
+        {
+            return Err(SessionError::Internal(
+                "ordered Device offers belong to a different source, registration or build. Repeat discovery with the original providers".into()
+            ));
+        }
+        Ok(())
+    }
 }
 
 struct AutomaticDeviceCoverDecline {
@@ -2982,7 +3035,7 @@ impl SessionPlan {
         scratch_bytes_per_region: usize,
         build: &DeviceBuild<'_>,
         policy: DeviceCoverPolicy,
-        whole: crate::plugin_provider::WholeDeviceAdmission<'_>,
+        search: DeviceSearch<'_>,
     ) -> Result<Option<Self>> {
         let graph = source.graph();
         let limits = build.limits;
@@ -3009,15 +3062,45 @@ impl SessionPlan {
         };
         let resolver = nxrt_executor::WeightStoreInitializerResolver(weights.as_ref());
         let permit_cuts = geometry.permits_cuts(plugin.is_governed_static_device());
-        use crate::plugin_provider::DeviceOffers;
-        let (offers, partitions, context) = match plugin.automatic_device_offers(
-            graph,
-            &resolver,
-            model_path,
-            policy,
-            permit_cuts,
-            whole,
-        )? {
+        use crate::plugin_provider::{DeviceOffers, WholeDeviceAdmission};
+        let previous = if let DeviceSearch::Resume(saved) = &search {
+            saved.check(&source, weights, &device, policy, model_path)?;
+            Some(*saved)
+        } else {
+            None
+        };
+        let rebind = |admission: &Arc<StrictDeviceAdmission>| {
+            StrictDeviceRegionOffer::from_selected_admission(
+                plugin,
+                graph,
+                &resolver,
+                Arc::clone(admission),
+            )
+        };
+        let retained = previous
+            .filter(|_| permit_cuts)
+            .and_then(|saved| saved.cuts.as_ref());
+        let candidates = match (previous, retained) {
+            (Some(saved), Some(cuts)) => DeviceOffers::Cuts {
+                whole_decline: EpError::DeviceClaimDeclined(saved.decline.clone()),
+                offers: cuts.admissions[..cuts.initial_count]
+                    .iter()
+                    .map(rebind)
+                    .collect(),
+                retry: None,
+            },
+            _ => plugin.automatic_device_offers(
+                graph,
+                &resolver,
+                model_path,
+                policy,
+                permit_cuts,
+                previous.map_or(WholeDeviceAdmission::Probe, |saved| {
+                    WholeDeviceAdmission::PreviousDecline(&saved.decline)
+                }),
+            )?,
+        };
+        let (offers, partitions, context) = match candidates {
             DeviceOffers::Whole {
                 ports,
                 kernel,
@@ -3049,12 +3132,22 @@ impl SessionPlan {
                     policy,
                     geometry.needs_cut_proof(),
                 )?;
-                if completion.is_none()
-                    && let Some(retry) = retry
-                {
-                    let refined = plugin.refine_automatic_device_remainders(
-                        graph, &resolver, model_path, &offers, retry,
-                    )?;
+                let initial_count = offers.len();
+                if completion.is_none() {
+                    // Give the initial cuts the same chance at Host completion
+                    // as fresh discovery before introducing narrower remainders.
+                    let refined = if let Some(cuts) = retained {
+                        cuts.admissions[cuts.initial_count..]
+                            .iter()
+                            .map(rebind)
+                            .collect()
+                    } else if let Some(retry) = retry {
+                        plugin.refine_automatic_device_remainders(
+                            graph, &resolver, model_path, &offers, retry,
+                        )?
+                    } else {
+                        Vec::new()
+                    };
                     if !refined.is_empty() {
                         offers.extend(refined);
                         let retry_policy =
@@ -3075,6 +3168,27 @@ impl SessionPlan {
                             geometry.needs_cut_proof(),
                         )?;
                     }
+                }
+                if let DeviceSearch::Record(record) = search
+                    && let RegionSource::Session(source) = &source
+                    && let EpError::DeviceClaimDeclined(reason) = &decline.whole_decline
+                {
+                    *record = Some(Box::new(OrderedDeviceOffers {
+                        source: Arc::downgrade(source),
+                        weights: Arc::downgrade(weights),
+                        device: Arc::downgrade(&device),
+                        slot: policy.device_slot(),
+                        model_path: model_path.map(Path::to_path_buf),
+                        decline: reason.clone(),
+                        cuts: (permit_cuts && matches!(policy, DeviceCoverPolicy::DeviceOnly(_)))
+                            .then(|| OrderedCuts {
+                                initial_count,
+                                admissions: offers
+                                    .iter()
+                                    .map(|offer| Arc::clone(offer.admission()))
+                                    .collect(),
+                            }),
+                    }));
                 }
                 let Some(partitions) = completion else {
                     let recovery = if !permit_cuts {

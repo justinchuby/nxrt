@@ -31708,8 +31708,23 @@ fn retained_device_pair_graph(path: &Path) -> Graph {
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn automatic_device_recovery_can_discover_a_fused_uncovered_remainder() {
+    check_device_remainder(false);
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn ordered_device_recovery_resumes_fused_remainder_only_for_original_source() {
+    check_device_remainder(true);
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn check_device_remainder(ordered: bool) {
     let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
-        "automatic-device-provider-remainder",
+        if ordered {
+            "ordered-device-provider-remainder"
+        } else {
+            "automatic-device-provider-remainder"
+        },
         "plugin_ordered_regions.c",
     );
     let (fixture, ledger, stats) = deferred_region_provider(path.clone(), "negating");
@@ -31729,13 +31744,119 @@ fn automatic_device_recovery_can_discover_a_fused_uncovered_remainder() {
     let graph = retained_device_pair_graph(&path);
     let [seed, neg, identity, tail] = graph.topological_order().unwrap().try_into().unwrap();
 
-    // SAFETY: each fixture Compile returns the fixed unary ComputeInfo for
-    // either Neg or the equivalent Neg -> Identity region.
-    let mut session = unsafe {
-        crate::InferenceSession::try_from_device_regions(&graph, &weights, host, device, 0, &limits)
-    }
-    .unwrap()
-    .expect("the provider must see the fused remainder that no singleton or Host offer covers");
+    let mut session = if ordered {
+        let graph = Arc::new(graph);
+        let registered: Arc<dyn ExecutionProvider> = device.clone();
+        let build = DeviceBuild::explicit(&limits);
+        let mut saved = None;
+        // SAFETY: the fixture supports independent Compile batches and the
+        // only admitted Device kernels are Neg and Neg followed by Identity.
+        let probe = unsafe {
+            SessionPlan::build_automatic_for_session(
+                RegionSource::Session(&graph),
+                &weights,
+                host.clone(),
+                registered.clone(),
+                0,
+                &build,
+                DeviceCoverPolicy::DeviceOnly(EpId(1)),
+                DeviceSearch::Record(&mut saved),
+            )
+        };
+        assert!(matches!(
+            probe,
+            Err(SessionError::Optimize(
+                nxrt_ir::graph_rewrite::OptimizerError::ProviderDeclined { .. }
+            ))
+        ));
+        let saved = saved.unwrap();
+        let cuts = saved.cuts.as_ref().unwrap();
+        assert_eq!(cuts.initial_count, 1);
+        assert_eq!(cuts.admissions.len(), 2);
+        assert_eq!(stats()[3], 0);
+        let complete = DeviceCoverPolicy::AllowHostCompilerFork {
+            host: EpId(0),
+            device: EpId(1),
+            optional: true,
+        };
+        let source = RegionSource::Session(&graph);
+        let wrong_slot = DeviceCoverPolicy::AllowHostCompilerFork {
+            host: EpId(0),
+            device: EpId(2),
+            optional: true,
+        };
+        assert!(
+            saved
+                .check(&source, &weights, &registered, wrong_slot, None)
+                .is_err()
+        );
+        let foreign = Arc::new(graph.as_ref().clone());
+        assert!(
+            saved
+                .check(
+                    &RegionSource::Session(&foreign),
+                    &weights,
+                    &registered,
+                    complete,
+                    None
+                )
+                .is_err()
+        );
+        assert!(
+            saved
+                .check(
+                    &source,
+                    &Arc::new(WeightStore::new()),
+                    &registered,
+                    complete,
+                    None
+                )
+                .is_err()
+        );
+        let different: Arc<dyn ExecutionProvider> = fixture.clone();
+        assert!(
+            saved
+                .check(&source, &weights, &different, complete, None)
+                .is_err()
+        );
+        assert!(
+            saved
+                .check(
+                    &source,
+                    &weights,
+                    &registered,
+                    complete,
+                    Some(Path::new("changed.onnx"))
+                )
+                .is_err()
+        );
+        // SAFETY: same image and source as the Device-only attempt above.
+        let plan = unsafe {
+            SessionPlan::build_automatic_for_session(
+                source,
+                &weights,
+                host,
+                registered,
+                0,
+                &build,
+                complete,
+                DeviceSearch::Resume(&saved),
+            )
+        }
+        .unwrap()
+        .expect("the original Host should complete the refined cover");
+        crate::InferenceSession::from_region_plan(plan)
+    } else {
+        // SAFETY: each fixture Compile returns the fixed unary ComputeInfo for
+        // either Neg or the equivalent Neg -> Identity region.
+        unsafe {
+            crate::InferenceSession::try_from_device_regions(
+                &graph, &weights, host, device, 0, &limits,
+            )
+        }
+        .unwrap()
+        .expect("the provider must see the fused remainder that no singleton or Host offer covers")
+    };
     let plan = session.heterogeneous_plan().unwrap();
     assert_eq!(
         plan.partitions
@@ -36208,6 +36329,8 @@ fn ordered_governed_cover_reuses_the_configured_host_context_after_whole_decline
             &label,
             "plugin_ordered_regions.c",
         );
+        // SAFETY: this test owns the fixture and keeps it loaded for the build.
+        let image = unsafe { libloading::Library::new(&path) }.unwrap();
         let (fixture, ledger, stats) = deferred_region_provider(path, profile);
         let host = cpu_slot(4).provider;
         let provider =
@@ -36237,6 +36360,25 @@ fn ordered_governed_cover_reuses_the_configured_host_context_after_whole_decline
             fallback,
             None,
             &OnnxLoadLimits::default(),
+        );
+        let mut counts = [0usize; 3];
+        // SAFETY: fixture_build_stats writes exactly three synchronous counters.
+        unsafe {
+            image
+                .get::<unsafe extern "C" fn(*mut usize)>(b"fixture_build_stats\0")
+                .unwrap()(counts.as_mut_ptr());
+        }
+        // The first pass makes five capability queries including exact cuts.
+        // Only the actual Compile calls may recheck them on the chosen image.
+        let compiles = match (expected_host_slot, profile) {
+            (None, _) => 0,
+            (Some(_), "fail-compile") => 1,
+            (Some(_), _) => 2,
+        };
+        assert_eq!(
+            counts,
+            [3 + usize::from(compiles != 0), 5 + compiles, compiles],
+            "{label}"
         );
         if let Some(host_slot) = expected_host_slot {
             let host_slot = EpId(host_slot);
@@ -36779,8 +36921,8 @@ fn ordered_custom_device_cover_can_win_without_a_terminal_fallback() {
     assert!(std::ptr::eq(original_writer, session.graph().node(writer)));
     assert_eq!(
         capability_calls() - before_capability,
-        8,
-        "mixed recovery must reuse the earlier whole Device decline"
+        5,
+        "mixed recovery must reuse both the whole decline and the exact Device cuts"
     );
     assert!(Arc::ptr_eq(session.allocation_provider(), &host));
     let plan = &session.routing().unwrap().program.plan;
