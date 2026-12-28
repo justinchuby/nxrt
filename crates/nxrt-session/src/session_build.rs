@@ -152,37 +152,30 @@ pub(super) fn try_compile_host_root(
     if let Some(path) = selected.model_path.as_deref() {
         context = context.with_model_path(path);
     }
-    let program = Arc::clone(provider)
-        .try_compile_host_root(graph, &compiler, &context, resources.as_ref())
-        .map_err(
-            |error| match error.downcast::<nxrt_executor::RuntimeError>() {
-                Ok(error) => SessionError::from(*error),
-                Err(error) => match error.downcast::<nxrt_ep_api::EpError>() {
-                    Ok(error) => match *error {
-                        nxrt_ep_api::EpError::Ir(nxrt_ir::IrError::CycleDetected) => {
-                            SessionError::Graph(nxrt_ir::GraphError::CycleDetected)
-                        }
-                        error => SessionError::Ep(error),
-                    },
-                    Err(source) => SessionError::Optimize(
-                        nxrt_ir::graph_rewrite::OptimizerError::ProviderOperationFailed {
-                            provider: provider.name().into(),
-                            operation: "compiling the root Host program".into(),
-                            source,
-                        },
-                    ),
-                },
-            },
-        )?;
-    let Some(program) = program else {
+    let offer = Arc::clone(provider)
+        .select_host_root(graph, &compiler, &context)
+        .map_err(|error| match error {
+            nxrt_ep_api::EpError::Ir(nxrt_ir::IrError::CycleDetected) => {
+                SessionError::Graph(nxrt_ir::GraphError::CycleDetected)
+            }
+            error => SessionError::Ep(error),
+        })?;
+    let Some(offer) = offer else {
         return Ok(None);
     };
-    let executor = Executor::adopt_native_host_program(program)?;
+    if offer.leaf.device_id() != device {
+        return Err(SessionError::Internal(format!(
+            "provider '{}' on {device:?} offered a Host root on {:?}. Select the original provider's execution context",
+            provider.name(),
+            offer.leaf.device_id(),
+        )));
+    }
+    let executor = compiler.compile_host_root(graph, offer, &context)?;
     if executor.device_id() != device {
         return Err(SessionError::Internal(format!(
-            "provider '{}' on {device:?} returned a compiled Host root on {:?}; compile with the selected provider's execution context",
+            "provider '{}' on {device:?} built its Host root on {:?}. Preserve the selected device during graph preparation",
             provider.name(),
-            executor.device_id(),
+            executor.device_id()
         )));
     }
     let same_resources = match (resources.as_ref(), executor.execution_resources()) {
@@ -193,30 +186,6 @@ pub(super) fn try_compile_host_root(
     if !same_resources {
         return Err(SessionError::Internal(format!(
             "provider '{}' changed the resource envelope of its Host root; compile using exactly the session-provided resources",
-            provider.name(),
-        )));
-    }
-    let root = executor.graph();
-    for (kind, source_ports, root_ports) in [
-        ("input", graph.inputs(), root.inputs()),
-        ("output", graph.outputs(), root.outputs()),
-    ] {
-        let expected = source_ports
-            .iter()
-            .map(|&id| graph.value(id).name.as_deref());
-        let actual = root_ports.iter().map(|&id| root.value(id).name.as_deref());
-        if !expected.clone().eq(actual.clone()) {
-            return Err(SessionError::Internal(format!(
-                "provider '{}' changed ordered {kind} ports in its Host root (expected {:?}, got {:?}); compile with the original named boundary",
-                provider.name(),
-                expected.collect::<Vec<_>>(),
-                actual.collect::<Vec<_>>(),
-            )));
-        }
-    }
-    if !root.preserves_varying_boundary_extents(graph) {
-        return Err(SessionError::Internal(format!(
-            "provider '{}' lost declared varying boundary extents in its Host root; preserve the source port and axis declarations during compilation",
             provider.name(),
         )));
     }

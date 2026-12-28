@@ -23,8 +23,6 @@ pub struct NativeGraphCompiler {
     )>,
 }
 
-struct NativeRootHostProgram(Executor);
-
 enum PreparedGraph {
     Ready {
         graph: Box<Graph>,
@@ -326,6 +324,12 @@ impl GraphKernelCompiler for NativeGraphCompiler {
             {
                 return Ok(Vec::new());
             }
+            if let Some((namespace, _)) = &self.root_weights
+                && *namespace != leaf_provider.shared_weight_namespace()
+            {
+                tracing::trace!(%namespace, provider = leaf_provider.name(), "declining Host root with a different weight namespace");
+                return Ok(Vec::new());
+            }
             if let Err(errors) = graph.validate() {
                 tracing::trace!(
                     provider = leaf_provider.name(),
@@ -582,64 +586,45 @@ impl GraphKernelCompiler for NativeGraphCompiler {
             },
         )
     }
+}
 
-    fn compile_root_host_program(
+impl NativeGraphCompiler {
+    /// Build the selected Host region directly with the session's original
+    /// interface. The claim describes node dependencies. Forwarded outputs
+    /// and overridable defaults still belong to the model's public ports.
+    pub fn compile_host_root(
         &self,
-        request: TensorBodyRequest<'_>,
-        leaf_provider: Arc<dyn ExecutionProvider>,
+        graph: &Graph,
+        offer: nxrt_ep_api::HostRootOffer,
         pass_context: &PassContext,
-    ) -> nxrt_ep_api::HostRootBuildResult {
-        let same_resources = match (
-            self.prepared_root_resources.as_ref(),
-            request.execution_resources,
-        ) {
-            (None, None) => true,
-            (Some(expected), Some(actual)) => Arc::ptr_eq(expected, actual),
-            _ => false,
-        };
-        if !same_resources {
-            return Err(EpError::KernelFailed(
-                "provider changed the resource envelope of its Host root; compile using exactly the session-provided resources".into(),
-            ).into());
+    ) -> Result<Executor> {
+        let nxrt_ep_api::HostRootOffer { claim, leaf } = offer;
+        let cache = nxrt_ir::GraphViewCache::build(graph)?;
+        let view = nxrt_ir::GraphView::new(graph, &cache);
+        if claim.node_ids.len() != graph.num_nodes()
+            || !nxrt_ep_api::source_region::SourceRegionView::new(&view).exact_source_ports(&claim)
+        {
+            return Err(EpError::KernelFailed(format!(
+                "whole Host offer from '{}' does not cover the original graph and its exact source ports. Select one closed region over the full source",
+                leaf.name()
+            )).into());
         }
         if let Some(resources) = &self.prepared_root_resources {
-            resources.validate_provider(leaf_provider.as_ref())?;
+            resources.validate_provider(leaf.as_ref())?;
         }
-        let members: HashSet<_> = request.nodes.iter().copied().collect();
-        if request.scope != GraphKernelScope::Unscoped
-            || request.inputs != request.graph.inputs()
-            || request.outputs != request.graph.outputs()
-            || request.nodes.len() != members.len()
-            || request.graph.num_nodes() != members.len()
-            || !request.graph.nodes().keys().all(|id| members.contains(&id))
-            || request.output_storage != TensorBodyOutputStorage::KernelOwned
-        {
-            return Err(EpError::KernelFailed(
-                "root Host compilation requires one complete unscoped graph with its original ordered ports".into(),
-            ).into());
-        }
-        // A placement credit belongs to the selected provider's exact
-        // artifact namespace. A wrapper delegating to another namespace
-        // must retain ordinary preparation on the originally selected EP.
         if let Some((namespace, _)) = &self.root_weights
-            && *namespace != leaf_provider.shared_weight_namespace()
+            && *namespace != leaf.shared_weight_namespace()
         {
-            tracing::trace!(%namespace, provider = leaf_provider.name(), "declining Host root with a different weight namespace");
-            return Ok(None);
+            return Err(EpError::KernelFailed(format!(
+                "selected Host leaf '{}' changed weight namespace {namespace}. Keep the registration that owns the admitted weights", leaf.name()
+            )).into());
         }
-        if let Err(reason) = Self::validate_root_host_program(request.graph, leaf_provider.as_ref())
-        {
-            tracing::trace!(provider = leaf_provider.name(), %reason, "declining root Host program");
-            return Ok(None);
-        }
-        // A root program owns the session's whole ONNX interface, including
-        // mutable initializer defaults. Region isolation would turn those
-        // defaults into required runtime operands and infer against a
-        // different graph than the standalone CPU path.
-        let executor = Executor::build_fixed_host_graph(
-            request.graph.clone(),
+        Self::validate_root_host_program(graph, leaf.as_ref())
+            .map_err(|reason| RuntimeError::UnsupportedModel { reason })?;
+        let mut executor = Executor::build_fixed_host_graph(
+            graph.clone(),
             self.weights.clone(),
-            leaf_provider,
+            leaf,
             self.prepared_root_resources.clone(),
             None,
             &self.load_limits,
@@ -649,27 +634,37 @@ impl GraphKernelCompiler for NativeGraphCompiler {
                 ..Default::default()
             },
         )?;
-        // A pass cannot move a managed value across an already accepted boundary.
         Self::root_private_managed_values(&executor.graph).map_err(|reason| {
             EpError::KernelFailed(format!("compiled root Host program: {reason}"))
         })?;
-        if request.inputs != executor.graph.inputs()
-            || request.outputs != executor.graph.outputs()
-            || request
-                .inputs
-                .iter()
-                .chain(request.outputs)
-                .any(|&id| request.graph.value(id).name != executor.graph.value(id).name)
-        {
-            return Err(RuntimeError::UnsupportedModel {
-                reason: "whole Host compilation changed the root source ports; preserve the model's declared I/O".into(),
-            }.into());
-        }
-        Ok(Some(Box::new(NativeRootHostProgram(executor))))
+        Self::validate_root_ports(graph, &executor.graph)?;
+        executor.adopted_host_program = true;
+        Ok(executor)
     }
-}
 
-impl NativeGraphCompiler {
+    pub(super) fn validate_root_ports(source: &Graph, root: &Graph) -> Result<()> {
+        for (kind, original, prepared) in [
+            ("input", source.inputs(), root.inputs()),
+            ("output", source.outputs(), root.outputs()),
+        ] {
+            let expected = original.iter().map(|&id| source.value(id).name.as_deref());
+            let actual = prepared.iter().map(|&id| root.value(id).name.as_deref());
+            if original != prepared || !expected.clone().eq(actual.clone()) {
+                return Err(RuntimeError::Internal(format!(
+                    "compiled Host root changed ordered {kind} ports (expected {original:?} {:?}, got {prepared:?} {:?}). Preserve the model's original named boundary",
+                    expected.collect::<Vec<_>>(),
+                    actual.collect::<Vec<_>>(),
+                )));
+            }
+        }
+        if !root.preserves_varying_boundary_extents(source) {
+            return Err(RuntimeError::Internal(
+                "compiled Host root lost declared varying boundary extents. Preserve source port and axis declarations during compilation".into(),
+            ));
+        }
+        Ok(())
+    }
+
     fn compile_body(
         &self,
         request: TensorBodyRequest<'_>,
@@ -1542,20 +1537,6 @@ impl Executor {
             true,
             "routed Host region",
         )
-    }
-
-    /// Adopt a freshly compiled whole Host program rather than running it
-    /// through a second executor's scoped I/O adapter.
-    #[doc(hidden)]
-    pub fn adopt_native_host_program(program: Box<dyn std::any::Any + Send>) -> Result<Self> {
-        let program = program.downcast::<NativeRootHostProgram>().map_err(|_| {
-            RuntimeError::Internal(
-                "whole Host compilation did not return a native Host program; use the supplied graph compiler for root execution".into(),
-            )
-        })?;
-        let mut executor = program.0;
-        executor.adopted_host_program = true;
-        Ok(executor)
     }
 
     #[doc(hidden)]

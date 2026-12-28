@@ -1755,12 +1755,13 @@ pub enum NestedGraphPolicy {
     PreserveForOwner,
 }
 
-/// An in-process root Host program, or a coverage decline. Build failures
-/// retain their original error type.
-pub type HostRootBuildResult = std::result::Result<
-    Option<Box<dyn std::any::Any + Send>>,
-    Box<dyn std::error::Error + Send + Sync>,
->;
+/// A complete source claim and the execution context that admitted it.
+/// The session retains its source graph, resource envelope and public ports.
+/// This in-process result never crosses the ORT plugin ABI.
+pub struct HostRootOffer {
+    pub claim: SourceRegionClaim,
+    pub leaf: Arc<dyn ExecutionProvider>,
+}
 
 /// Whether discovery should attempt partial regions for this Host invocation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1772,59 +1773,25 @@ pub enum HostRegionSearch {
 }
 
 impl dyn GraphKernelCompiler + '_ {
-    /// Ask the selected provider for one complete source claim and compile it
-    /// with the same execution context. A composite can retain its own identity
-    /// while a compile-only facade can supply a private execution leaf.
-    pub fn compile_complete_host_root(
+    /// Select a single complete offer. The executor checks the claim against
+    /// the original source before preparing the selected leaf.
+    pub fn offer_host_root(
         &self,
         graph: &Graph,
         leaf: Arc<dyn ExecutionProvider>,
-        context: &nxrt_ir::graph_rewrite::PassContext,
-        execution_resources: Option<&Arc<crate::resources::ExecutionResources>>,
-    ) -> HostRootBuildResult {
-        let storage = TensorBodyOutputStorage::KernelOwned;
-        let scope = GraphKernelScope::Unscoped;
-        let offers = self.claim_host_regions(
+    ) -> Result<Option<HostRootOffer>> {
+        let mut offers = self.claim_host_regions(
             graph,
             leaf.as_ref(),
             &[],
-            storage,
-            scope,
+            TensorBodyOutputStorage::KernelOwned,
+            GraphKernelScope::Unscoped,
             HostRegionSearch::CompleteGraph,
         )?;
-        let [claim] = offers.as_slice() else {
-            return Ok(None);
-        };
-        if claim.node_ids.len() != graph.num_nodes() {
+        if offers.len() != 1 || offers[0].node_ids.len() != graph.num_nodes() {
             return Ok(None);
         }
-        let cache = nxrt_ir::GraphViewCache::build(graph).map_err(|error| {
-            EpError::KernelFailed(format!(
-                "cannot verify the whole Host source offer for {}: {error}. Provide a valid source graph", leaf.name()
-            ))
-        })?;
-        let view = GraphView::new(graph, &cache);
-        if !crate::source_region::SourceRegionView::new(&view).exact_source_ports(claim) {
-            return Err(EpError::KernelFailed(format!(
-                "the whole Host offer for {} does not match the source graph boundary. Supply an exact closed offer", leaf.name()
-            )).into());
-        }
-        // The claim covers node dependencies, while the root program also
-        // serves session ports forwarded directly from inputs or initializers.
-        self.compile_root_host_program(
-            TensorBodyRequest {
-                initializer_resolver: context.initializer_resolver(),
-                execution_resources,
-                output_storage: storage,
-                scope,
-                graph,
-                nodes: &claim.node_ids,
-                inputs: graph.inputs(),
-                outputs: graph.outputs(),
-            },
-            leaf,
-            context,
-        )
+        Ok(offers.pop().map(|claim| HostRootOffer { claim, leaf }))
     }
 }
 
@@ -1906,19 +1873,6 @@ pub trait GraphKernelCompiler: Send + Sync {
         _request: TensorBodyRequest<'_>,
         _leaf_provider: &dyn ExecutionProvider,
     ) -> Result<Option<Graph>> {
-        Ok(None)
-    }
-
-    /// Compile one whole, unscoped Host graph for adoption as the session's
-    /// root program. The opaque result is not a region kernel. `None` means no
-    /// compatible whole program was admitted; build failures retain their
-    /// typed cause and must not be retried on a fallback provider.
-    fn compile_root_host_program(
-        &self,
-        _request: TensorBodyRequest<'_>,
-        _leaf_provider: Arc<dyn ExecutionProvider>,
-        _pass_context: &nxrt_ir::graph_rewrite::PassContext,
-    ) -> HostRootBuildResult {
         Ok(None)
     }
 
@@ -3832,27 +3786,17 @@ pub trait ExecutionProvider: Send + Sync {
         None
     }
 
-    /// Attempt a complete Host root for this candidate alone, without external fallback
-    /// or restored EP contexts. The caller may be probing an ordered list;
-    /// an accepted program must execute the whole graph on this provider's
-    /// context. Prepare a private candidate and retain the source graph's
-    /// ordered public ports. Return `Ok(None)` when there is no complete
-    /// offer; a failure compiling an
-    /// accepted offer is an error. Return only a program from the supplied
-    /// compiler using the original execution context; any other artifact is
-    /// rejected. A wrapper must not delegate in a way that bypasses its own
-    /// placement or admission policy. This hook is not used in mixed placement.
-    /// When resources are supplied, the root must retain that exact prepared
-    /// envelope rather than reconstructing its scopes or allocation owner.
-    /// The owned reference lets a composite lend its exact registration to
-    /// the injected compiler without copying caches or rebuilding a facade.
-    fn try_compile_host_root(
+    /// Offer one complete Host region for this registration. A composite
+    /// may lend itself to keep its placement and caches. A wrapper may
+    /// delegate only when the leaf respects its own admission policy.
+    /// Return None to decline before compilation. Once selected, the
+    /// session compiles its original graph with the prepared resources.
+    fn select_host_root(
         self: Arc<Self>,
         _graph: &Graph,
         _compiler: &dyn GraphKernelCompiler,
         _context: &nxrt_ir::graph_rewrite::PassContext,
-        _execution_resources: Option<&Arc<crate::resources::ExecutionResources>>,
-    ) -> HostRootBuildResult {
+    ) -> Result<Option<HostRootOffer>> {
         Ok(None)
     }
 

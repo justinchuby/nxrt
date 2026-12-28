@@ -82,8 +82,7 @@ struct AcceleratorEp {
     host_root_rewrite_limits: Mutex<Vec<(bool, bool)>>,
     host_root_output_arities: Mutex<Vec<Vec<usize>>>,
     host_root_failure: Option<&'static str>,
-    host_root_drop_resources: bool,
-    host_root_input_graph: Option<Arc<Graph>>,
+    host_root_foreign_leaf: bool,
     reject_initializer_defaults: bool,
     host_compiler_forks: Option<Arc<AtomicUsize>>,
     host_compiler_fork_failure: Option<&'static str>,
@@ -146,8 +145,7 @@ impl AcceleratorEp {
             host_root_rewrite_limits: Mutex::default(),
             host_root_output_arities: Mutex::default(),
             host_root_failure: None,
-            host_root_drop_resources: false,
-            host_root_input_graph: None,
+            host_root_foreign_leaf: false,
             reject_initializer_defaults: false,
             host_compiler_forks: None,
             host_compiler_fork_failure: None,
@@ -248,13 +246,12 @@ impl ExecutionProvider for AcceleratorEp {
         self.inner.resource_domain()
     }
 
-    fn try_compile_host_root(
+    fn select_host_root(
         self: Arc<Self>,
         graph: &Graph,
         compiler: &dyn nxrt_ep_api::GraphKernelCompiler,
         context: &nxrt_ir::graph_rewrite::PassContext,
-        execution_resources: Option<&Arc<nxrt_ep_api::resources::ExecutionResources>>,
-    ) -> nxrt_ep_api::HostRootBuildResult {
+    ) -> nxrt_ep_api::Result<Option<nxrt_ep_api::HostRootOffer>> {
         let Some(probes) = &self.host_root_probes else {
             return Ok(None);
         };
@@ -278,14 +275,16 @@ impl ExecutionProvider for AcceleratorEp {
             return Ok(None);
         }
         if let Some(reason) = self.host_root_failure {
-            return Err(nxrt_ep_api::EpError::KernelFailed(reason.into()).into());
+            return Err(nxrt_ep_api::EpError::KernelFailed(reason.into()));
         }
-        self.inner.compile_whole_host_program(
-            self.host_root_input_graph.as_deref().unwrap_or(graph),
-            compiler,
-            context,
-            execution_resources.filter(|_| !self.host_root_drop_resources),
-        )
+        let leaf = if self.host_root_foreign_leaf {
+            Arc::new(CpuExecutionProvider::initialized_with_resources(
+                Default::default(),
+            )?)
+        } else {
+            self.inner.fork_for_native_execution()?
+        };
+        compiler.offer_host_root(graph, leaf)
     }
 
     fn host_region_compiler(&self) -> Option<&dyn nxrt_ep_api::HostRegionCompiler> {
@@ -7973,53 +7972,15 @@ fn private_host_root_retains_the_exact_prepared_resource_envelope() {
     wrapped.device = DeviceId::cpu();
     wrapped.host_compiler_forks = Some(Arc::new(AtomicUsize::new(0)));
     wrapped.host_root_probes = Some(Arc::new(AtomicUsize::new(0)));
-    wrapped.host_root_drop_resources = true;
+    wrapped.host_root_foreign_leaf = true;
     let error = build(Arc::new(wrapped), resources)
         .err()
-        .expect("a root cannot discard a prepared envelope");
+        .expect("a root leaf cannot discard a prepared envelope");
     assert!(
-        matches!(
-            error,
-            SessionError::Ep(EpError::KernelFailed(ref reason))
-                if reason.contains("changed the resource envelope")
-        ),
+        matches!(&error, SessionError::Ep(EpError::KernelFailed(reason))
+            if reason.contains("no governed model domain")),
         "{error}"
     );
-}
-
-#[test]
-fn private_host_root_cannot_drop_or_detach_declared_varying_axes() {
-    let graph = build_chain(&["Relu"]);
-    for (rename, expected) in [
-        (false, "lost declared varying boundary extents"),
-        (true, "changed ordered input ports"),
-    ] {
-        let mut compiled_source = graph.clone();
-        if rename {
-            compiled_source.declare_varying_boundary_extent("x", 0);
-            compiled_source
-                .value_mut(graph.inputs()[0])
-                .set_name(Some("renamed".into()));
-        }
-        let mut provider = AcceleratorEp::new(vec!["Relu"]);
-        provider.device = DeviceId::cpu();
-        provider.host_root_probes = Some(Arc::new(AtomicUsize::new(0)));
-        provider.host_root_input_graph = Some(Arc::new(compiled_source));
-        let error = crate::InferenceSession::builder()
-            .model_graph(graph.clone(), weights())
-            .execution_provider(Arc::new(provider))
-            .varying_boundary_extent("x", 0)
-            .build()
-            .err()
-            .expect("an accepted Host root must keep declared axes even when currently static");
-        assert!(
-            matches!(
-                error,
-                SessionError::Internal(ref reason) if reason.contains(expected)
-            ),
-            "{error}"
-        );
-    }
 }
 
 #[test]
@@ -8151,7 +8112,7 @@ fn ordered_host_root_does_not_bypass_the_candidates_port_or_device_contract() {
         let reason = if mutable_default {
             "does not declare overridable initializer input support"
         } else {
-            "returned a compiled Host root on"
+            "offered a Host root on"
         };
         assert!(error.to_string().contains(reason), "{error}");
         assert_eq!(
