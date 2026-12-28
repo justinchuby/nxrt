@@ -1224,19 +1224,29 @@ executor ID and generation. Its input layout, constant specialization and
 output policy come from the actual compiled kernel after private preparation.
 Host offers compiled before that transaction still require unscoped artifacts.
 
-For a region with parent-supplied output buffers, the executor checks its
-static bindings before committing the generation. The parent supplies numeric
-outputs at dispatch, so the child skips eager allocation of those buffers.
-A private view may feed another kernel in the same region. A view that can
-escape through an output or a kernel with runtime-sized results declines the
-preallocated contract. Rejection unwinds only the pending generation.
+For a region with parent-supplied output buffers, the executor checks
+resolved kernels during construction and skips eager allocation of the
+parent's output buffers. A flat synchronous Host region can resolve a
+private tensor at run time. For example, NonZero can produce a varying
+number of coordinates when only their fixed-length Shape crosses the cut.
+Every specialization, including one compiled after a private extent becomes
+known, checks the actual kernel before cache publication. A private view
+can feed another kernel. A boundary producer must materialize independent
+outputs and cannot determine their cardinality at dispatch. Rejected
+specializations remain unavailable on retry and in temporary arenas.
+
+The Metal check `mlx_fixed_cut_keeps_data_dependent_host_intermediate_private`
+runs MLX Relu followed by CPU NonZero and Shape. It checks the selected
+regions, shared CPU graph, changed values and eight GPU evaluations across
+the primary and verification lanes. Each lane must hit the MLX cache after
+its first invocation even when the private coordinate count changes.
 
 ### Supported graph subset
 
 The mixed executor accepts:
 
 - acyclic top-level DAGs;
-- fully static tensor shapes;
+- fixed tensor ports with private extents allowed in compiled Host covers;
 - tensor values only;
 - ordinary named tensor inputs and outputs;
 - independent contiguous numeric output buffers at region boundaries;
@@ -1251,9 +1261,10 @@ cross to CUDA. Text-only graphs still use single-provider CPU fallback; mixed
 graphs with runtime-sized outputs (such as the token output of `StringSplit`)
 are outside this slice and fail at session creation.
 
-An explicit mixed plan rejects the following **before execution**:
+An explicit mixed plan rejects the following at placement or at the
+first kernel specialization that exposes the incompatibility:
 
-- symbolic or runtime-dynamic shapes and runtime-sized outputs;
+- symbolic or runtime-sized boundary outputs and shape relations across cuts;
 - `If`, `Loop`, `Scan`, subgraph bodies, and sequence operators/values;
 - view-producing boundary kernels or strided partition boundaries;
 - EPContext repartitioning;
@@ -1638,14 +1649,14 @@ as a routed Native region, with the original weight group and resource
 envelope. A failure leaves the primary usable and verification unpublished.
 
 Routed verification applies the same proof to each selected Native region.
-A compiled CPU offer can return a privately lowered, flat, static graph
-and its execution provider. The region executor binds the caller's buffers
+A compiled CPU offer can return a privately lowered, flat graph with
+fixed ports and its execution provider. The region executor binds the caller's buffers
 directly. It checks the ordered source ports before and after optimization
 and keeps immutable weights inside the region. A folded output consumed
 by another node is copied into its disjoint binding before dispatch.
 Verification shares the finalized graph while keeping separate mutable
-execution resources. Dynamic regions, nested bodies and compilers that
-decline this contract retain their scoped artifacts.
+execution resources, including shape-dependent kernels. Nested bodies
+and compilers that decline this contract retain their scoped artifacts.
 
 Temporary Host replay checks its funding before replacing workspace and
 keeps the original output allocator. Exhausting its budget fails the call

@@ -1151,6 +1151,9 @@ impl CachedKernel {
 /// Shape-keyed kernel cache. Owns the compiled kernels for the session.
 #[derive(Default)]
 pub(crate) struct KernelCache {
+    // Immutable output identities must also constrain late specialization
+    // and temporary arena rebuilds. Never infer this from the current loans.
+    preallocated: Option<crate::SelectedGraph>,
     pub(super) entries: FastMap<KernelKey, CachedKernel>,
     /// Per-node key index mirroring `entries` so eviction and graph-rebind
     /// lookup stay O(variants_per_node) instead of scanning the full cache.
@@ -1211,11 +1214,70 @@ fn variants_per_node() -> usize {
 }
 
 impl KernelCache {
-    pub(super) fn with_node_states(node_run_states: Option<Arc<NodeRunStateRegistry>>) -> Self {
+    pub(super) fn for_plan(
+        node_run_states: Option<Arc<NodeRunStateRegistry>>,
+        preallocated: Option<&crate::SelectedGraph>,
+    ) -> Self {
         Self {
             node_run_states,
+            preallocated: preallocated.map(crate::SelectedGraph::share_source),
             ..Self::default()
         }
+    }
+
+    pub(super) fn empty_for_same_plan(&self) -> Self {
+        Self::for_plan(self.node_run_states.clone(), self.preallocated.as_ref())
+    }
+
+    fn check_preallocated_kernel(
+        &self,
+        node: &Node,
+        opset: u64,
+        input_dtypes: &[DataType],
+        ep: &dyn ExecutionProvider,
+        kernel: &dyn Kernel,
+    ) -> Result<()> {
+        let Some(graph) = &self.preallocated else {
+            return Ok(());
+        };
+        let unsupported = |detail: String| RuntimeError::UnsupportedRegionBoundary {
+            reason: format!(
+                "node {} ({}::{}@{}) assigned to provider '{}' {detail}; preallocated region outputs require independent contiguous buffers with fixed shapes",
+                node.id().0,
+                super::build::canonical_domain(node),
+                node.op_type,
+                opset,
+                ep.name(),
+            ),
+        };
+        let writes_port = node
+            .output_values()
+            .any(|id| graph.value(id).is_graph_output());
+        if kernel.has_kernel_sized_outputs() {
+            // Only unresolved, private Host values take the kernel-owned
+            // dispatch path. A static annotation cannot fix cardinality.
+            let policy = kernel.kernel_sized_output_policy();
+            if writes_port
+                || policy != nxrt_ep_api::KernelSizedOutputPolicy::HostOwned
+                || node.output_values().all(|id| {
+                    graph
+                        .value(id)
+                        .tensor_shape()
+                        .is_some_and(|shape| nxrt_ir::is_fully_static(shape))
+                })
+            {
+                return Err(unsupported(format!(
+                    "has kernel-sized outputs ({policy:?}) whose runtime cardinality may differ"
+                )));
+            }
+        }
+        if writes_port
+            && kernel.may_produce_views(input_dtypes)
+            && !kernel.can_materialize_bound_views()
+        {
+            return Err(unsupported("may produce an aliased/view output".into()));
+        }
+        Ok(())
     }
     #[inline]
     pub(super) fn contains(&self, key: &KernelKey) -> bool {
@@ -1605,6 +1667,7 @@ impl KernelCache {
                         .and_then(|owners| owners.load_time.as_ref()),
                     self.block_quantized_moe_traffic_request,
                 )?;
+                self.check_preallocated_kernel(node, opset, input_dtypes, ep, kernel.as_kernel())?;
                 if shared.is_some() && !self.constant_states.contains_key(&node_id) {
                     self.constant_states.try_reserve(1).map_err(|error| EpError::KernelFailed(format!("reserve node-owned immutable preparation before publishing a kernel: {error}; release Host memory and retry")))?;
                 }

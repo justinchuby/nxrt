@@ -53,6 +53,7 @@ session_test() {
 }
 ONNXRUNTIME_EP_MLX_DEVICE_TENSORS=1 session_test state::feedback::resident::tests::mlx_resident_history_without_intermediate_readback
 ONNXRUNTIME_EP_MLX_DEVICE_TENSORS=1 session_test state::feedback::resident::tests::growth::moves::mlx_resident_writer_round_trip
+session_test hetero::tests::mlx_fixed_cut_keeps_data_dependent_host_intermediate_private
 session_test mlx_controlflow_semantic_tests::mlx_converts_nested_unsqueeze_before_claim
 session_test mlx_controlflow_semantic_tests::mlx_if_lexical_capture_uses_current_condition_and_inputs_a_b_a
 session_test mlx_controlflow_semantic_tests::mlx_loop_current_carried_values_survive_more_than_sixteen_host_specializations

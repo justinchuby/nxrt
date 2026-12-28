@@ -551,19 +551,11 @@ impl GraphKernelCompiler for NativeGraphCompiler {
         else {
             return Ok(None);
         };
-        // The routed executor binds its outputs directly to the caller's
-        // buffers. Dynamic private intermediates and child bodies keep
-        // their own scoped execution and shape checks.
-        if !graph.subgraphs().is_empty()
-            || graph.nodes().values().any(|node| {
-                node.has_runtime_artifact()
-                    || node.input_values().chain(node.output_values()).any(|id| {
-                        graph
-                            .value(id)
-                            .tensor_shape()
-                            .is_none_or(|shape| shape.iter().any(|dim| !dim.is_static()))
-                    })
-            })
+        if !super::build::fixed_host_boundary(&graph, leaf)
+            || graph
+                .nodes()
+                .values()
+                .any(|node| node.has_runtime_artifact())
         {
             return Ok(None);
         }

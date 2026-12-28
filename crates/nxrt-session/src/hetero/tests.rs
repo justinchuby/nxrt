@@ -14685,6 +14685,38 @@ fn malformed_retained_host_geometry_fails_before_querying_fallback() {
 }
 
 #[test]
+fn compiled_host_rejects_late_kernel_sized_boundary_before_cache_publication() {
+    // The final producer only specializes after NonZero runs. Its declared
+    // output size must not authorize an independent caller buffer.
+    let mut graph = private_symbolic_host_graph();
+    let last = graph.value(graph.outputs()[0]).producer().unwrap();
+    graph.node_mut(last).set_op_type("Unique");
+    let weights = weights();
+    let limits = OnnxLoadLimits::default();
+    let providers = [ProviderPlacement {
+        ep: EpId(0),
+        provider: linked_compile_only_cpu(&weights, limits),
+    }];
+    let plan = plan_with_host_region_discovery(&graph, &providers, &weights, &limits).unwrap();
+    let mut executor = SessionPlan::build(
+        plan,
+        &graph,
+        &weights,
+        &providers,
+        &providers[0].provider,
+        None,
+        &limits,
+    )
+    .unwrap();
+    for data in [[1., 0., 3., 0.], [1.; 4], [1., 0., 3., 0.]] {
+        let x = Tensor::from_f32(&[4], &data).unwrap();
+        let error = executor.run(&[("x", &x)]).unwrap_err().to_string();
+        assert!(error.contains("ai.onnx::Unique"), "{error}");
+        assert!(error.contains("runtime cardinality may differ"), "{error}");
+    }
+}
+
+#[test]
 fn compiled_host_cover_keeps_data_dependent_shapes_inside_the_offer() {
     let mut graph = Graph::new();
     graph.set_opset_import("", 29);
@@ -14779,13 +14811,34 @@ fn compiled_host_cover_keeps_data_dependent_shapes_inside_the_offer() {
         &limits,
     )
     .unwrap();
-    for (input, expected) in [([1., 0., 3., 0.], [-1_i64, -2]), ([1.; 4], [-1, -4])] {
+    let first = executor.native_regions().next().unwrap().graph();
+    assert_eq!(first.outputs(), &[dimensions]);
+    assert!(first.nodes().values().any(|node| node.op_type == "NonZero"));
+    assert!(
+        first
+            .nodes()
+            .values()
+            .all(|node| !node.has_runtime_artifact())
+    );
+    let mut verify =
+        crate::session_build::build_verify_sibling(&mut executor, Default::default(), None)
+            .unwrap();
+    assert!(std::ptr::eq(
+        executor.native_regions().next().unwrap().graph(),
+        verify.native_regions().next().unwrap().graph(),
+    ));
+    for (input, count) in [
+        ([1., 0., 3., 0.], 2),
+        ([1.; 4], 4),
+        ([0.; 4], 0),
+        ([0., 1., 0., 0.], 1),
+        ([1.; 4], 4),
+    ] {
         let x = Tensor::from_f32(&[4], &input).unwrap();
-        let outputs = executor.run(&[("x", &x)]).unwrap();
-        assert_eq!(
-            outputs[0].as_bytes(),
-            expected.map(i64::to_ne_bytes).concat(),
-        );
+        let feeds = [("x", &x)];
+        let outputs = executor.run(&feeds).unwrap();
+        assert_eq!(outputs[0].to_vec_i64(), [-1_i64, -count]);
+        assert_byte_identical(&outputs, &verify.run(&feeds).unwrap());
     }
 
     let plan_split = |graph: &Graph, members: [&[NodeId]; 2]| {
@@ -27269,6 +27322,109 @@ fn check_fixed_device_policy_defers_admission() {
         drop(session);
         assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
     }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires NXRT_MLX_PLUGIN_PATH, fresh trace and actual Metal"]
+fn mlx_fixed_cut_keeps_data_dependent_host_intermediate_private() {
+    let trace = std::env::var_os("ONNXRUNTIME_EP_MLX_TRACE").unwrap();
+    let path = std::env::var_os("NXRT_MLX_PLUGIN_PATH").unwrap();
+    let weights = weights();
+    let limits = OnnxLoadLimits::default();
+    let cpu = linked_compile_only_cpu(&weights, limits);
+    let mlx = crate::PluginExecutionProvider::new(
+        crate::plugin_interop::NativePluginSpec::host(
+            path.into(),
+            None,
+            "mlx",
+            "mlx",
+            Default::default(),
+            crate::plugin_interop::PluginPlacement::AllowCpuFallback,
+        )
+        .unwrap(),
+        cpu.clone(),
+    )
+    .unwrap();
+    let providers = [
+        ProviderPlacement {
+            ep: EpId(0),
+            provider: Arc::new(mlx),
+        },
+        ProviderPlacement {
+            ep: EpId(1),
+            provider: cpu,
+        },
+    ];
+    let (mut graph, [relu, nonzero, shape]) = private_symbolic_host_graph_with_negation();
+    graph.node_mut(relu).set_op_type("Relu");
+    let cut = graph.node(relu).outputs()[0].unwrap();
+    let host = SourceRegionClaim {
+        node_ids: vec![nonzero, shape],
+        input_values: vec![cut],
+        output_values: graph.outputs().to_vec(),
+        lowered_work: None,
+    };
+    let plan = plan_with_selected_host_regions(
+        &graph,
+        &providers,
+        vec![(EpId(1), host)],
+        &weights,
+        None,
+        &limits,
+    )
+    .unwrap();
+    assert_eq!(plan.partitions.len(), 2);
+    assert_eq!(plan.partitions[0].ep, EpId(0));
+    assert_eq!(plan.partitions[0].nodes, [relu]);
+    assert_eq!(plan.partitions[1].nodes, [nonzero, shape]);
+    let mut primary = SessionPlan::build(
+        plan,
+        &graph,
+        &weights,
+        &providers,
+        &providers[0].provider,
+        None,
+        &limits,
+    )
+    .unwrap();
+    let mut verify =
+        crate::session_build::build_verify_sibling(&mut primary, Default::default(), None).unwrap();
+    let host = primary.native_regions().nth(1).unwrap().graph();
+    assert!(host.nodes().values().any(|node| node.op_type == "NonZero"));
+    assert!(std::ptr::eq(
+        host,
+        verify.native_regions().nth(1).unwrap().graph()
+    ));
+    for (value, count) in [(2., 1), (-2., 0), (0., 0), (3., 1)] {
+        let input = Tensor::from_f32(&[1], &[value]).unwrap();
+        let feeds = [("x", &input)];
+        let outputs = primary.run(&feeds).unwrap();
+        assert_eq!(outputs[0].to_vec_i64(), [1, count]);
+        assert_byte_identical(&outputs, &verify.run(&feeds).unwrap());
+    }
+    drop(verify);
+    drop(primary);
+    drop(providers);
+    let events: Vec<serde_json::Value> =
+        serde_json::from_slice(&std::fs::read(trace).unwrap()).unwrap();
+    let gpu_runs = events
+        .iter()
+        .filter(|event| event["name"] == "mlx.eval" && event["args"]["device"] == "gpu")
+        .count();
+    assert_eq!(gpu_runs, 8);
+    let calls: Vec<_> = events
+        .iter()
+        .filter(|event| event["name"] == "mlx.compute[general]" && event["args"]["ops"] == "Relu")
+        .collect();
+    assert_eq!(calls.len(), gpu_runs);
+    // Each lane has seen the fixed input once. Private shape changes
+    // downstream must not cause the preceding MLX region to retrace.
+    assert!(
+        calls[2..]
+            .iter()
+            .all(|event| event["args"]["cache"] == "HIT")
+    );
 }
 
 fn private_symbolic_host_graph_with_negation() -> (Graph, [NodeId; 3]) {
