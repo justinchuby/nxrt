@@ -97,6 +97,10 @@ impl HostAllocation {
         &self.ep
     }
 
+    pub(crate) fn into_buffer(mut self) -> crate::DeviceBuffer {
+        self.buffer.take().expect("live Host output")
+    }
+
     pub(crate) fn buffer(&self) -> &crate::DeviceBuffer {
         self.buffer.as_ref().expect("live Host output")
     }

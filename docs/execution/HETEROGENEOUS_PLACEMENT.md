@@ -1853,12 +1853,19 @@ the copy path. Caller inputs and initializers retain their original owners.
   directly to that destination during Compute. Several readers on the
   same provider share it. Public results and multiple destinations keep
   the normal publication path. Synchronous, streamed and fixed-sequence
-  downloads borrow only exact-size backing from the same provider. The transfer owns it through the fence. The final
-  reader returns it to the lane, a size or owner miss releases incompatible
-  idle ports, and an ambiguous transfer quarantines the loan. A graph result
-  keeps independent backing even if it is also a Host input. Host-only plans
-  never open a stream. Temporary Host
-  arenas still require a fully synchronous plan without Device calls.
+  downloads borrow only exact-size backing from the same provider. The
+  transfer owns it through the fence. The final reader returns it to the
+  lane, a size or owner miss releases incompatible idle ports, and an
+  ambiguous transfer quarantines the loan. Host-only plans never open a
+  stream. Temporary Host arenas still require a fully synchronous plan
+  without Device calls.
+- A completed Device download has one owner. The same Rust port carries
+  the allocation and its provider through eager execution, replay, fixed
+  append and reserved state export. An earlier reader or a different
+  provider gets its own copy. Only the last matching reader can move the
+  backing into a tensor. A graph result stays independent of the lane
+  even when a Host region also reads it. Immutable snapshots and retained
+  uploads can still share their owners.
 - Retained lanes automatically reuse fixed bindings when one eligible
   certified eager batch already contains all Device work. This doesn't
   lengthen the eager submission or allocate a second set of ports.

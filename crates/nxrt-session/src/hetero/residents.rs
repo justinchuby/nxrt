@@ -65,7 +65,7 @@ impl BoundaryLayouts {
                 continue;
             }
             for input in &step.input_feeds {
-                if let InputSource::Materialize(_, source) = input.source {
+                if let InputSource::Materialize { source, .. } = input.source {
                     // A Device producer first needs a Host layout at readback.
                     if slots[source.0].is_none() {
                         slots[source.0] = Some(layout(input.value)?);

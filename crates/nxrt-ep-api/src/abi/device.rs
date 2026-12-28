@@ -1813,7 +1813,7 @@ impl UploadReadback<'_> {
 }
 
 impl ReadbackTarget for &Arc<dyn crate::ExecutionProvider> {
-    type Output = crate::HostOutputBytes;
+    type Output = PluginHostReadback;
 
     fn prepare_readback(self, spec: &TensorSpec, _host: &HostProvider) -> Result<HostOrtValue> {
         spec.value(HostOrtValueStorage::Output(
@@ -1821,11 +1821,8 @@ impl ReadbackTarget for &Arc<dyn crate::ExecutionProvider> {
         ))
     }
 
-    fn finish(self, host: HostOrtValue) -> crate::HostOutputBytes {
-        let HostOrtValueStorage::Output(owner) = host.storage else {
-            unreachable!("provider-owned Host readback")
-        };
-        crate::HostOutputBytes::from_allocation(owner)
+    fn finish(self, host: HostOrtValue) -> PluginHostReadback {
+        PluginHostReadback::completed(host)
     }
 }
 
@@ -4491,7 +4488,12 @@ mod tests {
             assert_eq!(counters.flush.calls, 0);
             assert_eq!(&expanded[..4], &seed);
             assert_eq!(&expanded[4..], &[0; 12]);
-            drop(expanded);
+            let address = expanded.as_ptr();
+            let (allocator, buffer) = expanded.into_parts();
+            assert!(Arc::ptr_eq(&allocator, &provider));
+            assert_eq!(address, buffer.as_ptr().cast::<u8>());
+            assert_eq!(buffer.len(), 16);
+            allocator.deallocate(buffer).unwrap();
             let foreign = other
                 .prepare_device_invocation(&resident_only[..1])
                 .unwrap()

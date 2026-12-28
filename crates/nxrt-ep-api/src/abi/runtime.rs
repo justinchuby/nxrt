@@ -1169,7 +1169,7 @@ impl PreparedDeviceInvocation {
         extents: Option<&HashMap<nxrt_ir::SymbolId, usize>>,
         owner: &Arc<dyn crate::ExecutionProvider>,
         ports: &mut super::PluginDevicePorts,
-    ) -> Result<Vec<super::PluginDeviceOutput<crate::HostOutputBytes>>> {
+    ) -> Result<Vec<super::PluginDeviceOutput<super::PluginHostReadback>>> {
         self.run_to(inputs, extents, owner, ports)
     }
 
