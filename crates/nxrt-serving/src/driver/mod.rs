@@ -995,6 +995,7 @@ impl EngineDriver {
     ) -> anyhow::Result<()> {
         self.validate_session_binding(source.binding())?;
         registry.validate_source(&source)?;
+        registry.check_fork(&child_id)?;
         let worker = source.placement().worker;
         let reservation = self.workers.reserve_session_on(worker)?;
         let (response, rx) = oneshot::channel();
@@ -1242,8 +1243,9 @@ impl EngineDriver {
             owner.revision.is_current(),
             "session checkpoint is stale. Use a point for the last committed revision or rebuild the session"
         );
-        if matches!(action, SessionImport::Fork { .. }) {
+        if let SessionImport::Fork { child_id } = action {
             owner.branch.clone()?;
+            point.registry.check_fork(child_id)?;
         }
         Ok(source)
     }
