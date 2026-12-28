@@ -2165,7 +2165,6 @@ impl Clip {
                 "whole-graph Clip is missing its data input".into(),
             ));
         };
-        let output = Tensor::new(input.shape(), Scalar::F32)?;
         let mut result = input.clone();
         for (operation, bound) in [BinaryShader::Maximum, BinaryShader::Minimum]
             .into_iter()
@@ -2180,19 +2179,7 @@ impl Clip {
                     builder.constant(Tensor::new([1; 4], Scalar::F32)?, &value.to_le_bytes())?
                 }
             };
-            let shader = operation.source(input.shape(), bound.shape(), input.shape());
-            // SAFETY: Clip accepts only scalar bounds and the shared pointwise
-            // shader preserves the validated input geometry.
-            let values = unsafe {
-                builder.shader(
-                    &shader,
-                    &[(c"left", &result), (c"right", &bound)],
-                    &[(c"output", output)],
-                    None,
-                    None,
-                )
-            }?;
-            result = values[0].clone();
+            result = emit_pointwise(builder, operation, &result, &bound)?;
         }
         Ok(result)
     }
@@ -2270,7 +2257,86 @@ pub(super) struct Activation {
     gamma: Option<f32>,
 }
 
+fn emit_pointwise(
+    builder: &mut crate::drift::builder::Builder,
+    operation: crate::binary_shader::BinaryShader,
+    input: &crate::drift::builder::Value,
+    parameter: &crate::drift::builder::Value,
+) -> Result<crate::drift::builder::Value> {
+    use crate::drift::builder::{Scalar, Tensor};
+    let shape = input.shape();
+    if parameter
+        .shape()
+        .into_iter()
+        .zip(shape)
+        .any(|(p, d)| p != 1 && p != d)
+    {
+        return Err(EpError::KernelFailed(
+            "incompatible pointwise parameter shape".into(),
+        ));
+    }
+    let shader = operation.source(shape, parameter.shape(), shape);
+    // SAFETY: parameter axes are singleton or match the data. Each output
+    // vector uses the same checked geometry as the left operand.
+    let values = unsafe {
+        builder.shader(
+            &shader,
+            &[(c"left", input), (c"right", parameter)],
+            &[(c"output", Tensor::new(shape, Scalar::F32)?)],
+            None,
+            None,
+        )
+    }?;
+    Ok(values[0].clone())
+}
+
 impl Activation {
+    pub(crate) fn piecewise_code(node: &Node, version: u64) -> Option<u32> {
+        match node.op_type.as_str() {
+            "LeakyRelu" if version >= 6 => Some(46),
+            "PRelu" if version >= 7 => Some(46),
+            "Elu" | "Selu" if version >= 6 => Some(47),
+            "Celu" if version >= 12 => Some(48),
+            "ThresholdedRelu" if version >= 10 => Some(49),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn emit_piecewise(
+        self,
+        builder: &mut crate::drift::builder::Builder,
+        inputs: &[crate::drift::builder::Value],
+    ) -> Result<crate::drift::builder::Value> {
+        use crate::drift::builder::{Binary, Scalar, Tensor};
+        use crate::lowering_binary::Operation;
+        let Some(Operation::Shader(op)) = self
+            .piecewise
+            .and_then(|code| Operation::from_opcode(code).ok())
+        else {
+            return Err(EpError::KernelFailed("expected a piecewise shader".into()));
+        };
+        if inputs.len() != self.inputs.len()
+            || inputs
+                .iter()
+                .zip(self.inputs)
+                .any(|(v, shape)| v.shape() != shape)
+        {
+            return Err(EpError::KernelFailed("invalid activation layout".into()));
+        }
+        let scalar = Tensor::new([1; 4], Scalar::F32)?;
+        let slope = match inputs.get(1) {
+            Some(slope) => slope.clone(),
+            None => builder.constant(scalar, &self.alpha.to_le_bytes())?,
+        };
+        let result = emit_pointwise(builder, op, &inputs[0], &slope)?;
+        if let Some(gamma) = self.gamma {
+            let scale = builder.constant(scalar, &gamma.to_le_bytes())?;
+            builder.binary(Binary::Mul, &result, &scale)
+        } else {
+            Ok(result)
+        }
+    }
+
     pub(super) fn new(node: &Node, opset: u64, shapes: &[Vec<usize>]) -> Option<Self> {
         if !node.is_default_domain()
             || node.outputs().len() != 1
@@ -2281,7 +2347,7 @@ impl Activation {
         }
         let mut alpha = 1.0;
         let mut beta = None;
-        let mut piecewise = None;
+        let piecewise = Self::piecewise_code(node, opset);
         let mut gamma = None;
         match (node.op_type.as_str(), shapes) {
             ("SwiGLU", [x, y]) if opset >= 28 && x == y => {}
@@ -2289,36 +2355,24 @@ impl Activation {
                 alpha = 0.2;
                 beta = Some(0.5);
             }
-            ("LeakyRelu", [_]) if opset >= 6 => {
-                piecewise = Some(46);
-                alpha = 0.01;
-            }
             ("PRelu", [input, slope])
-                if opset >= 7
+                if piecewise.is_some()
                     && node.attributes.is_empty()
                     && slope.len() <= input.len()
                     && slope
                         .iter()
                         .rev()
                         .zip(input.iter().rev())
-                        .all(|(slope, input)| *slope == 1 || slope == input) =>
-            {
-                piecewise = Some(46);
-            }
-            ("Elu", [_]) if opset >= 6 => {
-                piecewise = Some(47);
-            }
-            ("Celu", [_]) if opset >= 12 => {
-                piecewise = Some(48);
-            }
-            ("ThresholdedRelu", [_]) if opset >= 10 => {
-                piecewise = Some(49);
-            }
-            ("Selu", [_]) if opset >= 6 => {
-                piecewise = Some(47);
-                alpha = 1.6732632;
-                gamma = Some(1.050701);
-            }
+                        .all(|(slope, input)| *slope == 1 || slope == input) => {}
+            ("PRelu", _) => return None,
+            (op, [_]) if piecewise.is_some() => match op {
+                "LeakyRelu" => alpha = 0.01,
+                "Selu" => {
+                    alpha = 1.6732632;
+                    gamma = Some(1.050701);
+                }
+                _ => {}
+            },
             _ => return None,
         }
         for (key, value) in &node.attributes {

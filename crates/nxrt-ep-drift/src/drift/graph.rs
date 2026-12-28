@@ -11299,6 +11299,26 @@ fn emit(
         )?;
         return builder.reshape(&value, tensor(graph, output)?.shape());
     }
+    if crate::region::Activation::piecewise_code(node, version).is_some() {
+        let shapes = node
+            .input_values()
+            .map(|id| logical_shape(graph, id))
+            .collect::<Result<Vec<_>>>()?;
+        if dtype != DataType::Float32
+            || first != logical_shape(graph, output)?
+            || node
+                .input_values()
+                .any(|id| graph.value(id).dtype() != dtype)
+        {
+            return Err(unsupported(
+                node,
+                "piecewise activation requires shape-preserving FP32",
+            ));
+        }
+        return crate::region::Activation::new(node, version, &shapes)
+            .ok_or_else(|| unsupported(node, "invalid activation signature or parameters"))?
+            .emit_piecewise(builder, inputs);
+    }
     if node.op_type == "Clip" {
         let shapes = node
             .input_values()
@@ -12132,6 +12152,13 @@ fn admits_float_operator(graph: &Graph, node: &Node, version: u64) -> bool {
         }
         "Log" | "Exp" | "Tanh" => {
             version >= 6 && node.attributes.is_empty() && matches!(node.inputs(), [Some(_)])
+        }
+        _ if crate::region::Activation::piecewise_code(node, version).is_some() => {
+            node.inputs().len() == if node.op_type == "PRelu" { 2 } else { 1 }
+                && node.inputs().iter().all(Option::is_some)
+                && node
+                    .input_values()
+                    .all(|id| graph.value(id).tensor_shape().is_some_and(|s| s.len() <= 4))
         }
         _ => false,
     };
@@ -17975,6 +18002,150 @@ fn conv1d_filter_graph(batch: usize, channels: usize, taps: usize) -> Graph {
         vec![y],
     ));
     g
+}
+
+#[test]
+#[ignore = "requires the native Drift Metal backend"]
+fn metal_narrow_half_projection_links_residual_add() -> anyhow::Result<()> {
+    use nxrt_ir::{Attribute, TensorData, static_shape};
+    for columns in [3, 7] {
+        let mut g = Graph::new();
+        g.set_opset_import("", 29);
+        let x = g.create_value(DataType::Float32, static_shape([5, 32]));
+        let w = g.create_value(DataType::Float16, static_shape([columns, 32]));
+        let raw = (0..columns * 32)
+            .flat_map(|i| {
+                half::f16::from_f32((i / 32 + 1) as f32)
+                    .to_bits()
+                    .to_le_bytes()
+            })
+            .collect();
+        g.set_initializer(
+            w,
+            WeightRef::Inline(
+                TensorData::from_raw(DataType::Float16, vec![columns, 32], raw).into(),
+            ),
+        );
+        let wf = g.create_value(DataType::Float32, static_shape([columns, 32]));
+        let [dot, residual, y] =
+            std::array::from_fn(|_| g.create_value(DataType::Float32, static_shape([5, columns])));
+        let mut cast = Node::new(NodeId(0), "Cast", vec![Some(w)], vec![wf]);
+        cast.attributes.insert("to".into(), Attribute::Int(1));
+        g.insert_node(cast);
+        let mut projection = Node::new(NodeId(1), "Gemm", vec![Some(x), Some(wf)], vec![dot]);
+        projection
+            .attributes
+            .insert("transB".into(), Attribute::Int(1));
+        g.insert_node(projection);
+        g.insert_node(Node::new(
+            NodeId(2),
+            "Add",
+            vec![Some(dot), Some(residual)],
+            vec![y],
+        ));
+        g.set_inputs(vec![x, residual]);
+        g.set_outputs(vec![y]);
+        let values = (0..5 * columns).map(|i| i as f32).collect::<Vec<_>>();
+        let out = run_static_metal(&g, &[&[1.; 160], &values])?;
+        assert_eq!(out.len(), values.len());
+        for (i, v) in out.iter().enumerate() {
+            assert_eq!(*v, values[i] + 32. * (i % columns + 1) as f32);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+fn piecewise_graph(op: &str) -> Graph {
+    use nxrt_ir::{Attribute, static_shape};
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let [x, y] = std::array::from_fn(|_| g.create_value(DataType::Float32, static_shape([2, 5])));
+    let mut inputs = vec![x];
+    if op == "PRelu" {
+        inputs.push(g.create_value(DataType::Float32, static_shape([2, 1])));
+    }
+    let mut node = Node::new(
+        NodeId(0),
+        op,
+        inputs.iter().copied().map(Some).collect(),
+        vec![y],
+    );
+    if op != "PRelu" {
+        node.attributes
+            .insert("alpha".into(), Attribute::Float(0.25));
+    }
+    if op == "Selu" {
+        node.attributes.insert("gamma".into(), Attribute::Float(2.));
+    }
+    g.insert_node(node);
+    g.set_inputs(inputs);
+    g.set_outputs(vec![y]);
+    g
+}
+
+#[test]
+fn piecewise_graph_respects_operator_versions() {
+    for (op, version) in [
+        ("LeakyRelu", 6),
+        ("PRelu", 7),
+        ("Elu", 6),
+        ("Celu", 12),
+        ("Selu", 6),
+        ("ThresholdedRelu", 10),
+    ] {
+        let g = piecewise_graph(op);
+        assert!(admits_source(&g), "{op}");
+        assert!(!admits_float_operator(&g, g.node(NodeId(0)), version - 1));
+        assert!(admits_float_operator(&g, g.node(NodeId(0)), version));
+    }
+}
+
+#[test]
+#[ignore = "requires the native Drift Metal backend"]
+fn metal_piecewise_graph_preserves_thresholds_and_broadcasts() -> anyhow::Result<()> {
+    let data = [-4., -0.00001, 0., 0.25, 3., -1., -0.25, 0.125, 0.5, 2.];
+    let slopes = [0.5, -0.75];
+    for op in [
+        "LeakyRelu",
+        "PRelu",
+        "Elu",
+        "Celu",
+        "Selu",
+        "ThresholdedRelu",
+    ] {
+        let g = piecewise_graph(op);
+        let mut inputs = vec![data.as_slice()];
+        if op == "PRelu" {
+            inputs.push(&slopes);
+        }
+        let out = run_static_metal(&g, &inputs)?;
+        assert_eq!(out.len(), data.len());
+        for (i, &x) in data.iter().enumerate() {
+            let expected = match op {
+                "ThresholdedRelu" => {
+                    if x > 0.25 {
+                        x
+                    } else {
+                        0.
+                    }
+                }
+                "Selu" => 2. * if x < 0. { 0.25 * x.exp_m1() } else { x },
+                _ if x >= 0. => x,
+                "PRelu" => x * slopes[i / 5],
+                "LeakyRelu" => x * 0.25,
+                "Elu" => 0.25 * x.exp_m1(),
+                "Celu" => 0.25 * (x / 0.25).exp_m1(),
+                _ => unreachable!(),
+            };
+            assert!(
+                (out[i] - expected).abs() < 1e-6,
+                "{op}({x}) = {} vs {expected}",
+                out[i]
+            );
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
