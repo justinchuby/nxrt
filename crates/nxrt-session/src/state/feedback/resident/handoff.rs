@@ -3,55 +3,13 @@ use super::transfer::{ResidentTransferStep, Transfers};
 use super::{
     PublishedResidentStep, Readback, ReadyResidentStep, Recovery, ResidentCandidate,
     ResidentFeedbackSession, ResidentHandle, ResidentPin, ResidentPublication, ResidentState,
-    ResidentTransferLimits, Result, StateDecision, VersionPin, rejected,
+    ResidentTransfer, ResidentTransferLimits, Result, StateDecision, VersionPin, rejected,
 };
 use crate::{
     HostTensorAllocator, PendingHostTensor,
     state::{FeedbackSession, StateHandle, TensorState},
 };
 use std::{ops::ControlFlow, sync::Arc};
-
-/// Payloads for a complete, lossless transfer in schema order. Host bridges
-/// copy the payload once in each direction, staging one slot at a time.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ResidentTransfer {
-    Shared {
-        bytes: usize,
-    },
-    ViaHost {
-        bytes_per_direction: usize,
-        peak_staging_bytes: usize,
-    },
-    /// Upload directly from a retained Host checkpoint. No source Device
-    /// access or additional Host staging is required.
-    Checkpoint {
-        upload_bytes: usize,
-    },
-}
-
-impl ResidentTransfer {
-    pub(super) fn device(shared: bool, bytes: usize, peak: usize) -> Self {
-        if shared {
-            Self::Shared { bytes }
-        } else {
-            Self::ViaHost {
-                bytes_per_direction: bytes,
-                peak_staging_bytes: peak,
-            }
-        }
-    }
-
-    pub(super) fn admit(self, limits: ResidentTransferLimits) -> Result<()> {
-        match self {
-            Self::Shared { .. } => Ok(()),
-            Self::ViaHost {
-                peak_staging_bytes,
-                bytes_per_direction,
-            } => limits.check("handoff", peak_staging_bytes, bytes_per_direction),
-            Self::Checkpoint { upload_bytes } => limits.check("checkpoint upload", 0, upload_bytes),
-        }
-    }
-}
 
 #[derive(Default)]
 pub(super) struct Payload {

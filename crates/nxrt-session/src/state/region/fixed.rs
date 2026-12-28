@@ -1,6 +1,7 @@
 //! Ordered selection of a whole fixed-bank program. The session owns the
 //! identity check. Only the provider understands the state representation.
 mod checkpoint;
+mod step;
 use super::*;
 use crate::state::StateSlots;
 pub use checkpoint::{FixedBundleBinding, FixedBundleUpload};
@@ -13,6 +14,7 @@ use nxrt_ep_api::{
 };
 use nxrt_ir::state::{BundleSpec, NativeStateGraph};
 use std::time::Duration;
+pub use step::FixedBundleStep;
 
 const PROFILE: &str = "fixed-bundle-feedback";
 

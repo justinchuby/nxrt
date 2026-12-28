@@ -2745,7 +2745,8 @@ fn fixed_banks_cross_compiled_transitions_under_one_authority() -> Result<()> {
     use nxrt_ep_api::state_region::FeedbackCapacity;
     use nxrt_memory_api::DeviceKey;
     use nxrt_session::state::{
-        BundleOwner, FixedBundleBinding, FixedBundleProgram, FixedBundleUpload, StateHandle,
+        BundleOwner, FixedBundleBinding, FixedBundleProgram, FixedBundleUpload, ResidentTransfer,
+        ResidentTransferLimits, StateConflict, StateHandle,
     };
     let lock = std::fs::OpenOptions::new()
         .create(true)
@@ -2794,7 +2795,8 @@ fn fixed_banks_cross_compiled_transitions_under_one_authority() -> Result<()> {
     let free = isolated.availability()?;
     assert!(isolated.try_share(&old)?.is_none());
     assert_eq!(isolated.availability()?, free);
-    let host = old.host_checkpoint(&nxrt_session::HostTensorAllocator::standalone(), 64)?;
+    let allocator = nxrt_session::HostTensorAllocator::standalone();
+    let host = old.host_checkpoint(&allocator, 64)?;
     let copied = isolated.replicate(&host, FixedBundleUpload::DeviceOnly { max_bytes: 64 })?;
     let mut expected_y = fill(0.);
     let reference = isolated.stage(
@@ -2808,23 +2810,60 @@ fn fixed_banks_cross_compiled_transitions_under_one_authority() -> Result<()> {
         (expected_a, expected_b, expected_y),
         (fill(5.), fill(35.), fill(37.))
     );
-    drop((reference, copied, isolated));
+    drop(reference);
+    let limits = ResidentTransferLimits {
+        host_staging: 64,
+        device_inputs: 64,
+    };
+    let ticket = head.reserve(old.version())?;
+    let step = isolated.plan_step(&ticket)?;
+    assert_eq!(
+        step.transfer(),
+        ResidentTransfer::ViaHost {
+            bytes_per_direction: 64,
+            peak_staging_bytes: 64
+        }
+    );
+    let busy = step
+        .stage(&allocator, limits, &[view(&fill(2.))], &mut [out(&mut y)])
+        .err()
+        .unwrap();
+    assert!(busy.to_string().contains("2 free banks"), "{busy}");
+    drop(copied);
+    // Retry after capacity returns. Discarding the completed destination
+    // step must leave the old program and writer usable.
+    let private = isolated.plan_step(&ticket)?.stage(
+        &allocator,
+        limits,
+        &[view(&fill(2.))],
+        &mut [out(&mut y)],
+    )?;
+    assert_eq!(y, expected_y);
+    assert!(std::ptr::eq(head.pin()?.get(), old.get()));
+    drop((private, isolated));
     other.check(0);
     // The target has room for one successor but no additional input.
     let neighbor = mul.seed(&[view(&fill(0.)), view(&fill(1.))])?;
-    let shared = mul.try_share(&old)?.expect("compatible IOSurfaces");
     assert_eq!(mul.availability()?.unwrap().free_banks, 1);
-    let moved = mul.take_over_replica(&head, &shared)?;
-    drop(shared);
-    let ticket = moved.reserve(&moved.version()?)?;
-    let pending = mul.submit(ticket.base().get(), &[view(&fill(2.))])?;
+    let step = mul.plan_step(&ticket)?;
+    assert_eq!(step.transfer(), ResidentTransfer::Shared { bytes: 64 });
+    let cancelled = step.submit(&allocator, Default::default(), &[view(&fill(3.))])?;
+    ticket.cancellation().cancel();
+    let late = cancelled.finish(&mut [out(&mut y)])?;
+    assert_eq!(ticket.publish(late), Err(StateConflict::Cancelled));
+    assert!(std::ptr::eq(head.pin()?.get(), old.get()));
+    let ticket = head.reserve(old.version())?;
+    let pending =
+        mul.plan_step(&ticket)?
+            .submit(&allocator, Default::default(), &[view(&fill(2.))])?;
+    assert!(std::ptr::eq(head.pin()?.get(), old.get()));
     ticket.publish(pending.finish(&mut [out(&mut y)])?)?;
     let (mut a, mut b) = (fill(0.), fill(0.));
-    moved.pin()?.get().read(&mut [out(&mut a), out(&mut b)])?;
+    head.pin()?.get().read(&mut [out(&mut a), out(&mut b)])?;
     assert_eq!((a, b, y), (expected_a, expected_b, expected_y));
-    assert_eq!(moved.version()?.epoch(), 2);
-    let back = add.try_share(&moved.pin()?)?.expect("reverse direction");
-    let resumed = add.take_over_replica(&moved, &back)?;
+    assert_eq!(head.version()?.epoch(), 2);
+    let back = add.try_share(&head.pin()?)?.expect("reverse direction");
+    let resumed = add.take_over_replica(&head, &back)?;
     drop((back, neighbor));
     let ticket = resumed.reserve(&resumed.version()?)?;
     let next = add.stage(ticket.base().get(), &[view(&fill(1.))], &mut [out(&mut y)])?;

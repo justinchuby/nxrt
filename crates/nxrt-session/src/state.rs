@@ -30,6 +30,8 @@ pub use invoke::{
 };
 mod conv_chain;
 pub use conv_chain::{ConvChain, ConvChainState, StagedConvChain};
+mod transfer;
+pub use transfer::{ResidentTransfer, ResidentTransferLimits};
 mod feedback;
 pub use feedback::growth::{FeedbackGrowth, GrowthCost, HostPrefixCopy, PrefixGrowth};
 pub use feedback::resident::{
@@ -37,9 +39,8 @@ pub use feedback::resident::{
     PublishedResidentStep, ReadyResidentStep, ResidentCandidate, ResidentCycleRun,
     ResidentFeedbackCycle, ResidentFeedbackSession, ResidentGrowth, ResidentGrowthCost,
     ResidentGrowthPrefetch, ResidentHandle, ResidentHandoff, ResidentInput, ResidentPin,
-    ResidentPrefetch, ResidentReplica, ResidentState, ResidentTicket, ResidentTransfer,
-    ResidentTransferLimits, ResidentTransferStep, StagedResidentCheckpoint, StagedResidentGrowth,
-    StagedResidentInput, StagedResidentStandby,
+    ResidentPrefetch, ResidentReplica, ResidentState, ResidentTicket, ResidentTransferStep,
+    StagedResidentCheckpoint, StagedResidentGrowth, StagedResidentInput, StagedResidentStandby,
 };
 pub use feedback::{
     FeedbackSession, GraphStateBinding, PublishedStep, StagedFeedback, StateDecision, StateExtent,
@@ -48,7 +49,7 @@ pub use feedback::{
 pub use nxrt_ir::state::KvBinding;
 mod region;
 pub use region::{
-    FixedBundleBinding, FixedBundleDrain, FixedBundleProgram, FixedBundleUpload,
+    FixedBundleBinding, FixedBundleDrain, FixedBundleProgram, FixedBundleStep, FixedBundleUpload,
     FixedBundleVersion, PendingFixedBundle, PreparedFixedBundle, StateDecline, StateProgram,
     StateSelection,
 };

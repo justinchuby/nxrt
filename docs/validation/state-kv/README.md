@@ -510,8 +510,15 @@ The writer starts at (1, 4) and moves twice without uploading either input.
 |3|Add|1|(6, 41)|42|
 
 Step 2 has one free destination bank. It goes to the private successor.
-The old pair (3, 7) remains readable. A separate funding authority
-declines sharing and produces the same 37 via a 64-byte Host checkpoint.
+Cancel a submission with input 3, finish it and reject its publication.
+The source still owns the exact original pair. Retry with input 2 and
+publish the first successful forward at epoch 2.
+
+A separate funding authority declines sharing. With one free bank it
+rejects the Host bridge before readback. With two free banks it stages
+a 64-byte checkpoint and produces the same 37. Discard that result
+without advancing the source. Compare both fields and the output of
+the shared path against a separate explicit checkpoint and upload.
 All grants return to zero. The IOSurface unit test also rejects a stride
 mismatch in just the second field and an allocation short by one byte.
 
@@ -550,6 +557,12 @@ still reads (5, 12). Submit it through a shared pin and drop both pins.
 The outstanding drain retains the original 32,768-byte bank alongside
 98,304 destination bytes. Waiting on the drain releases the original
 grant and restores both destination banks and the lane.
+
+The CPU/mock matrix tests two slots in reversed port order. With a
+32-byte payload a 31-byte staging or input limit, a missing lane or
+one spare bank prevents all reads. A retained checkpoint needs only
+32 bytes of input allowance. Cancellation during readback prevents
+upload, and cancellation during upload prevents forward dispatch.
 
 With three banks and one lane, hold a submission and seed the spare
 bank while the lane is busy. With two lanes, verify that even a completed
