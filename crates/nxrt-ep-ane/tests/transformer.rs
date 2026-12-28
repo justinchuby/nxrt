@@ -167,18 +167,87 @@ fn strict_group_normalization_upgrade_executes_on_ane() -> Result<(), Box<dyn st
             .collect();
         Tensor::from_raw(Float16, shape, &bytes)
     };
-    let x = tensor(vec![1, 4, 1], &[1.0, 3.0, 5.0, 9.0])?;
     let scale = tensor(vec![2], &[2.0, 3.0])?;
     let bias = tensor(vec![2], &[0.25, 0.5])?;
-    let output = session.run(&[("x", &x), ("scale", &scale), ("bias", &bias)])?;
-    assert_eq!(output[0].shape, [1, 4, 1]);
-    for (actual, expected) in output[0]
-        .as_bytes()
-        .chunks_exact(2)
-        .zip([-1.75, 2.25, -2.5, 3.5])
-    {
-        let actual = f16::from_le_bytes([actual[0], actual[1]]).to_f32();
-        assert!((actual - expected).abs() <= 0.01, "{actual} != {expected}");
+    // The second pair of groups has the same centered values. Raw FP16
+    // squares would lose the variance at 128 and overflow at 512.
+    for values in [[1., 3., 5., 9.], [127., 129., 510., 514.]] {
+        let x = tensor(vec![1, 4, 1], &values)?;
+        let output = session.run(&[("x", &x), ("scale", &scale), ("bias", &bias)])?;
+        assert_eq!(output[0].shape, [1, 4, 1]);
+        for (actual, expected) in output[0]
+            .as_bytes()
+            .chunks_exact(2)
+            .zip([-1.75, 2.25, -2.5, 3.5])
+        {
+            let actual = f16::from_le_bytes([actual[0], actual[1]]).to_f32();
+            assert!(
+                (actual - expected).abs() <= 0.01,
+                "{values:?}: {actual} != {expected}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Apple Silicon, IOSurface access and NXRT_ANE_PLUGIN"]
+fn strict_group_normalization_keeps_batches_groups_and_channels_distinct()
+-> Result<(), Box<dyn std::error::Error>> {
+    for dims in [[2, 4, 8, 16], [1, 4, 32, 32]] {
+        let mut g = Graph::new();
+        g.set_opset_import("", 29);
+        let x = g.create_named_value("x", Float16, static_shape(dims));
+        let y = g.create_named_value("y", Float16, static_shape(dims));
+        let scales = [0.5, -1., 2., -0.25];
+        let biases = [-1., 0.5, 0.25, 1.];
+        let scale = constant(&mut g, &[4], &scales.map(f16::from_f32));
+        let bias = constant(&mut g, &[4], &biases.map(f16::from_f32));
+        g.set_inputs(vec![x]);
+        g.set_outputs(vec![y]);
+        let mut node = Node::new(
+            NodeId(0),
+            "GroupNormalization",
+            vec![Some(x), Some(scale), Some(bias)],
+            vec![y],
+        );
+        node.attributes
+            .insert("num_groups".into(), Attribute::Int(2));
+        node.attributes
+            .insert("stash_type".into(), Attribute::Int(10));
+        node.attributes
+            .insert("epsilon".into(), Attribute::Float(0.25));
+        g.insert_node(node);
+        let mut session = InferenceSession::builder()
+            .model_graph(g, Default::default())
+            .execution_provider(exclusive_ane(Default::default())?)
+            .build()?;
+        assert!(session.execution_provider_fallback_report().is_none());
+        assert!(session.graph().nodes().values().all(is_plugin_fused_node));
+        let mut values = Vec::new();
+        let mut expected = Vec::new();
+        for batch in 0..dims[0] {
+            for c in 0..4 {
+                let mean = [128., 512., -256., -64.][batch * 2 + c / 2];
+                let delta: f32 = if c % 2 == 0 { -1. } else { 1. };
+                let spatial = dims[2] * dims[3];
+                values.extend(std::iter::repeat_n(f16::from_f32(mean + delta), spatial));
+                expected.extend(std::iter::repeat_n(
+                    delta / 1.25f32.sqrt() * scales[c] + biases[c],
+                    spatial,
+                ));
+            }
+        }
+        let input = Tensor::from_raw(Float16, dims.to_vec(), bytemuck::cast_slice(&values))?;
+        let output = session.run(&[("x", &input)])?;
+        assert_eq!(output[0].shape, dims);
+        for (bytes, expected) in output[0].as_bytes().chunks_exact(2).zip(expected) {
+            let actual = f16::from_le_bytes([bytes[0], bytes[1]]).to_f32();
+            assert!(
+                (actual - expected).abs() < 0.01,
+                "{dims:?}: {actual} != {expected}"
+            );
+        }
     }
     Ok(())
 }

@@ -989,6 +989,9 @@ mod tests {
                 assert_eq!(p.outputs[0].shape(), [1, 4, 1]);
                 let program = p.graph.program(&p.outputs, &[Float16]).unwrap();
                 assert_eq!(program.feed_tensors().len(), 3);
+                let ops = program.operations();
+                assert_eq!(ops.iter().filter(|op| *op == "layer_norm").count(), 1);
+                assert!(!ops.iter().any(|op| op == "reduce_mean"));
             }
         }
     }
