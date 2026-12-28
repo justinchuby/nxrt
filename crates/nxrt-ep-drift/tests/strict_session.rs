@@ -21405,7 +21405,7 @@ fn strict_packed_spatial_convolutions() -> anyhow::Result<()> {
                 })
                 .collect::<Vec<_>>()
         };
-        for (batch, height, stride, input_width, kernel_width) in [
+        for ((batch, height, stride, input_width, kernel_width), inputs, outputs, with_bias) in [
             (1usize, 1usize, 35usize, 3),
             (3, 1, 35, 3),
             (1, 2, 69, 3),
@@ -21426,6 +21426,12 @@ fn strict_packed_spatial_convolutions() -> anyhow::Result<()> {
             (1, 5, 1, 64, 3),
             (3, 8, 1, 8, 3),
             (1, 5, 1, 32, 3),
+        ])
+        .map(|shape| (shape, 8, 6, true))
+        // Complete pointwise tiles can cross rows and span many channels.
+        .chain([
+            ((2, 4, 1, 24, 1), 64, 96, true),
+            ((3, 1, 1, 64, 1), 24, 48, false),
         ]) {
             let kernel_height = height.min(kernel_width);
             let width = input_width.div_ceil(stride);
@@ -21437,20 +21443,24 @@ fn strict_packed_spatial_convolutions() -> anyhow::Result<()> {
                     vec![n, c, h, w]
                 }
             };
-            let xs = shape(batch, 8, height, input_width);
-            let ws = shape(6, 8, kernel_height, kernel_width);
-            let ys = shape(batch, 6, rows, width);
+            let xs = shape(batch, inputs, height, input_width);
+            let ws = shape(outputs, inputs, kernel_height, kernel_width);
+            let ys = shape(batch, outputs, rows, width);
             let mut g = Graph::new();
             g.set_opset_import(String::new(), 29);
             let x = g.create_named_value("x", dtype, static_shape(xs.clone()));
             let w = g.create_named_value("w", dtype, static_shape(ws.clone()));
-            let b = g.create_named_value("b", dtype, static_shape([6]));
+            let b = g.create_named_value("b", dtype, static_shape([outputs]));
             let y = g.create_named_value("y", dtype, static_shape(ys.clone()));
-            for id in [x, w, b] {
-                g.add_input(id);
+            let mut ports = vec![Some(x), Some(w)];
+            g.add_input(x);
+            g.add_input(w);
+            if with_bias {
+                g.add_input(b);
+                ports.push(Some(b));
             }
             g.add_output(y);
-            let mut conv = Node::new(NodeId(0), "Conv", vec![Some(x), Some(w), Some(b)], vec![y]);
+            let mut conv = Node::new(NodeId(0), "Conv", ports, vec![y]);
             conv.attributes.insert(
                 "pads".into(),
                 Attribute::Ints(vec![(kernel_width / 2) as i64; 2 * (xs.len() - 2)]),
@@ -21470,21 +21480,26 @@ fn strict_packed_spatial_convolutions() -> anyhow::Result<()> {
                 .map(|i: usize| ((i % 7) as f32 - 3.) / 8.)
                 .collect();
             let input = Tensor::from_raw(dtype, xs.clone(), &encode(&values))?;
-            let bias = [0., 1., -1., 0.5, -0.5, 0.25];
-            let bt = Tensor::from_raw(dtype, vec![6], &encode(&bias))?;
+            let bias = [0., 1., -1., 0.5, -0.5, 0.25]
+                .into_iter()
+                .cycle()
+                .take(outputs)
+                .collect::<Vec<_>>();
+            let bt = Tensor::from_raw(dtype, vec![outputs], &encode(&bias))?;
             for sign in [1., -1.] {
                 let weights: Vec<_> = (0..ws.iter().product())
                     .map(|i: usize| sign * ((i % 5) as f32 - 2.) / 8.)
                     .collect();
                 let wt = Tensor::from_raw(dtype, ws.clone(), &encode(&weights))?;
-                let actual = session.run(&[("x", &input), ("w", &wt), ("b", &bt)])?;
+                let feeds = [("x", &input), ("w", &wt), ("b", &bt)];
+                let actual = session.run(&feeds[..if with_bias { 3 } else { 2 }])?;
                 let mut expected = Vec::new();
                 for n in 0..batch {
                     for (oc, &offset) in bias.iter().enumerate() {
                         for row in 0..rows {
                             for col in 0usize..width {
-                                let mut sum = offset;
-                                for ic in 0..8 {
+                                let mut sum = if with_bias { offset } else { 0. };
+                                for ic in 0..inputs {
                                     for ky in 0..kernel_height {
                                         for kx in 0..kernel_width {
                                             let r =
@@ -21492,9 +21507,11 @@ fn strict_packed_spatial_convolutions() -> anyhow::Result<()> {
                                             let c =
                                                 (col * stride + kx).wrapping_sub(kernel_width / 2);
                                             if r < height && c < input_width {
-                                                sum += values
-                                                    [((n * 8 + ic) * height + r) * input_width + c]
-                                                    * weights[((oc * 8 + ic) * kernel_height + ky)
+                                                sum += values[((n * inputs + ic) * height + r)
+                                                    * input_width
+                                                    + c]
+                                                    * weights[((oc * inputs + ic) * kernel_height
+                                                        + ky)
                                                         * kernel_width
                                                         + kx];
                                             }
@@ -21521,7 +21538,7 @@ fn strict_packed_spatial_convolutions() -> anyhow::Result<()> {
                 let actual = session.run(&[("x", &ones), ("w", &wt), ("b", &bt)])?;
                 let expected = (0..ys.iter().product::<usize>())
                     .map(|i| {
-                        let channel = (i / (rows * width)) % 6;
+                        let channel = (i / (rows * width)) % outputs;
                         if channel == 0 && (i / width) % rows > 0 && i % width > 0 {
                             f32::INFINITY
                         } else {
