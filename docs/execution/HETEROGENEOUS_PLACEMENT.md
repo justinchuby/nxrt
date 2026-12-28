@@ -574,8 +574,13 @@ An accepted whole Device graph needs one capability callback before Compile;
 only a pre-Compile decline can start an automatic cut search.
 Automatic discovery skips a whole-membership hint when it would repeat
 that decline with the same ordered invocation ports and initializer scope.
-Ordered mixed recovery reuses a recorded whole-graph decline from the same
-governed Device registration, without reusing any unconfirmed cut offers.
+Ordered Device-only and mixed selection share one discovery result for the
+same source graph, weight store, model path and governed registration.
+Host completion first sees the confirmed original cuts. Only if these leave
+a gap does it see confirmed remainder offers. A completed empty search
+stays empty. A whole-only decline still requires exact cut discovery once
+the source permits splitting. Discovery retains no runtime or kernel, and
+Compile still checks the selected invocation on its actual runtime.
 The cut search opens its exact Device runtime only when a candidate passes
 geometry checks. Device-first batches and governed static discovery reuse
 that runtime across confirmations, including retained remainders. Each

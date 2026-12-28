@@ -318,7 +318,6 @@ pub(crate) struct DeviceRemainderBudget<'a> {
 pub(crate) enum WholeDeviceAdmission<'a> {
     #[default]
     Probe,
-    RecordDecline(&'a std::cell::OnceCell<String>),
     // Only valid for the same source and governed registration in this build.
     PreviousDecline(&'a str),
 }
@@ -1190,7 +1189,7 @@ impl PluginExecutionProvider {
             WholeDeviceAdmission::PreviousDecline(reason) => {
                 Err(EpError::DeviceClaimDeclined(reason.to_owned()))
             }
-            _ => self.compile_device_region(
+            WholeDeviceAdmission::Probe => self.compile_device_region(
                 &projection,
                 initializers,
                 &spec,
@@ -1227,12 +1226,7 @@ impl PluginExecutionProvider {
                     context,
                 });
             }
-            Err(EpError::DeviceClaimDeclined(reason)) => {
-                if let WholeDeviceAdmission::RecordDecline(decline) = whole {
-                    decline.get_or_init(|| reason.clone());
-                }
-                EpError::DeviceClaimDeclined(reason)
-            }
+            Err(decline @ EpError::DeviceClaimDeclined(_)) => decline,
             Err(error) => return Err(error),
         };
         if !permit_cuts || matches!(policy, DeviceCoverPolicy::WholeDevice(_)) {

@@ -1,10 +1,9 @@
 use super::*;
 use crate::hetero::{
-    AutomaticHostCover, DeviceBuild, DeviceCoverPolicy, HeterogeneousPlan, HostCompilerFork,
-    OrderedHostTerminal, Partition, PlacementDecision, PrepareHostFallback, ProviderPlacement,
-    RegionSource, bind_discovered_host_cover,
+    AutomaticHostCover, DeviceBuild, DeviceCoverPolicy, DeviceSearch, HeterogeneousPlan,
+    HostCompilerFork, OrderedDeviceOffers, OrderedHostTerminal, Partition, PlacementDecision,
+    PrepareHostFallback, ProviderPlacement, RegionSource, bind_discovered_host_cover,
 };
-use crate::plugin_provider::WholeDeviceAdmission;
 use crate::plugin_provider::{DevicePlacement, resident_device_plugin};
 
 pub(crate) fn compiled_host_fallback(
@@ -1037,6 +1036,7 @@ pub(super) fn build_with_placement(
 }
 
 struct CertifiedDevice<'a> {
+    ep: &'a Arc<dyn ExecutionProvider>,
     plugin: &'a crate::PluginExecutionProvider,
     memory: DevicePlacement,
     policy: DeviceCoverPolicy,
@@ -1044,7 +1044,7 @@ struct CertifiedDevice<'a> {
 
 fn certified_device_settings<'a>(
     graph: &Graph,
-    ep: &'a dyn ExecutionProvider,
+    ep: &'a Arc<dyn ExecutionProvider>,
     mode: BuildPlacement,
     selected: &BuildEnvironment,
     audited_function_cuts: bool,
@@ -1054,7 +1054,7 @@ fn certified_device_settings<'a>(
     {
         return Ok(None);
     }
-    let Some(plugin) = resident_device_plugin(ep) else {
+    let Some(plugin) = resident_device_plugin(ep.as_ref()) else {
         return Ok(None);
     };
     // Keep export sources serializable and consume an already-compiled
@@ -1141,35 +1141,16 @@ fn certified_device_settings<'a>(
         return Ok(None);
     }
     Ok(Some(CertifiedDevice {
+        ep,
         plugin,
         memory,
         policy,
     }))
 }
 
-fn prepare_device_build<'a>(
-    selected: &'a BuildEnvironment,
-    mode: BuildPlacement,
-    provider: &dyn ExecutionProvider,
-    weights: &Arc<WeightStore>,
-) -> Result<DeviceBuild<'a>> {
-    Ok(DeviceBuild {
-        shared_weights: selected.shared_weights.clone(),
-        limits: &selected.load_limits,
-        model_path: selected.model_path.as_deref(),
-        preparation: mode.preparation,
-        log_growing_symbols: mode.log_growing_symbols,
-        resources: crate::executor::bind_execution_resources(
-            provider,
-            weights,
-            selected.execution_resources.as_ref(),
-        )?,
-    })
-}
-
 #[derive(Default)]
 pub(super) struct WholeProbe {
-    device: std::cell::OnceCell<String>,
+    device: Option<Box<OrderedDeviceOffers>>,
     pub(super) coverage: Option<Box<nxrt_executor::selected::CoverageDecline>>,
 }
 
@@ -1182,13 +1163,9 @@ pub(super) fn build_whole_candidate(
     environment: SessionBuildEnvironment,
     whole_decline: Option<&mut WholeProbe>,
 ) -> Result<SessionPlan> {
-    let Some(CertifiedDevice {
-        plugin,
-        memory,
-        policy,
-    }) = certified_device_settings(
+    let Some(candidate) = certified_device_settings(
         &graph,
-        ep.as_ref(),
+        &ep,
         environment.placement_mode,
         &environment.selected,
         false,
@@ -1214,99 +1191,120 @@ pub(super) fn build_whole_candidate(
             Err(failure) => Err(failure.into_error().into()),
         };
     };
-    let mode = environment.placement_mode;
-    let selected = environment.selected;
-    let build = prepare_device_build(&selected, mode, ep.as_ref(), &weights)?;
-    let cpu = plugin.host_context();
-    // The strict plugin has no host-side optimization hook. Keep Native
-    // operator validation ahead of the first GetCapability, as in selection.
-    nxrt_loader::validate_native_operators(&graph)?;
-    let plan = |device, scratch_bytes, policy, whole| {
-        // SAFETY: whole-only placement compiles once. Splitting requires
-        // independent Compile batches on this exact pinned image.
-        let result = unsafe {
-            SessionPlan::build_automatic_for_session(
-                RegionSource::Session(&graph),
-                &weights,
-                cpu.clone(),
-                device,
-                scratch_bytes,
-                &build,
-                policy,
-                whole,
-            )
-        };
-        match result {
-            Ok(Some(cover)) => Ok(cover),
-            Ok(None) => Err(SessionError::Internal(format!(
-                "provider '{}' lost its validated Device graph during placement. Check the registered geometry and tensor ports",
-                plugin.name(),
-            ))),
-            Err(error) => Err(error),
-        }
-    };
-    let cover = match memory {
-        DevicePlacement::Whole => plan(ep.clone(), usize::MAX, policy, WholeDeviceAdmission::Probe),
-        DevicePlacement::Governed(scratch_bytes) => plan(
-            ep.clone(),
-            scratch_bytes,
+    let search = whole_decline.map_or(DeviceSearch::Probe, |probe| {
+        DeviceSearch::Record(&mut probe.device)
+    });
+    candidate.build(&graph, &weights, environment.placement_mode, &environment.selected, search)?
+        .ok_or_else(|| SessionError::Internal(format!(
+            "provider '{}' lost its validated Device graph during placement. Check the registered geometry and tensor ports",
+            ep.name(),
+        )))
+}
+
+impl CertifiedDevice<'_> {
+    /// Whole selection and Host completion use the same registration,
+    /// resource binding and error boundary. Only admission may decline.
+    fn build(
+        self,
+        graph: &Arc<Graph>,
+        weights: &Arc<WeightStore>,
+        mode: BuildPlacement,
+        selected: &BuildEnvironment,
+        search: DeviceSearch<'_>,
+    ) -> Result<Option<SessionPlan>> {
+        let Self {
+            ep,
+            plugin,
+            memory,
             policy,
-            whole_decline.map_or(WholeDeviceAdmission::Probe, |probe| {
-                WholeDeviceAdmission::RecordDecline(&probe.device)
-            }),
-        ),
-        #[cfg(any(target_os = "linux", all(test, target_os = "macos")))]
-        DevicePlacement::Probe { ordinal } => {
-            // The standard factory owns its allocations and may support kernels
-            // absent from the governed profile. Only a discovery decline can
-            // authorize a second factory, never a Compile or binding failure.
-            let decline = match plan(
-                ep.clone(),
-                usize::MAX,
-                DeviceCoverPolicy::WholeDevice(policy.device_slot()),
-                WholeDeviceAdmission::Probe,
-            ) {
-                Ok(cover) => return Ok(cover),
-                Err(
-                    decline @ SessionError::Optimize(
-                        nxrt_ir::graph_rewrite::OptimizerError::ProviderDeclined { .. },
-                    ),
-                ) if matches!(
+        } = self;
+        let build = DeviceBuild {
+            shared_weights: selected.shared_weights.clone(),
+            limits: &selected.load_limits,
+            model_path: selected.model_path.as_deref(),
+            preparation: mode.preparation,
+            log_growing_symbols: mode.log_growing_symbols,
+            resources: crate::executor::bind_execution_resources(
+                ep.as_ref(),
+                weights,
+                selected.execution_resources.as_ref(),
+            )?,
+        };
+        nxrt_loader::validate_native_operators(graph)?;
+        let plan = |device, scratch_bytes, policy, search| {
+            // SAFETY: a whole program compiles once. Only governed registrations
+            // certify independent Compile batches on this exact pinned image.
+            unsafe {
+                SessionPlan::build_automatic_for_session(
+                    RegionSource::Session(graph),
+                    weights,
+                    plugin.host_context().clone(),
+                    device,
+                    scratch_bytes,
+                    &build,
                     policy,
-                    DeviceCoverPolicy::AllowHostCompilerFork { .. }
-                        | DeviceCoverPolicy::DeviceOnly(_)
-                ) =>
-                {
-                    decline
-                }
-                Err(error) => return Err(ordered_device_decline(mode.selection, error)),
-            };
-            let Some((governed, scratch_bytes)) = plugin
-                .probe_governed_mixed_device(ordinal)
-                .map_err(|error| {
+                    search,
+                )
+            }
+        };
+        let cover = match memory {
+            DevicePlacement::Whole => plan(ep.clone(), usize::MAX, policy, DeviceSearch::Probe),
+            DevicePlacement::Governed(scratch_bytes) => {
+                plan(ep.clone(), scratch_bytes, policy, search)
+            }
+            #[cfg(any(target_os = "linux", all(test, target_os = "macos")))]
+            DevicePlacement::Probe { ordinal } => {
+                // The standard factory owns its allocations and may support kernels
+                // absent from the governed profile. Only a discovery decline can
+                // authorize a second factory, never a Compile or binding failure.
+                let decline = match plan(
+                    ep.clone(),
+                    usize::MAX,
+                    DeviceCoverPolicy::WholeDevice(policy.device_slot()),
+                    DeviceSearch::Probe,
+                ) {
+                    Ok(cover) => return Ok(cover),
+                    Err(
+                        decline @ SessionError::Optimize(
+                            nxrt_ir::graph_rewrite::OptimizerError::ProviderDeclined { .. },
+                        ),
+                    ) if matches!(
+                        policy,
+                        DeviceCoverPolicy::AllowHostCompilerFork { .. }
+                            | DeviceCoverPolicy::DeviceOnly(_)
+                    ) =>
+                    {
+                        decline
+                    }
+                    Err(error) => return Err(ordered_device_decline(mode.selection, error)),
+                };
+                let Some((governed, scratch_bytes)) = plugin
+                    .probe_governed_mixed_device(ordinal)
+                    .map_err(|error| {
                     SessionError::ExecutionProviderUnavailable(format!(
                         "{decline}; could not fund Device regions on ordinal {ordinal}: {error}"
                     ))
                 })?
-            else {
-                let reason = format!(
-                    "{decline}; no free memory on Device ordinal {ordinal} for a governed cover; free accelerator memory, select another device, or use CPU",
-                );
-                return Err(if matches!(mode.selection, Selection::Ordered(_)) {
-                    SessionError::OrderedProviderDeclined { reason }
-                } else {
-                    SessionError::ExecutionProviderUnavailable(reason)
-                });
-            };
-            plan(
-                Arc::new(governed),
-                scratch_bytes,
-                policy,
-                WholeDeviceAdmission::Probe,
-            )
-        }
-    };
-    cover.map_err(|error| ordered_device_decline(mode.selection, error))
+                else {
+                    let reason = format!(
+                        "{decline}; no free memory on Device ordinal {ordinal} for a governed cover; free accelerator memory, select another device, or use CPU",
+                    );
+                    return Err(if matches!(mode.selection, Selection::Ordered(_)) {
+                        SessionError::OrderedProviderDeclined { reason }
+                    } else {
+                        SessionError::ExecutionProviderUnavailable(reason)
+                    });
+                };
+                plan(
+                    Arc::new(governed),
+                    scratch_bytes,
+                    policy,
+                    DeviceSearch::Probe,
+                )
+            }
+        };
+        cover.map_err(|error| ordered_device_decline(mode.selection, error))
+    }
 }
 
 pub(super) fn try_build_ordered_device_host_cover(
@@ -1348,13 +1346,9 @@ pub(super) fn try_build_ordered_device_host_cover(
     }
     debug_assert_eq!(requested.len(), whole_declines.len());
     for (slot, whole_decline) in requested.iter().zip(whole_declines) {
-        let Some(CertifiedDevice {
-            plugin,
-            memory: DevicePlacement::Governed(scratch_bytes),
-            policy: DeviceCoverPolicy::DeviceOnly(device_slot),
-        }) = certified_device_settings(
+        let Some(mut candidate) = certified_device_settings(
             graph,
-            slot.provider.as_ref(),
+            &slot.provider,
             BuildPlacement {
                 selection: Selection::Ordered(slot.ep),
                 ..mode
@@ -1365,44 +1359,27 @@ pub(super) fn try_build_ordered_device_host_cover(
         else {
             continue;
         };
-        let Some(completion) = hosts
-            .iter()
-            .find(|host| Arc::ptr_eq(plugin.host_context(), &host.provider))
+        let (DevicePlacement::Governed(_), DeviceCoverPolicy::DeviceOnly(device)) =
+            (candidate.memory, candidate.policy)
         else {
             continue;
         };
-        // The plugin delegates its resource domain to this exact Host
-        // context. A private compiler fork must preserve that domain.
-        let build = prepare_device_build(selected, mode, slot.provider.as_ref(), weights)?;
-        nxrt_loader::validate_native_operators(graph)?;
-        // Only a recorded decline from this governed registration can skip
-        // whole admission. Smaller cuts still need exact confirmation.
-        // SAFETY: the Governed arm excludes standard factories and certifies
-        // independent Compile batches on this exact pinned image.
-        let cover = unsafe {
-            SessionPlan::build_automatic_for_session(
-                RegionSource::Session(graph),
-                weights,
-                completion.provider.clone(),
-                slot.provider.clone(),
-                scratch_bytes,
-                &build,
-                DeviceCoverPolicy::AllowHostCompilerFork {
-                    host: completion.ep,
-                    device: device_slot,
-                    optional: true,
-                },
-                whole_decline
-                    .device
-                    .get()
-                    .map_or(WholeDeviceAdmission::Probe, |reason| {
-                        WholeDeviceAdmission::PreviousDecline(reason)
-                    }),
-            )
+        let Some(completion) = hosts
+            .iter()
+            .find(|host| Arc::ptr_eq(candidate.plugin.host_context(), &host.provider))
+        else {
+            continue;
         };
-        // Only admission can decline optional coverage. An error from an
-        // accepted Device/Host build must not admit another candidate.
-        if let Some(cover) = cover? {
+        candidate.policy = DeviceCoverPolicy::AllowHostCompilerFork {
+            host: completion.ep,
+            device,
+            optional: true,
+        };
+        let search = whole_decline
+            .device
+            .as_deref()
+            .map_or(DeviceSearch::Probe, DeviceSearch::Resume);
+        if let Some(cover) = candidate.build(graph, weights, mode, selected, search)? {
             return Ok(Some(cover));
         }
     }
