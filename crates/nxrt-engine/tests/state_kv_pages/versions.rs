@@ -39,6 +39,36 @@ fn inputs(value: &[f32; 2]) -> [(&str, &[f32]); 4] {
 }
 
 #[test]
+fn exact_store_rejects_mixed_precision_before_sharing() -> anyhow::Result<()> {
+    use nxrt_kv::{KvQuantConfig, LayerTensorConfig};
+    for (key, value) in [
+        (KvDType::F32, KvDType::Fp8E4M3FnUnit),
+        (KvDType::Fp8E4M3Fn, KvDType::F32),
+        (KvDType::BF16, KvDType::F16),
+    ] {
+        let cache = PagedKvCache::new_with_layer_quant_config(
+            4,
+            vec![LayerTensorConfig::new(1, 2)],
+            KvQuantConfig::paired(key, value, 1),
+            2,
+        )?;
+        let Err(error) = PagedKvStore::new(cache) else {
+            anyhow::bail!("accepted key {key:?} and value {value:?} for exact FP32 state")
+        };
+        let message = error.to_string();
+        for detail in [
+            "layer 0",
+            &format!("key: {key:?}"),
+            &format!("value: {value:?}"),
+            "FP32 pool",
+        ] {
+            assert!(message.contains(detail), "{message}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn sibling_programs_branch_from_one_page_and_retry_cancelled_stages() -> anyhow::Result<()> {
     fn send_sync<T: Send + Sync>() {}
     send_sync::<StateHandle<PagedHistory>>();

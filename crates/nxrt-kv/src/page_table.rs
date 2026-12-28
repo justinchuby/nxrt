@@ -354,12 +354,17 @@ impl KvDType {
         !matches!(self, Self::F32 | Self::BF16 | Self::F16)
     }
 
-    const fn precision_rank(self) -> u8 {
-        match self {
-            Self::F32 => 4,
-            Self::BF16 | Self::F16 => 3,
-            Self::Fp8E4M3FnUnit | Self::Fp8E4M3Fn | Self::Fp8E5M2 => 2,
-            Self::Int8 => 1,
+    /// Merge precision floors over the finite values each codec can
+    /// return to the f32 row API. Both 16-bit formats contain every
+    /// unit-scale E4M3FN value. Neither contains the other. A per-row
+    /// scale can move even an 8-bit value outside either 16-bit format.
+    /// Use the lossless row type when neither representation covers both.
+    fn with_floor(self, floor: Self) -> Self {
+        use KvDType::{BF16, F16, F32, Fp8E4M3FnUnit};
+        match (self, floor) {
+            (a, b) if a == b => a,
+            (Fp8E4M3FnUnit, wide @ (F16 | BF16)) | (wide @ (F16 | BF16), Fp8E4M3FnUnit) => wide,
+            _ => F32,
         }
     }
 }
@@ -371,7 +376,7 @@ pub struct LayerKvDType {
     pub value: KvDType,
 }
 
-/// Per-layer KV precision policy derived from inference metadata.
+/// Resolved storage encodings for each layer's keys and values.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KvQuantConfig {
     layers: Vec<LayerKvDType>,
@@ -390,38 +395,26 @@ impl KvQuantConfig {
         Self::paired(dtype, dtype, num_layers)
     }
 
-    /// Build a precision policy from a runtime-owned KV storage policy.
-    ///
-    /// Cache storage precision is a deployment decision, not a package fact:
-    /// the same model runs with an f32, f16, or fp8 cache depending on the
-    /// runtime's memory budget and accuracy target. `native_dtype` is the
-    /// graph-visible dtype at the model's past/present ports and is the
-    /// fallback when the policy expresses no preference.
-    pub fn from_policy(
-        policy: &KvQuantPolicy,
-        native_dtype: KvDType,
-        num_layers: usize,
-    ) -> Result<Self, KvError> {
+    /// Resolve deployment policy against the original per-layer K/V
+    /// types. Only an explicit component default authorizes replacing
+    /// that component's encoding. A minimum can only widen the result.
+    pub fn with_policy(mut self, policy: &KvQuantPolicy) -> Result<Self, KvError> {
         policy.validate_axis()?;
-        let mut config = Self {
-            layers: vec![
-                LayerKvDType {
-                    key: policy.key.default.unwrap_or(native_dtype),
-                    value: policy.value.default.unwrap_or(native_dtype),
-                };
-                num_layers
-            ],
-        };
-        apply_layer_overrides(&mut config.layers, &policy.key, num_layers, KvKind::Key)?;
-        apply_layer_overrides(&mut config.layers, &policy.value, num_layers, KvKind::Value)?;
+        let num_layers = self.layers.len();
+        for layer in &mut self.layers {
+            layer.key = policy.key.default.unwrap_or(layer.key);
+            layer.value = policy.value.default.unwrap_or(layer.value);
+        }
+        apply_layer_overrides(&mut self.layers, &policy.key, num_layers, KvKind::Key)?;
+        apply_layer_overrides(&mut self.layers, &policy.value, num_layers, KvKind::Value)?;
         for &layer in &policy.high_precision_layers {
             let layer = resolve_layer_index(layer, num_layers)?;
-            config.layers[layer] = LayerKvDType {
+            self.layers[layer] = LayerKvDType {
                 key: KvDType::F32,
                 value: KvDType::F32,
             };
         }
-        Ok(config)
+        Ok(self)
     }
 
     pub fn layer(&self, layer: usize) -> Option<LayerKvDType> {
@@ -474,7 +467,7 @@ impl KvQuantPolicy {
 /// Storage precision policy for one KV component (keys or values).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct KvComponentPolicy {
-    /// Precision for every layer without an override.
+    /// Explicit storage choice, including any lossy conversion. Absent keeps the source encoding.
     pub default: Option<KvDType>,
     /// Per-layer minimum precision, applied over the default.
     pub per_layer: Vec<LayerPrecisionRule>,
@@ -485,7 +478,7 @@ pub struct KvComponentPolicy {
 pub struct LayerPrecisionRule {
     /// Layer indices; negative indices count from the end.
     pub layers: Vec<i32>,
-    /// Precision floor for those layers.
+    /// Require at least this precision. Incomparable encodings widen to FP32.
     pub min_precision: KvDType,
 }
 
@@ -531,9 +524,7 @@ fn apply_layer_override(
             KvKind::Key => &mut layers[layer].key,
             KvKind::Value => &mut layers[layer].value,
         };
-        if dtype.precision_rank() >= slot.precision_rank() {
-            *slot = dtype;
-        }
+        *slot = slot.with_floor(dtype);
     }
     Ok(())
 }
@@ -1120,16 +1111,16 @@ pub struct PageTable {
     /// multiple of `page_size`, and `window_start >= sink_len`.
     pub sequence_sink_lens: HashMap<SequenceId, usize>,
     /// All physical pages.
-    pub pages: HashMap<PageId, Page>,
+    pub(crate) pages: HashMap<PageId, Page>,
     /// Free pages per device.
     free_pages: HashMap<Device, Vec<PageId>>,
     /// Tokens per page.
-    pub page_size: usize,
+    pub(crate) page_size: usize,
     /// Per-layer head count and component widths. Empty for a page table
     /// without tensor storage.
-    pub layer_configs: Vec<LayerTensorConfig>,
+    pub(crate) layer_configs: Vec<LayerTensorConfig>,
     /// Per-layer key/value precision policy.
-    pub quant_config: Option<KvQuantConfig>,
+    pub(crate) quant_config: Option<KvQuantConfig>,
     /// Monotonic clock for LRU.
     clock: u64,
     /// Maximum number of live pages allowed in the hot tier.
@@ -1244,6 +1235,28 @@ struct PageAllocationCheckpoint {
 }
 
 impl PageTable {
+    /// Physical pages are tied to this pool's layout and allocation grants.
+    /// Observe them by reference so a caller cannot swap in foreign storage.
+    pub fn pages(&self) -> &HashMap<PageId, Page> {
+        &self.pages
+    }
+
+    /// Tokens per page, fixed for the life of the pool.
+    pub fn page_size(&self) -> usize {
+        self.page_size
+    }
+
+    /// Per-layer geometry used to allocate the physical components.
+    pub fn layer_configs(&self) -> &[LayerTensorConfig] {
+        &self.layer_configs
+    }
+
+    /// Resolved component codecs, also used for future pool growth.
+    /// A bookkeeping-only table has no storage plan.
+    pub fn quant_config(&self) -> Option<&KvQuantConfig> {
+        self.quant_config.as_ref()
+    }
+
     /// Replace the factory used for subsequent tier migrations.
     ///
     /// Existing page stores are unchanged until explicitly migrated.

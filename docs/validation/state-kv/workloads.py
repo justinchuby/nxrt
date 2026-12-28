@@ -202,6 +202,7 @@ CASES = {
         "driver::tests::admission_tests::portable_native_workflow_recovers_only_the_last_cut_after_owner_failure",
     ],
     "nxrt-engine-test-state_kv_pages": [
+        "versions::exact_store_rejects_mixed_precision_before_sharing",
         "invoke::slots::workflow::attempt::promote_earlier_mixed_checkpoint_and_move_winner_under_pressure",
         "invoke::slots::workflow::attempt::checkpoint_promotion_rejects_foreign_and_independent_zero_turns",
         "invoke::slots::workflow::package::bundle::fixed_checkpoint_selection_reuses_only_the_exact_device_pair",
@@ -289,6 +290,11 @@ CASES = {
         "resident_window_pipeline_matches_serial_render_and_resets",
     ],
     "nxrt-kv-test": [
+        "paged_cache::tests::precision_floors_preserve_range_and_mantissa_across_page_moves",
+        "paged_cache::tests::precision_floors_preserve_mixed_sources_unless_explicitly_replaced",
+        "paged_cache::tests::precision_floors_are_independent_of_order_and_scale_convention",
+        "paged_cache::tests::runtime_policy_rejects_per_channel_quantization_axis",
+        "paged_cache::tests::fp8_full_page_never_requantizes_previously_stored_tokens",
         "local_tiered::tests::prefix_scope_partitions_physical_pages_for_identical_chunks",
         "prefix_cache::tests::radix_pressure_skips_pinned_and_foreign_snapshots_and_stops_at_budget",
     ],

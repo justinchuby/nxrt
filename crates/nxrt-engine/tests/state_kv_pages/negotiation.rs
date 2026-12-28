@@ -447,7 +447,7 @@ fn only_a_decline_allows_fallback_and_every_failed_stage_retains_its_parent() ->
         assert_eq!(cache.page_table.get_sequence(root).unwrap(), pages);
         assert_eq!(cache.page_table.live_page_counts(), live);
         assert_eq!(cache.page_table.sequences.len(), 1);
-        assert_eq!(cache.page_table.pages[&pages[0]].ref_count, 1);
+        assert_eq!(cache.page_table.pages()[&pages[0]].ref_count, 1);
         assert_eq!(cache.materialize_sequence(root)?.layers[0].value, [6., 7.]);
     }
     let retry = PagedKvStep::new(selected.program.unwrap());

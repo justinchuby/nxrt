@@ -118,7 +118,7 @@ impl BoundPools {
         // again until a complete refresh (including all padding) succeeds.
         let old = self.resident.take();
         let mut writes = ReplicaWrites::default();
-        for (slot, update) in placement.updates(old.as_deref(), cache.page_table.page_size) {
+        for (slot, update) in placement.updates(old.as_deref(), cache.page_table.page_size()) {
             for (i, port) in self.ports[1..POOL_PORTS].iter_mut().enumerate() {
                 let stride = port.allocation_bytes() / layout.blocks;
                 let scratch = &mut self.page.unique_host_bytes_mut()?[..stride];

@@ -294,6 +294,17 @@ the run even if libtest exits successfully. Keep the default
 such as `--jobs=4` go to Bazel. The suite uses Native CPU and local plugin
 fixtures with ORT disabled. No weights, live tools or accelerator are required.
 
+For paged KV, apply `KvQuantConfig::with_policy` before sizing the pool.
+An absent default preserves each source component. An explicit default
+selects the storage codec. Minimum precision rules can only widen it.
+A unit-scale E4M3FN row fits either 16-bit float format. FP16 and BF16
+together require FP32 to preserve both range and mantissa. Per-token
+scales can change the range, so combining a scaled codec with a different
+encoding also selects FP32. Check the resolved per-layer plan with
+`PageTable::quant_config()`. The exact FP32 state reader rejects a narrower
+component before sharing. The migration test checks the recovered values
+and page bytes after a Host-backed cold round trip.
+
 The [agent traces](delta.md) cover a 32K prompt with 100 tool returns,
 a simulated wait with peer traffic and a middle edit. A separate recurrent
 case extends a shorter saved prefix after cancellation and compares the
