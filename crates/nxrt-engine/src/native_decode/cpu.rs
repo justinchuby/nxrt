@@ -51,28 +51,74 @@ impl FixedKvAppend {
         element_bytes: usize,
         backing_bytes: usize,
     ) -> Option<impl ExactSizeIterator<Item = std::ops::Range<usize>> + use<>> {
-        let &[1, heads, capacity, width] = shape else {
-            return None;
-        };
-        if self.start_row.checked_add(self.row_count)? > capacity
-            || heads == 0
-            || width == 0
-            || element_bytes == 0
-        {
-            return None;
-        }
-        let row_bytes = width.checked_mul(element_bytes)?;
-        let span_bytes = self.row_count.checked_mul(row_bytes)?;
-        let head_bytes = capacity.checked_mul(row_bytes)?;
-        if heads.checked_mul(head_bytes)? != backing_bytes {
-            return None;
-        }
-        let start = self.start_row * row_bytes;
-        Some((0..heads).map(move |head| {
-            let offset = head * head_bytes + start;
-            offset..offset + span_bytes
-        }))
+        fixed_kv_ranges(
+            shape,
+            element_bytes,
+            backing_bytes,
+            self.start_row,
+            self.row_count,
+        )
     }
+}
+
+/// Append, undo, checkpoint rollback and reset all address the same BNSH rows.
+fn fixed_kv_ranges(
+    shape: &[usize],
+    element_bytes: usize,
+    backing_bytes: usize,
+    start_row: usize,
+    row_count: usize,
+) -> Option<impl ExactSizeIterator<Item = std::ops::Range<usize>> + use<>> {
+    let &[1, heads, capacity, width] = shape else {
+        return None;
+    };
+    if start_row.checked_add(row_count)? > capacity
+        || heads == 0
+        || width == 0
+        || element_bytes == 0
+    {
+        return None;
+    }
+    let row_bytes = width.checked_mul(element_bytes)?;
+    let span_bytes = row_count.checked_mul(row_bytes)?;
+    let head_bytes = capacity.checked_mul(row_bytes)?;
+    if heads.checked_mul(head_bytes)? != backing_bytes {
+        return None;
+    }
+    let start = start_row * row_bytes;
+    Some((0..heads).map(move |head| {
+        let offset = head * head_bytes + start;
+        offset..offset + span_bytes
+    }))
+}
+
+/// Validate the complete loan without modifying a byte. The caller can
+/// preflight every state before committing the first dirty range.
+pub(super) fn prepare_fixed_kv_clear(
+    tensor: &mut Tensor,
+    keep: usize,
+    dirty: usize,
+) -> Option<impl FnOnce() + '_> {
+    let &[1, _, capacity, _] = tensor.shape.as_slice() else {
+        return None;
+    };
+    if !tensor.layout.is_contiguous(&tensor.shape) || keep > capacity {
+        return None;
+    }
+    let rows = dirty.min(capacity).saturating_sub(keep);
+    let ranges = fixed_kv_ranges(
+        &tensor.shape,
+        tensor.dtype.byte_size(),
+        tensor.try_as_host_bytes().ok()?.len(),
+        keep,
+        rows,
+    )?;
+    let bytes = tensor.unique_host_bytes_mut().ok()?;
+    Some(move || {
+        for range in ranges {
+            bytes[range].fill(0);
+        }
+    })
 }
 
 /// One record per aliased tensor. For a proven clean tail the original
@@ -4065,6 +4111,21 @@ mod fixed_kv_append_tests {
         );
         assert_eq!(fixed_hidden_shape(&shape[..2], 8), None);
         assert_eq!(fixed_hidden_shape(&shape, 0), None);
+    }
+
+    #[test]
+    fn fixed_kv_clear_preserves_prefix_and_clean_tail_per_head() -> anyhow::Result<()> {
+        let mut kv = Tensor::from_f32(&[1, 2, 4, 2], &[3.; 16])?;
+        prepare_fixed_kv_clear(&mut kv, 1, 3).unwrap()();
+        assert_eq!(kv.to_vec_f32(), [3., 3., 0., 0., 0., 0., 3., 3.].repeat(2));
+        prepare_fixed_kv_clear(&mut kv, 3, 1).unwrap()();
+        prepare_fixed_kv_clear(&mut kv, 0, 1).unwrap()();
+        assert_eq!(kv.to_vec_f32(), [0., 0., 0., 0., 0., 0., 3., 3.].repeat(2));
+        prepare_fixed_kv_clear(&mut kv, 0, usize::MAX).unwrap()();
+        assert_eq!(kv.to_vec_f32(), [0.; 16]);
+        let mut packed = Tensor::zeros(DataType::Int4, vec![1, 2, 4, 2])?;
+        assert!(prepare_fixed_kv_clear(&mut packed, 0, 1).is_none());
+        Ok(())
     }
 
     #[test]

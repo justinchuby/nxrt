@@ -410,7 +410,7 @@ impl NativeDecodeSession {
             state.validate_logical_len(target_len)?;
         }
         if target_len == 0 {
-            if self.try_reset_shared_past_in_place()? {
+            if self.try_reset_fixed_past_in_place()? {
                 self.current_len = 0;
                 self.kv_dirty_rows = 0;
                 self.last_conditioning = None;
