@@ -779,6 +779,12 @@ impl PreparedDeviceInvocation {
         &self.kernel
     }
 
+    /// True when both invocations share the same transaction and quarantine
+    /// state. Matching providers, ordinals or plugin paths are insufficient.
+    pub fn shares_runtime_with(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.kernel.shared.runtime, &other.kernel.shared.runtime)
+    }
+
     /// Check for a failed fence without opening a new stream or reserving
     /// the runtime. A healthy snapshot grants no permission to submit work.
     pub fn ensure_not_quarantined(&self) -> Result<()> {

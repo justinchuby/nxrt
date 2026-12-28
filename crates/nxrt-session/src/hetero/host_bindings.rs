@@ -597,9 +597,9 @@ impl RegionRouting {
         bound.clear();
         self.scratch_bindings.bound = bound;
         admission?;
-        self.transfers.settle()?;
+        self.settle_submissions()?;
         let report = native.prepare()?;
-        let Some(first) = self.program.first_device else {
+        let Some(first) = self.program.first_device() else {
             return Ok(report);
         };
         // A budget or a past run cannot certify a future stream. A retained
