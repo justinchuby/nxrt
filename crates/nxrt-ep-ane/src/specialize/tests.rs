@@ -3978,3 +3978,65 @@ fn native_rms_scalar_matches_last_axis_reference() {
         }
     }
 }
+
+fn video_output_view(transpose: bool) -> Graph {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let x = g.create_value(DataType::Float32, static_shape([6, 2, 4, 8]));
+    g.add_input(x);
+    let x = op(&mut g, "Relu", &[x], &[6, 2, 4, 8], &[]);
+    let shape = weight(&mut g, DataType::Int64, &[5], &[2i64, 3, 2, 4, 8]);
+    let mut y = op(&mut g, "Reshape", &[x, shape], &[2, 3, 2, 4, 8], &[]);
+    if transpose {
+        y = op(
+            &mut g,
+            "Transpose",
+            &[y],
+            &[2, 2, 3, 4, 8],
+            &[("perm", Attribute::Ints(vec![0, 2, 1, 3, 4]))],
+        );
+    }
+    g.add_output(y);
+    g
+}
+
+#[test]
+fn video_results_keep_five_logical_axes_and_validate_permutations() {
+    for swap in [false, true] {
+        let mut g = video_output_view(swap);
+        let p = plan(&g).unwrap();
+        let y = g.outputs()[0];
+        assert_eq!(p.output_shapes, [dims(&g, y).unwrap()]);
+        assert_eq!(
+            p.outputs[0].shape(),
+            if swap { [2, 2, 12, 8] } else { [2, 3, 8, 8] }
+        );
+        if swap {
+            let n = g.value(y).producer().unwrap();
+            g.node_mut(n)
+                .attributes_mut()
+                .insert("perm".into(), Attribute::Ints(vec![0, 2, 1, 3, 3]));
+        } else {
+            let z = op(&mut g, "Relu", &[y], &[2, 3, 2, 4, 8], &[]);
+            g.add_output(z);
+        }
+        assert!(plan(&g).is_err());
+    }
+}
+
+#[test]
+#[ignore = "requires Apple Neural Engine"]
+fn native_video_results_preserve_frame_and_channel_order() {
+    let data = (0..384).map(|i| i as f32).collect::<Vec<_>>();
+    assert_eq!(run_native(video_output_view(false), &[&data])[0], data);
+    let mut expected = Vec::new();
+    for b in 0..2 {
+        for c in 0..2 {
+            for t in 0..3 {
+                let start = ((b * 3 + t) * 2 + c) * 32;
+                expected.extend_from_slice(&data[start..start + 32]);
+            }
+        }
+    }
+    assert_eq!(run_native(video_output_view(true), &[&data])[0], expected);
+}

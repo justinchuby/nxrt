@@ -88,6 +88,36 @@ impl Region {
             | Self::MagnitudePower(source, _) => source,
         })
     }
+    fn permutation(
+        g: &Source,
+        tr: &Node,
+        result: ValueId,
+        source: ValueId,
+        extents: Vec<usize>,
+    ) -> Result<Option<Self>> {
+        let raw = tr
+            .attr("perm")
+            .and_then(|a| a.as_ints())
+            .ok_or("expected explicit permutation for high-rank layout")?;
+        let order = raw
+            .iter()
+            .map(|&i| usize::try_from(i))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let mut sorted = order.clone();
+        sorted.sort_unstable();
+        if tr.inputs().len() != 1
+            || tr.attributes.len() != 1
+            || !sorted.into_iter().eq(0..extents.len())
+            || !order.iter().map(|&i| extents[i]).eq(dims(g, result)?)
+        {
+            return Err("invalid high-rank reshape and transpose geometry".into());
+        }
+        Ok(Some(Self::PermuteView {
+            source,
+            extents,
+            order,
+        }))
+    }
     pub(super) fn detect(g: &Source, n: &Node) -> Result<Option<Self>> {
         let id = input(n, 0)?;
         let prev = |v, op| producer(g, v, op);
@@ -298,31 +328,20 @@ impl Region {
                     None if extents.len() == 5 && g.inputs().contains(&raw_input) => raw_input,
                     None => return Ok(None),
                 };
-                let raw = tr
-                    .attr("perm")
-                    .and_then(|a| a.as_ints())
-                    .ok_or("expected explicit permutation for high-rank layout")?;
-                let order = raw
-                    .iter()
-                    .map(|&i| usize::try_from(i))
-                    .collect::<std::result::Result<Vec<_>, _>>()?;
-                let mut sorted = order.clone();
-                sorted.sort_unstable();
-                if tr.inputs().len() != 1
-                    || tr.attributes.len() != 1
-                    || std::iter::once(n).chain(view).any(|r| {
-                        r.inputs().len() != 2 || r.attributes.keys().any(|k| k != "allowzero")
-                    })
-                    || !sorted.into_iter().eq(0..extents.len())
-                    || !order.iter().map(|&i| extents[i]).eq(dims(g, id)?)
+                if std::iter::once(n)
+                    .chain(view)
+                    .any(|r| r.inputs().len() != 2 || r.attributes.keys().any(|k| k != "allowzero"))
                 {
-                    return Err("invalid high-rank reshape and transpose geometry".into());
+                    return Err("invalid high-rank reshape signature".into());
                 }
-                Ok(Some(Self::PermuteView {
-                    source,
-                    extents,
-                    order,
-                }))
+                Self::permutation(g, tr, id, source, extents)
+            }
+            "Transpose"
+                if let [Some(out)] = n.outputs()
+                    && terminal(g, *out)
+                    && dims(g, id)?.len() == 5 =>
+            {
+                Self::permutation(g, n, *out, id, dims(g, id)?)
             }
             // Eliminate a transient rank-five packed projection layout.
             // Each singleton section is a contiguous channel slice in the
@@ -725,7 +744,7 @@ impl Compiler<'_> {
                 Ok(b.division(&scaled, &b.maximum(&norm, &scalar(b, 1. / 1024.)?)?)?)
             }
             Region::PermuteView { extents, order, .. } => {
-                movement::permute_view(b, x, &extents, &order, &shape)
+                movement::permute_view(b, x, &extents, &order, &surface_shape(g, out, shape))
             }
             Region::ProjectionSlice {
                 index,

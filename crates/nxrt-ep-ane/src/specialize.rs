@@ -130,6 +130,30 @@ fn scalar_float(g: &Source, id: ValueId) -> Result<f32> {
     }
     Ok(floats(g, id)?[0])
 }
+fn terminal(g: &Graph, id: ValueId) -> bool {
+    g.value(id).is_graph_output() && g.uses(id).is_empty()
+}
+
+// Keep all five axes for permutation checks and ABI metadata. A dense
+// view may merge adjacent axes on its surface only at the output boundary
+// or just before a terminal permutation that reads the logical extents.
+fn surface_shape(g: &Graph, id: ValueId, logical: Vec<usize>) -> Vec<usize> {
+    if let [b, c, d, h, w] = logical[..]
+        && let Some(producer) = g.value(id).producer()
+        && matches!(g.node(producer).op_type.as_str(), "Transpose" | "Reshape")
+        && (terminal(g, id)
+            || g.uses(id).into_iter().all(|(user, slot)| {
+                let n = g.node(user);
+                slot == 0
+                    && n.op_type == "Transpose"
+                    && n.output_values().all(|out| terminal(g, out))
+            }))
+        && let Some(rows) = d.checked_mul(h).filter(|&n| n <= i32::MAX as usize)
+    {
+        return vec![b, c, rows, w];
+    }
+    logical
+}
 fn reshape(b: &Builder, x: &Tensor, dims: &[usize]) -> Result<Tensor> {
     Ok(match *dims {
         [a] => b.reshape(x, [a])?,
@@ -529,7 +553,7 @@ impl Compiler<'_> {
                 size[axis] = 1;
                 Ok(b.squeeze(&b.slice(&x, begin, size)?, &[axis])?)
             }
-            "Reshape" => reshape(b, &x, &target),
+            "Reshape" => reshape(b, &x, &surface_shape(g, out, target)),
             "Squeeze"
                 if n.inputs().len() == 2
                     && n.attributes.is_empty()
@@ -963,7 +987,7 @@ fn build_source(g: &Source) -> Result<lower::Plan> {
             c.node(n, out)
         }
         .map_err(|e| format!("lowering {id:?} {}: {e}", n.op_type))?;
-        let shape = dims(g, out)?;
+        let shape = surface_shape(g, out, dims(g, out)?);
         if packed {
             if !tiled_time(&shape, t.shape()) {
                 return Err(format!(
@@ -1007,7 +1031,7 @@ fn build_source(g: &Source) -> Result<lower::Plan> {
         .map(|&id| {
             let &t = c.values.get(&id).ok_or("expected computed output")?;
             if g.value(id).producer().is_none()
-                || (t.shape() != dims(g, id)? && !tiled.contains_key(&id))
+                || (t.shape() != surface_shape(g, id, dims(g, id)?) && !tiled.contains_key(&id))
             {
                 return Err("cannot expose a tiled output".into());
             }
