@@ -254,6 +254,12 @@ pub struct ResourceGrant {
     class: ResourceClass,
 }
 impl ResourceGrant {
+    /// Check the books behind a retained allocation without exposing its
+    /// issuer. This grants neither access to the payload nor new capacity.
+    pub fn shares_physical_authority(&self, funding: &ResourceFunding) -> bool {
+        self.funding.shares_physical_authority(funding)
+    }
+
     pub(crate) fn uses_domain(&self, domain: &ResourceDomain) -> bool {
         self.funding.domain.is_same_domain(domain)
     }
@@ -586,6 +592,11 @@ mod tests {
             .unwrap();
         assert!(!first.shares_physical_authority(&foreign_books));
         assert!(!first.shares_physical_authority(&foreign_process));
+        let held = first.reserve(ResourceClass::SessionWorkspace, 16).unwrap();
+        assert!(held.shares_physical_authority(&second));
+        assert!(!held.shares_physical_authority(&foreign_books));
+        assert!(!held.shares_physical_authority(&foreign_process));
+        drop(held);
         let proof =
             crate::HostPayloadFunding::new(shared.authority_id(Tier::Host), manager.clone());
         assert!(first.matches_host_payload(&proof));

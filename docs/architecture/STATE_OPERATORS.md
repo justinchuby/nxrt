@@ -221,8 +221,13 @@ checkpoint. If devices differ or the EP declines physical sharing,
 `try_share` returns `None` without transferring anything. The caller can
 budget a checkpoint transfer. A shared pin keeps any existing Host standby.
 
-ANE accepts banks from bindings of the same loaded projection, including
-after the producer is dropped. The destination maps the borrowed surfaces
+ANE can share a completed bank after the producer is dropped. Two
+independent compilations may have different operators. Each consumer
+checks the original IOSurfaces against its actual input layouts, including
+strides and required capacity. A compatible intermediate reader proves
+nothing about the next one. Both plans must share physical funding or
+both be unmanaged. Bindings of a single prepared projection reuse the
+allocation-time layout check. The destination maps borrowed surfaces
 only for that dispatch. Its own banks keep using cached requests.
 Distribution of target-specific files requires a separate artifact format.
 

@@ -15,8 +15,9 @@ use nxrt_ep_api::state_region::{FeedbackAvailability, FeedbackCapacity, Feedback
 
 #[derive(Clone)]
 struct Layout {
-    // A snapshot may outlive its compiled program. Keep only its identity.
-    projection: Arc<()>,
+    // Native consumer specs in logical field order, shared by every
+    // binding of the compiled program. No mapping or executable is held.
+    native_inputs: Arc<[TensorSpec]>,
     dtype: DataType,
     shapes: Vec<Vec<usize>>,
 }
@@ -26,7 +27,7 @@ struct Layout {
 struct Bank {
     home: Arc<Layout>,
     fields: Vec<TensorData>,
-    _grant: Option<ResourceGrant>,
+    grant: Option<ResourceGrant>,
 }
 
 /// A complete immutable version. Cloning shares a pin. Retaining the last
@@ -325,6 +326,31 @@ impl AneExecutionProvider {
         let (plan, dtype) = self.partition_plan(g, &Default::default(), true)?;
         let program = compile_program(g, &plan, dtype, self.require_cached_model)?;
         let feeds = partition_feeds(g, &plan, dtype, &program)?;
+        // Resolve the compiler's feed order once for both bank allocation
+        // and import. Reject pruned or converted state before provisioning.
+        let mut state_inputs = vec![None; links.len()];
+        for feed in &feeds {
+            if let Port::State(slot) = inputs[feed.index]
+                && (feed.fourier.is_some()
+                    || feed.dtype != dtype
+                    || feed.shape != shapes[slot]
+                    || state_inputs[slot].replace(&feed.spec).is_some())
+            {
+                return Err(error(format!(
+                    "feedback input {} requires conversion or multiple native ports, use host feedback",
+                    feed.index
+                )));
+            }
+        }
+        let native_inputs = state_inputs
+            .into_iter()
+            .zip(links)
+            .map(|(spec, &(i, _))| {
+                spec.cloned().ok_or_else(|| {
+                    error(format!("feedback input {i} was pruned, bind a live input"))
+                })
+            })
+            .collect::<Result<Arc<[_]>>>()?;
         Arc::new(PreparedFeedback {
             program,
             provider: self.clone(),
@@ -336,7 +362,7 @@ impl AneExecutionProvider {
             restore_nan: (0..g.outputs().len()).map(|o| restore_nan(g, o)).collect(),
             links: links.to_vec(),
             layout: Layout {
-                projection: Arc::new(()),
+                native_inputs,
                 dtype,
                 shapes,
             },
@@ -365,7 +391,6 @@ impl PreparedFeedback {
             links,
             ..
         } = &*self;
-        let dtype = self.layout.dtype;
         let shapes = &self.layout.shapes;
         let program = self.program.with_private_requests().map_err(error)?;
         let specs = program
@@ -397,20 +422,6 @@ impl PreparedFeedback {
             }
         }
         let bank_bytes = (requested.used - staging_capacity) / banks;
-        let mut state_inputs = vec![None; links.len()];
-        for feed in feeds {
-            if let Port::State(slot) = inputs[feed.index]
-                && (feed.fourier.is_some()
-                    || feed.dtype != dtype
-                    || feed.shape != shapes[slot]
-                    || state_inputs[slot].replace(&feed.spec).is_some())
-            {
-                return Err(error(format!(
-                    "feedback input {} requires conversion or multiple native ports, use host feedback",
-                    feed.index
-                )));
-            }
-        }
         let mut staging = Vec::new();
         for _ in 0..lanes {
             let grant = self.provider.reserve_feedback(lane_bytes)?;
@@ -450,10 +461,7 @@ impl PreparedFeedback {
         for _ in 0..banks {
             let grant = self.provider.reserve_feedback(bank_bytes)?;
             let mut bank = Vec::new();
-            for (slot, &(i, o)) in links.iter().enumerate() {
-                let spec = state_inputs[slot].ok_or_else(|| {
-                    error(format!("feedback input {i} was pruned, bind a live input"))
-                })?;
+            for (&(i, o), spec) in links.iter().zip(self.layout.native_inputs.iter()) {
                 let data = budget.allocate(specs[o], grant.is_some())?;
                 spec.validate(&data).map_err(|e| {
                     error(format!(
@@ -465,7 +473,7 @@ impl PreparedFeedback {
             pool.push(Arc::new(Bank {
                 home: layout.clone(),
                 fields: bank,
-                _grant: grant,
+                grant,
             }));
         }
         Ok(AneFeedback {
