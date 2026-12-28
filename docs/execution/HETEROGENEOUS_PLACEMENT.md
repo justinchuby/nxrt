@@ -140,6 +140,13 @@ fallback can complete the plan under that same condition. An unused implicit
 CPU outside the domain cannot take over publication. Without prepared
 resources, the fork trial cannot introduce a governed allocator.
 
+On a flat source without live calls, ordered discovery can finish a split
+entirely with standalone regions. When the original provider list has
+already offered its kernels in priority order, the session keeps the
+selected regions, checks graph-backed claims and builds them directly.
+A filtered provider list or a skipped compiler's standalone kernels cannot
+establish that order. Those cases keep independent discovery available.
+
 The planner queries the fallback only after the requested providers have
 had their existing recovery opportunity.
 Each requested fork can retry its own overlapping offers to finish the
@@ -1706,7 +1713,11 @@ writer and prevents reuse of the group.
 Once the regions are ordered, preparation resolves each input to the
 caller's current input, a resident value, or a planned transfer. Only the
 first consumer on a destination requests a copy. A shared Host edge keeps
-the producer's allocation and owner.
+the producer's allocation and owner. Standalone, pinned and compiled
+Host regions use the same allocation-context check. Both directions
+require an explicit sharing guarantee for the actual pair of providers.
+The session rechecks that relationship at build time, even when every
+region uses standalone kernels.
 The shared mock plugin exercises the same closed cover with both allocator
 relationships. A fork of the plugin's configured CPU context borrows both
 boundaries with no planned transfers. An independent CPU at the same device ID

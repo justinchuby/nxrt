@@ -92,13 +92,13 @@ pub(super) fn try_build_ordered_host_cover(
     preparation: crate::PreparationOptions,
     log_growing_symbols: bool,
     selected: &BuildEnvironment,
-    allow_requested_fork: bool,
+    full_order: bool,
     portable_audit: &std::cell::OnceCell<bool>,
-) -> Result<Option<SessionPlan>> {
+) -> Result<ControlFlow<SessionPlan, Option<Box<HeterogeneousPlan>>>> {
     let limits = &selected.load_limits;
     let model_path = selected.model_path.as_deref();
     let Some((completion, requested)) = slots.split_last() else {
-        return Ok(None);
+        return Ok(ControlFlow::Continue(None));
     };
     if requested.is_empty()
         || requested
@@ -109,23 +109,26 @@ pub(super) fn try_build_ordered_host_cover(
             .values()
             .any(|node| node.has_runtime_artifact())
     {
-        return Ok(None);
+        return Ok(ControlFlow::Continue(None));
     }
     let live_functions = nxrt_executor::contains_model_function_calls(graph);
     let ordinary_discovery = !live_functions
         || requested
             .iter()
             .all(|slot| crate::placement::compile_only_host_compiler(slot.provider.as_ref()));
-    let allow_requested_fork = allow_requested_fork
+    // Only the original Host cohort can settle standalone placement
+    // or introduce forks for requested providers. Filtered retries and
+    // explicit pairs only look for compiled covers.
+    let full_host_order = full_order
         && requested
             .iter()
             .all(|slot| resident_device_plugin(slot.provider.as_ref()).is_none());
-    if (!ordinary_discovery && !allow_requested_fork)
+    if (!ordinary_discovery && !full_host_order)
         || (live_functions
             && ordinary_discovery
             && !*portable_audit.get_or_init(|| audit_flat_host_source(graph, limits)))
     {
-        return Ok(None);
+        return Ok(ControlFlow::Continue(None));
     }
     // A strict Device that cannot offer cuts already had its whole attempt
     // and cannot contribute Host regions or source kernels. Otherwise keep
@@ -144,11 +147,11 @@ pub(super) fn try_build_ordered_host_cover(
         providers.push(slot.clone());
     }
     if providers.is_empty() {
-        return Ok(None);
+        return Ok(ControlFlow::Continue(None));
     }
     providers.push(completion.clone());
-    if allow_requested_fork
-        && let Some(plan) = plan_ordered_with_host_compiler_forks(
+    let fork_plan = if full_host_order {
+        plan_ordered_with_host_compiler_forks(
             graph,
             weights,
             &providers,
@@ -157,48 +160,46 @@ pub(super) fn try_build_ordered_host_cover(
             live_functions,
             portable_audit,
         )?
-    {
-        return build_host_candidate(
-            plan,
+    } else {
+        None
+    };
+    let plan = if let Some(plan) = fork_plan {
+        plan
+    } else if ordinary_discovery {
+        let compile_fallback = || {
+            let compiler = compiled_host_fallback(cpu, weights, limits)?;
+            if let Some(compiler) = &compiler {
+                attach_host_compiler(compiler, selected.shared_weights.as_deref())?;
+            }
+            Ok(compiler)
+        };
+        match crate::hetero::plan_ordered_host_cover(
             graph,
+            &mut providers,
             weights,
-            &providers,
-            Some(cpu),
-            log_growing_symbols,
+            limits,
+            model_path,
             preparation,
-            selected,
-        );
-    }
-    if !ordinary_discovery {
-        return Ok(None);
-    }
-    let compile_fallback = || {
-        let compiler = compiled_host_fallback(cpu, weights, limits)?;
-        if let Some(compiler) = &compiler {
-            attach_host_compiler(compiler, selected.shared_weights.as_deref())?;
+            Some((HostTerminal::for_session(selected), &compile_fallback)),
+        ) {
+            Ok(Some(plan)) => plan,
+            Ok(_)
+            | Err(
+                SessionError::UnsupportedOp { .. }
+                | SessionError::HeterogeneousExecutionUnsupported { .. },
+            ) => {
+                return Ok(ControlFlow::Continue(None));
+            }
+            Err(error) => return Err(error),
         }
-        Ok(compiler)
+    } else {
+        return Ok(ControlFlow::Continue(None));
     };
-    let plan = match crate::hetero::plan_ordered_host_cover(
-        graph,
-        &mut providers,
-        weights,
-        limits,
-        model_path,
-        preparation,
-        Some((HostTerminal::for_session(selected), &compile_fallback)),
-    ) {
-        Ok(Some(plan)) => plan,
-        Ok(_)
-        | Err(
-            SessionError::UnsupportedOp { .. }
-            | SessionError::HeterogeneousExecutionUnsupported { .. },
-        ) => {
-            return Ok(None);
-        }
-        Err(error) => return Err(error),
-    };
-    build_host_candidate(
+    if plan.partitions.iter().all(Partition::is_extracted) {
+        let retained = full_host_order.then(|| Box::new(plan));
+        return Ok(ControlFlow::Continue(retained));
+    }
+    let session = build_host_candidate(
         plan,
         graph,
         weights,
@@ -207,7 +208,11 @@ pub(super) fn try_build_ordered_host_cover(
         log_growing_symbols,
         preparation,
         selected,
-    )
+    )?;
+    Ok(match session {
+        Some(session) => ControlFlow::Break(session),
+        None => ControlFlow::Continue(None),
+    })
 }
 
 impl HostTerminal {
@@ -888,6 +893,7 @@ fn build_explicit_host_pair(
         false,
         &std::cell::OnceCell::new(),
     )?
+    .break_value()
     .ok_or(decline)
 }
 

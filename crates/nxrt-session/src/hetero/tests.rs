@@ -5858,7 +5858,9 @@ fn legacy_placement_distinguishes_custom_source_from_runtime_markers() {
         let before = SOURCE_LEAF_DISCOVERY_CALLS.get();
         let scored_before = crate::placement::SCORED_SOURCE_LEAF_PROBES.get();
         for error in [
-            classify_ordered_mixed_placement(&graph, &slots, &limits).unwrap_err(),
+            OrderedRegionSource::Original
+                .classify(&graph, &slots, &limits)
+                .unwrap_err(),
             planner.plan(&graph, None, &limits).unwrap_err(),
         ] {
             assert!(
@@ -15371,6 +15373,179 @@ fn compiled_host_cover_keeps_data_dependent_shapes_inside_the_offer() {
 }
 
 #[test]
+fn shared_host_boundaries_follow_the_allocator_across_standalone_placement() {
+    let graph = build_chain(&["Neg", "Abs", "Neg"]);
+    let limits = OnnxLoadLimits::default();
+    let cpu = cpu_slot(1);
+    let mut host = AcceleratorEp::new(vec!["Neg"]);
+    host.device = DeviceId::cpu();
+    host.host_model_paths = Some(ModelPathLog::default());
+    host.host_buffer_fallback = Some(cpu.provider.clone());
+    let host = Arc::new(host);
+    let slot = ProviderPlacement {
+        ep: EpId(0),
+        provider: host.clone(),
+    };
+    let original = [slot.clone(), cpu];
+    let replacement = [slot, cpu_slot(1)];
+    let weights = weights();
+    for (providers, copies) in [(&replacement, 2), (&original, 0)] {
+        let PlacementDecision::Heterogeneous(classified) =
+            classify_placement(&graph, providers, &limits).unwrap()
+        else {
+            panic!("three standalone regions");
+        };
+        let selected = plan(&graph, providers, &limits).unwrap();
+        let assigned = plan_assigned(Cow::Borrowed(&graph), false, providers, |id| {
+            selected.node_placement.get(&id).copied()
+        })
+        .unwrap();
+        for plan in [selected, *classified, assigned] {
+            assert_eq!(plan.partitions.len(), 3);
+            assert!(plan.partitions.iter().all(Partition::is_extracted));
+            assert_eq!(plan.transfers.len(), copies);
+            if copies == 0 {
+                assert_eq!(
+                    &*plan.shared_host_boundaries,
+                    &[(EpId(0), EpId(1)), (EpId(1), EpId(0))]
+                );
+                let error = SessionPlan::build(
+                    plan.clone(),
+                    &graph,
+                    &weights,
+                    &replacement,
+                    &replacement[1].provider,
+                    None,
+                    &limits,
+                )
+                .err()
+                .expect("an unrelated CPU cannot reuse the old proof");
+                assert!(
+                    error.to_string().contains("lost its allocator proof"),
+                    "{error}"
+                );
+            }
+            let mut session = SessionPlan::build(
+                plan,
+                &graph,
+                &weights,
+                providers,
+                &providers[1].provider,
+                None,
+                &limits,
+            )
+            .unwrap();
+            for data in [[1., -2., 3., -4.], [-7., 8., 9., -10.]] {
+                let input = Tensor::from_f32(&[4], &data).unwrap();
+                let feeds = [("x", &input)];
+                assert_byte_identical(&session.run(&feeds).unwrap(), &reference(&graph, &feeds));
+                assert_eq!(session.routing().unwrap().last_transfer_count(), copies);
+            }
+        }
+    }
+    assert!(
+        host.host_model_paths
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(host.compiled_host_claims.lock().unwrap().is_empty());
+}
+
+#[test]
+fn ordered_host_cover_keeps_the_first_standalone_selection() {
+    let limits = OnnxLoadLimits::default();
+    for (tail, implicit) in [
+        (None, false),
+        (Some("Relu"), false),
+        (Some("RandomUniformLike"), true),
+    ] {
+        let mut ops = vec!["Neg", "Abs"];
+        ops.extend(tail);
+        let mut graph = build_chain(&ops);
+        if implicit {
+            let id = graph.value(graph.outputs()[0]).producer().unwrap();
+            let mut node = graph.node(id).clone();
+            node.attributes.insert("seed".into(), Attribute::Float(31.));
+            graph.replace_node(id, node);
+        }
+        let order = crate::ExecutionProviderOrder::new(accel_slot(0, vec!["Neg"]).provider)
+            .then(accel_slot(1, vec!["Abs"]).provider);
+        let cpu = (!implicit)
+            .then(|| Arc::new(CpuExecutionProvider::new().unwrap()) as Arc<dyn ExecutionProvider>);
+        let passes = ORDERED_LEGACY_DISCOVERY_CALLS.get();
+        let probes = SOURCE_LEAF_DISCOVERY_CALLS.get();
+        let mut session = crate::session_build::build_ordered_with_mode(
+            graph.clone(),
+            weights(),
+            order,
+            false,
+            true,
+            cpu.clone(),
+            None,
+            &limits,
+        )
+        .unwrap();
+        let regions = &session.routing().unwrap().program.plan.partitions;
+        assert_eq!(regions.len(), ops.len());
+        assert!(regions.iter().all(Partition::is_extracted));
+        if let Some(cpu) = cpu {
+            assert!(Arc::ptr_eq(&cpu, session.allocation_provider()));
+        }
+        let mut direct = crate::session_build::build(
+            graph.clone(),
+            weights(),
+            cpu_slot(0).provider,
+            None,
+            None,
+            &limits,
+        )
+        .unwrap();
+        for data in [[1., -2., 3., -4.], [-7., 8., 9., -10.]] {
+            let input = Tensor::from_f32(&[4], &data).unwrap();
+            let feeds = [("x", &input)];
+            assert_byte_identical(&session.run(&feeds).unwrap(), &direct.run(&feeds).unwrap());
+        }
+        assert_eq!(ORDERED_LEGACY_DISCOVERY_CALLS.get() - passes, 0);
+        assert_eq!(SOURCE_LEAF_DISCOVERY_CALLS.get() - probes, ops.len());
+    }
+}
+
+#[test]
+fn ordered_host_cover_reconsiders_the_standalone_kernels_of_a_declining_compiler() {
+    let graph = build_chain(&["Neg", "Abs", "Relu"]);
+    let mut primary = AcceleratorEp::new(vec!["Neg"]);
+    primary.host_model_paths = Some(ModelPathLog::default());
+    primary.host_offers = Some(vec![]);
+    let order = crate::ExecutionProviderOrder::new(Arc::new(primary))
+        .then(accel_slot(1, vec!["Neg", "Abs"]).provider)
+        .then(accel_slot(2, vec!["Relu"]).provider);
+    let passes = ORDERED_LEGACY_DISCOVERY_CALLS.get();
+    let mut session = crate::session_build::build_ordered_with_mode(
+        graph.clone(),
+        weights(),
+        order,
+        false,
+        true,
+        None,
+        None,
+        &OnnxLoadLimits::default(),
+    )
+    .unwrap();
+    assert_eq!(ORDERED_LEGACY_DISCOVERY_CALLS.get() - passes, 1);
+    let regions = &session.routing().unwrap().program.plan.partitions;
+    assert_eq!(
+        regions.iter().map(|part| part.ep).collect::<Vec<_>>(),
+        [EpId(0), EpId(1), EpId(2)]
+    );
+    let input = Tensor::from_f32(&[4], &[-2., 1., 3., -4.]).unwrap();
+    let feeds = [("x", &input)];
+    assert_byte_identical(&session.run(&feeds).unwrap(), &reference(&graph, &feeds));
+}
+
+#[test]
 fn shared_host_boundary_requires_the_same_fallback_instance_at_build() {
     let cpu = cpu_slot(1);
     let mut host = AcceleratorEp::new(vec!["Add"]);
@@ -19486,6 +19661,7 @@ fn ordered_graph_claims_only_restrict_the_selected_extracted_regions() {
         } else {
             Arc::new(CpuExecutionProvider::new().unwrap())
         };
+        let passes = ORDERED_LEGACY_DISCOVERY_CALLS.get();
         let mut session = crate::session_build::build_ordered_with_mode(
             graph.clone(),
             weights(),
@@ -19506,6 +19682,9 @@ fn ordered_graph_claims_only_restrict_the_selected_extracted_regions() {
             host.compiled_host_claims.lock().unwrap().len(),
             usize::from(compiled && mixed)
         );
+        if !compiled {
+            assert_eq!(ORDERED_LEGACY_DISCOVERY_CALLS.get(), passes);
+        }
         let input = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
         assert_eq!(
             session.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
@@ -24108,7 +24287,7 @@ fn planner_declines_device_string_claims_and_rejects_cross_provider_string_trans
     assert!(error.contains("tensor(string) 'joined'"), "{error}");
     assert!(error.contains("crosses EpId(1) -> EpId(0)"), "{error}");
     assert!(matches!(
-        classify_ordered_mixed_placement(&graph, &providers, &OnnxLoadLimits::default()),
+        OrderedRegionSource::Original.classify(&graph, &providers, &OnnxLoadLimits::default()),
         Err(SessionError::HeterogeneousExecutionUnsupported { placement_summary })
             if placement_summary.contains("tensor(string) 'joined'")
     ));
@@ -37301,7 +37480,9 @@ fn ordered_unexecutable_legacy_splits_allow_a_closed_device_host_cover() {
             device_peer
         );
         if graph_claim {
-            let discovery = classify_ordered_mixed_placement(&graph, &slots, &limits).unwrap();
+            let discovery = OrderedRegionSource::Original
+                .classify(&graph, &slots, &limits)
+                .unwrap();
             assert!(
                 matches!(discovery, OrderedMixedPlacement::GraphClaimConflict { placement_summary }
                     if placement_summary.contains("graph-backed claim")),
@@ -38192,7 +38373,7 @@ fn legacy_mixed_discovery_does_not_probe_compile_only_source_leaves() {
     ];
     let before = SOURCE_LEAF_DISCOVERY_CALLS.get();
     assert!(matches!(
-        classify_ordered_mixed_placement(&graph, &slots, &limits),
+        OrderedRegionSource::Original.classify(&graph, &slots, &limits),
         Ok(OrderedMixedPlacement::Admitted(
             PlacementDecision::SingleProvider(EpId(0))
         ))
@@ -38206,7 +38387,9 @@ fn legacy_mixed_discovery_does_not_probe_compile_only_source_leaves() {
     for (available, uncovered) in [(vec![], "Neg"), (vec!["Neg"], "Relu")] {
         slots[2].provider = Arc::new(AcceleratorEp::new(available));
         let before = SOURCE_LEAF_DISCOVERY_CALLS.get();
-        let error = classify_ordered_mixed_placement(&graph, &slots, &limits).unwrap_err();
+        let error = OrderedRegionSource::Original
+            .classify(&graph, &slots, &limits)
+            .unwrap_err();
         let SessionError::UnsupportedOp {
             op_type,
             execution_providers,
@@ -38249,7 +38432,7 @@ fn legacy_mixed_discovery_does_not_probe_compile_only_source_leaves() {
     let (custom_source, _) = deferred_device_graph();
     let before = SOURCE_LEAF_DISCOVERY_CALLS.get();
     assert!(matches!(
-        classify_ordered_mixed_placement(&custom_source, &slots, &limits),
+        OrderedRegionSource::Original.classify(&custom_source, &slots, &limits),
         Err(SessionError::UnsupportedOp { .. })
     ));
     assert_eq!(
@@ -38358,7 +38541,7 @@ fn ordered_implicit_cpu_nomination_does_not_hide_device_host_coverage() {
                 cpu_slot(2),
             ];
             assert!(matches!(
-                classify_ordered_mixed_placement(&graph, &slots, &OnnxLoadLimits::default()),
+                OrderedRegionSource::Original.classify(&graph, &slots, &OnnxLoadLimits::default()),
                 Ok(OrderedMixedPlacement::Admitted(
                     PlacementDecision::SingleProvider(EpId(2))
                 ))
