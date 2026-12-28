@@ -259,13 +259,21 @@ are separate stages.
 
 ## Video U-Net prediction
 
-Use `VideoUnet { batch, frames, height, width, tokens }.import_motion(...)`
+Set `compute: VideoCompute::Checkpoint` on `VideoUnet` to run convolutions,
+attention and projections in the stored F16, BF16 or F32 precision.
+Choose `VideoCompute::Float32` for FP32 reference computation. Both
+modes keep graph inputs and outputs in FP32 and bind the same original
+weights. Time features and temporal mixing coefficients are evaluated
+in FP32 before casting to the activation type. Lower precision can change
+the prediction and the sampled trajectory.
+
+Use `VideoUnet { batch, frames, height, width, tokens, compute }.import_motion(...)`
 on a combined `UNetMotionModel` component directory. Call `into_transformer()`
 to package the prediction as a standalone workflow. Supply FP32 `sample`
 [B,C,F,H,W], `timestep` [B] and per-frame `encoder_hidden_states`
 [B*F,tokens,cross_attention_dim] in clip-major order. Read `noise_pred`
 with the sample shape. The graph reads original F16, BF16 or F32 weights
-and the saved position buffers, with FP32 computation. Choose F up to
+and the saved position buffers. Choose F up to
 `motion_max_seq_length`. The profile supports symmetric block depths,
 optional middle motion and affine or pointwise spatial projections.
 Separate adapters, additional embeddings and asymmetric depths are unsupported.

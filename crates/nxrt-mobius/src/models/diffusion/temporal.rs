@@ -15,10 +15,11 @@ pub struct TemporalResidual {
     pub time: Linear,
     pub mixer: Parameter,
 }
-fn mix_weight(op: &mut OpBuilder<'_>, p: &Parameter) -> Result<Value> {
+fn mix_weight(op: &mut OpBuilder<'_>, p: &Parameter, dtype: DataType) -> Result<Value> {
     let x = read_parameter(op, p, DataType::Float32)?;
     let alpha = op.onnx("Sigmoid", &[(&x).into()], &[])?;
-    op.onnx("Sub", &[Input::F32(1.), (&alpha).into()], &[])
+    let weight = op.onnx("Sub", &[Input::F32(1.), (&alpha).into()], &[])?;
+    op.cast(&weight, dtype)
 }
 impl TemporalResidual {
     pub(super) fn forward(
@@ -58,7 +59,7 @@ impl TemporalResidual {
             }
         }
         // The temporal branch already includes the spatial residual.
-        let w = mix_weight(op, &self.mixer)?;
+        let w = mix_weight(op, &self.mixer, ctx.dtype)?;
         let y = op.mul(&y, &w)?;
         let y = op.transpose(&y, &[0, 2, 1, 3])?;
         let y = op.reshape(&y, &shape)?;
@@ -100,7 +101,7 @@ impl TemporalAttention {
         ))?;
         let pos = self.position.forward(op, ids)?;
         let pos = op.reshape_to(&pos, &[1, f, c])?;
-        let weight = mix_weight(op, &self.mixer)?;
+        let weight = mix_weight(op, &self.mixer, self.position.dtype)?;
         for (space, time) in spatial.iter().zip(&self.layers) {
             rows = space.clip_attention(op, rows, context, b)?;
             let z = op.reshape_to(&rows, &[b, f, -1, c])?;
