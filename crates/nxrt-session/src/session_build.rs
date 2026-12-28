@@ -13,7 +13,7 @@ use nxrt_shape_inference::{InferenceRegistry, MergePolicy};
 #[cfg(test)]
 use crate::executor::NodeStateScope;
 use crate::executor::{
-    BuildEnvironment, ChildBuildRequest, ChildCompiler, Executor, RegionAdmission,
+    BuildEnvironment, ChildBuildRequest, ChildCompiler, Executor, RegionAdmission, RegionBoundary,
     SelectedBuildFailure, SelectedBuildOptions, host_strings, prepare_execution,
     validate_cpu_fallback,
 };
@@ -45,6 +45,35 @@ struct BuildPlacement {
 }
 
 impl BuildPlacement {
+    fn compile(
+        self,
+        graph: Graph,
+        weights: Arc<WeightStore>,
+        ep: Arc<dyn ExecutionProvider>,
+        environment: BuildEnvironment,
+        admission: RegionAdmission,
+    ) -> std::result::Result<Executor, SelectedBuildFailure> {
+        let options = selected_options(
+            self.preparation,
+            self.log_growing_symbols,
+            self.preserve_single_opset,
+            &weights,
+            &environment,
+        );
+        Executor::build_selected_with_failure_phase(
+            graph,
+            weights,
+            ep,
+            environment,
+            options,
+            RegionBoundary::KernelOwned {
+                admission,
+                ordered_probe: matches!(self.selection, Selection::Ordered(_)),
+                child_compiler: &|| child_compiler(self.runtime_policy()),
+            },
+        )
+    }
+
     fn runtime_policy(self) -> crate::SessionRuntimePolicy {
         crate::SessionRuntimePolicy {
             require_cuda: self.require_cuda,
@@ -1206,7 +1235,6 @@ fn build_selected_for_session_with_failure_phase(
     placement: BuildPlacement,
     environment: BuildEnvironment,
 ) -> std::result::Result<Executor, SelectedBuildFailure> {
-    let options = selected_options(placement, &weights, &environment, false);
     let admission = match placement.selection {
         Selection::Assigned(_) => RegionAdmission::Direct,
         Selection::Automatic | Selection::Ordered(_) => {
@@ -1232,14 +1260,7 @@ fn build_selected_for_session_with_failure_phase(
             environment.clone(),
         )
     });
-    let result = Executor::build_selected_with_failure_phase(
-        graph,
-        weights,
-        ep,
-        environment,
-        options,
-        admission,
-    );
+    let result = placement.compile(graph, weights, ep, environment, admission);
     // Never retry a failed rollback or an error from an accepted build.
     let Err(SelectedBuildFailure::ProviderPreparation(
         nxrt_executor::RuntimeError::CoverageDeclined(report),
@@ -1272,18 +1293,17 @@ fn build_replacement(
 ) -> std::result::Result<Executor, SelectedBuildFailure> {
     let cpu = mixed::authorize_whole_fallback(&graph, requested, &environment, placement)
         .map_err(|error| SelectedBuildFailure::Build(policy_error(error)))?;
-    let options = selected_options(placement, &weights, &environment, false);
     // Once selected, the replacement is final. Its own preparation or
     // compilation failure cannot reopen discovery.
-    let exec = Executor::build_selected(
-        graph,
-        weights,
-        cpu,
-        environment,
-        options,
-        RegionAdmission::Replacement(report),
-    )
-    .map_err(SelectedBuildFailure::Build)?;
+    let exec = placement
+        .compile(
+            graph,
+            weights,
+            cpu,
+            environment,
+            RegionAdmission::Replacement(report),
+        )
+        .map_err(|failure| SelectedBuildFailure::Build(failure.into_error()))?;
     if let Some(report) = exec.execution_provider_fallback_report() {
         eprintln!(
             "[nxrt-warning] {report}. Pin the requested provider to reject whole-graph fallback"
@@ -1299,28 +1319,19 @@ pub(super) fn build_region(
     weights: Arc<WeightStore>,
     ep: Arc<dyn ExecutionProvider>,
     preparation: crate::PreparationOptions,
-    policy: crate::SessionRuntimePolicy,
-    storage: nxrt_ep_api::TensorBodyOutputStorage,
+    log_growing_symbols: bool,
     environment: BuildEnvironment,
 ) -> Result<Executor> {
     if let Some(fallback) = &environment.fallback_ep {
         validate_cpu_fallback(fallback.as_ref())?;
     }
     prepare_execution(&mut graph)?;
-    let placement = BuildPlacement {
-        preparation,
-        require_cuda: policy.require_cuda,
-        log_growing_symbols: policy.log_growing_symbols,
-        hetero_enabled: false,
-        unclaimed_host_discovery: false,
-        selection: Selection::Automatic,
-        preserve_single_opset: false,
-    };
     let options = selected_options(
-        placement,
+        preparation,
+        log_growing_symbols,
+        false,
         &weights,
         &environment,
-        storage == nxrt_ep_api::TensorBodyOutputStorage::CallerProvided,
     );
     Ok(Executor::build_selected(
         graph,
@@ -1328,27 +1339,25 @@ pub(super) fn build_region(
         ep,
         environment,
         options,
-        RegionAdmission::Direct,
+        RegionBoundary::CallerProvided,
     )?)
 }
 
 fn selected_options(
-    placement: BuildPlacement,
+    preparation: crate::PreparationOptions,
+    log_growing_symbols: bool,
+    preserve_single_opset: bool,
     weights: &Arc<WeightStore>,
     environment: &BuildEnvironment,
-    preallocated_outputs: bool,
 ) -> SelectedBuildOptions {
-    let mut pass_context = placement.preparation.pass_context(weights);
+    let mut pass_context = preparation.pass_context(weights);
     if let Some(path) = environment.model_path.as_deref() {
         pass_context = pass_context.with_model_path(path);
     }
     SelectedBuildOptions {
-        preallocated_outputs,
         pass_context,
-        ordered_probe: matches!(placement.selection, Selection::Ordered(_)),
-        preserve_single_opset: placement.preserve_single_opset,
-        log_growing_symbols: placement.log_growing_symbols,
-        child_compiler: child_compiler(placement.runtime_policy()),
+        preserve_single_opset,
+        log_growing_symbols,
         default_host_provider: Some(new_cpu_provider),
     }
 }
@@ -1436,14 +1445,11 @@ fn build_funded_sibling(
         let registry = InferenceRegistry::native_runtime_registry();
         let opset_imports = graph.opset_imports().clone();
         registry.infer_graph(&mut graph, &opset_imports, MergePolicy::Permissive)?;
-        SessionPlan::direct(build_region(
+        SessionPlan::direct(selected.rebuild_sibling(
             graph,
-            Arc::clone(selected.weights()),
-            Arc::clone(selected.provider()),
-            crate::PreparationOptions::Fixed,
-            runtime_policy,
-            nxrt_ep_api::TensorBodyOutputStorage::KernelOwned,
-            selected.sibling_environment(),
+            crate::PreparationOptions::Fixed.pass_context(selected.weights()),
+            runtime_policy.log_growing_symbols,
+            &|| child_compiler(runtime_policy),
         )?)
     };
     if private_leaf {

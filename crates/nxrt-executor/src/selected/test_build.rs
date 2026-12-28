@@ -119,13 +119,10 @@ fn build_selected(
     environment: BuildEnvironment,
 ) -> Result<Executor> {
     let options = || SelectedBuildOptions {
-        preallocated_outputs: false,
         pass_context: nxrt_ir::graph_rewrite::PassContext::new().with_required_only(),
-        ordered_probe: false,
         preserve_single_opset: false,
         log_growing_symbols,
         default_host_provider: Some(auto_detect_cpu_ep),
-        child_compiler: child_policy(require_cuda, log_growing_symbols),
     };
     let admission = RegionAdmission::candidate(ep.as_ref(), require_cuda);
     let retry = (matches!(
@@ -136,7 +133,20 @@ fn build_selected(
     ) && !ep.requires_exclusive_graph_claim()
         && (environment.fallback_ep.is_some() || ep.allows_implicit_cpu_retry()))
     .then(|| (graph.clone(), weights.clone(), environment.clone()));
-    let result = Executor::build_selected(graph, weights, ep, environment, options(), admission);
+    let compiler = || child_policy(require_cuda, log_growing_symbols);
+    let boundary = |admission| RegionBoundary::KernelOwned {
+        admission,
+        ordered_probe: false,
+        child_compiler: &compiler,
+    };
+    let result = Executor::build_selected(
+        graph,
+        weights,
+        ep,
+        environment,
+        options(),
+        boundary(admission),
+    );
     let Err(RuntimeError::CoverageDeclined(report)) = result else {
         return result;
     };
@@ -163,6 +173,6 @@ fn build_selected(
         cpu,
         environment,
         options(),
-        RegionAdmission::Replacement(report),
+        boundary(RegionAdmission::Replacement(report)),
     )
 }

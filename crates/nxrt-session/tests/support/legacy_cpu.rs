@@ -1,14 +1,10 @@
 //! Direct CPU kernel reference for testing Microsoft ingress lowering.
-#[allow(
-    clippy::result_large_err,
-    reason = "ChildCompiler uses the executor error type"
-)]
 pub fn build(
     bytes: &[u8],
     cpu: nxrt_ep_cpu::CpuExecutionProvider,
 ) -> nxrt_executor::selected::Executor {
     use nxrt_executor::selected::{
-        BuildEnvironment, ChildCompiler, Executor, SelectedBuildOptions,
+        BuildEnvironment, Executor, RegionAdmission, RegionBoundary, SelectedBuildOptions,
     };
     let mut graph = nxrt_loader::load_model_bytes(bytes, &Default::default()).unwrap();
     nxrt_executor::selected::prepare_execution(&mut graph).unwrap();
@@ -25,15 +21,16 @@ pub fn build(
             shared_weights: None,
         },
         SelectedBuildOptions {
-            preallocated_outputs: false,
             pass_context: nxrt_ir::graph_rewrite::PassContext::new().with_required_only(),
             log_growing_symbols: false,
-            ordered_probe: false,
             preserve_single_opset: true,
-            child_compiler: ChildCompiler::new(|_| unreachable!("flat reference graph")),
             default_host_provider: None,
         },
-        nxrt_executor::selected::RegionAdmission::Direct,
+        RegionBoundary::KernelOwned {
+            admission: RegionAdmission::Direct,
+            ordered_probe: false,
+            child_compiler: &|| unreachable!("flat reference graph"),
+        },
     )
     .unwrap()
 }
