@@ -82,7 +82,11 @@ noise. Explicit noise supplies the batch size unless specified, in which
 case both must agree. Seeded requests default to the exported batch size.
 The batch times the package T5 capacity must fit 1,048,576 tokens.
 
-AnimateDiff uses the same batch control for ordered frames.
+AnimateDiff uses the same batch control for ordered frames. In dynamic
+packages the UNet denoises the entire clip together. A second workflow
+loop runs the spatial VAE and optional checker one frame at a time to
+bound activation memory. It appends RGB frames and any checker decisions
+in order along axis zero. The caller receives the complete clip.
 Frame walks and explicit stream profiles retain their exported dimensions.
 
 `--model-format binary|textproto|json` applies to every graph. Use

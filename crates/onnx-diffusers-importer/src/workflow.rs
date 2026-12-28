@@ -656,6 +656,15 @@ fn assemble(
         )?,
         transform("pixels", limits, &image, 0.5, 0.5, true)?,
     ];
+    // The temporal UNet sees every frame. Only the spatial decoder and
+    // its per-image postprocessing are independent across rows.
+    let decode_rows = frame_limit.is_some() && dynamic_rows;
+    if decode_rows {
+        stages.push(Stage::policy(
+            "latent_row",
+            nxrt_mobius::models::diffusion::policy::latent_row(limits, c)?,
+        ));
+    }
     stages.extend(checker);
     let prepare = |name| {
         invoke(
@@ -946,27 +955,57 @@ fn assemble(
     } else {
         "state"
     };
-    workflow = workflow
-        .step(invoke("normalize", [("x", source)], [("y", "latent")]))
-        .step(invoke("vae", [("latent", "latent")], [("image", "raw")]))
-        .step(invoke("pixels", [("x", "raw")], [("y", "rgb")]));
-    workflow = if checked {
+    workflow = workflow.step(invoke("normalize", [("x", source)], [("y", "latent")]));
+    let mut decode = Vec::new();
+    let input = if decode_rows {
+        decode.push(invoke(
+            "latent_row",
+            [("latent", "latent"), ("index", "row_index")],
+            [("row", "row_latent")],
+        ));
+        "row_latent"
+    } else {
+        "latent"
+    };
+    decode.push(invoke("vae", [("latent", input)], [("image", "raw")]));
+    decode.push(invoke("pixels", [("x", "raw")], [("y", "rgb")]));
+    let emit = |output: &str, value: &str| WorkflowStep::Emit {
+        value: value.into(),
+        output: output.into(),
+        when: None,
+        valid_length: None,
+        stream: None,
+        mode: if decode_rows {
+            WorkflowEmitMode::Append
+        } else {
+            WorkflowEmitMode::Replace
+        },
+        axis: decode_rows.then_some(0),
+    };
+    let rgb = if checked {
         let mut flags = contract("bool", &[b])?;
         if batch.dynamic() {
             flags.shape[0] = TensorDimension::Symbol("image_batch".into());
         }
-        workflow
-            .output("flagged", WorkflowOutputRole::Tensor, flags)
-            .step(invoke(
-                "checker",
-                [("rgb", "rgb")],
-                [("checked", "checked"), ("flagged", "decisions")],
-            ))
-            .emit("flagged", "decisions", WorkflowEmitMode::Replace)
-            .emit("image", "checked", WorkflowEmitMode::Replace)
+        workflow = workflow.output("flagged", WorkflowOutputRole::Tensor, flags);
+        decode.push(invoke(
+            "checker",
+            [("rgb", "rgb")],
+            [("checked", "checked"), ("flagged", "decisions")],
+        ));
+        decode.push(emit("flagged", "decisions"));
+        "checked"
     } else {
-        workflow.emit("image", "rgb", WorkflowEmitMode::Replace)
+        "rgb"
     };
+    decode.push(emit("image", rgb));
+    if decode_rows {
+        workflow = workflow.step(counted_loop(decode, vec![], "actual_batch", "row_index")?);
+    } else {
+        for step in decode {
+            workflow = workflow.step(step);
+        }
+    }
     let mut shared = workflow.build()?;
     shared.inputs = conditioned.inputs;
     let mut builder = image_programs(shared, request, text_request)?;
@@ -1472,15 +1511,24 @@ fn state_cell(contract: TensorContract, initial: &str) -> nxrt_metadata::Workflo
     }
 }
 fn sampling_loop(body: Vec<WorkflowStep>, carried: Vec<WorkflowCarry>) -> Result<WorkflowStep> {
+    counted_loop(body, carried, "count", "index")
+}
+
+fn counted_loop(
+    body: Vec<WorkflowStep>,
+    carried: Vec<WorkflowCarry>,
+    count: &str,
+    index: &str,
+) -> Result<WorkflowStep> {
     Ok(WorkflowStep::Loop {
         setup: vec![],
         steps: body,
         continue_when: "repeat".into(),
-        max_iterations: "count".into(),
+        max_iterations: count.into(),
         termination: Default::default(),
         iteration: Some(Box::new(WorkflowLoopIteration {
             locality_group: None,
-            value: "index".into(),
+            value: index.into(),
             contract: contract("int64", &[])?,
         })),
         carried,

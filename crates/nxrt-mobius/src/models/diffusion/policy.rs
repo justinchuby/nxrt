@@ -628,6 +628,24 @@ fn expand_guidance(g: &mut GraphBuilder, ids: &Value) -> Result<()> {
     g.output("guidance", &values)
 }
 
+/// Select a single NCHW row for an independent spatial decoder, preserving rank.
+pub fn latent_row(limits: Limits, channels: usize) -> Result<Graph> {
+    let mut g = GraphBuilder::new(limits);
+    let dims = vec![
+        g.symbol("rows")?,
+        channels.into(),
+        g.symbol("height")?,
+        g.symbol("width")?,
+    ];
+    let latent = g.input("latent", F, dims)?;
+    let index = g.input("index", DataType::Int64, vec![])?;
+    let mut op = g.ops();
+    let indices = op.reshape_to(&index, &[1])?;
+    let row = op.onnx("Gather", &[(&latent).into(), (&indices).into()], &[])?;
+    g.output("row", &row)?;
+    g.finish()
+}
+
 fn schedule_row(g: &mut GraphBuilder, width: usize) -> Result<Value> {
     let n = g.symbol("steps")?;
     let step = g.input("step", DataType::Int64, vec![])?;
