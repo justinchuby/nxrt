@@ -13,6 +13,57 @@ fn ready(primary: &Fixture, ticket: ResidentTicket) -> ReadyResidentStep {
 }
 
 #[test]
+fn synchronous_device_copies_reserve_every_input_before_io() {
+    let (group, spec) = profiles();
+    let (_primary, primary) = fixture("fund-source", "growth-source", &group, &spec, 2);
+    let exercise = |label, capacity, run: &dyn Fn(&Fixture, &ResidentHandle) -> Result<()>| {
+        let head = start(&primary.plan, &spec);
+        let pin = head.pin().unwrap();
+        let (_dir, dst) = fixture(label, "growth-allocation-failure", &group, &spec, capacity);
+        let before = primary.bytes();
+        let error = run(&dst, &head).unwrap_err();
+        assert!(
+            matches!(&error, SessionError::ResidentHandoff { slot, .. } if slot == "x"),
+            "{label}: {error}"
+        );
+        assert_eq!(
+            (primary.bytes(), dst.bytes(), dst.live_allocations()),
+            (before, 0, 0),
+            "{label}"
+        );
+        assert_eq!(head.version().unwrap(), *pin.version());
+        dst.plan.stream().ensure_idle().unwrap();
+        run(&dst, &head).unwrap();
+        assert_eq!(dst.bytes(), if capacity == 2 { 20 } else { 36 }, "{label}");
+    };
+    exercise("fund-seed", 2, &|dst, _| {
+        dst.plan.start(&initial_bundle(&spec)).map(drop)
+    });
+    exercise("fund-upload", 2, &|dst, _| {
+        let checkpoint = StateHandle::new(initial_bundle(&spec)).pin().unwrap();
+        dst.plan.upload_checkpoint(&checkpoint, COPY).map(drop)
+    });
+    exercise("fund-bridge", 2, &|dst, head| {
+        dst.plan
+            .plan_handoff(&head.pin()?)?
+            .stage(head, COPY)
+            .map(drop)
+    });
+    exercise("fund-standby", 2, &|dst, head| {
+        ready(&primary, reserve(head))
+            .publish_with_standby(&dst.plan, COPY, |_| Ok(StateDecision::Publish))
+            .map(drop)
+    });
+    exercise("fund-growth", 4, &|dst, head| {
+        let seed = initializer();
+        dst.plan
+            .plan_growth(reserve(head), &[change(&seed)])?
+            .stage(LIMITS)
+            .map(drop)
+    });
+}
+
+#[test]
 fn standby_checks_cost_identity_and_decision_before_copying() {
     let (group, spec) = profiles();
     let (_a, a) = fixture("admit-primary", "growth-source", &group, &spec, 2);

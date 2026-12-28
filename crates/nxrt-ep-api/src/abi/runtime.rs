@@ -670,11 +670,7 @@ impl ResolvedDeviceInvocation<'_> {
         bytes: &[u8],
         loan: &mut Option<super::PluginDeviceAllocation>,
     ) -> Result<super::PluginDeviceTensor> {
-        let storage = if loan.is_some() {
-            super::device::ResidentUploadStorage::Caller(loan)
-        } else {
-            super::device::ResidentUploadStorage::Allocate
-        };
+        let storage = super::device::ResidentUploadStorage::reuse(loan);
         super::device::upload_resident_input(
             self.shared,
             &self.partition,
@@ -686,19 +682,22 @@ impl ResolvedDeviceInvocation<'_> {
     }
 
     /// Upload a retained, aligned Host input using this runtime's reusable
-    /// allocator and synchronous transfer. A successful copy releases the
+    /// allocator and synchronous transfer. Supply an exact loan or leave
+    /// it empty for allocation. A successful copy releases the
     /// Host owner immediately. An uncertain copy quarantines both endpoints.
     pub fn upload_retained_input(
         &self,
         stream: &super::PluginDeviceStream,
         slot: usize,
         bytes: crate::HostOutputBytes,
+        loan: &mut Option<super::PluginDeviceAllocation>,
     ) -> Result<super::PluginDeviceTensor> {
         super::device::upload_retained_input(
             self.shared,
             &self.partition,
             slot,
             bytes,
+            super::device::ResidentUploadStorage::reuse(loan),
             Some(stream),
         )
     }
@@ -1061,7 +1060,14 @@ impl PreparedDeviceInvocation {
         extents: Option<&HashMap<nxrt_ir::SymbolId, usize>>,
     ) -> Result<super::PluginDeviceTensor> {
         let contract = self.geometry().invocation_partition(extents)?;
-        super::device::upload_retained_input(&self.kernel.shared, &contract, slot, bytes, None)
+        super::device::upload_retained_input(
+            &self.kernel.shared,
+            &contract,
+            slot,
+            bytes,
+            super::device::ResidentUploadStorage::Allocate,
+            None,
+        )
     }
 
     /// Fill one input-sized Host range and upload it synchronously. An
@@ -1086,7 +1092,7 @@ impl PreparedDeviceInvocation {
     ) -> Result<super::PluginDeviceTensor> {
         let mut staged = self.stage_input(slot, extents, initial)?;
         fill(staged.bytes_mut())?;
-        staged.upload(None)
+        staged.upload(None, &mut None)
     }
 
     /// Prepare the same bytes as [Self::upload_input_with] but allow a

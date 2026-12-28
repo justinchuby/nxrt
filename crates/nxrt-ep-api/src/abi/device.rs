@@ -2172,6 +2172,16 @@ pub(super) enum ResidentUploadStorage<'a> {
     Caller(&'a mut Option<PluginDeviceAllocation>),
 }
 
+impl<'a> ResidentUploadStorage<'a> {
+    pub(super) fn reuse(loan: &'a mut Option<PluginDeviceAllocation>) -> Self {
+        if loan.is_some() {
+            Self::Caller(loan)
+        } else {
+            Self::Allocate
+        }
+    }
+}
+
 // Borrow the owners together only after checking the stream's exact
 // runtime. A standalone upload creates its allocator on demand.
 struct UploadResources<'a> {
@@ -2244,13 +2254,18 @@ impl<'a> StagedDeviceInput<'a> {
     }
 
     /// Finish synchronously, optionally reusing the exact runtime's allocator
-    /// and transfer. An ambiguous copy quarantines both endpoints.
-    pub fn upload(self, stream: Option<&PluginDeviceStream>) -> Result<PluginDeviceTensor> {
+    /// and transfer. Supply an exact loan or leave it empty for allocation.
+    /// An ambiguous copy quarantines both endpoints.
+    pub fn upload(
+        self,
+        stream: Option<&PluginDeviceStream>,
+        loan: &mut Option<PluginDeviceAllocation>,
+    ) -> Result<PluginDeviceTensor> {
         upload_prepared(
             self.shared,
             &self.contract.inputs[self.slot],
             self.slot,
-            ResidentUploadStorage::Allocate,
+            ResidentUploadStorage::reuse(loan),
             stream,
             UploadSource::Staged(self.staging),
         )
@@ -2273,6 +2288,7 @@ pub(super) fn upload_retained_input(
     contract: &Partition,
     slot: usize,
     bytes: crate::HostOutputBytes,
+    storage: ResidentUploadStorage<'_>,
     stream: Option<&PluginDeviceStream>,
 ) -> Result<PluginDeviceTensor> {
     let spec = checked_upload_spec(contract, slot, bytes.len())?;
@@ -2287,7 +2303,7 @@ pub(super) fn upload_retained_input(
         shared,
         spec,
         slot,
-        ResidentUploadStorage::Allocate,
+        storage,
         stream,
         UploadSource::Retained(bytes),
     )
@@ -4192,11 +4208,25 @@ mod tests {
                 .unwrap();
             let copies = SYNCHRONOUS_COPIES.load(Relaxed);
             let staged = invocation.stage_input(0, None, None).unwrap();
-            let reason = staged.upload(Some(&foreign)).err().unwrap();
+            let mut destination = Some(stream.allocate(4).unwrap());
+            let reason = staged
+                .upload(Some(&foreign), &mut destination)
+                .err()
+                .unwrap();
             assert!(
                 reason.to_string().contains("different Device runtime"),
                 "{reason}"
             );
+            assert!(destination.is_some());
+            let mut wrong = Some(foreign.allocate(4).unwrap());
+            let staged = invocation.stage_input(0, None, None).unwrap();
+            let reason = staged.upload(Some(&stream), &mut wrong).err().unwrap();
+            assert!(
+                reason.to_string().contains("registered device allocator"),
+                "{reason}"
+            );
+            assert!(wrong.is_some());
+            drop(wrong);
             assert_eq!(SYNCHRONOUS_COPIES.load(Relaxed), copies);
             let staging = STAGING_ALLOCS.with(Cell::get);
             for bytes in [0, 3, 8, usize::MAX] {
@@ -4247,7 +4277,11 @@ mod tests {
             let mut staged = invocation.stage_input(0, None, None).unwrap();
             staged.bytes_mut().copy_from_slice(&seed);
             let staging = STAGING_ALLOCS.with(Cell::get);
-            drop(staged.upload(Some(&stream)).unwrap());
+            let token = destination.as_ref().unwrap().0.token;
+            let uploaded = staged.upload(Some(&stream), &mut destination).unwrap();
+            assert!(destination.is_none());
+            assert_eq!(token_of(&uploaded), token);
+            drop(uploaded);
             let resident = invocation.resolve_resident(None).unwrap();
             for _ in 0..2 {
                 drop(resident.upload_input(&stream, 0, &seed, &mut None).unwrap());
@@ -4543,15 +4577,21 @@ mod tests {
                 }
             }
             let owner = Arc::new(());
+            let mut destination = None;
             for value in [11_u32, 13] {
                 let bytes =
                     crate::HostOutputBytes::retain(Seed(value.to_ne_bytes(), owner.clone()));
                 let ptr = bytes.as_ptr().addr();
-                let uploaded = resolved.upload_retained_input(&stream, 0, bytes).unwrap();
+                let uploaded = resolved
+                    .upload_retained_input(&stream, 0, bytes, &mut destination)
+                    .unwrap();
+                assert!(destination.is_none());
                 assert_eq!(REFILL_SOURCE.with(Cell::get), ptr);
                 assert_eq!(Arc::strong_count(&owner), 1);
                 assert_eq!(uploaded.byte_len(), 4);
+                destination = Some(uploaded.try_into_allocation().ok().unwrap());
             }
+            drop(destination);
             let mut loan = Some(first.try_into_allocation().ok().unwrap());
             let seed = resolved
                 .upload_input(&stream, 0, &7_u32.to_ne_bytes(), &mut loan)
@@ -4790,7 +4830,7 @@ mod tests {
             );
             let bytes = crate::HostOutputBytes::retain(Seed(changed, owner.clone()));
             let error = resolved
-                .upload_retained_input(&next_stream, 0, bytes)
+                .upload_retained_input(&next_stream, 0, bytes, &mut None)
                 .err()
                 .unwrap();
             assert!(

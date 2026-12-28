@@ -353,12 +353,14 @@ impl ResidentFeedbackSession {
         &self,
         pin: &VersionPin<TensorState>,
         index: usize,
+        loan: &mut Option<PluginDeviceAllocation>,
     ) -> nxrt_ep_api::Result<PluginDeviceTensor> {
         let input = self.layout.slots[index].0.input;
         self.plan.resolve_resident(None)?.upload_retained_input(
             self.stream(),
             input,
             pin.retained_slot(index),
+            loan,
         )
     }
 
@@ -366,11 +368,12 @@ impl ResidentFeedbackSession {
     // caller storage. Handoffs retain a pin through provider completion.
     fn upload_seed(&self, source: &TensorState) -> Result<ResidentState> {
         self.host_payload(source)?;
+        let mut loans = self.reserve_inputs(|i| source.values[i].as_bytes().len(), || Ok(()))?;
         let mut values = Vec::with_capacity(source.values.len());
         for (i, ((pair, _), tensor)) in self.layout.slots.iter().zip(&source.values).enumerate() {
             values.push(
                 self.plan
-                    .upload_input(pair.input, tensor.try_as_host_bytes()?, None)
+                    .upload_input_into(pair.input, tensor.try_as_host_bytes()?, &mut loans[i], None)
                     .map_err(|source| crate::SessionError::ResidentHandoff {
                         slot: self.layout.spec.0.slots[i].name.clone(),
                         source,

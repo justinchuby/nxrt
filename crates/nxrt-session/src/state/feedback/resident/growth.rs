@@ -200,6 +200,13 @@ impl<'a> ResidentGrowth<'a> {
     /// Populate every input synchronously, checking cancellation between copies.
     pub fn stage(self, limits: ResidentTransferLimits) -> Result<StagedResidentGrowth<'a>> {
         let mut pending = self.prefetch(limits)?;
+        let plan = &pending.plan;
+        pending
+            .copies
+            .reserve_all(plan.source.input(&plan.ticket), Some(&plan.changes), || {
+                plan.ticket.ensure_active()?;
+                Ok(())
+            })?;
         loop {
             match pending.advance()? {
                 ControlFlow::Break(ready) => return Ok(ready),
