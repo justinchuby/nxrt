@@ -120,8 +120,8 @@ impl<T, G> VersionPin<T, G> {
 
     /// Retain the immutable backing without carrying a branch's version
     /// into a different lineage when a replica is forked or promoted.
-    pub(super) fn shared_value(&self) -> Arc<T> {
-        self.value.clone()
+    pub(super) fn shared_value(&self) -> &Arc<T> {
+        &self.value
     }
 
     /// Only for adapters that completed a lossless conversion of this

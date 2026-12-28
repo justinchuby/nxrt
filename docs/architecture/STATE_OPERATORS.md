@@ -2481,11 +2481,26 @@ let current = head.pin()?;    // same version, destination bindings
 assert_eq!(old.version(), current.version());
 ```
 
-- The current pin is the default input. `plan.with_replica(&saved)?`
-  selects a Device pin from the same lineage and epoch with the same
-  spec and concrete shapes. Transfer costs and runtime health checks
-  follow the selected input. Installation still requires the exact
-  representation observed by `plan_handoff`.
+The pin identifies the version and representation to replace. The bytes
+can also come from a recovery copy already committed with that value.
+`plan_handoff` inspects only that pin and the target. It picks the first
+applicable route before reserving any storage.
+
+| Available backing at this cut | Transfer |
+| --- | --- |
+| Primary already on the destination runtime | Share the primary buffers |
+| Committed Device standby on the destination runtime | Share standby buffers and retire its standby role on installation |
+| Committed Host checkpoint | Upload directly from retained storage |
+| Other cases, including a standby on an unrelated runtime | Bridge from the primary with explicit transfer limits |
+
+Explicit `with_replica` and `with_checkpoint` select the exact supplied
+copy, with the same lineage, epoch, spec and concrete shapes. For example,
+use `with_replica(&old)` to require the primary as the source. A direct
+`take_over_replica` also requires the supplied replica itself on the
+destination runtime. No failed operation implicitly retries on another
+route. Transfer limits and runtime health checks follow the selected input.
+Installation still requires the representation observed by `plan_handoff`.
+
 - `Shared` requires the exact live plugin runtime. The new plan retains the
   original allocations through read leases. Even a retired source cannot
   recycle them while a destination reader remains. A second binding of the
@@ -2499,8 +2514,8 @@ assert_eq!(old.version(), current.version());
   ceilings exclude allocator overhead and plugin internals. They reserve
   no global capacity. Default limits permit sharing only.
   This API does not negotiate peer DMA, change precision or resize state.
-- `Checkpoint` requires an explicit `plan.with_checkpoint(&saved)?`.
-  The saved Host pin supplies every slot, even when the source is
+- `Checkpoint` uses an attached or explicitly selected Host copy.
+  The saved Host backing supplies every slot, even when the source is
   quarantined. This route checks the same lineage, epoch, spec and
   concrete shapes before any upload. It needs `upload_bytes` of new
   Device inputs and zero extra Host staging. The caller has already
@@ -3200,8 +3215,8 @@ Use growth to commit the new capacity and the next step together.
 head at n ── reserve ───────────────────────────────┐
                                                     │
 saved Device n  ─┐                                  │
-                 ├─ choose one → grow live rows     │
-saved Host n    ─┘               keep other slots   │
+                 ├─ at cut n → grow live rows       │
+saved Host n    ─┘             keep other slots     │
                                         ↓           │
                             larger step + fence     │
                                         └─ publish → n+1
@@ -3216,6 +3231,15 @@ let ready = inputs.warmup(&ordinary, &mut outputs, scratch_limit)?;
 let next = ready.publish()?;
 ```
 
+With `plan_growth(ticket, &prefixes)`, a Host checkpoint committed with
+the ticket's base supplies the growing prefixes without a Device read.
+Unchanged slots can still share the primary's backing on the target
+runtime. Otherwise they upload directly from the same checkpoint. A
+Device standby on the destination runtime can also supply the inputs.
+Every slot comes from the same immutable value. The planner never consults
+another branch or searches for a similarly shaped checkpoint.
+
+The explicit call above selects one Host checkpoint for all slots.
 For a Device pin retained with `into_pin()`, replace the planning call
 with `larger.plan_growth_from_replica(head.reserve(saved.version())?,
 &saved, &prefixes)?`. The plan retains the selected pin through staging.

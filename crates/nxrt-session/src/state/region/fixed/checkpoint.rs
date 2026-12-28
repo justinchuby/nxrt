@@ -325,7 +325,7 @@ impl FixedBundleProgram {
             .map_err(|e| self.origin.error("checkpoint upload", e))?;
         let mut replica = self.origin.version(value);
         if matches!(upload, FixedBundleUpload::KeepHost { .. }) {
-            replica.standby = Some(source.shared_value());
+            replica.standby = Some(source.shared_value().clone());
         }
         Ok(source.verified_replica(replica))
     }

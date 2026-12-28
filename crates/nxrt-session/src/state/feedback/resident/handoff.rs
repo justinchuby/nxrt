@@ -465,10 +465,31 @@ pub struct ResidentHandoff<'a, T = ResidentState, G = ResidentPublication> {
 #[derive(Clone, Copy)]
 pub(super) enum HandoffInput<'a> {
     Device(&'a ResidentState),
-    Host(&'a VersionPin<TensorState>),
+    Host(&'a Arc<TensorState>),
 }
 
-impl HandoffInput<'_> {
+impl<'a> HandoffInput<'a> {
+    /// Recovery belongs to this immutable value. Only an alias on the
+    /// destination runtime or a completed Host copy saves a bridge.
+    /// A changed prefix needs new backing even on the same runtime.
+    pub(super) fn preferred(
+        state: &'a ResidentState,
+        target: &ResidentFeedbackSession,
+        growing: bool,
+    ) -> Self {
+        let primary = Self::Device(state);
+        if !growing && primary.shares_with(target) {
+            return primary;
+        }
+        match &state.recovery {
+            Some(Recovery::Host(saved)) => Self::Host(saved),
+            Some(Recovery::Device(saved)) if Self::Device(saved).shares_with(target) => {
+                Self::Device(saved)
+            }
+            _ => primary,
+        }
+    }
+
     fn transfer(self, target: &ResidentFeedbackSession, payload: &Payload) -> ResidentTransfer {
         let Payload { bytes, peak } = *payload;
         match self {
@@ -518,7 +539,8 @@ impl ResidentFeedbackSession {
     ) -> Result<ResidentHandle> {
         let source = head.pin()?;
         replica.version().check(source.version())?;
-        let route = self.plan_handoff(replica)?;
+        // Takeover authorizes this exact replica, never its standby.
+        let route = self.direct_handoff(replica)?;
         if !route.input.shares_with(self) {
             return Err(rejected(
                 "resident replica belongs to a different runtime. Use a plan on its runtime or take_over_host with an upload budget".into(),
@@ -557,7 +579,7 @@ impl ResidentFeedbackSession {
             expected: source,
             target: self,
             payload,
-            input: HandoffInput::Host(source),
+            input: HandoffInput::Host(source.shared_value()),
             recovery: None,
         })
     }
@@ -578,7 +600,16 @@ impl ResidentFeedbackSession {
 
     /// Match slots by their shared schema, independently of the two graphs'
     /// port orders. Equal labels or a common device ordinal grant no access.
+    /// Prefer shared primary or standby inputs, then a retained Host
+    /// checkpoint, before requesting a readback. Explicit sources override
+    /// this choice. No provider call is retried on a different route.
     pub fn plan_handoff<'a>(&'a self, source: &'a ResidentPin) -> Result<ResidentHandoff<'a>> {
+        let mut route = self.direct_handoff(source)?;
+        route.input = HandoffInput::preferred(source.get(), self, false);
+        Ok(route)
+    }
+
+    fn direct_handoff<'a>(&'a self, source: &'a ResidentPin) -> Result<ResidentHandoff<'a>> {
         let payload = self.handoff_payload(source.get())?;
         Ok(ResidentHandoff {
             expected: source,
@@ -642,7 +673,7 @@ impl ResidentHandoff<'_, TensorState, ()> {
     /// No extra read, upload or Host allocation is required.
     #[must_use]
     pub fn keep_host(mut self) -> Self {
-        self.recovery = Some(Recovery::Host(self.expected.shared_value()));
+        self.recovery = Some(Recovery::Host(self.expected.shared_value().clone()));
         self
     }
 }
@@ -664,7 +695,7 @@ impl<'a> ResidentHandoff<'a> {
     pub fn with_checkpoint(mut self, checkpoint: &'a VersionPin<TensorState>) -> Result<Self> {
         checkpoint.version().check(self.expected.version())?;
         self.payload = self.target.host_payload(checkpoint.get())?;
-        self.input = HandoffInput::Host(checkpoint);
+        self.input = HandoffInput::Host(checkpoint.shared_value());
         Ok(self)
     }
 }

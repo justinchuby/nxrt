@@ -40,11 +40,16 @@ enum GrowthSource {
 }
 
 impl GrowthSource {
-    fn input<'a>(&'a self, ticket: &'a ResidentTicket) -> HandoffInput<'a> {
+    fn input<'a>(
+        &'a self,
+        ticket: &'a ResidentTicket,
+        target: &ResidentFeedbackSession,
+        growing: bool,
+    ) -> HandoffInput<'a> {
         match self {
-            Self::Ticket => HandoffInput::Device(ticket.base().get()),
+            Self::Ticket => HandoffInput::preferred(ticket.base().get(), target, growing),
             Self::Replica(pin) => HandoffInput::Device(pin.get()),
-            Self::Checkpoint(pin) => HandoffInput::Host(pin),
+            Self::Checkpoint(pin) => HandoffInput::Host(pin.shared_value()),
         }
     }
 }
@@ -61,7 +66,9 @@ fn overflow() -> crate::SessionError {
 }
 
 impl ResidentFeedbackSession {
-    /// Plan an explicit Host bridge from the ticket's exact Device state.
+    /// Grow from the ticket's exact cut. Reuse a retained Host checkpoint
+    /// for live prefixes and share compatible unchanged Device inputs.
+    /// Without a suitable recovery copy, budget a Host bridge.
     /// Both profiles must belong to the same spec and weight scope. Every
     /// changed slot needs a caller-proven live length and destination seed.
     pub fn plan_growth<'a>(
@@ -148,7 +155,6 @@ impl ResidentFeedbackSession {
                 prefix.live,
             )?);
         }
-        let input = source.input(&ticket);
         let mut cost = ResidentGrowthCost::default();
         for (i, (_, shape)) in self.layout.slots.iter().enumerate() {
             let previous = &base.layout.slots[i].1;
@@ -159,6 +165,7 @@ impl ResidentFeedbackSession {
                     spec.0.slots[i].name
                 )));
             }
+            let input = source.input(&ticket, self, changes[i].is_some());
             let slot = input.slot_cost(self, i, changes[i].as_ref());
             cost.shared_bytes = cost
                 .shared_bytes
@@ -201,12 +208,16 @@ impl<'a> ResidentGrowth<'a> {
     pub fn stage(self, limits: ResidentTransferLimits) -> Result<StagedResidentGrowth<'a>> {
         let mut pending = self.prefetch(limits)?;
         let plan = &pending.plan;
-        pending
-            .copies
-            .reserve_all(plan.source.input(&plan.ticket), Some(&plan.changes), || {
+        // Every changed slot reserves the full destination regardless of
+        // its source. Only unchanged slots can avoid the reservation.
+        pending.copies.reserve_all(
+            plan.source.input(&plan.ticket, plan.target, false),
+            Some(&plan.changes),
+            || {
                 plan.ticket.ensure_active()?;
                 Ok(())
-            })?;
+            },
+        )?;
         loop {
             match pending.advance()? {
                 ControlFlow::Break(ready) => return Ok(ready),
@@ -224,8 +235,10 @@ impl<'a> ResidentGrowth<'a> {
             self.cost.peak_staging_bytes,
             self.cost.upload_bytes,
         )?;
-        let source = self.source.input(&self.ticket);
         let target = self.target;
+        // A different source for an unchanged slot is always a shared
+        // input on the target, whose stream is checked below.
+        let source = self.source.input(&self.ticket, target, true);
         if let HandoffInput::Device(state) = source {
             state.layout.stream.ensure_idle()?;
         }
@@ -239,18 +252,20 @@ impl<'a> ResidentGrowth<'a> {
 
 impl<'a> ResidentGrowthPrefetch<'a> {
     pub fn next_transfer(&self) -> (&str, ResidentTransferStep) {
-        self.copies.next(
-            self.plan.source.input(&self.plan.ticket),
-            self.plan.changes[self.copies.slot()].as_ref(),
-        )
+        let fill = self.plan.changes[self.copies.slot()].as_ref();
+        let source = self
+            .plan
+            .source
+            .input(&self.plan.ticket, self.plan.target, fill.is_some());
+        self.copies.next(source, fill)
     }
 
     /// Complete a single synchronous copy or share. No stream transaction remains
     /// active between calls. Only a complete bundle can run the larger graph.
     pub fn advance(self) -> Result<ControlFlow<StagedResidentGrowth<'a>, Self>> {
         let Self { plan, copies } = self;
-        let source = plan.source.input(&plan.ticket);
         let fill = plan.changes[copies.slot()].as_ref();
+        let source = plan.source.input(&plan.ticket, plan.target, fill.is_some());
         let next = copies.advance(source, fill, || {
             plan.ticket.ensure_active()?;
             Ok(())
