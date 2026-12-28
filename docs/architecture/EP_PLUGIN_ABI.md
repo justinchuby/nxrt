@@ -533,7 +533,9 @@ An ordered candidate or a whole-graph assignment retains its original EP
 slot in the region plan. These candidates must claim the entire graph.
 A caller fallback distinct from the plugin's Host context also requires
 a complete program. It cannot authorize a compiler fork on the plugin's
-Host context. EPContext export keeps the original exclusive path.
+Host context. EPContext export and restoration also require a complete
+primary region. The session retains the ordered source graph for export,
+and the plugin can return a context for the accepted claim during Compile.
 
 Explicit execution resources follow the compiled program. Native checks
 the provider domain and binds every admitted mapping before discovery,
@@ -556,9 +558,10 @@ The built-in governed CUDA selector permits split discovery by default and
 uses the existing Device memory envelope as the maximum scratch allowance for
 one region. A plugin that does not advertise the guarantee remains strict. The
 session exposes the actual assignment through `heterogeneous_plan()` even for
-one region. The source graph need not contain a synthetic plugin node.
-For a whole Device region, `InferenceSession::resident_program` checks the
-compiled partition and the original session port order. The borrowed
+one region. `InferenceSession::resident_program` resolves the kernel only
+from that plan. It requires a single Device region covering the original
+session ports in order. A synthetic plugin node alone cannot authorize
+resident execution. The borrowed
 `ResidentProgram` exposes the source graph and prepares independent calls
 against that same kernel. Call `require_owner` when a specific plugin instance
 was selected. The returned invocation owns its runtime and can outlive the

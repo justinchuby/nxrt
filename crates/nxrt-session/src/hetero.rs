@@ -1908,9 +1908,10 @@ impl DeviceCoverPolicy {
         graph: &Graph,
         plugin: &crate::PluginExecutionProvider,
     ) -> Result<DeviceSourceGeometry> {
-        // Only the session restore path has checked the target and boundary.
-        // Public placement and even a single cut must reject a compiled context.
-        if matches!(self, Self::WholeDevice(_)) && plugin.restores_ep_context() {
+        // Session setup validates plugin context payloads before placement.
+        // Only the intact primary may consume them. Public discovery and
+        // even a single cut must reject a compiled context.
+        if matches!(self, Self::WholeDevice(_)) {
             validate_tensor_program_boundary(graph, TensorProgram::RestoredDevice)?;
             validate_immutable_initializer_inputs(graph)?;
             validate_device_geometry(graph, plugin)
@@ -2868,7 +2869,7 @@ impl SessionPlan {
         let resolver = nxrt_executor::WeightStoreInitializerResolver(weights.as_ref());
         let permit_cuts = geometry.permits_cuts(plugin.is_governed_static_device());
         use crate::plugin_provider::DeviceOffers;
-        let (offers, partitions, cache) = match plugin.automatic_device_offers(
+        let (offers, partitions, context) = match plugin.automatic_device_offers(
             graph,
             &resolver,
             model_path,
@@ -2879,8 +2880,12 @@ impl SessionPlan {
             DeviceOffers::Whole {
                 claim,
                 kernel,
-                cache,
-            } => (DeviceSelection::Complete(claim, kernel), Vec::new(), cache),
+                context,
+            } => (
+                DeviceSelection::Complete(claim, kernel),
+                Vec::new(),
+                context,
+            ),
             DeviceOffers::Cuts {
                 mut offers,
                 whole_decline,
@@ -2985,9 +2990,9 @@ impl SessionPlan {
             )
         }?;
         if plan.is_some()
-            && let Some(cache) = cache
+            && let Some(context) = context
         {
-            cache.publish(graph, &resolver, model_path);
+            context.publish(graph, Some(&resolver), model_path)?;
         }
         Ok(plan)
     }

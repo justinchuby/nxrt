@@ -37,7 +37,6 @@ pub struct ResidentProgram<'a> {
     session: &'a crate::InferenceSession,
     owner: &'a PluginExecutionProvider,
     kernel: &'a PluginCompiledKernel,
-    source: &'a Graph,
 }
 
 impl crate::InferenceSession {
@@ -51,22 +50,12 @@ impl crate::InferenceSession {
                     .into(),
             )
         };
-        let (owner, kernel, source) = match self.exec.routing() {
-            Some(routes) => {
-                let (owner, kernel) = routes.whole_device_kernel().ok_or_else(incomplete)?;
-                (owner, kernel, self.graph())
-            }
-            None => {
-                let owner = self
-                    .exec
-                    .allocation_provider()
-                    .as_any()
-                    .and_then(|provider| provider.downcast_ref::<PluginExecutionProvider>())
-                    .ok_or_else(incomplete)?;
-                let artifact = owner.resident_partition_artifact(self.graph())?;
-                (owner, artifact.kernel(), artifact.shape_graph())
-            }
-        };
+        let (owner, kernel) = self
+            .exec
+            .routing()
+            .and_then(|routes| routes.whole_device_kernel())
+            .ok_or_else(incomplete)?;
+        let source = self.graph();
         let names_match = |values: &[ValueId], ports: &[crate::IoMeta]| {
             values
                 .iter()
@@ -84,7 +73,6 @@ impl crate::InferenceSession {
             session: self,
             owner,
             kernel,
-            source,
         })
     }
 }
@@ -106,7 +94,7 @@ impl<'a> ResidentProgram<'a> {
 
     /// Ordered source graph before private plugin lowering.
     pub fn source(&self) -> &'a Graph {
-        self.source
+        self.session.graph()
     }
 
     /// Prepare an independent invocation with one disposition per output.
@@ -177,7 +165,7 @@ pub(crate) enum DeviceOffers<'a> {
     Whole {
         claim: SourceRegionClaim,
         kernel: PluginCompiledKernel,
-        cache: Option<Box<PendingDeviceContext>>,
+        context: Option<Box<PendingDeviceContext>>,
     },
     Cuts {
         whole_decline: EpError,
@@ -186,36 +174,65 @@ pub(crate) enum DeviceOffers<'a> {
     },
 }
 
-/// The plugin may supply a cache artifact during Compile. Publish it only
-/// after the complete source claim has been accepted by the region plan.
+/// Compile can return a context before the plan has accepted the claim.
+/// Only accepted partitions may be published, including on the export path.
 pub(crate) struct PendingDeviceContext {
-    path: String,
-    partition: (SubgraphClaim, nxrt_ep_api::abi::PluginEpContextNode),
+    target: ContextTarget,
+    partitions: Vec<(SubgraphClaim, nxrt_ep_api::abi::PluginEpContextNode)>,
     compatibility: Option<String>,
+}
+
+enum ContextTarget {
+    Cache(std::path::PathBuf),
+    Export(Option<std::path::PathBuf>),
+}
+
+impl ContextTarget {
+    fn requested(spec: &NativePluginSpec, context: Option<&EpContextOverride>) -> Option<Self> {
+        if spec.options().get("ep.context_enable") != Some("1") {
+            return None;
+        }
+        Some(match context {
+            Some(EpContextOverride::DumpTo(path)) => Self::Cache(path.clone()),
+            Some(EpContextOverride::SuppressDump) => return None,
+            None => Self::Export(
+                spec.options()
+                    .get("ep.context_file_path")
+                    .filter(|path| !path.is_empty())
+                    .map(Into::into),
+            ),
+        })
+    }
 }
 
 impl PendingDeviceContext {
     pub(crate) fn publish(
         &self,
         graph: &Graph,
-        initializers: &dyn InitializerResolver,
+        initializers: Option<&dyn InitializerResolver>,
         model_path: Option<&Path>,
-    ) {
+    ) -> nxrt_ir::graph_rewrite::Result<()> {
+        let path = match &self.target {
+            ContextTarget::Cache(path) => Some(path.as_path()),
+            ContextTarget::Export(path) => path.as_deref(),
+        };
         if let Err(err) = write_plugin_ep_context_model(
             graph,
-            std::slice::from_ref(&self.partition),
-            Some(&self.path),
+            &self.partitions,
+            path,
             model_path,
-            Some(initializers),
+            initializers,
             self.compatibility.as_deref(),
         ) {
-            warn_optional_context_write(&err);
+            if matches!(self.target, ContextTarget::Export(_)) {
+                return Err(OptimizerError::Fusion(format!(
+                    "write plugin EPContext model: {err}"
+                )));
+            }
+            eprintln!("[onnx-genai-warning] optional EPContext disk cache write skipped: {err}");
         }
+        Ok(())
     }
-}
-
-fn warn_optional_context_write(err: &str) {
-    eprintln!("[onnx-genai-warning] optional EPContext disk cache write skipped: {err}");
 }
 
 pub(crate) struct DeviceRemainderRetry {
@@ -1099,18 +1116,15 @@ impl PluginExecutionProvider {
                         "provider '{}' omitted the complete Device kernel. Check the plugin Compile callback", self.name(),
                     )))?;
                 let plan = compilation.plan();
-                let cache = match (
-                    &self.ep_context_override,
-                    spec.options().get("ep.context_file_path"),
+                let context = match (
+                    ContextTarget::requested(&spec, self.ep_context_override.as_ref()),
                     plan.ep_context_nodes().first(),
                 ) {
-                    (Some(EpContextOverride::DumpTo(_)), Some(path), Some(Some(node))) => {
-                        Some(Box::new(PendingDeviceContext {
-                            path: path.to_owned(),
-                            partition: (claim.clone(), node.clone()),
-                            compatibility: plan.compatibility_info().map(str::to_owned),
-                        }))
-                    }
+                    (Some(target), Some(Some(node))) => Some(Box::new(PendingDeviceContext {
+                        target,
+                        partitions: vec![(claim.clone(), node.clone())],
+                        compatibility: plan.compatibility_info().map(str::to_owned),
+                    })),
                     _ => None,
                 };
                 // The strict compiler has canonicalized the runtime ports.
@@ -1127,7 +1141,7 @@ impl PluginExecutionProvider {
                 return Ok(DeviceOffers::Whole {
                     claim,
                     kernel,
-                    cache,
+                    context,
                 });
             }
             Err(EpError::DeviceClaimDeclined(reason)) => {
@@ -1567,39 +1581,6 @@ impl PluginExecutionProvider {
         self.identity.spec.contract().allows_cpu_fallback()
     }
 
-    fn resident_partition_artifact<'a>(
-        &self,
-        graph: &'a Graph,
-    ) -> nxrt_ep_api::Result<&'a PluginPartitionArtifact> {
-        let error = |message: &str| EpError::KernelFailed(message.into());
-        if self.identity.spec.contract().host_accessible() {
-            return Err(error(
-                "resident partition execution requires an explicitly trusted Device plugin",
-            ));
-        }
-        let mut nodes = graph.nodes().values();
-        let node = nodes.next().filter(|node| is_plugin_fused(node)).ok_or_else(|| {
-            error("resident partition execution requires a session lowered to one complete plugin partition")
-        })?;
-        if nodes.next().is_some()
-            || !node
-                .inputs()
-                .iter()
-                .copied()
-                .eq(graph.inputs().iter().copied().map(Some))
-            || !node
-                .outputs()
-                .iter()
-                .copied()
-                .eq(graph.outputs().iter().copied().map(Some))
-        {
-            return Err(error(
-                "resident partition boundary does not match the complete session input/output order; compile a standalone partition with matching ports",
-            ));
-        }
-        PluginPartitionArtifact::for_owner(node, &self.identity)
-    }
-
     /// Bind a cold plugin spec to the CPU provider used for Host staging and,
     /// where the profile permits it, CPU fallback. The image is loaded lazily.
     pub fn new(
@@ -1743,26 +1724,12 @@ impl PluginExecutionProvider {
                 .is_some_and(|value| value != "0")
     }
 
-    pub(crate) fn restores_ep_context(&self) -> bool {
-        matches!(
-            self.ep_context_override,
-            Some(EpContextOverride::SuppressDump)
-        )
-    }
-
     pub(crate) fn device_placement(&self) -> nxrt_ep_api::Result<Option<DevicePlacement>> {
         if self.spec().contract().resident_binding().is_none() {
             return Ok(None);
         }
-        // A session cache hit and its miss must both stay on the primary.
-        if self.ep_context_override.is_some() {
-            return Ok(Some(DevicePlacement::Whole));
-        }
-        if self.has_ep_context_configuration() {
-            return Ok(None);
-        }
-
-        if self.spec().contract().uses_symbolic_geometry() {
+        // A plugin context belongs to the complete primary claim.
+        if self.has_ep_context_configuration() || self.spec().contract().uses_symbolic_geometry() {
             return Ok(Some(DevicePlacement::Whole));
         }
         let Some(memory) = self.device_placement else {
@@ -3328,27 +3295,15 @@ impl OptimizationPass for PluginFusionPass {
         }
         // Standard ORT EPContext dump contract: write `*_ctx.onnx` only after
         // placement accepts the claims, using only accepted partitions.
-        if spec.options().get("ep.context_enable") == Some("1") && !final_ep_context.is_empty() {
-            let write_res = write_plugin_ep_context_model(
-                graph,
-                &final_ep_context,
-                spec.options().get("ep.context_file_path"),
-                ctx.model_path(),
-                ctx.initializer_resolver(),
-                final_compat_info.as_deref(),
-            );
-            if let Err(err) = write_res {
-                if matches!(self.ep_context_override, Some(EpContextOverride::DumpTo(_))) {
-                    // Optional host-side disk cache export is best-effort: keep
-                    // the compiled session runnable if the graph cannot be
-                    // serialized (e.g. mixed opsets on surviving CPU nodes).
-                    warn_optional_context_write(&err);
-                } else {
-                    return Err(OptimizerError::Fusion(format!(
-                        "write plugin EPContext model: {err}"
-                    )));
-                }
+        if !final_ep_context.is_empty()
+            && let Some(target) = ContextTarget::requested(spec, self.ep_context_override.as_ref())
+        {
+            PendingDeviceContext {
+                target,
+                partitions: final_ep_context,
+                compatibility: final_compat_info,
             }
+            .publish(graph, ctx.initializer_resolver(), ctx.model_path())?;
         }
         let graph_outputs = graph.outputs().iter().copied().collect::<HashSet<_>>();
         // Declare the domain these fused nodes live in. While they were
@@ -3397,13 +3352,13 @@ fn write_plugin_ep_context_model(
         nxrt_ep_api::abi::SubgraphClaim,
         nxrt_ep_api::abi::PluginEpContextNode,
     )],
-    explicit_path: Option<&str>,
+    explicit_path: Option<&Path>,
     model_path: Option<&std::path::Path>,
     initializer_resolver: Option<&dyn nxrt_ir::graph_rewrite::InitializerResolver>,
     compatibility_info: Option<&str>,
 ) -> std::result::Result<(), String> {
-    let out_path = if let Some(path) = explicit_path.filter(|p| !p.is_empty()) {
-        std::path::PathBuf::from(path)
+    let out_path = if let Some(path) = explicit_path {
+        path.to_owned()
     } else if let Some(orig) = model_path {
         let stem = orig.file_stem().and_then(|s| s.to_str()).unwrap_or("model");
         orig.with_file_name(format!("{stem}_ctx.onnx"))
