@@ -163,10 +163,10 @@ impl<C: SpatialProfile> Bindings<'_, C> {
     pub fn residual(&self, n: &str, input: usize, out: usize) -> Result<ResidualBlock> {
         Ok(ResidualBlock {
             norms: [1, 2].map(|j| self.norm(&format!("{n}.norm{j}"), self.config.epsilon())),
-            convolutions: [
+            convolutions: nxrt_mobius::models::diffusion::ResidualConvs::Dense([
                 self.conv(&format!("{n}.conv1"), input, out, 3, 1)?,
                 self.conv(&format!("{n}.conv2"), out, out, 3, 1)?,
-            ],
+            ]),
             time: self
                 .config
                 .time_width()

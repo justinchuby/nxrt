@@ -93,7 +93,7 @@ fn spatial_residual_matches_conditioned_and_decoder_reference() {
         });
         let block = ResidualBlock {
             norms: [norm("norm1"), norm("norm2")],
-            convolutions: [conv("conv1", 3), conv("conv2", 3)],
+            convolutions: super::ResidualConvs::Dense([conv("conv1", 3), conv("conv2", 3)]),
             shortcut: Some(conv("skip", 1)),
             time: linear,
         };
@@ -239,8 +239,8 @@ fn context_block() -> (ContextBlock, BTreeMap<String, TensorBinding>) {
         frame_layout: None,
         heads: 2.try_into().unwrap(),
         norms,
-        spatial: attention("self", 4),
-        context: attention("cross", 6),
+        spatial: Some(attention("self", 4).into()),
+        context: attention("cross", 6).into(),
         value_gate: ProjectionPair::concatenated(linear("fc".into(), 4, 32, true), [16, 16])
             .unwrap(),
         output: linear("down".into(), 16, 4, true),
@@ -408,7 +408,10 @@ fn unet_resizes_to_odd_skip_extents_and_consumes_each_skip_once() {
         motion: None,
         residual: ResidualBlock {
             norms: [norm(if up { "wide" } else { "n" }), norm("n")],
-            convolutions: [conv(if up { "join" } else { "c" }, 3), conv("c", 3)],
+            convolutions: super::ResidualConvs::Dense([
+                conv(if up { "join" } else { "c" }, 3),
+                conv("c", 3),
+            ]),
             time: Some(linear("t")),
             shortcut: up.then(|| conv("skip", 1)),
         },
@@ -568,7 +571,10 @@ fn latent_decoder_matches_reference_with_and_without_post_quant() {
         };
         let residual = |i: usize, o: usize| ResidualBlock {
             norms: [group(i), group(o)],
-            convolutions: [conv(&format!("c{i}{o}"), 3), conv(&format!("c{o}{o}"), 3)],
+            convolutions: super::ResidualConvs::Dense([
+                conv(&format!("c{i}{o}"), 3),
+                conv(&format!("c{o}{o}"), 3),
+            ]),
             shortcut: (i != o).then(|| conv("skip", 1)),
             time: None,
         };

@@ -1,5 +1,5 @@
 //! Pre-normalized self attention, text cross attention and a gated feed-forward layer.
-use super::invalid;
+use super::{StreamAttention, invalid};
 use crate::{
     Result,
     builder::{Module, OpBuilder, Value},
@@ -7,6 +7,65 @@ use crate::{
     nn::{Activation, LayerNorm, Linear, ProjectionPair},
 };
 use std::num::NonZeroUsize;
+
+impl From<PromptAttention> for StreamAttention {
+    fn from(projection: PromptAttention) -> Self {
+        Self {
+            projection,
+            norms: None,
+        }
+    }
+}
+impl StreamAttention {
+    /// Spatial Q/K normalization is per head. Keep grouped K/V packed.
+    fn spatial_forward(
+        &self,
+        op: &mut OpBuilder<'_>,
+        [x, source]: [&Value; 2],
+        heads: i64,
+        mask: Option<&Value>,
+    ) -> Result<Value> {
+        use crate::functional::{SdpaLayout, SdpaOptions, sdpa};
+        let p = &self.projection;
+        if self.norms.is_none() && p.key.output_width() == p.query.output_width() {
+            return p.forward(op, [x, source, source], heads, mask);
+        }
+        let d = p.query.output_width() as i64 / heads;
+        let kv = p.key.output_width() as i64 / d;
+        let mut q = p.query.forward(op, x.clone())?;
+        let mut k = p.key.forward(op, source.clone())?;
+        let v = p.value.forward(op, source.clone())?;
+        if let Some([qn, kn]) = &self.norms {
+            let normalize = |op: &mut OpBuilder<'_>,
+                             norm: &crate::nn::RmsNorm,
+                             y: Value,
+                             n: i64|
+             -> Result<Value> {
+                let y = op.reshape_to(&y, &[0, 0, n, d])?;
+                let y = norm.forward(op, y)?;
+                op.reshape_to(&y, &[0, 0, n * d])
+            };
+            q = normalize(op, qn, q, heads)?;
+            k = normalize(op, kn, k, kv)?;
+        }
+        let y = sdpa(
+            op,
+            &q,
+            &k,
+            &v,
+            SdpaOptions {
+                layout: SdpaLayout::Packed {
+                    query_heads: heads,
+                    kv_heads: kv,
+                },
+                mask,
+                scale: None,
+                right_aligned_causal: None,
+            },
+        )?;
+        p.output.forward(op, y)
+    }
+}
 
 /// External key/value rows with optional additive attention bias.
 #[derive(Clone, Copy)]
@@ -27,8 +86,8 @@ pub struct ContextBlock {
     pub frame_layout: Option<[NonZeroUsize; 2]>,
     pub heads: NonZeroUsize,
     pub norms: [LayerNorm; 3],
-    pub spatial: PromptAttention,
-    pub context: PromptAttention,
+    pub spatial: Option<StreamAttention>,
+    pub context: StreamAttention,
     pub value_gate: ProjectionPair,
     pub output: Linear,
 }
@@ -71,11 +130,16 @@ impl ContextBlock {
         let heads = i64::try_from(self.heads.get())
             .map_err(|_| invalid("head count exceeds Int64; check the attention profile"))?;
         let width = self.output.output_width();
-        for layer in [&self.spatial, &self.context] {
+        for stream in self.spatial.iter().chain([&self.context]) {
+            let layer = &stream.projection;
             let inner = layer.query.output_width();
-            if !inner.is_multiple_of(self.heads.get())
-                || layer.key.output_width() != inner
-                || layer.value.output_width() != inner
+            let kv = layer.key.output_width();
+            if inner == 0
+                || kv == 0
+                || !inner.is_multiple_of(self.heads.get())
+                || !kv.is_multiple_of(inner / self.heads)
+                || !inner.is_multiple_of(kv)
+                || layer.value.output_width() != kv
                 || layer.output.input_width() != inner
                 || layer.query.input_width() != width
                 || layer.output.output_width() != width
@@ -86,7 +150,10 @@ impl ContextBlock {
                 )));
             }
         }
-        if self.spatial.key.input_width() != width
+        if self
+            .spatial
+            .as_ref()
+            .is_some_and(|s| s.projection.key.input_width() != width)
             || self.value_gate.input_width() != width
             || self.value_gate.output_widths() != [self.output.input_width(); 2]
         {
@@ -95,30 +162,31 @@ impl ContextBlock {
             ));
         }
         let norm = normalize(op, 0, &rows)?;
-        let attended = if let Some([groups, frames]) = self.frame_layout {
-            let groups =
-                i64::try_from(groups.get()).map_err(|_| invalid("too many frame groups"))?;
-            let frames = i64::try_from(frames.get()).map_err(|_| invalid("too many frames"))?;
-            let width = i64::try_from(width).map_err(|_| invalid("frame width exceeds i64"))?;
-            // Fold queries into the sequence axis. Project each anchor's keys and
-            // values just once, without duplicating them for every frame.
-            let shape = op.shape(&norm)?;
-            let queries = op.reshape_to(&norm, &[groups, -1, width])?;
-            let grouped = op.reshape_to(&norm, &[groups, frames, -1, width])?;
-            let anchors = op.onnx(
-                "Gather",
-                &[(&grouped).into(), crate::builder::Input::I64(0)],
-                &[("axis", nxrt_ir::Attribute::Int(1))],
-            )?;
-            let result = self
-                .spatial
-                .forward(op, [&queries, &anchors, &anchors], heads, None)?;
-            op.reshape(&result, &shape)?
+        let rows = if let Some(spatial) = &self.spatial {
+            let attended = if let Some([groups, frames]) = self.frame_layout {
+                let groups =
+                    i64::try_from(groups.get()).map_err(|_| invalid("too many frame groups"))?;
+                let frames = i64::try_from(frames.get()).map_err(|_| invalid("too many frames"))?;
+                let width = i64::try_from(width).map_err(|_| invalid("frame width exceeds i64"))?;
+                // Fold queries into the sequence axis. Project each anchor's keys and
+                // values just once, without duplicating them for every frame.
+                let shape = op.shape(&norm)?;
+                let queries = op.reshape_to(&norm, &[groups, -1, width])?;
+                let grouped = op.reshape_to(&norm, &[groups, frames, -1, width])?;
+                let anchors = op.onnx(
+                    "Gather",
+                    &[(&grouped).into(), crate::builder::Input::I64(0)],
+                    &[("axis", nxrt_ir::Attribute::Int(1))],
+                )?;
+                let result = spatial.spatial_forward(op, [&queries, &anchors], heads, None)?;
+                op.reshape(&result, &shape)?
+            } else {
+                spatial.spatial_forward(op, [&norm, &norm], heads, None)?
+            };
+            op.add(&rows, &attended)?
         } else {
-            self.spatial
-                .forward(op, [&norm, &norm, &norm], heads, None)?
+            norm
         };
-        let rows = op.add(&rows, &attended)?;
         let norm = normalize(op, 1, &rows)?;
         let EncoderContext { states, bias } = context.unwrap_or_else(|| (&norm).into());
         // Fold spatial sites or frames into the query axis. Each clip's
@@ -128,11 +196,11 @@ impl ContextBlock {
             let q = op.reshape_to(&norm, &[b, -1, width as i64])?;
             let y = self
                 .context
-                .forward(op, [&q, states, states], heads, bias)?;
+                .spatial_forward(op, [&q, states], heads, bias)?;
             op.reshape(&y, &shape)?
         } else {
             self.context
-                .forward(op, [&norm, states, states], heads, bias)?
+                .spatial_forward(op, [&norm, states], heads, bias)?
         };
         let rows = op.add(&rows, &attended)?;
         let norm = self.norms[2].forward(op, rows.clone())?;
