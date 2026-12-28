@@ -755,7 +755,7 @@ pub(super) fn plan(g: &Graph) -> nxrt_ep_api::Result<lower::Plan> {
     {
         return Err(error("expected FP32 graph outputs"));
     }
-    build(g).map_err(error)
+    borrowed_plan(g, &HashMap::new())
 }
 // Only explicit low-precision projection chains may use FP16 compute.
 // A graph boundary or any other consumer must retain its declared type.
@@ -908,14 +908,24 @@ pub(super) fn borrowed_plan(
     g: &Graph,
     weights: &PartitionWeights<'_>,
 ) -> nxrt_ep_api::Result<lower::Plan> {
-    let shape_program = g
+    let static_program = g
         .outputs()
         .iter()
         .any(|&v| !nxrt_ir::is_fully_static(g.value(v).shape()))
-        || g.nodes()
-            .values()
-            .any(|n| n.domain().is_empty() && matches!(n.op_type.as_str(), "Shape" | "Size"));
-    if weights.is_empty() && !shape_program {
+        || g.nodes().values().any(|n| {
+            // Fold immutable integer masks before testing tensor eligibility.
+            // In particular, adjacent positions can alias after FP16 narrowing.
+            n.domain().is_empty()
+                && (matches!(n.op_type.as_str(), "Shape" | "Size")
+                    || (matches!(
+                        n.op_type.as_str(),
+                        "Less" | "Greater" | "Equal" | "LessOrEqual" | "GreaterOrEqual"
+                    ) && n
+                        .input_values()
+                        .all(|v| g.value(v).dtype() == DataType::Int64)
+                        && n.input_values().any(|v| g.is_constant_initializer(v))))
+        });
+    if weights.is_empty() && !static_program {
         return build(g).map_err(error);
     }
     let mut private = g.clone();
@@ -926,7 +936,7 @@ pub(super) fn borrowed_plan(
         }
     }
     private.set_inputs(slots.iter().map(|&i| g.inputs()[i]).collect());
-    if shape_program {
+    if static_program {
         nxrt_ep_ops::optimize::fold_static_partition(&mut private, "ane").map_err(error)?;
     }
     let mut plan = build_source(&Source {
@@ -1178,8 +1188,10 @@ fn build_source(g: &Source) -> Result<lower::Plan> {
             continue;
         }
         if let Some((slot, mask)) = masks.get(&out) {
-            let [rows, width] = mask.shape;
-            let port = c.b.placeholder([rows, width], Float32)?;
+            let port = match mask {
+                mask::Visibility::Below { .. } => c.b.placeholder([1], Float32)?,
+                mask::Visibility::Nonzero { shape, .. } => c.b.placeholder(*shape, Float32)?,
+            };
             inputs.insert(port, (*slot, Some(Transform::Mask(mask.clone()))));
             c.values.insert(out, port);
             continue;
