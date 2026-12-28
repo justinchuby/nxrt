@@ -939,9 +939,23 @@ fn fixed_host_child_compiler(tensor_only_children: bool) -> ChildCompiler {
 /// needs a constant-weight subgraph and no Host provider was configured.
 pub type DefaultHostProvider = fn() -> Result<Arc<dyn ExecutionProvider>>;
 
+/// Only a flat synchronous Host body can resolve private extents at dispatch.
+/// The parent's bindings must remain concrete across every invocation.
+pub(super) fn fixed_host_boundary(graph: &Graph, provider: &dyn ExecutionProvider) -> bool {
+    provider.device_id().is_host_accessible()
+        && provider.synchronous_host_workspace().is_some()
+        && graph.subgraphs().is_empty()
+        && graph.inputs().iter().chain(graph.outputs()).all(|&id| {
+            graph
+                .value(id)
+                .tensor_shape()
+                .is_some_and(|shape| nxrt_ir::is_fully_static(shape))
+        })
+}
+
 pub struct SelectedBuildOptions {
     /// The parent supplies independent, contiguous numeric output buffers for
-    /// this region. Check the compiled kernels before committing their generation.
+    /// this region. Validate each actual kernel before cache publication.
     pub preallocated_outputs: bool,
     /// Cold initializer access and caller constraints for the selected EP.
     /// The EP's `optimize_graph` always runs with it.
@@ -1447,6 +1461,7 @@ impl Executor {
         // SAFETY: graph and weights move into the executor below and are
         // dropped only after its buffers and deferred provider uses are retired.
         let (buffers, artifact_transaction) = unsafe { pending_buffers.into_runtime_parts() };
+        let cache = KernelCache::for_plan(node_run_states, preallocated_outputs.then_some(&graph));
         let mut exec = Self {
             adopted_host_program: false,
             host_outputs,
@@ -1493,7 +1508,7 @@ impl Executor {
             supplied_host_inputs,
             overridable_inputs,
             has_symbols,
-            cache: KernelCache::with_node_states(node_run_states),
+            cache,
             node_state_scope,
             name_index,
             subgraph_execs: HashMap::new(),
@@ -1676,12 +1691,17 @@ impl Executor {
             //    hits. Symbolic graphs cannot be sized until a `run` fixes their
             //    shapes, so their buffers/kernels are created on first use.
             if preallocated_outputs && exec.has_symbols {
-                return Err(RuntimeError::UnsupportedRegionBoundary {
-                    reason: format!(
-                        "provider '{}' left unresolved shapes in a preallocated region; select a whole graph or a region with concrete ports",
-                        exec.ep.name()
-                    ),
-                });
+                if !fixed_host_boundary(&exec.graph, exec.ep.as_ref()) {
+                    return Err(RuntimeError::UnsupportedRegionBoundary {
+                        reason: format!(
+                            "provider '{}' left unresolved shapes in a preallocated region; keep dynamic values private to a flat synchronous Host region with fixed ports",
+                            exec.ep.name()
+                        ),
+                    });
+                }
+                // Validate all already-resolved producers now. Remaining
+                // specializations pass the same cache check before dispatch.
+                exec.compile_ready_kernels(&exec.resolve_soft(&HashMap::new()))?;
             }
             if !exec.has_symbols {
                 let mut span = trace_span("session.static_materialize", "session");
@@ -1717,41 +1737,24 @@ impl Executor {
         Ok(exec)
     }
 
-    /// Inspect the actual kernels, including EP-private rewrites and constant
-    /// specialization. Never compile a second unscoped kernel to infer layout.
+    /// Every fixed producer must have passed cache admission during build.
     fn validate_preallocated_outputs(&self) -> Result<()> {
         for (step, binding) in self.plan.iter().zip(&self.kernel_bindings) {
-            let node = self.graph.node(step.node_id);
-            let unsupported = |detail: String| RuntimeError::UnsupportedRegionBoundary {
-                reason: format!(
-                    "node {} ({}::{}@{}) assigned to provider '{}' {detail}; preallocated region outputs require independent contiguous buffers with fixed shapes",
-                    step.node_id.0,
-                    canonical_domain(node),
-                    node.op_type,
-                    effective_opset(&self.graph, node),
-                    self.ep.name(),
-                ),
-            };
-            let Some(entry) = binding.as_ref().and_then(|key| self.cache.entries.get(key)) else {
-                return Err(unsupported("has no compiled static kernel".into()));
-            };
-            let kernel = entry.kernel();
-            if kernel.has_kernel_sized_outputs() {
-                return Err(unsupported(format!(
-                    "has kernel-sized outputs ({:?}) whose runtime cardinality may differ",
-                    kernel.kernel_sized_output_policy()
-                )));
-            }
-            // A private view stays within this executor's alias and lifetime
-            // tracking. Only a graph output has an independent parent binding.
-            if step
-                .outputs
-                .iter()
-                .any(|id| self.output_positions.contains(id))
-                && kernel.may_produce_views(&step.input_dtypes)
-                && !kernel.can_materialize_bound_views()
+            if !binding
+                .as_ref()
+                .is_some_and(|key| self.cache.entries.contains_key(key))
             {
-                return Err(unsupported("may produce an aliased/view output".into()));
+                let node = self.graph.node(step.node_id);
+                return Err(RuntimeError::UnsupportedRegionBoundary {
+                    reason: format!(
+                        "node {} ({}::{}@{}) assigned to provider '{}' has no compiled static kernel; select a whole graph or compile each preallocated producer",
+                        step.node_id.0,
+                        canonical_domain(node),
+                        node.op_type,
+                        effective_opset(&self.graph, node),
+                        self.ep.name(),
+                    ),
+                });
             }
         }
         Ok(())
