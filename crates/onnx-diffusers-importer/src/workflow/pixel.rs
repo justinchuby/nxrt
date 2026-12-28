@@ -10,7 +10,7 @@ pub struct PixelOptions {
     pub graph_limits: GraphLimits,
 }
 
-/// Deterministic DDIM with caller-supplied standard normal NCHW noise.
+/// Deterministic DDIM with a UINT64 seed or supplied standard normal NCHW noise.
 pub fn import_ddim(
     root: &Path,
     admission: Arc<dyn ExternalMappingAdmission>,
@@ -49,16 +49,17 @@ pub fn import_ddim(
         .tensor_dtype()
         .context("missing UNet sample type")?;
     let primary = Stage::learned("unet", model)?;
+    let (wf, draw) = noise::choice(limits, &dims)?;
     let stages = [
+        draw,
         Stage::policy("sampling_grid", schedule.build(limits, None)?),
         Stage::policy("prepare", shape.prepare(limits, false, f)?),
         Stage::policy("solver", shape.solver(limits, f)?),
         transform("pixels", limits, &dims, 0.5, 0.5, true)?,
     ];
     let port = contract("float32", &dims)?;
-    let wf = scheduled(WorkflowBuilder::new(), o.steps)?
-        .application_input("noise", "noise", port.clone())
-        .state("state", state_cell(port.clone(), "noise"))
+    let wf = scheduled(wf, o.steps)?
+        .state("state", state_cell(port.clone(), "initial_noise"))
         .output_raw("image", rgb_output(port, false));
     let (wf, model) = register_stages(wf, primary, stages)?;
     let body = vec![
@@ -89,7 +90,7 @@ pub fn import_ddim(
     ];
     let carry = WorkflowCarry {
         cell: "state".into(),
-        initial: Some("noise".into()),
+        initial: Some("initial_noise".into()),
         next: "updated".into(),
     };
     let wf = wf

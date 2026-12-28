@@ -83,7 +83,7 @@ fn update(shape: [usize; 3], limits: GraphLimits) -> Result<Stage> {
 }
 
 impl DanceDiffusion {
-    /// One configured clip per invocation. Supply FP32 normal noise [1,channels,samples].
+    /// One configured clip per invocation. Supply a UINT64 seed or FP32 normal noise [1,channels,samples].
     pub fn import_pipeline(
         &self,
         count: usize,
@@ -95,8 +95,8 @@ impl DanceDiffusion {
         let shape = [1, self.channels(), self.sample_size()];
         let wave = contract("float32", &shape)?;
         let integer = contract("int64", &[])?;
-        let mut wf = WorkflowBuilder::new()
-            .application_input("noise", "noise", wave.clone())
+        let (wf, draw) = noise::choice(limits, &shape)?;
+        let mut wf = wf
             .literal_input(
                 "schedule",
                 contract("float32", &[count, WIDTH])?,
@@ -134,10 +134,10 @@ impl DanceDiffusion {
             ("older", "previous"),
             ("oldest", "older"),
         ] {
-            wf = wf.state(name, state_cell(wave.clone(), "noise"));
+            wf = wf.state(name, state_cell(wave.clone(), "initial_noise"));
             carried.push(WorkflowCarry {
                 cell: name.into(),
-                initial: Some("noise".into()),
+                initial: Some("initial_noise".into()),
                 next: next.into(),
             });
         }
@@ -154,6 +154,7 @@ impl DanceDiffusion {
         )?;
         g.output("audio", &audio)?;
         let stages = [
+            draw,
             coordinate(count, limits)?,
             update(shape, limits)?,
             Stage::policy("clip_audio", g.finish()?),

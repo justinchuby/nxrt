@@ -827,7 +827,10 @@ impl WorkflowRuntime {
                 } else if let Some(default) = default {
                     (default.as_ref(), true)
                 } else {
-                    anyhow::bail!("workflow branch has no case '{key}' and no default");
+                    anyhow::bail!(
+                        "workflow branch on '{predicate}' has no case '{key}' and no default, expected one of {:?}",
+                        cases.keys().collect::<Vec<_>>()
+                    );
                 };
                 // Fast path: a no-op branch arm (for example the false side of a
                 // streaming-window trigger) needs zero device->host transfers and

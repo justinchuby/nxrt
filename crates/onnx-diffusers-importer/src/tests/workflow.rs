@@ -656,6 +656,86 @@ fn native_flow_pipeline_matches_two_step_diffusers() -> Result<()> {
 }
 
 #[test]
+fn noise_choice_replays_seed_and_explicit_latents() -> Result<()> {
+    use nxrt_metadata::{WorkflowEmitMode, WorkflowOutputRole, WorkflowStep};
+    let root = snapshot(false);
+    write_clip_tokenizers(root.path())?;
+    let build = |mode, dir: &str| -> Result<_> {
+        let model = import_diffusers(root.path(), Arc::new(Admission), media_options(mode, 1, 2))?;
+        // Observe the selected value at the graph boundary before scheduler scaling.
+        let mut bundle = WorkflowPackage::from_assembly(&model)?;
+        let wf = &mut bundle.metadata.pipeline.as_mut().unwrap().workflow;
+        let mut port = wf.outputs["image"].clone();
+        port.value_range = None;
+        port.role = WorkflowOutputRole::Tensor;
+        port.contract = wf.state["state"].contract.clone();
+        wf.outputs.insert("selected".into(), port);
+        wf.steps.push(WorkflowStep::Emit {
+            output: "selected".into(),
+            value: "initial_noise".into(),
+            mode: WorkflowEmitMode::Replace,
+            axis: None,
+            when: None,
+            valid_length: None,
+            stream: None,
+        });
+        let path = root.path().join(dir);
+        bundle.write(&path, ModelFormat::Binary, WeightExport::External)?;
+        open_engine(&path)
+    };
+    let mut engine = build(NoiseInput::Supplied, "choice")?;
+    let mut raw = build(NoiseInput::Philox, "raw")?;
+    let request =
+        || PipelineGenerateRequest::new(GenerateRequest::new(GeneratePrompt::Text("ab".into())));
+    let seeded = |seed: u64| -> Result<_> {
+        Ok(request().with_input(
+            "seed",
+            Tensor::from_raw_bytes(
+                seed.to_le_bytes().to_vec(),
+                &[],
+                nxrt_model_io::DataType::Uint64,
+            )?,
+        ))
+    };
+    let sample = |engine: &mut Engine, request| -> Result<_> {
+        let result = engine.run_pipeline_outputs(request)?;
+        let pixels = result.aggregate("image").unwrap().to_vec_f32()?;
+        let noise = result.aggregate("selected").unwrap().to_vec_f32()?;
+        Ok((pixels, noise))
+    };
+    let first = sample(&mut engine, seeded(42)?)?;
+    let explicit = || Tensor::from_slice_f32(&first.1, &[1, 4, 3, 5]);
+    let count = engine.native_component_run_count().unwrap();
+    assert_eq!(
+        sample(&mut engine, request().with_input("noise", explicit()?))?,
+        first
+    );
+    assert_eq!(engine.native_component_run_count(), Some(2 * count - 1));
+    for invalid in [request(), seeded(42)?.with_input("noise", explicit()?)] {
+        assert!(engine.run_pipeline_outputs(invalid).is_err());
+        assert_eq!(engine.native_component_run_count(), Some(2 * count - 1));
+    }
+    for key in [0, 42 + (1 << 32), u64::MAX] {
+        let stream = PhiloxSeed::new(key)
+            .root()
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        let expected = sample(
+            &mut raw,
+            request().with_input(
+                "stream",
+                Tensor::from_raw_bytes(stream, &[6], nxrt_model_io::DataType::Uint32)?,
+            ),
+        )?;
+        assert_eq!(sample(&mut engine, seeded(key)?)?, expected);
+        assert_ne!(sample(&mut engine, seeded(key)?)?.1, first.1);
+    }
+    assert_eq!(sample(&mut engine, seeded(42)?)?, first);
+    Ok(())
+}
+
+#[test]
 fn seeded_noise_is_request_local_and_replays_after_bad_input() -> Result<()> {
     let root = snapshot(false);
     let model = import_token_pipeline(
