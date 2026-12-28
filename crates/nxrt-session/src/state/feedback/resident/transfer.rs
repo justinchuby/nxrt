@@ -5,7 +5,7 @@ use super::handoff::HandoffInput;
 use super::{
     PluginDeviceTensor, ResidentFeedbackSession, ResidentGrowthCost, ResidentState, Result,
 };
-use nxrt_ep_api::abi::StagedDeviceInput;
+use nxrt_ep_api::abi::{PluginDeviceAllocation, StagedDeviceInput};
 use std::ops::ControlFlow;
 
 impl HandoffInput<'_> {
@@ -49,11 +49,38 @@ pub enum ResidentTransferStep {
     Upload(usize),
 }
 
+impl ResidentFeedbackSession {
+    // Resident slots are nonempty. A zero upload means the destination
+    // shares a completed tensor and needs no new backing.
+    pub(super) fn reserve_inputs(
+        &self,
+        upload_bytes: impl Fn(usize) -> usize,
+        check: impl Fn() -> Result<()>,
+    ) -> Result<Vec<Option<PluginDeviceAllocation>>> {
+        (0..self.layout.slots.len())
+            .map(|i| {
+                check()?;
+                let bytes = upload_bytes(i);
+                if bytes == 0 {
+                    return Ok(None);
+                }
+                self.stream().allocate(bytes).map(Some).map_err(|source| {
+                    crate::SessionError::ResidentHandoff {
+                        slot: self.layout.spec.0.slots[i].name.clone(),
+                        source,
+                    }
+                })
+            })
+            .collect()
+    }
+}
+
 /// Completed destination inputs and at most one private Host bridge.
 /// No stream transaction crosses a yield. The caller owns any write ticket.
 pub(super) struct Transfers<'a> {
     target: &'a ResidentFeedbackSession,
     values: Vec<PluginDeviceTensor>,
+    reserved: Vec<Option<PluginDeviceAllocation>>,
     staged: Option<StagedDeviceInput<'a>>,
 }
 
@@ -62,8 +89,37 @@ impl<'a> Transfers<'a> {
         Self {
             target,
             values: Vec::with_capacity(target.layout.slots.len()),
+            reserved: Vec::new(),
             staged: None,
         }
+    }
+
+    // Eager operations retain every input. A yielding cursor instead
+    // allocates on upload so it holds no future slots while paused.
+    pub(super) fn reserve_all(
+        &mut self,
+        source: HandoffInput<'_>,
+        changes: Option<&[Option<PrefixFill<'_>>]>,
+        check: impl Fn() -> Result<()>,
+    ) -> Result<()> {
+        if changes.is_none()
+            && let HandoffInput::Device(state) = source
+        {
+            if source.shares_with(self.target) {
+                return Ok(());
+            }
+            // Growth already checks its source at admission. A bridge
+            // should not reserve a full destination for an unreadable pin.
+            state.layout.stream.ensure_idle()?;
+        }
+        self.reserved = self.target.reserve_inputs(
+            |i| {
+                let fill = changes.and_then(|slots| slots[i].as_ref());
+                source.slot_cost(self.target, i, fill).upload_bytes
+            },
+            check,
+        )?;
+        Ok(())
     }
 
     pub(super) fn slot(&self) -> usize {
@@ -119,6 +175,7 @@ impl<'a> Transfers<'a> {
             check()?;
             return Ok(ControlFlow::Continue(self));
         }
+        let mut loan = self.reserved.get_mut(i).and_then(Option::take);
         let transfer = if let Some(fill) = fill {
             target.stream().ensure_not_quarantined().map_err(failure)?;
             let mut prepared = match self.staged.take() {
@@ -137,13 +194,13 @@ impl<'a> Transfers<'a> {
             fill.write(data, fill.seed().try_as_host_bytes()?, prepared.bytes_mut())
                 .map_err(|e| failure(nxrt_ep_api::EpError::KernelFailed(e.to_string())))?;
             check()?;
-            prepared.upload(Some(target.stream()))
+            prepared.upload(Some(target.stream()), &mut loan)
         } else if let Some(staged) = self.staged.take() {
-            staged.upload(Some(target.stream()))
+            staged.upload(Some(target.stream()), &mut loan)
         } else {
             // A zero staging limit permits only sharing or direct pinned upload.
             match source {
-                HandoffInput::Host(pin) => target.upload_pinned_slot(pin, i),
+                HandoffInput::Host(pin) => target.upload_pinned_slot(pin, i, &mut loan),
                 HandoffInput::Device(state) => {
                     target
                         .stream()

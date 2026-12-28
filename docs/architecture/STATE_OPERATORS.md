@@ -2474,6 +2474,15 @@ assert_eq!(old.version(), current.version());
   writers to keep subsequent steps on B. Old pins, forks and any fixed cycles
   stay bound to their original buffers. Prepare fresh bindings on B.
 
+**When is Device memory committed?** Starting from a seed, synchronous
+handoff, repair, growth and publication with a standby reserve all new
+Device inputs before the first state transfer. An allocator refusal releases
+the other reservations without reading or uploading a slot. Each upload
+uses its final allocation. Shared slots need no new allocation. This
+guarantee covers input backing only. Host staging, plugin scratch and
+transfers can still fail. An explicit prefetch cursor allocates on each
+upload so a pause never holds capacity for future slots.
+
 **Keep a standby without moving the writer.** A completed transfer can
 become a read pin. The caller owns its lifetime and pays for any retained
 Device buffers. Use an independent runtime for fault isolation.

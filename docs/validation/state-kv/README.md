@@ -742,6 +742,7 @@ completed invocation from the caller's decision to publish it.
 |Delayed tool result|Reject the old version even after slot reuse.|
 |Cancel after sampling|Accept two of four candidates. Retry and compare with uninterrupted generation.|
 |Sibling failure or veto|Retain the published output and state together. A lost transfer quarantines both endpoints.|
+|Device allocation refusal|Let the payload limit pass, then reject the second Device input during startup, checkpoint upload, cross-runtime handoff, standby publication and growth. Expect zero bytes transferred in either direction, no retained inputs, the original version and a successful retry.|
 |Host checkpoint before commit|Read a 4-byte slot then a 16-byte slot. Stop before either read or after both. Check no later transfer, no retained provisional storage and an intact replacement writer. Refuse the second allocation under a 19-byte grant with zero Device reads for synchronous capture and publication. Check that a lost fence prevents a previously reserved read and that only the uncertain transfer retains funding. After growth, lose the Device fence before publication and retry on the original runtime.|
 |Random loop|Cancel, replay and compare draws and carried fields. Untaken branches consume no draws.|
 

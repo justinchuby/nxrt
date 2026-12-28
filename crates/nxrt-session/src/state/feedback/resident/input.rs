@@ -85,7 +85,7 @@ impl StagedResidentInput<'_> {
                 self.stream.ensure_not_quarantined()?;
                 Ok(value)
             }
-            Payload::Upload(staged) => Ok(staged.upload(Some(self.stream))?),
+            Payload::Upload(staged) => Ok(staged.upload(Some(self.stream), &mut None)?),
         }
     }
 }

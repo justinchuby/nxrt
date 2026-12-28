@@ -20,6 +20,7 @@ static uintptr_t growth_from, growth_to;
 uintptr_t fixture_growth_from(void) { return growth_from; }
 uintptr_t fixture_growth_to(void) { return growth_to; }
 static size_t growth_live_allocations;
+static bool refuse_second_growth_allocation;
 size_t fixture_growth_live_allocations(void) { return growth_live_allocations; }
 static size_t growth_fail_fence_at;
 size_t fixture_growth_bytes(void) { return growth_bytes; }
@@ -1164,6 +1165,10 @@ static void *alloc(OrtAllocator *allocator, size_t size) {
         ++append_allocations;
         return block + 1;
     }
+    if (refuse_second_growth_allocation && growth_live_allocations == 1) {
+        refuse_second_growth_allocation = false;
+        return NULL;
+    }
     void *data = malloc(size);
     if (data && mode == 18) ++feedback_allocations;
     if (data && mode == 21) ++growth_live_allocations;
@@ -1320,6 +1325,7 @@ OrtStatus *CreateEpFactories(const char *name, const OrtApiBase *base,
                            name && !strcmp(name, "growth-late-failure") ? 2 : 0;
     if (name && !strcmp(name, "growth-upload-failure")) fail_copy_at = 2;
     if (name && !strcmp(name, "growth-read-failure")) fail_copy_at = 4;
+    refuse_second_growth_allocation = name && !strcmp(name, "growth-allocation-failure");
     growth_bytes = 0;
     pair_no_local = name && !strcmp(name, "feedback-no-local");
     pair_feed = fail_copy_at || pair_no_local || (name && !strcmp(name, "feedback-feed"));

@@ -253,6 +253,12 @@ impl ReadyResidentStep {
         let Some(mut pending) = self.prefetch_standby(standby, limits, decide)? else {
             return Ok(None);
         };
+        pending
+            .copies
+            .reserve_all(HandoffInput::Device(&pending.ready.state), None, || {
+                pending.ready.ticket.ensure_active()?;
+                Ok(())
+            })?;
         loop {
             match pending.advance()? {
                 ControlFlow::Continue(next) => pending = next,
@@ -459,6 +465,7 @@ impl HandoffInput<'_> {
         check: impl Fn() -> Result<()>,
     ) -> Result<ResidentState> {
         let mut copies = Transfers::new(target);
+        copies.reserve_all(self, None, &check)?;
         loop {
             match copies.advance(self, None, &check)? {
                 ControlFlow::Continue(next) => copies = next,
@@ -680,6 +687,10 @@ impl<'a, T, G> ResidentHandoff<'a, T, G> {
         limits: ResidentTransferLimits,
     ) -> Result<ResidentReplica<T, G>> {
         let mut pending = self.prefetch(head, limits)?;
+        pending.copies.reserve_all(pending.input, None, || {
+            head.check_replica_source(pending.expected)?;
+            Ok(())
+        })?;
         loop {
             match pending.advance()? {
                 ControlFlow::Continue(next) => pending = next,
