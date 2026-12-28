@@ -447,6 +447,49 @@ fn pointwise_tiles_require_dense_planes_and_complete_channels() {
 }
 
 #[test]
+fn tensor_convolution_needs_complete_spatial_and_channel_tiles() {
+    for dtype in [nxrt_ir::DataType::Float16, nxrt_ir::DataType::BFloat16] {
+        for (ic, oc, h, w, enabled, expected) in [
+            (32, 64, 4, 8, true, true),
+            (64, 32, 6, 16, true, true),
+            (32, 32, 5, 64, true, true),
+            (16, 32, 4, 32, true, false),
+            (32, 48, 4, 32, true, false),
+            (32, 32, 3, 16, true, false),
+            (32, 32, 4, 36, true, false),
+            (32, 32, 4, 32, false, false),
+        ] {
+            let shape = [1, h, w];
+            let program = build_conv3d_half_program(
+                true,
+                true,
+                enabled,
+                2,
+                ic,
+                None,
+                dtype,
+                true,
+                shape,
+                [1, 3, 3],
+                shape,
+                [1; 3],
+                [1; 3],
+                [0, 1, 1],
+                oc,
+            );
+            assert_eq!(program.code.contains("mpp::tensor_ops::matmul2d"), expected);
+            if expected {
+                assert!(program.direct);
+                assert_eq!(
+                    program.workgroup,
+                    Some(([128, 2 * h * w / 32, oc / 32], [128, 1, 1]))
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn shared_filter_tiles_fit_the_device_and_stay_in_one_plane() {
     assert!(!can_share_filter(false, 32768));
     assert!(!can_share_filter(true, 22271));
@@ -952,6 +995,101 @@ MAIN_FUNCTION($0) {{
             format!("args.output.Write(v{k}, {row}, out_oc, {slice}, b);")
         }
     });
+    // Complete 3x3 tiles can feed Metal tensor operations directly. Stage
+    // the three horizontal shifts in local memory, without materializing
+    // im2col or changing the filter layout. The paired-tile capability check
+    // already guarantees room for the 16 KiB of threadgroup storage below.
+    if fragment_halos
+        && direct
+        && share_filter
+        && ic % 32 == 0
+        && oc % 32 == 0
+        && [id, od, kd, pd] == [1, 1, 1, 0]
+    {
+        let code = format!(
+            r#"
+MAIN_FUNCTION($0) {{
+  int tid = ucl::GetLocalId<0>();
+  int ch = tid / 4;
+  int sub = tid % 4;
+  int group_y = ucl::GetGroupId<1>();
+  int b = group_y / {y_per_batch};
+  int local_y = group_y % {y_per_batch};
+  int y = (local_y / {x_tiles}) * {tile_rows} + (sub * 8) / {ow};
+  int ox0 = (local_y % {x_tiles}) * 32;
+  int s0 = ox0 / 4 + (sub * 2) % {src_slices};
+  int oc0 = ucl::GetGroupId<2>() * 32;
+  int out_oc = oc0 + ch;
+  int od_idx = 0;
+  int oy = y;
+  device const ushort* w_ptr = reinterpret_cast<device const ushort*>(args.weights.GetHandle());
+  device const {sram_ty}4* x_ptr = reinterpret_cast<device const {sram_ty}4*>(args.src.GetHandle());
+  threadgroup {sram_ty}4 X[3][32][8];
+  threadgroup {sram_ty} W[3][32][32];
+  threadgroup float4 C[32][8];
+  using Matrix = tensor<threadgroup {sram_ty}, dextents<int32_t, 2>, tensor_inline>;
+  auto shape = dextents<int32_t, 2>(32, 32);
+  mpp::tensor_ops::matmul2d<
+      mpp::tensor_ops::matmul2d_descriptor(32, 32, 32, false, false, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
+      execution_simdgroups<4>> mm;
+  auto acc = mm.get_destination_cooperative_tensor<Matrix, Matrix, float>();
+  for (int i = 0; i < acc.get_capacity(); ++i) {{
+    if (acc.is_valid_element(i)) acc[i] = 0.0f;
+  }}
+  for (int fy = 0; fy < 3; ++fy) {{
+    int iy = y + fy - 1;
+    bool valid = iy >= 0 && iy < {ih};
+    // Only skip a row when the entire workgroup agrees about its validity.
+    if ({tile_rows} == 1 && !valid) continue;
+    for (int ic0 = 0; ic0 < {ic}; ic0 += 32) {{
+      int base = ((b * {ic} + ic0 + ch) * {ih} + iy) * {src_slices} + s0;
+      {sram_ty}4 a = valid ? x_ptr[base] : {sram_ty}4(0);
+      {sram_ty}4 z = valid ? x_ptr[base + 1] : {sram_ty}4(0);
+      {sram_ty} left = valid && s0 > 0 ? x_ptr[base - 1].w : {zero_sram};
+      {sram_ty} right = valid && s0 + 2 < {src_slices} ? x_ptr[base + 2].x : {zero_sram};
+      X[0][ch][2 * sub] = {sram_ty}4(left, a.xyz);
+      X[0][ch][2 * sub + 1] = {sram_ty}4(a.w, z.xyz);
+      X[1][ch][2 * sub] = a;
+      X[1][ch][2 * sub + 1] = z;
+      X[2][ch][2 * sub] = {sram_ty}4(a.yzw, z.x);
+      X[2][ch][2 * sub + 1] = {sram_ty}4(z.yzw, right);
+      int lane = tid % 32;
+      #pragma unroll
+      for (int i = 0; i < 8; ++i) {{
+        int r = tid / 32 + i * 4;
+        int w_base = ((oc0 + r) * {ic} + ic0 + lane) * 9 + fy * 3;
+        #pragma unroll
+        for (int fx = 0; fx < 3; ++fx) W[fx][r][lane] = {w_load_sram};
+      }}
+      ucl::SyncThreads<WorkGroup, Local>();
+      #pragma unroll
+      for (int fx = 0; fx < 3; ++fx) {{
+        auto weights = Matrix(&W[fx][0][0], shape);
+        auto pixels = Matrix(reinterpret_cast<threadgroup {sram_ty}*>(&X[fx][0][0]), shape);
+        mm.run(weights, pixels, acc);
+      }}
+      ucl::SyncThreads<WorkGroup, Local>();
+    }}
+  }}
+  auto dst = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(
+      reinterpret_cast<threadgroup float*>(&C[0][0]), shape);
+  acc.store(dst);
+  ucl::SyncThreads<WorkGroup, Local>();
+  float b_val = {bias_epilogue};
+  float4 v0 = C[ch][2 * sub] + b_val;{repair_v0}
+  float4 v1 = C[ch][2 * sub + 1] + b_val;{repair_v1}
+  {store0}
+  {store1}
+}}
+"#
+        );
+        return Conv3dProgram {
+            direct,
+            code,
+            output_shape,
+            workgroup: Some(([128, y_groups, z_groups], [128, 1, 1])),
+        };
+    }
     let code = if (use_native_half_mma || sw == 2) && !pair_rows {
         let [prev, center, next, halo] =
             ["sl-1", "sl", "sl+1", "sl+2"].map(|sl| read("src_row", "ic_load", sl));
