@@ -3173,16 +3173,24 @@ fn resident_history_and_linear_attention_match_host_feedback() -> Result<()> {
     Ok(())
 }
 
+mod handoff;
+
 mod fp16_pair {
     use super::*;
     use half::f16;
     use nxrt_ep_api::{DevicePtr, DevicePtrMut, TensorMut, TensorView};
     use nxrt_ir::{DataType::Float16, DeviceId};
     pub(super) fn graph(update: &str) -> Result<nxrt_ir::state::NativeStateGraph> {
+        shaped(update, &[1, 16])
+    }
+    pub(super) fn shaped(
+        update: &str,
+        shape: &[usize],
+    ) -> Result<nxrt_ir::state::NativeStateGraph> {
         let mut g = Graph::new();
         g.set_opset_import("", 29);
         let [x, a, b, c, d, y] =
-            std::array::from_fn(|_| g.create_value(Float16, static_shape([1, 16])));
+            std::array::from_fn(|_| g.create_value(Float16, static_shape(shape.iter().copied())));
         g.set_inputs(vec![b, x, a]);
         g.set_outputs(vec![c, y, d]);
         for (op, left, right, out) in [("Add", x, a, c), (update, c, b, d), ("Add", x, d, y)] {
@@ -3337,7 +3345,19 @@ fn reordered_slots_borrow_original_surfaces_with_one_free_bank() -> Result<()> {
     let step = target.plan_step(head.reserve(old.version())?)?;
     assert_eq!(step.transfer(), ResidentTransfer::Shared { bytes: 64 });
     let pending = step.submit(&host, Default::default(), &[view(&fill(2.))])?;
-    drop(target);
+    // A different receiver replaces the bank's cached peer while the
+    // first submission still owns its mapped request. Drop both programs
+    // and finish in reverse order with different input permutations.
+    {
+        let mut sibling = prepared.bind(capacity, &[a, b])?;
+        let branch = old.fork();
+        let second = sibling
+            .plan_step(branch.reserve(&branch.version()?)?)?
+            .submit(&host, Default::default(), &[view(&fill(4.))])?;
+        drop((target, sibling));
+        let independent = second.finish(&mut [])?.publish()?;
+        assert_eq!(read(&independent)?, (fill(7.), fill(28.)));
+    }
     let committed = pending.finish(&mut [])?.publish()?;
     assert_eq!(read(&committed)?, (fill(9.), fill(6.)));
     assert_eq!(read(&old)?, (fill(3.), fill(7.)));

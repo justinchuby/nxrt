@@ -3,6 +3,37 @@ use nxrt_ep_api::resources::ResourceDomain;
 use nxrt_memory_api::Tier;
 use nxrt_memory_governor::{LeaseLedger, LedgerGovernor, ProcessMemoryManager};
 
+// Logical bytes at completed Host copies, independent of the session plan.
+// The fixed EP copies on the caller thread, including async submit and finish.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub(crate) struct Traffic {
+    pub seed: usize,
+    pub read: usize,
+    pub input: usize,
+    pub output: usize,
+    pub private_caches: usize,
+}
+
+thread_local! {
+    // Benchmark control. Keep production dispatch and cache capacity unchanged.
+    pub(crate) static FRESH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static COPIES: std::cell::Cell<Traffic> = const { std::cell::Cell::new(Traffic {
+        seed: 0, read: 0, input: 0, output: 0, private_caches: 0,
+    }) };
+}
+
+pub(super) fn record(update: impl FnOnce(&mut Traffic)) {
+    COPIES.with(|counter| {
+        let mut traffic = counter.get();
+        update(&mut traffic);
+        counter.set(traffic);
+    });
+}
+
+pub(crate) fn take_traffic() -> Traffic {
+    COPIES.take()
+}
+
 pub(crate) struct Books {
     manager: ProcessMemoryManager,
     ledger: Arc<LeaseLedger>,

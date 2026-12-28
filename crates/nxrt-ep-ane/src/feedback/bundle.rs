@@ -236,6 +236,7 @@ mod tests {
             shapes: vec![shape.to_vec(); 2],
         };
         let mut bank = Bank {
+            exported: Default::default(),
             home: Arc::new(layout(spec.clone())),
             fields: vec![spec.allocate().unwrap(), spec.allocate().unwrap()],
             grant: None,
@@ -249,6 +250,7 @@ mod tests {
         // backing. Here only field 1 satisfies the wider row stride.
         let sibling = layout(strided.clone());
         let mixed = Bank {
+            exported: Default::default(),
             home: Arc::new(sibling.clone()),
             fields: vec![spec.allocate().unwrap(), strided.allocate().unwrap()],
             grant: None,

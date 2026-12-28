@@ -1019,7 +1019,10 @@ binds two same-schema FP16 slots to opposite inputs on sibling instances.
 A shared read returns (7, 3) for source (3, 7). Sharing back restores the
 original order. With one free destination bank, the asynchronous step adds
 2 to the first input and multiplies the second by 2. It finishes after the
-target program is dropped. The committed state is (9, 6). In the original
+target program is dropped. Before that finish, a second receiver borrows
+the same bank in its original order. Drop both programs and finish the
+second request first. It publishes (7, 28) on its fork. The first request
+still commits (9, 6). In the original
 slot order a synchronous step then produces (8, 18). Both handoffs report
 64 shared bytes and run with zero staging and upload allowances. Explicit
 test readbacks check the values. The original pin remains (3, 7), and
@@ -1229,6 +1232,90 @@ also inject an EP failure after writing the first of two slots. Check that
 no failed destination enters the idle cache, retry from the same pin and
 verify both fields. Reject incorrect logical byte counts even for a
 device-only program with no checkpoint bindings.
+
+#### ANE cross-program handoff
+
+One repeated handoff used to spend more time creating and releasing
+request mappings than copying the same state through Host memory. The
+source bank and receiving program now keep one peer each. The first to
+switch peers or go away releases the cache, before its own grants can
+expire. The binding still matches the entire ordered set of IOSurface IDs.
+An outstanding submission holds its own request and resource leases.
+A cache entry holds no bank pin and cannot block pool reuse.
+
+Run on Apple Silicon macOS. The [runner](ane_handoff.py) takes the shared
+Darwin lock for the full sweep. Use a new output directory.
+
+```sh
+bazelisk build -c opt //:_nxrt-ep-ane-test
+python3 docs/validation/state-kv/ane_handoff.py \
+  bazel-bin/_nxrt-ep-ane-test /tmp/ane-handoff
+```
+
+The [probe](../../../crates/nxrt-ep-ane/src/specialize/tests/handoff.rs)
+alternates two independently compiled opset 29 graphs with two banks and
+one lane each. One opaque bundle holds two FP16 fields of shape
+`[1, 64, 1, W]`, W = 16 or 512. Each step computes `a' = a + x`,
+`b' = b + a'` and returns `x + b'`. Start with zero and a repeating
+1–31 ramp. Alternate +1 and −1 inputs. Check every output element
+against exact integer arithmetic, all epochs, the final fields, the
+admitted route and the successful Host copies at every step. Require
+all grants to return after teardown and trimming idle buffers.
+
+- **Fresh** uses a new private request cache on every borrowed dispatch
+  (test-only control). **Shared** uses production reuse. Both share a
+  funding authority. For 120 steps these create 120 and 2 private caches
+  respectively. This counts cache creation, not driver requests.
+- **Bridge** uses different authorities, so each step reads and uploads
+  the state. **Standby** also separates authorities but saves each
+  successor before publication. It uploads the saved checkpoint next time.
+  Both copy twice the logical state per step. Fresh and shared copy no
+  state. All four copy one ordinary input and output totaling one state
+  payload per step. Counts exclude seeding, final inspection, layout
+  padding and physical bus traffic.
+
+[32 fresh processes](ane_handoff.csv), Apple M5 Ultra, 96 GiB, macOS
+27.2.1 build 26B131, Bazel 9.4.0 opt, base `664b152a9` plus this change.
+Each route occupies each position once per size. After 20 warmups, time
+100 steps. Entries are medians of four per-process percentiles, in µs.
+Total covers reservation through publication. Submit includes planning,
+synchronous transfers and enqueue. Wait blocks for a completion signal.
+Finish includes result collection. Save includes optional backup and
+publication. Phase medians need not sum to total.
+
+|State|Route|Submit p50|Wait p50|Finish p50|Save p50|Total p50|Total p95|Total p99|Peak RSS MiB¹|
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+|4 KiB|Fresh|189.8|141.8|25.5|0.1|363.4|541.0|957.0|18.32|
+|4 KiB|Shared|52.4|138.6|2.2|0.1|195.8|222.5|412.9|18.35|
+|4 KiB|Bridge|59.5|141.3|2.2|0.1|205.0|243.8|771.8|18.67|
+|4 KiB|Standby|55.6|138.1|2.2|3.8|203.4|228.2|810.1|18.67|
+|128 KiB|Fresh|181.8|134.4|25.2|0.1|347.5|426.8|860.0|19.06|
+|128 KiB|Shared|53.1|138.9|3.2|0.1|196.3|225.2|601.9|19.13|
+|128 KiB|Bridge|62.0|146.1|3.2|0.1|214.5|240.4|708.1|19.59|
+|128 KiB|Standby|56.7|141.6|3.3|6.6|209.9|236.0|660.6|19.66|
+
+¹ Median process maximum RSS from Darwin `time -l`, including setup.
+The two IOSurface pools together require 192 or 768 KiB of grants.
+The Host limits admit exactly those pools plus zero, one (bridge) or two
+(standby) state payloads. The two standby copies overlap before commit.
+In these runs bridge and standby retained one payload idle at the end.
+These counters describe funded allocations. They do not measure total
+driver residency. RSS differences are too small to claim memory savings.
+
+Repeated shared p50s ranged from 192–202 µs and 188–204 µs respectively.
+The improvement over fresh mappings came mostly from submission and
+finish. The 128 KiB shared path avoided 256 KiB of state copies versus
+bridge per step. The two paths' latency difference was much smaller than
+the cost of recreating mappings. These are single-lane small graphs.
+No full-model throughput or multi-peer overlap is implied.
+
+Two-program preparation including compilation and binding took 12.4–70.4 ms,
+seed 9–82 µs and the first transaction 476–784 µs. System caches may persist.
+The runner checked the binary digest before each process
+(`d352c129b831441986281145842cd66383c2c0a63dc569dcf21397487369c4fe`),
+held `/tmp/onnx-genai-hostlock-darwin.flock`, saw no active compiler
+or swap events and sampled 0% GPU utilization before each run. The lock
+coordinates participants. GPU sampling does not establish ANE idleness.
 
 #### ANE readback
 

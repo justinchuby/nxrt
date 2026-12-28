@@ -5,6 +5,8 @@ use nxrt_ep_api::resources::{ResourceClass, ResourceFunding, ResourceGrant};
 use nxrt_memory_api::DeviceKey;
 use std::{borrow::Cow, sync::Arc};
 
+mod borrowed;
+use borrowed::Endpoint;
 mod pending;
 pub use pending::PendingAneFeedback;
 
@@ -27,6 +29,8 @@ struct Layout {
 // A bank can outlive the program. Keep its capacity with the surfaces,
 // and release it last, including when completion or validation fails.
 struct Bank {
+    // Drop the shared mapping before fields and their funding.
+    exported: std::sync::Mutex<Option<Endpoint<ane::Executable>>>,
     home: Arc<Layout>,
     fields: Vec<TensorData>,
     grant: Option<ResourceGrant>,
@@ -67,6 +71,8 @@ impl AneFeedbackState {
         }
         for (slot, out) in outputs.iter_mut().enumerate() {
             read_surface(out, self.field(slot), false)?;
+            #[cfg(test)]
+            funding_tests::record(|t| t.read += out.byte_size());
         }
         Ok(())
     }
@@ -244,6 +250,8 @@ impl Lane {
     fn read(&self, outputs: &mut [TensorMut]) -> Result<()> {
         for (out, port) in outputs.iter_mut().zip(&self.outputs) {
             read_surface(out, &port.data, port.restore_nan)?;
+            #[cfg(test)]
+            funding_tests::record(|t| t.output += out.byte_size());
         }
         Ok(())
     }
@@ -252,6 +260,8 @@ impl Lane {
 /// One ANE program with bounded in-flight capacity. The caller owns version selection,
 /// cancellation and publication. The program retains no current head.
 pub struct AneFeedback {
+    // Destination endpoint must retire before any local bank or lane.
+    imported: Option<Endpoint<ane::Executable>>,
     program: ane::Executable,
     layout: Arc<Layout>,
     banks: Vec<Arc<Bank>>,
@@ -501,12 +511,14 @@ impl PreparedFeedback {
                 bank.push(data);
             }
             pool.push(Arc::new(Bank {
+                exported: Default::default(),
                 home: layout.clone(),
                 fields: bank,
                 grant,
             }));
         }
         Ok(AneFeedback {
+            imported: None,
             program,
             layout,
             banks: pool,
@@ -576,6 +588,8 @@ impl AneFeedback {
                 let value = &values[i];
                 feed.validate(!value.is_absent(), value.dtype, value.shape)?;
                 feed.write(value, &bank.fields[i], None)?;
+                #[cfg(test)]
+                funding_tests::record(|t| t.seed += value.byte_size());
             }
         }
         Ok(AneFeedbackState {
@@ -642,6 +656,8 @@ impl AneFeedback {
                         Port::State(_) => None,
                     });
                     feed.write(v, buf, rhs)?;
+                    #[cfg(test)]
+                    funding_tests::record(|t| t.input += v.byte_size());
                     buf
                 }
             });
@@ -655,13 +671,22 @@ impl AneFeedback {
                 Port::State(i) => &bank.fields[i],
             })
             .collect::<Vec<_>>();
-        // A cached request retains every bound IOSurface. Do not keep
-        // another instance's surfaces mapped past the last funded reader.
-        // Async submissions own their mapping until the fence drains.
+        // The binding cache still checks every input/output IOSurface ID.
+        // The peer pair only controls how long it is safe to keep it.
         let program = if Arc::ptr_eq(&base.bank.home, &self.layout) {
             Cow::Borrowed(&self.program)
         } else {
-            Cow::Owned(self.program.with_private_requests().map_err(error)?)
+            let create = || {
+                let private = self.program.with_private_requests().map_err(error)?;
+                #[cfg(test)]
+                funding_tests::record(|t| t.private_caches += 1);
+                Ok(private)
+            };
+            Cow::Owned(Endpoint::get(
+                &base.bank.exported,
+                &mut self.imported,
+                create,
+            )?)
         };
         Ok(Dispatch {
             program,
