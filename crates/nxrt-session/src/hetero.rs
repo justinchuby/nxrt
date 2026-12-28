@@ -467,11 +467,11 @@ fn provider_partitions(
     graph: &Graph,
     cache: &GraphViewCache,
     slot: &ProviderPlacement,
-    placement: &HashMap<NodeId, EpId>,
+    owner: &impl Fn(NodeId) -> Option<EpId>,
 ) -> Vec<Partition> {
     let view = nxrt_ir::GraphView::new(graph, cache);
     OrtGraphView::new(&view)
-        .partition_selected_nodes(|node| placement.get(&view.node(node).id()) == Some(&slot.ep))
+        .partition_selected_nodes(|node| owner(view.node(node).id()) == Some(slot.ep))
         .into_iter()
         .map(|claim| partition_from_offer(slot, claim.into()))
         .collect()
@@ -3368,7 +3368,7 @@ pub(crate) enum HostPinReservations {
 
 pub(crate) enum HostOfferConstraints<'a> {
     Resolve(PlacementControl),
-    Resolved(&'a crate::placement::HostCoverConstraints<'a>),
+    Resolved(&'a crate::placement::CoverConstraints<'a>),
 }
 
 pub(crate) struct HostCoverSearchPolicy<'a> {
@@ -3831,7 +3831,7 @@ impl HostRegionOffers {
 
     fn retry_around_partial_pins(
         &self,
-        constraints: &crate::placement::HostCoverConstraints<'_>,
+        constraints: &crate::placement::CoverConstraints<'_>,
         admits_members: impl Fn(EpId, &[NodeId]) -> bool,
     ) -> Result<Self> {
         Self::query_for_providers(
@@ -4110,7 +4110,7 @@ impl HostRegionOffers {
     pub(crate) fn search_with_recovery(
         &self,
         planner: &PlacementPlanner,
-        constraints: &crate::placement::HostCoverConstraints<'_>,
+        constraints: &crate::placement::CoverConstraints<'_>,
         policy: HostCoverSearchPolicy<'_>,
         recovery_membership: Option<impl Fn(EpId, &[NodeId]) -> bool>,
         mut fits_modeled_budget: impl FnMut(&HeterogeneousPlan) -> bool,
@@ -4159,7 +4159,7 @@ impl HostRegionOffers {
     fn search_with_constraints(
         &self,
         planner: &PlacementPlanner,
-        constraints: &crate::placement::HostCoverConstraints<'_>,
+        constraints: &crate::placement::CoverConstraints<'_>,
         policy: &HostCoverSearchPolicy<'_>,
         mut admit_resources: impl FnMut(&HeterogeneousPlan) -> Result<bool>,
     ) -> Result<SelectedHostCover> {
@@ -5573,14 +5573,14 @@ pub(crate) fn plan_assigned(
     planned_graph: Graph,
     legalized: bool,
     providers: &[ProviderPlacement],
-    node_placement: HashMap<NodeId, EpId>,
+    owner: impl Fn(NodeId) -> Option<EpId>,
 ) -> Result<HeterogeneousPlan> {
     let graph = Arc::new(planned_graph);
     let cache = source_view_cache(&graph)?;
 
     let mut partitions = Vec::new();
     for slot in providers {
-        partitions.extend(provider_partitions(&graph, &cache, slot, &node_placement));
+        partitions.extend(provider_partitions(&graph, &cache, slot, &owner));
     }
     let plan = plan_selected_regions(Arc::clone(&graph), legalized, partitions)?;
     // The session keeps a single-provider assignment on its full graph.

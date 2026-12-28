@@ -31,7 +31,7 @@ use nxrt_cost_model::{
     NodeWorkloadAnalysis, PhaseKind, PlacementCostModel, RooflineRegime, WorkloadClass,
     analyze_graph, tensor_storage_bytes,
 };
-use nxrt_ep_api::abi::{NativeLeafDecline, NativeLeafSingleton};
+mod singletons;
 use nxrt_ep_api::{EpId, ExecutionProvider, SharedWeightGroup, WeightId};
 use nxrt_executor::legalize_for_placement;
 use nxrt_ir::{DeviceId, Graph, NodeId, ValueId, WeightRef};
@@ -760,16 +760,20 @@ struct RegionCoverSelection {
     by_homogeneous_pin: bool,
 }
 
-#[derive(Clone, Debug)]
-struct NodeDecision {
-    ep: EpId,
-    pinned: bool,
-    score: f64,
-    compute_cost: Option<Cost>,
-    regime: RooflineRegime,
-    rationale: PlacementRationale,
-    /// Eligible candidates ordered best-first for deterministic budget spilling.
-    ranked_alternatives: Vec<(EpId, f64, Option<Cost>, RooflineRegime)>,
+enum PlacementEvidence<'a> {
+    Regions {
+        constraints: CoverConstraints<'a>,
+        rationale: PlacementRationale,
+    },
+    Singletons(HashMap<NodeId, singletons::NodeDecision>),
+}
+
+#[derive(Default)]
+struct ProviderUsage {
+    footprint: ModeledFootprint,
+    partitions: usize,
+    nodes: usize,
+    spilled: usize,
 }
 
 fn initializer_storage_bytes(weight: &WeightRef) -> u64 {
@@ -1133,12 +1137,12 @@ fn hardware_rejection(
     None
 }
 
-pub(crate) struct HostCoverConstraints<'a> {
+pub(crate) struct CoverConstraints<'a> {
     hard: HardPlacementConstraints<'a>,
     pinned_nodes: HashMap<NodeId, (EpId, String)>,
 }
 
-impl HostCoverConstraints<'_> {
+impl CoverConstraints<'_> {
     pub(crate) fn pinned_owner(&self, node: NodeId) -> Option<EpId> {
         self.pinned_nodes.get(&node).map(|&(ep, _)| ep)
     }
@@ -1422,7 +1426,7 @@ impl PlacementPlanner {
                 .is_some()
     }
 
-    pub(crate) fn host_cover_constraints(&self, graph: &Graph) -> Result<HostCoverConstraints<'_>> {
+    pub(crate) fn host_cover_constraints(&self, graph: &Graph) -> Result<CoverConstraints<'_>> {
         let hard = self.hard_constraints()?;
         hard.validate_source(graph)?;
         let pinned_nodes = if hard.pins.is_empty() {
@@ -1441,7 +1445,7 @@ impl PlacementPlanner {
                 placement_summary: "Host offers cannot rank competing owners by latency versus memory or KV placement. Pin all nodes, select one provider, or use the default preferences for this phase.".into(),
             });
         }
-        Ok(HostCoverConstraints { hard, pinned_nodes })
+        Ok(CoverConstraints { hard, pinned_nodes })
     }
 
     fn has_executor_placement_fallback(&self, graph: &Graph) -> bool {
@@ -2236,7 +2240,7 @@ impl PlacementPlanner {
             }
             return Ok(None);
         }
-        let constraints = HostCoverConstraints {
+        let constraints = CoverConstraints {
             hard: hard.clone(),
             pinned_nodes: pinned,
         };
@@ -2683,8 +2687,7 @@ impl PlacementPlanner {
 
         // Resolve effective phase-specific controls.
         let phase = self.control.phase;
-        let phase_ov = self.control.active_override();
-        let (bias, kv_pref) = self.control.effective_preferences();
+        let (_, kv_pref) = self.control.effective_preferences();
 
         let hard = self.hard_constraints()?;
         let excluded = &hard.excluded;
@@ -3065,12 +3068,11 @@ impl PlacementPlanner {
         } else {
             ShapeAdmission::SourceNodes
         };
-        let topo_order = planned_graph.topological_order()?;
 
         // Precompute whole-graph structural workload analysis ONCE via shared
         // MatchSession + declarative IR patterns + AffineMatMul recognition,
         // and content WeightIds (when WeightStore + SharedWeightGroup are supplied).
-        let (selected_cost, analyses, mut resolved_pins, cover_selection) = match priced_analysis {
+        let (selected_cost, analyses, resolved_pins, cover_selection) = match priced_analysis {
             Some((cost, analyses, selection)) => (Some(cost), analyses, None, selection),
             None => match source_pin_analysis.filter(|_| !legalized && declared_cover.is_none()) {
                 Some((analyses, pinned)) => (
@@ -3120,28 +3122,10 @@ impl PlacementPlanner {
             }
         }
 
-        // Helper: incremental weight bytes of `nid` on `cand`, crediting any
-        // weights already resident in `SharedWeightGroup` for `cand`'s namespace.
-        let node_incremental_bytes =
-            |cand: &EpCandidate, analysis: &NodeWorkloadAnalysis| -> (u64, u64) {
-                let raw = analysis.structure.weight_bytes;
-                let saved = Self::shared_credit(
-                    &held,
-                    cand.ep,
-                    &shared_weights,
-                    &analysis.initializer_values,
-                )
-                .min(raw);
-                (
-                    (raw - saved).saturating_add(analysis.structure.activation_bytes),
-                    saved,
-                )
-            };
-
-        // Pass 1: preserve declared owners and score legacy singleton offers
-        // in topological order.
-        let mut decisions: HashMap<NodeId, NodeDecision> = HashMap::with_capacity(topo_order.len());
-        let mut value_producer_ep: HashMap<ValueId, EpId> = HashMap::new();
+        let pins = match resolved_pins {
+            Some(pins) => pins,
+            None => hard.resolve_pins(&planned_graph, |id| analyses[&id].workload_class)?,
+        };
         let bound_rationale = if hard.exclusive.is_some() {
             PlacementRationale::ExclusiveRequirement
         } else if cover_selection.by_homogeneous_pin {
@@ -3171,624 +3155,54 @@ impl PlacementPlanner {
             PlacementRationale::DeclaredHostCover
         };
 
-        for (topo_idx, &nid) in topo_order.iter().enumerate() {
-            let node = planned_graph.node(nid);
-            let analysis = &analyses[&nid];
-
-            let pinned_target = match &mut resolved_pins {
-                Some(pinned) => pinned.remove(&nid),
-                None => hard.pin_for(&planned_graph, nid, topo_idx, || analysis.workload_class),
-            };
-            let bound_owner = if let Some(cover) = &declared_cover {
-                Some(*cover.node_placement.get(&nid).ok_or_else(|| {
-                    SessionError::Internal(format!(
-                        "declared Host cover lost source node #{}; rebuild its region offers",
-                        nid.0,
-                    ))
-                })?)
-            } else {
-                assigned_device.map(|(ep, _)| ep)
-            };
-            let singleton = if bound_owner.is_none() {
-                Some(NativeLeafSingleton::new(&planned_graph, nid).ok_or_else(|| {
-                    SessionError::Internal(format!(
-                        "legacy placement has no source singleton for node #{}; rebuild the placement graph",
-                        nid.0,
-                    ))
-                })?)
-            } else {
-                None
-            };
-
-            // Evaluate eligibility across all candidates.
-            let mut eligible: Vec<(&EpCandidate, usize)> = Vec::new();
-            let mut rejections: Vec<(EpId, String)> = Vec::new();
-
-            for (cand_idx, cand) in self.candidates.iter().enumerate() {
-                if bound_owner.is_some_and(|ep| ep != cand.ep) {
-                    continue;
-                }
-                if let Some(req) = self.control.require_exclusive
-                    && cand.ep != req
-                {
-                    rejections.push((
-                        cand.ep,
-                        format!(
-                            "{}: excluded by require_exclusive(EpId({}))",
-                            cand.provider.name(),
-                            req.0
-                        ),
-                    ));
-                    continue;
-                }
-                if excluded.contains(&cand.ep) {
-                    rejections.push((
-                        cand.ep,
-                        format!("{}: excluded by PlacementControl", cand.provider.name()),
-                    ));
-                    continue;
-                }
-                if self.candidates.len() == 1 && executor_owns_node(node) {
-                    eligible.push((cand, cand_idx));
-                    continue;
-                }
-                if let Some(singleton) = &singleton {
-                    let offer = singleton.offer(cand.provider.as_ref());
-                    #[cfg(test)]
-                    if !matches!(offer, Err(NativeLeafDecline::ClosedSourceRequired)) {
-                        SCORED_SOURCE_LEAF_PROBES.set(SCORED_SOURCE_LEAF_PROBES.get() + 1);
-                    }
-                    if let Err(decline) = offer {
-                        let separator =
-                            if matches!(decline, NativeLeafDecline::ClosedSourceRequired) {
-                                " "
-                            } else {
-                                ": "
-                            };
-                        rejections.push((
-                            cand.ep,
-                            format!(
-                                "{}{separator}{}",
-                                cand.provider.name(),
-                                decline.into_reason()
-                            ),
-                        ));
-                        continue;
-                    }
-                }
-                if let Some(reason) = hardware_rejection(analysis, &cand.hardware_profile, shapes) {
-                    rejections.push((cand.ep, format!("{}: {reason}", cand.provider.name())));
-                    continue;
-                }
-                eligible.push((cand, cand_idx));
-            }
-
-            if eligible.is_empty() {
-                let opset = planned_graph.effective_opset(node).unwrap_or(u64::MAX);
-                let providers_str = self
-                    .candidates
-                    .iter()
-                    .map(|c| c.provider.name())
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                let reason = rejections
-                    .iter()
-                    .map(|(_, r)| r.as_str())
-                    .collect::<Vec<_>>()
-                    .join("; ");
-                return Err(SessionError::unsupported_op(
-                    node,
-                    nid,
-                    opset,
-                    providers_str,
-                    reason,
-                ));
-            }
-
-            if let Some(ep) = bound_owner {
-                for out in node.output_values() {
-                    value_producer_ep.insert(out, ep);
-                }
-                decisions.insert(
-                    nid,
-                    NodeDecision {
-                        ep,
-                        pinned: true,
-                        score: 0.0,
-                        compute_cost: None,
-                        regime: RooflineRegime::Unknown,
-                        rationale: pinned_target.map_or_else(
-                            || bound_rationale.clone(),
-                            |(_, selector)| PlacementRationale::PinnedByCaller { selector },
-                        ),
-                        ranked_alternatives: vec![(ep, 0.0, None, RooflineRegime::Unknown)],
-                    },
-                );
-                continue;
-            }
-
-            // Enforce hard pin_region.
-            if let Some((pin_ep, selector_desc)) = pinned_target {
-                let Some((cand, _)) = eligible.iter().find(|(c, _)| c.ep == pin_ep).copied() else {
-                    let why = rejections
-                        .iter()
-                        .find(|(ep, _)| *ep == pin_ep)
-                        .map(|(_, r)| r.as_str())
-                        .unwrap_or("EP is ineligible for this node");
-                    return Err(SessionError::Internal(format!(
-                        "cannot satisfy PlacementControl::pin_region({selector_desc}) -> EpId({}) for node '{}' ({}, node#{}): {why}; unpin this region or enable a compatible provider",
-                        pin_ep.0, node.name, node.op_type, nid.0
-                    )));
-                };
-                let (compute_cost, _transfer_cost, regime) = self.evaluate_node_costs(
-                    &planned_graph,
-                    nid,
-                    cand,
-                    analysis,
-                    &value_producer_ep,
-                );
-                let decision = NodeDecision {
-                    ep: pin_ep,
-                    pinned: true,
-                    score: 0.0,
-                    compute_cost,
-                    regime,
-                    rationale: PlacementRationale::PinnedByCaller {
-                        selector: selector_desc,
-                    },
-                    ranked_alternatives: vec![(pin_ep, 0.0, compute_cost, regime)],
-                };
-                for out in node.output_values() {
-                    value_producer_ep.insert(out, pin_ep);
-                }
-                decisions.insert(nid, decision);
-                continue;
-            }
-
-            // Score every eligible candidate.
-            #[derive(Clone)]
-            struct ScoredCandidate<'a> {
-                cand: &'a EpCandidate,
-                cand_idx: usize,
-                score: f64,
-                compute_cost: Option<Cost>,
-                regime: RooflineRegime,
-                rationale: PlacementRationale,
-            }
-            let mut scored: Vec<ScoredCandidate<'_>> = Vec::with_capacity(eligible.len());
-
-            // An unmeasured link or latency is not a free provider crossing.
-            let mut all_calibrated = true;
-            let mut raw_evals = Vec::with_capacity(eligible.len());
-            for &(cand, cand_idx) in &eligible {
-                let (compute_cost, transfer_cost, regime) = self.evaluate_node_costs(
-                    &planned_graph,
-                    nid,
-                    cand,
-                    analysis,
-                    &value_producer_ep,
-                );
-                if compute_cost.is_none() || transfer_cost.is_none_or(|cost| cost.is_lower_bound) {
-                    all_calibrated = false;
-                }
-                let ridge = analysis.structure.compute_dtype.and_then(|dt| {
-                    let eff = self.effective_device_profile(cand, cand.provider.device_id());
-                    let bw = eff
-                        .memory_bandwidth
-                        .at_parallelism(cand.hardware_profile.effective_parallelism())?;
-                    let tp = eff.compute_throughput.get(dt)?;
-                    (bw > 0.0 && tp > 0.0).then_some(tp / bw)
-                });
-                raw_evals.push((cand, cand_idx, compute_cost, transfer_cost, regime, ridge));
-            }
-
-            // Upstream producer locality: which EP produced most of this node's
-            // non-initializer inputs?
-            let primary_upstream_ep = node
-                .inputs()
-                .iter()
-                .flatten()
-                .filter_map(|v| value_producer_ep.get(v).copied())
-                .next();
-
-            for (cand, cand_idx, compute_cost, transfer_cost, regime, ridge) in raw_evals {
-                let is_host = cand.provider.device_id().is_host_accessible();
-                let is_discrete =
-                    cand.hardware_profile.memory_topology == MemoryTopology::DiscreteDevice;
-                let (inc_bytes, _) = node_incremental_bytes(cand, analysis);
-
-                let (mut score, mut rationale) = if all_calibrated {
-                    let comp_s = compute_cost.map_or(0.0, |c| c.time.as_secs_f64());
-                    let xfer_s = transfer_cost.map_or(0.0, |c| c.time.as_secs_f64());
-                    let switch_s = if primary_upstream_ep.is_some_and(|up| up != cand.ep) {
-                        cand.hardware_profile
-                            .effective_dispatch_overhead()
-                            .as_secs_f64()
-                    } else {
-                        0.0
-                    };
-                    let total_s = comp_s + xfer_s + switch_s;
-                    let latency_weight = 0.1 + 1.9 * (bias as f64);
-                    let mut s = total_s * latency_weight;
-
-                    // Dimensionally consistent, scale-invariant memory pressure
-                    // factor for discrete devices when bias < 1.0 (zero on
-                    // UnifiedHost or when weights are already shared/resident).
-                    if is_discrete && inc_bytes > 0 && bias < 1.0 {
-                        let budget_scale = effective_budgets
-                            .get(&cand.ep)
-                            .copied()
-                            .flatten()
-                            .unwrap_or(1024 * 1024 * 1024)
-                            .max(1) as f64;
-                        let mem_frac = ((inc_bytes as f64) / budget_scale).min(4.0);
-                        s *= 1.0 + (1.0 - bias as f64) * mem_frac;
-                    }
-
-                    // High-vocab sparse table lookup penalty on discrete devices
-                    // when table bytes vastly exceed gathered traffic.
-                    if analysis.workload_class == WorkloadClass::SparseEmbeddingLookup
-                        && is_discrete
-                        && analysis.structure.weight_bytes > 0
-                        && bias < 0.95
-                    {
-                        s *= 1.0 + (1.0 - bias as f64) * 2.0;
-                    }
-
-                    // Small tie-break for preferred quantization format.
-                    if let Some(qfmt) = &analysis.structure.quantization_format
-                        && let Some(rank) = cand.hardware_profile.quantization_preference_rank(qfmt)
-                    {
-                        s -= 1.0e-9 / (1.0 + rank as f64);
-                    }
-
-                    let rat = PlacementRationale::BestCostModel {
-                        estimated_time_us: total_s * 1.0e6,
-                        regime,
-                        arithmetic_intensity: analysis.structure.arithmetic_intensity(),
-                        ridge_point: ridge,
-                    };
-                    (s, rat)
-                } else {
-                    // Honest uncalibrated structural scoring: never fabricate
-                    // fake durations; rank by hardware capability match,
-                    // structural workload affinity, locality, and priority.
-                    let mut s = (cand_idx as f64) * 1.0;
-                    let mut rat = PlacementRationale::PriorityFallback;
-
-                    if let Some(qfmt) = &analysis.structure.quantization_format
-                        && let Some(rank) = cand.hardware_profile.quantization_preference_rank(qfmt)
-                    {
-                        s -= 5.0 / (1.0 + rank as f64);
-                        rat = PlacementRationale::HardwareCapabilityMatch {
-                            detail: format!("preferred quantization {qfmt:?} (rank {rank})"),
-                        };
-                    }
-
-                    // Sparse embedding table prefers host / unified memory when
-                    // discrete device memory is finite or bias favors memory.
-                    if analysis.workload_class == WorkloadClass::SparseEmbeddingLookup {
-                        if is_host || !is_discrete {
-                            s -= 4.0 * (1.0 - bias as f64 + 0.25);
-                            rat = PlacementRationale::HardwareCapabilityMatch {
-                                detail: "sparse indexed table prefers host/unified memory".into(),
-                            };
-                        } else {
-                            s += 4.0;
-                        }
-                    }
-
-                    // Locality bonus to avoid unnecessary cross-EP ping-ponging.
-                    if primary_upstream_ep == Some(cand.ep) {
-                        s -= 0.25;
-                    }
-
-                    // Memory bias: when bias < 0.5 and discrete device holds
-                    // large weights, favor host/UMA.
-                    if bias < 0.5 && is_discrete && inc_bytes > 0 {
-                        s += (0.5 - bias as f64) * 10.0;
-                    }
-
-                    (s, rat)
-                };
-
-                // KV placement policy applies to Attention nodes regardless of
-                // calibration state (respecting explicit caller preference).
-                if analysis.workload_class == WorkloadClass::Attention {
-                    match kv_pref {
-                        KvPlacementPreference::HostDynamic => {
-                            if is_host {
-                                score -= 1_000.0;
-                                rationale = PlacementRationale::KvPlacementPolicy {
-                                    preference: KvPlacementPreference::HostDynamic,
-                                };
-                            } else {
-                                score += 1_000.0;
-                            }
-                        }
-                        KvPlacementPreference::DeviceStatic => {
-                            if !is_host {
-                                score -= 1_000.0;
-                                rationale = PlacementRationale::KvPlacementPolicy {
-                                    preference: KvPlacementPreference::DeviceStatic,
-                                };
-                            } else {
-                                score += 1_000.0;
-                            }
-                        }
-                        KvPlacementPreference::Auto => {}
-                    }
-                }
-
-                // Annotate explicit override / exclusion / capability fallback
-                // rationales when higher-priority candidates were disqualified.
-                if self.control.require_exclusive == Some(cand.ep) {
-                    rationale = PlacementRationale::ExclusiveRequirement;
-                } else if phase_ov.is_some()
-                    && !matches!(
-                        rationale,
-                        PlacementRationale::KvPlacementPolicy { .. }
-                            | PlacementRationale::BestCostModel { .. }
-                    )
-                {
-                    rationale = PlacementRationale::PhaseOverride {
-                        phase,
-                        detail: format!("{rationale}"),
-                    };
-                }
-
-                scored.push(ScoredCandidate {
-                    cand,
-                    cand_idx,
-                    score,
-                    compute_cost,
-                    regime,
-                    rationale,
-                });
-            }
-
-            scored.sort_by(|a, b| {
-                a.score
-                    .partial_cmp(&b.score)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-                    .then_with(|| a.cand_idx.cmp(&b.cand_idx))
-            });
-
-            let best = scored[0].clone();
-            let best_cand = best.cand;
-            let best_idx = best.cand_idx;
-            let best_score = best.score;
-            let best_comp = best.compute_cost;
-            let best_regime = best.regime;
-            let mut best_rat = best.rationale;
-
-            // If every higher-priority candidate (lower cand_idx) was rejected,
-            // surface the exact reason in the rationale.
-            let higher_rejected: Vec<String> = rejections
-                .iter()
-                .filter(|(ep, _)| {
-                    self.candidates
-                        .iter()
-                        .position(|c| c.ep == *ep)
-                        .is_some_and(|idx| idx < best_idx)
-                })
-                .map(|(_, r)| r.clone())
-                .collect();
-            if !higher_rejected.is_empty()
-                && matches!(best_rat, PlacementRationale::PriorityFallback)
-            {
-                let excluded_higher = self.candidates[..best_idx]
-                    .iter()
-                    .find(|c| excluded.contains(&c.ep));
-                best_rat = if let Some(ex) = excluded_higher {
-                    PlacementRationale::ExcludedEpFallback { excluded_ep: ex.ep }
-                } else {
-                    PlacementRationale::CapabilityFallback {
-                        rejected_eps: higher_rejected,
-                    }
-                };
-            }
-
-            let ranked_alternatives = scored
-                .iter()
-                .map(|s| (s.cand.ep, s.score, s.compute_cost, s.regime))
-                .collect();
-
-            for out in node.output_values() {
-                value_producer_ep.insert(out, best_cand.ep);
-            }
-            decisions.insert(
-                nid,
-                NodeDecision {
-                    ep: best_cand.ep,
-                    pinned: self.control.require_exclusive.is_some(),
-                    score: best_score,
-                    compute_cost: best_comp,
-                    regime: best_regime,
-                    rationale: best_rat,
-                    ranked_alternatives,
-                },
-            );
-        }
-
-        // Pass 1b: co-locate private helper nodes inside recognized declarative
-        // IR regions (e.g. `DequantizeLinear -> [Transpose] -> MatMul`) onto
-        // their anchor node's EP whenever eligible, so EPs receive the intact
-        // standard pattern for local fusion (e.g. AffineMatMul / QNN QDQ).
-        for &nid in &topo_order {
-            let Some(anchor) = analyses[&nid].coplacement_anchor else {
-                continue;
-            };
-            if decisions[&nid].pinned {
-                continue;
-            }
-            let Some(anchor_ep) = decisions.get(&anchor).map(|d| d.ep) else {
-                continue;
-            };
-            if decisions[&nid].ep == anchor_ep {
-                continue;
-            }
-            if let Some(&(alt_ep, alt_score, alt_comp, alt_reg)) = decisions[&nid]
-                .ranked_alternatives
-                .iter()
-                .find(|(ep, _, _, _)| *ep == anchor_ep)
-            {
-                let dec = decisions.get_mut(&nid).unwrap();
-                dec.ep = alt_ep;
-                dec.score = alt_score;
-                dec.compute_cost = alt_comp;
-                dec.regime = alt_reg;
-                dec.rationale = PlacementRationale::HardwareCapabilityMatch {
-                    detail: format!(
-                        "co-located with recognized pattern anchor node#{} for intact EP fusion",
-                        anchor.0
-                    ),
-                };
-            }
-        }
-
-        // Pass 2: enforce per-EP resource budgets with deterministic
-        // value-density spilling (lowest benefit-per-byte spills first).
-        let mut spilled_nodes: HashMap<NodeId, (EpId, u64, u64)> = HashMap::new();
-        let compute_ep_footprint = |ep: EpId,
-                                    decisions: &HashMap<NodeId, NodeDecision>,
-                                    trial_add: Option<NodeId>|
-         -> (u64, u64, u64) {
-            let mut footprint = ModeledFootprint::default();
-            for (&nid, dec) in decisions {
-                if dec.ep == ep {
-                    footprint.include(&analyses[&nid], &init_byte_sizes);
-                }
-            }
-            if let Some(extra_nid) = trial_add
-                && decisions.get(&extra_nid).is_none_or(|d| d.ep != ep)
-            {
-                footprint.include(&analyses[&extra_nid], &init_byte_sizes);
-            }
-            let shared_saved =
-                Self::shared_credit(&held, ep, &shared_weights, &footprint.initializers);
-            (
-                footprint.total_bytes(shared_saved),
-                footprint.weight_bytes.saturating_sub(shared_saved),
-                shared_saved,
-            )
+        let constraints = CoverConstraints {
+            hard,
+            pinned_nodes: pins,
         };
-
-        // Iterate until every bounded EP fits within its budget.
-        let max_spill_iters = topo_order.len().saturating_mul(self.candidates.len()) + 1;
-        for _ in 0..max_spill_iters {
-            let mut spilled_any = false;
-            for cand in &self.candidates {
-                let Some(budget) = effective_budgets.get(&cand.ep).copied().flatten() else {
-                    continue;
-                };
-                let (total_used, _, _) = compute_ep_footprint(cand.ep, &decisions, None);
-                if total_used <= budget {
-                    continue;
-                }
-
-                // Collect spillable nodes currently assigned to `cand.ep` that
-                // have an eligible fallback EP with room.
-                let mut candidates_to_spill: Vec<(
-                    NodeId,
-                    usize,
-                    EpId,
-                    f64,
-                    Option<Cost>,
-                    RooflineRegime,
-                )> = Vec::new();
-
-                for (topo_idx, &nid) in topo_order.iter().enumerate() {
-                    let dec = &decisions[&nid];
-                    if dec.ep != cand.ep || dec.pinned {
-                        continue;
-                    }
-                    let analysis = &analyses[&nid];
-                    let (node_bytes, _) = node_incremental_bytes(cand, analysis);
-
-                    // Evaluate trial-move footprint on `alt_ep` using the exact
-                    // same initializer-deduplicating + peak-activation formula
-                    // as final accounting so destinations already holding the
-                    // weight are never spuriously rejected.
-                    let best_fallback = dec.ranked_alternatives.iter().find_map(
-                        |&(alt_ep, alt_score, alt_comp, alt_reg)| {
-                            if alt_ep == cand.ep {
-                                return None;
-                            }
-                            if let Some(alt_budget) =
-                                effective_budgets.get(&alt_ep).copied().flatten()
-                            {
-                                let (trial_total, _, _) =
-                                    compute_ep_footprint(alt_ep, &decisions, Some(nid));
-                                if trial_total > alt_budget {
-                                    return None;
-                                }
-                            }
-                            let benefit = (alt_score - dec.score).max(0.0);
-                            let density = benefit / (node_bytes.max(1) as f64);
-                            Some((alt_ep, density, alt_comp, alt_reg))
-                        },
-                    );
-                    if let Some((alt_ep, density, alt_comp, alt_reg)) = best_fallback {
-                        candidates_to_spill
-                            .push((nid, topo_idx, alt_ep, density, alt_comp, alt_reg));
-                    }
-                }
-
-                if candidates_to_spill.is_empty() {
-                    return Err(SessionError::Internal(format!(
-                        "EP '{}' (EpId({})) requires {total_used} bytes which exceeds its budget of {budget} bytes, and no spillable nodes have an eligible fallback EP with available budget; raise max_device_bytes, add a fallback EP, or relax pin_region/require_exclusive constraints",
-                        cand.provider.name(),
-                        cand.ep.0
-                    )));
-                }
-
-                // Spill the lowest benefit-per-byte node first (ties broken by
-                // later topological order so earlier producer chains stay together).
-                candidates_to_spill.sort_by(|a, b| {
-                    a.3.partial_cmp(&b.3)
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                        .then_with(|| b.1.cmp(&a.1))
-                });
-                let (spill_nid, _, target_ep, _, target_comp, target_reg) = candidates_to_spill[0];
-                let target_cand = self.candidates.iter().find(|c| c.ep == target_ep).unwrap();
-
-                let dec = decisions.get_mut(&spill_nid).unwrap();
-                dec.ep = target_ep;
-                dec.compute_cost = target_comp;
-                dec.regime = target_reg;
-                dec.rationale = PlacementRationale::BudgetFallback {
-                    preferred_ep: cand.ep,
-                    preferred_ep_name: cand.provider.name().to_string(),
-                    required_bytes: total_used,
-                    available_bytes: budget,
-                    reason: format!(
-                        "spilled lowest benefit-per-byte node to '{}'",
-                        target_cand.provider.name()
-                    ),
-                };
-                spilled_nodes.insert(spill_nid, (cand.ep, total_used, budget));
-                spilled_any = true;
-                break;
-            }
-            if !spilled_any {
-                break;
-            }
-        }
-
-        // Pass 3: assemble final convex partitions and deduplicated transfers
-        // via `hetero::plan_assigned` (single partitioning mechanism).
-        let node_placement: HashMap<NodeId, EpId> =
-            decisions.iter().map(|(&nid, dec)| (nid, dec.ep)).collect();
         let declared = declared_cover.is_some();
-        let mut heterogeneous = match declared_cover {
-            Some(cover) => cover,
-            None => plan_assigned(
+        // A complete cover already owns its source nodes. Retain its cuts
+        // and report directly from its partitions. Only the compatibility
+        // path needs alternatives, co-placement and spill decisions.
+        let (mut heterogeneous, evidence) = if let Some(cover) = declared_cover {
+            (
+                cover,
+                PlacementEvidence::Regions {
+                    constraints,
+                    rationale: bound_rationale,
+                },
+            )
+        } else if let Some((ep, _)) = assigned_device {
+            let (slot, _) = fixed_slot.expect("the assigned Device has a fixed provider slot");
+            let cover = plan_assigned(
+                planned_graph.into_owned(),
+                legalized,
+                std::slice::from_ref(slot),
+                |_| Some(ep),
+            )?;
+            (
+                cover,
+                PlacementEvidence::Regions {
+                    constraints,
+                    rationale: bound_rationale,
+                },
+            )
+        } else {
+            let decisions = self.score_singletons(singletons::SingletonInputs {
+                graph: &planned_graph,
+                analyses: &analyses,
+                constraints,
+                effective_budgets: &effective_budgets,
+                init_byte_sizes: &init_byte_sizes,
+                shared_weights: &shared_weights,
+                held: &held,
+            })?;
+            let cover = plan_assigned(
                 planned_graph.into_owned(),
                 legalized,
                 &provider_slots,
-                node_placement,
-            )?,
+                |node| decisions.get(&node).map(|decision| decision.ep),
+            )?;
+            (cover, PlacementEvidence::Singletons(decisions))
         };
         if let Some((_, Some(device))) = assigned_device {
             for partition in &mut heterogeneous.partitions {
@@ -3802,7 +3216,7 @@ impl PlacementPlanner {
             None => None,
         };
 
-        // Pass 4: build rich per-partition and per-EP summaries.
+        // Report and check resources from the final cover in a single walk.
         let mut partition_records = Vec::with_capacity(heterogeneous.partitions.len());
         let mut total_time = Duration::ZERO;
         let mut all_partitions_timed = !heterogeneous.partitions.is_empty();
@@ -3814,21 +3228,17 @@ impl PlacementPlanner {
             .map(|(index, transfer)| ((transfer.value, transfer.to_ep), index))
             .collect();
 
-        let mut ep_partition_counts: HashMap<EpId, usize> = HashMap::new();
-        let mut ep_node_counts: HashMap<EpId, usize> = HashMap::new();
-        let mut ep_spilled_counts: HashMap<EpId, usize> = HashMap::new();
+        let mut usage = HashMap::<EpId, ProviderUsage>::new();
+        let candidates: HashMap<_, _> =
+            self.candidates.iter().map(|cand| (cand.ep, cand)).collect();
 
         for (p_idx, part) in heterogeneous.partitions.iter().enumerate() {
-            let cand = self
-                .candidates
-                .iter()
-                .find(|c| c.ep == part.ep)
-                .ok_or_else(|| {
-                    SessionError::Internal(format!(
-                        "missing EpCandidate for partition EpId({})",
-                        part.ep.0
-                    ))
-                })?;
+            let cand = candidates.get(&part.ep).ok_or_else(|| SessionError::Internal(format!(
+                "placement region #{p_idx} has unregistered EpId({}). Rebuild the provider list", part.ep.0
+            )))?;
+            let owner = usage.entry(part.ep).or_default();
+            owner.partitions += 1;
+            owner.nodes += part.nodes.len();
 
             let mut part_inits: BTreeSet<ValueId> = BTreeSet::new();
             let mut part_act_bytes = 0u64;
@@ -3842,12 +3252,55 @@ impl PlacementPlanner {
             let mut dominant_class = WorkloadClass::General;
             let mut dominant_weight = 0u64;
             let mut dominant_regime = RooflineRegime::Unknown;
-            let mut partition_rationale: Option<PlacementRationale> = None;
+            let mut partition_rationale = match &evidence {
+                PlacementEvidence::Regions {
+                    constraints,
+                    rationale,
+                } => {
+                    if let Some(reason) = constraints.region_violation(part.ep, &part.nodes) {
+                        return Err(SessionError::HeterogeneousExecutionUnsupported {
+                            placement_summary: format!(
+                                "selected region #{p_idx} violates placement constraints. {reason}. Rebuild the cover with compatible pins"
+                            ),
+                        });
+                    }
+                    let pinned = part
+                        .nodes
+                        .iter()
+                        .find_map(|id| constraints.pinned_nodes.get(id));
+                    Some(match pinned {
+                        Some((_, selector)) => PlacementRationale::PinnedByCaller {
+                            selector: selector.clone(),
+                        },
+                        None => rationale.clone(),
+                    })
+                }
+                PlacementEvidence::Singletons(_) => None,
+            };
             let mut has_spilled = false;
 
             for &nid in &part.nodes {
                 let analysis = &analyses[&nid];
-                let dec = &decisions[&nid];
+                owner.footprint.include(analysis, &init_byte_sizes);
+                let decision = match &evidence {
+                    PlacementEvidence::Regions { .. } => {
+                        let node = final_graph.node(nid);
+                        if !(self.candidates.len() == 1 && executor_owns_node(node))
+                            && let Some(reason) =
+                                hardware_rejection(analysis, &cand.hardware_profile, shapes)
+                        {
+                            return Err(SessionError::unsupported_op(
+                                node,
+                                nid,
+                                final_graph.effective_opset(node).unwrap_or(u64::MAX),
+                                cand.provider.name().to_string(),
+                                format!("{}: {reason}", cand.provider.name()),
+                            ));
+                        }
+                        None
+                    }
+                    PlacementEvidence::Singletons(decisions) => Some(&decisions[&nid]),
+                };
                 for &iv in &analysis.initializer_values {
                     part_inits.insert(iv);
                 }
@@ -3857,7 +3310,7 @@ impl PlacementPlanner {
                     part_flops = part_flops.saturating_add(f);
                     has_flops = true;
                 }
-                if let Some(c) = dec.compute_cost {
+                if let Some(c) = decision.and_then(|dec| dec.compute_cost) {
                     part_comp_time += c.time;
                     part_comp_bytes = part_comp_bytes.saturating_add(c.memory_bytes);
                     part_comp_lb |= c.is_lower_bound;
@@ -3872,27 +3325,18 @@ impl PlacementPlanner {
                 if node_importance >= dominant_weight {
                     dominant_weight = node_importance;
                     dominant_class = analysis.workload_class;
-                    dominant_regime = dec.regime;
+                    dominant_regime = decision.map_or(RooflineRegime::Unknown, |dec| dec.regime);
                 }
-                if spilled_nodes.contains_key(&nid) {
-                    has_spilled = true;
-                    partition_rationale = Some(dec.rationale.clone());
-                } else if partition_rationale.is_none()
-                    || (matches!(dec.rationale, PlacementRationale::PinnedByCaller { .. })
-                        && match partition_rationale {
-                            Some(PlacementRationale::HomogeneousPinRequirement) => true,
-                            Some(
-                                PlacementRationale::ExclusiveRequirement
-                                | PlacementRationale::DeclaredHostCover
-                                | PlacementRationale::PriorityFallback
-                                | PlacementRationale::CheaperRegionCover,
-                            ) => declared,
-                            _ => false,
-                        })
-                {
-                    partition_rationale = Some(dec.rationale.clone());
+                if let Some(dec) = decision {
+                    let spilled =
+                        matches!(dec.rationale, PlacementRationale::BudgetFallback { .. });
+                    has_spilled |= spilled;
+                    if spilled || partition_rationale.is_none() {
+                        partition_rationale = Some(dec.rationale.clone());
+                    }
                 }
             }
+            owner.spilled += usize::from(has_spilled);
 
             let part_weight_bytes: u64 = part_inits
                 .iter()
@@ -3970,12 +3414,6 @@ impl PlacementPlanner {
                 (!declared && assigned_device.is_none() && has_flops && part_traffic > 0)
                     .then_some(part_flops as f64 / part_traffic as f64);
 
-            *ep_partition_counts.entry(part.ep).or_default() += 1;
-            *ep_node_counts.entry(part.ep).or_default() += part.nodes.len();
-            if has_spilled {
-                *ep_spilled_counts.entry(part.ep).or_default() += 1;
-            }
-
             partition_records.push(PartitionPlacementRecord {
                 partition_index: p_idx,
                 ep: part.ep,
@@ -4006,26 +3444,42 @@ impl PlacementPlanner {
             .candidates
             .iter()
             .map(|cand| {
-                let (total_assigned, net_weights, shared_saved) =
-                    compute_ep_footprint(cand.ep, &decisions, None);
-                let act = total_assigned.saturating_sub(net_weights);
-                EpResourceSummary {
+                let owner = usage.remove(&cand.ep).unwrap_or_default();
+                let footprint = owner.footprint;
+                let shared_saved =
+                    Self::shared_credit(&held, cand.ep, &shared_weights, &footprint.initializers);
+                let net_weights = footprint.weight_bytes.saturating_sub(shared_saved);
+                let total_assigned = footprint.total_bytes(shared_saved);
+                let budget_bytes = effective_budgets[&cand.ep];
+                if let Some(ceiling) = budget_bytes
+                    && total_assigned > ceiling
+                {
+                    let decline = ModeledBudgetDecline {
+                        ep: cand.ep,
+                        required: total_assigned,
+                        ceiling,
+                    };
+                    return Err(SessionError::HeterogeneousExecutionUnsupported {
+                        placement_summary: decline.message(cand.provider.name()),
+                    });
+                }
+                Ok(EpResourceSummary {
                     ep: cand.ep,
                     ep_name: cand.provider.name().to_string(),
                     device: assigned_device
                         .filter(|(ep, _)| *ep == cand.ep)
                         .and_then(|(_, device)| device)
                         .unwrap_or_else(|| cand.provider.device_id()),
-                    budget_bytes: effective_budgets.get(&cand.ep).copied().flatten(),
+                    budget_bytes,
                     assigned_weight_bytes: net_weights,
-                    assigned_activation_bytes: act,
+                    assigned_activation_bytes: footprint.peak_activation_bytes,
                     shared_weight_bytes_saved: shared_saved,
-                    partition_count: ep_partition_counts.get(&cand.ep).copied().unwrap_or(0),
-                    node_count: ep_node_counts.get(&cand.ep).copied().unwrap_or(0),
-                    spilled_partition_count: ep_spilled_counts.get(&cand.ep).copied().unwrap_or(0),
-                }
+                    partition_count: owner.partitions,
+                    node_count: owner.nodes,
+                    spilled_partition_count: owner.spilled,
+                })
             })
-            .collect();
+            .collect::<Result<Vec<_>>>()?;
 
         let (total_estimated_time, public_device_copies) = match lowered_cost {
             Some(cost) => (
