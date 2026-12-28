@@ -96,6 +96,13 @@ pub trait StoredKv: Send + Sync {
         false
     }
 
+    /// Check a retained, strictly longer tensor result before exporting the
+    /// parent. Reject only a known impossibility. Do not stage data, reserve
+    /// memory or assume success authorizes a later import or extension.
+    fn check_projected_growth(&self, _next: KvHistory) -> Result<()> {
+        Ok(())
+    }
+
     /// Optionally retain a longer tensor result by sharing a verified prefix
     /// of this exact snapshot. Decline before writing to use ordinary import.
     /// Errors discard all private work and never trigger a second attempt.
@@ -522,6 +529,16 @@ impl StateValue {
                 "expected TensorBundle, use export for KVCache".into(),
             )),
         }
+    }
+
+    pub(super) fn check_projected_growth(&self, next: KvHistory) -> Result<()> {
+        if let Snapshot::Kv(kv) = self.0.as_ref()
+            && next.length > kv.history.length
+            && let Backing::Stored { value, .. } = &kv.backing
+        {
+            value.check_projected_growth(next)?;
+        }
+        Ok(())
     }
 
     pub(super) fn projected_result(

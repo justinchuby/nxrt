@@ -103,6 +103,19 @@ impl Projection {
         selected: Option<&HashSet<ValueId>>,
         staging: Option<&crate::HostTensorAllocator>,
     ) -> Result<InvocationOutputs> {
+        // Check every retained successor before exporting any parent. A
+        // discarded output incurs no storage obligation, even on a full pool.
+        if !expected.is_empty() {
+            for port in outputs {
+                if let Some(version) = port.lineage
+                    && port.id != version.root
+                    && selected.is_none_or(|ids| ids.contains(&port.id))
+                    && let Some(&next) = expected.get(&port.id)
+                {
+                    states[&version.root].check_projected_growth(next)?;
+                }
+            }
+        }
         let mut exported = HashMap::new();
         // Two inputs can pin one immutable parent and still produce
         // independent successors. Only share read-only feeds for this call.

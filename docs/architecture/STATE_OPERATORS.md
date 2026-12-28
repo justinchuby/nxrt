@@ -953,6 +953,17 @@ counts a single 16-byte payload for two inputs sharing a one-row parent,
 then two 48-byte payloads for their three-row children. Each explicit
 caller export still returns an independent writable copy.
 
+Before any history export, `StoredKv::check_projected_growth` can reject a
+retained tensor successor that must grow. The default allows the attempt.
+For example, both a verified extension and a full import need at least one
+private page. If no hot page is free and the pool's own grant plus one
+growth page exceeds its tier ceiling, the paged store rejects the call
+before dispatch. The check leaves other holders and reclaim callbacks alone.
+A free page, an unknown ceiling or pressure from another holder leaves the
+decision to actual allocation. This check grants no capacity. The import
+still validates the result, reserves storage and can fail atomically.
+Unchanged inputs and discarded siblings need no new backing.
+
 When a tensor result grows a stored FP32 history, the store may reuse
 complete pages. `StoredKv::try_extend` gets a `ProjectedKv` for the exact
 source snapshot. Its `verified_prefix` compares the original Host feed

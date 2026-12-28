@@ -391,6 +391,37 @@ selected token. On M5 Ultra the two dispatches produced the same token IDs
 and final K and V as explicit CPU execution. History stays in Host pages.
 This check covers mixed execution only.
 
+#### Mixed checkpoint recovery under page pressure
+
+The [mixed workflow](../../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/package/mixed.rs)
+saves the first CPU turn, closes the producer and relocates the ZIP. Restore
+two independent heads in a two-page pool. A private append cannot fit.
+Check both K/V pairs, both recurrent fields and both turn numbers after
+refusal. Drop the peer, retry, serialize the second turn, then release the
+projected session and all its pages. Restore into a fresh CPU row executor.
+Compare both slots at turns two and three and the next output against a
+separate dense CPU run. Check that the last call borrowed paged rows.
+
+The default suite runs the tensor path on CPU. For Metal on macOS use the
+plugin setup from [Distributing Metal pipeline archives](#distributing-metal-pipeline-archives)
+and run the exact hardware case with ORT disabled.
+
+```sh
+NXRT_DRIFT_COMPILE_PARTITION=1 NXRT_DRIFT_METAL_TIMING=1 \
+  NXRT_DRIFT_METAL_TRANSFER_TIMING=1 \
+  bazel-bin/_nxrt-engine-test-state_kv_pages --ignored --exact \
+  invoke::slots::workflow::package::mixed::mixed_checkpoint_survives_metal_pressure_and_returns_to_cpu \
+  --test-threads=1 --nocapture
+```
+
+Require one passing test and one `drift-metal inputs=` record for the
+successful retry. On M5 Ultra the same refusal and retry produced two
+Metal runs before the budget check and one afterwards. Each run reported
+40 Host input bytes and 56 direct output bytes. The CPU storage probe
+`invoke::impossible_projection_never_exports_the_history` separately
+checks zero additional exports or imports on refusal. These are logical
+payloads for a synthetic FP32 stage. KV storage stays on the Host.
+
 #### Reuse recovery copies during Device handoff
 
 The [resident standby tests](../../../crates/nxrt-session/src/state/feedback/resident/tests/growth/standby.rs)
@@ -507,13 +538,21 @@ opening the second. The newer one must obtain approval for the first
 target's incompatibility and restore the second wrapper without recompiling.
 Both publish the same fresh two-slot result. A separate negative test checks
 validator errors, unknown results, a missing verdict, mismatched ports,
-default rejection, denial of a later candidate and strict direct restore. The test runs on macOS and Linux. Physical
-cross-host compatibility still needs independent hardware runs.
+default rejection, denial of a later candidate and strict direct restore.
+The test runs on macOS and Linux.
 
 The [Native package exchange](../../../scripts/conformance/README.md#native-package-exchange)
 runs this receiver and the mixed-slot restart on independently built hosts.
 The workflow transfers a synthetic checkpoint separately from the immutable
 packages. It requires both exact receiver tests to report their state checks.
+
+The [Linux x86-64 producer](https://github.com/justinchuby/nxrt/actions/runs/52241934564/job/161553186303)
+at `833ac5af6` shipped four synthetic files to an independent macOS arm64
+build. The receiver checked the published exchange digest, verified both
+compiler profiles with independent state, then restored the mixed KV and
+recurrent checkpoint and checked its next turn. The compiled payload is a
+portable fixture. Device-specific binaries still require a matching device
+and compiler profile.
 
 The [QNN mock](../../../crates/nxrt-ep-qnn/src/mock.rs) binds both a direct
 wrapper and authorized bytes to one group. Check one binary restore, two

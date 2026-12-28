@@ -45,6 +45,7 @@ fn observed_lease() -> (MemoryLease, Arc<ObservedBooks>) {
 #[test]
 fn group_partition_transfers_ownership_without_accounting_callbacks() {
     let (mut group, books) = observed_lease();
+    assert_eq!(group.configured_byte_limit(), None);
     let first = group.split_off(32).unwrap();
     let second = group.split_off(16).unwrap();
     assert_eq!(group.bytes(), 48);
@@ -96,6 +97,7 @@ fn split_and_absorb_preserve_real_ledger_headroom() {
         .reserve(Tier::Host, 100, MemoryRole::Weights, HolderId::new(77))
         .unwrap();
     let child = group.split_off(80).unwrap();
+    assert_eq!(child.configured_byte_limit(), Some(100));
     assert_eq!(governor.available(Tier::Host), 0);
     group.absorb_sibling(child).unwrap();
     assert_eq!(group.bytes(), 100);

@@ -863,6 +863,26 @@ fn limited_pool(pages: usize, layer: nxrt_kv::LayerTensorConfig) -> anyhow::Resu
 }
 
 #[test]
+fn impossible_projection_never_exports_the_history() -> anyhow::Result<()> {
+    let counts = Arc::new(StoreCounts::default());
+    let owner = KvOwner::with_store(8.try_into()?, counts.observe(one_page()?));
+    let providers = ExecutionProviderOrder::new(Arc::new(CpuExecutionProvider::for_ort_plugin()?));
+    let mut s = session(native::reload()?.0, providers, &owner)?;
+    let empty = s.empty("kv_tensor_0")?;
+    let first = step(&mut s, &empty, 2.)?;
+    assert!(s.has_tensor_projection());
+    let before = counts.calls();
+    let error = step(&mut s, first.state("next")?, 1.)
+        .err()
+        .expect("no private page");
+    assert!(format!("{error:#}").contains("release a page"), "{error:#}");
+    assert_eq!(counts.calls(), before);
+    drop(first);
+    step(&mut s, &empty, 3.)?;
+    Ok(())
+}
+
+#[test]
 fn pressure_never_substitutes_tensor_execution_for_a_failed_claim() -> anyhow::Result<()> {
     let store = one_page()?;
     let owner = KvOwner::with_store(8.try_into()?, Arc::new(store.clone()));

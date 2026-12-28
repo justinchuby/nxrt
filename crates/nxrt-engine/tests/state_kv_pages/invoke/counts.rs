@@ -84,6 +84,10 @@ impl<S: KvRowStore> KvRowStore for CountOperations<S> {
 }
 
 impl StoredKv for CountOperations<Box<dyn StoredKv>> {
+    fn check_projected_growth(&self, next: nxrt_ir::state::KvHistory) -> StoreResult<()> {
+        self.inner.check_projected_growth(next)
+    }
+
     fn supports_exact_export(&self) -> bool {
         self.inner.supports_exact_export()
     }

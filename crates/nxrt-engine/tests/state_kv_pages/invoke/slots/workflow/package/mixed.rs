@@ -1030,6 +1030,32 @@ fn cold_restart_rebinds_mixed_slots_after_package_relocation() -> anyhow::Result
         println!("mixed slots verified");
         return Ok(());
     }
+    let dest = committed_mixed_package(digest, limits)?;
+    let test = "invoke::slots::workflow::package::mixed::cold_restart_rebinds_mixed_slots_after_package_relocation";
+    let child = std::process::Command::new(std::env::current_exe()?)
+        .args(["--exact", test, "--nocapture"])
+        .env(CHILD, dest.path())
+        .output()?;
+    assert!(
+        child.status.success()
+            && String::from_utf8_lossy(&child.stdout).contains("mixed slots verified"),
+        "{child:?}"
+    );
+    // The synthetic checkpoint travels separately from the immutable model.
+    if let Some(directory) = std::env::var_os("NXRT_TEST_COLD_RESTART_EXPORT") {
+        let root = std::path::Path::new(&directory);
+        fs::create_dir(root)?;
+        for name in ["moved.nxrtpackage", "committed"] {
+            fs::copy(dest.path().join(name), root.join(name))?;
+        }
+    }
+    Ok(())
+}
+
+fn committed_mixed_package(
+    digest: [u8; 32],
+    limits: nxrt_engine::WorkflowStateFileLimits,
+) -> anyhow::Result<tempfile::TempDir> {
     let source = tempfile::tempdir()?;
     let dest = tempfile::tempdir()?;
     let mut doc = manifest()?;
@@ -1064,23 +1090,120 @@ fn cold_restart_rebinds_mixed_slots_after_package_relocation() -> anyhow::Result
     assert_eq!(fs::read(&target)?, file);
     drop((cut, state, p));
     fs::rename(path, dest.path().join("moved.nxrtpackage"))?;
-    let test = "invoke::slots::workflow::package::mixed::cold_restart_rebinds_mixed_slots_after_package_relocation";
-    let child = std::process::Command::new(std::env::current_exe()?)
-        .args(["--exact", test, "--nocapture"])
-        .env(CHILD, dest.path())
-        .output()?;
-    assert!(
-        child.status.success()
-            && String::from_utf8_lossy(&child.stdout).contains("mixed slots verified"),
-        "{child:?}"
+    Ok(dest)
+}
+
+#[test]
+fn mixed_checkpoint_survives_projection_pressure_and_returns_to_rows() -> anyhow::Result<()> {
+    round_trip_under_pressure(ExecutionProviderOrder::new(Arc::new(
+        CpuExecutionProvider::for_ort_plugin()?,
+    )))
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+#[ignore = "requires a trusted Drift Metal plugin"]
+fn mixed_checkpoint_survives_metal_pressure_and_returns_to_cpu() -> anyhow::Result<()> {
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open("/tmp/onnx-genai-hostlock-darwin.flock")?;
+    lock.lock()?;
+    round_trip_under_pressure(ExecutionProviderOrder::new(crate::replica::metal()?))
+}
+
+// The checkpoint describes one logical cut. No page, execution plan or provider
+// survives either change of owner.
+fn round_trip_under_pressure(providers: ExecutionProviderOrder) -> anyhow::Result<()> {
+    let digest = [42; 32];
+    let limits = nxrt_engine::WorkflowStateFileLimits::default();
+    let dir = committed_mixed_package(digest, limits)?;
+    let archive = dir.path().join("moved.nxrtpackage");
+    let first = fs::read(dir.path().join("committed"))?;
+    let pages = limited_pool(2, nxrt_kv::LayerTensorConfig::with_widths(1, 2, 2))?;
+    let mut opts = options(Arc::default())?;
+    opts.resources = providers.into();
+    opts.owners.insert(
+        "history".into(),
+        KvOwner::with_store(opts.capacity, Arc::new(pages.clone())).into(),
     );
-    // The synthetic checkpoint travels separately from the immutable model.
-    if let Some(directory) = std::env::var_os("NXRT_TEST_COLD_RESTART_EXPORT") {
-        let root = std::path::Path::new(&directory);
-        fs::create_dir(root)?;
-        for name in ["moved.nxrtpackage", "committed"] {
-            fs::copy(dest.path().join(name), root.join(name))?;
+    let mut projected = ManagedWorkflow::open_package(&archive, None, opts)?;
+    let mut head = projected.read_checkpoint(digest, &mut first.as_slice(), limits)?;
+    let peer = projected.read_checkpoint(digest, &mut first.as_slice(), limits)?;
+    assert_eq!(pages.live_page_counts()?, (2, 0));
+
+    // Both tails are pinned. Reject before staging the projection.
+    let x = [3., 4.];
+    let failure = projected
+        .run_tensors(&mut head, feeds(x)?)
+        .err()
+        .expect("no private page");
+    assert!(
+        format!("{failure:#}").contains("release a page"),
+        "{failure:#}"
+    );
+    assert_eq!(pages.live_page_counts()?, (2, 0));
+    for old in [&head, &peer] {
+        assert_eq!(old.turn(), 1);
+        for (_, value) in old.export_fields("carry")? {
+            assert_eq!(value.to_vec_f32(), [1., 2.]);
         }
+        let [k, v] = old.export_kv("history")?;
+        assert_eq!(k.to_vec_f32(), [0., 0.]);
+        assert_eq!(v.to_vec_f32(), [1., 2.]);
+    }
+    drop(peer);
+    let output = projected.run_tensors(&mut head, feeds(x)?)?;
+    close(&output["result"].to_vec_f32()?, second(x));
+    assert_eq!(head.turn(), 2);
+    let mut saved = Vec::new();
+    projected.write_checkpoint(&projected.checkpoint(&head)?, digest, &mut saved, limits)?;
+    drop((output, head, projected));
+    assert_eq!(pages.live_page_counts()?, (0, 0));
+
+    let rows = pool(4)?;
+    let mut opts = options(Arc::default())?;
+    opts.owners.insert(
+        "history".into(),
+        KvOwner::with_store(opts.capacity, Arc::new(rows.clone())).into(),
+    );
+    let mut cpu = ManagedWorkflow::open_package(&archive, None, opts)?;
+    let mut restored = cpu.read_checkpoint(digest, &mut saved.as_slice(), limits)?;
+    let mut dense = ManagedWorkflow::open_package(&archive, None, options(Arc::default())?)?;
+    let mut reference = dense.read_checkpoint(digest, &mut first.as_slice(), limits)?;
+    dense.run_tensors(&mut reference, feeds(x)?)?;
+    compare_mixed_cut(&restored, &reference, 2)?;
+
+    let next = [-4., 6.];
+    let want = dense.run_tensors(&mut reference, feeds(next)?)?;
+    let got = cpu.run_tensors(&mut restored, feeds(next)?)?;
+    assert!(rows.invocation_bytes_read() > 0, "CPU must read paged rows");
+    close(
+        &got["result"].to_vec_f32()?,
+        want["result"].to_vec_f32()?.try_into().unwrap(),
+    );
+    compare_mixed_cut(&restored, &reference, 3)
+}
+
+fn compare_mixed_cut(
+    restored: &nxrt_engine::managed::ManagedWorkflowState,
+    reference: &nxrt_engine::managed::ManagedWorkflowState,
+    turn: u64,
+) -> anyhow::Result<()> {
+    assert_eq!(restored.turn(), turn);
+    assert_eq!(reference.turn(), turn);
+    for (got, want) in restored
+        .export_kv("history")?
+        .iter()
+        .zip(reference.export_kv("history")?)
+    {
+        assert_eq!(got.to_vec_f32(), want.to_vec_f32());
+    }
+    let fields = restored.export_fields("carry")?;
+    assert_eq!(fields.len(), 2);
+    for ((name, got), (expected, want)) in fields.iter().zip(reference.export_fields("carry")?) {
+        assert_eq!(name, &expected);
+        close(&got.to_vec_f32(), want.to_vec_f32().try_into().unwrap());
     }
     Ok(())
 }
