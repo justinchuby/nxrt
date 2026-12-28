@@ -515,11 +515,7 @@ fn build_ordered_with_policy(
                     model_path: selected.model_path.as_deref(),
                     preparation,
                     log_growing_symbols,
-                    resources: crate::executor::bind_execution_resources(
-                        primary.as_ref(),
-                        &weights,
-                        selected.execution_resources.as_ref(),
-                    )?,
+                    resources: selected.execution_resources,
                 },
             );
         }

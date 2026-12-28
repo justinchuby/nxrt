@@ -2874,6 +2874,17 @@ impl SessionPlan {
             return Err(stale());
         }
         Self::validate_device_host(host.provider.as_ref())?;
+        // The first registered provider can be excluded. Bind mappings
+        // against the selected publication owner before any Compile.
+        let build = DeviceBuild {
+            resources: crate::executor::bind_execution_resources(
+                host.provider.as_ref(),
+                weights,
+                build.resources.as_ref(),
+            )?,
+            shared_weights: build.shared_weights.clone(),
+            ..*build
+        };
         let resolver = nxrt_executor::WeightStoreInitializerResolver(weights.as_ref());
         let mut offers = Vec::new();
         // Keep the chosen graph, cuts, transfer schedule and their order.
@@ -2926,7 +2937,7 @@ impl SessionPlan {
                     automatic: None,
                 },
                 scratch,
-                build,
+                &build,
             )?
             .ok_or_else(stale)
         }

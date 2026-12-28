@@ -88,10 +88,18 @@ domain to prepare the MLX scopes and reserve a separate nonempty Host
 `GovernedDeviceMemory::from_shared_workspace(0, grant)` and pass the scopes
 to the session's `execution_resources`. The port pool shares one hard limit
 across clones. It retains the reservation until the last owner or outstanding
-binding drops. For an explicit split, list the same CPU compiler instance
-used to construct the plugin and pin every source node to one of the two
-providers. The Metal check runs whole and split plans with three 8 MiB
-scopes and a 1 MiB port pool under a 32 MiB Host limit and zero Device budget.
+binding drops. For controlled placement, list the same CPU compiler
+instance used to construct the plugin. Pin only the nodes whose ownership
+is required. The planner fills in the remaining regions in provider order
+unless a cost model selects another admissible cover.
+
+The Metal check runs whole and split plans with three 8 MiB scopes and
+a 1 MiB port pool under a 32 MiB Host limit and zero Device budget.
+With MLX first, a CPU pin on Relu gives two MLX regions. A one-byte
+modeled Device ceiling selects the whole CPU cover for the unpinned
+graph and rejects a required MLX assignment. Across the six sessions,
+the trace must show seven selected MLX regions, each with a first miss
+and two subsequent cache hits.
 
 The [Metal check](scripts/check_metal.sh) compares the same three-node graph
 on CPU, as a single MLX program and with the middle node pinned to CPU.
