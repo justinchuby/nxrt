@@ -283,6 +283,66 @@ fn direct_host_growth_uses_a_committed_standby_after_primary_loss() {
 }
 
 #[test]
+fn direct_host_growth_from_an_independent_replica_checks_the_exact_version() {
+    let (group, spec) = profiles();
+    let (_a, a) = fixture("donor-lost", "growth-late-failure", &group, &spec, 2);
+    let (_b, b) = fixture("donor-kept", "growth-target", &group, &spec, 2);
+    let head = start(&a.plan, &spec);
+    let copy = |pin: &ResidentPin| b.plan.plan_handoff(pin).unwrap().replicate(LIMITS).unwrap();
+    let stale = copy(&head.pin().unwrap());
+    let current = a
+        .plan
+        .warmup(reserve(&head), &[], &mut a.outputs(), 65536)
+        .unwrap()
+        .publish()
+        .unwrap()
+        .state;
+    let replica = copy(&current);
+    assert!(current.device_standby().is_none());
+    assert!(current.host_standby().is_none());
+    assert!(
+        a.plan
+            .warmup(reserve(&head), &[], &mut a.outputs(), 65536)
+            .is_err()
+    );
+    assert!(a.plan.stream().is_quarantined().unwrap());
+
+    let before = (a.bytes(), b.bytes());
+    let mut cpu = host_profile(&group, &spec, 4);
+    let seed = initializer();
+    let changes = [change(&seed)];
+    assert!(matches!(
+        cpu.plan_from_resident_replica(reserve(&head), &stale, &changes),
+        Err(SessionError::StateConflict(StateConflict::Stale { .. }))
+    ));
+    let fork = replica.fork().pin().unwrap();
+    assert!(matches!(
+        cpu.plan_from_resident_replica(reserve(&head), &fork, &changes),
+        Err(SessionError::StateConflict(StateConflict::Foreign))
+    ));
+    drop(fork);
+    head.check_replica_source(&current).unwrap();
+    let plan = cpu
+        .plan_from_resident_replica(reserve(&head), &replica, &changes)
+        .unwrap();
+    assert_eq!(plan.cost().readback_bytes, 16);
+    assert_eq!((a.bytes(), b.bytes()), before);
+    drop(replica);
+    let (host, step) = plan
+        .run(&[], 36, |_| Ok(StateDecision::Publish))
+        .unwrap()
+        .unwrap();
+    assert_eq!((a.bytes(), b.bytes()), (before.0, before.1 + 16));
+    assert_eq!(head.version(), Err(StateConflict::Revoked));
+    assert_eq!(host.version().unwrap().epoch(), 2);
+    assert_eq!(step.state.get().get("v").unwrap().to_vec_f32(), [8.]);
+    assert_eq!(
+        step.state.get().get("x").unwrap().to_vec_f32(),
+        [7., 15., 16., 17., 5., 25., 26., 27.]
+    );
+}
+
+#[test]
 fn upload_fence_and_backup_failures_leave_host_authoritative() {
     let (group, spec) = profiles();
     let host = StateHandle::new(initial_bundle(&spec));

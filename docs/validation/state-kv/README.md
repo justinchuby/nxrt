@@ -510,7 +510,10 @@ physical grant causes zero reads. At 36 B, fail the second transfer and
 check that only its entire 32 B destination stays charged. Separately,
 cancel after the forward and retry from the same pin. Check 4 B read for
 empty prefixes, 20 B for the original shape and 16 B from a committed
-Device standby after quarantining the primary.
+Device standby after quarantining the primary. Repeat with an independently
+retained replica and no attached standby. Reject an earlier epoch and a fork
+without I/O. Drop the caller's pin after planning, read only from the chosen
+replica and verify both CPU results at epoch 2.
 
 #### Reuse recovery copies during Device handoff
 

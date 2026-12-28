@@ -430,23 +430,47 @@ impl FeedbackSession {
     ) -> Result<HostTransition<'a>> {
         ticket.ensure_active()?;
         let base = ticket.base();
-        let (source, profile) =
-            if let Some(saved) = checkpoint.cloned().or_else(|| base.host_standby()) {
-                saved.version().check(base.version())?;
-                let profile = self.plan_profile(saved.get(), prefixes)?;
-                (HostSource::Host(saved), profile)
-            } else {
-                let pin = match base.get().preferred_standby(None) {
-                    Some(saved) => base.verified_replica(saved.clone()),
-                    None => base.clone(),
-                };
-                let profile = self.plan_profile(pin.get(), prefixes)?;
-                (HostSource::Device(pin), profile)
-            };
+        if let Some(saved) = checkpoint.cloned().or_else(|| base.host_standby()) {
+            saved.version().check(base.version())?;
+            let profile = self.plan_profile(saved.get(), prefixes)?;
+            return Ok(HostTransition {
+                ticket,
+                session: self,
+                source: HostSource::Host(saved),
+                profile,
+            });
+        }
+        let pin = match base.get().preferred_standby(None) {
+            Some(saved) => base.verified_replica(saved.clone()),
+            None => base.clone(),
+        };
+        self.plan_device_read(ticket, pin, prefixes)
+    }
+
+    /// Use a separately retained Device copy at the ticket's exact version.
+    /// Never consult the primary stream or install the replica as a writer.
+    pub fn plan_from_resident_replica<'a>(
+        &'a mut self,
+        ticket: ResidentTicket,
+        replica: &ResidentPin,
+        prefixes: &[PrefixGrowth<'a>],
+    ) -> Result<HostTransition<'a>> {
+        ticket.ensure_active()?;
+        self.plan_device_read(ticket, replica.clone(), prefixes)
+    }
+
+    fn plan_device_read<'a>(
+        &'a mut self,
+        ticket: ResidentTicket,
+        pin: ResidentPin,
+        prefixes: &[PrefixGrowth<'a>],
+    ) -> Result<HostTransition<'a>> {
+        pin.version().check(ticket.base().version())?;
+        let profile = self.plan_profile(pin.get(), prefixes)?;
         Ok(HostTransition {
             ticket,
             session: self,
-            source,
+            source: HostSource::Device(pin),
             profile,
         })
     }
