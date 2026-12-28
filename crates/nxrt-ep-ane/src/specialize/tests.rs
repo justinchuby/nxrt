@@ -85,7 +85,7 @@ fn frame_projection_checks_every_index_and_never_rewrites_the_source() {
             .err()
             .unwrap()
             .to_string()
-            .contains("FP32 runtime inputs")
+            .contains("INT64 feed reaches Gather input 1")
     );
     let (g, _) = frames(&[0, 1, 2, 3, 2, 3, 4, 5, 4, 5, 5, 7]);
     assert!(build(&g).err().unwrap().to_string().contains("consecutive"));
@@ -1253,6 +1253,22 @@ fn fourier_graph(runtime_weight: bool, scaled: Option<bool>) -> Graph {
 }
 
 #[test]
+fn fourier_cannot_skip_a_nonzero_test() {
+    let mut g = fourier_pair(false);
+    let coord = g.inputs()[0];
+    let input = g.create_value(DataType::Int64, static_shape([1]));
+    let mask = g.create_value(DataType::Bool, static_shape([1]));
+    g.set_inputs(vec![input]);
+    for (x, y, to) in [(input, mask, 9), (mask, coord, 1)] {
+        let mut cast = Node::new(NodeId(0), "Cast", vec![Some(x)], vec![y]);
+        cast.attributes.insert("to".into(), Attribute::Int(to));
+        g.insert_node(cast);
+    }
+    let plan = build(&g).unwrap();
+    assert!(plan.inputs.values().all(|(_, t)| t.is_none()));
+}
+
+#[test]
 fn fourier_scaling_preserves_order_and_rejects_runtime_factors() {
     for reverse in [false, true] {
         let mut g = fourier_graph(false, Some(reverse));
@@ -2091,10 +2107,10 @@ fn run_native(g: Graph, data: &[&[f32]]) -> Vec<Vec<f32>> {
     run_native_inputs(g, data, None)
 }
 
-fn run_native_inputs(g: Graph, data: &[&[f32]], mask: Option<&[u8]>) -> Vec<Vec<f32>> {
+fn run_native_inputs(g: Graph, data: &[&[f32]], typed: Option<&[u8]>) -> Vec<Vec<f32>> {
     use nxrt_ep_api::{DevicePtr, DevicePtrMut, TensorMut, TensorView};
     use nxrt_ir::{DeviceId, compute_contiguous_strides};
-    assert_eq!(data.len() + usize::from(mask.is_some()), g.inputs().len());
+    assert_eq!(data.len() + usize::from(typed.is_some()), g.inputs().len());
     let k = crate::AneExecutionProvider::default()
         .compile_fp32_with_fp16_compute(&g)
         .unwrap();
@@ -2119,12 +2135,13 @@ fn run_native_inputs(g: Graph, data: &[&[f32]], mask: Option<&[u8]>) -> Vec<Vec<
             )
         })
         .collect::<Vec<_>>();
-    if let Some(mask) = mask {
+    if let Some(bytes) = typed {
+        let dtype = g.value(*g.inputs().last().unwrap()).dtype();
         let (d, s) = feeds.last().unwrap();
-        assert_eq!(d.iter().product::<usize>(), mask.len());
+        assert_eq!(d.iter().product::<usize>() * dtype.byte_size(), bytes.len());
         inputs.push(TensorView::new(
-            DevicePtr(mask.as_ptr().cast()),
-            DataType::Bool,
+            DevicePtr(bytes.as_ptr().cast()),
+            dtype,
             d,
             s,
             DeviceId::cpu(),
@@ -4495,4 +4512,64 @@ fn native_patch_filter_keeps_spatial_and_channel_order() {
             }
         }
     }
+}
+
+fn integer_views() -> Graph {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let x = g.create_value(DataType::Int64, static_shape([2, 3]));
+    g.add_input(x);
+    let axis = weight(&mut g, DataType::Int64, &[1], &[1i64]);
+    let view = g.create_value(DataType::Int64, static_shape([2, 1, 3]));
+    g.insert_node(Node::new(
+        NodeId(0),
+        "Unsqueeze",
+        vec![Some(x), Some(axis)],
+        vec![view],
+    ));
+    let f = op(
+        &mut g,
+        "Cast",
+        &[view],
+        &[2, 1, 3],
+        &[("to", Attribute::Int(1))],
+    );
+    let y = op(&mut g, "Neg", &[f], &[2, 1, 3], &[]);
+    g.add_output(y);
+    let joined = g.create_value(DataType::Int64, static_shape([2, 6]));
+    let mut concat = Node::new(NodeId(0), "Concat", vec![Some(x), Some(x)], vec![joined]);
+    concat.attributes.insert("axis".into(), Attribute::Int(1));
+    g.insert_node(concat);
+    let mask = g.create_value(DataType::Bool, static_shape([2, 6]));
+    let mut cast = Node::new(NodeId(0), "Cast", vec![Some(joined)], vec![mask]);
+    cast.attributes.insert("to".into(), Attribute::Int(9));
+    g.insert_node(cast);
+    let visible = op(
+        &mut g,
+        "Cast",
+        &[mask],
+        &[2, 6],
+        &[("to", Attribute::Int(1))],
+    );
+    g.add_output(visible);
+    g
+}
+
+#[test]
+fn integer_views_require_explicit_conversion_on_every_branch() {
+    let mut g = integer_views();
+    assert_eq!(build(&g).unwrap().inputs.len(), 1);
+    let x = g.inputs()[0];
+    let bad = op(&mut g, "Neg", &[x], &[2, 3], &[]);
+    g.add_output(bad);
+    assert!(build(&g).is_err());
+}
+
+#[test]
+#[ignore = "requires Apple Neural Engine"]
+fn native_integer_views_preserve_order_and_nonzero_signs() {
+    let data = [-2i64, 0, 1, 0, 9, -8];
+    let y = run_native_inputs(integer_views(), &[], Some(bytemuck::cast_slice(&data)));
+    assert_eq!(y[0], [2., 0., -1., 0., -9., 8.]);
+    assert_eq!(y[1], [1., 0., 1., 1., 0., 1., 0., 1., 1., 0., 1., 1.]);
 }

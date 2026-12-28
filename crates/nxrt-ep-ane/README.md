@@ -325,10 +325,12 @@ For grouped normalization expressed through InstanceNormalization, the
 compiler keeps the spatial width separate instead of flattening every
 element in the group into one MIL dimension. A channel split followed by
 a key transpose can move the intact channel block before splitting it.
-The FP32 specialization also accepts singleton INT64 feeds if all uses
-lead to explicit FP32 casts through supported shape operations. Conversion
-happens once per feed at the surface boundary. Integer computation and
-integer outputs are excluded.
+The FP32 specialization also accepts INT64 tensors if all uses
+lead to explicit FP32 or Boolean casts through supported views or
+concatenation of promoted tensors. Conversion
+happens directly in the FP32 input surface, including padded rows.
+Boolean feeds may also branch to an explicit FP32 cast and a predicate.
+Integer computation and integer outputs are excluded.
 
 The ignored `strict_graph` test upgrades the loaded graph in memory with
 the runtime version converter, then runs constant folding, shape inference,

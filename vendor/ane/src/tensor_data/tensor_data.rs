@@ -100,6 +100,34 @@ impl TensorData {
             dtype => Err(TensorDataError::NotFloatingPoint(dtype)),
         }
     }
+    /// Convert one dense source element per logical FP32 lane, skipping
+    /// surface padding. The conversion runs under the surface write lease.
+    pub fn write_f32_from<T>(
+        &self,
+        data: &[T],
+        convert: impl Fn(&T) -> f32,
+    ) -> Result<(), TensorDataError> {
+        self.expect_data_type(DataType::Float32)?;
+        self.expect_length(data.len())?;
+        let lock = SurfaceLock::new(&self.surface, true)?;
+        let base = lock.base_address();
+        self.spec.for_each_run(|dense, surface, len| {
+            let start = dense / size_of::<f32>();
+            let count = len / size_of::<f32>();
+            for (i, item) in data[start..start + count].iter().enumerate() {
+                let value = convert(item);
+                // SAFETY: from_layout checked the extent and the exclusive
+                // lease covers this run. Each store stays within len bytes.
+                unsafe {
+                    base.add(surface + i * size_of::<f32>())
+                        .cast::<f32>()
+                        .write_unaligned(value)
+                };
+            }
+        });
+        Ok(lock.unlock()?)
+    }
+
     pub fn write_bytes(&self, data: &[u8]) -> Result<(), TensorDataError> {
         self.expect_byte_length(data.len())?;
         let lock = SurfaceLock::new(&self.surface, true)?;

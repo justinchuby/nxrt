@@ -63,6 +63,11 @@ impl Fourier {
                 ));
             }
             let node = producer(x)?;
+            // An intervening nonzero test changes the coordinate, even
+            // when a later Cast restores its original floating type.
+            if node.op_type == "Cast" && casts_to(node, DataType::Bool) {
+                return None;
+            }
             if node.op_type == "Mul"
                 && coordinate_scale.is_none()
                 && let [Some(a), Some(b)] = *node.inputs()

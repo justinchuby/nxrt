@@ -353,6 +353,12 @@ impl Compiler<'_> {
                     .select(&self.b.greater_than(&x, &scalar(&self.b, 0.)?)?, &yes, &no)?)
             }
             "Resize" => vision::resize(g, b, n, &x, &target),
+            "Cast" if casts_to(n, DataType::Bool) && g.value(id).dtype() == DataType::Int64 => {
+                // Every nonzero integer has magnitude >= 1 after narrowing.
+                // Normalize both signs before predicate or numeric consumers.
+                let zero = scalar(b, 0.)?;
+                Ok(b.select(&b.not_equal(&x, &zero)?, &scalar(b, 1.)?, &zero)?)
+            }
             "Cast" if casts_to(n, g.value(out).dtype()) => Ok(x),
             "Identity" if n.inputs().len() == 1 && n.attributes.is_empty() => Ok(x),
             "InstanceNormalization" if x.shape() == dims(g, id)? => {
@@ -694,14 +700,12 @@ fn promoted_inputs(
     order: &[nxrt_ir::NodeId],
     masks: &HashMap<ValueId, (usize, mask::Visibility)>,
 ) -> Result<HashSet<ValueId>> {
-    // A singleton INT64 can be cast once while writing the input surface
-    // when every use up to the explicit FP32 cast only rearranges or
-    // replicates that value. Never use floating point for integer math.
+    // INT64 feeds can be cast once while writing the input surface
+    // when every use up to the explicit FP32 or Bool cast only rearranges or
+    // replicates the values. Never use floating point for integer math.
     let mut promoted: HashSet<_> = masks.keys().copied().collect();
     for &v in g.inputs() {
-        if g.value(v).dtype() == DataType::Bool
-            || (g.value(v).dtype() == DataType::Int64 && dims(g, v)? == [1])
-        {
+        if matches!(g.value(v).dtype(), DataType::Bool | DataType::Int64) {
             promoted.insert(v);
         }
     }
@@ -717,6 +721,13 @@ fn promoted_inputs(
             let &[Some(out)] = n.outputs() else {
                 return Err("feed promotion requires a single output".into());
             };
+            if slot == 0
+                && n.op_type == "Cast"
+                && g.value(out).dtype() == DataType::Float32
+                && casts_to_fp32(n)
+            {
+                continue;
+            }
             // Keep visibility separate from floating-point additive bias.
             // Only view changes can precede a predicate consumer.
             if g.value(value).dtype() == DataType::Bool {
@@ -737,7 +748,16 @@ fn promoted_inputs(
                 continue;
             }
             match (slot, n.op_type.as_str(), g.value(out).dtype()) {
-                (0, "Cast", DataType::Float32) if casts_to_fp32(n) => {}
+                (0, "Cast", DataType::Bool) if casts_to(n, DataType::Bool) => {
+                    promoted.insert(out);
+                }
+                (_, "Concat", DataType::Int64)
+                    if n.input_values().all(|id| {
+                        promoted.contains(&id) && g.value(id).dtype() == DataType::Int64
+                    }) =>
+                {
+                    promoted.insert(out);
+                }
                 (0, "Expand" | "Unsqueeze" | "Reshape", DataType::Int64)
                     if n.inputs().len() == 2 && n.attributes.is_empty() =>
                 {
@@ -745,7 +765,7 @@ fn promoted_inputs(
                 }
                 _ => {
                     return Err(format!(
-                        "INT64 feed reaches {} input {slot} at {node:?} before a Cast to FP32",
+                        "INT64 feed reaches {} input {slot} at {node:?} before a Cast to FP32 or Bool",
                         n.op_type
                     )
                     .into());
@@ -905,7 +925,7 @@ fn build_source(g: &Source) -> Result<lower::Plan> {
         }
         if g.value(id).dtype() != DataType::Float32 && !promoted.contains(&id) {
             return Err(
-                "expected FP32 runtime inputs, Bool masks or singleton INT64 inputs cast to FP32"
+                "expected FP32 runtime inputs, Bool masks or INT64 inputs cast to FP32 or Bool"
                     .into(),
             );
         }
