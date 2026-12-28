@@ -220,6 +220,7 @@ jobs:
           export NXRT_ML_DRIFT_BACKEND_LIBRARY="$PWD/drift-artifacts/libnxrt_drift_metal.dylib"
           export NXRT_ML_DRIFT_TEST_PLUGIN="$PWD/drift-artifacts/libnxrt_ep_drift.dylib"
           cargo test --locked --release -p nxrt-ep-drift --lib -- --ignored --exact \
+            drift::graph::half_attention::tests::metal_direct_half_attention \
             drift::graph::half_projection::tests::metal_direct_half_projection \
             drift::graph::math29::tests::metal_math29 \
             drift::graph::math29::tests::metal_math29_half \
@@ -228,7 +229,7 @@ jobs:
             drift::tests::decoder_block::metal_matrix_input_rebinds_shared_rows \
             drift::tests::decoder_block::metal_v5_whole_graph_onnx_attention \
             | tee drift-artifacts/matrix-input-metal.log
-          grep -F '7 passed; 0 failed' drift-artifacts/matrix-input-metal.log
+          grep -F '8 passed; 0 failed' drift-artifacts/matrix-input-metal.log
           python3 .github/scripts/check_drift_metal_archive.py \
             cargo test --locked --release -p nxrt-ep-drift --lib --
           unset NXRT_ML_DRIFT_BACKEND_LIBRARY
