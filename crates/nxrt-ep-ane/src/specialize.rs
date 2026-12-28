@@ -415,22 +415,24 @@ impl Compiler<'_> {
                 if n.inputs().len() == 2 && g.effective_opset(n).is_some_and(|v| v >= 23) =>
             {
                 let scale = input(n, 1)?;
+                let width = *x
+                    .shape()
+                    .last()
+                    .ok_or("RMSNormalization needs a feature axis")?;
+                let shape = dims(g, scale)?;
                 if g.value(id).dtype() != DataType::Float32
                     || g.value(scale).dtype() != DataType::Float32
                     || x.shape() != dims(g, id)?
-                    || dims(g, scale)?
-                        != [*x
-                            .shape()
-                            .last()
-                            .ok_or("RMSNormalization needs a feature axis")?]
+                    || (!shape.is_empty() && shape != [width])
                 {
-                    return Err(
-                        "RMSNormalization requires FP32 activations and a last-axis scale vector"
-                            .into(),
-                    );
+                    return Err("RMSNormalization requires FP32 activations and a scalar or last-axis scale vector".into());
                 }
-                let scale = self.value(scale)?;
-                projection::rms_norm(&self.b, n, &x, &scale)
+                // Only omit the multiply for an immutable, exact scalar one.
+                let identity = shape.is_empty()
+                    && constant(g, scale, DataType::Float32)
+                        .is_ok_and(|w| w.data == 1f32.to_le_bytes());
+                let scale = (!identity).then(|| self.value(scale)).transpose()?;
+                projection::rms_norm(&self.b, n, &x, scale.as_ref())
             }
             "Conv" | "ConvTranspose"
                 if !lower::static_convolution_with(g, n, |v| {
@@ -596,7 +598,6 @@ impl Compiler<'_> {
                     .collect::<Result<Vec<_>>>()?;
                 if op == "Attention"
                     && args.len() == 4
-                    && g.value(input(n, 3)?).dtype() == DataType::Bool
                     && n.input_values()
                         .take(3)
                         .all(|v| g.value(v).dtype() == DataType::Float32)
@@ -607,7 +608,11 @@ impl Compiler<'_> {
                         g.effective_opset(n).unwrap_or(0),
                         &args[..3],
                         true,
-                        Some(&args[3]),
+                        match g.value(input(n, 3)?).dtype() {
+                            DataType::Bool => lower::Mask::Boolean(&args[3]),
+                            DataType::Float32 => lower::Mask::Additive(&args[3]),
+                            _ => return Err("expected Bool or FP32 attention mask".into()),
+                        },
                     )?);
                 }
                 Ok(lower::op(

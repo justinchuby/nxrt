@@ -60,6 +60,7 @@ pub(crate) enum Mask<'a> {
     Visible(&'a Tensor),
     // ONNX also permits rows with no visible keys.
     Boolean(&'a Tensor),
+    Additive(&'a Tensor),
 }
 
 // Keep the key axis intact for softmax. Size the initial split from the
@@ -188,6 +189,7 @@ pub(crate) fn attention(
         let scores = b.reshape(&scores, [batch, h, s, t])?;
         let scores = match mask {
             Mask::None => scores,
+            Mask::Additive(bias) => b.addition(&scores, bias)?,
             Mask::Causal => {
                 let positions: Vec<_> = (0..s).map(|i| i as f32).collect();
                 let x = b.constant(&positions, [s, 1])?;
@@ -207,9 +209,13 @@ pub(crate) fn attention(
         let weights = b.soft_max(&scores, -1)?;
         // Softmax of a fully hidden row can be NaN. Select rather than
         // multiply by zero so it contributes exactly zero to the result.
-        let weights = if let Mask::Boolean(m) = mask {
+        let weights = if let Mask::Boolean(m) | Mask::Additive(m) = mask {
             let zero = b.constant(&[0.], [1])?;
-            b.select(&b.greater_than(m, &zero)?, &weights, &zero)?
+            let threshold = match mask {
+                Mask::Additive(_) => b.constant(&[f32::NEG_INFINITY], [1])?,
+                _ => zero,
+            };
+            b.select(&b.greater_than(m, &threshold)?, &weights, &zero)?
         } else {
             weights
         };
