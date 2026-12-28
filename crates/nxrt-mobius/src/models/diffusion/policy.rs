@@ -282,6 +282,21 @@ fn check_dtype(dtype: DataType) -> Result<DataType> {
     }
 }
 
+/// Broadcast one request scalar for a denoiser with a per-sample input.
+/// Run once before sampling. Derive the batch from the conditioning tensor.
+pub fn batch_guidance(limits: Limits) -> Result<Graph> {
+    let mut g = GraphBuilder::new(limits);
+    let scale = g.input("guidance_scale", F, vec![])?;
+    let batch = g.symbol("batch")?;
+    let tokens = g.symbol("tokens")?;
+    let ids = g.input("input_ids", DataType::Int64, vec![batch, tokens])?;
+    let mut op = g.ops();
+    let shape = op.onnx("Shape", &[(&ids).into()], &[("end", Attribute::Int(1))])?;
+    let values = op.onnx("Expand", &[(&scale).into(), (&shape).into()], &[])?;
+    g.output("guidance", &values)?;
+    g.finish()
+}
+
 fn schedule_row(g: &mut GraphBuilder) -> Result<Value> {
     let n = g.symbol("steps")?;
     let step = g.input("step", DataType::Int64, vec![])?;
@@ -309,6 +324,20 @@ mod tests {
             .build()
             .unwrap()
     }
+    #[test]
+    fn guidance_follows_the_request_batch() {
+        let mut graph = session(batch_guidance(LIMITS).unwrap());
+        for (batch, tokens, scale) in [(2, 4, 1.25), (1, 3, 2.0), (3, 2, 3.5)] {
+            let ids = Tensor::from_i64(&[batch, tokens], &vec![0; batch * tokens]).unwrap();
+            let value = Tensor::from_f32(&[], &[scale]).unwrap();
+            let outputs = graph
+                .run(&[("input_ids", &ids), ("guidance_scale", &value)])
+                .unwrap();
+            assert_eq!(outputs[0].shape, [batch]);
+            assert_eq!(outputs[0].to_vec_f32(), vec![scale; batch]);
+        }
+    }
+
     #[test]
     fn scheduled_guidance_preserves_batch_and_unscaled_state() {
         let profile = LatentShape::Spatial {

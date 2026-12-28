@@ -71,7 +71,7 @@ a standalone GGUF decoder or a Diffusers pipeline. A file destination selects it
 nxrt import ./checkpoint -o ./checkpoint/decoder.onnx.json
 nxrt import ./checkpoint --package-dir decoder-package --model-format textproto
 nxrt import model.gguf -o decoder.onnx
-nxrt import ./pipeline --package-dir image-pipeline --latent-height 64 --latent-width 64 --steps 20
+nxrt import ./pipeline --package-dir image-pipeline --latent-height 64 --latent-width 64 --steps 20 --guidance-scale 7.5
 nxrt import model.gguf --package-dir graph-only --exclude-weights
 nxrt import model.gguf --package-dir gguf-package --model-format json
 nxrt import model.pt2 -o decoder.onnx
@@ -92,6 +92,9 @@ For [Diffusers](crates/onnx-diffusers-importer/README.md), pass the directory
 containing `model_index.json`. Multi-graph pipelines require `--package-dir`,
 `--latent-height`, `--latent-width` and `--steps`. Use `--batch` (default 1)
 and `--guidance-scale` as needed. FLUX also requires `--t5-tokens`.
+For guided profiles, `--guidance-scale` sets an overridable FP32 scalar
+workflow input named `guidance_scale`. Batch, geometry, steps and FLUX
+token length are fixed for this export profile.
 The package includes tokenizer assets. Supply padded token IDs and FP32
 noise at execution. With `--exclude-weights`, bind the original SafeTensors
 shards separately for each graph, since component tensor names can overlap.

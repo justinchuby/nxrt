@@ -13,7 +13,7 @@ nxrt serve --models-dir ./models   # ... or serve every model under a directory
 nxrt generate ./model "Hello"      # one-shot generation
 nxrt import model.pt2 -o model.onnx.json
 nxrt import model.gguf -o decoder.onnx
-nxrt import ./pipeline --package-dir image-pipeline --latent-height 64 --latent-width 64 --steps 20
+nxrt import ./pipeline --package-dir image-pipeline --latent-height 64 --latent-width 64 --steps 20 --guidance-scale 7.5
 nxrt import ./checkpoint -o ./checkpoint/decoder.onnx
 nxrt import ./checkpoint --package-dir exported --model-format textproto
 nxrt show ./model                  # resolved files + metadata
@@ -31,7 +31,9 @@ assets are separate. A GGUF decoder can be a single file or any member of a
 complete numbered split set. Its workflow uses embedded tokenizer facts.
 A Diffusers directory with `model_index.json` exports multiple graphs and
 tokenizer assets. Specify a package, latent grid dimensions and step count.
-Use `--t5-tokens` for FLUX. See the [pipeline contract](../onnx-diffusers-importer/README.md).
+Batch, geometry, steps and FLUX `--t5-tokens` are fixed at export.
+For guided pipelines, `--guidance-scale` sets the default for the scalar
+`guidance_scale` input on each pipeline request. See the [pipeline contract](../onnx-diffusers-importer/README.md).
 Use `--exclude-weights` with Transformers, Diffusers or GGUF to keep only external
 initializer names, types and shapes alongside inline graph constants. Supply
 the original containers via Native `keyed_weight_file` when loading the graph.

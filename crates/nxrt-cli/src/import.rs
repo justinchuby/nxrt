@@ -61,13 +61,13 @@ struct DiffusionArgs {
     /// Width of the latent grid, before VAE decoding.
     #[arg(long)]
     latent_width: Option<std::num::NonZeroUsize>,
-    /// Inference steps in the exported scheduler.
+    /// Fixed inference steps in this export profile.
     #[arg(long)]
     steps: Option<std::num::NonZeroUsize>,
-    /// Number of images (default 1).
+    /// Fixed batch size in this export profile (default 1).
     #[arg(long)]
     batch: Option<std::num::NonZeroUsize>,
-    /// Classifier-free guidance scale or distilled guidance embedding value.
+    /// Enable guidance and set the default for the request input guidance_scale.
     #[arg(long, allow_negative_numbers = true)]
     guidance_scale: Option<f32>,
     /// Padded T5 sequence length for FLUX.

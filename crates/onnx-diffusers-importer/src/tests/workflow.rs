@@ -523,7 +523,7 @@ fn native_flow_pipeline_matches_two_step_diffusers() -> Result<()> {
         0.4050991, 0.3986859, 0.4142228, 0.4220225, 0.412488, 0.4004297, 0.3770786, 0.3494349,
         0.3900799, 0.4032789, 0.4034608, 0.4093326, 0.4073046, 0.407195, 0.4136515, 0.4277472,
     ];
-    for invocation in 1..=2 {
+    for invocation in 1..=3 {
         let request = PipelineGenerateRequest::new(GenerateRequest {
             prompt: GeneratePrompt::TokenIds(Vec::new()),
             options: Default::default(),
@@ -534,10 +534,26 @@ fn native_flow_pipeline_matches_two_step_diffusers() -> Result<()> {
             Tensor::from_slice_i64(&[1, 8, 2, 0], &[1, 4])?,
         )
         .with_input("noise", Tensor::from_slice_f32(&data(32), &[1, 4, 2, 4])?);
+        let request = if invocation == 2 {
+            request.with_input("guidance_scale", Tensor::from_slice_f32(&[1.25], &[])?)
+        } else {
+            request
+        };
         let outputs = engine.run_pipeline_outputs(request)?;
         let image = outputs.aggregate("image").unwrap();
         assert_eq!(image.shape(), [1, 3, 4, 8]);
-        assert_eq!(engine.native_component_run_count(), Some(13 * invocation));
+        assert_eq!(engine.native_component_run_count(), Some(14 * invocation));
+        if invocation == 2 {
+            let actual = image.to_vec_f32()?;
+            assert!(actual.iter().all(|x| x.is_finite()));
+            assert!(
+                actual
+                    .iter()
+                    .zip(expected)
+                    .any(|(a, b)| (a - b).abs() > 2e-5)
+            );
+            continue;
+        }
         for (j, (a, b)) in image.to_vec_f32()?.into_iter().zip(expected).enumerate() {
             assert!((a - b).abs() < 2e-5, "flow pixel {j}: {a} vs {b}");
         }
@@ -717,25 +733,37 @@ fn packaged_text_assets_prepare_independent_clip_rows() -> Result<()> {
         )?;
     }
     let mut engine = package(path, model)?;
-    let mut request = PipelineGenerateRequest::new(GenerateRequest {
-        prompt: GeneratePrompt::TokenIds(Vec::new()),
-        options: Default::default(),
-    })
-    .with_input("noise", Tensor::from_slice_f32(&data(60), &[1, 4, 3, 5])?);
-    for (file, name, pad) in [
-        ("tokenizer.json", "input_ids", 2),
-        ("tokenizer_2.json", "input_ids_2", 0),
-    ] {
-        let tokenizer = Tokenizer::from_file(path.join("bundle/portable").join(file))?;
-        let mut batch = tokenizer.encode_i64("")?;
-        assert_eq!(batch, [1, 2, pad]);
-        let tokens = tokenizer.encode_i64("  AB   a ")?;
-        assert_eq!(tokens, [1, 6, 2]);
-        batch.extend(tokens);
-        request = request.with_input(name, Tensor::from_slice_i64(&batch, &[2, 3])?);
-    }
-    let outputs = engine.run_pipeline_outputs(request)?;
-    assert_eq!(outputs.aggregate("image").unwrap().shape(), [1, 3, 6, 10]);
+    let mut render = |scale: Option<f32>| -> Result<Vec<f32>> {
+        let mut request = PipelineGenerateRequest::new(GenerateRequest {
+            prompt: GeneratePrompt::TokenIds(Vec::new()),
+            options: Default::default(),
+        })
+        .with_input("noise", Tensor::from_slice_f32(&data(60), &[1, 4, 3, 5])?);
+        for (file, name, pad) in [
+            ("tokenizer.json", "input_ids", 2),
+            ("tokenizer_2.json", "input_ids_2", 0),
+        ] {
+            let tokenizer = Tokenizer::from_file(path.join("bundle/portable").join(file))?;
+            let mut batch = tokenizer.encode_i64("")?;
+            assert_eq!(batch, [1, 2, pad]);
+            let tokens = tokenizer.encode_i64("  AB   a ")?;
+            assert_eq!(tokens, [1, 6, 2]);
+            batch.extend(tokens);
+            request = request.with_input(name, Tensor::from_slice_i64(&batch, &[2, 3])?);
+        }
+        if let Some(value) = scale {
+            request = request.with_input("guidance_scale", Tensor::from_slice_f32(&[value], &[])?);
+        }
+        let outputs = engine.run_pipeline_outputs(request)?;
+        assert_eq!(outputs.aggregate("image").unwrap().shape(), [1, 3, 6, 10]);
+        Ok(outputs.aggregate("image").unwrap().to_vec_f32()?)
+    };
+    let baseline = render(None)?;
+    assert_eq!(baseline, render(Some(2.0))?);
+    let changed = render(Some(6.0))?;
+    assert!(changed.iter().all(|x| x.is_finite()));
+    assert_ne!(baseline, changed);
+    assert_eq!(baseline, render(None)?);
     fs::write(
         path.join("tokenizer/merges.txt"),
         "#version: 0.2\na missing\n",

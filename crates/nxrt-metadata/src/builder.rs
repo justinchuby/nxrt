@@ -688,10 +688,31 @@ impl WorkflowBuilder {
 
     /// Declare a required application-supplied input.
     pub fn application_input(
+        self,
+        name: impl Into<String>,
+        app_name: impl Into<String>,
+        contract: TensorContract,
+    ) -> Self {
+        self.application_binding(name, app_name, contract, None)
+    }
+
+    /// Declare an application input whose literal is used only when omitted.
+    pub fn application_input_with_default(
+        self,
+        name: impl Into<String>,
+        app_name: impl Into<String>,
+        contract: TensorContract,
+        default: LiteralValue,
+    ) -> Self {
+        self.application_binding(name, app_name, contract, Some(default))
+    }
+
+    fn application_binding(
         mut self,
         name: impl Into<String>,
         app_name: impl Into<String>,
         contract: TensorContract,
+        default: Option<LiteralValue>,
     ) -> Self {
         self.spec.inputs.insert(
             name.into(),
@@ -701,8 +722,8 @@ impl WorkflowBuilder {
                 source: WorkflowInputSource::Application {
                     name: app_name.into(),
                 },
-                required: true,
-                default: None,
+                required: default.is_none(),
+                default,
                 present_as: None,
                 externally_suppliable: false,
                 prompt_template: None,

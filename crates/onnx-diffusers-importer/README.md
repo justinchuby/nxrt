@@ -3,7 +3,7 @@
 ## Export a local pipeline
 
 ```sh
-nxrt import ./pipeline --package-dir image-pipeline --latent-height 64 --latent-width 64 --steps 20
+nxrt import ./pipeline --package-dir image-pipeline --latent-height 64 --latent-width 64 --steps 20 --guidance-scale 7.5
 ```
 
 The CLI calls `import_diffusers` for supported SD, SDXL and FLUX snapshots
@@ -12,6 +12,25 @@ decoding. The output limit is 67,108,864 pixels across the batch. Supply
 `--t5-tokens` only for FLUX. For SD and SDXL, omit `--guidance-scale` for
 positive rows only or use a value above one for negative-first guidance.
 For FLUX supply a finite scale exactly when guidance embeddings are enabled.
+
+On a guided pipeline the export value is the default for an optional
+FP32 scalar application input. Override it per request on the same engine.
+
+```rust,ignore
+// Start with a request containing the token IDs and initial noise.
+let request = request.with_input(
+    "guidance_scale",
+    nxrt_model_io::Value::from_slice_f32(&[5.0], &[])?,
+);
+let outputs = engine.run_pipeline_outputs(request)?;
+```
+
+Supply a finite value. This override preserves the exported conditioning
+layout. Guided SD and SDXL still require negative and positive rows.
+FLUX expands the scalar once per request to one value per batch row.
+Unguided profiles have no guidance input. Batch, latent dimensions,
+step count and T5 length remain fixed for this export profile. See
+[#6102](https://github.com/justinchuby/nxrt/issues/6102) for dynamic profiles.
 
 `--model-format binary|textproto|json` applies to every graph. Use
 `--exclude-weights` to supply SafeTensors by name per graph when loading.
