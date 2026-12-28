@@ -277,10 +277,29 @@ impl Default for PlacementControl {
 }
 
 impl PlacementControl {
+    fn active_override(&self) -> Option<&PhasePlacementOverride> {
+        self.phase_overrides.get(&self.phase.kind())
+    }
+
+    fn effective_preferences(&self) -> (f32, KvPlacementPreference) {
+        let phase = self.active_override();
+        let bias = phase
+            .and_then(|ov| ov.latency_vs_memory_bias)
+            .unwrap_or(self.latency_vs_memory_bias)
+            .clamp(0.0, 1.0);
+        let kv = phase
+            .and_then(|ov| ov.kv_placement)
+            .unwrap_or(self.kv_placement);
+        (bias, kv)
+    }
+
     pub(crate) fn fixes_source(&self) -> bool {
         !self.pinned_regions.is_empty()
             || !self.excluded_eps.is_empty()
             || self.require_exclusive.is_some()
+            || self
+                .active_override()
+                .is_some_and(|ov| !ov.pinned_regions.is_empty() || !ov.excluded_eps.is_empty())
     }
 
     pub fn new() -> Self {
@@ -1303,7 +1322,7 @@ impl PlacementPlanner {
 
     fn effective_exclusions(control: &PlacementControl) -> BTreeSet<EpId> {
         let mut excluded = control.excluded_eps.clone();
-        if let Some(phase) = control.phase_overrides.get(&control.phase.kind()) {
+        if let Some(phase) = control.active_override() {
             excluded.extend(phase.excluded_eps.iter().copied());
         }
         excluded
@@ -1313,7 +1332,7 @@ impl PlacementPlanner {
         control: &'a PlacementControl,
         known_eps: &BTreeSet<EpId>,
     ) -> Result<HardPlacementConstraints<'a>> {
-        let phase_ov = control.phase_overrides.get(&control.phase.kind());
+        let phase_ov = control.active_override();
         let excluded = Self::effective_exclusions(control);
         let mut pins: Vec<_> = control.pinned_regions.iter().collect();
         if let Some(ov) = phase_ov {
@@ -1371,16 +1390,14 @@ impl PlacementPlanner {
         !self.control.max_device_bytes.is_empty()
             || self
                 .control
-                .phase_overrides
-                .get(&self.control.phase.kind())
+                .active_override()
                 .is_some_and(|ov| !ov.max_device_bytes.is_empty())
     }
 
     fn caller_byte_ceiling(&self, ep: EpId) -> Option<u64> {
         let phase_limit = self
             .control
-            .phase_overrides
-            .get(&self.control.phase.kind())
+            .active_override()
             .and_then(|ov| ov.max_device_bytes.get(&ep));
         self.control
             .max_device_bytes
@@ -1391,28 +1408,21 @@ impl PlacementPlanner {
             .min()
     }
 
-    fn has_supported_region_cover_preferences(&self) -> bool {
-        let control = &self.control;
-        self.shared_weight_group.is_none()
-            && control.latency_vs_memory_bias == PlacementControl::default().latency_vs_memory_bias
-            && control.kv_placement == KvPlacementPreference::Auto
-            && control
-                .phase_overrides
-                .get(&control.phase.kind())
-                .is_none_or(|ov| ov.latency_vs_memory_bias.is_none() && ov.kv_placement.is_none())
-    }
-
-    fn validate_region_cover_control(&self) -> Result<()> {
-        if self.has_caller_byte_ceilings() || !self.has_supported_region_cover_preferences() {
-            return Err(SessionError::HeterogeneousExecutionUnsupported {
-                placement_summary: "region cover planning accepts pins, exclusions, and exclusivity, not memory ceilings or soft preferences; admit memory separately and use only hard placement controls here".into(),
-            });
-        }
-        Ok(())
+    // Preferences rank owners. They cannot change the cuts within an
+    // assignment fixed by pins, exclusivity or a single remaining provider.
+    fn needs_owner_scoring(&self, hard: &HardPlacementConstraints<'_>, pinned: bool) -> bool {
+        !pinned
+            && self.control.effective_preferences()
+                != PlacementControl::default().effective_preferences()
+            && self
+                .candidates
+                .iter()
+                .filter(|candidate| hard.allows_provider(candidate.ep))
+                .nth(1)
+                .is_some()
     }
 
     pub(crate) fn host_cover_constraints(&self, graph: &Graph) -> Result<HostCoverConstraints<'_>> {
-        self.validate_region_cover_control()?;
         let hard = self.hard_constraints()?;
         hard.validate_source(graph)?;
         let pinned_nodes = if hard.pins.is_empty() {
@@ -1421,6 +1431,16 @@ impl PlacementPlanner {
             let analysis = std::cell::LazyCell::new(|| analyze_graph(graph, self.control.phase));
             hard.resolve_pins(graph, |node| analysis.nodes[&node].workload_class)?
         };
+        if self.has_caller_byte_ceilings() || self.shared_weight_group.is_some() {
+            return Err(SessionError::HeterogeneousExecutionUnsupported {
+                placement_summary: "Host offer comparison cannot admit memory ceilings or shared weight groups. Admit resources for each complete cover separately.".into(),
+            });
+        }
+        if self.needs_owner_scoring(&hard, pinned_nodes.len() == graph.num_nodes()) {
+            return Err(SessionError::HeterogeneousExecutionUnsupported {
+                placement_summary: "Host offers cannot rank competing owners by latency versus memory or KV placement. Pin all nodes, select one provider, or use the default preferences for this phase.".into(),
+            });
+        }
         Ok(HostCoverConstraints { hard, pinned_nodes })
     }
 
@@ -1444,10 +1464,6 @@ impl PlacementPlanner {
         weights: &Arc<WeightStore>,
     ) -> Result<Option<PricedRegionCover>> {
         let caller_byte_ceilings = self.has_caller_byte_ceilings();
-        if !self.has_supported_region_cover_preferences() {
-            tracing::trace!("keeping legacy placement for unsupported Host preferences");
-            return Ok(None);
-        }
         let mut source = graph.clone();
         // Keep discovery in canonical source coordinates. The ordinary
         // session ingress and the selected provider still validate semantics.
@@ -1556,6 +1572,7 @@ impl PlacementPlanner {
                         && compile_only_host_compiler(candidate.provider.as_ref())
                 }));
         let fully_pinned = pinned.len() == source.num_nodes();
+        let needs_owner_scoring = self.needs_owner_scoring(hard, fully_pinned);
         let fixed_device_ceiling = fully_pinned
             && (caller_byte_ceilings
                 || pinned_owners
@@ -1572,7 +1589,8 @@ impl PlacementPlanner {
             })
             && *fixed_budget_geometry;
         let fits_pins = |host, device| pinned_owners.iter().all(|&ep| ep == host || ep == device);
-        if (!caller_byte_ceilings || budgeted_device_cover)
+        if !needs_owner_scoring
+            && (!caller_byte_ceilings || budgeted_device_cover)
             && (can_compete || allow_homogeneous_comparison)
             && !source.nodes().is_empty()
         {
@@ -1989,6 +2007,9 @@ impl PlacementPlanner {
                     && compile_only_host_compiler(candidate.provider.as_ref())
             });
         let ownership_pinned = already_pinned || pinned_exclusive || pinned_homogeneous_host;
+        if needs_owner_scoring && !ownership_pinned {
+            return Ok(None);
+        }
         let mut excluded_exclusive = false;
         let owners: BTreeSet<_> = if ownership_pinned {
             pinned_owners
@@ -2662,14 +2683,8 @@ impl PlacementPlanner {
 
         // Resolve effective phase-specific controls.
         let phase = self.control.phase;
-        let phase_ov = self.control.phase_overrides.get(&phase.kind());
-        let bias = phase_ov
-            .and_then(|ov| ov.latency_vs_memory_bias)
-            .unwrap_or(self.control.latency_vs_memory_bias)
-            .clamp(0.0, 1.0);
-        let kv_pref = phase_ov
-            .and_then(|ov| ov.kv_placement)
-            .unwrap_or(self.control.kv_placement);
+        let phase_ov = self.control.active_override();
+        let (bias, kv_pref) = self.control.effective_preferences();
 
         let hard = self.hard_constraints()?;
         let excluded = &hard.excluded;
@@ -2716,7 +2731,6 @@ impl PlacementPlanner {
         let mut source_pin_analysis = None;
         let fixed_slot = if region_planning.is_some()
             && provider_slots.iter().any(fixed_device_candidate)
-            && self.has_supported_region_cover_preferences()
             && (!caller_byte_ceilings || *budgetable_fixed_source)
             && !graph.nodes().is_empty()
             && (!live_functions || hard.pins_use_source_node_ids())
