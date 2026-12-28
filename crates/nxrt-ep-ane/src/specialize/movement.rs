@@ -10,23 +10,33 @@ fn axis(n: &Node, rank: usize) -> Result<usize> {
 
 pub(super) fn pad(g: &Source, b: &Builder, n: &Node, x: &Tensor) -> Result<Tensor> {
     if !(2..=3).contains(&n.inputs().len())
-        || x.shape().len() != 4
+        || !(1..=4).contains(&x.shape().len())
         || x.shape() != dims(g, input(n, 0)?)?
         || !n
             .attributes
             .iter()
             .all(|(key, a)| key == "mode" && a.as_str() == Some("constant"))
     {
-        return Err("Pad requires untiled NCHW input, spatial pads and constant mode".into());
+        return Err("Pad requires untiled rank 1..4 input and constant mode".into());
     }
     let pads = ints(g, input(n, 1)?)?;
-    let [0, 0, top, left, 0, 0, bottom, right] = pads[..] else {
-        return Err("Pad supports spatial axes only".into());
+    // MIL pads the final two logical axes. Never reinterpret a batch
+    // or channel pad by flattening it into the trailing dimensions.
+    let rank = x.shape().len();
+    if pads.len() != 2 * rank || dims(g, input(n, 1)?)? != [pads.len()] {
+        return Err("Pad requires two widths per input axis".into());
+    }
+    let (begin, end) = pads.split_at(rank);
+    let trailing = |side: &[i64]| match side {
+        [w] => Some([0, *w]),
+        [prefix @ .., h, w] if prefix.iter().all(|&p| p == 0) => Some([*h, *w]),
+        _ => None,
     };
-    let fill = if n.inputs().len() == 3 {
-        scalar_float(g, input(n, 2)?)?
-    } else {
-        0.
+    let [top, left] = trailing(begin).ok_or("Pad supports the last two axes only")?;
+    let [bottom, right] = trailing(end).ok_or("Pad supports the last two axes only")?;
+    let fill = match n.inputs().get(2) {
+        Some(Some(id)) => scalar_float(g, *id)?,
+        _ => 0.,
     };
     let padding = [top, bottom, left, right];
     if !f16::from_f32(fill).is_finite()

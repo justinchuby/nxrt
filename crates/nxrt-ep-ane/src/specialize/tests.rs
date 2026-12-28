@@ -3859,3 +3859,47 @@ fn native_cast_visibility_fills_both_edges() {
     let out = run_native(cast_visibility(), &[&[0., -1e-30, f32::NAN, -0.]]);
     assert_eq!(out[0], [2., -1., 2., 2., 2., 2., 2., -1., 2., 2.]);
 }
+
+fn sequence_pad(shape: &[usize], pads: &[i64], target: &[usize]) -> Graph {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let x = g.create_value(DataType::Float32, static_shape(shape.iter().copied()));
+    g.add_input(x);
+    let widths = weight(&mut g, DataType::Int64, &[pads.len()], pads);
+    let value = weight(&mut g, DataType::Float32, &[], &[-1f32]);
+    let y = op(&mut g, "Pad", &[x, widths, value], target, &[]);
+    g.add_output(y);
+    g
+}
+
+#[test]
+fn constant_pad_checks_logical_axes_and_rank() {
+    for g in [
+        sequence_pad(&[4], &[1, 2], &[7]),
+        sequence_pad(&[3, 4], &[1, 2, 0, 1], &[4, 7]),
+        sequence_pad(&[2, 3, 4], &[0, 1, 2, 0, 0, 1], &[2, 4, 7]),
+    ] {
+        plan(&g).unwrap();
+    }
+    for g in [
+        sequence_pad(&[2, 3, 4], &[1, 0, 0, 0, 0, 0], &[3, 3, 4]),
+        sequence_pad(&[2, 3, 4], &[0, 0, 0, 0, 0, 1], &[2, 3, 4]),
+        sequence_pad(&[2, 3, 4], &[0, 0, 0, 1], &[2, 3, 5]),
+        sequence_pad(&[2, 3, 4], &[0, 0, -1, 0, 0, 1], &[2, 3, 4]),
+    ] {
+        assert!(plan(&g).is_err());
+    }
+}
+
+#[test]
+#[ignore = "requires Apple Neural Engine"]
+fn native_sequence_pad_preserves_batch_and_nonzero_fill() {
+    let data = (0..24).map(|i| i as f32).collect::<Vec<_>>();
+    let mut expected = vec![-1f32; 56];
+    for (i, row) in data.chunks_exact(4).enumerate() {
+        let start = (i / 3 * 4 + i % 3 + 1) * 7 + 2;
+        expected[start..start + 4].copy_from_slice(row);
+    }
+    let g = sequence_pad(&[2, 3, 4], &[0, 1, 2, 0, 0, 1], &[2, 4, 7]);
+    assert_eq!(run_native(g, &[&data])[0], expected);
+}
