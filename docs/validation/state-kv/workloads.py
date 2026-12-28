@@ -29,6 +29,7 @@ CASES = {
         "epcontext_cache::tests::device_cache_validates_registered_hardware_before_creating_an_ep",
         "epcontext_cache::tests::reload_restores_varying_axes_and_requires_the_ordered_feedback_interface",
         "plugin_interop::cuda::tests::runtime_api_table_validation_rejects_incomplete_or_mismatched_tables",
+        "state::region::fixed::tests::prepared_replica_moves_only_the_matching_idle_writer",
         "state::feedback::resident::tests::cached_feedback_runs_on_matching_hardware_and_rebuilds_on_mismatch",
         "state::feedback::resident::tests::embedded_feedback_requires_the_exact_target_and_source_before_publication",
         "state::feedback::resident::tests::captured_banks_follow_actual_base_and_wait_for_readers",

@@ -608,6 +608,68 @@ fn checkpoint_reorders_by_slot_and_requires_the_entire_authorized_set() -> Resul
 }
 
 #[test]
+fn prepared_replica_moves_only_the_matching_idle_writer() -> Result<()> {
+    let host = HostTensorAllocator::standalone();
+    let owner = BundleOwner::new();
+    let bindings = [FixedBundleBinding {
+        input: "a",
+        slot: "left",
+        owner: &owner,
+    }];
+    let mut original = bound(&["a"], &bindings)?;
+    let mut target = bound(&["a"], &bindings)?;
+    let head = StateHandle::new(original.seed(&[view(&[7; 4])])?);
+    let alias = head.clone();
+    let old = head.pin()?;
+    let cut = old.host_checkpoint(&host, 16)?;
+    let ticket = head.reserve(old.version())?;
+    let replica = target.replicate(&cut, FixedBundleUpload::KeepHost { max_bytes: 16 })?;
+    // Even the same provider, schema, owner and epoch cannot bind another
+    // program's bank. Preparing a replica never displaces an active writer.
+    let error = original.take_over_replica(&head, &replica).err().unwrap();
+    assert!(
+        error.to_string().contains("foreign fixed bundle"),
+        "{error}"
+    );
+    assert!(matches!(
+        target.take_over_replica(&head, &replica),
+        Err(SessionError::StateConflict(StateConflict::Busy))
+    ));
+    ticket.ensure_active()?;
+    drop(ticket);
+    let fork = cut.fork();
+    assert!(matches!(
+        target.take_over_replica(&fork, &replica),
+        Err(SessionError::StateConflict(StateConflict::Foreign))
+    ));
+    assert_eq!(fork.version()?.epoch(), 0);
+    drop(original);
+    let moved = target.take_over_replica(&head, &replica)?;
+    assert_eq!(alias.version(), Err(StateConflict::Revoked));
+    assert!(std::ptr::eq(moved.pin()?.get(), replica.get()));
+    assert!(std::ptr::eq(
+        moved.pin()?.host_standby().unwrap().get(),
+        cut.get()
+    ));
+    assert!(matches!(
+        target.take_over_replica(&alias, &replica),
+        Err(SessionError::StateConflict(StateConflict::Revoked))
+    ));
+    let cpu = cut.take_over_fixed(&moved)?;
+    let newer = cpu.reserve(cut.version())?.publish(cut.get().clone())?;
+    // Identical bytes at another epoch cannot revive the old bank.
+    assert!(matches!(
+        target.take_over_replica(&cpu, &replica),
+        Err(SessionError::StateConflict(StateConflict::Stale { .. }))
+    ));
+    assert_eq!(cpu.version()?, newer);
+    let mut data = [0; 4];
+    old.get().read(&mut [output(&mut data)])?;
+    assert_eq!(data, [7; 4]);
+    Ok(())
+}
+
+#[test]
 fn replication_preserves_the_selected_branch_and_does_not_move_a_writer() -> Result<()> {
     let host = HostTensorAllocator::new(Arc::new(CpuExecutionProvider::new().unwrap()))?;
     let owner = BundleOwner::new();

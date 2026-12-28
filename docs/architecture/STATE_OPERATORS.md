@@ -273,6 +273,24 @@ The final handoff rechecks the idle head after upload. Success retires
 the old handle, preserves pinned reads and keeps the same lineage and
 epoch. A failed upload or a competing commit cannot publish stale state.
 
+When a destination can prepare in advance, separate the upload from
+the decision to move the writer. A fixed-bank provider can run out of
+free banks even when one of them already holds the exact version.
+
+```rust,ignore
+let ready = other.replicate(&cut, upload)?;
+// The source can still run. Check the version again at handoff.
+let moved = other.take_over_replica(&head, &ready)?;
+```
+
+The destination program checks its own instance identity. The coordinator
+checks the writer's lineage, epoch and current pin, and retires all writer
+aliases only if the head is idle. A busy writer can finish or abort. Retry
+with the same replica only if its version still matches. A successful move
+reuses the existing bank and its Host retention policy. This also works
+from a Host head after a round trip without an intervening commit.
+The next forward still needs space for its private output.
+
 When losing the device immediately after a commit must be recoverable,
 prepare the Host copy **before** publishing. A later reader can retrieve
 it from the head even if the writer lost its reply.

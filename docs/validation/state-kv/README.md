@@ -425,8 +425,13 @@ but the minimum staging and bank allocations exceed it. With sufficient
 space, discard a completed request, then publish two asynchronous steps.
 Check the previous pair before each publication and read the final pair
 after dropping the program. Reject a 63-byte transfer limit for the
-64-byte pair. Restore the same epoch in a second compiled plan, then
-reuse that checkpoint for CPU execution. Verify CPU output 21 at epoch
+64-byte pair. In a second compiled plan, give one bank to another request
+and upload the same epoch into the last bank. Verify that another upload
+fails with both banks pinned. Transfer the writer onto the prepared bank,
+move to Host and return to that bank at the same epoch. Check snapshot
+identity on both moves, the other request's values and unchanged funding
+of 131,072 bytes including the old pin. Release both banks and reuse the
+Host checkpoint for CPU execution. Verify CPU output 21 at epoch
 3 and ANE output 30 at epoch 4. Prepare a 64-byte Host standby before
 publishing epoch 4. Cancel a later submission and retain its drain.
 Fork the standby on CPU and check output 41. Refuse upload while the
