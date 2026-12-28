@@ -4970,6 +4970,14 @@ mod tests {
             ];
             let rejected = stream.prepare_fixed_sequence(&mut calls).err().unwrap();
             assert!(rejected.to_string().contains("does not certify"));
+            let mut single = prepare(&seed, vec![]);
+            let before = (COMPUTES.load(Relaxed), FLUSHES.load(Relaxed));
+            let rejected = stream
+                .run_certified_dispatch_during(&mut single, || panic!("not admitted"))
+                .err()
+                .unwrap();
+            assert!(rejected.to_string().contains("does not certify"));
+            assert_eq!((COMPUTES.load(Relaxed), FLUSHES.load(Relaxed)), before);
             CERTIFIED_STREAM.with(|expected| expected.set(LAST_STREAM.with(Cell::get)));
             {
                 let linked = |call| {
@@ -4985,6 +4993,11 @@ mod tests {
                 };
                 let computes = COMPUTES.load(Relaxed);
                 let flushes = FLUSHES.load(Relaxed);
+                let rejected = stream
+                    .run_certified_dispatch_during(&mut calls[1], || panic!("unbound predecessor"))
+                    .err()
+                    .unwrap();
+                assert!(rejected.to_string().contains("strictly earlier producer"));
                 let mut invalid = [prepare(&seed, vec![]), linked(0), linked(2)];
                 let error = stream.run_certified_dispatches(&mut invalid).err().unwrap();
                 assert!(error.to_string().contains("strictly earlier producer"));
@@ -5032,12 +5045,26 @@ mod tests {
                 }));
                 assert!(unwind.is_err());
                 assert_eq!(FLUSHES.load(Relaxed), flushes + 1);
-                let mut single = [prepare(&seed, vec![])];
-                let result = stream.run_certified_dispatches(&mut single).unwrap();
+                // Admission failures preserved both the singleton and the
+                // forwarded input used in the fixed sequence below.
+                let mut ran = false;
+                let result = stream
+                    .run_certified_dispatch_during(&mut single, || {
+                        ran = true;
+                        assert_eq!(FLUSHES.load(Relaxed), flushes + 1);
+                    })
+                    .unwrap();
+                assert!(ran);
+                assert_eq!(FLUSHES.load(Relaxed), flushes + 2);
                 assert_eq!(
-                    stream.readback(&result[0].outputs[0]).unwrap(),
+                    stream.readback(&result.outputs[0]).unwrap(),
                     8_u32.to_ne_bytes()
                 );
+                let rejected = stream
+                    .run_certified_dispatch_during(&mut single, || panic!("duplicate Compute"))
+                    .err()
+                    .unwrap();
+                assert!(rejected.to_string().contains("already enqueued"));
             }
             let mut scratch_bound = [prepare(&seed, vec![stream.allocate(4).unwrap()])];
             let rejected = stream

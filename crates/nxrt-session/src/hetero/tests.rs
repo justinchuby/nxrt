@@ -39135,6 +39135,24 @@ fn ordered_sequence_stages_ready_inputs_until_the_first_device_release() {
                 assert_eq!(flushes() - fences, 2);
             }
         }
+
+        // An ordered pair followed by an inline singleton must keep
+        // the drained batch storage available across lane invocations.
+        let mut lane = session.execution_lane();
+        lane.disable_fixed_sequences();
+        let mut table = None;
+        for x in [3., 7.] {
+            let a = Tensor::from_f32(&[1], &[x]).unwrap();
+            let late = Tensor::from_f32(&[1], &[11.]).unwrap();
+            let before = flushes();
+            let result = lane.run(&[("x", &a), ("b", &late)]).unwrap();
+            let expected = if host_prefix { -x } else { x };
+            assert_eq!(result[2].to_vec_f32(), [expected + 1.]);
+            assert_eq!(flushes() - before, 2);
+            let calls = &lane.device.workspace.as_ref().unwrap().dispatches;
+            assert!(calls.is_empty() && calls.capacity() >= 2);
+            assert_eq!(*table.get_or_insert(calls.as_ptr()), calls.as_ptr());
+        }
     }
 }
 
@@ -39719,15 +39737,15 @@ fn mixed_lane_reclaims_direct_outputs_only_after_readback() {
     assert!(cache.bindings.output_slots.is_empty());
     assert!(cache.bindings.output_slots.capacity() > 0);
     let slots = cache.bindings.output_slots.as_ptr();
-    assert!(cache.dispatches.is_empty() && cache.dispatches.capacity() > 0);
-    let calls = cache.dispatches.as_ptr();
+    // One certified call must not allocate a sequence table.
+    assert_eq!(cache.dispatches.capacity(), 0);
     let before = stats();
     let changed = lane
         .run(&[("a", &a), ("x", &second), ("idx", &idx), ("past", &a)])
         .unwrap();
     let cache = lane.device.workspace.as_ref().unwrap();
     assert!(cache.dispatches.is_empty());
-    assert_eq!(cache.dispatches.as_ptr(), calls);
+    assert_eq!(cache.dispatches.capacity(), 0);
     assert_eq!(cache.bindings.output_slots.as_ptr(), slots);
     assert!(cache.bindings.output_slots.is_empty());
     assert!(cache.region_scratch.is_empty());
@@ -40008,17 +40026,23 @@ fn mixed_lane_reuses_fenced_scratch_and_rechecks_each_request() {
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn ordered_device_fence_follows_independent_cpu_and_precedes_dependent_cpu() {
-    check_device_fence("ordered");
+    check_device_fence("ordered", true);
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn ordered_device_singleton_drains_and_quarantines_without_fixed_bindings() {
+    check_device_fence("ordered", false);
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn budgeted_device_fence_follows_independent_cpu_and_precedes_dependent_cpu() {
-    check_device_fence("dynamic");
+    check_device_fence("dynamic", true);
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-fn check_device_fence(profile: &str) {
+fn check_device_fence(profile: &str, automatic: bool) {
     use nxrt_memory_api::Tier;
     let label = format!("ordered-regions-{profile}");
     let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
@@ -40047,6 +40071,9 @@ fn check_device_fence(profile: &str) {
     );
     assert!(!native_ids.is_empty());
     let mut lane = session.execution_lane();
+    if !automatic {
+        lane.disable_fixed_sequences();
+    }
     let mut run = |x: f32, idx: i64| {
         let x = Tensor::from_f32(&[1], &[x]).unwrap();
         let a = Tensor::from_f32(&[1], &[4.]).unwrap();
