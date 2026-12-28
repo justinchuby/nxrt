@@ -430,10 +430,22 @@ static OrtStatus *compute(OrtNodeComputeInfo *info, void *state, OrtKernelContex
         CHECK(api->GetTensorMutableData(output, &next_v));
         for (size_t i = 0; i < bytes / sizeof(float); ++i)
             ((float *)next_x)[i] = ((const float *)x)[i] + *(const float *)v;
+        // A third input supplies an independent increment for v. With
+        // two inputs the original recurrence doubles v at the fence.
+        size_t inputs;
+        CHECK(api->KernelContext_GetInputCount(context, &inputs));
+        const void *increment = v;
+        if (inputs == 3) {
+            CHECK(api->KernelContext_GetInput(context, 2, &input));
+            CHECK(api->GetTensorSizeInBytes(input, &scalar));
+            if (scalar != sizeof(float))
+                return api->CreateStatus(ORT_FAIL, "expected one scalar increment");
+            CHECK(api->GetTensorData(input, &increment));
+        }
         *(float *)next_v = *(const float *)v;
         struct ResidentStream *queue = stream;
         queue->pending = next_v;
-        queue->increment = *(const float *)v;
+        queue->increment = *(const float *)increment;
         queue->fail_flush = ++staged_compute_calls == growth_fail_fence_at;
         return NULL;
     }

@@ -12,7 +12,7 @@ use super::{
 use crate::state::{FeedbackSession, PublishedStep, StateHandle, StateInputs};
 use std::{ops::ControlFlow, sync::Arc};
 
-/// Payload bytes for migration only. Existing checkpoints, seeds, graph
+/// Payload bytes for sequential input transfers. Existing checkpoints, seeds, graph
 /// outputs, scratch and provider-private allocations are outside these counts.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ResidentTransitionCost {
@@ -22,6 +22,42 @@ pub struct ResidentTransitionCost {
     pub upload_bytes: usize,
     /// Largest Host payload, reused between readback and upload.
     pub peak_staging_bytes: usize,
+}
+
+impl ResidentTransitionCost {
+    pub(super) fn device(shared: bool, bytes: usize) -> Self {
+        if shared {
+            Self {
+                shared_bytes: bytes,
+                ..Self::default()
+            }
+        } else {
+            Self {
+                readback_bytes: bytes,
+                upload_bytes: bytes,
+                peak_staging_bytes: bytes,
+                ..Self::default()
+            }
+        }
+    }
+
+    // All destination loans coexist, but only one Host bridge is live.
+    pub(super) fn include(&mut self, slot: Self) -> Result<()> {
+        self.shared_bytes = self
+            .shared_bytes
+            .checked_add(slot.shared_bytes)
+            .ok_or_else(overflow)?;
+        self.readback_bytes = self
+            .readback_bytes
+            .checked_add(slot.readback_bytes)
+            .ok_or_else(overflow)?;
+        self.upload_bytes = self
+            .upload_bytes
+            .checked_add(slot.upload_bytes)
+            .ok_or_else(overflow)?;
+        self.peak_staging_bytes = self.peak_staging_bytes.max(slot.peak_staging_bytes);
+        Ok(())
+    }
 }
 
 #[must_use = "stage the transition or drop it to release the write ticket"]
@@ -68,7 +104,7 @@ pub struct StagedResidentTransition<'a, T = ResidentState, G = ResidentPublicati
 }
 
 fn overflow() -> crate::SessionError {
-    rejected("resident transition payload overflow, select a smaller destination".into())
+    rejected("resident transfer payload overflow, select a smaller destination".into())
 }
 
 impl ResidentFeedbackSession {
@@ -202,19 +238,7 @@ impl ResidentFeedbackSession {
             }
             let input = source.input(self, fill.is_some());
             let slot = input.slot_cost(self, i, fill);
-            cost.shared_bytes = cost
-                .shared_bytes
-                .checked_add(slot.shared_bytes)
-                .ok_or_else(overflow)?;
-            cost.readback_bytes = cost
-                .readback_bytes
-                .checked_add(slot.readback_bytes)
-                .ok_or_else(overflow)?;
-            cost.upload_bytes = cost
-                .upload_bytes
-                .checked_add(slot.upload_bytes)
-                .ok_or_else(overflow)?;
-            cost.peak_staging_bytes = cost.peak_staging_bytes.max(slot.peak_staging_bytes);
+            cost.include(slot)?;
         }
         Ok(ResidentTransition {
             target: self,

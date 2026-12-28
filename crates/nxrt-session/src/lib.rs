@@ -223,6 +223,14 @@ mod error {
             source: nxrt_ep_api::EpError,
         },
         #[error(
+            "resident feed failed at graph input {input}: {source}. Check the port, transfer capacity and both runtimes before retrying"
+        )]
+        ResidentFeed {
+            input: usize,
+            #[source]
+            source: nxrt_ep_api::EpError,
+        },
+        #[error(
             "resident handoff failed at slot {slot:?}: {source}. Discard this transfer and check both device runtimes"
         )]
         ResidentHandoff {

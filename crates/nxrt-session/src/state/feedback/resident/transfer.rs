@@ -29,14 +29,11 @@ impl HandoffInput<'_> {
         } else {
             match self {
                 Self::Host(pin) => cost.upload_bytes = pin.values[i].as_bytes().len(),
-                Self::Device(state) if self.shares_with(target) => {
-                    cost.shared_bytes = state.values[i].byte_len()
-                }
                 Self::Device(state) => {
-                    let bytes = state.values[i].byte_len();
-                    cost.readback_bytes = bytes;
-                    cost.upload_bytes = bytes;
-                    cost.peak_staging_bytes = bytes;
+                    cost = ResidentTransitionCost::device(
+                        self.shares_with(target),
+                        state.values[i].byte_len(),
+                    );
                 }
             }
         }
@@ -83,38 +80,51 @@ impl ResidentFeedbackSession {
         slot_cost: impl Fn(usize) -> ResidentTransitionCost,
         check: impl Fn() -> Result<()>,
     ) -> Result<ReservedInputs> {
+        self.reserve_transfers(
+            (0..self.layout.slots.len()).map(|i| (i, slot_cost(i))),
+            check,
+            |i, source| crate::SessionError::ResidentHandoff {
+                slot: self.layout.spec.0.slots[i].name.clone(),
+                source,
+            },
+        )
+    }
+
+    // The key identifies the port for diagnostics. Loans follow transfer
+    // order, which need not match either graph's input indices.
+    pub(super) fn reserve_transfers(
+        &self,
+        costs: impl Iterator<Item = (usize, ResidentTransitionCost)>,
+        check: impl Fn() -> Result<()>,
+        failure: impl Fn(usize, nxrt_ep_api::EpError) -> crate::SessionError,
+    ) -> Result<ReservedInputs> {
         let mut peak = 0;
         let mut largest = 0;
-        let device = (0..self.layout.slots.len())
-            .map(|i| {
+        let device = costs
+            .map(|(i, cost)| {
                 check()?;
-                let cost = slot_cost(i);
                 if cost.peak_staging_bytes > peak {
                     peak = cost.peak_staging_bytes;
                     largest = i;
                 }
-                let bytes = cost.upload_bytes;
-                if bytes == 0 {
+                if cost.upload_bytes == 0 {
                     return Ok(None);
                 }
-                self.stream().allocate(bytes).map(Some).map_err(|source| {
-                    crate::SessionError::ResidentHandoff {
-                        slot: self.layout.spec.0.slots[i].name.clone(),
-                        source,
-                    }
-                })
+                self.stream()
+                    .allocate(cost.upload_bytes)
+                    .map(Some)
+                    .map_err(|source| failure(i, source))
             })
             .collect::<Result<_>>()?;
         let workspace = if peak == 0 {
             None
         } else {
             check()?;
-            Some(self.plan.reserve_input_workspace(peak).map_err(|source| {
-                crate::SessionError::ResidentHandoff {
-                    slot: self.layout.spec.0.slots[largest].name.clone(),
-                    source,
-                }
-            })?)
+            Some(
+                self.plan
+                    .reserve_input_workspace(peak)
+                    .map_err(|source| failure(largest, source))?,
+            )
         };
         Ok(ReservedInputs { device, workspace })
     }

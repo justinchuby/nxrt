@@ -39,7 +39,7 @@ pub use feedback::resident::{
     HostTransition, PendingHostCheckpoint, PendingResidentCheckpoint, PendingResidentStandby,
     PendingResidentStep, PublishedResidentStep, ReadyResidentStep, ResidentCandidate,
     ResidentCycleRun, ResidentFeedbackCycle, ResidentFeedbackSession, ResidentHandle,
-    ResidentHandoff, ResidentInput, ResidentPin, ResidentPrefetch, ResidentReplica,
+    ResidentHandoff, ResidentInput, ResidentInputs, ResidentPin, ResidentPrefetch, ResidentReplica,
     ResidentStandby, ResidentState, ResidentTicket, ResidentTransferStep, ResidentTransition,
     ResidentTransitionCost, ResidentTransitionPrefetch, StagedResidentCheckpoint,
     StagedResidentInput, StagedResidentStandby, StagedResidentTransition,
