@@ -217,6 +217,8 @@ impl Engine {
 /// The authoritative token history lives here; the `NativeDecodeSession`'s
 /// `current_len` represents the *KV-materialized* position.
 pub(crate) struct NativeSessionState {
+    /// Host policy follows the owner across reset and fork, never a restored file.
+    pub(crate) prefix_scope: Option<crate::PrefixCacheScope>,
     /// Advances on every committed physical boundary, including no-emission turns.
     pub(crate) commit_version: NativeSessionCommitVersion,
     /// A dormant logical owner's complete boundary. Token replay is insufficient

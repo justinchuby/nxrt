@@ -114,6 +114,7 @@ impl Engine {
             self.native_sessions.insert(
                 id,
                 NativeSessionState {
+                    prefix_scope: None,
                     commit_version: super::model::NativeSessionCommitVersion::initial(),
                     retained_execution: None,
                     #[cfg(feature = "native-cuda")]

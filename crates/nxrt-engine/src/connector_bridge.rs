@@ -47,6 +47,13 @@ use nxrt_kv::{
 use crate::config::{KvConnectorIsolation, SessionId};
 use crate::logits::TokenId;
 
+/// Both partitions must agree, even for a shared connector.
+#[derive(Clone, Copy)]
+pub(crate) struct ConnectorSession {
+    pub(crate) id: SessionId,
+    pub(crate) scope: Option<nxrt_kv::PrefixCacheScope>,
+}
+
 /// Connector activity accumulated across a generation, for metrics and tests.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ConnectorStats {
@@ -209,14 +216,17 @@ impl ConnectorBridge {
             .block_on(fut)
     }
 
-    fn key_for(&self, session_id: SessionId, chunk: &TokenChunk) -> KvCacheKey {
+    fn key_for(&self, session: ConnectorSession, chunk: &TokenChunk) -> KvCacheKey {
         let isolation = match &self.isolation {
-            KvConnectorIsolation::Session => KvCacheIsolation::Session(session_id),
+            KvConnectorIsolation::Session => KvCacheIsolation::Session(session.id),
             KvConnectorIsolation::SharedDomain(domain) => {
                 KvCacheIsolation::SharedDomain(domain.clone())
             }
         };
-        chunk.to_key(isolation, self.model_id.clone(), self.layer_range.clone())
+        KvCacheKey {
+            scope: session.scope,
+            ..chunk.to_key(isolation, self.model_id.clone(), self.layer_range.clone())
+        }
     }
 
     /// Report how far the connector could extend the prefix hit beyond the
@@ -234,7 +244,7 @@ impl ConnectorBridge {
     #[cfg(test)]
     pub(crate) fn lookup_extension(
         &mut self,
-        session_id: SessionId,
+        session: ConnectorSession,
         prompt_tokens: &[TokenId],
         in_process_hit: usize,
     ) -> ConnectorLookupOutcome {
@@ -263,7 +273,7 @@ impl ConnectorBridge {
         }
         let keys: Vec<KvCacheKey> = candidate_chunks
             .iter()
-            .map(|c| self.key_for(session_id, c))
+            .map(|c| self.key_for(session, c))
             .collect();
 
         let connector = Arc::clone(&self.connector);
@@ -317,7 +327,7 @@ impl ConnectorBridge {
     /// inference.
     pub(crate) fn store_prefix_with<F>(
         &mut self,
-        session_id: SessionId,
+        session: ConnectorSession,
         tokens: &[TokenId],
         resident_len: usize,
         mut extract: F,
@@ -350,7 +360,7 @@ impl ConnectorBridge {
                 }
             };
             let entry = KvStoreEntry {
-                key: self.key_for(session_id, chunk),
+                key: self.key_for(session, chunk),
                 kv_data: payload,
                 priority,
                 ttl: None,
@@ -387,7 +397,7 @@ impl ConnectorBridge {
     /// injected.
     pub(crate) fn fetch_extension(
         &mut self,
-        session_id: SessionId,
+        session: ConnectorSession,
         prompt_tokens: &[TokenId],
         boundary: usize,
         max_tokens: usize,
@@ -418,7 +428,7 @@ impl ConnectorBridge {
 
         let keys: Vec<KvCacheKey> = candidates
             .iter()
-            .map(|chunk| self.key_for(session_id, chunk))
+            .map(|chunk| self.key_for(session, chunk))
             .collect();
         let connector = Arc::clone(&self.connector);
         self.stats.lookups += keys.len();
@@ -446,7 +456,7 @@ impl ConnectorBridge {
             ) {
                 break; // Fetching costs more than recompute — stop.
             }
-            let key = self.key_for(session_id, chunk);
+            let key = self.key_for(session, chunk);
             let fetched = match self.block_on(connector.fetch(&key, target)) {
                 Ok(fetched) => fetched,
                 Err(error) => {
@@ -616,7 +626,7 @@ mod tests {
         .unwrap()
     }
 
-    const TEST_SESSION: SessionId = 7;
+    const TEST_SESSION: ConnectorSession = ConnectorSession { id: 7, scope: None };
 
     #[test]
     fn null_bridge_is_inert() {
@@ -742,7 +752,14 @@ mod tests {
         });
         assert_eq!(
             private
-                .lookup_extension(TEST_SESSION + 1, &tokens, 0)
+                .lookup_extension(
+                    ConnectorSession {
+                        id: 8,
+                        ..TEST_SESSION
+                    },
+                    &tokens,
+                    0
+                )
                 .chunk_hits,
             0
         );
@@ -759,10 +776,44 @@ mod tests {
         });
         assert_eq!(
             shared
-                .lookup_extension(TEST_SESSION + 1, &tokens, 0)
+                .lookup_extension(
+                    ConnectorSession {
+                        id: 8,
+                        ..TEST_SESSION
+                    },
+                    &tokens,
+                    0
+                )
                 .chunk_hits,
             2
         );
+    }
+
+    #[test]
+    fn prefix_scope_only_narrows_connector_isolation() {
+        let tokens: Vec<TokenId> = (0..8).collect();
+        let a = Some(nxrt_kv::PrefixCacheScope::new([0; 32]));
+        let b = Some(nxrt_kv::PrefixCacheScope::new([1; 32]));
+        for (policy, peer_hit) in [
+            (KvConnectorIsolation::Session, 0),
+            (KvConnectorIsolation::SharedDomain("shared".into()), 8),
+        ] {
+            let connector =
+                Arc::new(LocalTieredConnector::new(LocalTieredConfig::default()).unwrap());
+            let mut bridge = bridge_over_with_isolation(connector, 4, policy);
+            let owner = ConnectorSession { id: 1, scope: a };
+            bridge.store_prefix_with(owner, &tokens, tokens.len(), |_, n| Ok(fake_payload(n)));
+            for (id, scope, expected) in [(1, None, 0), (1, b, 0), (2, a, peer_hit), (1, a, 8)] {
+                let fetched = bridge.fetch_extension(
+                    ConnectorSession { id, scope },
+                    &tokens,
+                    0,
+                    tokens.len(),
+                    Device::Cpu,
+                );
+                assert_eq!(fetched.fetched_tokens, expected);
+            }
+        }
     }
 
     #[test]

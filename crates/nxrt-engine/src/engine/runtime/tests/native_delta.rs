@@ -596,11 +596,94 @@ fn tiered_store(
         nxrt_kv::TieredPrefixConfig {
             cache_dir: Some(dir.to_path_buf()),
             block_tokens: 3,
-            ram_max_bytes: 1 << 20,
-            ssd_max_bytes: 1 << 20,
+            // Keep three independent hybrid checkpoints (~642 KiB each).
+            ram_max_bytes: 4 << 20,
+            ssd_max_bytes: 4 << 20,
             ..Default::default()
         },
     )?))
+}
+
+#[test]
+fn prefix_scope_partitions_recurrent_cuts_and_survives_fork_and_reset() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut engine = compressed_native_engine(dir.path(), true)?;
+    let a = crate::PrefixCacheScope::new([0; 32]);
+    let b = crate::PrefixCacheScope::new([1; 32]);
+    let prompt = || {
+        let mut input = request(vec![1, 2, 3, 4, 5, 6, 7], SessionPromptMode::Full);
+        input.options.semantic_prefix_len = Some(3);
+        input
+    };
+    let parent = engine.create_native_session_in_scope(a)?;
+    let cold = engine.generate_in_session(parent, prompt())?;
+    assert_eq!(cold.prefix_cache_hit_len, 0);
+    let plan = engine.prepare_session_fork(parent, engine.session_position(parent)?)?;
+    let child = engine.fork_session(plan)?;
+    engine.close_session(parent)?;
+    engine.reset_session(child)?;
+    // No other partition has an entry yet. A defaulted child would miss.
+    let hit = engine.generate_in_session(child, prompt())?;
+    assert_eq!(hit.prefix_cache_hit_len, 3);
+    assert_eq!(hit.token_ids, cold.token_ids);
+    for (scope, expected) in [
+        (None, 0),
+        (Some(b), 0),
+        (Some(a), 3),
+        (Some(b), 3),
+        (None, 3),
+    ] {
+        let id = match scope {
+            Some(scope) => engine.create_native_session_in_scope(scope)?,
+            None => engine.create_session()?,
+        };
+        let result = engine.generate_in_session(id, prompt())?;
+        assert_eq!(result.prefix_cache_hit_len, expected);
+        assert_eq!(result.token_ids, cold.token_ids);
+        engine.close_session(id)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn prefix_scope_partitions_ram_and_reopened_ssd_blocks() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut engine = compressed_native_engine(dir.path(), true)?;
+    let cache = dir.path().join("cache");
+    engine.tiered_prefix_store = Some(tiered_store(&cache)?);
+    let a = crate::PrefixCacheScope::new([0; 32]);
+    let b = crate::PrefixCacheScope::new([1; 32]);
+    let prompt = || request(vec![1, 2, 3, 4, 5, 6, 7], SessionPromptMode::Full);
+    let parent = engine.create_native_session_in_scope(a)?;
+    let cold = engine.generate_in_session(parent, prompt())?;
+    assert_eq!(cold.prefix_cache_hit_len, 0);
+    engine.close_session(parent)?;
+    let ordinary = engine.create_session()?;
+    assert_eq!(
+        engine
+            .generate_in_session(ordinary, prompt())?
+            .prefix_cache_hit_len,
+        0
+    );
+    engine.flush_tiered_prefix_cache();
+    let reopened = tiered_store(&cache)?;
+    engine.tiered_prefix_store = Some(reopened.clone());
+    assert_eq!(reopened.stats().ssd_blocks, 2, "{:?}", reopened.stats());
+    for (scope, expected) in [(b, 0), (a, 6), (b, 6)] {
+        let id = engine.create_native_session_in_scope(scope)?;
+        let result = engine.generate_in_session(id, prompt())?;
+        assert_eq!(
+            result.prefix_cache_hit_len,
+            expected,
+            "{:?}",
+            reopened.stats()
+        );
+        assert_eq!(result.token_ids, cold.token_ids);
+        engine.close_session(id)?;
+    }
+    assert_eq!(reopened.stats().ssd_hits, 1);
+    assert_eq!(reopened.stats().ram_hits, 1);
+    Ok(())
 }
 
 #[test]
@@ -687,7 +770,11 @@ fn recurrent_radix_releases_multiple_idle_cuts_for_a_host_claim_but_keeps_pins()
     };
     let first = engine.generate_in_session(id, prompt(3))?;
     let key = |engine: &Engine, third| {
-        native_semantic_prefix_key(engine.native_session.as_ref().unwrap(), &[1, 2, third])
+        native_semantic_prefix_key(
+            engine.native_session.as_ref().unwrap(),
+            None,
+            &[1, 2, third],
+        )
     };
     let pinned = key(&engine, 3);
     let (_, pin) = engine.prefix_cache.lookup(&pinned).unwrap();
@@ -961,8 +1048,8 @@ fn recurrent_edit_rejects_a_short_snapshot_even_under_the_full_key() -> anyhow::
     let version = engine.native_session_version(id)?;
     let native = engine.native_session.as_mut().unwrap();
     let saved = native.snapshot_past()?;
-    let short = native_semantic_prefix_key(native, &original[..3]);
-    let long = native_semantic_prefix_key(native, &original[..4]);
+    let short = native_semantic_prefix_key(native, None, &original[..3]);
+    let long = native_semantic_prefix_key(native, None, &original[..4]);
     let (_, snapshot) = engine.prefix_cache.lookup(&short).unwrap();
     engine
         .prefix_cache

@@ -89,6 +89,23 @@ before writing. Save while active when the caller requires a guaranteed
 opportunity to export. The file writer borrows a retained boundary directly.
 The separate `capture_native_session` API still copies from the active owner.
 
+### Partitioning prefix reuse
+
+A trusted host can call `engine.create_native_session_in_scope(scope)` with a
+`PrefixCacheScope::new(id)` and a 32-byte ID assigned to a reuse domain. Give
+two conversations the same identifier only if both may reuse the same
+prefixes. Use a stable value for reuse after reopening the SSD store.
+The scope follows a fork and survives reset. Restoring a file keeps the
+destination's scope. Closing a session does not purge cached prefixes.
+
+Ordinary sessions and anonymous requests share the unscoped partition
+where caching is enabled. It is distinct from every explicit scope. Matching
+scope is required for recurrent checkpoints, tiered blocks and connector
+chunks. A private connector still requires the same session. All model and
+state checks still apply. The host remains responsible for authenticating
+callers, authorizing session and file access, and protecting the cache
+directory. Workflow sessions do not accept Native prefix scopes.
+
 ### Replacing or restoring a history
 
 Full replacement runs inside the generation transaction. Failure or cancellation

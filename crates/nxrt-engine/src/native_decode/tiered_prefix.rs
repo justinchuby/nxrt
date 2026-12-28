@@ -265,9 +265,18 @@ impl NativeDecodeSession {
     /// Compute the deterministic model+schema namespace and optional recurrent
     /// sidecar signature (`Some(<16-hex>)` for hybrid GDN/Conv/PLE models,
     /// `None` for pure KV models).
-    pub(crate) fn tiered_prefix_identity(&self, model_hint: &[u8]) -> (Vec<u8>, Option<String>) {
+    fn tiered_prefix_identity(
+        &self,
+        model_hint: &[u8],
+        scope: Option<crate::PrefixCacheScope>,
+    ) -> (Vec<u8>, Option<String>) {
         let mut ns = Sha256::new();
-        ns.update(b"nxrt-native-tiered-prefix-ns-v1");
+        if let Some(scope) = scope {
+            ns.update(b"nxrt-native-tiered-prefix-scoped-v1");
+            ns.update(scope.as_bytes());
+        } else {
+            ns.update(b"nxrt-native-tiered-prefix-ns-v1");
+        }
         if let Some(id) = self.state_identity {
             ns.update([1u8]);
             ns.update(id);
@@ -318,10 +327,11 @@ impl NativeDecodeSession {
     pub(crate) fn tiered_prefix_block_chain(
         &self,
         model_hint: &[u8],
+        scope: Option<crate::PrefixCacheScope>,
         tokens: &[u32],
         block_tokens: usize,
     ) -> (Vec<(usize, nxrt_kv::PrefixBlockHash)>, Option<String>) {
-        let (ns, sig) = self.tiered_prefix_identity(model_hint);
+        let (ns, sig) = self.tiered_prefix_identity(model_hint, scope);
         (compute_prefix_block_chain(&ns, tokens, block_tokens), sig)
     }
 

@@ -65,7 +65,10 @@ impl Engine {
         ) && native.connector_available()
         {
             self.connector.store_prefix_with(
-                id,
+                crate::connector_bridge::ConnectorSession {
+                    id,
+                    scope: state.prefix_scope,
+                },
                 &state.tokens,
                 native.current_len(),
                 |start, n| native.connector_chunk(model, start, n),
@@ -283,13 +286,14 @@ impl Engine {
             .native_session
             .as_mut()
             .context("Native prefix selection requires the loaded decoder")?;
+        let state = self
+            .native_sessions
+            .get(&session_id)
+            .with_context(|| format!("session {session_id} not found"))?;
+        let scope = state.prefix_scope;
         let mut resume_from =
             if active_matches && !options.cold_start && (!cached_request || prefix_reuse_permitted)
             {
-                let state = self
-                    .native_sessions
-                    .get(&session_id)
-                    .with_context(|| format!("session {session_id} not found"))?;
                 common_prefix_len(&state.tokens, prompt_tokens)
                     .min(native.current_len())
                     .min(prompt_tokens.len().saturating_sub(1))
@@ -316,10 +320,10 @@ impl Engine {
                 self.native_proposer.as_ref(),
             )?
         {
-            let key = native_semantic_prefix_key(native, &prompt_tokens[..boundary]);
+            let key = native_semantic_prefix_key(native, scope, &prompt_tokens[..boundary]);
             self.native_recurrent_prefix_stats.lookups += 1;
             if let Some((matched, snapshot)) = self.prefix_cache.lookup(&key) {
-                // The key begins with framed artifact and conditioning IDs.
+                // The key begins with framed scope, artifact and conditioning IDs.
                 // A partial match must cover that header and exactly one
                 // complete checkpoint, never a slice of recurrent state.
                 let restored = snapshot.snapshot.len();
@@ -423,7 +427,10 @@ impl Engine {
         {
             // The last prompt row must run to compute the first logits.
             let fetch = self.connector.fetch_extension(
-                session_id,
+                crate::connector_bridge::ConnectorSession {
+                    id: session_id,
+                    scope,
+                },
                 prompt_tokens,
                 0,
                 prompt_tokens.len() - 1,
@@ -448,6 +455,7 @@ impl Engine {
                     .context("native decoder session is unavailable")?;
                 native.tiered_prefix_block_chain(
                     &self.tiered_prefix_model_hint,
+                    scope,
                     prompt_tokens,
                     store.block_tokens(),
                 )

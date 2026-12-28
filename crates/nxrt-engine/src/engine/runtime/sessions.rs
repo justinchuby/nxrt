@@ -111,7 +111,30 @@ impl Engine {
             self.workflow_sessions.insert(id, 0);
             return Ok(id);
         }
-        let id = self.create_native_session_state()?;
+        self.open_native_session(None)
+    }
+
+    /// Open a Native conversation whose reusable prefixes are confined to
+    /// this host-assigned scope. Forks inherit it and reset preserves it.
+    /// Existing model, state and connector reuse checks still apply.
+    /// Ordinary sessions and anonymous requests cannot hit scoped entries.
+    /// The caller must authorize access to session IDs and explicit exports.
+    pub fn create_native_session_in_scope(
+        &mut self,
+        scope: crate::PrefixCacheScope,
+    ) -> anyhow::Result<SessionId> {
+        anyhow::ensure!(
+            self.holds_decode_core(),
+            "Scoped prefix reuse requires a Native decoder. Use create_session for workflow state"
+        );
+        self.open_native_session(Some(scope))
+    }
+
+    fn open_native_session(
+        &mut self,
+        scope: Option<crate::PrefixCacheScope>,
+    ) -> anyhow::Result<SessionId> {
+        let id = self.create_native_session_state(scope)?;
         self.evict_native_sessions(id);
         Ok(id)
     }
