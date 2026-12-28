@@ -2387,7 +2387,7 @@ impl Engine {
             metadata,
             metadata_hints,
             kv_cache: PagedKvCache::new(config.page_size, native_kv_pages),
-            prefix_cache: PrefixCache::new(),
+            prefix_cache: RecurrentPrefixes::default(),
             kv_model,
             scheduler,
             governor,

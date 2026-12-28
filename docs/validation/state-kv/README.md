@@ -310,6 +310,12 @@ A fresh mapping must read the bytes again. The session test verifies that
 changing a single interior byte on a replacement mapping changes the
 EPContext key and leaves the original key intact.
 
+For recurrent radix pressure, pin the oldest of three checkpoints and
+request more than one idle grant from another thread on the same Host
+authority. Check the ledger, version and both removed keys. Restore from
+the pinned prefix, release it, force reclamation and compare a cold retry.
+The KV test also checks LRU order across overlapping edges and types.
+
 For tiered prefixes, check that a recurrent sidecar cannot override a group
 denial. Fail after capturing six rows of a seven-token prompt. Check the
 original version and zero RAM or SSD publications. Retry cold, flush, reopen

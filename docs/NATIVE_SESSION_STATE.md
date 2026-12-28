@@ -106,6 +106,14 @@ The snapshot must match the prefix tokens, length, model, physical origin
 and conditioning. This cache skips graphs with hidden kernel progression or
 private proposer state requiring owner retention.
 
+Native recurrent checkpoints reserve Host bytes for the payload and full
+radix key before copying state. The first published checkpoint registers
+the cache with its Host memory authority. Under pressure, any claim on
+that authority can reclaim idle snapshots in least-recently-used order.
+An in-flight restore pins its snapshot. The governor checks actual free
+capacity again before granting the claim. Eviction can increase replay
+work on the next prompt but leaves committed sessions unchanged.
+
 The optional RAM/SSD store also requires every state group to permit prefix
 reuse. A recurrent sidecar supplies missing tensor data only. The store skips
 conditioned execution, including active adapter factors, and proposers that

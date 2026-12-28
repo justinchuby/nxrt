@@ -49,8 +49,8 @@ pub struct Engine {
     pub(crate) metadata_hints: MetadataHints,
     /// KV cache manager.
     pub(crate) kv_cache: PagedKvCache,
-    /// Shared-prefix cache for reusing paged KV across sessions.
-    pub(crate) prefix_cache: PrefixCache,
+    /// Optional complete recurrent boundaries, local to this decoder.
+    pub(crate) prefix_cache: RecurrentPrefixes,
     /// KV tensor layout inferred from model present/past TensorInfo.
     pub(crate) kv_model: Option<KvModelInfo>,
     /// Batch scheduler.
@@ -176,7 +176,7 @@ impl Engine {
             metadata,
             metadata_hints: MetadataHints::default(),
             kv_cache: PagedKvCache::new(1, 1),
-            prefix_cache: PrefixCache::new(),
+            prefix_cache: RecurrentPrefixes::default(),
             kv_model: None,
             scheduler: Scheduler::new(nxrt_scheduler::SchedulerConfig::default()),
             governor: governor.into(),
@@ -211,13 +211,6 @@ impl Engine {
             _prepared_model: None,
         }))
     }
-}
-
-pub(crate) struct NativePrefixSnapshot {
-    pub(crate) snapshot: crate::native_decode::NativePastSnapshot,
-    pub(crate) loaded_identity: Option<[u8; 32]>,
-    pub(crate) origin: std::sync::Arc<()>,
-    pub(crate) _lease: nxrt_memory_governor::MemoryLease,
 }
 
 /// Per-conversation state for native session-persistent KV reuse.

@@ -258,6 +258,9 @@ CASES = {
         "music_code_checkpoint_resumes_and_forks_at_the_committed_token",
         "resident_window_pipeline_matches_serial_render_and_resets",
     ],
+    "nxrt-kv-test": [
+        "prefix_cache::tests::radix_pressure_skips_pinned_and_foreign_snapshots_and_stops_at_budget",
+    ],
     "nxrt-engine-test": [
         "packaged_context::tests::captured_device_stage_reloads_from_one_archive_in_a_fresh_process",
         "pipeline::state_file::tests::workflow_file_preserves_real_effect_and_output_protocol_continuations_across_workers",
@@ -271,6 +274,7 @@ CASES = {
         "engine::runtime::tests::native_delta::tiered_prefix_respects_group_denial_even_with_a_recurrent_sidecar",
         "engine::runtime::tests::native_delta::tiered_prefix_waits_for_commit_before_ram_or_ssd_publication",
         "native_decode::tests::request_static_scope_reuses_immutable_backing_and_invalidates_conditioned_kv",
+        "engine::runtime::tests::native_delta::recurrent_radix_releases_multiple_idle_cuts_for_a_host_claim_but_keeps_pins",
         "engine::runtime::tests::native_delta::recurrent_radix_replays_only_the_gap_after_the_longest_saved_cut",
         "native_decode::cuda::tests::verify_capture_helper_tests::only_unsubmitted_replay_can_retry",
         "native_decode::paged_state::versions::replica::dispatch::shared_projection_declines_overlap_without_holding_the_page_store",
