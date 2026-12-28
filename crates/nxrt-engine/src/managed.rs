@@ -23,17 +23,19 @@ use std::{
 pub(crate) use workflow::{ManagedBackend, ManagedFork};
 pub use workflow::{
     ManagedEngineBindings, ManagedEntrypoint, ManagedLoadOptions, ManagedPreparation,
-    ManagedWorkflow, ManagedWorkflowState, PreparedWorkflowPackage, ProvisionalTensor,
-    WorkflowAttempt, WorkflowCheckpoint, WorkflowHandoff,
+    ManagedWorkerFactory, ManagedWorkflow, ManagedWorkflowState, PreparedWorkflowPackage,
+    ProvisionalTensor, WorkflowAttempt, WorkflowCheckpoint, WorkflowHandoff,
 };
 
 // Only package admission also fingerprints the actual executable assets.
 // A caller-supplied graph needs an external deployment digest for recovery.
+#[derive(Clone)]
 enum CheckpointIdentity {
     Program([u8; 32]),
     Package([u8; 32]),
 }
 
+#[derive(Clone)]
 struct BundlePolicy {
     checkpoint: Option<CheckpointIdentity>,
     blocked_branch: Option<String>,

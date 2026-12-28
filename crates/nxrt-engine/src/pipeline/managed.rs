@@ -20,7 +20,7 @@ impl ManagedPlan {
         workflow: WorkflowSpec,
         compiled: nxrt_metadata::lowering::CompiledWorkflow,
         scope: crate::ProcessorAllocationScope,
-        assets: Option<nxrt_model_io::PipelineAssets>,
+        assets: Option<Arc<nxrt_model_io::PipelineAssets>>,
     ) -> Self {
         let plan = WorkflowRuntime::hosted_plan(
             assets
@@ -51,12 +51,16 @@ impl ManagedPlan {
                     per_component: Default::default(),
                 },
             };
-            nxrt_model_io::PipelineAssets::hosted(directory, Default::default(), None)
+            Arc::new(nxrt_model_io::PipelineAssets::hosted(
+                directory,
+                Default::default(),
+                None,
+            ))
         });
         Self {
             plan,
             scope,
-            assets: Arc::new(assets),
+            assets,
         }
     }
 

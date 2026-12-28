@@ -250,6 +250,93 @@ fn ordinary_generation_with_opaque_history() -> anyhow::Result<()> {
 }
 
 #[test]
+fn managed_workers_share_admitted_sources_and_isolate_equal_session_names() -> anyhow::Result<()> {
+    use nxrt_engine::managed::{ManagedKvStorage, PreparedWorkflowPackage};
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("source");
+    fixture(&root)?;
+    let (tokens, kv) = explicit(&root)?;
+    let archive = temp.path().join("generate.nxrtpackage");
+    pack(&root, &archive)?;
+    for (path, managed_kv) in [
+        (&root, ManagedKvStorage::Paged),
+        (&archive, ManagedKvStorage::Contiguous),
+    ] {
+        let config = EngineConfig {
+            managed_kv,
+            page_size: 2,
+            host_placement: match managed_kv {
+                ManagedKvStorage::Contiguous => Some(Arc::new(placement::Route::default())),
+                _ => None,
+            },
+            ..Default::default()
+        };
+        let package = PreparedWorkflowPackage::discover(path, None, &config)?.unwrap();
+        let factory = package.into_worker_factory(32.try_into()?, None)?;
+        // Even the first worker must use the admitted sources.
+        fs::rename(path, path.with_extension("moved"))?;
+        let mut first = factory.build_worker()?;
+        let accounting = first.governor().memory_accounting();
+        let first_reply = first.generate_with_pipeline_request(input("same"))?;
+        assert_eq!(first_reply.token_ids.as_slice(), tokens);
+        let before = factory.weight_stats();
+        assert!(before.active_sessions >= 3);
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| -> anyhow::Result<()> {
+                    let mut second = factory.build_worker()?;
+                    assert_eq!(
+                        second.governor().memory_accounting().host_authority_id(),
+                        accounting.host_authority_id()
+                    );
+                    let mut biased = input("same");
+                    biased
+                        .request
+                        .options
+                        .logit_bias
+                        .insert(5, nxrt_engine::logits::LogitBias::Add(20.));
+                    let reply = second.generate_with_pipeline_request(biased)?;
+                    assert_eq!(reply.token_ids.as_slice(), [5]);
+                    assert_eq!(
+                        second.export_workflow_kv("same", "left")?[0].to_vec_f32(),
+                        [-4., 0., 8., 0., 0., 0., 0., 0.]
+                    );
+                    let both = factory.weight_stats();
+                    assert_eq!(both.active_sessions, 2 * before.active_sessions);
+                    assert_eq!(both.unique_weights, before.unique_weights);
+                    assert!(
+                        both.deduplicated_hits > before.deduplicated_hits,
+                        "{both:?}"
+                    );
+                    Ok(())
+                })
+                .join()
+                .unwrap()
+        })?;
+        assert_eq!(
+            factory.weight_stats().active_sessions,
+            before.active_sessions
+        );
+        drop(factory);
+        for (actual, expected) in first.export_workflow_kv("same", "left")?.iter().zip(&kv) {
+            assert_eq!(actual.to_vec_f32(), expected.to_vec_f32());
+        }
+        assert_eq!(
+            first.generate(input("new").request)?.token_ids.as_slice(),
+            tokens
+        );
+        drop(first);
+        // The caller owns the returned text and token allocations even
+        // after the last worker exits.
+        assert!(accounting.host_snapshot().used > 0);
+        assert_eq!(first_reply.token_ids.as_slice(), tokens);
+        drop(first_reply);
+        assert_eq!(accounting.host_snapshot().used, 0);
+    }
+    Ok(())
+}
+
+#[test]
 fn generation_storage_policy_follows_live_branches() -> anyhow::Result<()> {
     use nxrt_engine::managed::ManagedKvStorage;
     let temp = tempfile::tempdir()?;

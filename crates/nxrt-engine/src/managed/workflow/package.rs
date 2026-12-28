@@ -82,14 +82,12 @@ pub struct ManagedLoadOptions {
 }
 
 impl ManagedLoadOptions {
-    /// Construct an independent Native Host owner over the deployment's
-    /// shared authority. Mapped sources, tensor allocations and processor
-    /// work all use this same governor.
-    fn native_host(
+    /// Resolve one governor for the deployment. Mapped sources, tensor
+    /// allocations and processor work share its memory authority.
+    fn host_governor(
         config: &crate::EngineConfig,
         provider: Option<Arc<dyn crate::MemoryAuthorityProvider>>,
-        capacity: NonZeroUsize,
-    ) -> Result<(Self, crate::EngineResourceGovernor)> {
+    ) -> Result<crate::EngineResourceGovernor> {
         use crate::{DeviceCompatibilityDomain, DevicePolicy, NativeDecodeDevice};
         ensure!(
             config.decode_backend == crate::EngineDecodeBackend::Native
@@ -117,7 +115,7 @@ impl ManagedLoadOptions {
             config.limits.vram_limit,
         )?;
         // Actual external backing is charged at mapping admission, once per file.
-        let governor = crate::engine::component_governor(
+        crate::engine::component_governor(
             config,
             None,
             0,
@@ -126,7 +124,14 @@ impl ManagedLoadOptions {
             provider.as_ref(),
             &domain,
             None,
-        )?;
+        )
+    }
+
+    fn native_owner(
+        config: &crate::EngineConfig,
+        governor: &crate::EngineResourceGovernor,
+        capacity: NonZeroUsize,
+    ) -> Result<Self> {
         let cpu = Arc::new(
             nxrt_ep_cpu::CpuExecutionProvider::initialized_with_resources(
                 governor.managed_cpu_memory_resources(Default::default())?,
@@ -138,18 +143,15 @@ impl ManagedLoadOptions {
             &governor.process_memory_manager(),
             allocator.clone(),
         )?;
-        Ok((
-            Self {
-                resources: ExecutionProviderOrder::new(cpu).into(),
-                allocator,
-                scope,
-                limits: config.onnx_load_limits,
-                mapping_admission: Some(governor.mapping_admission()),
-                capacity: config.context_limit.map_or(capacity, |n| n.min(capacity)),
-                owners: Default::default(),
-            },
-            governor,
-        ))
+        Ok(Self {
+            resources: ExecutionProviderOrder::new(cpu).into(),
+            allocator,
+            scope,
+            limits: config.onnx_load_limits,
+            mapping_admission: Some(governor.mapping_admission()),
+            capacity: config.context_limit.map_or(capacity, |n| n.min(capacity)),
+            owners: Default::default(),
+        })
     }
 }
 
@@ -169,6 +171,31 @@ pub struct ManagedEngineBindings<'a> {
 }
 
 impl ManagedEngineBindings<'_> {
+    fn new(options: &ManagedLoadOptions, governor: &crate::EngineResourceGovernor) -> Self {
+        Self {
+            weights: None,
+            prepared: BTreeMap::new(),
+            kv_stores: BTreeMap::new(),
+            capacity: options.capacity,
+            memory: governor.memory().clone(),
+        }
+    }
+    fn default_kv(
+        &self,
+        config: &crate::EngineConfig,
+    ) -> Result<Option<Arc<dyn nxrt_session::state::KvRowStore>>> {
+        Ok(match config.managed_kv {
+            ManagedKvStorage::Dense => None,
+            ManagedKvStorage::Contiguous => Some(Arc::new(self.contiguous_kv())),
+            ManagedKvStorage::Paged => Some(Arc::new(storage::HistoryPages {
+                memory: self.memory.clone(),
+                rows: NonZeroUsize::new(config.page_size).context(
+                    "managed paged KV requires a positive page_size, choose at least one row",
+                )?,
+            })),
+        })
+    }
+
     /// Effective per-history bound after applying the configured context limit.
     pub fn capacity(&self) -> NonZeroUsize {
         self.capacity
@@ -205,6 +232,93 @@ pub struct PreparedWorkflowPackage {
     config: crate::EngineConfig,
 }
 
+/// Immutable sources for independent Native generation owners. No live
+/// session, mutable slot, compiled placement or worker crosses threads.
+pub struct ManagedWorkerFactory {
+    assets: Arc<PipelineAssets>,
+    declaration: Declaration,
+    graphs: BTreeMap<String, ComponentSource>,
+    group: nxrt_session::SharedWeightGroup,
+    governor: Arc<crate::EngineResourceGovernor>,
+    config: crate::EngineConfig,
+    capacity: NonZeroUsize,
+}
+
+impl PreparedWorkflowPackage {
+    /// Admit the selected package graphs and their external mappings once.
+    /// Use into_engine for a single owner to avoid retaining source graphs.
+    pub fn into_worker_factory(
+        self,
+        capacity: NonZeroUsize,
+        authority: Option<Arc<dyn crate::MemoryAuthorityProvider>>,
+    ) -> Result<ManagedWorkerFactory> {
+        let (declaration, files) = ManagedWorkflow::prepare_package(&self.assets, Driver::Engine)?;
+        let governor = ManagedLoadOptions::host_governor(&self.config, authority)?;
+        let mut loader =
+            PackageGraphs::new(self.source.graph_root(), Some(governor.mapping_admission()));
+        let mut source = GraphSource::Package(&mut loader, &files);
+        let slots = declaration.compiled.state_plan().opaque_slots();
+        let graphs = self
+            .assets
+            .directory
+            .model_paths
+            .iter()
+            .map(|(id, path)| {
+                let opaque = slots.bindings(id).next().is_some();
+                let input = source
+                    .load(id, path, opaque, &self.config.onnx_load_limits)
+                    .with_context(|| {
+                        format!("admit shared component {id:?} at '{}'", path.display())
+                    })?;
+                Ok((id.clone(), input))
+            })
+            .collect::<Result<_>>()?;
+        Ok(ManagedWorkerFactory {
+            assets: Arc::new(self.assets),
+            declaration,
+            graphs,
+            group: nxrt_session::SharedWeightGroup::new("managed package workers"),
+            governor: Arc::new(governor),
+            config: self.config,
+            capacity,
+        })
+    }
+}
+
+impl ManagedWorkerFactory {
+    /// Inspect live session membership and cumulative sharing across owners.
+    pub fn weight_stats(&self) -> nxrt_session::SharedWeightGroupStats {
+        self.group.stats()
+    }
+
+    /// Build on the execution thread. Each owner prepares its own graph
+    /// copies, placement reservations, allocator, KV stores and histories.
+    pub fn build_worker(&self) -> Result<crate::Engine> {
+        let mut options =
+            ManagedLoadOptions::native_owner(&self.config, &self.governor, self.capacity)?;
+        options.resources = options.resources.weight_sharing_group(&self.group);
+        let mut plan = PackagePlan::new(self.declaration.clone());
+        if let Some(policy) = &self.config.host_placement {
+            plan.place(policy.as_ref(), Some(&self.group), &self.assets, &options)?;
+        }
+        let kv = ManagedEngineBindings::new(&options, &self.governor).default_kv(&self.config)?;
+        let bindings = ManagedWorkflow::bind_owners(
+            std::iter::once(&plan.declaration),
+            &mut options,
+            kv.as_ref(),
+        )?;
+        let program = ManagedWorkflow::bind_program(
+            self.assets.clone(),
+            plan,
+            &bindings,
+            GraphSource::Shared(&self.graphs),
+            &options,
+            &ManagedEntrypoint::default(),
+        )?;
+        program.into_generation_engine(&self.config, self.governor.clone())
+    }
+}
+
 /// Engine-only defaults. Explicit entrypoints already supply their own
 /// per-component resources and state authorities.
 struct EngineDefaults<'a> {
@@ -213,9 +327,50 @@ struct EngineDefaults<'a> {
     kv: Option<Arc<dyn nxrt_session::state::KvRowStore>>,
 }
 
+struct OwnerBindings<'a> {
+    owners: BTreeMap<String, StateOwner>,
+    governed: Vec<(String, &'a dyn nxrt_session::state::KvRowStore)>,
+}
+
+type ComponentSource = (nxrt_ir::Graph, Arc<nxrt_loader::WeightStore>);
+
+enum GraphSource<'a> {
+    Package(
+        &'a mut PackageGraphs,
+        &'a crate::keyed_weights::GraphWeightFiles,
+    ),
+    Shared(&'a BTreeMap<String, ComponentSource>),
+}
+
+impl GraphSource<'_> {
+    fn load(
+        &mut self,
+        id: &str,
+        path: &Path,
+        opaque: bool,
+        limits: &OnnxLoadLimits,
+    ) -> Result<ComponentSource> {
+        match self {
+            Self::Shared(graphs) => graphs.get(id).cloned().with_context(|| {
+                format!("missing admitted source for {id:?}, rebuild the managed worker factory")
+            }),
+            Self::Package(loader, weights) => {
+                let files = weights
+                    .for_graph(path)?
+                    .map(|f| f.containers.as_slice())
+                    .unwrap_or_default();
+                Ok(if opaque {
+                    loader.source(path, files, limits)
+                } else {
+                    loader.executable(path, files, limits)
+                }?)
+            }
+        }
+    }
+}
+
 struct PackagePlan {
     declaration: Declaration,
-    weights: crate::keyed_weights::GraphWeightFiles,
     resources: BTreeMap<String, SessionResources>,
     placements: BTreeMap<String, ComponentPlacement>,
 }
@@ -229,6 +384,14 @@ struct ComponentPlacement {
 /// Bind before adding package resolvers so the provider, weight group and
 /// prepared artifact policy all address the same executable.
 impl PackagePlan {
+    fn new(declaration: Declaration) -> Self {
+        Self {
+            declaration,
+            resources: BTreeMap::new(),
+            placements: BTreeMap::new(),
+        }
+    }
+
     fn place(
         &mut self,
         policy: &dyn HostPlacement,
@@ -312,7 +475,7 @@ impl PreparedWorkflowPackage {
     /// the configured context limit. Graph signatures, placement, concrete
     /// request inputs and resource availability are checked at load or run.
     pub fn check_text_generation(&self) -> Result<()> {
-        let plan = ManagedWorkflow::prepare_package(&self.assets, Driver::Engine)?.declaration;
+        let (plan, _) = ManagedWorkflow::prepare_package(&self.assets, Driver::Engine)?;
         pipeline::generation_token_output(&plan.workflow, &plan.compiled)?;
         self.generation_capacity()?;
         ensure!(
@@ -353,29 +516,14 @@ impl PreparedWorkflowPackage {
         authority: Option<Arc<dyn crate::MemoryAuthorityProvider>>,
         configure: impl FnOnce(&mut ManagedEngineBindings<'a>) -> Result<()>,
     ) -> Result<crate::Engine> {
-        let (mut options, governor) =
-            ManagedLoadOptions::native_host(&self.config, authority, capacity)?;
-        let mut bindings = ManagedEngineBindings {
-            weights: None,
-            prepared: BTreeMap::new(),
-            kv_stores: BTreeMap::new(),
-            capacity: options.capacity,
-            memory: governor.memory().clone(),
-        };
+        let governor = ManagedLoadOptions::host_governor(&self.config, authority)?;
+        let mut options = ManagedLoadOptions::native_owner(&self.config, &governor, capacity)?;
+        let mut bindings = ManagedEngineBindings::new(&options, &governor);
         configure(&mut bindings).context("configure managed workflow resources")?;
         if let Some(group) = bindings.weights {
             options.resources = options.resources.weight_sharing_group(group);
         }
-        let kv: Option<Arc<dyn nxrt_session::state::KvRowStore>> = match self.config.managed_kv {
-            ManagedKvStorage::Dense => None,
-            ManagedKvStorage::Contiguous => Some(Arc::new(bindings.contiguous_kv())),
-            ManagedKvStorage::Paged => Some(Arc::new(storage::HistoryPages {
-                memory: bindings.memory.clone(),
-                rows: NonZeroUsize::new(self.config.page_size).context(
-                    "managed paged KV requires a positive page_size, choose at least one row",
-                )?,
-            })),
-        };
+        let kv = bindings.default_kv(&self.config)?;
         for (slot, store) in bindings.kv_stores {
             let owner = nxrt_session::state::KvOwner::with_store(options.capacity, store);
             options.owners.insert(slot.to_owned(), owner.into());
@@ -384,9 +532,6 @@ impl PreparedWorkflowPackage {
             prepared: bindings.prepared,
             ..Default::default()
         };
-        // KV storage enforces its own capacity for every graph invocation.
-        // Only an explicit generation ceiling requires a host selection clock.
-        let limit = self.config.context_limit;
         let program = ManagedWorkflow::bind_packages(
             [(self.assets, &entry)],
             self.source,
@@ -399,9 +544,22 @@ impl PreparedWorkflowPackage {
         )?
         .pop()
         .expect("one bound workflow");
-        let mut runtime = program.plan.worker();
+        program.into_generation_engine(&self.config, Arc::new(governor))
+    }
+}
+
+impl ManagedWorkflow {
+    fn into_generation_engine(
+        self,
+        config: &crate::EngineConfig,
+        governor: Arc<crate::EngineResourceGovernor>,
+    ) -> Result<crate::Engine> {
+        // KV storage enforces its own capacity for every graph invocation.
+        // Only an explicit generation ceiling requires a host selection clock.
+        let limit = config.context_limit;
+        let mut runtime = self.plan.worker();
         runtime.bind_managed_backend(ManagedBackend {
-            program,
+            program: self,
             histories: Default::default(),
         });
         let engine = crate::Engine::from_workflow(runtime, governor, limit)?;
@@ -409,7 +567,7 @@ impl PreparedWorkflowPackage {
         let engine = {
             let mut engine = engine;
             engine.workflow_selection_test_gate =
-                self.config.__test_hooks.workflow_selection_test_gate;
+                config.__test_hooks.workflow_selection_test_gate.clone();
             engine
         };
         Ok(*engine)
@@ -479,7 +637,10 @@ impl ManagedWorkflow {
         Self::bind_packages(programs.into_iter().zip(entrypoints), source, options, None)
     }
 
-    fn prepare_package(assets: &PipelineAssets, driver: Driver) -> Result<PackagePlan> {
+    fn prepare_package(
+        assets: &PipelineAssets,
+        driver: Driver,
+    ) -> Result<(Declaration, crate::keyed_weights::GraphWeightFiles)> {
         let directory = &assets.directory;
         let metadata = directory
             .metadata
@@ -525,12 +686,7 @@ impl ManagedWorkflow {
             metadata,
             |path| artifacts.contains(path),
         )?;
-        Ok(PackagePlan {
-            declaration,
-            weights,
-            resources: BTreeMap::new(),
-            placements: BTreeMap::new(),
-        })
+        Ok((declaration, weights))
     }
 
     fn bind_packages<'a>(
@@ -554,7 +710,8 @@ impl ManagedWorkflow {
                         entry.name
                     );
                 }
-                let mut plan = Self::prepare_package(&assets, driver)?;
+                let (declaration, files) = Self::prepare_package(&assets, driver)?;
+                let mut plan = PackagePlan::new(declaration);
                 if let Some(binding) = &engine
                     && let Some(policy) = binding.placement
                 {
@@ -572,13 +729,40 @@ impl ManagedWorkflow {
                         ))?;
                     plan.resources.insert(id.to_owned(), resources);
                 }
-                Ok((assets, plan, entry))
+                Ok((assets, plan, files, entry))
             })
             .collect::<Result<Vec<_>>>()?;
+        let default_store = engine.and_then(|e| e.kv);
+        let bindings = Self::bind_owners(
+            plans.iter().map(|(_, p, _, _)| &p.declaration),
+            &mut options,
+            default_store.as_ref(),
+        )?;
+        let mut source =
+            PackageGraphs::new(root_source.graph_root(), options.mapping_admission.take());
+        plans
+            .into_iter()
+            .map(|(assets, plan, files, entry)| {
+                Self::bind_program(
+                    Arc::new(assets),
+                    plan,
+                    &bindings,
+                    GraphSource::Package(&mut source, &files),
+                    &options,
+                    entry,
+                )
+            })
+            .collect()
+    }
+
+    fn bind_owners<'a, 's>(
+        plans: impl Iterator<Item = &'a Declaration>,
+        options: &mut ManagedLoadOptions,
+        default_store: Option<&'s Arc<dyn nxrt_session::state::KvRowStore>>,
+    ) -> Result<OwnerBindings<'s>> {
         let mut types = BTreeMap::new();
-        for (_, plan, _) in &plans {
-            for group in plan
-                .declaration
+        for declaration in plans {
+            for group in declaration
                 .compiled
                 .state_plan()
                 .opaque_slots()
@@ -601,7 +785,6 @@ impl ManagedWorkflow {
             }
         }
         let mut owners = BTreeMap::new();
-        let default_store = engine.and_then(|e| e.kv);
         let mut governed = Vec::new();
         for (id, ty) in types {
             let owner = match options.owners.remove(id) {
@@ -609,7 +792,7 @@ impl ManagedWorkflow {
                 None => {
                     let owner = StateOwner::host(&ty.domain, &ty.name, options.capacity)
                         .with_context(|| format!("resolve state owner for slot {id:?}"))?;
-                    match (&default_store, owner) {
+                    match (default_store, owner) {
                         (Some(store), StateOwner::Kv(_)) => {
                             governed.push((id.to_owned(), store.as_ref()));
                             nxrt_session::state::KvOwner::with_store(
@@ -629,36 +812,20 @@ impl ManagedWorkflow {
             "unknown owner overrides {:?}, bind only slots in the selected workflows",
             options.owners.keys()
         );
-        let mut source =
-            PackageGraphs::new(root_source.graph_root(), options.mapping_admission.take());
-        plans
-            .into_iter()
-            .map(|(assets, plan, entry)| {
-                Self::bind_program(
-                    assets,
-                    plan,
-                    &owners,
-                    &mut source,
-                    &options,
-                    entry,
-                    &governed,
-                )
-            })
-            .collect()
+        Ok(OwnerBindings { owners, governed })
     }
 
     fn bind_program(
-        assets: PipelineAssets,
+        assets: Arc<PipelineAssets>,
         plan: PackagePlan,
-        owners: &BTreeMap<String, StateOwner>,
-        source: &mut PackageGraphs,
+        bindings: &OwnerBindings<'_>,
+        mut source: GraphSource<'_>,
         options: &ManagedLoadOptions,
         entry: &ManagedEntrypoint<'_>,
-        governed: &[(String, &dyn nxrt_session::state::KvRowStore)],
     ) -> Result<Self> {
+        let OwnerBindings { owners, governed } = bindings;
         let PackagePlan {
             mut declaration,
-            weights,
             resources,
             placements,
         } = plan;
@@ -680,10 +847,6 @@ impl ManagedWorkflow {
         let mut opaque = BTreeMap::new();
         let mut tensors = BTreeMap::new();
         for (id, path) in &directory.model_paths {
-            let files = weights
-                .for_graph(path)?
-                .map(|f| f.containers.as_slice())
-                .unwrap_or_default();
             let inputs = slots
                 .bindings(id)
                 .map(|(slot, b)| (b.input.as_str(), owners[slot].clone()))
@@ -698,12 +861,9 @@ impl ManagedWorkflow {
             let resources = resources
                 .get(id)
                 .unwrap_or_else(|| entry.resources_for(id, options));
-            let (mut graph, store) = if inputs.is_empty() {
-                source.executable(path, files, &options.limits)
-            } else {
-                source.source(path, files, &options.limits)
-            }
-            .with_context(context)?;
+            let (mut graph, store) = source
+                .load(id, path, !inputs.is_empty(), &options.limits)
+                .with_context(context)?;
             if let Some(placement) = placements.get(id) {
                 // Bind named axes on the source before opaque admission creates
                 // any private tensor ports or checks the shared slot geometry.

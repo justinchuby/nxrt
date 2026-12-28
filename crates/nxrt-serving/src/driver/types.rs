@@ -54,6 +54,7 @@ pub(super) const MICROBATCH_POLL_WAIT: Duration = Duration::from_micros(250);
 pub(crate) enum OwnerEngineWorkerFactory {
     NativeCpu(Box<nxrt_engine::NativeCpuEngineWorkerFactory>),
     Invocation(Box<nxrt_engine::InvocationWorkerFactory>),
+    Managed(Box<nxrt_engine::managed::ManagedWorkerFactory>),
     Serial { reason: String },
 }
 impl OwnerEngineWorkerFactory {
@@ -61,6 +62,7 @@ impl OwnerEngineWorkerFactory {
         match self {
             Self::NativeCpu(factory) => factory.build_worker(),
             Self::Invocation(factory) => factory.build_worker(),
+            Self::Managed(factory) => factory.build_worker(),
             Self::Serial { reason } => {
                 anyhow::bail!("this profile admits one owner: {reason}; use --parallel 1")
             }
@@ -91,7 +93,7 @@ impl WorkerPolicyResolution {
     ) -> anyhow::Result<Self> {
         let (independent_owners, reason) = match factory {
             Some(OwnerEngineWorkerFactory::NativeCpu(_)) => (true,"Native CPU owners load independent engines and charge each allocation to the canonical server quota; no shared KV or shared-weight claim".to_owned()),
-            Some(OwnerEngineWorkerFactory::Invocation(_)) => (true, "Native workflow owners share immutable Host weights and use private sessions under the same memory authority".to_owned()),
+            Some(OwnerEngineWorkerFactory::Invocation(_) | OwnerEngineWorkerFactory::Managed(_)) => (true, "Native workflow owners share immutable Host weights and use private sessions under the same memory authority".to_owned()),
             Some(OwnerEngineWorkerFactory::Serial { reason }) => (false,reason.clone()),
             None => (false,"one independently owned executor was explicitly requested".to_owned()),
         };

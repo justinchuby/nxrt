@@ -29,8 +29,8 @@ const DEFAULT_MAX_SESSIONS: usize = 256;
 const DEFAULT_MAX_QUEUE_DEPTH: usize = 256;
 const DEFAULT_MAX_BATCH: usize = 4;
 
-/// Public llama.cpp slot policy. Negative CLI values select Auto, resolved to
-/// four independent owner-thread executors (not shared KV or intra-op threads).
+/// Public llama.cpp slot policy. Negative CLI values let the loaded profile
+/// choose up to four independent owners. Managed packages default to one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ParallelWorkerCount {
     #[default]
@@ -1018,13 +1018,11 @@ fn build_managed_handle(
     authorities: Arc<ServerMemoryAuthorities>,
     control: nxrt_engine::ModelLoadControl,
 ) -> anyhow::Result<ModelHandle> {
+    use crate::driver::OwnerEngineWorkerFactory;
     if let Some(plan) = &config.placement_plan {
         plan.check_identity(&spec.id, None)?;
     }
-    anyhow::ensure!(
-        matches!(config.parallel, ParallelWorkerCount::Auto) || config.parallel.get() == 1,
-        "managed workflows require a single owner, select --parallel 1 or auto"
-    );
+    let policy = config.parallel;
     let assets = package.assets();
     let metadata = assets
         .directory
@@ -1049,14 +1047,29 @@ fn build_managed_handle(
     )?;
     let generation_policy = metadata.generation.clone().map(GenerationPolicy::Package);
     let requested = config.max_batch;
-    let (engine, ()) = EngineDriver::start(
+    let (engine, ()) = EngineDriver::start_workers(
         move || {
             control.check(nxrt_engine::ModelLoadPhase::LoadSession)?;
-            let engine = package.into_engine(capacity, Some(authorities))?;
+            // Each placement can reserve private device resources. Preserve
+            // the one-owner default unless deployment selects an exact count.
+            let (engine, factory) = match policy {
+                ParallelWorkerCount::Fixed(n) if n.get() > 1 => {
+                    let factory = package.into_worker_factory(capacity, Some(authorities))?;
+                    let engine = factory.build_worker()?;
+                    (engine, OwnerEngineWorkerFactory::Managed(Box::new(factory)))
+                }
+                _ => (
+                    package.into_engine(capacity, Some(authorities))?,
+                    OwnerEngineWorkerFactory::Serial {
+                        reason: "managed packages use one owner by default, select an explicit --parallel count to provision private workflow sessions".into(),
+                    },
+                ),
+            };
             enforce_requested_max_batch(&engine, requested)?;
             control.check(nxrt_engine::ModelLoadPhase::PublishModel)?;
-            Ok((engine, ()))
+            Ok((engine, (), Arc::new(factory)))
         },
+        policy,
         1,
         config.max_queue_depth,
         Arc::clone(&config.execution_metrics),
