@@ -25,7 +25,7 @@ impl HandoffInput<'_> {
             cost.peak_staging_bytes = cost.upload_bytes;
         } else {
             match self {
-                Self::Host(pin) => cost.upload_bytes = pin.get().values[i].as_bytes().len(),
+                Self::Host(pin) => cost.upload_bytes = pin.values[i].as_bytes().len(),
                 Self::Device(state) if self.shares_with(target) => {
                     cost.shared_bytes = state.values[i].byte_len()
                 }
@@ -187,7 +187,7 @@ impl<'a> Transfers<'a> {
             };
             let data = match source {
                 HandoffInput::Host(pin) => {
-                    PrefixSource::Borrowed(pin.get().values[i].try_as_host_bytes()?)
+                    PrefixSource::Borrowed(pin.values[i].try_as_host_bytes()?)
                 }
                 HandoffInput::Device(_) => PrefixSource::Staged(fill.readback_bytes()),
             };

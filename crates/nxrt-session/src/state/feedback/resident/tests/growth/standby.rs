@@ -25,7 +25,7 @@ fn replica_takeover_preserves_the_committed_host_standby() {
         .unwrap()
         .unwrap();
     let version = saved.version().clone();
-    let copy = Arc::downgrade(&saved.shared_value());
+    let copy = Arc::downgrade(saved.shared_value());
     let before = (a.bytes(), a.live_allocations());
     let host = cpu.take_over_checkpoint(&head, &saved).unwrap();
     let active = a.plan.take_over_replica(&host, &step.state).unwrap();
@@ -43,7 +43,7 @@ fn replica_takeover_preserves_the_committed_host_standby() {
         .host_standby()
         .expect("lost the Host standby on takeover");
     assert_eq!(saved.version(), &version);
-    assert!(Arc::ptr_eq(&copy.upgrade().unwrap(), &saved.shared_value()));
+    assert!(Arc::ptr_eq(&copy.upgrade().unwrap(), saved.shared_value()));
     let resumed = cpu.take_over_checkpoint(&active, &saved).unwrap();
     let next = cpu.run(resumed.reserve(&version).unwrap(), &[]).unwrap();
     assert_eq!(next.state.version().epoch(), 2);
@@ -87,7 +87,7 @@ fn promoted_host_snapshot_can_recover_after_the_first_device_failure() {
         cpu.take_over_checkpoint(&parent, &selected),
         Err(SessionError::StateConflict(StateConflict::Foreign))
     ));
-    let copy = Arc::downgrade(&selected.shared_value());
+    let copy = Arc::downgrade(selected.shared_value());
     drop((branch, selected, candidate, winner));
     assert!(
         a.plan
@@ -99,7 +99,7 @@ fn promoted_host_snapshot_can_recover_after_the_first_device_failure() {
     assert_eq!(checkpoint.version(), &parent.version().unwrap());
     assert!(Arc::ptr_eq(
         &copy.upgrade().unwrap(),
-        &checkpoint.shared_value()
+        checkpoint.shared_value()
     ));
     let recovered = cpu.take_over_checkpoint(&parent, &checkpoint).unwrap();
     let resumed = cpu
@@ -127,7 +127,7 @@ fn lost_publish_result_keeps_host_checkpoint_through_primary_failure() {
         .publish_with_checkpoint(&host, 20, |_| Ok(StateDecision::Publish))
         .unwrap()
         .unwrap();
-    let copy = Arc::downgrade(&saved.shared_value());
+    let copy = Arc::downgrade(saved.shared_value());
     drop((published, saved));
     let version = head.version().unwrap();
     assert_eq!(
@@ -148,7 +148,7 @@ fn lost_publish_result_keeps_host_checkpoint_through_primary_failure() {
     assert_eq!(checkpoint.version(), &version);
     assert!(Arc::ptr_eq(
         &copy.upgrade().unwrap(),
-        &checkpoint.shared_value()
+        checkpoint.shared_value()
     ));
     let mut cpu = host_profile(&group, &spec, 2);
     let recovered = cpu.take_over_checkpoint(&head, &checkpoint).unwrap();
@@ -215,6 +215,257 @@ fn lost_publish_result_keeps_standby_through_primary_failure() {
 }
 
 #[test]
+fn default_handoff_shares_only_a_destination_standby() {
+    let (group, spec) = profiles();
+    let (_a, a) = fixture("prefer-primary", "growth-source", &group, &spec, 2);
+    let (_b, b) = fixture("prefer-standby", "growth-target", &group, &spec, 2);
+    let (_c, c) = fixture("prefer-foreign", "growth-target", &group, &spec, 2);
+    let head = start(&a.plan, &spec);
+    let (step, saved) = ready(&a, reserve(&head))
+        .publish_with_standby(&b.plan, COPY, |_| Ok(StateDecision::Publish))
+        .unwrap()
+        .unwrap();
+    drop(saved);
+    let old = step.state;
+    let before = (a.bytes(), b.bytes(), b.live_allocations(), c.bytes());
+    let bridge = ResidentTransfer::ViaHost {
+        bytes_per_direction: 20,
+        peak_staging_bytes: 16,
+    };
+    assert_eq!(c.plan.plan_handoff(&old).unwrap().transfer(), bridge);
+    assert_eq!(
+        b.plan
+            .plan_handoff(&old)
+            .unwrap()
+            .with_replica(&old)
+            .unwrap()
+            .transfer(),
+        bridge
+    );
+    let route = b.plan.plan_handoff(&old).unwrap();
+    assert_eq!(route.transfer(), ResidentTransfer::Shared { bytes: 20 });
+    let pending = route.prefetch(&head, Default::default()).unwrap();
+    assert_eq!(
+        pending.next_transfer(),
+        ("v", ResidentTransferStep::Share(4))
+    );
+    let pending = pending.advance().unwrap().continue_value().unwrap();
+    assert_eq!(
+        pending.next_transfer(),
+        ("x", ResidentTransferStep::Share(16))
+    );
+    let stale = pending.advance().unwrap().break_value().unwrap();
+    b.plan
+        .plan_handoff(&old)
+        .unwrap()
+        .stage(&head, Default::default())
+        .unwrap()
+        .install(&head)
+        .unwrap();
+    assert!(matches!(
+        stale.install(&head),
+        Err(SessionError::StateConflict(StateConflict::Replaced))
+    ));
+    assert_eq!(
+        (a.bytes(), b.bytes(), b.live_allocations(), c.bytes()),
+        before
+    );
+    let current = head.pin().unwrap();
+    assert_eq!(current.version(), old.version());
+    assert!(current.device_standby().is_none());
+    drop((old, a));
+    check_values(&current, &[3., 93., 1., 94.], 4.);
+}
+
+#[test]
+fn default_handoff_uses_committed_checkpoint_after_primary_loss() {
+    let (group, spec) = profiles();
+    let (_a, a) = fixture(
+        "prefer-host-source",
+        "growth-late-failure",
+        &group,
+        &spec,
+        2,
+    );
+    let (_b, b) = fixture("prefer-host-target", "growth-target", &group, &spec, 2);
+    let head = start(&a.plan, &spec);
+    let (step, saved) = ready(&a, reserve(&head))
+        .publish_with_checkpoint(&HostTensorAllocator::standalone(), 20, |_| {
+            Ok(StateDecision::Publish)
+        })
+        .unwrap()
+        .unwrap();
+    drop(saved);
+    let old = step.state;
+    assert_eq!(
+        a.plan.plan_handoff(&old).unwrap().transfer(),
+        ResidentTransfer::Shared { bytes: 20 }
+    );
+    assert!(
+        a.plan
+            .warmup(reserve(&head), &[], &mut a.outputs(), 65536)
+            .is_err()
+    );
+    assert!(a.plan.stream().ensure_idle().is_err());
+    let before = a.bytes();
+    let plan = || b.plan.plan_handoff(&old).unwrap();
+    let limits = ResidentTransferLimits {
+        host_staging: 0,
+        device_inputs: 20,
+    };
+    assert_eq!(
+        plan().transfer(),
+        ResidentTransfer::Checkpoint { upload_bytes: 20 }
+    );
+    assert!(
+        plan()
+            .with_replica(&old)
+            .unwrap()
+            .stage(&head, COPY)
+            .is_err()
+    );
+    assert!(
+        plan()
+            .stage(
+                &head,
+                ResidentTransferLimits {
+                    device_inputs: 19,
+                    ..limits
+                }
+            )
+            .is_err()
+    );
+    assert_eq!(b.bytes(), 0);
+    let pending = plan().prefetch(&head, limits).unwrap();
+    assert_eq!(
+        pending.next_transfer(),
+        ("v", ResidentTransferStep::Upload(4))
+    );
+    let pending = pending.advance().unwrap().continue_value().unwrap();
+    assert_eq!(
+        pending.next_transfer(),
+        ("x", ResidentTransferStep::Upload(16))
+    );
+    pending
+        .advance()
+        .unwrap()
+        .break_value()
+        .unwrap()
+        .install(&head)
+        .unwrap();
+    assert_eq!((a.bytes(), b.bytes()), (before, 20));
+    let current = head.pin().unwrap();
+    assert_eq!(current.version(), old.version());
+    assert!(current.host_standby().is_some());
+    check_values(&current, &[3., 93., 1., 94.], 4.);
+}
+
+#[test]
+fn failed_checkpoint_upload_never_retries_from_primary() {
+    let (group, spec) = profiles();
+    let (_a, a) = fixture("auto-retry-source", "growth-source", &group, &spec, 2);
+    let (_b, b) = fixture(
+        "auto-retry-target",
+        "growth-upload-failure",
+        &group,
+        &spec,
+        2,
+    );
+    let head = start(&a.plan, &spec);
+    let (step, saved) = ready(&a, reserve(&head))
+        .publish_with_checkpoint(&HostTensorAllocator::standalone(), 20, |_| {
+            Ok(StateDecision::Publish)
+        })
+        .unwrap()
+        .unwrap();
+    let before = a.bytes();
+    // Enough for a full bridge too. A lost transfer must remain terminal.
+    let error = b
+        .plan
+        .plan_handoff(&step.state)
+        .unwrap()
+        .stage(&head, COPY)
+        .err()
+        .expect("second upload must fail");
+    assert!(
+        matches!(&error, SessionError::ResidentHandoff { slot, .. } if slot == "x"),
+        "{error}"
+    );
+    assert!(error.to_string().contains("quarantined"), "{error}");
+    assert!(b.plan.stream().ensure_idle().is_err());
+    head.check_replica_source(&step.state).unwrap();
+    assert_eq!(a.bytes(), before);
+    let next = ready(&a, reserve(&head)).publish().unwrap().state;
+    assert_eq!(next.version().epoch(), saved.version().epoch() + 1);
+    assert!(next.host_standby().is_none());
+    assert!(matches!(
+        b.plan.plan_handoff(&next).unwrap().transfer(),
+        ResidentTransfer::ViaHost { .. }
+    ));
+    check_values(&next, &[7., 97., 5., 98.], 8.);
+}
+
+#[test]
+fn default_growth_reuses_checkpoint_without_touching_quarantined_device() {
+    let (group, spec) = profiles();
+    let (_a, a) = fixture("auto-grow-source", "growth-late-failure", &group, &spec, 2);
+    let (_b, b) = fixture("auto-grow-target", "growth-target", &group, &spec, 4);
+    let head = start(&a.plan, &spec);
+    let (step, saved) = ready(&a, reserve(&head))
+        .publish_with_checkpoint(&HostTensorAllocator::standalone(), 20, |_| {
+            Ok(StateDecision::Publish)
+        })
+        .unwrap()
+        .unwrap();
+    let version = saved.version().clone();
+    drop((step, saved));
+    assert!(
+        a.plan
+            .warmup(reserve(&head), &[], &mut a.outputs(), 65536)
+            .is_err()
+    );
+    assert!(a.plan.stream().ensure_idle().is_err());
+    let before = a.bytes();
+    let seed = initializer();
+    let grow = || {
+        b.plan
+            .plan_growth(reserve(&head), &[change(&seed)])
+            .unwrap()
+    };
+    assert_eq!(
+        grow().cost(),
+        ResidentGrowthCost {
+            shared_bytes: 0,
+            readback_bytes: 0,
+            upload_bytes: 36,
+            peak_staging_bytes: 32,
+        }
+    );
+    let pending = grow().prefetch(LIMITS).unwrap();
+    assert_eq!(
+        pending.next_transfer(),
+        ("v", ResidentTransferStep::Upload(4))
+    );
+    let pending = pending.advance().unwrap().continue_value().unwrap();
+    assert_eq!(
+        pending.next_transfer(),
+        ("x", ResidentTransferStep::Upload(32))
+    );
+    drop(pending);
+    assert_eq!(b.live_allocations(), 0);
+    let ready = grow()
+        .stage(LIMITS)
+        .unwrap()
+        .warmup(&[], &mut b.outputs(), 65536)
+        .unwrap();
+    assert_eq!(head.version().unwrap(), version);
+    let step = ready.publish().unwrap();
+    assert_eq!(step.state.version().epoch(), version.epoch() + 1);
+    assert_eq!((a.bytes(), b.bytes()), (before, 4 + 36));
+    check_values(&step.state, &[7., 15., 16., 17., 5., 25., 26., 27.], 8.);
+}
+
+#[test]
 fn retained_checkpoint_follows_the_pin_across_forks_promotion_and_relocation() {
     let (group, spec) = profiles();
     let (_a, a) = fixture("retain-primary", "growth-source", &group, &spec, 2);
@@ -245,7 +496,7 @@ fn retained_checkpoint_follows_the_pin_across_forks_promotion_and_relocation() {
     assert_eq!(relocated.version(), parent.version());
     assert!(std::ptr::eq(relocated.get(), saved.get()));
     assert!(std::ptr::eq(child_copy.get(), saved.get()));
-    let old = Arc::downgrade(&saved.shared_value());
+    let old = Arc::downgrade(saved.shared_value());
     drop((saved, step, parent, child, child_pin, child_copy, relocated));
     assert!(old.upgrade().is_some());
     let next = ready(&b, reserve(&head)).publish().unwrap().state;

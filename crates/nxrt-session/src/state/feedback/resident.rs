@@ -314,14 +314,14 @@ impl ResidentProgram<'_> {
     }
 }
 
-impl VersionPin<TensorState> {
-    fn retained_slot(&self, index: usize) -> nxrt_ep_api::HostOutputBytes {
-        struct Slot(VersionPin<TensorState>, usize);
+impl TensorState {
+    fn retained_slot(self: &Arc<Self>, index: usize) -> nxrt_ep_api::HostOutputBytes {
+        struct Slot(Arc<TensorState>, usize);
         impl AsRef<[u8]> for Slot {
             fn as_ref(&self) -> &[u8] {
                 // TensorState always owns validated contiguous Host tensors.
                 // Its private slots cannot change while the snapshot is live.
-                self.0.get().values[self.1].as_bytes()
+                self.0.values[self.1].as_bytes()
             }
         }
         nxrt_ep_api::HostOutputBytes::retain(Slot(self.clone(), index))
@@ -356,7 +356,7 @@ impl ResidentFeedbackSession {
 
     fn upload_pinned_slot(
         &self,
-        pin: &VersionPin<TensorState>,
+        pin: &Arc<TensorState>,
         index: usize,
         loan: &mut Option<PluginDeviceAllocation>,
     ) -> nxrt_ep_api::Result<PluginDeviceTensor> {

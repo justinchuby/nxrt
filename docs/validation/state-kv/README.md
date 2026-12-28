@@ -360,6 +360,27 @@ selected token. On M5 Ultra the two dispatches produced the same token IDs
 and final K and V as explicit CPU execution. History stays in Host pages.
 This check covers mixed execution only.
 
+#### Reuse recovery copies during Device handoff
+
+The [resident standby tests](../../../crates/nxrt-session/src/state/feedback/resident/tests/growth/standby.rs)
+use independent plugin runtimes from the C fixture. The counters below
+measure transfer payloads after the recovery copy has been committed.
+They exclude checkpoint creation, the next graph step and test readouts.
+
+| Destination and available backing | Device readback | Upload | Peak Host staging |
+| --- | ---: | ---: | ---: |
+| Exact standby, unchanged shapes | 0 B | 0 B | 0 B |
+| Different runtime, retained Host checkpoint | 0 B | 20 B | 0 B |
+| Wider destination, retained Host checkpoint | 0 B | 36 B | 32 B |
+
+Lose the primary fence before the last two paths. Check the per-slot
+schedule, refusal under an insufficient budget and the first committed
+result after growth. Abort a partial growth and verify the retry. For
+the shared route, invalidate a second staged installation at the same
+epoch. Fail the second upload with a healthy primary and check that
+the target is quarantined, the primary receives no read and the original
+head can continue. These are simulated device transfers.
+
 #### Prepared KV graph and runtime fallback
 
 The [package test](../../../crates/nxrt-engine/tests/state_kv_pages/native.rs)
