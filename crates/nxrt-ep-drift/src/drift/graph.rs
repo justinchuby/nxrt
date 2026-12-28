@@ -12267,7 +12267,7 @@ fn is_graph_conv_or_transpose(graph: &Graph, node: &Node) -> bool {
         return false;
     }
     let group = node.attr("group").and_then(|a| a.as_int()).unwrap_or(1);
-    if group < 1 || ((rank == 3 || node.op_type == "ConvTranspose") && group != 1) {
+    if group < 1 || (node.op_type == "ConvTranspose" && group != 1) {
         return false;
     }
     if node
@@ -13819,11 +13819,17 @@ fn emit_graph_conv1d_or_transpose(
     if batch == 0 || out_b != batch || ic == 0 || oc == 0 || kw == 0 || iw == 0 || ow == 0 {
         return Err(unsupported(node, "Conv1d expects nonempty dimensions"));
     }
+    let groups = usize::try_from(node.attr("group").and_then(|a| a.as_int()).unwrap_or(1))
+        .ok()
+        .filter(|&g| g > 0 && ic.is_multiple_of(g) && oc.is_multiple_of(g))
+        .ok_or_else(|| unsupported(node, "Conv1d groups must divide both channel counts"))?;
+    let inputs_per_group = ic / groups;
+    let outputs_per_group = oc / groups;
     if transposed {
-        if w0 != ic || w1 != oc {
+        if groups != 1 || w0 != ic || w1 != oc {
             return Err(unsupported(node, "ConvTranspose1d weight shape mismatch"));
         }
-    } else if w0 != oc || w1 != ic {
+    } else if w0 != oc || w1 != inputs_per_group {
         return Err(unsupported(node, "Conv1d weight shape mismatch"));
     }
     let sw = node
@@ -13980,7 +13986,7 @@ MAIN_FUNCTION($0) {{
 
     // Non-transposed 1D Conv:
     // Case 1: Pointwise kw==1, sw==1, pads==0 -> direct GPU GEMM.
-    if batch == 1 && kw == 1 && sw == 1 && pl == 0 && pr == 0 && iw == ow {
+    if groups == 1 && batch == 1 && kw == 1 && sw == 1 && pl == 0 && pr == 0 && iw == ow {
         let w_mat = builder.reshape(w, [1, 1, oc as i32, ic as i32])?;
         let y = builder.matmul(&w_mat, &x_4d)?;
         return match bias {
@@ -14010,7 +14016,8 @@ MAIN_FUNCTION($0) {{
                 .all(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]).is_finite()),
             _ => false,
         });
-    if batch == 1
+    if groups == 1
+        && batch == 1
         && (no_pad_taps || weights_finite_const)
         && let Some(ic_kw) = ic.checked_mul(kw)
         && ic_kw > 0
@@ -14081,7 +14088,7 @@ MAIN_FUNCTION($0) {{
 
     // Case 3: Zero-scratch direct weight-hoisted 1D Conv for long sequences
     // (e.g. final 48 kHz waveform layers with L=36480, IC<=320).
-    let w_4d = builder.reshape(w, [1, oc as i32, ic as i32, kw as i32])?;
+    let w_4d = builder.reshape(w, [1, oc as i32, inputs_per_group as i32, kw as i32])?;
     let bias_expr = if bias.is_some() {
         "args.bias.Read(0, 0, c / 4, 0)[c % 4]"
     } else {
@@ -14097,7 +14104,8 @@ MAIN_FUNCTION($0) {{
   float b_val = {bias_expr};
   float4 res = ucl::Init<float4>(b_val);
   int ox0 = s * 4;
-  for (int ic_i = 0; ic_i < {ic}; ++ic_i) {{
+  int base = (c / {outputs_per_group}) * {inputs_per_group};
+  for (int ic_i = 0; ic_i < {inputs_per_group}; ++ic_i) {{
     for (int fx = 0; fx < {kw}; ++fx) {{
       float wv = args.weights.Read(ic_i, c, fx / 4, 0)[fx % 4];
       int tap_off = fx * {dw} - {pl};
@@ -14106,7 +14114,7 @@ MAIN_FUNCTION($0) {{
         if (ox >= {ow}) continue;
         int ix = ox * {sw} + tap_off;
         if (ix >= 0 && ix < {iw}) {{
-          res[lane] += args.src.Read(ic_i, b, ix / 4, 0)[ix % 4] * wv;
+          res[lane] += args.src.Read(base + ic_i, b, ix / 4, 0)[ix % 4] * wv;
         }}
       }}
     }}
@@ -17969,6 +17977,66 @@ fn conv1d_filter_graph(batch: usize, channels: usize, taps: usize) -> Graph {
     g
 }
 
+#[cfg(test)]
+fn grouped_temporal_graph(batch: usize, groups: usize, taps: usize) -> Graph {
+    use nxrt_ir::{Attribute, static_shape};
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let [x, w, y] = [[batch, 4, 7], [8, 4 / groups, taps], [batch, 8, 8 - taps]]
+        .map(|shape| g.create_value(DataType::Float32, static_shape(shape)));
+    let b = g.create_value(DataType::Float32, static_shape([8]));
+    let mut node = Node::new(NodeId(0), "Conv", vec![Some(x), Some(w), Some(b)], vec![y]);
+    node.attributes
+        .insert("group".into(), Attribute::Int(groups as i64));
+    g.insert_node(node);
+    g.set_inputs(vec![x, w, b]);
+    g.set_outputs(vec![y]);
+    g
+}
+
+#[test]
+fn grouped_temporal_filters_keep_their_group_layout() {
+    for groups in [2, 4] {
+        let mut g = grouped_temporal_graph(1, groups, 3);
+        assert!(admits_source(&g));
+        assert!(conv_matrix_port(&g, g.inputs()[1]).is_none());
+        g.node_mut(NodeId(0)).set_op_type("ConvTranspose");
+        assert!(!is_graph_conv_or_transpose(&g, g.node(NodeId(0))));
+    }
+}
+
+#[test]
+#[ignore = "requires the native Drift Metal backend"]
+fn metal_grouped_temporal_convolution_separates_groups_and_batches() -> anyhow::Result<()> {
+    for (batch, groups, taps) in [(1, 2, 1), (1, 2, 3), (2, 4, 3)] {
+        let g = grouped_temporal_graph(batch, groups, taps);
+        let channels = 4 / groups;
+        let x = (0..batch * 4 * 7)
+            .map(|i| i as f32 - 12.)
+            .collect::<Vec<_>>();
+        let w = (0..8 * channels * taps)
+            .map(|i| (i % 7) as f32 - 3.)
+            .collect::<Vec<_>>();
+        let bias = std::array::from_fn::<_, 8, _>(|i| i as f32);
+        let out = run_static_metal(&g, &[&x, &w, &bias])?;
+        let width = 8 - taps;
+        assert_eq!(out.len(), batch * 8 * width);
+        for (i, &actual) in out.iter().enumerate() {
+            let c = i / width % 8;
+            let first = (i / width / 8) * 4 + (c / (8 / groups)) * channels;
+            let mut expected = bias[c];
+            for j in 0..channels {
+                for k in 0..taps {
+                    expected +=
+                        x[(first + j) * 7 + i % width + k] * w[(c * channels + j) * taps + k];
+                }
+            }
+            assert_eq!(actual, expected, "groups={groups} taps={taps} output {i}");
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn conv_matrix_layout_requires_private_filter_rows() {
     let mut g = conv1d_filter_graph(1, 5, 1);
@@ -18576,6 +18644,7 @@ fn grouped_resize_graph() -> Graph {
     g
 }
 
+#[cfg(test)]
 fn bilinear_graph(dtype: DataType, coord: &str) -> Graph {
     use nxrt_ir::{Attribute, TensorData, static_shape};
     let mut g = Graph::new();
