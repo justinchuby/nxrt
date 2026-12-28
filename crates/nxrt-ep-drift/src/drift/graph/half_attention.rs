@@ -54,7 +54,7 @@ fn key_splits(rows: i32, keys: i32, vd: i32) -> i32 {
 }
 
 // Dense, noncausal attention only. Preserve the ordered reduction for
-// decode, cache writes, masking, clipping and partial query tiles.
+// decode, cache writes, masking, clipping and fewer than eight queries.
 fn can_tile(geometry: [i32; 16]) -> bool {
     let [_, _, _, q, k, past, d, v, flags, _, cap, _, _, window, ..] = geometry;
     flags & !4 == 0
@@ -62,7 +62,6 @@ fn can_tile(geometry: [i32; 16]) -> bool {
         && f32::from_bits(cap as u32) == 0.
         && window <= 0
         && q >= 8
-        && q % 8 == 0
         && k >= 32
         && d == v
         && (8..=128).contains(&d)
@@ -145,7 +144,7 @@ fn tiled_source(geometry: [i32; 16], scale: f32, elem: &str, cooperative: bool) 
   auto result = tensor<threadgroup float, dextents<int32_t,2>, tensor_inline>(rows, dextents<int32_t,2>({width},32));
   acc.store(result);
   ucl::SyncThreads<WorkGroup, Local>();
-  if (requested != pos) return;
+  if (pos + row < requested) return;
   for (int i=0; i<{width}/4; i+=2) {{
     float2 a = *reinterpret_cast<threadgroup float2*>(rows+tid*({width}/4)+i);
     *reinterpret_cast<device {elem}2*>(out+row*{q_stride}*{width}+(lane%4)*({width}/4)+i) = {elem}2(a/norm);
@@ -206,7 +205,20 @@ fn tiled_source(geometry: [i32; 16], scale: f32, elem: &str, cooperative: bool) 
     simdgroup_{elem}8x8 result;
     result.thread_elements()[0]={elem}(acc[d].thread_elements()[0]/den0);
     result.thread_elements()[1]={elem}(acc[d].thread_elements()[1]/den1);
-    simdgroup_store(result,out+d*8,{q_stride}*{width});
+    if (requested == pos) {{
+      simdgroup_store(result,out+d*8,{q_stride}*{width});
+    }} else {{
+      // Reuse the obsolete score tile to address rows independently of
+      // the SIMD matrix layout. The overlapping prefix already has a writer.
+      threadgroup {elem}* tail = reinterpret_cast<threadgroup {elem}*>(scores);
+      simdgroup_store(result,tail,8);
+      simdgroup_barrier(mem_flags::mem_threadgroup);
+      if (pos + row >= requested) {{
+        *reinterpret_cast<device {elem}2*>(out+row*{q_stride}*{width}+d*8+col/4) =
+            *reinterpret_cast<threadgroup {elem}2*>(tail+lane*2);
+      }}
+      simdgroup_barrier(mem_flags::mem_threadgroup);
+    }}
   }}"#
             ),
         )
@@ -220,8 +232,8 @@ MAIN_FUNCTION($0) {{
   int tid = ucl::GetLocalId<0>();
   int sg = tid / 32;
   int requested = (tile_id % {tiles}) * {tile} + sg * 8;
-  // All groups participate in PV. Spare groups read the final eight
-  // queries but skip writeback after the last workgroup barrier.
+  // Slide the last partial group back into bounds. All groups participate
+  // through the final barrier. Only newly requested rows are written.
   int pos = {queries} % {tile} == 0 ? requested : min(requested, {queries}-8);
   int lane = tid % 32;
   int row = lane >> 2, col = (lane & 3) * 8;
@@ -460,7 +472,7 @@ pub(super) fn emit(
             && builder.supports_x_workgroup(128)?;
         let threads = if cooperative { 128 } else { 32 };
         let (source, tiles) = tiled_source(geometry, scale, elem, cooperative);
-        // SAFETY: complete eight-query groups, in-bounds key windows and eight-column
+        // SAFETY: in-bounds eight-query windows, 32-key windows and eight-column
         // aligned heads. Packed geometry bounds all offsets and output rows.
         return unsafe {
             builder.shader(
@@ -728,16 +740,20 @@ mod tests {
     }
 
     #[test]
-    fn dense_tiles_require_complete_eight_query_groups() {
+    fn dense_tiles_require_one_full_query_and_key_window() {
         let mut geom = [2, 4, 2, 64, 128, 0, 40, 40, 0, 0, 0, 0, 0, 0, 0, 0];
         for layout in [0, 4] {
             geom[8] = layout;
+            for queries in 8..=16 {
+                geom[3] = queries;
+                assert!(can_tile(geom));
+            }
             for keys in [32, 33, 77, 127, 128, 129] {
                 geom[4] = keys;
                 assert!(can_tile(geom));
             }
             for (index, value) in [
-                (3, 63),
+                (3, 7),
                 (4, 31),
                 (5, 1),
                 (7, 48),
@@ -765,9 +781,11 @@ mod tests {
         for (queries, keys, tiles) in [
             (32, 513, 1),
             (128, 543, 4),
+            (129, 513, 5),
             (136, 513, 5),
             (144, 527, 5),
             (152, 544, 5),
+            (159, 544, 5),
         ] {
             let mut shape = geom;
             shape[3] = queries;
@@ -776,7 +794,7 @@ mod tests {
             assert_eq!(tiled_source(shape, 0.125, "half", true).1, tiles);
             assert_eq!(
                 tiled_source(shape, 0.125, "half", false).1,
-                (queries / 8) as u32
+                (queries as u32).div_ceil(8)
             );
         }
         for width in (40..=128).step_by(8) {
@@ -881,7 +899,10 @@ mod tests {
                 ([1, 1, 1, 64, 544, 64, 64], false),
                 // One to three spare groups. Exercise overlapping key windows
                 // and head boundaries in both packed layouts.
+                ([1, 1, 1, 129, 513, 64, 64], false),
                 ([1, 1, 1, 136, 513, 128, 128], false),
+                ([2, 2, 1, 159, 513, 48, 48], false),
+                ([2, 4, 2, 13, 77, 40, 40], false),
                 ([2, 2, 1, 144, 527, 40, 40], false),
                 ([1, 1, 1, 152, 543, 64, 64], false),
                 // The last block overlaps 31 and 19 keys respectively.
@@ -905,6 +926,7 @@ mod tests {
                 ([1, 1, 1, 1, 3, 8, 259], false),
             ]
             .into_iter()
+            .chain((9..16).map(|s| ([1, 1, 1, s, 33, 16, 16], false)))
             .chain(
                 (40..=128)
                     .step_by(8)
@@ -967,11 +989,14 @@ mod tests {
                     )],
                 )?;
                 assert_eq!(out.pop(), Some(0xdead));
-                if b == 1 && h == 1 && s >= 32 && t >= 512 {
+                if b == 1 && h == 1 && s >= 8 && t >= 32 && d == v && !causal && right.is_none() {
                     // Eight queries force the original single-SIMD path. The
                     // same rows must round identically across all wide tiles.
                     let small = graph(dtype, [b, h, kv, 8, t, d, v], false, sequence_first);
-                    for (q, y) in data[0].chunks_exact(8 * d).zip(out.chunks_exact(8 * v)) {
+                    for start in (0..s).step_by(8) {
+                        let first = start.min(s - 8);
+                        let q = &data[0][first * d..(first + 8) * d];
+                        let y = &out[first * v..(first + 8) * v];
                         let reference =
                             run_typed_metal(&small, &[q, &data[1], &data[2]], dtype, 0xdead)?;
                         assert_eq!(y, reference);
