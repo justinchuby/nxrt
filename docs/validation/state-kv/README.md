@@ -1019,6 +1019,20 @@ to zero. The portable test
 also verifies that an unsupported factory never invokes eager compilation
 and a failed first bind leaves the relocated package ready for retry.
 
+With `Scoped`, Add → Mul → Add returns the same 69, 1141 and 1160 with
+a 98,304 B feedback grant limit. Both counters show one pool after each
+step and zero after finish. Each switch adds a 64 B read and a 64 B seed.
+Two consecutive Add calls in an abandoned frame upload only once and
+release the pool without readback. A standalone call also releases the
+pool on return. These figures cover the test's feedback buffers only.
+
+`scoped_package_releases_before_switch_and_retries_from_the_published_cut`
+checks one bind per chain, a failed field read and a refused second bind
+after a successful private readback. Neither failure advances the turn.
+`scoped_switch_checks_owners_and_preserves_retained_peer_reuse` checks both
+directions across a scoped boundary, including owner mismatch before
+readback. The next retained pair can still share its bank directly.
+
 The portable package check `fixed_package_maps_reversed_successors_and_retries_a_failed_readback`
 loads a relocated archive with two same-schema slots and a mock compiler.
 Each turn feeds the first score into a second invocation with a single

@@ -930,8 +930,9 @@ impl SessionResources {
     /// Every such component needs static feedback, an exact movable EP and a
     /// Host allocator. Budgets apply per component, including a cold upload
     /// and all Host outputs. KV and ordinary tensor sessions are unaffected.
-    /// On-demand allocation requires a reusable factory at open. The first
-    /// call must still obtain its private pool and can retry if funding fails.
+    /// On-demand and scoped allocation require a reusable factory at open.
+    /// Each new pool must obtain funding and can retry after a refusal.
+    /// Scoped components exchange complete Host cuts on component switches.
     #[must_use]
     pub fn fixed_bundle_feedback(
         mut self,
