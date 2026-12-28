@@ -152,6 +152,68 @@ impl ManagedLoadOptions {
     }
 }
 
+/// Explicit Host execution choices for one pinned workflow. Borrowed IDs
+/// need only outlive configuration. No provider or executable is selected by
+/// the package. Every slot gets its own authority even if it shares a pool.
+pub struct ManagedEngineBindings<'a> {
+    /// Share immutable weights and compatible compiled artifacts across stages.
+    pub weights: Option<&'a nxrt_session::SharedWeightGroup>,
+    /// Opt in to the selected manifest for individual ONNX components.
+    pub prepared: BTreeMap<&'a str, ManagedPreparation>,
+    /// Keyed by logical KV slot, never by component or graph port. External
+    /// stores retain their own memory grants. Unbound slots use Host defaults.
+    pub kv_stores: BTreeMap<&'a str, Arc<dyn nxrt_session::state::KvRowStore>>,
+    capacity: NonZeroUsize,
+    memory: crate::memory_authority::EngineMemoryGovernor,
+}
+
+impl ManagedEngineBindings<'_> {
+    /// Effective per-history bound after applying the configured context limit.
+    pub fn capacity(&self) -> NonZeroUsize {
+        self.capacity
+    }
+
+    /// Allocate an FP32 Host pool against this engine's authority. Initial
+    /// pages are shared by all histories. Growth, migration and private
+    /// writes can require additional grants. Use a separately governed
+    /// store in `kv_stores` for an isolated budget.
+    pub fn paged_kv(
+        &self,
+        geometry: nxrt_kv::LayerTensorConfig,
+        rows_per_page: NonZeroUsize,
+        initial_pages: NonZeroUsize,
+    ) -> Result<crate::native_decode::PagedKvStore> {
+        ensure!(
+            geometry.validate() && nxrt_kv::PageId::try_from(initial_pages.get()).is_ok(),
+            "invalid paged KV geometry {geometry:?} or page count {initial_pages}, use positive dimensions and a 32-bit page count"
+        );
+        let cache = nxrt_kv::PagedKvCache::new_leased(
+            rows_per_page.get(),
+            nxrt_kv::KvDType::F32,
+            vec![geometry],
+            initial_pages.get(),
+            &self.memory,
+            nxrt_memory_api::Tier::Host,
+            crate::engine::Holder::PipelineKvPool.id(),
+        )
+        .with_context(|| {
+            format!(
+                "reserve {initial_pages} Host KV pages of {rows_per_page} rows for {geometry:?}, check geometry and Host memory budget"
+            )
+        })?;
+        crate::native_decode::PagedKvStore::new(cache)
+    }
+
+    /// Charge each new FP32 Host bank to this engine, including COW forks.
+    pub fn contiguous_kv(&self) -> crate::native_decode::ContiguousKvStore {
+        crate::native_decode::ContiguousKvStore::new(
+            self.capacity,
+            Arc::new(self.memory.clone()),
+            crate::engine::Holder::NativeKvCache.id(),
+        )
+    }
+}
+
 /// A single selected closure with its original mapping source and load
 /// limits. Move it into an owner thread after inspecting the request contract.
 pub struct PreparedWorkflowPackage {
@@ -238,13 +300,43 @@ impl PreparedWorkflowPackage {
         capacity: NonZeroUsize,
         authority: Option<Arc<dyn crate::MemoryAuthorityProvider>>,
     ) -> Result<crate::Engine> {
-        let (options, governor) =
+        self.into_engine_with(capacity, authority, |_| Ok(()))
+    }
+
+    /// Bind host-selected resources before preparing the first graph.
+    /// Keep the original source, CPU allocator, limits and memory authority.
+    pub fn into_engine_with<'a>(
+        self,
+        capacity: NonZeroUsize,
+        authority: Option<Arc<dyn crate::MemoryAuthorityProvider>>,
+        configure: impl FnOnce(&mut ManagedEngineBindings<'a>) -> Result<()>,
+    ) -> Result<crate::Engine> {
+        let (mut options, governor) =
             ManagedLoadOptions::native_host(&self.config, authority, capacity)?;
+        let mut bindings = ManagedEngineBindings {
+            weights: None,
+            prepared: BTreeMap::new(),
+            kv_stores: BTreeMap::new(),
+            capacity: options.capacity,
+            memory: governor.memory().clone(),
+        };
+        configure(&mut bindings).context("configure managed workflow resources")?;
+        if let Some(group) = bindings.weights {
+            options.resources = options.resources.weight_sharing_group(group);
+        }
+        for (slot, store) in bindings.kv_stores {
+            let owner = nxrt_session::state::KvOwner::with_store(options.capacity, store);
+            options.owners.insert(slot.to_owned(), owner.into());
+        }
+        let entry = ManagedEntrypoint {
+            prepared: bindings.prepared,
+            ..Default::default()
+        };
         // KV storage enforces its own capacity for every graph invocation.
         // Only an explicit generation ceiling requires a host selection clock.
         let limit = self.config.context_limit;
         let program = ManagedWorkflow::bind_packages(
-            [(self.assets, &ManagedEntrypoint::default())],
+            [(self.assets, &entry)],
             self.source,
             options,
             Driver::Engine,

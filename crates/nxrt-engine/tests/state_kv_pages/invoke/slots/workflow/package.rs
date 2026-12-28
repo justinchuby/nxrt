@@ -943,18 +943,23 @@ fn zip_cannot_fall_back_to_adjacent_files() -> anyhow::Result<()> {
     Ok(())
 }
 
-fn sum_artifact(root: &Path, format: &str) -> anyhow::Result<onnx_model_package::PreparedTarget> {
+fn stage_artifact(
+    root: &Path,
+    component: &str,
+    model: &str,
+    format: &str,
+) -> anyhow::Result<onnx_model_package::PreparedTarget> {
     use nxrt_loader::{PackageGraphs, PackageRoot};
     use onnx_model_package::{PreparedProfile, PreparedTarget};
     let root = root.canonicalize()?;
     let mut graphs = PackageGraphs::new(PackageRoot::Directory(root.as_path().into()), None);
-    let (graph, weights) = graphs.executable(&root.join("sum.onnx"), &[], &Default::default())?;
+    let (graph, weights) = graphs.executable(&root.join(model), &[], &Default::default())?;
     let stage = nxrt_session::compute_stage_fingerprint(&graph, &weights)?;
     let target = PreparedTarget {
         graph: stage.graph,
         weights: stage.weights,
         profile: PreparedProfile {
-            semantics: "sum-v1".into(),
+            semantics: format!("{component}-v1"),
             provider_abi: "cpu-v1".into(),
             compiler_abi: "test-v1".into(),
             runtime_abi: "tensor-v1".into(),
@@ -969,9 +974,9 @@ fn sum_artifact(root: &Path, format: &str) -> anyhow::Result<onnx_model_package:
     fs::write(
         root.join("manifest.json"),
         serde_json::to_vec(&json!({
-            "schema_version":"1.0", "components":{"sum":{"component_name":"sum","variants":{
+            "schema_version":"1.0", "components":{(component):{"component_name":component,"variants":{
                 "cpu":{"variant_directory":".","executor_info":{"nxrt":{
-                    "model_file":"sum.onnx", "prepared_v1":[{"target":target,"file":"sum.plan"}]
+                    "model_file":model, "prepared_v1":[{"target":target,"file":"sum.plan"}]
                 }}}
             }}}
         }))?,
@@ -986,7 +991,7 @@ fn managed_files_authorize_before_install_and_retry_from_source() -> anyhow::Res
     let temp = tempfile::tempdir()?;
     let root = temp.path().join("source");
     with_consumer(&root)?;
-    let target = sum_artifact(&root, "cache-v1")?;
+    let target = stage_artifact(&root, "sum", "sum.onnx", "cache-v1")?;
     let zip = temp.path().join("stages.nxrtpackage");
     pack(&root, &zip)?;
     for path in [&root, &zip] {
@@ -1082,7 +1087,7 @@ fn managed_tensor_context_respects_bounds_and_releases_rejected_mappings() -> an
     let temp = tempfile::tempdir()?;
     let root = temp.path().join("source");
     with_consumer(&root)?;
-    let target = sum_artifact(&root, "embedded-v1")?;
+    let target = stage_artifact(&root, "sum", "sum.onnx", "embedded-v1")?;
     let zip = temp.path().join("stages.nxrtpackage");
     pack(&root, &zip)?;
     let grants = Arc::new(Mappings::default());
@@ -1144,7 +1149,7 @@ fn zip_selection_pins_payload_identity_across_replacement() -> anyhow::Result<()
     let temp = tempfile::tempdir()?;
     let root = temp.path().join("source");
     write_package(&root)?;
-    let target = sum_artifact(&root, "embedded-v1")?;
+    let target = stage_artifact(&root, "sum", "sum.onnx", "embedded-v1")?;
     let path = temp.path().join("model.nxpkg");
     pack(&root, &path)?;
     let limits = Default::default();

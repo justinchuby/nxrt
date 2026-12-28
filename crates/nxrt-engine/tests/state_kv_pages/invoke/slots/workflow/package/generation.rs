@@ -250,6 +250,235 @@ fn ordinary_generation_with_opaque_history() -> anyhow::Result<()> {
 }
 
 #[test]
+fn generation_binds_governed_kv_and_prepared_components() -> anyhow::Result<()> {
+    use nxrt_engine::managed::{ManagedPreparation, PreparedWorkflowPackage};
+    use nxrt_kv::LayerTensorConfig;
+    use nxrt_session::SharedWeightGroup;
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("source");
+    fixture(&root)?;
+    let (tokens, kv) = explicit(&root)?;
+    let target = super::stage_artifact(&root, "project", "head.onnx", "cache-v1")?;
+    let archive = temp.path().join("generate.nxrtpackage");
+    pack(&root, &archive)?;
+    let config = EngineConfig {
+        context_limit: Some(12.try_into()?),
+        ..Default::default()
+    };
+    for (source, paged) in [(&root, false), (&archive, true)] {
+        let package = PreparedWorkflowPackage::discover(source, None, &config)?.unwrap();
+        let group = SharedWeightGroup::new("generation");
+        let mut pages = None;
+        let mut banks = None;
+        let expected = target.clone();
+        let installed = Arc::new(AtomicUsize::default());
+        let count = installed.clone();
+        let mut engine = package.into_engine_with(32.try_into()?, None, |bindings| {
+            assert_eq!(bindings.capacity().get(), 12);
+            bindings.weights = Some(&group);
+            let store: Arc<dyn nxrt_session::state::KvRowStore> = if paged {
+                let pool = bindings.paged_kv(
+                    LayerTensorConfig::new(1, 2),
+                    2.try_into()?,
+                    4.try_into()?,
+                )?;
+                pages = Some(pool.clone());
+                Arc::new(pool)
+            } else {
+                let pool = bindings.contiguous_kv();
+                banks = Some(pool.clone());
+                Arc::new(pool)
+            };
+            bindings.kv_stores.insert("left", store);
+            bindings.prepared.insert(
+                "project",
+                ManagedPreparation {
+                    selection: onnx_model_package::SelectionRequest::named("cpu"),
+                    stage: nxrt_engine::StagePreparation::file(
+                        target.profile.clone(),
+                        4,
+                        temp.path().into(),
+                        move |actual, reader| {
+                            assert_eq!(actual, &expected);
+                            let mut bytes = Vec::new();
+                            reader.read_to_end(&mut bytes)?;
+                            assert_eq!(bytes, b"plan");
+                            Ok(())
+                        },
+                        move |_, _| {
+                            count.fetch_add(1, Ordering::Relaxed);
+                            Ok(())
+                        },
+                    ),
+                },
+            );
+            Ok(())
+        })?;
+        assert_eq!(installed.load(Ordering::Relaxed), 1);
+        assert!(group.active_session_count() >= 3);
+        let accounting = engine.governor().memory_accounting();
+        let parent = engine.create_session()?;
+        let result = engine.generate_in_session(parent, input("unused").request)?;
+        assert_eq!(result.token_ids.as_slice(), tokens);
+        let position = engine.session_position(parent)?;
+        let plan = engine.prepare_session_fork(parent, position)?;
+        let child = engine.fork_session(plan)?;
+        if let Some(pool) = &pages {
+            assert_eq!(pool.live_page_counts()?, (3, 0));
+        }
+        engine.generate_in_session(child, input("unused").request)?;
+        for (actual, expected) in engine
+            .export_workflow_kv(&parent.to_string(), "left")?
+            .iter()
+            .zip(&kv)
+        {
+            assert_eq!(actual.to_vec_f32(), expected.to_vec_f32());
+        }
+        if let Some(pool) = &pages {
+            assert!(pool.live_page_counts()?.1 >= 2, "share the sealed prefix");
+        }
+        // Only the child has advanced. Its new tail occupies previously
+        // unpinned rows, so a contiguous bank still owes no prefix copy.
+        if let Some(pool) = &banks {
+            assert!(pool.invocation_bytes_read() > 0);
+            assert_eq!(pool.fork_bytes_copied(), 0);
+        }
+        let history = |engine: &Engine| -> anyhow::Result<_> {
+            Ok(engine
+                .export_workflow_kv(&child.to_string(), "left")?
+                .map(|v| v.to_vec_f32()))
+        };
+        let advanced = history(&engine)?;
+        let mut different = input("unused").request;
+        different.prompt = GeneratePrompt::TokenIds(vec![2, 1, 3]);
+        engine.generate_in_session(parent, different)?;
+        assert_eq!(history(&engine)?, advanced);
+        assert_ne!(
+            engine.export_workflow_kv(&parent.to_string(), "left")?[0].to_vec_f32(),
+            advanced[0]
+        );
+        if let Some(pool) = &banks {
+            assert_eq!(pool.fork_bytes_copied(), 5 * 4 * 4);
+        }
+        assert_eq!(installed.load(Ordering::Relaxed), 1);
+        let live = pages.as_ref().map(|p| p.live_page_counts()).transpose()?;
+        drop(engine);
+        assert_eq!(group.active_session_count(), 0);
+        if let Some(pool) = pages {
+            assert_eq!(pool.live_page_counts()?, (0, 0));
+            let held = accounting.host_snapshot().used;
+            drop(pool);
+            let live_pages = live.unwrap().0;
+            assert!(live_pages > 4, "pool must grow beyond its initial grant");
+            assert!(held - accounting.host_snapshot().used >= live_pages as u64 * 2 * 4 * 4);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn generation_pool_pressure_reclaims_private_pages_and_retries_the_same_turn() -> anyhow::Result<()>
+{
+    use nxrt_engine::managed::PreparedWorkflowPackage;
+    let root = tempfile::tempdir()?;
+    fixture(root.path())?;
+    let package =
+        PreparedWorkflowPackage::discover(root.path(), None, &EngineConfig::default())?.unwrap();
+    use nxrt_memory_api::Tier;
+    use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor};
+    // Isolate the KV grant from ordinary Host allocations. No spill or
+    // growth beyond seven pages is possible with this external authority.
+    let ledger = LeaseLedger::new(0, 7 * 2 * 4 * 4, 0);
+    let pool = nxrt_engine::native_decode::PagedKvStore::new(nxrt_kv::PagedKvCache::new_leased(
+        2,
+        nxrt_kv::KvDType::F32,
+        vec![nxrt_kv::LayerTensorConfig::new(1, 2)],
+        7,
+        &LedgerGovernor::new(ledger.clone()),
+        Tier::Host,
+        HolderId::new(1),
+    )?)?;
+    let mut engine = package.into_engine_with(32.try_into()?, None, |bindings| {
+        bindings.kv_stores.insert("left", Arc::new(pool.clone()));
+        Ok(())
+    })?;
+    let active = engine.create_session()?;
+    let peer = engine.create_session()?;
+    let history = |engine: &Engine| -> anyhow::Result<_> {
+        Ok(engine
+            .export_workflow_kv(&active.to_string(), "left")?
+            .map(|v| v.to_vec_f32()))
+    };
+    // Each session pins three pages. A private three-row append needs
+    // both a detached tail and a new page, but only one page is free.
+    for id in [active, peer] {
+        engine.generate_in_session(id, input("unused").request)?;
+    }
+    let before = history(&engine)?;
+    let position = engine.session_position(active)?;
+    assert_eq!(pool.live_page_counts()?, (6, 0));
+    let error = engine
+        .generate_in_session(active, input("unused").request)
+        .expect_err("a single free page cannot admit the private suffix");
+    assert!(format!("{error:#}").contains("pages"), "{error:#}");
+    assert_eq!(engine.session_position(active)?, position);
+    assert_eq!(history(&engine)?, before);
+    assert_eq!(pool.live_page_counts()?, (6, 0));
+    engine.reset_session(peer)?;
+    assert_eq!(pool.live_page_counts()?, (3, 0));
+    let retried = engine.generate_in_session(active, input("unused").request)?;
+    let mut reference = open(root.path())?;
+    let id = reference.create_session()?;
+    reference.generate_in_session(id, input("unused").request)?;
+    let uninterrupted = reference.generate_in_session(id, input("unused").request)?;
+    assert_eq!(retried.token_ids, uninterrupted.token_ids);
+    assert_eq!(
+        history(&engine)?,
+        reference
+            .export_workflow_kv(&id.to_string(), "left")?
+            .map(|v| v.to_vec_f32())
+    );
+    drop((engine, pool));
+    assert_eq!(ledger.used(Tier::Host), 0);
+    Ok(())
+}
+
+#[test]
+fn generation_rejects_invalid_pool_and_unknown_slot_before_execution() -> anyhow::Result<()> {
+    use nxrt_engine::managed::PreparedWorkflowPackage;
+    use nxrt_kv::LayerTensorConfig;
+    let root = tempfile::tempdir()?;
+    fixture(root.path())?;
+    let mut config = EngineConfig::default();
+    config.limits.host_ram_limit = nxrt_engine::ResourceLimit::Bytes(16 << 20);
+    let package = PreparedWorkflowPackage::discover(root.path(), None, &config)?.unwrap();
+    let err = package
+        .into_engine_with(32.try_into()?, None, |bindings| {
+            let pool = |width| {
+                bindings.paged_kv(
+                    LayerTensorConfig::new(1, width),
+                    64.try_into()?,
+                    1024.try_into()?,
+                )
+            };
+            let err = pool(0).err().expect("zero width");
+            assert!(format!("{err:#}").contains("geometry"), "{err:#}");
+            let err = pool(128).err().expect("64 MiB exceeds Host budget");
+            assert!(format!("{err:#}").contains("Host memory budget"), "{err:#}");
+            let admitted = pool(2)?;
+            bindings.kv_stores.insert("unknown", Arc::new(admitted));
+            Ok(())
+        })
+        .err()
+        .expect("unknown slot");
+    assert!(
+        format!("{err:#}").contains("unknown owner overrides"),
+        "{err:#}"
+    );
+    Ok(())
+}
+
+#[test]
 fn managed_package_sessions_fork_the_committed_frame() -> anyhow::Result<()> {
     use nxrt_engine::{SessionForkError, SessionForkParticipantKind};
     let source = tempfile::tempdir()?;
