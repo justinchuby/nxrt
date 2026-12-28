@@ -92,7 +92,7 @@ pub struct ImportedT5Encoder {
     pub encoder_weights: Arc<WeightStore>,
 }
 
-/// Import a standalone T5EncoderModel with explicit token and attention mask inputs.
+/// Import a standalone T5EncoderModel or UMT5EncoderModel with explicit token and attention mask inputs.
 /// Supply a context limit when the source does not bound relative positions.
 pub fn import_t5_encoder_checkpoint(
     directory: &Path,
@@ -260,10 +260,14 @@ fn prepare_family(
     let (class, default_ffn, scale_decoder_outputs) = match family {
         Family::Encoder => {
             ensure!(
-                config.model_type == "t5" && config.architectures.is_some(),
-                "expected a t5 checkpoint declaring T5EncoderModel"
+                config.architectures.is_some(),
+                "expected a standalone T5 or UMT5 encoder architecture"
             );
-            ("T5EncoderModel", "relu", false)
+            match config.model_type.as_str() {
+                "t5" => ("T5EncoderModel", "relu", false),
+                "umt5" => ("UMT5EncoderModel", "gated-gelu", false),
+                other => anyhow::bail!("unsupported standalone T5 encoder model_type {other:?}"),
+            }
         }
         Family::T5 => {
             ensure!(
@@ -479,7 +483,16 @@ fn definition(
                     false,
                 )?,
                 positional: EncoderPosEncoding::T5RelativeBias {
-                    table: encoder_bias.clone(),
+                    table: if config.model_type == "umt5" && i != 0 {
+                        roles.take(
+                            &format!(
+                                "{block}.layer.0.SelfAttention.relative_attention_bias.weight"
+                            ),
+                            &[profile.buckets, config.num_heads],
+                        )?
+                    } else {
+                        encoder_bias.clone()
+                    },
                     num_buckets: profile.buckets,
                     max_distance: profile.distance,
                 },

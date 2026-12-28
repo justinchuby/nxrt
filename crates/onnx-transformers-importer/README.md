@@ -2336,6 +2336,12 @@ prefix and new tokens; the decoder exposes typed self-attention K/V feedback
 and emits logits only for the new tokens. Cross-attention reads the encoder
 outputs without retaining a separate cross-attention cache.
 
+`import_t5_encoder_checkpoint` and `import_t5_encoder_batch` accept
+standalone `T5EncoderModel` and `UMT5EncoderModel` checkpoints. Both take
+Int64 token IDs and attention masks. UMT5 defaults to gated GELU and
+requires a separate relative position bias table in each block. T5 uses
+the first block's table throughout the encoder.
+
 `import_encoder_decoder_checkpoint` exports two opset-29 graphs for
 `T5ForConditionalGeneration` and `MT5ForConditionalGeneration` SafeTensors
 checkpoints. It supports ReLU and
