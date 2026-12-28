@@ -192,15 +192,23 @@ impl Budget {
                 spec.shape()
             ))
         })?;
-        let actual = data.allocation_size();
-        if funded && actual != expected {
+        self.account_surface(spec, data.allocation_size(), funded)?;
+        Ok(data)
+    }
+
+    fn account_surface(&mut self, spec: &TensorSpec, actual: usize, funded: bool) -> Result<()> {
+        // IOSurface can report a sub-page extent even when the grant must
+        // retain the entire last page. Only the reported extent is addressable.
+        let requested = spec.requested_surface_bytes();
+        let reserved = spec.surface_page_bytes();
+        if actual < requested || (funded && actual > reserved) {
             return Err(error(format!(
-                "feedback IOSurface {:?} returned {actual} bytes for {expected} reserved. Check the OS page layout or use Host feedback",
+                "feedback IOSurface {:?} returned {actual} bytes for {requested} requested and {reserved} reserved. Check the OS page layout or use Host feedback",
                 spec.shape()
             )));
         }
-        self.used = self.check(actual)?;
-        Ok(data)
+        self.used = self.check(reserved.max(actual))?;
+        Ok(())
     }
 }
 
