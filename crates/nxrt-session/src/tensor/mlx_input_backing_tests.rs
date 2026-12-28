@@ -1875,9 +1875,21 @@ fn mlx_recycles_completed_cpu_boundaries() {
 #[ignore = "requires MLX and Drift Metal plugins with the same Host memory access"]
 fn mlx_mixed_borrows_drift_external_tensors_in_both_directions()
 -> std::result::Result<(), Box<dyn std::error::Error>> {
+    check_drift_handoff(false)
+}
+
+#[test]
+#[ignore = "requires MLX and Drift Metal plugins and a fresh MLX trace"]
+fn mlx_mixed_reuses_registered_drift_output() -> std::result::Result<(), Box<dyn std::error::Error>>
+{
+    check_drift_handoff(true)
+}
+
+fn check_drift_handoff(registered: bool) -> std::result::Result<(), Box<dyn std::error::Error>> {
     use crate::plugin_interop::{NativePluginSpec, PluginPlacement};
     use crate::{ExternalTensorBinding, InferenceSession, PluginExecutionProvider, RegionInputs};
     use nxrt_ep_api::ExternalDeviceAllocation;
+    use nxrt_ep_api::abi::shared_tensor::PluginSharedTensor;
     use nxrt_ir::static_shape;
 
     let MixedFixture {
@@ -1901,17 +1913,39 @@ fn mlx_mixed_borrows_drift_external_tensors_in_both_directions()
             Default::default(),
             PluginPlacement::Exclusive,
         )?,
-        cpu,
+        cpu.clone(),
     )?);
     let allocator = plugin
         .shared_tensor_allocator()?
         .expect("Metal shared storage");
     let dtype = DataType::Float32;
-    let mut factor = allocator.allocate(dtype, &shape)?;
+    enum Factor {
+        Shared(PluginSharedTensor),
+        Registered(Tensor),
+    }
+    let mut factor = if registered {
+        let tensor = HostTensorAllocator::new(cpu)?.prepare_retained_host_cache(
+            Tensor::zeros(dtype, shape.to_vec())?,
+            shape[0] * size_of::<f32>(),
+        )?;
+        assert!(tensor.retained_host_owner().is_some());
+        Factor::Registered(tensor)
+    } else {
+        let buffer = allocator.allocate(dtype, &shape)?;
+        assert!(buffer.is_host_accessible());
+        Factor::Shared(buffer)
+    };
     let mut product = allocator.allocate(dtype, &shape)?;
-    assert!(factor.is_host_accessible() && product.is_host_accessible());
-    let addresses = [factor.address(), product.address()];
-    assert_ne!(addresses[0], addresses[1]);
+    assert!(product.is_host_accessible());
+    let addresses = |factor: &Factor, product: &PluginSharedTensor| {
+        let source = match factor {
+            Factor::Shared(buffer) => buffer.address().as_ptr().cast_const().cast(),
+            Factor::Registered(tensor) => tensor.as_bytes().as_ptr(),
+        };
+        [source, product.address().as_ptr().cast_const().cast()]
+    };
+    let original = addresses(&factor, &product);
+    assert_ne!(original[0], original[1]);
 
     let mut graph = Graph::new();
     graph.set_opset_import("", 29);
@@ -1949,24 +1983,35 @@ fn mlx_mixed_borrows_drift_external_tensors_in_both_directions()
         let result = unsafe {
             let (written, stats) = drift.run_with_external_tensor_bindings(
                 RegionInputs::Tensors(&[("a", &a)]),
-                &mut [ExternalTensorBinding::output(
-                    "b",
-                    dtype,
-                    &shape,
-                    &mut factor,
-                )],
+                &mut [match &mut factor {
+                    Factor::Shared(buffer) => {
+                        ExternalTensorBinding::output("b", dtype, &shape, buffer)
+                    }
+                    Factor::Registered(tensor) => ExternalTensorBinding::output_host("b", tensor),
+                }],
             )?;
             assert!(matches!(written.as_slice(), [None]));
             assert_eq!(stats, [Default::default()]);
-            let (written, stats) = session.run_with_external_tensor_bindings(
-                RegionInputs::Tensors(&[("x", &x)]),
-                &mut [
-                    ExternalTensorBinding::input("z", dtype, &shape, &factor),
-                    ExternalTensorBinding::output("y", dtype, &shape, &mut product),
-                ],
-            )?;
+            let output = ExternalTensorBinding::output("y", dtype, &shape, &mut product);
+            let (written, stats) = match &factor {
+                Factor::Shared(buffer) => session.run_with_external_tensor_bindings(
+                    RegionInputs::Tensors(&[("x", &x)]),
+                    &mut [
+                        ExternalTensorBinding::input("z", dtype, &shape, buffer),
+                        output,
+                    ],
+                )?,
+                Factor::Registered(tensor) => session.run_with_external_tensor_bindings(
+                    RegionInputs::ScopedHost(&[
+                        ("x", x.borrow_host()?),
+                        ("z", tensor.borrow_host()?),
+                    ]),
+                    &mut [output],
+                )?,
+            };
             assert!(matches!(written.as_slice(), [None]));
-            assert_eq!(stats, [Default::default(); 2]);
+            assert_eq!(stats.len(), if registered { 1 } else { 2 });
+            assert!(stats.iter().all(|stat| *stat == Default::default()));
             let (outputs, stats) = drift.run_with_external_tensor_bindings(
                 RegionInputs::Tensors(&[]),
                 &mut [ExternalTensorBinding::input("a", dtype, &shape, &product)],
@@ -1974,7 +2019,7 @@ fn mlx_mixed_borrows_drift_external_tensors_in_both_directions()
             assert_eq!(stats, [Default::default()]);
             outputs
         };
-        assert_eq!([factor.address(), product.address()], addresses);
+        assert_eq!(addresses(&factor, &product), original);
         let y = value * value * scale;
         assert_eq!(
             result[0].as_ref().unwrap().to_vec_f32(),
@@ -1982,6 +2027,16 @@ fn mlx_mixed_borrows_drift_external_tensors_in_both_directions()
         );
     }
     drop((session, drift, factor, product, allocator));
+    if registered {
+        let trace = std::env::var_os("ONNXRUNTIME_EP_MLX_TRACE").unwrap();
+        let events: Vec<serde_json::Value> = serde_json::from_slice(&std::fs::read(trace)?)?;
+        let modes = events
+            .iter()
+            .filter(|e| e["cat"] == "ep.input_wrap" && e["args"]["input"] == 1)
+            .map(|e| e["args"]["mode"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(modes, ["created", "reused", "reused"]);
+    }
     memory.trim_idle(u64::MAX)?;
     assert_eq!(manager.process_used(Tier::Host), 0);
     assert_eq!(books.used(Tier::Host), 0);
