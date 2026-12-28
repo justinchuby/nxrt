@@ -400,6 +400,7 @@ impl Engine {
                     conditioning: prepared.boundary.snapshot().conditioning_identity(),
                 })),
                 prefix_scope,
+                observed: Default::default(),
                 commit_version: NativeSessionCommitVersion::initial(),
                 retained_execution: Some(prepared.boundary),
                 #[cfg(feature = "native-cuda")]

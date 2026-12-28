@@ -460,15 +460,17 @@ restore use `Engine::migrate_workflow_session_state`.
 
 ### Serving worker recovery
 
-For a portable named workflow, a Rust host can keep one private file per
-protected session. Replace it after each commit. The file lives only as long
-as the recovery point or an in-flight import. The host decides how many
-points to retain and supplies the per-file limits.
+A Rust host can protect either a named Native decoder or a portable workflow.
+Enable state files when loading the model. The source worker selects its
+existing file format and applies the corresponding bounds in
+`nxrt_serving::driver::SessionTransferLimits`. A recovery point holds one
+private temporary file. The host chooses which commits to protect and how
+many points to retain. Ordinary sessions never write these files.
 
 ```rust,ignore
-let point = driver.checkpoint_workflow_session(registry.clone(), id.clone(), limits).await?;
+let point = driver.checkpoint_session(registry.clone(), id.clone(), limits).await?;
 // After the source thread fails and exits, choose a healthy peer.
-let placement = driver.recover_workflow_session(&point, peer).await?;
+let placement = driver.recover_session(&point, peer).await?;
 ```
 
 The driver checks the current registry binding, model instance and exclusive
@@ -480,11 +482,22 @@ Other checkpoints, including independent exports of the same turn, stay
 bound to the previous owner.
 
 Refresh protection after a committed turn, reset, replacement (even at the
-same length) or live migration via `migrate_workflow_session`. Explicit close
-invalidates the point. A refused import leaves the binding and point intact.
+same length) or live migration via `migrate_session`. Explicit close or
+eviction invalidates the point. Aborting before commit preserves it. A
+streaming commit invalidates it even if delivering the token later fails.
+A refused import leaves the binding and point intact.
 After a lost acknowledgement, inspect placement before retrying. Recovery
 does not replay a request, reconstruct streamed output or survive process
-loss. Use caller-persisted workflow files for process restart.
+loss. Use caller-persisted state files for process restart.
+
+A host can partition Native reuse with
+`driver.create_native_session_in_scope(worker, scope)`. The point carries
+that policy separately from the file. A full Native worker refuses a restore
+before it can evict a peer. After a move, acquire a new lease and read
+`native_session_version` before sending a delta. Even identical worker-local
+session IDs cannot carry a version across owners. Fork promotion rights stay
+with their original engine. A migration moves one conversation, leaving
+other branches on their existing workers.
 
 ### Ordinary Native component files
 

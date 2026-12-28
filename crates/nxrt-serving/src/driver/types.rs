@@ -250,6 +250,7 @@ pub enum DriverCommand {
         _permit: OwnedSemaphorePermit,
     },
     CreateSession {
+        scope: Option<nxrt_engine::PrefixCacheScope>,
         reservation: SessionPlacementReservation,
         acknowledgement: std::sync::mpsc::Receiver<()>,
         response: tokio::sync::oneshot::Sender<anyhow::Result<SessionId>>,
@@ -274,20 +275,16 @@ pub enum DriverCommand {
         accounting: SessionCloseAccounting,
         response: tokio::sync::oneshot::Sender<anyhow::Result<()>>,
     },
-    ExportWorkflowSession {
+    ExportSession {
         source: SessionLeaseGuard,
-        limits: nxrt_engine::WorkflowStateFileLimits,
-        response: oneshot::Sender<
-            anyhow::Result<(
-                SessionLeaseGuard,
-                std::fs::File,
-                nxrt_engine::WorkflowRevision,
-            )>,
-        >,
+        registry: crate::session::SessionRegistry,
+        client_id: String,
+        limits: super::SessionTransferLimits,
+        response: oneshot::Sender<anyhow::Result<(SessionLeaseGuard, super::SessionRecoveryPoint)>>,
     },
-    ImportWorkflowSession {
+    ImportSession {
         source: SessionLeaseGuard,
-        point: super::WorkflowRecoveryPoint,
+        point: super::SessionRecoveryPoint,
         reservation: SessionPlacementReservation,
         response: oneshot::Sender<anyhow::Result<(SessionLeaseGuard, SessionPlacement)>>,
     },
@@ -705,7 +702,7 @@ pub(super) fn deliver_speech_event(events: &mpsc::Sender<SpeechEvent>, mut event
 }
 
 #[derive(Debug, thiserror::Error)]
-pub enum WorkflowMigrationError {
+pub enum SessionMigrationError {
     #[error("migration refused before publication; no placement change was made: {0:#}")]
     Refused(#[source] anyhow::Error),
     #[error(
@@ -725,11 +722,11 @@ pub enum WorkflowMigrationError {
 
 pub(super) fn migration_ack<T>(
     result: Result<anyhow::Result<T>, oneshot::error::RecvError>,
-) -> Result<T, WorkflowMigrationError> {
+) -> Result<T, SessionMigrationError> {
     result
         .context("destination worker did not acknowledge publication")
-        .map_err(WorkflowMigrationError::Uncertain)?
-        .map_err(WorkflowMigrationError::Refused)
+        .map_err(SessionMigrationError::Uncertain)?
+        .map_err(SessionMigrationError::Refused)
 }
 
 pub struct DriverGeneration {

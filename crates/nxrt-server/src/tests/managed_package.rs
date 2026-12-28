@@ -117,7 +117,7 @@ async fn exercise(
         let target = crate::worker::WorkerId::new(1 - from.worker.index());
         let moved = handle
             .engine
-            .migrate_workflow_session(sessions.clone(), "a".into(), target, Default::default())
+            .migrate_session(sessions.clone(), "a".into(), target, Default::default())
             .await?;
         assert_eq!(moved.worker, target);
         assert_eq!(sessions.inspect_placement("a")?.unwrap().placement(), moved);
@@ -135,7 +135,7 @@ async fn exercise(
         let name = child["id"].as_str().unwrap().to_owned();
         let point = handle
             .engine
-            .checkpoint_workflow_session(sessions.clone(), name.clone(), Default::default())
+            .checkpoint_session(sessions.clone(), name.clone(), Default::default())
             .await?;
         Some((name, point))
     } else {
@@ -195,7 +195,7 @@ async fn exercise(
             }
         })
         .await?;
-        let resumed = handle.engine.recover_workflow_session(&point, peer).await?;
+        let resumed = handle.engine.recover_session(&point, peer).await?;
         assert_eq!(resumed.worker, peer);
         let next: Value = serde_json::from_str(&post_turn(&chat, turn, Some(&name)).await?)?;
         assert_eq!(session_tokens(&next), 2);

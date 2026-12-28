@@ -116,6 +116,7 @@ impl Engine {
                 NativeSessionState {
                     fork_point: None,
                     prefix_scope: None,
+                    observed: Default::default(),
                     commit_version: super::model::NativeSessionCommitVersion::initial(),
                     retained_execution: None,
                     #[cfg(feature = "native-cuda")]
@@ -181,7 +182,7 @@ impl Engine {
             state.retained_execution = None;
             state.ngram_checkpoint = None;
             state.generation = generation.expect("existing default generation was preflighted");
-            state.commit_version = super::model::NativeSessionCommitVersion::initial();
+            state.publish_revision(super::model::NativeSessionCommitVersion::initial());
             state.poison = None;
         }
         self.native_active_session = None;

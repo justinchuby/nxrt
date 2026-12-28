@@ -29,7 +29,9 @@ fn stamp_rejects_foreign_reset_rewind_restore_replacement_and_close() -> anyhow:
     assert_eq!(other.create_session()?, id);
     stale(&mut other, empty);
 
+    let reset = engine.observe_native_session_revision(id)?;
     engine.reset_session(id)?;
+    assert!(!reset.is_current());
     stale(&mut engine, empty);
     let after_reset = engine.native_session_version(id)?;
     let append = || request(vec![0], SessionPromptMode::Append);
@@ -37,22 +39,30 @@ fn stamp_rejects_foreign_reset_rewind_restore_replacement_and_close() -> anyhow:
     stale(&mut engine, after_reset);
     let saved = engine.checkpoint_native_session(id)?;
     assert_eq!(engine.native_session_version(id)?, saved.version());
+    let replace = engine.observe_native_session_revision(id)?;
     engine.generate_in_session(id, request(vec![1], SessionPromptMode::Full))?;
+    assert!(!replace.is_current());
     assert_eq!(engine.session_position(id)?, saved.position());
     stale(&mut engine, saved.version());
 
     let replaced = engine.native_session_version(id)?;
+    let observed = engine.observe_native_session_revision(id)?;
     engine.restore_native_session_checkpoint(&saved)?;
+    assert!(!observed.is_current());
     stale(&mut engine, replaced);
     // Even identical tokens at the same cursor cannot resurrect the old stamp.
     stale(&mut engine, saved.version());
     let restored = engine.native_session_version(id)?;
+    let observed = engine.observe_native_session_revision(id)?;
     engine.rewind_session_to(id, SessionPosition::new(1))?;
+    assert!(!observed.is_current());
     stale(&mut engine, restored);
     let current = engine.native_session_version(id)?;
     engine.generate_native_at_version(current, append(), None)?;
     let closed = engine.native_session_version(id)?;
+    let observed = engine.observe_native_session_revision(id)?;
     engine.close_session(id)?;
+    assert!(!observed.is_current());
     stale(&mut engine, closed);
     assert!(engine.native_session_version(id).is_err());
     Ok(())
@@ -98,6 +108,7 @@ fn an_aborted_turn_and_a_peer_commit_leave_the_original_stamp_current() -> anyho
     let append = || request(vec![0], SessionPromptMode::Append);
     engine.generate_in_session(owner, append())?;
     let base = engine.native_session_version(owner)?;
+    let observed = engine.observe_native_session_revision(owner)?;
     let authority = GenerationControl::new();
     let cancellation = authority.clone();
     let control = authority.with_checkpoint(move |boundary| {
@@ -113,7 +124,9 @@ fn an_aborted_turn_and_a_peer_commit_leave_the_original_stamp_current() -> anyho
     assert_eq!(engine.native_session_version(owner)?, base);
     engine.generate_in_session(peer, append())?;
     assert_eq!(engine.native_session_version(owner)?, base);
+    assert!(observed.is_current());
     engine.generate_native_at_version(base, append(), None)?;
+    assert!(!observed.is_current());
     assert_eq!(engine.session_token_count(owner)?, 4);
     assert_eq!(engine.session_token_count(peer)?, 2);
     Ok(())
@@ -274,6 +287,46 @@ fn long_fixture(
     )?)?;
     std::fs::write(path.join("model.onnx.textproto"), graph)?;
     Ok(dir)
+}
+
+#[test]
+fn portable_decoder_cut_preserves_scope_and_refuses_destination_eviction() -> anyhow::Result<()> {
+    let dir = long_fixture(causal_graph)?;
+    let new = || cpu_engine_with_files(dir.path(), crate::NativeStateFilePolicy::Required);
+    let mut source = new()?;
+    let scope = crate::PrefixCacheScope::new([7; 32]);
+    let id = source.create_native_session_in_scope(scope)?;
+    let prompt = vec![1, 0, 0];
+    source.generate_in_session(id, request(prompt.clone(), SessionPromptMode::Full))?;
+    let mut file = Vec::new();
+    let (revision, policy) =
+        source.write_native_session_checkpoint(id, &mut file, Default::default())?;
+    assert!(policy == Some(scope));
+    drop(source);
+    assert!(revision.is_current());
+
+    let mut target = new()?;
+    target.native_max_sessions = 1;
+    let peer = target.create_session()?;
+    let live = target.observe_native_session_revision(peer)?;
+    let err = target
+        .create_native_session_for_restore(policy)
+        .unwrap_err();
+    assert!(err.to_string().contains("would evict"), "{err:#}");
+    assert!(live.is_current());
+    target.close_session(peer)?;
+    assert!(!live.is_current());
+
+    let moved = target.create_native_session_for_restore(policy)?;
+    target.restore_native_session_state(moved, &mut file.as_slice(), Default::default())?;
+    assert!(target.native_sessions[&moved].prefix_scope == Some(scope));
+    assert_causal_state(&target, moved, &prompt, 0);
+    let restored = target.observe_native_session_revision(moved)?;
+    let next = target.create_session()?;
+    assert!(!restored.is_current());
+    assert!(target.native_session_version(moved).is_err());
+    assert!(target.native_session_version(next).is_ok());
+    Ok(())
 }
 
 #[test]

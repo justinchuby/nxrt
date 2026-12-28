@@ -312,6 +312,14 @@ the same tokens and length. Drop the receiver while each delivery mode is
 queued. The owner must release its lease without advancing or issuing a
 new version.
 
+The same serving suite runs live migration and recovery on both Native
+decoders and interpreted workflows. Truncate a private file, reject a stale
+checkpoint, drop the caller after enqueue and fail two workers in sequence.
+Only the restored point follows the session. Compare the next turn with an
+uninterrupted control. For a scoped decoder, move between colliding local
+IDs, reject the old stamp and resume with the pending token plus one input.
+The destination keeps the original prefix partition.
+
 The [Native selection tests](../../../crates/nxrt-engine/src/engine/session_fork/native/tests.rs)
 check stale decisions before capture. Exhaust Host headroom, refuse an
 active capture, then park the selected child and publish its retained cut

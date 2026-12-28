@@ -31,7 +31,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 
 mod adapters;
 pub(crate) use adapters::DEFAULT_ADAPTER_CACHE_ENTRIES;
@@ -685,19 +685,6 @@ pub(crate) fn plan_carries_session_state(
         .any(|(_, state)| state.transaction.required)
 }
 
-/// Process-local observation of one committed workflow revision. This holds
-/// neither a session nor its worker alive. A subsequent commit, replacement
-/// or explicit close invalidates it, but losing the entire worker does not.
-pub struct WorkflowRevision(Arc<AtomicBool>);
-
-impl WorkflowRevision {
-    /// A snapshot of validity, not a lease. Fence the old owner before using
-    /// this to recover a checkpoint so no later commit can race the check.
-    pub fn is_current(&self) -> bool {
-        self.0.load(Ordering::Acquire)
-    }
-}
-
 /// A bounded live owner slot. Prepared plans retain its allocation identity;
 /// final close can delete the slot without allowing old zero-version plans to
 /// reappear when the same raw workflow name is later bound again.
@@ -705,7 +692,7 @@ impl WorkflowRevision {
 pub(crate) struct SessionTurnVersion {
     value: u64,
     incarnation: Arc<()>,
-    observed: Option<Arc<AtomicBool>>,
+    observed: crate::session_revision::RevisionObservers,
 }
 impl SessionTurnVersion {
     pub(crate) fn value(&self) -> u64 {
@@ -715,12 +702,7 @@ impl SessionTurnVersion {
         Self {
             value,
             incarnation: Arc::new(()),
-            observed: None,
-        }
-    }
-    fn invalidate_observers(&mut self) {
-        if let Some(current) = self.observed.take() {
-            current.store(false, Ordering::Release);
+            observed: Default::default(),
         }
     }
     fn next_value(session_id: &str, value: u64) -> anyhow::Result<u64> {
@@ -751,7 +733,7 @@ impl PreparedSessionVersionAdvance<'_> {
             Arc::ptr_eq(&version.incarnation, &self.incarnation),
             "named-session incarnation cannot change while its exclusive turn lease is held"
         );
-        version.invalidate_observers();
+        version.observed.invalidate();
         version.value = self.next;
     }
 }
@@ -828,7 +810,7 @@ impl<'a> PreparedSessionVersionReplacement<'a> {
         let slot = versions.get_mut(&self.session).expect(
             "replacement's exclusive lease retains its pre-admitted version slot until publication",
         );
-        slot.invalidate_observers();
+        slot.observed.invalidate();
         *slot = stamp;
     }
 }
@@ -2142,16 +2124,16 @@ impl WorkflowRuntime {
         Ok(stamp)
     }
 
-    pub(crate) fn watch_session_revision(&self, session: &str) -> anyhow::Result<WorkflowRevision> {
+    pub(crate) fn watch_session_revision(
+        &self,
+        session: &str,
+    ) -> anyhow::Result<crate::SessionRevision> {
         self.bind_session_turn_version(session)?;
         let mut versions = self.worker.session_turn_versions.borrow_mut();
         let version = versions
             .get_mut(session)
             .expect("just bound a session version");
-        let current = version
-            .observed
-            .get_or_insert_with(|| Arc::new(AtomicBool::new(true)));
-        Ok(WorkflowRevision(Arc::clone(current)))
+        Ok(version.observed.observe())
     }
 
     pub(crate) fn session_version_matches(
@@ -2195,7 +2177,7 @@ impl WorkflowRuntime {
     pub(crate) fn renew_session_incarnation(&mut self, session: &str) -> anyhow::Result<()> {
         self.require_session_idle(session)?;
         if let Some(stamp) = self.worker.session_turn_versions.get_mut().get_mut(session) {
-            stamp.invalidate_observers();
+            stamp.observed.invalidate();
             *stamp = SessionTurnVersion::new(stamp.value());
         }
         Ok(())
@@ -2638,7 +2620,7 @@ impl WorkflowRuntime {
             .borrow_mut()
             .remove(session_id)
         {
-            version.invalidate_observers();
+            version.observed.invalidate();
         }
         Ok(())
     }
