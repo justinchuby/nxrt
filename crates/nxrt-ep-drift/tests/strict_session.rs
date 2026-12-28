@@ -15561,7 +15561,12 @@ fn strict_narrow_swish() -> anyhow::Result<()> {
             .insert("alpha".into(), Attribute::Float(alpha));
         graph.insert_node(swish);
         let mut session = build(graph)?;
+        // Cross both a packed word boundary and a row of the flat grid.
+        let large = (0..8195)
+            .map(|i| ((i % 257) as f32 - 128.) / 16.)
+            .collect::<Vec<_>>();
         for values in [
+            &large[..],
             &[-6.25, -0.91, -0.0, 0.06, 0.911, 3.85, 5.625][..],
             &[][..],
             &[-0.37, 2.88][..],
