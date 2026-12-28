@@ -367,6 +367,27 @@ impl Compiler<'_> {
         if let Some(view) = self.filters.get(&out) {
             return view.bind(g, &self.b, out);
         }
+        // Only data operands of promoted selections may be converted.
+        // Shape metadata, Gather indices and comparison operands stay INT64.
+        if g.value(out).dtype() == DataType::Int64
+            && matches!(n.op_type.as_str(), "Where" | "Concat")
+        {
+            for v in n.input_values().skip(usize::from(n.op_type == "Where")) {
+                if g.is_constant_initializer(v) && !self.values.contains_key(&v) {
+                    let data = constant(g, v, DataType::Int64)?;
+                    self.values.insert(
+                        v,
+                        embed(
+                            &self.b,
+                            &data.dims,
+                            data.data
+                                .chunks_exact(8)
+                                .map(|b| i64::from_le_bytes(b.try_into().unwrap()) as f32),
+                        )?,
+                    );
+                }
+            }
+        }
         let x = self.value(id)?;
         let b = &self.b;
         let target = dims(g, out)?;
@@ -414,9 +435,10 @@ impl Compiler<'_> {
                 if n.attributes.is_empty()
                     && n.inputs().len() == 3
                     && g.value(id).dtype() == DataType::Bool
+                    && matches!(g.value(out).dtype(), DataType::Int64 | DataType::Float32)
                     && n.input_values()
                         .skip(1)
-                        .all(|v| g.value(v).dtype() == DataType::Float32) =>
+                        .all(|v| g.value(v).dtype() == g.value(out).dtype()) =>
             {
                 let mut branch = |slot| -> Result<Tensor> {
                     let v = input(n, slot)?;
@@ -863,6 +885,22 @@ fn promoted_inputs(
             if masks.contains_key(&out) || offsets.contains_key(&out) {
                 continue;
             }
+            if n.op_type == "Where"
+                && n.inputs().len() == 3
+                && n.attributes.is_empty()
+                && g.value(out).dtype() == DataType::Int64
+                && n.input_values().enumerate().all(|(i, v)| {
+                    if i == 0 {
+                        promoted.contains(&v) && g.value(v).dtype() == DataType::Bool
+                    } else {
+                        (promoted.contains(&v) || g.is_constant_initializer(v))
+                            && g.value(v).dtype() == DataType::Int64
+                    }
+                })
+            {
+                promoted.insert(out);
+                continue;
+            }
             // Keep visibility separate from floating-point additive bias.
             // View changes and conjunctions preserve canonical zero/one values.
             if g.value(value).dtype() == DataType::Bool {
@@ -911,7 +949,8 @@ fn promoted_inputs(
                 }
                 (_, "Concat", DataType::Int64)
                     if n.input_values().all(|id| {
-                        promoted.contains(&id) && g.value(id).dtype() == DataType::Int64
+                        (promoted.contains(&id) || g.is_constant_initializer(id))
+                            && g.value(id).dtype() == DataType::Int64
                     }) =>
                 {
                     promoted.insert(out);

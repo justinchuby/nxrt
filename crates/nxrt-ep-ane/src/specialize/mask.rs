@@ -1,8 +1,23 @@
 //! Pack predicates directly into mask surfaces before FP16 narrowing.
 use super::*;
 
+fn integer_positions(g: &Source, id: ValueId) -> Option<std::sync::Arc<[i64]>> {
+    Some(
+        constant(g, id, DataType::Int64)
+            .ok()?
+            .data
+            .chunks_exact(8)
+            .map(|v| i64::from_le_bytes(v.try_into().unwrap()))
+            .collect(),
+    )
+}
+
 #[derive(Clone)]
 pub(crate) enum Visibility {
+    Lengths {
+        batch: usize,
+        positions: std::sync::Arc<[i64]>,
+    },
     Prefix {
         rows: usize,
         width: usize,
@@ -28,7 +43,7 @@ pub(crate) enum Visibility {
 impl Visibility {
     pub(crate) fn dtype(&self) -> DataType {
         match self {
-            Self::SameGroup { .. } => DataType::Int64,
+            Self::SameGroup { .. } | Self::Lengths { .. } => DataType::Int64,
             _ => DataType::Float32,
         }
     }
@@ -127,6 +142,41 @@ impl Visibility {
         Some((*out, (slot, Self::Below { index, threshold })))
     }
 
+    // Compare fixed position IDs with each original INT64 length. Only
+    // materialize the predicate, since FP16 can alias adjacent positions.
+    fn lengths(g: &Source, n: &Node) -> Option<(ValueId, (usize, Self))> {
+        let ([Some(ids), Some(limit)], [Some(out)]) = (n.inputs(), n.outputs()) else {
+            return None;
+        };
+        let view = producer(g, *limit, "Unsqueeze").ok()?;
+        let [Some(src), Some(axis)] = *view.inputs() else {
+            return None;
+        };
+        let [batch] = dims(g, src).ok()?[..] else {
+            return None;
+        };
+        let [columns] = dims(g, *ids).ok()?[..] else {
+            return None;
+        };
+        if !n.attributes.is_empty()
+            || !view.attributes.is_empty()
+            || dims(g, axis).ok()? != [1]
+            || !matches!(ints(g, axis).ok()?.as_slice(), [1] | [-1])
+            || g.value(src).dtype() != DataType::Int64
+            || g.value(*limit).dtype() != DataType::Int64
+            || dims(g, *limit).ok()? != [batch, 1]
+            || g.value(*out).dtype() != DataType::Bool
+            || columns == 0
+            || batch.checked_mul(columns).is_none()
+            || dims(g, *out).ok()? != [batch, columns]
+        {
+            return None;
+        }
+        let slot = g.inputs().iter().position(|&v| v == src)?;
+        let positions = integer_positions(g, *ids)?;
+        Some((*out, (slot, Self::Lengths { batch, positions })))
+    }
+
     // Less([0..columns], Gather(limits, Cast(ReduceSum(feed)))).
     // The two integer results must be private to this comparison. Preserve
     // the original FP32 feed for the sum and compare integer limits exactly.
@@ -197,7 +247,9 @@ impl Visibility {
             return Self::same_group(g, n);
         }
         if n.op_type == "Less" {
-            return Self::below(g, n).or_else(|| Self::prefix(g, n, captured));
+            return Self::below(g, n)
+                .or_else(|| Self::lengths(g, n))
+                .or_else(|| Self::prefix(g, n, captured));
         }
         if n.op_type != "Cast" || !casts_to(n, DataType::Bool) {
             return None;
@@ -255,6 +307,13 @@ impl Visibility {
                 let distance = b.absolute(&b.subtraction(&row, &column)?)?;
                 return Ok((port, b.relu(&b.subtraction(&scalar(b, 1.)?, &distance)?)?));
             }
+            Self::Lengths {
+                batch,
+                ref positions,
+            } => {
+                let port = b.placeholder([batch * positions.len()], Float32)?;
+                return Ok((port, b.reshape(&port, [batch, positions.len()])?));
+            }
             Self::Prefix { rows, columns, .. } => b.placeholder([rows, columns], Float32)?,
             Self::Below { .. } => b.placeholder([1], Float32)?,
             Self::Nonzero { shape, .. } => b.placeholder(shape, Float32)?,
@@ -264,6 +323,23 @@ impl Visibility {
 
     pub(crate) fn write(&self, bytes: &[u8], dst: &mut [f32]) -> nxrt_ep_api::Result<()> {
         let ([rows, total], width, left, fill) = match *self {
+            Self::Lengths {
+                batch,
+                ref positions,
+            } => {
+                let (limits, tail) = bytes.as_chunks::<8>();
+                if !tail.is_empty() || limits.len() != batch || dst.len() != batch * positions.len()
+                {
+                    return Err(error("length mask surface size mismatch"));
+                }
+                for (&limit, row) in limits.iter().zip(dst.chunks_exact_mut(positions.len())) {
+                    let length = i64::from_ne_bytes(limit);
+                    for (lane, &position) in row.iter_mut().zip(positions.iter()) {
+                        *lane = f32::from(position < length);
+                    }
+                }
+                return Ok(());
+            }
             Self::SameGroup { batch, len } => {
                 let (ids, tail) = bytes.as_chunks::<8>();
                 if !tail.is_empty() || ids.len() != batch * len || dst.len() != ids.len() {
@@ -420,12 +496,7 @@ impl Offsets {
             return None;
         }
         let hidden = *ints(g, *fill).ok()?.first()?;
-        let columns = constant(g, base, DataType::Int64)
-            .ok()?
-            .data
-            .chunks_exact(8)
-            .map(|v| i64::from_le_bytes(v.try_into().unwrap()))
-            .collect();
+        let columns = integer_positions(g, base)?;
         captured.extend([index, *indices, *out]);
         Some((
             *out,
