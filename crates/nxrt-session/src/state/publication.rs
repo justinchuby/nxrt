@@ -557,15 +557,49 @@ impl<T, G: PublicationGuard<T>> WriteTicket<T, G> {
 
     fn commit(self, value: Arc<T>) -> Result<VersionPin<T, G>, G::Error> {
         G::check(self.base.get(), &value)?;
-        let version = StateVersion {
-            lineage: self.base.version.lineage.clone(),
-            epoch: self.next_epoch,
-        };
         let committed = VersionPin {
-            version,
+            version: self.successor_version(),
             value,
             guard: PhantomData,
         };
+        self.install(Install::Here(&committed))?;
+        Ok(committed)
+    }
+}
+
+// A differently typed head must be ready and private before retiring
+// the old one. Only storage adapters with no extra publication guard may
+// switch types. The adapter validates the conversion and all successors.
+impl<T> WriteTicket<T> {
+    pub(super) fn publish_into<U>(
+        self,
+        candidate: U,
+    ) -> Result<(StateHandle<U>, VersionPin<U>), StateConflict> {
+        let committed = VersionPin {
+            version: self.successor_version(),
+            value: Arc::new(candidate),
+            guard: PhantomData,
+        };
+        let destination = StateHandle::from_pin(committed.clone());
+        self.install(Install::Moved(committed.version()))?;
+        Ok((destination, committed))
+    }
+}
+
+enum Install<'a, T, G> {
+    Here(&'a VersionPin<T, G>),
+    Moved(&'a StateVersion),
+}
+
+impl<T, G> WriteTicket<T, G> {
+    fn successor_version(&self) -> StateVersion {
+        StateVersion {
+            lineage: self.base.version.lineage.clone(),
+            epoch: self.next_epoch,
+        }
+    }
+
+    fn install(&self, target: Install<'_, T, G>) -> Result<(), StateConflict> {
         let retired = {
             let mut head = lock(&self.handle.0);
             self.check_writer(&head)?;
@@ -574,17 +608,21 @@ impl<T, G: PublicationGuard<T>> WriteTicket<T, G> {
             // and retire the displaced payload outside both locks.
             let mut previous = None;
             let outcome = self.attempt.get_or_init(|| {
-                previous = head.current.replace(committed.clone());
+                let (replacement, version) = match target {
+                    Install::Here(pin) => (Some(pin.clone()), pin.version()),
+                    Install::Moved(version) => (None, version),
+                };
+                previous = std::mem::replace(&mut head.current, replacement);
                 head.writer = None;
-                WriteOutcome::Published(committed.version.clone())
+                WriteOutcome::Published(version.clone())
             });
             if matches!(outcome, WriteOutcome::Aborted) {
-                return Err(StateConflict::Cancelled.into());
+                return Err(StateConflict::Cancelled);
             }
             previous
         };
         drop(retired);
-        Ok(committed)
+        Ok(())
     }
 }
 

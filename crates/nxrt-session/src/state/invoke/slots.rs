@@ -1,7 +1,7 @@
 //! Optional named bindings for native state. A caller chooses the transaction
 //! boundary by placing values in one handle. Grouping and retention are separate.
 use super::*;
-use crate::state::{StateHandle, VersionPin, WriteTicket};
+use crate::state::{FixedBundleVersion, StateHandle, VersionPin, WriteTicket};
 
 /// One local input, with an optional explicit successor for the logical slot.
 #[derive(Clone, Copy, Debug)]
@@ -83,14 +83,14 @@ struct Candidate {
 
 /// Owned synchronous results stay private through cancellation and commit.
 #[must_use = "publish the complete bundle or drop to abort"]
-pub struct PendingInvocation {
-    ticket: WriteTicket<StateSlots>,
+pub struct PendingInvocation<T = StateSlots> {
+    ticket: WriteTicket<T>,
     point: Candidate,
 }
 
-impl PendingInvocation {
-    /// Provisional outputs for the decision maker. Drop to abort. Only
-    /// publish() returns results that may be delivered to consumers.
+impl<T> PendingInvocation<T> {
+    /// Provisional outputs for the decision maker. Drop to abort.
+    /// Deliver results to consumers only after successful publication.
     pub fn inspect(&self) -> Result<&HashMap<String, SessionOutput>> {
         self.ticket.ensure_active()?;
         Ok(&self.point.outputs)
@@ -99,7 +99,7 @@ impl PendingInvocation {
     /// Run another session under the original ticket. It sees the latest
     /// private slots and may also borrow ordinary outputs from the last call.
     /// Only its ordinary results survive. Any error aborts the entire attempt.
-    /// Use [Self::retain] instead to preserve selectable intermediate cuts.
+    /// For an existing slot writer, [PendingInvocation::retain] preserves selectable cuts.
     pub fn then<'a>(
         mut self,
         next: &mut BoundInvocation,
@@ -129,7 +129,24 @@ impl PendingInvocation {
         self.point.outputs = result.outputs;
         Ok(self)
     }
+}
 
+impl PendingInvocation<FixedBundleVersion> {
+    /// Commit the completed Host step and retire all fixed writer aliases
+    /// in one decision. Keep the returned handle for subsequent slot calls.
+    pub fn publish_to_host(self) -> Result<(StateHandle<StateSlots>, SlotResults)> {
+        let (head, state) = self.ticket.publish_into(self.point.state)?;
+        Ok((
+            head,
+            SlotResults {
+                state,
+                outputs: self.point.outputs,
+            },
+        ))
+    }
+}
+
+impl PendingInvocation {
     pub fn publish(self) -> Result<SlotResults> {
         self.point.publish(self.ticket)
     }
@@ -312,20 +329,42 @@ impl BoundInvocation {
         ticket: WriteTicket<StateSlots>,
         tensors: impl Into<StateInputs<'a>>,
     ) -> Result<PendingInvocation> {
-        let base = ticket.base().get();
-        let mut result = self.evaluate_writer(&ticket, base, tensors.into())?;
-        let mut state = base.clone();
-        self.replace(&mut state, &mut result);
-        let point = Candidate {
-            state,
-            outputs: result.outputs,
-        };
+        let point = self.stage_candidate(&ticket, ticket.base().get(), tensors.into())?;
         Ok(PendingInvocation { ticket, point })
     }
 
-    fn evaluate_writer(
+    /// Run from an exact Host checkpoint without touching the source device
+    /// or moving its writer first. The ticket stays with the private results.
+    /// On error or drop, reserve again against the original version.
+    pub fn stage_from_fixed<'a>(
         &mut self,
-        ticket: &WriteTicket<StateSlots>,
+        ticket: WriteTicket<FixedBundleVersion>,
+        checkpoint: &VersionPin<StateSlots>,
+        tensors: impl Into<StateInputs<'a>>,
+    ) -> Result<PendingInvocation<FixedBundleVersion>> {
+        checkpoint.version().check(ticket.base().version())?;
+        let point = self.stage_candidate(&ticket, checkpoint.get(), tensors.into())?;
+        Ok(PendingInvocation { ticket, point })
+    }
+
+    fn stage_candidate<T>(
+        &mut self,
+        ticket: &WriteTicket<T>,
+        base: &StateSlots,
+        tensors: StateInputs<'_>,
+    ) -> Result<Candidate> {
+        let mut result = self.evaluate_writer(ticket, base, tensors)?;
+        let mut state = base.clone();
+        self.replace(&mut state, &mut result);
+        Ok(Candidate {
+            state,
+            outputs: result.outputs,
+        })
+    }
+
+    fn evaluate_writer<T>(
+        &mut self,
+        ticket: &WriteTicket<T>,
         base: &StateSlots,
         tensors: StateInputs<'_>,
     ) -> Result<InvocationOutputs> {
@@ -339,9 +378,9 @@ impl BoundInvocation {
 
     // A chain can end in a read of private state. Only the first call
     // needs a successor to justify the original write reservation.
-    fn evaluate_checked(
+    fn evaluate_checked<T>(
         &mut self,
-        ticket: &WriteTicket<StateSlots>,
+        ticket: &WriteTicket<T>,
         base: &StateSlots,
         tensors: StateInputs<'_>,
     ) -> Result<InvocationOutputs> {

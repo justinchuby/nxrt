@@ -311,6 +311,41 @@ No failed attempt installs an intermediate input or silently tries another
 source. To move the writer without running a step, use the idle takeover
 operations below.
 
+### Committing a first step across Host and device writers
+
+A saved checkpoint can outlive a device failure. The Host entrypoint
+might also fail, for example because its input was rejected. Keep the
+current writer until a complete successor is available. This works in
+both directions.
+
+```rust,ignore
+let ticket = device.reserve(saved.version())?;
+let pending = cpu.stage_from_fixed(ticket, &saved, &feeds)?;
+// Inspect private outputs or chain another bound invocation with then().
+let (host_head, result) = pending.publish_to_host()?;
+
+let ticket = host_head.reserve(result.state.version())?;
+let step = target.plan_step_from_host(ticket)?;
+let limits = choose_limits(step.transfer())?;
+let ready = step.stage(&allocator, limits, &inputs, &mut private_outputs)?;
+let (device, committed) = ready.publish_to_fixed()?;
+```
+
+The pending step owns the source ticket. Before publication readers see
+the old version and other writers are busy. A successful commit retires
+all aliases of the source handle, advances the same lineage once and
+returns a new typed handle with the exact committed pin. A write receipt
+reports that version. Old pins stay readable subject to backing health.
+Cancellation, failure or dropping the step leaves the original handle in
+place unless independently revoked. Release outputs only after commit.
+
+On Host, the checkpoint must match the ticket's lineage and epoch. The
+invocation checks its bound inputs and preserves untouched slots. It
+needs no device read or lane. Returning to fixed execution requires the
+complete slot group, an upload allowance and two free banks. The program
+checks field ownership and layout before upload. Keep using idle takeover
+when the goal is to move an existing version without advancing it.
+
 ### Cancelling a fixed bundle without blocking the caller
 
 Cancelling revokes the right to publish immediately. A device may still be

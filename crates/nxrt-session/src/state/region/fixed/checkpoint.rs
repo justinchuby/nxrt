@@ -222,6 +222,18 @@ impl Slots {
 }
 
 impl Origin {
+    pub(super) fn upload_layout(&self, slots: &StateSlots, limit: usize) -> Result<&Slots> {
+        let layout = self.transfer(limit)?;
+        if layout.slots.len() != slots.slot_count() {
+            return Err(rejected(format!(
+                "fixed feedback expects {} complete slots, got {}. Bind the entire atomic group",
+                layout.slots.len(),
+                slots.slot_count()
+            )));
+        }
+        Ok(layout)
+    }
+
     fn transfer(&self, limit: usize) -> Result<&Slots> {
         let slots = self.slots.as_ref().ok_or_else(|| rejected(format!(
             "{} program has no checkpoint bindings, select it with one FixedBundleBinding per input", self.provider
@@ -371,15 +383,8 @@ impl FixedBundleProgram {
             FixedBundleUpload::DeviceOnly { max_bytes }
             | FixedBundleUpload::KeepHost { max_bytes } => max_bytes,
         };
-        let layout = self.origin.transfer(max_bytes)?;
         let slots = source.get();
-        if layout.slots.len() != slots.slot_count() {
-            return Err(rejected(format!(
-                "fixed feedback expects {} complete slots, got {}. Bind the entire atomic group",
-                layout.slots.len(),
-                slots.slot_count()
-            )));
-        }
+        let layout = self.origin.upload_layout(slots, max_bytes)?;
         // Borrow dense checkpoint fields directly. A retargeted plan may
         // have a different input order. Never discard an unrelated slot.
         let mut fields = layout.fields.iter();
