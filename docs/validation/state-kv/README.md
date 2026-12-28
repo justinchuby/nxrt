@@ -907,6 +907,14 @@ already held, explicit export, migration and tensor execution all fail
 before the store reads a row. Releasing those bytes allows migration
 and a tensor retry. The test also checks the pinned parent after retry.
 
+The [bundle tests](../../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/package/bundle.rs)
+leave room for two scalar fields but refuse their RNG field. Export,
+migration and zero initialization must leave no provisional buffers in
+the idle cache. A zero-copy handoff succeeds under the same constraint.
+The receiver and its fork refuse export while the original branch can
+still export. Restoring capacity allows the fork to export all three
+fields through the receiving allocator.
+
 These checks allow score scratch and page indices. Borrow counts do not
 measure bus traffic. The allocator observes neither other threads nor
 foreign allocations or copies into existing scratch. The pool counter

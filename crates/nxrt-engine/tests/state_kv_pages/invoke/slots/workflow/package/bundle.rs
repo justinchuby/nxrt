@@ -81,6 +81,55 @@ fn verify(fields: Vec<(String, Tensor)>, sum: f32, last: f32, counter: u32) {
 }
 
 #[test]
+fn bundle_refusal_releases_earlier_fields_and_preserves_the_source() -> anyhow::Result<()> {
+    let bytes = source("example.step.v1")?;
+    let original = open(&bytes, &BundleOwner::new())?.initial_fields("prior", seed()?)?;
+    let target = open(&bytes, &BundleOwner::new())?.shared_state_input("prior")?;
+    let (allocator, _, memory) = staging_allocator(32)?;
+    // The two scalar fields fit, but their 24-byte RNG sibling cannot.
+    let held = allocator.zeros(DataType::Float32, vec![2])?;
+    assert!(original.export_fields_in(&allocator).is_err());
+    assert_eq!(memory.retained_bytes(), 0);
+    assert!(
+        target
+            .plan_migration(&original)?
+            .unwrap()
+            .stage(&allocator)
+            .is_err()
+    );
+    assert_eq!(memory.retained_bytes(), 0);
+    assert!(target.zeroed_fields(&allocator).is_err());
+    assert_eq!(memory.retained_bytes(), 0);
+    verify(original.export_fields()?, 2., 1., 0);
+    drop(held);
+    memory.trim_idle(u64::MAX)?;
+
+    verify(original.export_fields_in(&allocator)?, 2., 1., 0);
+    memory.trim_idle(u64::MAX)?;
+    let migrated = target
+        .plan_migration(&original)?
+        .unwrap()
+        .stage(&allocator)?;
+    target.validate(&migrated)?;
+    verify(
+        migrated.export_fields_in(&HostTensorAllocator::standalone())?,
+        2.,
+        1.,
+        0,
+    );
+    drop(migrated);
+    memory.trim_idle(u64::MAX)?;
+    let zero = target.zeroed_fields(&allocator)?;
+    verify(
+        zero.export_fields_in(&HostTensorAllocator::standalone())?,
+        0.,
+        0.,
+        0,
+    );
+    Ok(())
+}
+
+#[test]
 fn named_bundle_authority_survives_teardown_and_branches() -> anyhow::Result<()> {
     let bytes = source("example.step.v1")?;
     let owner = BundleOwner::new();
@@ -391,9 +440,37 @@ fn moved_bundle_package_requires_a_seed_and_replays_the_selected_version() -> an
     let handoff = out.state("next")?.clone();
     assert!(program.start(&[("carry", handoff.clone())]).is_err());
     let mut options = opts()?;
-    options.owners.insert("carry".into(), owner.into());
+    options.owners.insert("carry".into(), owner.clone().into());
     let mut joined = ManagedWorkflow::open_package(&zip, None, options)?;
     let mut resumed = joined.start(&[("carry", handoff)])?;
+
+    // Handoff needs no payload allocation. Only exports from that branch
+    // and its children must now fit the receiving workflow's budget.
+    let (receiving, _, memory) = staging_allocator(32)?;
+    let mut options = opts()?;
+    options.allocator = receiving.clone();
+    options.owners.insert("carry".into(), owner.into());
+    let destination = ManagedWorkflow::open_package(&zip, None, options)?;
+    let mut transferred = joined.fork(&resumed)?;
+    let held = receiving.zeros(DataType::Float32, vec![2])?;
+    let plan = destination.plan_handoff(&mut transferred)?;
+    assert_eq!(plan.host_copy_bytes(), 0);
+    plan.install()?;
+    assert!(transferred.export_fields("carry").is_err());
+    let child = destination.fork(&transferred)?;
+    assert!(child.export_fields("carry").is_err());
+    assert_eq!(transferred.turn(), 0);
+    verify(resumed.export_fields("carry")?, 5., 3., 1);
+    drop(held);
+    memory.trim_idle(u64::MAX)?;
+    let fields = child.export_fields("carry")?;
+    for (_, tensor) in &fields {
+        assert!(Arc::ptr_eq(
+            tensor.host_tensor_allocator()?.provider(),
+            receiving.provider()
+        ));
+    }
+    verify(fields, 5., 3., 1);
     joined.run_tensors(&mut resumed, feeds(2.)?)?;
     verify(resumed.export_fields("carry")?, 7., 2., 2);
     Ok(())

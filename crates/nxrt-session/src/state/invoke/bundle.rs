@@ -1,7 +1,22 @@
 //! Immutable tensor state with checked version transitions. A binding
 //! identifies the sharing authority and the exact schema proved by its graph.
 use super::*;
+use crate::PendingHostTensor;
 use nxrt_ir::{Dim, SymbolId, state::BundleSpec};
+
+// Only for fresh allocations. If a later field is refused, release earlier
+// buffers immediately instead of admitting a partial bundle to the idle pool.
+pub(super) fn allocate_fields(
+    fields: impl Iterator<Item = std::result::Result<Tensor, crate::TensorError>>,
+) -> Result<Vec<Tensor>> {
+    let pending = fields
+        .map(|field| field.map(PendingHostTensor::new))
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(pending
+        .into_iter()
+        .map(PendingHostTensor::publish)
+        .collect())
+}
 
 /// A fresh owner grants one sharing domain. Clone this token to permit
 /// handoff between sessions that also agree on the full logical schema.

@@ -54,8 +54,13 @@ fn session(
     )?)
 }
 
-#[test]
-fn kv_staging_reserves_both_fields_before_read_and_moves_dense_result() -> anyhow::Result<()> {
+fn staging_allocator(
+    budget: u64,
+) -> anyhow::Result<(
+    nxrt_session::HostTensorAllocator,
+    Arc<LedgerGovernor>,
+    nxrt_ep_cpu::CpuBufferMemory,
+)> {
     use nxrt_ep_cpu::{CpuBufferMemory, CpuMemoryResources};
     use nxrt_memory_governor::ProcessMemoryManager;
     use nxrt_session::HostTensorAllocator;
@@ -64,7 +69,7 @@ fn kv_staging_reserves_both_fields_before_read_and_moves_dense_result() -> anyho
     let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
         DeviceKey::HOST,
         0,
-        32,
+        budget,
         0,
     )));
     let memory = CpuBufferMemory::governed(&manager, books.clone())?;
@@ -72,6 +77,12 @@ fn kv_staging_reserves_both_fields_before_read_and_moves_dense_result() -> anyho
         HostTensorAllocator::new(Arc::new(CpuExecutionProvider::initialized_with_resources(
             CpuMemoryResources::default().with_buffer_memory(memory.clone())?,
         )?))?;
+    Ok((allocator, books, memory))
+}
+
+#[test]
+fn kv_staging_reserves_both_fields_before_read_and_moves_dense_result() -> anyhow::Result<()> {
+    let (allocator, books, memory) = staging_allocator(32)?;
     let capacity = 8.try_into()?;
     let counts = StoreCounts::chunks();
     let store = pool(4)?;

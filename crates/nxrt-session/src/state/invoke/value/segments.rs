@@ -139,16 +139,6 @@ impl StateValue {
         }
     }
 
-    pub(in super::super) fn join_segments(
-        &self,
-        allocator: &HostTensorAllocator,
-    ) -> Result<Option<Tensor>> {
-        match self.0.as_ref() {
-            Snapshot::Segments(s) => Ok(Some(s.materialize(Some(allocator))?)),
-            _ => Ok(None),
-        }
-    }
-
     pub(in super::super) fn projected_bundle(
         &self,
         allocator: Option<&HostTensorAllocator>,
