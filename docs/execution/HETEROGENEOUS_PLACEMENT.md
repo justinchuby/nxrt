@@ -20,6 +20,13 @@ Candidates that need mutable preparation still get an independent graph.
 The public Device entry points that borrow a graph take an owned snapshot
 when they have a cover to bind, so the caller can release the original.
 
+Automatic, ordered and assigned placement check the source load limits before
+probing standalone operators. Without live model-local calls they borrow
+the graph, including any unused function catalog. Live calls get a private
+working copy for lexical inheritance and bounded expansion. Only expansion
+changes the node IDs used by a placement plan. Execution uses the expanded
+snapshot when present and otherwise keeps the session's original graph.
+
 The session owns a distinct identity and keeps the original allocation
 provider for session-level grants. It reads the legalized graph and canonical
 weights from the mixed plan. No empty CPU graph is compiled. Native statistics

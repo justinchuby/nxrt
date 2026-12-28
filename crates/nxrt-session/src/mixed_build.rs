@@ -1,8 +1,8 @@
 use super::*;
 use crate::hetero::{
-    AutomaticHostCover, DeviceBuild, DeviceCoverPolicy, DeviceSource, HeterogeneousPlan,
-    HostCompilerFork, OrderedHostTerminal, Partition, PlacementDecision, PrepareHostFallback,
-    ProviderPlacement, bind_discovered_host_cover,
+    AutomaticHostCover, DeviceBuild, DeviceCoverPolicy, HeterogeneousPlan, HostCompilerFork,
+    OrderedHostTerminal, Partition, PlacementDecision, PrepareHostFallback, ProviderPlacement,
+    RegionSource, bind_discovered_host_cover,
 };
 use crate::plugin_provider::WholeDeviceAdmission;
 use crate::plugin_provider::{DevicePlacement, resident_device_plugin};
@@ -1204,7 +1204,7 @@ pub(super) fn build_whole_candidate(
         // independent Compile batches on this exact pinned image.
         let result = unsafe {
             SessionPlan::build_automatic_for_session(
-                DeviceSource::Session(&graph),
+                RegionSource::Session(&graph),
                 &weights,
                 cpu.clone(),
                 device,
@@ -1360,7 +1360,7 @@ pub(super) fn try_build_ordered_device_host_cover(
         // independent Compile batches on this exact pinned image.
         let cover = unsafe {
             SessionPlan::build_automatic_for_session(
-                DeviceSource::Session(graph),
+                RegionSource::Session(graph),
                 weights,
                 completion.provider.clone(),
                 slot.provider.clone(),
@@ -1649,7 +1649,7 @@ fn try_build(
         }
     }
     let discovery = if sole_closed_host && no_declared_fallback {
-        let (source, legalized) = nxrt_executor::legalize_for_placement(
+        let (source, legalized) = nxrt_executor::placement_source(
             graph,
             &providers,
             limits,
@@ -1702,7 +1702,7 @@ fn try_build(
 )]
 pub(super) fn build(
     plan: HeterogeneousPlan,
-    graph: &Graph,
+    graph: &Arc<Graph>,
     weights: &Arc<WeightStore>,
     providers: &[ProviderPlacement],
     cpu: &Arc<dyn ExecutionProvider>,

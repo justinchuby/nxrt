@@ -71,7 +71,7 @@ fn serial_region_workspace_uses_one_pressure_reclaimable_peak_per_provider() {
         let (graph, parts) = softmax_chain(&providers);
         let mut reference = crate::InferenceSession::from_graph(graph.clone()).unwrap();
         let build = || {
-            let plan = plan_selected_regions(graph.clone(), false, parts.clone()).unwrap();
+            let plan = plan_selected_regions(&graph, parts.clone()).unwrap();
             let regions = SessionPlan::build(
                 plan,
                 &graph,
@@ -247,7 +247,7 @@ fn region_arena_isolates_serial_scratch_storage_and_bound_outputs() {
     let providers = [provider];
     let (graph, parts) = softmax_chain(&providers);
     let build = || {
-        let plan = plan_selected_regions(graph.clone(), false, parts.clone()).unwrap();
+        let plan = plan_selected_regions(&graph, parts.clone()).unwrap();
         let regions = SessionPlan::build(
             plan,
             &graph,
@@ -371,7 +371,7 @@ fn region_arena_isolates_serial_scratch_storage_and_bound_outputs() {
     let mut forwarded = graph.clone();
     let y = graph.outputs()[0];
     forwarded.set_outputs(vec![y, graph.inputs()[0], y]);
-    let plan = plan_selected_regions(forwarded.clone(), false, parts).unwrap();
+    let plan = plan_selected_regions(&forwarded, parts).unwrap();
     let regions = SessionPlan::build(
         plan,
         &forwarded,

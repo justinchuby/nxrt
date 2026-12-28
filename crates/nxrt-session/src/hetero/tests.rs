@@ -15343,7 +15343,7 @@ fn partition_assembly_keeps_assignments_without_leaf_admission() {
         (nodes[2], EpId(1)),
     ]);
 
-    let plan = plan_assigned(graph, false, &providers, |node| {
+    let plan = plan_assigned(Cow::Borrowed(&graph), false, &providers, |node| {
         placement.get(&node).copied()
     })
     .unwrap();
@@ -15567,15 +15567,15 @@ fn selected_regions_must_cover_each_source_node_once() {
         ..first.clone()
     };
 
-    let plan = plan_selected_regions(graph.clone(), false, vec![first.clone(), second]).unwrap();
+    let plan = plan_selected_regions(&graph, vec![first.clone(), second]).unwrap();
     assert_eq!(plan.partitions.len(), 2, "do not re-group selected regions");
-    let incomplete = plan_selected_regions(graph.clone(), false, vec![first.clone()]).unwrap_err();
+    let incomplete = plan_selected_regions(&graph, vec![first.clone()]).unwrap_err();
     assert!(incomplete.to_string().contains("no selected region covers"));
     let conflicting = Partition {
         ep: EpId(1),
         ..first.clone()
     };
-    let overlap = plan_selected_regions(graph, false, vec![first, conflicting]).unwrap_err();
+    let overlap = plan_selected_regions(&graph, vec![first, conflicting]).unwrap_err();
     assert!(overlap.to_string().contains("more than once"));
 }
 
@@ -15601,45 +15601,34 @@ fn selected_regions_cannot_hide_cross_provider_edges() {
         outputs: graph.outputs().to_vec(),
     };
 
-    let valid = plan_selected_regions(
-        graph.clone(),
-        false,
-        vec![consumer.clone(), producer.clone()],
-    )
-    .unwrap();
+    let valid = plan_selected_regions(&graph, vec![consumer.clone(), producer.clone()]).unwrap();
     assert_eq!(valid.transfers.len(), 1);
     assert_eq!(valid.transfers[0].value, boundary);
     let omitted_input = Partition {
         inputs: vec![],
         ..consumer.clone()
     };
-    let error = plan_selected_regions(graph.clone(), false, vec![producer.clone(), omitted_input])
-        .unwrap_err();
+    let error = plan_selected_regions(&graph, vec![producer.clone(), omitted_input]).unwrap_err();
     assert!(error.to_string().contains("missing from the input ports"));
     let extra_input = Partition {
         inputs: vec![boundary, graph.inputs()[0]],
         ..consumer.clone()
     };
-    let error = plan_selected_regions(graph.clone(), false, vec![producer.clone(), extra_input])
-        .unwrap_err();
+    let error = plan_selected_regions(&graph, vec![producer.clone(), extra_input]).unwrap_err();
     assert!(error.to_string().contains("not read by this region"));
     let omitted_graph_output = Partition {
         outputs: vec![],
         ..consumer.clone()
     };
-    let error = plan_selected_regions(
-        graph.clone(),
-        false,
-        vec![producer.clone(), omitted_graph_output],
-    )
-    .unwrap_err();
+    let error =
+        plan_selected_regions(&graph, vec![producer.clone(), omitted_graph_output]).unwrap_err();
     assert!(error.to_string().contains("region #1 on EpId(1)"));
     assert!(error.to_string().contains("missing from the output ports"));
     let omitted_output = Partition {
         outputs: vec![],
         ..producer
     };
-    let error = plan_selected_regions(graph, false, vec![omitted_output, consumer]).unwrap_err();
+    let error = plan_selected_regions(&graph, vec![omitted_output, consumer]).unwrap_err();
     assert!(error.to_string().contains("missing from the output ports"));
 }
 
@@ -17293,7 +17282,7 @@ fn initializer_consumed_by_partition_and_returned_as_output_is_not_a_transfer() 
     );
     let mut missing_bias = plan.partitions.clone();
     missing_bias[0].inputs.retain(|&id| id != bias);
-    let error = plan_selected_regions(graph.clone(), false, missing_bias).unwrap_err();
+    let error = plan_selected_regions(&graph, missing_bias).unwrap_err();
     assert!(
         error
             .to_string()
@@ -17438,6 +17427,72 @@ fn classify_mixed_graph_is_heterogeneous() {
             assert_eq!(eps.len(), 2, "nodes must span both providers");
         }
         other => panic!("expected Heterogeneous, got {other:?}"),
+    }
+}
+
+#[test]
+fn placement_source_borrows_dormant_catalog_and_still_checks_limits() {
+    let mut graph = build_chain(&["Relu", "Abs"]);
+    graph.model_functions = kept_fused_add_relu_graph(false).model_functions;
+    let providers = [cpu_slot(0)];
+    let prepare = |limits: &OnnxLoadLimits| {
+        nxrt_executor::placement_source(&graph, &providers, limits, executor_owns_node)
+    };
+    let (source, expanded) = prepare(&OnnxLoadLimits::default()).unwrap();
+    assert!(!expanded);
+    assert!(std::ptr::eq(source.as_ref(), &graph));
+    let limited = OnnxLoadLimits {
+        expanded_nodes: std::num::NonZeroUsize::new(graph.num_nodes()).unwrap(),
+        ..OnnxLoadLimits::default()
+    };
+    assert!(matches!(
+        prepare(&limited),
+        Err(nxrt_executor::PreparationError::Load(
+            nxrt_loader::LoaderError::LoadLimit {
+                limit: "expanded_nodes",
+                ..
+            }
+        ))
+    ));
+}
+
+#[test]
+fn mixed_placement_keeps_the_original_source_without_function_expansion() {
+    let limits = OnnxLoadLimits::default();
+    for ordered in [false, true] {
+        let graph = build_chain(&["Relu", "Abs", "Neg"]);
+        let first = graph.nodes().keys().next().unwrap();
+        let original = std::ptr::from_ref(graph.node(first));
+        let input = Tensor::from_f32(&[4], &[-2., 1., -3., 4.]).unwrap();
+        let expected = reference(&graph, &[("x", &input)]);
+        let primary = accel_slot(0, vec!["Relu"]).provider;
+        let mut session = if ordered {
+            crate::session_build::build_ordered_with_mode(
+                graph,
+                weights(),
+                crate::ExecutionProviderOrder::new(primary)
+                    .then(accel_slot(1, vec!["Abs"]).provider),
+                false,
+                true,
+                Some(cpu_slot(2).provider),
+                None,
+                &limits,
+            )
+        } else {
+            crate::session_build::build_with_heterogeneous_enabled(
+                graph,
+                weights(),
+                primary,
+                None,
+                &limits,
+            )
+        }
+        .unwrap();
+        let plan = &session.routing().unwrap().program.plan;
+        assert_eq!(plan.partitions.len(), if ordered { 3 } else { 2 });
+        assert!(std::ptr::eq(original, session.graph().node(first)));
+        let output = session.run(&[("x", &input)]).unwrap();
+        assert_eq!(output[0].as_bytes(), expected[0].as_bytes());
     }
 }
 
@@ -24512,7 +24567,7 @@ fn two_region_session(graph: &Graph, providers: [ProviderPlacement; 2]) -> crate
             )
         })
         .collect();
-    let plan = plan_selected_regions(graph.clone(), false, parts).unwrap();
+    let plan = plan_selected_regions(graph, parts).unwrap();
     let regions = SessionPlan::build(
         plan,
         graph,
@@ -27195,7 +27250,7 @@ fn assigned_device_region_owns_slot_zero_and_cannot_advance() {
             },
             cpu_slot(1),
         ];
-        let plan = plan_assigned(graph.clone(), false, &slots, |_| Some(EpId(0))).unwrap();
+        let plan = plan_assigned(Cow::Borrowed(&graph), false, &slots, |_| Some(EpId(0))).unwrap();
         let order =
             crate::ExecutionProviderOrder::new(device.clone()).then(slots[1].provider.clone());
         crate::session_build::build_ordered(
@@ -37459,7 +37514,7 @@ fn whole_device_cover_uses_the_same_fenced_lane_without_a_host_compiler() {
         ] {
             let error = SessionPlan::build_with_device_regions(
                 plan.clone(),
-                &graph,
+                plan.legalized_graph.clone().unwrap(),
                 &weights,
                 &slots,
                 provider.host_context(),

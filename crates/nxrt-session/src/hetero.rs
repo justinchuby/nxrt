@@ -60,7 +60,7 @@ use nxrt_executor::selected::shares_host_boundary;
 #[cfg(test)]
 use nxrt_executor::{contains_model_function_calls, expand_model_function_nodes};
 use nxrt_executor::{
-    legalize_for_placement,
+    placement_source,
     selected::{
         OutputPositions, RegionBuffer, RegionFeed, RegionInputs, RegionOutputs, SuppliedHostInputs,
         TensorInputPlan,
@@ -305,9 +305,8 @@ pub struct HeterogeneousPlan {
     pub node_placement: HashMap<NodeId, EpId>,
     /// Planned graph snapshot when function fallback expanded model-local ops
     /// or selected compiled offers bind this exact source.
-    /// TODO(hetero-session-phase3): make the public multi-EP executor own this
-    /// planned graph directly, including child control-flow hetero plans, instead
-    /// of threading it as a compatibility overlay for the Phase-1 planner.
+    /// Otherwise the planner borrows the caller's source. A built region
+    /// program always owns its graph, including when this field is empty.
     pub legalized_graph: Option<Arc<Graph>>,
     // The absolute source model path seen during Host capability discovery.
     host_model_path: Option<PathBuf>,
@@ -962,12 +961,12 @@ pub fn plan(
     providers: &[ProviderPlacement],
     limits: &OnnxLoadLimits,
 ) -> Result<HeterogeneousPlan> {
-    let (graph, legalized) = legalize_for_placement(graph, providers, limits, executor_owns_node)?;
+    let (graph, legalized) = placement_source(graph, providers, limits, executor_owns_node)?;
     validate_execution_subset(&graph)?;
     let cache = source_view_cache(&graph)?;
     let regions = select_priority_regions(&graph, &cache, providers, Vec::new(), None, None)?
         .into_cover(&graph, &cache);
-    plan_selected_regions(graph, legalized, regions)
+    plan_placement_regions(graph, legalized, regions)
 }
 
 /// Discover and select whole Host offers with fixed ports in provider priority order.
@@ -1795,7 +1794,7 @@ impl crate::InferenceSession {
         // SAFETY: the caller certifies repeated Compile on this exact provider.
         let execution = unsafe {
             SessionPlan::compile_cover(
-                &DeviceSource::Borrowed(graph),
+                &RegionSource::Borrowed(graph),
                 weights,
                 &providers,
                 &host,
@@ -1908,7 +1907,7 @@ impl crate::InferenceSession {
         // authorization as the session integration.
         let execution = unsafe {
             SessionPlan::build_automatic_for_session(
-                DeviceSource::Borrowed(graph),
+                RegionSource::Borrowed(graph),
                 weights,
                 host,
                 device,
@@ -1994,14 +1993,26 @@ impl DeviceCoverPolicy {
     }
 }
 
-/// Session discovery already owns its source. Only the public borrowed
-/// entry points need a snapshot, and only once a cover has been found.
-pub(crate) enum DeviceSource<'a> {
+/// Compiled offers and session builds share an exact graph. A borrowed
+/// source can be planned without a snapshot until execution needs one.
+pub(crate) enum RegionSource<'a> {
     Session(&'a Arc<Graph>),
     Borrowed(&'a Graph),
 }
 
-impl DeviceSource<'_> {
+impl<'a> From<&'a Graph> for RegionSource<'a> {
+    fn from(graph: &'a Graph) -> Self {
+        Self::Borrowed(graph)
+    }
+}
+
+impl<'a> From<&'a Arc<Graph>> for RegionSource<'a> {
+    fn from(graph: &'a Arc<Graph>) -> Self {
+        Self::Session(graph)
+    }
+}
+
+impl RegionSource<'_> {
     fn graph(&self) -> &Graph {
         match self {
             Self::Session(source) => source,
@@ -2009,11 +2020,16 @@ impl DeviceSource<'_> {
         }
     }
 
-    fn retain(&self) -> Arc<Graph> {
+    fn shared(&self) -> Option<Arc<Graph>> {
         match self {
-            Self::Session(source) => Arc::clone(source),
-            Self::Borrowed(source) => Arc::new((*source).clone()),
+            Self::Session(source) => Some(Arc::clone(source)),
+            Self::Borrowed(_) => None,
         }
+    }
+
+    fn retain(&self) -> Arc<Graph> {
+        self.shared()
+            .unwrap_or_else(|| Arc::new(self.graph().clone()))
     }
 }
 
@@ -2534,7 +2550,7 @@ impl SessionPlan {
                     },
                 )
             }));
-            let mut plan = plan_selected_regions(Arc::clone(graph), true, partitions)?;
+            let mut plan = plan_selected_regions(graph, partitions)?;
             if placement
                 .iter()
                 .any(|(node, owner)| plan.node_placement.get(node) != Some(owner))
@@ -2906,7 +2922,7 @@ impl SessionPlan {
         reason = "The session supplies its existing provider and preparation policies without changing default explicit-cover behavior"
     )]
     pub(crate) unsafe fn build_automatic_for_session(
-        source: DeviceSource<'_>,
+        source: RegionSource<'_>,
         weights: &Arc<WeightStore>,
         host: Arc<dyn ExecutionProvider>,
         device: Arc<dyn ExecutionProvider>,
@@ -3217,7 +3233,7 @@ impl SessionPlan {
         reason = "The shared build receives the checked source, provider placements, offers, and allocation limits"
     )]
     unsafe fn compile_cover(
-        source: &DeviceSource<'_>,
+        source: &RegionSource<'_>,
         weights: &Arc<WeightStore>,
         providers: &[ProviderPlacement; 2],
         memory_owner: &Arc<dyn ExecutionProvider>,
@@ -3262,7 +3278,7 @@ impl SessionPlan {
                 }
             }
         }
-        let mut plan = plan_selected_regions(source, true, partitions)?;
+        let mut plan = plan_selected_regions(&source, partitions)?;
         plan.host_model_path = build.model_path.map(Path::to_path_buf);
         plan.retain_host_discovery_context(weights, Some(build.preparation))?;
         // SAFETY: the caller certifies repeated Compile on this provider.
@@ -3335,7 +3351,7 @@ impl SessionPlan {
         }
         Self::build_with_device_regions(
             plan,
-            graph,
+            source,
             weights,
             providers,
             memory_owner,
@@ -4109,8 +4125,7 @@ impl HostRegionOffers {
                 index,
                 source: Box::new(source),
             };
-            let candidate =
-                plan_selected_regions(Arc::clone(&self.source), true, regions).map_err(context)?;
+            let candidate = plan_selected_regions(&self.source, regions).map_err(context)?;
             let provider = |ep| self.candidate_provider(ep);
             if let Some(reason) = constraints
                 .violation(&candidate)
@@ -5658,19 +5673,18 @@ fn select_priority_regions<'a>(
 }
 
 pub(crate) fn plan_assigned(
-    planned_graph: Graph,
+    graph: Cow<'_, Graph>,
     legalized: bool,
     providers: &[ProviderPlacement],
     owner: impl Fn(NodeId) -> Option<EpId>,
 ) -> Result<HeterogeneousPlan> {
-    let graph = Arc::new(planned_graph);
     let cache = source_view_cache(&graph)?;
 
     let mut partitions = Vec::new();
     for slot in providers {
         partitions.extend(provider_partitions(&graph, &cache, slot, &owner));
     }
-    let plan = plan_selected_regions(Arc::clone(&graph), legalized, partitions)?;
+    let mut plan = plan_selected_regions(graph.as_ref(), partitions)?;
     // The session keeps a single-provider assignment on its full graph.
     if plan.partitions.first().is_some_and(|first| {
         plan.partitions
@@ -5680,6 +5694,9 @@ pub(crate) fn plan_assigned(
         validate_extracted_graph_claims(&graph, &plan.partitions, |ep| {
             host_provider(providers, ep)
         })?;
+    }
+    if legalized {
+        plan.legalized_graph = Some(Arc::new(graph.into_owned()));
     }
     Ok(plan)
 }
@@ -5806,16 +5823,27 @@ fn validate_partition_ports(
     Ok(())
 }
 
+fn plan_placement_regions(
+    source: Cow<'_, Graph>,
+    expanded: bool,
+    partitions: Vec<Partition>,
+) -> Result<HeterogeneousPlan> {
+    if expanded {
+        plan_selected_regions(&Arc::new(source.into_owned()), partitions)
+    } else {
+        plan_selected_regions(source.as_ref(), partitions)
+    }
+}
+
 /// Finalize a cover of regions whose provider and ordered ports have already
 /// been resolved by the caller. Validate ownership, ports and schedulability without
 /// changing any selected region's membership or ports.
-fn plan_selected_regions(
-    planned_graph: impl Into<Arc<Graph>>,
-    retain_source: bool,
+fn plan_selected_regions<'a>(
+    source: impl Into<RegionSource<'a>>,
     partitions: Vec<Partition>,
 ) -> Result<HeterogeneousPlan> {
-    let planned_graph = planned_graph.into();
-    let graph = planned_graph.as_ref();
+    let source = source.into();
+    let graph = source.graph();
     let mut node_placement = HashMap::with_capacity(graph.num_nodes());
     let mut value_to_partition = HashMap::new();
     for (index, part) in partitions.iter().enumerate() {
@@ -5890,7 +5918,7 @@ fn plan_selected_regions(
         partitions,
         transfers,
         node_placement,
-        legalized_graph: retain_source.then_some(planned_graph),
+        legalized_graph: source.shared(),
         host_model_path: None,
         host_offer_weights: None,
         pinned_device_host_owner: None,
@@ -5906,7 +5934,7 @@ fn plan_host_cover<'a>(
     provider: impl Fn(EpId) -> Option<&'a Arc<dyn ExecutionProvider>>,
 ) -> Result<HeterogeneousPlan> {
     let graph = source.into();
-    let plan = plan_selected_regions(Arc::clone(&graph), true, regions)?;
+    let plan = plan_selected_regions(&graph, regions)?;
     if let Some(placement_summary) = host_exclusive_conflict(&plan.partitions, &provider) {
         return Err(SessionError::HeterogeneousExecutionUnsupported { placement_summary });
     }
@@ -6204,12 +6232,12 @@ pub fn classify_placement(
     providers: &[ProviderPlacement],
     limits: &OnnxLoadLimits,
 ) -> Result<PlacementDecision> {
-    let (graph, legalized) = legalize_for_placement(graph, providers, limits, executor_owns_node)?;
+    let (graph, legalized) = placement_source(graph, providers, limits, executor_owns_node)?;
     classify_legalized_placement(graph, legalized, providers)
 }
 
 pub(super) fn classify_legalized_placement(
-    graph: Graph,
+    graph: Cow<'_, Graph>,
     legalized: bool,
     providers: &[ProviderPlacement],
 ) -> Result<PlacementDecision> {
@@ -6232,7 +6260,7 @@ pub(super) fn classify_legalized_placement(
     validate_execution_subset(&graph)?;
     let regions = selection.into_cover(&graph, &cache);
     Ok(PlacementDecision::Heterogeneous(Box::new(
-        plan_selected_regions(graph, legalized, regions)?,
+        plan_placement_regions(graph, legalized, regions)?,
     )))
 }
 
@@ -6294,7 +6322,7 @@ pub(crate) fn classify_ordered_mixed_placement(
 
 pub(crate) fn classify_ordered_legalized_placement(
     source: &Graph,
-    graph: Graph,
+    graph: Cow<'_, Graph>,
     legalized: bool,
     providers: &[ProviderPlacement],
 ) -> Result<OrderedMixedPlacement> {
@@ -7919,9 +7947,9 @@ impl SessionPlan {
         clippy::too_many_arguments,
         reason = "Cold heterogeneous construction carries immutable load limits and optional shared-weight session guard independently of execution resources."
     )]
-    pub(crate) fn build_with_logging(
+    pub(crate) fn build_with_logging<'a>(
         plan: HeterogeneousPlan,
-        graph: &Graph,
+        source: impl Into<RegionSource<'a>>,
         weights: &Arc<WeightStore>,
         providers: &[ProviderPlacement],
         memory_owner: &Arc<dyn ExecutionProvider>,
@@ -7939,6 +7967,10 @@ impl SessionPlan {
                 resources.bind_initializer_sources(weights.retained_external_mappings())
             })
             .transpose()?;
+        let graph = plan
+            .legalized_graph
+            .clone()
+            .unwrap_or_else(|| source.into().retain());
         Self::build_with_device_regions(
             plan,
             graph,
@@ -7962,7 +7994,7 @@ impl SessionPlan {
     )]
     fn build_with_device_regions(
         plan: HeterogeneousPlan,
-        graph: &Graph,
+        graph: Arc<Graph>,
         weights: &Arc<WeightStore>,
         providers: &[ProviderPlacement],
         memory_owner: &Arc<dyn ExecutionProvider>,
@@ -7984,10 +8016,6 @@ impl SessionPlan {
                 "selected Host cover no longer uses the initializer store from discovery; execute with the original store or query new offers".into(),
             ));
         }
-        let graph = plan
-            .legalized_graph
-            .clone()
-            .unwrap_or_else(|| Arc::new(graph.clone()));
         let provider_by_ep: HashMap<EpId, Arc<dyn ExecutionProvider>> = providers
             .iter()
             .map(|slot| {
