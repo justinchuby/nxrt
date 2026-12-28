@@ -352,6 +352,13 @@ higher-priority peer, the payload is still usable and the page list is empty.
 A backend allocation or transfer error fails the fetch and preserves the
 prior residency. Prefetch hints use the same placement rules.
 
+Native RAM/SSD prefix capture sizes the primary KV frame and optional
+recurrent sidecar together, including tensor headers and only the active
+rows of proven fixed KV. It reserves the combined Host bytes before
+serializing either frame. A refused grant skips caching and leaves the
+live decoder usable. Restore checks each port against its assigned frame,
+resolved shape and cursor before replacing any live tensor.
+
 The [agent traces](delta.md) cover a 32K prompt with 100 tool returns,
 a simulated wait with peer traffic and a middle edit. A separate recurrent
 case extends a shorter saved prefix after cancellation and compares the

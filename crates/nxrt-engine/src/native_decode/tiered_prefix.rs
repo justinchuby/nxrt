@@ -34,25 +34,15 @@ impl StagedPrefixBlock {
         sidecar_sig: Option<&str>,
         memory: &dyn nxrt_memory_governor::MemoryGovernor,
     ) -> Option<Self> {
-        use crate::engine::Holder;
-        let staged = native
-            .export_tiered_prefix_block(sidecar_sig)
-            .and_then(|block| {
-                let lease = memory
-                    .reserve(
-                        nxrt_memory_api::Tier::Host,
-                        block.total_bytes(),
-                        Holder::RecurrentPrefixSnapshot.role(),
-                        Holder::RecurrentPrefixSnapshot.id(),
-                    )
-                    .context("reserve Host bytes for a provisional tiered checkpoint")?;
-                Ok(Self {
+        let staged =
+            native
+                .export_tiered_prefix_block(sidecar_sig, memory)
+                .map(|(block, lease)| Self {
                     store,
                     hash,
                     block,
                     _lease: lease,
-                })
-            });
+                });
         match staged {
             Ok(entry) => Some(entry),
             Err(error) => {
@@ -142,57 +132,142 @@ impl<'a> Cursor<'a> {
     }
 }
 
-fn write_tensor_entry(
-    out: &mut Vec<u8>,
-    name: &str,
-    dtype: DataType,
-    full_shape: &[usize],
-    active_axis2: Option<usize>,
-    raw_bytes: &[u8],
-) -> anyhow::Result<()> {
-    out.extend_from_slice(&(name.len() as u32).to_le_bytes());
-    out.extend_from_slice(name.as_bytes());
-    out.push(dtype as u8);
-    out.push(full_shape.len() as u8);
-    for &d in full_shape {
-        out.extend_from_slice(&(d as u64).to_le_bytes());
-    }
-    let trimmed_len = active_axis2.unwrap_or(0) as u64;
-    out.extend_from_slice(&trimmed_len.to_le_bytes());
-    if let Some(active) = active_axis2 {
-        // Rank-4 [B, H, cap, D] trimmed to [B, H, active, D].
-        let &[b, h, cap, d] = full_shape else {
-            bail!("trimmed KV tensor '{name}' must be rank-4, got {full_shape:?}");
-        };
-        let elem = dtype.byte_size();
-        let row_stride = cap
-            .checked_mul(d)
-            .and_then(|n| n.checked_mul(elem))
-            .context("trimmed KV capacity stride overflow")?;
-        let active_stride = active
-            .checked_mul(d)
-            .and_then(|n| n.checked_mul(elem))
-            .context("trimmed KV active stride overflow")?;
-        let slabs = b.checked_mul(h).context("trimmed KV slab count overflow")?;
-        let payload_bytes = slabs
-            .checked_mul(active_stride)
-            .context("trimmed KV payload size overflow")?;
-        out.extend_from_slice(&(payload_bytes as u64).to_le_bytes());
-        out.reserve(payload_bytes);
-        for slab in 0..slabs {
-            let src_start = slab * row_stride;
-            let src_end = src_start + active_stride;
-            anyhow::ensure!(
-                src_end <= raw_bytes.len(),
-                "trimmed KV tensor '{name}' buffer shorter than declared shape"
-            );
-            out.extend_from_slice(&raw_bytes[src_start..src_end]);
+#[cfg(test)]
+thread_local! {
+    static FRAME_ENCODINGS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Plan the exact wire size from borrowed state. No tensor payload is
+/// allocated or copied until the combined Host reservation succeeds.
+struct FramePlan<'a> {
+    magic: &'static [u8; 4],
+    bytes: usize,
+    entries: Vec<ExportEntry<'a>>,
+}
+
+struct ExportEntry<'a> {
+    name: &'a str,
+    tensor: &'a nxrt_session::Tensor,
+    active: Option<usize>,
+    payload_len: usize,
+}
+
+impl<'a> FramePlan<'a> {
+    fn new(magic: &'static [u8; 4]) -> Self {
+        Self {
+            magic,
+            bytes: magic.len() + size_of::<u32>(),
+            entries: Vec::new(),
         }
-    } else {
-        out.extend_from_slice(&(raw_bytes.len() as u64).to_le_bytes());
-        out.extend_from_slice(raw_bytes);
     }
-    Ok(())
+
+    fn push(
+        &mut self,
+        name: &'a str,
+        tensor: &'a nxrt_session::Tensor,
+        active: Option<usize>,
+    ) -> anyhow::Result<()> {
+        let shape = &tensor.shape;
+        anyhow::ensure!(
+            self.entries.len() < MAX_CODEC_TENSORS
+                && name.len() <= MAX_CODEC_NAME_BYTES
+                && shape.len() <= MAX_CODEC_RANK,
+            "tiered prefix tensor '{name}' exceeds codec limits for count, name or rank. Reduce the checkpoint inventory"
+        );
+        anyhow::ensure!(
+            tensor.layout.is_contiguous(shape),
+            "tiered prefix tensor '{name}' must be contiguous for export"
+        );
+        anyhow::ensure!(
+            tensor.dtype.bit_size() > 0,
+            "tiered prefix tensor '{name}' has unsupported dtype {:?}",
+            tensor.dtype
+        );
+        let full = nxrt_ir::checked_expected_bytes(tensor.dtype, shape).with_context(|| {
+            format!("tiered prefix tensor '{name}' shape overflows the host address space")
+        })?;
+        let payload_len = if let Some(rows) = active {
+            let &[b, h, cap, d] = shape.as_slice() else {
+                bail!("trimmed KV tensor '{name}' must be rank-4, got {shape:?}");
+            };
+            anyhow::ensure!(
+                rows > 0 && rows <= cap && !tensor.dtype.is_sub_byte(),
+                "tiered prefix tensor '{name}' needs byte-aligned rows within capacity {cap}, got {rows} rows at {:?}",
+                tensor.dtype
+            );
+            nxrt_ir::checked_expected_bytes(tensor.dtype, &[b, h, rows, d])
+                .with_context(|| format!("trimmed KV tensor '{name}' payload size overflow"))?
+        } else {
+            full
+        };
+        let header = MIN_TENSOR_ENTRY_BYTES + name.len() + shape.len() * size_of::<u64>();
+        self.bytes = self
+            .bytes
+            .checked_add(header)
+            .and_then(|n| n.checked_add(payload_len))
+            .with_context(|| format!("tiered prefix frame size overflow at tensor '{name}'"))?;
+        self.entries.push(ExportEntry {
+            name,
+            tensor,
+            active,
+            payload_len,
+        });
+        Ok(())
+    }
+
+    fn encode(self) -> anyhow::Result<Vec<u8>> {
+        #[cfg(test)]
+        FRAME_ENCODINGS.set(FRAME_ENCODINGS.get() + 1);
+        let mut out = Vec::new();
+        out.try_reserve_exact(self.bytes)
+            .context("allocate admitted tiered prefix frame")?;
+        out.extend_from_slice(self.magic);
+        out.extend_from_slice(&(self.entries.len() as u32).to_le_bytes());
+        for ExportEntry {
+            name,
+            tensor,
+            active,
+            payload_len,
+        } in self.entries
+        {
+            out.extend_from_slice(&(name.len() as u32).to_le_bytes());
+            out.extend_from_slice(name.as_bytes());
+            out.push(tensor.dtype as u8);
+            out.push(tensor.shape.len() as u8);
+            for &d in &tensor.shape {
+                out.extend_from_slice(&(d as u64).to_le_bytes());
+            }
+            out.extend_from_slice(&(active.unwrap_or(0) as u64).to_le_bytes());
+            out.extend_from_slice(&(payload_len as u64).to_le_bytes());
+            let raw = tensor.as_bytes();
+            if let Some(rows) = active {
+                if payload_len == 0 {
+                    continue;
+                }
+                let [b, h, cap, d] = tensor.shape[..] else {
+                    unreachable!("validated rank")
+                };
+                // A nonempty, checked full shape bounds each product.
+                let stride = cap * d * tensor.dtype.byte_size();
+                let take = rows * d * tensor.dtype.byte_size();
+                anyhow::ensure!(
+                    raw.len() == b * h * stride,
+                    "trimmed KV tensor '{name}' storage differs from its declared shape"
+                );
+                for slab in raw.chunks_exact(stride) {
+                    out.extend_from_slice(&slab[..take]);
+                }
+            } else {
+                anyhow::ensure!(
+                    raw.len() == payload_len,
+                    "tiered prefix tensor '{name}' storage differs from its declared shape"
+                );
+                out.extend_from_slice(raw);
+            }
+        }
+        debug_assert_eq!(out.len(), self.bytes);
+        Ok(out)
+    }
 }
 
 struct DecodedTensorEntry<'a> {
@@ -258,6 +333,11 @@ fn read_tensor_entries<'a>(
 }
 
 impl NativeDecodeSession {
+    #[cfg(test)]
+    pub(crate) fn tiered_frames_encoded_on_thread() -> usize {
+        FRAME_ENCODINGS.get()
+    }
+
     /// Whether this decoder can safely export and import tiered RAM+SSD prefix
     /// blocks (host-accessible past map, no unencoded CPU-KV side tables, and
     /// no opaque node states). Hybrid recurrent (GDN/Conv/PLE) and compressed
@@ -396,7 +476,9 @@ impl NativeDecodeSession {
     pub(crate) fn export_tiered_prefix_block(
         &mut self,
         sidecar_sig: Option<&str>,
-    ) -> anyhow::Result<TieredPrefixBlock> {
+        memory: &dyn nxrt_memory_governor::MemoryGovernor,
+    ) -> anyhow::Result<(TieredPrefixBlock, nxrt_memory_governor::MemoryLease)> {
+        use crate::engine::Holder;
         anyhow::ensure!(
             self.supports_tiered_prefix_blocks(),
             "decoder does not support tiered prefix block export"
@@ -407,77 +489,42 @@ impl NativeDecodeSession {
         );
         self.past.require_host_completion()?;
         let recurrent = self.sidecar_state_names();
-        let mut names: Vec<String> = self.past.keys().cloned().collect();
+        let mut names: Vec<_> = self.past.keys().collect();
         names.sort_unstable();
-
-        let mut kv_names = Vec::new();
-        let mut rec_names = Vec::new();
+        let mut kv = FramePlan::new(KV_CODEC_MAGIC);
+        let mut rec = FramePlan::new(REC_CODEC_MAGIC);
         for name in names {
-            if recurrent.contains(&name) {
-                rec_names.push(name);
-            } else {
-                kv_names.push(name);
-            }
-        }
-
-        let mut kv_bytes = Vec::new();
-        kv_bytes.extend_from_slice(KV_CODEC_MAGIC);
-        kv_bytes.extend_from_slice(&(kv_names.len() as u32).to_le_bytes());
-        for name in &kv_names {
             let tensor = &self.past[name];
-            anyhow::ensure!(
-                tensor.layout.is_contiguous(&tensor.shape),
-                "KV tensor '{name}' is not contiguous"
-            );
-            // Trim ONLY structurally proven fixed-capacity axis-2 attention KV
-            // `[B, H, fixed_ctx, D]` to active rows `[0..current_len]`.
-            let active_axis2 = if self.is_trimmable_fixed_kv(name, &tensor.shape)
-                && tensor.shape[2] > self.current_len
-            {
-                Some(self.current_len)
+            if recurrent.contains(name) {
+                rec.push(name, tensor, None)?;
             } else {
-                None
-            };
-            write_tensor_entry(
-                &mut kv_bytes,
-                name,
-                tensor.dtype,
-                &tensor.shape,
-                active_axis2,
-                tensor.as_bytes(),
-            )?;
-        }
-
-        let recurrent_sidecar = if !rec_names.is_empty() {
-            let mut rec_bytes = Vec::new();
-            rec_bytes.extend_from_slice(REC_CODEC_MAGIC);
-            rec_bytes.extend_from_slice(&(rec_names.len() as u32).to_le_bytes());
-            for name in &rec_names {
-                let tensor = &self.past[name];
-                anyhow::ensure!(
-                    tensor.layout.is_contiguous(&tensor.shape),
-                    "recurrent state tensor '{name}' is not contiguous"
-                );
-                write_tensor_entry(
-                    &mut rec_bytes,
-                    name,
-                    tensor.dtype,
-                    &tensor.shape,
-                    None,
-                    tensor.as_bytes(),
-                )?;
+                let active = (self.is_trimmable_fixed_kv(name, &tensor.shape)
+                    && tensor.shape[2] > self.current_len)
+                    .then_some(self.current_len);
+                kv.push(name, tensor, active)?;
             }
-            Some(rec_bytes)
-        } else {
-            None
-        };
-
-        Ok(TieredPrefixBlock {
+        }
+        let rec = (!rec.entries.is_empty()).then_some(rec);
+        let bytes = kv
+            .bytes
+            .checked_add(rec.as_ref().map_or(0, |frame| frame.bytes))
+            .context("combined tiered prefix size overflow")?;
+        let lease = memory
+            .reserve(
+                nxrt_memory_api::Tier::Host,
+                bytes as u64,
+                Holder::RecurrentPrefixSnapshot.role(),
+                Holder::RecurrentPrefixSnapshot.id(),
+            )
+            .context("reserve Host bytes for a provisional tiered checkpoint")?;
+        let block = TieredPrefixBlock {
             token_len: self.current_len,
-            kv_bytes,
-            recurrent_sidecar,
+            kv_bytes: kv.encode()?,
+            recurrent_sidecar: rec.map(FramePlan::encode).transpose()?,
             sidecar_sig: sidecar_sig.unwrap_or_default().to_owned(),
-        })
+        };
+        debug_assert_eq!(lease.bytes(), block.total_bytes());
+        Ok((block, lease))
     }
 
     /// Validate and atomically install a cached [`TieredPrefixBlock`] into
@@ -493,6 +540,10 @@ impl NativeDecodeSession {
         anyhow::ensure!(
             self.supports_tiered_prefix_blocks(),
             "decoder does not support tiered prefix block import"
+        );
+        anyhow::ensure!(
+            block.token_len > 0,
+            "cannot restore a zero-length tiered prefix, rebuild it from the prompt"
         );
         if let Some(ctx) = self.fixed_attention_context {
             anyhow::ensure!(
@@ -513,7 +564,16 @@ impl NativeDecodeSession {
         let expected_names: HashSet<&str> = self.kv_inputs.iter().map(String::as_str).collect();
         let recurrent = self.sidecar_state_names();
         let mut seen = HashSet::with_capacity(kv_entries.len() + rec_entries.len());
-        for entry in kv_entries.iter().chain(rec_entries.iter()) {
+        for (entry, in_sidecar) in kv_entries
+            .iter()
+            .map(|e| (e, false))
+            .chain(rec_entries.iter().map(|e| (e, true)))
+        {
+            anyhow::ensure!(
+                recurrent.contains(&entry.name) == in_sidecar,
+                "tiered prefix tensor '{}' is in the wrong KV or recurrent sidecar frame, rebuild the checkpoint",
+                entry.name
+            );
             anyhow::ensure!(
                 expected_names.contains(entry.name.as_str()),
                 "tiered prefix block contains unexpected state tensor '{}'",
@@ -552,6 +612,12 @@ impl NativeDecodeSession {
                 }
             }
             if let Some(binding) = self.state_bindings.get(&entry.name) {
+                binding.validate_shape(
+                    &entry.name,
+                    entry.dtype,
+                    &entry.full_shape,
+                    block.token_len,
+                )?;
                 let seed = binding.seed_shape();
                 anyhow::ensure!(
                     seed.len() == entry.full_shape.len(),
@@ -585,8 +651,9 @@ impl NativeDecodeSession {
                 .with_context(|| format!("shape overflow for '{}'", entry.name))?;
             if let Some(active) = entry.active_axis2 {
                 anyhow::ensure!(
-                    self.is_trimmable_fixed_kv(&entry.name, &entry.full_shape),
-                    "tiered prefix tensor '{}' is active-row trimmed but is not a fixed-capacity attention KV port",
+                    !entry.dtype.is_sub_byte()
+                        && self.is_trimmable_fixed_kv(&entry.name, &entry.full_shape),
+                    "tiered prefix tensor '{}' requires a byte-aligned fixed-capacity attention KV port for active-row trimming",
                     entry.name
                 );
                 let &[b, h, cap, d] = entry.full_shape.as_slice() else {
