@@ -267,7 +267,7 @@ fn clip_text_uses_causal_attention_and_source_eos_pooling_for_each_layout() {
             root.path(),
             Arc::new(Admission),
             ImportOptions::default(),
-            1.try_into().unwrap(),
+            Some(1.try_into().unwrap()),
         )
         .unwrap();
         assert!(
@@ -275,7 +275,7 @@ fn clip_text_uses_causal_attention_and_source_eos_pooling_for_each_layout() {
                 root.path(),
                 Arc::new(Admission),
                 ImportOptions::default(),
-                2.try_into().unwrap()
+                Some(2.try_into().unwrap())
             )
             .is_err()
         );
@@ -569,6 +569,25 @@ fn standalone_clip_preserves_half_storage_and_matches_rounded_reference() {
             import_clip_text_checkpoint(dir.path(), Arc::new(Admission), ImportOptions::default())
         };
         assert!(import().is_err());
+        let conditioning = || {
+            import_clip_text_conditioning(
+                dir.path(),
+                Arc::new(Admission),
+                ImportOptions::default(),
+                None,
+            )
+        };
+        assert!(conditioning().is_err(), "explicit dtype must match storage");
+        c.as_object_mut().unwrap().remove("dtype");
+        c["torch_dtype"] = json!("float32");
+        fs::write(&cfg, serde_json::to_vec(&c).unwrap()).unwrap();
+        assert!(import().is_err(), "standalone features stay strict");
+        let conditioned = conditioning().unwrap();
+        for key in weights.keys() {
+            let bound = conditioned.weights.named_initializer(key).unwrap();
+            assert_eq!(bound.weight().dtype(), storage);
+        }
+        c.as_object_mut().unwrap().remove("torch_dtype");
         c["dtype"] = json!(dtype);
         fs::write(&cfg, serde_json::to_vec(&c).unwrap()).unwrap();
         let model = import().unwrap();
@@ -627,7 +646,7 @@ fn conditioning_accepts_legacy_training_hint_but_preserves_explicit_storage() {
             root.path(),
             Arc::new(Admission),
             ImportOptions::default(),
-            std::num::NonZeroUsize::MIN,
+            Some(std::num::NonZeroUsize::MIN),
         )
     };
     let model = import().unwrap();

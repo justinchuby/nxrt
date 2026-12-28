@@ -102,8 +102,21 @@ fn snapshot_with_storage(xl: bool, storage: &str) -> TempDir {
 #[test]
 fn checkpoint_precision_text_to_pixels() -> Result<()> {
     for xl in [false, true] {
-        let run = |storage| -> Result<Vec<f32>> {
+        let run = |storage, legacy| -> Result<Vec<f32>> {
             let root = snapshot_with_storage(xl, storage);
+            if legacy {
+                for folder in ["text_encoder", "text_encoder_2"]
+                    .into_iter()
+                    .take(1 + usize::from(xl))
+                {
+                    let path = root.path().join(folder);
+                    let mut config: Value =
+                        read_json(&path.join("config.json"), Limits::default())?;
+                    config.as_object_mut().unwrap().remove("dtype");
+                    config["torch_dtype"] = json!("float32");
+                    write(&path, "config.json", config);
+                }
+            }
             write_clip_tokenizers(root.path())?;
             let mut options = media_options(NoiseInput::Supplied, 1, 2);
             options.guidance_scale = Some(2.);
@@ -119,9 +132,10 @@ fn checkpoint_precision_text_to_pixels() -> Result<()> {
                 .unwrap()
                 .to_vec_f32()?)
         };
-        let reference = run("F32")?;
+        let reference = run("F32", false)?;
         for (storage, tolerance) in [("F16", 0.001), ("BF16", 0.006)] {
-            let pixels = run(storage)?;
+            let pixels = run(storage, false)?;
+            assert_eq!(pixels, run(storage, true)?, "xl={xl}, {storage}");
             assert_eq!(pixels.len(), reference.len());
             let mut max_error = 0.0f32;
             for (&x, &y) in pixels.iter().zip(&reference) {

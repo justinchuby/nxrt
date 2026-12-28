@@ -172,29 +172,40 @@ pub fn import_clip_text_checkpoint(
     admission: Arc<dyn ExternalMappingAdmission>,
     options: ImportOptions,
 ) -> Result<ImportedClipText> {
-    import_text(directory, admission, options, None)
+    import_text(directory, admission, options, TextUse::Features)
 }
 
 /// For standalone conditioning towers, legacy `torch_dtype` can describe
-/// training precision even when the original SafeTensors file is FP32.
+/// training precision even when the stored checkpoint has a different dtype.
 /// The header selects storage in that case. Explicit `dtype` remains binding.
-/// Return the hidden rows entering a selected block, counted from the end.
+/// Pass None for the final text features, or select the hidden rows entering
+/// a block counted from the end.
 /// One selects the penultimate hidden state. A projected tower also returns
 /// its final normalized and projected text embedding.
 pub fn import_clip_text_conditioning(
     directory: &Path,
     admission: Arc<dyn ExternalMappingAdmission>,
     options: ImportOptions,
-    from_end: std::num::NonZeroUsize,
+    from_end: Option<std::num::NonZeroUsize>,
 ) -> Result<ImportedClipText> {
-    import_text(directory, admission, options, Some(from_end))
+    import_text(
+        directory,
+        admission,
+        options,
+        TextUse::Conditioning(from_end),
+    )
+}
+
+enum TextUse {
+    Features,
+    Conditioning(Option<std::num::NonZeroUsize>),
 }
 
 fn import_text(
     directory: &Path,
     admission: Arc<dyn ExternalMappingAdmission>,
     options: ImportOptions,
-    from_end: Option<std::num::NonZeroUsize>,
+    usage: TextUse,
 ) -> Result<ImportedClipText> {
     let bytes = read_checkpoint_metadata(directory, CONFIG, 1024 * 1024)?;
     let mut profile = Profile::read(&bytes)?;
@@ -202,25 +213,28 @@ fn import_text(
         limit.get().min(profile.positions())
     });
     let source = open_checkpoint_weights(directory, admission.clone())?;
-    if from_end.is_some()
-        && profile.legacy_half_hint
-        && source.tensors().any(|(key, t)| {
-            (key == TOKENS || key == "text_model.embeddings.token_embedding.weight")
-                && t.dtype == DataType::Float32
+    if matches!(usage, TextUse::Conditioning(_))
+        && profile.legacy_hint
+        && let Some((_, embedding)) = source.tensors().find(|(key, _)| {
+            *key == TOKENS || *key == "text_model.embeddings.token_embedding.weight"
         })
+        && matches!(
+            embedding.dtype,
+            DataType::Float16 | DataType::BFloat16 | DataType::Float32
+        )
     {
-        profile.storage = DataType::Float32;
+        profile.storage = embedding.dtype;
     }
     let (sequence, stack, projector) = profile.bind(&source)?;
-    let graph = match from_end {
-        Some(depth) => sequence.build_text_conditioning(
+    let graph = match usage {
+        TextUse::Conditioning(Some(depth)) => sequence.build_text_conditioning(
             &stack,
             depth,
             profile.pool(),
             projector.as_ref(),
             options.graph_limits,
         ),
-        None => sequence.build_pooled_text(
+        TextUse::Features | TextUse::Conditioning(None) => sequence.build_pooled_text(
             &stack,
             profile.pool(),
             projector.as_ref(),
@@ -305,7 +319,7 @@ fn default_eos() -> Option<u32> {
 
 pub(crate) struct Profile {
     storage: DataType,
-    legacy_half_hint: bool,
+    legacy_hint: bool,
     backbone: PreNormText,
     pub(crate) projected_width: Option<usize>,
     eos: u32,
@@ -437,7 +451,7 @@ impl Profile {
         };
         Ok(Self {
             storage,
-            legacy_half_hint: !paired && cfg.dtype.is_none() && storage == DataType::Float16,
+            legacy_hint: !paired && cfg.dtype.is_none(),
             backbone: PreNormText {
                 vocab,
                 hidden,
