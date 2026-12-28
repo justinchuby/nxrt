@@ -721,6 +721,29 @@ fn bhwc(shape: &[usize]) -> Option<[i32; 4]> {
     Some(padded)
 }
 
+/// Collapse adjacent dimensions on each side of a dense split or join.
+/// The native axis and all strides stay identical across every port.
+fn axis_view(shape: &[usize], axis: usize) -> Option<([i32; 4], usize)> {
+    let &extent = shape.get(axis)?;
+    if shape.len() <= 4 {
+        return Some((bhwc(shape)?, 4 - shape.len() + axis));
+    }
+    let outer = nxrt_ir::checked_numel(&shape[..axis])?;
+    let inner = nxrt_ir::checked_numel(&shape[axis + 1..])?;
+    Some((bhwc(&[outer, extent, inner])?, 2))
+}
+
+#[test]
+fn dense_axis_views_preserve_strides() {
+    let shape = [2, 3, 4, 5, 6];
+    assert_eq!(axis_view(&shape, 0), Some(([1, 1, 2, 360], 2)));
+    assert_eq!(axis_view(&shape, 2), Some(([1, 6, 4, 30], 2)));
+    assert_eq!(axis_view(&shape, 4), Some(([1, 120, 6, 1], 2)));
+    assert_eq!(axis_view(&shape, 5), None);
+    assert_eq!(axis_view(&[2, usize::MAX, 1, 1, 1], 3), None);
+    assert_eq!(axis_view(&[2, 3, 4], 2), Some(([1, 2, 3, 4], 3)));
+}
+
 struct ConcatShape {
     output: Vec<usize>,
     axis: i32,
@@ -1891,7 +1914,7 @@ impl ExecutionProvider for DriftProvider {
             });
             Some((
                 admitted,
-                "ML Drift Split needs a rank 1–4 FP32 tensor with valid split sizes",
+                "ML Drift Split needs a nonscalar FP32 tensor with valid split sizes",
             ))
         } else if slice::is_slice(node, opset) {
             Some((
@@ -1921,7 +1944,7 @@ impl ExecutionProvider for DriftProvider {
         } else if matches!(opcode(node, opset), Some(Lowering::Concat)) {
             Some((
                 concat::supports(node, shapes, dtypes),
-                "ML Drift Concat needs compatible rank 1–4 BOOL, FP16, BF16, FP32 or INT64 inputs",
+                "ML Drift Concat needs compatible BOOL, FP16, BF16, FP32 or INT64 inputs",
             ))
         } else if node.is_default_domain() && node.op_type == "RMSNormalization" {
             Some((

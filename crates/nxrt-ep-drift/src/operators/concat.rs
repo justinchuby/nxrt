@@ -5,21 +5,11 @@ use std::sync::{Arc, Mutex};
 use nxrt_ep_api::{EpError, Kernel, Result, TensorMut, TensorView};
 use nxrt_ir::{DataType, Node, Shape};
 
-use super::{Backend, DeviceGraph, bhwc, diagnostic, region::builder::Builder};
-
-fn axis(raw: i64, rank: usize) -> Option<usize> {
-    if !(1..=4).contains(&rank) {
-        return None;
-    }
-    nxrt_ir::squeeze::normalize_axes(&[raw], rank)
-        .ok()?
-        .first()
-        .copied()
-}
+use super::{Backend, DeviceGraph, axis_view, diagnostic, region::builder::Builder};
 
 pub(super) fn output_shape(raw_axis: i64, shapes: &[Vec<usize>]) -> Option<(usize, Vec<usize>)> {
     let first = shapes.first()?;
-    let axis = nxrt_ir::squeeze::normalize_axes(&[raw_axis], first.len()).ok()?[0];
+    let axis = nxrt_ir::try_resolve_axis(raw_axis, first.len())?;
     let mut output = first.clone();
     output[axis] = 0;
     for shape in shapes {
@@ -45,7 +35,7 @@ pub(super) fn supports(node: &Node, shapes: &[Shape], dtypes: &[DataType]) -> bo
     ) else {
         return false;
     };
-    let Some(axis) = axis(raw_axis, first.len()) else {
+    let Some(axis) = nxrt_ir::try_resolve_axis(raw_axis, first.len()) else {
         return false;
     };
     shapes.len() == dtypes.len()
@@ -202,7 +192,7 @@ impl Kernel for Concat {
                     let last = physical.last_mut()?;
                     *last = last.checked_mul(2)?;
                 }
-                bhwc(&physical)
+                axis_view(&physical, axis)
             };
             let bad_shape = || {
                 EpError::KernelFailed(format!(
@@ -214,7 +204,7 @@ impl Kernel for Concat {
                 .iter()
                 .filter(|shape| shape[axis] != 0)
                 .map(|shape| {
-                    let shape = word_shape(shape).ok_or_else(bad_shape)?;
+                    let (shape, _) = word_shape(shape).ok_or_else(bad_shape)?;
                     if dtype == DataType::Int64 {
                         builder.word_input(shape)
                     } else {
@@ -222,11 +212,8 @@ impl Kernel for Concat {
                     }
                 })
                 .collect::<Result<Vec<_>>>()?;
-            let result = builder.concat(
-                &ports,
-                word_shape(&expected).ok_or_else(bad_shape)?,
-                4 - expected.len() + axis,
-            )?;
+            let (output_view, native_axis) = word_shape(&expected).ok_or_else(bad_shape)?;
+            let result = builder.concat(&ports, output_view, native_axis)?;
             *graph = Some(Compiled {
                 graph: DeviceGraph {
                     handle: builder.finish(&[result])?,

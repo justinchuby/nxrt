@@ -3679,7 +3679,7 @@ impl SplitKernel {
         let Some(input) = shapes.first() else {
             return false;
         };
-        if input.is_empty() || bhwc(input).is_none() {
+        if input.is_empty() || super::checked_dims(input).is_none() {
             return false;
         }
         if matches!(spec.parts, Parts::Input) {
@@ -3703,7 +3703,7 @@ impl SplitKernel {
     ) -> Result<Box<dyn Kernel>> {
         let input = shapes
             .first()
-            .filter(|shape| bhwc(shape).is_some())
+            .filter(|shape| !shape.is_empty() && super::checked_dims(shape).is_some())
             .ok_or_else(|| {
                 EpError::KernelFailed("ML Drift Split needs a static FP32 input".into())
             })?;
@@ -3785,7 +3785,7 @@ impl Kernel for SplitKernel {
                     output.shape
                 )));
             }
-            shapes.push(bhwc(&expected).ok_or_else(malformed)?);
+            shapes.push(super::axis_view(&expected, axis).ok_or_else(malformed)?.0);
             destinations.push(pointer.cast::<c_void>());
         }
         let mut guard = self.graph.lock().map_err(|_| {
@@ -3795,9 +3795,10 @@ impl Kernel for SplitKernel {
             .as_ref()
             .is_some_and(|(previous, _)| *previous == sizes)
         {
-            let mut program = RegionProgram::new(vec![bhwc(&self.input).ok_or_else(malformed)?]);
+            let (input, native_axis) = super::axis_view(&self.input, axis).ok_or_else(malformed)?;
+            let mut program = RegionProgram::new(vec![input]);
             let mut result_ids = Vec::with_capacity(shapes.len());
-            let native_axis = axis + 4 - self.input.len();
+
             let mut start = 0;
             for shape in shapes {
                 let mut geometry = [0, 0, 0, 0, 1, 1, 1, 1];
