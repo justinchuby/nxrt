@@ -53,7 +53,29 @@ session_test() {
 }
 ONNXRUNTIME_EP_MLX_DEVICE_TENSORS=1 session_test state::feedback::resident::tests::mlx_opaque_whole_program_keeps_host_io_explicit
 ONNXRUNTIME_EP_MLX_DEVICE_TENSORS=1 session_test hetero::tests::mlx_governed_device_cuts_survive_pressure_and_session_teardown
-ONNXRUNTIME_EP_MLX_DEVICE_TENSORS=1 session_test hetero::tests::region_resources_tests::mlx_shared_workspace_funds_whole_and_mixed_device_regions
+scoped_case=hetero::tests::region_resources_tests::mlx_shared_workspace_funds_whole_and_mixed_device_regions
+ONNXRUNTIME_EP_MLX_DEVICE_TENSORS=1 session_test "$scoped_case"
+python3 - "$traces/$scoped_case.json" <<'TRACE'
+import collections
+import json
+import sys
+
+with open(sys.argv[1]) as trace:
+    events = json.load(trace)
+# Three whole MLX programs and two Device/Host/Device programs stay live
+# together. The CPU-only winner and a rejected assignment need no MLX Compile.
+compiled = sum(e["name"] == "mlx.compile" for e in events)
+runs = collections.defaultdict(list)
+for event in events:
+    if event["name"] == "mlx.compute[general]":
+        args = event["args"]
+        runs[args["partition_id"], args["ops"]].append(args["cache"])
+plans = collections.Counter(ops for _, ops in runs)
+if compiled != 7 or plans != {"Neg,Relu,Neg": 3, "Neg": 4}:
+    sys.exit(f"Expected compilation of only the seven selected MLX regions, got {compiled} compiles and {plans}")
+if any(history != ["MISS", "HIT", "HIT"] for history in runs.values()):
+    sys.exit(f"Expected two warm hits per scoped MLX region, got {dict(runs)}")
+TRACE
 ONNXRUNTIME_EP_MLX_DEVICE_TENSORS=1 session_test state::feedback::resident::tests::mlx_resident_history_without_intermediate_readback
 ONNXRUNTIME_EP_MLX_DEVICE_TENSORS=1 session_test state::feedback::resident::tests::growth::mlx_resident_restart_with_no_spare_host_payload
 ONNXRUNTIME_EP_MLX_DEVICE_TENSORS=1 session_test state::feedback::resident::tests::growth::moves::mlx_resident_shrink_strided_profiles

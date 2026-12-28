@@ -239,7 +239,7 @@ fn scoped_compiler(
 }
 
 #[test]
-fn pinned_device_cover_validates_and_retains_the_actual_resource_envelope() {
+fn controlled_device_covers_validate_and_retain_the_actual_resource_envelope() {
     let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
         "pinned-scoped-device-host",
         "plugin_ordered_regions.c",
@@ -287,24 +287,90 @@ fn pinned_device_cover_validates_and_retains_the_actual_resource_envelope() {
     );
     assert_eq!(stats()[3], 0);
     let weak = Arc::downgrade(&resources);
-    let result = build(resources, control);
+    let partial =
+        PlacementControl::new().pin_region(crate::RegionSelector::Nodes([bridge].into()), EpId(1));
+    let inferred = PlacementControl::new();
     if !crate::session_build::hetero_placement_env_enabled(true) {
-        assert!(result.is_err());
+        for request in [control, partial, inferred] {
+            assert!(build(resources.clone(), request).is_err());
+        }
         assert_eq!(stats()[3], 0);
         return;
     }
     assert!(err.to_string().contains("different model domains"), "{err}");
-    let mut session = result.unwrap();
-    assert_eq!(stats()[3], 2);
-    for (x, expected) in [(3., 5.), (-4., 1.)] {
-        let input = Tensor::from_f32(&[1], &[x]).unwrap();
-        assert_eq!(
-            session.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
-            [expected]
-        );
-        // SAFETY: Compute has completed and the image is still live.
-        assert_eq!(unsafe { seen() }, identity);
+    for (index, request) in [control, partial, inferred].into_iter().enumerate() {
+        let before = crate::placement::SCORED_SOURCE_LEAF_PROBES.get();
+        let mut session = build(resources.clone(), request).unwrap();
+        assert_eq!(crate::placement::SCORED_SOURCE_LEAF_PROBES.get(), before);
+        assert_eq!(stats()[3], 2 * (index + 1));
+        let plan = session.heterogeneous_plan().unwrap();
+        assert_eq!(plan.node_placement[&first], EpId(0));
+        assert_eq!(plan.node_placement[&bridge], EpId(1));
+        assert_eq!(plan.node_placement[&last], EpId(0));
+        assert_eq!(plan.transfers.len(), 2);
+        for (x, expected) in [(3., 5.), (-4., 1.)] {
+            let input = Tensor::from_f32(&[1], &[x]).unwrap();
+            assert_eq!(
+                session.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
+                [expected]
+            );
+            // SAFETY: Compute has completed and the image is still live.
+            assert_eq!(unsafe { seen() }, identity);
+        }
+        drop(session);
+        assert_eq!(ledger.used(Tier::Device), 0);
     }
+    // A different CPU compiler can share the domain but cannot replace
+    // the Device's publication owner.
+    let other = cpu
+        .fork_with_host_region_compiler(Arc::new(nxrt_executor::NativeGraphCompiler::new(
+            weights.clone(),
+            OnnxLoadLimits::default(),
+        )))
+        .unwrap()
+        .unwrap();
+    assert!(resources.uses_domain(other.resource_domain().unwrap()));
+    let before = stats()[3];
+    assert!(
+        crate::InferenceSession::builder()
+            .model_graph(graph.clone(), weights.clone())
+            .execution_providers(crate::ExecutionProviderOrder::new(device.clone()).then(other))
+            .execution_resources(resources.clone())
+            .placement_control(PlacementControl::new())
+            .build()
+            .is_err()
+    );
+    assert_eq!(stats()[3], before);
+
+    // The excluded primary has no domain. Both discovery and binding
+    // must follow the selected CPU even with multiple Device candidates.
+    let alternate = Arc::new(
+        crate::PluginExecutionProvider::new(fixture.spec().clone(), cpu.clone())
+            .unwrap()
+            .with_mixed_device_placement(0)
+            .unwrap(),
+    );
+    let mut session = crate::InferenceSession::builder()
+        .model_graph(graph.clone(), weights.clone())
+        .execution_providers(
+            crate::ExecutionProviderOrder::new(fixture)
+                .then(device.clone())
+                .then(cpu.clone())
+                .then(alternate),
+        )
+        .execution_resources(resources)
+        .placement_control(PlacementControl::new().exclude_ep(EpId(0)))
+        .build()
+        .unwrap();
+    let plan = session.heterogeneous_plan().unwrap();
+    assert_eq!(plan.node_placement[&first], EpId(1));
+    assert_eq!(plan.node_placement[&bridge], EpId(2));
+    assert_eq!(plan.node_placement[&last], EpId(1));
+    assert_eq!(stats()[3], before + 2);
+    let input = Tensor::from_f32(&[1], &[4.]).unwrap();
+    assert_eq!(session.run(&[("x", &input)]).unwrap()[0].to_vec_f32(), [6.]);
+    // SAFETY: the retained fixture completed Compute before this read.
+    assert_eq!(unsafe { seen() }, identity);
     assert!(weak.upgrade().is_some());
     drop(session);
     assert!(weak.upgrade().is_none());
@@ -312,6 +378,49 @@ fn pinned_device_cover_validates_and_retains_the_actual_resource_envelope() {
     drop(cpu);
     assert_eq!(books.used(Tier::Host), 0);
     assert_eq!(ledger.used(Tier::Device), 0);
+}
+
+#[test]
+fn scoped_host_placement_applies_the_same_limits_to_priority_and_exclusive_covers() {
+    let manager = ProcessMemoryManager::new().unwrap();
+    let weights = weights();
+    let (cpu, books, buffers) = host_with_buffers(&manager, 1 << 20);
+    let cpu = scoped_compiler(cpu, &weights);
+    let (resources, _) = envelope(cpu.resource_domain().unwrap());
+    let graph = build_chain(&["Neg", "Relu"]);
+    let build = |control| {
+        crate::InferenceSession::builder()
+            .model_graph(graph.clone(), weights.clone())
+            .execution_provider(cpu.clone())
+            .execution_resources(resources.clone())
+            .placement_control(control)
+            .build()
+    };
+    for control in [
+        PlacementControl::new(),
+        PlacementControl::new().require_exclusive(EpId(0)),
+    ] {
+        let before = crate::placement::SCORED_SOURCE_LEAF_PROBES.get();
+        assert!(build(control.clone().max_device_bytes(EpId(0), 1)).is_err());
+        let mut session = build(control.max_device_bytes(EpId(0), 1 << 20)).unwrap();
+        assert!(
+            session
+                .placement_plan()
+                .unwrap()
+                .heterogeneous
+                .is_compiled_host_cover()
+        );
+        assert_eq!(crate::placement::SCORED_SOURCE_LEAF_PROBES.get(), before);
+        let input = Tensor::from_f32(&[4], &[1., -2., 3., -4.]).unwrap();
+        assert_eq!(
+            session.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
+            [0., 2., 0., 4.]
+        );
+    }
+    drop(resources);
+    drop(cpu);
+    buffers.trim_idle(u64::MAX).unwrap();
+    assert_eq!(books.used(Tier::Host), 0);
 }
 
 #[test]
@@ -1066,6 +1175,45 @@ fn mlx_shared_workspace_funds_whole_and_mixed_device_regions() {
             .execution_resources(scopes.clone())
     };
     let mut whole = build().execution_provider(device.clone()).build().unwrap();
+    let controlled = |control| {
+        build()
+            .execution_providers(
+                crate::ExecutionProviderOrder::new(device.clone()).then(cpu.clone()),
+            )
+            .placement_control(control)
+            .build()
+    };
+    let mut planned_whole = controlled(PlacementControl::new()).unwrap();
+    let mut host = controlled(PlacementControl::new().max_device_bytes(EpId(0), 1)).unwrap();
+    assert!(
+        host.placement_plan()
+            .unwrap()
+            .heterogeneous
+            .is_compiled_host_cover()
+    );
+    let mut exclusive = build()
+        .execution_provider(device.clone())
+        .placement_control(
+            PlacementControl::new()
+                .require_exclusive(EpId(0))
+                .max_device_bytes(EpId(0), 1 << 20),
+        )
+        .build()
+        .unwrap();
+    let mut partial = controlled(
+        PlacementControl::new()
+            .pin_region(crate::RegionSelector::Nodes([bridge].into()), EpId(1))
+            .max_device_bytes(EpId(0), 1 << 20),
+    )
+    .unwrap();
+    assert!(
+        controlled(
+            PlacementControl::new()
+                .pin_region(crate::RegionSelector::Nodes([head, tail].into()), EpId(0))
+                .max_device_bytes(EpId(0), 1)
+        )
+        .is_err()
+    );
     let mut mixed = build()
         .execution_providers(crate::ExecutionProviderOrder::new(cpu.clone()).then(device.clone()))
         .placement_control(
@@ -1081,11 +1229,22 @@ fn mlx_shared_workspace_funds_whole_and_mixed_device_regions() {
     assert!(
         matches!(mixed.heterogeneous_plan().unwrap().partitions.as_slice(), [a, b, c] if a.is_compiled_device() && b.device == DeviceId::cpu() && c.is_compiled_device())
     );
+    assert!(
+        matches!(planned_whole.heterogeneous_plan().unwrap().partitions.as_slice(), [one] if one.is_compiled_device())
+    );
+    assert_eq!(partial.heterogeneous_plan().unwrap().transfers.len(), 2);
     drop(scopes);
     drop(device);
     for x in [3.0, -2., 3.] {
         let input = Tensor::from_f32(&[4], &[x, -x, 1., -4.]).unwrap();
-        for (session, regions) in [(&mut whole, 1), (&mut mixed, 2)] {
+        for (session, regions) in [
+            (&mut whole, 1),
+            (&mut planned_whole, 1),
+            (&mut exclusive, 1),
+            (&mut host, 0),
+            (&mut mixed, 2),
+            (&mut partial, 2),
+        ] {
             let (outputs, io) = PluginDeviceIo::measure(|| session.run(&[("x", &input)]).unwrap());
             assert_eq!(outputs[0].to_vec_f32(), [x.min(0.), (-x).min(0.), 0., -4.]);
             assert_eq!(
@@ -1095,6 +1254,10 @@ fn mlx_shared_workspace_funds_whole_and_mixed_device_regions() {
         }
     }
     drop(whole);
+    drop(planned_whole);
+    drop(exclusive);
+    drop(host);
+    drop(partial);
     buffers.trim_idle(u64::MAX).unwrap();
     assert!(books.used(Tier::Host) >= 25 << 20);
     drop(mixed);

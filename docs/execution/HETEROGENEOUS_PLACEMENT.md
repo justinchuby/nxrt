@@ -652,8 +652,8 @@ honor every resolved owner.
 A fully pinned Device/Host cover for a flat, statically sized source can
 also honor a modeled ceiling on the Device owner. An oversized assignment
 is rejected before Compile without redistributing work. The modeled ceiling
-does not replace the Device's governed allocation check or admit a
-constrained Host allocator.
+does not replace the Device's governed allocation check or override
+the Host allocator's own limits.
 For unpinned or partially pinned placement on the same kind of source, an
 effective Device ceiling (caller limit, reported capacity, or sampled
 remaining bytes) lets the planner skip over-budget covers before pricing and
@@ -879,13 +879,15 @@ ordered invocation when required-only preparation allows pricing.
 Host-first mixed discovery also counts each distinct Host invocation once
 before searching for Device complements. A work estimate alone does not
 create a different invocation.
-For a flat, statically sized graph with only ungoverned compile-only Host
-providers, the first CPU's modeled ceiling applies to its own assignments
+For a flat, statically sized graph with compile-only Host providers and
+either ungoverned storage or matching prepared resources, the first CPU's
+modeled ceiling applies to its own assignments
 when every output is produced once by a region. Each producer publishes
 through its own provider. The first CPU may own no regions at all. A
 forwarded input or initializer, or a repeated output, can require a separate
 copy from the shared output allocator. Those graphs retain the shared
-allocator restriction, as do governed allocators and excluded CPU owners.
+allocator restriction, as do governed allocators without matching prepared
+resources and excluded CPU owners.
 When an eligible static cover is fixed to that compile-only provider, it owns
 all regions and the allocator is not shared. Its modeled ceiling can reject
 the required assignment before discovery; a real Host governor still keeps
@@ -1224,7 +1226,9 @@ optimization limit to its private Host program without changing the source
 offer or its ordered ports. Model-local calls, export and general cost-aware
 placement do not use this automatic Host path yet.
 
-Automatic and ordered Host covers can use prepared execution resources.
+Automatic, ordered and explicitly controlled Host covers can use prepared
+execution resources. Controlled selection compares closed Host compilers
+when every candidate belongs to the prepared model domain.
 Native binds the model's retained initializer mappings once and checks the
 domain of every participating provider before compiling the first selected
 Host region. All regions share that bound resource object. An unused implicit
@@ -1743,11 +1747,12 @@ the copy path. Caller inputs and initializers retain their original owners.
   factory. Placement then samples the remaining capacity inside that grant.
   The grant pays for port admission once, independently of the execution
   ordinal. It does not grant CPU access or remove transfer fences.
-  An explicit split with prepared execution resources requires a complete
-  assignment by node ID to one closed Device and its exact CPU compiler.
-  Both use the same model resource domain. This path declines additional
-  modeled memory ceilings, speculative assignment and the heterogeneity
-  opt-out.
+  With prepared execution resources, closed Device candidates can compete
+  alongside their original CPU compiler. Each must retain that exact CPU
+  instance. The planner checks its resource domain before Device discovery.
+  The same search handles partial pins, fully assigned cuts and unpinned
+  work. A modeled Device ceiling may rule out an assignment before Compile.
+  With mixing disabled only a single provider can own the graph.
   Mixed Device placement still requires governed static registration and
   independent compilation for automatic selection. The standard MLX
   Device factory retains whole-program execution. The [governed MLX
