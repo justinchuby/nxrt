@@ -5,7 +5,7 @@ use nxrt_loader::{ExternalMappingAdmission, WeightStore, bind_graph_keyed_weight
 use nxrt_metadata::{
     BatchLayout, ComponentPorts, LiteralValue, MetadataBuilder, ScalarValue, TensorContract,
     TensorDimension, WorkflowBuilder, WorkflowCarry, WorkflowEmitMode, WorkflowLoopIteration,
-    WorkflowOutputRole, WorkflowStep,
+    WorkflowOutputRole, WorkflowSpec, WorkflowStep,
 };
 use nxrt_mobius::{
     assembly::{ModelArtifact, ModelAssembly, tensor_contract},
@@ -30,8 +30,10 @@ pub enum NoiseInput {
     FrameWalk,
     /// Frame walk with first-frame self-attention within each independent CFG group.
     AnchoredFrameWalk,
+    /// Also exposes the source-free `text2image` workflow.
     /// Seed or supplied noise and a clean, scaled NCHW source_latent in scheduler space.
     Edit { strength: f64 },
+    /// Also exposes the source-free `text2image` workflow.
     /// FP32 source_image in [0,1] and a seed or supplied noise. Use the VAE posterior mode.
     ImageEdit { strength: f64 },
     /// A request-local UINT32[6] Philox stream. One normal draw covers the batch.
@@ -662,6 +664,9 @@ fn assemble(
         )
     };
     let mut body = vec![prepare("prepare")];
+    // Only the request front end and latent initialization depend on the mode.
+    // Build the learned stages and sampling loop once, even for edit packages.
+    let mut text_request = None;
     let (request, noise_stage) = if let Some(profile) = profile {
         let wf = flow_text_inputs(
             WorkflowBuilder::new(),
@@ -670,14 +675,31 @@ fn assemble(
             text_default,
             &mut stages,
         )?;
-        noise::spatial(
+        if edit.is_some() {
+            let text = noise::spatial(wf.clone(), limits, latent, profile, None, &mut stages)?;
+            stages.push(Stage::policy(
+                "text_grid",
+                i.sampling_grid(o.steps)?
+                    .build_with_geometry(limits, None, Some(profile))?,
+            ));
+            text_request = Some(scheduled(
+                text,
+                o.steps,
+                &grid,
+                Some(profile),
+                None,
+                "text_grid",
+            )?);
+        }
+        let request = noise::spatial(
             wf,
             limits,
             latent,
             profile,
             edit.map(|(source, _)| source),
             &mut stages,
-        )?
+        )?;
+        (request, Stage::policy("draw_noise", profile.draw(limits)?))
     } else {
         let (wf, noise) = noise::latents(o.noise, limits, latent)?;
         (
@@ -686,6 +708,14 @@ fn assemble(
         )
     };
     stages.push(noise_stage);
+    let mut request = scheduled(
+        request,
+        o.steps,
+        &grid,
+        profile,
+        edit.map(|(_, value)| value),
+        "sampling_grid",
+    )?;
     let (conditioned, clip, prediction) = conditioning(
         root,
         &i,
@@ -698,16 +728,10 @@ fn assemble(
             image: (!dynamic).then_some(image),
             zero_omitted: with_assets && guided && i.force_zeros_for_empty_prompt == Some(true),
         },
-        scheduled(
-            request,
-            o.steps,
-            &grid,
-            profile,
-            edit.map(|(_, value)| value),
-        )?,
         &mut stages,
     )?;
-    let wf = conditioned.state("state", cell.clone());
+    let conditioned = conditioned.build()?;
+    let wf = WorkflowBuilder::new().state("state", cell.clone());
     let history = grid.uses_history();
     stages.push(Stage::policy(
         "sampling_grid",
@@ -823,6 +847,11 @@ fn assemble(
         ],
         [("next_state", "updated")],
     ));
+    // Append the common prompt steps after validation and before VAE encoding.
+    for step in conditioned.steps {
+        text_request = text_request.map(|wf| wf.step(step.clone()));
+        request = request.step(step);
+    }
     if edit.is_some() {
         stages.push(Stage::policy(
             "add_noise",
@@ -842,7 +871,7 @@ fn assemble(
                     false,
                 )?,
             ]);
-            workflow = workflow
+            request = request
                 .step(invoke(
                     "scale_rgb",
                     [("x", "source_image")],
@@ -859,7 +888,7 @@ fn assemble(
                     [("y", "source_latent")],
                 ));
         }
-        workflow = workflow.step(invoke(
+        request = request.step(invoke(
             "add_noise",
             [
                 ("source", "source_latent"),
@@ -873,30 +902,36 @@ fn assemble(
     if let Some(graph) = initial {
         stages.push(Stage::policy("pack", graph));
         stages.push(Stage::policy("unpack", spatial.unpack(limits)?));
-        let mut feeds = vec![(
-            "latent",
-            if edit.is_some() {
-                "noised"
-            } else {
-                "initial_noise"
-            },
-        )];
-        let mut packed_outputs = vec![("tokens", "initial"), ("grid", "patch_grid")];
-        if dynamic {
-            feeds.extend([("text_length", "text_length"), ("batch", "actual_batch")]);
-            packed_outputs.extend([("cos", "rotary_cos"), ("sin", "rotary_sin")]);
-        }
-        workflow = workflow.step(invoke("pack", feeds, packed_outputs));
-    } else if edit.is_none() {
+        let pack = |source| {
+            let mut feeds = vec![("latent", source)];
+            let mut packed_outputs = vec![("tokens", "initial"), ("grid", "patch_grid")];
+            if dynamic {
+                feeds.extend([("text_length", "text_length"), ("batch", "actual_batch")]);
+                packed_outputs.extend([("cos", "rotary_cos"), ("sin", "rotary_sin")]);
+            }
+            invoke("pack", feeds, packed_outputs)
+        };
+        request = request.step(pack(if edit.is_some() {
+            "noised"
+        } else {
+            "initial_noise"
+        }));
+        text_request = text_request.map(|wf| wf.step(pack("initial_noise")));
+    } else {
         stages.push(Stage::policy(
             "initialize",
             nxrt_mobius::models::diffusion::policy::schedule::initialize(limits, latent, false)?,
         ));
-        workflow = workflow.step(invoke(
+        let init = invoke(
             "initialize",
             [("noise", "initial_noise"), ("noise_gain", "sigma")],
             [("mixed", "initial")],
-        ));
+        );
+        if let Some(text) = text_request {
+            text_request = Some(text.step(init));
+        } else {
+            request = request.step(init);
+        }
     }
     let (mut workflow, mut model) = register_stages(workflow, clip, stages)?;
     workflow = workflow.step(sampling_loop(body, carried)?);
@@ -931,7 +966,9 @@ fn assemble(
     } else {
         workflow.emit("image", "rgb", WorkflowEmitMode::Replace)
     };
-    let mut builder = MetadataBuilder::new().workflow(workflow.build()?);
+    let mut shared = workflow.build()?;
+    shared.inputs = conditioned.inputs;
+    let mut builder = image_programs(shared, request, text_request)?;
     if let Some(assets) = assets {
         use nxrt_metadata::schema::{PreprocessingSpec, TextRow, TextTokenization};
         let mut preprocessing = PreprocessingSpec::default();
@@ -976,6 +1013,36 @@ fn assemble(
     }
     let metadata = builder.build()?;
     Ok(model.metadata(metadata)?.finish()?)
+}
+
+/// Both entry points execute the same sampler and output checks. Each
+/// request prefix owns only input declarations and steps producing `initial`.
+fn image_programs(
+    mut shared: WorkflowSpec,
+    request: WorkflowBuilder,
+    text_request: Option<WorkflowBuilder>,
+) -> Result<MetadataBuilder> {
+    fn prepend(request: WorkflowBuilder, mut tail: WorkflowSpec) -> Result<WorkflowSpec> {
+        let mut prefix = request.build()?;
+        for (name, input) in prefix.inputs {
+            ensure!(
+                tail.inputs.insert(name.clone(), input).is_none(),
+                "duplicate request input {name}"
+            );
+        }
+        prefix.steps.append(&mut tail.steps);
+        tail.steps = prefix.steps;
+        Ok(tail)
+    }
+    let mut builder = MetadataBuilder::new();
+    if let Some(text) = text_request {
+        const NAME: &str = "text2image";
+        let mut sibling = shared.clone();
+        sibling.components = Default::default();
+        builder = builder.additional_workflow(NAME, prepend(text, sibling)?);
+        shared.manifest.resident_programs.insert(NAME.into());
+    }
+    Ok(builder.workflow(prepend(request, shared)?))
 }
 
 const MAX_TEXT_TOKENS: usize = 1_048_576;
@@ -1050,7 +1117,6 @@ fn conditioning(
         image,
         zero_omitted,
     }: TextConditioning,
-    wf: WorkflowBuilder,
     stages: &mut Vec<Stage>,
 ) -> Result<(WorkflowBuilder, Stage, WorkflowStep)> {
     let xl = i.pipeline == Pipeline::StableDiffusionXLPipeline;
@@ -1111,7 +1177,8 @@ fn conditioning(
     if layout.is_some() {
         ids_contract.shape[0] = TensorDimension::Symbol("prompt_rows".into());
     }
-    let mut workflow = wf.application_input("input_ids", "input_ids", ids_contract.clone());
+    let mut workflow =
+        WorkflowBuilder::new().application_input("input_ids", "input_ids", ids_contract.clone());
     if layout.is_none() {
         workflow = workflow.literal_input(
             "mask",
@@ -1343,6 +1410,7 @@ fn scheduled(
     grid: &nxrt_mobius::models::diffusion::policy::schedule::Grid,
     profile: Option<ImageGeometry>,
     strength: Option<f64>,
+    component: &'static str,
 ) -> Result<WorkflowBuilder> {
     let mut inputs = vec![("steps", "steps")];
     let wf = if let Some(default) = strength {
@@ -1384,7 +1452,7 @@ fn scheduled(
             outputs.push(("time_ids", "geometry"));
         }
     }
-    Ok(step_control(wf, default_steps)?.step(invoke("sampling_grid", inputs, outputs)))
+    Ok(step_control(wf, default_steps)?.step(invoke(component, inputs, outputs)))
 }
 
 fn step_control(wf: WorkflowBuilder, default_steps: usize) -> Result<WorkflowBuilder> {

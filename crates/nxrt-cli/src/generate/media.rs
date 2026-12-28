@@ -16,7 +16,7 @@ use std::{
 #[derive(Debug, clap::Args, Default)]
 pub(crate) struct MediaArgs {
     /// Write one PNG, a directory of ordered PNGs for a batch or video, or a PCM16 WAV.
-    #[arg(long, value_name="PATH", conflicts_with_all=["stream","workflow","images","videos","audio","max_new_tokens","max_context","temperature","top_p","top_k","greedy","no_greedy","stop","raw"])]
+    #[arg(long, value_name="PATH", conflicts_with_all=["stream","images","videos","audio","max_new_tokens","max_context","temperature","top_p","top_k","greedy","no_greedy","stop","raw"])]
     pub(super) output: Option<PathBuf>,
     /// RGB edit input. Repeat for a batch of equal-sized images.
     #[arg(long, requires = "output", value_name = "PATH")]
@@ -280,9 +280,13 @@ pub(super) fn render(
     profile.execution_provider = engine.execution_provider_status();
     profile.decode_backend = Some(decode_backend_name(engine.decode_backend()).to_string());
     profile.phase("model load", start.elapsed());
-    let spec = engine
-        .package_workflow()
-        .context("media generation requires a workflow package")?;
+    let assets = engine.models()?;
+    let spec = assets
+        .directory
+        .spec
+        .selected_workflow(args.workflow.as_deref())
+        .map_err(anyhow::Error::msg)?
+        .program;
     let (name, port) = media_output(spec)?;
     let name = name.to_owned();
     let video = port.role == WorkflowOutputRole::Video;
@@ -298,7 +302,6 @@ pub(super) fn render(
                 .context("visual output lacks a pixel range")?,
         )
     };
-    let assets = engine.models()?;
     let conditioned = assets
         .directory
         .preprocessing
@@ -343,7 +346,7 @@ pub(super) fn render(
         request = request.with_input(name, Value::from_slice_i64(&[n], &[])?);
     }
     let start = Instant::now();
-    let outputs = engine.run_pipeline_outputs(request)?;
+    let outputs = engine.run_named_pipeline_outputs(args.workflow.as_deref(), request)?;
     profile.phase("workflow", start.elapsed());
     if let Some(range) = range {
         let image = outputs

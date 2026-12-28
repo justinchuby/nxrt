@@ -89,7 +89,7 @@ pub(super) fn spatial(
     profile: ImageGeometry,
     source: Option<EditSource>,
     stages: &mut Vec<Stage>,
-) -> Result<(WorkflowBuilder, Stage)> {
+) -> Result<WorkflowBuilder> {
     let mut axes = vec![
         (
             "height",
@@ -183,10 +183,9 @@ pub(super) fn spatial(
             feeds.push(("ids_2", "input_ids_2"));
         }
     }
-    select(
+    selection(
         wf,
         spatial_contract(&latent, "latent", profile.batch.dynamic())?,
-        profile.draw(limits)?,
         feeds,
     )
 }
@@ -198,6 +197,14 @@ fn select(
     inputs: Vec<(&str, &str)>,
 ) -> Result<(WorkflowBuilder, Stage)> {
     let stage = Stage::policy("draw_noise", graph);
+    Ok((selection(wf, noise, inputs)?, stage))
+}
+
+fn selection(
+    wf: WorkflowBuilder,
+    noise: TensorContract,
+    inputs: Vec<(&str, &str)>,
+) -> Result<WorkflowBuilder> {
     let draw = invoke("draw_noise", inputs, [("samples", "samples")]);
     // A missing branch case rejects the invalid combination before invoking a tower.
     let only_noise = WorkflowStep::Branch {
@@ -218,26 +225,24 @@ fn select(
             },
         )]),
     };
-    Ok((
-        wf.optional_application_input("seed", "seed", contract("uint64", &[])?, "seed_present")
-            .optional_application_input("noise", "noise", noise, "noise_present")
-            .step(WorkflowStep::Branch {
-                predicate: "noise_present".into(),
-                cases: BTreeMap::from([("true".into(), only_noise), ("false".into(), only_seed)]),
-                default: None,
-                outputs: BTreeMap::from([(
-                    "initial_noise".into(),
-                    WorkflowBranchOutput {
-                        cases: BTreeMap::from([
-                            ("true".into(), "noise".into()),
-                            ("false".into(), "drawn".into()),
-                        ]),
-                        default: None,
-                    },
-                )]),
-            }),
-        stage,
-    ))
+    Ok(wf
+        .optional_application_input("seed", "seed", contract("uint64", &[])?, "seed_present")
+        .optional_application_input("noise", "noise", noise, "noise_present")
+        .step(WorkflowStep::Branch {
+            predicate: "noise_present".into(),
+            cases: BTreeMap::from([("true".into(), only_noise), ("false".into(), only_seed)]),
+            default: None,
+            outputs: BTreeMap::from([(
+                "initial_noise".into(),
+                WorkflowBranchOutput {
+                    cases: BTreeMap::from([
+                        ("true".into(), "noise".into()),
+                        ("false".into(), "drawn".into()),
+                    ]),
+                    default: None,
+                },
+            )]),
+        }))
 }
 pub(super) fn latents(
     mode: NoiseInput,

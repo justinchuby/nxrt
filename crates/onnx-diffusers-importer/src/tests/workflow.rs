@@ -424,24 +424,28 @@ fn check_step_default(
             WeightExport::ByName,
         )?;
         let mut metadata = model.metadata().unwrap().clone();
-        let inputs = &mut metadata.pipeline.as_mut().unwrap().workflow.inputs;
-        let input = inputs.get_mut("steps").unwrap();
-        assert!(matches!(
-            input.role,
-            nxrt_metadata::SemanticInputRole::Runtime {
-                role: nxrt_metadata::RuntimeInputRole::MaxIterations,
-                ..
-            }
-        ));
-        assert!(
-            matches!(&input.source, nxrt_metadata::WorkflowInputSource::Application { name } if name == "steps")
-        );
-        assert_eq!(
-            input.default.take(),
-            Some(nxrt_metadata::LiteralValue::Scalar(
-                nxrt_metadata::ScalarValue::Integer(steps as i64)
-            ))
-        );
+        let pipeline = metadata.pipeline.as_mut().unwrap();
+        for workflow in std::iter::once(&mut pipeline.workflow)
+            .chain(pipeline.additional_workflows.values_mut())
+        {
+            let input = workflow.inputs.get_mut("steps").unwrap();
+            assert!(matches!(
+                input.role,
+                nxrt_metadata::SemanticInputRole::Runtime {
+                    role: nxrt_metadata::RuntimeInputRole::MaxIterations,
+                    ..
+                }
+            ));
+            assert!(
+                matches!(&input.source, nxrt_metadata::WorkflowInputSource::Application { name } if name == "steps")
+            );
+            assert_eq!(
+                input.default.take(),
+                Some(nxrt_metadata::LiteralValue::Scalar(
+                    nxrt_metadata::ScalarValue::Integer(steps as i64)
+                ))
+            );
+        }
         let graphs = model
             .components()
             .map(|(name, _)| {
