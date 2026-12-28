@@ -475,6 +475,28 @@ impl FeedSpec {
             }
             return write_features(buf, |dst| mask.write(bytes, dst));
         }
+        if let Some(specialize::Transform::RowSelector { last }) = self.transform {
+            let [batch, seq] = self.shape[..] else {
+                return Err(error("expected matrix row selector"));
+            };
+            let (ids, tail) = bytes.as_chunks::<8>();
+            if self.dtype != DataType::Int64 || !tail.is_empty() || ids.len() != batch * seq {
+                return Err(error("expected dense INT64 row selector"));
+            }
+            let mut indices = Vec::with_capacity(batch);
+            for (b, row) in ids.chunks_exact(seq).enumerate() {
+                let mut best = 0;
+                for j in 1..seq {
+                    let v = i64::from_ne_bytes(row[j]);
+                    let prior = i64::from_ne_bytes(row[best]);
+                    if v > prior || (last && v == prior) {
+                        best = j;
+                    }
+                }
+                indices.push((b * seq + best) as u16);
+            }
+            return buf.write_u16_from(&indices, |&v| v).map_err(error);
+        }
         if let Some(specialize::Transform::Indices(rows)) = self.transform {
             if self.dtype != DataType::Int64 {
                 return Err(error("expected INT64 Gather input"));

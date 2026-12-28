@@ -5169,3 +5169,197 @@ fn native_mixed_ports_preserve_f16_output() {
         assert_eq!(y, [f16::from_f32(2. * (1. + delta)); 16]);
     }
 }
+
+fn selected_embedding(last: bool) -> Graph {
+    let mut g = embedding_graph(&[2, 4], 16);
+    let data = g.create_value(DataType::Float32, static_shape([2, 4, 8]));
+    let ids = g.inputs()[0];
+    g.set_inputs(vec![data, ids]);
+    let index = g.create_value(DataType::Int64, static_shape([2, 1]));
+    let mut arg = Node::new(NodeId(0), "ArgMax", vec![Some(ids)], vec![index]);
+    arg.attributes.insert("axis".into(), Attribute::Int(-1));
+    arg.attributes
+        .insert("select_last_index".into(), Attribute::Int(i64::from(last)));
+    g.insert_node(arg);
+    let selected = op(
+        &mut g,
+        "GatherND",
+        &[data, index],
+        &[2, 8],
+        &[("batch_dims", Attribute::Int(1))],
+    );
+    g.add_output(selected);
+    g
+}
+
+#[test]
+fn embedding_row_selection_is_private_and_batch_aligned() {
+    let mut g = selected_embedding(false);
+    let p = plan(&g).unwrap();
+    assert!(
+        p.inputs.values().any(
+            |(slot, t)| *slot == 1 && matches!(t, Some(Transform::RowSelector { last: false }))
+        )
+    );
+    let gather = g.value(g.outputs()[1]).producer().unwrap();
+    let index = g.node(gather).inputs()[1].unwrap();
+    g.node_mut(gather).attributes_mut().clear();
+    assert!(plan(&g).is_err());
+    g.node_mut(gather)
+        .attributes_mut()
+        .insert("batch_dims".into(), Attribute::Int(1));
+    g.add_output(index);
+    assert!(plan(&g).is_err());
+}
+
+#[test]
+#[ignore = "requires Apple Neural Engine"]
+fn native_embedding_row_selection_compares_signed_ids_before_normalizing() {
+    let data = (0..64).map(|i| i as f32).collect::<Vec<_>>();
+    let ids = [-1i64, 3, 3, 1, 1, -1, 2, 2];
+    for (last, rows) in [(false, [1, 6]), (true, [2, 7])] {
+        let y = run_native_inputs(
+            selected_embedding(last),
+            &[&data],
+            Some(bytemuck::cast_slice(&ids)),
+        );
+        assert_eq!(y[0][0], 120.);
+        assert_eq!(
+            y[1],
+            rows.into_iter()
+                .flat_map(|r| data[r * 8..r * 8 + 8].iter().copied())
+                .collect::<Vec<_>>()
+        );
+    }
+}
+
+fn masked_logits() -> Graph {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let scores = g.create_value(DataType::Float32, static_shape([1, 2, 2, 4]));
+    let valid = g.create_value(DataType::Bool, static_shape([1, 1, 1, 4]));
+    g.set_inputs(vec![scores, valid]);
+    let triangle = weight(
+        &mut g,
+        DataType::Bool,
+        &[1, 1, 2, 4],
+        &[1u8, 0, 0, 0, 1, 1, 1, 0],
+    );
+    let mask = g.create_value(DataType::Bool, static_shape([1, 1, 2, 4]));
+    g.insert_node(Node::new(
+        NodeId(0),
+        "And",
+        vec![Some(valid), Some(triangle)],
+        vec![mask],
+    ));
+    let yes = weight(&mut g, DataType::Float32, &[], &[0f32]);
+    let no = weight(&mut g, DataType::Float32, &[], &[f32::MIN]);
+    let bias = op(&mut g, "Where", &[mask, yes, no], &[1, 1, 2, 4], &[]);
+    let x = op(&mut g, "Add", &[bias, scores], &[1, 2, 2, 4], &[]);
+    let out = op(
+        &mut g,
+        "Softmax",
+        &[x],
+        &[1, 2, 2, 4],
+        &[("axis", Attribute::Int(-1))],
+    );
+    g.add_output(out);
+    g
+}
+
+#[test]
+fn finite_mask_fusion_requires_private_bias_and_key_axis() {
+    let mut g = masked_logits();
+    plan(&g).unwrap();
+    let sm = g.value(g.outputs()[0]).producer().unwrap();
+    g.node_mut(sm)
+        .attributes_mut()
+        .insert("axis".into(), Attribute::Int(1));
+    assert!(plan(&g).is_err());
+    g.node_mut(sm).attributes_mut().clear();
+    let add = g.value(g.node(sm).inputs()[0].unwrap()).producer().unwrap();
+    g.add_output(g.node(add).inputs()[0].unwrap());
+    assert!(plan(&g).is_err());
+}
+
+#[test]
+#[ignore = "requires Apple Neural Engine"]
+fn native_finite_mask_fusion_preserves_uniform_empty_rows() {
+    let scores = [1., 2., 3., 4., 9., 0., 0., 7.].repeat(2);
+    let y = run_native_inputs(masked_logits(), &[&scores], Some(&[0, 1, 1, 1]));
+    for head in y[0].chunks_exact(8) {
+        for (&v, want) in head.iter().zip([0.25, 0.25, 0.25, 0.25, 0., 0.5, 0.5, 0.]) {
+            assert!((v - want).abs() < 0.002, "{head:?}");
+        }
+    }
+}
+
+fn schedule_lookup() -> Graph {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let data = g.create_value(DataType::Float32, static_shape([3, 4]));
+    let idx = g.create_value(DataType::Int64, static_shape([]));
+    g.set_inputs(vec![data, idx]);
+    let row = op(&mut g, "Gather", &[data, idx], &[4], &[]);
+    let c = weight(&mut g, DataType::Int64, &[], &[2i64]);
+    let scalar = op(&mut g, "Gather", &[row, c], &[], &[]);
+    let y = op(&mut g, "Mul", &[row, scalar], &[4], &[]);
+    g.add_output(y);
+    g
+}
+
+#[test]
+#[ignore = "requires Apple Neural Engine"]
+fn native_scalar_gather_preserves_negative_rows() {
+    let data = (0..12).map(|i| i as f32).collect::<Vec<_>>();
+    let y = run_native_inputs(schedule_lookup(), &[&data], Some(&(-2i64).to_ne_bytes()));
+    assert_eq!(y[0], [24., 30., 36., 42.]);
+}
+
+fn batch_split_scale() -> Graph {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let x = g.create_value(DataType::Float32, static_shape([2, 4, 3, 5]));
+    let scale = g.create_value(DataType::Float32, static_shape([]));
+    g.set_inputs(vec![x, scale]);
+    let [a, b] =
+        std::array::from_fn(|_| g.create_value(DataType::Float32, static_shape([1, 4, 3, 5])));
+    let mut split = Node::new(NodeId(0), "Split", vec![Some(x)], vec![a, b]);
+    split
+        .attributes
+        .insert("num_outputs".into(), Attribute::Int(2));
+    g.insert_node(split);
+    let diff = op(&mut g, "Sub", &[b, a], &[1, 4, 3, 5], &[]);
+    let scaled = op(&mut g, "Mul", &[diff, scale], &[1, 4, 3, 5], &[]);
+    let y = op(&mut g, "Add", &[a, scaled], &[1, 4, 3, 5], &[]);
+    g.add_output(y);
+    g
+}
+
+#[test]
+fn scalar_gather_and_batch_split_plan() {
+    plan(&schedule_lookup()).unwrap();
+    plan(&batch_split_scale()).unwrap();
+}
+
+#[test]
+#[ignore = "requires Apple Neural Engine"]
+fn native_batch_split_scale_keeps_channel_order() {
+    let data = (0..120).map(|i| i as f32).collect::<Vec<_>>();
+    let y = run_native(batch_split_scale(), &[&data, &[0.5]]);
+    assert_eq!(y[0], &data[30..90]);
+}
+
+#[test]
+fn constant_matrix_gather_accepts_vector_positions() {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let x = g.create_value(DataType::Float32, static_shape([2, 4]));
+    g.add_input(x);
+    let table = weight(&mut g, DataType::Float32, &[3, 4], &[1f32; 12]);
+    let ids = weight(&mut g, DataType::Int64, &[2], &[-1i64, 0]);
+    let rows = op(&mut g, "Gather", &[table, ids], &[2, 4], &[]);
+    let y = op(&mut g, "Add", &[x, rows], &[2, 4], &[]);
+    g.add_output(y);
+    plan(&g).unwrap();
+}
