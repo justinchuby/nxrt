@@ -202,6 +202,12 @@ pub struct VideoUnet {
     pub width: usize,
     pub tokens: usize,
 }
+#[derive(Clone, Copy, PartialEq)]
+enum VideoLayout {
+    Clip,
+    FrameBatch,
+}
+
 impl VideoUnet {
     pub fn import_motion(
         self,
@@ -212,7 +218,35 @@ impl VideoUnet {
         admission: Arc<dyn ExternalMappingAdmission>,
     ) -> Result<UnetGraph> {
         let source = Component::read(dir.into(), Role::Denoiser, "UNetMotionModel".into(), config)?;
-        self.build(source, limits, budget, admission)
+        self.build(source, limits, budget, admission, VideoLayout::Clip)
+    }
+
+    pub(crate) fn motion_frames(
+        self,
+        dir: &Path,
+        options: &TokenPipelineOptions,
+        admission: Arc<dyn ExternalMappingAdmission>,
+        inventory: &Inventory,
+    ) -> Result<UnetGraph> {
+        let source = Component::read(
+            dir.into(),
+            Role::Denoiser,
+            "UNetMotionModel".into(),
+            options.config_limits,
+        )?;
+        ensure!(
+            source.dimension("in_channels")? == inventory.latent_channels
+                && source.dimension("out_channels")? == inventory.latent_channels
+                && source.dimension("cross_attention_dim")? == inventory.conditioning_width,
+            "motion channels and context width must agree with the base VAE and CLIP"
+        );
+        self.build(
+            source,
+            options.weight_limits,
+            options.graph_limits,
+            admission,
+            VideoLayout::FrameBatch,
+        )
     }
     /// Image-conditioned video with per-clip context and additional time IDs.
     pub fn import_spatio_temporal(
@@ -229,7 +263,7 @@ impl VideoUnet {
             "UNetSpatioTemporalConditionModel".into(),
             config,
         )?;
-        self.build(source, limits, budget, admission)
+        self.build(source, limits, budget, admission, VideoLayout::Clip)
     }
     fn build(
         self,
@@ -237,6 +271,7 @@ impl VideoUnet {
         limits: WeightLimits,
         budget: GraphLimits,
         admission: Arc<dyn ExternalMappingAdmission>,
+        layout: VideoLayout,
     ) -> Result<UnetGraph> {
         ensure!((1..=65536).contains(&self.frames), "invalid frame count");
         let c = Config::video(&source.config, self)?;
@@ -267,18 +302,19 @@ impl VideoUnet {
         } else {
             [c.channels, frames]
         };
+        let flat = layout == VideoLayout::FrameBatch;
+        let rows = if flat { batch * frames } else { batch };
+        let dims = if flat {
+            vec![rows, c.channels, height, width]
+        } else {
+            vec![batch, first, second, height, width]
+        };
         let sample = g.input(
             "sample",
             DataType::Float32,
-            vec![
-                batch.into(),
-                first.into(),
-                second.into(),
-                height.into(),
-                width.into(),
-            ],
+            dims.into_iter().map(Into::into).collect(),
         )?;
-        let step = g.input("timestep", DataType::Float32, vec![batch.into()])?;
+        let step = g.input("timestep", DataType::Float32, vec![rows.into()])?;
         let contexts = if svd { batch } else { batch * frames };
         let text = g.input(
             "encoder_hidden_states",
@@ -294,12 +330,29 @@ impl VideoUnet {
         // Keep the public clip and conditioning ports in FP32.
         let sample = op.cast(&sample, dtype)?;
         let text = op.cast(&text, dtype)?;
-        let x = if svd {
+        // The spatial scheduler repeats a scalar time across the frame batch.
+        // Motion blocks take one time per clip and expand it internally.
+        let step = if flat {
+            use nxrt_mobius::builder::Input;
+            let times = op.reshape_to(&step, &[batch as i64, frames as i64])?;
+            op.onnx(
+                "Gather",
+                &[(&times).into(), Input::I64(0)],
+                &[("axis", Attribute::Int(1))],
+            )?
+        } else {
+            step
+        };
+        let x = if flat {
             sample
         } else {
-            op.transpose(&sample, &[0, 2, 1, 3, 4])?
+            let clip = if svd {
+                sample
+            } else {
+                op.transpose(&sample, &[0, 2, 1, 3, 4])?
+            };
+            op.reshape_to(&clip, &[-1, c.channels as i64, height as i64, width as i64])?
         };
-        let x = op.reshape_to(&x, &[-1, c.channels as i64, height as i64, width as i64])?;
         let ctx = SpatialContext {
             tensors: &bindings.tensors,
             dtype,
@@ -308,20 +361,24 @@ impl VideoUnet {
             bindings
                 .model()?
                 .forward(&mut op, &ctx, &x, step, Some(&text), extra.as_ref())?;
-        let out = op.reshape_to(
-            &out,
-            &[
-                batch as i64,
-                frames as i64,
-                c.output_channels as i64,
-                height as i64,
-                width as i64,
-            ],
-        )?;
-        let out = if svd {
+        let out = if flat {
             out
         } else {
-            op.transpose(&out, &[0, 2, 1, 3, 4])?
+            let out = op.reshape_to(
+                &out,
+                &[
+                    batch as i64,
+                    frames as i64,
+                    c.output_channels as i64,
+                    height as i64,
+                    width as i64,
+                ],
+            )?;
+            if svd {
+                out
+            } else {
+                op.transpose(&out, &[0, 2, 1, 3, 4])?
+            }
         };
         let out = op.cast(&out, DataType::Float32)?;
         g.output("noise_pred", &out)?;

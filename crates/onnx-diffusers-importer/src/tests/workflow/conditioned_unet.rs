@@ -41,19 +41,22 @@ fn block(t: &mut TensorWriter<'_>, b: &str, motion: bool, context: usize) {
     linear(t, &format!("{b}.ff.net.2"), 128, 32);
 }
 enum Profile {
+    Pipeline,
     Motion,
     Video,
     Audio,
 }
 fn weights(t: &mut TensorWriter<'_>, affine: bool, profile: Profile) {
     let svd = matches!(profile, Profile::Video);
+    let pipeline = matches!(profile, Profile::Pipeline);
+    let channels = if pipeline { 4 } else { 2 };
     if svd {
         linear(t, "add_embedding.linear_1", 24, 128);
         linear(t, "add_embedding.linear_2", 128, 128);
     }
-    pair(t, "conv_in", &[32, if svd { 4 } else { 2 }, 3, 3]);
+    pair(t, "conv_in", &[32, if svd { 4 } else { channels }, 3, 3]);
     pair(t, "conv_norm_out", &[32]);
-    pair(t, "conv_out", &[2, 32, 3, 3]);
+    pair(t, "conv_out", &[channels, 32, 3, 3]);
     linear(t, "time_embedding.linear_1", 32, 128);
     linear(t, "time_embedding.linear_2", 128, 128);
     for k in ["up", "down"] {
@@ -118,7 +121,13 @@ fn weights(t: &mut TensorWriter<'_>, affine: bool, profile: Profile) {
                 continue;
             }
             if cross {
-                attention(t, &format!("{n}.attentions.{k}"), false, affine, 6);
+                attention(
+                    t,
+                    &format!("{n}.attentions.{k}"),
+                    false,
+                    affine,
+                    if pipeline { 8 } else { 6 },
+                );
             }
             if svd && cross {
                 let a = format!("{n}.attentions.{k}");
@@ -178,6 +187,120 @@ fn check_video_weights(model: &UnetGraph, compute: VideoCompute) {
     );
 }
 
+fn motion_config(affine: bool) -> Value {
+    let mut config = json!({
+        "_class_name": "UNetMotionModel",
+        "_diffusers_version": "0.44.0.dev0",
+        "act_fn": "silu",
+        "addition_embed_type": null,
+        "addition_time_embed_dim": null,
+        "block_out_channels": [32, 32],
+        "cross_attention_dim": 6,
+        "down_block_types": ["CrossAttnDownBlockMotion", "DownBlockMotion"],
+        "downsample_padding": 1,
+        "encoder_hid_dim": null,
+        "encoder_hid_dim_type": null,
+        "in_channels": 2,
+        "layers_per_block": 1,
+        "mid_block_layers": 1,
+        "mid_block_scale_factor": 1,
+        "motion_max_seq_length": 5,
+        "motion_num_attention_heads": 2,
+        "norm_eps": 1e-05,
+        "norm_num_groups": 32,
+        "num_attention_heads": 4,
+        "out_channels": 2,
+        "projection_class_embeddings_input_dim": null,
+        "reverse_motion_num_attention_heads": null,
+        "reverse_temporal_transformer_layers_per_block": null,
+        "reverse_transformer_layers_per_block": null,
+        "sample_size": null,
+        "temporal_transformer_layers_per_block": 1,
+        "temporal_transformer_layers_per_mid_block": 1,
+        "time_cond_proj_dim": null,
+        "transformer_layers_per_block": 1,
+        "transformer_layers_per_mid_block": null,
+        "up_block_types": ["UpBlockMotion", "CrossAttnUpBlockMotion"],
+        "use_linear_projection": false,
+        "use_motion_mid_block": true
+    });
+    config["use_linear_projection"] = json!(affine);
+    config["use_motion_mid_block"] = json!(!affine);
+    config
+}
+
+#[test]
+fn motion_text_to_rgb() -> Result<()> {
+    render_clip(None)?;
+    render_clip(Some(2.))
+}
+
+fn render_clip(guidance: Option<f32>) -> Result<()> {
+    let root = snapshot(false);
+    let path = root.path();
+    write_clip_tokenizers(path)?;
+    let dir = path.join("motion");
+    let mut config = motion_config(false);
+    config["in_channels"] = json!(4);
+    config["out_channels"] = json!(4);
+    config["cross_attention_dim"] = json!(8);
+    write(&dir, "config.json", config);
+    let file = "diffusion_pytorch_model.safetensors";
+    named_weights(&dir.join(file), "F32", distinct_weights, |t| {
+        weights(t, false, Profile::Pipeline)
+    });
+    // Package only the motion checkpoint. The base supplies the CLIP, scheduler and VAE.
+    fs::remove_file(path.join("unet").join(file))?;
+    let build = |frames| {
+        let mut options = media_options(NoiseInput::Supplied, frames, 2);
+        options.latent_height = 2;
+        options.latent_width = 4;
+        options.guidance_scale = guidance;
+        import_animatediff(
+            path,
+            &dir,
+            VideoCompute::Checkpoint,
+            Arc::new(Admission),
+            options,
+        )
+    };
+    assert!(build(1).is_err());
+    assert!(build(6).is_err());
+    let model = build(3)?;
+    let output = &model
+        .metadata()
+        .unwrap()
+        .pipeline
+        .as_ref()
+        .unwrap()
+        .workflow
+        .outputs["image"];
+    assert_eq!(output.role, nxrt_metadata::WorkflowOutputRole::Video);
+    let mut engine = package(path, model)?;
+    let mut render = |noise: &[f32]| -> Result<Vec<f32>> {
+        let request =
+            PipelineGenerateRequest::new(GenerateRequest::new(GeneratePrompt::Text("ab".into())))
+                .with_input("noise", Tensor::from_slice_f32(noise, &[3, 4, 2, 4])?);
+        let outputs = engine.run_pipeline_outputs(request)?;
+        let video = outputs.aggregate("image").unwrap();
+        assert_eq!(video.shape(), [3, 3, 4, 8]);
+        let pixels = video.to_vec_f32()?;
+        assert!(pixels.iter().all(|v| (0.0..=1.).contains(v)));
+        Ok(pixels)
+    };
+    let mut noise = values(96);
+    let first = render(&noise)?;
+    assert_eq!(first, render(&noise)?);
+    noise[64..].reverse();
+    let changed = render(&noise)?;
+    assert_ne!(
+        &first[..96],
+        &changed[..96],
+        "motion attention should couple frames"
+    );
+    Ok(())
+}
+
 #[test]
 fn motion_prediction() -> Result<()> {
     let references: [&[f32]; 2] = [
@@ -210,44 +333,7 @@ fn motion_prediction() -> Result<()> {
         let b = batch as i64;
         let root = tempdir()?;
         let dir = root.path().join("transformer");
-        let mut config = json!({
-            "_class_name": "UNetMotionModel",
-            "_diffusers_version": "0.44.0.dev0",
-            "act_fn": "silu",
-            "addition_embed_type": null,
-            "addition_time_embed_dim": null,
-            "block_out_channels": [32, 32],
-            "cross_attention_dim": 6,
-            "down_block_types": ["CrossAttnDownBlockMotion", "DownBlockMotion"],
-            "downsample_padding": 1,
-            "encoder_hid_dim": null,
-            "encoder_hid_dim_type": null,
-            "in_channels": 2,
-            "layers_per_block": 1,
-            "mid_block_layers": 1,
-            "mid_block_scale_factor": 1,
-            "motion_max_seq_length": 5,
-            "motion_num_attention_heads": 2,
-            "norm_eps": 1e-05,
-            "norm_num_groups": 32,
-            "num_attention_heads": 4,
-            "out_channels": 2,
-            "projection_class_embeddings_input_dim": null,
-            "reverse_motion_num_attention_heads": null,
-            "reverse_temporal_transformer_layers_per_block": null,
-            "reverse_transformer_layers_per_block": null,
-            "sample_size": null,
-            "temporal_transformer_layers_per_block": 1,
-            "temporal_transformer_layers_per_mid_block": 1,
-            "time_cond_proj_dim": null,
-            "transformer_layers_per_block": 1,
-            "transformer_layers_per_mid_block": null,
-            "up_block_types": ["UpBlockMotion", "CrossAttnUpBlockMotion"],
-            "use_linear_projection": false,
-            "use_motion_mid_block": true
-        });
-        config["use_linear_projection"] = json!(affine);
-        config["use_motion_mid_block"] = json!(!affine);
+        let config = motion_config(affine);
         write(&dir, "config.json", config.clone());
         named_weights(
             &dir.join("diffusion_pytorch_model.safetensors"),
