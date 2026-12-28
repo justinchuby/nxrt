@@ -1,5 +1,6 @@
 """Exercise cold, extended and warm Metal archives in separate test processes."""
 
+import ctypes
 import hashlib
 import os
 from pathlib import Path
@@ -25,15 +26,35 @@ def exercise(command, directory, *tests):
     return tuple(map(int, records[-1]))
 
 
+def local_archive_name():
+    bridge = ctypes.CDLL(os.environ["NXRT_ML_DRIFT_BACKEND_LIBRARY"])
+    query = bridge.nxrt_drift_metal_pipeline_cache_name_v1
+    query.argtypes = [ctypes.POINTER(ctypes.c_char), ctypes.c_size_t]
+    query.restype = ctypes.c_size_t
+    size = query(None, 0)
+    if not 2 <= size <= 256:
+        raise RuntimeError(f"Expected a bounded Metal cache name, got size {size}")
+    out = ctypes.create_string_buffer(b"!" * size, size)
+    if query(out, size - 1) != size or out.raw != b"!" * size:
+        raise RuntimeError("A short cache name buffer must stay untouched")
+    if query(out, size) != size or out.raw != out.value + b"\0":
+        raise RuntimeError("Expected one NUL-terminated cache name")
+    return out.value.decode("ascii")
+
+
 def main(command):
     first = "drift::graph::math29::tests::metal_math29"
     second = "drift::graph::append::metal_append_padding_keeps_logical_cache_and_resets"
     # Shared /tmp ancestors intentionally fail the backend's private path checks.
     with TemporaryDirectory(dir=Path.home()) as directory:
+        os.environ["NXRT_DRIFT_METAL_PIPELINE_CACHE_DIR"] = directory
+        predicted = local_archive_name()
+        if any(Path(directory).iterdir()):
+            raise RuntimeError("Metal preflight populated the cache before compilation")
         cold = exercise(command, directory, first)
         files = list(Path(directory).glob("*.metallib"))
-        if cold[0] or not cold[2] or len(files) != 1:
-            raise RuntimeError(f"Expected one fresh Metal archive, got {files} and {cold}")
+        if cold[0] or not cold[2] or [p.name for p in files] != [predicted]:
+            raise RuntimeError(f"Expected one fresh Metal archive {predicted}, got {files} and {cold}")
         original = hashlib.sha256(files[0].read_bytes()).digest()
         extended = exercise(command, directory, second)
         if not extended[0] or not extended[2] or hashlib.sha256(files[0].read_bytes()).digest() != original:

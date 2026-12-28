@@ -288,6 +288,13 @@ NXRT_DRIFT_FFI_EXPORT NxrtDriftStatus nxrt_drift_matrix_input_v1(
     NxrtDriftBuilder *builder, const NxrtDriftTensorDesc *desc,
     NxrtDriftValue *out, NxrtDriftError error);
 
+// Optional Metal bridge query for the default device. Returns the number of
+// bytes needed including the NUL terminator, or zero when unavailable.
+// Writes one local basename only when out is non-null and capacity suffices.
+// A host must separately validate artifact identity and authorize its bytes.
+NXRT_DRIFT_FFI_EXPORT size_t nxrt_drift_metal_pipeline_cache_name_v1(
+    char *out, size_t capacity);
+
 #undef NXRT_DRIFT_FFI_EXPORT
 
 #ifdef __cplusplus
