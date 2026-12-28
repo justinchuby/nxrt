@@ -754,7 +754,7 @@ impl InferenceSession {
                 input_shape,
             ))
         }
-        .map_err(run_error)?;
+        .map_err(|error| run_error(error.into()))?;
         let tensor = Tensor::from_raw(output.dtype, output_shape, &bytes)
             .map_err(|error| run_error(error.into()))?;
         tensor_to_numpy(py, &np, &output.name, &tensor)

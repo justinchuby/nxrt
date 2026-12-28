@@ -103,16 +103,14 @@ pub mod plugin_interop {
     //! Low-level native execution-provider plugin ABI and host-staging interop.
     pub mod amdgpu;
     pub mod cuda;
-    pub use crate::plugin_provider::{
-        ExternalDeviceInvocation, ResidentProgram, StrictDeviceRegionOffer,
-    };
+    pub use crate::plugin_provider::{ResidentProgram, StrictDeviceRegionOffer};
     pub use nxrt_ep_api::abi::{
-        CompletedDeviceDispatch, NativePluginSpec, PendingDeviceDispatch, PluginContract,
-        PluginDeviceAllocation, PluginDeviceEnumeration, PluginDeviceFactory, PluginDeviceGeometry,
-        PluginDeviceInput, PluginDeviceOutput, PluginDeviceStream, PluginDeviceTensor,
-        PluginHardwareDevice, PluginOutputDisposition, PluginPlacement, PreparedBudgetedDispatch,
-        PreparedDeviceDispatch, PreparedDeviceInvocation, StagedDeviceRefill,
-        StrictDevicePluginSpec, is_plugin_fused_node, plugin_host_kv_tail_rows,
+        CompletedDeviceDispatch, ExternalDeviceInvocation, NativePluginSpec, PendingDeviceDispatch,
+        PluginContract, PluginDeviceAllocation, PluginDeviceEnumeration, PluginDeviceFactory,
+        PluginDeviceGeometry, PluginDeviceInput, PluginDeviceOutput, PluginDeviceStream,
+        PluginDeviceTensor, PluginHardwareDevice, PluginOutputDisposition, PluginPlacement,
+        PreparedBudgetedDispatch, PreparedDeviceDispatch, PreparedDeviceInvocation,
+        StagedDeviceRefill, StrictDevicePluginSpec, is_plugin_fused_node, plugin_host_kv_tail_rows,
         plugin_host_retained_kv_tail_rows, plugin_shape_graph, plugin_supports_host_alias,
     };
     #[cfg(feature = "staged-kv-tail-test-probe")]
