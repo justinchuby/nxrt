@@ -78,14 +78,7 @@ impl Engine {
         expected: NativeSessionVersion,
         request: &GenerateRequest,
     ) -> anyhow::Result<()> {
-        let session = expected.session_id();
-        let current = self
-            .native_sessions
-            .get(&session)
-            .map(|state| NativeSessionVersion::capture(self.session_fork_origin, session, state));
-        if current != Some(expected) {
-            return Err(NativeSessionConflict { session }.into());
-        }
+        self.native_state_at_version(expected)?;
         anyhow::ensure!(
             matches!(
                 (&request.prompt, request.options.session_prompt_mode),

@@ -334,6 +334,33 @@ mod admission_tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn native_promotion_refuses_distinct_workers_with_colliding_ids() -> anyhow::Result<()> {
+        let driver = two_native_workers();
+        let a = driver.create_session().await?;
+        let b = driver.create_session().await?;
+        assert_ne!(a.worker, b.worker);
+        assert_eq!(a.engine_session_id, b.engine_session_id);
+        let leases = crate::lease::SessionLeases::with_shards(1);
+        let acquire = |placement| {
+            leases
+                .acquire(driver.binding(placement), "promotion")
+                .unwrap()
+        };
+        let parent = driver.native_session_version(&acquire(a)).await?;
+        let child = driver.native_session_version(&acquire(b)).await?;
+        let refusal = driver
+            .promote_native_session_at_version(acquire(a), parent, acquire(b), child)
+            .await
+            .unwrap_err();
+        assert!(refusal.to_string().contains("same worker"), "{refusal:#}");
+        assert_eq!(leases.held(), 0);
+        assert_eq!(driver.native_session_version(&acquire(a)).await?, parent);
+        assert_eq!(driver.native_session_version(&acquire(b)).await?, child);
+        driver.shutdown();
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn disconnected_versioned_turn_releases_queued_lease_without_advancing()
     -> anyhow::Result<()> {
         let driver = two_native_workers();
@@ -2903,12 +2930,10 @@ mod native_batch_queue_tests {
 mod native_fork_publication_tests {
     use super::*;
 
-    #[tokio::test]
-    async fn driver_fork_retains_source_lease_until_registry_publication_or_cleanup()
-    -> anyhow::Result<()> {
+    fn runtime() -> anyhow::Result<crate::Runtime> {
         let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests/fixtures/tiny-native-random-state");
-        let state = crate::AppState::load_with_config(
+        crate::AppState::load_with_config(
             &directory,
             Some("native-fork-lease".into()),
             crate::ServerConfig {
@@ -2920,7 +2945,151 @@ mod native_fork_publication_tests {
                 },
                 ..Default::default()
             },
-        )?;
+        )
+    }
+
+    #[tokio::test]
+    async fn driver_selects_exact_live_versions_and_holds_both_leases_until_publication()
+    -> anyhow::Result<()> {
+        use nxrt_engine::{NativeSessionConflict, NativeSessionVersion, SessionPosition};
+
+        async fn advance(
+            driver: &EngineDriver,
+            lease: SessionLeaseGuard,
+            base: NativeSessionVersion,
+        ) -> anyhow::Result<(NativeSessionVersion, GenerateResult)> {
+            let mut request = GenerateRequest::new(nxrt_engine::GeneratePrompt::TokenIds(vec![0]));
+            request.options.session_prompt_mode = nxrt_engine::SessionPromptMode::Append;
+            request.options.max_new_tokens = 1;
+            request.options.temperature = 0.;
+            request.options.stop_on_eos = false;
+            let (turn, receipt) = driver
+                .generate_native_at_version(
+                    lease,
+                    base,
+                    request,
+                    ToolCallPolicy::Disabled,
+                    GenerationDelivery::Buffered,
+                )
+                .await?;
+            turn.admission.await??;
+            let mut events = turn.events;
+            while let Some(event) = events.recv().await {
+                match event {
+                    DriverEvent::Finished(result) => {
+                        return Ok((receipt.committed_version().unwrap(), result));
+                    }
+                    DriverEvent::Error(error) => return Err(error.into()),
+                    _ => {}
+                }
+            }
+            anyhow::bail!("missing completion")
+        }
+
+        let state = runtime()?;
+        let handle = state
+            .registry
+            .resolve("native-fork-lease")?
+            .context("loaded model")?;
+        let driver = &handle.engine;
+        let sessions = &state.sessions;
+        let lease = |id: &str| -> anyhow::Result<_> {
+            Ok(sessions.acquire(sessions.get(id)?.context("missing session")?, id)?)
+        };
+        let parent = crate::conversation::create_session(&state).await?;
+        let initial = driver.native_session_version(&lease(&parent)?).await?;
+        let (base, _) = advance(driver, lease(&parent)?, initial).await?;
+        let child =
+            crate::conversation::fork_session(&state, &parent, SessionPosition::new(2)).await?;
+        let first = driver.native_session_version(&lease(&child)?).await?;
+        let (middle, _) = advance(driver, lease(&child)?, first).await?;
+        let leaf =
+            crate::conversation::fork_session(&state, &child, SessionPosition::new(4)).await?;
+        let tip = driver.native_session_version(&lease(&leaf)?).await?;
+        let (tip, _) = advance(driver, lease(&leaf)?, tip).await?;
+        assert!(
+            driver
+                .promote_native_session_at_version(lease(&parent)?, base, lease(&leaf)?, tip,)
+                .await
+                .is_err()
+        );
+        let selected = driver
+            .promote_native_session_at_version(lease(&child)?, middle, lease(&leaf)?, tip)
+            .await?;
+        assert_ne!(selected, middle);
+        assert_eq!(sessions.leases().held(), 0);
+        crate::conversation::delete_session(&state, &leaf).await?;
+        let choose = |parent_stamp, child_stamp| -> anyhow::Result<_> {
+            Ok(Box::pin(driver.promote_native_session_at_version(
+                lease(&parent)?,
+                parent_stamp,
+                lease(&child)?,
+                child_stamp,
+            )))
+        };
+
+        for (p, c) in [(selected, base), (base, first)] {
+            let err = choose(p, c)?.await.unwrap_err();
+            assert!(err.is::<NativeSessionConflict>(), "{err:#}");
+            assert_eq!(driver.native_session_version(&lease(&parent)?).await?, base);
+            assert_eq!(
+                driver.native_session_version(&lease(&child)?).await?,
+                selected
+            );
+        }
+
+        // Drop before worker admission, then lose the reply after publication.
+        for cancel_queued in [true, false] {
+            let release = admission_tests::block_worker(driver).await;
+            let mut pending = choose(base, selected)?;
+            tokio::select! {
+                biased;
+                done = &mut pending => panic!("blocked worker completed: {done:?}"),
+                _ = tokio::task::yield_now() => {}
+            }
+            let mut reply = Some(pending);
+            if cancel_queued {
+                drop(reply.take());
+            }
+            assert!(lease(&parent).is_err());
+            assert!(lease(&child).is_err());
+            release.send(()).unwrap();
+            admission_tests::wait_for_prior_commands(driver).await;
+            drop(reply);
+            assert_eq!(sessions.leases().held(), 0);
+            let now = driver.native_session_version(&lease(&parent)?).await?;
+            assert_eq!(now == base, cancel_queued);
+            assert_eq!(
+                driver.native_session_version(&lease(&child)?).await?,
+                selected
+            );
+        }
+        assert!(
+            choose(base, selected)?
+                .await
+                .unwrap_err()
+                .is::<NativeSessionConflict>()
+        );
+        let promoted = driver.native_session_version(&lease(&parent)?).await?;
+        assert_eq!(
+            driver
+                .session_token_count(lease(&parent)?.placement())
+                .await?,
+            6
+        );
+        let (_, oracle) = advance(driver, lease(&child)?, selected).await?;
+        crate::conversation::delete_session(&state, &child).await?;
+        let (_, actual) = advance(driver, lease(&parent)?, promoted).await?;
+        assert_eq!(actual.token_ids.as_slice(), oracle.token_ids.as_slice());
+        crate::conversation::delete_session(&state, &parent).await?;
+        assert_eq!(driver.worker_statuses()[0].worker.live_sessions, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn driver_fork_retains_source_lease_until_registry_publication_or_cleanup()
+    -> anyhow::Result<()> {
+        let state = runtime()?;
         let handle = state
             .registry
             .resolve("native-fork-lease")?

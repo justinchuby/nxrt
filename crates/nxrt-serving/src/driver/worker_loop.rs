@@ -1008,6 +1008,21 @@ pub(super) fn handle_driver_command(
             })();
             complete_driver_reply(engine, completion, response, result, source);
         }
+        DriverCommand::PromoteNativeSession {
+            parent,
+            expected_parent,
+            child,
+            selected,
+            response,
+        } => {
+            // An abandoned queued choice cannot commit. Once admitted the
+            // worker finishes atomically even if the receiver disappears.
+            if response.is_closed() {
+                return;
+            }
+            let result = engine.promote_native_session_at_version(expected_parent, selected);
+            complete_driver_reply(engine, completion, response, result, (parent, child));
+        }
         DriverCommand::SpeculativeControl {
             operation,
             response,

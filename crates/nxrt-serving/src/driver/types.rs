@@ -262,6 +262,13 @@ pub enum DriverCommand {
         child_id: String,
         response: oneshot::Sender<anyhow::Result<()>>,
     },
+    PromoteNativeSession {
+        parent: SessionLeaseGuard,
+        expected_parent: nxrt_engine::NativeSessionVersion,
+        child: SessionLeaseGuard,
+        selected: nxrt_engine::NativeSessionVersion,
+        response: oneshot::Sender<anyhow::Result<nxrt_engine::NativeSessionVersion>>,
+    },
     CloseSession {
         lease: SessionLeaseGuard,
         accounting: SessionCloseAccounting,

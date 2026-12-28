@@ -59,3 +59,20 @@ pub struct NativeSessionConflict {
     "Versioned Native generation needs exact token IDs for Append mode or the complete text or token IDs for Full mode. Use a workflow for multi-row inputs or media"
 )]
 pub struct InvalidNativeSessionPrompt;
+
+impl Engine {
+    /// Compare the complete owner identity under the borrow used by the
+    /// operation. A stamp never admits a lookup by local session ID alone.
+    pub(super) fn native_state_at_version(
+        &self,
+        expected: NativeSessionVersion,
+    ) -> Result<&NativeSessionState, NativeSessionConflict> {
+        let session = expected.session_id();
+        self.native_sessions
+            .get(&session)
+            .filter(|state| {
+                NativeSessionVersion::capture(self.session_fork_origin, session, state) == expected
+            })
+            .ok_or(NativeSessionConflict { session })
+    }
+}

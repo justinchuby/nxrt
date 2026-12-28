@@ -310,6 +310,15 @@ the same tokens and length. Drop the receiver while each delivery mode is
 queued. The owner must release its lease without advancing or issuing a
 new version.
 
+The [Native selection tests](../../../crates/nxrt-engine/src/engine/session_fork/native/tests.rs)
+check stale decisions before capture. Exhaust Host headroom, refuse an
+active capture, then park the selected child and publish its retained cut
+under pressure while a third session runs. Compare both continuations.
+The [serving tests](../../../crates/nxrt-serving/src/driver/tests.rs) promote
+a nested RNG branch one edge at a time. Check wrong leases, colliding worker
+IDs, queue cancellation, a lost success reply and retry against a stale
+base. After closing the child, continue from the parent and compare output.
+
 The loader test creates eight stores under one package mapping scope
 before requesting a digest. Eight concurrent requests must scan the same
 typed extent once. After seven stores close, the last store reuses that

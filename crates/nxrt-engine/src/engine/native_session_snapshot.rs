@@ -350,6 +350,35 @@ impl Engine {
         Ok(())
     }
 
+    /// Publish a live child's exact observed turn while retaining the child.
+    /// Both versions must still be current. Use a pinned checkpoint instead
+    /// when the child must continue exploring before the decision.
+    pub fn promote_native_session_at_version(
+        &mut self,
+        expected_parent: NativeSessionVersion,
+        selected: NativeSessionVersion,
+    ) -> anyhow::Result<NativeSessionVersion> {
+        self.require_native_snapshot_backend()?;
+        // Reject stale decisions and unrelated children before any capture.
+        let parent = self.native_state_at_version(expected_parent)?;
+        require_healthy(expected_parent.session_id(), parent)?;
+        let child = self.native_state_at_version(selected)?;
+        anyhow::ensure!(
+            child
+                .fork_point
+                .as_ref()
+                .is_some_and(|point| point.parent == expected_parent),
+            "Native selection requires a direct child of this unchanged parent. Fork a fresh candidate from the current parent"
+        );
+        // Plan only a complete Host cut. A device-local restore point cannot
+        // authorize installation on a different logical owner.
+        let cut = self.plan_native_checkpoint(
+            selected.session_id(),
+            SessionPosition::new(child.tokens.len()),
+        )?;
+        self.promote_native_session_checkpoint(expected_parent, &cut)
+    }
+
     /// Adopt the selected exact Host checkpoint of a direct child. The parent
     /// must still be at the version from which that child forked. A pin remains
     /// selectable after the child advances or closes. The child is never mutated.
@@ -362,14 +391,7 @@ impl Engine {
     ) -> anyhow::Result<NativeSessionVersion> {
         self.require_native_snapshot_backend()?;
         let target = expected_parent.session_id();
-        let parent = self
-            .native_sessions
-            .get(&target)
-            .filter(|state| {
-                NativeSessionVersion::capture(self.session_fork_origin, target, state)
-                    == expected_parent
-            })
-            .ok_or(NativeSessionConflict { session: target })?;
+        let parent = self.native_state_at_version(expected_parent)?;
         require_healthy(target, parent)?;
         let point = selected.fork_point.as_ref().context(
             "Native checkpoint has no preserved fork point. Select a committed continuation of the original fork"
