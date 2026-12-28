@@ -19780,32 +19780,120 @@ fn explicit_cpu_completes_live_calls_beside_a_custom_host_offer() {
 }
 
 #[test]
-fn standalone_cpu_fallback_keeps_a_legacy_split_when_the_primary_has_a_compiler() {
-    let graph = build_chain(&["Neg", "Relu"]);
-    let ids = graph.topological_order().unwrap();
+fn standalone_cpu_completes_an_explicit_host_pair_without_leaf_discovery() {
+    // Both providers can also execute singleton kernels. An explicit CPU
+    // authorizes completion, including a compiler fork only for the missing work.
+    for declared in [false, true] {
+        let graph = build_chain(&["Neg", "Relu"]);
+        let ids = graph.topological_order().unwrap();
+        let cpu = cpu_slot(1).provider;
+        let mut primary = AcceleratorEp::new(vec!["Neg"]);
+        primary.host_model_paths = Some(ModelPathLog::default());
+        primary.return_host_artifact = true;
+        if declared {
+            primary.automatic_host_fallback = Some(cpu.clone());
+        }
+        let primary = Arc::new(primary);
+        let probes = SOURCE_LEAF_DISCOVERY_CALLS.get();
+        let mut session = crate::session_build::build_ordered_with_mode(
+            graph,
+            weights(),
+            crate::ExecutionProviderOrder::new(primary.clone()),
+            false,
+            true,
+            Some(cpu.clone()),
+            None,
+            &OnnxLoadLimits::default(),
+        )
+        .unwrap();
+        let routing = session.routing().expect("both regions must be selected");
+        let plan = &routing.program.plan;
+        assert!(plan.is_compiled_host_cover(), "declared={declared}");
+        assert_eq!(SOURCE_LEAF_DISCOVERY_CALLS.get(), probes);
+        assert_eq!(
+            plan.node_placement,
+            HashMap::from([(ids[0], EpId(0)), (ids[1], EpId(1))])
+        );
+        assert_eq!(plan.partitions.len(), 2);
+        assert!(
+            plan.partitions
+                .iter()
+                .all(|part| matches!(part.execution, PartitionExecution::CompiledHost(_)))
+        );
+        assert_eq!(primary.compiled_host_claims.lock().unwrap().len(), 1);
+        assert!(Arc::ptr_eq(session.allocation_provider(), &cpu));
+        assert!(cpu.host_region_compiler().is_none());
+        assert!(
+            routing.program.providers[&EpId(1)]
+                .host_region_compiler()
+                .is_some()
+        );
+        for values in [[-1., 2., -3., 4.], [2., -4., -1., 0.]] {
+            let x = Tensor::from_f32(&[4], &values).unwrap();
+            assert_eq!(
+                session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
+                values.map(|v| (-v).max(0.))
+            );
+        }
+    }
+}
+
+#[test]
+fn explicit_host_pair_does_not_retry_a_selected_compile_failure_as_leaves() {
     let mut primary = AcceleratorEp::new(vec!["Neg"]);
-    let offer_queries = ModelPathLog::default();
-    primary.host_model_paths = Some(offer_queries.clone());
-    let cpu = cpu_slot(1).provider;
+    primary.host_model_paths = Some(ModelPathLog::default());
+    // The compiler offers Neg but deliberately fails during Compile.
+    let primary = Arc::new(primary);
+    let probes = SOURCE_LEAF_DISCOVERY_CALLS.get();
+    let error = crate::session_build::build_ordered_with_mode(
+        build_chain(&["Neg", "Relu"]),
+        weights(),
+        crate::ExecutionProviderOrder::new(primary.clone()),
+        false,
+        true,
+        Some(cpu_slot(1).provider),
+        None,
+        &OnnxLoadLimits::default(),
+    )
+    .err()
+    .expect("selected Compile failure must be terminal");
+    assert!(
+        error.to_string().contains("recorded model source path"),
+        "{error}"
+    );
+    assert_eq!(primary.compiled_host_claims.lock().unwrap().len(), 1);
+    assert_eq!(SOURCE_LEAF_DISCOVERY_CALLS.get(), probes);
+}
+
+#[test]
+fn explicit_host_pair_without_a_retained_offer_keeps_standalone_coverage() {
+    let forks = Arc::new(AtomicUsize::new(0));
+    let mut fallback = AcceleratorEp::new(vec!["Relu"]);
+    fallback.device = DeviceId::cpu();
+    fallback.host_compiler_forks = Some(forks.clone());
+    fallback.host_compiler_fork_failure = Some("unused completion compiler");
+    let fallback: Arc<dyn ExecutionProvider> = Arc::new(fallback);
+    let queries = ModelPathLog::default();
+    let mut primary = AcceleratorEp::new(vec!["Neg"]);
+    primary.host_model_paths = Some(queries.clone());
+    primary.host_offers = Some(Vec::new());
     let mut session = crate::session_build::build_ordered_with_mode(
-        graph,
+        build_chain(&["Neg", "Relu"]),
         weights(),
         crate::ExecutionProviderOrder::new(Arc::new(primary)),
         false,
         true,
-        Some(cpu.clone()),
+        Some(fallback.clone()),
         None,
         &OnnxLoadLimits::default(),
     )
-    .expect("the standalone CPU can complete the primary's legacy partition");
+    .unwrap();
+    assert_eq!(queries.lock().unwrap().len(), 1);
+    assert_eq!(forks.load(Ordering::Relaxed), 0);
+    assert!(Arc::ptr_eq(session.allocation_provider(), &fallback));
     let plan = &session.routing().unwrap().program.plan;
+    assert_eq!(plan.partitions.len(), 2);
     assert!(!plan.is_compiled_host_cover());
-    assert_eq!(
-        plan.node_placement,
-        HashMap::from([(ids[0], EpId(0)), (ids[1], EpId(1))])
-    );
-    assert!(offer_queries.lock().unwrap().is_empty());
-    assert!(Arc::ptr_eq(session.allocation_provider(), &cpu));
     let x = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
     assert_eq!(
         session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
@@ -22803,17 +22891,34 @@ fn automatic_host_placement_does_not_discover_a_self_fallback() {
 }
 
 #[test]
-fn installed_cpu_compiler_decline_preserves_the_legacy_split() {
-    let graph = build_chain(&["Neg", "RandomUniformLike"]);
+fn installed_cpu_compiler_decline_keeps_the_selected_primary_region() {
     let weights = weights();
     let limits = OnnxLoadLimits::default();
     let input = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
-    for opt_in in [false, true] {
-        let mut fallback = AcceleratorEp::new(vec!["RandomUniformLike"]);
+    for (opt_in, partial) in [(false, false), (true, false), (false, true), (true, true)] {
+        let graph = if partial {
+            build_chain(&["Neg", "Relu", "RandomUniformLike"])
+        } else {
+            build_chain(&["Neg", "RandomUniformLike"])
+        };
+        let ids = graph.topological_order().unwrap();
+        let offers = if partial {
+            let node = graph.node(ids[1]);
+            vec![SourceRegionClaim {
+                node_ids: vec![node.id()],
+                input_values: node.input_values().collect(),
+                output_values: node.output_values().collect(),
+                lowered_work: None,
+            }]
+        } else {
+            Vec::new()
+        };
+        let mut fallback = AcceleratorEp::new(vec!["Relu", "RandomUniformLike"]);
         fallback.device = DeviceId::cpu();
         let fallback_queries = ModelPathLog::default();
         fallback.host_model_paths = Some(fallback_queries.clone());
-        fallback.host_offers = Some(vec![]);
+        fallback.host_offers = Some(offers);
+        fallback.must_not_probe = vec!["Neg"];
         let fallback = Arc::new(fallback);
 
         let mut primary = AcceleratorEp::new(vec!["Neg"]);
@@ -22824,6 +22929,7 @@ fn installed_cpu_compiler_decline_preserves_the_legacy_split() {
             primary.automatic_host_fallback = Some(fallback.clone());
         }
         let primary = Arc::new(primary);
+        let probes = SOURCE_LEAF_DISCOVERY_CALLS.get();
         let mut session = crate::session_build::build_ordered_with_mode(
             graph.clone(),
             weights.clone(),
@@ -22836,15 +22942,18 @@ fn installed_cpu_compiler_decline_preserves_the_legacy_split() {
         )
         .unwrap_or_else(|error| panic!("compiler opt-in={opt_in}: {error}"));
         let plan = &session.routing().unwrap().program.plan;
+        assert_eq!(SOURCE_LEAF_DISCOVERY_CALLS.get() - probes, 1);
         assert_eq!(plan.partitions.len(), 2);
-        assert!(
-            plan.partitions
-                .iter()
-                .all(|region| region.execution == PartitionExecution::Extracted)
-        );
-        assert_eq!(primary_queries.lock().unwrap().len(), usize::from(opt_in));
-        assert_eq!(fallback_queries.lock().unwrap().len(), usize::from(opt_in));
-        assert!(primary.compiled_host_claims.lock().unwrap().is_empty());
+        assert_eq!(plan.partitions[0].nodes, ids[..1]);
+        assert_eq!(plan.partitions[1].nodes, ids[1..]);
+        assert!(matches!(
+            plan.partitions[0].execution,
+            PartitionExecution::CompiledHost(_)
+        ));
+        assert_eq!(plan.partitions[1].execution, PartitionExecution::Extracted);
+        assert_eq!(primary_queries.lock().unwrap().len(), 2);
+        assert_eq!(fallback_queries.lock().unwrap().len(), 1);
+        assert_eq!(primary.compiled_host_claims.lock().unwrap().len(), 1);
         assert!(fallback.compiled_host_claims.lock().unwrap().is_empty());
         let owner: Arc<dyn ExecutionProvider> = fallback;
         assert!(Arc::ptr_eq(session.allocation_provider(), &owner));
@@ -22860,7 +22969,7 @@ fn installed_cpu_compiler_decline_preserves_the_legacy_split() {
 }
 
 #[test]
-fn automatic_host_discovery_retries_a_declining_fork_with_the_original_cpu() {
+fn automatic_host_discovery_preserves_the_primary_when_a_cpu_fork_declines() {
     let graph = build_chain(&["Neg", "RandomUniformLike"]);
     let forks = Arc::new(AtomicUsize::new(0));
     let mut fallback = AcceleratorEp::new(vec![]);
@@ -22868,7 +22977,8 @@ fn automatic_host_discovery_retries_a_declining_fork_with_the_original_cpu() {
     fallback.host_compiler_forks = Some(forks.clone());
     let fallback: Arc<dyn ExecutionProvider> = Arc::new(fallback);
     let mut primary = AcceleratorEp::new(vec!["Neg"]);
-    primary.host_model_paths = Some(ModelPathLog::default());
+    let queries = ModelPathLog::default();
+    primary.host_model_paths = Some(queries.clone());
     primary.return_host_artifact = true;
     primary.automatic_host_fallback = Some(fallback.clone());
     let mut session = crate::session_build::build_ordered_with_mode(
@@ -22883,6 +22993,11 @@ fn automatic_host_discovery_retries_a_declining_fork_with_the_original_cpu() {
     )
     .unwrap();
     assert_eq!(forks.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        queries.lock().unwrap().len(),
+        2,
+        "one query and one compile"
+    );
     assert!(Arc::ptr_eq(session.allocation_provider(), &fallback));
     let routing = session
         .routing()

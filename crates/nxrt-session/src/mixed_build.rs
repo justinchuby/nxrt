@@ -2,7 +2,7 @@ use super::*;
 use crate::hetero::{
     AutomaticHostCover, DeviceBuild, DeviceCoverPolicy, DeviceSearch, HeterogeneousPlan,
     HostCompilerFork, OrderedDeviceOffers, OrderedHostTerminal, Partition, PlacementDecision,
-    PrepareHostFallback, ProviderPlacement, RegionSource, bind_discovered_host_cover,
+    ProviderPlacement, RegionSource, bind_discovered_host_cover,
 };
 use crate::plugin_provider::{DevicePlacement, resident_device_plugin};
 
@@ -963,7 +963,7 @@ pub(super) fn build_with_placement(
         automatic_host_fallback(&graph, &ep, &environment)
     };
     let (host_fallback, no_declared_fallback) = match host_fallback {
-        Some(AutomaticHostFallback::Explicit {
+        Some(AutomaticHostFallback::WholeFirst {
             cpu,
             has_live_functions,
         }) => {
@@ -986,7 +986,7 @@ pub(super) fn build_with_placement(
                 has_live_functions,
             );
         }
-        Some(AutomaticHostFallback::Declared(cpu)) => (Some(cpu), false),
+        Some(AutomaticHostFallback::Regions(pair)) => (Some(pair), false),
         Some(AutomaticHostFallback::NoDeclaredFallback) => (None, true),
         None => (None, false),
     };
@@ -1397,10 +1397,17 @@ fn ordered_device_decline(selection: Selection, error: SessionError) -> SessionE
     }
 }
 
+struct HostPair {
+    cpu: Arc<dyn ExecutionProvider>,
+    /// Only discovery can decline back to the original standalone candidates.
+    /// A selected compiler failure is always terminal.
+    retry_standalone: bool,
+}
+
 enum AutomaticHostFallback {
     NoDeclaredFallback,
-    Declared(Arc<dyn ExecutionProvider>),
-    Explicit {
+    Regions(HostPair),
+    WholeFirst {
         cpu: Arc<dyn ExecutionProvider>,
         has_live_functions: bool,
     },
@@ -1440,28 +1447,51 @@ fn automatic_host_fallback(
         return None;
     }
     let has_live_functions = nxrt_executor::contains_model_function_calls(graph);
-    if let Some(fallback) = declared {
-        return (!has_live_functions).then_some(AutomaticHostFallback::Declared(fallback));
+    if let Some(cpu) = declared {
+        return (!has_live_functions).then(|| {
+            AutomaticHostFallback::Regions(HostPair {
+                retry_standalone: cpu.host_region_compiler().is_some(),
+                cpu,
+            })
+        });
     }
-    let fallback = configured?;
-    let closed_host_pair = crate::placement::compile_only_host_compiler(ep.as_ref())
-        || (!has_live_functions
-            // Keep the CPU-primary fast path that moves the graph into
-            // the executor without cloning it for a speculative retry.
-            && ep.device_type() != DeviceType::Cpu
-            && crate::placement::allows_implicit_host_compiler(ep.as_ref())
-            && resident_device_plugin(ep.as_ref()).is_none()
-            && crate::placement::compile_only_host_compiler(fallback.as_ref()));
-    (matches!(environment.placement_mode.selection, Selection::Automatic)
-        && ep.device_type() != DeviceType::Cuda
-        && closed_host_pair
-        && !Arc::ptr_eq(ep, fallback)
-        && graph.subgraphs().is_empty()
-        && crate::hetero::is_unprepared_region_source(graph)
-        && crate::hetero::validate_host_split_boundary(graph).is_ok())
-    .then(|| AutomaticHostFallback::Explicit {
-        cpu: fallback.clone(),
-        has_live_functions,
+    let cpu = configured?;
+    if !matches!(environment.placement_mode.selection, Selection::Automatic)
+        || ep.device_type() == DeviceType::Cuda
+        || Arc::ptr_eq(ep, cpu)
+        || !graph.subgraphs().is_empty()
+        || !crate::placement::allows_implicit_host_compiler(ep.as_ref())
+        || resident_device_plugin(ep.as_ref()).is_some()
+        || !crate::hetero::is_unprepared_region_source(graph)
+        || crate::hetero::validate_host_split_boundary(graph).is_err()
+    {
+        return None;
+    }
+    // A closed primary or completion cannot form an ordinary split.
+    // Preserve its whole-provider preparation priority. A standalone CPU
+    // primary can still move the graph directly into its executor.
+    let closed_primary = ep.requires_closed_source_regions();
+    if !closed_primary && (has_live_functions || ep.device_type() == DeviceType::Cpu) {
+        return None;
+    }
+    if closed_primary || crate::placement::compile_only_host_compiler(cpu.as_ref()) {
+        return Some(AutomaticHostFallback::WholeFirst {
+            cpu: cpu.clone(),
+            has_live_functions,
+        });
+    }
+    // The caller supplied this exact completion provider. Use the same
+    // discovery, cost checks and lazy CPU compiler as a provider-selected
+    // pair. A discovery decline must preserve the original standalone split.
+    (crate::placement::allows_implicit_host_compiler(cpu.as_ref())
+        && !cpu.requires_exclusive_graph_claim()
+        && !cpu.requires_closed_source_regions()
+        && resident_device_plugin(cpu.as_ref()).is_none())
+    .then(|| {
+        AutomaticHostFallback::Regions(HostPair {
+            cpu: cpu.clone(),
+            retry_standalone: true,
+        })
     })
 }
 
@@ -1470,7 +1500,7 @@ fn try_build(
     weights: &Arc<WeightStore>,
     ep: &Arc<dyn ExecutionProvider>,
     environment: &mut SessionBuildEnvironment,
-    host_fallback: Option<Arc<dyn ExecutionProvider>>,
+    host_fallback: Option<HostPair>,
     no_declared_fallback: bool,
 ) -> Result<Option<SessionPlan>> {
     let BuildPlacement {
@@ -1521,15 +1551,20 @@ fn try_build(
         .graph(graph, 0)?;
         return Ok(None);
     }
-    let cpu = match host_fallback {
-        Some(cpu) => {
+    let (cpu, retry_standalone) = match host_fallback {
+        Some(HostPair {
+            cpu,
+            retry_standalone,
+        }) => {
             validate_cpu_fallback(cpu.as_ref())?;
-            cpu
+            (cpu, retry_standalone)
         }
-        None => resolve_cpu_fallback(environment.selected.fallback_ep.as_ref())?,
+        None => (
+            resolve_cpu_fallback(environment.selected.fallback_ep.as_ref())?,
+            false,
+        ),
     };
-    let installed_host_compiler = discover_host && cpu.host_region_compiler().is_some();
-    let original_resources = if installed_host_compiler {
+    let original_resources = if retry_standalone {
         environment.selected.execution_resources.clone()
     } else {
         None
@@ -1553,41 +1588,31 @@ fn try_build(
         },
     ];
     if discover_host {
-        let discover = |providers: &mut [ProviderPlacement],
-                        prepare: Option<&PrepareHostFallback<'_>>| {
-            crate::hetero::plan_automatic_host_cover(
-                graph,
-                providers,
-                weights,
-                limits,
-                environment.selected.model_path.as_deref(),
-                environment.placement_mode.preparation,
-                prepare,
-            )
-        };
         let prepare = || {
-            let compiler =
-                compiled_host_fallback(&cpu, weights, limits)?.unwrap_or_else(|| Arc::clone(&cpu));
+            let Some(compiler) = compiled_host_fallback(&cpu, weights, limits)? else {
+                return Ok(Some(Arc::clone(&cpu)));
+            };
             attach_host_compiler(&compiler, environment.selected.shared_weights.as_deref())?;
             Ok(Some(compiler))
         };
-        let result = discover(&mut providers, Some(&prepare));
-        let result = if !Arc::ptr_eq(&providers[1].provider, &cpu)
-            && matches!(
-                &result,
-                Err(SessionError::UnsupportedOp { .. }
-                    | SessionError::HeterogeneousExecutionUnsupported { .. })
-            ) {
-            // Some eligible legacy splits need CPU leaf behavior (for example
-            // scoped random state). Retry only discovery; never retry Compile.
-            attach_host_compiler(&cpu, environment.selected.shared_weights.as_deref())?;
-            providers[1].provider = Arc::clone(&cpu);
-            discover(&mut providers, None)
-        } else {
-            result
-        };
-        match result {
+        match crate::hetero::plan_automatic_host_cover(
+            graph,
+            &mut providers,
+            weights,
+            limits,
+            environment.selected.model_path.as_deref(),
+            environment.placement_mode.preparation,
+            Some(&prepare),
+        ) {
             Ok(AutomaticHostCover::Regions(plan)) => {
+                if providers[1].provider.host_region_compiler().is_none()
+                    && plan
+                        .partitions
+                        .iter()
+                        .any(|part| part.ep == providers[1].ep)
+                {
+                    attach_host_compiler(&cpu, environment.selected.shared_weights.as_deref())?;
+                }
                 let session = build_host_candidate(
                     plan,
                     graph,
@@ -1609,17 +1634,16 @@ fn try_build(
             | Err(
                 SessionError::UnsupportedOp { .. }
                 | SessionError::HeterogeneousExecutionUnsupported { .. },
-            )) if installed_host_compiler => {
-                // Before installed compilers could opt into Host discovery,
-                // these sessions could still use the ordinary leaf classifier.
-                // Preserve that compatibility path, not a second compilation probe.
+            )) if retry_standalone => {
+                // No compiler has accepted a cover. Keep the original
+                // candidates and their resource scope for standalone discovery.
                 if ep.device_type() == DeviceType::Cpu
                     || !legacy_source_is_eligible(&mut environment.placement_mode)?
                 {
                     return Ok(None);
                 }
                 if let Err(error) = decline {
-                    tracing::trace!(%error, "checking legacy placement after the installed Host compiler declined");
+                    tracing::trace!(%error, "checking standalone placement after Host discovery declined");
                 }
                 environment.selected.execution_resources = original_resources;
             }
