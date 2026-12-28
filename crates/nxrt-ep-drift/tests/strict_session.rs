@@ -21441,6 +21441,12 @@ fn strict_packed_spatial_convolutions() -> anyhow::Result<()> {
             ((2, 4, 1, 8, 3), 32, 32, true),
             ((1, 6, 1, 16, 3), 64, 32, true),
             ((2, 3, 1, 64, 3), 32, 64, true),
+            // Fragments can wrap to the next row inside one matrix tile.
+            // Exercise both incomplete vectors and a partially occupied tile.
+            ((1, 5, 1, 24, 3), 32, 32, false),
+            ((2, 3, 1, 12, 3), 32, 32, true),
+            ((1, 5, 1, 11, 3), 32, 64, true),
+            ((3, 3, 1, 5, 3), 32, 32, false),
             // Cross both input and output bank offsets on a wide spatial grid.
             ((2, 4, 1, 64, 3), 64, 128, true),
             // A second wide output tile must use its own bias and filter offsets.
@@ -21553,7 +21559,7 @@ fn strict_packed_spatial_convolutions() -> anyhow::Result<()> {
                     "{dtype:?} height={height} stride={stride} sign={sign}"
                 );
             }
-            if stride == 1 && height >= 3 && kernel_width == 3 && width % 8 == 0 {
+            if stride == 1 && height >= 3 && kernel_width == 3 && (width % 8 == 0 || inputs == 32) {
                 // A padded tap must be skipped, even with nonfinite weights.
                 let ones = Tensor::from_raw(dtype, xs, &encode(&vec![1.; values.len()]))?;
                 let mut weights = vec![0.; ws.iter().product()];
