@@ -533,6 +533,43 @@ impl GraphKernelCompiler for NativeGraphCompiler {
         self.compile_body(request, leaf_provider, Some(pass_context))
     }
 
+    fn prepare_routed_host_region(
+        &self,
+        request: TensorBodyRequest<'_>,
+        leaf: &dyn ExecutionProvider,
+    ) -> nxrt_ep_api::Result<Option<Graph>> {
+        if request.scope != GraphKernelScope::Unscoped
+            || request.output_storage != TensorBodyOutputStorage::CallerProvided
+            || !leaf.can_share_prepared_host_graph()
+            || request.inputs.is_empty()
+        {
+            return Ok(None);
+        }
+        let output = BodyOutputContract::for_request(&request, true);
+        let PreparedGraph::Ready { graph, .. } =
+            self.prepare_tensor_body(&request, leaf, output)?
+        else {
+            return Ok(None);
+        };
+        // The routed executor binds its outputs directly to the caller's
+        // buffers. Dynamic private intermediates and child bodies keep
+        // their own scoped execution and shape checks.
+        if !graph.subgraphs().is_empty()
+            || graph.nodes().values().any(|node| {
+                node.has_runtime_artifact()
+                    || node.input_values().chain(node.output_values()).any(|id| {
+                        graph
+                            .value(id)
+                            .tensor_shape()
+                            .is_none_or(|shape| shape.iter().any(|dim| !dim.is_static()))
+                    })
+            })
+        {
+            return Ok(None);
+        }
+        Ok(Some(*graph))
+    }
+
     fn prepare_required_host_work(
         &self,
         request: TensorBodyRequest<'_>,
@@ -1484,6 +1521,37 @@ impl ScopedHostGraph for Executor {
 }
 
 impl Executor {
+    /// Validate the actual leaf after optimization and static materialization.
+    /// The parent owns the envelope and the buffers at every boundary.
+    #[doc(hidden)]
+    pub fn validate_routed_host_program(
+        &self,
+        resources: Option<&Arc<ExecutionResources>>,
+    ) -> nxrt_ep_api::Result<()> {
+        if !match (self.execution_resources.as_ref(), resources) {
+            (None, None) => true,
+            (Some(actual), Some(expected)) => Arc::ptr_eq(actual, expected),
+            _ => false,
+        } || !self.graph.subgraphs().is_empty()
+        {
+            return Err(EpError::KernelFailed(
+                "compiled Native region changed the prepared resources or added control flow. Preserve the original envelope and the flat region contract".into(),
+            ));
+        }
+        NativeGraphCompiler::validate_scoped_host_body(
+            &self.graph,
+            self.ep.as_ref(),
+            BodyOutputContract {
+                storage: TensorBodyOutputStorage::CallerProvided,
+                selected_host_region: true,
+                owns_random: false,
+                whole_caller_bound_region: false,
+            },
+            true,
+            "routed Host region",
+        )
+    }
+
     /// Adopt a freshly compiled whole Host program rather than running it
     /// through a second executor's scoped I/O adapter.
     #[doc(hidden)]

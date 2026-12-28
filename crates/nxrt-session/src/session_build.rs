@@ -1342,7 +1342,7 @@ pub(crate) fn build_verify_sibling(
     let header = policy.reserve(Some(native.as_slice()))?;
     plan.routing()
         .expect("routed plan")
-        .verify_context(native.len(), header)
+        .verify_context(native.as_slice(), header)
 }
 
 fn build_funded_sibling(
@@ -1369,7 +1369,8 @@ fn build_funded_sibling(
     )?;
     let header = policy.reserve(None)?;
     let mut sibling = if inline_graph.is_none()
-        && let Some(verify) = selected.try_build_verify_context()?
+        && let Some(verify) =
+            selected.try_build_verify_context(nxrt_ep_api::TensorBodyOutputStorage::KernelOwned)?
     {
         SessionPlan::direct(verify)
     } else {

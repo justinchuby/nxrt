@@ -6467,6 +6467,7 @@ impl Partition {
 /// in source port order.
 struct SubgraphExtraction {
     graph: Graph,
+    leaf: Option<Arc<dyn ExecutionProvider>>,
     input_feeds: Vec<(ValueId, String)>,
     output_values: Vec<ValueId>,
 }
@@ -6532,25 +6533,21 @@ fn extract_subgraph(parent: &Graph, partition: &Partition) -> SubgraphExtraction
 
     SubgraphExtraction {
         graph: sub,
+        leaf: None,
         input_feeds,
         output_values: partition.outputs.clone(),
     }
 }
 
-fn extract_compiled_host_region(
+fn compile_host_artifact(
     source: &Graph,
     partition: &Partition,
     claim: &SourceRegionClaim,
     provider: &dyn ExecutionProvider,
     context: &nxrt_ir::graph_rewrite::PassContext,
     execution_resources: Option<&Arc<nxrt_ep_api::resources::ExecutionResources>>,
-) -> Result<SubgraphExtraction> {
-    let compiler = provider.host_region_compiler().ok_or_else(|| {
-        SessionError::Internal(format!(
-            "selected Host region on '{}' lost its compiler; replan with the offering provider",
-            provider.name()
-        ))
-    })?;
+    compiler: &dyn nxrt_ep_api::HostRegionCompiler,
+) -> Result<Graph> {
     let mut graph = source
         .isolate_region(&claim.node_ids, &claim.input_values, &claim.output_values)
         .map_err(|error| {
@@ -6597,6 +6594,71 @@ fn extract_compiled_host_region(
     }
     let boundary: HashSet<_> = partition.outputs.iter().copied().collect();
     graph.replace_node_groups(vec![(partition.nodes.clone(), node)], &boundary);
+    Ok(graph)
+}
+
+fn preserves_host_ports(source: &Graph, claim: &SourceRegionClaim, graph: &Graph) -> bool {
+    graph.inputs().iter().copied().eq(claim
+        .input_values
+        .iter()
+        .copied()
+        .filter(|&id| !source.is_initializer(id)))
+        && graph.outputs() == claim.output_values
+        && graph.inputs().iter().chain(graph.outputs()).all(|&id| {
+            let original = source.value(id);
+            graph.try_value(id).is_some_and(|local| {
+                original.tensor_dtype() == local.tensor_dtype()
+                    && original.tensor_shape() == local.tensor_shape()
+                    && original.layout == local.layout
+            })
+        })
+}
+
+fn extract_compiled_host_region(
+    source: &Graph,
+    partition: &Partition,
+    claim: &SourceRegionClaim,
+    provider: &dyn ExecutionProvider,
+    context: &nxrt_ir::graph_rewrite::PassContext,
+    execution_resources: Option<&Arc<nxrt_ep_api::resources::ExecutionResources>>,
+) -> Result<SubgraphExtraction> {
+    let compiler = provider.host_region_compiler().ok_or_else(|| {
+        SessionError::Internal(format!(
+            "selected Host region on '{}' lost its compiler; replan with the offering provider",
+            provider.name()
+        ))
+    })?;
+    let (mut graph, leaf) = if let Some(prepared) =
+        compiler.prepare_native_region(source, claim, context, execution_resources)?
+    {
+        let leaf = prepared.leaf;
+        let graph = prepared.graph;
+        if leaf.device_id() != provider.device_id()
+            || !leaf.device_id().is_host_accessible()
+            || leaf.synchronous_host_workspace().is_none()
+            || leaf.shared_weight_namespace() != provider.shared_weight_namespace()
+            || !preserves_host_ports(source, claim, &graph)
+        {
+            return Err(SessionError::Internal(format!(
+                "provider '{}' changed the selected Host device, weight namespace or ordered boundary. Return a compatible execution leaf and preserve the source ports",
+                provider.name()
+            )));
+        }
+        (graph, Some(leaf))
+    } else {
+        (
+            compile_host_artifact(
+                source,
+                partition,
+                claim,
+                provider,
+                context,
+                execution_resources,
+                compiler,
+            )?,
+            None,
+        )
+    };
     let input_feeds: Vec<_> = partition
         .inputs
         .iter()
@@ -6605,13 +6667,14 @@ fn extract_compiled_host_region(
         .map(|value| (value, subgraph_value_name(value)))
         .collect();
     graph.set_inputs(input_feeds.iter().map(|(value, _)| *value).collect());
-    for &value in partition.inputs.iter().chain(&partition.outputs) {
-        graph
-            .value_mut(value)
-            .set_name(Some(subgraph_value_name(value)));
+    // Lowering may eliminate an initializer or introduce an internal value
+    // whose original name collides with a generated boundary name.
+    for (id, mut value) in graph.values_iter_mut() {
+        value.set_name(Some(subgraph_value_name(id)));
     }
     Ok(SubgraphExtraction {
         graph,
+        leaf,
         input_feeds,
         output_values: partition.outputs.clone(),
     })
@@ -7587,10 +7650,12 @@ impl NativeRegionBuild {
             .filter(|provider| provider.host_region_compiler().is_none())
             .cloned()
             .or_else(|| self.fallback.clone());
+        let native_body = extraction.leaf.is_some();
+        let leaf = extraction.leaf.unwrap_or_else(|| provider.clone());
         let executor = crate::session_build::build_region(
             extraction.graph,
             Arc::clone(weights),
-            Arc::clone(provider),
+            leaf,
             self.preparation,
             crate::SessionRuntimePolicy {
                 require_cuda: provider.device_type() == nxrt_ir::DeviceType::Cuda,
@@ -7618,6 +7683,15 @@ impl NativeRegionBuild {
                 error => error,
             },
         )?;
+        if native_body {
+            if !offer.is_some_and(|claim| preserves_host_ports(graph, claim, executor.graph())) {
+                return Err(SessionError::Internal(format!(
+                    "provider '{}' changed the prepared Host ports during optimization. Preserve their identity, order and geometry",
+                    provider.name()
+                )));
+            }
+            executor.validate_routed_host_program(self.execution_resources.as_ref())?;
+        }
         // Dense interior outputs use the compiled slot directly. This also
         // protects positional string publication after private graph rewrites.
         let compiled = executor.graph();
@@ -8150,15 +8224,29 @@ impl RegionRouting {
     /// fresh generation, its private compiler products and its own workspace.
     pub(crate) fn verify_context(
         &self,
-        native_count: usize,
+        primary: &[Executor],
         header: crate::sibling_storage::SiblingHeaderCredit,
     ) -> Result<crate::sibling_storage::OwnedSibling> {
         let program = &self.program;
-        let mut native = smallvec::SmallVec::<Executor, 1>::with_capacity(native_count);
+        let mut native = smallvec::SmallVec::<Executor, 1>::with_capacity(primary.len());
         let mut host_preparation = None;
         for (partition, part, index) in program.native_steps() {
             let provider = &program.providers[&partition.ep];
             let offer = partition.selected_source_offer(&program.graph, provider)?;
+            let original = primary.get(index.0).filter(|_| index.0 == native.len()).ok_or_else(|| {
+                SessionError::Internal(format!(
+                    "verify region {} has no matching primary executor. Rebuild the selected region schedule",
+                    index.0
+                ))
+            })?;
+            // A shared source has the exact ordered ports validated at
+            // selection. Rebuild only its lane-local resources and kernels.
+            if let Some(verify) = original
+                .try_build_verify_context(nxrt_ep_api::TensorBodyOutputStorage::CallerProvided)?
+            {
+                native.push(verify);
+                continue;
+            }
             let built = program.build.compile(
                 &program.graph,
                 &program.weights,
@@ -8167,8 +8255,7 @@ impl RegionRouting {
                 offer,
                 &mut host_preparation,
             )?;
-            if index.0 != native.len()
-                || built.outputs != part.output_values
+            if built.outputs != part.output_values
                 || !built
                     .inputs
                     .iter()

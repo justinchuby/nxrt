@@ -1470,6 +1470,20 @@ pub trait HostRegionCompiler: Send + Sync {
         Ok(None)
     }
 
+    /// Offer a privately lowered graph for direct execution in the selected
+    /// caller-bound region. The leaf must retain this registration's device,
+    /// allocation and weight authorities. A decline keeps the artifact
+    /// protocol. An error after selection must never reopen placement.
+    fn prepare_native_region(
+        &self,
+        _graph: &Graph,
+        _claim: &SourceRegionClaim,
+        _context: &nxrt_ir::graph_rewrite::PassContext,
+        _resources: Option<&Arc<crate::resources::ExecutionResources>>,
+    ) -> Result<Option<PreparedHostRegion>> {
+        Ok(None)
+    }
+
     /// Preserve the prepared caller resource envelope exactly, or decline if
     /// this compiler cannot use it. Do not prepare replacement scopes for a
     /// partition inside an already admitted execution. The context carries the
@@ -1481,6 +1495,13 @@ pub trait HostRegionCompiler: Send + Sync {
         context: &nxrt_ir::graph_rewrite::PassContext,
         execution_resources: Option<&Arc<crate::resources::ExecutionResources>>,
     ) -> Result<Node>;
+}
+
+/// A private graph with its exact execution leaf and source-coordinate
+/// boundary. The selected executor owns all mutable compiler products.
+pub struct PreparedHostRegion {
+    pub graph: Graph,
+    pub leaf: Arc<dyn ExecutionProvider>,
 }
 
 impl SourceRegionClaim {
@@ -1871,6 +1892,17 @@ pub trait GraphKernelCompiler: Send + Sync {
         _pass_context: &nxrt_ir::graph_rewrite::PassContext,
     ) -> Result<Box<dyn Kernel>> {
         self.compile_tensor_body(request, leaf_provider)
+    }
+
+    /// Authorize direct Native execution of the prepared region. This is
+    /// separate from work estimation. A custom compiler can require its
+    /// own kernel even when it can describe the graph for pricing.
+    fn prepare_routed_host_region(
+        &self,
+        _request: TensorBodyRequest<'_>,
+        _leaf: &dyn ExecutionProvider,
+    ) -> Result<Option<Graph>> {
+        Ok(None)
     }
 
     /// Return the private body on which the leaf may report work when

@@ -191,6 +191,13 @@ fn routed_verify_reserves_private_headers_before_build_and_retries_under_pressur
     drop(pressure);
     assert!(session.enable_verify_sibling().unwrap());
     assert!(session.enable_verify_sibling().unwrap());
+    let verify = session.verify_exec.as_ref().unwrap();
+    assert_eq!(verify.native_regions().len(), 2);
+    for (a, b) in session.exec.native_regions().zip(verify.native_regions()) {
+        assert!(std::ptr::eq(a.graph(), b.graph()));
+        assert!(Arc::ptr_eq(a.provider(), b.provider()));
+        assert_ne!(a.instance_id(), b.instance_id());
+    }
     assert_eq!(books.used(Tier::Host), expected);
     let outputs = session
         .run_verify_sibling_with_device_bindings(&[("x", &x)], &mut [])

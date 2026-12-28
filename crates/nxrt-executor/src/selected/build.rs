@@ -1186,7 +1186,10 @@ impl Executor {
     /// A decline happens before the transaction starts. Never retry an error
     /// by rediscovering placement on a graph that already passed admission.
     #[doc(hidden)]
-    pub fn try_build_verify_context(&self) -> Result<Option<Self>> {
+    pub fn try_build_verify_context(
+        &self,
+        storage: nxrt_ep_api::TensorBodyOutputStorage,
+    ) -> Result<Option<Self>> {
         if !self.ep.device_id().is_host_accessible()
             || self.execution_provider_fallback_report.is_some()
             || !self.graph.subgraphs().is_empty()
@@ -1203,7 +1206,8 @@ impl Executor {
         if let Some(resources) = &self.execution_resources {
             resources.validate_provider(self.ep.as_ref())?;
         }
-        let mut context = Self::build_transaction(self.ep.clone(), false, |ep, _| {
+        let preallocated = storage == nxrt_ep_api::TensorBodyOutputStorage::CallerProvided;
+        let mut context = Self::build_transaction(self.ep.clone(), preallocated, |ep, _| {
             Ok(PreparedProviderGraph {
                 graph: self.graph.share_source(),
                 ep,
