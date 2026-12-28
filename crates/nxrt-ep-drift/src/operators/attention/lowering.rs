@@ -1952,29 +1952,47 @@ pub(crate) fn score_softmax_value_prefill(
         )
     };
 
+    // Adjacent dense queries visit identical K/V rows. Unroll them together
+    // so each SIMD group can reuse both loads without changing reduction order.
+    let rows = if mask.is_none()
+        && !causal
+        && flat_key.is_none()
+        && flat_value.is_none()
+        && queries >= 1024
+        && queries % 2 == 0
+        && keys >= 1024
+    {
+        2
+    } else {
+        1
+    };
     let source = format!(
         r#"
 MAIN_FUNCTION($0) {{
   int local = ucl::GetLocalId<0>();
   int sg = local >> 5;
   int tid = local & 31;
-  int q = ucl::GetGroupId<1>() * 4 + sg;
+  int q = (ucl::GetGroupId<1>() * 4 + sg) * {rows};
   int head = ucl::GetGroupId<2>();
   if (q >= {queries} || head >= {heads}) return;
   int kh = (head * {kv_heads}) / {heads};
-  float4 q_reg[{q_per_lane}];
+  float4 q_reg[{rows}][{q_per_lane}];
+  float4 o_reg[{rows}][{v_per_lane}];
+  float m_i[{rows}], l_i[{rows}];
   #pragma unroll
-  for (int i = 0; i < {q_per_lane}; ++i) {{
-    int s = tid + i * 32;
-    q_reg[i] = (s < {d_slices}) ? (args.query.Read(q, head, s, 0) * {half_scale_lit}) : float4(0.0f);
+  for (int r = 0; r < {rows}; ++r) {{
+    #pragma unroll
+    for (int i = 0; i < {q_per_lane}; ++i) {{
+      int s = tid + i * 32;
+      q_reg[r][i] = (s < {d_slices}) ? (args.query.Read(q + r, head, s, 0) * {half_scale_lit}) : float4(0.0f);
+    }}
+    #pragma unroll
+    for (int i = 0; i < {v_per_lane}; ++i) {{
+      o_reg[r][i] = float4(0.0f);
+    }}
+    m_i[r] = -INFINITY;
+    l_i[r] = 0.0f;
   }}
-  float4 o_reg[{v_per_lane}];
-  #pragma unroll
-  for (int i = 0; i < {v_per_lane}; ++i) {{
-    o_reg[i] = float4(0.0f);
-  }}
-  float m_i = -INFINITY;
-  float l_i = 0.0f;
   int k_end = {tile_loop_bound};
   for (int t0 = 0; t0 < k_end; t0 += 16) {{
 {tile_mask_build}
@@ -1982,39 +2000,45 @@ MAIN_FUNCTION($0) {{
       int dt = int(ctz(valid_mask));
       valid_mask &= (valid_mask - 1u);
       int t = t0 + dt;
-      float dot_part = 0.0f;
       #pragma unroll
-      for (int i = 0; i < {q_per_lane}; ++i) {{
-        int s = tid + i * 32;
-        if (s < {d_slices}) {{
-          float4 kv = ({read_key}) * {half_scale_lit};
-          dot_part += dot(q_reg[i], kv);
+      for (int r = 0; r < {rows}; ++r) {{
+        float dot_part = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < {q_per_lane}; ++i) {{
+          int s = tid + i * 32;
+          if (s < {d_slices}) {{
+            float4 kv = ({read_key}) * {half_scale_lit};
+            dot_part += dot(q_reg[r][i], kv);
+          }}
         }}
-      }}
-      float score = simd_sum(dot_part);
-      float m_new = max(m_i, score);
-      float alpha = (m_i == -INFINITY) ? 0.0f : ((m_new == m_i) ? 1.0f : exp(m_i - m_new));
-      float p = (score == m_new && isinf(m_new) && m_new > 0.0f) ? 1.0f : exp(score - m_new);
-      float l_new = fma(l_i, alpha, p);
-      float w_old = (l_new > 0.0f) ? ((l_i * alpha) / l_new) : 0.0f;
-      float w_new = (l_new > 0.0f) ? (p / l_new) : 0.0f;
-      l_i = l_new;
-      m_i = m_new;
-      #pragma unroll
-      for (int i = 0; i < {v_per_lane}; ++i) {{
-        int s = tid + i * 32;
-        if (s < {v_slices}) {{
-          float4 vv = {read_value};
-          o_reg[i] = fma(vv, float4(w_new), o_reg[i] * w_old);
+        float score = simd_sum(dot_part);
+        float m_new = max(m_i[r], score);
+        float alpha = (m_i[r] == -INFINITY) ? 0.0f : ((m_new == m_i[r]) ? 1.0f : exp(m_i[r] - m_new));
+        float p = (score == m_new && isinf(m_new) && m_new > 0.0f) ? 1.0f : exp(score - m_new);
+        float l_new = fma(l_i[r], alpha, p);
+        float w_old = (l_new > 0.0f) ? ((l_i[r] * alpha) / l_new) : 0.0f;
+        float w_new = (l_new > 0.0f) ? (p / l_new) : 0.0f;
+        l_i[r] = l_new;
+        m_i[r] = m_new;
+        #pragma unroll
+        for (int i = 0; i < {v_per_lane}; ++i) {{
+          int s = tid + i * 32;
+          if (s < {v_slices}) {{
+            float4 vv = {read_value};
+            o_reg[r][i] = fma(vv, float4(w_new), o_reg[r][i] * w_old);
+          }}
         }}
       }}
     }}
   }}
   #pragma unroll
-  for (int i = 0; i < {v_per_lane}; ++i) {{
-    int s = tid + i * 32;
-    if (s < {v_slices}) {{
-      args.output.Write(o_reg[i], q, head, s, 0);
+  for (int r = 0; r < {rows}; ++r) {{
+    #pragma unroll
+    for (int i = 0; i < {v_per_lane}; ++i) {{
+      int s = tid + i * 32;
+      if (s < {v_slices}) {{
+        args.output.Write(o_reg[r][i], q + r, head, s, 0);
+      }}
     }}
   }}
 }}
@@ -2037,7 +2061,7 @@ MAIN_FUNCTION($0) {{
                 c"output",
                 Tensor::new([1, heads, queries, vd], Scalar::F32)?,
             )],
-            Some([128, (queries as u32).div_ceil(4), heads as u32]),
+            Some([128, (queries as u32).div_ceil(4 * rows), heads as u32]),
             Some([128, 1, 1]),
         )
     }?;
