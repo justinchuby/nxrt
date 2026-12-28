@@ -977,8 +977,7 @@ pub(super) fn handle_driver_command(
             source,
             position,
             reservation,
-            registry,
-            child_id,
+            child: slot,
             response,
         } => {
             if response.is_closed() {
@@ -994,14 +993,9 @@ pub(super) fn handle_driver_command(
 
                 // Keep the final cancellation check and publication together.
                 // A late disconnect cannot roll back a visible binding.
-                let refusal = match registry.prepare_binding(child_id) {
-                    Ok(publish) if !response.is_closed() => {
-                        committed.persist();
-                        publish(binding);
-                        return Ok(());
-                    }
-                    Ok(_) => anyhow::anyhow!("fork cancelled before publication"),
-                    Err(error) => error.into(),
+                let Err(refusal) = slot.publish(binding, || response.is_closed()) else {
+                    committed.persist();
+                    return Ok(());
                 };
                 if let Err(error) = engine.close_session(child) {
                     committed.persist();
@@ -1109,7 +1103,7 @@ pub(super) fn handle_driver_command(
             let result = (|| {
                 let branch =
                     engine.check_session_branch_policy(source.placement().engine_session_id);
-                if matches!(action, SessionImport::Fork { .. }) {
+                if matches!(action, SessionImport::Fork(_)) {
                     anyhow::ensure!(
                         !response.is_closed(),
                         "checkpoint fork cancelled before restore"
@@ -1122,7 +1116,7 @@ pub(super) fn handle_driver_command(
                     // can change pools only within the original budget. The
                     // file reader checks content identity before publication.
                     anyhow::ensure!(
-                        matches!(action, SessionImport::Move) && point.is_parked()?,
+                        matches!(action, SessionImport::Resume(_)) && point.is_parked()?,
                         "live sessions cannot cross model instances, park the current checkpoint first"
                     );
                     point.0.payload.check_funding(engine)?;
@@ -1149,32 +1143,27 @@ pub(super) fn handle_driver_command(
                             engine.restore_workflow_session_state(session, &mut file, limits)?;
                         }
                     };
-                    match action {
-                        SessionImport::Move => {
-                            let revision = match point.0.archive {
-                                SessionArchive::Native { .. } => {
-                                    engine.observe_native_session_revision(session)?
-                                }
-                                SessionArchive::Workflow(_) => {
-                                    engine.observe_workflow_session_revision(session)?
-                                }
-                            };
-                            point.0.publish_move(&source, binding, revision, branch)
-                        }
-                        SessionImport::Fork { child_id } => {
-                            // The parent lease spans import and publication. Do
-                            // not move the point or retire the parent.
+                    let resume = match action {
+                        SessionImport::Fork(child) => {
+                            // The parent lease spans import and publication.
                             let owner = point.0.live_owner(&source)?;
                             owner.branch.clone()?;
-                            let publish = point.0.registry.prepare_binding(child_id)?;
-                            anyhow::ensure!(
-                                !response.is_closed(),
-                                "checkpoint fork cancelled before publication"
-                            );
-                            publish(binding);
-                            Ok(())
+                            return child.publish(binding, || response.is_closed());
                         }
-                    }
+                        SessionImport::Move => None,
+                        SessionImport::Resume(slot) => Some(slot),
+                    };
+                    let revision = match point.0.archive {
+                        SessionArchive::Native { .. } => {
+                            engine.observe_native_session_revision(session)?
+                        }
+                        SessionArchive::Workflow(_) => {
+                            engine.observe_workflow_session_revision(session)?
+                        }
+                    };
+                    point
+                        .0
+                        .publish_move(&source, binding, revision, branch, resume)
                 })();
                 if let Err(error) = publication {
                     if let Err(close) = engine.close_session(session) {

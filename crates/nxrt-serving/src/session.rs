@@ -77,7 +77,48 @@ struct SessionRegistryInner {
     // worker and request drop their registry handles concurrently.
     gauge: SessionGauge,
     sessions: HashMap<String, SessionEntry>,
+    // Queued and executing forks/resumes compete for vacant slots only.
+    pending_bindings: usize,
     access_clock: u64,
+}
+
+/// Admission for one private fork or restore. This limits speculative
+/// work across workers without reserving a public name. Ordinary creation
+/// can still win, so publication checks the name and live count again.
+pub struct PendingBinding {
+    registry: SessionRegistry,
+    client_id: String,
+    counted: bool,
+}
+
+impl PendingBinding {
+    /// Consume the credit and decide publication under one lock. Only
+    /// check cancellation here. Never run provider work or cleanup.
+    pub(crate) fn publish(
+        mut self,
+        binding: ModelSessionPlacement,
+        cancelled: impl FnOnce() -> bool,
+    ) -> anyhow::Result<()> {
+        let mut inner = self.registry.vacant_slot(&self.client_id)?;
+        inner.pending_bindings -= 1;
+        self.counted = false;
+        anyhow::ensure!(!cancelled(), "fork cancelled before publication");
+        inner.bind(std::mem::take(&mut self.client_id), binding);
+        Ok(())
+    }
+}
+
+impl Drop for PendingBinding {
+    fn drop(&mut self) {
+        if self.counted {
+            let mut inner = self
+                .registry
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            inner.pending_bindings -= 1;
+        }
+    }
 }
 
 /// Why the registry would not bind a client id.
@@ -112,7 +153,7 @@ impl fmt::Display for SessionRegistryError {
             ),
             Self::NoVacancy { bound } => write!(
                 formatter,
-                "server session limit {bound} reached. Close an unused session or raise --max-sessions. Forks and resumes never evict existing conversations"
+                "server session limit {bound} reached. Retry after pending transfers finish, park or close a session, or raise --max-sessions. Forks and resumes never evict existing conversations"
             ),
             Self::AlreadyBound => formatter.write_str("session id is already bound"),
         }
@@ -224,6 +265,7 @@ impl SessionRegistry {
         Self {
             inner: Arc::new(Mutex::new(SessionRegistryInner {
                 sessions: HashMap::new(),
+                pending_bindings: 0,
                 access_clock: 0,
                 gauge,
             })),
@@ -324,21 +366,29 @@ impl SessionRegistry {
         Ok(evicted)
     }
 
-    /// Reject a known conflict before allocating a session. This snapshot
-    /// reserves nothing, so publication must still call prepare_binding.
-    pub(crate) fn check_binding(&self, client_id: &str) -> Result<(), SessionRegistryError> {
-        self.vacant_slot(client_id).map(drop)
-    }
-
-    /// Reserve a publication decision without evicting any conversation.
-    /// The closure holds the registry lock. Only check cancellation and
-    /// publish here. Drop it before running any cleanup or sending a reply.
-    pub(crate) fn prepare_binding(
+    /// Competing workers must not each restore into the same free slot.
+    /// No lock spans a queue wait, provider call, or checkpoint read.
+    pub(crate) fn admit_binding(
         &self,
         client_id: String,
-    ) -> Result<impl FnOnce(ModelSessionPlacement) + '_, SessionRegistryError> {
+    ) -> Result<PendingBinding, SessionRegistryError> {
         let mut inner = self.vacant_slot(&client_id)?;
-        Ok(move |binding| inner.bind(client_id, binding))
+        if inner.pending_bindings >= self.max_sessions - inner.sessions.len() {
+            return Err(SessionRegistryError::NoVacancy {
+                bound: self.max_sessions,
+            });
+        }
+        inner.pending_bindings += 1;
+        Ok(PendingBinding {
+            registry: self.clone(),
+            client_id,
+            counted: true,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn block_publication(&self) -> Result<impl Drop + '_, SessionRegistryError> {
+        self.lock()
     }
 
     fn vacant_slot(
@@ -1233,7 +1283,11 @@ mod tests {
             let registry = SessionRegistry::with_local_gauge(2, &counter);
             registry.insert("source".into(), binding(1)).unwrap();
             let worker = registry.clone();
-            worker.prepare_binding("child".into()).unwrap()(binding(2));
+            worker
+                .admit_binding("child".into())
+                .unwrap()
+                .publish(binding(2), || false)
+                .unwrap();
             drop(registry);
             assert_eq!(live(&counter), 2);
             drop(worker);
@@ -1544,7 +1598,7 @@ mod tests {
         registry.insert("source".into(), source.clone()).unwrap();
         registry.insert("other".into(), other.clone()).unwrap();
         assert!(matches!(
-            registry.prepare_binding("child".into()),
+            registry.admit_binding("child".into()),
             Err(SessionRegistryError::NoVacancy { bound: 2 })
         ));
         assert_eq!(registry.get("source").unwrap(), Some(source));
@@ -1552,7 +1606,11 @@ mod tests {
         assert_eq!(registry.len(), 2);
         assert_eq!(counter.load(std::sync::atomic::Ordering::SeqCst), 2);
         drop(registry.take_for_close("other").unwrap());
-        registry.prepare_binding("child".into()).unwrap()(binding(3));
+        registry
+            .admit_binding("child".into())
+            .unwrap()
+            .publish(binding(3), || false)
+            .unwrap();
         assert_eq!(registry.len(), 2);
         assert_eq!(counter.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
@@ -1572,8 +1630,8 @@ mod tests {
                 tasks.push(scope.spawn(move || {
                     barrier.wait();
                     registry
-                        .prepare_binding(format!("child-{id}"))
-                        .map(|publish| publish(binding(id)))
+                        .admit_binding(format!("child-{id}"))
+                        .map(|slot| slot.publish(binding(id), || false).unwrap())
                 }));
             }
             barrier.wait();
