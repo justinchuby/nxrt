@@ -20,6 +20,8 @@ impl PromptLayout {
 #[derive(Clone, Copy)]
 pub enum ImageBatch {
     Fixed,
+    /// Dynamic batch bounded by the pixel budget alone.
+    Unconditional,
     SharedPrompt(usize),
     PromptRows {
         layout: PromptLayout,
@@ -35,7 +37,7 @@ impl ImageBatch {
 
     pub fn limit(self) -> Option<usize> {
         match self {
-            Self::Fixed => None,
+            Self::Fixed | Self::Unconditional => None,
             Self::SharedPrompt(n) | Self::PromptRows { limit: n, .. } => Some(n),
         }
     }

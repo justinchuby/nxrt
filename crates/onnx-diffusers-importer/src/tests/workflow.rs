@@ -1889,6 +1889,78 @@ fn anchored_walk_only_uses_first_frame_as_reference() -> Result<()> {
 // Diffusers 0.35.2 UNet2DModel + DDIMScheduler with eta zero.
 // Parameters and initial noise use the same independent unet::data sequence.
 #[test]
+fn pixel_ddim_reuses_rectangular_batches_and_checks_both_noise_paths() -> Result<()> {
+    let root = unet::pixel_checkpoint();
+    let path = root.path();
+    let mut cfg: Value = read_json(&path.join("unet/config.json"), Limits::default())?;
+    cfg["sample_size"] = json!([2, 4]);
+    write(path, "unet/config.json", cfg);
+    let mut o = media_options(NoiseInput::Supplied, 1, 3);
+    o.latent_height = None;
+    o.latent_width = None;
+    o.max_output_pixels = 16;
+    let mut engine = package(path, import_diffusers(path, Arc::new(Admission), o)?)?;
+    let request =
+        || PipelineGenerateRequest::new(GenerateRequest::new(GeneratePrompt::TokenIds(vec![])));
+    let scalar = |n| Tensor::from_slice_i64(&[n], &[]);
+    let seeded = || -> Result<_> {
+        Ok(request().with_input(
+            "seed",
+            Tensor::from_raw_bytes(
+                42u64.to_le_bytes().to_vec(),
+                &[],
+                nxrt_model_io::DataType::Uint64,
+            )?,
+        ))
+    };
+    let supplied = |b, h, w| -> Result<_> {
+        Ok(request().with_input(
+            "noise",
+            Tensor::from_slice_f32(&unet::data((b * 3 * h * w) as usize), &[b, 3, h, w])?,
+        ))
+    };
+    let mut render = |req| -> Result<_> {
+        let result = engine.run_pipeline_outputs(req)?;
+        let image = result.aggregate("image").unwrap();
+        Ok((image.shape().to_vec(), image.to_vec_f32()?))
+    };
+    let baseline = render(seeded()?)?;
+    assert_eq!(baseline.0, [1, 3, 2, 4]);
+    let (shape, pixels) = render(supplied(2, 2, 4)?.with_input("steps", scalar(2)?))?;
+    assert_eq!(shape, [2, 3, 2, 4]);
+    // Diffusers 0.35.2 UNet2DModel and DDIMScheduler, eta=0, two steps.
+    let expected = [
+        0.4092446, 0.4155304, 0.4362841, 0.454383, 0.4410944, 0.4380248, 0.4589167, 0.49486,
+        0.516932, 0.5102172, 0.5318112, 0.5633933, 0.6021702, 0.6187212, 0.6345563, 0.6775404,
+        0.6347648, 0.6582924, 0.6791282, 0.3779159, 0.4091767, 0.449347, 0.4633049, 0.4810664,
+        0.4970001, 0.5001478, 0.5165762, 0.5357614, 0.5300341, 0.5213226, 0.5392644, 0.5782671,
+        0.605477, 0.5952343, 0.611571, 0.6441531, 0.6890099, 0.7031003, 0.3776816, 0.4215061,
+        0.3837038, 0.4023435, 0.4223854, 0.461148, 0.4958395, 0.5364664, 0.5537659, 0.5777078,
+    ];
+    for (i, (x, y)) in pixels.into_iter().zip(expected).enumerate() {
+        assert!((x - y).abs() < 2e-5, "pixel {i}: {x} vs {y}");
+    }
+    let resized = seeded()?
+        .with_input("batch", scalar(2)?)
+        .with_input("width", scalar(2)?)
+        .with_input("height", scalar(4)?);
+    assert_eq!(render(resized)?.0, [2, 3, 4, 2]);
+    for invalid in [
+        seeded()?.with_input("width", scalar(3)?),
+        seeded()?.with_input("batch", scalar(3)?),
+        seeded()?.with_input("height", scalar(i64::MAX)?),
+        supplied(1, 2, 3)?,
+        supplied(3, 2, 4)?,
+        supplied(2, 2, 4)?.with_input("batch", scalar(1)?),
+        supplied(1, 2, 4)?.with_input("height", scalar(4)?),
+    ] {
+        assert!(render(invalid).is_err());
+    }
+    assert_eq!(render(seeded()?)?, baseline);
+    Ok(())
+}
+
+#[test]
 fn native_pixel_ddim_matches_three_steps() -> Result<()> {
     let root = unet::pixel_checkpoint();
     let build = |max_pixels| {

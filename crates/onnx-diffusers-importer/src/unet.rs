@@ -166,23 +166,26 @@ impl Bindings<'_, Config> {
 
 pub(super) fn pixel(
     component: &Component,
+    size: [usize; 2],
     limits: WeightLimits,
     budget: GraphLimits,
     admission: Arc<dyn ExternalMappingAdmission>,
-) -> Result<UnetGraph> {
+) -> Result<(UnetGraph, std::num::NonZeroUsize)> {
     let config = Config::pixel(&component.config).context("unet/config.json")?;
-    let size = component.dimension("sample_size")?;
+    let alignment = std::num::NonZeroUsize::new(1 << (config.widths.len() - 1))
+        .context("invalid UNet resolution count")?;
     ensure!(
-        size.is_multiple_of(1 << (config.widths.len() - 1)),
-        "sample_size {size} must divide evenly across UNet downsampling levels"
+        size.iter().all(|axis| axis.is_multiple_of(alignment.get())),
+        "sample_size {size:?} must divide evenly across UNet downsampling levels"
     );
     let inspected = component.inspect_weights(Role::Denoiser, None, limits)?;
     let bindings = Bindings::new(&config, &inspected)?;
-    bindings.finish(
+    let model = bindings.finish(
         bindings.graph(budget, bindings.dtype)?,
         inspected,
         admission,
-    )
+    )?;
+    Ok((model, alignment))
 }
 
 fn check_geometry(dims: &[usize]) -> Result<()> {

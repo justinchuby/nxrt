@@ -500,10 +500,13 @@ width. Image encoding, the sampler and video decoding are separate stages.
 
 Use `import_ddim(root, admission, PixelOptions { .. })` for a local
 `DDIMPipeline` with `UNet2DModel` and an unclipped leading epsilon
-`DDIMScheduler`. Supply standard normal FP32 `noise` in [batch,3,size,size].
-Read FP32 `image` in [0,1] with the same shape. The scalar `sample_size`
-must divide evenly across the downsampling stages. Set `max_pixels` for
-the entire batch. The model uses positional time embeddings, convolutional
+`DDIMScheduler`. Supply a UINT64 `seed` or standard normal FP32 `noise`
+in [batch,3,height,width]. Read FP32 `image` in [0,1] with the same shape.
+Optional INT64 controls `batch`, `height` and `width` override the export
+defaults for a seeded request. Explicit noise determines omitted extents
+and must match supplied controls. The checkpoint `sample_size` supplies
+the default square size or [height,width] pair. Each side must divide
+evenly across the downsampling stages. Set `max_pixels` for the entire batch. The model uses positional time embeddings, convolutional
 resolution changes, optional raster attention and no class labels.
 Sampling is deterministic with eta zero. This workflow needs no tokenizer
 or autoencoder. The importer interprets the unconditional attention field

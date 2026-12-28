@@ -132,6 +132,7 @@ nxrt generate ./waveform --seed 42 --output clip.wav
 nxrt generate ./waveform --seed 42 --steps 25 --output preview.wav
 nxrt import ./ddim --steps 20 --package-dir pixels
 nxrt generate ./pixels --seed 42 --output sample.png
+nxrt generate ./pixels --seed 42 --batch 2 --height 32 --width 64 --steps 15 --output rectangles
 ```
 
 AnimateDiff needs a complete UNetMotionModel with the motion weights already
@@ -152,7 +153,13 @@ import to raise the bound. See [waveform alignment](../onnx-diffusers-importer/R
 for the minimum and alignment constraints. Earlier fixed-length packages
 require re-export to accept these controls.
 
-DDIM uses the checkpoint image geometry. Both unconditional profiles accept
+DDIM defaults to the checkpoint image dimensions and exported batch.
+Override `--width`, `--height` and `--batch` at generation, or supply
+`--noise` to infer them from the NCHW tensor. Each side must be divisible
+by the UNet downsampling factor. The pixel limit applies across the batch.
+Previously exported fixed-size packages need re-export for these controls.
+
+Both unconditional profiles accept
 `--steps` at generation. The export count is the default. Changing it
 recomputes the full sampling grid independently of output dimensions.
 
