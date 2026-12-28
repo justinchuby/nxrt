@@ -262,6 +262,7 @@ fn generation_binds_governed_kv_and_prepared_components() -> anyhow::Result<()> 
     let archive = temp.path().join("generate.nxrtpackage");
     pack(&root, &archive)?;
     let config = EngineConfig {
+        host_placement: Some(Arc::new(placement::Route::default())),
         context_limit: Some(12.try_into()?),
         ..Default::default()
     };
@@ -845,3 +846,6 @@ fn storage_capacity_does_not_require_a_delegated_sampler() -> anyhow::Result<()>
     );
     Ok(())
 }
+
+#[path = "placement.rs"]
+mod placement;

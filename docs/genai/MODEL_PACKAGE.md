@@ -365,6 +365,34 @@ meanings.
 
 #### Binding a managed engine in Rust
 
+For a managed Native engine, set `EngineConfig::host_placement` before
+discovery to route individual ONNX components. For example, a deployment
+can place the output projection on an accelerator and keep the KV readers
+on the CPU. The model stays portable. The server accepts the same policy
+through `--component-plugins routes.json` without other device flags.
+Keep this trusted file and its plugin libraries outside the model package.
+
+```json
+{
+  "components": {
+    "project": {
+      "provider": "ml_drift",
+      "registration": "ml_drift:metal",
+      "library": "./libnxrt_ep_drift.dylib",
+      "dimensions": [["features", 3, 2]]
+    }
+  }
+}
+```
+
+Use IDs from the selected workflow. Optional dimension bindings apply to
+that component's named ports only. Unmatched components keep the funded
+CPU owner unless the policy supplies a default. A route must preserve the
+owner's Host allocation authority and admit a complete optimized tensor
+graph. Leave store-only updates and direct row kernels unrouted. A failed
+route rejects the load before the first request. Placements retain their
+reservations until the last execution on the engine has finished.
+
 The ordinary `into_engine` path selects dense Host history. To share immutable
 weights, choose physical KV storage or admit a prepared component at load,
 use the same pinned `PreparedWorkflowPackage` with `into_engine_with`.
