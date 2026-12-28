@@ -553,10 +553,14 @@ impl Compiler<'_> {
                     && g.is_constant_initializer(input(n, 1)?) =>
             {
                 let w = input(n, 1)?;
-                let [_, width] = dims(g, w)?[..] else {
+                let [k, width] = dims(g, w)?[..] else {
                     return Err("expected a matrix initializer".into());
                 };
-                project(b, &x, floats(g, w)?, width, 0, width)
+                if x.shape().last() != Some(&k) || g.value(w).dtype() != DataType::Float32 {
+                    return Err("expected an FP32 matrix matching the input channels".into());
+                }
+                let weights = projection::projection_constant(g, b, w, &[width, k], true)?;
+                Ok(b.linear(&x, &weights, None)?)
             }
             "Pad" => movement::pad(g, b, n, &x),
             "Expand" | "Tile" if n.attributes.is_empty() && n.inputs().len() == 2 => {

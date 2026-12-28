@@ -49,6 +49,12 @@ pub(super) enum Region {
         source: ValueId,
         groups: usize,
     },
+    ChannelBias {
+        source: ValueId,
+        rows: usize,
+        channels: usize,
+        parts: Vec<Band>,
+    },
     Stack(Vec<ValueId>),
     UnitVector(ValueId),
     Normalize(ValueId, f32),
@@ -68,6 +74,14 @@ pub(super) enum Region {
     },
     Mean(ValueId, Vec<i64>),
 }
+pub(super) struct Band {
+    bias: ValueId,
+    extent: usize,
+    start: usize,
+    // Dense rows before, on and after the varying bias axis, then channels.
+    view: [usize; 4],
+}
+
 impl Region {
     pub(super) fn sources(&self) -> &[ValueId] {
         std::slice::from_ref(match self {
@@ -78,6 +92,7 @@ impl Region {
             Self::BiasedProjection { source, .. }
             | Self::OverlapAdd(source)
             | Self::WidthUpsample(source)
+            | Self::ChannelBias { source, .. }
             | Self::VideoPatch(source)
             | Self::TiledConvTranspose { source, .. }
             | Self::SpatialMax { source, .. }
@@ -122,6 +137,94 @@ impl Region {
             order,
         }))
     }
+    // Pull the channel slices through a dense view, keeping each learned
+    // bias compact even when different bands vary along different axes.
+    fn channel_bias(g: &Source, cat: &Node, out: ValueId) -> Result<Self> {
+        let shape: [usize; 5] = dims(g, out)?
+            .try_into()
+            .map_err(|_| "expected rank-five channel view")?;
+        let channels = shape[4];
+        let product = |dims: &[usize]| {
+            nxrt_ir::checked_numel(dims)
+                .filter(|&v| v > 0 && v <= i32::MAX as usize)
+                .ok_or("channel bias extent outside MIL range")
+        };
+        let rows = product(&shape[..4])?;
+        let mut parts = Vec::new();
+        let mut shared = None;
+        let mut offset = 0;
+        for v in cat.input_values() {
+            let add = producer(g, v, "Add")?;
+            let [Some(a), Some(b)] = *add.inputs() else {
+                return Err("expected two Add operands".into());
+            };
+            let (data, bias) = if g.is_constant_initializer(a) {
+                (b, a)
+            } else {
+                (a, b)
+            };
+            let slice = producer(g, data, "Slice")?;
+            let base = input(slice, 0)?;
+            if dims(g, base)? != shape || *shared.get_or_insert(base) != base {
+                return Err("channel slices require one shared input".into());
+            }
+            let range = movement::channel_range(g, slice, &shape)?;
+            let width = range.len();
+            let mut target = shape;
+            target[4] = width;
+            let weight = dims(g, bias)?;
+            if !add.attributes.is_empty()
+                || !g.is_constant_initializer(bias)
+                || g.value(bias).dtype() != DataType::Float32
+                || range.start != offset
+                || dims(g, data)? != target
+                || dims(g, v)? != target
+                || weight.len() != 5
+                || weight[4] != width
+                || weight[..4]
+                    .iter()
+                    .zip(&target)
+                    .any(|(&w, &d)| w != 1 && w != d)
+                || weight[..4].iter().filter(|&&d| d != 1).count() > 1
+            {
+                return Err("expected consecutive channel slices with one-axis biases".into());
+            }
+            let axis = weight[..4].iter().position(|&d| d != 1).unwrap_or(0);
+            let view = [
+                product(&shape[..axis])?,
+                shape[axis],
+                product(&shape[axis + 1..4])?,
+                width,
+            ];
+            parts.push(Band {
+                bias,
+                extent: weight[axis],
+                start: offset,
+                view,
+            });
+            offset = range.end;
+        }
+        if offset != channels {
+            return Err("incomplete channel partition".into());
+        }
+        let base = shared.ok_or("empty channel partition")?;
+        let reshape = producer(g, base, "Reshape")?;
+        if reshape.inputs().len() != 2
+            || !reshape
+                .attributes
+                .iter()
+                .all(|(k, a)| k == "allowzero" && matches!(a.as_int(), Some(0 | 1)))
+        {
+            return Err("expected dense channel view".into());
+        }
+        Ok(Self::ChannelBias {
+            source: input(reshape, 0)?,
+            rows,
+            channels,
+            parts,
+        })
+    }
+
     pub(super) fn detect(g: &Source, n: &Node) -> Result<Option<Self>> {
         let id = input(n, 0)?;
         let prev = |v, op| producer(g, v, op);
@@ -306,11 +409,20 @@ impl Region {
                     .and_then(|v| nxrt_ir::try_resolve_axis(v, 5));
                 if axis != Some(4)
                     || cat.attributes.len() != 1
-                    || cat.inputs().len() != shape[4]
                     || n.inputs().len() != 2
                     || n.attributes.keys().any(|k| k != "allowzero")
                 {
                     return Err("expected rank-five stack along the last axis".into());
+                }
+                if cat
+                    .input_values()
+                    .next()
+                    .is_some_and(|v| producer(g, v, "Add").is_ok())
+                {
+                    return Self::channel_bias(g, cat, id).map(Some);
+                }
+                if cat.inputs().len() != shape[4] {
+                    return Err("expected one stack operand per column".into());
                 }
                 let mut values = Vec::new();
                 for v in cat.input_values() {
@@ -797,6 +909,34 @@ impl Compiler<'_> {
                 }
                 let grouped = b.reshape(&x, [batch, groups, rows, w])?;
                 reshape(b, &vision::instance_norm(g, b, norm, &grouped)?, &shape)
+            }
+            Region::ChannelBias {
+                rows,
+                channels,
+                parts,
+                ..
+            } => {
+                let flat = b.reshape(&x, [rows, channels])?;
+                let mut bands = Vec::new();
+                for Band {
+                    bias,
+                    extent,
+                    start,
+                    view,
+                } in parts
+                {
+                    let width = view[3];
+                    let slice = b.slice(&flat, [0, start], [rows, width])?;
+                    let table =
+                        projection::projection_constant(g, b, bias, &[1, extent, 1, width], false)?;
+                    let y = b.addition(&b.reshape(&slice, view)?, &table)?;
+                    bands.push(b.reshape(&y, [rows, width])?);
+                }
+                let joined = match bands.as_slice() {
+                    [only] => *only,
+                    _ => b.concat(&bands.iter().collect::<Vec<_>>(), 1, false)?,
+                };
+                reshape(b, &joined, &shape)
             }
             Region::Stack(_) => {
                 let size = x.shape().iter().product::<usize>();

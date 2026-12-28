@@ -79,11 +79,15 @@ pub(super) fn pad(g: &Source, b: &Builder, n: &Node, x: &Tensor) -> Result<Tenso
     Ok(b.pad(x, padding, ane::PadFillMode::Constant, fill)?)
 }
 
-pub(super) fn slice(g: &Source, b: &Builder, n: &Node, x: &Tensor) -> Result<Tensor> {
-    if !(3..=5).contains(&n.inputs().len())
-        || !n.attributes.is_empty()
-        || x.shape() != dims(g, input(n, 0)?)?
-    {
+struct Bounds {
+    start: Vec<usize>,
+    end: Vec<usize>,
+    stride: Vec<usize>,
+    reverse: Vec<i64>,
+}
+
+fn bounds(g: &Source, n: &Node, shape: &[usize]) -> Result<Bounds> {
+    if !(3..=5).contains(&n.inputs().len()) || !n.attributes.is_empty() {
         return Err("expected static Slice with three to five operands".into());
     }
     let vector = |i| -> Result<Vec<i64>> {
@@ -109,9 +113,9 @@ pub(super) fn slice(g: &Source, b: &Builder, n: &Node, x: &Tensor) -> Result<Ten
     if ends.len() != len || axes.len() != len || steps.len() != len {
         return Err("Slice vector lengths differ".into());
     }
-    let rank = x.shape().len();
+    let rank = shape.len();
     let mut start = vec![0; rank];
-    let mut end = x.shape().to_vec();
+    let mut end = shape.to_vec();
     let mut stride = vec![1; rank];
     let mut seen = HashSet::new();
     let mut reverse = vec![];
@@ -120,7 +124,7 @@ pub(super) fn slice(g: &Source, b: &Builder, n: &Node, x: &Tensor) -> Result<Ten
         if !seen.insert(a) || steps[i] == 0 {
             return Err("Slice needs unique axes and nonzero steps".into());
         }
-        let size = x.shape()[a] as i64;
+        let size = shape[a] as i64;
         let offset = |v: i64| if v < 0 { size + v } else { v };
         if steps[i] < 0 {
             reverse.push(a as i64);
@@ -135,6 +139,50 @@ pub(super) fn slice(g: &Source, b: &Builder, n: &Node, x: &Tensor) -> Result<Ten
         }
         stride[a] = steps[i].unsigned_abs().min(size as u64) as usize;
     }
+    Ok(Bounds {
+        start,
+        end,
+        stride,
+        reverse,
+    })
+}
+
+// Prove that only a contiguous interval of the last dimension is read.
+pub(super) fn channel_range(
+    g: &Source,
+    n: &Node,
+    shape: &[usize],
+) -> Result<std::ops::Range<usize>> {
+    let Bounds {
+        start,
+        end,
+        stride,
+        reverse,
+    } = bounds(g, n, shape)?;
+    let axis = shape
+        .len()
+        .checked_sub(1)
+        .ok_or("expected channel dimension")?;
+    if !reverse.is_empty()
+        || stride.iter().any(|&s| s != 1)
+        || start[..axis].iter().any(|&x| x != 0)
+        || end[..axis] != shape[..axis]
+    {
+        return Err("expected a contiguous channel slice".into());
+    }
+    Ok(start[axis]..end[axis])
+}
+
+pub(super) fn slice(g: &Source, b: &Builder, n: &Node, x: &Tensor) -> Result<Tensor> {
+    if x.shape() != dims(g, input(n, 0)?)? {
+        return Err("Slice requires an untiled input".into());
+    }
+    let Bounds {
+        start,
+        mut end,
+        stride,
+        reverse,
+    } = bounds(g, n, x.shape())?;
     let x = if reverse.is_empty() {
         *x
     } else {

@@ -32,6 +32,22 @@ pub(super) fn projection_constant(
     pack(g, b, id, shape, indices)
 }
 
+// build_source validates the target of every Reshape, including folded views.
+pub(super) fn filter_source(g: &Source, view: ValueId) -> Option<ValueId> {
+    let Ok(n) = producer(g, view, "Reshape") else {
+        return Some(view);
+    };
+    if n.inputs().len() != 2
+        || !n
+            .attributes
+            .iter()
+            .all(|(k, a)| k == "allowzero" && matches!(a.as_int(), Some(0 | 1)))
+    {
+        return None;
+    }
+    input(n, 0).ok()
+}
+
 // A private filter view can be packed directly from its checkpoint rows.
 // build_source validates every Reshape target even when the view is skipped.
 pub(super) struct FilterView {
@@ -57,21 +73,10 @@ impl FilterView {
             Some((_, v)) => (v, Some(conv.op_type == "ConvTranspose")),
             None => (out, None),
         };
-        let raw = if let Ok(n) = producer(g, view, "Reshape") {
-            if n.inputs().len() != 2
-                || !n
-                    .attributes
-                    .iter()
-                    .all(|(k, a)| k == "allowzero" && matches!(a.as_int(), Some(0 | 1)))
-            {
-                return None;
-            }
-            input(n, 0).ok()?
-        } else if channels_last.is_some() {
-            view
-        } else {
+        let raw = filter_source(g, view)?;
+        if raw == view && channels_last.is_none() {
             return None;
-        };
+        }
         (g.value(raw).dtype() == DataType::Float32
             && (g.is_constant_initializer(raw) || widened_weight(g, raw).is_some()))
         .then_some(Self { raw, channels_last })
