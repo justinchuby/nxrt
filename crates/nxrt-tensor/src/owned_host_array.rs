@@ -341,6 +341,30 @@ mod tests {
     }
 
     #[test]
+    fn dense_copy_checks_initialized_bytes_and_preserves_strided_gathers() {
+        let (context, _, books, memory) = fixture(32);
+        let mut source = context.from_f32(&[2, 2], &[1., 2., 3., 4.]).unwrap();
+        source.shape = vec![2, 3];
+        let error = context
+            .copy_tensor(&source)
+            .expect_err("shape exceeds the initialized span");
+        assert!(error.to_string().contains("initialized bytes"), "{error}");
+        assert_eq!(books.used(Tier::Host), 16);
+        source.shape = vec![2, 2];
+        for (strides, expected) in [
+            (vec![2, 1], [1., 2., 3., 4.]),
+            (vec![1, 2], [1., 3., 2., 4.]),
+        ] {
+            source.layout = nxrt_ir::TensorLayout::strided(strides);
+            let copy = context.copy_tensor(&source).unwrap();
+            assert_eq!(copy.try_as_slice_f32().unwrap(), &expected);
+            assert_ne!(copy.as_bytes().as_ptr(), source.as_bytes().as_ptr());
+            drop(copy);
+            assert_eq!(memory.trim_idle(u64::MAX).unwrap(), 16);
+        }
+    }
+
+    #[test]
     fn invalid_strided_span_rejects_before_allocation_with_original_owner_intact() {
         let (context, manager, books, memory) = fixture(32);
         let mut source = context.from_f32(&[2, 2], &[1., 2., 3., 4.]).unwrap();

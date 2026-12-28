@@ -1040,8 +1040,25 @@ impl Executor {
         self.execution_resources.as_ref()
     }
 
+    /// Bind the selected Host root's authority to its private executor before
+    /// publication. Owned kernel buffers always retain their allocating provider.
+    #[doc(hidden)]
+    pub fn bind_host_outputs(&mut self, allocator: crate::HostTensorAllocator) -> Result<()> {
+        self.ensure_original_host_arena()?;
+        if let Some(resources) = &self.execution_resources {
+            resources.validate_provider(allocator.provider().as_ref())?;
+        }
+        self.host_outputs = allocator;
+        Ok(())
+    }
+
     pub fn host_tensor_allocator(&self) -> Result<crate::tensor::HostTensorAllocator> {
-        crate::tensor::HostTensorAllocator::new(Arc::clone(&self.ep)).map_err(Into::into)
+        if self.ep.device_id().is_host_accessible() {
+            Ok(self.host_outputs.clone())
+        } else {
+            // An internal readback destination grants no Host binding rights.
+            crate::HostTensorAllocator::new(self.ep.clone()).map_err(Into::into)
+        }
     }
 
     /// Per-expert region candidates recorded for `com.microsoft::QMoE` lazy
@@ -1357,11 +1374,17 @@ impl Executor {
         let node_run_states = node_state_scope
             .as_ref()
             .map(|scope| Arc::clone(scope.registry()));
+        let host_outputs = if ep.device_id().is_host_accessible() {
+            crate::HostTensorAllocator::new(ep.clone())?
+        } else {
+            crate::HostTensorAllocator::standalone()
+        };
         // SAFETY: graph and weights move into the executor below and are
         // dropped only after its buffers and deferred provider uses are retired.
         let (buffers, artifact_transaction) = unsafe { pending_buffers.into_runtime_parts() };
         let mut exec = Self {
             adopted_host_program: false,
+            host_outputs,
             load_limits,
             log_growing_symbols,
             temporary_host_arena: None,

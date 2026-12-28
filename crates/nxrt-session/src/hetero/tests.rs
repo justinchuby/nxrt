@@ -2970,8 +2970,11 @@ fn compiled_root_keeps_the_selected_allocator_through_verify_and_teardown() {
     wrapper.host_root_probes = Some(Arc::new(AtomicUsize::new(0)));
     let wrapper = Arc::new(wrapper);
     let owner: Arc<dyn ExecutionProvider> = wrapper.clone();
+    let mut graph = build_chain(&["Relu"]);
+    let y = graph.outputs()[0];
+    graph.set_outputs(vec![y, graph.inputs()[0], y]);
     let mut session = crate::InferenceSession::builder()
-        .model_graph(build_chain(&["Relu"]), weights())
+        .model_graph(graph, weights())
         .execution_provider(owner.clone())
         .build()
         .unwrap();
@@ -2985,9 +2988,46 @@ fn compiled_root_keeps_the_selected_allocator_through_verify_and_teardown() {
     let verify = session.verify_exec.as_mut().unwrap();
     assert!(Arc::ptr_eq(verify.allocation_provider(), &owner));
     assert_ne!(verify.instance_id(), session.exec.instance_id());
-    assert_eq!(
-        verify.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
-        [0., 3., 0., 1.]
+    assert!(Arc::ptr_eq(
+        verify
+            .single()
+            .unwrap()
+            .host_tensor_allocator()
+            .unwrap()
+            .provider(),
+        &owner
+    ));
+    let check = |outputs: &[Tensor]| {
+        assert_eq!(outputs[0].to_vec_f32(), [0., 3., 0., 1.]);
+        assert!(
+            !Arc::ptr_eq(
+                outputs[0].host_tensor_allocator().unwrap().provider(),
+                &owner
+            ),
+            "the first output should retain the private producer's buffer"
+        );
+        assert_eq!(outputs[1].as_bytes(), input.as_bytes());
+        assert_eq!(outputs[2].as_bytes(), outputs[0].as_bytes());
+        assert_ne!(
+            outputs[0].as_bytes().as_ptr(),
+            outputs[2].as_bytes().as_ptr()
+        );
+        for index in [1, 2] {
+            assert!(
+                Arc::ptr_eq(
+                    outputs[index].host_tensor_allocator().unwrap().provider(),
+                    &owner
+                ),
+                "output copy {index} bypassed the session's Host allocator"
+            );
+        }
+    };
+    check(&verify.run(&[("x", &input)]).unwrap());
+    check(&session.run(&[("x", &input)]).unwrap());
+    check(
+        &session
+            .run_scoped_host_inputs(&[("x", input.borrow_host().unwrap())])
+            .unwrap(),
     );
     drop(session);
     drop(allocator);
@@ -7615,6 +7655,32 @@ fn private_host_root_retains_the_exact_prepared_resource_envelope() {
     let outputs = session.run(&[("x", &input)]).unwrap();
     assert_eq!(outputs[0].to_vec_f32(), [0., 2., 0., 4.]);
     assert!(outputs[0].managed_allocation_identity().is_some());
+
+    // The inner CPU can fund its arena. The wrapper advertises the same
+    // domain but supplies no proof for the output copies it now owns.
+    let funding = cpu
+        .resource_domain()
+        .unwrap()
+        .funding(DeviceKey::HOST)
+        .unwrap();
+    session.validate_temporary_host_arena(&funding).unwrap();
+    let mut unproven = AcceleratorEp::new(vec!["Relu"]);
+    unproven.inner = CpuExecutionProvider::initialized_with_resources(memory.clone()).unwrap();
+    unproven.device = DeviceId::cpu();
+    unproven.host_root_probes = Some(Arc::new(AtomicUsize::new(0)));
+    let mut private = build(Arc::new(unproven), resources.clone()).unwrap();
+    assert!(private.exec.adopted_native_host_program());
+    let error = private.validate_temporary_host_arena(&funding).unwrap_err();
+    assert!(
+        error.to_string().contains("session output allocator"),
+        "{error}"
+    );
+    assert!(private.begin_temporary_host_arena(&funding, 1).is_err());
+    private.ensure_original_host_arena().unwrap();
+    assert_eq!(
+        private.run(&[("x", &input)]).unwrap()[0].as_bytes(),
+        outputs[0].as_bytes()
+    );
 
     let foreign = Arc::new(ExecutionResources::new(ResourceDomain::new(&manager), vec![]).unwrap());
     let error = build(cpu, foreign)

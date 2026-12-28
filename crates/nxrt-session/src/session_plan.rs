@@ -24,15 +24,8 @@ pub(crate) struct SessionPlan {
 impl SessionPlan {
     pub(crate) fn direct(exec: Executor) -> Self {
         let owner = exec.provider().clone();
-        Self::direct_with_memory_owner(exec, owner)
-    }
-
-    pub(crate) fn direct_with_memory_owner(
-        exec: Executor,
-        memory_owner: Arc<dyn ExecutionProvider>,
-    ) -> Self {
         Self {
-            memory_owner,
+            memory_owner: owner,
             native: smallvec::SmallVec::from([exec]),
             routes: None,
         }
@@ -47,12 +40,13 @@ impl SessionPlan {
         }
     }
 
-    pub(crate) fn inherit_root_owner(&mut self, parent: &Self) -> Result<()> {
-        if let Some(routes) = &mut self.routes {
-            routes.host_output_allocator =
-                crate::HostTensorAllocator::new(parent.memory_owner.clone())?;
+    pub(crate) fn bind_host_owner(&mut self, owner: Arc<dyn ExecutionProvider>) -> Result<()> {
+        let allocator = crate::HostTensorAllocator::new(owner.clone())?;
+        match &mut self.routes {
+            Some(routes) => routes.host_output_allocator = allocator,
+            None => self.native[0].bind_host_outputs(allocator)?,
         }
-        self.memory_owner = parent.memory_owner.clone();
+        self.memory_owner = owner;
         Ok(())
     }
 

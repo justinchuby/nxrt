@@ -194,10 +194,9 @@ pub(super) fn try_compile_host_root(
             provider.name(),
         )));
     }
-    Ok(Some(SessionPlan::direct_with_memory_owner(
-        executor,
-        provider.clone(),
-    )))
+    let mut plan = SessionPlan::direct(executor);
+    plan.bind_host_owner(provider.clone())?;
+    Ok(Some(plan))
 }
 
 /// Shared standalone CPU execution context for callers that also need a
@@ -1390,7 +1389,7 @@ fn build_funded_sibling(
         &selected.load_limits(),
     )?;
     if private_leaf {
-        sibling.inherit_root_owner(parent)?;
+        sibling.bind_host_owner(owner.clone())?;
     }
     crate::sibling_storage::OwnedSibling::try_new(sibling, header)
 }
