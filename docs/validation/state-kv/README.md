@@ -571,6 +571,29 @@ retained replica and no attached standby. Reject an earlier epoch and a fork
 without I/O. Drop the caller's pin after planning, read only from the chosen
 replica and verify both CPU results at epoch 2.
 
+#### Shrink a strided prefix without truncating live rows
+
+The [two-way tests](../../../crates/nxrt-session/src/state/feedback/resident/tests/growth/moves.rs)
+shrink FP32 [2, 4] to [2, 2] with one live column, distinct seed padding
+and a separate 4 B scalar. Reject three live columns. Compare all four
+Host and Device paths against the same first forward. Retain the old pin
+and repeat Device → Host from a fork.
+
+| Source → target | Required Host payload | Transfer |
+| --- | ---: | --- |
+| Host → Host | 16 B | Borrow the scalar |
+| Host → Device | 16 B peak staging | Upload 4 + 16 B |
+| Device → Host | 24 B through the forward | Read 4 + 20 B |
+| Device → Device | 20 B peak staging | Read 4 + 20 B and upload 4 + 16 B |
+
+The second row begins at byte 16. A 16 B read would miss it. Drop a
+cursor after reading 20 B, retry and check a single publication. Reject
+23 B for Host inputs. In the C fixture, a 19 B staging grant stops the
+Device move before I/O. At 20 B, lose the second upload and verify that
+its full 20 B workspace stays charged. The MLX test repeats the successful
+moves on Apple Silicon with a shared 20 B staging grant and checks release.
+The Device bridge uses Host staging.
+
 #### Reuse recovery copies during Device handoff
 
 The [resident standby tests](../../../crates/nxrt-session/src/state/feedback/resident/tests/growth/standby.rs)

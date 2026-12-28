@@ -2311,6 +2311,15 @@ pub enum DeviceInputSeed<'a> {
     Host(&'a [u8]),
     /// Issuing stream, completed tensor and live prefix bytes. Zero the suffix.
     Readback(&'a PluginDeviceStream, &'a PluginDeviceTensor, usize),
+    /// Read a same-type prefix and repack it after completion, outside the
+    /// Device transaction. The callback sees max(prefix, input) bytes and
+    /// must place the input at the front. Only the input reaches upload.
+    Repack {
+        stream: &'a PluginDeviceStream,
+        tensor: &'a PluginDeviceTensor,
+        bytes: usize,
+        repack: &'a mut dyn FnMut(&mut [u8]) -> Result<()>,
+    },
 }
 
 /// One initialized Host payload for a specific compiled input. No Device
@@ -2347,6 +2356,27 @@ impl<'a> StagedDeviceInput<'a> {
                 let mut staging =
                     DeviceInputWorkspace::prepare(workspace, host, spec, bytes.len())?;
                 staging.as_bytes_mut().copy_from_slice(bytes);
+                staging
+            }
+            DeviceInputSeed::Repack {
+                stream,
+                tensor,
+                bytes,
+                repack,
+            } => {
+                let read = stream.readback_region(&tensor.0, Some(bytes), |source| {
+                    if source.dtype != spec.dtype {
+                        return Err(kernel_error(format!(
+                            "cannot repack {:?} as {:?} for input {slot}, supply matching element types", source.dtype, spec.dtype
+                        )));
+                    }
+                    let larger = if source.len > spec.len { source } else { spec };
+                    UploadReadback(larger).prepare_readback(source, host, workspace)
+                })?;
+                let mut staging = HostStaging::reclaim(read);
+                staging.len = spec.len.max(staging.len);
+                repack(staging.as_bytes_mut())?;
+                staging.len = spec.len;
                 staging
             }
             DeviceInputSeed::Readback(stream, tensor, bytes) => {
@@ -4496,6 +4526,30 @@ mod tests {
                     )
                     .is_err()
             );
+            assert_eq!(SYNCHRONOUS_COPIES.load(Relaxed), copies + 1);
+            stream.ensure_idle().unwrap();
+            // Repacking is outside the stream transaction. A rejected fill
+            // must not reach the second callback or issue an upload.
+            let copies = SYNCHRONOUS_COPIES.load(Relaxed);
+            let err = invocation
+                .upload_input_with(
+                    0,
+                    None,
+                    DeviceInputSeed::Repack {
+                        stream: &stream,
+                        tensor: &prepared,
+                        bytes: prepared.byte_len(),
+                        repack: &mut |data| {
+                            stream.ensure_idle()?;
+                            assert_eq!(data, seed);
+                            Err(kernel_error("repack rejected"))
+                        },
+                    },
+                    |_| unreachable!(),
+                )
+                .err()
+                .unwrap();
+            assert!(err.to_string().contains("repack rejected"), "{err}");
             assert_eq!(SYNCHRONOUS_COPIES.load(Relaxed), copies + 1);
             stream.ensure_idle().unwrap();
             // An explicit migration buffer must not become the stream's

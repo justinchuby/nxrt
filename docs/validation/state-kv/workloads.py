@@ -77,6 +77,8 @@ CASES = {
         "state::feedback::resident::tests::growth::prefetch_budgets_the_full_destination_and_reclaims_cancelled_slots",
         "state::feedback::resident::tests::growth::upload_releases_the_pin_only_after_proven_completion",
         "state::feedback::resident::tests::growth::moves::first_forward_moves_the_writer_in_both_directions",
+        "state::feedback::resident::tests::growth::moves::shrinking_funds_the_source_span_and_quarantines_the_failed_upload",
+        "state::feedback::resident::tests::growth::moves::shrink_strided_prefixes_before_the_first_forward_on_host_and_device",
         "state::feedback::resident::tests::growth::moves::direct_host_growth_reads_only_live_spans_and_keeps_the_writer_until_publish",
         "state::feedback::resident::tests::growth::moves::direct_host_growth_funds_final_buffers_and_quarantines_the_whole_destination",
         "state::feedback::resident::tests::growth::moves::direct_host_growth_uses_a_committed_standby_after_primary_loss",

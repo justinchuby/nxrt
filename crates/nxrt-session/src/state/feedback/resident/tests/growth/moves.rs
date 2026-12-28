@@ -113,6 +113,216 @@ fn first_forward_moves_the_writer_in_both_directions() {
     assert_eq!(initial.get().get("v").unwrap().to_vec_f32(), [2.]);
 }
 
+fn wide_seed(spec: &TensorStateSpec) -> TensorState {
+    spec.initial(vec![
+        (
+            "x",
+            Tensor::from_f32(&[2, 4], &[1., 91., 92., 93., -1., 94., 95., 96.]).unwrap(),
+        ),
+        ("v", Tensor::from_f32(&[1], &[2.]).unwrap()),
+    ])
+    .unwrap()
+}
+
+fn shrink_profiles(
+    group: &SharedWeightGroup,
+    spec: &TensorStateSpec,
+    wide: &ResidentFeedbackSession,
+    narrow: &ResidentFeedbackSession,
+) {
+    let head = wide.start(wide_seed(spec)).unwrap();
+    let old = head.pin().unwrap();
+    let seed = Tensor::from_f32(&[2, 2], &[0., 7., 0., 8.]).unwrap();
+    let resize = [change(&seed)];
+    let expected = [3., 9., 1., 10.];
+    let limits = ResidentTransferLimits {
+        host_staging: 20,
+        device_inputs: 20,
+    };
+    assert!(
+        narrow
+            .plan_transition(
+                reserve(&head),
+                &[PrefixResize {
+                    live: 3,
+                    ..resize[0]
+                }]
+            )
+            .is_err()
+    );
+
+    // Reading the last live value crosses three padding elements. Only
+    // the final two columns per row may reach the smaller graph.
+    let plan = || narrow.plan_transition(reserve(&head), &resize).unwrap();
+    assert_eq!(
+        plan().cost(),
+        ResidentTransitionCost {
+            shared_bytes: 0,
+            readback_bytes: 24,
+            upload_bytes: 20,
+            peak_staging_bytes: 20,
+        }
+    );
+    assert!(
+        plan()
+            .stage(ResidentTransferLimits {
+                host_staging: 19,
+                ..limits
+            })
+            .is_err()
+    );
+    let mut pending = plan().prefetch(limits).unwrap();
+    for action in [
+        ResidentTransferStep::Readback(4),
+        ResidentTransferStep::Upload(4),
+        ResidentTransferStep::Readback(20),
+    ] {
+        assert_eq!(pending.next_transfer().1, action);
+        pending = pending.advance().unwrap().continue_value().unwrap();
+    }
+    assert_eq!(
+        pending.next_transfer(),
+        ("x", ResidentTransferStep::Upload(16))
+    );
+    drop(pending);
+    head.check_replica_source(&old).unwrap();
+    let step = plan()
+        .stage(limits)
+        .unwrap()
+        .warmup(&[], &mut outputs(narrow), 65536)
+        .unwrap()
+        .publish()
+        .unwrap();
+    assert_eq!(step.state.version().epoch(), 1);
+    check_values(&step.state, &expected, 4.);
+
+    // A Host consumer keeps both backing allocations until the first
+    // forward completes. Its 20 B of logical inputs need 24 B of backing.
+    let fork = old.fork();
+    let mut host = host_profile(group, spec, 2);
+    let read = host
+        .plan_from_resident(reserve(&fork), None, &resize)
+        .unwrap();
+    let cost = read.cost();
+    assert_eq!((cost.readback_bytes, cost.readback_overhead_bytes), (24, 4));
+    assert_eq!((cost.copied_bytes, cost.initialized_bytes), (12, 8));
+    assert!(read.run(&[], 23, |_| panic!("underfunded")).is_err());
+    let (_, result) = host
+        .plan_from_resident(reserve(&fork), None, &resize)
+        .unwrap()
+        .run(&[], 24, |_| Ok(StateDecision::Publish))
+        .unwrap()
+        .unwrap();
+    assert_eq!(result.state.get().get("x").unwrap().to_vec_f32(), expected);
+    assert_eq!(result.state.get().get("v").unwrap().to_vec_f32(), [4.]);
+
+    // A Host source can read disjoint rows directly, with no gap charge.
+    let input = StateHandle::new(wide_seed(spec));
+    let ticket = input.reserve(&input.version().unwrap()).unwrap();
+    let cpu = host
+        .plan_resize(ticket.base().get(), &resize)
+        .unwrap()
+        .stage(&[], 16)
+        .unwrap();
+    assert_eq!(cpu.state.get("x").unwrap().to_vec_f32(), expected);
+    let upload = narrow.plan_transition_from_host(ticket, &resize).unwrap();
+    assert_eq!(upload.cost().peak_staging_bytes, 16);
+    let (_, step) = upload
+        .stage(ResidentTransferLimits {
+            host_staging: 16,
+            ..limits
+        })
+        .unwrap()
+        .warmup(&[], &mut outputs(narrow), 65536)
+        .unwrap()
+        .publish_to_device()
+        .unwrap();
+    check_values(&step.state, &expected, 4.);
+    check_values(&old, &[1., 91., 92., 93., -1., 94., 95., 96.], 2.);
+}
+
+#[test]
+fn shrink_strided_prefixes_before_the_first_forward_on_host_and_device() {
+    let (group, spec) = profiles();
+    let (_a, wide) = fixture("shrink-wide", "growth-source", &group, &spec, 4);
+    let (_b, narrow) = fixture("shrink-narrow", "growth-target", &group, &spec, 2);
+    shrink_profiles(&group, &spec, &wide.plan, &narrow.plan);
+    assert_eq!(wide.live_allocations(), 0);
+    assert_eq!(narrow.live_allocations(), 0);
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[test]
+#[ignore = "requires Apple Silicon, NXRT_MLX_PLUGIN_PATH and ONNXRUNTIME_EP_MLX_DEVICE_TENSORS=1"]
+fn mlx_resident_shrink_strided_profiles() {
+    let (group, spec) = profiles();
+    let (cpu, manager, governor, _) = crate::host_tensor_tests::fixture(20);
+    let wide = build_plan(mlx_plugin(), &group, &spec, 4, cpu.clone());
+    let narrow = build_plan(mlx_plugin(), &group, &spec, 2, cpu);
+    shrink_profiles(&group, &spec, &wide, &narrow);
+    assert_eq!(manager.process_used(Tier::Host), 0);
+    assert_eq!(governor.used(Tier::Host), 0);
+}
+
+#[test]
+fn shrinking_funds_the_source_span_and_quarantines_the_failed_upload() {
+    let (group, spec) = profiles();
+    let (_a, wide) = fixture("shrink-active", "growth-source", &group, &spec, 4);
+    let head = wide.plan.start(wide_seed(&spec)).unwrap();
+    let old = head.pin().unwrap();
+    let seed = Tensor::from_f32(&[2, 2], &[0., 7., 0., 8.]).unwrap();
+    let limits = ResidentTransferLimits {
+        host_staging: 20,
+        device_inputs: 20,
+    };
+    for budget in [19, 20] {
+        let (cpu, manager, governor, _) = crate::host_tensor_tests::fixture(budget);
+        let label = format!("shrink-fail-{budget}");
+        let (_b, narrow) = fixture_on(&label, "growth-upload-failure", &group, &spec, 2, cpu);
+        let before = wide.bytes();
+        let err = narrow
+            .plan
+            .plan_transition(reserve(&head), &[change(&seed)])
+            .unwrap()
+            .stage(limits)
+            .err()
+            .unwrap();
+        assert!(
+            matches!(&err, SessionError::ResidentHandoff { slot, .. } if slot == "x"),
+            "{err}"
+        );
+        if budget == 19 {
+            assert_eq!(
+                (wide.bytes(), narrow.bytes(), narrow.live_allocations()),
+                (before, 0, 0)
+            );
+            narrow.plan.stream().ensure_idle().unwrap();
+        } else {
+            assert_eq!((wide.bytes() - before, narrow.bytes()), (24, 20));
+            assert_eq!(wide.last_destination(), narrow.last_source());
+            assert!(narrow.plan.stream().is_quarantined().unwrap());
+        }
+        drop(narrow);
+        let retained = if budget == 19 { 0 } else { 20 };
+        assert_eq!(governor.used(Tier::Host), retained);
+        assert_eq!(manager.process_used(Tier::Host), retained);
+        head.check_replica_source(&old).unwrap();
+        wide.plan.stream().ensure_idle().unwrap();
+    }
+    let (_retry, dst) = fixture("shrink-retry", "growth-target", &group, &spec, 2);
+    let step = dst
+        .plan
+        .plan_transition(reserve(&head), &[change(&seed)])
+        .unwrap()
+        .stage(limits)
+        .unwrap()
+        .warmup(&[], &mut dst.outputs(), 65536)
+        .unwrap()
+        .publish()
+        .unwrap();
+    check_values(&step.state, &[3., 9., 1., 10.], 4.);
+}
+
 fn grow_directly_on_host(
     group: &SharedWeightGroup,
     spec: &TensorStateSpec,
@@ -122,7 +332,7 @@ fn grow_directly_on_host(
 ) {
     let mut cpu = host_profile(group, spec, 4);
     let seed = initializer();
-    let changes = [PrefixGrowth {
+    let changes = [PrefixResize {
         live,
         ..change(&seed)
     }];

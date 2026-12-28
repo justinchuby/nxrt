@@ -1,6 +1,6 @@
 use super::*;
 use crate::HostTensorAllocator;
-use crate::state::{GrowthCost, HostPrefixCopy, PrefixGrowth};
+use crate::state::{HostPrefixCopy, PrefixResize, ResizeCost};
 use nxrt_ir::Attribute;
 
 // Stereo samples and energy are one transaction. The two channels share
@@ -150,13 +150,13 @@ fn grow_stereo_recording_with_the_first_step_or_keep_the_original_bundle() {
     drop(small);
     let seeds = [buffer(5, 7.), buffer(5, -7.)];
     let changes = [
-        PrefixGrowth {
+        PrefixResize {
             slot: "squares",
             axis: 1,
             live: 2,
             initializer: &seeds[1],
         },
-        PrefixGrowth {
+        PrefixResize {
             slot: "audio",
             axis: 1,
             live: 2,
@@ -169,11 +169,12 @@ fn grow_stereo_recording_with_the_first_step_or_keep_the_original_bundle() {
     // authority to publish a partially resized bundle.
     let ticket = reserve(&head);
     let base = ticket.base().get();
-    let plan = large.plan_growth(base, &changes).unwrap();
+    let plan = large.plan_resize(base, &changes).unwrap();
     assert_eq!(
         plan.cost(),
-        GrowthCost {
+        ResizeCost {
             readback_bytes: 0,
+            readback_overhead_bytes: 0,
             copied_bytes: 32,
             initialized_bytes: 48,
             borrowed_bytes: 16
@@ -186,7 +187,7 @@ fn grow_stereo_recording_with_the_first_step_or_keep_the_original_bundle() {
     );
     assert!(
         large
-            .plan_growth(base, &changes)
+            .plan_resize(base, &changes)
             .unwrap()
             .stage(&[], 80)
             .is_err()
@@ -194,7 +195,7 @@ fn grow_stereo_recording_with_the_first_step_or_keep_the_original_bundle() {
     assert_eq!(head.version().unwrap(), *old.version());
     let cancel = ticket.cancellation();
     let staged = large
-        .plan_growth(base, &changes)
+        .plan_resize(base, &changes)
         .unwrap()
         .stage(&inputs, 80)
         .unwrap();
@@ -205,7 +206,7 @@ fn grow_stereo_recording_with_the_first_step_or_keep_the_original_bundle() {
     let staged = {
         let borrowed = frame(3);
         large
-            .plan_growth(next.base().get(), &changes)
+            .plan_resize(next.base().get(), &changes)
             .unwrap()
             .stage(
                 StateInputs::ScopedHost(&[("frame", borrowed.borrow_host().unwrap())]),
@@ -244,36 +245,36 @@ fn reject_missing_duplicate_foreign_and_incompatible_declarations() {
     let mut session = recorder(&group, &spec, 5);
     let pin = start(&spec, 3, 0.).pin().unwrap();
     let seed = buffer(5, 0.);
-    let a = PrefixGrowth {
+    let a = PrefixResize {
         slot: "audio",
         axis: 1,
         live: 3,
         initializer: &seed,
     };
-    let b = PrefixGrowth {
+    let b = PrefixResize {
         slot: "squares",
         ..a
     };
-    assert!(session.plan_growth(pin.get(), &[]).is_err());
-    assert!(session.plan_growth(pin.get(), &[a]).is_err());
+    assert!(session.plan_resize(pin.get(), &[]).is_err());
+    assert!(session.plan_resize(pin.get(), &[a]).is_err());
     for item in [
         a,
-        PrefixGrowth {
+        PrefixResize {
             slot: "unknown",
             ..b
         },
-        PrefixGrowth { live: 4, ..b },
-        PrefixGrowth { axis: 0, ..b },
-        PrefixGrowth {
+        PrefixResize { live: 4, ..b },
+        PrefixResize { axis: 0, ..b },
+        PrefixResize {
             initializer: &buffer(4, 0.),
             ..b
         },
     ] {
-        assert!(session.plan_growth(pin.get(), &[a, item]).is_err());
+        assert!(session.plan_resize(pin.get(), &[a, item]).is_err());
     }
     let other = start(&schema(&group), 3, 0.).pin().unwrap();
-    assert!(session.plan_growth(other.get(), &[a, b]).is_err());
-    assert!(session.plan_growth(pin.get(), &[a, b]).is_ok());
+    assert!(session.plan_resize(other.get(), &[a, b]).is_err());
+    assert!(session.plan_resize(pin.get(), &[a, b]).is_ok());
 }
 
 #[test]
@@ -281,63 +282,78 @@ fn physical_copy_matches_each_slice_including_empty_prefixes() {
     use crate::state::feedback::growth::{PrefixFill, PrefixSource};
     let host = HostTensorAllocator::standalone();
     for axis in 0..3 {
-        for capacity in 0..=4 {
-            let mut old = [2, 3, 4];
-            old[axis] = capacity;
-            let mut new = old;
-            new[axis] += 3;
-            let src: Vec<_> = (0..old.iter().product::<usize>())
-                .map(|n| n as f32)
-                .collect();
-            let source = Tensor::from_f32(&old, &src).unwrap();
-            let init: Vec<_> = (0..new.iter().product::<usize>())
-                .map(|n| -1. - n as f32)
-                .collect();
-            let seed = Tensor::from_f32(&new, &init).unwrap();
-            for live in 0..=capacity {
-                let copy = HostPrefixCopy::plan("slice", &source, &seed, axis, live).unwrap();
-                let mut expected = init.clone();
-                for i in 0..new[0] {
-                    for j in 0..new[1] {
-                        for k in 0..new[2] {
-                            if [i, j, k][axis] < live {
-                                expected[(i * new[1] + j) * new[2] + k] =
-                                    src[(i * old[1] + j) * old[2] + k];
+        for capacity in 0usize..=4 {
+            for resize_to in [capacity + 3, capacity.saturating_sub(2)] {
+                if resize_to == capacity {
+                    continue;
+                }
+                let mut old = [2, 3, 4];
+                old[axis] = capacity;
+                let mut new = old;
+                new[axis] = resize_to;
+                let src: Vec<_> = (0..old.iter().product::<usize>())
+                    .map(|n| n as f32)
+                    .collect();
+                let source = Tensor::from_f32(&old, &src).unwrap();
+                let init: Vec<_> = (0..new.iter().product::<usize>())
+                    .map(|n| -1. - n as f32)
+                    .collect();
+                let seed = Tensor::from_f32(&new, &init).unwrap();
+                for live in 0..=capacity.min(resize_to) {
+                    let copy = HostPrefixCopy::plan("slice", &source, &seed, axis, live).unwrap();
+                    let mut expected = init.clone();
+                    for i in 0..new[0] {
+                        for j in 0..new[1] {
+                            for k in 0..new[2] {
+                                if [i, j, k][axis] < live {
+                                    expected[(i * new[1] + j) * new[2] + k] =
+                                        src[(i * old[1] + j) * old[2] + k];
+                                }
                             }
                         }
                     }
-                }
-                let result = copy.materialize(&host).unwrap();
-                assert_eq!(result.to_vec_f32(), expected);
+                    let result = copy.materialize(&host).unwrap();
+                    assert_eq!(result.to_vec_f32(), expected);
 
-                // A Device readback starts densely packed in the destination.
-                // Exercise overlap within a span and across later source rows.
-                let bytes = source.try_as_host_bytes().unwrap();
-                let fill =
-                    PrefixFill::plan("slice", source.dtype, &old, bytes.len(), &seed, axis, live)
-                        .unwrap();
-                let mut staged = vec![0x55; fill.destination_bytes()];
-                let read = fill.readback_bytes();
-                let suffix = (capacity - live) * old[axis + 1..].iter().product::<usize>() * 4;
-                assert_eq!(read, if live == 0 { 0 } else { bytes.len() - suffix });
-                staged[..read].copy_from_slice(&bytes[..read]);
-                if read != 0 {
-                    assert!(
-                        fill.write(
-                            PrefixSource::Staged(read - 1),
-                            seed.try_as_host_bytes().unwrap(),
-                            &mut staged,
-                        )
-                        .is_err()
+                    // A Device readback starts densely packed in the destination.
+                    // Exercise overlap within a span and across later source rows.
+                    let bytes = source.try_as_host_bytes().unwrap();
+                    let fill = PrefixFill::plan(
+                        "slice",
+                        source.dtype,
+                        &old,
+                        bytes.len(),
+                        &seed,
+                        axis,
+                        live,
+                    )
+                    .unwrap();
+                    let mut staged = vec![0x55; fill.workspace_bytes()];
+                    let read = fill.readback_bytes();
+                    let suffix = (capacity - live) * old[axis + 1..].iter().product::<usize>() * 4;
+                    assert_eq!(read, if live == 0 { 0 } else { bytes.len() - suffix });
+                    staged[..read].copy_from_slice(&bytes[..read]);
+                    if read != 0 {
+                        assert!(
+                            fill.write(
+                                PrefixSource::Staged(read - 1),
+                                seed.try_as_host_bytes().unwrap(),
+                                &mut staged,
+                            )
+                            .is_err()
+                        );
+                    }
+                    fill.write(
+                        PrefixSource::Staged(read),
+                        seed.try_as_host_bytes().unwrap(),
+                        &mut staged,
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        &staged[..fill.destination_bytes()],
+                        result.try_as_host_bytes().unwrap()
                     );
                 }
-                fill.write(
-                    PrefixSource::Staged(read),
-                    seed.try_as_host_bytes().unwrap(),
-                    &mut staged,
-                )
-                .unwrap();
-                assert_eq!(staged, result.try_as_host_bytes().unwrap());
             }
         }
     }
@@ -348,7 +364,8 @@ fn reject_changed_storage_type_geometry_and_short_backing() {
     let source = buffer(2, 1.);
     let seed = buffer(4, 0.);
     assert!(HostPrefixCopy::plan("audio", &source, &seed, 2, 1).is_err());
-    assert!(HostPrefixCopy::plan("audio", &seed, &source, 1, 1).is_err());
+    assert!(HostPrefixCopy::plan("audio", &seed, &source, 1, 3).is_err());
+    assert!(HostPrefixCopy::plan("audio", &source, &source, 1, 1).is_err());
     let mut wrong = buffer(4, 0.);
     wrong.dtype = DataType::Int32;
     assert!(HostPrefixCopy::plan("audio", &source, &wrong, 1, 1).is_err());

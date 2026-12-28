@@ -8,7 +8,26 @@ pub(crate) struct Fourier {
     frequencies: Arc<[f32]>,
     sin_first: bool,
     coordinate_scale: Option<f32>,
+    phase_scale: Option<f32>,
     pub(crate) subtract: Option<usize>,
+}
+
+// Read a product with an immutable factor on either side.
+fn product(g: &Source, id: ValueId) -> Option<(ValueId, ValueId)> {
+    let n = g.node(g.value(id).producer()?);
+    let [Some(x), Some(w)] = *n.inputs() else {
+        return None;
+    };
+    if n.op_type != "Mul" {
+        return None;
+    }
+    if g.is_constant_initializer(w) {
+        Some((x, w))
+    } else if g.is_constant_initializer(x) {
+        Some((w, x))
+    } else {
+        None
+    }
 }
 
 impl Fourier {
@@ -39,15 +58,25 @@ impl Fourier {
             _ => return None,
         };
         let phase = input(left, 0).ok()?;
-        let mul = producer(phase)?;
-        if input(right, 0).ok()? != phase || mul.op_type != "Mul" || mul.inputs().len() != 2 {
+        if input(right, 0).ok()? != phase {
             return None;
         }
-        let mut x = input(mul, 0).ok()?;
-        let mut w = input(mul, 1).ok()?;
-        if g.is_constant_initializer(x) {
-            std::mem::swap(&mut x, &mut w);
-        }
+        let (mut x, mut w) = product(g, phase)?;
+        // A final scalar scales the phase after the frequency product.
+        // Moving it to the coordinate changes the FP32 rounding point.
+        let phase_scale = if width > 2
+            && let Ok(scale) = scalar_float(g, w)
+        {
+            if g.value(x).dtype() != DataType::Float32
+                || g.value(phase).dtype() != DataType::Float32
+            {
+                return None;
+            }
+            (x, w) = product(g, x)?;
+            Some(scale)
+        } else {
+            None
+        };
         let frequencies = floats(g, w).ok()?;
         if frequencies.len() * 2 != width || dims(g, x).ok()? != [rows, 1] && rows != 1 {
             return None;
@@ -70,6 +99,7 @@ impl Fourier {
                         frequencies: frequencies.into(),
                         sin_first,
                         coordinate_scale,
+                        phase_scale,
                         subtract,
                     },
                 ));
@@ -80,18 +110,12 @@ impl Fourier {
             if node.op_type == "Cast" && casts_to(node, DataType::Bool) {
                 return None;
             }
-            if node.op_type == "Mul"
-                && coordinate_scale.is_none()
-                && let [Some(a), Some(b)] = *node.inputs()
-                && [a, b, x]
+            if coordinate_scale.is_none()
+                && let Some((value, scale)) = product(g, x)
+                && [value, scale, x]
                     .iter()
                     .all(|&v| g.value(v).dtype() == DataType::Float32)
             {
-                let (value, scale) = if g.is_constant_initializer(a) {
-                    (b, a)
-                } else {
-                    (a, b)
-                };
                 coordinate_scale = Some(scalar_float(g, scale).ok()?);
                 x = value;
                 continue;
@@ -126,7 +150,11 @@ impl Fourier {
         let (a, b) = dst.split_at_mut(self.frequencies.len());
         let (sin, cos) = if self.sin_first { (a, b) } else { (b, a) };
         for ((s, c), &frequency) in sin.iter_mut().zip(cos).zip(self.frequencies.iter()) {
-            (*s, *c) = (coordinate * frequency).sin_cos();
+            let phase = coordinate * frequency;
+            (*s, *c) = self
+                .phase_scale
+                .map_or(phase, |scale| phase * scale)
+                .sin_cos();
         }
     }
 }
@@ -146,15 +174,10 @@ pub(super) fn fixed(g: &Source, b: &Builder, n: &Node, out: ValueId) -> Option<R
         return None;
     }
     let phase = input(n, 0).ok()?;
-    let mul = g.node(g.value(phase).producer()?);
-    if mul.op_type != "Mul" || mul.inputs().len() != 2 || dims(g, phase).ok()? != shape {
+    if dims(g, phase).ok()? != shape {
         return None;
     }
-    let mut x = input(mul, 0).ok()?;
-    let mut w = input(mul, 1).ok()?;
-    if g.is_constant_initializer(x) {
-        std::mem::swap(&mut x, &mut w);
-    }
+    let (x, w) = product(g, phase)?;
     let view = g.node(g.value(x).producer()?);
     if !matches!(view.op_type.as_str(), "Unsqueeze" | "Reshape") || dims(g, x).ok()? != [rows, 1] {
         return None;

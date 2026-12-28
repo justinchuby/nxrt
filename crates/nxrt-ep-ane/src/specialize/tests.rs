@@ -1218,6 +1218,16 @@ fn fourier_graph(runtime_weight: bool, scaled: Option<bool>) -> Graph {
 }
 
 fn fourier_rows(runtime_weight: bool, scaled: Option<bool>, rows: usize, delta: bool) -> Graph {
+    fourier_scales(runtime_weight, scaled, rows, delta, None)
+}
+
+fn fourier_scales(
+    runtime_weight: bool,
+    scaled: Option<bool>,
+    rows: usize,
+    delta: bool,
+    post: Option<bool>,
+) -> Graph {
     let mut g = Graph::new();
     g.set_opset_import("", 29);
     let x = g.create_value(DataType::Float32, static_shape([rows]));
@@ -1248,6 +1258,13 @@ fn fourier_rows(runtime_weight: bool, scaled: Option<bool>, rows: usize, delta: 
         g.add_input(frequencies);
     }
     let phase = op(&mut g, "Mul", &[row, frequencies], &[rows, 3], &[]);
+    let phase = if let Some(reverse) = post {
+        let tau = weight(&mut g, DataType::Float32, &[], &[std::f32::consts::TAU]);
+        let args = if reverse { [tau, phase] } else { [phase, tau] };
+        op(&mut g, "Mul", &args, &[rows, 3], &[])
+    } else {
+        phase
+    };
     let [s, c] = ["Sin", "Cos"].map(|kind| op(&mut g, kind, &[phase], &[rows, 3], &[]));
     for pair in [[s, c], [c, s]] {
         let features = op(
@@ -1261,6 +1278,37 @@ fn fourier_rows(runtime_weight: bool, scaled: Option<bool>, rows: usize, delta: 
         g.add_output(y);
     }
     g
+}
+
+#[test]
+fn fourier_scales_phase_after_frequency() {
+    for reverse in [false, true] {
+        let mut g = fourier_scales(false, Some(!reverse), 2, false, Some(reverse));
+        let plan = build(&g).unwrap();
+        let mut count = 0;
+        for (_, binding) in plan.inputs.values() {
+            let Some(Transform::Fourier(f)) = binding else {
+                continue;
+            };
+            let mut dst = [0.; 6];
+            f.write(0.43123, &mut dst);
+            for (i, w) in [0.94537, 0.5002, -0.24433].into_iter().enumerate() {
+                let (s, c) = (0.43123f32 * 1000. * w * std::f32::consts::TAU).sin_cos();
+                assert!([(s, c), (c, s)].contains(&(dst[i], dst[i + 3])));
+            }
+            count += 1;
+        }
+        assert_eq!(count, 2);
+        let sin = g.nodes().values().find(|n| n.op_type == "Sin").unwrap();
+        let phase = sin.input_values().next().unwrap();
+        let tau = g
+            .node(g.value(phase).producer().unwrap())
+            .input_values()
+            .find(|&id| g.is_constant_initializer(id))
+            .unwrap();
+        g.add_input(tau);
+        assert!(build(&g).unwrap().inputs.values().all(|(_, t)| t.is_none()));
+    }
 }
 
 #[test]

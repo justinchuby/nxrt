@@ -290,9 +290,14 @@ impl ResidentState {
         };
         let prefix = fill.map(|f| ReadbackPrefix {
             bytes: f.readback_bytes(),
-            destination_bytes: f.destination_bytes(),
+            destination_bytes: f.workspace_bytes(),
         });
         let dims = fill.map_or(dims, |f| &f.seed().shape);
+        let logical = nxrt_ir::checked_expected_bytes(slot.dtype, dims).ok_or_else(|| rejected(format!(
+            "resident slot {:?} has an unaddressable {:?} shape {dims:?}, choose a smaller profile",
+            slot.name, slot.dtype
+        )))?;
+        let required = fill.map_or(logical, PrefixFill::workspace_bytes);
         let read = self
             .layout
             .stream
@@ -300,24 +305,30 @@ impl ResidentState {
             .map_err(failure)?;
         Ok(move || {
             let mut bytes = read().map_err(failure)?;
-            if nxrt_ir::checked_expected_bytes(slot.dtype, dims) != Some(bytes.len()) {
+            if required < logical || required != bytes.len() {
                 return Err(rejected(format!(
-                    "resident slot {:?} returned {} Host bytes for {:?} {dims:?}. Rebuild the readback with the destination profile",
+                    "resident slot {:?} returned {} Host bytes, expected {required} for {:?} {dims:?}. Rebuild the readback with the destination profile",
                     slot.name,
                     bytes.len(),
                     slot.dtype
                 )));
             }
+            let compact = logical < required;
+            let shape = if compact {
+                vec![bytes.len() / slot.dtype.byte_size()]
+            } else {
+                dims.clone()
+            };
             let buffer = bytes.take_allocation(owner).ok_or_else(|| rejected(format!(
                 "resident slot {:?} readback lost exclusive Host ownership. Use the same allocation provider throughout the transfer",
                 slot.name
             )))?;
             // SAFETY: the completed read initialized this exact, nonempty Host
             // allocation. take_allocation proves exclusive ownership by the
-            // same provider. The checked static profile establishes geometry.
-            let tensor = unsafe {
-                Tensor::from_owned_buffer(owner.clone(), slot.dtype, dims.clone(), buffer)
-            };
+            // same provider. PrefixFill checks whole-element strides, so even
+            // an oversized read is an exact flat array of the same dtype.
+            let tensor =
+                unsafe { Tensor::from_owned_buffer(owner.clone(), slot.dtype, shape, buffer) };
             let mut output = PendingHostTensor::new(tensor);
             if let Some(fill) = fill {
                 fill.write(
@@ -326,6 +337,13 @@ impl ResidentState {
                     output.unique_host_bytes_mut()?,
                 )
                 .map_err(|e| failure(nxrt_ep_api::EpError::KernelFailed(e.to_string())))?;
+            }
+            if compact {
+                // The private allocation covered inter-row gaps. Expose only
+                // the compact prefix to the graph and retain its full charge.
+                let mut tensor = output.publish();
+                tensor.shape.clone_from(dims);
+                output = PendingHostTensor::new(tensor);
             }
             Ok(output)
         })

@@ -1,5 +1,5 @@
 use super::*;
-use crate::state::PrefixGrowth;
+use crate::state::PrefixResize;
 use nxrt_memory_api::Tier;
 use nxrt_memory_governor::MemoryGovernor;
 
@@ -250,8 +250,8 @@ fn initializer() -> Tensor {
     Tensor::from_f32(&[2, 4], &[0., 11., 12., 13., 0., 21., 22., 23.]).unwrap()
 }
 
-fn change(seed: &Tensor) -> PrefixGrowth<'_> {
-    PrefixGrowth {
+fn change(seed: &Tensor) -> PrefixResize<'_> {
+    PrefixResize {
         slot: "x",
         axis: 1,
         live: 1,
@@ -884,7 +884,7 @@ fn cancellation_drains_the_destination_without_losing_the_source_or_a_new_writer
         vec![],
         vec![c, c],
         vec![change(&bad)],
-        vec![PrefixGrowth { live: 3, ..c }],
+        vec![PrefixResize { live: 3, ..c }],
     ] {
         assert!(b.plan.plan_transition(reserve(&head), &changes).is_err());
     }
@@ -939,7 +939,7 @@ fn empty_prefix_skips_readback_and_new_inputs_require_exact_scope() {
     let (_a, a) = fixture("growth-empty-a", "growth-source", &group, &spec, 2);
     let (_b, b) = fixture("growth-empty-b", "growth-target", &group, &spec, 4);
     let seed = initializer();
-    let empty = PrefixGrowth {
+    let empty = PrefixResize {
         live: 0,
         ..change(&seed)
     };
@@ -1977,7 +1977,7 @@ fn checkpoint_grows_directly_after_a_lost_fence_and_only_commits_the_next_step()
     // Same cut and live rows on the Native CPU reference. No padding
     // from the old profile survives, and the carry advances exactly once.
     let control = host_profile(&group, &spec, 4)
-        .plan_growth(saved.get(), &changes)
+        .plan_resize(saved.get(), &changes)
         .unwrap()
         .stage(&[], 32)
         .unwrap()

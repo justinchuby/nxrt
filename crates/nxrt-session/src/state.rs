@@ -34,7 +34,7 @@ pub use conv_chain::{ConvChain, ConvChainState, StagedConvChain};
 mod transfer;
 pub use transfer::{ResidentTransfer, ResidentTransferLimits};
 mod feedback;
-pub use feedback::growth::{FeedbackGrowth, GrowthCost, HostPrefixCopy, PrefixGrowth};
+pub use feedback::growth::{FeedbackResize, HostPrefixCopy, PrefixResize, ResizeCost};
 pub use feedback::resident::{
     HostTransition, PendingHostCheckpoint, PendingResidentCheckpoint, PendingResidentStandby,
     PendingResidentStep, PublishedResidentStep, ReadyResidentStep, ResidentCandidate,
