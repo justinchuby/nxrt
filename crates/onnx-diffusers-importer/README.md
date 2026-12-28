@@ -12,7 +12,7 @@ controls and `NoiseInput::Supplied`. Use `--motion-dir` and `--frames` to
 select `import_animatediff` with checkpoint precision. See the
 [CLI examples](../nxrt-cli/README.md#video-frames-and-audio).
 
-The CLI calls `import_diffusers` for supported SD, SDXL, SD3, SD3.5, FLUX and Stable Audio snapshots
+The CLI calls `import_diffusers` for supported SD, SDXL, SD3, SD3.5, AuraFlow, FLUX and Stable Audio snapshots
 with tokenizer assets and a choice of seed or explicit noise.
 For SD and SDXL still images, omit either or both
 latent dimensions to use the corresponding UNet `sample_size` defaults
@@ -20,7 +20,7 @@ latent dimensions to use the corresponding UNet `sample_size` defaults
 latent cells before VAE decoding. Dynamic FLUX exports default each omitted axis to 128 latent cells.
 Fixed grids always require both axes.
 The CLI defaults to 20 steps. The output limit is 67,108,864 pixels across the batch. Supply
-`--t5-tokens` for FLUX, SD3 or SD3.5 with T5, or Stable Audio. For SD and SDXL, omit `--guidance-scale` for
+`--t5-tokens` for FLUX, SD3 or SD3.5 with T5, AuraFlow, or Stable Audio. For SD and SDXL, omit `--guidance-scale` for
 positive rows only or use a value above one for negative-first guidance.
 For FLUX supply a finite scale exactly when guidance embeddings are enabled.
 
@@ -835,7 +835,24 @@ scheduler updates, ControlNet inputs and VAE decoding remain external.
 
 ### AuraFlow
 
-Call `import_auraflow` on the transformer directory, then `into_transformer()`.
+Import an `AuraFlowPipeline` snapshot with a `UMT5EncoderModel`, T5
+Unigram tokenizer JSON, FlowMatch Euler scheduler and AutoencoderKL
+to generate RGB directly from prompts.
+
+```sh
+nxrt import ./aura --package-dir aura-export --guidance-scale 3.5 --steps 30
+nxrt generate ./aura-export "A sunlit harbor" --negative-prompt "fog" --steps 20 --seed 42 --output harbor.png
+```
+
+The workflow masks zero padding in the encoder and clears padded caption
+states before projecting them. It encodes the requested prompt rows once
+and shares the result across images and steps. As with SD3, import fixes
+the latent grid, guidance layout and token length (`--t5-tokens`, 2 to
+512, default 256). A paired export accepts runtime `--guidance-scale`.
+The workflow expects an unshifted VAE and accepts a seed or latent noise.
+
+For a standalone denoiser call `import_auraflow` on the transformer
+directory, then `into_transformer()`.
 Set `FlowGeometry.rows` and `columns` to the latent patch counts. Both axes
 must fit the square positional grid. The graph prepends eight learned register
 tokens to the projected caption and broadcasts them across the batch.
