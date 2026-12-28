@@ -47,7 +47,7 @@ pub(super) struct TransferBatch<'a> {
     pub(super) outputs: PendingOutputs,
     pub(super) submitted: Option<&'a [RegionInput]>,
     pub(super) residents: &'a mut RegionValues,
-    owner: &'a Arc<dyn ExecutionProvider>,
+    pub(super) owner: &'a Arc<dyn ExecutionProvider>,
     recovery: &'a mut TransferRecovery,
     pending: SmallVec<RegionSlot, 4>,
 }

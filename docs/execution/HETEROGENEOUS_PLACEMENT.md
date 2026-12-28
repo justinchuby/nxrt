@@ -1847,7 +1847,14 @@ the copy path. Caller inputs and initializers retain their original owners.
   A lane borrows the session exclusively and retains the Device stream across
   runs on the same thread. Retained lanes reclaim exact-size eager port
   allocations after the last consumer or readback and recheck dynamic scratch
-  requests on every call. Host-only plans never open a stream. Temporary Host
+  requests on every call. A streamed Device result consumed privately by
+  Native regions can reuse a Host readback port on this lane. Eager and
+  fixed-sequence downloads borrow only exact-size backing from the same
+  allocating provider. The transfer owns it through the fence. The final
+  reader returns it to the lane, a size or owner miss releases incompatible
+  idle ports, and an ambiguous transfer quarantines the loan. A graph result
+  keeps independent backing even if it is also a Host input. Host-only plans
+  never open a stream. Temporary Host
   arenas still require a fully synchronous plan without Device calls.
 - Retained lanes automatically reuse fixed bindings when one eligible
   certified eager batch already contains all Device work. This doesn't

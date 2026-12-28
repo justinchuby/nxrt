@@ -63,8 +63,10 @@ type ModelPathLog = Arc<Mutex<Vec<Option<PathBuf>>>>;
 struct AcceleratorEp {
     inner: CpuExecutionProvider,
     audit: Option<Arc<RegionAudit>>,
+    allocations: AtomicUsize,
     frees: AtomicUsize,
     syncs: AtomicUsize,
+    reject_completion: std::sync::atomic::AtomicBool,
     uploads: AtomicUsize,
     allowed: Vec<&'static str>,
     compiled_regions_only: bool,
@@ -126,8 +128,10 @@ impl AcceleratorEp {
         Self {
             inner,
             audit: None,
+            allocations: AtomicUsize::new(0),
             frees: AtomicUsize::new(0),
             syncs: AtomicUsize::new(0),
+            reject_completion: Default::default(),
             uploads: AtomicUsize::new(0),
             allowed,
             compiled_regions_only: false,
@@ -538,6 +542,7 @@ impl ExecutionProvider for AcceleratorEp {
     }
 
     fn allocate(&self, size: usize, alignment: usize) -> EpResult<DeviceBuffer> {
+        self.allocations.fetch_add(1, Ordering::Relaxed);
         if let Some(audit) = &self.audit {
             audit.allocations.fetch_add(1, Ordering::Relaxed);
         }
@@ -567,6 +572,11 @@ impl ExecutionProvider for AcceleratorEp {
     }
     fn sync(&self) -> EpResult<()> {
         self.syncs.fetch_add(1, Ordering::Relaxed);
+        if self.reject_completion.load(Ordering::Relaxed) {
+            return Err(nxrt_ep_api::EpError::KernelFailed(
+                "injected Host completion failure".into(),
+            ));
+        }
         self.inner.sync()
     }
 }
@@ -16602,7 +16612,7 @@ fn borrowed_host_output_is_copied_before_publication() {
     let layout = BoundaryLayout::new(DataType::Float32, vec![1]).unwrap();
     let value = ResidentValue {
         owner,
-        buffer: Some(borrowed),
+        storage: Some(ResidentStorage::Allocation(borrowed)),
         shared: None,
     };
     // SAFETY: no producers or consumers remain in flight.
@@ -39323,6 +39333,124 @@ fn fixed_sequence_refills_late_ingress_and_forwards_private_outputs() {
     assert_eq!(lane.run(&inputs).unwrap()[1].to_vec_f32(), [10.]);
     drop(lane);
     assert_eq!(ledger.used(Tier::Device), 0);
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn retained_lane_reuses_private_host_readback_after_the_last_consumer() {
+    use nxrt_memory_api::Tier;
+    let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+        "lane-private-readback",
+        "plugin_ordered_regions.c",
+    );
+    // SAFETY: this test exclusively controls the fixture image and calls the
+    // no-argument failure hook only between completed runs.
+    let image = unsafe { libloading::Library::new(&path).unwrap() };
+    let (provider, ledger, stats) = deferred_region_provider(path, "record");
+    let (graph, [writer, relu]) = deferred_device_host_relu_graph();
+    let limits = OnnxLoadLimits::default();
+    let weights = weights();
+    let mut host = AcceleratorEp::new(vec!["Relu"]);
+    host.device = DeviceId::cpu();
+    host.host_model_paths = Some(Default::default());
+    host.return_host_artifact = true;
+    let host = Arc::new(host);
+    let offer = SourceRegionClaim {
+        node_ids: vec![relu],
+        input_values: vec![graph.node(writer).outputs()[0].unwrap()],
+        output_values: graph.outputs().to_vec(),
+        lowered_work: None,
+    };
+    // SAFETY: the fixture owns all private ports and fences the increment.
+    let mut session = unsafe {
+        crate::InferenceSession::from_selected_device_regions(
+            &graph,
+            &weights,
+            host.clone(),
+            vec![offer],
+            provider,
+            Some(&[&[writer]]),
+            0,
+            &limits,
+        )
+    }
+    .unwrap();
+    for capture in [false, true] {
+        let mut lane = session.execution_lane();
+        if !capture {
+            lane.disable_fixed_sequences();
+        }
+        let mut snapshots = Vec::new();
+        for (i, value) in [3., -5., 7.].into_iter().enumerate() {
+            let before = host.allocations.load(Ordering::Relaxed);
+            let transfers = stats();
+            let x = Tensor::from_f32(&[1], &[value]).unwrap();
+            let result = lane.run(&[("x", &x)]).unwrap();
+            assert_eq!(stats()[2] - transfers[2], 4);
+            assert_eq!(result[0].to_vec_f32(), [(value + 1.).max(0.)]);
+            snapshots.push(result);
+            assert_eq!(
+                host.allocations.load(Ordering::Relaxed) - before,
+                1 + usize::from(i == 0),
+                "only the published result needs new backing after warmup, run {i}, capture {capture}",
+            );
+        }
+        assert_eq!(snapshots[0][0].to_vec_f32(), [4.]);
+        assert_eq!(lane.captured_device_sequence_count(), usize::from(capture));
+        drop(lane);
+        assert_eq!(ledger.used(Tier::Device), 0);
+        drop(snapshots);
+        assert_eq!(
+            host.frees.load(Ordering::Relaxed),
+            host.allocations.load(Ordering::Relaxed)
+        );
+    }
+
+    let mut lane = session.execution_lane();
+    let x = Tensor::from_f32(&[1], &[4.]).unwrap();
+    let snapshot = lane.run(&[("x", &x)]).unwrap();
+    // A failed Host consumer must quarantine the same port until its
+    // completion is proved, even though the download itself succeeded.
+    let frees = host.frees.load(Ordering::Relaxed);
+    host.reject_completion.store(true, Ordering::Relaxed);
+    let error = lane.run(&[("x", &x)]).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("injected Host completion failure"),
+        "{error}"
+    );
+    assert!(lane.device.workspace.is_none());
+    assert_eq!(host.frees.load(Ordering::Relaxed), frees);
+    let error = lane.run(&[("x", &x)]).unwrap_err();
+    assert!(error.to_string().contains("quarantined"), "{error}");
+    assert_eq!(host.frees.load(Ordering::Relaxed), frees);
+    host.reject_completion.store(false, Ordering::Relaxed);
+    let retry = lane.run(&[("x", &x)]).unwrap();
+    assert_eq!(retry[0].to_vec_f32(), [5.]);
+    drop(retry);
+    assert_eq!(
+        host.frees.load(Ordering::Relaxed) + 2,
+        host.allocations.load(Ordering::Relaxed)
+    );
+    let before = host.allocations.load(Ordering::Relaxed);
+    // SAFETY: the preceding readback completed on this same fixture.
+    unsafe {
+        image
+            .get::<unsafe extern "C" fn()>(b"fixture_fail_next_readback\0")
+            .unwrap()();
+    }
+    let changed = Tensor::from_f32(&[1], &[8.]).unwrap();
+    let error = lane.run(&[("x", &changed)]).unwrap_err();
+    assert!(
+        error.to_string().contains("fixture lost completion"),
+        "{error}"
+    );
+    assert!(lane.device.workspace.is_none());
+    assert!(lane.run(&[("x", &x)]).is_err());
+    assert_eq!(host.allocations.load(Ordering::Relaxed), before);
+    assert_eq!(host.frees.load(Ordering::Relaxed) + 2, before);
+    assert_eq!(snapshot[0].to_vec_f32(), [5.]);
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]

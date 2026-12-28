@@ -6841,10 +6841,16 @@ fn extract_compiled_host_region(
 mod shared;
 use shared::{BoundaryLeases, SharedBacking, SharedBoundaryPlan};
 
-// Physical ownership only. Geometry belongs to the immutable slot plan.
+// Both forms stay inside the same resident until the last consumer retires.
+// Failed Host completion quarantines either through TransferRecovery.
+enum ResidentStorage {
+    Allocation(DeviceBuffer),
+    Readback(nxrt_ep_api::abi::PluginHostReadback),
+}
+
 struct ResidentValue {
     owner: Arc<dyn ExecutionProvider>,
-    buffer: Option<DeviceBuffer>,
+    storage: Option<ResidentStorage>,
     // Retire the borrowed handle before the physical storage and its grant.
     shared: Option<Arc<SharedBacking>>,
 }
@@ -6860,21 +6866,43 @@ impl ResidentValue {
         )?;
         Ok(Self {
             owner,
-            buffer: Some(buffer),
+            storage: Some(ResidentStorage::Allocation(buffer)),
+            shared: None,
+        })
+    }
+
+    fn mirror(
+        port: nxrt_ep_api::abi::PluginHostReadback,
+        owner: &Arc<dyn ExecutionProvider>,
+        layout: &BoundaryLayout,
+    ) -> Result<Self> {
+        if port.buffer().len() != layout.bytes {
+            return Err(SessionError::Internal(format!(
+                "Device mirror has {} bytes for {:?} {:?}. Check the compiled output geometry",
+                port.buffer().len(),
+                layout.dtype,
+                layout.shape
+            )));
+        }
+        Ok(Self {
+            owner: owner.clone(),
+            storage: Some(ResidentStorage::Readback(port)),
             shared: None,
         })
     }
 
     fn buffer(&self) -> &DeviceBuffer {
-        self.buffer
-            .as_ref()
-            .expect("resident buffer already published or released")
+        match self.storage.as_ref().expect("live region buffer") {
+            ResidentStorage::Allocation(buffer) => buffer,
+            ResidentStorage::Readback(port) => port.buffer(),
+        }
     }
 
     fn buffer_mut(&mut self) -> &mut DeviceBuffer {
-        self.buffer
-            .as_mut()
-            .expect("resident buffer already published or released")
+        let Some(ResidentStorage::Allocation(buffer)) = &mut self.storage else {
+            unreachable!("only a fresh region allocation can be a writable destination")
+        };
+        buffer
     }
 
     /// Publish an ordinary contiguous partition output or its completed Host
@@ -6896,8 +6924,10 @@ impl ResidentValue {
             && buffer.device() == self.owner.device_id()
             && !buffer.is_borrowed()
             && layout.allocation.size() == buffer.len()
+            && let Some(ResidentStorage::Allocation(owned)) = self
+                .storage
+                .take_if(|storage| matches!(storage, ResidentStorage::Allocation(_)))
         {
-            let owned = self.buffer.take().expect("checked above");
             // SAFETY: allocate_committed supplied this exact, owned, contiguous
             // buffer. Completion is the caller's obligation. Taking it disarms
             // both release and Drop and keeps its original allocator alive.
@@ -6913,15 +6943,21 @@ impl ResidentValue {
         // SAFETY: the caller established completion. The resident still owns
         // the source and will retire it after this synchronous copy.
         let tensor = unsafe {
-            Tensor::copy_from_device_buffer(&self.owner, buffer, layout.dtype, layout.shape)?
+            Tensor::copy_from_device_buffer(&self.owner, self.buffer(), layout.dtype, layout.shape)?
         };
-        self.release()?;
+        self.retire(None)?;
         Ok(tensor)
     }
 
-    fn release(mut self) -> Result<()> {
-        if let Some(buffer) = self.buffer.take() {
-            self.owner.deallocate(buffer)?;
+    fn retire(mut self, workspace: Option<&mut DeviceWorkspace>) -> Result<()> {
+        match self.storage.take() {
+            Some(ResidentStorage::Allocation(buffer)) => self.owner.deallocate(buffer)?,
+            Some(ResidentStorage::Readback(port)) => {
+                if let Some(workspace) = workspace {
+                    workspace.bindings.ports.reclaim_readback(port);
+                }
+            }
+            None => {}
         }
         Ok(())
     }
@@ -6929,7 +6965,7 @@ impl ResidentValue {
 
 impl Drop for ResidentValue {
     fn drop(&mut self) {
-        if let Some(buffer) = self.buffer.take() {
+        if let Some(ResidentStorage::Allocation(buffer)) = self.storage.take() {
             let _ = self.owner.deallocate(buffer);
         }
     }
@@ -7382,7 +7418,7 @@ impl RegionValue {
 
     fn release(self, workspace: Option<&mut DeviceWorkspace>) -> Result<()> {
         match (self, workspace) {
-            (Self::Buffer(resident), _) => return resident.release(),
+            (Self::Buffer(resident), workspace) => return resident.retire(workspace),
             (Self::Opaque(tensor), Some(workspace)) => {
                 workspace.bindings.ports.reclaim(tensor);
             }
@@ -8608,10 +8644,16 @@ impl RegionRouting {
     /// a consumer also needs a graph result.
     fn device_readback(
         source: &mut RegionValue,
-        lane: &DeviceLane,
+        lane: &mut DeviceLane,
         owner: &Arc<dyn ExecutionProvider>,
         layout: &BoundaryLayout,
+        private: bool,
     ) -> Result<ResidentValue> {
+        let ports = lane
+            .workspace
+            .as_mut()
+            .filter(|_| private)
+            .map(|w| &mut w.bindings.ports);
         let mut fresh;
         let bytes = match source {
             RegionValue::Readback(bytes) => bytes,
@@ -8621,6 +8663,13 @@ impl RegionRouting {
                         "resident output lost its Device stream. Rebuild the execution lane".into(),
                     ));
                 };
+                if let Some(ports) = ports {
+                    return ResidentValue::mirror(
+                        stream.readback_port(device, owner, ports)?,
+                        owner,
+                        layout,
+                    );
+                }
                 fresh = stream.readback_in(device, owner)?;
                 &mut fresh
             }
@@ -8650,6 +8699,13 @@ impl RegionRouting {
                             "session",
                         )
                     });
+                if let Some(ports) = ports {
+                    return ResidentValue::mirror(
+                        sequence.readback_port(*call, *output, owner, ports)?,
+                        owner,
+                        layout,
+                    );
+                }
                 fresh = sequence.readback_in(*call, *output, owner)?;
                 &mut fresh
             }
@@ -8666,7 +8722,7 @@ impl RegionRouting {
         if let Some(buffer) = bytes.take_allocation(owner) {
             return Ok(ResidentValue {
                 owner: owner.clone(),
-                buffer: Some(buffer),
+                storage: Some(ResidentStorage::Allocation(buffer)),
                 shared: None,
             });
         }
@@ -8678,14 +8734,15 @@ impl RegionRouting {
 
     fn materialize_on(
         layout: &BoundaryLayout,
-        owner: &Arc<dyn ExecutionProvider>,
         transfer: Transfer,
         source_slot: RegionSlot,
         target_slot: RegionSlot,
         batch: &mut TransferBatch<'_>,
-        lane: &DeviceLane,
+        lane: &mut DeviceLane,
+        private: bool,
     ) -> Result<()> {
         let value = transfer.value;
+        let owner = batch.owner;
         let residents = &mut *batch.residents;
         let source = residents.get_mut(source_slot).ok_or_else(|| {
             SessionError::Internal(format!(
@@ -8702,7 +8759,7 @@ impl RegionRouting {
                         value.0,
                     )));
                 }
-                let destination = Self::device_readback(source, lane, owner, layout)?;
+                let destination = Self::device_readback(source, lane, owner, layout, private)?;
                 residents.insert(target_slot, RegionValue::Buffer(destination))?;
                 return Ok(());
             }
@@ -8764,7 +8821,7 @@ impl RegionRouting {
         partition_index: usize,
         inputs: RegionInputs<'_>,
         residents: &mut RegionValues,
-        lane: Option<&DeviceLane>,
+        mut lane: Option<&mut DeviceLane>,
         plan: Option<&mut HostBindings<'_>>,
     ) -> Result<()> {
         let part = &self.program.steps[partition_index];
@@ -8783,17 +8840,17 @@ impl RegionRouting {
         let mut batch = TransferBatch::new(residents, owner, &mut self.transfers);
         for input in input_feeds {
             if let InputSource::Materialize(transfer, source_slot) = input.source {
-                let lane = lane.ok_or_else(|| SessionError::Internal(format!(
+                let lane = lane.as_deref_mut().ok_or_else(|| SessionError::Internal(format!(
                     "region {partition_index} cannot materialize value #{} while a Device submission is pending. Fence the producer first.", transfer.value.0
                 )))?;
                 Self::materialize_on(
                     self.program.layouts.get(input.slot)?,
-                    owner,
                     transfer,
                     source_slot,
                     input.slot,
                     &mut batch,
                     lane,
+                    !self.program.graph.value(input.value).is_graph_output(),
                 )?;
                 self.last_transfer_count += 1;
             }
@@ -8920,7 +8977,7 @@ impl RegionRouting {
                 slot: *slot,
                 dtype: layout.dtype,
                 shape: &layout.shape,
-                buffer: resident.buffer.as_mut().expect("unpublished region output"),
+                buffer: resident.buffer_mut(),
             });
         }
         let (bindings, regional) = match caller {
@@ -9897,6 +9954,7 @@ impl RegionRouting {
                                 lane,
                                 self.host_output_allocator.provider(),
                                 &layout,
+                                false,
                             )?;
                             source.release(lane.workspace.as_deref_mut())?;
                             // SAFETY: readback completed into this private, checked
