@@ -36,12 +36,13 @@ pub use transfer::{ResidentTransfer, ResidentTransferLimits};
 mod feedback;
 pub use feedback::growth::{FeedbackGrowth, GrowthCost, HostPrefixCopy, PrefixGrowth};
 pub use feedback::resident::{
-    PendingHostCheckpoint, PendingResidentCheckpoint, PendingResidentStandby, PendingResidentStep,
-    PublishedResidentStep, ReadyResidentStep, ResidentCandidate, ResidentCycleRun,
-    ResidentFeedbackCycle, ResidentFeedbackSession, ResidentHandle, ResidentHandoff, ResidentInput,
-    ResidentPin, ResidentPrefetch, ResidentReplica, ResidentState, ResidentTicket,
-    ResidentTransferStep, ResidentTransition, ResidentTransitionCost, ResidentTransitionPrefetch,
-    StagedResidentCheckpoint, StagedResidentInput, StagedResidentStandby, StagedResidentTransition,
+    HostTransition, PendingHostCheckpoint, PendingResidentCheckpoint, PendingResidentStandby,
+    PendingResidentStep, PublishedResidentStep, ReadyResidentStep, ResidentCandidate,
+    ResidentCycleRun, ResidentFeedbackCycle, ResidentFeedbackSession, ResidentHandle,
+    ResidentHandoff, ResidentInput, ResidentPin, ResidentPrefetch, ResidentReplica, ResidentState,
+    ResidentTicket, ResidentTransferStep, ResidentTransition, ResidentTransitionCost,
+    ResidentTransitionPrefetch, StagedResidentCheckpoint, StagedResidentInput,
+    StagedResidentStandby, StagedResidentTransition,
 };
 pub use feedback::{
     FeedbackSession, GraphStateBinding, PublishedStep, StagedFeedback, StateDecision, StateExtent,

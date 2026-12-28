@@ -492,6 +492,16 @@ allocation grant. Each failure leaves the original writer available.
 Retry a cancelled move from one pre-uploaded pin. Check ordinary outputs
 and feedback separately on both sides of the switch.
 
+Exercise a Host width of 1, a Device width of 2 and a recovery width of
+4 with one live column per row. Refuse 15 B of staging before the first
+upload. Cancel after uploading the unchanged 4 B slot and retry with 16 B
+of staging. The fixture records 44 B in total, including the cancelled
+4 B, the 20 B retry and the 20 B checkpoint. After losing the next fence,
+grow on CPU from the checkpoint with 8 B copied, 24 B initialized and
+4 B borrowed. Refuse 31 B, cancel after a complete CPU forward, then
+commit epoch 2 under a 32 B limit. No further Device bytes move. Reject
+a separate graph whose shared dimension disagrees after growth.
+
 #### Reuse recovery copies during Device handoff
 
 The [resident standby tests](../../../crates/nxrt-session/src/state/feedback/resident/tests/growth/standby.rs)
@@ -564,6 +574,11 @@ staging. After dropping both programs, continue on CPU at epoch 3. Check
 both fields and the original checkpoint. The byte counts describe the
 plan, excluding checkpoint creation and verification reads. They do not
 measure physical traffic or latency.
+
+`mlx_resident_growth_on_both_writer_moves` passed the same width 1 → 2 → 4
+round trip on M5 Ultra with a 16 B managed Host transfer budget and ORT
+disabled. Check both pinned versions and zero remaining staging charges.
+The C fixture supplies the lost fence and transfer byte counter.
 
 Also run eight recurrent forwards without intermediate Host readback.
 At each commit, a fork prevents reclamation of the previous input pair.

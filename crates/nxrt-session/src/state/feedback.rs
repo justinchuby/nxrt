@@ -376,6 +376,28 @@ impl FeedbackSession {
         })
     }
 
+    fn check_slot_profiles<'a>(&self, value_at: impl Fn(usize) -> &'a Tensor) -> Result<()> {
+        // A slot can fit its own bounds but contradict a symbolic
+        // extent shared with another slot in this particular graph.
+        let mut symbols = std::collections::HashMap::new();
+        for (port, slot) in &self.inputs {
+            let value = value_at(*slot);
+            self.spec.0.slots[*slot].check_profile(port, value)?;
+            for (axis, (dim, &actual)) in port.shape.iter().zip(&value.shape).enumerate() {
+                if let nxrt_ir::Dim::Symbolic(symbol) = dim {
+                    let expected = *symbols.entry(symbol).or_insert(actual);
+                    if actual != expected {
+                        return Err(rejected(format!(
+                            "feedback port {:?} axis {axis} has extent {actual}, expected {expected} for {symbol:?}. Select a compatible Host graph",
+                            port.name
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Lend external inputs for one synchronous step. Outputs and the
     /// published state own their storage.
     pub fn run<'a>(
@@ -396,8 +418,9 @@ impl FeedbackSession {
         inputs: impl Into<StateInputs<'a>>,
         decide: impl FnOnce(&[Tensor]) -> Result<StateDecision>,
     ) -> Result<Option<PublishedStep>> {
-        let Some(staged) = self.decide_step(&ticket, ticket.base().get(), inputs.into(), decide)?
-        else {
+        ticket.ensure_active()?;
+        let result = self.evaluate(ticket.base().get(), inputs.into())?;
+        let Some(staged) = self.accept_step(&ticket, result, decide)? else {
             return Ok(None);
         };
         let state = ticket.publish_pinned(staged.state)?;
@@ -407,15 +430,12 @@ impl FeedbackSession {
         }))
     }
 
-    fn decide_step<T, G>(
-        &mut self,
+    fn accept_step<T, G>(
+        &self,
         ticket: &WriteTicket<T, G>,
-        base: &TensorState,
-        inputs: StateInputs<'_>,
+        result: Vec<Tensor>,
         decide: impl FnOnce(&[Tensor]) -> Result<StateDecision>,
     ) -> Result<Option<StagedFeedback>> {
-        ticket.ensure_active()?;
-        let result = self.evaluate(base, inputs)?;
         ticket.ensure_active()?;
         if matches!(decide(&result)?, StateDecision::Abort) {
             return Ok(None);
