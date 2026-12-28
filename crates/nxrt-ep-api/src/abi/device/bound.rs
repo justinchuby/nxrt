@@ -17,7 +17,18 @@ pub struct PluginDeviceStream {
 #[derive(Default)]
 pub struct PluginDevicePorts {
     idle: Vec<PluginDeviceAllocation>,
+    readbacks: Vec<PluginHostReadback>,
     inline: Option<Rc<InlineResources>>,
+}
+
+/// A completed, uniquely owned download. Only immutable access is available
+/// while a consumer holds it. Reclaiming the port consumes this owner.
+pub struct PluginHostReadback(crate::host_output::HostAllocation);
+
+impl PluginHostReadback {
+    pub fn buffer(&self) -> &crate::DeviceBuffer {
+        self.0.buffer()
+    }
 }
 
 struct InlineResources {
@@ -42,13 +53,38 @@ impl PluginDevicePorts {
         }
     }
 
+    /// Return a private Host mirror after its final synchronous consumer.
+    pub fn reclaim_readback(&mut self, port: PluginHostReadback) {
+        self.readbacks.push(port);
+    }
+
+    fn take_readback(
+        &mut self,
+        owner: &Arc<dyn crate::ExecutionProvider>,
+        len: usize,
+    ) -> Result<crate::host_output::HostAllocation> {
+        if let Some(index) = self
+            .readbacks
+            .iter()
+            .rposition(|p| p.buffer().len() == len && Arc::ptr_eq(p.0.provider(), owner))
+        {
+            return Ok(self.readbacks.swap_remove(index).0);
+        }
+        // As with Device ports, a miss retires incompatible capacities.
+        for old in self.readbacks.drain(..) {
+            old.0.release()?;
+        }
+        crate::host_output::HostAllocation::new(owner, len)
+    }
+
     /// Release all idle ports before changing the lane's binding policy.
     pub fn clear(&mut self) {
         self.idle.clear();
+        self.readbacks.clear();
         self.inline = None;
     }
 
-    /// Number of idle exclusive allocations available for subsequent runs.
+    /// Number of idle Device allocations available for subsequent runs.
     pub fn len(&self) -> usize {
         self.idle.len()
     }
@@ -980,6 +1016,35 @@ impl PluginDeviceStream {
         Ok(owner.finish(self.readback_staging(&tensor.0, owner)?))
     }
 
+    /// Download into an exclusive Host port. No port is returned on failure.
+    pub fn readback_port(
+        &self,
+        tensor: &PluginDeviceTensor,
+        owner: &Arc<dyn crate::ExecutionProvider>,
+        ports: &mut PluginDevicePorts,
+    ) -> Result<PluginHostReadback> {
+        self.readback_port_value(&tensor.0, owner, ports)
+    }
+
+    fn readback_port_value(
+        &self,
+        value: &HostOrtValue,
+        owner: &Arc<dyn crate::ExecutionProvider>,
+        ports: &mut PluginDevicePorts,
+    ) -> Result<PluginHostReadback> {
+        // Always transfer the full logical range. The transaction owns the
+        // destination through the fence, including runtime quarantine.
+        let result = self.readback_region(value, None, |spec| {
+            spec.value(HostOrtValueStorage::Output(
+                ports.take_readback(owner, spec.len)?,
+            ))
+        })?;
+        let HostOrtValueStorage::Output(storage) = result.storage else {
+            unreachable!("owned Host port")
+        };
+        Ok(PluginHostReadback(storage))
+    }
+
     /// Fund the final Host destination now and return a single-use synchronous
     /// read. Reserve a whole set before issuing any of its transfers. Dropping
     /// an unclaimed destination requests backing release. No stream transaction
@@ -1560,6 +1625,18 @@ impl FixedDeviceSequence {
         Ok(owner.finish(self.stream.readback_staging(value, owner)?))
     }
 
+    /// Download a fenced fixed-sequence output into a private Host port.
+    pub fn readback_port(
+        &self,
+        call: usize,
+        output: usize,
+        owner: &Arc<dyn crate::ExecutionProvider>,
+        ports: &mut PluginDevicePorts,
+    ) -> Result<PluginHostReadback> {
+        self.stream
+            .readback_port_value(self.completed_output(call, output)?, owner, ports)
+    }
+
     fn completed_output(&self, call: usize, output: usize) -> Result<&HostOrtValue> {
         if !self.completed {
             return Err(kernel_error(
@@ -2027,6 +2104,33 @@ impl<C: AsRef<[BoundCall]>> Drop for PendingCalls<C> {
             eprintln!("{error}");
         }
     }
+}
+
+#[test]
+fn readback_ports_require_exclusive_matching_host_storage() {
+    let a = staging_provider();
+    let b = staging_provider();
+    let mut ports = PluginDevicePorts::default();
+    let first = ports.take_readback(&a, 16).unwrap();
+    let second = ports.take_readback(&a, 16).unwrap();
+    let ptr = first.buffer().as_ptr();
+    assert_ne!(ptr, second.buffer().as_ptr());
+    ports.reclaim_readback(PluginHostReadback(first));
+    let reused = ports.take_readback(&a, 16).unwrap();
+    assert_eq!(ptr, reused.buffer().as_ptr());
+    assert!(ports.readbacks.is_empty());
+    ports.reclaim_readback(PluginHostReadback(second));
+    ports.reclaim_readback(PluginHostReadback(reused));
+    let foreign = ports.take_readback(&b, 16).unwrap();
+    assert!(Arc::ptr_eq(foreign.provider(), &b));
+    assert!(ports.readbacks.is_empty());
+    ports.reclaim_readback(PluginHostReadback(foreign));
+    let shorter = ports.take_readback(&b, 8).unwrap();
+    assert_eq!(shorter.buffer().len(), 8);
+    assert!(ports.readbacks.is_empty());
+    ports.reclaim_readback(PluginHostReadback(shorter));
+    ports.clear();
+    assert!(ports.readbacks.is_empty());
 }
 
 #[test]

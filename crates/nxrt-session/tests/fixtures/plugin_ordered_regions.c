@@ -8,6 +8,9 @@ static size_t declined_recordings, graph_replays;
 static bool independent_enabled = true;
 static size_t independent_queries;
 void fixture_allow_recording(uint8_t allowed) { allow_record = allowed != 0; }
+// Arm the copy following the next upload. The fixture writes the destination
+// before reporting ambiguous completion.
+void fixture_fail_next_readback(void) { fail_copy_at = copies + 2; }
 void fixture_disable_device_streams(void) { disable_streams = true; }
 void fixture_recording_stats(size_t *out) {
     out[0] = declined_recordings;

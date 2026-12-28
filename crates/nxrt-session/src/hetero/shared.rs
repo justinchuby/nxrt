@@ -1,8 +1,8 @@
 //! Physical backing for private values shared by compiled Host regions.
 use super::{
     BoundaryLayout, BoundaryLayouts, DataType, DeviceBuffer, EpId, ExecutionProvider, Graph,
-    HeterogeneousPlan, RegionRelease, RegionStep, RegionTarget, ResidentValue, Result,
-    SessionError, TensorLayout, ValueId,
+    HeterogeneousPlan, RegionRelease, RegionStep, RegionTarget, ResidentStorage, ResidentValue,
+    Result, SessionError, TensorLayout, ValueId,
 };
 use crate::{DeviceIoBinding, PersistentInputBacking, tensor::DeviceBindingSpec};
 use nxrt_ep_api::{
@@ -376,7 +376,7 @@ impl SharedBoundaryPlan {
         .expect("shared tensor provides a non-null address");
         Ok(ResidentValue {
             owner,
-            buffer: Some(buffer),
+            storage: Some(ResidentStorage::Allocation(buffer)),
             shared: Some(backing),
         })
     }
@@ -534,10 +534,10 @@ mod tests {
         let address = first.buffer().as_ptr();
         let next = if ids[&a] == ids[&c] { c } else { d };
         assert!(acquire(&mut leases, next).is_err());
-        first.release().unwrap();
+        first.retire(None).unwrap();
         let reused = acquire(&mut leases, next).unwrap();
         assert_eq!(reused.buffer().as_ptr(), address);
-        reused.release().unwrap();
+        reused.retire(None).unwrap();
         assert_eq!(storage.0.load(Ordering::Relaxed), 5);
         drop(leases);
         assert_eq!(manager.process_used(nxrt_memory_api::Tier::Host), 0);
@@ -654,14 +654,14 @@ mod tests {
             .unwrap();
         assert_ne!(transient.buffer().as_ptr(), address);
         assert!(verify.0[0].is_none());
-        transient.release().unwrap();
-        first.release().unwrap();
+        transient.retire(None).unwrap();
+        first.retire(None).unwrap();
         plan.warmup(&mut slots, Some(&mut verify)).unwrap();
         let other = plan
             .resident(&mut verify, value, &layout, owner.clone())
             .unwrap();
         assert_ne!(other.buffer().as_ptr(), address);
-        other.release().unwrap();
+        other.retire(None).unwrap();
         plan.warmup(&mut slots, Some(&mut verify)).unwrap();
         assert!(
             plan.resident(
@@ -675,7 +675,7 @@ mod tests {
         let second = plan.resident(&mut slots, value, &layout, owner).unwrap();
         assert_eq!(second.buffer().as_ptr(), address);
         assert_eq!(storage.0.load(Ordering::Relaxed), 3);
-        second.release().unwrap();
+        second.retire(None).unwrap();
         drop((slots, verify));
         assert_eq!(manager.process_used(nxrt_memory_api::Tier::Host), 0);
     }
