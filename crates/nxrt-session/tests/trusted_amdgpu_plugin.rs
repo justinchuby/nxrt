@@ -72,8 +72,9 @@ fn discovered_rocm_plugin_executes_matmul_with_resident_reuse()
     assert_eq!(host[0].to_vec_f32(), [19., 22., 43., 50.]);
 
     assert_whole_rocm(&session);
-    let resident = session.prepare_resident_invocation(&[PluginOutputDisposition::Resident])?;
-    let readback = session.prepare_resident_invocation(&[PluginOutputDisposition::Host])?;
+    let program = session.resident_program()?;
+    let resident = program.prepare(&[PluginOutputDisposition::Resident])?;
+    let readback = program.prepare(&[PluginOutputDisposition::Host])?;
     let product = resident.run(
         vec![
             PluginDeviceInput::Host(a.as_bytes()),
@@ -2040,7 +2041,9 @@ fn check_governed_rocm_pointwise(
     assert_eq!(session.graph().opset_import(""), Some(opset));
     assert!(session.execution_provider_fallback_report().is_none());
     assert_whole_rocm(&session);
-    let invocation = session.prepare_resident_invocation(&[PluginOutputDisposition::Host])?;
+    let invocation = session
+        .resident_program()?
+        .prepare(&[PluginOutputDisposition::Host])?;
     let bytes = [-3_f32, 2., -1., 5.]
         .map(f32::to_ne_bytes)
         .concat()
@@ -2084,7 +2087,9 @@ fn check_governed_rocm_pointwise(
     );
     if !sealed_constants {
         use nxrt_ep_api::abi::DeviceDispatchInput;
-        let resident = session.prepare_resident_invocation(&[PluginOutputDisposition::Resident])?;
+        let resident = session
+            .resident_program()?
+            .prepare(&[PluginOutputDisposition::Resident])?;
         let stream = resident.open_device_stream()?;
         assert!(resident.supports_ordered_dispatch_on(&stream));
         let mut calls = [
@@ -3501,7 +3506,9 @@ fn verified_q8_projection_reuses_packed_device_weights() -> Result<(), Box<dyn s
     let source = session.graph().nodes().values().next().unwrap();
     assert_eq!(source.domain(), nxrt_ir::gguf_functions::DOMAIN);
     assert_eq!(source.op_type, nxrt_ir::gguf_functions::PACKED_MUL_MAT);
-    let invoke = session.prepare_resident_invocation(&[PluginOutputDisposition::Host])?;
+    let invoke = session
+        .resident_program()?
+        .prepare(&[PluginOutputDisposition::Host])?;
 
     let qcode = |col, block, lane| ((col + 3 * block + lane) % 17) as i8 - 8;
     let mut packed = Vec::with_capacity(packed_bytes);
@@ -3522,7 +3529,9 @@ fn verified_q8_projection_reuses_packed_device_weights() -> Result<(), Box<dyn s
     assert!(constant.execution_provider_fallback_report().is_none());
     assert_eq!(constant.inputs().len(), 1);
     assert_whole_rocm(&constant);
-    let constant_invoke = constant.prepare_resident_invocation(&[PluginOutputDisposition::Host])?;
+    let constant_invoke = constant
+        .resident_program()?
+        .prepare(&[PluginOutputDisposition::Host])?;
     assert!(constant_invoke.upload_input(1, &packed, None).is_err());
 
     for shift in [0, 2] {
@@ -3850,7 +3859,9 @@ fn verified_k_quant_projection_matches_decoded_f64_reference()
                 "packed weights must be owned after Compile"
             );
             assert_eq!(session.graph().opset_import(""), Some(29));
-            let invoke = session.prepare_resident_invocation(&[PluginOutputDisposition::Host])?;
+            let invoke = session
+                .resident_program()?
+                .prepare(&[PluginOutputDisposition::Host])?;
             for shift in [0, 7] {
                 let values: Vec<_> = (0..rows * depth)
                     .map(|i| (((i * 13 + i / 32 * 3 + shift) % 97) as f32 - 48.) / 113.)
@@ -3944,7 +3955,9 @@ fn verified_q5_projection_matches_cpu_on_resident_packed_weights()
             "packed weights must be owned after Compile"
         );
         assert_eq!(rocm.graph().opset_import(""), Some(29));
-        let invoke = rocm.prepare_resident_invocation(&[PluginOutputDisposition::Host])?;
+        let invoke = rocm
+            .resident_program()?
+            .prepare(&[PluginOutputDisposition::Host])?;
         for shift in [0, 3] {
             let activation: Vec<f32> = (0..rows * DEPTH)
                 .map(|i| ((i * 3 + shift) % 13) as f32 - 6.)
@@ -4094,14 +4107,15 @@ fn strict_symbolic_rocm_routes_rms_norm_with_resident_initializers()
     )?);
     let session = builder().execution_provider(provider.clone()).build()?;
     assert!(session.execution_provider_fallback_report().is_none());
-    let source = provider.resident_program_source(&session)?;
+    let program = session.resident_program()?.require_owner(&provider)?;
+    let source = program.source();
     assert_eq!(
         source.inputs().len(),
         1,
         "both scales must be initializer-owned"
     );
     assert_eq!(source.nodes().len(), 2);
-    let invoke = session.prepare_resident_invocation(&[PluginOutputDisposition::Host])?;
+    let invoke = program.prepare(&[PluginOutputDisposition::Host])?;
     assert_eq!(invoke.kernel().registered_device_ordinal(), Some(0));
     for (b, s) in [(2, 3), (2, 1), (1, 7)] {
         let values = (0..b * s * width)
@@ -4685,8 +4699,10 @@ fn verified_packed_get_rows(
     let [_, nxrt_ir::Dim::Symbolic(sequence)] = session.graph().value(ids).shape() else {
         panic!("sequence must remain symbolic");
     };
-    let invocation =
-        provider.prepare_resident_invocation(&session, &[PluginOutputDisposition::Host])?;
+    let invocation = session
+        .resident_program()?
+        .require_owner(&provider)?
+        .prepare(&[PluginOutputDisposition::Host])?;
     let bad_extents = HashMap::from([(*sequence, 1)]);
     let bad = invocation.upload_input(0, &7_i64.to_ne_bytes(), Some(&bad_extents))?;
     let Err(error) = invocation.run(vec![PluginDeviceInput::Resident(&bad)], Some(&bad_extents))

@@ -1,14 +1,14 @@
 //! Fixed-shape, thread-local feedback on a strict Device plugin. A pending
 //! call owns the actual submitted loans. The coordinator owns the write ticket.
 use super::{
-    GraphStateBinding, InferenceSession, PortMap, Result, StateDecision, TensorState,
-    TensorStateSpec, VersionPin, WriteTicket, rejected,
+    GraphStateBinding, PortMap, Result, StateDecision, TensorState, TensorStateSpec, VersionPin,
+    WriteTicket, rejected,
 };
 use crate::{
-    HostTensorAllocator, IoMeta, PendingHostTensor, PluginExecutionProvider, Tensor,
+    HostTensorAllocator, IoMeta, PendingHostTensor, Tensor,
     plugin_interop::{
         CompletedDeviceDispatch, PendingDeviceDispatch, PluginDeviceAllocation, PluginDeviceStream,
-        PluginDeviceTensor, PluginOutputDisposition, PreparedDeviceInvocation,
+        PluginDeviceTensor, PluginOutputDisposition, PreparedDeviceInvocation, ResidentProgram,
     },
     state::{PublicationGuard, StateHandle},
 };
@@ -272,16 +272,15 @@ fn shape(port: &IoMeta) -> Result<Vec<usize>> {
         )))
 }
 
-impl PluginExecutionProvider {
-    /// Use the strict Device ABI's existing stateless inventory, exact
-    /// provider identity and compiled boundary checks. The returned plan
-    /// retains the kernel independently of the originating Session.
-    pub fn prepare_resident_feedback(
+impl ResidentProgram<'_> {
+    /// Bind fixed feedback slots to this program's own session schema.
+    /// The returned plan retains the compiled kernel independently.
+    pub fn prepare_feedback(
         &self,
-        session: &InferenceSession,
         spec: &TensorStateSpec,
         ports: &[GraphStateBinding<'_>],
     ) -> Result<ResidentFeedbackSession> {
+        let session = self.session();
         let PortMap { pairs, outputs } = spec.map(session, ports)?;
         for port in session.inputs().iter().chain(session.outputs()) {
             shape(port)?;
@@ -300,10 +299,7 @@ impl PluginExecutionProvider {
             by_input[pair.input] = Some(slot);
             slots.push((pair, shape(source)?));
         }
-        let plan = self.prepare_resident_invocation(
-            session,
-            &vec![PluginOutputDisposition::Resident; outputs.len()],
-        )?;
+        let plan = self.prepare(&vec![PluginOutputDisposition::Resident; outputs.len()])?;
         let stream = plan.open_device_stream()?;
         Ok(ResidentFeedbackSession {
             plan,

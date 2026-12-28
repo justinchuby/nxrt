@@ -333,11 +333,13 @@ impl NativeDecodeSession {
             );
             carry[a] = Some(b);
         }
-        let source = provider
-            .resident_program_source(&self.session)
+        let program = self
+            .session
+            .resident_program()
+            .and_then(|program| program.require_owner(provider))
             .context("retained AMD decoder requires its exact compiled strict Device program")?;
         ensure_hidden_independent_of_indices(
-            source,
+            program.source(),
             &outputs[config.hidden].name,
             &inputs[config.host_inputs[3]].name,
         )?;
@@ -352,7 +354,7 @@ impl NativeDecodeSession {
         let mut dispositions = vec![PluginOutputDisposition::Resident; outputs.len()];
         dispositions[config.logits] = PluginOutputDisposition::Host;
         dispositions[config.hidden] = PluginOutputDisposition::Host;
-        let invocation = provider.prepare_resident_invocation(&self.session, &dispositions)?;
+        let invocation = program.prepare(&dispositions)?;
         let ceilings_for = |query_limit| {
             config
                 .growth

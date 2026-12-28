@@ -24395,7 +24395,9 @@ fn ordered_device_region_forwards_unpublished_outputs_across_certified_queues() 
             .build()
             .unwrap();
         let invocation = session
-            .prepare_resident_invocation(&[PluginOutputDisposition::Resident])
+            .resident_program()
+            .unwrap()
+            .prepare(&[PluginOutputDisposition::Resident])
             .unwrap();
         let producer = invocation.open_device_stream().unwrap();
         let consumer = invocation.open_device_stream().unwrap();
@@ -24732,7 +24734,9 @@ fn ordinary_provider_owned_factory_only_probes_for_uncovered_nodes() {
             }
             let value = if suffix == Some("Deferred") { -4. } else { -3. };
             let input = Tensor::from_f32(&[1], &[value]).unwrap();
-            let direct = session.prepare_resident_invocation(&[PluginOutputDisposition::Host]);
+            let direct = session
+                .resident_program()
+                .and_then(|program| program.prepare(&[PluginOutputDisposition::Host]));
             if suffix.is_some() {
                 assert!(direct.is_err(), "a suffix cannot be skipped");
             } else {
@@ -24945,13 +24949,16 @@ fn strict_device_verifies_retained_functions_before_compiling_a_source_region() 
         assert_eq!(plan.partitions[0].nodes, [id]);
         assert!(plan.transfers.is_empty());
         assert_eq!(session.inputs().len(), 1);
-        let source = provider.resident_program_source(&session).unwrap();
+        let program = session
+            .resident_program()
+            .unwrap()
+            .require_owner(&provider)
+            .unwrap();
+        let source = program.source();
         assert_eq!(source.initializers().len(), 1);
         assert_eq!(source.node(id).op_type, gguf_functions::PACKED_MUL_MAT);
         assert!(!source.node(id).has_runtime_artifact());
-        let invocation = session
-            .prepare_resident_invocation(&[PluginOutputDisposition::Host])
-            .unwrap();
+        let invocation = program.prepare(&[PluginOutputDisposition::Host]).unwrap();
         assert_eq!(invocation.requires_extents(), profile == "symbolic");
         let mut lane = session.execution_lane();
         for value in [1., -2.] {
@@ -26122,7 +26129,11 @@ fn ordered_device_region_keeps_the_winning_slot_and_replays() {
     );
     assert!(plan.transfers.is_empty());
     assert!(session.execution_provider_fallback_report().is_none());
-    device.resident_program_source(&session).unwrap();
+    session
+        .resident_program()
+        .unwrap()
+        .require_owner(&device)
+        .unwrap();
     let mut lane = session.execution_lane();
     lane.enable_fixed_sequence_capture().unwrap();
     for value in [3., 8.] {
@@ -33579,7 +33590,11 @@ fn ordinary_governed_distinct_fallback_authorizes_only_a_complete_program() {
     let (mut graph, _) = deferred_device_graph();
     let session = build(graph.clone()).unwrap();
     assert_eq!(session.heterogeneous_plan().unwrap().partitions.len(), 1);
-    device.resident_program_source(&session).unwrap();
+    session
+        .resident_program()
+        .unwrap()
+        .require_owner(&device)
+        .unwrap();
     let middle = graph.outputs()[0];
     let z = graph.create_named_value("z", DataType::Float32, static_shape([1]));
     graph.insert_node(Node::new(NodeId(0), "Relu", vec![Some(middle)], vec![z]));
@@ -35301,7 +35316,7 @@ fn ordinary_governed_feedback_preserves_group_and_publication() {
         .weight_sharing_group(&group)
         .build()
         .unwrap();
-    assert!(provider.resident_program_source(&routed).is_err());
+    assert!(routed.resident_program().is_err());
     routed
         .visit_initial_node_execution_states(|_, _| panic!("hidden state"))
         .unwrap();
@@ -35340,19 +35355,18 @@ fn ordinary_governed_feedback_preserves_group_and_publication() {
         input: "x",
         output: "y",
     }];
+    let program = session
+        .resident_program()
+        .unwrap()
+        .require_owner(&provider)
+        .unwrap();
     assert!(
-        provider
-            .prepare_resident_feedback(
-                &session,
-                &spec(&crate::SharedWeightGroup::new("counter")),
-                &ports,
-            )
+        program
+            .prepare_feedback(&spec(&crate::SharedWeightGroup::new("counter")), &ports)
             .is_err()
     );
     let spec = spec(&group);
-    let feedback = provider
-        .prepare_resident_feedback(&session, &spec, &ports)
-        .unwrap();
+    let feedback = program.prepare_feedback(&spec, &ports).unwrap();
     let seed = spec
         .initial(vec![("counter", Tensor::from_f32(&[1], &[4.]).unwrap())])
         .unwrap();
@@ -35473,7 +35487,9 @@ fn synchronous_device_regions_bind_all_ports_and_publish_only_after_readback() {
         assert_eq!(plan.partitions[usize::from(mixed)].nodes, [writer]);
         if !mixed {
             let invocation = session
-                .prepare_resident_invocation(&[
+                .resident_program()
+                .unwrap()
+                .prepare(&[
                     PluginOutputDisposition::Host,
                     PluginOutputDisposition::Resident,
                 ])
@@ -35610,27 +35626,26 @@ fn resident_ports_reuse_the_whole_device_region_after_session_drop() {
     let before = stats();
     let policy = [PluginOutputDisposition::Resident];
     assert!(
-        foreign
-            .prepare_resident_invocation(&session, &policy)
+        session
+            .resident_program()
+            .unwrap()
+            .require_owner(&foreign)
             .is_err()
     );
-    assert!(
-        foreign
-            .prepare_external_device_invocation(&session, "x")
-            .is_err()
-    );
-    assert!(
-        provider
-            .prepare_external_device_invocation(&session, "missing")
-            .is_err()
-    );
-    assert!(provider.prepare_resident_invocation(&session, &[]).is_err());
-    let resident = provider
-        .prepare_resident_invocation(&session, &policy)
+    let program = session
+        .resident_program()
+        .unwrap()
+        .require_owner(&provider)
         .unwrap();
-    let external = provider
-        .prepare_external_device_invocation(&session, "x")
-        .unwrap();
+    assert!(program.prepare_external("missing").is_err());
+    assert!(program.prepare(&[]).is_err());
+    let resident = program.prepare(&policy).unwrap();
+    let external = program.prepare_external("x").unwrap();
+    assert_eq!(
+        probe_counts(),
+        after,
+        "reusing a program must not reprobe the source"
+    );
     assert_eq!(before, stats());
     drop(session);
     drop(provider);
@@ -35684,18 +35699,13 @@ fn resident_ports_reject_a_forwarded_output_outside_the_only_device_region() {
         )
     }
     .unwrap();
+    let error = session
+        .resident_program()
+        .err()
+        .expect("incomplete Device boundary");
     assert!(
-        provider
-            .prepare_external_device_invocation(&session, "x")
-            .is_err()
-    );
-    assert!(
-        provider
-            .prepare_resident_invocation(
-                &session,
-                &[nxrt_ep_api::abi::PluginOutputDisposition::Resident],
-            )
-            .is_err()
+        error.to_string().contains("one complete Device region"),
+        "{error}"
     );
     let x = Tensor::from_f32(&[1], &[4.]).unwrap();
     let outputs = session.execution_lane().run(&[("x", &x)]).unwrap();
@@ -35749,8 +35759,12 @@ fn whole_device_cover_uses_the_same_fenced_lane_without_a_host_compiler() {
         };
         // The versioned table deliberately omits external validation. The
         // legacy symbol in the same image must not override that table.
-        let error = provider
-            .prepare_external_device_invocation(&session, "x")
+        let error = session
+            .resident_program()
+            .unwrap()
+            .require_owner(&provider)
+            .unwrap()
+            .prepare_external("x")
             .err()
             .expect("missing range validator");
         assert!(
@@ -36048,18 +36062,13 @@ fn device_only_cuts_preserve_resident_edges_and_refuse_incomplete_placement() {
     assert_eq!(stats(), before);
 
     let mut session = build(&[&[second], &[first]]).unwrap();
+    let error = session
+        .resident_program()
+        .err()
+        .expect("incomplete Device boundary");
     assert!(
-        provider
-            .prepare_resident_invocation(
-                &session,
-                &[nxrt_ep_api::abi::PluginOutputDisposition::Resident],
-            )
-            .is_err()
-    );
-    assert!(
-        provider
-            .prepare_external_device_invocation(&session, "x")
-            .is_err()
+        error.to_string().contains("one complete Device region"),
+        "{error}"
     );
     let plan = session.heterogeneous_plan().unwrap();
     assert_eq!(plan.partitions.len(), 2);

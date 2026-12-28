@@ -2290,7 +2290,8 @@ fails admission. Use ordinary tensor placement when these conditions are
 unavailable. A submitted failure is terminal for that attempt.
 
 ```rust
-let plan = provider.prepare_resident_feedback(&session, &spec, &ports)?;
+let program = session.resident_program()?.require_owner(&provider)?;
+let plan = program.prepare_feedback(&spec, &ports)?;
 let head = plan.start(&host_state)?;
 let first = plan.warmup(
     head.reserve(&head.version()?)?, &inputs, &mut first_outputs, scratch_limit,

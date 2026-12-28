@@ -199,11 +199,12 @@ fn migration_racing_writer_and_revocation_cannot_replace_newer_data() {
     let group = SharedWeightGroup::new("filter");
     let (provider, session) = build(&path, &group);
     let spec = schema(&group);
-    let bind = |spec| {
-        provider
-            .prepare_resident_feedback(&session, spec, &[PORT])
-            .unwrap()
-    };
+    let program = session
+        .resident_program()
+        .unwrap()
+        .require_owner(&provider)
+        .unwrap();
+    let bind = |spec| program.prepare_feedback(spec, &[PORT]).unwrap();
     let from = bind(&spec);
     let to = bind(&spec);
     let head = from.start(&seed(&spec)).unwrap();
@@ -258,8 +259,12 @@ fn history_plans(a: &Path, b: &Path) -> ([ResidentFeedbackSession; 2], TensorSta
     let spec = schema(&group);
     let bind = |path: &Path| {
         let (provider, session) = build(path, &group);
-        provider
-            .prepare_resident_feedback(&session, &spec, &[PORT])
+        session
+            .resident_program()
+            .unwrap()
+            .require_owner(&provider)
+            .unwrap()
+            .prepare_feedback(&spec, &[PORT])
             .unwrap()
     };
     ([bind(a), bind(b)], spec)
@@ -397,11 +402,12 @@ fn variable_spec_does_not_authorize_a_different_concrete_slot_extent() {
     let group = SharedWeightGroup::new("filter");
     let spec = schema(&group);
     let (provider, session) = build(&path, &group);
-    let bind = || {
-        provider
-            .prepare_resident_feedback(&session, &spec, &[PORT])
-            .unwrap()
-    };
+    let program = session
+        .resident_program()
+        .unwrap()
+        .require_owner(&provider)
+        .unwrap();
+    let bind = || program.prepare_feedback(&spec, &[PORT]).unwrap();
     let from = bind();
     let mut to = bind();
     // Simulate a second static profile under the same AtMost(2) schema.

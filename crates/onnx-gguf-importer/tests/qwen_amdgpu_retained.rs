@@ -324,8 +324,10 @@ fn run_original_qwen(transactional: bool) -> Result<()> {
     println!("strict Device boundary: 48 typed FP16 carry pairs");
     // Host disposition observes each fenced cache solely for prefix checks.
     // The following Device call still consumes only the retained Device banks.
-    let invocation =
-        provider.prepare_resident_invocation(&gpu, &[PluginOutputDisposition::Host; 50])?;
+    let invocation = gpu
+        .resident_program()?
+        .require_owner(&provider)?
+        .prepare(&[PluginOutputDisposition::Host; 50])?;
     let ceilings = role_extents(roles, [32, CONTEXT - 1, CONTEXT])?;
     let mut replay = if transactional {
         invocation.prepare_replay_for_turns(&ceilings, &pairs, 512 * 1024 * 1024)

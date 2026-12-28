@@ -53,12 +53,8 @@ fn strict_symbolic_rocm_applies_rotary_embedding_to_resident_inputs()
         let amd = source(graph).execution_provider(provider.clone()).build()?;
         assert!(amd.execution_provider_fallback_report().is_none());
         assert_whole_rocm(&amd);
-        let compiled_source = provider
-            .resident_program_source(&amd)?
-            .nodes()
-            .values()
-            .next()
-            .unwrap();
+        let program = amd.resident_program()?.require_owner(&provider)?;
+        let compiled_source = program.source().nodes().values().next().unwrap();
         assert_eq!(
             compiled_source.inputs().len(),
             if empty_slot { 4 } else { 3 }
@@ -66,10 +62,8 @@ fn strict_symbolic_rocm_applies_rotary_embedding_to_resident_inputs()
         if empty_slot {
             assert_eq!(compiled_source.inputs()[3], None);
         }
-        let readback =
-            provider.prepare_resident_invocation(&amd, &[PluginOutputDisposition::Host])?;
-        let resident =
-            provider.prepare_resident_invocation(&amd, &[PluginOutputDisposition::Resident])?;
+        let readback = program.prepare(&[PluginOutputDisposition::Host])?;
+        let resident = program.prepare(&[PluginOutputDisposition::Resident])?;
         for (b, s) in [(1, 1), (2, 17)] {
             let x = Tensor::from_f32(
                 &[b, s, 12],
@@ -234,7 +228,8 @@ fn strict_symbolic_rocm_fuses_rotary_phase_with_resident_weights_and_reversed_re
     let mut cpu = source(graph).device(DevicePreference::Cpu).build()?;
     assert!(session.execution_provider_fallback_report().is_none());
     assert_whole_rocm(&session);
-    let region = provider.resident_program_source(&session)?;
+    let program = session.resident_program()?.require_owner(&provider)?;
+    let region = program.source();
     assert_eq!(region.inputs().len(), 1, "axes and weights are not feeds");
     assert_eq!(region.num_nodes(), 5);
     assert!(
@@ -261,10 +256,8 @@ fn strict_symbolic_rocm_fuses_rotary_phase_with_resident_weights_and_reversed_re
             .collect::<Vec<_>>(),
         ["sine", "cosine"],
     );
-    let resident =
-        provider.prepare_resident_invocation(&session, &[PluginOutputDisposition::Resident; 2])?;
-    let readback =
-        provider.prepare_resident_invocation(&session, &[PluginOutputDisposition::Host; 2])?;
+    let resident = program.prepare(&[PluginOutputDisposition::Resident; 2])?;
+    let readback = program.prepare(&[PluginOutputDisposition::Host; 2])?;
     for (b, s) in [(1, 1), (2, 43), (1, 7)] {
         let positions: Vec<_> = (0..b * s).map(|i| (i as i64) * 29 - 17).collect();
         let input = Tensor::from_i64(&[b, s], &positions)?;

@@ -9458,7 +9458,7 @@ impl RegionRouting {
                             let shape = metadata.shape().iter().map(|dim| match dim {
                                 nxrt_ir::Dim::Static(n) => Ok(*n),
                                 nxrt_ir::Dim::Symbolic(s) => extents.get(s).copied().ok_or_else(|| SessionError::Internal(format!(
-                                    "Device output #{} requires an unbound extent {s:?}. Supply all output dimensions through prepare_resident_invocation", value.0
+                                    "Device output #{} requires an unbound extent {s:?}. Supply all output dimensions through a prepared resident program", value.0
                                 ))),
                             }).collect::<Result<Vec<_>>>()?;
                             let output = Self::device_readback(

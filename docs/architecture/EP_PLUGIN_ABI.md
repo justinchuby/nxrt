@@ -557,11 +557,13 @@ uses the existing Device memory envelope as the maximum scratch allowance for
 one region. A plugin that does not advertise the guarantee remains strict. The
 session exposes the actual assignment through `heterogeneous_plan()` even for
 one region. The source graph need not contain a synthetic plugin node.
-For a whole Device program with the original session port order,
-`InferenceSession::prepare_resident_invocation` prepares an independent call
-against the compiled kernel. It does not publish session state.
-`PluginExecutionProvider::resident_program_source` checks the same owner
-and port order before exposing the program source for inspection.
+For a whole Device region, `InferenceSession::resident_program` checks the
+compiled partition and the original session port order. The borrowed
+`ResidentProgram` exposes the source graph and prepares independent calls
+against that same kernel. Call `require_owner` when a specific plugin instance
+was selected. The returned invocation owns its runtime and can outlive the
+session. Publication remains the state owner's responsibility. Forwarded
+outputs, remapped ports and partial regions require the session lane.
 
 Built-in ROCm uses the same single-region lane with its standard factory,
 including provider-owned weights and scratch allocation. The compiled

@@ -272,21 +272,37 @@ impl NativeDecodeSession {
             "explicit Device geometry requires at least one authored append-growing state port; use the fixed Device profile for invariant replacements"
         );
         let mut dispositions = vec![PluginOutputDisposition::Resident; outputs.len()];
-        let hidden = hidden_slot.zip(hidden_width).map(|(slot, width)| {
-            if let Some(indices) = io.logits_indices_input.as_deref() {
-                let source = provider.resident_program_source(&self.session)
-                    .context("trusted Device hidden output needs its original compiled program. Rebuild the decoder")?;
-                ensure_hidden_independent_of_indices(source, &outputs[slot].name, indices)?;
-            }
-            dispositions[slot] = PluginOutputDisposition::Host;
-            let embedding = provider.prepare_resident_invocation(&self.session, &dispositions)
-                .context("prepare the symbolic CUDA embedding invocation for the declared hidden output")?;
-            dispositions[slot] = PluginOutputDisposition::Resident;
-            Ok::<_, anyhow::Error>(ResidentHidden { slot, width, embedding })
-        }).transpose()?;
+        let program = self
+            .session
+            .resident_program()
+            .and_then(|program| program.require_owner(provider))
+            .context(
+                "resolve the trusted Device decoder with its original provider and port order",
+            )?;
+        let hidden = hidden_slot
+            .zip(hidden_width)
+            .map(|(slot, width)| {
+                if let Some(indices) = io.logits_indices_input.as_deref() {
+                    ensure_hidden_independent_of_indices(
+                        program.source(),
+                        &outputs[slot].name,
+                        indices,
+                    )?;
+                }
+                dispositions[slot] = PluginOutputDisposition::Host;
+                let embedding = program.prepare(&dispositions).context(
+                    "prepare the symbolic CUDA embedding invocation for the declared hidden output",
+                )?;
+                dispositions[slot] = PluginOutputDisposition::Resident;
+                Ok::<_, anyhow::Error>(ResidentHidden {
+                    slot,
+                    width,
+                    embedding,
+                })
+            })
+            .transpose()?;
         dispositions[logits_slot] = PluginOutputDisposition::Host;
-        let invocation = provider
-            .prepare_resident_invocation(&self.session, &dispositions)
+        let invocation = program.prepare(&dispositions)
             .context("prepare the complete trusted Device decoder invocation; check plugin support and decoder I/O metadata")?;
         self.resident_plan = Some(ResidentPlan {
             invocation: ResidentInvocation::Ordinary(invocation),
@@ -1369,13 +1385,15 @@ mod tests {
             .execution_provider(provider.clone())
             .build()?;
         let plan = ResidentPlan {
-            invocation: ResidentInvocation::Ordinary(provider.prepare_resident_invocation(
-                &session,
-                &[
-                    PluginOutputDisposition::Resident,
-                    PluginOutputDisposition::Host,
-                ],
-            )?),
+            invocation: ResidentInvocation::Ordinary(
+                session
+                    .resident_program()?
+                    .require_owner(&provider)?
+                    .prepare(&[
+                        PluginOutputDisposition::Resident,
+                        PluginOutputDisposition::Host,
+                    ])?,
+            ),
             inputs: vec![("state".into(), Some(0))],
             logits_slot: 1,
             hidden: None,
