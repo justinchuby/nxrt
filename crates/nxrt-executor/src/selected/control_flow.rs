@@ -448,17 +448,6 @@ impl ChildExecutor {
 // session/graph context) cannot do. Each body is compiled to a child
 // [`Executor`] once and **reused across iterations** (see [`ChildExecutor`]).
 impl Executor {
-    // Graph outputs already promise host materialization on the copy path.
-    // CPU sessions preserve their own allocator; device sessions retain the
-    // existing explicit device-to-host output-copy destination.
-    pub(super) fn output_host_allocator(&self) -> Arc<dyn ExecutionProvider> {
-        if self.ep.device_id().is_host_accessible() {
-            Arc::clone(&self.ep)
-        } else {
-            nxrt_tensor::host_allocator()
-        }
-    }
-
     /// Materialize value `vid`'s current bytes into an owned host [`Tensor`],
     /// using its resolved concrete shape and recorded dtype.
     pub(super) fn value_tensor(
@@ -530,7 +519,7 @@ impl Executor {
         strides: Option<&[i64]>,
         byte_offset: usize,
     ) -> Result<Tensor> {
-        let allocator = crate::tensor::HostTensorAllocator::new(self.output_host_allocator())?;
+        let allocator = &self.host_outputs;
         let bytes = nxrt_ir::checked_expected_bytes(dtype, &shape).ok_or_else(|| {
             RuntimeError::shape_overflow("<external tensor materialization>".into(), shape.clone())
         })?;
@@ -706,11 +695,10 @@ impl Executor {
                 || format!("value#{}", vid.0),
                 shape,
             )?;
-            let tensor = crate::tensor::HostTensorAllocator::new(self.output_host_allocator())?
-                .fill(dtype, shape.to_vec(), |bytes| {
-                    element.copy_host_contiguous_into(bytes)?;
-                    Ok(())
-                })?;
+            let tensor = self.host_outputs.fill(dtype, shape.to_vec(), |bytes| {
+                element.copy_host_contiguous_into(bytes)?;
+                Ok(())
+            })?;
             return Ok((tensor, n));
         }
         let esize = dtype.byte_size();
@@ -732,18 +720,17 @@ impl Executor {
             // on a host-accessible device, and `logical_len <= buf.len()` covers
             // only its initialized logical extent.
             let src = unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const u8, logical_len) };
-            let tensor = crate::tensor::HostTensorAllocator::new(self.output_host_allocator())?
-                .fill(dtype, shape.to_vec(), |dst| {
-                    gather_view_into(
-                        dst,
-                        src,
-                        &view.shape,
-                        &view.strides,
-                        view.byte_offset,
-                        esize,
-                    );
-                    Ok(())
-                })?;
+            let tensor = self.host_outputs.fill(dtype, shape.to_vec(), |dst| {
+                gather_view_into(
+                    dst,
+                    src,
+                    &view.shape,
+                    &view.strides,
+                    view.byte_offset,
+                    esize,
+                );
+                Ok(())
+            })?;
             return Ok((tensor, n));
         }
         if !self.seq_elem_values.contains_key(&vid) && !self.views.contains_key(&vid) {
@@ -756,19 +743,18 @@ impl Executor {
             let source = self.buffers.get(&vid).ok_or_else(|| {
                 RuntimeError::Internal(format!("value#{} has no produced backing", vid.0))
             })?;
-            let tensor = crate::tensor::HostTensorAllocator::new(self.output_host_allocator())?
-                .fill(dtype, shape.to_vec(), |bytes| {
-                    self.ep
-                        .copy_to_host(source, bytes)
-                        .map_err(RuntimeError::from)?;
-                    Ok(())
-                })?;
+            let tensor = self.host_outputs.fill(dtype, shape.to_vec(), |bytes| {
+                self.ep
+                    .copy_to_host(source, bytes)
+                    .map_err(RuntimeError::from)?;
+                Ok(())
+            })?;
             return Ok((tensor, n));
         }
         let bytes = self.contiguous_bytes(vid, shape, dtype)?;
         let n = bytes.len();
         Ok((
-            Tensor::from_raw_in(self.output_host_allocator(), dtype, shape.to_vec(), &bytes)?,
+            self.host_outputs.from_raw(dtype, shape.to_vec(), &bytes)?,
             n,
         ))
     }
@@ -1750,12 +1736,7 @@ impl Executor {
                     0
                 };
                 let (shape, bytes) = scan_slice(input, axis, source_index, index)?;
-                scan_slices.push(Tensor::from_raw_in(
-                    self.output_host_allocator(),
-                    input.dtype,
-                    shape,
-                    &bytes,
-                )?);
+                scan_slices.push(self.host_outputs.from_raw(input.dtype, shape, &bytes)?);
             }
         }
         // Runtime dual-path (slice 1a). A single-trip Scan — trip_count == 1, the

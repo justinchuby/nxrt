@@ -315,6 +315,16 @@ fn validate_arena_funding(executor: &Executor, funding: &ResourceFunding) -> Res
     if !funding.matches_host_payload(&proof) {
         return Err(RuntimeError::Internal("private arena metadata names different Host books/process policy than its actual buffers; use the loaded Session's original Host funding".into()));
     }
+    if !Arc::ptr_eq(&executor.ep, executor.host_outputs.provider())
+        && !executor
+            .host_outputs
+            .host_payload_funding()
+            .is_some_and(|owner| funding.matches_host_payload(&owner))
+    {
+        return Err(RuntimeError::UnsupportedModel {
+            reason: "private Host replay requires the session output allocator and kernel buffers to use the same Host funding. Bind the original Host authority before replay".into(),
+        });
+    }
     Ok(())
 }
 impl ArenaMetadata {

@@ -9270,14 +9270,6 @@ impl RegionRouting {
         Ok(self.host_output_allocator.from_raw(dtype, shape, bytes)?)
     }
 
-    fn copy_host_output(&self, tensor: &Tensor) -> nxrt_executor::RuntimeResult<Tensor> {
-        if tensor.dtype == DataType::String {
-            Ok(tensor.try_clone()?)
-        } else {
-            Ok(self.host_output_allocator.copy_tensor(tensor)?)
-        }
-    }
-
     /// Scope applies to each direct reader. Uploads (including refills
     /// and fixed append) take logical bytes and retain only their own staging,
     /// even when completion fails and the runtime quarantines its resources.
@@ -9505,9 +9497,9 @@ impl RegionRouting {
         for &slot in &self.program.outputs {
             let tensor = match slot {
                 OutputSlot::Repeat(index) => {
-                    publication.outputs.repeat_with(index, |tensor| {
-                        self.copy_host_output(tensor).map(mark_output)
-                    })?;
+                    publication
+                        .outputs
+                        .repeat(index, &self.host_output_allocator, mark_output)?;
                     continue;
                 }
                 OutputSlot::Forward(value) => {
@@ -9539,7 +9531,7 @@ impl RegionRouting {
                                     tensor.shape,
                                 )));
                             }
-                            self.copy_host_output(tensor)?
+                            RegionOutputs::copy_host_tensor(&self.host_output_allocator, tensor)?
                         }
                         ProducerlessSource::Initializer(weight) => {
                             self.initializer_output(value, weight)?

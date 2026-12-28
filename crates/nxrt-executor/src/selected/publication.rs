@@ -94,18 +94,28 @@ impl RegionOutputs<'_> {
         Ok(())
     }
 
-    /// Repeat a materialized output or its external-binding marker. Only
-    /// the first slot consumes the producer or requests a readback.
-    pub fn repeat(&mut self, first: usize) -> Result<()> {
-        self.repeat_with(first, |tensor| Ok(tensor.try_clone()?))
+    /// Byte-backed copies get fresh storage from the plan. Immutable string
+    /// payloads can be shared by both direct and routed results.
+    pub fn copy_host_tensor(
+        allocator: &crate::HostTensorAllocator,
+        tensor: &Tensor,
+    ) -> Result<Tensor> {
+        if tensor.dtype == DataType::String {
+            Ok(tensor.try_clone()?)
+        } else {
+            Ok(allocator.copy_tensor(tensor)?)
+        }
     }
 
-    /// Materialize a repeated tensor using the caller's ownership policy.
-    pub fn repeat_with(
+    /// Only the first occurrence consumes the producer or requests a readback.
+    /// Apply invocation-local accounting and release policy to each fresh copy.
+    pub fn repeat(
         &mut self,
         first: usize,
-        duplicate: impl FnOnce(&Tensor) -> Result<Tensor>,
+        allocator: &crate::HostTensorAllocator,
+        finish: impl FnOnce(Tensor) -> Tensor,
     ) -> Result<()> {
+        let duplicate = |tensor: &Tensor| Self::copy_host_tensor(allocator, tensor).map(finish);
         let missing = || {
             RuntimeError::Internal(format!(
                 "repeated output references unpublished slot {first}. Rebuild the graph output order"

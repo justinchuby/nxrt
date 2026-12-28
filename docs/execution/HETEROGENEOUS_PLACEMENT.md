@@ -1521,10 +1521,12 @@ empty. The result list keeps the original indices without rebuilding an
 output permutation per invocation. Each unique Device output is read back
 at most once during publication, including fixed-sequence replay.
 
-Routed plans use their admitted session allocation owner for Device
-readback and byte-backed copies of repeated outputs, forwarded inputs
-and initializers. A private compiler fork can execute a region without
-becoming the session's allocation owner. Verify shares the same authority.
+Compiled Host roots and routed plans use their admitted session allocation
+owner for byte-backed copies of repeated outputs, forwarded inputs and
+initializers. Routed Device readback uses this owner too. Moving a produced
+buffer into the first output keeps its original allocator and costs no copy.
+A private compiler fork can execute a region without becoming the session's
+allocation owner. Verify and decode-inline siblings share the same authority.
 Temporary Host replay checks its funding before replacing workspace and
 keeps the original output allocator. Exhausting its budget fails the call
 without redirecting allocations to standalone Host memory.

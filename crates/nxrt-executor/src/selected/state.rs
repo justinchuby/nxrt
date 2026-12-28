@@ -127,6 +127,8 @@ pub(super) struct InputBindingShapePolicy {
 /// public [`InferenceSession`](crate::InferenceSession).
 pub struct Executor {
     pub(super) adopted_host_program: bool,
+    /// New Host copies use the session's authority. Moved buffers keep their producer.
+    pub(super) host_outputs: crate::HostTensorAllocator,
     pub(super) load_limits: nxrt_loader::OnnxLoadLimits,
     pub(super) log_growing_symbols: bool,
     pub(super) temporary_host_arena: Option<super::host_arena::HostArenaOwner>,

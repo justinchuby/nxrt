@@ -1988,6 +1988,11 @@ impl HostTensorAllocator {
     /// Gather a numeric Host tensor's declared layout into admitted contiguous
     /// backing. Bounds use the actual source span, not its logical byte prefix.
     pub fn copy_tensor(&self, source: &Tensor) -> Result<Tensor> {
+        // Dense tensors need a single checked copy, including packed layouts.
+        if source.layout.is_contiguous(&source.shape) {
+            let bytes = source.try_as_host_bytes()?;
+            return self.from_raw(source.dtype, source.shape.clone(), bytes);
+        }
         source.require_host_cache_completion()?;
         Tensor::require_raw_dtype(source.dtype)?;
         if !source.device.is_host_accessible() {
@@ -1996,32 +2001,15 @@ impl HostTensorAllocator {
                 source.device
             )));
         }
-        let expected = checked_expected_bytes(source.dtype, &source.shape).ok_or_else(|| {
-            TensorError::ShapeOverflow {
-                value: "HostTensorAllocator::copy_tensor".into(),
-                dims: source.shape.clone(),
-            }
-        })?;
-        let backing = source.buffer();
+        let backing = source.storage.raw().ok_or_else(|| TensorError::Internal(
+            "Host tensor copy requires numeric storage for strided data; use as_strings for string tensors".into()
+        ))?;
         let element_bytes = source.dtype.byte_size();
         if element_bytes == 0 {
-            if !source.layout.is_contiguous(&source.shape) {
-                return Err(TensorError::Internal(format!(
-                    "packed {:?} tensor copy requires contiguous storage; materialize its declared packed layout explicitly",
-                    source.dtype
-                )));
-            }
-            if expected > source.initialized_prefix_bytes {
-                return Err(TensorError::Internal(format!(
-                    "packed host tensor needs {expected} bytes but source backing proves only {} initialized bytes; correct the shape or storage span",
-                    source.initialized_prefix_bytes
-                )));
-            }
-            // SAFETY: checked contiguous logical range, initialized source
-            // elements. No padding outside that logical range is borrowed.
-            let bytes =
-                unsafe { std::slice::from_raw_parts(backing.as_ptr().cast::<u8>(), expected) };
-            return self.from_raw(source.dtype, source.shape.clone(), bytes);
+            return Err(TensorError::Internal(format!(
+                "packed {:?} tensor copy requires contiguous storage; materialize its declared packed layout explicitly",
+                source.dtype
+            )));
         }
         let strides = source.layout.resolved_strides(&source.shape)?;
         crate::sequence::validate_view_bounds(
