@@ -1646,6 +1646,50 @@ fn panicking_bound_run_consumes_deferred_validation_before_reuse() {
 }
 
 #[test]
+fn foreign_ports_cannot_begin_validation_or_retire_an_installed_graph() {
+    let (mut executor, ep, mut own) = deferred_validation_bound_fixture();
+    let (_other, _, mut foreign) = deferred_validation_bound_fixture();
+    let token =
+        nxrt_ep_api::DeviceGraphToken::new(executor.graph_owner, DeviceGraphSlot::Primary, 7);
+    executor.cap_mut().device_graph_token = Some(token);
+    let generation = ep.next_validation_generation.load(Ordering::Relaxed);
+    for i in 0..own.len() {
+        std::mem::swap(&mut own[i], &mut foreign[i]);
+        let check = |error: RuntimeError| {
+            assert!(error.to_string().contains("allocation domain"), "{error}");
+        };
+        check(
+            executor
+                .run_with_device_bindings(&[], &mut own)
+                .err()
+                .unwrap(),
+        );
+        check(
+            executor
+                .try_capture_with_device_bindings(&[], &mut own)
+                .err()
+                .unwrap(),
+        );
+        check(executor.replay_device_graph(&mut own).err().unwrap());
+        std::mem::swap(&mut own[i], &mut foreign[i]);
+        assert_eq!(executor.cap().device_graph_token, Some(token));
+        assert_eq!(ep.graph_reset_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            ep.next_validation_generation.load(Ordering::Relaxed),
+            generation
+        );
+    }
+    assert!(executor.reset_device_graph().unwrap());
+
+    // Separate executors can reuse bindings from the same provider.
+    let (_sibling, mut shared) = deferred_validation_bound_fixture_for_provider(ep.clone());
+    ep.fail_next.store(false, Ordering::Relaxed);
+    executor.run_with_device_bindings(&[], &mut shared).unwrap();
+    shared[1].read_bytes().unwrap();
+    assert_eq!(ep.executions.load(Ordering::Relaxed), 1);
+}
+
+#[test]
 fn failed_graph_reset_preserves_the_exact_local_installation_token() {
     let (mut executor, ep, _bindings) = deferred_validation_bound_fixture();
     let token =

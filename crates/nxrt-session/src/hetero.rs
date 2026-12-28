@@ -55,6 +55,7 @@ use nxrt_ep_api::{
     SourceRegionClaim,
 };
 pub use nxrt_executor::ProviderPlacement;
+use nxrt_executor::selected::shares_host_boundary;
 #[cfg(test)]
 use nxrt_executor::{contains_model_function_calls, expand_model_function_nodes};
 use nxrt_executor::{
@@ -451,21 +452,6 @@ struct MixedHostWorkKey {
     nodes: Vec<NodeId>,
     inputs: Vec<ValueId>,
     outputs: Vec<ValueId>,
-}
-
-fn shares_host_boundary(
-    from: &Arc<dyn ExecutionProvider>,
-    to: &Arc<dyn ExecutionProvider>,
-) -> bool {
-    let device = from.device_id();
-    device.is_host_accessible()
-        && device == to.device_id()
-        && (from
-            .host_region_compiler()
-            .is_some_and(|compiler| compiler.shares_host_buffers_with(to))
-            || to
-                .host_region_compiler()
-                .is_some_and(|compiler| compiler.shares_host_buffers_with(from)))
 }
 
 fn host_provider(providers: &[ProviderPlacement], ep: EpId) -> Option<&Arc<dyn ExecutionProvider>> {

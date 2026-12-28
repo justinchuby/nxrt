@@ -3187,8 +3187,11 @@ impl InferenceSession {
     /// Run with persistent device allocations supplying graph inputs and,
     /// optionally, aliasing graph outputs. Bound outputs are returned as `None`
     /// because their bytes remain resident in the caller-owned allocation.
-    /// On a routed plan, allocate each binding through this session. Inputs
-    /// must have a single consuming Host region and outputs must be terminal.
+    /// Allocate each binding through this session or a sibling sharing its
+    /// provider instance. Read-only Host inputs can also use a certified
+    /// sharing peer outside capture. Matching device IDs alone are insufficient.
+    /// On a routed plan, inputs must have a single consuming Host region
+    /// and outputs must be terminal.
     /// An alias in that region requires [Self::prepare_host_alias]. Each binding needs
     /// its full static extent and stays borrowed until the region completes.
     pub fn run_with_device_bindings(

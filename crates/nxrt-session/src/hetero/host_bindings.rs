@@ -532,7 +532,6 @@ impl RegionRouting {
         tail: Option<&KvTail>,
         bound: &mut HashSet<ValueId>,
     ) -> Result<(HostRoute<'_>, &'a Executor)> {
-        binding.require_usable()?;
         let input = binding.binds_input().then(|| binding.input_name());
         let output = binding.output_name();
         let (route, child) = self.persistent_route(
@@ -543,13 +542,9 @@ impl RegionRouting {
             tail.map_or(binding.physical_shape(), |tail| tail.history().as_slice()),
         )?;
         let name = output.or(input).unwrap_or_default();
-        if !Arc::ptr_eq(binding.allocator(), child.provider())
-            || binding.device() != child.device_id()
-        {
-            return Err(unsupported(format!(
-                "port '{name}' belongs to a different provider allocation domain; allocate the binding on this session"
-            )));
-        }
+        child
+            .validate_binding_domain(binding)
+            .map_err(|error| unsupported(error.to_string()))?;
         if binding.logical_shape() != binding.physical_shape() {
             return Err(unsupported(format!(
                 "port '{name}' needs a full static binding, got logical {:?} and physical {:?}",

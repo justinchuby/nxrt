@@ -972,7 +972,7 @@ use workspace_reuse::{
 mod bindings;
 #[cfg(test)]
 use bindings::{AxisBound, PlannedInputShape};
-pub use bindings::{RegionBinding, RegionBuffer};
+pub use bindings::{RegionBinding, RegionBuffer, shares_host_boundary};
 mod build;
 mod capture;
 mod control_flow;

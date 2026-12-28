@@ -16092,6 +16092,124 @@ fn persistent_region_groups_release_callers_and_reuse_only_capacity() {
 }
 
 #[test]
+fn shared_host_peer_can_lend_read_only_inputs_but_cannot_register_writes_or_graphs() {
+    let mut session = crate::InferenceSession::from_graph(build_chain(&["Relu"])).unwrap();
+    let mut peer = AcceleratorEp::new(vec!["Relu"]);
+    peer.device = DeviceId::cpu();
+    peer.host_model_paths = Some(ModelPathLog::default());
+    peer.host_buffer_fallback = Some(session.exec.single().unwrap().provider().clone());
+    let peer = Arc::new(peer);
+    let allocate = |input: bool, output: bool| {
+        crate::DeviceIoBinding::allocate(
+            peer.clone(),
+            nxrt_tensor::tensor::DeviceBindingSpec {
+                input_name: "x".into(),
+                bind_input: input,
+                output_name: output.then(|| "t0".into()),
+                dtype: DataType::Float32,
+                physical_shape: vec![4],
+                logical_shape: vec![4],
+                expose_logical_input_shape: true,
+                decode_freeze_safe_mask: false,
+                fixed_physical_strides: false,
+                allocation_bytes: None,
+                committed_ranges: None,
+            },
+        )
+        .unwrap()
+    };
+    let mut inputs = [allocate(true, false)];
+    let value = Tensor::from_f32(&[4], &[1., -2., 3., -4.]).unwrap();
+    inputs[0].write_bytes(0, value.as_bytes()).unwrap();
+    session
+        .prepare_with_device_bindings(&[], &mut inputs)
+        .unwrap()
+        .require_complete()
+        .unwrap();
+    let outputs = session.run_with_device_bindings(&[], &mut inputs).unwrap();
+    assert_eq!(outputs[0].as_ref().unwrap().to_vec_f32(), [1., 0., 3., 0.]);
+    let error = session
+        .try_capture_with_device_bindings(&[], &mut inputs)
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("allocation domain"), "{error}");
+    for input in [true, false] {
+        let mut output = [allocate(input, true)];
+        let error = session
+            .run_with_device_bindings(&[], &mut output)
+            .unwrap_err();
+        assert!(error.to_string().contains("allocation domain"), "{error}");
+    }
+}
+
+#[test]
+fn whole_and_mixed_reject_foreign_persistent_ports_before_using_any_address() {
+    for reverse in [false, true] {
+        let [mut whole, mut mixed] = persistent_state_sessions();
+        let (session, other) = if reverse {
+            (&mut mixed, &whole)
+        } else {
+            (&mut whole, &mixed)
+        };
+        for foreign_port in ["x", "present"] {
+            let allocate = |owner: &crate::InferenceSession, name: &str| {
+                let shape = vec![4];
+                if name == "present" {
+                    owner
+                        .allocate_device_output_binding(
+                            name,
+                            DataType::Float32,
+                            shape.clone(),
+                            shape,
+                        )
+                        .unwrap()
+                } else {
+                    owner
+                        .allocate_device_binding(
+                            name,
+                            None::<String>,
+                            DataType::Float32,
+                            shape.clone(),
+                            shape,
+                        )
+                        .unwrap()
+                }
+            };
+            let mut bindings = ["present", "past", "x"].map(|name| allocate(session, name));
+            let index = if foreign_port == "x" { 2 } else { 0 };
+            let mut replacement = allocate(other, foreign_port);
+            assert_eq!(replacement.device(), bindings[index].device());
+            assert!(!Arc::ptr_eq(
+                replacement.allocator(),
+                bindings[index].allocator()
+            ));
+            std::mem::swap(&mut bindings[index], &mut replacement);
+            let tensor = |n| Tensor::from_f32(&[4], &[n; 4]).unwrap();
+            for (binding, n) in bindings.iter_mut().zip([77., 2., 3.]) {
+                binding.write_bytes(0, tensor(n).as_bytes()).unwrap();
+            }
+            let error = session
+                .run_with_device_bindings(&[], &mut bindings)
+                .expect_err("foreign port reached execution");
+            assert!(error.to_string().contains("allocation domain"), "{error}");
+            let error = session
+                .prepare_with_device_bindings(&[], &mut bindings)
+                .expect_err("foreign port reached reservation");
+            assert!(error.to_string().contains("allocation domain"), "{error}");
+            assert_eq!(bindings[0].read_bytes().unwrap(), tensor(77.).as_bytes());
+            std::mem::swap(&mut bindings[index], &mut replacement);
+            bindings[index]
+                .write_bytes(0, tensor(3.).as_bytes())
+                .unwrap();
+            session
+                .run_with_device_bindings(&[], &mut bindings)
+                .unwrap();
+            assert_eq!(bindings[0].read_bytes().unwrap(), tensor(5.).as_bytes());
+        }
+    }
+}
+
+#[test]
 fn persistent_region_rejects_ambiguous_ports_and_foreign_allocators_before_writing() {
     let [whole, mut mixed] = persistent_state_sessions();
     let allocate = |session: &crate::InferenceSession, input, output| {
