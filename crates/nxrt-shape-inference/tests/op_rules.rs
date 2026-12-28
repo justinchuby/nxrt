@@ -6418,6 +6418,39 @@ fn conv_spatial_formula() {
 }
 
 #[test]
+fn convolution_keeps_only_provably_unchanged_spatial_axes() {
+    let infer = |n: &Node, kernel: DimExpr| {
+        let outs = run(
+            n,
+            vec![
+                f32in(vec![sym(0), c(4), sym(11), sym(12)]),
+                f32in(vec![c(8), c(4), kernel, c(3)]),
+            ],
+            29,
+        );
+        out_shape(&outs)
+    };
+    let conv = node("Conv", 2, 1);
+    let padded = with_attr(
+        with_attr(conv.clone(), "pads", Attribute::Ints(vec![1, 1, 3, 1])),
+        "dilations",
+        Attribute::Ints(vec![2, 1]),
+    );
+    assert_eq!(infer(&padded, c(3)), [sym(0), c(8), sym(11), sym(12)]);
+    let down = with_attr(padded, "strides", Attribute::Ints(vec![2, 1]));
+    let out = infer(&down, c(3));
+    assert_ne!(out[2], sym(11));
+    assert_eq!(out[3], sym(12));
+    assert_ne!(infer(&conv, sym(14))[2], sym(11));
+    assert_ne!(infer(&conv, c(3))[3], sym(12));
+    for auto in ["SAME_UPPER", "SAME_LOWER", "VALID"] {
+        let n = with_attr(conv.clone(), "auto_pad", Attribute::String(auto.into()));
+        assert_eq!(infer(&n, c(1))[2], sym(11));
+        assert_eq!(infer(&n, c(1))[3] == sym(12), auto != "VALID");
+    }
+}
+
+#[test]
 fn quantized_conv_infers_weight_geometry_and_result_dtype() {
     let x = || tin(DataType::Uint8, vec![sym(0), c(2), c(3), c(4)]);
     let w = || tin(DataType::Int8, vec![c(4), c(1), c(2), c(2)]);

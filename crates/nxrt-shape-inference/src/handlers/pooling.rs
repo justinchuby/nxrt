@@ -3,7 +3,7 @@
 //! These use the standard spatial output formula
 //! `floor((D + pad_begin + pad_end - dilation*(kernel-1) - 1) / stride) + 1`
 //! (ceil when `ceil_mode` is set). A concrete spatial dim is computed exactly;
-//! a symbolic one degrades to a fresh symbol so the output keeps a known rank.
+//! preserve symbolic axes when the spatial formula is provably an identity.
 
 use nxrt_ir::{Attribute, DataType};
 
@@ -47,12 +47,28 @@ struct SpatialParams {
 
 /// Compute one spatial output extent.
 fn spatial_out(ctx: &mut InferenceContext, dim: &DimExpr, p: &SpatialParams) -> DimExpr {
-    let Some(d) = dim.as_const() else {
-        return ctx.fresh_dim();
-    };
     if p.stride <= 0 {
         return ctx.fresh_dim();
     }
+    if matches!(p.auto, AutoPad::SameUpper | AutoPad::SameLower) && p.stride == 1 {
+        return dim.clone();
+    }
+    if p.kernel <= 0 || p.dilation <= 0 {
+        return ctx.fresh_dim();
+    }
+    let Some(d) = dim.as_const() else {
+        let padding = match p.auto {
+            AutoPad::Valid => 0,
+            AutoPad::NotSet => i128::from(p.pad_begin) + i128::from(p.pad_end),
+            _ => return ctx.fresh_dim(),
+        };
+        // Unit stride and padding equal to the dilated kernel span cancel
+        // exactly, including for asymmetric padding and residual branches.
+        if p.stride == 1 && padding == i128::from(p.dilation) * i128::from(p.kernel - 1) {
+            return dim.clone();
+        }
+        return ctx.fresh_dim();
+    };
     let out = match p.auto {
         AutoPad::SameUpper | AutoPad::SameLower => (d + p.stride - 1) / p.stride,
         AutoPad::Valid => {
@@ -95,13 +111,12 @@ fn conv_pool(
     let batch = x[0].clone();
 
     // kernel_shape: attribute, or (for Conv) the trailing dims of W.
-    let kernel: Vec<i64> = match ctx.node.attr("kernel_shape").and_then(Attribute::as_ints) {
-        Some(k) => k.to_vec(),
+    let kernel: Vec<Option<i64>> = match ctx.node.attr("kernel_shape").and_then(Attribute::as_ints)
+    {
+        Some(k) => k.iter().copied().map(Some).collect(),
         None => match ctx.input_shape(weight_index) {
-            Some(w) if w.len() == n_spatial + 2 => {
-                w[2..].iter().map(|d| d.as_const().unwrap_or(1)).collect()
-            }
-            _ => vec![1; n_spatial],
+            Some(w) if w.len() == n_spatial + 2 => w[2..].iter().map(DimExpr::as_const).collect(),
+            _ => vec![None; n_spatial],
         },
     };
     let strides = int_list(ctx, "strides", n_spatial, 1);
@@ -120,7 +135,7 @@ fn conv_pool(
     out.push(channels);
     for d in 0..n_spatial {
         let params = SpatialParams {
-            kernel: *kernel.get(d).unwrap_or(&1),
+            kernel: kernel.get(d).copied().flatten().unwrap_or(0),
             stride: *strides.get(d).unwrap_or(&1),
             dilation: *dilations.get(d).unwrap_or(&1),
             pad_begin: *pads.get(d).unwrap_or(&0),
