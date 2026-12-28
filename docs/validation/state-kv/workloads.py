@@ -290,6 +290,9 @@ CASES = {
         "resident_window_pipeline_matches_serial_render_and_resets",
     ],
     "nxrt-kv-test": [
+        "page_table::migration_tests::restore_then_reuse_respects_hot_capacity_and_retries_in_place",
+        "page_table::migration_tests::failed_partial_copy_into_idle_slot_keeps_restored_source",
+        "page_table::migration_tests::idle_pages_cannot_be_resurrected_or_enqueued_twice",
         "page_table::migration_tests::promotion_failure_preserves_the_live_victim_and_retry_order",
         "paged_cache::tests::promotion_pressure_keeps_both_residencies_and_releases_staging",
         "paged_cache::tests::prefetch_requires_the_whole_range_to_fit_and_be_backed",

@@ -330,6 +330,12 @@ stores remain live. A failed copy or reservation leaves residency and LRU
 order unchanged and releases temporary grants. Under pressure, request a
 smaller range or free capacity before retrying.
 
+After restore, a free allocation can coexist with a full hot tier. Ordinary
+writes and branch copies still need room for the new live page. An idle
+destination stays off the live count until both copy and eviction succeed.
+Direct migration refuses to displace a peer. Use promotion to allow LRU
+eviction.
+
 The local tiered connector can also satisfy a fetch from its host payload.
 It returns `FetchedKv.pages` only for a complete mirror on the requested
 local GPU tier. If a chunk exceeds capacity or would displace a pinned or
