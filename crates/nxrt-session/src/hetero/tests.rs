@@ -24012,10 +24012,17 @@ fn region_capture_awaits_transfer_recovery_before_allowing_eager_retry() {
     };
     assert!(error.to_string().contains("quarantined"), "{error}");
     assert!(plan.reset_device_graph().is_err());
+    let error = plan.replay_device_graph(&mut []).unwrap_err();
+    assert!(error.to_string().contains("quarantined"), "{error}");
     assert_eq!(dest.pending.lock().unwrap().len(), 1);
     *dest.fault.lock().unwrap() = None;
-    assert!(!plan.reset_device_graph().unwrap());
+    let error = plan.replay_device_graph(&mut []).unwrap_err();
+    assert!(
+        matches!(error, SessionError::HeterogeneousExecutionUnsupported { placement_summary }
+        if placement_summary.contains("No session graph"))
+    );
     assert!(dest.pending.lock().unwrap().is_empty());
+    assert!(!plan.reset_device_graph().unwrap());
     let drains = dest.drains.load(Ordering::Relaxed);
     assert!(matches!(
         plan.try_capture_with_device_bindings(&[("x", &x)], &mut []),
@@ -40152,6 +40159,8 @@ fn check_terminal_host_writers(profile: &str) {
     assert!(error.to_string().contains("Quarantined"), "{error}");
     assert!(!session.verify_sibling_ready());
     let error = session.reset_device_graph().unwrap_err();
+    assert!(error.to_string().contains("Quarantined"), "{error}");
+    let error = session.replay_device_graph(&mut []).unwrap_err();
     assert!(error.to_string().contains("Quarantined"), "{error}");
     let Err(error) = session.try_capture_with_device_bindings(&inputs, &mut []) else {
         panic!("an unproven fence must never authorize eager retry");
