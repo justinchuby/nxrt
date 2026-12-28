@@ -172,6 +172,9 @@ CASES = {
     ],
     "nxrt-server-test": [
         "cli::tests::session_limit_belongs_to_the_server_registry",
+        "tests::a_lease_from_one_model_cannot_close_another_models_session",
+        "tests::eviction_across_models_skips_live_conversations_and_refuses_when_all_are_busy",
+        "tests::deleting_a_session_closes_it_on_the_model_that_owns_it",
         "tests::managed_package::loopback_uses_the_same_generation_after_relocation_and_restart",
     ],
     "nxrt-serving-test": [
@@ -179,6 +182,7 @@ CASES = {
         "driver::tests::native_fork_publication_tests::driver_selects_exact_live_versions_and_holds_both_leases_until_publication",
         "driver::tests::admission_tests::disconnected_versioned_turn_releases_queued_lease_without_advancing",
         "driver::tests::admission_tests::cancelled_session_and_embedding_calls_finish_worker_owned_cleanup",
+        "driver::tests::admission_tests::registration_race_and_rebind_isolate_each_portable_owner",
         "driver::tests::admission_tests::decoder_close_survives_disconnect_before_queue_admission",
         "driver::tests::admission_tests::workflow_close_survives_disconnect_before_queue_admission",
         "driver::tests::admission_tests::backpressured_close_reports_owner_failure_and_releases_lease",

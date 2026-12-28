@@ -11,6 +11,9 @@ use tokio::sync::{Semaphore, mpsc, oneshot};
 
 use crate::image_generation::{ImageExecutionRequest, ProducedImage};
 use crate::lease::{ModelKey, ModelSessionPlacement, SessionLeaseGuard};
+use crate::session::{
+    SessionCloseMismatch, SessionRegistration, SessionRegistry, SessionRetirement,
+};
 use crate::worker::ModelInstanceId;
 use crate::worker::{
     SessionPlacement, WorkerHandle, WorkerId, WorkerPool, WorkerStartError, WorkerUnavailable,
@@ -908,32 +911,41 @@ impl EngineDriver {
         ModelSessionPlacement::new(self.model.clone(), placement)
     }
 
-    /// Open an engine session and report where it lives.
+    /// Create and publish a fresh session. A placement read from a registry
+    /// cannot be registered again. To share a prefix, fork the conversation.
+    /// Only a trusted host should select a Native prefix partition.
     ///
-    /// The placement, not the bare id, is what a caller stores: an engine
-    /// session id means nothing away from the worker that issued it.
-    pub async fn create_session(&self) -> anyhow::Result<SessionPlacement> {
-        self.create_session_on(None).await
-    }
-
-    pub async fn create_session_on(
+    /// Close any eviction on its owning driver. A failed registration
+    /// retires the unpublished session before returning the error.
+    ///
+    /// A copied placement cannot publish another client binding.
+    /// ```compile_fail,E0624
+    /// use nxrt_serving::{lease::ModelSessionPlacement, session::SessionRegistry};
+    /// fn alias(registry: &SessionRegistry, binding: ModelSessionPlacement) {
+    ///     registry.insert("alias".into(), binding).unwrap();
+    /// }
+    /// ```
+    pub async fn register_session(
         &self,
+        registry: &SessionRegistry,
+        client_id: String,
         worker: Option<WorkerId>,
-    ) -> anyhow::Result<SessionPlacement> {
-        self.open_session(worker, None).await
+        scope: Option<nxrt_engine::PrefixCacheScope>,
+    ) -> anyhow::Result<SessionRegistration> {
+        let binding = self.binding(self.open_session(worker, scope).await?);
+        match registry.insert(client_id.clone(), binding.clone()) {
+            Ok(evicted) => Ok(SessionRegistration { binding, evicted }),
+            Err(error) => {
+                let lease = registry.acquire_unpublished(binding, &client_id)?;
+                self.close_session(SessionRetirement(lease)).await.with_context(|| {
+                    format!("registration refused ({error}), could not retire the unpublished session. Check worker health")
+                })?;
+                Err(error.into())
+            }
+        }
     }
 
-    /// The trusted host assigns this prefix partition. Never accept a scope
-    /// as proof of access to an existing session or its saved history.
-    pub async fn create_native_session_in_scope(
-        &self,
-        worker: Option<WorkerId>,
-        scope: nxrt_engine::PrefixCacheScope,
-    ) -> anyhow::Result<SessionPlacement> {
-        self.open_session(worker, Some(scope)).await
-    }
-
-    async fn open_session(
+    pub(crate) async fn open_session(
         &self,
         worker: Option<WorkerId>,
         scope: Option<nxrt_engine::PrefixCacheScope>,
@@ -957,7 +969,8 @@ impl EngineDriver {
     /// Publish on the source worker so progress never depends on a route
     /// polling an intermediate offer. After publication a lost response
     /// cannot revoke the child.
-    pub(crate) async fn fork_session(
+    /// The source lease and child must use the same session registry.
+    pub async fn fork_session(
         &self,
         registry: crate::session::SessionRegistry,
         source: SessionLeaseGuard,
@@ -965,6 +978,7 @@ impl EngineDriver {
         child_id: String,
     ) -> anyhow::Result<()> {
         self.validate_session_binding(source.binding())?;
+        registry.validate_source(&source)?;
         let worker = source.placement().worker;
         let reservation = self.workers.reserve_session_on(worker)?;
         let (response, rx) = oneshot::channel();
@@ -1094,10 +1108,23 @@ impl EngineDriver {
 
     /// Once polled, a valid close continues through queue backpressure
     /// even if the caller disconnects. Only the worker retires the session.
-    pub async fn close_session(&self, lease: SessionLeaseGuard) -> anyhow::Result<()> {
-        self.enqueue_session_close(lease).await?.await.context(
-            "worker stopped before confirming session close. Inspect the owner before retrying",
-        )?
+    /// On a routing error, downcast to [`SessionCloseMismatch`] to recover
+    /// the unused retirement. Never retry after an uncertain acknowledgement.
+    ///
+    /// A turn lease cannot close a registered session.
+    /// ```compile_fail,E0308
+    /// use nxrt_serving::{driver::EngineDriver, lease::SessionLeaseGuard};
+    /// async fn close_turn(driver: &EngineDriver, turn: SessionLeaseGuard) {
+    ///     driver.close_session(turn).await.unwrap();
+    /// }
+    /// ```
+    pub async fn close_session(&self, retirement: SessionRetirement) -> anyhow::Result<()> {
+        self.enqueue_session_close(retirement)
+            .await?
+            .await
+            .context(
+                "worker stopped before confirming session close. Inspect the owner before retrying",
+            )?
     }
 
     fn lease_session(
@@ -1236,7 +1263,7 @@ impl EngineDriver {
         self.migrate_session_with_retirement(
             LiveMigration::Checkpoint(point.clone()),
             target,
-            async |driver, lease| driver.close_session(lease).await,
+            async |driver, lease| driver.close_session(SessionRetirement(lease)).await,
         )
         .await
     }
@@ -1258,7 +1285,7 @@ impl EngineDriver {
                 limits,
             },
             target,
-            async |driver, lease| driver.close_session(lease).await,
+            async |driver, lease| driver.close_session(SessionRetirement(lease)).await,
         )
         .await
     }
@@ -1328,15 +1355,17 @@ impl EngineDriver {
 
     async fn enqueue_session_close(
         &self,
-        lease: SessionLeaseGuard,
+        retirement: SessionRetirement,
     ) -> anyhow::Result<oneshot::Receiver<anyhow::Result<()>>> {
-        anyhow::ensure!(
-            lease.model() == &self.model,
-            "session lease for model '{}' cannot be closed on model '{}'",
-            lease.model(),
-            self.model,
-        );
-        self.validate_session_binding(lease.binding())?;
+        if let Err(cause) = self.validate_session_binding(retirement.binding()) {
+            return Err(SessionCloseMismatch {
+                retirement,
+                model: self.model.clone(),
+                cause,
+            }
+            .into());
+        }
+        let SessionRetirement(lease) = retirement;
         let session = lease.placement();
         let accounting = self
             .workers

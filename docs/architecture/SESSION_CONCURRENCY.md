@@ -947,13 +947,18 @@ queued plus active turn counts, chooses the minimum, and breaks ties by lowest
 completion. The count is scheduling state only; it is never used to find a
 session.
 
-Placement is a one-shot ownership decision. A placed session **cannot migrate**
-because its mutable backend/KV state is thread-affine. Later skew therefore
-changes where new sessions are placed, never where an existing one is routed.
-If its worker fails, the placement becomes typed unavailable and must be
-recreated; it is not silently rebound to a healthy worker.
+A placement stays on its worker until explicit migration or recovery.
+The driver restores portable state on the new owner and publishes under
+the source lease. A worker failure requires a current recovery point or
+a new session. See [registration and recovery](../NATIVE_SESSION_STATE.md#register-branch-and-retire-a-serving-session).
 
 ### 4.2 The routing lease
+
+Programmatic hosts call `EngineDriver::register_session` for a fresh owner
+and `fork_session` for a branch. Only internal publication paths can bind
+a placement. Turn leases come from `SessionRegistry::acquire`. Closing
+requires a separate retirement obtained by unbinding or eviction. A
+copied placement cannot be used as either permission.
 
 ✅ **Shipped (Phase 2).** The lease described below exists as
 `crates/nxrt-serving/src/lease.rs`: `SessionLeases`, a sharded map of
@@ -1350,7 +1355,7 @@ in the id is invisible to it, and clients continue to see an opaque
 
 First, eviction closes a conversation, and a close takes the lease (§5), so
 `insert` and `claim` hand the evicted binding back *holding its guard*
-(`SessionClaim::Claimed { evicted: Option<SessionLeaseGuard> }`). The caller
+(`SessionRetirement`). The caller
 closes under that guard. The lease protects the old placement even if the
 client id is rebound to a new placement. Once a close starts, it must reach
 the worker even when the client disconnects before queue admission. The

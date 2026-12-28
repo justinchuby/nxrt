@@ -4,7 +4,7 @@ use crate::{
     lease::{ModelSessionPlacement, SessionLeaseGuard},
     prompt::CompletionGeneration,
     registry::{ModelHandle, ModelRegistry, RegistryError},
-    session::{SessionCloseError, SessionRegistry, SessionRegistryError},
+    session::{SessionCloseError, SessionRegistry, SessionRegistryError, SessionRetirement},
 };
 #[derive(Debug, thiserror::Error)]
 pub enum ConversationError {
@@ -47,30 +47,15 @@ pub async fn create_session(state: &Runtime) -> Result<String, Error> {
         .sessions
         .next_client_id()
         .map_err(|err| Error::Internal(format!("session id generation failed: {err}")))?;
-    let placement = handle
+    let registered = handle
         .engine
-        .create_session()
+        .register_session(&state.sessions, client_id.clone(), None, None)
         .await
-        .map_err(Error::Create)?;
-    // Model-qualified from the moment it exists: the binding names the engine
-    // that issued this placement, so every later decision about it — a turn, an
-    // eviction, a close — reaches that engine and no other.
-    let binding = handle.engine.binding(placement);
-
-    let evicted = match state.sessions.insert(client_id.clone(), binding.clone()) {
-        Ok(evicted) => evicted,
-        Err(error) => {
-            // The registry refused, so nothing names this session. Close it
-            // rather than leaving the engine holding a conversation no client
-            // can reach — its lease is uncontested, because nothing else has
-            // ever seen this placement.
-            if let Ok(lease) = state.sessions.acquire_unpublished(binding, &client_id) {
-                close_leased_session(&state.registry, lease).await?;
-            }
-            return Err(Error::Session(error));
-        }
-    };
-    close_evicted_session(&state.registry, evicted).await?;
+        .map_err(|error| match error.downcast::<SessionRegistryError>() {
+            Ok(error) => Error::Session(error),
+            Err(error) => Error::Create(error),
+        })?;
+    close_evicted_session(&state.registry, registered.evicted).await?;
 
     Ok(client_id)
 }
@@ -289,7 +274,7 @@ async fn get_or_create_session(
 
     let opened = handle
         .engine
-        .create_session_on(worker)
+        .open_session(worker, None)
         .await
         .map_err(Error::Create)?;
     let binding = handle.engine.binding(opened);
@@ -304,7 +289,7 @@ async fn get_or_create_session(
     // it to accumulate a conversation nobody will read.
     match sessions.claim(client_id.to_string(), binding) {
         Ok(crate::session::SessionClaim::Existing(existing)) => {
-            close_leased_session(&state.registry, lease).await?;
+            close_leased_session(&state.registry, SessionRetirement(lease)).await?;
             ensure_session_belongs_to_model(handle, &existing, client_id)?;
             ensure_slot_matches(worker, existing.placement().worker)?;
             sessions
@@ -316,7 +301,7 @@ async fn get_or_create_session(
             Ok(lease)
         }
         Err(error) => {
-            close_leased_session(&state.registry, lease).await?;
+            close_leased_session(&state.registry, SessionRetirement(lease)).await?;
             Err(Error::Session(error))
         }
     }
@@ -338,7 +323,7 @@ async fn get_or_create_session(
 /// is being closed, and never later, which would strand the id.
 async fn close_leased_session(
     registry: &ModelRegistry,
-    lease: SessionLeaseGuard,
+    lease: SessionRetirement,
 ) -> Result<(), Error> {
     let model = lease.model().as_str().to_string();
     let Some(handle) = registry.resolve(&model).map_err(Error::Registry)? else {
@@ -370,7 +355,7 @@ async fn close_leased_session(
 /// Close an evicted binding, if the registry handed one back.
 async fn close_evicted_session(
     registry: &ModelRegistry,
-    evicted: Option<SessionLeaseGuard>,
+    evicted: Option<SessionRetirement>,
 ) -> Result<(), Error> {
     match evicted {
         Some(evicted) => close_leased_session(registry, evicted).await,

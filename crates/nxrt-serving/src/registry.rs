@@ -3889,7 +3889,7 @@ mod tests {
             worker.is_running(),
             "an engine still serving a request must keep answering it",
         );
-        assert!(in_flight.engine.create_session().await.is_ok());
+        assert!(in_flight.engine.open_session(None, None).await.is_ok());
     }
 
     #[test]

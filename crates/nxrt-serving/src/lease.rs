@@ -127,13 +127,13 @@ pub struct SessionLeases {
 
 impl SessionLeases {
     /// The lease map for one server: every model loaded into one registry.
-    pub fn new() -> Arc<Self> {
+    pub(crate) fn new() -> Arc<Self> {
         Self::with_shards(DEFAULT_SHARDS)
     }
 
     /// A lease map with an explicit shard count, for tests that want every key
     /// to land in one shard.
-    pub fn with_shards(shards: usize) -> Arc<Self> {
+    pub(crate) fn with_shards(shards: usize) -> Arc<Self> {
         Arc::new(Self {
             shards: (0..shards.max(1))
                 .map(|_| Mutex::new(HashSet::new()))
@@ -158,7 +158,7 @@ impl SessionLeases {
     /// `session` is the identity the caller used — the client's session id —
     /// and appears in the refusal so the answer names something the caller can
     /// act on. It is not the key: the key is the model-qualified placement.
-    pub fn acquire(
+    pub(crate) fn acquire(
         self: &Arc<Self>,
         binding: ModelSessionPlacement,
         session: &str,
@@ -231,6 +231,10 @@ pub struct SessionLeaseGuard {
 }
 
 impl SessionLeaseGuard {
+    pub(crate) fn belongs_to(&self, leases: &Arc<SessionLeases>) -> bool {
+        Arc::ptr_eq(&self.leases, leases)
+    }
+
     /// The leased conversation, model and placement together.
     pub fn binding(&self) -> &ModelSessionPlacement {
         &self.binding

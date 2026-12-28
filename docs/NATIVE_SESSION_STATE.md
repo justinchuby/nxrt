@@ -458,6 +458,39 @@ preserve the previous session. Generation accounting travels separately
 from KV row counts. For a move that closes the source after successful
 restore use `Engine::migrate_workflow_session_state`.
 
+### Register, branch and retire a serving session
+
+A Rust host calls `EngineDriver::register_session` with a registry, client
+id, optional worker and optional trusted Native prefix scope. The driver
+opens a fresh session. Only the registry publishes it. A copied binding
+identifies an owner for lookup. It cannot register another client or grant
+write access. A duplicate id leaves its current session intact and retires
+the rejected session.
+
+This example uses one driver and a registry with space for both branches.
+
+```rust,ignore
+let registry = nxrt_serving::session::SessionRegistry::new(2);
+let source = driver.register_session(&registry, "parent".into(), None, None).await?;
+assert!(source.evicted.is_none());
+let lease = registry.acquire(source.binding, "parent")?;
+driver.fork_session(
+    registry.clone(), lease, nxrt_engine::SessionPosition::new(0), "child".into()
+).await?;
+driver.close_session(registry.take_for_close("parent")?).await?;
+// The child has its own placement and can continue independently.
+driver.close_session(registry.take_for_close("child")?).await?;
+```
+
+Use `SessionLeaseGuard` for turns and forks. A fork publishes only in the
+source registry. Explicit removal and eviction return a single-use
+`SessionRetirement`. Pass each retirement, including `SessionRegistration.evicted`,
+to the driver that owns it. In a multi-model registry the victim may belong
+to a different model. If routing fails before submission, downcast the
+error to `nxrt_serving::session::SessionCloseMismatch` and pass its
+`retirement` to the original driver. A lost acknowledgement is uncertain.
+Inspect the owner before retrying.
+
 ### Serving worker capacity
 
 The server registry owns eviction across workers. At `--max-sessions`,
@@ -523,7 +556,7 @@ does not replay a request, reconstruct streamed output or survive process
 loss. Use caller-persisted state files for process restart.
 
 A host can partition Native reuse with
-`driver.create_native_session_in_scope(worker, scope)`. The point carries
+`driver.register_session(&registry, id, worker, Some(scope))`. The point carries
 that policy separately from the file. A full Native worker refuses a restore
 before it can evict a peer. After a move, acquire a new lease and read
 `native_session_version` before sending a delta. Even identical worker-local

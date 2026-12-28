@@ -157,9 +157,9 @@ mod admission_tests {
         use nxrt_engine::{GeneratePrompt, SessionPromptMode};
 
         let driver = two_native_workers();
-        let a = driver.create_session().await?;
-        let b = driver.create_session().await?;
-        let peer = driver.create_session_on(Some(a.worker)).await?;
+        let a = driver.open_session(None, None).await?;
+        let b = driver.open_session(None, None).await?;
+        let peer = driver.open_session(Some(a.worker), None).await?;
         assert_eq!(a.engine_session_id, b.engine_session_id);
         assert_ne!(a.engine_session_id, peer.engine_session_id);
         let leases = crate::lease::SessionLeases::with_shards(1);
@@ -320,8 +320,8 @@ mod admission_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn native_promotion_refuses_distinct_workers_with_colliding_ids() -> anyhow::Result<()> {
         let driver = two_native_workers();
-        let a = driver.create_session().await?;
-        let b = driver.create_session().await?;
+        let a = driver.open_session(None, None).await?;
+        let b = driver.open_session(None, None).await?;
         assert_ne!(a.worker, b.worker);
         assert_eq!(a.engine_session_id, b.engine_session_id);
         let leases = crate::lease::SessionLeases::with_shards(1);
@@ -348,7 +348,7 @@ mod admission_tests {
     async fn disconnected_versioned_turn_releases_queued_lease_without_advancing()
     -> anyhow::Result<()> {
         let driver = two_native_workers();
-        let a = driver.create_session_on(Some(WorkerId::PRIMARY)).await?;
+        let a = driver.open_session(Some(WorkerId::PRIMARY), None).await?;
         let leases = crate::lease::SessionLeases::with_shards(1);
         let acquire = || leases.acquire(driver.binding(a), "queued-turn").unwrap();
         let base = driver.native_session_version(&acquire()).await?;
@@ -380,8 +380,14 @@ mod admission_tests {
     async fn two_native_workers_run_distinct_sessions_concurrently_with_colliding_local_ids() {
         let driver = two_native_workers();
 
-        let first = driver.create_session().await.expect("first session");
-        let second = driver.create_session().await.expect("second session");
+        let first = driver
+            .open_session(None, None)
+            .await
+            .expect("first session");
+        let second = driver
+            .open_session(None, None)
+            .await
+            .expect("second session");
         assert_eq!(first.worker, WorkerId::new(0));
         assert_eq!(second.worker, WorkerId::new(1));
         assert_eq!(
@@ -498,8 +504,14 @@ mod admission_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn one_worker_failure_loses_only_its_sessions() {
         let driver = two_native_workers();
-        let lost = driver.create_session().await.expect("worker 0 session");
-        let survivor = driver.create_session().await.expect("worker 1 session");
+        let lost = driver
+            .open_session(None, None)
+            .await
+            .expect("worker 0 session");
+        let survivor = driver
+            .open_session(None, None)
+            .await
+            .expect("worker 1 session");
 
         driver
             .workers
@@ -557,7 +569,7 @@ mod admission_tests {
             "worker 1 remains available"
         );
         let replacement = driver
-            .create_session()
+            .open_session(None, None)
             .await
             .expect("healthy worker accepts");
         assert_eq!(replacement.worker, WorkerId::new(1));
@@ -607,12 +619,15 @@ mod admission_tests {
         // A close command owns both the exclusive lease and its accounting.
         // Dropping the response receiver cannot admit another turn early or
         // leave the live-session count behind.
-        let session = driver.create_session().await.unwrap();
+        let session = driver.open_session(None, None).await.unwrap();
         let leases = crate::lease::SessionLeases::with_shards(1);
         let binding = driver.binding(session);
         let lease = leases.acquire(binding.clone(), "cancel-close").unwrap();
         let close_release = block_worker(&driver).await;
-        let close_response = driver.enqueue_session_close(lease).await.unwrap();
+        let close_response = driver
+            .enqueue_session_close(SessionRetirement(lease))
+            .await
+            .unwrap();
         drop(close_response);
         assert!(leases.is_held(&binding));
         close_release.send(()).unwrap();
@@ -765,7 +780,7 @@ mod admission_tests {
             ("moving", source),
             ("advancing", source),
         ] {
-            let session = driver.create_session_on(Some(worker)).await?;
+            let session = driver.open_session(Some(worker), None).await?;
             registry.insert(id.into(), driver.binding(session))?;
             let prefix = session_turn(&driver, &registry, id, vec![1]).await?;
             if id == "control" {
@@ -888,6 +903,80 @@ mod admission_tests {
     }
 
     #[tokio::test]
+    async fn registration_race_and_rebind_isolate_each_portable_owner() -> anyhow::Result<()> {
+        for driver in [portable_decoder(2)?, portable_driver(2)?] {
+            let registry = SessionRegistry::new(1);
+            let register =
+                |worker| driver.register_session(&registry, "same".into(), Some(worker), None);
+            let (left, right) =
+                tokio::join!(register(WorkerId::PRIMARY), register(WorkerId::new(1)));
+            let (winner, refusal) = match (left, right) {
+                (Ok(winner), Err(error)) | (Err(error), Ok(winner)) => (winner, error),
+                results => panic!("expected exactly one published session, got {results:?}"),
+            };
+            assert!(matches!(
+                refusal.downcast_ref::<crate::session::SessionRegistryError>(),
+                Some(crate::session::SessionRegistryError::AlreadyBound)
+            ));
+            assert!(winner.evicted.is_none());
+            let original = winner.binding;
+            let worker = original.placement().worker;
+            for status in driver.worker_statuses() {
+                assert_eq!(
+                    status.worker.live_sessions,
+                    usize::from(status.worker.id == worker)
+                );
+            }
+            assert!(registry.acquire(original.clone(), "alias").is_err());
+            assert!(
+                SessionRegistry::new(1)
+                    .acquire(original.clone(), "same")
+                    .is_err()
+            );
+            session_turn(&driver, &registry, "same", vec![1]).await?;
+            let point = driver
+                .checkpoint_session(registry.clone(), "same".into(), Default::default())
+                .await?;
+            let detached = registry.take_for_close("same")?;
+            // Reusing a client id during retirement must give the new caller
+            // independent state, even on the very same worker.
+            let next = register(worker).await?;
+            assert!(next.evicted.is_none());
+            assert_ne!(original, next.binding);
+            assert!(registry.acquire(original.clone(), "same").is_err());
+            assert!(
+                driver
+                    .migrate_checkpoint(&point, WorkerId::new(1 - worker.index()))
+                    .await
+                    .is_err()
+            );
+            let turn = registry.acquire(next.binding.clone(), "same")?;
+            driver.close_session(detached).await?;
+            assert!(
+                driver
+                    .session_token_count(original.placement())
+                    .await
+                    .is_err()
+            );
+            assert_eq!(driver.session_token_count(turn.placement()).await?, 0);
+            assert!(registry.take_for_close("same").is_err());
+            drop(turn);
+            driver
+                .close_session(registry.take_for_close("same")?)
+                .await?;
+            assert_eq!(registry.leases().held(), 0);
+            assert!(
+                driver
+                    .worker_statuses()
+                    .iter()
+                    .all(|status| status.worker.live_sessions == 0)
+            );
+            driver.shutdown();
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn decoder_close_survives_disconnect_before_queue_admission() -> anyhow::Result<()> {
         verify_backpressured_close(decoder_workers_with_config(
             1,
@@ -907,8 +996,8 @@ mod admission_tests {
 
     async fn verify_backpressured_close(driver: EngineDriver) -> anyhow::Result<()> {
         let registry = crate::session::SessionRegistry::new(1);
-        let first = driver.create_session().await?;
-        let second = driver.create_session().await?;
+        let first = driver.open_session(None, None).await?;
+        let second = driver.open_session(None, None).await?;
         registry.insert("first".into(), driver.binding(first))?;
         session_turn(&driver, &registry, "first", vec![1]).await?;
         let point = driver
@@ -955,7 +1044,7 @@ mod admission_tests {
         }
         // A named session cap must be fully available again.
         for _ in 0..2 {
-            driver.create_session().await?;
+            driver.open_session(None, None).await?;
         }
         driver.shutdown();
         Ok(())
@@ -965,7 +1054,7 @@ mod admission_tests {
     async fn backpressured_close_reports_owner_failure_and_releases_lease() -> anyhow::Result<()> {
         let driver = portable_decoder(1)?;
         let registry = crate::session::SessionRegistry::new(1);
-        let session = driver.create_session().await?;
+        let session = driver.open_session(None, None).await?;
         let binding = driver.binding(session);
         registry.insert("closing".into(), binding.clone())?;
         let lease = registry.take_for_close("closing")?;
@@ -1013,8 +1102,8 @@ mod admission_tests {
         let registry = crate::session::SessionRegistry::new(2);
         let source = WorkerId::PRIMARY;
         let target = WorkerId::new(1);
-        let first = driver.create_session_on(Some(source)).await?;
-        let control = driver.create_session_on(Some(source)).await?;
+        let first = driver.open_session(Some(source), None).await?;
+        let control = driver.open_session(Some(source), None).await?;
         let binding = driver.binding(first);
         registry.insert("moving".into(), binding.clone())?;
         registry.insert("control".into(), driver.binding(control))?;
@@ -1117,9 +1206,9 @@ mod admission_tests {
             },
         )?;
         let registry = crate::session::SessionRegistry::new(3);
-        let source = driver.create_session_on(Some(WorkerId::PRIMARY)).await?;
+        let source = driver.open_session(Some(WorkerId::PRIMARY), None).await?;
         let target = WorkerId::new(1);
-        let peer = driver.create_session_on(Some(target)).await?;
+        let peer = driver.open_session(Some(target), None).await?;
         registry.insert("source".into(), driver.binding(source))?;
         registry.insert("peer".into(), driver.binding(peer))?;
         let mut prompt = vec![1];
@@ -1136,11 +1225,11 @@ mod admission_tests {
         let lease = registry.acquire(driver.binding(source), "source")?;
         let before = driver.native_session_version(&lease).await?;
         for attempt in [
-            driver.create_session_on(Some(source.worker)).await,
+            driver.open_session(Some(source.worker), None).await,
             driver
-                .create_native_session_in_scope(
+                .open_session(
                     Some(source.worker),
-                    nxrt_engine::PrefixCacheScope::new([1; 32]),
+                    Some(nxrt_engine::PrefixCacheScope::new([1; 32])),
                 )
                 .await,
         ] {
@@ -1208,11 +1297,17 @@ mod admission_tests {
         use nxrt_engine::{PrefixCacheScope, SessionPromptMode};
         let driver = portable_decoder(2)?;
         let scope = PrefixCacheScope::new([3; 32]);
-        let first = driver
-            .create_native_session_in_scope(Some(WorkerId::PRIMARY), scope)
-            .await?;
         let registry = crate::session::SessionRegistry::new(1);
-        registry.insert("moving".into(), driver.binding(first))?;
+        let registration = driver
+            .register_session(
+                &registry,
+                "moving".into(),
+                Some(WorkerId::PRIMARY),
+                Some(scope),
+            )
+            .await?;
+        assert!(registration.evicted.is_none());
+        let first = registration.binding.placement();
         let lease = || {
             registry
                 .acquire(registry.get("moving").unwrap().unwrap(), "moving")
@@ -1276,8 +1371,8 @@ mod admission_tests {
     async fn verify_session_recovery(driver: EngineDriver) -> anyhow::Result<()> {
         let failed = WorkerId::new(1);
         let target = WorkerId::PRIMARY;
-        let first = driver.create_session_on(Some(failed)).await?;
-        let second = driver.create_session_on(Some(target)).await?;
+        let first = driver.open_session(Some(failed), None).await?;
+        let second = driver.open_session(Some(target), None).await?;
         let registry = crate::session::SessionRegistry::new(2);
         let binding = driver.binding(first);
         registry.insert("moving".into(), binding.clone())?;
@@ -1355,8 +1450,8 @@ mod admission_tests {
         driver: EngineDriver,
         fail_retirement: bool,
     ) -> anyhow::Result<()> {
-        let first = driver.create_session_on(Some(WorkerId::PRIMARY)).await?;
-        let second = driver.create_session_on(Some(WorkerId::new(1))).await?;
+        let first = driver.open_session(Some(WorkerId::PRIMARY), None).await?;
+        let second = driver.open_session(Some(WorkerId::new(1)), None).await?;
         assert_ne!(first.worker, second.worker);
         assert_eq!(driver.session_token_count(first).await?, 0);
         assert_eq!(driver.session_token_count(second).await?, 0);
@@ -2374,13 +2469,16 @@ mod admission_tests {
         assert!(worker.is_running());
 
         // A session is opened on, and named by, the pool's only worker.
-        let session = driver.create_session().await.expect("open session");
+        let session = driver.open_session(None, None).await.expect("open session");
         assert_eq!(session.worker, WorkerId::PRIMARY);
         let leases = crate::lease::SessionLeases::with_shards(1);
         let lease = leases
             .acquire(driver.binding(session), "sess-shutdown")
             .expect("an idle session is leasable");
-        driver.close_session(lease).await.expect("close session");
+        driver
+            .close_session(SessionRetirement(lease))
+            .await
+            .expect("close session");
 
         driver.shutdown();
         assert!(worker.is_joined(), "shutdown must join the worker thread");
@@ -2397,7 +2495,7 @@ mod admission_tests {
 
         // And every command now fails the way a stopped driver always has.
         let error = driver
-            .create_session()
+            .open_session(None, None)
             .await
             .expect_err("a stopped driver opens no sessions");
         assert_eq!(
@@ -2495,13 +2593,17 @@ mod admission_tests {
             .acquire(driver.binding(elsewhere), "sess-elsewhere")
             .expect("a lease is taken before the worker is even consulted");
         let error = driver
-            .close_session(lease)
+            .close_session(SessionRetirement(lease))
             .await
             .expect_err("worker 4 is not in a pool of one");
-        assert_eq!(
-            error.to_string(),
-            "engine worker 4 is not in this pool (1 worker(s) loaded)"
+        assert!(
+            error
+                .to_string()
+                .contains("engine worker 4 is not in this pool (1 worker(s) loaded)")
         );
+        let mismatch = error.downcast::<SessionCloseMismatch>().unwrap();
+        assert_eq!(mismatch.retirement.placement(), elsewhere);
+        drop(mismatch);
         assert!(
             !leases.is_held(&driver.binding(elsewhere)),
             "a close that failed still gave the lease back"
@@ -3514,15 +3616,25 @@ mod native_fork_publication_tests {
             .registry
             .resolve("native-fork-lease")?
             .context("test model is loaded")?;
-        let source = handle.engine.create_session().await?;
-        let binding = handle.engine.binding(source);
-        assert!(
-            state
-                .sessions
-                .insert("source".into(), binding.clone())?
-                .is_none()
-        );
         let driver = &handle.engine;
+        let registration = driver
+            .register_session(&state.sessions, "source".into(), None, None)
+            .await?;
+        assert!(registration.evicted.is_none());
+        let binding = registration.binding;
+        let foreign = SessionRegistry::new(1);
+        let error = driver
+            .fork_session(
+                foreign.clone(),
+                state.sessions.acquire(binding.clone(), "source")?,
+                nxrt_engine::SessionPosition::new(0),
+                "foreign".into(),
+            )
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("another registry"));
+        assert!(foreign.is_empty());
+        assert_eq!(driver.worker_statuses()[0].worker.live_sessions, 1);
         let fork = |id: &str| -> anyhow::Result<_> {
             let lease = state.sessions.acquire(binding.clone(), "source")?;
             Ok(Box::pin(driver.fork_session(

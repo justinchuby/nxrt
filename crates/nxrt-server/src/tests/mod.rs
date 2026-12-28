@@ -3672,16 +3672,13 @@ async fn status_active_sessions_reflect_real_state() {
     let state = tiny_state();
     let handle = state.registry.resolve("").unwrap().unwrap();
     // Create a real engine session and register it, mirroring the session route.
-    let engine_session = handle
-        .engine
-        .create_session()
-        .await
-        .expect("create engine session");
     let client_id = state.sessions.next_client_id().unwrap();
-    state
-        .sessions
-        .insert(client_id, handle.engine.binding(engine_session))
+    let registered = handle
+        .engine
+        .register_session(&state.sessions, client_id, None, None)
+        .await
         .expect("register session");
+    assert!(registered.evicted.is_none());
 
     let response = app(state)
         .oneshot(
@@ -4700,8 +4697,13 @@ async fn native_driver_sessions_generate_through_server_path() {
         Arc::new(Default::default()),
     )
     .unwrap();
-    let session_id = driver.create_session().await.unwrap();
-    let leases = crate::lease::SessionLeases::with_shards(1);
+    let sessions = crate::session::SessionRegistry::new(1);
+    let registered = driver
+        .register_session(&sessions, "native-session".into(), None, None)
+        .await
+        .unwrap();
+    assert!(registered.evicted.is_none());
+    let session_id = registered.binding.placement();
 
     let mut request =
         nxrt_engine::GenerateRequest::new(nxrt_engine::GeneratePrompt::TokenIds(vec![0]));
@@ -4711,8 +4713,8 @@ async fn native_driver_sessions_generate_through_server_path() {
     let generation = driver
         .generate_on(
             Some(
-                leases
-                    .acquire(driver.binding(session_id), "native-session")
+                sessions
+                    .acquire(registered.binding, "native-session")
                     .expect("a session with no turn in flight is leasable"),
             ),
             request,
@@ -4740,7 +4742,7 @@ async fn native_driver_sessions_generate_through_server_path() {
     // racing the driver thread when it does.
     let mut lease = None;
     for _ in 0..200 {
-        match leases.acquire(driver.binding(session_id), "native-session-close") {
+        match sessions.take_for_close("native-session") {
             Ok(guard) => {
                 lease = Some(guard);
                 break;
@@ -6851,8 +6853,17 @@ async fn colliding_two_model_sessions(
     let state = AppState::load_from_specs(specs, config).expect("load two tiny-llm fixtures");
     let a = handle_for(&state, "model-a");
     let b = handle_for(&state, "model-b");
-    let placement_a = a.engine.create_session().await.expect("model-a session");
-    let placement_b = b.engine.create_session().await.expect("model-b session");
+    let register = async |handle: &nxrt_serving::registry::ModelHandle, id: &str| {
+        let registered = handle
+            .engine
+            .register_session(&state.sessions, id.into(), None, None)
+            .await
+            .unwrap();
+        assert!(registered.evicted.is_none());
+        registered.binding.placement()
+    };
+    let placement_a = register(&a, "sess-on-a").await;
+    let placement_b = register(&b, "sess-on-b").await;
     assert_eq!(
         placement_a.worker, placement_b.worker,
         "both real pools start at worker zero"
@@ -6866,14 +6877,6 @@ async fn colliding_two_model_sessions(
         placement_b.instance(),
         "distinct model incarnations must remain separate authorities even when worker/local IDs collide"
     );
-    state
-        .sessions
-        .insert("sess-on-a".to_string(), a.engine.binding(placement_a))
-        .expect("bind model-a's session");
-    state
-        .sessions
-        .insert("sess-on-b".to_string(), b.engine.binding(placement_b))
-        .expect("bind model-b's session");
     (state, (placement_a, placement_b))
 }
 
@@ -6906,25 +6909,16 @@ async fn deleting_a_session_closes_it_on_the_model_that_owns_it() {
     assert!(state.sessions.get("sess-on-b").expect("registry").is_none());
     assert_eq!(leases_held(&state), 0, "the close released its lease");
 
-    // model-b's engine no longer has the session, because that is the one that
-    // was closed. DELETE already removed it from the registry, so acquire the
-    // raw unpublished placement lease to confirm the backend also closed it.
-    let lease = state
-        .sessions
-        .acquire_unpublished(b.engine.binding(placement_b), "sess-on-b")
-        .expect("nothing holds it");
     let error = b
         .engine
-        .close_session(lease)
+        .session_token_count(placement_b)
         .await
         .expect_err("the DELETE already closed it on model-b");
     assert!(error.to_string().contains("not found"), "{error}");
 
     // model-a's identically placed conversation was never touched.
-    let lease = state
-        .sessions
-        .acquire(a.engine.binding(placement_a), "sess-on-a")
-        .expect("idle");
+    let lease = state.sessions.take_for_close("sess-on-a").expect("idle");
+    assert_eq!(lease.placement(), placement_a);
     a.engine
         .close_session(lease)
         .await
@@ -6944,10 +6938,8 @@ async fn a_lease_from_one_model_cannot_close_another_models_session() {
     let a = handle_for(&state, "model-a");
     let b = handle_for(&state, "model-b");
 
-    let lease = state
-        .sessions
-        .acquire(a.engine.binding(placement_a), "sess-on-a")
-        .expect("idle");
+    let lease = state.sessions.take_for_close("sess-on-a").expect("idle");
+    assert_eq!(lease.placement(), placement_a);
     let error = b
         .engine
         .close_session(lease)
@@ -6960,15 +6952,16 @@ async fn a_lease_from_one_model_cannot_close_another_models_session() {
         "{error}"
     );
 
-    // And the conversation the refused close named is still there.
-    let lease = state
-        .sessions
-        .acquire(a.engine.binding(placement_a), "sess-on-a")
-        .expect("the refused close released its lease");
+    assert_eq!(a.engine.session_token_count(placement_a).await.unwrap(), 0);
+    assert_eq!(leases_held(&state), 1);
+    let mismatch = error
+        .downcast::<crate::session::SessionCloseMismatch>()
+        .unwrap();
     a.engine
-        .close_session(lease)
+        .close_session(mismatch.retirement)
         .await
-        .expect("model-a's session survived the refusal");
+        .expect("retry on the original owner");
+    assert_eq!(leases_held(&state), 0);
 }
 
 /// Eviction never takes another model's live conversation, refuses when every
@@ -7001,16 +6994,13 @@ async fn eviction_across_models_skips_live_conversations_and_refuses_when_all_ar
         .expect("registry")
         .expect("still bound");
 
-    let second_on_a = a
+    let registered = a
         .engine
-        .create_session()
+        .register_session(&state.sessions, "sess-on-a-2".into(), None, None)
         .await
-        .expect("another model-a session");
-    let evicted = state
-        .sessions
-        .insert("sess-on-a-2".to_string(), a.engine.binding(second_on_a))
-        .expect("room can be made")
-        .expect("something had to go");
+        .expect("room can be made");
+    let second_on_a = registered.binding.placement();
+    let evicted = registered.evicted.expect("something had to go");
     assert_eq!(
         evicted.model().as_str(),
         "model-a",
@@ -7030,19 +7020,16 @@ async fn eviction_across_models_skips_live_conversations_and_refuses_when_all_ar
         .sessions
         .acquire(a.engine.binding(second_on_a), "sess-on-a-2")
         .expect("a turn on model-a");
-    let second_on_b = b
+    let refused = b
         .engine
-        .create_session()
+        .register_session(&state.sessions, "sess-on-b-2".into(), None, None)
         .await
-        .expect("another model-b session");
-    let refused = state
-        .sessions
-        .insert("sess-on-b-2".to_string(), b.engine.binding(second_on_b))
         .expect_err("a bound that yields under load is not a bound");
     assert!(matches!(
-        refused,
-        crate::session::SessionRegistryError::AtCapacity { bound: 2 }
+        refused.downcast_ref::<crate::session::SessionRegistryError>(),
+        Some(crate::session::SessionRegistryError::AtCapacity { bound: 2 })
     ));
+    assert_eq!(b.engine.worker_statuses()[0].worker.live_sessions, 1);
     assert_eq!(
         state.sessions.len(),
         2,
@@ -7052,10 +7039,12 @@ async fn eviction_across_models_skips_live_conversations_and_refuses_when_all_ar
     // The refusal is transient: model-b's turn ends, and its binding becomes
     // the victim it always was — closed on model-b's engine.
     drop(turn_on_b);
-    let evicted = state
-        .sessions
-        .insert("sess-on-b-2".to_string(), b.engine.binding(second_on_b))
+    let evicted = b
+        .engine
+        .register_session(&state.sessions, "sess-on-b-2".into(), None, None)
+        .await
         .expect("room can be made again")
+        .evicted
         .expect("something had to go");
     assert_eq!(evicted.model().as_str(), "model-b");
     assert_eq!(evicted.placement(), placement_b);
