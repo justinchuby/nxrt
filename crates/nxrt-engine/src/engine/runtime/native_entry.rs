@@ -1,6 +1,7 @@
 //! Native backend session ownership and generation entrypoints.
 
 use super::*;
+use crate::native_decode::StagedPrefixBlock;
 
 pub(super) struct NativePreparedSessionPrompt {
     pub(super) breaks_fork: bool,
@@ -14,14 +15,6 @@ pub(super) struct NativePreparedSessionPrompt {
 pub(super) enum PendingNativePrefix {
     Recurrent(Vec<TokenId>, Arc<NativePrefixSnapshot>),
     Tiered(Box<StagedPrefixBlock>),
-}
-
-pub(super) struct StagedPrefixBlock {
-    store: Arc<nxrt_kv::TieredPrefixStore>,
-    hash: nxrt_kv::PrefixBlockHash,
-    block: nxrt_kv::TieredPrefixBlock,
-    // The store's RAM and pending-write budgets take over at publication.
-    _lease: nxrt_memory_governor::MemoryLease,
 }
 
 impl PendingNativePrefix {
@@ -38,15 +31,7 @@ impl PendingNativePrefix {
                     }
                 }
             }
-            Self::Tiered(entry) => {
-                tracing::info!(
-                    boundary_tokens = entry.block.token_len,
-                    block_bytes = entry.block.total_bytes(),
-                    has_recurrent_sidecar = entry.block.recurrent_sidecar.is_some(),
-                    "publishing committed tiered RAM+SSD prefix checkpoint"
-                );
-                entry.store.put(entry.hash, entry.block);
-            }
+            Self::Tiered(entry) => entry.publish(),
         }
     }
 }
@@ -561,37 +546,18 @@ impl Engine {
                     elapsed: capture_started.elapsed(),
                 });
                 resume_from = deepest_boundary;
-                let staged = self
+                let native = self
                     .native_session
                     .as_mut()
-                    .context("native decoder session is unavailable")?
-                    .export_tiered_prefix_block(sidecar_sig.as_deref())
-                    .and_then(|block| {
-                        let lease = nxrt_memory_governor::MemoryGovernor::reserve(
-                            self.governor.memory(),
-                            nxrt_memory_api::Tier::Host,
-                            block.total_bytes(),
-                            Holder::RecurrentPrefixSnapshot.role(),
-                            Holder::RecurrentPrefixSnapshot.id(),
-                        )
-                        .context("reserve Host bytes for a provisional tiered checkpoint")?;
-                        Ok(StagedPrefixBlock {
-                            store,
-                            hash: deepest_hash,
-                            block,
-                            _lease: lease,
-                        })
-                    });
-                match staged {
-                    Ok(entry) => {
-                        pending_prefix = Some(PendingNativePrefix::Tiered(Box::new(entry)))
-                    }
-                    Err(err) => tracing::warn!(
-                        boundary_tokens = deepest_boundary,
-                        error = %err,
-                        "tiered prefix staging failed after prefill, continuing without caching"
-                    ),
-                }
+                    .context("native decoder session is unavailable")?;
+                pending_prefix = StagedPrefixBlock::capture(
+                    native,
+                    store,
+                    deepest_hash,
+                    sidecar_sig.as_deref(),
+                    self.governor.memory(),
+                )
+                .map(|block| PendingNativePrefix::Tiered(Box::new(block)));
             }
         }
 

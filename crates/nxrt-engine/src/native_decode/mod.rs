@@ -143,6 +143,7 @@ pub(crate) use state_bindings::{
 };
 mod connector;
 mod tiered_prefix;
+pub(crate) use tiered_prefix::StagedPrefixBlock;
 mod verify_traces;
 use hidden::NativeConditioningOutputs;
 pub(crate) use slot_batch::NativeSlotState;

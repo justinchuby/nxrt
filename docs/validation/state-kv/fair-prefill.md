@@ -39,6 +39,22 @@ each row three times in succession, finishing at steps 4, 7, 10 and 13.
 Rotating through all four rows finishes at 10, 11, 12 and 13. Completion
 spread drops from nine steps to three at the cost of a later first result.
 
+## Sharing committed prefixes
+
+When reuse is authorized and the Native slot supports snapshots, one
+paced prefill can stop at the deepest complete block before the logits
+row. The suffix competes for service on a later step. Each row keeps
+at most one private checkpoint under a host memory lease. A failed
+capture leaves generation usable. Only a committed row can publish to
+the shared RAM/SSD store. Cancellation, failure and slot reuse discard
+the provisional bytes.
+
+The CPU `tiered_batch_` tests use three-token blocks. A seven-token prompt
+saves six tokens, an extension to ten saves nine, and a named session in
+a freshly opened engine restores nine from SSD. Another test fails one
+suffix while its sibling commits. The compressed attention case checks
+reuse with the group permission both enabled and disabled.
+
 ## Failure isolation
 
 Independent slots can share a scheduling step while owning separate
