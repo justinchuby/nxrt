@@ -3,7 +3,7 @@ use super::{
     PluginDeviceStream, PluginDeviceTensor, ResidentFeedbackSession, ResidentTransfer,
     ResidentTransferLimits, Result,
 };
-use nxrt_ep_api::abi::StagedDeviceInput;
+use nxrt_ep_api::abi::{DeviceInputSeed, StagedDeviceInput};
 
 /// Exact port and source checked without transferring or reserving a stream.
 pub struct ResidentInput<'target, 'source> {
@@ -58,7 +58,8 @@ impl<'target> ResidentInput<'target, '_> {
             Payload::Upload(self.target.plan.stage_input(
                 self.input,
                 None,
-                Some((self.source, self.value, self.value.byte_len())),
+                DeviceInputSeed::Readback(self.source, self.value, self.value.byte_len()),
+                None,
             )?)
         };
         Ok(StagedResidentInput { stream, payload })

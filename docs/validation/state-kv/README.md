@@ -530,6 +530,13 @@ epoch. Fail the second upload with a healthy primary and check that
 the target is quarantined, the primary receives no read and the original
 head can continue. These are simulated device transfers.
 
+For synchronous transfers the first slot needs 4 B. Refuse a seed under
+a 15 B Host cap (16 B required) and growth under a 31 B cap (32 B
+required). Both must transfer zero bytes, release every new Device
+allocation and leave both Host ledgers empty. For growth, reacquire the
+original writer. With 32 B available, a lost first upload must retain
+the full 32 B even though the plugin saw only 4 B.
+
 With a 32 B managed Host budget, pause a growing transfer after its
 12 B source read. Both the allocator and process ledger charge 32 B for
 the entire upload destination. A fork cannot start its 4 B read. The
