@@ -28,7 +28,7 @@ The export step count is the default for the optional INT64 scalar
 `steps`. Each request builds the full coefficient grid and derives its loop
 bound in ONNX. Use 1 to 10,000 steps, subject to the training grid length
 and configured offset. Skipped-PRK PNDM requires at least two steps and
-adds a retry. Edits must retain at least one step at the exported strength.
+adds a retry. Edits must retain at least one step at the requested strength.
 The default is restored on the next request that omits this input.
 
 On a guided pipeline the export value is the default for an optional
@@ -321,6 +321,13 @@ after applying the VAE shift and scale. The workflow keeps the final
 coordinate before any packing. The strength must be at most one and retain
 at least one step. PNDM retains one additional startup
 evaluation and starts with fresh history. Neither mode needs a mask.
+
+Both edit workflows expose an optional scalar FP32 application input
+`strength` in (0, 1]. Changing it rebuilds the source/noise gains and
+all retained coordinates from the requested step count. Overrides use
+FP32 multiplication before truncation. Supplying the exported default
+or omitting the input preserves the original FP64 floor at integer
+boundaries. A request retaining zero steps fails before the loop.
 
 ## Video frame walks
 

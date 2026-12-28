@@ -1384,6 +1384,14 @@ fn edits_resolve_source_geometry_before_noise_and_reject_broadcasts() -> Result<
         };
         let scalar = |n| Tensor::from_slice_i64(&[n], &[]);
         let baseline = render(&mut engine, seeded(1, 2, 4)?, 1, 2, 4)?;
+        let with_strength = |value| -> Result<_> {
+            Ok(seeded(1, 2, 4)?.with_input("strength", Tensor::from_slice_f32(&[value], &[])?))
+        };
+        assert_eq!(baseline, render(&mut engine, with_strength(0.5)?, 1, 2, 4)?);
+        assert_ne!(baseline, render(&mut engine, with_strength(1.)?, 1, 2, 4)?);
+        for value in [0.49, 1.1, f32::NAN, f32::INFINITY] {
+            assert!(engine.run_pipeline_outputs(with_strength(value)?).is_err());
+        }
         let inferred = render(&mut engine, seeded(2, 4, 2)?, 2, 4, 2)?;
         let explicit = seeded(2, 4, 2)?
             .with_input("batch", scalar(2)?)

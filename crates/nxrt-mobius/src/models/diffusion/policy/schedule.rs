@@ -154,6 +154,66 @@ fn coordinates(
     Ok((replace(&retry_time)?, replace(&retry_gain)?))
 }
 
+/// Fixed schedules have no strength port. A request override keeps the
+/// original f64 default when selected, including at floor boundaries.
+#[derive(Clone, Copy)]
+pub enum EditStrength {
+    Fixed(f64),
+    Request { default: f64 },
+}
+
+fn retained_steps(
+    op: &mut OpBuilder<'_>,
+    steps: &Value,
+    max: usize,
+    default: f64,
+    request: Option<Value>,
+) -> Result<Value> {
+    if !default.is_finite() || default <= 0. || default > 1. || default * (max as f64) < 1. {
+        return Err(invalid(
+            "edit strength must be in (0, 1] and retain at least one step",
+        ));
+    }
+    let count = if default == 1. {
+        steps.clone()
+    } else {
+        // The CPU frontend uses f64. Preserve its exact floor without
+        // requiring double arithmetic from the execution provider.
+        let lengths = table(op, (0..=max).map(|n| (default * n as f64).floor() as f32))?;
+        let k = gather(op, &lengths, steps)?;
+        op.cast(&k, DataType::Int64)?
+    };
+    let count = if let Some(strength) = request {
+        let n = op.cast(steps, F)?;
+        let product = op.mul(&n, &strength)?;
+        let within = op.onnx("LessOrEqual", &[(&strength).into(), Input::F32(1.)], &[])?;
+        let nonempty = op.onnx("GreaterOrEqual", &[(&product).into(), Input::F32(1.)], &[])?;
+        let valid = op.onnx("And", &[(&within).into(), (&nonempty).into()], &[])?;
+        // Reject NaN, infinities and empty schedules before casting or Range.
+        let safe = op.onnx(
+            "Where",
+            &[(&valid).into(), (&product).into(), Input::F32(0.)],
+            &[],
+        )?;
+        let k = op.cast(&safe, DataType::Int64)?;
+        // Explicitly resubmitting the metadata default must replay the
+        // omitted request, even when f32 multiplication rounds up a step.
+        let replay = op.onnx(
+            "Equal",
+            &[(&strength).into(), Input::F32(default as f32)],
+            &[],
+        )?;
+        op.onnx(
+            "Where",
+            &[(&replay).into(), (&count).into(), (&k).into()],
+            &[],
+        )?
+    } else {
+        count
+    };
+    bounded_extent(op, &count, 1, max)
+}
+
 impl Grid {
     pub fn uses_latent_shape(&self) -> bool {
         matches!(
@@ -169,7 +229,7 @@ impl Grid {
     }
 
     pub fn build(self, limits: Limits, strength: Option<f64>) -> Result<Graph> {
-        self.build_with_geometry(limits, strength, None)
+        self.build_with_geometry(limits, strength.map(EditStrength::Fixed), None)
     }
 
     /// Validate explicit latent geometry before creating a schedule. The optional
@@ -177,7 +237,7 @@ impl Grid {
     pub fn build_with_geometry(
         self,
         limits: Limits,
-        strength: Option<f64>,
+        strength: Option<EditStrength>,
         image: Option<geometry::ImageGeometry>,
     ) -> Result<Graph> {
         let mut g = GraphBuilder::new(limits);
@@ -197,6 +257,11 @@ impl Grid {
         } else {
             (requested, None)
         };
+        let overrides = if matches!(strength, Some(EditStrength::Request { .. })) {
+            Some(g.input("strength", F, vec![])?)
+        } else {
+            None
+        };
         let mut op = g.ops();
         let retry = self.uses_history();
         let max = match &self {
@@ -206,29 +271,17 @@ impl Grid {
         if max == 0 {
             return Err(invalid("empty training grid"));
         }
-        let strength = strength.unwrap_or(1.);
-        if !strength.is_finite() || strength <= 0. || strength > 1. {
-            return Err(invalid("expected edit strength in (0, 1]"));
-        }
-        let min = (if retry { 2 } else { 1 }..=max)
-            .find(|&n| strength * n as f64 >= 1.)
-            .ok_or_else(|| invalid("edit retains no steps"))?;
-        let steps = bounded_extent(&mut op, &requested, min, max)?;
+        let steps = bounded_extent(&mut op, &requested, if retry { 2 } else { 1 }, max)?;
         let one = op.constant(&TensorData::from_raw(
             F,
             vec![],
             1f32.to_le_bytes().to_vec(),
         ))?;
-        // Preserve the frontend's f64 floor even at integer boundaries.
-        let keep = if strength == 1. {
-            steps.clone()
-        } else {
-            let lengths = table(
-                &mut op,
-                (0..=max).map(|n| (strength * n as f64).floor() as f32),
-            )?;
-            let k = gather(&mut op, &lengths, &steps)?;
-            op.cast(&k, DataType::Int64)?
+        let keep = match strength {
+            None => steps.clone(),
+            Some(EditStrength::Fixed(default) | EditStrength::Request { default }) => {
+                retained_steps(&mut op, &steps, max, default, overrides)?
+            }
         };
         let (times, seq) = coordinates(&mut op, &steps, &keep, retry)?;
         let shape = op.shape(&seq)?;

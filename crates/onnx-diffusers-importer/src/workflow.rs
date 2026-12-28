@@ -14,6 +14,7 @@ use nxrt_mobius::{
     models::diffusion::policy::{
         LatentShape,
         geometry::{EditSource, ImageBatch, ImageGeometry, PromptLayout},
+        schedule::EditStrength,
     },
 };
 use onnx_transformers_importer::{
@@ -697,14 +698,24 @@ fn assemble(
             image: (!dynamic).then_some(image),
             zero_omitted: with_assets && guided && i.force_zeros_for_empty_prompt == Some(true),
         },
-        scheduled(request, o.steps, &grid, profile)?,
+        scheduled(
+            request,
+            o.steps,
+            &grid,
+            profile,
+            edit.map(|(_, value)| value),
+        )?,
         &mut stages,
     )?;
     let wf = conditioned.state("state", cell.clone());
     let history = grid.uses_history();
     stages.push(Stage::policy(
         "sampling_grid",
-        grid.build_with_geometry(limits, edit.map(|(_, strength)| strength), profile)?,
+        grid.build_with_geometry(
+            limits,
+            edit.map(|(_, default)| EditStrength::Request { default }),
+            profile,
+        )?,
     ));
     let mut workflow = wf.output_raw(
         "image",
@@ -1331,8 +1342,20 @@ fn scheduled(
     default_steps: usize,
     grid: &nxrt_mobius::models::diffusion::policy::schedule::Grid,
     profile: Option<ImageGeometry>,
+    strength: Option<f64>,
 ) -> Result<WorkflowBuilder> {
     let mut inputs = vec![("steps", "steps")];
+    let wf = if let Some(default) = strength {
+        inputs.push(("strength", "strength"));
+        wf.application_input_with_default(
+            "strength",
+            "strength",
+            contract("float32", &[])?,
+            LiteralValue::Scalar(ScalarValue::Float(default)),
+        )
+    } else {
+        wf
+    };
     if grid.uses_latent_shape() || profile.is_some() {
         inputs.push(("latent", "initial_noise"));
     }
