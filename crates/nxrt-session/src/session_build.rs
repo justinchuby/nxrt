@@ -108,12 +108,12 @@ pub(crate) fn build_selected_host_cover(
 pub(super) fn try_compile_host_root(
     graph: &Graph,
     weights: &Arc<WeightStore>,
-    provider: &dyn ExecutionProvider,
+    provider: &Arc<dyn ExecutionProvider>,
     preparation: crate::PreparationOptions,
     limits: &nxrt_loader::OnnxLoadLimits,
     model_path: Option<&std::path::Path>,
     execution_resources: Option<&Arc<nxrt_ep_api::resources::ExecutionResources>>,
-) -> Result<Option<Executor>> {
+) -> Result<Option<SessionPlan>> {
     let device = provider.device_id();
     if !device.is_host_accessible()
         || provider.requires_exclusive_graph_claim()
@@ -124,7 +124,7 @@ pub(super) fn try_compile_host_root(
         return Ok(None);
     }
     let resources =
-        crate::executor::bind_execution_resources(provider, weights, execution_resources)?;
+        crate::executor::bind_execution_resources(provider.as_ref(), weights, execution_resources)?;
     let compiler = nxrt_executor::NativeGraphCompiler::new(weights.clone(), *limits);
     let compiler = if let Some(resources) = &resources {
         compiler.with_prepared_root_resources(resources.clone())
@@ -203,7 +203,10 @@ pub(super) fn try_compile_host_root(
             provider.name(),
         )));
     }
-    Ok(Some(executor))
+    Ok(Some(SessionPlan::direct_with_memory_owner(
+        executor,
+        provider.clone(),
+    )))
 }
 
 /// Shared standalone CPU execution context for callers that also need a
@@ -466,7 +469,7 @@ fn build_ordered_with_policy(
     };
     let probe_host_root = |graph: &Graph,
                            weights: &Arc<WeightStore>,
-                           provider: &dyn ExecutionProvider,
+                           provider: &Arc<dyn ExecutionProvider>,
                            selected: &BuildEnvironment| {
         if !try_host_root || require_cuda || preserve_single_opset {
             return Ok(None);
@@ -483,7 +486,7 @@ fn build_ordered_with_policy(
     };
     // A requested program may still need the configured fallback for child
     // execution. The terminal fallback itself has no further fallback.
-    let probe_requested_host_root = |graph: &Graph, provider: &dyn ExecutionProvider| {
+    let probe_requested_host_root = |graph: &Graph, provider: &Arc<dyn ExecutionProvider>| {
         if selected.fallback_ep.is_some() {
             return Ok(None);
         }
@@ -558,9 +561,9 @@ fn build_ordered_with_policy(
             let mut effective_graph = plan.legalized_graph.as_deref().cloned().unwrap_or(graph);
             mixed::prepare_for_placement(&mut effective_graph, selected.fallback_ep.as_ref())?;
             if assigned.is_some()
-                && let Some(exec) = probe_requested_host_root(&effective_graph, chosen.as_ref())?
+                && let Some(exec) = probe_requested_host_root(&effective_graph, &chosen)?
             {
-                return Ok(SessionPlan::direct(exec));
+                return Ok(exec);
             }
             return mixed::build_whole_candidate(
                 effective_graph,
@@ -608,8 +611,8 @@ fn build_ordered_with_policy(
         )));
     }
     if additional.is_empty() || require_cuda {
-        if let Some(exec) = probe_requested_host_root(&graph, primary.as_ref())? {
-            return Ok(SessionPlan::direct(exec));
+        if let Some(exec) = probe_requested_host_root(&graph, &primary)? {
+            return Ok(exec);
         }
         return mixed::build_with_placement(
             graph,
@@ -644,8 +647,8 @@ fn build_ordered_with_policy(
         .take(1 + additional.len())
         .collect();
     for (index, ep) in std::iter::once(&primary).chain(&additional).enumerate() {
-        if let Some(exec) = probe_requested_host_root(&graph, ep.as_ref())? {
-            return Ok(SessionPlan::direct(exec));
+        if let Some(exec) = probe_requested_host_root(&graph, ep)? {
+            return Ok(exec);
         }
         match mixed::build_whole_candidate(
             graph.clone(),
@@ -700,8 +703,8 @@ fn build_ordered_with_policy(
     let build_terminal_fallback =
         |graph: Arc<Graph>, weights, mut selected: BuildEnvironment, primary_decline| {
             let cpu = selected.fallback_ep.take().ok_or(primary_decline)?;
-            if let Some(exec) = probe_host_root(&graph, &weights, cpu.as_ref(), &selected)? {
-                return Ok(SessionPlan::direct_with_memory_owner(exec, cpu));
+            if let Some(exec) = probe_host_root(&graph, &weights, &cpu, &selected)? {
+                return Ok(exec);
             }
             mixed::build_terminal_candidate(
                 graph,
@@ -915,10 +918,9 @@ fn build_ordered_with_policy(
                         {
                             // A working whole fallback still wins for symbolic
                             // sources. Only its preparation can authorize retry.
-                            if let Some(exec) =
-                                probe_host_root(&graph, &weights, cpu.as_ref(), &selected)?
+                            if let Some(exec) = probe_host_root(&graph, &weights, &cpu, &selected)?
                             {
-                                return Ok(SessionPlan::direct_with_memory_owner(exec, cpu));
+                                return Ok(exec);
                             }
                             let decline = match mixed::probe_ordinary_host_candidate(
                                 &graph,
@@ -1322,8 +1324,14 @@ pub(crate) fn build_decode_inline_sibling(
     }
 
     plan.prepare_stateless_context()?;
-    let selected = plan.require_persistent("decode-inline sibling")?;
-    build_funded_sibling(selected, graph, runtime_policy, storage).map(Some)
+    build_funded_sibling(
+        plan,
+        "decode-inline sibling",
+        graph,
+        runtime_policy,
+        storage,
+    )
+    .map(Some)
 }
 
 /// Prepare a separate context for verify. Only a direct executor owns
@@ -1338,36 +1346,53 @@ pub(crate) fn build_verify_sibling(
     // cursor, even when the original plan consists of one Native region.
     plan.prepare_stateless_context()?;
     if let Some(selected) = plan.single() {
-        let mut sibling =
-            build_funded_sibling(selected, selected.graph().clone(), runtime_policy, storage)?;
+        let mut sibling = build_funded_sibling(
+            plan,
+            "verify sibling",
+            selected.graph().clone(),
+            runtime_policy,
+            storage,
+        )?;
         let exec = sibling.require_persistent_mut("verify sibling")?;
         exec.set_graph_slot(DeviceGraphSlot::Verify)?;
         exec.set_pin_workspace_lane(true);
         return Ok(sibling);
     }
     let policy = crate::SiblingStoragePolicy::resolve(storage, plan.memory_owner(), None)?;
-    let (routes, native) = plan.routed_mut().expect("routed plan");
-    let header = policy.reserve(Some(native))?;
-    routes.verify_context(native.len(), header)
+    let native = plan.native_regions();
+    let header = policy.reserve(Some(native.as_slice()))?;
+    plan.routing().expect("routed plan").verify_context(
+        native.len(),
+        plan.allocation_provider().clone(),
+        header,
+    )
 }
 
 fn build_funded_sibling(
-    selected: &Executor,
+    parent: &SessionPlan,
+    operation: &str,
     mut graph: Graph,
     runtime_policy: crate::SessionRuntimePolicy,
     storage: Option<&crate::SiblingStoragePolicy>,
 ) -> Result<crate::sibling_storage::OwnedSibling> {
+    let selected = parent.require_persistent(operation)?;
     // Re-resolve cloned and remapped interior values before bootstrapping a new arena.
     let registry = InferenceRegistry::native_runtime_registry();
     let opset_imports = graph.opset_imports().clone();
     registry.infer_graph(&mut graph, &opset_imports, MergePolicy::Permissive)?;
+    let owner = parent.allocation_provider();
+    let private_leaf = !Arc::ptr_eq(owner, selected.provider());
     let policy = crate::SiblingStoragePolicy::resolve(
         storage,
-        selected.provider().as_ref(),
-        selected.fallback_provider().map(Arc::as_ref),
+        owner.as_ref(),
+        if private_leaf {
+            Some(selected.provider().as_ref())
+        } else {
+            selected.fallback_provider().map(Arc::as_ref)
+        },
     )?;
     let header = policy.reserve(None)?;
-    let sibling = build_with_policy_and_mode(
+    let mut sibling = build_with_policy_and_mode(
         graph,
         Arc::clone(selected.weights()),
         Arc::clone(selected.provider()),
@@ -1377,5 +1402,8 @@ fn build_funded_sibling(
         selected.execution_resources().cloned(),
         &selected.load_limits(),
     )?;
+    if private_leaf {
+        sibling.inherit_root_owner(parent);
+    }
     crate::sibling_storage::OwnedSibling::try_new(sibling, header)
 }
