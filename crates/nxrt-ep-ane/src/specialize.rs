@@ -12,6 +12,7 @@ mod mask;
 pub(super) enum Transform {
     Fourier(Fourier),
     Indices(usize),
+    RowSelector { last: bool },
     Mask(mask::Visibility),
 }
 mod fourier;
@@ -275,6 +276,15 @@ impl Compiler<'_> {
         let shape = lower::constant_shape(self.g, id, dims(self.g, id)?);
         let v = if self.g.value(id).dtype() == DataType::Float16 {
             projection::projection_constant(self.g, &self.b, id, &shape, false)?
+        } else if self.g.value(id).dtype() == DataType::Bool {
+            embed(
+                &self.b,
+                &shape,
+                constant(self.g, id, DataType::Bool)?
+                    .data
+                    .iter()
+                    .map(|&v| f32::from(v != 0)),
+            )?
         } else {
             embed(
                 &self.b,
@@ -357,6 +367,43 @@ impl Compiler<'_> {
         let param = |i| ints(g, input(n, i)?);
         let op = n.op_type.as_str();
         match op {
+            "GatherND"
+                if n.inputs().len() == 2
+                    && n.attributes.len() == 1
+                    && n.attr("batch_dims").and_then(|a| a.as_int()) == Some(1) =>
+            {
+                let index = input(n, 1)?;
+                let [batch, seq, width] = dims(g, id)?[..] else {
+                    return Err("batched GatherND requires a rank-three table".into());
+                };
+                let selector = producer(g, index, "ArgMax")?;
+                if dims(g, input(selector, 0)?)? != [batch, seq]
+                    || x.shape() != [batch, seq, width]
+                    || g.value(id).dtype() != DataType::Float32
+                {
+                    return Err("GatherND rows disagree with ArgMax coordinates".into());
+                }
+                let indices = self.value(index)?;
+                if indices.data_type() != ane::DataType::UInt16 || indices.shape() != [batch] {
+                    return Err("GatherND expects one packed ArgMax index per batch".into());
+                }
+                let flat = self.b.reshape(&x, [batch * seq, width])?;
+                let table = self.b.transpose(&flat, [1, 0])?;
+                let selected = self.b.gather(&table, &indices, 1)?;
+                Ok(self.b.transpose(&selected, [1, 0])?)
+            }
+            "And"
+                if n.attributes.is_empty()
+                    && n.inputs().len() == 2
+                    && g.value(out).dtype() == DataType::Bool
+                    && n.input_values()
+                        .all(|v| g.value(v).dtype() == DataType::Bool) =>
+            {
+                // All visibility inputs are canonical zero or one, including
+                // immutable predicates folded before device specialization.
+                let rhs = self.value(input(n, 1)?)?;
+                Ok(self.b.multiplication(&x, &rhs)?)
+            }
             "Where"
                 if n.attributes.is_empty()
                     && n.inputs().len() == 3
@@ -562,13 +609,27 @@ impl Compiler<'_> {
                     .map_or(Some(0), |a| a.as_int())
                     .and_then(|v| nxrt_ir::try_resolve_axis(v, x.shape().len()))
                     .ok_or("invalid Gather axis")?;
+                if let Some(indices) = self.values.get(&input(n, 1)?)
+                    && indices.data_type() == ane::DataType::UInt16
+                    && axis == 0
+                    && x.shape().len() == 2
+                    && x.shape() == dims(g, id)?
+                {
+                    let table = b.transpose(&x, [1, 0])?;
+                    return Ok(b.squeeze(&b.gather(&table, indices, 1)?, &[1])?);
+                }
                 let index = nxrt_ir::try_resolve_axis(param(1)?[0], x.shape()[axis])
                     .ok_or("Gather index out of range")?;
                 let mut begin = vec![0; x.shape().len()];
                 begin[axis] = index;
                 let mut size = x.shape().to_vec();
                 size[axis] = 1;
-                Ok(b.squeeze(&b.slice(&x, begin, size)?, &[axis])?)
+                let slice = b.slice(&x, begin, size)?;
+                if x.shape().len() == 1 {
+                    Ok(slice)
+                } else {
+                    Ok(b.squeeze(&slice, &[axis])?)
+                }
             }
             "Reshape" => reshape(b, &x, &surface_shape(g, out, target)),
             "Squeeze"
@@ -741,6 +802,11 @@ fn promoted_inputs(
             promoted.insert(v);
         }
     }
+    for &v in g.initializers().keys() {
+        if g.value(v).dtype() == DataType::Bool && g.is_constant_initializer(v) {
+            promoted.insert(v);
+        }
+    }
     if promoted.is_empty() {
         return Ok(promoted);
     }
@@ -761,11 +827,20 @@ fn promoted_inputs(
                 continue;
             }
             // Keep visibility separate from floating-point additive bias.
-            // Only view changes can precede a predicate consumer.
+            // View changes and conjunctions preserve canonical zero/one values.
             if g.value(value).dtype() == DataType::Bool {
                 match (slot, n.op_type.as_str(), g.value(out).dtype()) {
                     (0, "Unsqueeze", DataType::Bool)
                         if n.inputs().len() == 2 && n.attributes.is_empty() =>
+                    {
+                        promoted.insert(out);
+                    }
+                    (_, "And", DataType::Bool)
+                        if n.inputs().len() == 2
+                            && n.attributes.is_empty()
+                            && n.input_values().all(|v| {
+                                promoted.contains(&v) && g.value(v).dtype() == DataType::Bool
+                            }) =>
                     {
                         promoted.insert(out);
                     }
@@ -780,6 +855,7 @@ fn promoted_inputs(
                 continue;
             }
             match (slot, n.op_type.as_str(), g.value(out).dtype()) {
+                (0, "ArgMax", DataType::Int64) if movement::row_selector(g, n).is_some() => {}
                 (0, "Cast", DataType::Bool) if casts_to(n, DataType::Bool) => {
                     promoted.insert(out);
                 }
@@ -882,6 +958,17 @@ fn build_source(g: &Source) -> Result<lower::Plan> {
         .iter()
         .filter_map(|&id| movement::index_rows(g, id).map(|n| (id, n)))
         .collect::<HashMap<_, _>>();
+    let selectors = order
+        .iter()
+        .filter_map(|&id| {
+            let n = g.node(id);
+            if n.op_type != "ArgMax" {
+                return None;
+            }
+            let spec = movement::row_selector(g, n)?;
+            Some((n.outputs()[0]?, spec))
+        })
+        .collect::<HashMap<_, _>>();
     let promoted = promoted_inputs(g, &order, &masks, &indices)?;
     let mut live: HashSet<_> = g.outputs().iter().copied().collect();
     let mut regions = HashMap::new();
@@ -899,6 +986,7 @@ fn build_source(g: &Source) -> Result<lower::Plan> {
                     g.value(v).dtype() != DataType::Float32
                         && !(half_output && g.value(v).dtype() == DataType::Float16)
                         && !promoted.contains(&v)
+                        && !selectors.contains_key(&v)
                         && !projection_result(g, n, v)
                 })
             })
@@ -981,9 +1069,10 @@ fn build_source(g: &Source) -> Result<lower::Plan> {
         }
         if let Some(&rows) = indices.get(&id) {
             let port = match dims(g, id)?[..] {
+                [] => c.b.placeholder([1], ane::DataType::UInt16)?,
                 [n] => c.b.placeholder([n], ane::DataType::UInt16)?,
                 [m, n] => c.b.placeholder([m, n], ane::DataType::UInt16)?,
-                _ => return Err("expected vector or matrix indices".into()),
+                _ => return Err("expected scalar, vector or matrix indices".into()),
             };
             inputs.insert(port, (slot, Some(Transform::Indices(rows))));
             c.values.insert(id, port);
@@ -1005,6 +1094,7 @@ fn build_source(g: &Source) -> Result<lower::Plan> {
             [1, n] if n > 16384 && n % 128 == 0 => {
                 c.b.placeholder([1, 1, n / 128, 128], Float32)?
             }
+            [] if g.value(id).dtype() == DataType::Float32 => c.b.placeholder([1], Float32)?,
             [a] => c.b.placeholder([a], Float32)?,
             [a, b] => c.b.placeholder([a, b], Float32)?,
             [a, b, d] => c.b.placeholder([a, b, d], Float32)?,
@@ -1024,7 +1114,11 @@ fn build_source(g: &Source) -> Result<lower::Plan> {
             {
                 c.b.placeholder([n, channels, d * h, w], Float32)?
             }
-            _ => return Err("expected rank 1..4 FP32 input or a rank-five layout view".into()),
+            _ => {
+                return Err(
+                    "expected scalar or rank 1..4 FP32 input or a rank-five layout view".into(),
+                );
+            }
         };
         inputs.insert(t, (slot, None));
         c.values.insert(id, t);
@@ -1063,6 +1157,12 @@ fn build_source(g: &Source) -> Result<lower::Plan> {
         if !live.contains(&out) {
             continue;
         }
+        if let Some(&(slot, batch, last)) = selectors.get(&out) {
+            let port = c.b.placeholder([batch], ane::DataType::UInt16)?;
+            inputs.insert(port, (slot, Some(Transform::RowSelector { last })));
+            c.values.insert(out, port);
+            continue;
+        }
         if let Some((slot, mask)) = masks.get(&out) {
             let [rows, width] = mask.shape;
             let port = c.b.placeholder([rows, width], Float32)?;
@@ -1092,7 +1192,7 @@ fn build_source(g: &Source) -> Result<lower::Plan> {
         } else if t.shape() != shape
             && !(shape.is_empty()
                 && t.shape() == [1]
-                && matches!(n.op_type.as_str(), "Cast" | "CastLike"))
+                && matches!(n.op_type.as_str(), "Cast" | "CastLike" | "Gather"))
             && !(matches!(shape.as_slice(),[1,n] if *n>16384)
                 && t.shape() == [1, 1, shape[1] / 128, 128])
         {

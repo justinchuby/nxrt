@@ -176,7 +176,21 @@ impl Compiler<'_> {
         if packed && a >= 2 {
             return Err("cannot split tiled time axis".into());
         }
-        let parts = self.b.split(&x, &sizes, a)?;
+        // Some ANE compilers reject a split on the leading batch axis.
+        // Consecutive unit batches are consecutive channel ranges in NCHW.
+        let parts = if a == 0
+            && let &[batch, channels, h, w] = x.shape()
+            && sizes.iter().all(|&s| s == 1)
+        {
+            let total = batch
+                .checked_mul(channels)
+                .filter(|&c| c <= i32::MAX as usize)
+                .ok_or("Split batch and channel product exceeds the MIL dimension limit")?;
+            let x = self.b.reshape(&x, [1, total, h, w])?;
+            self.b.split(&x, &vec![channels; batch], 1)?
+        } else {
+            self.b.split(&x, &sizes, a)?
+        };
         for (&id, t) in n.outputs().iter().flatten().zip(parts) {
             let shape = dims(self.g, id)?;
             if !(if packed {
@@ -208,11 +222,56 @@ pub(super) fn reverse_axis(g: &Source, n: &Node) -> Result<Option<usize>> {
     Ok(reversed.then_some(axis))
 }
 
+// Native Gather can round index 2049 to 2050 even with UInt16 inputs.
+// Bound the complete flattened row domain for both kinds of selection.
+const MAX_GATHER_ROWS: usize = 2048;
+
+// Resolve a row selector on the original integer feed. The result is
+// already rebased for a flat gather and must never escape to other users.
+pub(super) fn row_selector(g: &Graph, n: &Node) -> Option<(usize, usize, bool)> {
+    let [Some(ids)] = *n.inputs() else {
+        return None;
+    };
+    let [Some(out)] = *n.outputs() else {
+        return None;
+    };
+    let [batch, seq] = dims(g, ids).ok()?[..] else {
+        return None;
+    };
+    if n.op_type != "ArgMax"
+        || !n
+            .attributes
+            .keys()
+            .all(|k| matches!(k.as_str(), "axis" | "keepdims" | "select_last_index"))
+        || axis(n, 2).ok()? != 1
+        || n.attr("keepdims").is_some_and(|a| a.as_int() != Some(1))
+        || g.value(ids).dtype() != DataType::Int64
+        || g.value(out).dtype() != DataType::Int64
+        || batch == 0
+        || seq == 0
+        || batch.checked_mul(seq)? > MAX_GATHER_ROWS
+        || dims(g, out).ok()? != [batch, 1]
+        || g.value(out).is_graph_output()
+        || !g
+            .uses(out)
+            .into_iter()
+            .all(|(node, slot)| slot == 1 && g.node(node).op_type == "GatherND")
+    {
+        return None;
+    }
+    let last = match n.attr("select_last_index").map(|a| a.as_int()) {
+        None | Some(Some(0)) => false,
+        Some(Some(1)) => true,
+        _ => return None,
+    };
+    Some((g.inputs().iter().position(|&v| v == ids)?, batch, last))
+}
+
 // A UInt16 surface can be shared only when all reads normalize negative
 // indices against the same number of rows. No integer math is promoted.
 pub(super) fn index_rows(g: &Graph, id: ValueId) -> Option<usize> {
     if g.value(id).dtype() != DataType::Int64
-        || !matches!(dims(g, id).ok()?.len(), 1 | 2)
+        || dims(g, id).ok()?.len() > 2
         || g.value(id).is_graph_output()
     {
         return None;
@@ -220,6 +279,9 @@ pub(super) fn index_rows(g: &Graph, id: ValueId) -> Option<usize> {
     let mut rows = None;
     for (node, slot) in g.uses(id) {
         let n = g.node(node);
+        if slot == 0 && n.op_type == "ArgMax" && row_selector(g, n).is_some() {
+            continue;
+        }
         if slot != 1
             || n.op_type != "Gather"
             || n.inputs().len() != 2
@@ -232,11 +294,9 @@ pub(super) fn index_rows(g: &Graph, id: ValueId) -> Option<usize> {
         let [count, _] = dims(g, table).ok()?[..] else {
             return None;
         };
-        if !g.is_constant_initializer(table)
+        if (!g.is_constant_initializer(table) && !dims(g, id).ok()?.is_empty())
             || g.value(table).dtype() != DataType::Float32
-            // Native Gather can round 2049 to 2050 even with a UInt16
-            // input. Only admit tables whose full row domain tested exact.
-            || count > 2048
+            || count > MAX_GATHER_ROWS
             || rows.is_some_and(|r| r != count)
         {
             return None;
@@ -272,14 +332,15 @@ pub(super) fn gather(g: &Source, b: &Builder, n: &Node) -> Result<Tensor> {
         return Err("expected a matrix for static Gather".into());
     };
     let id = input(n, 1)?;
-    let [h, w] = dims(g, id)?[..] else {
-        return Err("expected rank-two Gather indices".into());
-    };
+    let index_shape = dims(g, id)?;
+    if !matches!(index_shape.len(), 1 | 2) {
+        return Err("expected vector or matrix Gather indices".into());
+    }
     let axis = axis(n, 2)?;
     let (bound, shape) = if axis == 0 {
-        (rows, [h, w, width])
+        (rows, [index_shape.as_slice(), &[width]].concat())
     } else {
-        (width, [rows, h, w])
+        (width, [&[rows], index_shape.as_slice()].concat())
     };
     if dims(g, n.outputs()[0].unwrap())? != shape {
         return Err(format!("expected Gather axis {axis} output {shape:?}").into());

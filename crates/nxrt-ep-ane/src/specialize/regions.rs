@@ -4,6 +4,7 @@ use super::*;
 // A region replaces only the requested result. Shared intermediate values
 // stay live when another consumer (or a graph output) needs them.
 pub(super) enum Region {
+    MaskedSoftmax([ValueId; 2]),
     BiasedProjection {
         source: ValueId,
         product: ValueId,
@@ -72,6 +73,7 @@ impl Region {
         std::slice::from_ref(match self {
             Self::QueryTiles { inputs, .. } => return inputs,
             Self::Stack(values) => return values,
+            Self::MaskedSoftmax(values) => return values,
             Self::Framed { signal, .. } | Self::Spectrum { signal, .. } => signal,
             Self::BiasedProjection { source, .. }
             | Self::OverlapAdd(source)
@@ -123,6 +125,38 @@ impl Region {
     pub(super) fn detect(g: &Source, n: &Node) -> Result<Option<Self>> {
         let id = input(n, 0)?;
         let prev = |v, op| producer(g, v, op);
+        // Where(mask, 0, f32::MIN) must not be narrowed in isolation.
+        if n.op_type == "Softmax"
+            && n.inputs().len() == 1
+            && n.attributes.keys().all(|k| k == "axis")
+            && g.effective_opset(n).is_some_and(|v| v >= 13)
+            && let Ok(add) = prev(id, "Add")
+            && add.attributes.is_empty()
+            && let [Some(a), Some(b)] = *add.inputs()
+        {
+            let shape = dims(g, id)?;
+            let axis = n.attr("axis").map_or(Some(-1), |a| a.as_int());
+            for (scores, bias) in [(a, b), (b, a)] {
+                if !shape.is_empty()
+                    && axis.and_then(|a| nxrt_ir::try_resolve_axis(a, shape.len()))
+                        == Some(shape.len() - 1)
+                    && let Ok(w) = prev(bias, "Where")
+                    && w.attributes.is_empty()
+                    && let [Some(mask), Some(yes), Some(no)] = *w.inputs()
+                    && g.value(mask).dtype() == DataType::Bool
+                    && [scores, bias, id]
+                        .iter()
+                        .all(|&v| g.value(v).dtype() == DataType::Float32)
+                    && dims(g, scores)? == shape
+                    && dims(g, mask)? == dims(g, bias)?
+                    && !dims(g, mask)?.is_empty()
+                    && scalar_float(g, yes).ok() == Some(0.)
+                    && scalar_float(g, no).ok() == Some(f32::MIN)
+                {
+                    return Ok(Some(Self::MaskedSoftmax([scores, mask])));
+                }
+            }
+        }
         // Keep a private channel bias on the MIL linear op. Leaving it
         // as a separate broadcast can corrupt projected values on ANE.
         if n.op_type == "Add"
@@ -701,6 +735,23 @@ impl Compiler<'_> {
         let g = self.g;
         let shape = dims(g, out)?;
         match r {
+            Region::MaskedSoftmax([scores, mask]) => {
+                let m = &others[0];
+                if x.shape() != dims(g, scores)? || m.shape() != dims(g, mask)? {
+                    return Err("masked Softmax requires untiled inputs".into());
+                }
+                let zero = scalar(b, 0.)?;
+                // Adding finite half scores to f32::MIN rounds to the same
+                // finite value. A fully hidden row thus has uniform softmax.
+                let any = b.reduction_maximum(m, &[-1])?;
+                let hidden = b.select(
+                    &b.greater_than(&any, &zero)?,
+                    &b.constant(&[f32::NEG_INFINITY], [1])?,
+                    &zero,
+                )?;
+                let logits = b.select(&b.greater_than(m, &zero)?, &x, &hidden)?;
+                Ok(b.soft_max(&logits, -1)?)
+            }
             Region::VideoPatch(source) => {
                 let view = producer(g, out, "Reshape")?;
                 let result = input(view, 0)?;
