@@ -892,7 +892,7 @@ fn admits_source_node<'g>(
                 matches!(dt, DataType::Float32 | DataType::Undefined)
             }))
         || crate::gather_elements::is_gather_elements(effective, version)
-        || crate::scatter::is_scatter_elements(effective, version)
+        || graph_indexed_scatter(graph, effective, version)
         || crate::scatter::is_tensor_scatter(effective, version)
         || direct_gemm(graph, effective)
         || nxrt_ir::packed_matmul::is_transposed_gemm(graph, effective)
@@ -1097,7 +1097,7 @@ pub(crate) fn has_gpu_compute(graph: &Graph) -> bool {
         crate::attention::AttentionSpec::parse(effective, version).is_some()
             || crate::packed_matmul::accepts_graph(effective)
             || crate::packed_grouped::accepts_graph(effective)
-            || crate::scatter::is_scatter_elements(effective, version)
+            || graph_indexed_scatter(graph, effective, version)
             || crate::scatter::is_tensor_scatter(effective, version)
             || crate::causal_conv::matches(effective, version)
             || crate::linear_attention::matches(effective, version)
@@ -7304,11 +7304,30 @@ MAIN_FUNCTION($0) {{
                 .into_iter()
                 .all(|value| logical_shape(graph, value).is_ok_and(|shape| shape.is_empty()))
             && let Ok(step) = constant_i64_tensor(graph, node, 2, 0)
-            && matches!(step.as_slice(), [1] | [-1])
+            && let [delta] = step.as_slice()
             && let [count] = logical_shape(graph, *output)?.as_slice()
             && let Ok(count) = i32::try_from(*count)
             && (1..=(i32::MAX - 3) / 2).contains(&count)
         {
+            // Fold short immutable index sequences without a GPU dispatch.
+            // Never allocate a table proportional to an unbounded Range.
+            if count <= 4096
+                && let Ok(a) = constant_i64_tensor(graph, node, 0, 0)
+                && let Ok(b) = constant_i64_tensor(graph, node, 1, 0)
+                && let ([a], [b]) = (a.as_slice(), b.as_slice())
+            {
+                let terms = nxrt_ep_ops::range::integer_values(*a, *b, *delta)
+                    .map_err(|error| unsupported(node, error))?;
+                if terms.len() != count as usize {
+                    return Err(unsupported(node, "Range length disagrees with output"));
+                }
+                let bytes = terms.flat_map(i64::to_le_bytes).collect::<Vec<_>>();
+                values.insert(*output, builder.constant(tensor(graph, *output)?, &bytes)?);
+                continue;
+            }
+            if !matches!(*delta, 1 | -1) {
+                return Err(unsupported(node, "dynamic Range requires a unit step"));
+            }
             let start = bind_value(graph, &mut builder, &mut values, *start)?;
             let limit = bind_value(graph, &mut builder, &mut values, *limit)?;
             let target = tensor(graph, *output)?;
@@ -7742,7 +7761,7 @@ MAIN_FUNCTION($0) {{
                 )
                 .map_err(|error| unsupported(node, error))?,
             )
-        } else if crate::scatter::is_scatter_elements(node, version)
+        } else if graph_indexed_scatter(graph, node, version)
             && node.overload.is_empty()
             && !node.has_runtime_artifact()
             && let [Some(data), Some(indices), Some(updates)] = node.inputs()
@@ -7766,13 +7785,29 @@ MAIN_FUNCTION($0) {{
                 ));
             }
             let update_shape = logical_shape(graph, *updates)?;
-            if logical_shape(graph, *indices)? != update_shape {
-                return Err(unsupported(
-                    node,
-                    "ScatterElements indices must match updates",
-                ));
-            }
-            let index_source = broadcast_indices.get(indices).copied().unwrap_or(*indices);
+            let (index_source, index_shape) = if node.op_type == "ScatterND" {
+                let indices_shape = logical_shape(graph, *indices)?;
+                if indices_shape != [update_shape[0], 1] || update_shape[1..] != shape[1..] {
+                    return Err(unsupported(
+                        node,
+                        "ScatterND row updates must match the data suffix",
+                    ));
+                }
+                // INT64 indices are flat pairs of words. Only the shader's
+                // logical strides change, including for a rank-one destination.
+                let mut view = vec![1; shape.len()];
+                view[0] = update_shape[0];
+                (*indices, view)
+            } else {
+                if logical_shape(graph, *indices)? != update_shape {
+                    return Err(unsupported(
+                        node,
+                        "ScatterElements indices must match updates",
+                    ));
+                }
+                let source = broadcast_indices.get(indices).copied().unwrap_or(*indices);
+                (source, logical_shape(graph, source)?)
+            };
             let axis = crate::scatter::elements_axis(node, shape.len())
                 .ok_or_else(|| unsupported(node, "invalid ScatterElements axis"))?;
             // Equal index sources, geometry and axes encounter the same
@@ -7790,7 +7825,7 @@ MAIN_FUNCTION($0) {{
                     version,
                     &inputs[0],
                     &inputs[1],
-                    &[shape, logical_shape(graph, index_source)?, update_shape],
+                    &[shape, index_shape, update_shape],
                     graph.value(*data).dtype(),
                     expected,
                     report_invalid,
@@ -7802,7 +7837,7 @@ MAIN_FUNCTION($0) {{
                     node,
                     version,
                     &inputs,
-                    &[shape, logical_shape(graph, index_source)?, update_shape],
+                    &[shape, index_shape, update_shape],
                     graph.value(*data).dtype(),
                     expected,
                     report_invalid,
@@ -8456,6 +8491,42 @@ fn scatter_index_expand(
         .count();
     let elide = !graph.outputs().contains(expanded) && scatter_consumers == consumers.len();
     (scatter_consumers != 0).then_some((*input, *expanded, elide))
+}
+
+// A depth-one ScatterND selects whole rows. The checked ScatterElements
+// shader can broadcast a single index across each row without an Expand.
+fn graph_indexed_scatter(graph: &Graph, node: &Node, version: u64) -> bool {
+    if crate::scatter::is_scatter_elements(node, version) {
+        return true;
+    }
+    let [Some(data), Some(indices), Some(updates)] = node.inputs() else {
+        return false;
+    };
+    if !crate::scatter::is_indexed_scatter(node, version)
+        || graph.value(*data).dtype() != DataType::Float32
+        || graph.value(*updates).dtype() != DataType::Float32
+        || graph.value(*indices).dtype() != DataType::Int64
+        || !matches!(
+            nxrt_ir::scatter::ScatterReduction::parse(node, version),
+            Ok(nxrt_ir::scatter::ScatterReduction::None
+                | nxrt_ir::scatter::ScatterReduction::Add
+                | nxrt_ir::scatter::ScatterReduction::Mul)
+        )
+        || node.attributes.keys().any(|k| k != "reduction")
+    {
+        return false;
+    }
+    let (Some(source), Some(index), Some(values)) = (
+        graph.value(*data).tensor_shape(),
+        graph.value(*indices).tensor_shape(),
+        graph.value(*updates).tensor_shape(),
+    ) else {
+        return false;
+    };
+    (1..=4).contains(&source.len())
+        && index.len() == 2
+        && index[1].as_static() == Some(1)
+        && values.len() == source.len()
 }
 
 fn reads_scatter_index(graph: &Graph, node: &Node, expanded: ValueId) -> bool {
@@ -11394,10 +11465,11 @@ fn emit(
         };
         return emit_graph_resize(graph, builder, node, x, output);
     }
-    if node
-        .input_values()
-        .chain([output])
-        .any(|id| graph.value(id).dtype() != DataType::Float32)
+    let index_transpose = node.op_type == "Transpose" && dtype == DataType::Int64;
+    if (dtype != DataType::Float32 && !index_transpose)
+        || node
+            .input_values()
+            .any(|id| graph.value(id).dtype() != dtype)
     {
         return Err(unsupported(node, "this operator requires FP32 tensors"));
     }
@@ -12005,9 +12077,28 @@ MAIN_FUNCTION($0) {{
                     "Transpose shape differs from the declaration",
                 ));
             }
-            if kept.len() > 4 || retained_axes(&shape).len() > 4 {
+            if index_transpose {
+                // Treat the two words of each INT64 as a trailing axis that
+                // stays innermost regardless of the logical permutation.
                 let target = tensor(graph, output)?.shape();
-                emit_nd_transpose(builder, node, x, &first, &shape, &perm, target)
+                let mut src = first;
+                let mut dst = shape;
+                let mut axes = perm;
+                axes.push(rank as i64);
+                src.push(2);
+                dst.push(2);
+                emit_nd_transpose(builder, node, x, &src, &dst, &axes, (target, Scalar::I32))
+            } else if kept.len() > 4 || retained_axes(&shape).len() > 4 {
+                let target = tensor(graph, output)?.shape();
+                emit_nd_transpose(
+                    builder,
+                    node,
+                    x,
+                    &first,
+                    &shape,
+                    &perm,
+                    (target, Scalar::F32),
+                )
             } else {
                 let shift = 4 - kept.len();
                 let mut axes = [0, 1, 2, 3];
@@ -13720,8 +13811,16 @@ fn emit_nd_transpose(
     in_dims: &[usize],
     out_dims: &[usize],
     perm: &[i64],
-    out_wire: [i32; 4],
+    (out_wire, scalar): ([i32; 4], Scalar),
 ) -> Result<Value> {
+    let vector = match scalar {
+        Scalar::F32 => "float4",
+        Scalar::I32 => "int4",
+        _ => return Err(unsupported(node, "unsupported transpose storage")),
+    };
+    if !nxrt_ir::checked_numel(in_dims).is_some_and(|n| n > 0 && n <= i32::MAX as usize) {
+        return Err(unsupported(node, "transpose exceeds signed word offsets"));
+    }
     let in_strides = row_major_strides(in_dims).map_err(|e| unsupported(node, e))?;
     let out_strides = row_major_strides(out_dims).map_err(|e| unsupported(node, e))?;
     let [_ib, ih, iw, ic] = input.shape();
@@ -13744,7 +13843,7 @@ MAIN_FUNCTION($0) {{
   int ob = ob_oy / {oh};
   int oy = ob_oy % {oh};
   if (os >= args.output.Slices() || ox >= {ow} || ob >= {ob}) return;
-  float4 res = ucl::Init<float4>(0.0f);
+  {vector} res = ucl::Init<{vector}>(0);
   int base_flat = ((ob * {oh} + oy) * {ow} + ox) * {oc} + os * 4;
   for (int lane = 0; lane < 4; ++lane) {{
     int c_lane = os * 4 + lane;
@@ -13768,7 +13867,7 @@ MAIN_FUNCTION($0) {{
         builder.shader(
             &shader,
             &[(c"src", input)],
-            &[(c"output", Tensor::new(out_wire, Scalar::F32)?)],
+            &[(c"output", Tensor::new(out_wire, scalar)?)],
             Some([slices, ow as u32, (ob * oh) as u32]),
             None,
         )
@@ -17698,6 +17797,7 @@ fn run_typed_metal<T: Copy + 'static>(
     use std::any::TypeId;
     let storage = match dtype {
         DataType::Float32 => TypeId::of::<f32>(),
+        DataType::Int64 => TypeId::of::<i64>(),
         DataType::Float16 | DataType::BFloat16 => TypeId::of::<u16>(),
         _ => panic!("unsupported Metal test dtype {dtype:?}"),
     };
@@ -18051,6 +18151,134 @@ fn metal_narrow_half_projection_links_residual_add() -> anyhow::Result<()> {
         for (i, v) in out.iter().enumerate() {
             assert_eq!(*v, values[i] + 32. * (i % columns + 1) as f32);
         }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the native Drift Metal backend"]
+fn metal_transpose_preserves_int64_word_pairs() -> anyhow::Result<()> {
+    use nxrt_ir::static_shape;
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let x = g.create_value(DataType::Int64, static_shape([2, 3]));
+    let y = g.create_value(DataType::Int64, static_shape([3, 2]));
+    g.insert_node(Node::new(NodeId(0), "Transpose", vec![Some(x)], vec![y]));
+    g.set_inputs(vec![x]);
+    g.set_outputs(vec![y]);
+    let data = [i64::MIN, -1, 1 << 42, i64::MAX, -(1 << 53), 123];
+    let output = run_typed_metal(&g, &[&data], DataType::Int64, 0)?;
+    assert_eq!(
+        output,
+        [data[0], data[3], data[1], data[4], data[2], data[5]]
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the native Drift Metal backend"]
+fn metal_strided_constant_range_indexes_rows() -> anyhow::Result<()> {
+    use nxrt_ir::{TensorData, static_shape};
+    for (params, expected) in [([0i64, 8, 4], [0., 4.]), ([7, -1, -4], [7., 3.])] {
+        let mut g = Graph::new();
+        g.set_opset_import("", 29);
+        let args = params.map(|n| {
+            let id = g.create_value(DataType::Int64, static_shape([]));
+            g.set_initializer(
+                id,
+                WeightRef::Inline(
+                    TensorData::from_raw(DataType::Int64, vec![], n.to_le_bytes().to_vec()).into(),
+                ),
+            );
+            Some(id)
+        });
+        let x = g.create_value(DataType::Float32, static_shape([8]));
+        let indices = g.create_value(DataType::Int64, static_shape([2]));
+        let y = g.create_value(DataType::Float32, static_shape([2]));
+        g.insert_node(Node::new(NodeId(0), "Range", args.to_vec(), vec![indices]));
+        g.insert_node(Node::new(
+            NodeId(1),
+            "Gather",
+            vec![Some(x), Some(indices)],
+            vec![y],
+        ));
+        g.set_inputs(vec![x]);
+        g.set_outputs(vec![y]);
+        assert_eq!(
+            run_static_metal(&g, &[&[0., 1., 2., 3., 4., 5., 6., 7.]])?,
+            expected
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+fn row_scatter_graph(suffix: &[usize], rows: &[i64], reduction: &str) -> Graph {
+    use nxrt_ir::{Attribute, TensorData, static_shape};
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let shape = |count| static_shape(std::iter::once(count).chain(suffix.iter().copied()));
+    let [data, output] = std::array::from_fn(|_| g.create_value(DataType::Float32, shape(3)));
+    let updates = g.create_value(DataType::Float32, shape(rows.len()));
+    let index = g.create_value(DataType::Int64, static_shape([rows.len(), 1]));
+    let raw = rows.iter().copied().flat_map(i64::to_le_bytes).collect();
+    g.set_initializer(
+        index,
+        WeightRef::Inline(TensorData::from_raw(DataType::Int64, vec![rows.len(), 1], raw).into()),
+    );
+    let mut scatter = Node::new(
+        NodeId(0),
+        "ScatterND",
+        vec![Some(data), Some(index), Some(updates)],
+        vec![output],
+    );
+    scatter
+        .attributes
+        .insert("reduction".into(), Attribute::String(reduction.into()));
+    g.insert_node(scatter);
+    g.set_inputs(vec![data, updates]);
+    g.set_outputs(vec![output]);
+    g
+}
+
+#[test]
+fn graph_scatter_requires_row_indices() {
+    use nxrt_ir::static_shape;
+    let mut g = row_scatter_graph(&[4], &[2, 1], "add");
+    assert!(admits_source(&g));
+    let index = g.node(NodeId(0)).inputs()[1].unwrap();
+    g.value_mut(index).set_shape(static_shape([1, 2]));
+    assert!(!graph_indexed_scatter(&g, g.node(NodeId(0)), 29));
+    assert!(!admits_source(&row_scatter_graph(&[4], &[2, 1], "mean")));
+}
+
+#[test]
+#[ignore = "requires the native Drift Metal backend"]
+fn metal_row_scatter_keeps_duplicates_signed_indices_and_tails() -> anyhow::Result<()> {
+    for suffix in [&[][..], &[4], &[5], &[2, 3]] {
+        let width: usize = suffix.iter().product();
+        let data = vec![2.; 3 * width];
+        for (rows, reduction) in [(&[-1i64, 0][..], "none"), (&[0, 2, -1, 0], "add")] {
+            let g = row_scatter_graph(suffix, rows, reduction);
+            let updates = (0..width * rows.len())
+                .map(|i| (i + 1) as f32)
+                .collect::<Vec<_>>();
+            let mut expected = data.clone();
+            for (i, &row) in rows.iter().enumerate() {
+                for col in 0..width {
+                    let dst = &mut expected[row.rem_euclid(3) as usize * width + col];
+                    let update = updates[i * width + col];
+                    if reduction == "none" {
+                        *dst = update;
+                    } else {
+                        *dst += update;
+                    }
+                }
+            }
+            assert_eq!(run_static_metal(&g, &[&data, &updates])?, expected);
+        }
+        let invalid = row_scatter_graph(suffix, &[-4, 1], "none");
+        assert!(run_static_metal(&invalid, &[&data, &data[..2 * width]]).is_err());
     }
     Ok(())
 }
