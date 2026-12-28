@@ -9495,51 +9495,56 @@ fn ordered_host_cover_can_keep_private_control_flow_after_whole_probes_decline()
 }
 
 #[test]
-fn routed_host_control_flow_shares_the_program_and_owns_private_children() {
+fn host_control_flow_shares_the_program_and_owns_private_children() {
     let graph = fixed_private_if_graph();
     let weights = weights();
-    let mut session = crate::InferenceSession::builder()
+    let whole = crate::InferenceSession::from_graph(graph.clone()).unwrap();
+    assert!(whole.exec.adopted_native_host_program());
+    let routed = crate::InferenceSession::builder()
         .model_graph(graph.clone(), weights.clone())
         .execution_provider(linked_compile_only_cpu(&weights, OnnxLoadLimits::default()))
         .placement_control(PlacementControl::new().require_exclusive(EpId(0)))
         .build()
         .unwrap();
-    let prepared = session.exec.native_regions().next().unwrap().graph();
-    assert_eq!(prepared.subgraphs().len(), 2);
-    assert!(
-        prepared
-            .nodes()
-            .values()
-            .all(|node| !node.has_runtime_artifact())
-    );
-    assert_eq!(graph.opset_import(""), Some(11));
-    assert_eq!(prepared.opset_import(""), Some(nxrt_ir::TARGET_ONNX_OPSET));
-    assert!(session.enable_verify_sibling().unwrap());
-    let verify = session.verify_exec.as_deref().unwrap();
-    assert!(std::ptr::eq(
-        session.exec.native_regions().next().unwrap().graph(),
-        verify.native_regions().next().unwrap().graph()
-    ));
-    for (step, flag) in [true, true, false, true].into_iter().enumerate() {
-        let condition = Tensor::from_raw(DataType::Bool, vec![], &[u8::from(flag)]).unwrap();
-        let x = Tensor::from_f32(&[4], &[step as f32, -1., 2., 3.]).unwrap();
-        let inputs = [("condition", &condition), ("x", &x)];
-        let expected = reference(&graph, &inputs);
-        assert_byte_identical(&session.run(&inputs).unwrap(), &expected);
-        let other = session
-            .run_verify_sibling_with_device_bindings(&inputs, &mut [])
-            .unwrap();
-        assert_eq!(
-            other[0].as_ref().unwrap().as_bytes(),
-            expected[0].as_bytes()
+    assert!(routed.heterogeneous_plan().is_some());
+    for mut session in [whole, routed] {
+        let prepared = session.exec.native_regions().next().unwrap().graph();
+        assert_eq!(prepared.subgraphs().len(), 2);
+        assert!(
+            prepared
+                .nodes()
+                .values()
+                .all(|node| !node.has_runtime_artifact())
         );
-    }
-    for stats in [
-        session.control_flow_stats(),
-        session.verify_exec.as_deref().unwrap().control_flow_stats(),
-    ] {
-        assert_eq!(stats.subgraph_builds, 2);
-        assert_eq!(stats.subgraph_runs, 4);
+        assert_eq!(graph.opset_import(""), Some(11));
+        assert_eq!(prepared.opset_import(""), Some(nxrt_ir::TARGET_ONNX_OPSET));
+        assert!(session.enable_verify_sibling().unwrap());
+        let verify = session.verify_exec.as_deref().unwrap();
+        assert!(std::ptr::eq(
+            session.exec.native_regions().next().unwrap().graph(),
+            verify.native_regions().next().unwrap().graph()
+        ));
+        for (step, flag) in [true, true, false, true].into_iter().enumerate() {
+            let condition = Tensor::from_raw(DataType::Bool, vec![], &[u8::from(flag)]).unwrap();
+            let x = Tensor::from_f32(&[4], &[step as f32, -1., 2., 3.]).unwrap();
+            let inputs = [("condition", &condition), ("x", &x)];
+            let expected = reference(&graph, &inputs);
+            assert_byte_identical(&session.run(&inputs).unwrap(), &expected);
+            let other = session
+                .run_verify_sibling_with_device_bindings(&inputs, &mut [])
+                .unwrap();
+            assert_eq!(
+                other[0].as_ref().unwrap().as_bytes(),
+                expected[0].as_bytes()
+            );
+        }
+        for stats in [
+            session.control_flow_stats(),
+            session.verify_exec.as_deref().unwrap().control_flow_stats(),
+        ] {
+            assert_eq!(stats.subgraph_builds, 2);
+            assert_eq!(stats.subgraph_runs, 4);
+        }
     }
 }
 

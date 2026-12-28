@@ -1203,13 +1203,24 @@ impl Executor {
         let preallocated = self.cache.has_preallocated_outputs();
         if !self.ep.device_id().is_host_accessible()
             || self.execution_provider_fallback_report.is_some()
-            || (!preallocated && !self.graph.subgraphs().is_empty())
             || !self.ep.can_share_prepared_host_graph()
             || self
                 .graph
                 .nodes()
                 .values()
                 .any(|node| node.has_runtime_artifact())
+        {
+            return Ok(None);
+        }
+        // Only fixed Host compilers supply an immutable child selection.
+        // An injected child compiler may carry placement state of its own.
+        if !self.graph.subgraphs().is_empty()
+            && ((!preallocated && !self.adopted_host_program)
+                || NativeGraphCompiler::validate_tensor_program(
+                    &self.graph,
+                    super::native_graph::TensorProgramPolicy::ControlFlow,
+                )
+                .is_err())
         {
             return Ok(None);
         }

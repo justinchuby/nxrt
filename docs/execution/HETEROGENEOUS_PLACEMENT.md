@@ -1661,8 +1661,9 @@ buffers directly. It checks the ordered source ports before and after optimizati
 and keeps immutable weights inside the region. A folded output consumed
 by another node is copied into its disjoint binding before dispatch.
 Verification shares the finalized graph while keeping separate mutable
-execution resources, including shape-dependent kernels. A whole Host
-control-flow program also shares its immutable child compiler context.
+execution resources, including shape-dependent kernels. Both a directly
+adopted Host root and a routed whole Host offer can share an immutable
+child compiler context for a stateless tensor tree.
 Each lane builds its own child executors, workspace and state scopes.
 Compilers that decline direct execution retain their scoped artifacts.
 
