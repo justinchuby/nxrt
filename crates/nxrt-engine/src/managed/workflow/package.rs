@@ -1,5 +1,6 @@
 //! Bind selected, declared graph assets using caller-owned execution policy.
 use super::*;
+use crate::native_decode::{HostPlacement, HostPlacementRun, attach_host_placement};
 use nxrt_loader::{OnnxLoadLimits, PackageGraphs};
 use nxrt_memory_api::source_mapping::ExternalMappingAdmission;
 use nxrt_model_io::{PackageSource, PipelineAssets};
@@ -93,11 +94,10 @@ impl ManagedLoadOptions {
             config.decode_backend == crate::EngineDecodeBackend::Native
                 && matches!(config.native_device, None | Some(NativeDecodeDevice::Cpu))
                 && matches!(config.device_policy, DevicePolicy::Auto | DevicePolicy::Cpu)
-                && config.host_placement.is_none()
                 && config.host_prefill.is_none()
                 && config.prefill_load.is_none()
                 && config.fixed_pipeline.is_none(),
-            "managed Host execution needs Native CPU placement without a separate prefill or fixed pipeline, select CPU"
+            "managed Host execution requires a Native CPU owner without a separate prefill or fixed pipeline"
         );
         ensure!(
             config.package_variant.is_none()
@@ -226,7 +226,61 @@ struct PackagePlan {
     workflow: nxrt_metadata::WorkflowSpec,
     compiled: nxrt_metadata::lowering::CompiledWorkflow,
     weights: crate::keyed_weights::GraphWeightFiles,
-    prepared: BTreeMap<String, SessionResources>,
+    resources: BTreeMap<String, SessionResources>,
+    placements: BTreeMap<String, ComponentPlacement>,
+}
+
+struct ComponentPlacement {
+    dimensions: Vec<(String, usize, usize)>,
+    run: Box<dyn HostPlacementRun>,
+}
+
+/// The caller chooses the policy. Only selected ONNX names are routable.
+/// Bind before adding package resolvers so the provider, weight group and
+/// prepared artifact policy all address the same executable.
+impl PackagePlan {
+    fn place(
+        &mut self,
+        policy: &dyn HostPlacement,
+        group: Option<&nxrt_session::SharedWeightGroup>,
+        assets: &PipelineAssets,
+        options: &ManagedLoadOptions,
+    ) -> Result<()> {
+        let names = assets
+            .directory
+            .model_paths
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        policy.validate_components(&names)?;
+        for id in names {
+            let Some(owner) = policy
+                .for_component(id, &options.scope)
+                .with_context(|| format!("select Host placement for managed component {id:?}"))?
+            else {
+                continue;
+            };
+            let (provider, run) = attach_host_placement(
+                owner.as_ref(),
+                options.allocator.provider().clone(),
+                &options.scope,
+            )
+            .with_context(|| format!("attach Host placement for managed component {id:?}"))?;
+            let mut resources = SessionResources::from(ExecutionProviderOrder::new(provider));
+            if let Some(group) = group {
+                resources = resources.weight_sharing_group(group);
+            }
+            self.resources.insert(id.to_owned(), resources);
+            self.placements.insert(
+                id.to_owned(),
+                ComponentPlacement {
+                    dimensions: owner.component_dimensions().to_vec(),
+                    run,
+                },
+            );
+        }
+        Ok(())
+    }
 }
 
 impl PreparedWorkflowPackage {
@@ -340,6 +394,10 @@ impl PreparedWorkflowPackage {
             self.source,
             options,
             Driver::Engine,
+            self.config
+                .host_placement
+                .as_deref()
+                .map(|p| (p, bindings.weights)),
         )?
         .pop()
         .expect("one bound workflow");
@@ -425,6 +483,7 @@ impl ManagedWorkflow {
             source,
             options,
             Driver::Explicit,
+            None,
         )
     }
 
@@ -477,7 +536,8 @@ impl ManagedWorkflow {
             workflow: w,
             compiled,
             weights,
-            prepared: BTreeMap::new(),
+            resources: BTreeMap::new(),
+            placements: BTreeMap::new(),
         })
     }
 
@@ -486,6 +546,7 @@ impl ManagedWorkflow {
         mut root_source: PackageSource,
         mut options: ManagedLoadOptions,
         driver: Driver,
+        placement: Option<(&dyn HostPlacement, Option<&nxrt_session::SharedWeightGroup>)>,
     ) -> Result<Vec<Self>> {
         let plans = programs
             .into_iter()
@@ -498,13 +559,20 @@ impl ManagedWorkflow {
                     );
                 }
                 let mut plan = Self::prepare_package(&assets, driver)?;
+                if let Some((policy, group)) = placement {
+                    plan.place(policy, group, &assets, &options)?;
+                }
                 for (&id, policy) in &entry.prepared {
-                    let resources = policy.bind(
-                        &mut root_source, &assets, id, entry.resources_for(id, &options),
-                    ).with_context(|| format!(
-                        "select prepared graph for component {id:?} in workflow {:?}", entry.name
-                    ))?;
-                    plan.prepared.insert(id.to_owned(), resources);
+                    let effective = plan
+                        .resources
+                        .get(id)
+                        .unwrap_or_else(|| entry.resources_for(id, &options));
+                    let resources = policy
+                        .bind(&mut root_source, &assets, id, effective)
+                        .with_context(|| format!(
+                            "select prepared graph for component {id:?} in workflow {:?}", entry.name
+                        ))?;
+                    plan.resources.insert(id.to_owned(), resources);
                 }
                 Ok((assets, plan, entry))
             })
@@ -563,7 +631,8 @@ impl ManagedWorkflow {
             workflow: w,
             compiled,
             weights,
-            prepared,
+            resources,
+            placements,
         } = plan;
         let directory = &assets.directory;
         let slots = compiled.state_plan().opaque_slots();
@@ -585,13 +654,22 @@ impl ManagedWorkflow {
                     path.display()
                 )
             };
-            let resources = prepared
+            let resources = resources
                 .get(id)
                 .unwrap_or_else(|| entry.resources_for(id, options));
-            if inputs.is_empty() {
-                let (graph, store) = source
-                    .executable(path, files, &options.limits)
+            let (mut graph, store) = if inputs.is_empty() {
+                source.executable(path, files, &options.limits)
+            } else {
+                source.source(path, files, &options.limits)
+            }
+            .with_context(context)?;
+            if let Some(placement) = placements.get(id) {
+                // Bind named axes on the source before opaque admission creates
+                // any private tensor ports or checks the shared slot geometry.
+                nxrt_session::apply_dimension_overrides(&mut graph, &placement.dimensions)
                     .with_context(context)?;
+            }
+            if inputs.is_empty() {
                 let session = resources
                     .builder()
                     .model_graph_in(
@@ -603,15 +681,12 @@ impl ManagedWorkflow {
                     .with_context(context)?;
                 tensors.insert(id.clone(), session);
             } else {
-                let (graph, store) = source
-                    .source(path, files, &options.limits)
-                    .with_context(context)?;
                 let session = InvocationSession::new(graph, store, resources.clone(), &inputs)
                     .with_context(context)?;
                 opaque.insert(id.clone(), session);
             }
         }
-        Self::finish(
+        let mut program = Self::finish(
             w,
             compiled,
             opaque,
@@ -619,6 +694,31 @@ impl ManagedWorkflow {
             options.allocator.clone(),
             options.scope.clone(),
             Some(assets),
-        )
+        )?;
+        // Commit only the executable actually prepared. A store-only update
+        // or a split row program has no whole optimized graph to admit.
+        for (id, placement) in &placements {
+            let graph = program
+                .tensors
+                .get(id)
+                .map(InferenceSession::graph)
+                .or_else(|| {
+                    program
+                        .graphs
+                        .components
+                        .get(id)?
+                        .session()
+                        .tensor_projection_graph()
+                })
+                .with_context(|| format!(
+                    "managed component {id:?} has no complete tensor graph for Host placement, leave row or store operations unrouted"
+                ))?;
+            placement
+                .run
+                .commit(graph, &options.scope)
+                .with_context(|| format!("commit Host placement for managed component {id:?}"))?;
+        }
+        program.placements = placements.into_values().map(|p| p.run).collect();
+        Ok(program)
     }
 }

@@ -29,6 +29,8 @@ pub struct ManagedWorkflow {
     graphs: ManagedComponents,
     tensors: BTreeMap<String, InferenceSession>,
     allocator: HostTensorAllocator,
+    // Drop component executors before releasing their placement reservations.
+    placements: Vec<Box<dyn crate::native_decode::HostPlacementRun>>,
 }
 
 /// Exclusive ownership makes publication of the tensor and opaque participants
@@ -366,6 +368,7 @@ impl ManagedWorkflow {
             graphs,
             tensors,
             allocator,
+            placements: Vec::new(),
         })
     }
 

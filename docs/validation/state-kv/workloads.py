@@ -93,6 +93,8 @@ CASES = {
         "invoke::slots::recovery::every_retained_boundary_matches_serial_on_rows_and_tensor_lowering",
         "invoke::slots::workflow::attempt::mixed_handoff_moves_only_committed_state_under_the_target_budget",
         "invoke::slots::workflow::package::failed_second_page_import_releases_the_first_and_preserves_the_source",
+        "invoke::slots::workflow::package::generation::placement::generation_keeps_component_reservations_until_drop",
+        "invoke::slots::workflow::package::generation::placement::generation_rejects_invalid_routes_before_publication",
         "invoke::slots::workflow::package::generation::generation_binds_governed_kv_and_prepared_components",
         "invoke::slots::workflow::package::generation::generation_pool_pressure_reclaims_private_pages_and_retries_the_same_turn",
         "invoke::slots::workflow::package::generation::generation_rejects_invalid_pool_and_unknown_slot_before_execution",

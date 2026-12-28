@@ -327,6 +327,27 @@ history tensors and page count, reset the peer, then compare the retry
 against uninterrupted dense generation. Reject a zero width, an initial
 pool larger than the Host budget and an unknown slot.
 
+The [component routing checks](../../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/package/placement.rs)
+keep two placements alive across requests and release both after a late
+veto. Also reject a foreign Host owner, an invalid input dimension, a
+direct row kernel without a complete graph and a route to a policy step.
+
+On macOS use the build and environment from
+[Distributing Metal pipeline archives](#distributing-metal-pipeline-archives).
+Route only the output projection of a closed ZIP. Run with ORT disabled.
+
+```sh
+NXRT_DRIFT_COMPILE_PARTITION=1 NXRT_DRIFT_METAL_TIMING=1 \
+  bazel-bin/_nxrt-engine-test-state_kv_pages --ignored --exact \
+  invoke::slots::workflow::package::generation::placement::generation_metal_projection_with_paged_history \
+  --test-threads=1 --nocapture
+```
+
+Require one passing test and two `drift-metal inputs=` records, one per
+selected token. On M5 Ultra the two dispatches produced the same token IDs
+and final K and V as explicit CPU execution. History stays in Host pages.
+This check covers mixed execution only.
+
 #### Prepared KV graph and runtime fallback
 
 The [package test](../../../crates/nxrt-engine/tests/state_kv_pages/native.rs)
