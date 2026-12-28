@@ -926,6 +926,31 @@ equivalence. The session rejects external tensor data, external context
 blobs and incompatible ports. Keep direct wrappers, disk caching, file
 export and compiled Host covers disabled when using this resolver.
 
+An exact deployment profile can still be rejected by the plugin on this
+machine. By default the build fails. A host that trusts both the source
+and the selected wrapper can authorize recompilation for that component.
+
+```rust,ignore
+let resources = resources.replan_incompatible_ep_context(move |rejected_claim| {
+    host.authorize_source_compile(rejected_claim)?;
+    Ok(())
+});
+```
+
+| Result | Action |
+|---|---|
+| No profile, graph or weight match | Plan the original source. Skip the callback. |
+| Optimal or supported with a preference to recompile | Restore the selected wrapper. |
+| Explicit unsupported verdict on a resolver hit | Check the wrapper's state and ports. Require the callback to approve the exact rejected claim before planning the original graph. |
+| Unknown verdict, validator unavailable for a required claim, callback error, bad wrapper, failed authorization or compilation | Fail preparation. No fallback to another artifact. |
+
+The callback receives an opaque string and can veto the build. It does
+not authorize loading code. Direct `build_with_embedded_ep_context` stays
+strict. On an approved replan the same resource and placement policies
+apply. Capture can collect the new result. Give a different compiler or
+target its own profile and artifact path before repacking. Keep the old
+profile for compatible receivers.
+
 Each tensor stage uses its actual graph and bound weights. A native row can
 complete before the first lookup. An absent index or a different deployment
 profile skips lookup fingerprinting. Directory and ZIP selections lazily index

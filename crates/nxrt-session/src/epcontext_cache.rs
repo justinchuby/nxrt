@@ -304,10 +304,10 @@ pub(super) fn valid_compatibility(info: &str) -> bool {
 
 /// A distributed artifact with an explicit validation requirement cannot
 /// rely on the best-effort policy used by a local disk cache.
-pub(super) fn require_compatible_plugin(
+pub(super) fn plugin_supports_target(
     plugin: Option<&crate::PluginExecutionProvider>,
     info: &str,
-) -> Result<()> {
+) -> Result<bool> {
     let reject = |reason: &str| {
         nxrt_loader::LoaderError::EpContext(format!(
             "embedded context compatibility check failed ({reason}), select the matching plugin and device or rebuild from source"
@@ -322,8 +322,10 @@ pub(super) fn require_compatible_plugin(
         plugin.spec().device_type(),
         info,
     )? {
-        PluginModelCompatibility::Optimal | PluginModelCompatibility::PreferRecompilation => Ok(()),
-        PluginModelCompatibility::Unsupported => Err(reject("unsupported target").into()),
+        PluginModelCompatibility::Optimal | PluginModelCompatibility::PreferRecompilation => {
+            Ok(true)
+        }
+        PluginModelCompatibility::Unsupported => Ok(false),
         PluginModelCompatibility::Unavailable => Err(reject("validator unavailable").into()),
     }
 }

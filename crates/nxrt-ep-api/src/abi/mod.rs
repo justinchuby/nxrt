@@ -415,10 +415,13 @@ impl PluginLibrary {
                 &mut compat,
             )
         };
-        if !status.is_null() {
-            host::release_status(status);
-            return Ok(PluginModelCompatibility::Unsupported);
-        }
+        // Only a successful validator may request recompilation. A failed
+        // callback or a future verdict cannot authorize a fallback.
+        check_status(
+            &self.path,
+            "OrtEpFactory.ValidateCompiledModelCompatibilityInfo",
+            status,
+        )?;
         Ok(match compat {
             ort::OrtCompiledModelCompatibility_EP_SUPPORTED_OPTIMAL => {
                 PluginModelCompatibility::Optimal
@@ -429,8 +432,18 @@ impl PluginLibrary {
             ort::OrtCompiledModelCompatibility_EP_NOT_APPLICABLE => {
                 PluginModelCompatibility::Unavailable
             }
-            // An unknown wire value cannot authorize a cache hit.
-            _ => PluginModelCompatibility::Unsupported,
+            ort::OrtCompiledModelCompatibility_EP_UNSUPPORTED => {
+                PluginModelCompatibility::Unsupported
+            }
+            unknown => {
+                return Err(EpError::EpLoadFailed {
+                    path: self.path.clone(),
+                    reason: format!(
+                        "unknown compiled model compatibility verdict {unknown}, use a plugin compatible with ORT_API_VERSION {}",
+                        ort::ORT_API_VERSION
+                    ),
+                });
+            }
         })
     }
 }

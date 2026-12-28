@@ -703,9 +703,17 @@ fn embedded_feedback_requires_the_exact_target_and_source_before_publication() {
             .expect("rejected artifact must not run the source");
         assert!(error.to_string().contains(reason), "{error}");
     };
-    for info in ["gpu:8", "callback-error", "future-result"] {
-        reject(&bytes, Some(info), "unsupported target");
-    }
+    reject(&bytes, Some("gpu:8"), "unsupported target");
+    reject(
+        &bytes,
+        Some("callback-error"),
+        "injected validation failure",
+    );
+    reject(
+        &bytes,
+        Some("future-result"),
+        "unknown compiled model compatibility verdict 99",
+    );
     reject(&bytes, Some("defer"), "validator unavailable");
     reject(&bytes, Some(" "), "nonempty");
     reject(&bytes, Some("bad\0data"), "without NUL");
@@ -757,6 +765,82 @@ fn embedded_feedback_requires_the_exact_target_and_source_before_publication() {
         .build_with_embedded_ep_context(&bytes, Some(" gpu:7 "))
         .unwrap();
     drop(bytes);
+    check_paired_publication(&provider, &session, &spec, true);
+}
+
+#[test]
+fn replan_requires_a_clean_device_decline_and_host_authorization() {
+    let (_dir, plugin) = pair_fixture("replan-pair", "validate-pair");
+    let provider = Arc::new(
+        PluginExecutionProvider::new(
+            plugin,
+            Arc::new(nxrt_ep_cpu::CpuExecutionProvider::new().unwrap()),
+        )
+        .unwrap(),
+    );
+    let (group, spec) = paired_schema(false);
+    let resources =
+        crate::SessionResources::from(crate::ExecutionProviderOrder::new(provider.clone()))
+            .weight_sharing_group(&group)
+            .replan_incompatible_ep_context(|_| panic!("only an explicit mismatch can replan"));
+    let build = |resources: &crate::SessionResources| {
+        resources
+            .builder()
+            .model_graph(paired_graph(), Default::default())
+    };
+    let bytes = nxrt_loader::encode_model(&nxrt_loader::Model::new(&paired_wrapper())).unwrap();
+    let error = build(&resources)
+        .build_with_embedded_ep_context(&bytes, Some("gpu:8"))
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("unsupported target"), "{error}");
+    let select = |wrapper: Vec<u8>, info: &'static str| {
+        resources.clone().ep_context_resolver(move |_, _| {
+            Ok(Some(crate::EmbeddedEpContext {
+                wrapper: wrapper.clone(),
+                compatibility: Some(info.to_owned()),
+            }))
+        })
+    };
+    for (claim, reason) in [
+        ("callback-error", "injected validation failure"),
+        (
+            "future-result",
+            "unknown compiled model compatibility verdict 99",
+        ),
+        ("defer", "validator unavailable"),
+        (" ", "nonempty"),
+    ] {
+        let error = build(&select(bytes.clone(), claim)).build().err().unwrap();
+        assert!(error.to_string().contains(reason), "{error}");
+    }
+    let mut wrong = paired_wrapper();
+    wrong.set_outputs(wrong.outputs().iter().copied().rev().collect());
+    let error = build(&select(
+        nxrt_loader::encode_model(&nxrt_loader::Model::new(&wrong)).unwrap(),
+        "gpu:8",
+    ))
+    .build()
+    .err()
+    .unwrap();
+    assert!(
+        error.to_string().contains("input/output contract"),
+        "{error}"
+    );
+    let denied = resources
+        .clone()
+        .ep_context_resolver(|_, _| Err("untrusted wrapper".into()));
+    let error = build(&denied).build().err().unwrap();
+    assert!(error.to_string().contains("untrusted wrapper"), "{error}");
+    let mismatch = select(bytes.clone(), "gpu:8").replan_incompatible_ep_context(|info| {
+        assert_eq!(info, "gpu:8");
+        Err("compiler disabled".into())
+    });
+    let error = build(&mismatch).build().err().unwrap();
+    assert!(error.to_string().contains("compiler disabled"), "{error}");
+    // The same image rejects validation after any CreateEp. An advisory
+    // preference to recompile is still a positive compatibility verdict.
+    let session = build(&select(bytes, "prefer")).build().unwrap();
     check_paired_publication(&provider, &session, &spec, true);
 }
 

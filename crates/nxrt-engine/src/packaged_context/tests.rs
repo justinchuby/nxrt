@@ -48,7 +48,14 @@ fn profile() -> PreparedProfile {
     }
 }
 
-fn run(path: &Path, expected: Option<String>) -> Result<Option<(PreparedTarget, Vec<u8>)>> {
+enum Preparation {
+    Cold,
+    Restore(String),
+    Rebuild(String),
+    RestoreUpdated(String),
+}
+
+fn run(path: &Path, step: Preparation) -> Result<Option<(PreparedTarget, Vec<u8>)>> {
     let (graph, weights, artifacts) = nxrt_model_io::open_package_graph_with_artifacts(
         path,
         None,
@@ -56,13 +63,24 @@ fn run(path: &Path, expected: Option<String>) -> Result<Option<(PreparedTarget, 
         &Default::default(),
         None,
     )?;
-    let restore = expected.is_some();
-    let (_directory, library) = crate::native_decode::resident::fixture_library()?;
-    let registration = if restore {
-        "validate-whole-pair"
-    } else {
-        "emit-pair"
+    let restore = matches!(
+        step,
+        Preparation::Restore(_) | Preparation::RestoreUpdated(_)
+    );
+    let rebuild = matches!(step, Preparation::Rebuild(_));
+    let updated = PreparedProfile {
+        compiler_abi: "fixture-compiler-v2".into(),
+        ..profile()
     };
+    let (registration, expected, selected_profile) = match step {
+        Preparation::Cold => ("emit-pair", None, profile()),
+        Preparation::Restore(digest) => ("validate-whole-pair", Some(digest), profile()),
+        Preparation::Rebuild(digest) => ("validate-rebuild-pair", Some(digest), profile()),
+        Preparation::RestoreUpdated(digest) => {
+            ("validate-whole-pair-v2", Some(digest), updated.clone())
+        }
+    };
+    let (_directory, library) = crate::native_decode::resident::fixture_library()?;
     // SAFETY: the locally built fixture implements these two static FP32
     // additions, ordered copies and completion through its own stream.
     let plugin = unsafe {
@@ -82,29 +100,37 @@ fn run(path: &Path, expected: Option<String>) -> Result<Option<(PreparedTarget, 
     )?);
     let group = SharedWeightGroup::new("pair");
     let live = nxrt_session::compute_stage_fingerprint(&graph, &weights)?;
-    let resolve = StagePreparation::embedded(profile(), 65536, move |target, bytes| {
-        assert_eq!(target.profile, profile());
-        assert_eq!(target.graph, live.graph);
-        assert_eq!(target.weights, live.weights);
-        assert_eq!(
-            hex::encode(Sha256::digest(bytes)),
-            *expected.as_ref().unwrap()
-        );
-        // Only the wrapper can supply the compatibility claim. The test
-        // plugin refuses CreateEp until it has validated that exact string.
-        Ok(EpContextApproval::Native)
-    })
-    .resolver(artifacts);
+    let resolve =
+        StagePreparation::embedded(selected_profile.clone(), 65536, move |target, bytes| {
+            assert_eq!(target.profile, selected_profile);
+            assert_eq!(target.graph, live.graph);
+            assert_eq!(target.weights, live.weights);
+            assert_eq!(
+                hex::encode(Sha256::digest(bytes)),
+                *expected.as_ref().unwrap()
+            );
+            // Only the wrapper can supply the compatibility claim. The test
+            // plugin refuses CreateEp until it has validated that exact string.
+            Ok(EpContextApproval::Native)
+        })
+        .resolver(artifacts);
     let (tx, rx) = std::sync::mpsc::channel();
+    let (decline, declined) = std::sync::mpsc::channel();
     let session = SessionResources::from(ExecutionProviderOrder::new(provider.clone()))
         .weight_sharing_group(&group)
         .ep_context_resolver(resolve)
+        .replan_incompatible_ep_context(move |claim| {
+            assert!(rebuild);
+            assert_eq!(claim, " gpu:7 ");
+            decline.send(()).unwrap();
+            Ok(())
+        })
         .capture_ep_context(move |id, artifact| {
             assert!(!restore);
             let target = PreparedTarget {
                 graph: id.graph,
                 weights: id.weights,
-                profile: profile(),
+                profile: if rebuild { updated.clone() } else { profile() },
             };
             tx.send((target, artifact.wrapper)).unwrap();
             Ok(())
@@ -112,6 +138,7 @@ fn run(path: &Path, expected: Option<String>) -> Result<Option<(PreparedTarget, 
         .builder()
         .model_graph(graph, weights)
         .build()?;
+    assert_eq!(declined.try_iter().count(), usize::from(rebuild));
     let spec = TensorStateSpec::new(
         &group,
         ["x", "v"]
@@ -139,7 +166,13 @@ fn run(path: &Path, expected: Option<String>) -> Result<Option<(PreparedTarget, 
             },
         ],
     )?;
-    let x = if restore { 5. } else { 1. };
+    let x = if rebuild {
+        3.
+    } else if restore {
+        5.
+    } else {
+        1.
+    };
     let seed = spec.initial(vec![
         ("x", Tensor::from_f32(&[1], &[x])?),
         ("v", Tensor::from_f32(&[1], &[2.])?),
@@ -160,33 +193,57 @@ fn run(path: &Path, expected: Option<String>) -> Result<Option<(PreparedTarget, 
     Ok(captured)
 }
 
+fn repack(
+    original: &Path,
+    packaged: &Path,
+    (target, wrapper): (PreparedTarget, Vec<u8>),
+) -> Result<String> {
+    let digest = hex::encode(Sha256::digest(&wrapper));
+    PackageArchive::open(File::open(original)?, Default::default())?.repack_with_prepared(
+        File::create_new(packaged)?,
+        [PreparedExport {
+            component: "model",
+            variant: "portable",
+            artifact: &PreparedArtifact {
+                target,
+                file: format!("prepared/{digest}.onnx"),
+            },
+            length: wrapper.len() as u64,
+            source: wrapper.as_slice(),
+        }],
+    )?;
+    Ok(digest)
+}
+
 #[test]
 fn captured_device_stage_reloads_from_one_archive_in_a_fresh_process() -> Result<()> {
     const INPUT: &str = "NXRT_TEST_PAIR_ARCHIVE";
     const DIGEST: &str = "NXRT_TEST_PAIR_WRAPPER_DIGEST";
     if let Some(path) = std::env::var_os(INPUT) {
-        run(Path::new(&path), Some(std::env::var(DIGEST)?))?;
+        let path = Path::new(&path);
+        let digest = std::env::var(DIGEST)?;
+        run(path, Preparation::Restore(digest.clone()))?;
+
+        // The new compiler can inspect the old profile but rejects its
+        // exact hardware claim. The same source must remain executable.
+        let replacement = run(path, Preparation::Rebuild(digest.clone()))?.unwrap();
+        let temp = tempfile::tempdir()?;
+        let both = temp.path().join("both.nxrtpackage");
+        let new_digest = repack(path, &both, replacement)?;
+        assert_ne!(digest, new_digest);
+        run(&both, Preparation::RestoreUpdated(new_digest))?;
+        run(&both, Preparation::Restore(digest))?;
         return Ok(());
     }
 
     let temp = tempfile::tempdir()?;
     let original = temp.path().join("source.nxrtpackage");
     source(&original)?;
-    let (target, wrapper) = run(&original, None)?.unwrap();
-    let digest = hex::encode(Sha256::digest(&wrapper));
     let packaged = temp.path().join("warmed.nxrtpackage");
-    PackageArchive::open(File::open(&original)?, Default::default())?.repack_with_prepared(
-        File::create_new(&packaged)?,
-        [PreparedExport {
-            component: "model",
-            variant: "portable",
-            artifact: &PreparedArtifact {
-                target,
-                file: "prepared/pair.onnx".into(),
-            },
-            length: wrapper.len() as u64,
-            source: wrapper.as_slice(),
-        }],
+    let digest = repack(
+        &original,
+        &packaged,
+        run(&original, Preparation::Cold)?.unwrap(),
     )?;
     fs::remove_file(original)?;
     let child = std::process::Command::new(std::env::current_exe()?)

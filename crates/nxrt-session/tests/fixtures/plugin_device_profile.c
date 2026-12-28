@@ -116,6 +116,7 @@ struct DeferredCall {
 };
 
 static bool pair_decline, pair_feed, pair_no_local, emit_pair, restore_whole_pair;
+static bool pair_revision_two;
 static size_t fail_copy_at;
 struct ResidentStream {
     OrtSyncStreamImpl api;
@@ -887,7 +888,7 @@ uint8_t nxrt_query_retained_device_v3(const OrtNodeComputeInfo *actual,
 }
 
 static const char *pair_compatibility(OrtEp *ep, const OrtGraph *graph) {
-    return " gpu:7 ";
+    return pair_revision_two ? " gpu:7 rev2 " : " gpu:7 ";
 }
 
 static OrtStatus *emit_pair_context(OrtNode **out) {
@@ -1094,11 +1095,14 @@ static OrtStatus *validate_context(OrtEpFactory *factory, const OrtHardwareDevic
         return api->CreateStatus(ORT_FAIL, "injected validation failure");
     if (!strcmp(info, "future-result"))
         *result = (OrtCompiledModelCompatibility)99;
+    else if (!strcmp(info, "prefer"))
+        *result = OrtCompiledModelCompatibility_EP_SUPPORTED_PREFER_RECOMPILATION;
     else if (!strcmp(info, "defer"))
         *result = OrtCompiledModelCompatibility_EP_NOT_APPLICABLE;
     else
-        *result = !strcmp(info, " gpu:7 ") ? OrtCompiledModelCompatibility_EP_SUPPORTED_OPTIMAL
-                                           : OrtCompiledModelCompatibility_EP_UNSUPPORTED;
+        *result = !strcmp(info, pair_compatibility(NULL, NULL))
+            ? OrtCompiledModelCompatibility_EP_SUPPORTED_OPTIMAL
+            : OrtCompiledModelCompatibility_EP_UNSUPPORTED;
     whole_pair_approved = restore_whole_pair && *result == OrtCompiledModelCompatibility_EP_SUPPORTED_OPTIMAL;
     return NULL;
 }
@@ -1372,8 +1376,11 @@ OrtStatus *CreateEpFactories(const char *name, const OrtApiBase *base,
     refuse_second_growth_allocation = name && !strcmp(name, "growth-allocation-failure");
     growth_bytes = 0;
     pair_no_local = name && !strcmp(name, "feedback-no-local");
-    restore_whole_pair = name && !strcmp(name, "validate-whole-pair");
-    emit_pair = name && !strcmp(name, "emit-pair");
+    bool rebuild_pair = name && !strcmp(name, "validate-rebuild-pair");
+    bool restore_v2 = name && !strcmp(name, "validate-whole-pair-v2");
+    pair_revision_two = rebuild_pair || restore_v2;
+    restore_whole_pair = restore_v2 || (name && !strcmp(name, "validate-whole-pair"));
+    emit_pair = rebuild_pair || (name && !strcmp(name, "emit-pair"));
     pair_feed = fail_copy_at || pair_no_local || (name && !strcmp(name, "feedback-feed"));
     pair_decline = name && !strcmp(name, "feedback-decline");
     mode = name && (!strcmp(name, "whole") || !strcmp(name, "domain-success") || !strcmp(name, "batch-check")) ? 1 :
@@ -1397,7 +1404,7 @@ OrtStatus *CreateEpFactories(const char *name, const OrtApiBase *base,
            name && !strcmp(name, "staged-pair") ? 22 :
            (emit_pair || pair_feed || pair_decline || (name && !strcmp(name, "feedback-pair"))) ? 18 : 0;
     if (name && !strncmp(name, "validate-", 9)) {
-        mode = (restore_whole_pair || !strcmp(name, "validate-pair")) ? 18 : 1;
+        mode = (restore_whole_pair || rebuild_pair || !strcmp(name, "validate-pair")) ? 18 : 1;
         explicit_context = !strcmp(name, "validate-explicit");
         factory.ort_version_supported = !strcmp(name, "validate-future-abi")
                                           ? ORT_API_VERSION + 1 : ORT_API_VERSION;
