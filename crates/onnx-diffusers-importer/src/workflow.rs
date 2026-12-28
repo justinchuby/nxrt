@@ -290,8 +290,8 @@ pub fn import_with_audio_limit(
     )
 }
 
-/// Assemble one clip from a Stable Diffusion base directory and a complete
-/// UNetMotionModel checkpoint. The batch axis is the ordered frame axis.
+/// Assemble one clip from a Stable Diffusion base directory and either a
+/// MotionAdapter or a complete UNetMotionModel checkpoint. The batch axis is the ordered frame axis.
 /// The base UNet weights are not required. Both noise and RGB use TCHW.
 pub fn import_animatediff(
     root: &Path,

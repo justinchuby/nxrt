@@ -132,7 +132,7 @@ Omit the prompt for unconditional generation.
 ### Video frames and audio
 
 ```sh
-nxrt import ./sd-base --motion-dir ./motion-unet --frames 8 --latent-height 32 --latent-width 48 --steps 12 --package-dir motion
+nxrt import ./sd-base --motion-dir ./motion-adapter --frames 8 --latent-height 32 --latent-width 48 --steps 12 --package-dir motion
 nxrt generate ./motion "A paper boat drifting downstream" --seed 42 --output frames
 nxrt generate ./motion "A paper boat drifting downstream" --seed 42 --frames 4 --width 256 --height 384 --guidance-scale 2 --output portrait
 nxrt import ./dance-diffusion --steps 50 --package-dir waveform
@@ -143,8 +143,11 @@ nxrt generate ./pixels --seed 42 --output sample.png
 nxrt generate ./pixels --seed 42 --batch 2 --height 32 --width 64 --steps 15 --output rectangles
 ```
 
-AnimateDiff needs a complete UNetMotionModel with the motion weights already
-combined. The SD base supplies configuration, tokenizer, CLIP and VAE.
+Pass a Diffusers `MotionAdapter` directory to use the original SD UNet
+and adapter weights together. Use matching checkpoint precision, block
+widths, layer counts and normalization groups. You can also pass a complete
+`UNetMotionModel`, which requires only the UNet config from the base.
+Both paths use the SD tokenizer, CLIP, scheduler and VAE.
 The export sets defaults. Each request
 can set `--frames` from 2 through the smaller of 4096 and the motion
 position capacity, subject to the token and pixel budgets. Use `--frames`

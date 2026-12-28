@@ -55,6 +55,47 @@ fn per_stage(v: &Value, n: usize) -> Result<Vec<usize>> {
     }
 }
 
+impl Motion {
+    fn parse(
+        geometry: VideoUnet,
+        widths: &[usize],
+        take: &mut impl FnMut(&str) -> Value,
+    ) -> Result<Self> {
+        let n = widths.len();
+        let heads = per_stage(&take("motion_num_attention_heads"), n)?;
+        let depths = per_stage(&take("temporal_transformer_layers_per_block"), n)?;
+        let capacity: usize = serde_json::from_value(take("motion_max_seq_length"))?;
+        ensure!(
+            geometry.frames <= capacity && capacity <= 65536,
+            "invalid motion position capacity"
+        );
+        for j in 0..n {
+            ensure!(
+                heads[j] > 0
+                    && widths[j].is_multiple_of(heads[j])
+                    && widths[j].is_multiple_of(2)
+                    && (1..=64).contains(&depths[j]),
+                "invalid motion head count or depth at level {j}"
+            );
+        }
+        let middle_depth: usize =
+            serde_json::from_value(take("temporal_transformer_layers_per_mid_block"))?;
+        ensure!(
+            (1..=64).contains(&middle_depth),
+            "invalid temporal middle depth"
+        );
+        let middle =
+            serde_json::from_value::<bool>(take("use_motion_mid_block"))?.then_some(middle_depth);
+        Ok(Self {
+            geometry,
+            heads,
+            depths,
+            capacity,
+            middle,
+        })
+    }
+}
+
 impl Config {
     pub fn parse(i: &Inventory) -> Result<Self> {
         let xl = i.pipeline == Pipeline::StableDiffusionXLPipeline;
@@ -69,6 +110,77 @@ impl Config {
             .config;
         Self::read(c, Source::Image(i))
     }
+    pub(super) fn with_adapter(
+        i: &Inventory,
+        adapter: &Value,
+        geometry: VideoUnet,
+    ) -> Result<Self> {
+        let mut base = Self::parse(i)?;
+        let mut fields = adapter
+            .as_object()
+            .context("expected MotionAdapter config")?
+            .clone();
+        for key in ["_class_name", "_diffusers_version", "_name_or_path"] {
+            fields.remove(key);
+        }
+        let widths: Vec<usize> = serde_json::from_value(
+            fields
+                .remove("block_out_channels")
+                .context("missing adapter block_out_channels")?,
+        )?;
+        ensure!(
+            widths == base.widths,
+            "MotionAdapter block_out_channels must match the base UNet"
+        );
+        let layers = fields
+            .remove("motion_layers_per_block")
+            .context("missing motion_layers_per_block")?;
+        ensure!(
+            per_stage(&layers, widths.len())?
+                .iter()
+                .all(|&n| n == base.layers),
+            "MotionAdapter layers must match the base UNet"
+        );
+        ensure!(
+            fields.remove("motion_norm_num_groups").unwrap_or(json!(32)) == base.groups,
+            "MotionAdapter normalization groups must match the base UNet"
+        );
+        ensure!(
+            fields
+                .remove("conv_in_channels")
+                .is_none_or(|v| v.is_null()),
+            "MotionAdapter input convolution overrides are unsupported"
+        );
+        ensure!(
+            fields
+                .remove("motion_mid_block_layers_per_block")
+                .is_none_or(|v| v == 1),
+            "expected one motion middle block"
+        );
+        base.motion = Some(Motion::parse(geometry, &widths, &mut |name| {
+            let key = match name {
+                "temporal_transformer_layers_per_block" => "motion_transformer_layers_per_block",
+                "temporal_transformer_layers_per_mid_block" => {
+                    "motion_transformer_layers_per_mid_block"
+                }
+                other => other,
+            };
+            fields.remove(key).unwrap_or_else(|| {
+                if key.starts_with("motion_transformer_layers_") {
+                    json!(1)
+                } else {
+                    Value::Null
+                }
+            })
+        })?);
+        ensure!(
+            fields.is_empty(),
+            "unknown MotionAdapter fields {:?}",
+            fields.keys().collect::<Vec<_>>()
+        );
+        Ok(base)
+    }
+
     pub(super) fn pixel(c: &Value) -> Result<Self> {
         Self::read(c, Source::Pixel)
     }
@@ -278,37 +390,7 @@ impl Config {
             }
         }
         let motion = if let Some(geometry) = video.filter(|_| !svd) {
-            let heads = per_stage(&take("motion_num_attention_heads"), n)?;
-            let depths = per_stage(&take("temporal_transformer_layers_per_block"), n)?;
-            let capacity: usize = serde_json::from_value(take("motion_max_seq_length"))?;
-            ensure!(
-                geometry.frames <= capacity && capacity <= 65536,
-                "invalid motion position capacity"
-            );
-            for j in 0..n {
-                ensure!(
-                    heads[j] > 0
-                        && widths[j].is_multiple_of(heads[j])
-                        && widths[j].is_multiple_of(2)
-                        && (1..=64).contains(&depths[j]),
-                    "invalid motion head count or depth at level {j}"
-                );
-            }
-            let middle_depth: usize =
-                serde_json::from_value(take("temporal_transformer_layers_per_mid_block"))?;
-            ensure!(
-                (1..=64).contains(&middle_depth),
-                "invalid temporal middle depth"
-            );
-            let middle = serde_json::from_value::<bool>(take("use_motion_mid_block"))?
-                .then_some(middle_depth);
-            Some(Motion {
-                geometry,
-                heads,
-                depths,
-                capacity,
-                middle,
-            })
+            Some(Motion::parse(geometry, &widths, &mut take)?)
         } else {
             None
         };

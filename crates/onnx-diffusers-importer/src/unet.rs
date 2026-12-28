@@ -246,32 +246,57 @@ impl VideoUnet {
         inventory: &Inventory,
         dynamic: bool,
     ) -> Result<(UnetGraph, usize)> {
-        let source = Component::read(
+        let source = Component::read_one_of(
             dir.into(),
             Role::Denoiser,
-            "UNetMotionModel".into(),
+            &["UNetMotionModel", "MotionAdapter"],
             options.config_limits,
         )?;
-        ensure!(
-            source.dimension("in_channels")? == inventory.latent_channels
-                && source.dimension("out_channels")? == inventory.latent_channels
-                && source.dimension("cross_attention_dim")? == inventory.conditioning_width,
-            "motion channels and context width must agree with the base VAE and CLIP"
-        );
-        let capacity = usize::try_from(source.dimension("motion_max_seq_length")?)?.min(4096);
+        let limits = options.weight_limits;
+        let (config, weights) = if source.class == "MotionAdapter" {
+            let config = Config::with_adapter(inventory, &source.config, self)?;
+            let base = inventory.inspect_weights(Role::Denoiser, None, limits)?;
+            let adapter = source.inspect_weights(Role::Denoiser, None, limits)?;
+            for (set, temporal) in [(&base, false), (&adapter, true)] {
+                for (key, _) in set.tensors() {
+                    ensure!(
+                        key.contains(".motion_modules.") == temporal,
+                        "unexpected tensor {key} in {}, check UNet and MotionAdapter ownership",
+                        if temporal {
+                            "MotionAdapter"
+                        } else {
+                            "base UNet"
+                        }
+                    );
+                }
+            }
+            (config, base.join_disjoint(adapter)?)
+        } else {
+            let config = Config::video(&source.config, self)?;
+            ensure!(
+                config.channels == usize::try_from(inventory.latent_channels)?
+                    && config.output_channels == config.channels
+                    && config.cross == Some(usize::try_from(inventory.conditioning_width)?),
+                "motion channels and context width must agree with the base VAE and CLIP"
+            );
+            (
+                config,
+                source.inspect_weights(Role::Denoiser, None, limits)?,
+            )
+        };
+        let capacity = config
+            .motion
+            .as_ref()
+            .context("missing motion blocks")?
+            .capacity
+            .min(4096);
         let layout = if dynamic {
             VideoLayout::DynamicFrames
         } else {
             VideoLayout::FrameBatch
         };
         Ok((
-            self.build(
-                source,
-                options.weight_limits,
-                options.graph_limits,
-                admission,
-                layout,
-            )?,
+            self.build_bound(config, weights, options.graph_limits, admission, layout)?,
             capacity,
         ))
     }
@@ -302,6 +327,18 @@ impl VideoUnet {
     ) -> Result<UnetGraph> {
         ensure!((1..=65536).contains(&self.frames), "invalid frame count");
         let c = Config::video(&source.config, self)?;
+        let inspected = source.inspect_weights(Role::Denoiser, None, limits)?;
+        self.build_bound(c, inspected, budget, admission, layout)
+    }
+
+    fn build_bound(
+        self,
+        c: Config,
+        inspected: nxrt_loader::InspectedSafeTensors,
+        budget: GraphLimits,
+        admission: Arc<dyn ExternalMappingAdmission>,
+        layout: VideoLayout,
+    ) -> Result<UnetGraph> {
         let Self {
             batch,
             frames,
@@ -319,7 +356,6 @@ impl VideoUnet {
             c.channels.max(c.output_channels),
         ])?;
         check_geometry(&[batch, frames, tokens, cross])?;
-        let inspected = source.inspect_weights(Role::Denoiser, None, limits)?;
         let bindings = Bindings::new(&c, &inspected)?;
         let dtype = bindings.dtype;
         let mut g = GraphBuilder::new(budget);
