@@ -1,4 +1,4 @@
-//! Preserve phase precision for singleton Fourier features. Rounding the
+//! Preserve phase precision for batched Fourier features. Rounding the
 //! coordinate or frequency before multiplication changes the angle itself.
 use super::*;
 use std::sync::Arc;
@@ -8,6 +8,7 @@ pub(crate) struct Fourier {
     frequencies: Arc<[f32]>,
     sin_first: bool,
     coordinate_scale: Option<f32>,
+    pub(crate) subtract: Option<usize>,
 }
 
 impl Fourier {
@@ -18,11 +19,15 @@ impl Fourier {
         let [Some(a), Some(b)] = n.inputs() else {
             return None;
         };
-        let [1, width] = dims(g, out).ok()?[..] else {
+        let [rows, width] = dims(g, out).ok()?[..] else {
             return None;
         };
-        // Bound work on the host to one untiled input row.
-        if width > 16384 || nxrt_ir::try_resolve_axis(n.attr("axis")?.as_int()?, 2) != Some(1) {
+        // Bound work on the host to a small untiled coordinate bank.
+        if rows == 0
+            || width == 0
+            || rows.checked_mul(width)? > 16384
+            || nxrt_ir::try_resolve_axis(n.attr("axis")?.as_int()?, 2) != Some(1)
+        {
             return None;
         }
         let producer = |v| g.value(v).producer().map(|id| g.node(id));
@@ -44,14 +49,20 @@ impl Fourier {
             std::mem::swap(&mut x, &mut w);
         }
         let frequencies = floats(g, w).ok()?;
-        if frequencies.len() * 2 != width {
+        if frequencies.len() * 2 != width || dims(g, x).ok()? != [rows, 1] && rows != 1 {
             return None;
         }
         // The normal lowering has already checked shape metadata and casts.
         // A timestep may be scaled before the frequency bank. Preserve
         // both FP32 multiplications in their original order.
         let mut coordinate_scale = None;
-        while dims(g, x).ok()?.iter().all(|&d| d == 1) {
+        let mut subtract = None;
+        while dims(g, x)
+            .ok()?
+            .iter()
+            .try_fold(1usize, |a, &b| a.checked_mul(b))?
+            == rows
+        {
             if let Some(slot) = g.inputs().iter().position(|&v| v == x) {
                 return Some((
                     slot,
@@ -59,6 +70,7 @@ impl Fourier {
                         frequencies: frequencies.into(),
                         sin_first,
                         coordinate_scale,
+                        subtract,
                     },
                 ));
             }
@@ -82,6 +94,18 @@ impl Fourier {
                 };
                 coordinate_scale = Some(scalar_float(g, scale).ok()?);
                 x = value;
+                continue;
+            }
+            // Preserve a difference of two input coordinates before scaling.
+            if node.op_type == "Sub"
+                && let [Some(a), Some(b)] = *node.inputs()
+                && g.inputs().contains(&a)
+                && g.value(a).dtype() == DataType::Float32
+                && g.value(b).dtype() == DataType::Float32
+                && dims(g, a).ok()? == dims(g, b).ok()?
+            {
+                subtract = Some(g.inputs().iter().position(|&v| v == b)?);
+                x = a;
                 continue;
             }
             if !matches!(

@@ -1214,19 +1214,30 @@ fn fourier_pair(runtime_weight: bool) -> Graph {
 }
 
 fn fourier_graph(runtime_weight: bool, scaled: Option<bool>) -> Graph {
+    fourier_rows(runtime_weight, scaled, 1, false)
+}
+
+fn fourier_rows(runtime_weight: bool, scaled: Option<bool>, rows: usize, delta: bool) -> Graph {
     let mut g = Graph::new();
     g.set_opset_import("", 29);
-    let x = g.create_value(DataType::Float32, static_shape([1]));
+    let x = g.create_value(DataType::Float32, static_shape([rows]));
     g.add_input(x);
-    let x = if let Some(reverse) = scaled {
-        let scale = weight(&mut g, DataType::Float32, &[], &[1000f32]);
-        let args = if reverse { [scale, x] } else { [x, scale] };
-        op(&mut g, "Mul", &args, &[1], &[])
+    let x = if delta {
+        let second = g.create_value(DataType::Float32, static_shape([rows]));
+        g.add_input(second);
+        op(&mut g, "Sub", &[x, second], &[rows], &[])
     } else {
         x
     };
-    let axes = weight(&mut g, DataType::Int64, &[1], &[0i64]);
-    let row = op(&mut g, "Unsqueeze", &[x, axes], &[1, 1], &[]);
+    let x = if let Some(reverse) = scaled {
+        let scale = weight(&mut g, DataType::Float32, &[], &[1000f32]);
+        let args = if reverse { [scale, x] } else { [x, scale] };
+        op(&mut g, "Mul", &args, &[rows], &[])
+    } else {
+        x
+    };
+    let axes = weight(&mut g, DataType::Int64, &[1], &[1i64]);
+    let row = op(&mut g, "Unsqueeze", &[x, axes], &[rows, 1], &[]);
     let frequencies = weight(
         &mut g,
         DataType::Float32,
@@ -1236,20 +1247,82 @@ fn fourier_graph(runtime_weight: bool, scaled: Option<bool>) -> Graph {
     if runtime_weight {
         g.add_input(frequencies);
     }
-    let phase = op(&mut g, "Mul", &[row, frequencies], &[1, 3], &[]);
-    let [s, c] = ["Sin", "Cos"].map(|kind| op(&mut g, kind, &[phase], &[1, 3], &[]));
+    let phase = op(&mut g, "Mul", &[row, frequencies], &[rows, 3], &[]);
+    let [s, c] = ["Sin", "Cos"].map(|kind| op(&mut g, kind, &[phase], &[rows, 3], &[]));
     for pair in [[s, c], [c, s]] {
         let features = op(
             &mut g,
             "Concat",
             &pair,
-            &[1, 6],
+            &[rows, 6],
             &[("axis", Attribute::Int(-1))],
         );
-        let y = op(&mut g, "Neg", &[features], &[1, 6], &[]);
+        let y = op(&mut g, "Neg", &[features], &[rows, 6], &[]);
         g.add_output(y);
     }
     g
+}
+
+#[test]
+fn batched_fourier_tracks_both_coordinate_inputs() {
+    for delta in [false, true] {
+        let g = fourier_rows(false, Some(false), 2, delta);
+        let plan = build(&g).unwrap();
+        let slots = plan
+            .inputs
+            .values()
+            .filter_map(|(slot, t)| match t {
+                Some(Transform::Fourier(f)) => Some((*slot, f.subtract)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(slots, vec![(0, delta.then_some(1)); 2]);
+    }
+}
+
+#[test]
+#[ignore = "requires Apple Neural Engine"]
+fn native_batched_fourier_recomputes_when_only_subtrahend_changes() {
+    use nxrt_ep_api::{DevicePtr, DevicePtrMut, TensorMut, TensorView};
+    use nxrt_ir::DeviceId;
+    let g = fourier_rows(false, Some(true), 2, true);
+    let mut k = crate::AneExecutionProvider::default()
+        .compile_fp32_with_fp16_compute(&g)
+        .unwrap();
+    k.set_constant_inputs(&[true, false]);
+    let lhs = [0.43f32, 0.72];
+    for rhs in [[0.43f32, 0.15], [0.19, 0.72]] {
+        let inputs = [&lhs, &rhs].map(|x| {
+            TensorView::new(
+                DevicePtr(x.as_ptr().cast()),
+                DataType::Float32,
+                &[2],
+                &[1],
+                DeviceId::cpu(),
+            )
+        });
+        let mut data = [[f32::NAN; 12]; 2];
+        let mut outputs = data.each_mut().map(|x| {
+            TensorMut::new(
+                DevicePtrMut(x.as_mut_ptr().cast()),
+                DataType::Float32,
+                &[2, 6],
+                &[6, 1],
+                DeviceId::cpu(),
+            )
+        });
+        k.execute(&inputs, &mut outputs).unwrap();
+        for row in 0..2 {
+            for (j, f) in [0.94537f32, 0.5002, -0.24433].into_iter().enumerate() {
+                let (sin, cos) = ((lhs[row] - rhs[row]) * 1000. * f).sin_cos();
+                for (out, expected) in data.iter().zip([[sin, cos], [cos, sin]]) {
+                    for (half, x) in expected.into_iter().enumerate() {
+                        assert!((out[row * 6 + half * 3 + j] + x).abs() < 0.002);
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[test]
@@ -2239,6 +2312,69 @@ fn rotary_graph(adjacent: bool, packed: bool, first: i64) -> Graph {
     );
     g.add_output(out);
     g
+}
+
+fn window_attention(
+    version: u64,
+    len: usize,
+    keys: usize,
+    left: i64,
+    right: i64,
+    causal: bool,
+) -> Graph {
+    let mut g = Graph::new();
+    g.set_opset_import("", version);
+    let args = [[1, len, 16], [1, keys, 8], [1, keys, 8]].map(|dims| {
+        let id = g.create_value(DataType::Float32, static_shape(dims));
+        g.add_input(id);
+        id
+    });
+    let mut attrs = vec![
+        ("q_num_heads", Attribute::Int(2)),
+        ("kv_num_heads", Attribute::Int(1)),
+        ("left_window_size", Attribute::Int(left)),
+        ("right_window_size", Attribute::Int(right)),
+    ];
+    if causal {
+        attrs.push(("is_causal", Attribute::Int(1)));
+    }
+    let y = op(&mut g, "Attention", &args, &[1, len, 16], &attrs);
+    g.add_output(y);
+    g
+}
+
+#[test]
+fn window_attention_checks_opset_geometry_and_half_positions() {
+    plan(&window_attention(25, 4, 4, 1, 2, false)).unwrap();
+    for graph in [
+        window_attention(24, 4, 4, 1, 2, false),
+        window_attention(29, 4, 4, -2, 2, false),
+        window_attention(29, 4, 5, 1, 2, false),
+        window_attention(29, 2050, 2050, 1, 2, false),
+    ] {
+        assert!(plan(&graph).is_err());
+    }
+}
+
+#[test]
+#[ignore = "requires Apple Neural Engine"]
+fn native_window_attention_clips_packed_grouped_heads() {
+    let values: Vec<_> = [1., 2., 4., 8.].into_iter().flat_map(|x| [x; 8]).collect();
+    for (right, causal, expected) in [
+        (2, false, [7. / 3., 3.75, 14. / 3., 6.]),
+        (-1, true, [1., 1.5, 3., 6.]),
+        (0, false, [1., 1.5, 3., 6.]),
+    ] {
+        let g = window_attention(29, 4, 4, 1, right, causal);
+        let out = run_native(g, &[&[0.; 64], &[0.; 32], &values]);
+        assert_eq!(out[0].len(), 64);
+        for (row, mean) in out[0].chunks_exact(16).zip(expected) {
+            assert!(
+                row.iter().all(|v| (v - mean).abs() < 0.01),
+                "{row:?} vs {mean}"
+            );
+        }
+    }
 }
 
 fn cross_attention(dtype: DataType) -> Graph {
