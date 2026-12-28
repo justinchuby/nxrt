@@ -222,7 +222,19 @@ impl MilEmitter {
             arguments.push(format!("values = ({})", values.join(", ")));
         }
         for &(key, tensor) in op.inputs.iter().filter(|(key, _)| *key != P::Values) {
-            arguments.push(format!("{key} = {}", self.value(tensor)?));
+            // A vector shared by several broadcasts can be compiled as a
+            // scalar scale (lane zero) on ANE. Give each broadcast multiply
+            // its own MIL name. WeightFile still stores the bytes once.
+            let value = if op.operation == O::Mul
+                && matches!(tensor.physical_shape(), [1,1,1,w] if w > 1)
+                && tensor.physical_shape() != op.outputs[0].physical_shape()
+                && let Some(data) = self.constants.get(&tensor).cloned()
+            {
+                self.constant(&data, tensor)
+            } else {
+                self.value(tensor)?
+            };
+            arguments.push(format!("{key} = {value}"));
         }
         for (key, value) in &op.attributes {
             arguments.push(format!("{key} = {}", literal(value)));

@@ -48,7 +48,7 @@ pub(super) fn filter_source(g: &Source, view: ValueId) -> Option<ValueId> {
     input(n, 0).ok()
 }
 
-// A private filter view can be packed directly from its checkpoint rows.
+// A filter-only view can be packed directly from its checkpoint rows.
 // build_source validates every Reshape target even when the view is skipped.
 pub(super) struct FilterView {
     raw: ValueId,
@@ -58,12 +58,13 @@ pub(super) struct FilterView {
 impl FilterView {
     pub(super) fn detect(g: &Source, out: ValueId) -> Option<Self> {
         let uses = g.uses(out);
-        let [(consumer, 1)] = uses.as_slice() else {
-            return None;
-        };
-        let conv = g.node(*consumer);
+        let conv = g.node(uses.first()?.0);
+        // Multiple image planes can use the same reshaped OIHW constant.
+        // The channels-last matcher still requires a private transpose.
         if g.value(out).is_graph_output()
-            || !matches!(conv.op_type.as_str(), "Conv" | "ConvTranspose")
+            || !uses.iter().all(|&(id, slot)| {
+                slot == 1 && matches!(g.node(id).op_type.as_str(), "Conv" | "ConvTranspose")
+            })
             || g.value(out).dtype() != DataType::Float32
             || g.value(out).tensor_shape()?.len() != 4
         {

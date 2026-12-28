@@ -42,3 +42,7 @@ into the logical runs of padded FP32 surfaces under a single write lease.
 Preserve `TensorData::write_u16_from` alongside `write_f32_from`. Both use
 the same surface lease and stride traversal. The ANE provider validates
 INT64 Gather indices before converting directly into UInt16 surface lanes.
+
+Give each broadcast multiplication its own MIL constant for a last-axis
+scale vector. Reusing one symbol across different broadcasts can apply lane
+zero to every feature on ANE. Keep payload deduplication in WeightFile.
