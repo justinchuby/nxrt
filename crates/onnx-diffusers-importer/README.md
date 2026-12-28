@@ -99,7 +99,9 @@ variant directory and add the following entry to `graph_weights` in
 }
 ```
 
-Repeat for each learned graph using its exported filename. Policy graphs
+Repeat for each learned graph using its exported filename. For RGB edits,
+bind both `encoder.onnx` and `vae.onnx` to the same VAE SafeTensors file.
+Each graph selects its own tensors by name from that file. Policy graphs
 such as the sampler do not require checkpoint bindings. For concurrent
 Native CPU requests, call `Engine::invocation_worker_factory()` on the
 loaded workflow and `build_worker()` on each additional owner thread.

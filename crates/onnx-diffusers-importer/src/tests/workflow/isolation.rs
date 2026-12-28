@@ -26,34 +26,66 @@ fn bind_weights(root: &Path, bundle: &Path, pipeline: Pipeline, format: ModelFor
             bind("clip2", "text_encoder_2/model.safetensors")?;
         }
     }
+    let encoder = format!("encoder.{}", format.extension());
+    if variant.join(&encoder).is_file() {
+        metadata["graph_weights"][encoder] =
+            metadata["graph_weights"][format!("vae.{}", format.extension())].clone();
+    }
     fs::write(path, serde_json::to_vec(&metadata)?)?;
     Ok(())
 }
 
 #[test]
 fn concurrent_image_sd() -> Result<()> {
-    check_isolation(Pipeline::StableDiffusionPipeline)
+    check_isolation(Pipeline::StableDiffusionPipeline, NoiseInput::Supplied)
+}
+
+#[test]
+fn concurrent_edit_sd() -> Result<()> {
+    check_isolation(
+        Pipeline::StableDiffusionPipeline,
+        NoiseInput::ImageEdit { strength: 0.5 },
+    )
 }
 
 #[test]
 fn concurrent_image_sdxl() -> Result<()> {
-    check_isolation(Pipeline::StableDiffusionXLPipeline)
+    check_isolation(Pipeline::StableDiffusionXLPipeline, NoiseInput::Supplied)
+}
+
+#[test]
+fn concurrent_edit_sdxl() -> Result<()> {
+    check_isolation(
+        Pipeline::StableDiffusionXLPipeline,
+        NoiseInput::ImageEdit { strength: 0.5 },
+    )
 }
 
 #[test]
 fn concurrent_image_flux() -> Result<()> {
-    check_isolation(Pipeline::FluxPipeline)
+    check_isolation(Pipeline::FluxPipeline, NoiseInput::Supplied)
 }
 
-#[derive(Clone, Copy)]
+#[test]
+fn concurrent_edit_flux() -> Result<()> {
+    check_isolation(
+        Pipeline::FluxPipeline,
+        NoiseInput::ImageEdit { strength: 0.5 },
+    )
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Case {
     Default,
     OtherPrompt,
     Resized,
+    OtherSource,
+    FullStrength,
 }
 
-fn check_isolation(pipeline: Pipeline) -> Result<()> {
+fn check_isolation(pipeline: Pipeline, noise: NoiseInput) -> Result<()> {
     use Case::*;
+    let edit = matches!(noise, NoiseInput::ImageEdit { .. });
     let flow = pipeline == Pipeline::FluxPipeline;
     let exported = tempdir()?;
     let formats = [
@@ -74,10 +106,13 @@ fn check_isolation(pipeline: Pipeline) -> Result<()> {
             write_clip_tokenizers(root.path())?;
             (root, media_options(NoiseInput::Supplied, 1, 2))
         };
+        options.noise = noise;
         options.max_output_pixels = 192;
         let model = import_diffusers(root.path(), Arc::new(Admission), options)?;
         for format in formats {
-            WorkflowPackage::from_assembly(&model)?.write(
+            let mut observed = WorkflowPackage::from_assembly(&model)?;
+            expose_noise(&mut observed);
+            observed.write(
                 &exported.path().join(format.extension()),
                 format,
                 WeightExport::External,
@@ -91,11 +126,24 @@ fn check_isolation(pipeline: Pipeline) -> Result<()> {
         }
     }
     // The checkpoint directory is gone before any package is opened.
+    let dimensions = |case| {
+        if matches!(case, Resized) {
+            [2, 3, 8, 4]
+        } else if flow {
+            [1, 3, 4, 8]
+        } else {
+            [1, 3, 6, 10]
+        }
+    };
     let request = |case: Case| -> Result<_> {
         let alternate = matches!(case, Resized);
         let seed = if alternate { 17u64 } else { 42u64 };
-        let prompt = if matches!(case, Default) { "ab" } else { "b" };
-        let req =
+        let prompt = if matches!(case, OtherPrompt | Resized) {
+            "b"
+        } else {
+            "ab"
+        };
+        let mut req =
             PipelineGenerateRequest::new(GenerateRequest::new(GeneratePrompt::Text(prompt.into())))
                 .with_input(
                     "seed",
@@ -105,12 +153,30 @@ fn check_isolation(pipeline: Pipeline) -> Result<()> {
                         nxrt_model_io::DataType::Uint64,
                     )?,
                 );
+        if edit {
+            let shape = dimensions(case);
+            let mut pixels = data(shape.iter().product::<i64>() as usize);
+            if matches!(case, OtherSource) {
+                pixels.reverse();
+            }
+            for value in &mut pixels {
+                *value += 0.5;
+            }
+            req = req.with_input("source_image", Tensor::from_slice_f32(&pixels, &shape)?);
+            if matches!(case, Resized | FullStrength) {
+                req = req.with_input("strength", Tensor::from_slice_f32(&[1.0], &[])?);
+            }
+        }
         if !alternate {
             return Ok(req);
         }
-        let mut req = req.with_input("guidance_scale", Tensor::from_slice_f32(&[2.5], &[])?);
-        for (key, n) in [("batch", 2), ("height", 8), ("width", 4), ("steps", 3)] {
-            req = req.with_input(key, Tensor::from_slice_i64(&[n], &[])?);
+        req = req.with_input("guidance_scale", Tensor::from_slice_f32(&[2.5], &[])?);
+        req = req.with_input("steps", Tensor::from_slice_i64(&[3], &[])?);
+        if !edit {
+            let [batch, _, height, width] = dimensions(case);
+            for (key, n) in [("batch", batch), ("height", height), ("width", width)] {
+                req = req.with_input(key, Tensor::from_slice_i64(&[n], &[])?);
+            }
         }
         Ok(if flow {
             req.with_input("t5_tokens", Tensor::from_slice_i64(&[2], &[])?)
@@ -121,51 +187,72 @@ fn check_isolation(pipeline: Pipeline) -> Result<()> {
     let render = |engine: &mut Engine, case| -> Result<_> {
         let outputs = engine.run_pipeline_outputs(request(case)?)?;
         let image = outputs.aggregate("image").unwrap();
-        let dims = if matches!(case, Resized) {
-            [2, 3, 8, 4]
-        } else if flow {
-            [1, 3, 4, 8]
-        } else {
-            [1, 3, 6, 10]
-        };
-        assert_eq!(image.shape(), dims);
+        assert_eq!(image.shape(), dimensions(case));
         Ok(image.to_vec_f32()?)
     };
     let mut baseline = None;
     for format in formats {
         let mut primary = open_engine(&exported.path().join(format.extension()))?;
         if baseline.is_none() {
-            let default = render(&mut primary, Default)?;
-            let other = render(&mut primary, OtherPrompt)?;
-            assert_ne!(default, other, "fixture must be sensitive to the prompt");
-            baseline = Some([default, other, render(&mut primary, Resized)?]);
+            let mut cases = std::collections::BTreeMap::new();
+            for case in [Default, OtherPrompt, Resized, OtherSource, FullStrength] {
+                if !edit && matches!(case, OtherSource | FullStrength) {
+                    continue;
+                }
+                let image = render(&mut primary, case)?;
+                if !matches!(case, Default | Resized) {
+                    assert_ne!(image, cases[&Default], "fixture insensitive to {case:?}");
+                }
+                cases.insert(case, image);
+            }
+            baseline = Some(cases);
         }
         let expected = baseline.as_ref().unwrap();
         {
+            // Replay the seeded package's pre-scheduler noise through the unmodified
+            // keyed workflow. Exercise both inferred source sizes on the same engine.
             let mut bound = open_engine(&keyed(format))?;
-            assert_eq!(render(&mut bound, Resized)?, expected[Resized as usize]);
-            assert_eq!(render(&mut bound, Default)?, expected[Default as usize]);
+            for case in [Resized, Default] {
+                let outputs = primary.run_pipeline_outputs(request(case)?)?;
+                let noise = outputs.into_tensors().remove("selected").unwrap();
+                let mut replay = request(case)?;
+                replay.inputs.remove("seed");
+                let result = bound.run_pipeline_outputs(replay.with_input("noise", noise))?;
+                assert_eq!(
+                    result.aggregate("image").unwrap().to_vec_f32()?,
+                    expected[&case]
+                );
+                assert_eq!(render(&mut bound, case)?, expected[&case]);
+            }
         }
+        let alternate = if edit { OtherSource } else { OtherPrompt };
+        let override_case = if edit { FullStrength } else { Default };
         let factory = primary.invocation_worker_factory()?;
         // Rendezvous before each pair. Disconnect on error instead of stranding a peer.
         std::thread::scope(|scope| -> Result<()> {
             let (ready, start) = std::sync::mpsc::sync_channel(0);
             let worker = scope.spawn(move || -> Result<()> {
                 let mut sibling = factory.build_worker()?;
-                for case in [OtherPrompt, Default, Resized, Default] {
+                for case in [OtherPrompt, Default, Resized, alternate, Default] {
                     ready.send(())?;
                     if matches!(case, Resized) {
                         let invalid = request(Default)?
                             .with_input("batch", Tensor::from_slice_i64(&[i64::MAX], &[])?);
                         assert!(sibling.run_pipeline_outputs(invalid).is_err());
+                        if edit {
+                            // A valid scalar which retains no steps must fail in the schedule.
+                            let empty = request(Default)?
+                                .with_input("strength", Tensor::from_slice_f32(&[0.25], &[])?);
+                            assert!(sibling.run_pipeline_outputs(empty).is_err());
+                        }
                     }
-                    assert_eq!(render(&mut sibling, case)?, expected[case as usize]);
+                    assert_eq!(render(&mut sibling, case)?, expected[&case]);
                 }
                 Ok(())
             });
-            for case in [Default, OtherPrompt, Default, Resized] {
+            for case in [Default, OtherPrompt, Default, override_case, Resized] {
                 start.recv()?;
-                assert_eq!(render(&mut primary, case)?, expected[case as usize]);
+                assert_eq!(render(&mut primary, case)?, expected[&case]);
             }
             worker.join().unwrap()
         })?;
