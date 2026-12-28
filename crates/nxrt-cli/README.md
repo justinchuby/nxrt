@@ -99,7 +99,15 @@ nxrt generate ./edit "A snowy mountain" --source-image mountain.png --steps 24 -
 Repeat `--source-image` to edit a batch of equal-sized images (128 MiB total
 encoded input limit). The workflow derives batch and pixel dimensions from the
 sources. Explicit dimensions must agree. Strength is in (0, 1] and must retain
-at least one sampling step. Omitting it uses the package default.
+at least one sampling step. Omit `--strength` or `--steps` to use the
+corresponding import default. Each override applies only to that request.
+
+`--steps` specifies the full schedule before editing. For example, the SDXL
+edit above retains 12 of 24 steps. Discrete schedulers round down the number
+of retained steps. FLUX rounds down the number of skipped steps. Skipped-PRK
+PNDM adds one startup evaluation. The full schedule must fit the training
+table even when an edit skips the first timestep. With 1000 training entries
+and a leading schedule offset of 1, request at most 999 steps.
 
 `--output` selects the chosen workflow's single image, video or audio output by
 metadata role. The file extension does not select a codec. An image is written

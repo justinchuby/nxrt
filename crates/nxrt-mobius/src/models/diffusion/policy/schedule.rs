@@ -297,7 +297,11 @@ impl Grid {
         let retry = self.uses_history();
         let max = match &self {
             Self::Flow { .. } => 10000,
-            Self::Euler { alpha, .. } | Self::Epsilon { alpha, .. } => alpha.len().min(10000),
+            Self::Euler { alpha, offset } | Self::Epsilon { alpha, offset, .. } => {
+                // Stride is at least one, so all steps must fit after the
+                // offset. For offsets zero and one this bound is exact.
+                alpha.len().saturating_sub(*offset).min(10000)
+            }
         };
         if max == 0 {
             return Err(invalid("empty training grid"));
@@ -353,6 +357,19 @@ impl Grid {
                     return Err(invalid("invalid training grid"));
                 }
                 let stride = op.onnx("Div", &[Input::I64(n), (&steps).into()], &[])?;
+                // Larger offsets can invalidate interior step counts as the
+                // integer stride changes. Euler always gathers the full top
+                // for sigma. An epsilon edit may only gather the suffix.
+                let stride = if !euler && strength.is_some() && offset > 1 {
+                    let last = op.onnx("Sub", &[(&steps).into(), Input::I64(1)], &[])?;
+                    let top = op.mul(&last, &stride)?;
+                    let valid =
+                        op.onnx("Less", &[(&top).into(), Input::I64(n - offset as i64)], &[])?;
+                    let guard = valid_index(&mut op, &valid)?;
+                    op.add(&stride, &guard)?
+                } else {
+                    stride
+                };
                 let base = op.mul(&seq, &stride)?;
                 let t = op.onnx("Add", &[(&base).into(), Input::I64(offset as i64)], &[])?;
                 let model_t = if retry {
