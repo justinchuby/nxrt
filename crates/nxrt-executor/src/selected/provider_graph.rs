@@ -1,18 +1,12 @@
 use super::*;
 use nxrt_ep_api::resources::ExecutionResources;
 
-/// Only a candidate that can switch providers needs a pristine source copy.
-/// An assigned region has no authorizer and cannot reopen placement.
-pub enum FallbackAuthorizer<'a> {
-    Reject(fn(&ExecutionProviderFallbackReport) -> RuntimeError),
-    Rebind(&'a dyn Fn(FallbackRequest<'_>) -> Result<Arc<dyn ExecutionProvider>>),
-}
-
-pub struct FallbackRequest<'a> {
-    pub before_provider_passes: &'a Graph,
-    pub requested: &'a Arc<dyn ExecutionProvider>,
-    pub fallback: Option<&'a Arc<dyn ExecutionProvider>>,
-    pub limits: &'a nxrt_loader::OnnxLoadLimits,
+/// An executor prepares exactly one provider. Only a candidate can
+/// return a coverage decline to the session for another placement.
+pub enum RegionAdmission {
+    Assigned,
+    Candidate,
+    Replacement(Box<CoverageDecline>),
 }
 
 fn candidate_preparation_error(
@@ -72,11 +66,11 @@ fn optimize_candidate(
 pub(super) fn prepare(
     mut graph: Graph,
     weights: Arc<WeightStore>,
-    mut ep: Arc<dyn ExecutionProvider>,
-    artifact_transaction: &mut ArtifactBuildTransaction,
+    ep: Arc<dyn ExecutionProvider>,
+    artifacts: ArtifactScope,
     environment: BuildEnvironment,
     options: SelectedBuildOptions,
-    authorize_fallback: Option<FallbackAuthorizer<'_>>,
+    admission: RegionAdmission,
 ) -> Result<PreparedProviderGraph> {
     let BuildEnvironment {
         load_limits,
@@ -93,20 +87,17 @@ pub(super) fn prepare(
     let selection = place_graph(
         &mut graph,
         &weights,
-        &mut ep,
-        artifact_transaction,
+        &ep,
+        artifacts,
         &options,
         fallback_ep.as_ref(),
         &load_limits,
         model_path.as_deref(),
         execution_resources.as_ref(),
         node_state_scope.is_some(),
-        authorize_fallback,
+        admission,
     )?;
-    // Placement may change the provider and its graph's initializer inputs.
-    if let Some(resources) = &execution_resources {
-        resources.validate_provider(ep.as_ref())?;
-    }
+    // Provider preparation may change overridable initializers.
     ensure_provider_supports_initializer_defaults(&graph, ep.as_ref())?;
 
     let child_context = if graph.subgraphs().is_empty() {
@@ -173,15 +164,15 @@ pub fn bind_execution_resources(
 fn place_graph(
     graph: &mut Graph,
     weights: &Arc<WeightStore>,
-    ep: &mut Arc<dyn ExecutionProvider>,
-    artifact_transaction: &mut ArtifactBuildTransaction,
+    ep: &Arc<dyn ExecutionProvider>,
+    artifacts: ArtifactScope,
     options: &SelectedBuildOptions,
     fallback_ep: Option<&Arc<dyn ExecutionProvider>>,
     limits: &nxrt_loader::OnnxLoadLimits,
     model_path: Option<&std::path::Path>,
     execution_resources: Option<&Arc<ExecutionResources>>,
     inherits_node_state: bool,
-    authorize_fallback: Option<FallbackAuthorizer<'_>>,
+    admission: RegionAdmission,
 ) -> Result<ProviderSelection> {
     let &SelectedBuildOptions {
         require_cuda,
@@ -195,18 +186,14 @@ fn place_graph(
         .as_ref()
         .map(|_| ep.device_type().trace_name().into_owned());
     let nodes_before_placement = graph.num_nodes();
-    // Save the source before any provider-owned work, including weight
-    // derivation. A fallback must see the same graph as the first provider.
-    let probe_fallback = authorize_fallback.is_some() && ep.device_type() == DeviceType::Cuda;
-    let graph_before_ep_passes = (probe_fallback
-        && matches!(authorize_fallback, Some(FallbackAuthorizer::Rebind(_))))
-    .then(|| graph.clone());
+    let probe_fallback =
+        matches!(admission, RegionAdmission::Candidate) && ep.device_type() == DeviceType::Cuda;
     optimize_candidate(
         graph,
         ep.as_ref(),
         options,
         execution_resources,
-        artifact_transaction.scope(),
+        artifacts,
         inherits_node_state,
     )?;
     if !options.pass_context.required_only() {
@@ -283,75 +270,34 @@ fn place_graph(
                 .tensor_shape()
                 .is_some_and(|shape| nxrt_ir::is_fully_static(shape))
         }))
-    .then(|| {
-        Box::new(crate::kernel::AdmittedLeaves::new(
-            artifact_transaction.scope(),
-        ))
-    });
-    let mut execution_provider_fallback_report = if probe_fallback {
-        cuda_fallback_report(
+    .then(|| Box::new(crate::kernel::AdmittedLeaves::new(artifacts)));
+    if probe_fallback
+        && let Some(decline) = cuda_coverage_decline(
             graph,
             ep.as_ref(),
-            artifact_transaction.scope(),
+            artifacts,
             ordered_probe,
             require_cuda,
             admitted.as_deref_mut(),
         )?
-    } else {
-        None
-    };
-    let fallback_declines = execution_provider_fallback_report
-        .as_ref()
-        .map_or(0, |report| report.declines.len());
-    if let (Some(authorize_fallback), Some(report)) =
-        (authorize_fallback, &mut execution_provider_fallback_report)
     {
-        // A decline cannot transfer a kernel or its generation to the replacement.
-        drop(admitted.take());
-        let authorize_fallback = match authorize_fallback {
-            FallbackAuthorizer::Reject(decline) => return Err(decline(report)),
-            FallbackAuthorizer::Rebind(authorize) => authorize,
-        };
-        let graph_before_ep_passes = graph_before_ep_passes.ok_or_else(|| {
-            RuntimeError::Ep(EpError::KernelFailed(
-                "fallback requested without a source graph".into(),
-            ))
-        })?;
-        let cpu = authorize_fallback(FallbackRequest {
-            before_provider_passes: &graph_before_ep_passes,
-            requested: ep,
-            fallback: fallback_ep,
-            limits,
-        })?;
-        artifact_transaction.rebind(Arc::clone(&cpu))?;
-        *graph = graph_before_ep_passes;
-        *ep = cpu;
-        if let Some(resources) = execution_resources {
-            resources.validate_provider(ep.as_ref())?;
-        }
-        optimize_candidate(
-            graph,
-            ep.as_ref(),
-            options,
-            execution_resources,
-            artifact_transaction.scope(),
-            inherits_node_state,
-        )?;
-        crate::run_ep_scoped_passes(
-            graph,
-            weights,
-            ep.as_ref(),
-            model_path,
-            preserve_single_opset,
-        )?;
-        let mut assigned_ops = BTreeSet::new();
-        report.assigned_node_count = collect_executable_ops(graph, &mut assigned_ops);
-        report.assigned_ops = assigned_ops.into_iter().collect();
-        eprintln!(
-            "[onnx-genai-warning] {report}. Enable SessionRuntimePolicy::require_cuda to reject this fallback"
-        );
+        // The transaction drops unpublished leaves and drains this exact
+        // generation before Session can observe a recoverable decline.
+        return Err(RuntimeError::CoverageDeclined(Box::new(decline)));
     }
+    let selection = match admission {
+        RegionAdmission::Replacement(decline) => {
+            ProviderSelection::Replaced(decline.into_report(graph, ep.name()))
+        }
+        RegionAdmission::Assigned | RegionAdmission::Candidate => {
+            ProviderSelection::Original(admitted)
+        }
+    };
     if let Some(span) = placement_span.as_mut() {
+        let fallback_declines = match &selection {
+            ProviderSelection::Replaced(report) => report.declines.len(),
+            ProviderSelection::Original(_) => 0,
+        };
         let mut assigned_ops = BTreeSet::new();
         let assigned_nodes = collect_executable_ops(graph, &mut assigned_ops);
         span.set_args(
@@ -373,8 +319,5 @@ fn place_graph(
         );
     }
     drop(placement_span);
-    Ok(match execution_provider_fallback_report {
-        Some(report) => ProviderSelection::Replaced(report),
-        None => ProviderSelection::Original(admitted),
-    })
+    Ok(selection)
 }

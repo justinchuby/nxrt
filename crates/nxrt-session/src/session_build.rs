@@ -13,8 +13,8 @@ use nxrt_shape_inference::{InferenceRegistry, MergePolicy};
 #[cfg(test)]
 use crate::executor::NodeStateScope;
 use crate::executor::{
-    BuildEnvironment, ChildBuildRequest, ChildCompiler, Executor, FallbackAuthorizer,
-    FallbackRequest, SelectedBuildFailure, SelectedBuildOptions, host_strings, prepare_execution,
+    BuildEnvironment, ChildBuildRequest, ChildCompiler, Executor, RegionAdmission,
+    SelectedBuildFailure, SelectedBuildOptions, host_strings, prepare_execution,
     validate_cpu_fallback,
 };
 use crate::hetero::{DeviceBuild, ProviderPlacement};
@@ -640,7 +640,7 @@ fn build_ordered_with_policy(
     let graph = Arc::new(graph);
     let mut primary_decline = None;
     let terminal_slot = EpId((1 + additional.len()) as u32);
-    let whole_device_declines: Vec<_> = std::iter::repeat_with(std::cell::OnceCell::new)
+    let mut whole_declines: Vec<_> = std::iter::repeat_with(mixed::WholeProbe::default)
         .take(1 + additional.len())
         .collect();
     for (index, ep) in std::iter::once(&primary).chain(&additional).enumerate() {
@@ -662,7 +662,7 @@ fn build_ordered_with_policy(
                     shared_weights: selected.shared_weights.clone(),
                 },
             },
-            Some(&whole_device_declines[index]),
+            Some(&mut whole_declines[index]),
         ) {
             Ok(exec) => return Ok(exec),
             Err(error @ SessionError::OrderedProviderDeclined { .. }) => {
@@ -715,9 +715,10 @@ fn build_ordered_with_policy(
                 },
             )
         };
-    let primary_has_legacy_whole_fallback = primary.device_type() == DeviceType::Cuda;
-    let no_terminal_whole_fallback =
-        !primary_has_legacy_whole_fallback && selected.fallback_ep.is_none();
+    // Only a coverage decline grants implicit whole fallback. A provider
+    // type alone cannot authorize retrying a failed preparation.
+    let primary_coverage = whole_declines[0].coverage.take();
+    let no_terminal_whole_fallback = primary_coverage.is_none() && selected.fallback_ep.is_none();
     // Private bodies prohibit cuts, not an exact whole Host offer. Keep
     // the existing whole-probe priority and do not replace a fallback.
     if (split_eligible && !hetero_enabled)
@@ -780,12 +781,12 @@ fn build_ordered_with_policy(
                 placement_mode,
                 &selected,
                 audit_function_cuts,
-                &whole_device_declines,
+                &whole_declines,
             )
         };
         let mut custom_device_declined = false;
         let mut legalized_leaf_source = None;
-        if !primary_has_legacy_whole_fallback
+        if primary_coverage.is_none()
             && selected.fallback_ep.is_some()
             && portable_host_audit.get() == Some(&true)
             && let [requested @ .., _] = slots.as_slice()
@@ -815,7 +816,7 @@ fn build_ordered_with_policy(
             }
             legalized_leaf_source = Some((source, changed));
         }
-        if !primary_has_legacy_whole_fallback
+        if primary_coverage.is_none()
             && let Some((requested, plain_source)) =
                 ordered_closed_region_candidates(&graph, &slots, no_terminal_whole_fallback)
         {
@@ -1065,18 +1066,19 @@ fn build_ordered_with_policy(
         }
     }
 
-    if primary_has_legacy_whole_fallback && !use_configured_whole_fallback {
-        // Preserve the legacy CUDA placement report on whole-session fallback.
-        // Going directly to the single executor also avoids the automatic
-        // host-string split for graphs known to be outside the split subset.
-        build_selected_for_session(
+    if let Some(report) = primary_coverage.filter(|_| !use_configured_whole_fallback) {
+        // The primary transaction has already drained. Preserve its report
+        // and compile only the fallback against the original ordered source.
+        build_replacement(
             Arc::unwrap_or_clone(graph),
             weights,
             primary,
             whole(Selection::Automatic),
             selected,
+            report,
         )
         .map(SessionPlan::direct)
+        .map_err(|failure| failure.into_error().into())
     } else {
         build_terminal_fallback(graph, weights, selected, primary_decline)
     }
@@ -1196,28 +1198,81 @@ fn build_selected_for_session_with_failure_phase(
     environment: BuildEnvironment,
 ) -> std::result::Result<Executor, SelectedBuildFailure> {
     let options = selected_options(placement, &weights, &environment, false);
-    // A whole assignment is as final as one region of a split. Only
-    // candidates can consult session policy about another provider.
-    let authorize = |request: FallbackRequest<'_>| {
-        mixed::authorize_cuda_fallback(request, placement).map_err(policy_error)
+    let admission = match placement.selection {
+        Selection::Assigned(_) => RegionAdmission::Assigned,
+        Selection::Automatic | Selection::Ordered(_) => RegionAdmission::Candidate,
     };
-    let fallback = match placement.selection {
-        Selection::Assigned(_) => None,
-        Selection::Ordered(_) => Some(FallbackAuthorizer::Reject(|report| {
-            policy_error(SessionError::OrderedProviderDeclined {
-                reason: report.to_string(),
-            })
-        })),
-        Selection::Automatic if placement.require_cuda => {
-            Some(FallbackAuthorizer::Reject(|report| {
-                policy_error(SessionError::HeterogeneousPlacementRequired {
-                    unsupported_nodes: report.to_string(),
-                })
-            }))
-        }
-        Selection::Automatic => Some(FallbackAuthorizer::Rebind(&authorize)),
+    // An ordered search already owns the source. Only an automatic
+    // candidate that can switch providers needs a private retry copy.
+    let retry = (matches!(placement.selection, Selection::Automatic)
+        && !placement.require_cuda
+        && ep.device_type() == DeviceType::Cuda)
+        .then(|| {
+            (
+                graph.clone(),
+                weights.clone(),
+                ep.clone(),
+                environment.clone(),
+            )
+        });
+    let result = Executor::build_selected_with_failure_phase(
+        graph,
+        weights,
+        ep,
+        environment,
+        options,
+        admission,
+    );
+    // Never retry a failed rollback or an error from an accepted build.
+    let Err(SelectedBuildFailure::ProviderPreparation(
+        nxrt_executor::RuntimeError::CoverageDeclined(report),
+    )) = result
+    else {
+        return result;
     };
-    Executor::build_selected_with_failure_phase(graph, weights, ep, environment, options, fallback)
+    if placement.require_cuda {
+        return Err(SelectedBuildFailure::ProviderPreparation(policy_error(
+            SessionError::HeterogeneousPlacementRequired {
+                unsupported_nodes: report.to_string(),
+            },
+        )));
+    }
+    let Some((source, weights, original, environment)) = retry else {
+        return Err(SelectedBuildFailure::ProviderPreparation(
+            nxrt_executor::RuntimeError::CoverageDeclined(report),
+        ));
+    };
+    build_replacement(source, weights, original, placement, environment, report)
+}
+
+fn build_replacement(
+    graph: Graph,
+    weights: Arc<WeightStore>,
+    requested: Arc<dyn ExecutionProvider>,
+    placement: BuildPlacement,
+    environment: BuildEnvironment,
+    report: Box<nxrt_executor::selected::CoverageDecline>,
+) -> std::result::Result<Executor, SelectedBuildFailure> {
+    let cpu = mixed::authorize_whole_fallback(&graph, requested, &environment, placement)
+        .map_err(|error| SelectedBuildFailure::Build(policy_error(error)))?;
+    let options = selected_options(placement, &weights, &environment, false);
+    // Once selected, the replacement is final. Its own preparation or
+    // compilation failure cannot reopen discovery.
+    let exec = Executor::build_selected(
+        graph,
+        weights,
+        cpu,
+        environment,
+        options,
+        RegionAdmission::Replacement(report),
+    )
+    .map_err(SelectedBuildFailure::Build)?;
+    if let Some(report) = exec.execution_provider_fallback_report() {
+        eprintln!(
+            "[nxrt-warning] {report}. Enable SessionRuntimePolicy::require_cuda to reject this fallback"
+        );
+    }
+    Ok(exec)
 }
 
 /// A finalized placement owns its provider. Do not enter placement again or
@@ -1256,7 +1311,7 @@ pub(super) fn build_region(
         ep,
         environment,
         options,
-        None,
+        RegionAdmission::Assigned,
     )?)
 }
 

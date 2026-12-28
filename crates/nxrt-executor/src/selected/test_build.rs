@@ -118,37 +118,49 @@ fn build_selected(
     log_growing_symbols: bool,
     environment: BuildEnvironment,
 ) -> Result<Executor> {
-    Executor::build_selected(
+    let options = || SelectedBuildOptions {
+        preallocated_outputs: false,
+        pass_context: nxrt_ir::graph_rewrite::PassContext::new().with_required_only(),
+        require_cuda,
+        ordered_probe: false,
+        preserve_single_opset: false,
+        log_growing_symbols,
+        default_host_provider: Some(auto_detect_cpu_ep),
+        child_compiler: child_policy(require_cuda, log_growing_symbols),
+    };
+    let retry = (!require_cuda && ep.device_type() == DeviceType::Cuda)
+        .then(|| (graph.clone(), weights.clone(), environment.clone()));
+    let result = Executor::build_selected(
         graph,
         weights,
         ep,
         environment,
-        SelectedBuildOptions {
-            preallocated_outputs: false,
-            pass_context: nxrt_ir::graph_rewrite::PassContext::new().with_required_only(),
-            require_cuda,
-            ordered_probe: false,
-            preserve_single_opset: false,
-            log_growing_symbols,
-            default_host_provider: Some(auto_detect_cpu_ep),
-            child_compiler: child_policy(require_cuda, log_growing_symbols),
-        },
-        Some(if require_cuda {
-            FallbackAuthorizer::Reject(|report| {
-                RuntimeError::Composition(Box::new(
-                    nxrt_session::SessionError::HeterogeneousPlacementRequired {
-                        unsupported_nodes: report.to_string(),
-                    },
-                ))
-            })
-        } else {
-            FallbackAuthorizer::Rebind(&|request| match request.fallback {
-                Some(ep) => {
-                    validate_cpu_fallback(ep.as_ref())?;
-                    Ok(Arc::clone(ep))
-                }
-                None => auto_detect_cpu_ep(),
-            })
-        }),
+        options(),
+        RegionAdmission::Candidate,
+    );
+    let Err(RuntimeError::CoverageDeclined(report)) = result else {
+        return result;
+    };
+    let Some((graph, weights, environment)) = retry else {
+        return Err(RuntimeError::Composition(Box::new(
+            nxrt_session::SessionError::HeterogeneousPlacementRequired {
+                unsupported_nodes: report.to_string(),
+            },
+        )));
+    };
+    let cpu = match &environment.fallback_ep {
+        Some(ep) => {
+            validate_cpu_fallback(ep.as_ref())?;
+            Arc::clone(ep)
+        }
+        None => auto_detect_cpu_ep()?,
+    };
+    Executor::build_selected(
+        graph,
+        weights,
+        cpu,
+        environment,
+        options(),
+        RegionAdmission::Replacement(report),
     )
 }

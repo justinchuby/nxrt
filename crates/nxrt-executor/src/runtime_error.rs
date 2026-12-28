@@ -144,6 +144,8 @@ pub enum RuntimeError {
         provider: String,
         device: nxrt_ir::DeviceId,
     },
+    #[error("the candidate declined provider coverage: {0}")]
+    CoverageDeclined(Box<crate::selected::CoverageDecline>),
     #[error("the ordered provider cannot cover the whole graph: {reason}")]
     OrderedProviderDeclined { reason: String },
     #[error(

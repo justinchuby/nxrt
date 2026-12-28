@@ -1289,9 +1289,8 @@ co-placement and budget spills. Both paths report the final partition and
 transfer schedule.
 
 Whole-provider candidates and assigned Native regions enter the same selected
-executor build transaction. Only a candidate with a fallback authorizer can
-probe a replacement provider. This includes ordered probes that may decline
-before execution. When placement controls select a single provider for the
+executor build transaction. Each transaction prepares exactly one provider.
+Session owns the search order and any decision to compile a replacement. When placement controls select a single provider for the
 entire graph, that assignment has the same authority as a region in a split.
 Even with a configured CPU fallback, a missing kernel fails the assignment.
 The executor opens the kernel factory during compilation without a speculative
@@ -1306,9 +1305,14 @@ cache exactly once on a matching executor, artifact generation, node, opset
 and ordered input shapes. Constant preparation, state binding and readiness
 publication still happen in the cache. Child graphs, graph kernels and
 runtime specializations do not consume these leaves. Declining the candidate
-drops the unpublished kernels before provider replacement. An ordered or
-strict probe can only report its decline, so it needs no private fallback
-snapshot of the source graph.
+drops unpublished kernels and drains that generation. A rollback failure
+stops selection. Session retains the primary coverage report while trying
+later providers. If whole fallback wins, Session compiles the replacement
+from the original graph in a new transaction and records the actual
+provider and assigned operators. It never recompiles the primary for its
+report. Ordered search shares the source graph, automatic CUDA selection
+saves a private copy before provider preparation, and strict CUDA selection
+needs no fallback snapshot.
 
 For a region with parent-supplied output buffers, the executor checks
 resolved kernels during construction and skips eager allocation of the

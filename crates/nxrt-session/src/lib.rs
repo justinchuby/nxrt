@@ -730,6 +730,9 @@ mod error {
                 E::InvalidFallbackProvider { provider, device } => {
                     Self::InvalidFallbackProvider { provider, device }
                 }
+                E::CoverageDeclined(report) => Self::OrderedProviderDeclined {
+                    reason: report.to_string(),
+                },
                 E::OrderedProviderDeclined { reason } => Self::OrderedProviderDeclined { reason },
                 E::ExecutionProviderArtifactRollbackFailed { build, rollback } => {
                     Self::ExecutionProviderArtifactRollbackFailed {

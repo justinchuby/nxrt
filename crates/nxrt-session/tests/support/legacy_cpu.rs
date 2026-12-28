@@ -34,7 +34,7 @@ pub fn build(
             child_compiler: ChildCompiler::new(|_| unreachable!("flat reference graph")),
             default_host_provider: None,
         },
-        None,
+        nxrt_executor::selected::RegionAdmission::Assigned,
     )
     .unwrap()
 }
