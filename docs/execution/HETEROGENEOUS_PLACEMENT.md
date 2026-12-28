@@ -196,12 +196,13 @@ Explicit resource-admitted Host placement can make the same retry before
 its admission callback sees a cover. A resource veto or error does not
 start another discovery pass.
 Host covers can use compiled fallback regions alongside legacy extracted
-regions. Legacy regions still require static geometry. Host cover planning,
-ordered legacy placement, and cost-based split assignments reject an
-extracted region if its selected provider claims a member as a graph-backed
-kernel; claims for nodes assigned elsewhere do not block it. An incompatible
-cost-based split fails rather than silently reassigning the node. An
-assignment to just one provider still runs the whole graph on that provider.
+regions. Legacy regions still require static geometry. Public planning and
+classification, ordered execution and cost-based assignment apply the same
+ownership checks to a standalone split. An exclusive provider cannot share
+that split. An extracted region cannot contain a graph-backed kernel claimed
+by its selected provider. Claims for nodes assigned elsewhere do not block
+it. An incompatible cost-based split fails without reassigning the node.
+An assignment to just one provider still runs the whole graph on that provider.
 A fixed Host assignment (including pins or exclusions) may select one
 exact, whole-graph offer for a graph with private control-flow bodies and
 fixed tensor ports. One effective top-level pin is enough to fix the owner

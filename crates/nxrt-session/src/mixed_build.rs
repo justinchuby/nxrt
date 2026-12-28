@@ -1,8 +1,8 @@
 use super::*;
 use crate::hetero::{
     AutomaticHostCover, DeviceBuild, DeviceCoverPolicy, DeviceSearch, HeterogeneousPlan,
-    HostCompilerFork, HostTerminal, OrderedDeviceOffers, Partition, PlacementDecision,
-    ProviderPlacement, RegionSource, bind_discovered_host_cover,
+    HostCompilerFork, HostTerminal, OrderedDeviceOffers, OrderedMixedPlacement, Partition,
+    PlacementDecision, ProviderPlacement, RegionSource, bind_discovered_host_cover,
 };
 use crate::plugin_provider::{DevicePlacement, resident_device_plugin};
 
@@ -1702,11 +1702,24 @@ fn try_build(
         }
         crate::hetero::classify_legalized_placement(source, legalized, &providers)
     } else {
-        crate::hetero::classify_placement(graph, &providers, limits)
+        crate::hetero::discover_placement(graph, &providers, limits)
     };
     let plan = match discovery {
-        Ok(PlacementDecision::Heterogeneous(plan)) => *plan,
-        Ok(PlacementDecision::SingleProvider(_)) => return Ok(None),
+        Ok(OrderedMixedPlacement::Admitted(PlacementDecision::Heterogeneous(plan))) => *plan,
+        Ok(OrderedMixedPlacement::Admitted(PlacementDecision::SingleProvider(_))) => {
+            return Ok(None);
+        }
+        Ok(
+            OrderedMixedPlacement::GraphClaimConflict { placement_summary }
+            | OrderedMixedPlacement::NonStaticSource { placement_summary },
+        ) => {
+            if managed_strings {
+                return Err(SessionError::HeterogeneousExecutionUnsupported { placement_summary });
+            }
+            tracing::trace!(%placement_summary, "leaving this split to whole-graph preparation");
+            environment.placement_mode.hetero_enabled = false;
+            return Ok(None);
+        }
         // Source leaf discovery cannot rule out whole-graph preparation.
         Err(SessionError::UnsupportedOp { .. }) if !managed_strings => {
             environment.placement_mode.hetero_enabled = false;
