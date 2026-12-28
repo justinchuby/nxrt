@@ -15622,7 +15622,7 @@ fn device_ports_forward_only_same_owner_outputs_in_the_submitted_prefix() {
 }
 
 #[test]
-fn ordered_dispatch_needs_resident_inputs_and_no_early_device_release() {
+fn ordered_dispatch_requires_ready_inputs_and_no_early_device_release() {
     let device = EpId(1);
     let mut input = RegionInput {
         name: "x".into(),
@@ -15649,16 +15649,11 @@ fn ordered_dispatch_needs_resident_inputs_and_no_early_device_release() {
         |key| key == private.key()
     ));
     input.source = InputSource::External;
-    assert!(!check(&input, &[]));
+    assert!(check(&input, &[]));
+    assert!(!check(&input, &[private]));
     assert!(can_share_fence(
         device,
-        &[],
-        std::slice::from_ref(&input),
-        |key| key == (input.value, device)
-    ));
-    assert!(!can_share_fence(
-        device,
-        &[],
+        &[private],
         std::slice::from_ref(&input),
         |key| key == private.key()
     ));
@@ -36551,6 +36546,113 @@ fn pinned_synchronous_device_covers_report_required_resident_inputs() {
         "reject the fixed cover before Device Compile"
     );
     assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn ordered_sequence_stages_ready_inputs_until_the_first_device_release() {
+    use nxrt_memory_api::Tier;
+
+    let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+        "ordered-ready-inputs",
+        "plugin_ordered_regions.c",
+    );
+    // SAFETY: this test owns the fixture. It offers separate increments
+    // and returns a synchronous count of stream Flush calls.
+    let image = unsafe { libloading::Library::new(&path).unwrap() };
+    unsafe {
+        image
+            .get::<unsafe extern "C" fn()>(b"fixture_offer_all_profile_nodes\0")
+            .unwrap()();
+    }
+    let flushes = || unsafe {
+        image
+            .get::<unsafe extern "C" fn() -> usize>(b"fixture_queue_flushes\0")
+            .unwrap()()
+    };
+    for host_prefix in [false, true] {
+        let weights = weights();
+        let limits = OnnxLoadLimits::default();
+        let (provider, ledger, stats) = deferred_region_provider(path.clone(), "queues");
+        let mut graph = Graph::new();
+        graph.set_opset_import("", 29);
+        graph.set_opset_import("fixture", 1);
+        let [x, b, y, z, out] = ["x", "b", "y", "z", "out"]
+            .map(|name| graph.create_named_value(name, DataType::Float32, static_shape([1])));
+        graph.set_inputs(vec![x, b]);
+        graph.set_outputs(vec![y, z, out]);
+        // Exercise both external feeds and two completed Host results.
+        let mut offers = vec![];
+        let (x, b) = if host_prefix {
+            let [a, sum] = ["a", "sum"]
+                .map(|name| graph.create_named_value(name, DataType::Float32, static_shape([1])));
+            let neg = graph.insert_node(Node::new(NodeId(0), "Neg", vec![Some(x)], vec![a]));
+            let add = graph.insert_node(Node::new(
+                NodeId(0),
+                "Add",
+                vec![Some(a), Some(b)],
+                vec![sum],
+            ));
+            offers.push(SourceRegionClaim {
+                node_ids: vec![neg, add],
+                input_values: vec![x, b],
+                output_values: vec![a, sum],
+                lowered_work: None,
+            });
+            (a, sum)
+        } else {
+            (x, b)
+        };
+        let mut append = |input, output| {
+            let mut node = Node::new(NodeId(0), "Deferred", vec![Some(input)], vec![output]);
+            node.set_domain("fixture");
+            graph.insert_node(node)
+        };
+        let first = append(x, y);
+        let second = append(b, z);
+        let third = append(x, out);
+        // SAFETY: the fixture certifies all three calls on the same stream.
+        let mut session = unsafe {
+            crate::InferenceSession::from_selected_device_regions(
+                &graph,
+                &weights,
+                linked_compile_only_cpu(&weights, limits),
+                offers,
+                provider,
+                Some(&[&[first], &[second], &[third]]),
+                0,
+                &limits,
+            )
+        }
+        .unwrap();
+
+        // The last reader of x keeps it live past the new upload of b.
+        // Retire b at its scheduled last use before submitting call three.
+        for (x, b) in [(4., 8.), (3., -1.), (7., 2.)] {
+            let (a, late) = if host_prefix { (-x, b - x) } else { (x, b) };
+            let a = Tensor::from_f32(&[1], &[a]).unwrap();
+            let late = Tensor::from_f32(&[1], &[late]).unwrap();
+            let before = stats();
+            let fences = flushes();
+            let result = session.run(&[("x", &a), ("b", &late)]);
+            let after = stats();
+            assert_eq!(after[1] - before[1], 8, "upload x and b once each");
+            assert_eq!(ledger.used(Tier::Device), 0);
+            if b == -1. {
+                let error = result.unwrap_err().to_string();
+                assert!(error.contains("failed after enqueue"), "{error}");
+                assert_eq!(flushes() - fences, 1);
+                assert_eq!(after[2], before[2], "no partial publication");
+            } else {
+                let outputs = result.unwrap();
+                assert_eq!(outputs[0].to_vec_f32(), [x + 1.]);
+                assert_eq!(outputs[1].to_vec_f32(), [b + 1.]);
+                assert_eq!(outputs[2].to_vec_f32(), [x + 1.]);
+                assert_eq!(after[2] - before[2], 12);
+                assert_eq!(flushes() - fences, 2);
+            }
+        }
+    }
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]

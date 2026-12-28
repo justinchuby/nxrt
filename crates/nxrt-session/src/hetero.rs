@@ -7135,8 +7135,8 @@ impl RegionValue {
     }
 }
 
-/// Do not stage an input early or delay a Device release unless the fixed
-/// sequence owns the backing independently of per-run residency.
+/// Adjacent Device calls can stage ready Host inputs before enqueue. Only
+/// a fixed sequence may retain a binding beyond its scheduled release.
 fn can_share_fence(
     ep: EpId,
     release_after: &[RegionRelease],
@@ -7149,8 +7149,7 @@ fn can_share_fence(
         .any(|key| key.1 == ep && !retain_binding(key))
         && next.iter().all(|input| {
             input.owner == ep
-                && (matches!(input.source, InputSource::Resident)
-                    || (input.can_refill_from_host() && retain_binding((input.value, ep))))
+                && (matches!(input.source, InputSource::Resident) || input.can_refill_from_host())
         })
 }
 
@@ -8735,14 +8734,6 @@ impl RegionRouting {
             }
         }
         let mut workspace = lane.workspace.as_deref_mut();
-        let (resolved, transfers) = self.upload_device_inputs(
-            stream,
-            run.extents,
-            index,
-            run.inputs,
-            run.residents,
-            workspace.as_deref_mut(),
-        )?;
         let part = &self.program.steps[index];
         let RegionTarget::Device(call) = &part.runner else {
             unreachable!("selected Device partition runner");
@@ -8757,11 +8748,18 @@ impl RegionRouting {
             })
             .count();
         if count != 0 {
-            self.last_transfer_count += transfers;
             self.run_device_sequence(index, count, run, stream, workspace)?;
             return Ok(CompletedBatch::Ordinary(count));
         }
 
+        let (resolved, transfers) = self.upload_device_inputs(
+            stream,
+            run.extents,
+            index,
+            run.inputs,
+            run.residents,
+            workspace.as_deref_mut(),
+        )?;
         let inputs = part
             .input_feeds
             .iter()
@@ -8799,8 +8797,7 @@ impl RegionRouting {
         stream: &nxrt_ep_api::abi::PluginDeviceStream,
         workspace: Option<&mut DeviceWorkspace>,
     ) -> Result<()> {
-        let mut dispatches =
-            self.prepare_device_sequence(first, count, run.residents, stream, workspace)?;
+        let mut dispatches = self.prepare_device_sequence(first, count, run, stream, workspace)?;
         let _span = nxrt_tracer::current_context()
             .or_else(nxrt_tracer::global_context)
             .map(|trace| {
@@ -8825,10 +8822,10 @@ impl RegionRouting {
     }
 
     fn prepare_device_sequence(
-        &self,
+        &mut self,
         first: usize,
         count: usize,
-        residents: &RegionValues,
+        run: &mut DeviceRun<'_, '_>,
         stream: &nxrt_ep_api::abi::PluginDeviceStream,
         mut workspace: Option<&mut DeviceWorkspace>,
     ) -> Result<Vec<nxrt_ep_api::abi::PreparedDeviceDispatch>> {
@@ -8836,10 +8833,20 @@ impl RegionRouting {
 
         let parts = &self.program.steps[first..first + count];
         let mut dispatches = Vec::with_capacity(parts.len());
-        for part in parts {
+        for (offset, part) in parts.iter().enumerate() {
             let RegionTarget::Device(call) = &part.runner else {
                 unreachable!("admitted Device sequence");
             };
+            // Every fresh Host source predates this contiguous Device run.
+            // Resolve each call once and prepare all uploads before enqueue.
+            let (resolved, transfers) = self.upload_device_inputs(
+                stream,
+                run.extents,
+                first + offset,
+                run.inputs,
+                run.residents,
+                workspace.as_deref_mut(),
+            )?;
             let inputs = part
                 .input_feeds
                 .iter()
@@ -8849,19 +8856,18 @@ impl RegionRouting {
                         return Ok(DeviceDispatchInput::EarlierOutput { call, output });
                     }
                     input
-                        .device_tensor(residents)
+                        .device_tensor(run.residents)
                         .map(DeviceDispatchInput::Resident)
                 })
                 .collect::<Result<Vec<_>>>()?;
-            let resolved = call.invocation.resolve_resident(None)?;
             let mut outputs = DevicePorts::allocate(&resolved, stream, workspace.as_deref_mut())?;
-            dispatches.push(call.invocation.prepare_sequence_dispatch(
+            dispatches.push(resolved.prepare_sequence_dispatch(
                 stream,
                 &inputs,
                 &mut outputs,
                 &mut Vec::new(),
-                None,
             )?);
+            self.last_transfer_count += transfers;
         }
         Ok(dispatches)
     }
@@ -9022,21 +9028,10 @@ impl RegionRouting {
                     return Ok(0);
                 };
                 let count = plan.calls;
-                let mut workspace = if automatic { workspace } else { None };
-                let parts = &self.program.steps[first..first + count];
-                for group in plan.refills.chunk_by(|a, b| a.call == b.call) {
-                    let (_, transfers) = self.upload_device_inputs(
-                        stream,
-                        run.extents,
-                        first + group[0].call,
-                        run.inputs,
-                        run.residents,
-                        workspace.as_deref_mut(),
-                    )?;
-                    self.last_transfer_count += transfers;
-                }
+                let workspace = if automatic { workspace } else { None };
                 let mut dispatches =
-                    self.prepare_device_sequence(first, count, run.residents, stream, workspace)?;
+                    self.prepare_device_sequence(first, count, run, stream, workspace)?;
+                let parts = &self.program.steps[first..first + count];
                 let mut sequence = stream.prepare_fixed_sequence(&mut dispatches)?;
                 // The sequence now owns the uploaded ports. Their Host
                 // sources keep their normal last uses, including publication.
