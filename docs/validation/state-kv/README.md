@@ -989,14 +989,20 @@ On Apple M5 Ultra, `fixed_invocation_reuses_only_exact_snapshots_across_private_
 uses two FP16 fields and one input and output of 32 bytes each. The first
 call uploads a 64-byte seed. Continuing from both returned fields uploads
 zero state bytes. Discarding the candidate or restoring a prior fork requires
-another 64-byte seed. Every step still transfers the input, output and
-64-byte state readback. The CPU sibling resumes after ANE teardown.
-These are logical payload counts from a functional test.
+another 64-byte seed. Three consecutive forwards in one private frame
+produce scores 30, 41 and 54. Each transfers 32 input and 32 output bytes.
+State readback totals 64 bytes at finish, down from 192 bytes for three
+individual calls. An abandoned frame performs no readback. After ANE
+teardown the CPU sibling resumes the final cut with score 69. These are
+logical payload counts from a functional test.
 
 The portable package check `fixed_package_maps_reversed_successors_and_retries_a_failed_readback`
 loads a relocated archive with two same-schema slots and a mock compiler.
-A fault after copying the first field preserves both published scalars.
-Retrying starts from the previous Host cut and advances exactly once.
+Each turn feeds the first score into a second invocation with a single
+state readback. A fault after copying the first field preserves both
+published scalars. Retrying starts from the previous Host cut and advances
+exactly one turn. `private_slot_frame_flushes_at_consumer_changes_and_discards_failed_chains`
+also checks the Device → Host → Device sequence and malformed follow-up feeds.
 
 On Apple M5 Ultra, `fixed_banks_cross_compiled_transitions_under_one_authority`
 also completes an asynchronous forward with only one free bank and

@@ -34,8 +34,8 @@ mod shared_input;
 pub use shared_input::{SharedStateInput, StateMigration, StateOwner};
 mod slots;
 pub use slots::{
-    BoundInvocation, PendingAppendChunk, PendingInvocation, SlotBinding, SlotRecovery, SlotResults,
-    SlotTrajectory, StateSlots, TensorLink,
+    BoundInvocation, PendingAppendChunk, PendingInvocation, SlotBinding, SlotFrame, SlotRecovery,
+    SlotResults, SlotTrajectory, StateSlots, TensorLink,
 };
 mod replacement;
 pub use replacement::RowReplacement;

@@ -7521,13 +7521,42 @@ fn fixed_invocation_reuses_only_exact_snapshots_across_private_frames() -> Resul
         result[output].as_tensor().unwrap().try_as_host_bytes()?,
         bytemuck::cast_slice::<_, u8>(&fill(21.))
     );
-    drop(call);
+    // The two banks can alternate indefinitely. Only ordinary results
+    // cross to Host until the outer writer requests the whole cut.
+    use nxrt_session::state::SlotFrame;
+    let mut calls = std::collections::BTreeMap::from([("cell".to_owned(), call)]);
+    let mut frame = SlotFrame::new(&mut calls, restored.clone());
+    for expected in [30., 41., 54.] {
+        let (next, outputs) = frame.apply("cell", &[(input, &x)])?;
+        let traffic = take_traffic();
+        assert_eq!(
+            (traffic.seed, traffic.input, traffic.output, traffic.read),
+            (0, 32, 32, 0)
+        );
+        assert_eq!(
+            outputs[output].as_tensor().unwrap().try_as_host_bytes()?,
+            bytemuck::cast_slice::<_, u8>(&fill(expected))
+        );
+        frame = next;
+    }
+    let mut final_cut = frame.finish()?;
+    assert_eq!(take_traffic().read, 64);
+    let abandoned = SlotFrame::new(&mut calls, final_cut.clone());
+    drop(abandoned.apply("cell", &[(input, &x)])?);
+    let traffic = take_traffic();
+    assert_eq!((traffic.seed, traffic.read), (0, 0));
+    drop(calls);
     books.check(0);
     let mut sibling = open(ExecutionProviderOrder::new(cpu).into())?.bind_slots(&binding)?;
     let resumed = sibling.apply(&mut restored, &[(input, &x)])?;
     assert_eq!(
         resumed[output].as_tensor().unwrap().try_as_host_bytes()?,
         bytemuck::cast_slice::<_, u8>(&fill(30.))
+    );
+    let resumed = sibling.apply(&mut final_cut, &[(input, &x)])?;
+    assert_eq!(
+        resumed[output].as_tensor().unwrap().try_as_host_bytes()?,
+        bytemuck::cast_slice::<_, u8>(&fill(69.))
     );
     Ok(())
 }

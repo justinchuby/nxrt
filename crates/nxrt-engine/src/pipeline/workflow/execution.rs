@@ -101,6 +101,9 @@ impl WorkflowNodeHost for ControlledWorkflowHost<'_, '_> {
             .map_or_else(Vec::new, WorkflowNodeHost::committed_tool_calls)
     }
     fn before_turn_commit(&mut self, turn: &TurnTransaction) -> anyhow::Result<()> {
+        if let Some(graphs) = self.invocations.as_deref_mut() {
+            graphs.before_turn_commit(turn)?;
+        }
         if let Some(host) = self.inner.as_deref_mut() {
             host.before_turn_commit(turn)?;
         }

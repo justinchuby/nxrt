@@ -657,6 +657,12 @@ fn fixed_package_maps_reversed_successors_and_retries_a_failed_readback() -> any
     let slots = &mut doc["pipeline"]["workflow"]["slot_groups"]["history"]["binding"]["slots"];
     slots["aux"] = slots["carry"].clone();
     slots["aux"]["bindings"]["step"] = json!({"input":"other","successor":"updated"});
+    // Consume the ordinary result while the private pair stays on Device.
+    doc["pipeline"]["workflow"]["steps"] = json!([
+        {"kind":"invoke","component":"step","inputs":{"x":"x"},"outputs":{"score":"mid"}},
+        {"kind":"invoke","component":"step","inputs":{"x":"mid"},"outputs":{"score":"result"}},
+        {"kind":"emit","value":"result","output":"total","mode":"replace"}
+    ]);
     save(root.path(), &doc)?;
     pack(root.path(), &zip)?;
     root.close()?;
@@ -682,22 +688,99 @@ fn fixed_package_maps_reversed_successors_and_retries_a_failed_readback() -> any
             .into_iter()
             .collect())
     };
-    for expected in [3., 5.] {
+    for expected in [6., 16.] {
         let out = program.run_tensors(&mut state, feeds()?)?;
         assert_eq!(out["total"].to_vec_f32()?, [expected]);
     }
     assert_eq!(counter.seeds.load(Ordering::Relaxed), 1);
+    assert_eq!(counter.stages.load(Ordering::Relaxed), 4);
+    assert_eq!(counter.reads.load(Ordering::Relaxed), 2);
     counter.fail.store(true, Ordering::Relaxed);
     let err = program.run_tensors(&mut state, feeds()?).err().unwrap();
     assert!(
         format!("{err:#}").contains("second field transfer failed"),
         "{err:#}"
     );
-    assert_eq!(state.export_fields("carry")?[0].1.to_vec_f32(), [5.]);
-    assert_eq!(state.export_fields("aux")?[0].1.to_vec_f32(), [14.]);
+    assert_eq!(state.export_fields("carry")?[0].1.to_vec_f32(), [16.]);
+    assert_eq!(state.export_fields("aux")?[0].1.to_vec_f32(), [25.]);
     let out = program.run_tensors(&mut state, feeds()?)?;
-    assert_eq!(out["total"].to_vec_f32()?, [7.]);
-    assert_eq!(state.export_fields("aux")?[0].1.to_vec_f32(), [16.]);
+    assert_eq!(out["total"].to_vec_f32()?, [36.]);
+    assert_eq!(state.export_fields("aux")?[0].1.to_vec_f32(), [45.]);
     assert_eq!(counter.seeds.load(Ordering::Relaxed), 2);
+    assert_eq!(counter.reads.load(Ordering::Relaxed), 4);
+    assert_eq!(counter.stages.load(Ordering::Relaxed), 8);
+    Ok(())
+}
+
+#[test]
+fn private_slot_frame_flushes_at_consumer_changes_and_discards_failed_chains() -> anyhow::Result<()>
+{
+    use nxrt_session::state::{SlotBinding, SlotFrame, StateSlots};
+    let counter = crate::negotiation::fixed::Counter::default();
+    let owners = [("prior", BundleOwner::new()), ("other", BundleOwner::new())];
+    let bind = |resources| -> anyhow::Result<_> {
+        Ok(InvocationSession::new(
+            fixed_pair_graph()?,
+            Arc::new(nxrt_loader::WeightStore::new()),
+            resources,
+            &owners,
+        )?
+        .bind_slots(&[
+            SlotBinding {
+                slot: "b",
+                input: "other",
+                successor: Some("updated"),
+            },
+            SlotBinding {
+                slot: "a",
+                input: "prior",
+                successor: Some("next"),
+            },
+        ])?)
+    };
+    let device = bind(fixed_resources(
+        counter.order()?,
+        12,
+        HostTensorAllocator::standalone(),
+    ))?;
+    let cpu = bind(cpu()?.into())?;
+    let seed = |name, n| -> anyhow::Result<_> {
+        Ok(cpu
+            .session()
+            .initial_fields(name, vec![("sum", Tensor::from_f32(&[1], &[n])?)])?)
+    };
+    let base = Arc::new(StateSlots::new(&[
+        ("a", seed("prior", 1.)?),
+        ("b", seed("other", 10.)?),
+    ])?);
+    let mut components = BTreeMap::from([("device".into(), device), ("host".into(), cpu)]);
+    let x = Tensor::from_f32(&[1], &[2.])?;
+    let feeds = [("x", &x)];
+    let start = SlotFrame::new(&mut components, base.clone());
+    let (one, _) = start.apply("device", &feeds)?;
+    let (two, _) = one.apply("device", &feeds)?;
+    assert_eq!(counter.reads.load(Ordering::Relaxed), 0);
+    assert!(two.apply("device", &[("unknown", &x)]).is_err());
+    assert_eq!(counter.reads.load(Ordering::Relaxed), 0);
+    let mut active = SlotFrame::new(&mut components, base.clone());
+    for (name, expected, reads) in [
+        ("device", 3., 0),
+        ("device", 5., 0),
+        ("host", 7., 1),
+        ("device", 9., 1),
+    ] {
+        let (next, outputs) = active.apply(name, &feeds)?;
+        assert_eq!(
+            outputs["score"].as_tensor().unwrap().to_vec_f32(),
+            [expected]
+        );
+        assert_eq!(counter.reads.load(Ordering::Relaxed), reads);
+        active = next;
+    }
+    let cut = active.finish()?;
+    assert_eq!(counter.reads.load(Ordering::Relaxed), 2);
+    assert_eq!(counter.seeds.load(Ordering::Relaxed), 3);
+    assert_eq!(cut.get("b")?.export_fields()?[0].1.to_vec_f32(), [18.]);
+    assert_eq!(base.get("b")?.export_fields()?[0].1.to_vec_f32(), [10.]);
     Ok(())
 }

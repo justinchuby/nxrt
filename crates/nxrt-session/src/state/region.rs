@@ -2,7 +2,7 @@
 //! never a mutable graph or a store during probing and compilation.
 mod fixed;
 use super::{Result, SessionError, rejected};
-pub(super) use fixed::FixedInvocation;
+pub(super) use fixed::{FixedBase, FixedInvocation, FixedStep};
 pub use fixed::{
     FixedBundleBinding, FixedBundleDrain, FixedBundleProgram, FixedBundleStep, FixedBundleUpload,
     FixedBundleVersion, FixedHostReadback, FixedOutputReadback, LocalFixedBundleDrain,

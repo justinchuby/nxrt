@@ -1,9 +1,11 @@
 //! Optional named bindings for native state. A caller chooses the transaction
 //! boundary by placing values in one handle. Grouping and retention are separate.
 use super::*;
+mod frame;
 use crate::state::{
     FixedBundleProgram, FixedBundleStep, FixedBundleVersion, StateHandle, VersionPin, WriteTicket,
 };
+pub use frame::SlotFrame;
 
 /// One local input, with an optional explicit successor for the logical slot.
 #[derive(Clone, Copy, Debug)]

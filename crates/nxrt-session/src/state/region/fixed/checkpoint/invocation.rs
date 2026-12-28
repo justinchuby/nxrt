@@ -15,6 +15,18 @@ pub(in crate::state) struct FixedInvocation {
     replica: Option<Replica>,
 }
 
+// The last completed bank and one reservation for the eventual Host cut.
+// Neither a submission nor a borrowed input survives synchronous dispatch.
+pub(in crate::state) struct FixedStep {
+    candidate: FixedBundleVersion,
+    fields: Vec<PendingHostTensor>,
+}
+
+pub(in crate::state) enum FixedBase<R> {
+    Roots(R),
+    Step(FixedStep),
+}
+
 impl FixedInvocation {
     pub(in crate::state) fn new(
         plan: FixedBundleProgram,
@@ -42,47 +54,56 @@ impl FixedInvocation {
         (&self.origin.provider, self.storage)
     }
 
-    pub(in crate::state) fn run<'a, 'b>(
+    pub(in crate::state) fn stage<'a, 'b>(
         &mut self,
         host: &HostTensorAllocator,
         feeds: impl Iterator<Item = Result<(&'a str, crate::HostTensorRef<'a>)>>,
-        roots: impl ExactSizeIterator<Item = &'b StateValue> + Clone,
-    ) -> Result<(HashMap<String, crate::SessionOutput>, StateSlots)> {
+        base: FixedBase<impl ExactSizeIterator<Item = &'b StateValue> + Clone>,
+    ) -> Result<(HashMap<String, crate::SessionOutput>, FixedStep)> {
         let origin = &self.origin;
         let layout = origin.bindings()?;
         let inputs = origin.inputs.layout("input")?.host_views(feeds)?;
         let mut outputs = FixedOutputReadback::reserve(origin.outputs.layout("output")?, host)?;
-        let fields = layout.reserve(host)?;
-        // Sizes are fixed and checked at admission. Host staging must
-        // succeed before even a cold upload touches provider state.
-        if roots.len() != layout.slots.len() {
-            return Err(rejected(format!(
-                "fixed invocation expected {} bound states, received {}. Rebind every source input",
-                layout.slots.len(),
-                roots.len()
-            )));
-        }
-        let cached = self.replica.take().filter(|r| {
-            roots
-                .clone()
-                .zip(&r.keys)
-                .all(|(value, key)| key.matches(value))
-        });
-        // On a miss the stale bank must be free before seed (two banks suffice).
-        let base: Box<dyn FeedbackSnapshot> = match cached {
-            Some(replica) => replica.bank,
-            None => {
-                let values = layout
-                    .slots
-                    .iter()
-                    .zip(roots)
-                    .map(|(slot, value)| (slot.name.as_str(), value.clone()))
-                    .collect::<Vec<_>>();
-                origin.upload(
-                    &mut *self.kernel,
-                    &StateSlots::new(&values)?,
-                    self.storage.state_bytes,
-                )?
+        let (base, fields) = match base {
+            FixedBase::Step(previous) => {
+                self.check(&previous)?;
+                (previous.candidate.value, previous.fields)
+            }
+            FixedBase::Roots(roots) => {
+                let fields = layout.reserve(host)?;
+                // Sizes are fixed and checked at admission. Host staging must
+                // succeed before even a cold upload touches provider state.
+                if roots.len() != layout.slots.len() {
+                    return Err(rejected(format!(
+                        "fixed invocation expected {} bound states, received {}. Rebind every source input",
+                        layout.slots.len(),
+                        roots.len()
+                    )));
+                }
+                let cached = self.replica.take().filter(|r| {
+                    roots
+                        .clone()
+                        .zip(&r.keys)
+                        .all(|(value, key)| key.matches(value))
+                });
+                // On a miss the stale bank must be free before seed (two banks suffice).
+                let base: Box<dyn FeedbackSnapshot> = match cached {
+                    Some(replica) => replica.bank,
+                    None => {
+                        let values = layout
+                            .slots
+                            .iter()
+                            .zip(roots)
+                            .map(|(slot, value)| (slot.name.as_str(), value.clone()))
+                            .collect::<Vec<_>>();
+                        origin.upload(
+                            &mut *self.kernel,
+                            &StateSlots::new(&values)?,
+                            self.storage.state_bytes,
+                        )?
+                    }
+                };
+                (base, fields)
             }
         };
         let mut views = outputs.views()?;
@@ -92,6 +113,23 @@ impl FixedInvocation {
             .stage(&*base, &inputs, &mut views)
             .map_err(|e| origin.error("stage", e))?;
         let candidate = origin.version(next);
+        Ok((outputs.into_map(), FixedStep { candidate, fields }))
+    }
+
+    fn check(&self, step: &FixedStep) -> Result<()> {
+        if !Arc::ptr_eq(&self.origin, &step.candidate.origin) {
+            return Err(rejected(
+                "foreign fixed step. Finish it on its original component before changing programs"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(in crate::state) fn finish(&mut self, step: FixedStep) -> Result<StateSlots> {
+        self.check(&step)?;
+        let FixedStep { candidate, fields } = step;
+        let layout = self.origin.bindings()?;
         let result = candidate.read_reserved(layout, fields)?;
         if let Some(bank) = candidate.value.into_movable() {
             let keys = layout
@@ -101,6 +139,6 @@ impl FixedInvocation {
                 .collect::<Result<_>>()?;
             self.replica = Some(Replica { keys, bank });
         }
-        Ok((outputs.into_map(), result))
+        Ok(result)
     }
 }

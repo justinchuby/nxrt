@@ -9,7 +9,7 @@ Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separatio
 - Select fixed-bundle programs in provider order. Scope snapshots to one compiled program and validate the reported capacity before dispatch. Replicate complete, explicitly bound Host checkpoints matching slot, owner and schema. Keep retention, writer transfer, fallback and publication explicit. Allow moving a completion wait independently of the write ticket when the provider permits it.
 - Import nonempty KV against the intersection of all graph consumers. Return independent Host copies only on explicit export.
 - Keep borrowed Host inputs to guarded, feedback and opaque state calls scoped to synchronous execution. Return owned candidates before publication.
-- Support caller-owned private slot frames. Check all graph successors before replacing any slot and leave workflow publication to the caller.
+- Support caller-owned private slot frames. Defer fixed readback only within one complete replacement chain. Materialize before another state consumer or frame completion. Check all graph successors before replacing any slot and leave workflow publication to the caller.
 - Validate optional fork promotion against the exact parent epoch and direct child lineage. Share only complete immutable snapshots.
 - Recover exact invocation boundaries under one writer. Use prefix forks only across proven direct appends with an explicit store guarantee. Pin displaced values across imports and never infer recoverability from tensor shape.
 - Intersect shared input constraints and verify owner identity before initialization. Enforce each graph's read preconditions at invocation.
