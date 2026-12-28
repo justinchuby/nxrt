@@ -197,6 +197,24 @@ starts fresh. The model generates an unconditional clip at the checkpoint
 length. There is no text encoder. Use original FP32 SafeTensors weights.
 PyTorch pickle files, custom betas and variable-length cropping are unsupported.
 
+## AudioLDM2 prediction
+
+Call `AudioUnet { batch, height, width, tokens: [n0, n1] }.import(...)`
+on a local `AudioLDM2UNet2DConditionModel` directory, then use
+`into_transformer()` to package the standalone noise prediction.
+Supply FP32 `sample` [B,C,H,W], `timestep` [B], `encoder_hidden_states`
+[B,n0,d0], `encoder_hidden_states_1` [B,n1,d1] and corresponding
+`encoder_attention_mask` [B,n0] and `encoder_attention_mask_1` [B,n1].
+Use 1 to keep a token and 0 to discard it. Supply all ones for an
+unmasked sequence. Read `noise_pred` with the latent sample shape.
+
+The dual-encoder profile reads F16, BF16 or F32 weights directly, with
+FP32 computation. In each resolution's `cross_attention_dim` list,
+slots 0 and 1 use the first encoder, slots 2 and 3 the second. A null
+slot runs two self-attentions. Each active encoder must have a consistent
+width across resolutions. Prompt encoding, sampling and waveform decoding
+are separate stages.
+
 ## Video U-Net prediction
 
 Use `VideoUnet { batch, frames, height, width, tokens }.import_motion(...)`

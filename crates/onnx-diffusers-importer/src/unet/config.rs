@@ -15,7 +15,14 @@ pub(super) struct SpatioTemporal {
     pub ids: usize,
 }
 
+enum Source<'a> {
+    Image(&'a Inventory),
+    Pixel,
+    Video(VideoUnet),
+    Audio,
+}
 pub(super) struct Config {
+    pub audio: Option<audio::Routes>,
     pub temporal: Option<SpatioTemporal>,
     pub output_channels: usize,
     pub motion: Option<Motion>,
@@ -58,21 +65,31 @@ impl Config {
             .get(&Role::Denoiser)
             .context("missing denoiser")?
             .config;
-        Self::read(c, Some(i), xl, None)
+        Self::read(c, Source::Image(i))
     }
     pub(super) fn pixel(c: &Value) -> Result<Self> {
-        Self::read(c, None, false, None)
+        Self::read(c, Source::Pixel)
     }
     pub(super) fn video(c: &Value, geometry: VideoUnet) -> Result<Self> {
-        Self::read(c, None, false, Some(geometry))
+        Self::read(c, Source::Video(geometry))
     }
-    fn read(
-        c: &Value,
-        inventory: Option<&Inventory>,
-        xl: bool,
-        video: Option<VideoUnet>,
-    ) -> Result<Self> {
-        let pixel = inventory.is_none() && video.is_none();
+    pub(super) fn audio(c: &Value) -> Result<Self> {
+        Self::read(c, Source::Audio)
+    }
+    fn read(c: &Value, source: Source<'_>) -> Result<Self> {
+        let pixel = matches!(source, Source::Pixel);
+        let dual = matches!(source, Source::Audio);
+        let video = if let Source::Video(g) = source {
+            Some(g)
+        } else {
+            None
+        };
+        let inventory = if let Source::Image(i) = source {
+            Some(i)
+        } else {
+            None
+        };
+        let xl = inventory.is_some_and(|i| i.pipeline == Pipeline::StableDiffusionXLPipeline);
         let mut fields = c.as_object().context("expected config object")?.clone();
         for key in [
             "_diffusers_version",
@@ -158,6 +175,8 @@ impl Config {
                 "_class_name",
                 json!(if pixel {
                     "UNet2DModel"
+                } else if dual {
+                    "AudioLDM2UNet2DConditionModel"
                 } else if svd {
                     "UNetSpatioTemporalConditionModel"
                 } else if video.is_some() {
@@ -343,7 +362,18 @@ impl Config {
             channels > 0 && output_channels > 0 && (svd || output_channels == channels),
             "check latent and text widths"
         );
-        let cross = if let Some(i) = inventory {
+        let audio = if dual {
+            Some(audio::Routes::parse(
+                take("cross_attention_dim"),
+                &down,
+                &up,
+            )?)
+        } else {
+            None
+        };
+        let cross = if dual {
+            None
+        } else if let Some(i) = inventory {
             let cross = usize::try_from(i.conditioning_width)?;
             ensure!(
                 channels == usize::try_from(i.latent_channels)?
@@ -398,6 +428,7 @@ impl Config {
         );
         let time = widths[0] * 4;
         Ok(Self {
+            audio,
             output_channels,
             temporal,
             motion,

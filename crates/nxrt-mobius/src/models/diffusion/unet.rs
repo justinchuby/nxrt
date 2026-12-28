@@ -1,5 +1,8 @@
 //! Conditional spatial denoiser with skip connections at each resolution.
-use super::{GroupNorm, ResidualBlock, SpatialContext, SpatialTransformer, TimeEmbedding, invalid};
+use super::{
+    EncoderContext, GroupNorm, ResidualBlock, SpatialContext, SpatialTransformer, TimeEmbedding,
+    invalid,
+};
 use crate::{
     Result,
     builder::{Module, OpBuilder, Value},
@@ -9,7 +12,8 @@ use crate::{
 use nxrt_ir::Attribute;
 
 pub enum UnetAttention {
-    Context(Box<SpatialTransformer>),
+    /// Ordered spatial transformers. None selects a second self-attention.
+    Context(Vec<(Option<usize>, SpatialTransformer)>),
     Raster {
         norm: GroupNorm,
         attention: Box<crate::models::spatial_prompt_encoder::PromptAttention>,
@@ -47,7 +51,7 @@ type Map = (Value, usize);
 struct Condition<'a> {
     ctx: &'a SpatialContext<'a>,
     time: Value,
-    text: Option<&'a Value>,
+    contexts: &'a [EncoderContext<'a>],
 }
 
 impl Condition<'_> {
@@ -60,15 +64,23 @@ impl Condition<'_> {
         }
         if let Some(attn) = &layer.attention {
             y = match attn {
-                UnetAttention::Context(layer) => layer.forward(
-                    op,
-                    self.ctx,
-                    &y,
-                    width,
-                    self.text.ok_or_else(|| {
-                        invalid("UNet cross attention requires text conditioning")
-                    })?,
-                )?,
+                UnetAttention::Context(layers) => {
+                    if layers.is_empty() {
+                        return Err(invalid("empty UNet attention sequence"));
+                    }
+                    for (source, layer) in layers {
+                        let context = source
+                            .map(|index| {
+                                self.contexts
+                                    .get(index)
+                                    .copied()
+                                    .ok_or_else(|| invalid("missing UNet encoder context"))
+                            })
+                            .transpose()?;
+                        y = layer.conditioned(op, self.ctx, &y, width, context)?;
+                    }
+                    y
+                }
                 UnetAttention::Raster {
                     norm,
                     attention,
@@ -120,6 +132,19 @@ impl ConditionalUnet {
         text: Option<&Value>,
         extra: Option<&Value>,
     ) -> Result<Value> {
+        let context = text.map(EncoderContext::from);
+        self.forward_with_contexts(op, ctx, sample, timestep, context.as_slice(), extra)
+    }
+
+    pub fn forward_with_contexts(
+        &self,
+        op: &mut OpBuilder<'_>,
+        ctx: &SpatialContext<'_>,
+        sample: &Value,
+        timestep: Value,
+        contexts: &[EncoderContext<'_>],
+        extra: Option<&Value>,
+    ) -> Result<Value> {
         self.validate()?;
         let mut embedding = self.time.forward(op, timestep)?;
         if let Some(extra) = extra {
@@ -141,7 +166,11 @@ impl ConditionalUnet {
             )?;
             time = op.reshape_to(&time, &[-1, d])?;
         }
-        let cond = Condition { ctx, time, text };
+        let cond = Condition {
+            ctx,
+            time,
+            contexts,
+        };
         let mut h = ctx.conv(op, &self.input, sample, self.channels, 3)?;
         let mut skips = vec![h.clone()];
         for stage in &self.down {

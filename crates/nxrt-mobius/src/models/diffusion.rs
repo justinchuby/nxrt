@@ -1,6 +1,6 @@
 //! Source-neutral conditioning modules for spatial and transformer denoisers.
 mod attention;
-pub use attention::{ContextBlock, RasterProjection, SpatialTransformer};
+pub use attention::{ContextBlock, EncoderContext, RasterProjection, SpatialTransformer};
 mod residual;
 use super::absolute_seq2seq::unsqueeze;
 use crate::{
