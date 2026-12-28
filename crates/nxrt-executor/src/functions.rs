@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -618,12 +619,26 @@ fn legalize_functions_for_provider(
     )
 }
 
+/// Return an independent graph for callers that need to mutate it.
 pub fn legalize_for_placement(
     graph: &Graph,
     providers: &[ProviderPlacement],
     limits: &OnnxLoadLimits,
     executor_owns_node: fn(&Node) -> bool,
 ) -> Result<(Graph, bool)> {
+    let (source, expanded) = placement_source(graph, providers, limits, executor_owns_node)?;
+    Ok((source.into_owned(), expanded))
+}
+
+/// Validate the full source budget even when placement can borrow the graph.
+/// A private graph may inherit lexical function catalogs without expanding
+/// a call. Only the boolean indicates a change to source node coordinates.
+pub fn placement_source<'g>(
+    graph: &'g Graph,
+    providers: &[ProviderPlacement],
+    limits: &OnnxLoadLimits,
+    executor_owns_node: fn(&Node) -> bool,
+) -> Result<(Cow<'g, Graph>, bool)> {
     if providers.is_empty() {
         return Err(PreparationError::Internal(
             "heterogeneous placement requires at least one provider".into(),
@@ -631,26 +646,25 @@ pub fn legalize_for_placement(
     }
     let mut budget = IrFunctionExpansionBudget::new(limits);
     budget.graph(graph, 0)?;
+    if !contains_model_function_calls(graph) {
+        return Ok((Cow::Borrowed(graph), false));
+    }
     let mut planned_graph = graph.clone();
-    let legalized = if contains_model_function_calls(&planned_graph) {
-        let bound = function_legalization_bound(&planned_graph);
-        let providers: Vec<_> = providers
-            .iter()
-            .map(|slot| slot.provider.as_ref())
-            .collect();
-        legalize_function_fallbacks(
-            &mut planned_graph,
-            &providers,
-            bound,
-            &mut budget,
-            0,
-            executor_owns_node,
-            FunctionBodyScope::Placement,
-        )?
-    } else {
-        false
-    };
-    Ok((planned_graph, legalized))
+    let bound = function_legalization_bound(graph);
+    let providers: Vec<_> = providers
+        .iter()
+        .map(|slot| slot.provider.as_ref())
+        .collect();
+    let legalized = legalize_function_fallbacks(
+        &mut planned_graph,
+        &providers,
+        bound,
+        &mut budget,
+        0,
+        executor_owns_node,
+        FunctionBodyScope::Placement,
+    )?;
+    Ok((Cow::Owned(planned_graph), legalized))
 }
 
 /// Bound the cumulative cost of portable function expansion before trying

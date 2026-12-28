@@ -580,7 +580,7 @@ fn build_ordered_with_policy(
         };
         return mixed::build(
             plan,
-            &graph,
+            &Arc::new(graph),
             &weights,
             &slots,
             &cpu,
@@ -799,7 +799,7 @@ fn build_ordered_with_policy(
                 Ok(None)
             )
         {
-            let (source, changed) = nxrt_executor::legalize_for_placement(
+            let (source, changed) = nxrt_executor::placement_source(
                 &graph,
                 &slots,
                 limits,
@@ -863,7 +863,7 @@ fn build_ordered_with_policy(
                             if shape_refusal.is_none() {
                                 // The budget audit does not validate inferred shapes
                                 // or rule out compatibility nodes inside live calls.
-                                let (source, changed) = nxrt_executor::legalize_for_placement(
+                                let (source, changed) = nxrt_executor::placement_source(
                                     &graph,
                                     &slots,
                                     limits,

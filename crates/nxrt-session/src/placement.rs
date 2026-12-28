@@ -34,7 +34,7 @@ use nxrt_cost_model::{
 mod preferences;
 mod singletons;
 use nxrt_ep_api::{EpId, ExecutionProvider, SharedWeightGroup, WeightId};
-use nxrt_executor::legalize_for_placement;
+use nxrt_executor::placement_source;
 use nxrt_ir::{DeviceId, Graph, NodeId, ValueId, WeightRef};
 use nxrt_loader::{OnnxLoadLimits, WeightStore};
 use nxrt_memory_api::Tier;
@@ -3124,10 +3124,9 @@ impl PlacementPlanner {
                 } else {
                     |_| false
                 };
-                let (planned, legalized) =
-                    legalize_for_placement(graph, providers, limits, structural)?;
+                let (planned, legalized) = placement_source(graph, providers, limits, structural)?;
                 hard.validate_source(&planned)?;
-                (std::borrow::Cow::Owned(planned), legalized)
+                (planned, legalized)
             }
         };
         let shapes = if declared_cover.is_some() {
@@ -3249,12 +3248,10 @@ impl PlacementPlanner {
             )
         } else if let Some((ep, _)) = assigned_device {
             let (slot, _) = fixed_slot.expect("the assigned Device has a fixed provider slot");
-            let cover = plan_assigned(
-                planned_graph.into_owned(),
-                legalized,
-                std::slice::from_ref(slot),
-                |_| Some(ep),
-            )?;
+            let cover =
+                plan_assigned(planned_graph, legalized, std::slice::from_ref(slot), |_| {
+                    Some(ep)
+                })?;
             (
                 cover,
                 PlacementEvidence::Regions {
@@ -3272,12 +3269,9 @@ impl PlacementPlanner {
                 shared_weights: &shared_weights,
                 held: &held,
             })?;
-            let cover = plan_assigned(
-                planned_graph.into_owned(),
-                legalized,
-                &provider_slots,
-                |node| decisions.get(&node).map(|decision| decision.ep),
-            )?;
+            let cover = plan_assigned(planned_graph, legalized, &provider_slots, |node| {
+                decisions.get(&node).map(|decision| decision.ep)
+            })?;
             (cover, PlacementEvidence::Singletons(decisions))
         };
         if let Some((_, Some(device))) = assigned_device {
