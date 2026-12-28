@@ -175,12 +175,18 @@ governed Host bytes above the prefilled baseline were as follows.
 | Retained at the fork point | Independent snapshots | Eight forks |
 | --- | ---: | ---: |
 | Before sharing (f25cfda36 with the test added) | 2,110,104 | 2,110,104 |
-| With active snapshot sharing | 2,110,104 | 263,763 |
+| One shared snapshot (03454129c) | 2,110,104 | 263,763 |
+| Reuse the live Host tensor map | 2,110,104 | 262,496 |
 
-The 87.5% reduction applies to retained snapshot grants in this fixture.
-The test checks the ratio without fixing a byte size. The final pin must
-release the grant. Export must write identical bytes with the same total
-Host charge at the first write. Each branch then gets a distinct three-bit
+The last change avoids copying two FP32 tensors of 32,768 rows each
+(262,144 bytes) on the first fork. The test checks map identity directly.
+This fixture still reserves the payload because its allocator lacks
+matching funding proof. Only 1,267 bytes of duplicate descriptors leave
+the ledger. Temporary file export requires no such retained quota. The
+test compares file bytes and accounts for this difference at the first
+write. The final pin must release the grant.
+
+Each branch then gets a distinct three-bit
 suffix in a second run. Check every key and cumulative value, the next
 token and the original parent's continuation. Mutable decoder restores,
 file scratch, RSS and execution time are outside the fork-point comparison.

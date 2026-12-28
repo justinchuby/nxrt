@@ -2,6 +2,7 @@
 //! admission remains above the engine; opaque captures cannot cross engines.
 
 use super::*;
+use crate::native_decode::NativeSnapshotPurpose;
 use nxrt_memory_api::Tier;
 use nxrt_memory_governor::{MemoryGovernor, MemoryLease};
 
@@ -468,6 +469,14 @@ impl Engine {
         &mut self,
         session: SessionId,
     ) -> anyhow::Result<NativeSessionSnapshot> {
+        self.capture_native_host(session, NativeSnapshotPurpose::Independent)
+    }
+
+    fn capture_native_host(
+        &mut self,
+        session: SessionId,
+        purpose: NativeSnapshotPurpose,
+    ) -> anyhow::Result<NativeSessionSnapshot> {
         self.require_native_snapshot_backend()?;
         super::native_proposer_state::NativeProposerState::require_supported(
             self.native_proposer.as_ref(),
@@ -496,13 +505,15 @@ impl Engine {
             logical.tokens.len()
         );
         // Logical history is an immutable shared owner, not another payload copy.
-        let bytes = native.snapshot_reservation_bytes()?;
+        let bytes = native.snapshot_reservation_for(purpose)?;
         let lease = reserve(self.governor.memory(), bytes).with_context(|| {
             format!("reserve complete state capture for native session {session}")
         })?;
-        let mut state = native.snapshot_past().with_context(|| {
-            format!("capture complete executable state of native session {session}")
-        })?;
+        let mut state = native
+            .snapshot_past_with_purpose(purpose)
+            .with_context(|| {
+                format!("capture complete executable state of native session {session}")
+            })?;
         state.retain_snapshot_lease(lease);
         Ok(NativeSessionSnapshot {
             origin: self.session_fork_origin,
@@ -609,15 +620,20 @@ impl Engine {
         {
             None
         } else {
+            let purpose = if outgoing.is_some() && pinned.is_none() {
+                NativeSnapshotPurpose::Retained
+            } else {
+                NativeSnapshotPurpose::Temporary
+            };
             let lease = reserve(
                 self.governor.memory(),
-                native.installation_undo_reservation_bytes()?,
+                native.snapshot_reservation_for(purpose)?,
             )
             .with_context(|| {
                 format!("reserve rollback state before restoring native session {target}")
             })?;
             Some((
-                native.snapshot_installation_undo().with_context(|| {
+                native.snapshot_past_with_purpose(purpose).with_context(|| {
                     format!("reserve rollback state descriptors and capture the complete boundary before restoring native session {target}")
                 })?,
                 lease,
@@ -744,7 +760,7 @@ impl Engine {
                 })?;
             (retained.snapshot(), retained.proposer(), &logical.tokens)
         } else {
-            capture = self.capture_native_session(session)?;
+            capture = self.capture_native_host(session, NativeSnapshotPurpose::Temporary)?;
             (&capture.state, &capture.proposer, &capture.tokens)
         };
         let bytes = self.write_native_boundary(state, proposer, tokens, writer, limits)?;

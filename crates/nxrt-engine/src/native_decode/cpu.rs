@@ -665,7 +665,7 @@ impl CpuKvSnapshotRows {
             live.checked_mul(row_bytes)
                 .context("CPU KV live row byte size overflow")?,
         )?);
-        if matches!(purpose, super::NativeSnapshotPurpose::InstallationUndo)
+        if purpose != super::NativeSnapshotPurpose::Independent
             && let Some(backing) = &rows.backing
         {
             // Only this fresh serialized row copy; the live binding is untouched.

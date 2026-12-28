@@ -117,7 +117,8 @@ impl Engine {
             logical.retained_execution = Some(shared);
             return Ok(());
         }
-        let bytes = native.snapshot_reservation_bytes()?;
+        let purpose = crate::native_decode::NativeSnapshotPurpose::Retained;
+        let bytes = native.snapshot_reservation_for(purpose)?;
         let required = native.has_semantic_node_state()?
             || super::native_proposer_state::NativeProposerState::requires_owner_retention(
                 self.native_proposer.as_ref(),
@@ -126,35 +127,37 @@ impl Engine {
         if let Some(hook) = TEST_NATIVE_OWNER_ADMISSION.with(|slot| slot.borrow_mut().take()) {
             hook(bytes)?;
         }
-        let lease = match nxrt_memory_governor::MemoryGovernor::reserve(
-            self.governor.memory(), nxrt_memory_api::Tier::Host, bytes,
-            Holder::NativeSessionSnapshot.role(), Holder::NativeSessionSnapshot.id(),
-        ) {
-            Ok(lease) => Some(lease),
-            Err(nxrt_memory_api::MemoryError::TierExhausted { .. }) if !required => {
-                // Ordinary replay already reconstructs this graph's KV. Its
-                // retained boundary is advisory; refusing that cache must
-                // not turn an otherwise admissible owner switch into an
-                // error. Fork preparation still requires an actual capsule.
-                None
-            }
-            Err(error) => return Err(error).context("admit dormant Native owner state before switching conversations; release Host headroom or close an inactive conversation"),
+        // With a shared past, the first new allocation can be the snapshot
+        // header itself. Apply the same admission policy to both grants.
+        let capture = (|| -> anyhow::Result<_> {
+            let lease = super::native_session_snapshot::reserve(self.governor.memory(), bytes)?;
+            let snapshot = native.snapshot_past_with_purpose(purpose)?;
+            Ok((snapshot, lease))
+        })();
+        let host_refused = |error: &anyhow::Error| {
+            error.chain().any(|cause| {
+                matches!(
+                    cause.downcast_ref::<nxrt_memory_api::MemoryError>(),
+                    Some(nxrt_memory_api::MemoryError::TierExhausted { tier, .. }) if *tier == nxrt_memory_api::Tier::Host.name()
+                )
+            })
         };
-        let retained = if let Some(lease) = lease {
-            let snapshot = native.snapshot_past().context(
-                "capture the previous Native owner's executable boundary before switching",
-            )?;
-            let proposer = super::native_proposer_state::NativeProposerState::capture(
-                self.native_proposer.as_ref(),
-            )?;
-            Some(super::model::NativeRetainedExecution::new(
-                snapshot,
-                proposer,
-                Some(lease),
-                native.physical_output_origin().clone(),
-            ))
-        } else {
-            None
+        let retained = match capture {
+            Ok((snapshot, lease)) => {
+                let proposer = super::native_proposer_state::NativeProposerState::capture(
+                    self.native_proposer.as_ref(),
+                )?;
+                Some(super::model::NativeRetainedExecution::new(
+                    snapshot,
+                    proposer,
+                    Some(lease),
+                    native.physical_output_origin().clone(),
+                ))
+            }
+            // Ordinary replay can reconstruct advisory KV. Never skip an
+            // authoritative participant, a codec error or a failed allocation.
+            Err(error) if !required && host_refused(&error) => None,
+            Err(error) => return Err(error).context("admit dormant Native owner state before switching conversations; release Host headroom or close an inactive conversation"),
         };
         logical.retained_execution = retained;
         Ok(())
