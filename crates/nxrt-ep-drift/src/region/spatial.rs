@@ -350,6 +350,38 @@ macro_rules! conv3d_window {
 }
 
 #[test]
+fn fp32_staging_reads_complete_padded_tiles_only() {
+    for (iw, ow, pad, aligned) in [
+        (32, 32, 1, true),
+        (64, 64, 1, true),
+        (65, 65, 1, false),
+        (66, 64, 0, false),
+        (63, 64, 1, false),
+    ] {
+        let program = build_conv3d_half_program(
+            true,
+            true,
+            false,
+            2,
+            35,
+            None,
+            nxrt_ir::DataType::Float16,
+            false,
+            [1, 5, iw],
+            [1, 3, 3],
+            [1, 5, ow],
+            [1; 3],
+            [1; 3],
+            [0, 1, pad],
+            33,
+        );
+        assert_eq!(program.code.contains("int sl = x_tile * 8"), aligned);
+        assert_eq!(program.code.contains("int sl = s_first"), !aligned);
+        assert!(program.code.contains("simdgroup_float8x8"));
+    }
+}
+
+#[test]
 fn narrow_mma_requires_matching_activation_precision() {
     for (dtype, fragment) in [
         (nxrt_ir::DataType::Float16, "simdgroup_half8x8"),
@@ -1558,9 +1590,46 @@ MAIN_FUNCTION($0) {{
 "#
         )
     } else {
+        // Stage the 32 interior pixels with two vector reads per thread.
+        // Only the outside lanes fetch the two neighboring pixels.
+        let stage = if kw == 3 && pl == 1 && iw == ow && ow % 32 == 0 {
+            format!(
+                r#"
+        int sl = x_tile * 8 + sub * 2;
+        int offset = sub * 8;
+        float4 lo = ch_valid ? args.src.Read(src_row, ic_load, sl, b) : float4(0);
+        float4 hi = ch_valid ? args.src.Read(src_row, ic_load, sl+1, b) : float4(0);
+        #pragma unroll
+        for (int j=0; j<4; ++j) {{
+          InRow[ch_local][offset + j + 1] = lo[j];
+          InRow[ch_local][offset + j + 5] = hi[j];
+        }}
+        if (sub == 0) InRow[ch_local][0] = ch_valid && sl > 0 ? args.src.Read(src_row, ic_load, sl-1, b).w : 0.0f;
+        if (sub == 3) InRow[ch_local][33] = ch_valid && sl+2 < {src_slices} ? args.src.Read(src_row, ic_load, sl+2, b).x : 0.0f;
+"#
+            )
+        } else {
+            format!(
+                r#"
+        #pragma unroll
+        for (int s_step = 0; s_step < 3; ++s_step) {{
+          int sl = s_first + sub + s_step * 4;
+          float4 v = (ch_valid && sl >= 0 && sl < {src_slices})
+              ? args.src.Read(src_row, ic_load, sl, b)
+              : float4(0.0f);
+          int ix0 = sl * 4;
+          int p0 = ix0 - ix_start;
+          if (p0 >= 0 && p0 < {tile_in_row_w}) InRow[ch_local][p0] = (ix0 >= 0 && ix0 < {iw}) ? v.x : 0.0f;
+          if (p0 + 1 >= 0 && p0 + 1 < {tile_in_row_w}) InRow[ch_local][p0 + 1] = (ix0 + 1 >= 0 && ix0 + 1 < {iw}) ? v.y : 0.0f;
+          if (p0 + 2 >= 0 && p0 + 2 < {tile_in_row_w}) InRow[ch_local][p0 + 2] = (ix0 + 2 >= 0 && ix0 + 2 < {iw}) ? v.z : 0.0f;
+          if (p0 + 3 >= 0 && p0 + 3 < {tile_in_row_w}) InRow[ch_local][p0 + 3] = (ix0 + 3 >= 0 && ix0 + 3 < {iw}) ? v.w : 0.0f;
+        }}
+"#
+            )
+        };
         shader_template!(
             y_per_batch, x_tiles, pl, oh, oc, kd, sd, dd, pd, id, ih, kh, sh, dh, pt, ic,
-            src_slices, tile_in_row_w, iw, kw, kd_kh, w_load_fx, bias_epilogue, repair_v0,
+            stage, kw, kd_kh, w_load_fx, bias_epilogue, repair_v0,
             repair_v1;
             r#"
 MAIN_FUNCTION($0) {{
@@ -1598,19 +1667,7 @@ MAIN_FUNCTION($0) {{
       for (int ic0 = 0; ic0 < {ic}; ic0 += 32) {{
         int ic_load = ic0 + ch_local;
         bool ch_valid = ic_load < {ic};
-        #pragma unroll
-        for (int s_step = 0; s_step < 3; ++s_step) {{
-          int sl = s_first + sub + s_step * 4;
-          float4 v = (ch_valid && sl >= 0 && sl < {src_slices})
-              ? args.src.Read(src_row, ic_load, sl, b)
-              : float4(0.0f);
-          int ix0 = sl * 4;
-          int p0 = ix0 - ix_start;
-          if (p0 >= 0 && p0 < {tile_in_row_w}) InRow[ch_local][p0] = (ix0 >= 0 && ix0 < {iw}) ? v.x : 0.0f;
-          if (p0 + 1 >= 0 && p0 + 1 < {tile_in_row_w}) InRow[ch_local][p0 + 1] = (ix0 + 1 >= 0 && ix0 + 1 < {iw}) ? v.y : 0.0f;
-          if (p0 + 2 >= 0 && p0 + 2 < {tile_in_row_w}) InRow[ch_local][p0 + 2] = (ix0 + 2 >= 0 && ix0 + 2 < {iw}) ? v.z : 0.0f;
-          if (p0 + 3 >= 0 && p0 + 3 < {tile_in_row_w}) InRow[ch_local][p0 + 3] = (ix0 + 3 >= 0 && ix0 + 3 < {iw}) ? v.w : 0.0f;
-        }}
+{stage}
         int ic_w = ic0 + lane;
         bool ic_valid = ic_w < {ic};
         float w_reg[8][{kw}];
@@ -1636,7 +1693,10 @@ MAIN_FUNCTION($0) {{
           for (int r = 0; r < 8; ++r) {{
             Ws[sg * 8 + r][lane] = w_reg[r][fx];
           }}
-          ucl::SyncThreads<WorkGroup, Local>();
+          // InRow spans the workgroup. Each SIMD group owns disjoint
+          // rows of Ws, so only the first and last taps fence InRow.
+          if (fx == 0) ucl::SyncThreads<WorkGroup, Local>();
+          else simdgroup_barrier(mem_flags::mem_threadgroup);
           #pragma unroll
           for (int kk = 0; kk < 32; kk += 8) {{
             simdgroup_float8x8 w_mat, x0, x1, x2, x3;
@@ -1650,7 +1710,8 @@ MAIN_FUNCTION($0) {{
             simdgroup_multiply_accumulate(c2, w_mat, x2, c2);
             simdgroup_multiply_accumulate(c3, w_mat, x3, c3);
           }}
-          ucl::SyncThreads<WorkGroup, Local>();
+          if (fx + 1 == {kw}) ucl::SyncThreads<WorkGroup, Local>();
+          else simdgroup_barrier(mem_flags::mem_threadgroup);
         }}
       }}
     }}
