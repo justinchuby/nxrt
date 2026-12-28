@@ -71,6 +71,11 @@ let result = engine.generate_native_at_version(base, revised, Some(control))?;
 ```
 
 The optional `GenerationControl` can cancel the buffered turn before commit.
+For a destructive edit, a matching pin on the active Host decoder can
+protect the complete original version, including its proposer. Otherwise
+the turn shares the immutable past and saves independent mutable state.
+The forward still needs its working memory. On abort the decoder regains
+the original conditioning and funding, even if a new input is bound.
 A conflict requires reconciling the input with the current conversation
 even if the old and new histories have identical lengths. Tool execution
 and durable result delivery stay with the caller.

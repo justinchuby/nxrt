@@ -901,6 +901,62 @@ fn add_random_target(root: &Path) -> anyhow::Result<()> {
 }
 
 #[test]
+fn pinned_replacement_failure_restores_target_and_proposer_rng() -> anyhow::Result<()> {
+    let root = session_fixture()?;
+    add_random_target(root.path())?;
+    let mut tested = engine(root.path())?;
+    let mut reference = engine(root.path())?;
+    let id = tested.create_session()?;
+    let oracle = reference.create_session()?;
+    tested.generate_in_session(id, request([0, 1], 5))?;
+    reference.generate_in_session(oracle, request([0, 1], 5))?;
+    let pin = tested.checkpoint_native_session(id)?;
+    let before = tested.native_session.as_mut().unwrap().snapshot_past()?;
+    assert!(!before.semantic_contents().is_empty());
+    let head = peek_head(&tested)?;
+    let hidden = tested
+        .native_session
+        .as_ref()
+        .unwrap()
+        .primary_conditioning()
+        .unwrap()
+        .to_vec();
+    let control = crate::GenerationControl::new().with_checkpoint(|boundary| {
+        if boundary == crate::GenerationBoundary::AfterVerifier {
+            anyhow::bail!("injected replacement failure after verification");
+        }
+        Ok(())
+    });
+    let edit = request([1, 0], 5);
+    let error = tested
+        .generate_in_session_with_control_callbacks(id, edit.clone(), control, None, None)
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("injected replacement failure"),
+        "{error:#}"
+    );
+    assert_eq!(tested.native_session_version(id)?, pin.version());
+    let after = tested.native_session.as_mut().unwrap().snapshot_past()?;
+    assert_eq!(after.semantic_contents(), before.semantic_contents());
+    assert_eq!(after.host_contents(), before.host_contents());
+    assert_eq!(after.cpu_kv_snapshot(), before.cpu_kv_snapshot());
+    assert_eq!(
+        tested
+            .native_session
+            .as_ref()
+            .unwrap()
+            .primary_conditioning(),
+        Some(hidden.as_slice())
+    );
+    assert_eq!(peek_head(&tested)?, head);
+    let actual = tested.generate_in_session(id, edit.clone())?;
+    let expected = reference.generate_in_session(oracle, edit)?;
+    assert_eq!(actual.token_ids, expected.token_ids);
+    assert_eq!(peek_head(&tested)?, peek_head(&reference)?);
+    Ok(())
+}
+
+#[test]
 fn native_mtp_sequential_random_target_rejection_matches_plain_rng_kv_and_continuation()
 -> anyhow::Result<()> {
     for accepted in [false, true] {

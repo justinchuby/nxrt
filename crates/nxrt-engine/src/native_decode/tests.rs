@@ -8387,6 +8387,39 @@ fn native_core_fork_preserves_conditioning_and_rebuilds_changed_request_kv() -> 
     let position = SessionPosition::new(tokens.len());
     let same_plan = engine.prepare_session_fork(source, position)?;
     let changed_plan = engine.prepare_session_fork(source, position)?;
+    // The new request is bound when rollback restores the prior input identity.
+    let native = engine.native_session.as_ref().unwrap();
+    let saved = native.past.version().unwrap();
+    let conditioning = native.conditioning_identity();
+    let base = engine.native_session_version(source)?;
+    engine
+        .native_session
+        .as_mut()
+        .unwrap()
+        .leave_request_bindings();
+    bind(&mut engine, 20.0)?;
+    let control = crate::GenerationControl::new();
+    let cancel = control.clone();
+    let control = control.with_checkpoint(move |boundary| {
+        if boundary == crate::GenerationBoundary::BeforeSemanticCommit {
+            assert!(cancel.cancel());
+        }
+        Ok(())
+    });
+    let error = engine
+        .generate_in_session_with_control_callbacks(source, request(&tokens), control, None, None)
+        .unwrap_err();
+    assert!(error.is::<crate::GenerationCancelled>(), "{error:#}");
+    assert_eq!(engine.native_session_version(source)?, base);
+    engine
+        .native_session
+        .as_mut()
+        .unwrap()
+        .leave_request_bindings();
+    let restored = engine.native_session.as_ref().unwrap();
+    assert_eq!(restored.conditioning_identity(), conditioning);
+    assert!(saved.matches(&restored.past));
+    bind(&mut engine, 10.0)?;
     let same = engine.fork_session(same_plan)?;
     let changed = engine.fork_session(changed_plan)?;
     engine.generate_in_session(source, request(&tokens))?;

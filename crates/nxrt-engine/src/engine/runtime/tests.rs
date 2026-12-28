@@ -2435,18 +2435,16 @@ fn native_cancelled_prompt_replacement_restores_exact_kv_contents() -> anyhow::R
                 snapshot_bytes,
                 "payload inventory semantics remain unchanged"
             );
-            snapshot
-                .retained_bytes()?
-                .checked_sub(snapshot.bytes())
-                .and_then(|descriptors| descriptors.checked_add(_lease.bytes()))
-                .context("test complete snapshot charge overflow")?
+            assert!(snapshot.shares_past_with(engine.native_session.as_ref().unwrap()));
+            assert_eq!(_lease.bytes(), snapshot_bytes);
+            snapshot.snapshot_header_bytes() + _lease.bytes()
         }
         _ => anyhow::bail!("replacement fixture requires a complete rollback boundary"),
     };
     assert_eq!(
         used(),
         before + complete_charge,
-        "copied descriptors and the explicit legacy payload quota must exactly match actual Host charges before mutation"
+        "the undo header and ungoverned payload quota must be the only new charges"
     );
 
     replacement_turn.abort(&mut engine, crate::pipeline::TurnAbortReason::Cancellation)?;

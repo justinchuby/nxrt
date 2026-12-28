@@ -268,6 +268,10 @@ pub(crate) enum NativeTurnBaseline {
         recurrent: Option<crate::native_decode::RecurrentStateSnapshot>,
         conditioning: crate::native_decode::NativeConditioningCheckpoint,
     },
+    Pinned {
+        boundary: NativeRetainedExecution,
+        live_funding: Option<crate::native_decode::NativeSnapshotFundingOwner>,
+    },
     Complete {
         snapshot: crate::native_decode::NativePastSnapshot,
         _lease: nxrt_memory_governor::MemoryLease,
@@ -283,6 +287,7 @@ impl NativeTurnBaseline {
             } => *rollback_position,
             Self::ExactCpu(boundary) => Some(boundary.position()),
             Self::PreservedPrefix { length, .. } | Self::CudaPrefix { length, .. } => Some(*length),
+            Self::Pinned { boundary, .. } => Some(boundary.snapshot().len()),
             Self::Complete { snapshot, .. } => Some(snapshot.len()),
         }
     }
@@ -560,20 +565,42 @@ impl NativeDecoderTurnParticipant {
                 if !native.supports_past_snapshots() {
                     return Err(PackageExecutionError::NativePromptReplacementUnavailable.into());
                 }
-                let bytes = native.snapshot_reservation_bytes()?;
-                let lease = nxrt_memory_governor::MemoryGovernor::reserve(
-                    engine.governor.memory(),
-                    nxrt_memory_api::Tier::Host,
-                    bytes,
-                    Holder::DecoderTurnSnapshot.role(),
-                    Holder::DecoderTurnSnapshot.id(),
-                )
-                .context("reserve host memory for atomic decoder prompt replacement")?;
-                NativeTurnBaseline::Complete {
-                    snapshot: native
-                        .snapshot_past()
-                        .context("capture complete native state before prompt replacement")?,
-                    _lease: lease,
+                if let Some(state) = engine.native_sessions.get(&session_id)
+                    && let Some(boundary) = engine.native_active_cut.get(
+                        NativeSessionVersion::capture(
+                            engine.session_fork_origin,
+                            session_id,
+                            state,
+                        ),
+                        native,
+                        engine.native_proposer.as_ref(),
+                    )?
+                {
+                    // A pin may carry its own storage grant. On abort the live
+                    // decoder must return to the funding it had before the edit.
+                    NativeTurnBaseline::Pinned {
+                        boundary,
+                        live_funding: native.snapshot_funding(),
+                    }
+                } else {
+                    // Keep the original map across destructive writes. Mutable
+                    // bindings, kernels and ungoverned payload still need admission.
+                    let purpose = crate::native_decode::NativeSnapshotPurpose::Retained;
+                    let bytes = native.snapshot_reservation_for(purpose)?;
+                    let lease = nxrt_memory_governor::MemoryGovernor::reserve(
+                        engine.governor.memory(),
+                        nxrt_memory_api::Tier::Host,
+                        bytes,
+                        Holder::DecoderTurnSnapshot.role(),
+                        Holder::DecoderTurnSnapshot.id(),
+                    )
+                    .context("reserve host memory for atomic decoder prompt replacement")?;
+                    NativeTurnBaseline::Complete {
+                        snapshot: native
+                            .snapshot_past_with_purpose(purpose)
+                            .context("capture complete native state before prompt replacement")?,
+                        _lease: lease,
+                    }
                 }
             } else if preserves_prefix
                 && let Some(checkpoint) = native
@@ -601,10 +628,13 @@ impl NativeDecoderTurnParticipant {
         };
         // Complete boundaries already own these bytes. Prefix-only and cold
         // boundaries still need semantic kernel undo independently of KV length.
-        let node_undo = if !matches!(&baseline, NativeTurnBaseline::Complete { .. })
-            && (native.supports_past_snapshots()
-                || matches!(&baseline, NativeTurnBaseline::CudaPrefix { .. }))
-        {
+        let has_undo_participants = native.supports_past_snapshots()
+            || matches!(&baseline, NativeTurnBaseline::CudaPrefix { .. });
+        let node_undo = if has_undo_participants
+            && !matches!(
+                &baseline,
+                NativeTurnBaseline::Complete { .. } | NativeTurnBaseline::Pinned { .. }
+            ) {
             let bytes = native.node_state_payload_bytes()?;
             if bytes == 0
                 && (!matches!(&baseline, NativeTurnBaseline::CudaPrefix { .. })
@@ -630,15 +660,18 @@ impl NativeDecoderTurnParticipant {
         } else {
             None
         };
-        let proposer_undo = (native.supports_past_snapshots()
-            || matches!(&baseline, NativeTurnBaseline::CudaPrefix { .. }))
-        .then(|| {
-            crate::engine::native_proposer_state::NativeProposerState::capture(
-                engine.native_proposer.as_ref(),
-            )
-        })
-        .transpose()
-        .context("admit the complete Native proposer undo boundary before executing a turn")?;
+        let proposer_undo = match &baseline {
+            NativeTurnBaseline::Pinned { boundary, .. } => Some(boundary.proposer().clone()),
+            _ if has_undo_participants => Some(
+                crate::engine::native_proposer_state::NativeProposerState::capture(
+                    engine.native_proposer.as_ref(),
+                )
+                .context(
+                    "admit the complete Native proposer undo boundary before executing a turn",
+                )?,
+            ),
+            _ => None,
+        };
         Ok(Self {
             #[cfg(feature = "native-cuda")]
             cuda_owner_swap: None,
@@ -785,6 +818,18 @@ impl NativeDecoderTurnParticipant {
                         native.rewind(length)
                     };
                     restored.and_then(|()| native.restore_conditioning_checkpoint(&conditioning))
+                }
+                NativeTurnBaseline::Pinned {
+                    boundary,
+                    live_funding,
+                } => {
+                    native.ensure_logical_state(self.identity)?;
+                    boundary.ensure_origin(native.physical_output_origin())?;
+                    native.restore_pinned_turn_snapshot(
+                        boundary.snapshot(),
+                        live_funding,
+                        &self.output_authority,
+                    )
                 }
                 NativeTurnBaseline::Complete { snapshot, _lease } => {
                     native.ensure_logical_state(self.identity)?;
