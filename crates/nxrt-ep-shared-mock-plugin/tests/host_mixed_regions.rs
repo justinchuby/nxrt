@@ -226,6 +226,23 @@ fn host_offers_compile_only_when_placement_accepts_them() -> Result<(), Box<dyn 
     assert_eq!(discovered.node_placement[&unselected], EpId(0));
     assert_eq!(discovered.node_placement[&cpu_node], EpId(1));
     assert!(discovered.transfers.is_empty());
+    let replacement = Arc::new(Default::default());
+    let error = execute(
+        &discovered,
+        &graph,
+        &replacement,
+        &providers,
+        &inputs,
+        &limits,
+    )
+    .expect_err("discovery must bind the initializer store before invoking the plugin");
+    assert!(
+        error
+            .to_string()
+            .contains("initializer store from discovery")
+    );
+    assert_eq!(unsafe { compiled() } - before, 2);
+
     let outputs = execute(&discovered, &graph, &weights, &providers, &inputs, &limits)?;
     assert_eq!(unsafe { compiled() } - before, 5);
     assert_eq!(outputs[0].to_vec_f32(), [-10., -21.]);
