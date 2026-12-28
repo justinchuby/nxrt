@@ -4,7 +4,7 @@
 use nxrt_ep_api::EpContext;
 use nxrt_ir::{Attribute, Graph, Node, NodeId};
 
-pub fn wrapper(graph: &Graph, partition: &str, ctx: &EpContext) -> Graph {
+pub fn wrapper(graph: &Graph, partition: &str, ctx: &EpContext<'_>) -> Graph {
     let mut result = Graph::new();
     result.set_opset_import("", 21);
     result.set_opset_import(nxrt_ir::EP_CONTEXT_DOMAIN, 1);
@@ -26,7 +26,7 @@ pub fn wrapper(graph: &Graph, partition: &str, ctx: &EpContext) -> Graph {
         ("partition_name", partition.as_bytes()),
         ("ep_sdk_version", ctx.ep_version.as_bytes()),
         ("hardware_architecture", ctx.device_fingerprint.as_bytes()),
-        ("ep_cache_context", ctx.data.as_slice()),
+        ("ep_cache_context", ctx.data.as_ref()),
     ] {
         node.attributes
             .insert(key.into(), Attribute::String(value.to_vec()));

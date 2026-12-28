@@ -7933,7 +7933,7 @@ mod tests {
         cursor.read_str().unwrap(); // tensor name
         let offset = cursor.pos;
         assert_eq!(cursor.read_u32(), Some(QNN_TENSOR_TYPE_STATIC));
-        binary.data[offset..offset + 4]
+        binary.data.to_mut()[offset..offset + 4]
             .copy_from_slice(&QNN_TENSOR_TYPE_UPDATEABLE_STATIC.to_le_bytes());
         assert!(
             !rt.inspect_context_binary(&binary.data)

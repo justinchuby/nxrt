@@ -3848,7 +3848,7 @@ pub trait ExecutionProvider: Send + Sync {
     /// Produce the runtime [`EpContext`] for this EP's freshly compiled subgraph
     /// (the EPContext dump path calls this). Default: unsupported — an EP with no
     /// compile step returns [`EpError::UnsupportedContext`].
-    fn save_context(&self) -> Result<EpContext> {
+    fn save_context(&self) -> Result<EpContext<'static>> {
         Err(EpError::UnsupportedContext {
             ep: self.name().to_string(),
         })
@@ -3861,13 +3861,14 @@ pub trait ExecutionProvider: Send + Sync {
         _graph: &Graph,
         _nodes: &[NodeId],
         _partition_name: &str,
-    ) -> Result<EpContext> {
+    ) -> Result<EpContext<'static>> {
         self.save_context()
     }
 
     /// Explicitly replace the provider's active context. Session replay uses
     /// [`Self::bind_context`] to keep the executable local to its graph.
-    fn load_context(&self, ctx: &EpContext) -> Result<()> {
+    /// Finish reading the payload before returning or retain an owned copy.
+    fn load_context(&self, ctx: &EpContext<'_>) -> Result<()> {
         let _ = ctx;
         Err(EpError::UnsupportedContext {
             ep: self.name().to_string(),
@@ -3878,12 +3879,14 @@ pub trait ExecutionProvider: Send + Sync {
     /// Return one private executable node per occurrence, preserving the exact
     /// boundary. Pin the binary's resources on those nodes without changing
     /// shared provider state. A failed session build can drop them all.
+    /// The supplied byte slice may expire immediately after this callback.
+    /// Asynchronous consumers must own any bytes they retain.
     /// Only the calling session's guard authorizes cross-session reuse of
     /// immutable artifacts. A provider can outlive or serve several sessions.
     fn bind_context(
         &self,
         _graph: &Graph,
-        _ctx: &EpContext,
+        _ctx: &EpContext<'_>,
         _session: Option<&crate::SharedWeightSessionGuard>,
     ) -> Result<Vec<Node>> {
         Err(EpError::UnsupportedContext {

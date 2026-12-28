@@ -38,7 +38,7 @@ fn context_target(runtime: &QnnRuntime) -> (String, String) {
     (version, fingerprint)
 }
 
-pub(super) fn validate_context_target(runtime: &QnnRuntime, ctx: &EpContext) -> Result<()> {
+pub(super) fn validate_context_target(runtime: &QnnRuntime, ctx: &EpContext<'_>) -> Result<()> {
     let (version, fingerprint) = context_target(runtime);
     // Third-party contexts can carry a QAIRT release string instead of
     // our core/backend API pair. Leave those untagged binaries to QNN.
@@ -96,7 +96,7 @@ impl QnnExecutionProvider {
     pub(super) fn serialize_context(
         &self,
         shared: &QnnSharedContext,
-    ) -> nxrt_ep_api::Result<EpContext> {
+    ) -> nxrt_ep_api::Result<EpContext<'static>> {
         let data = shared.serialize_binary()?;
         let (version, fingerprint) = context_target(shared.runtime());
         Ok(EpContext::new(
@@ -113,7 +113,7 @@ impl QnnExecutionProvider {
     pub(super) fn bind_binary(
         &self,
         graph: &Graph,
-        ctx: &EpContext,
+        ctx: &EpContext<'_>,
         session: Option<&SharedWeightSessionGuard>,
     ) -> Result<Vec<Node>> {
         let existing = {

@@ -39,7 +39,7 @@ use nxrt_session::{
 struct MockCompiledEp {
     keys: Vec<String>,
     /// Bytes received by each `load_context` call, in order.
-    loaded: Mutex<Vec<EpContext>>,
+    loaded: Mutex<Vec<EpContext<'static>>>,
     /// Compiled blob returned by `save_context` (the dump path).
     save_blob: Vec<u8>,
     /// SDK/toolchain version returned by `save_context`.
@@ -74,7 +74,7 @@ impl MockCompiledEp {
             .lock()
             .unwrap()
             .iter()
-            .map(|ctx| ctx.data.clone())
+            .map(|ctx| ctx.data.to_vec())
             .collect()
     }
 }
@@ -144,7 +144,7 @@ impl ExecutionProvider for MockCompiledEp {
         self.keys.clone()
     }
 
-    fn save_context(&self) -> EpResult<EpContext> {
+    fn save_context(&self) -> EpResult<EpContext<'static>> {
         Ok(EpContext::new(
             self.name(),
             self.save_version.clone(),
@@ -157,10 +157,11 @@ impl ExecutionProvider for MockCompiledEp {
     fn bind_context(
         &self,
         graph: &Graph,
-        ctx: &EpContext,
+        ctx: &EpContext<'_>,
         _session: Option<&nxrt_ep_api::SharedWeightSessionGuard>,
     ) -> EpResult<Vec<Node>> {
-        if ctx.data == b"missing" {
+        assert!(matches!(ctx.data, std::borrow::Cow::Borrowed(_)));
+        if ctx.data.as_ref() == b"missing" {
             return Ok(Vec::new());
         }
         Ok(ctx
@@ -170,7 +171,7 @@ impl ExecutionProvider for MockCompiledEp {
                 let mut node = graph.node(id).clone();
                 node.set_domain(nxrt_ir::RUNTIME_DOMAIN);
                 node.op_type = "MockExecutable".into();
-                if ctx.data == b"rewired" {
+                if ctx.data.as_ref() == b"rewired" {
                     node.set_inputs(Vec::new());
                 }
                 node
@@ -178,9 +179,10 @@ impl ExecutionProvider for MockCompiledEp {
             .collect())
     }
 
-    fn load_context(&self, ctx: &EpContext) -> EpResult<()> {
-        // Record the exact bytes we were asked to restore.
-        self.loaded.lock().unwrap().push(ctx.clone());
+    fn load_context(&self, ctx: &EpContext<'_>) -> EpResult<()> {
+        assert!(matches!(ctx.data, std::borrow::Cow::Borrowed(_)));
+        // Retaining the context after return is an explicit provider choice.
+        self.loaded.lock().unwrap().push(ctx.clone().into_owned());
         Ok(())
     }
 }
@@ -310,6 +312,54 @@ fn external_mode_round_trip_loads_file_bytes() {
         vec![payload],
         "load_context received the external file's exact bytes"
     );
+}
+
+#[test]
+fn mixed_storage_groups_by_content_in_first_seen_order() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("epctx_mixed");
+    std::fs::create_dir_all(&dir).unwrap();
+    let bin = dir.join("first.bin");
+    let first = [0, 0xff, 1];
+    let second = [0, 0xff, 2];
+    std::fs::write(&bin, first).unwrap();
+    let (mut graph, input) = graph_with_input();
+    let mut add = |name, embedded, data| {
+        add_epctx_node(
+            &mut graph,
+            input,
+            name,
+            vec![
+                ("embed_mode", i_attr(embedded)),
+                ("main_context", i_attr(1)),
+                ("source", s_attr("MOCK")),
+                ("partition_name", s_attr(name)),
+                ("ep_cache_context", data),
+            ],
+        )
+    };
+    let external = add("external", 0, s_attr("first.bin"));
+    let distinct = add("distinct", 1, embedded_blob_attr(&second));
+    let inline = add("inline", 1, embedded_blob_attr(&first));
+    let reference = add_epctx_node(
+        &mut graph,
+        input,
+        "ref",
+        vec![
+            ("main_context", i_attr(0)),
+            ("source", s_attr("MOCK")),
+            ("partition_name", s_attr("inline")),
+        ],
+    );
+    let mock = MockCompiledEp::new();
+    load_ep_context_nodes(&graph, &dir, &eps(&mock)).unwrap();
+    drop(graph);
+    std::fs::remove_file(bin).unwrap();
+    let loaded = mock.loaded.lock().unwrap();
+    assert_eq!(loaded.len(), 2);
+    assert_eq!(loaded[0].data.as_ref(), first);
+    assert_eq!(loaded[0].covered_nodes, [external, inline, reference]);
+    assert_eq!(loaded[1].data.as_ref(), second);
+    assert_eq!(loaded[1].covered_nodes, [distinct]);
 }
 
 /// Unclaimed: a node whose `source` matches no registered EP surfaces a clear

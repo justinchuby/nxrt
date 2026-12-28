@@ -152,7 +152,13 @@ fn embedded_blob_resolves_to_matching_bytes() {
 
     let blob = resolve_ep_context(Path::new("."), n).expect("resolve embedded");
     match blob {
-        EpContextBlob::Embedded(b) => assert_eq!(b, payload, "embedded bytes must match exactly"),
+        EpContextBlob::Embedded(b) => {
+            assert_eq!(b, payload, "embedded bytes must match exactly");
+            let nxrt_ir::Attribute::String(raw) = &n.inner().attributes["ep_cache_context"] else {
+                panic!("expected a raw STRING attribute");
+            };
+            assert_eq!(b.as_ptr(), raw.as_ptr(), "resolve must borrow the graph");
+        }
         EpContextBlob::External { .. } => panic!("expected Embedded, got External"),
     }
 }

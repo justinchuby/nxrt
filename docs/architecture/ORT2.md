@@ -487,10 +487,10 @@ pub trait ExecutionProvider: Send + Sync {
     /// Save EP-compiled context (TensorRT engines, QNN graphs, etc.).
     /// Serialized into the compilation cache (§41) so subsequent loads
     /// skip EP-side compilation entirely.
-    fn save_context(&self) -> Result<Option<EpContext>> { Ok(None) }
+    fn save_context(&self) -> Result<EpContext<'static>>;
 
     /// Restore EP context from cache. EP can skip its compilation step.
-    fn load_context(&mut self, ctx: &EpContext) -> Result<()> { Ok(()) }
+    fn load_context(&self, ctx: &EpContext<'_>) -> Result<()>;
 }
 
 /// Opaque EP-compiled artifact. Serializable to/from disk.
@@ -501,13 +501,13 @@ pub trait ExecutionProvider: Send + Sync {
 /// §57 for the full node schema, the load/dump paths, and the exact mapping
 /// between this struct's `data`/`ep_name`/`ep_version` fields and the node's
 /// `ep_cache_context`/`source`/`ep_sdk_version` attributes.
-pub struct EpContext {
+pub struct EpContext<'a> {
     /// EP that produced this context.
     pub ep_name: String,
     /// EP version (invalidate cache if EP version changes).
     pub ep_version: String,
     /// Opaque compiled blob (TRT engine, QNN context binary, etc.).
-    pub data: Vec<u8>,
+    pub data: std::borrow::Cow<'a, [u8]>,
     /// Nodes this context covers (for partial graph compilation).
     pub covered_nodes: Vec<NodeId>,
     /// Hardware fingerprint (invalidate if hardware changes).
@@ -7676,9 +7676,9 @@ pub struct EpContextNode<'g> {
 pub enum EmbedMode { Embedded, ExternalFile }
 
 /// Where the compiled blob physically lives after load-time resolution.
-pub enum EpContextBlob {
-    /// embed_mode=1: bytes owned inline (copied out of ep_cache_context).
-    Embedded(Vec<u8>),
+pub enum EpContextBlob<'g> {
+    /// embed_mode=1 borrows the attribute in the graph.
+    Embedded(&'g [u8]),
     /// embed_mode=0: mmap of an external file resolved *relative to the model dir*.
     External { path: PathBuf, map: Mmap },
 }
@@ -7687,7 +7687,7 @@ impl Loader {
     /// Resolve the payload for one EPContext node. For embed_mode=0 the path in
     /// `ep_cache_context` is joined onto the model directory (same rule as
     /// external initializer data, §19.2) and mmap'd read-only.
-    fn resolve_ep_context(&self, model_dir: &Path, n: &EpContextNode) -> Result<EpContextBlob>;
+    fn resolve_ep_context<'g>(&self, model_dir: &Path, n: &EpContextNode<'g>) -> Result<EpContextBlob<'g>>;
 }
 ```
 
@@ -7700,42 +7700,32 @@ Key loader rules:
 - Shape inference (§19.3) treats `EPContext` as opaque: output shapes come from
   the model's `value_info` / graph outputs, not from op-specific inference.
 
-**Dispatch & execution (`nxrt-session` + `nxrt-ep-api`).** During
-placement, an `EPContext` node bypasses the cost model (like `claim_graph`, §4.1):
-it is handed to the EP whose declared `source` key matches the node's `source`
-attribute, via a **`source`-keyed registry** (§57.6). That EP turns the on-disk
-node into the internal runtime form and restores it:
+**Dispatch and execution.** The executor resolves each source through the
+provider registry. A primary (`main_context=1`) supplies a binary. A reference
+(`main_context=0`) names a primary by source and partition. Before the first
+callback the executor resolves all references and checks target declarations.
+Equal bytes from the same source share one callback in first-declaration
+order, even across inline and external storage. Conflicting target declarations
+fail preparation.
 
 ```rust
-// The on-disk node → internal EpContext (§4) → EP restore.
-fn dispatch_ep_context(reg: &EpContextRegistry, node: &EpContextNode, blob: EpContextBlob)
-    -> Result<()>
-{
-    let ep = reg.claim(node.source)          // §57.6 — match on `source`, never a hardcoded name
-        .ok_or(Error::NoEpForContext { source: node.source.map(str::to_owned) })?;
-
-    // Serialized (on-disk) form → runtime form expected by Ep::load_context (§4).
-    let ctx = EpContext {
-        ep_name: ep.name().to_string(),
-        ep_version: node.sdk_version.unwrap_or_default().to_string(), // ← ep_sdk_version
-        data: match blob {                                            // ← ep_cache_context
-            EpContextBlob::Embedded(b) => b,
-            EpContextBlob::External { map, .. } => map[..].to_vec(),
-        },
-        covered_nodes: vec![node.node],       // this node's boundary == the partition
-        device_fingerprint: String::new(),    // filled/validated by the EP
-    };
-    ep.load_context(&ctx)                      // EP skips convert+compile
-}
+// One call per validated group, including all occurrences.
+let ctx = EpContext::new(
+    ep.name(),
+    node.sdk_version.unwrap_or_default(),
+    blob.bytes(),
+    covered,
+    node.hardware_architecture.unwrap_or_default(),
+);
+ep.load_context(&ctx)?;
 ```
 
-**`main_context` multi-graph referencing.** Some EPs (notably QNN) pack multiple
-compiled graphs into one primary context binary. Nodes with `main_context=1`
-*own* the payload; nodes with `main_context=0` **reference** a sibling primary
-node's already-loaded context (matched by `source` + `partition_name`). The
-session loads all `main_context=1` blobs first (deduplicating identical
-`ep_cache_context` payloads), then resolves `main_context=0` nodes against the
-context the owning EP already holds — no second blob load.
+Session replay uses `bind_context` to attach executable resources to graph-local
+nodes. Both callbacks borrow bytes synchronously. The graph owns inline bytes
+and the executor holds a read-only mapping for each unique external binary
+until its callback returns. Keep the backing file immutable during this time.
+Providers retaining bytes for later work can use `ctx.clone().into_owned()`.
+Export returns an independent `EpContext<'static>`.
 
 ### 55.4 Generating (Dump Path)
 

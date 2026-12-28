@@ -73,14 +73,23 @@ impl ExecutionProvider for Mock {
         }
     }
 
+    fn load_context(&self, ctx: &nxrt_ep_api::EpContext<'_>) -> EpResult<()> {
+        assert!(matches!(self.fault, Fault::ReplayConcat));
+        assert!(matches!(ctx.data, std::borrow::Cow::Borrowed(_)));
+        assert_eq!(ctx.data.len(), BINARY_SIZE);
+        assert!(ctx.data.iter().all(|&byte| byte == 0xa5));
+        Ok(())
+    }
+
     fn bind_context(
         &self,
         graph: &nxrt_ir::Graph,
-        ctx: &nxrt_ep_api::EpContext,
+        ctx: &nxrt_ep_api::EpContext<'_>,
         _: Option<&nxrt_ep_api::SharedWeightSessionGuard>,
     ) -> EpResult<Vec<Node>> {
         assert!(matches!(self.fault, Fault::ReplayConcat));
-        assert_eq!(ctx.data, b"concat-axis-2");
+        assert!(matches!(ctx.data, std::borrow::Cow::Borrowed(_)));
+        assert_eq!(ctx.data.as_ref(), b"concat-axis-2");
         assert_eq!(ctx.covered_nodes.len(), 2);
         Ok(ctx
             .covered_nodes
@@ -793,6 +802,51 @@ fn bound_concat(op: &Node) -> Option<Node> {
         node.op_type = "Concat".into();
         node
     })
+}
+
+const BINARY_SIZE: usize = 1024 * 1024;
+
+#[test]
+fn restoring_a_compiled_context_borrows_inline_and_mapped_bytes() -> anyhow::Result<()> {
+    use nxrt_ir::{Attribute, Graph};
+    let ep = Mock {
+        inner: CpuExecutionProvider::new()?,
+        fault: Fault::ReplayConcat,
+        fail_upload: None,
+        pause: None,
+    };
+    let dir = tempfile::tempdir()?;
+    let payload = vec![0xa5; BINARY_SIZE];
+    std::fs::write(dir.path().join("compiled.bin"), &payload)?;
+    for (embedded, bytes) in [(0, b"compiled.bin".to_vec()), (1, payload)] {
+        let mut graph = Graph::new();
+        graph.set_opset_import(nxrt_ir::EP_CONTEXT_DOMAIN, 1);
+        let mut node = Node::new(NodeId(0), nxrt_ir::EP_CONTEXT_OP, vec![], vec![]);
+        node.set_domain(nxrt_ir::EP_CONTEXT_DOMAIN);
+        node.attributes
+            .insert("source".into(), Attribute::String(b"test-concat".to_vec()));
+        node.attributes
+            .insert("embed_mode".into(), Attribute::Int(embedded));
+        node.attributes
+            .insert("ep_cache_context".into(), Attribute::String(bytes));
+        let id = graph.insert_node(node);
+        // Exclude graph construction, file setup and backend retention.
+        let (result, [total, largest]) =
+            super::invoke::allocation_observer::requested_bytes(|| {
+                nxrt_session::load_ep_context_nodes(
+                    &graph,
+                    dir.path(),
+                    &[(nxrt_ep_api::EpId(0), &ep)],
+                )
+                .map_err(anyhow::Error::from)
+            });
+        assert_eq!(result?.handled, [id]);
+        assert!(
+            total < BINARY_SIZE / 4,
+            "embed_mode={embedded} requested {total} bytes (largest {largest}) for a {BINARY_SIZE}-byte binary"
+        );
+    }
+    Ok(())
 }
 
 pub(super) fn replay_concat() -> anyhow::Result<nxrt_session::ExecutionProviderOrder> {

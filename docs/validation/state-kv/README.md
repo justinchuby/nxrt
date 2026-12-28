@@ -470,6 +470,12 @@ before dispatch. Retry with the right device, drop the wrapper bytes and
 verify both slots publish together. The loader also rejects nested external
 tensor references before file resolution.
 
+Restore a 1 MiB binary from an inline attribute and from a mapped sidecar
+in separate runs. The mock reads the full borrowed slice. Require total Rust
+allocator requests on the dispatch thread below 256 KiB per run. This covers
+resolution, grouping and synchronous restore. Graph decoding, mapped pages
+and any copies a provider chooses to retain are outside this bound.
+
 Capture a cold whole Device stage and restore its bytes under a fresh
 plugin and weight group. Compare the resolver fingerprint and exact
 compatibility string. Check independent two-slot publication and no

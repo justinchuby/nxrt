@@ -67,9 +67,9 @@ impl EmbedMode {
 ///
 /// The loader treats the bytes as opaque; it never parses them.
 #[derive(Debug)]
-pub enum EpContextBlob {
-    /// `embed_mode = 1`: bytes owned inline (copied out of `ep_cache_context`).
-    Embedded(Vec<u8>),
+pub enum EpContextBlob<'g> {
+    /// `embed_mode = 1`: bytes borrowed from the graph attribute.
+    Embedded(&'g [u8]),
     /// `embed_mode = 0`: a read-only `mmap` of an external file resolved
     /// *relative to the model directory*. Never eagerly copied into the graph.
     External {
@@ -80,16 +80,7 @@ pub enum EpContextBlob {
     },
 }
 
-impl EpContextBlob {
-    /// Move the embedded buffer or copy an external mapping once for
-    /// providers that require an owned context.
-    pub fn into_bytes(self) -> Vec<u8> {
-        match self {
-            Self::Embedded(bytes) => bytes,
-            Self::External { map, .. } => map.to_vec(),
-        }
-    }
-
+impl EpContextBlob<'_> {
     /// Borrow the raw blob bytes regardless of where they live.
     pub fn bytes(&self) -> &[u8] {
         match self {
@@ -242,17 +233,18 @@ pub fn ep_context_node_ids(graph: &Graph) -> Vec<NodeId> {
 
 /// Resolve the payload for one `EPContext` node.
 ///
-/// * `embed_mode = 1` → copy the inline `ep_cache_context` bytes into
+/// * `embed_mode = 1` → borrow the inline `ep_cache_context` bytes in
 ///   [`EpContextBlob::Embedded`].
 /// * `embed_mode = 0` → treat `ep_cache_context` as a path **relative to the
 ///   model directory** (identical policy to external-weight resolution),
 ///   guard it against traversal/absolute escapes, then open + `mmap` it
 ///   read-only into [`EpContextBlob::External`]. The bytes are never eagerly
-///   copied into the graph.
-pub fn resolve_ep_context(
+///   copied into the graph. As with external weights, keep the backing
+///   file immutable while the returned mapping is live.
+pub fn resolve_ep_context<'g>(
     model_dir: &Path,
-    n: &EpContextNode,
-) -> Result<EpContextBlob, LoaderError> {
+    n: &EpContextNode<'g>,
+) -> Result<EpContextBlob<'g>, LoaderError> {
     let raw = n.ep_cache_context_bytes().ok_or_else(|| {
         LoaderError::EpContext(format!(
             "EPContext node {:?} is missing the 'ep_cache_context' attribute",
@@ -261,7 +253,7 @@ pub fn resolve_ep_context(
     })?;
 
     match n.embed_mode {
-        EmbedMode::Embedded => Ok(EpContextBlob::Embedded(raw.to_vec())),
+        EmbedMode::Embedded => Ok(EpContextBlob::Embedded(raw)),
         EmbedMode::ExternalFile => {
             let rel = std::str::from_utf8(raw).map_err(|_| {
                 LoaderError::EpContext(format!(
@@ -272,10 +264,9 @@ pub fn resolve_ep_context(
             let path = resolve_external_path(model_dir, rel)?;
             let file = File::open(&path)
                 .map_err(|_| LoaderError::ExternalDataNotFound { path: path.clone() })?;
-            // SAFETY: identical idiom to `weights.rs`'s external-data mmap — the
-            // `File` is held open for the duration of the map and the bytes are
-            // only ever read immutably (opaque vendor blob). This is the same,
-            // and only, `unsafe` pattern the loader already relies on.
+            // SAFETY: like external weights, the model's sidecar must remain
+            // immutable while mapped. Mmap owns the read-only mapping and
+            // remains valid after the file handle closes.
             let map = unsafe { Mmap::map(&file) }.map_err(|e| LoaderError::Mmap(e.to_string()))?;
             Ok(EpContextBlob::External { path, map })
         }
