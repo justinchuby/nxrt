@@ -26,20 +26,42 @@ pub struct PluginDevicePorts {
 pub struct PluginHostReadback(crate::host_output::HostAllocation);
 
 impl PluginHostReadback {
-    fn completed(value: HostOrtValue) -> Self {
+    pub(super) fn completed(value: HostOrtValue) -> Self {
         let HostOrtValueStorage::Output(storage) = value.storage else {
             unreachable!("owned Host port")
         };
         Self(storage)
     }
 
-    /// Publish this download permanently outside the lane's recycle pool.
-    pub fn into_output(self) -> crate::HostOutputBytes {
-        crate::HostOutputBytes::from_allocation(self.0)
+    /// Provider responsible for releasing this exact allocation.
+    pub fn provider(&self) -> &Arc<dyn crate::ExecutionProvider> {
+        self.0.provider()
+    }
+
+    /// Move the initialized backing and its release authority together.
+    /// The caller must return the buffer to this provider after its last use.
+    pub fn into_parts(self) -> (Arc<dyn crate::ExecutionProvider>, crate::DeviceBuffer) {
+        (self.provider().clone(), self.0.into_buffer())
     }
 
     pub fn buffer(&self) -> &crate::DeviceBuffer {
         self.0.buffer()
+    }
+}
+
+impl std::ops::Deref for PluginHostReadback {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        self.0.as_ref()
+    }
+}
+
+impl std::fmt::Debug for PluginHostReadback {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PluginHostReadback")
+            .field("bytes", &self.len())
+            .finish_non_exhaustive()
     }
 }
 
@@ -1049,21 +1071,13 @@ impl PluginDeviceStream {
         self.readback_value(&tensor.0, consume)
     }
 
-    /// Download a completed tensor directly into provider-owned Host storage.
-    pub fn readback_in(
-        &self,
-        tensor: &PluginDeviceTensor,
-        owner: &Arc<dyn crate::ExecutionProvider>,
-    ) -> Result<crate::HostOutputBytes> {
-        Ok(owner.finish(self.readback_staging(&tensor.0, owner)?))
-    }
-
-    /// Download into an exclusive Host port. No port is returned on failure.
+    /// Download into an exclusive Host port. Supply a lane for a private
+    /// mirror, or None for a fresh result. No port escapes on failure.
     pub fn readback_port(
         &self,
         tensor: &PluginDeviceTensor,
         owner: &Arc<dyn crate::ExecutionProvider>,
-        ports: &mut PluginDevicePorts,
+        ports: Option<&mut PluginDevicePorts>,
     ) -> Result<PluginHostReadback> {
         self.readback_port_value(&tensor.0, owner, ports)
     }
@@ -1072,11 +1086,14 @@ impl PluginDeviceStream {
         &self,
         value: &HostOrtValue,
         owner: &Arc<dyn crate::ExecutionProvider>,
-        ports: &mut PluginDevicePorts,
+        ports: Option<&mut PluginDevicePorts>,
     ) -> Result<PluginHostReadback> {
         // Always transfer the full logical range. The transaction owns the
         // destination through the fence, including runtime quarantine.
         let result = self.readback_region(value, None, |spec| {
+            let Some(ports) = ports else {
+                return owner.prepare_readback(spec, &self.transfers.host);
+            };
             spec.value(HostOrtValueStorage::Output(
                 ports.take_readback(owner, spec.len)?,
             ))
@@ -1088,7 +1105,7 @@ impl PluginDeviceStream {
     /// read. Reserve a whole set before issuing any of its transfers. Dropping
     /// an unclaimed destination requests backing release. No stream transaction
     /// spans the reservation. Execution rechecks the runtime and quarantines
-    /// both ends on ambiguous completion, just like [Self::readback_in].
+    /// both ends on ambiguous completion, just like [Self::readback_port].
     /// Pass `None` for an exact tensor. A prefix reserves the entire
     /// destination up front and returns the untouched suffix as zeroes.
     pub fn reserve_readback_in<'a>(
@@ -1096,7 +1113,7 @@ impl PluginDeviceStream {
         tensor: &'a PluginDeviceTensor,
         owner: &'a Arc<dyn crate::ExecutionProvider>,
         prefix: Option<ReadbackPrefix>,
-    ) -> Result<impl FnOnce() -> Result<crate::HostOutputBytes> + 'a> {
+    ) -> Result<impl FnOnce() -> Result<PluginHostReadback> + 'a> {
         self.ensure_idle()?;
         let buffer = self.source_buffer(tensor)?;
         let destination = if let Some(ReadbackPrefix {
@@ -1124,9 +1141,7 @@ impl PluginDeviceStream {
                 spec.value(destination)
             })?;
             if prefix.is_some() {
-                Ok(crate::HostOutputBytes::from_allocation(
-                    HostStaging::reclaim(host).owner,
-                ))
+                Ok(PluginHostReadback(HostStaging::reclaim(host).owner))
             } else {
                 Ok(owner.finish(host))
             }
@@ -1653,24 +1668,14 @@ impl FixedDeviceSequence {
             .readback_value(self.completed_output(call, output)?, consume)
     }
 
-    /// Download a completed replay output into a new, independently owned Host buffer.
-    pub fn readback_in(
-        &self,
-        call: usize,
-        output: usize,
-        owner: &Arc<dyn crate::ExecutionProvider>,
-    ) -> Result<crate::HostOutputBytes> {
-        let value = self.completed_output(call, output)?;
-        Ok(owner.finish(self.stream.readback_staging(value, owner)?))
-    }
-
-    /// Download a fenced fixed-sequence output into a private Host port.
+    /// Download a fenced fixed-sequence output. Only private mirrors
+    /// can borrow a port from the supplied lane.
     pub fn readback_port(
         &self,
         call: usize,
         output: usize,
         owner: &Arc<dyn crate::ExecutionProvider>,
-        ports: &mut PluginDevicePorts,
+        ports: Option<&mut PluginDevicePorts>,
     ) -> Result<PluginHostReadback> {
         self.stream
             .readback_port_value(self.completed_output(call, output)?, owner, ports)

@@ -39352,6 +39352,85 @@ fn fixed_sequence_refills_late_ingress_and_forwards_private_outputs() {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
+fn completed_readback_moves_only_to_the_last_matching_host_reader() {
+    use nxrt_ep_api::abi::{PluginDeviceInput, PluginDeviceOutput, PluginOutputDisposition};
+    let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+        "readback-last-reader",
+        "plugin_ordered_regions.c",
+    );
+    let address = crate::plugin_provider::domain_tests::readback_address(&path);
+    let (provider, _ledger, stats) = deferred_region_provider(path, "synchronous");
+    let (graph, _) = deferred_device_graph();
+    let session = crate::InferenceSession::builder()
+        .model_graph(graph, Default::default())
+        .execution_provider(provider)
+        .build()
+        .unwrap();
+    let invocation = session
+        .resident_program()
+        .unwrap()
+        .prepare(&[PluginOutputDisposition::Host])
+        .unwrap();
+    let host = || {
+        let mut ep = AcceleratorEp::new(vec![]);
+        ep.device = DeviceId::cpu();
+        Arc::new(ep)
+    };
+    let a = host();
+    let b = host();
+    let owner: Arc<dyn ExecutionProvider> = a.clone();
+    let other: Arc<dyn ExecutionProvider> = b.clone();
+    let mut outputs = invocation
+        .run_in(
+            vec![PluginDeviceInput::Host(&3f32.to_ne_bytes())],
+            None,
+            &owner,
+            &mut PluginDevicePorts::default(),
+        )
+        .unwrap();
+    let PluginDeviceOutput::Host(download) = outputs.pop().unwrap() else {
+        panic!("the synchronous invocation must return a Host download");
+    };
+    assert_eq!(download.as_ptr().addr(), address(0));
+    assert!(Arc::ptr_eq(download.provider(), &owner));
+    let mut source = RegionValue::Readback(Some(download));
+    let mut lane = DeviceLane::default();
+    let layout = BoundaryLayout::new(DataType::Float32, vec![1]).unwrap();
+    for (target, last) in [(&owner, false), (&other, true), (&owner, true)] {
+        let output = RegionRouting::device_readback(
+            &mut source,
+            &mut lane,
+            target,
+            &layout,
+            ReadbackUse {
+                private: false,
+                last_reader: last,
+            },
+        )
+        .unwrap();
+        assert!(Arc::ptr_eq(&output.owner, target));
+        // SAFETY: the single fixture download and any Host copies completed.
+        let published = unsafe { output.publish(layout.clone()) }.unwrap();
+        assert_eq!(published.to_vec_f32(), [4.]);
+        assert_eq!(
+            published.device_ptr().addr() == address(0),
+            last && Arc::ptr_eq(target, &owner)
+        );
+    }
+    assert!(matches!(source, RegionValue::Readback(None)));
+    assert_eq!(stats()[2], 4);
+    assert_eq!(a.allocations.load(Ordering::Relaxed), 2);
+    assert_eq!(b.allocations.load(Ordering::Relaxed), 1);
+    for ep in [a, b] {
+        assert_eq!(
+            ep.frees.load(Ordering::Relaxed),
+            ep.allocations.load(Ordering::Relaxed)
+        );
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
 fn retained_lane_reuses_private_host_readback_after_the_last_consumer() {
     check_private_host_readback("record");
 }

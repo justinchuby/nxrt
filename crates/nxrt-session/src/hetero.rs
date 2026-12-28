@@ -6873,8 +6873,8 @@ impl ResidentValue {
 
     fn mirror(
         port: nxrt_ep_api::abi::PluginHostReadback,
-        owner: &Arc<dyn ExecutionProvider>,
         layout: &BoundaryLayout,
+        private: bool,
     ) -> Result<Self> {
         if port.buffer().len() != layout.bytes {
             return Err(SessionError::Internal(format!(
@@ -6884,9 +6884,15 @@ impl ResidentValue {
                 layout.shape
             )));
         }
+        let (owner, storage) = if private {
+            (port.provider().clone(), ResidentStorage::Readback(port))
+        } else {
+            let (owner, buffer) = port.into_parts();
+            (owner, ResidentStorage::Allocation(buffer))
+        };
         Ok(Self {
-            owner: owner.clone(),
-            storage: Some(ResidentStorage::Readback(port)),
+            owner,
+            storage: Some(storage),
             shared: None,
         })
     }
@@ -6985,7 +6991,17 @@ enum InputSource {
     Resident,
     // The only fresh cross-provider input to an opaque Device call.
     Upload(EpId, RegionSlot),
-    Materialize(Transfer, RegionSlot),
+    Materialize {
+        transfer: Transfer,
+        source: RegionSlot,
+        usage: ReadbackUse,
+    },
+}
+
+#[derive(Clone, Copy)]
+struct ReadbackUse {
+    private: bool,
+    last_reader: bool,
 }
 
 impl RegionInput {
@@ -7066,7 +7082,14 @@ impl RegionInput {
             if partition.is_compiled_device() {
                 InputSource::Upload(producer, source)
             } else {
-                InputSource::Materialize(*transfer, source)
+                InputSource::Materialize {
+                    transfer: *transfer,
+                    source,
+                    usage: ReadbackUse {
+                        private: !graph.value(value).is_graph_output(),
+                        last_reader: false,
+                    },
+                }
             }
         };
         Ok(Self {
@@ -7276,12 +7299,12 @@ struct DevicePorts {
 // Synchronous kernels download all outputs during Compute. Bind a private
 // download straight to its one Host realization. Materialize occurs only
 // on the first reader per destination, so later readers share that slot.
-fn plan_inline_destinations(graph: &Graph, steps: &mut [RegionStep]) {
+fn plan_inline_destinations(steps: &mut [RegionStep]) {
     let mut destinations = HashMap::new();
     for (index, step) in steps.iter().enumerate() {
         for (feed, input) in step.input_feeds.iter().enumerate() {
-            if let InputSource::Materialize(_, source) = input.source
-                && !graph.value(input.value).is_graph_output()
+            if let InputSource::Materialize { source, usage, .. } = input.source
+                && usage.private
             {
                 destinations
                     .entry(source.0)
@@ -7445,7 +7468,7 @@ enum RegionValue {
     Opaque(nxrt_ep_api::abi::PluginDeviceTensor),
     // Synchronous execution and retained replay return a completed
     // download that can serve multiple consumers.
-    Readback(nxrt_ep_api::HostOutputBytes),
+    Readback(Option<nxrt_ep_api::abi::PluginHostReadback>),
     Strings(Tensor),
     FixedOutput {
         sequence_start: usize,
@@ -7554,7 +7577,7 @@ fn plan_outputs(
             part.input_feeds
                 .iter()
                 .filter_map(|input| match input.source {
-                    InputSource::Materialize(transfer, _) => Some(transfer),
+                    InputSource::Materialize { transfer, .. } => Some(transfer),
                     _ => None,
                 })
         }),
@@ -7711,7 +7734,11 @@ fn plan_releases(outputs: &[OutputSlot], parts: &mut [RegionStep]) {
                 InputSource::External if matches!(part.runner, RegionTarget::Native(_)) => {
                     continue;
                 }
-                InputSource::Materialize(Transfer { from_ep, .. }, source_slot)
+                InputSource::Materialize {
+                    transfer: Transfer { from_ep, .. },
+                    source: source_slot,
+                    ..
+                }
                 | InputSource::Upload(from_ep, source_slot) => {
                     last.insert((input.value, from_ep), (index, false, source_slot));
                 }
@@ -7733,7 +7760,19 @@ fn plan_releases(outputs: &[OutputSlot], parts: &mut [RegionStep]) {
     }
     // Every fixed sequence is closed over Device readers. Only results
     // published directly or copied to Host need a routing entry on replay.
-    for part in &mut *parts {
+    for (index, part) in parts.iter_mut().enumerate() {
+        // The same last-use proof controls both retirement and the right
+        // to move a completed download. Never scan releases during Compute.
+        for input in &mut part.input_feeds {
+            if let InputSource::Materialize {
+                transfer, usage, ..
+            } = &mut input.source
+            {
+                usage.last_reader = last
+                    .get(&(input.value, transfer.from_ep))
+                    .is_some_and(|&(reader, _, _)| reader == index);
+            }
+        }
         if let RegionTarget::Device(call) = &mut part.runner
             && call.invocation.kernel().supports_device_stream()
         {
@@ -8395,7 +8434,7 @@ impl SessionPlan {
         let outputs = plan_outputs(&graph, &steps, &slots)?;
         let layouts = BoundaryLayouts::plan(&graph, &steps, slots.len())?;
         if device_disposition == Some(PluginOutputDisposition::Host) {
-            plan_inline_destinations(&graph, &mut steps);
+            plan_inline_destinations(&mut steps);
         }
         plan_releases(&outputs, &mut steps);
         if device_disposition == Some(PluginOutputDisposition::Resident) {
@@ -8696,31 +8735,45 @@ impl RegionRouting {
         lane: &mut DeviceLane,
         owner: &Arc<dyn ExecutionProvider>,
         layout: &BoundaryLayout,
-        private: bool,
+        ReadbackUse {
+            private,
+            last_reader,
+        }: ReadbackUse,
     ) -> Result<ResidentValue> {
         let ports = lane
             .workspace
             .as_mut()
             .filter(|_| private)
             .map(|w| &mut w.bindings.ports);
-        let mut fresh;
-        let bytes = match source {
-            RegionValue::Readback(bytes) => bytes,
+        let port = match source {
+            RegionValue::Readback(slot) => {
+                let port = slot.as_ref().ok_or_else(|| SessionError::Internal(
+                    "completed download already moved to a previous reader. Rebuild the region release schedule".into()
+                ))?;
+                if !Arc::ptr_eq(port.provider(), owner) || !last_reader {
+                    // A different allocator needs its own realization. Keep
+                    // the source intact until its final planned consumer.
+                    if port.len() != layout.bytes {
+                        return Err(SessionError::Internal(format!(
+                            "Device readback returned {} bytes for {:?} {:?}. Check the compiled output geometry",
+                            port.len(),
+                            layout.dtype,
+                            layout.shape
+                        )));
+                    }
+                    let mut destination = ResidentValue::allocate(layout, owner.clone())?;
+                    owner.copy_from_host(port, destination.buffer_mut())?;
+                    return Ok(destination);
+                }
+                slot.take().expect("checked live download")
+            }
             RegionValue::Opaque(device) => {
                 let Some(stream) = &lane.stream else {
                     return Err(SessionError::Internal(
                         "resident output lost its Device stream. Rebuild the execution lane".into(),
                     ));
                 };
-                if let Some(ports) = ports {
-                    return ResidentValue::mirror(
-                        stream.readback_port(device, owner, ports)?,
-                        owner,
-                        layout,
-                    );
-                }
-                fresh = stream.readback_in(device, owner)?;
-                &mut fresh
+                stream.readback_port(device, owner, ports)?
             }
             RegionValue::FixedOutput {
                 sequence_start,
@@ -8748,37 +8801,11 @@ impl RegionRouting {
                             "session",
                         )
                     });
-                if let Some(ports) = ports {
-                    return ResidentValue::mirror(
-                        sequence.readback_port(*call, *output, owner, ports)?,
-                        owner,
-                        layout,
-                    );
-                }
-                fresh = sequence.readback_in(*call, *output, owner)?;
-                &mut fresh
+                sequence.readback_port(*call, *output, owner, ports)?
             }
             _ => unreachable!("Device readback requires a completed Device result"),
         };
-        if layout.bytes != bytes.len() {
-            return Err(SessionError::Internal(format!(
-                "Device readback returned {} bytes for {:?} {:?}. Check the compiled output geometry",
-                bytes.len(),
-                layout.dtype,
-                layout.shape
-            )));
-        }
-        if let Some(buffer) = bytes.take_allocation(owner) {
-            return Ok(ResidentValue {
-                owner: owner.clone(),
-                storage: Some(ResidentStorage::Allocation(buffer)),
-                shared: None,
-            });
-        }
-        // A different allocation domain must own its own realization.
-        let mut destination = ResidentValue::allocate(layout, owner.clone())?;
-        owner.copy_from_host(bytes, destination.buffer_mut())?;
-        Ok(destination)
+        ResidentValue::mirror(port, layout, private)
     }
 
     fn materialize_on(
@@ -8788,7 +8815,7 @@ impl RegionRouting {
         target_slot: RegionSlot,
         batch: &mut TransferBatch<'_>,
         lane: &mut DeviceLane,
-        private: bool,
+        usage: ReadbackUse,
     ) -> Result<()> {
         let value = transfer.value;
         let owner = batch.owner;
@@ -8808,7 +8835,7 @@ impl RegionRouting {
                         value.0,
                     )));
                 }
-                let destination = Self::device_readback(source, lane, owner, layout, private)?;
+                let destination = Self::device_readback(source, lane, owner, layout, usage)?;
                 residents.insert(target_slot, RegionValue::Buffer(destination))?;
                 return Ok(());
             }
@@ -8888,18 +8915,23 @@ impl RegionRouting {
         let consumer = Arc::clone(child.provider());
         let mut batch = TransferBatch::new(residents, owner, &mut self.transfers);
         for input in input_feeds {
-            if let InputSource::Materialize(transfer, source_slot) = input.source {
+            if let InputSource::Materialize {
+                transfer,
+                source,
+                usage,
+            } = input.source
+            {
                 let lane = lane.as_deref_mut().ok_or_else(|| SessionError::Internal(format!(
                     "region {partition_index} cannot materialize value #{} while a Device submission is pending. Fence the producer first.", transfer.value.0
                 )))?;
                 Self::materialize_on(
                     self.program.layouts.get(input.slot)?,
                     transfer,
-                    source_slot,
+                    source,
                     input.slot,
                     &mut batch,
                     lane,
-                    !self.program.graph.value(input.value).is_graph_output(),
+                    usage,
                 )?;
                 self.last_transfer_count += 1;
             }
@@ -9099,7 +9131,7 @@ impl RegionRouting {
                 // for this feed before resolving the compiled boundary.
                 Ok(tensor.host_bytes()?)
             }
-            InputSource::Materialize(..) => Err(SessionError::Internal(format!(
+            InputSource::Materialize { .. } => Err(SessionError::Internal(format!(
                 "Device input '{name}' has a Native transfer instead of a Host upload. Rebuild the region plan"
             ))),
             InputSource::Upload(producer, source_slot) => {
@@ -9205,7 +9237,7 @@ impl RegionRouting {
             )?;
             self.last_transfer_count += transfers;
             run.residents
-                .insert(part.output_slots[slot], RegionValue::Readback(bytes))?;
+                .insert(part.output_slots[slot], RegionValue::Readback(Some(bytes)))?;
             return Ok(CompletedBatch::PrivatePorts(1));
         }
         let Some(stream) = &lane.stream else {
@@ -9247,19 +9279,14 @@ impl RegionRouting {
             }
             for (slot, output) in outputs.into_iter().enumerate() {
                 if let Some(dest) = call.ports.inline[slot] {
-                    let mirror = ResidentValue::mirror(
-                        output,
-                        &self.program.providers[&dest.owner],
-                        self.program.layouts.get(dest.slot)?,
-                    )?;
+                    let mirror =
+                        ResidentValue::mirror(output, self.program.layouts.get(dest.slot)?, true)?;
                     run.residents
                         .insert(dest.slot, RegionValue::Buffer(mirror))?;
                     transfers += 1;
                 } else {
-                    run.residents.insert(
-                        part.output_slots[slot],
-                        RegionValue::Readback(output.into_output()),
-                    )?;
+                    run.residents
+                        .insert(part.output_slots[slot], RegionValue::Readback(Some(output)))?;
                 }
             }
             self.last_transfer_count += transfers;
@@ -10011,7 +10038,10 @@ impl RegionRouting {
                                 lane,
                                 self.host_output_allocator.provider(),
                                 &layout,
-                                false,
+                                ReadbackUse {
+                                    private: false,
+                                    last_reader: true,
+                                },
                             )?;
                             source.release(lane.workspace.as_deref_mut())?;
                             // SAFETY: readback completed into this private, checked

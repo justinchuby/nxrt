@@ -210,7 +210,7 @@ impl Submission<'_, '_> {
         extents: &HashMap<SymbolId, usize>,
         owner: &Arc<dyn ExecutionProvider>,
         mut read: impl FnMut(&RegionInput) -> Result<&'a [u8]>,
-    ) -> Result<(usize, nxrt_ep_api::HostOutputBytes)> {
+    ) -> Result<(usize, nxrt_ep_api::abi::PluginHostReadback)> {
         let route = self
             .routes
             .get(self.next)
