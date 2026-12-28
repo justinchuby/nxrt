@@ -1184,7 +1184,20 @@ fn admission_input_shape(node: &Node, opset: u64, shapes: &[Shape]) -> Option<Ve
         return shape
             .iter()
             .enumerate()
-            .map(|(axis, d)| d.as_static().or_else(|| (axis != 1).then_some(1)))
+            .map(|(axis, d)| {
+                d.as_static().or_else(|| match axis {
+                    0 => Some(1),
+                    1 => None,
+                    _ if node.op_type == "ConvTranspose" => {
+                        region::Deconvolution::representative_extent(
+                            node,
+                            shape.len() - 2,
+                            axis - 2,
+                        )
+                    }
+                    _ => Some(1),
+                })
+            })
             .collect();
     }
     let prefix = if node.op_type == "Gemm" {
@@ -3398,6 +3411,41 @@ mod tests {
             shapes[0][1] = sym;
             assert_eq!(admission_input_shape(&node, 29, &shapes), None);
         }
+    }
+
+    #[test]
+    fn transposed_convolution_admits_symbolic_lengths_with_cropping() {
+        use nxrt_ir::{Dim, SymbolId, ValueId, static_shape};
+        let mut node = Node::new(
+            NodeId(0),
+            "ConvTranspose",
+            vec![Some(ValueId(0)), Some(ValueId(1))],
+            vec![ValueId(2)],
+        );
+        node.attributes
+            .insert("pads".into(), Attribute::Ints(vec![7, 7]));
+        node.attributes
+            .insert("strides".into(), Attribute::Ints(vec![2]));
+        let dynamic = Dim::Symbolic(SymbolId(0));
+        let shapes = [
+            vec![dynamic, Dim::Static(1), dynamic],
+            static_shape([1, 1, 8]),
+        ];
+        let probe = admission_input_shape(&node, 29, &shapes).unwrap();
+        let admits = |shape| region::Deconvolution::new(&node, &[shape, vec![1, 1, 8]]).is_some();
+        assert!(admits(probe));
+        assert!(admits(vec![32, 1, 16]));
+        assert!(!admits(vec![32, 1, 1]));
+        assert!(!admits(vec![32, 2, 16]));
+        node.attributes
+            .insert("pads".into(), Attribute::Ints(vec![1, 2, 3, 4]));
+        node.attributes
+            .insert("strides".into(), Attribute::Ints(vec![2, 1]));
+        let shape = vec![dynamic, Dim::Static(1), Dim::Static(8), dynamic];
+        assert_eq!(
+            admission_input_shape(&node, 29, &[shape]),
+            Some(vec![1, 1, 8, 7])
+        );
     }
 
     #[test]

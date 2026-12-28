@@ -4360,6 +4360,28 @@ pub(super) struct Deconvolution {
 }
 
 impl Deconvolution {
+    // A unit probe may be fully cropped. Cover both pads with the strided
+    // input alone, leaving at least the effective kernel width as output.
+    pub(super) fn representative_extent(node: &Node, axes: usize, axis: usize) -> Option<usize> {
+        let Some(pads) = node.attr("pads") else {
+            return Some(1);
+        };
+        let pads = pads.as_ints()?;
+        if pads.len() != 2 * axes {
+            return None;
+        }
+        let crop = usize::try_from(pads[axis])
+            .ok()?
+            .checked_add(usize::try_from(pads[axis + axes]).ok()?)?;
+        let stride = match node.attr("strides") {
+            None => 1,
+            Some(value) => usize::try_from(*value.as_ints()?.get(axis)?)
+                .ok()
+                .filter(|&s| s > 0)?,
+        };
+        crop.div_ceil(stride).checked_add(1)
+    }
+
     pub(super) fn new(node: &Node, shapes: &[Vec<usize>]) -> Option<Self> {
         if !matches!(node.outputs(), [Some(_)])
             || node.inputs().len() != shapes.len()
@@ -4404,7 +4426,7 @@ impl Deconvolution {
                 .checked_mul(in_len.checked_sub(1)?)?
                 .checked_add(output_padding as usize)?
                 .checked_add(eff_k)?;
-            let out_len = base.checked_sub((pads[0] + pads[1]) as usize)?;
+            let out_len = base.checked_sub((pads[0] as usize).checked_add(pads[1] as usize)?)?;
             let mut inputs = vec![
                 bhwc(&[*b, *c_in, 1, *in_len])?,
                 bhwc(&[*w_in, *c_out_g, 1, *kw])?,
