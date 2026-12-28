@@ -706,6 +706,7 @@ impl NativePastSnapshot {
     pub(crate) fn len(&self) -> usize {
         self.len
     }
+    #[cfg(test)]
     pub(crate) fn bytes(&self) -> u64 {
         self.bytes
     }

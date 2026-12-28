@@ -205,6 +205,53 @@ impl PrefixCache {
         released
     }
 
+    /// Release idle snapshots of one type in LRU order under byte pressure.
+    /// The owner supplies the charge that dropping the last handle refunds.
+    /// A borrowed entry or an externally shared snapshot stays discoverable.
+    /// A zero charge leaves the entry alone. The caller must recheck admission.
+    pub fn reclaim_idle_snapshots<T: Any + Send + Sync>(
+        &mut self,
+        want: u64,
+        charge: impl Fn(&T) -> u64,
+    ) -> u64 {
+        if want == 0 {
+            return 0;
+        }
+        let mut victims: Vec<_> = self
+            .nodes
+            .iter()
+            .enumerate()
+            .filter(|(_, node)| {
+                node.ref_count == 0 && node.snapshot.as_ref().is_some_and(|s| s.is::<T>())
+            })
+            .map(|(id, node)| (node.last_access, id))
+            .collect();
+        victims.sort_unstable();
+        let mut released = 0u64;
+        for (_, id) in victims {
+            let slot = &mut self.nodes[id].snapshot;
+            // Uniqueness rules out concurrent upgrades as well as strong pins.
+            let Some(value) = slot
+                .as_mut()
+                .and_then(Arc::get_mut)
+                .and_then(|s| s.downcast_ref::<T>())
+            else {
+                continue;
+            };
+            let bytes = charge(value);
+            if bytes == 0 {
+                continue;
+            }
+            *slot = None;
+            self.prune(id);
+            released = released.saturating_add(bytes);
+            if released >= want {
+                break;
+            }
+        }
+        released
+    }
+
     /// Evict the least recently used inactive snapshot.
     pub fn evict_lru_snapshot(&mut self) -> bool {
         let Some((id, _)) = self
@@ -414,6 +461,35 @@ mod tests {
         }
         assert_eq!(cache.evict_lru(4, &mut table), [p; 4]);
         assert_eq!(table.pages[&p].ref_count, 1);
+        assert!(cache.is_empty());
+    }
+
+    #[test]
+    fn radix_pressure_skips_pinned_and_foreign_snapshots_and_stops_at_budget() {
+        let mut cache = PrefixCache::new();
+        let pin = Arc::new(1u64);
+        cache.insert_snapshot(&[1], Arc::clone(&pin));
+        cache.insert_snapshot(&[1, 2], Arc::new(10u64));
+        cache.insert_snapshot(&[1, 2, 3], Arc::new(20u64));
+        cache.insert_snapshot(&[1, 2, 3, 4], Arc::new(30u64));
+        cache.insert_snapshot(&[1, 2, 3, 4, 5], Arc::new(40u64));
+        cache.insert_snapshot(&[1, 2, 3, 4, 5, 6], Arc::new(50u32));
+        // Touch the first idle entry. Reclaim the next two adjacent
+        // ancestors while keeping the more recent child addressable.
+        drop(cache.lookup_snapshot::<u64>(&[1, 2]).unwrap());
+        assert_eq!(cache.reclaim_idle_snapshots(0, |n: &u64| *n), 0);
+        assert_eq!(cache.reclaim_idle_snapshots(21, |n: &u64| *n), 50);
+        assert_eq!(cache.lookup_snapshot::<u64>(&[1, 2, 3, 4]).unwrap().0, 2);
+        assert_eq!(cache.lookup_snapshot::<u64>(&[1, 2, 3, 4, 5]).unwrap().0, 5);
+        assert_eq!(cache.reclaim_idle_snapshots(u64::MAX, |n: &u64| *n), 50);
+        assert_eq!(cache.reclaim_idle_snapshots(u64::MAX, |n: &u64| *n), 0);
+        assert!(cache.lookup_snapshot::<u64>(&[1]).is_some());
+        drop(pin);
+        assert_eq!(cache.reclaim_idle_snapshots(u64::MAX, |n: &u64| *n), 1);
+        assert_eq!(
+            cache.reclaim_idle_snapshots(u64::MAX, |n: &u32| u64::from(*n)),
+            50
+        );
         assert!(cache.is_empty());
     }
 

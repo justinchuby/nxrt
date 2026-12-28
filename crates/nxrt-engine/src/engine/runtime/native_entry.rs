@@ -27,8 +27,15 @@ impl PendingNativePrefix {
     pub(super) fn publish(self, engine: &mut Engine) {
         match self {
             Self::Recurrent(key, snapshot) => {
-                engine.prefix_cache.insert_snapshot(&key, snapshot);
-                engine.native_recurrent_prefix_stats.stores += 1;
+                match engine
+                    .prefix_cache
+                    .insert(engine.governor.memory(), &key, snapshot)
+                {
+                    Ok(()) => engine.native_recurrent_prefix_stats.stores += 1,
+                    Err(error) => {
+                        tracing::warn!(%error, "skipping optional recurrent checkpoint publication")
+                    }
+                }
             }
             Self::Tiered(entry) => {
                 tracing::info!(
@@ -311,10 +318,7 @@ impl Engine {
         {
             let key = native_semantic_prefix_key(native, &prompt_tokens[..boundary]);
             self.native_recurrent_prefix_stats.lookups += 1;
-            if let Some((matched, snapshot)) = self
-                .prefix_cache
-                .lookup_snapshot::<NativePrefixSnapshot>(&key)
-            {
+            if let Some((matched, snapshot)) = self.prefix_cache.lookup(&key) {
                 // The key begins with framed artifact and conditioning IDs.
                 // A partial match must cover that header and exactly one
                 // complete checkpoint, never a slice of recurrent state.
@@ -349,7 +353,7 @@ impl Engine {
                 })?;
             }
             let preparation_started = std::time::Instant::now();
-            let snapshot = {
+            {
                 // An active owner's old suffix can still be installed on a
                 // miss. Never append a replacement prefix to those rows.
                 if resume_from == 0 && native.current_len() > 0 {
@@ -376,76 +380,34 @@ impl Engine {
                 });
                 resume_from = boundary;
                 prepared_boundary = true;
-                native.snapshot_past()
-            };
-            match snapshot {
+            }
+            // Charge the full key even when an ancestor shares a radix edge.
+            // Reserve before copying tensors. The governor can ask idle caches
+            // for the shortfall and rechecks the actual ledger after release.
+            let capture = (|| -> anyhow::Result<_> {
+                let bytes = native.snapshot_reservation_bytes()?
+                    .checked_add(u64::try_from(std::mem::size_of_val(key.as_slice()))?)
+                    .context("Native prefix key and snapshot exceed the Host byte limit, shorten the semantic prefix")?;
+                let lease = nxrt_memory_governor::MemoryGovernor::reserve(
+                    self.governor.memory(),
+                    nxrt_memory_api::Tier::Host,
+                    bytes,
+                    Holder::RecurrentPrefixSnapshot.role(),
+                    Holder::RecurrentPrefixSnapshot.id(),
+                )?;
+                Ok(NativePrefixSnapshot {
+                    snapshot: native.snapshot_past()?,
+                    loaded_identity: native.state_identity,
+                    origin: Arc::clone(native.physical_output_origin()),
+                    lease,
+                })
+            })();
+            match capture {
                 Ok(snapshot) => {
-                    // Fund the entire key even when a shared radix edge
-                    // currently saves part of its storage. An ancestor may
-                    // be evicted while this checkpoint remains reachable.
-                    let reservation_bytes = snapshot.reservation_bytes()?
-                        .checked_add(u64::try_from(std::mem::size_of_val(key.as_slice()))?)
-                        .context("Native prefix key and snapshot exceed the Host byte limit, shorten the semantic prefix")?;
-                    // Borrow the governor field directly, not through
-                    // `governor()`: the closure below runs while
-                    // `self.prefix_cache` is mutably borrowed, and a
-                    // whole-`self` accessor borrow would conflict.
-                    let governor_memory = self.governor.memory();
-                    let reserve_snapshot = || {
-                        nxrt_memory_governor::MemoryGovernor::reserve(
-                            governor_memory,
-                            nxrt_memory_api::Tier::Host,
-                            reservation_bytes,
-                            Holder::RecurrentPrefixSnapshot.role(),
-                            Holder::RecurrentPrefixSnapshot.id(),
-                        )
-                    };
-                    let lease = match reserve_snapshot() {
-                        Ok(lease) => Some(lease),
-                        Err(first_error) if self.prefix_cache.evict_lru_snapshot() => {
-                            match reserve_snapshot() {
-                                Ok(lease) => Some(lease),
-                                Err(error) => {
-                                    tracing::debug!(
-                                        "skipping native recurrent prefix snapshot store; cannot \
-                                     reserve {} bytes after evicting an older snapshot: \
-                                     {first_error}; retry: {error}",
-                                        snapshot.bytes()
-                                    );
-                                    None
-                                }
-                            }
-                        }
-                        Err(error) => {
-                            tracing::debug!(
-                                "skipping native recurrent prefix snapshot store; cannot reserve \
-                             {} bytes: {error}",
-                                snapshot.bytes()
-                            );
-                            None
-                        }
-                    };
-                    if let Some(lease) = lease {
-                        let native = self
-                            .native_session
-                            .as_ref()
-                            .context("publish Native prefix only for its loaded decoder")?;
-                        pending_prefix = Some(PendingNativePrefix::Recurrent(
-                            key,
-                            Arc::new(NativePrefixSnapshot {
-                                snapshot,
-                                loaded_identity: native.state_identity,
-                                origin: Arc::clone(native.physical_output_origin()),
-                                _lease: lease,
-                            }),
-                        ));
-                    }
+                    pending_prefix = Some(PendingNativePrefix::Recurrent(key, Arc::new(snapshot)))
                 }
                 Err(error) => {
-                    tracing::debug!(
-                        "skipping native recurrent prefix snapshot store after snapshot failure: \
-                     {error:#}"
-                    );
+                    tracing::debug!(error = %error, "skipping optional recurrent prefix capture after prefill")
                 }
             }
         }

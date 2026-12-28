@@ -11,7 +11,7 @@ pub(crate) use crate::processors::{
 pub(crate) use crate::sampling::Sampler;
 
 pub(crate) use anyhow::Context;
-pub(crate) use nxrt_kv::{KvDType, LocalTieredConnector, PagedKvCache, PrefixCache};
+pub(crate) use nxrt_kv::{KvDType, LocalTieredConnector, PagedKvCache};
 pub(crate) use nxrt_metadata::InferenceMetadata;
 use nxrt_model_io::DataType;
 use nxrt_model_io::ModelDirectory;
@@ -89,6 +89,8 @@ pub(crate) use crate::TokenIds;
 mod native_slot;
 pub use native_slot::NativeSlotState;
 mod placement;
+mod recurrent_prefix;
+use recurrent_prefix::{NativePrefixSnapshot, RecurrentPrefixes};
 mod runtime;
 pub(crate) mod turn_lifecycle;
 pub(crate) use runtime::{EndTokenPolicy, apply_eos_policy};
@@ -200,7 +202,7 @@ mod tests {
     #[test]
     fn cached_prefix_pages_survive_rewind_and_divergent_write() -> anyhow::Result<()> {
         let mut cache = PagedKvCache::new(4, 8);
-        let mut prefixes = PrefixCache::new();
+        let mut prefixes = nxrt_kv::PrefixCache::new();
         let seq = cache.create_sequence();
         let tokens = vec![10, 11, 12, 13, 14, 15];
         cache.append(seq, tokens.len())?;
@@ -252,7 +254,7 @@ mod tests {
             metadata: InferenceMetadata::default(),
             metadata_hints: MetadataHints::default(),
             kv_cache,
-            prefix_cache: PrefixCache::new(),
+            prefix_cache: RecurrentPrefixes::default(),
             kv_model: None,
             scheduler: Scheduler::new(nxrt_scheduler::SchedulerConfig::default()),
             governor: Arc::new(governor),
@@ -2339,7 +2341,7 @@ mod tests {
         // Drop the in-process caches so the connector is the ONLY source of
         // cross-session reuse — simulating a fresh process / different node that
         // shares nothing but the connector.
-        engine.prefix_cache = PrefixCache::new();
+        engine.prefix_cache = RecurrentPrefixes::default();
 
         // Request 2 shares the whole prefix (≥ 1 chunk) with request 1.
         let mut reuse = GenerateRequest::new(GeneratePrompt::TokenIds(prompt.clone()));
@@ -2401,7 +2403,7 @@ mod tests {
         engine.close_session(id)?;
         assert!(engine.last_connector_stats().stores > 0);
 
-        engine.prefix_cache = PrefixCache::new();
+        engine.prefix_cache = RecurrentPrefixes::default();
 
         let mut isolated = GenerateRequest::new(GeneratePrompt::TokenIds(prompt));
         isolated.options.max_new_tokens = 1;

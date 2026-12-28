@@ -672,6 +672,72 @@ fn tiered_prefix_waits_for_commit_before_ram_or_ssd_publication() -> anyhow::Res
 }
 
 #[test]
+fn recurrent_radix_releases_multiple_idle_cuts_for_a_host_claim_but_keeps_pins()
+-> anyhow::Result<()> {
+    use nxrt_memory_api::Tier;
+    use nxrt_memory_governor::MemoryGovernor;
+    let directory = tempfile::tempdir()?;
+    let mut engine = compressed_native_engine(directory.path(), true)?;
+    let memory = engine.governor.memory().clone();
+    let id = engine.create_session()?;
+    let prompt = |third| {
+        let mut r = request(vec![1, 2, third, 4, 5, 6, 7], SessionPromptMode::Full);
+        r.options.semantic_prefix_len = Some(3);
+        r
+    };
+    let first = engine.generate_in_session(id, prompt(3))?;
+    let key = |engine: &Engine, third| {
+        native_semantic_prefix_key(engine.native_session.as_ref().unwrap(), &[1, 2, third])
+    };
+    let pinned = key(&engine, 3);
+    let (_, pin) = engine.prefix_cache.lookup(&pinned).unwrap();
+    let bytes = pin.lease.bytes();
+    assert!(bytes > 0);
+    for third in [8, 9] {
+        assert_eq!(
+            engine
+                .generate_in_session(id, prompt(third))?
+                .prefix_cache_hit_len,
+            0
+        );
+    }
+    assert_eq!(engine.native_recurrent_prefix_stats.stores, 3);
+    let version = engine.native_session_version(id)?;
+    let before = memory.used(Tier::Host);
+    // This is an ordinary owner reservation. The caller knows nothing
+    // about cached snapshots. A single idle payload cannot cover it.
+    let needed = memory.available(Tier::Host) + bytes + bytes / 2;
+    let claimant = memory.clone();
+    let claim = std::thread::spawn(move || {
+        crate::engine::native_session_snapshot::reserve(&claimant, needed)
+    })
+    .join()
+    .unwrap()?;
+    drop(claim);
+    assert!(memory.used(Tier::Host) <= before - 2 * bytes);
+    assert_eq!(engine.native_session_version(id)?, version);
+    for third in [8, 9] {
+        let removed = key(&engine, third);
+        assert!(engine.prefix_cache.lookup(&removed).is_none());
+    }
+    let (_, kept) = engine.prefix_cache.lookup(&pinned).unwrap();
+    assert!(std::sync::Arc::ptr_eq(&pin, &kept));
+    drop((pin, kept));
+    let resumed = engine.generate_native_at_version(version, prompt(3), None)?;
+    assert_eq!(resumed.prefix_cache_hit_len, 3);
+    assert_eq!(resumed.token_ids, first.token_ids);
+    memory
+        .pressure_registry(Tier::Host)
+        .unwrap()
+        .reclaim(u64::MAX)?;
+    assert!(engine.prefix_cache.lookup(&pinned).is_none());
+    let fresh = engine.generate_in_session(id, prompt(3))?;
+    assert_eq!(fresh.prefix_cache_hit_len, 0);
+    assert_eq!(fresh.token_ids, first.token_ids);
+    Ok(())
+}
+
+#[test]
 fn recurrent_radix_replays_only_the_gap_after_the_longest_saved_cut() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let reference_dir = tempfile::tempdir()?;
@@ -897,11 +963,10 @@ fn recurrent_edit_rejects_a_short_snapshot_even_under_the_full_key() -> anyhow::
     let saved = native.snapshot_past()?;
     let short = native_semantic_prefix_key(native, &original[..3]);
     let long = native_semantic_prefix_key(native, &original[..4]);
-    let (_, snapshot) = engine
+    let (_, snapshot) = engine.prefix_cache.lookup(&short).unwrap();
+    engine
         .prefix_cache
-        .lookup_snapshot::<NativePrefixSnapshot>(&short)
-        .unwrap();
-    engine.prefix_cache.insert_snapshot(&long, snapshot);
+        .insert(engine.governor.memory(), &long, snapshot)?;
     let mut revised = request(vec![1, 2, 3, 4, 20, 6, 7], SessionPromptMode::Full);
     revised.options.semantic_prefix_len = Some(4);
     let error = engine

@@ -2746,22 +2746,14 @@ fn prompt_progress_failure_does_not_publish_a_provisional_semantic_snapshot() ->
         assert_eq!(engine.native_recurrent_prefix_stats.stores, 0);
         let key = native_semantic_prefix_key(engine.native_session.as_ref().unwrap(), &prompt[..3]);
         assert!(
-            engine
-                .prefix_cache
-                .lookup_snapshot::<NativePrefixSnapshot>(&key)
-                .is_none(),
+            engine.prefix_cache.lookup(&key).is_none(),
             "an aborted turn must not publish its provisional semantic prefix"
         );
         let retry = engine.generate_in_session(session, request)?;
         assert_eq!(retry.token_ids.len(), 1);
         assert_eq!(retry.prefix_cache_hit_len, 0);
         assert_eq!(engine.native_recurrent_prefix_stats.stores, 1);
-        assert!(
-            engine
-                .prefix_cache
-                .lookup_snapshot::<NativePrefixSnapshot>(&key)
-                .is_some()
-        );
+        assert!(engine.prefix_cache.lookup(&key).is_some());
         engine.close_session(session)?;
     }
     Ok(())
@@ -2850,11 +2842,10 @@ fn native_semantic_prefix_rejects_foreign_state_at_exact_and_shorter_cuts() -> a
         .generate_in_session(source_owner, request.clone())?
         .token_ids;
     let key = native_semantic_prefix_key(source.native_session.as_ref().unwrap(), &prompt[..3]);
-    let (_, foreign) = source
+    let (_, foreign) = source.prefix_cache.lookup(&key).unwrap();
+    destination
         .prefix_cache
-        .lookup_snapshot::<NativePrefixSnapshot>(&key)
-        .unwrap();
-    destination.prefix_cache.insert_snapshot(&key, foreign);
+        .insert(destination.governor.memory(), &key, foreign)?;
     let target = destination.create_session()?;
     let error = destination
         .generate_in_session(target, request.clone())
@@ -2876,7 +2867,7 @@ fn native_semantic_prefix_rejects_foreign_state_at_exact_and_shorter_cuts() -> a
     );
     assert_eq!(destination.session_token_count(target)?, 0);
     assert_eq!(destination.native_recurrent_prefix_stats.hits, 0);
-    assert!(destination.prefix_cache.evict_lru_snapshot());
+    destination.prefix_cache = RecurrentPrefixes::default();
     let result = destination.generate_in_session(target, request.clone())?;
     assert_eq!(result.prefix_cache_hit_len, 0);
     assert_eq!(result.token_ids, expected);
@@ -4500,7 +4491,7 @@ fn interpreted_engine_inner(
         metadata: InferenceMetadata::default(),
         metadata_hints: MetadataHints::default(),
         kv_cache: PagedKvCache::new(1, 1),
-        prefix_cache: PrefixCache::new(),
+        prefix_cache: RecurrentPrefixes::default(),
         kv_model: None,
         scheduler: Scheduler::with_byte_budget(
             scheduler_config,
@@ -5115,7 +5106,7 @@ fn native_backend_batching_capability_reports_single_sequence() -> anyhow::Resul
         metadata: InferenceMetadata::default(),
         metadata_hints: MetadataHints::default(),
         kv_cache: PagedKvCache::new(1, 1),
-        prefix_cache: PrefixCache::new(),
+        prefix_cache: RecurrentPrefixes::default(),
         kv_model: None,
         scheduler: Scheduler::with_byte_budget(
             nxrt_scheduler::SchedulerConfig::default(),
