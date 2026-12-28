@@ -2916,6 +2916,7 @@ impl Kernel for HalfConv3dKernel {
                 let program = self.spec.half_program(
                     b.supports_subgroup(),
                     b.supports_tensor_ops(),
+                    spatial::can_share_filter(b.max_workgroup_x() >= 256, b.max_workgroup_bytes()),
                     bias_dtype,
                     w_dtype,
                     packed,
