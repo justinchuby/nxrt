@@ -175,6 +175,8 @@ CASES = {
     "nxrt-engine-test-state_kv_pages": [
         "invoke::slots::workflow::package::bundle::private_slot_frame_flushes_at_consumer_changes_and_discards_failed_chains",
         "invoke::slots::workflow::package::bundle::fixed_reuse_requires_every_root_even_with_the_same_owner",
+        "invoke::slots::workflow::package::bundle::fixed_frame_checks_group_authority_and_receiver_budget_before_dispatch",
+        "invoke::slots::workflow::package::bundle::fixed_package_switches_components_by_logical_slot_without_host_staging",
         "invoke::slots::workflow::package::bundle::fixed_package_maps_reversed_successors_and_retries_a_failed_readback",
         "invoke::slots::workflow::package::checkpoint_matches_loaded_inputs_graphs_and_weights_across_storage",
         "invoke::impossible_projection_never_exports_the_history",

@@ -7541,7 +7541,35 @@ fn fixed_invocation_reuses_only_exact_snapshots_across_private_frames() -> Resul
     }
     let mut final_cut = frame.finish()?;
     assert_eq!(take_traffic().read, 64);
-    let abandoned = SlotFrame::new(&mut calls, final_cut.clone());
+    // Different compiled graphs, same logical group and funding. The
+    // receiver borrows both surfaces until its forward has completed.
+    let mul = fp16_pair::graph("Mul")?;
+    let peer = InvocationSession::new(
+        mul.graph().clone(),
+        Arc::new(nxrt_loader::WeightStore::new()),
+        profile(96, 96),
+        &[("prior", owner.clone())],
+    )?
+    .bind_slots(&binding)?;
+    calls.insert("peer".into(), peer);
+    take_traffic();
+    let mut cross = SlotFrame::new(&mut calls, final_cut.clone());
+    for (name, expected) in [("cell", 69.), ("peer", 1141.), ("cell", 1160.)] {
+        let (next, outputs) = cross.apply(name, &[(input, &x)])?;
+        let traffic = take_traffic();
+        assert_eq!(
+            (traffic.seed, traffic.input, traffic.output, traffic.read),
+            (0, 32, 32, 0)
+        );
+        assert_eq!(
+            outputs[output].as_tensor().unwrap().try_as_host_bytes()?,
+            bytemuck::cast_slice::<_, u8>(&fill(expected))
+        );
+        cross = next;
+    }
+    let cross_cut = cross.finish()?;
+    assert_eq!(take_traffic().read, 64);
+    let abandoned = SlotFrame::new(&mut calls, cross_cut);
     drop(abandoned.apply("cell", &[(input, &x)])?);
     let traffic = take_traffic();
     assert_eq!((traffic.seed, traffic.read), (0, 0));

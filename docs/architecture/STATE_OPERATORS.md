@@ -145,7 +145,7 @@ let programs = ManagedWorkflow::open_package_group(path, &[entry], options)?;
 
 `InvocationSession::invoke` and `BoundInvocation::apply` return exact Host
 state after each call. The managed interpreter uses `SlotFrame` to delay
-readback while the same component replaces every bound slot. Ordinary
+readback across complete replacements of the same logical slot group. Ordinary
 results remain available to the interpreter after each complete forward.
 
 ```text
@@ -153,16 +153,24 @@ committed Host slots
   └─ private frame → seed or exact replica → step → step → step
                                              ↓      ↓      ↓
                                           ordinary provisional results
-    component change or finish → read latest tuple into reserved fields
+    Host boundary or finish   → read latest tuple into reserved fields
                               → validate all participants → commit
 ```
 
 A frame borrows its component map exclusively. It holds at most one pending
 tuple and one set of Host destinations, reserved before the first dispatch.
-A tensor-only node can run between steps without touching the tuple. Any
-other opaque component first receives a complete Host cut. A partial update
-uses ordinary per-call execution. Each forward still validates its named
-inputs. Dropping the frame releases its private bank without reading it.
+A tensor-only node can run between steps without touching the tuple.
+
+When switching fixed components, match the entire group by logical slot
+name, owner and field schema. Graph port names and order may differ. The
+receiving EP must accept the immutable bank on the same device. Apply the
+field permutation to the empty Host destinations, or reserve fresh ones
+if the receiver uses a different allocator. A different group, device or
+EP decline takes the Host path. A conflicting owner or schema fails the
+call. An allocation or dispatch failure after acceptance aborts the frame
+without replay. Partial updates use ordinary per-call execution.
+
+Each forward validates its named inputs. Dropping the frame releases its private bank without reading it.
 A failed final transfer aborts the turn before any participant publishes.
 
 ```rust

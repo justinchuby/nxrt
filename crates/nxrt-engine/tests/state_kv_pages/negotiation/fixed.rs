@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Counter {
+    pub offers: Arc<AtomicUsize>,
     pub seeds: Arc<AtomicUsize>,
     pub fail: Arc<AtomicBool>,
     pub reads: Arc<AtomicUsize>,
@@ -39,18 +40,26 @@ impl FixedBundleCompiler for Counter {
     }
 }
 
-struct Pair([f32; 2], Counter);
+struct Pair(Arc<[f32; 2]>, Counter, FeedbackFieldOrder);
+
+impl Pair {
+    fn values(&self) -> [f32; 2] {
+        std::array::from_fn(|i| self.0[self.2.indices().map_or(i, |p| p[i])])
+    }
+}
+
 impl FeedbackSnapshot for Pair {
     fn into_movable(self: Box<Self>) -> Option<Box<dyn FeedbackSnapshot + Send>> {
         Some(self)
     }
     fn read(&self, fields: &mut [TensorMut]) -> EpResult<()> {
-        write_dense_bytes(&mut fields[0], &self.0[0].to_ne_bytes())?;
+        let values = self.values();
+        write_dense_bytes(&mut fields[0], &values[0].to_ne_bytes())?;
         self.1.reads.fetch_add(1, Relaxed);
         if self.1.fail.swap(false, Relaxed) {
             return Err(EpError::KernelFailed("second field transfer failed".into()));
         }
-        write_dense_bytes(&mut fields[1], &self.0[1].to_ne_bytes())
+        write_dense_bytes(&mut fields[1], &values[1].to_ne_bytes())
     }
 }
 
@@ -73,8 +82,25 @@ impl FixedBundleKernel for Counter {
     fn seed(&mut self, fields: &[TensorView]) -> EpResult<Box<dyn FeedbackSnapshot>> {
         self.seeds.fetch_add(1, Relaxed);
         Ok(Box::new(Pair(
-            [scalar(&fields[0])?, scalar(&fields[1])?],
+            Arc::new([scalar(&fields[0])?, scalar(&fields[1])?]),
             self.clone(),
+            Default::default(),
+        )))
+    }
+    fn share_snapshot(
+        &self,
+        source: &dyn FeedbackSnapshot,
+        order: &FeedbackFieldOrder,
+    ) -> Option<Box<dyn FeedbackSnapshot>> {
+        self.offers.fetch_add(1, Relaxed);
+        let source = (source as &dyn std::any::Any).downcast_ref::<Pair>()?;
+        if !Arc::ptr_eq(&self.seeds, &source.1.seeds) {
+            return None;
+        }
+        Some(Box::new(Pair(
+            source.0.clone(),
+            self.clone(),
+            order.through(&source.2, 2)?,
         )))
     }
     fn stage(
@@ -86,9 +112,13 @@ impl FixedBundleKernel for Counter {
         let pair = (base as &dyn std::any::Any).downcast_ref::<Pair>().unwrap();
         self.stages.fetch_add(1, Relaxed);
         let delta = scalar(&inputs[0])?;
-        let next = pair.0.map(|n| n + delta);
+        let next = pair.values().map(|n| n + delta);
         write_dense_bytes(&mut outputs[0], &next[0].to_ne_bytes())?;
-        Ok(Box::new(Pair(next, self.clone())))
+        Ok(Box::new(Pair(
+            Arc::new(next),
+            self.clone(),
+            Default::default(),
+        )))
     }
     fn submit(
         &mut self,

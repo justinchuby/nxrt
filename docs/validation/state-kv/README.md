@@ -992,8 +992,10 @@ zero state bytes. Discarding the candidate or restoring a prior fork requires
 another 64-byte seed. Three consecutive forwards in one private frame
 produce scores 30, 41 and 54. Each transfers 32 input and 32 output bytes.
 State readback totals 64 bytes at finish, down from 192 bytes for three
-individual calls. An abandoned frame performs no readback. After ANE
-teardown the CPU sibling resumes the final cut with score 69. These are
+individual calls. Starting from that cut, Add → Mul → Add across two
+compiled components produces 69, 1141 and 1160 with zero state uploads
+and one 64-byte final readback. An abandoned frame performs no readback.
+After ANE teardown the CPU sibling resumes the earlier cut with score 69. These are
 logical payload counts from a functional test.
 
 The portable package check `fixed_package_maps_reversed_successors_and_retries_a_failed_readback`
@@ -1003,6 +1005,10 @@ state readback. A fault after copying the first field preserves both
 published scalars. Retrying starts from the previous Host cut and advances
 exactly one turn. `private_slot_frame_flushes_at_consumer_changes_and_discards_failed_chains`
 also checks the Device → Host → Device sequence and malformed follow-up feeds.
+The two-component package repeats the fault and retry with the logical slots
+swapped between ports. A separate frame test checks partial overlap and EP
+decline via Host, foreign owners before provider access, and receiver budget
+failure before dispatch.
 
 On Apple M5 Ultra, `fixed_banks_cross_compiled_transitions_under_one_authority`
 also completes an asynchronous forward with only one free bank and

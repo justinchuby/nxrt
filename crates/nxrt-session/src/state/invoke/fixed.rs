@@ -11,7 +11,6 @@ use crate::{
 
 struct Link {
     root: ValueId,
-    input: String,
     output: String,
 }
 
@@ -81,7 +80,6 @@ impl Fixed {
             .filter(|p| p.lineage.is_some())
             .map(|p| Link {
                 root: p.id,
-                input: p.name.clone(),
                 output: successors[&p.id].clone(),
             })
             .collect();
@@ -89,6 +87,20 @@ impl Fixed {
             program: FixedInvocation::new(plan, options.limits)?,
             links,
         })
+    }
+
+    pub(super) fn bind_slots(&mut self, bindings: &[SlotBinding<'_>]) {
+        let names = bindings.iter().map(|b| (b.input, b.slot)).collect();
+        self.program.bind_slots(&names);
+    }
+
+    pub(super) fn try_share(
+        &self,
+        step: &mut FixedStep,
+        from: &HostTensorAllocator,
+        to: &HostTensorAllocator,
+    ) -> Result<bool> {
+        self.program.try_share(step, from, to)
     }
 
     pub(super) fn placement(&self) -> (&str, nxrt_ep_api::state_region::FeedbackStorage) {
@@ -128,7 +140,8 @@ impl Fixed {
         let next = self.program.finish(step)?;
         self.links
             .iter()
-            .map(|link| Ok((link.output.clone(), next.get(&link.input)?.clone())))
+            .zip(self.program.slot_names())
+            .map(|(link, slot)| Ok((link.output.clone(), next.get(slot)?.clone())))
             .collect()
     }
 }

@@ -50,6 +50,59 @@ impl FixedInvocation {
         })
     }
 
+    // Binding consumes the raw invocation session. No private step can
+    // escape that session, and the optional replica keeps no Origin.
+    pub(in crate::state) fn bind_slots(&mut self, names: &HashMap<&str, &str>) {
+        let layout = Arc::get_mut(&mut self.origin)
+            .expect("exclusive invocation before binding")
+            .slots
+            .as_mut()
+            .expect("named invocation");
+        for slot in &mut layout.slots {
+            slot.name = names[slot.input.as_str()].to_owned();
+        }
+    }
+
+    pub(in crate::state) fn slot_names(&self) -> impl Iterator<Item = &str> {
+        self.origin
+            .slots
+            .as_ref()
+            .expect("named invocation")
+            .slots
+            .iter()
+            .map(|slot| slot.name.as_str())
+    }
+
+    /// Declining leaves the source intact for ordinary Host handoff.
+    /// A failure after acceptance consumes the outer frame without replay.
+    pub(in crate::state) fn try_share(
+        &self,
+        step: &mut FixedStep,
+        from: &HostTensorAllocator,
+        to: &HostTensorAllocator,
+    ) -> Result<bool> {
+        let layout = self.origin.bindings()?;
+        let Some(order) = layout.match_order(step.candidate.origin.bindings()?)? else {
+            return Ok(false);
+        };
+        let Some(candidate) = self
+            .origin
+            .import_bank(&*self.kernel, &step.candidate, &order)
+        else {
+            return Ok(false);
+        };
+        // The result destinations are still empty. Honor the destination
+        // allocator even when both programs can share the Device bank.
+        if !Arc::ptr_eq(from.provider(), to.provider()) {
+            step.fields.clear();
+            step.fields = layout.reserve(to)?;
+        } else {
+            reorder_fields(&mut step.fields, &order);
+        }
+        step.candidate = candidate;
+        Ok(true)
+    }
+
     pub(in crate::state) fn placement(&self) -> (&str, FeedbackStorage) {
         (&self.origin.provider, self.storage)
     }
@@ -67,6 +120,8 @@ impl FixedInvocation {
         let (base, fields) = match base {
             FixedBase::Step(previous) => {
                 self.check(&previous)?;
+                // A borrowed input supersedes any old local replica.
+                self.replica = None;
                 (previous.candidate.value, previous.fields)
             }
             FixedBase::Roots(roots) => {

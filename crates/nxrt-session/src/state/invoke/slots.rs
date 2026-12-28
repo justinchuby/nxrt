@@ -253,7 +253,7 @@ impl InvocationSession {
     /// Resolve the entrypoint once. Every state input has an explicit role.
     /// An update requires a named descendant of this exact input, even
     /// when two slots happen to share their owner or geometry.
-    pub fn bind_slots(self, bindings: &[SlotBinding<'_>]) -> Result<BoundInvocation> {
+    pub fn bind_slots(mut self, bindings: &[SlotBinding<'_>]) -> Result<BoundInvocation> {
         let mut slots = HashMap::new();
         let mut inputs = HashMap::new();
         let mut selected = HashSet::new();
@@ -320,6 +320,9 @@ impl InvocationSession {
                 "missing slot for state input {:?}, bind every state input",
                 p.name
             )));
+        }
+        if let Execution::Fixed(plan) = &mut self.execution {
+            plan.bind_slots(bindings);
         }
         Ok(BoundInvocation {
             session: self,

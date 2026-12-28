@@ -645,6 +645,15 @@ fn fixed_reuse_requires_every_root_even_with_the_same_owner() -> anyhow::Result<
 
 #[test]
 fn fixed_package_maps_reversed_successors_and_retries_a_failed_readback() -> anyhow::Result<()> {
+    run_fixed_package(false)
+}
+
+#[test]
+fn fixed_package_switches_components_by_logical_slot_without_host_staging() -> anyhow::Result<()> {
+    run_fixed_package(true)
+}
+
+fn run_fixed_package(switched: bool) -> anyhow::Result<()> {
     use crate::negotiation::fixed::Counter;
     let root = tempfile::tempdir()?;
     let dst = tempfile::tempdir()?;
@@ -657,10 +666,18 @@ fn fixed_package_maps_reversed_successors_and_retries_a_failed_readback() -> any
     let slots = &mut doc["pipeline"]["workflow"]["slot_groups"]["history"]["binding"]["slots"];
     slots["aux"] = slots["carry"].clone();
     slots["aux"]["bindings"]["step"] = json!({"input":"other","successor":"updated"});
+    if switched {
+        slots["carry"]["bindings"]["peer"] = json!({"input":"other","successor":"updated"});
+        slots["aux"]["bindings"]["peer"] = json!({"input":"prior","successor":"next"});
+        fs::copy(root.path().join("step.onnx"), root.path().join("peer.onnx"))?;
+        doc["pipeline"]["workflow"]["components"]["peer"] =
+            json!({"implementation":{"kind":"onnx","artifact":"peer.onnx"}});
+    }
+    let second = if switched { "peer" } else { "step" };
     // Consume the ordinary result while the private pair stays on Device.
     doc["pipeline"]["workflow"]["steps"] = json!([
         {"kind":"invoke","component":"step","inputs":{"x":"x"},"outputs":{"score":"mid"}},
-        {"kind":"invoke","component":"step","inputs":{"x":"mid"},"outputs":{"score":"result"}},
+        {"kind":"invoke","component":second,"inputs":{"x":"mid"},"outputs":{"score":"result"}},
         {"kind":"emit","value":"result","output":"total","mode":"replace"}
     ]);
     save(root.path(), &doc)?;
@@ -688,11 +705,14 @@ fn fixed_package_maps_reversed_successors_and_retries_a_failed_readback() -> any
             .into_iter()
             .collect())
     };
-    for expected in [6., 16.] {
+    for expected in if switched { [15., 25.] } else { [6., 16.] } {
         let out = program.run_tensors(&mut state, feeds()?)?;
         assert_eq!(out["total"].to_vec_f32()?, [expected]);
     }
-    assert_eq!(counter.seeds.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        counter.seeds.load(Ordering::Relaxed),
+        if switched { 2 } else { 1 }
+    );
     assert_eq!(counter.stages.load(Ordering::Relaxed), 4);
     assert_eq!(counter.reads.load(Ordering::Relaxed), 2);
     counter.fail.store(true, Ordering::Relaxed);
@@ -704,9 +724,20 @@ fn fixed_package_maps_reversed_successors_and_retries_a_failed_readback() -> any
     assert_eq!(state.export_fields("carry")?[0].1.to_vec_f32(), [16.]);
     assert_eq!(state.export_fields("aux")?[0].1.to_vec_f32(), [25.]);
     let out = program.run_tensors(&mut state, feeds()?)?;
-    assert_eq!(out["total"].to_vec_f32()?, [36.]);
+    assert_eq!(
+        out["total"].to_vec_f32()?,
+        [if switched { 45. } else { 36. }]
+    );
+    assert_eq!(state.export_fields("carry")?[0].1.to_vec_f32(), [36.]);
     assert_eq!(state.export_fields("aux")?[0].1.to_vec_f32(), [45.]);
-    assert_eq!(counter.seeds.load(Ordering::Relaxed), 2);
+    assert_eq!(
+        counter.seeds.load(Ordering::Relaxed),
+        if switched { 4 } else { 2 }
+    );
+    assert_eq!(
+        counter.offers.load(Ordering::Relaxed),
+        if switched { 4 } else { 0 }
+    );
     assert_eq!(counter.reads.load(Ordering::Relaxed), 4);
     assert_eq!(counter.stages.load(Ordering::Relaxed), 8);
     Ok(())
@@ -781,6 +812,98 @@ fn private_slot_frame_flushes_at_consumer_changes_and_discards_failed_chains() -
     assert_eq!(counter.reads.load(Ordering::Relaxed), 2);
     assert_eq!(counter.seeds.load(Ordering::Relaxed), 3);
     assert_eq!(cut.get("b")?.export_fields()?[0].1.to_vec_f32(), [18.]);
+    assert_eq!(base.get("b")?.export_fields()?[0].1.to_vec_f32(), [10.]);
+    Ok(())
+}
+
+#[test]
+fn fixed_frame_checks_group_authority_and_receiver_budget_before_dispatch() -> anyhow::Result<()> {
+    use crate::negotiation::fixed::Counter;
+    use nxrt_session::state::{SlotBinding, SlotFrame, StateSlots};
+    use std::sync::atomic::Ordering::Relaxed;
+    let owner = BundleOwner::new();
+    let pool = Counter::default();
+    let other = Counter::default();
+    let bind = |ep: &Counter, second: &str, right: &BundleOwner, host| -> anyhow::Result<_> {
+        Ok(InvocationSession::new(
+            fixed_pair_graph()?,
+            Arc::new(nxrt_loader::WeightStore::new()),
+            fixed_resources(ep.order()?, 12, host),
+            &[("prior", owner.clone()), ("other", right.clone())],
+        )?
+        .bind_slots(&[
+            SlotBinding {
+                slot: "a",
+                input: "prior",
+                successor: Some("next"),
+            },
+            SlotBinding {
+                slot: second,
+                input: "other",
+                successor: Some("updated"),
+            },
+        ])?)
+    };
+    let host = HostTensorAllocator::standalone();
+    let source = bind(&pool, "b", &owner, host.clone())?;
+    let seed = |n| -> anyhow::Result<_> {
+        Ok(source
+            .session()
+            .initial_fields("prior", vec![("sum", Tensor::from_f32(&[1], &[n])?)])?)
+    };
+    let base = Arc::new(StateSlots::new(&[
+        ("a", seed(1.)?),
+        ("b", seed(10.)?),
+        ("c", seed(100.)?),
+    ])?);
+    let (limited, _, memory) = staging_allocator(4)?;
+    let mut components = BTreeMap::from([
+        ("src".into(), source),
+        (
+            "foreign".into(),
+            bind(&pool, "b", &BundleOwner::new(), host.clone())?,
+        ),
+        ("limited".into(), bind(&pool, "b", &owner, limited)?),
+        ("overlap".into(), bind(&pool, "c", &owner, host.clone())?),
+        ("decline".into(), bind(&other, "b", &owner, host)?),
+    ]);
+    let x = Tensor::from_f32(&[1], &[2.])?;
+    let feeds = [("x", &x)];
+    let mut run = |name: &str| -> anyhow::Result<_> {
+        let (frame, _) = SlotFrame::new(&mut components, base.clone()).apply("src", &feeds)?;
+        Ok(frame.apply(name, &feeds)?.0.finish()?)
+    };
+    let err = run("foreign").err().unwrap();
+    assert!(
+        err.to_string().contains("foreign TensorBundle owner"),
+        "{err}"
+    );
+    assert_eq!(pool.offers.load(Relaxed), 0);
+    let err = run("limited").err().unwrap();
+    assert!(
+        matches!(
+            err.downcast_ref::<nxrt_session::SessionError>(),
+            Some(nxrt_session::SessionError::CheckpointAllocation { index: 1, .. })
+        ),
+        "{err}"
+    );
+    assert_eq!(memory.retained_bytes(), 0);
+    assert_eq!(pool.offers.load(Relaxed), 1);
+    assert_eq!(pool.reads.load(Relaxed), 0);
+    assert_eq!(pool.stages.load(Relaxed), 2);
+    // Partial overlap must preserve b and take c from the original cut.
+    let cut = run("overlap")?;
+    for (name, value) in [("a", 5.), ("b", 12.), ("c", 102.)] {
+        assert_eq!(cut.get(name)?.export_fields()?[0].1.to_vec_f32(), [value]);
+    }
+    assert_eq!(pool.offers.load(Relaxed), 1);
+    assert_eq!(pool.reads.load(Relaxed), 2);
+    let cut = run("decline")?;
+    assert_eq!(other.offers.load(Relaxed), 1);
+    assert_eq!(pool.reads.load(Relaxed), 3);
+    assert_eq!(other.seeds.load(Relaxed), 1);
+    assert_eq!(other.reads.load(Relaxed), 1);
+    assert_eq!(cut.get("b")?.export_fields()?[0].1.to_vec_f32(), [14.]);
     assert_eq!(base.get("b")?.export_fields()?[0].1.to_vec_f32(), [10.]);
     Ok(())
 }

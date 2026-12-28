@@ -4,9 +4,9 @@ use crate::state::region::{FixedBase, FixedStep};
 use std::collections::BTreeMap;
 
 /// Borrow the component set exclusively while advancing one private cut.
-/// A completed fixed forward can feed the same component again without
-/// copying its fields to Host. A different state consumer sees a complete
-/// Host checkpoint. Dropping the frame discards all unpublished progress.
+/// A completed fixed forward may feed another program directly when the
+/// whole logical group matches and its provider authorizes the bank.
+/// Other consumers receive a Host checkpoint. Drop to discard progress.
 pub struct SlotFrame<'a> {
     components: &'a mut BTreeMap<String, BoundInvocation>,
     slots: Arc<StateSlots>,
@@ -27,6 +27,28 @@ impl<'a> SlotFrame<'a> {
 
     pub fn contains(&self, name: &str) -> bool {
         self.components.contains_key(name)
+    }
+
+    fn switch(&mut self, name: &str) -> Result<()> {
+        let Some((prior, step)) = self.pending.as_mut() else {
+            return Ok(());
+        };
+        if prior == name {
+            return Ok(());
+        }
+        let target = self.components.get(name).ok_or_else(|| unknown(name))?;
+        if let Execution::Fixed(plan) = &target.session.execution
+            && target.selected.len() == target.bindings.len()
+            && plan.try_share(
+                step,
+                self.components[prior.as_str()].fixed_allocator(),
+                target.fixed_allocator(),
+            )?
+        {
+            name.clone_into(prior);
+            return Ok(());
+        }
+        self.flush()
     }
 
     fn flush(&mut self) -> Result<()> {
@@ -57,18 +79,8 @@ impl<'a> SlotFrame<'a> {
         name: &str,
         tensors: impl Into<StateInputs<'b>>,
     ) -> Result<(Self, HashMap<String, SessionOutput>)> {
-        if self
-            .pending
-            .as_ref()
-            .is_some_and(|(prior, _)| prior != name)
-        {
-            self.flush()?;
-        }
-        let call = self.components.get_mut(name).ok_or_else(|| {
-            rejected(format!(
-                "unknown slot component {name:?}, bind it before starting a private frame"
-            ))
-        })?;
+        self.switch(name)?;
+        let call = self.components.get_mut(name).ok_or_else(|| unknown(name))?;
         // Only a whole replacement can be fed back without merging
         // the previous Host cut. Fixed admission proves the source links.
         let outputs = if let Execution::Fixed(plan) = &mut call.session.execution
@@ -105,4 +117,19 @@ impl<'a> SlotFrame<'a> {
         self.flush()?;
         Ok(self.slots)
     }
+}
+
+impl BoundInvocation {
+    fn fixed_allocator(&self) -> &crate::HostTensorAllocator {
+        self.session
+            .state_allocator
+            .as_ref()
+            .expect("fixed Host allocator")
+    }
+}
+
+fn unknown(name: &str) -> crate::SessionError {
+    rejected(format!(
+        "unknown slot component {name:?}, bind it before starting a private frame"
+    ))
 }

@@ -324,6 +324,19 @@ impl FixedOutputReadback {
     }
 }
 
+// Move field handles only. The same permutation applies to readback
+// views for a Host bridge and unused reservations on a Device handoff.
+fn reorder_fields<T>(fields: &mut Vec<T>, order: &FeedbackFieldOrder) {
+    if let Some(indices) = order.indices() {
+        let mut old = fields.drain(..).map(Some).collect::<Vec<_>>();
+        fields.extend(
+            indices
+                .iter()
+                .map(|&i| old[i].take().expect("complete field permutation")),
+        );
+    }
+}
+
 impl FixedHostReadback {
     // Seed borrows Host inputs only until it returns. Reuse the eventual
     // successor allocations for the bridge, even across a slot permutation.
@@ -343,17 +356,7 @@ impl FixedHostReadback {
                 .zip(&mut self.slots)
                 .map(|(field, slot)| field.destination(slot))
                 .collect::<Result<Vec<_>>>()?;
-            if let Some(indices) = order.indices() {
-                let mut by_target = fields.into_iter().map(Some).collect::<Vec<_>>();
-                fields = indices
-                    .iter()
-                    .map(|&i| {
-                        by_target[i]
-                            .take()
-                            .expect("field order is a complete permutation")
-                    })
-                    .collect();
-            }
+            reorder_fields(&mut fields, &order);
             source.read(&mut fields)?;
         }
         ticket.ensure_active()?;
@@ -504,12 +507,18 @@ impl Slots {
     // Match every slot before asking the EP about physical sharing.
     // Whole slot ranges move together, preserving field order within a slot.
     fn field_order(&self, source: &Self) -> Result<FeedbackFieldOrder> {
+        self.match_order(source)?.ok_or_else(|| rejected(format!(
+            "fixed bundle sharing requires the entire atomic group. Bind the same logical slots on both programs (source {:?}, target {:?})",
+            source.slots.iter().map(|s| &s.name).collect::<Vec<_>>(),
+            self.slots.iter().map(|s| &s.name).collect::<Vec<_>>()
+        )))
+    }
+
+    // A different slot set is a normal component boundary in a workflow.
+    // A conflicting owner or schema for a shared slot is an error.
+    fn match_order(&self, source: &Self) -> Result<Option<FeedbackFieldOrder>> {
         if source.slots.len() != self.slots.len() {
-            return Err(rejected(format!(
-                "fixed bundle sharing requires all {} source slots, got {}. Bind the entire atomic group",
-                source.slots.len(),
-                self.slots.len()
-            )));
+            return Ok(None);
         }
         let same_order = self
             .slots
@@ -536,10 +545,9 @@ impl Slots {
         };
         for (a, b) in source.slots.iter().zip(&self.slots) {
             let from = if let Some(index) = &by_name {
-                let (slot, range) = index.get(b.name.as_str()).ok_or_else(|| rejected(format!(
-                    "missing fixed bundle slot {:?} in the source. Bind the same logical slots on both programs",
-                    b.name
-                )))?;
+                let Some((slot, range)) = index.get(b.name.as_str()) else {
+                    return Ok(None);
+                };
                 indices.extend(range.clone());
                 *slot
             } else {
@@ -552,7 +560,9 @@ impl Slots {
                     rejected(format!("cannot share fixed bundle slot {:?}: {e}", b.name))
                 })?;
         }
-        FeedbackFieldOrder::new(indices).map_err(|e| rejected(e.to_string()))
+        FeedbackFieldOrder::new(indices)
+            .map(Some)
+            .map_err(|e| rejected(e.to_string()))
     }
 
     pub(super) fn schema(&self) -> Vec<(String, BundleSpec)> {
@@ -866,17 +876,7 @@ impl FixedBundleProgram {
         base: &FixedBundleVersion,
     ) -> Result<Option<FixedBundleVersion>> {
         let order = self.field_order(base)?;
-        if self.device() != base.origin.device {
-            return Ok(None);
-        }
-        Ok(self
-            .kernel
-            .share_snapshot(&*base.value, &order)
-            .map(|shared| {
-                let mut replica = self.origin.version(shared);
-                replica.standby = base.standby.clone();
-                replica
-            }))
+        Ok(self.origin.import_bank(&*self.kernel, base, &order))
     }
 
     /// Upload a read-only replica of the exact pin, without reserving,
@@ -1035,6 +1035,21 @@ impl NamedPorts {
 }
 
 impl Origin {
+    fn import_bank(
+        self: &Arc<Self>,
+        kernel: &dyn FixedBundleKernel,
+        base: &FixedBundleVersion,
+        order: &FeedbackFieldOrder,
+    ) -> Option<FixedBundleVersion> {
+        if self.device != base.origin.device {
+            return None;
+        }
+        let shared = kernel.share_snapshot(&*base.value, order)?;
+        let mut replica = self.version(shared);
+        replica.standby = base.standby.clone();
+        Some(replica)
+    }
+
     fn upload(
         &self,
         kernel: &mut dyn FixedBundleKernel,
