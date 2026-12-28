@@ -11507,7 +11507,8 @@ fn emit(
         }
         let format = crate::elementwise::narrow_add_format(dtype)
             .ok_or_else(|| unsupported(node, "expected FP16 or BF16 Add"))?;
-        let (grid, code) = crate::region::word_cast_shader::packed_add(&geometry, format)?;
+        let (grid, code) =
+            crate::region::word_cast_shader::packed_add(&geometry, format, subgroup)?;
         let words = |dims: [i32; 4]| [1, 1, 1, (dims.iter().product::<i32>() + 1) / 2];
         if left.shape() != words(geometry.left) || right.shape() != words(geometry.right) {
             return Err(unsupported(node, "expected densely packed Add operands"));
@@ -17649,6 +17650,27 @@ fn packed_residual_and_bias_use_one_shader() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
+#[test]
+fn packed_add_vectorizes_only_complete_metal_half_slices() {
+    use crate::region::{builder::WordFormat, word_cast_shader::packed_add};
+    for (lhs, rhs, aligned) in [
+        ([3, 2, 8], [1, 2, 8], true),
+        ([3, 2, 8], [3, 2, 8], true),
+        ([1, 2, 1], [3, 2, 8], false),
+        ([3, 2, 8], [1, 2, 1], false),
+        ([3, 2, 12], [1, 2, 12], false),
+    ] {
+        let shape = crate::broadcast_shape(&[lhs, rhs]).unwrap();
+        for format in [WordFormat::Float16, WordFormat::BFloat16] {
+            let (grid, portable) = packed_add(&shape, format, false).unwrap();
+            let (actual, code) = packed_add(&shape, format, true).unwrap();
+            assert_eq!(actual, grid);
+            assert_eq!(code != portable, aligned && format == WordFormat::Float16);
+        }
+    }
+}
+
 #[test]
 #[ignore = "requires the native Drift Metal backend"]
 fn metal_packed_add_broadcasts_without_widened_buffers() -> anyhow::Result<()> {
@@ -17677,6 +17699,31 @@ fn metal_packed_add_broadcasts_without_widened_buffers() -> anyhow::Result<()> {
                 let expected = encode((source % 17) as f32 - 8. + rhs[i / 5 % 3]);
                 assert_eq!(value, expected, "{dt:?} row count {rows} lane {i}");
             }
+        }
+    }
+    // Every half encoding, including signed zero, subnormals and ties.
+    // Broadcast independently on both outer axes and cross grid rows.
+    use half::f16;
+    let x = static_shape([8192, 1, 8]);
+    let bias = static_shape([1, 3, 8]);
+    let out = static_shape([8192, 3, 8]);
+    let dt = DataType::Float16;
+    let g = packed_add_graph(dt, [x, bias, out]);
+    let left = (0..=u16::MAX).collect::<Vec<_>>();
+    let right = [0x8000u16, 1, 0x8001, 0x1000, 0x9000, 0x3c00, 0x7bff, 0xfbff]
+        .into_iter()
+        .flat_map(|v| [v; 3])
+        .collect::<Vec<_>>();
+    let actual = run_typed_metal(&g, &[&left, &right], dt, 0xdead)?;
+    assert_eq!(actual.len(), 8192 * 3 * 8);
+    for (i, &bits) in actual.iter().enumerate() {
+        let x = f16::from_bits(left[i / 24 * 8 + i % 8]);
+        let y = f16::from_bits(right[i % 24]);
+        let expected = f16::from_f32(x.to_f32() + y.to_f32());
+        if expected.is_nan() {
+            assert!(f16::from_bits(bits).is_nan());
+        } else {
+            assert_eq!(bits, expected.to_bits(), "half add at {i}: {x} + {y}");
         }
     }
     Ok(())
