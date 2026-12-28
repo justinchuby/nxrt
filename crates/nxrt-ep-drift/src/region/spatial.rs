@@ -394,6 +394,31 @@ fn conv3d_window_distinguishes_depth_and_height() {
     assert!(source.contains("fz * 3"));
 }
 
+fn staged_columns(sw: i32, kw: i32) -> (i32, i32, i32, String, [String; 4]) {
+    // Stage each residue class of the horizontal stride contiguously.
+    // For tap fx, input offset x * sw + fx lies in plane fx % sw
+    // at column x + fx / sw. Each plane spans at most 32 + 7 / sw
+    // columns. Include up to three leading lanes in the vector loads.
+    let in_row_w = 31 * sw + kw;
+    let load_steps = (in_row_w + 3 + 15) / 16;
+    let row_stride = if sw == 1 { 44 } else { 76 };
+    let staged = |offset: &str| {
+        if sw == 1 {
+            offset.to_owned()
+        } else {
+            format!("((({offset}) & 1) * 36 + (({offset}) >> 1))")
+        }
+    };
+    let tap = staged("fx");
+    (
+        in_row_w,
+        load_steps,
+        row_stride,
+        tap,
+        ["p0", "p0 + 1", "p0 + 2", "p0 + 3"].map(staged),
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_conv3d_half_program(
     supports_subgroup: bool,
@@ -450,7 +475,7 @@ fn build_conv3d_half_program(
         .and_then(|a| a.checked_sub(pl as i64));
     let no_horizontal_pad = pl == 0 && last_h_tap.is_some_and(|t| t >= 0 && t < iw as i64);
     let can_use_subgroup_tile = supports_subgroup
-        && sw == 1
+        && (sw == 1 || (packed_input && sw == 2 && kw <= 3 && ow <= (i32::MAX - 96) / 2))
         && dw == 1
         && (1..=12).contains(&kw)
         && (0..=i32::MAX - 32).contains(&pl)
@@ -511,8 +536,12 @@ fn build_conv3d_half_program(
         .checked_mul(sh as i64)
         .and_then(|a| a.checked_add((kh as i64 - 1).checked_mul(dh as i64)?));
     let no_vertical_pad = pt == 0 && last_v_tap.is_some_and(|t| t < ih as i64);
-    let pair_rows =
-        no_horizontal_pad && no_vertical_pad && ow <= 16 && oh % 2 == 0 && (16 + kw - 1) <= 23;
+    let pair_rows = sw == 1
+        && no_horizontal_pad
+        && no_vertical_pad
+        && ow <= 16
+        && oh % 2 == 0
+        && (16 + kw - 1) <= 23;
     let x_tiles = if pair_rows { 1 } else { (ow + 31) / 32 };
     let y_tiles_per_d = if pair_rows { oh / 2 } else { oh };
     let y_per_batch = od * y_tiles_per_d * x_tiles;
@@ -569,7 +598,7 @@ fn build_conv3d_half_program(
                 r#"
       for (int ln = 0; ln < 4; ++ln) {{
         int ox = ({base_col}) + ln;
-        if (ox < {ow} && (ox < {pl} || ox + {kw} - 1 - {pl} >= {iw}) && !isfinite({vec_name}[ln])) {{
+        if (ox < {ow} && (ox * {sw} < {pl} || ox * {sw} + {kw} - 1 - {pl} >= {iw}) && !isfinite({vec_name}[ln])) {{
           float rsum = b_val;
           for (int fz = 0; fz < {kd}; ++fz) {{
             int iz = od_idx * {sd} + fz * {dd} - {pd};
@@ -582,7 +611,7 @@ fn build_conv3d_half_program(
               for (int ic_w = 0; ic_w < {ic}; ++ic_w) {{
                 int w_base = ((out_oc * {ic} + ic_w) * {kd_kh} + w_row) * {kw};
                 for (int fx = 0; fx < {kw}; ++fx) {{
-                  int ix = ox + fx - {pl};
+                  int ix = ox * {sw} + fx - {pl};
                   if (ix < 0 || ix >= {iw}) continue;
                   rsum += args.src.Read(src_row, ic_w, ix / 4, b)[ix % 4] * ({w_load_fx});
                 }}
@@ -598,11 +627,14 @@ fn build_conv3d_half_program(
     let repair_v0 = border_repair("v0", "ox0 + p0");
     let repair_v1 = border_repair("v1", "ox0 + p0 + 4");
 
-    let code = if use_native_half_mma && !pair_rows {
+    let code = if (use_native_half_mma || sw == 2) && !pair_rows {
+        // At most three filter planes keep the FP32 fallback under 32 KiB.
+        let (tile_in_row_w, load_steps, pitch, tap, [lane0, lane1, lane2, lane3]) =
+            staged_columns(sw, kw);
         shader_template!(
             y_per_batch, x_tiles, pl, oh, sram_ty, kw, oc, kd, sd, dd, pd, id, ih, kh, sh, dh,
             pt, ic, src_slices, tile_in_row_w, iw, cast_in, zero_sram, kd_kh, w_load_sram,
-            mma_ty, bias_epilogue, repair_v0, repair_v1;
+            mma_ty, bias_epilogue, repair_v0, repair_v1, sw,load_steps,pitch,tap,lane0,lane1,lane2,lane3;
             r#"
 MAIN_FUNCTION($0) {{
   int tid = ucl::GetLocalId<0>();
@@ -614,7 +646,7 @@ MAIN_FUNCTION($0) {{
   int y = local_y / {x_tiles};
   int x_tile = local_y % {x_tiles};
   int ox0 = x_tile * 32;
-  int ix_start = ox0 - {pl};
+  int ix_start = ox0 * {sw} - {pl};
   int s_first = (ix_start >= 0) ? (ix_start / 4) : -(((-ix_start) + 3) / 4);
   int oc0 = ucl::GetGroupId<2>() * 32;
   int od_idx = y / {oh};
@@ -625,7 +657,7 @@ MAIN_FUNCTION($0) {{
   simdgroup_float8x8 c1 = simdgroup_float8x8(0.0f);
   simdgroup_float8x8 c2 = simdgroup_float8x8(0.0f);
   simdgroup_float8x8 c3 = simdgroup_float8x8(0.0f);
-  threadgroup {sram_ty} InRow[32][44];
+  threadgroup {sram_ty} InRow[32][{pitch}];
   threadgroup {sram_ty} Ws[{kw}][32][36];
   threadgroup float OutTile[32][36];
 
@@ -641,17 +673,17 @@ MAIN_FUNCTION($0) {{
         int ic_load = ic0 + ch_local;
         bool ch_valid = ic_load < {ic};
         #pragma unroll
-        for (int s_step = 0; s_step < 3; ++s_step) {{
+        for (int s_step = 0; s_step < {load_steps}; ++s_step) {{
           int sl = s_first + sub + s_step * 4;
           float4 v = (ch_valid && sl >= 0 && sl < {src_slices})
               ? args.src.Read(src_row, ic_load, sl, b)
               : float4(0.0f);
           int ix0 = sl * 4;
           int p0 = ix0 - ix_start;
-          if (p0 >= 0 && p0 < {tile_in_row_w}) InRow[ch_local][p0] = (ix0 >= 0 && ix0 < {iw}) ? {cast_in}(v.x) : {zero_sram};
-          if (p0 + 1 >= 0 && p0 + 1 < {tile_in_row_w}) InRow[ch_local][p0 + 1] = (ix0 + 1 >= 0 && ix0 + 1 < {iw}) ? {cast_in}(v.y) : {zero_sram};
-          if (p0 + 2 >= 0 && p0 + 2 < {tile_in_row_w}) InRow[ch_local][p0 + 2] = (ix0 + 2 >= 0 && ix0 + 2 < {iw}) ? {cast_in}(v.z) : {zero_sram};
-          if (p0 + 3 >= 0 && p0 + 3 < {tile_in_row_w}) InRow[ch_local][p0 + 3] = (ix0 + 3 >= 0 && ix0 + 3 < {iw}) ? {cast_in}(v.w) : {zero_sram};
+          if (p0 >= 0 && p0 < {tile_in_row_w}) InRow[ch_local][{lane0}] = (ix0 >= 0 && ix0 < {iw}) ? {cast_in}(v.x) : {zero_sram};
+          if (p0 + 1 >= 0 && p0 + 1 < {tile_in_row_w}) InRow[ch_local][{lane1}] = (ix0 + 1 >= 0 && ix0 + 1 < {iw}) ? {cast_in}(v.y) : {zero_sram};
+          if (p0 + 2 >= 0 && p0 + 2 < {tile_in_row_w}) InRow[ch_local][{lane2}] = (ix0 + 2 >= 0 && ix0 + 2 < {iw}) ? {cast_in}(v.z) : {zero_sram};
+          if (p0 + 3 >= 0 && p0 + 3 < {tile_in_row_w}) InRow[ch_local][{lane3}] = (ix0 + 3 >= 0 && ix0 + 3 < {iw}) ? {cast_in}(v.w) : {zero_sram};
         }}
         int ic_w = ic0 + lane;
         bool ic_valid = ic_w < {ic};
@@ -678,10 +710,10 @@ MAIN_FUNCTION($0) {{
           for (int kk = 0; kk < 32; kk += 8) {{
             {mma_ty} w_mat, x0, x1, x2, x3;
             simdgroup_load(w_mat, &Ws[fx][sg * 8][kk], 36);
-            simdgroup_load(x0, &InRow[kk][fx + 0], 44);
-            simdgroup_load(x1, &InRow[kk][fx + 8], 44);
-            simdgroup_load(x2, &InRow[kk][fx + 16], 44);
-            simdgroup_load(x3, &InRow[kk][fx + 24], 44);
+            simdgroup_load(x0, &InRow[kk][{tap} + 0], {pitch});
+            simdgroup_load(x1, &InRow[kk][{tap} + 8], {pitch});
+            simdgroup_load(x2, &InRow[kk][{tap} + 16], {pitch});
+            simdgroup_load(x3, &InRow[kk][{tap} + 24], {pitch});
             simdgroup_multiply_accumulate(c0, w_mat, x0, c0);
             simdgroup_multiply_accumulate(c1, w_mat, x1, c1);
             simdgroup_multiply_accumulate(c2, w_mat, x2, c2);
@@ -1189,22 +1221,8 @@ fn build_conv3d_fp32_program(
         && let Some(channel_tiles) = oc.checked_add(31).map(|v| v / 32)
         && let Some(z_groups) = channel_tiles.checked_mul(batch)
     {
-        // Stage each residue class of the horizontal stride contiguously.
-        // For tap fx, input offset x * sw + fx lies in plane fx % sw
-        // at column x + fx / sw. Each plane spans at most 32 + 7 / sw
-        // columns. Include up to three leading lanes in the vector loads.
-        let in_row_w = 31 * sw + kw;
-        let load_steps = (in_row_w + 3 + 15) / 16;
-        let row_stride = if sw == 1 { 44 } else { 76 };
-        let staged = |offset: &str| {
-            if sw == 1 {
-                offset.to_owned()
-            } else {
-                format!("((({offset}) & 1) * 36 + (({offset}) >> 1))")
-            }
-        };
-        let tap = staged("fx");
-        let [lane0, lane1, lane2, lane3] = ["p0", "p0 + 1", "p0 + 2", "p0 + 3"].map(staged);
+        let (in_row_w, load_steps, row_stride, tap, [lane0, lane1, lane2, lane3]) =
+            staged_columns(sw, kw);
         let src_slices = (iw + 3) / 4;
         let bias_epilogue = if has_bias {
             "args.bias.Read(0, out_oc, 0, 0).x"
