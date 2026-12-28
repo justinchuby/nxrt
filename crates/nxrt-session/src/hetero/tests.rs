@@ -37610,6 +37610,15 @@ fn device_only_cuts_preserve_resident_edges_and_refuse_incomplete_placement() {
     assert_eq!(plan.partitions.len(), 2);
     assert_eq!(plan.partitions[0].nodes, [first]);
     assert_eq!(plan.partitions[1].nodes, [second]);
+    for (partition, slot) in plan.partitions.iter().zip([1, 0]) {
+        let PartitionExecution::CompiledDevice(_, DeviceRegionInputs::Bound(kernel, inputs)) =
+            &partition.execution
+        else {
+            panic!("each scheduled Device region must retain its compiled invocation");
+        };
+        assert_eq!(*kernel, DeviceKernelSlot(slot));
+        assert_eq!(inputs.as_ref(), partition.inputs);
+    }
     assert!(plan.transfers.is_empty());
     let mut lane = session.execution_lane();
     lane.enable_fixed_sequence_capture().unwrap();

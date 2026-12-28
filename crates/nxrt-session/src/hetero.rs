@@ -104,19 +104,24 @@ enum PartitionExecution {
     CompiledDevice(SelectedSourceOffer, DeviceRegionInputs),
 }
 
+/// Compile returns kernels in offer order, independently of the order
+/// in which partitions are scheduled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DeviceKernelSlot(usize);
+
 /// Discovery needs the full admission until the winning provider is
 /// rebound. The executable keeps just the ordered invocation ports.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum DeviceRegionInputs {
     Admitted(Arc<StrictDeviceAdmission>),
-    Bound(Arc<[ValueId]>),
+    Bound(DeviceKernelSlot, Arc<[ValueId]>),
 }
 
 impl DeviceRegionInputs {
     fn values(&self) -> &[ValueId] {
         match self {
             Self::Admitted(admission) => &admission.ports.runtime_inputs,
-            Self::Bound(inputs) => inputs,
+            Self::Bound(_, inputs) => inputs,
         }
     }
 }
@@ -1989,14 +1994,6 @@ impl DeviceCoverPolicy {
     }
 }
 
-fn device_key(claim: &SourceRegionClaim) -> Result<NodeId> {
-    claim.node_ids.iter().copied().min().ok_or_else(|| {
-        SessionError::Internal(
-            "selected Device region has no source nodes. Select a nonempty closed region before compiling".into(),
-        )
-    })
-}
-
 enum DeviceSelection<'a> {
     Complete(DeviceRegionPorts, nxrt_ep_api::abi::PluginCompiledKernel),
     Batch {
@@ -2842,13 +2839,15 @@ impl SessionPlan {
                 if !Arc::ptr_eq(&selected.claim, &admission.ports.claim) {
                     return Err(stale());
                 }
+                let slot = DeviceKernelSlot(offers.len());
                 offers.push(StrictDeviceRegionOffer::from_selected_admission(
                     plugin,
                     graph,
                     &resolver,
                     Arc::clone(admission),
                 ));
-                *inputs = DeviceRegionInputs::Bound(Arc::clone(&admission.ports.runtime_inputs));
+                *inputs =
+                    DeviceRegionInputs::Bound(slot, Arc::clone(&admission.ports.runtime_inputs));
             } else if matches!(region.execution, PartitionExecution::CompiledHost(_))
                 && region.ep == host.ep
             {
@@ -3218,7 +3217,7 @@ impl SessionPlan {
             )),
         };
         let source = Arc::new(graph.clone());
-        let mut bind = |ports: &DeviceRegionPorts| {
+        let mut bind = |slot: DeviceKernelSlot, ports: &DeviceRegionPorts| {
             partitions.push(compiled_partition(
                 &providers[1],
                 Arc::clone(&ports.claim),
@@ -3227,16 +3226,16 @@ impl SessionPlan {
                 |selected| {
                     PartitionExecution::CompiledDevice(
                         selected,
-                        DeviceRegionInputs::Bound(Arc::clone(&ports.runtime_inputs)),
+                        DeviceRegionInputs::Bound(slot, Arc::clone(&ports.runtime_inputs)),
                     )
                 },
             ));
         };
         match &selection {
-            DeviceSelection::Complete(ports, _) => bind(ports),
+            DeviceSelection::Complete(ports, _) => bind(DeviceKernelSlot(0), ports),
             DeviceSelection::Batch { offers, .. } => {
-                for offer in offers {
-                    bind(&offer.admission().ports);
+                for (index, offer) in offers.iter().enumerate() {
+                    bind(DeviceKernelSlot(index), &offer.admission().ports);
                 }
             }
         }
@@ -3274,12 +3273,8 @@ impl SessionPlan {
         scratch_bytes_per_region: usize,
         build: &DeviceBuild<'_>,
     ) -> Result<Option<Self>> {
-        // Compile returns kernels in offer order. The partition DAG can have
-        // a different order, so associate each kernel with its first member.
-        let (keys, kernels) = match selection {
-            DeviceSelection::Complete(ports, kernel) => {
-                (vec![device_key(&ports.claim)?], vec![kernel])
-            }
+        let mut compiled = match selection {
+            DeviceSelection::Complete(_, kernel) => vec![kernel],
             DeviceSelection::Batch { offers, automatic } => {
                 let provider = providers[1].provider.name();
                 let stream_aware = StrictDeviceRegionOffer::batch_stream_support(&offers)?;
@@ -3294,34 +3289,21 @@ impl SessionPlan {
                     };
                     return automatic.reject(provider, &reason);
                 }
-                let keys = offers
-                    .iter()
-                    .map(|offer| device_key(offer.claim()))
-                    .collect::<Result<Vec<_>>>()?;
                 // SAFETY: the caller certifies repeated Compile on this exact provider.
-                let kernels = unsafe { StrictDeviceRegionOffer::compile_together(offers) }?;
-                (keys, kernels)
+                unsafe { StrictDeviceRegionOffer::compile_together(offers) }?
             }
         };
-        if keys.len() != kernels.len() {
-            return Err(SessionError::Internal(format!(
-                "Device compiler returned {} kernels for {} selected regions. Return one kernel per region in offer order",
-                kernels.len(),
-                keys.len()
-            )));
-        }
-        let mut compiled = HashMap::with_capacity(keys.len());
-        for (key, mut kernel) in keys.into_iter().zip(kernels) {
+        for (index, kernel) in compiled.iter_mut().enumerate() {
             if kernel.registered_device_ordinal() != Some(device_id.index) {
                 return Err(SessionError::Internal(format!(
-                    "compiled region at node #{} uses a different Device ordinal than the selected cover; select the registered device before compiling",
-                    key.0
+                    "compiled Device region #{index} reported a different Device ordinal ({:?}, expected {}). Select the registered device before compiling",
+                    kernel.registered_device_ordinal(),
+                    device_id.index
                 )));
             }
             if let Some(resources) = &build.resources {
                 kernel.bind_device_resources(resources.clone())?;
             }
-            compiled.insert(key, kernel);
         }
         Self::build_with_device_regions(
             plan,
@@ -7941,7 +7923,7 @@ impl SessionPlan {
             limits,
             shared_weights,
             legacy_host_fallback,
-            HashMap::new(),
+            Vec::new(),
             0,
         )
     }
@@ -7962,7 +7944,7 @@ impl SessionPlan {
         limits: &OnnxLoadLimits,
         shared_weights: Option<Arc<nxrt_ep_api::SharedWeightSessionGuard>>,
         legacy_host_fallback: Option<&Arc<dyn ExecutionProvider>>,
-        mut device_kernels: HashMap<NodeId, nxrt_ep_api::abi::PluginCompiledKernel>,
+        device_kernels: Vec<nxrt_ep_api::abi::PluginCompiledKernel>,
         device_scratch_bytes: usize,
     ) -> Result<Self> {
         if plan
@@ -8017,6 +7999,8 @@ impl SessionPlan {
             resources.validate_provider(memory_owner.as_ref())?;
         }
         let host_output_allocator = crate::HostTensorAllocator::new(memory_owner.clone())?;
+        // Consume each slot exactly once, before compiling any Host region.
+        let mut device_kernels: Vec<_> = device_kernels.into_iter().map(Some).collect();
         let bound_partitions = plan
             .partitions
             .iter()
@@ -8039,15 +8023,31 @@ impl SessionPlan {
                         "Host candidate has no bound discovery context; execute the selected cover after resource admission".into(),
                     ));
                 }
-                if part.is_compiled_device() && !device_kernels.contains_key(&part.nodes[0])
-                {
-                    return Err(SessionError::Internal(
-                        "selected Device regions need their compiled runtime; run the original InferenceSession instead of rebuilding from plan metadata".into(),
-                    ));
-                }
-                Ok((provider, part.selected_source_offer(&graph, provider)?))
+                let device = match &part.execution {
+                    PartitionExecution::CompiledDevice(_, DeviceRegionInputs::Bound(slot, inputs)) => {
+                        let kernel = device_kernels.get_mut(slot.0).and_then(Option::take).ok_or_else(|| {
+                            SessionError::Internal(format!(
+                                "selected Device region {:?} has no unique compiled kernel at slot {}. Use the original InferenceSession or recompile the complete cover",
+                                part.nodes, slot.0
+                            ))
+                        })?;
+                        Some((inputs.as_ref(), kernel))
+                    }
+                    PartitionExecution::CompiledDevice(_, DeviceRegionInputs::Admitted(_)) => {
+                        return Err(SessionError::Internal(
+                            "selected Device regions need their compiled runtime. Compile the selected cover before execution".into(),
+                        ));
+                    }
+                    PartitionExecution::CompiledHost(_) | PartitionExecution::Extracted => None,
+                };
+                Ok((provider, part.selected_source_offer(&graph, provider)?, device))
             })
             .collect::<Result<Vec<_>>>()?;
+        if let Some(extra) = device_kernels.iter().position(Option::is_some) {
+            return Err(SessionError::Internal(format!(
+                "Device compiler returned an unclaimed kernel at slot {extra}. Return exactly one kernel per selected region in offer order"
+            )));
+        }
 
         let has_compiled_regions = plan
             .partitions
@@ -8096,7 +8096,7 @@ impl SessionPlan {
         // Input materialization below still follows the original execution order.
         let mut extracted = HashMap::new();
         if legacy_host_fallback.is_some() {
-            for (index, (partition, (provider, offer))) in
+            for (index, (partition, (provider, offer, _))) in
                 plan.partitions.iter().zip(&bound_partitions).enumerate()
             {
                 if partition.execution == PartitionExecution::Extracted {
@@ -8112,14 +8112,10 @@ impl SessionPlan {
         let mut steps = Vec::with_capacity(plan.partitions.len());
         let mut device_ports = HashMap::new();
         let mut device_disposition = None;
-        for (index, (partition, (provider, offer))) in
+        for (index, (partition, (provider, offer, device))) in
             plan.partitions.iter().zip(bound_partitions).enumerate()
         {
-            if let PartitionExecution::CompiledDevice(_, binding) = &partition.execution {
-                let inputs = binding.values();
-                let kernel = device_kernels
-                    .remove(&partition.nodes[0])
-                    .expect("validated Device region");
+            if let Some((inputs, kernel)) = device {
                 let disposition = if kernel.supports_device_stream() {
                     PluginOutputDisposition::Resident
                 } else {

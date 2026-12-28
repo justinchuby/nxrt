@@ -503,8 +503,10 @@ rechecks the issuing registration, initializer store, source ports and
 stream capability before publication. Whole programs and cuts carry the
 same pair of port lists. Placement includes referenced immutable weights.
 Stream checks and execution use only the ordered invocation inputs that
-the plugin confirmed. The executable drops the discovery evidence after
-binding.
+the plugin confirmed. A partition retains its slot in the compilation
+batch even if scheduling reverses the offer order. Each slot binds exactly
+once before Host compilation. The executable drops discovery evidence
+after binding.
 The exact batch must fit the remaining budget before confirmation starts.
 A clean decline returns slots for cuts that were not attempted.
 A clean exact decline can likewise leave that raw offer to Host while
