@@ -5519,6 +5519,7 @@ fn compile_graph(
             eprintln!("drift-flat-swiglu count={}", flat_pairs.len());
         }
     }
+    let mut split_gates = math29::split::find(graph, &mut skipped_views);
     let mut rotary_views = BTreeSet::new();
     let affine = affine_projection::Plan::find(graph);
     for id in order {
@@ -6058,6 +6059,11 @@ MAIN_FUNCTION($0) {{
                         || half_conv_casts.contains_key(output)
             )
         {
+            continue;
+        }
+        if let Some(gate) = split_gates.remove(&id) {
+            let value = gate.emit(graph, &mut builder, &mut values)?;
+            values.insert(gate.output, value);
             continue;
         }
         if let Some(pair) = flat_pairs.remove(&id) {
@@ -8919,6 +8925,45 @@ pub(super) fn int64_fill_value(graph: &Graph, node: &Node, shape: &[usize]) -> O
     Some(i64::from_le_bytes(value.data.as_slice().try_into().ok()?))
 }
 
+fn static_slice_plan(
+    graph: &Graph,
+    node: &Node,
+    opset: u64,
+    shape: &[usize],
+    expected: &[usize],
+) -> Result<Vec<nxrt_ep_api::slice::SliceAxisPlan>> {
+    if !crate::slice::is_slice(node, opset) {
+        return Err(unsupported(node, "unsupported Slice signature"));
+    }
+    let starts = constant_i64(graph, node, 1)?;
+    let ends = constant_i64(graph, node, 2)?;
+    let optional = |slot| {
+        node.inputs()
+            .get(slot)
+            .copied()
+            .flatten()
+            .map(|_| constant_i64(graph, node, slot))
+            .transpose()
+    };
+    let axes = optional(3)?;
+    let steps = optional(4)?;
+    let (axes, steps) =
+        nxrt_ep_api::slice::slice_axes_steps(starts.len(), axes.as_deref(), steps.as_deref());
+    let plan = nxrt_ep_api::slice::slice_plan(shape, &starts, &ends, &axes, &steps)?;
+    if !plan
+        .iter()
+        .map(|axis| axis.count)
+        .eq(expected.iter().copied())
+        || expected.contains(&0)
+    {
+        return Err(unsupported(
+            node,
+            "Slice needs a nonempty result matching its declared output",
+        ));
+    }
+    Ok(plan)
+}
+
 fn emit_view(
     graph: &Graph,
     builder: &mut Builder,
@@ -9095,35 +9140,7 @@ fn emit_view(
         }
         return builder.reshape(input, tensor(graph, output)?.shape());
     }
-    if !crate::slice::is_slice(node, opset) {
-        return Err(unsupported(node, "unsupported Slice signature"));
-    }
-    let starts = constant_i64(graph, node, 1)?;
-    let ends = constant_i64(graph, node, 2)?;
-    let optional = |slot| {
-        node.inputs()
-            .get(slot)
-            .copied()
-            .flatten()
-            .map(|_| constant_i64(graph, node, slot))
-            .transpose()
-    };
-    let axes = optional(3)?;
-    let steps = optional(4)?;
-    let (axes, steps) =
-        nxrt_ep_api::slice::slice_axes_steps(starts.len(), axes.as_deref(), steps.as_deref());
-    let plan = nxrt_ep_api::slice::slice_plan(&shape, &starts, &ends, &axes, &steps)?;
-    if !plan
-        .iter()
-        .map(|axis| axis.count)
-        .eq(expected.iter().copied())
-        || expected.contains(&0)
-    {
-        return Err(unsupported(
-            node,
-            "Slice needs a nonempty result matching its declared output",
-        ));
-    }
+    let plan = static_slice_plan(graph, node, opset, &shape, &expected)?;
     if matches!(dtype, DataType::Float16 | DataType::BFloat16) {
         return half_layout::slice(
             builder,
