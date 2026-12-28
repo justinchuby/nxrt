@@ -705,6 +705,18 @@ fn packed_swish_alpha(graph: &Graph, node: &Node, version: u64) -> Option<f32> {
     Some(alpha)
 }
 
+// Shape inference can assign unrelated symbols to temporary reshape
+// results. Only defer dimensions that are private to specialization.
+pub(crate) fn internal_extent(graph: &Graph, dim: nxrt_ir::Dim) -> bool {
+    !dim.is_static()
+        && graph.inputs().iter().chain(graph.outputs()).all(|&id| {
+            graph
+                .value(id)
+                .tensor_shape()
+                .is_none_or(|s| !s.contains(&dim))
+        })
+}
+
 fn admits_source_node<'g>(
     graph: &'g Graph,
     node: &Node,
@@ -864,20 +876,21 @@ fn admits_source_node<'g>(
                     } else if a.as_static() == Some(1) {
                         b
                     } else {
-                        return false;
-                    };
-                    // Shape inference may give an intermediate a fresh symbol.
-                    // Only defer an unbound result axis. Specialization infers
-                    // it again and lowering checks the concrete output geometry.
-                    extent == y
-                        || (!extent.is_static()
+                        // A reshaped operand and the result can both be fresh.
+                        // Concrete lowering checks both inputs and output.
+                        return !a.is_static()
+                            && !b.is_static()
+                            && (internal_extent(graph, a) || internal_extent(graph, b))
                             && !y.is_static()
-                            && graph.inputs().iter().chain(graph.outputs()).all(|&id| {
-                                graph
-                                    .value(id)
-                                    .tensor_shape()
-                                    .is_none_or(|s| !s.contains(&y))
-                            }))
+                            && effective
+                                .output_values()
+                                .all(|id| !graph.outputs().contains(&id))
+                            && graph
+                                .inputs()
+                                .iter()
+                                .all(|&id| !graph.value(id).shape().contains(&y));
+                    };
+                    extent == y || (!extent.is_static() && internal_extent(graph, y))
                 });
         }
         let [Some(a), Some(b), Some(y)] = ports.map(|value| {
@@ -17816,6 +17829,66 @@ fn packed_add_accepts_proven_symbolic_extents() {
                 vec![m, Static(5)]
             ]
         )));
+    }
+}
+
+#[test]
+fn packed_temporaries_defer_only_unbound_dimensions() {
+    use nxrt_ir::{
+        Attribute,
+        Dim::{Static, Symbolic},
+    };
+    for dt in [DataType::Float16, DataType::BFloat16] {
+        let mut g = Graph::new();
+        g.set_opset_import("", 29);
+        let rows = Symbolic(g.intern_symbol("rows"));
+        let inferred = Symbolic(g.intern_symbol("inferred"));
+        let merged = Symbolic(g.intern_symbol("merged"));
+        let channels = Symbolic(g.intern_symbol("channels"));
+        let x = g.create_value(dt, vec![rows, Static(4), Static(8)]);
+        let rhs = g.create_value(dt, vec![rows, Static(4), Static(1)]);
+        let view = g.create_value(dt, vec![inferred, Static(4), Static(1)]);
+        let sum = g.create_value(dt, vec![merged, Static(4), Static(8)]);
+        let hidden = g.create_value(dt, vec![merged, channels, Static(8)]);
+        let [scale, bias] = std::array::from_fn(|_| g.create_value(dt, vec![Static(4)]));
+        let result = g.create_value(dt, vec![merged, Static(4), Static(8)]);
+        g.set_inputs(vec![x, rhs, scale, bias]);
+        g.set_outputs(vec![result]);
+        g.insert_node(Node::new(
+            NodeId(0),
+            "Identity",
+            vec![Some(rhs)],
+            vec![view],
+        ));
+        g.insert_node(Node::new(
+            NodeId(1),
+            "Add",
+            vec![Some(x), Some(view)],
+            vec![sum],
+        ));
+        g.insert_node(Node::new(
+            NodeId(2),
+            "Identity",
+            vec![Some(sum)],
+            vec![hidden],
+        ));
+        let mut norm = Node::new(
+            NodeId(3),
+            "GroupNormalization",
+            vec![Some(hidden), Some(scale), Some(bias)],
+            vec![result],
+        );
+        norm.attributes
+            .insert("num_groups".into(), Attribute::Int(2));
+        g.insert_node(norm);
+        assert!(admits_source(&g));
+        g.value_mut(bias).set_shape(vec![Static(8)]);
+        assert!(!admits_source(&g));
+        g.value_mut(bias).set_shape(vec![Static(4)]);
+        g.add_output(hidden);
+        assert!(!admits_source(&g));
+        g.set_outputs(vec![result, sum]);
+        assert!(!admits_source(&g));
     }
 }
 

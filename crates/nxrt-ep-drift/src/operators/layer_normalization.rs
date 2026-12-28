@@ -778,7 +778,17 @@ MAIN_FUNCTION($0) {{
         };
         let x = g.value(n.inputs()[0]?);
         let shape = x.tensor_shape()?;
-        let channels = shape.get(1)?.as_static()?;
+        let axis = *shape.get(1)?;
+        let channels = match axis.as_static() {
+            Some(c) => c,
+            None if crate::drift::graph::internal_extent(g, axis) => {
+                // Both channel vectors must agree. Specialization validates
+                // the actual activation extent before the shader is emitted.
+                let scale = n.inputs().iter().rev().nth(1).copied().flatten()?;
+                g.value(scale).shape().first()?.as_static()?
+            }
+            None => return None,
+        };
         if !matches!(x.dtype(), DataType::Float16 | DataType::BFloat16)
             || channels == 0
             || !channels.is_multiple_of(groups * 2)

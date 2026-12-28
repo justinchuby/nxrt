@@ -42,9 +42,7 @@ pub(super) enum MotionAxes {
 pub enum ClipLayout {
     Fixed([i64; 2]),
     /// Frame-major rows with a common sampling time across guidance groups.
-    SharedStep {
-        frames: Value,
-    },
+    SharedStep,
 }
 
 pub struct ConditionalUnet {
@@ -169,11 +167,15 @@ impl ConditionalUnet {
     ) -> Result<Value> {
         self.validate()?;
         let (clips, timestep) = match &self.clips {
-            Some(ClipLayout::SharedStep { frames }) => {
-                // The scheduler repeats one scalar per row. Recover the guidance
-                // group count once and project only the common timestep.
-                let f = op.reshape_to(frames, &[1])?;
-                let rows = op.shape(&timestep)?;
+            Some(ClipLayout::SharedStep) => {
+                // Guidance duplicates samples but shares the frame timeline.
+                // All temporal view parameters depend only on input shapes.
+                let f = op.shape(&timestep)?;
+                let rows = op.onnx(
+                    "Shape",
+                    &[sample.into()],
+                    &[("end", nxrt_ir::Attribute::Int(1))],
+                )?;
                 let groups = op.onnx("Div", &[(&rows).into(), (&f).into()], &[])?;
                 (
                     Some(MotionAxes::Dynamic(groups, f)),
