@@ -14,6 +14,40 @@ use nxrt_loader::{
 
 use crate::error::{Result, SessionError};
 
+/// Reserved only on the ONNX wrapper exchanged by explicit capture and
+/// embedded restore. Never derive a provider or permission from this value.
+pub(super) const COMPATIBILITY: &str = "pkg.nxrt.ep_context.compatibility.v1";
+
+fn embedded_claim(graph: &Graph) -> Result<Option<&str>> {
+    let mut claims = graph
+        .model_metadata_props
+        .iter()
+        .filter(|entry| entry.key == COMPATIBILITY)
+        .map(|entry| entry.value.as_str());
+    let claim = claims.next();
+    if claims.next().is_some() {
+        return Err(nxrt_loader::LoaderError::EpContext(format!(
+            "duplicate {COMPATIBILITY} in the embedded wrapper, export exactly one plugin claim"
+        ))
+        .into());
+    }
+    Ok(claim)
+}
+
+/// An authenticated external claim can add a constraint, never replace one.
+pub(super) fn required_claim<'a>(
+    graph: &'a Graph,
+    external: Option<&'a str>,
+) -> Result<Option<&'a str>> {
+    let embedded = embedded_claim(graph)?;
+    if embedded.is_some() && external.is_some() && embedded != external {
+        return Err(nxrt_loader::LoaderError::EpContext(format!(
+            "plugin compatibility conflicts with {COMPATIBILITY}, supply the exact claim or use the authenticated wrapper alone"
+        )).into());
+    }
+    Ok(embedded.or(external))
+}
+
 /// One pending export per actual tensor stage. Only the builder can deliver it.
 pub(super) struct StageCapture {
     pub slot: Arc<OnceLock<crate::EmbeddedEpContext>>,
@@ -48,6 +82,12 @@ impl StageCapture {
         {
             let (mut compiled, _owner) =
                 nxrt_loader::load_inline_model_bytes(&artifact.wrapper, limits)?;
+            if embedded_claim(&compiled)? != artifact.compatibility.as_deref() {
+                return Err(nxrt_loader::LoaderError::EpContext(format!(
+                    "captured {COMPATIBILITY} differs from the plugin result, rebuild the wrapper"
+                ))
+                .into());
+            }
             require_embedded(&compiled)?;
             validate_ep_context_nodes_before_plugin(&compiled, Path::new(""))?;
             crate::epcontext_cache::restore_boundary(source, &mut compiled)?;

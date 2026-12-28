@@ -217,8 +217,24 @@ impl PendingDeviceContext {
     ) -> nxrt_ir::graph_rewrite::Result<()> {
         let path = match &self.target {
             ContextTarget::Capture(slot) => {
-                let wrapper = encode_plugin_ep_context_model(graph, &self.partitions, initializers)
+                let compiled = plugin_ep_context_graph(graph, &self.partitions, initializers)
                     .map_err(OptimizerError::Fusion)?;
+                let mut model = nxrt_loader::Model::new(&compiled);
+                let key = crate::epcontext::COMPATIBILITY;
+                if model.metadata.metadata_props.iter().any(|(k, _)| k == key) {
+                    return Err(OptimizerError::Fusion(format!(
+                        "source uses reserved EPContext key {key}, remove it before capture"
+                    )));
+                }
+                if let Some(claim) = &self.compatibility {
+                    model
+                        .metadata
+                        .metadata_props
+                        .push((key.into(), claim.clone()));
+                }
+                let wrapper = nxrt_loader::encode_model(&model).map_err(|e| {
+                    OptimizerError::Fusion(format!("encode embedded EPContext: {e}"))
+                })?;
                 return slot.set(crate::EmbeddedEpContext {
                     wrapper,
                     compatibility: self.compatibility.clone(),
@@ -3387,18 +3403,19 @@ fn write_plugin_ep_context_model(
         std::path::PathBuf::from("model_ctx.onnx")
     };
 
-    let bytes =
-        encode_plugin_ep_context_model(source_graph, accepted_ep_context, initializer_resolver)
-            .map_err(|e| format!("encode EPContext model '{}': {e}", out_path.display()))?;
+    let compiled = plugin_ep_context_graph(source_graph, accepted_ep_context, initializer_resolver)
+        .map_err(|e| format!("build EPContext model '{}': {e}", out_path.display()))?;
+    let bytes = nxrt_loader::encode_model(&nxrt_loader::Model::new(&compiled))
+        .map_err(|e| format!("encode EPContext model '{}': {e}", out_path.display()))?;
     crate::epcontext_cache::publish_context(&out_path, &bytes, compatibility_info)
         .map_err(|e| e.to_string())
 }
 
-fn encode_plugin_ep_context_model(
+fn plugin_ep_context_graph(
     source_graph: &Graph,
     accepted_ep_context: &[(SubgraphClaim, nxrt_ep_api::abi::PluginEpContextNode)],
     initializer_resolver: Option<&dyn InitializerResolver>,
-) -> std::result::Result<Vec<u8>, String> {
+) -> std::result::Result<Graph, String> {
     let mut ctx_graph = source_graph.clone();
     // Map each value name to its live ValueId in ctx_graph so the plugin's
     // EPContext node binds to the exact boundary values.
@@ -3529,7 +3546,7 @@ fn encode_plugin_ep_context_model(
         }
     }
 
-    nxrt_loader::encode_model(&nxrt_loader::Model::new(&ctx_graph)).map_err(|e| e.to_string())
+    Ok(ctx_graph)
 }
 
 fn annotate_plugin_fusion_decisions(

@@ -17,9 +17,11 @@ use tempfile::NamedTempFile;
 /// Explicit host approval for one authenticated wrapper and exact target.
 /// Deny execution by returning an error from the authorization callback.
 pub enum EpContextApproval {
-    /// The provider validates its embedded binary without a separate claim.
+    /// The authorized wrapper is sufficient. A claim embedded by capture
+    /// still requires a positive verdict from the primary plugin.
     Native,
-    /// Require the primary plugin to accept this authenticated compatibility string.
+    /// Require the primary plugin to accept this authenticated compatibility
+    /// string. It must match any claim inside the wrapper exactly.
     Plugin(String),
 }
 
@@ -296,3 +298,6 @@ fn install_immutable(file: NamedTempFile, destination: &Path) -> Result<()> {
     );
     Ok(())
 }
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod tests;
