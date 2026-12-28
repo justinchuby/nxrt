@@ -3181,41 +3181,63 @@ fn required_conversion_checks_unselected_bodies_and_keeps_failure_atomic() {
     }
 }
 
-/// A provider that cannot prepare any candidate.
 struct OptimizingProvider {
     inner: ReluVersionProvider,
-    fail_in_ep_pass: bool,
+    pass: Option<PreparationPass>,
 }
 
-struct FailedCompile;
+#[derive(Clone, Copy)]
+enum PreparationPass {
+    FailedCompile,
+    RewriteActivation,
+}
 
-impl nxrt_ir::graph_rewrite::OptimizationPass for FailedCompile {
+impl nxrt_ir::graph_rewrite::OptimizationPass for PreparationPass {
     fn name(&self) -> &str {
         "ordered_coverage_probe"
     }
 
     fn run(
         &self,
-        _: &mut Graph,
+        graph: &mut Graph,
         _: &nxrt_ir::graph_rewrite::PassContext,
     ) -> nxrt_ir::graph_rewrite::Result<()> {
-        Err(nxrt_ir::graph_rewrite::OptimizerError::Fusion(
-            "test provider Compile failed".into(),
-        ))
+        if matches!(self, Self::FailedCompile) {
+            return Err(nxrt_ir::graph_rewrite::OptimizerError::Fusion(
+                "test provider Compile failed".into(),
+            ));
+        }
+        // Equivalent encodings let the fixture move both into and out of
+        // the provider's supported kernel set during private preparation.
+        let mut node = graph.node_mut(NodeId(0));
+        match node.op_type.as_str() {
+            "Relu" => {
+                node.set_op_type("LeakyRelu");
+                node.attributes_mut()
+                    .insert("alpha".into(), Attribute::Float(0.));
+            }
+            "LeakyRelu" => {
+                assert!(matches!(node.attr("alpha"), Some(Attribute::Float(0.))));
+                node.set_op_type("Relu");
+                node.attributes_mut().clear();
+            }
+            _ => panic!("expected the source activation"),
+        }
+        Ok(())
     }
 }
 
 impl OptimizingProvider {
-    fn new(fail_in_ep_pass: bool) -> Arc<Self> {
+    fn new(pass: Option<PreparationPass>) -> Arc<Self> {
         Arc::new(Self {
             inner: ReluVersionProvider {
                 cpu: Arc::new(nxrt_ep_cpu::CpuExecutionProvider::new().unwrap()),
                 seen: Default::default(),
                 compiled: Default::default(),
-                max_opset: 29,
+                max_opset: 28,
                 optimize: false,
             },
-            fail_in_ep_pass,
+            pass,
         })
     }
 }
@@ -3228,7 +3250,7 @@ impl nxrt_ep_api::ExecutionProvider for OptimizingProvider {
         _: Option<&Arc<nxrt_ep_api::resources::ExecutionResources>>,
         _: nxrt_ep_api::GraphPreparationScope,
     ) -> nxrt_ir::graph_rewrite::Result<()> {
-        if self.fail_in_ep_pass {
+        if self.pass.is_some() {
             return Ok(());
         }
         Err(nxrt_ir::graph_rewrite::OptimizerError::RequiredRewrite {
@@ -3238,8 +3260,8 @@ impl nxrt_ep_api::ExecutionProvider for OptimizingProvider {
         })
     }
     fn custom_passes(&self) -> Vec<Box<dyn nxrt_ir::graph_rewrite::OptimizationPass>> {
-        if self.fail_in_ep_pass {
-            vec![Box::new(FailedCompile)]
+        if let Some(pass) = self.pass {
+            vec![Box::new(pass)]
         } else {
             Vec::new()
         }
@@ -3310,7 +3332,7 @@ impl nxrt_ep_api::ExecutionProvider for OptimizingProvider {
 
 #[test]
 fn required_rewrite_failure_declines_only_an_ordered_probe() {
-    let declined = || OptimizingProvider::new(false);
+    let declined = || OptimizingProvider::new(None);
     let error = InferenceSession::builder()
         .model_graph(relu_graph(), Default::default())
         .execution_provider(declined())
@@ -3343,11 +3365,76 @@ fn ordered_graph_preparation_does_not_retry_compile_failures() {
     let result = InferenceSession::builder()
         .model_graph(relu_graph(), Default::default())
         .execution_providers(
-            nxrt_session::ExecutionProviderOrder::new(OptimizingProvider::new(true)).then(cpu),
+            nxrt_session::ExecutionProviderOrder::new(OptimizingProvider::new(Some(
+                PreparationPass::FailedCompile,
+            )))
+            .then(cpu),
         )
         .build();
     let Err(SessionError::Optimize(OptimizerError::Fusion(reason))) = result else {
         panic!("ordered selection must not retry a compilation failure");
     };
     assert_eq!(reason, "test provider Compile failed");
+}
+
+#[test]
+fn scoped_preparation_can_replace_an_unsupported_source_leaf() {
+    let mut graph = relu_graph();
+    graph.set_opset_import("", 29);
+    for ordered in [false, true] {
+        let primary = OptimizingProvider::new(Some(PreparationPass::RewriteActivation));
+        let builder = InferenceSession::builder().model_graph(graph.clone(), Default::default());
+        let mut session = if ordered {
+            builder.execution_providers(
+                nxrt_session::ExecutionProviderOrder::new(primary.clone())
+                    .then(primary.inner.cpu.clone()),
+            )
+        } else {
+            builder.execution_provider(primary.clone())
+        }
+        .build()
+        .unwrap();
+        assert_eq!(session.graph().node(NodeId(0)).op_type, "LeakyRelu");
+        for input in [[-1., 2.], [3., -4.]] {
+            let x = Tensor::from_f32(&[2], &input).unwrap();
+            assert_eq!(
+                session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
+                input.map(|v| v.max(0.))
+            );
+        }
+        assert!(primary.inner.seen.lock().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn scoped_preparation_must_cover_its_rewritten_leaves() {
+    let mut graph = relu_graph();
+    graph.set_opset_import("", 29);
+    let mut node = graph.node_mut(NodeId(0));
+    node.set_op_type("LeakyRelu");
+    node.attributes_mut()
+        .insert("alpha".into(), Attribute::Float(0.));
+    let primary = OptimizingProvider::new(Some(PreparationPass::RewriteActivation));
+    let error = InferenceSession::builder()
+        .model_graph(graph.clone(), Default::default())
+        .execution_provider(primary.clone())
+        .build()
+        .err()
+        .expect("unsupported prepared Relu must fail at build");
+    assert!(
+        matches!(&error, nxrt_session::SessionError::UnsupportedOp { op_type, .. } if op_type == "Relu"),
+        "{error}"
+    );
+    let mut session = InferenceSession::builder()
+        .model_graph(graph, Default::default())
+        .execution_providers(
+            nxrt_session::ExecutionProviderOrder::new(primary.clone())
+                .then(primary.inner.cpu.clone()),
+        )
+        .build()
+        .unwrap();
+    assert_eq!(session.graph().node(NodeId(0)).op_type, "LeakyRelu");
+    let x = Tensor::from_f32(&[2], &[-1., 2.]).unwrap();
+    assert_eq!(session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(), [0., 2.]);
+    assert!(primary.inner.compiled.lock().unwrap().is_empty());
 }

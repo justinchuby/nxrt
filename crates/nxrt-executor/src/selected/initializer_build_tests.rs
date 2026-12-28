@@ -58,6 +58,13 @@ impl ExecutionProvider for FaultCpu {
     fn host_payload_funding(&self) -> Option<HostPayloadFunding> {
         self.cpu.host_payload_funding()
     }
+    fn create_node_run_state(
+        &self,
+        node: &Node,
+        opset: u64,
+    ) -> nxrt_ep_api::Result<Option<Box<dyn nxrt_ep_api::NodeRunState>>> {
+        self.cpu.create_node_run_state(node, opset)
+    }
     fn supports_op(
         &self,
         node: &Node,
