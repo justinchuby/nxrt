@@ -121,10 +121,10 @@ pub use provider::{
     DeviceValidationCompletion, DeviceValidationOwner, DeviceValidationRegistration,
     DeviceValidationToken, EpConfig, EpId, ExecutionProvider, ExternalDeviceAllocation, Fence,
     GraphKernelClaims, GraphKernelCompiler, GraphKernelRequest, GraphKernelScope,
-    GraphPreparationScope, HostPayloadFunding, HostRegionCompiler, HostRegionSearch, HostRootOffer,
-    HostToDeviceCopier, HostWorkspaceExecutionProof, NestedGraphPolicy, PreparedHostRegion,
-    RawDeviceAllocationSiteStats, SealedDeviceAllocation, SharedHostAllocator, SourceRegionClaim,
-    StableInputBacking, StructuralCaptureDecline, SynchronousHostWorkspace,
+    GraphPreparationScope, HostPayloadFunding, HostRegionCompiler, HostRootOffer,
+    HostToDeviceCopier, HostWorkspaceExecutionProof, NativeHostRegion, NestedGraphPolicy,
+    PreparedHostRegion, RawDeviceAllocationSiteStats, SealedDeviceAllocation, SharedHostAllocator,
+    SourceRegionClaim, StableInputBacking, StructuralCaptureDecline, SynchronousHostWorkspace,
     TensorBodyOutputStorage, TensorBodyRequest, WorkspaceAllocation, WorkspaceUpgradeAttempts,
 };
 pub use shared_weights::{

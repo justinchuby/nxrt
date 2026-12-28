@@ -301,8 +301,12 @@ contribute a standalone region to a legacy split or retry a resident Device
 cover. The same rule applies to unprepared custom-domain source without live
 function calls.
 A provider selects a `HostRootOffer` containing a complete source claim
-and its execution leaf. The Native compiler checks the claim against
-the session's original graph and builds the root executor directly.
+and a `NativeHostRegion`. Whole and routed regions move the admitted
+private graph and its execution leaf into the selected executor. The
+optimizer receives the converted graph, so it can reuse mandatory opset
+rewrites. A current source still gets a private copy before optimization.
+The Native compiler checks the claim and tensor facts against the original
+graph. A root also preserves the backing of overridable input defaults.
 The session retains the source, prepared resources and rewrite policy.
 The claim lists computed outputs. The public interface also preserves
 forwarded ports and overridable initializer defaults in source order.

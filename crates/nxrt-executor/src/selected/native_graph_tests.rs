@@ -168,6 +168,27 @@ fn whole_host_compilation_preserves_private_leaf_and_default_boundaries() {
         .offer_host_root(&graph, cpu.fork_for_native_execution().unwrap())
         .unwrap()
         .unwrap();
+    for replacement in [
+        None,
+        Some(WeightRef::Inline(Arc::new(TensorData::from_raw(
+            DataType::Float32,
+            vec![1],
+            9_f32.to_le_bytes().to_vec(),
+        )))),
+    ] {
+        let mut changed = issuer
+            .offer_host_root(&graph, cpu.fork_for_native_execution().unwrap())
+            .unwrap()
+            .unwrap();
+        changed.region.graph.remove_initializer(default);
+        if let Some(value) = replacement {
+            changed.region.graph.set_initializer(default, value);
+        }
+        let Err(error) = compiler.compile_host_root(&graph, changed, &context) else {
+            panic!("a lowered root cannot discard or replace an input default");
+        };
+        assert!(error.to_string().contains("initializer default"), "{error}");
+    }
     let mut executor = compiler.compile_host_root(&graph, offer, &context).unwrap();
     assert!(executor.adopted_native_host_program());
     assert!(executor.graph.is_initializer(default));
@@ -201,7 +222,7 @@ fn whole_host_compilation_preserves_private_leaf_and_default_boundaries() {
 
 #[test]
 fn whole_host_offer_checks_source_tensor_metadata_and_output_owners() {
-    use nxrt_ep_api::{GraphKernelCompiler, HostRegionSearch, TensorBodyOutputStorage};
+    use nxrt_ep_api::GraphKernelCompiler;
 
     let weights = Arc::new(WeightStore::new());
     let cpu = provider(weights.clone());
@@ -234,18 +255,6 @@ fn whole_host_offer_checks_source_tensor_metadata_and_output_owners() {
 
     let mut forwarding = graph.clone();
     forwarding.set_outputs(vec![x, y]);
-    let offers = compiler
-        .claim_host_regions(
-            &forwarding,
-            leaf.as_ref(),
-            &[],
-            TensorBodyOutputStorage::KernelOwned,
-            GraphKernelScope::Unscoped,
-            HostRegionSearch::CompleteGraph,
-        )
-        .unwrap();
-    assert_eq!(offers.len(), 1);
-    assert_eq!(offers[0].output_values, [y]);
     // Root ports come from the session source, never the claim's
     // narrower list of computed outputs.
     let issuer: &dyn GraphKernelCompiler = &compiler;
@@ -253,6 +262,7 @@ fn whole_host_offer_checks_source_tensor_metadata_and_output_owners() {
         .offer_host_root(&forwarding, leaf.clone())
         .unwrap()
         .unwrap();
+    assert_eq!(offer.claim.output_values, [y]);
     let mut root = compiler
         .compile_host_root(&forwarding, offer, &context)
         .unwrap();
@@ -261,6 +271,20 @@ fn whole_host_offer_checks_source_tensor_metadata_and_output_owners() {
     let result = root.run(&[("x", &input)]).unwrap();
     assert_eq!(result[0].to_vec_f32(), [3., -2.]);
     assert_eq!(result[1].to_vec_f32(), [0., 2.]);
+
+    let mut changed = issuer
+        .offer_host_root(&forwarding, leaf.clone())
+        .unwrap()
+        .unwrap();
+    changed
+        .region
+        .graph
+        .value_mut(y)
+        .set_shape(static_shape([1, 2]));
+    let Err(error) = compiler.compile_host_root(&forwarding, changed, &context) else {
+        panic!("equal tensor byte lengths cannot justify changed public dimensions");
+    };
+    assert!(error.to_string().contains("changed tensor port"), "{error}");
 
     for fault in 0..3 {
         let mut offer = issuer
@@ -700,24 +724,15 @@ fn host_loop_checks_actual_scan_extent_before_publication() {
 
 #[test]
 fn whole_host_discovery_declines_when_a_required_rewrite_cannot_run() {
-    use nxrt_ep_api::{GraphKernelCompiler, HostRegionSearch, TensorBodyOutputStorage};
+    use nxrt_ep_api::GraphKernelCompiler;
 
     let weights = Arc::new(WeightStore::new());
     let cpu = provider(weights.clone());
     let leaf = cpu.fork_for_native_execution().unwrap();
     let compiler = NativeGraphCompiler::new(weights, Default::default());
     let (mut graph, node) = if_graph();
-    let claim = |graph: &Graph| {
-        compiler.claim_host_regions(
-            graph,
-            leaf.as_ref(),
-            &[],
-            TensorBodyOutputStorage::KernelOwned,
-            GraphKernelScope::Unscoped,
-            HostRegionSearch::CompleteGraph,
-        )
-    };
-    assert_eq!(claim(&graph).unwrap().len(), 1);
+    let claim = |graph: &Graph| compiler.offer_host_root(graph, leaf.clone());
+    assert!(claim(&graph).unwrap().is_some());
     graph
         .subgraph_mut(node, &"then_branch".into())
         .unwrap()
@@ -726,13 +741,13 @@ fn whole_host_discovery_declines_when_a_required_rewrite_cannot_run() {
         leaf.lower_closed_region(&graph),
         Err(nxrt_ir::graph_rewrite::OptimizerError::RequiredRewrite { .. })
     ));
-    assert!(claim(&graph).unwrap().is_empty());
+    assert!(claim(&graph).unwrap().is_none());
     assert!(!cpu.claim_graph(&graph).unwrap().contains(&node));
 }
 
 #[test]
 fn complete_flat_string_offer_is_not_a_tensor_region_offer() {
-    use nxrt_ep_api::{GraphKernelCompiler, HostRegionSearch, TensorBodyOutputStorage};
+    use nxrt_ep_api::{GraphKernelCompiler, TensorBodyOutputStorage};
 
     let weights = Arc::new(WeightStore::new());
     let cpu = provider(weights.clone());
@@ -750,32 +765,30 @@ fn complete_flat_string_offer_is_not_a_tensor_region_offer() {
         vec![Some(x), Some(x)],
         vec![z],
     ));
-    let claim = |graph: &Graph, search| {
+    let offer = compiler
+        .offer_host_root(&graph, leaf.clone())
+        .unwrap()
+        .unwrap();
+    assert_eq!(offer.claim.node_ids, [node]);
+    assert!(
         compiler
             .claim_host_regions(
-                graph,
+                &graph,
                 leaf.as_ref(),
                 &[],
                 TensorBodyOutputStorage::KernelOwned,
                 GraphKernelScope::Unscoped,
-                search,
             )
             .unwrap()
-    };
-    let offers = claim(&graph, HostRegionSearch::CompleteGraph);
-    assert_eq!(offers.len(), 1);
-    assert_eq!(offers[0].node_ids, [node]);
-    assert!(claim(&graph, HostRegionSearch::Cover).is_empty());
+            .is_empty()
+    );
     graph.remove_output(0);
-    assert!(claim(&graph, HostRegionSearch::CompleteGraph).is_empty());
+    assert!(compiler.offer_host_root(&graph, leaf).unwrap().is_none());
 }
 
 #[test]
 fn complete_unscoped_random_offer_can_only_build_a_root_program() {
-    use nxrt_ep_api::executor_artifacts::{
-        ExecutorArtifactGeneration, ExecutorArtifactProviderId, ExecutorInstanceId,
-    };
-    use nxrt_ep_api::{GraphKernelCompiler, HostRegionSearch, TensorBodyOutputStorage};
+    use nxrt_ep_api::{GraphKernelCompiler, TensorBodyOutputStorage};
 
     let weights = Arc::new(WeightStore::new());
     let cpu = provider(weights.clone());
@@ -793,54 +806,20 @@ fn complete_unscoped_random_offer_can_only_build_a_root_program() {
         .insert("seed".into(), Attribute::Float(42.0));
     let node = graph.insert_node(random);
     graph.add_output(sample);
-    let scope = GraphKernelScope::Unscoped;
-    let storage = TensorBodyOutputStorage::KernelOwned;
-    for (scope, storage) in [
-        (scope, TensorBodyOutputStorage::CallerProvided),
-        (
-            GraphKernelScope::Executor {
-                provider: ExecutorArtifactProviderId::from_raw(1),
-                executor: ExecutorInstanceId::from_raw(1),
-                generation: ExecutorArtifactGeneration::from_raw(1),
-            },
-            storage,
-        ),
-    ] {
-        assert!(
-            compiler
-                .claim_host_regions(
-                    &graph,
-                    leaf.as_ref(),
-                    &[],
-                    storage,
-                    scope,
-                    HostRegionSearch::CompleteGraph,
-                )
-                .unwrap()
-                .is_empty()
-        );
-    }
-    let offers = compiler
-        .claim_host_regions(
-            &graph,
-            leaf.as_ref(),
-            &[],
-            storage,
-            scope,
-            HostRegionSearch::CompleteGraph,
-        )
+    let offer = compiler
+        .offer_host_root(&graph, leaf.clone())
+        .unwrap()
         .unwrap();
-    assert_eq!(offers.len(), 1);
-    assert_eq!(offers[0].node_ids, [node]);
+    assert_eq!(offer.claim.node_ids, [node]);
     let request = TensorBodyRequest {
         initializer_resolver: None,
         execution_resources: None,
-        output_storage: storage,
-        scope,
+        output_storage: TensorBodyOutputStorage::KernelOwned,
+        scope: GraphKernelScope::Unscoped,
         graph: &graph,
-        nodes: &offers[0].node_ids,
-        inputs: &offers[0].input_values,
-        outputs: &offers[0].output_values,
+        nodes: &offer.claim.node_ids,
+        inputs: &offer.claim.input_values,
+        outputs: &offer.claim.output_values,
     };
     let context = nxrt_ir::graph_rewrite::PassContext::new();
     let Err(error) = compiler.compile_host_region(request, leaf.clone(), &context) else {
@@ -850,10 +829,6 @@ fn complete_unscoped_random_offer_can_only_build_a_root_program() {
         error.to_string().contains("stateful random stream"),
         "{error}"
     );
-    let offer = nxrt_ep_api::HostRootOffer {
-        claim: offers.into_iter().next().unwrap(),
-        leaf,
-    };
     let mut executor = compiler.compile_host_root(&graph, offer, &context).unwrap();
     assert_eq!(executor.run(&[]).unwrap()[0].shape, [2]);
 }
@@ -992,7 +967,6 @@ fn selected_host_regions_decline_stateful_nested_bodies() {
                 &[],
                 TensorBodyOutputStorage::KernelOwned,
                 scope,
-                nxrt_ep_api::HostRegionSearch::Cover,
             )
             .unwrap()
     };
@@ -1067,7 +1041,6 @@ fn selected_host_regions_decline_internal_optional_with_invalid_arity() {
             &[],
             TensorBodyOutputStorage::KernelOwned,
             GraphKernelScope::Unscoped,
-            nxrt_ep_api::HostRegionSearch::Cover,
         )
         .unwrap();
     assert!(
@@ -1181,7 +1154,6 @@ fn selected_host_regions_decline_packed_child_captures() {
             &[],
             TensorBodyOutputStorage::KernelOwned,
             GraphKernelScope::Unscoped,
-            nxrt_ep_api::HostRegionSearch::Cover,
         )
         .unwrap();
     assert!(offers.iter().all(|offer| !offer.node_ids.contains(&owner)));

@@ -163,11 +163,11 @@ pub(super) fn try_compile_host_root(
     let Some(offer) = offer else {
         return Ok(None);
     };
-    if offer.leaf.device_id() != device {
+    if offer.region.leaf.device_id() != device {
         return Err(SessionError::Internal(format!(
             "provider '{}' on {device:?} offered a Host root on {:?}. Select the original provider's execution context",
             provider.name(),
-            offer.leaf.device_id(),
+            offer.region.leaf.device_id(),
         )));
     }
     let executor = compiler.compile_host_root(graph, offer, &context)?;
