@@ -9,6 +9,8 @@ pub mod gguf_inspection;
 pub mod gguf_lora;
 pub mod gguf_source;
 pub mod peft_lora;
+mod safetensors_input;
+pub use safetensors_input::read_safetensors_input;
 pub mod tokenizer;
 pub use adapter_storage::{DecodedPair, ScalarFactorStorage};
 pub use chat_template::{

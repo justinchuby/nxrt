@@ -27,6 +27,14 @@ pub(crate) struct MediaArgs {
     /// Negative text for workflows with negative prompt rows.
     #[arg(long, requires = "output")]
     negative_prompt: Option<String>,
+    /// Supply an FP32 SafeTensors tensor named noise instead of a seed.
+    #[arg(
+        long,
+        requires = "output",
+        conflicts_with = "seed",
+        value_name = "PATH"
+    )]
+    noise: Option<PathBuf>,
     /// Request-local unsigned 64-bit seed.
     #[arg(long, requires = "output")]
     seed: Option<u64>,
@@ -148,6 +156,23 @@ impl MediaArgs {
         let mut request = PipelineGenerateRequest::new(GenerateRequest::new(prompt));
         if let Some(text) = &self.negative_prompt {
             request = request.with_negative_prompt(text);
+        }
+        if let Some(path) = &self.noise {
+            let name = control(spec, None, "noise")?.context("workflow does not accept --noise")?;
+            let noise = nxrt_model_io::read_safetensors_input(
+                std::fs::File::open(path)
+                    .with_context(|| format!("open --noise {}", path.display()))?,
+                "noise",
+                &spec.inputs[name].contract,
+                256 * 1024 * 1024,
+            )
+            .with_context(|| format!("load --noise {}", path.display()))?;
+            let samples = noise.as_slice_f32()?;
+            ensure!(
+                !samples.is_empty() && samples.iter().all(|x| x.is_finite()),
+                "--noise requires nonempty finite FP32 values"
+            );
+            request = request.with_input(name, noise);
         }
         if let Some(seed) = self.seed {
             let name =
@@ -368,6 +393,53 @@ fn write_images(
 mod tests {
     use super::*;
     use nxrt_metadata::{LiteralValue, ScalarValue, TensorContract, WorkflowBuilder};
+
+    #[test]
+    fn explicit_noise_resolves_alias_and_excludes_seed() -> Result<()> {
+        use clap::Parser;
+        let argv = [
+            "nxrt",
+            "generate",
+            "./model",
+            "--output",
+            "out.png",
+            "--noise",
+            "sample.safetensors",
+        ];
+        crate::Cli::try_parse_from(argv)?;
+        assert!(crate::Cli::try_parse_from(argv.into_iter().chain(["--seed", "42"])).is_err());
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("sample.safetensors");
+        let args = MediaArgs {
+            noise: Some(path.clone()),
+            ..Default::default()
+        };
+        let workflow = WorkflowBuilder::new()
+            .application_input(
+                "latent_input",
+                "noise",
+                TensorContract::new("float32", [1, 1, 2].map(Dim::Fixed)),
+            )
+            .build_unexpanded();
+        let bind = |spec: &WorkflowSpec| args.bind(spec, &[], GeneratePrompt::Text(String::new()));
+        assert!(bind(&WorkflowBuilder::new().build_unexpanded()).is_err());
+        let header = br#"{"noise":{"dtype":"F32","shape":[1,1,2],"data_offsets":[0,8]}}"#;
+        for last in [f32::NAN, f32::INFINITY, -0.25] {
+            let mut file = std::fs::File::create(&path)?;
+            file.write_all(&(header.len() as u64).to_le_bytes())?;
+            file.write_all(header)?;
+            file.write_all(&1.0_f32.to_le_bytes())?;
+            file.write_all(&last.to_le_bytes())?;
+            if last.is_finite() {
+                let request = bind(&workflow)?;
+                assert_eq!(request.inputs["latent_input"].as_slice_f32()?, &[1.0, last]);
+                assert_eq!(request.inputs.len(), 1);
+            } else {
+                assert!(bind(&workflow).is_err());
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn duration_uses_declared_rate_and_rejects_unrepresentable_samples() -> Result<()> {

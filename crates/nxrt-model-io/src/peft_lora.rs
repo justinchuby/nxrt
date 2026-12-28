@@ -4,8 +4,7 @@ use crate::{DecodedPair, ScalarFactorStorage};
 use anyhow::{Context, ensure};
 use nxrt_ir::DataType;
 use nxrt_loader::{
-    KeyedTensorMetadata, KeyedTensorView, safetensors_header_end, safetensors_index,
-    safetensors_views,
+    KeyedTensorMetadata, KeyedTensorView, safetensors_header_end, safetensors_views,
 };
 use nxrt_metadata::AdapterScaleEncoding;
 use serde_json::Value;
@@ -13,7 +12,6 @@ use std::{
     cmp::Ordering,
     collections::{BTreeMap, HashSet},
     fs::File,
-    io::Read,
 };
 mod patterns;
 
@@ -213,41 +211,16 @@ pub fn inspect_header<L, T>(
     admit: impl FnOnce(u64) -> anyhow::Result<L>,
     inspect: impl FnOnce(Header<'_>) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
-    let metadata = file.metadata().context("inspect opened PEFT factor file")?;
-    ensure!(
-        metadata.is_file(),
-        "PEFT factor source must be a regular file"
-    );
-    let mut prefix = [0u8; 8];
-    file.read_exact(&mut prefix)
-        .context("read PEFT SafeTensors header length; supply a complete factor container")?;
-    let end = safetensors_header_end(&prefix)?;
-    let input_len = u64::try_from(end)?;
-    ensure!(
-        input_len <= metadata.len(),
-        "PEFT SafeTensors header ends at byte {end}, beyond opened file length {}; restore a complete factor container",
-        metadata.len()
-    );
-    let staging_bytes = input_len
-        .checked_mul(16)
-        .context("PEFT header parsing reservation overflow")?;
-    let _grant = admit(staging_bytes).with_context(|| format!(
-        "admit PEFT header/index parsing before reading {end} header bytes; release Host owners or increase Host capacity"
-    ))?;
-    let mut bytes = Vec::new();
-    bytes
-        .try_reserve_exact(end)
-        .context("allocate admitted PEFT discovery header")?;
-    bytes.extend_from_slice(&prefix);
-    bytes.resize(end, 0);
-    file.read_exact(&mut bytes[8..]).context(
-        "read complete admitted PEFT SafeTensors header; replace source files atomically",
-    )?;
-    let index = safetensors_index(&bytes, metadata.len())
-        .context("validate PEFT factor header/ranges without reading payload")?;
-    inspect(Header {
-        index,
-        prefix: &bytes,
+    let reserve = |header_bytes: u64| {
+        let staging_bytes = header_bytes
+            .checked_mul(16)
+            .context("PEFT header parsing reservation overflow")?;
+        admit(staging_bytes).with_context(|| format!(
+            "admit PEFT header/index parsing before reading {header_bytes} header bytes; release Host owners or increase Host capacity"
+        ))
+    };
+    crate::safetensors_input::inspect(&mut file, reserve, |index, prefix| {
+        inspect(Header { index, prefix })
     })
 }
 
