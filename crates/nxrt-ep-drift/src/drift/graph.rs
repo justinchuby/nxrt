@@ -10781,6 +10781,101 @@ fn head_view(graph: &Graph, input: ValueId, layout: HeadView) -> Option<(ValueId
     ))
 }
 
+fn emit_transposed_activation_gemm(
+    graph: &Graph,
+    builder: &mut Builder,
+    node: &Node,
+    inputs: &[Value],
+    output: ValueId,
+    trans_b: bool,
+) -> Result<Value> {
+    let ([a, b, bias @ ..], [Some(lhs_id), Some(rhs_id), ..]) = (inputs, node.inputs()) else {
+        return Err(unsupported(node, "missing Gemm operands"));
+    };
+    let first = logical_shape(graph, *lhs_id)?;
+    let rhs = logical_shape(graph, *rhs_id)?;
+    let out = logical_shape(graph, output)?;
+    let geometry = nxrt_ir::gemm::GemmGeometry::new(&first, &rhs, true, trans_b, true)
+        .map_err(|e| unsupported(node, e))?;
+    geometry
+        .validate_output(&first, &rhs, &out)
+        .map_err(|e| unsupported(node, e))?;
+    let target = tensor(graph, output)?;
+    let [batch, height, m, n] = target.shape();
+    if rhs.len() != 2
+        || a.shape() != [batch, height, geometry.k as i32, m]
+        || b.shape()
+            != crate::bhwc(&rhs).ok_or_else(|| unsupported(node, "invalid Gemm B layout"))?
+    {
+        return Err(unsupported(
+            node,
+            "expected Gemm A as [...,K,M] with a rank-two B",
+        ));
+    }
+    let read = if trans_b {
+        "float4 weights = ucl::Init<float4>(0.0f);
+             for(int i=0;i<4 && slice*4+i<args.output.Channels();++i) {
+               weights[i]=args.rhs.Read(slice*4+i,0,k/4,0)[k%4];
+             }"
+    } else {
+        "float4 weights = args.rhs.Read(k,0,slice,0);"
+    };
+    // Keep K on the width axis. Read the original RHS orientation and
+    // accumulate four output channels without a materialized transpose.
+    let source = format!(
+        r#"
+MAIN_FUNCTION($0) {{
+  int slice = ucl::GetGlobalId<0>();
+  int row = ucl::GetGlobalId<1>();
+  int z = ucl::GetGlobalId<2>();
+  if (slice >= args.output.Slices() || row >= {m} || z >= {batch} * {height}) return;
+  float4 result = ucl::Init<float4>(0.0f);
+  for (int k = 0; k < {k}; ++k) {{
+    float value = args.lhs.Read(k, z % {height}, row / 4, z / {height})[row % 4];
+    {read}
+    result += value * weights;
+  }}
+  args.output.Write(result, row, z % {height}, slice, z / {height});
+}}
+"#,
+        k = geometry.k
+    );
+    // SAFETY: geometry checks both matrix axes and all leading extents.
+    // The final packed channel slice masks individual transposed reads.
+    let product = unsafe {
+        builder.shader(
+            &source,
+            &[(c"lhs", a), (c"rhs", b)],
+            &[(c"output", target)],
+            Some([
+                (n as u32).div_ceil(4),
+                m as u32,
+                (batch as u32)
+                    .checked_mul(height as u32)
+                    .filter(|&z| z <= i32::MAX as u32)
+                    .ok_or_else(|| unsupported(node, "Gemm batch exceeds grid capacity"))?,
+            ]),
+            None,
+        )
+    }?;
+    if let [c] = bias {
+        nxrt_ir::gemm::validate_bias(
+            &logical_shape(
+                graph,
+                node.inputs()
+                    .get(2)
+                    .copied()
+                    .flatten()
+                    .ok_or_else(|| unsupported(node, "missing Gemm bias"))?,
+            )?,
+            &out,
+        )
+        .map_err(|e| unsupported(node, e))?;
+        return broadcast_binary(builder, node, Binary::Add, &product[0], c);
+    }
+    Ok(product[0].clone())
+}
+
 fn emit(
     graph: &Graph,
     builder: &mut Builder,
@@ -11546,6 +11641,9 @@ fn emit(
         let scaled = builder.binary(Binary::Mul, &norm, &scale)?;
         return builder.binary(Binary::Add, &scaled, &bias);
     }
+    if let Some((true, trans_b)) = nxrt_ir::gemm::unscaled_transposes(graph, node) {
+        return emit_transposed_activation_gemm(graph, builder, node, inputs, output, trans_b);
+    }
     if graph_linear(node, version)
         && let [a, b, bias] = inputs
     {
@@ -12211,6 +12309,21 @@ pub(crate) fn prepare_partition(
 
 fn admits_float_operator(graph: &Graph, node: &Node, version: u64) -> bool {
     let eligible = match node.op_type.as_str() {
+        "Gemm"
+            if matches!(
+                nxrt_ir::gemm::unscaled_transposes(graph, node),
+                Some((true, _))
+            ) =>
+        {
+            let [Some(a), Some(b), ..] = node.inputs() else {
+                return false;
+            };
+            graph
+                .value(*a)
+                .tensor_shape()
+                .is_some_and(|s| (2..=4).contains(&s.len()))
+                && graph.value(*b).tensor_shape().is_some_and(|s| s.len() == 2)
+        }
         "Gemm" => {
             graph_linear(node, version)
                 && node
@@ -18858,6 +18971,56 @@ fn metal_native_glu_matches_ordered_gate_and_up() -> anyhow::Result<()> {
                 "{kind} at {i}: {}",
                 actual[i]
             );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the native Drift Metal backend"]
+fn metal_transposed_activation_gemm_reads_both_weight_orders() -> anyhow::Result<()> {
+    use nxrt_ir::{Attribute, static_shape};
+    for trans_b in [false, true] {
+        for n in [1, 5] {
+            let mut g = Graph::new();
+            g.set_opset_import("", 29);
+            let a = g.create_value(DataType::Float32, static_shape([2, 3, 3, 5]));
+            let b = g.create_value(
+                DataType::Float32,
+                static_shape(if trans_b { [n, 3] } else { [3, n] }),
+            );
+            let bias = g.create_value(DataType::Float32, static_shape([n]));
+            let out = g.create_value(DataType::Float32, static_shape([2, 3, 5, n]));
+            let mut node = Node::new(
+                NodeId(0),
+                "Gemm",
+                vec![Some(a), Some(b), Some(bias)],
+                vec![out],
+            );
+            node.attributes.insert("transA".into(), Attribute::Int(1));
+            node.attributes
+                .insert("transB".into(), Attribute::Int(trans_b.into()));
+            g.insert_node(node);
+            g.set_inputs(vec![a, b, bias]);
+            g.set_outputs(vec![out]);
+            let x = (0..90).map(|i| i as f32 - 45.).collect::<Vec<_>>();
+            let w = (0..3 * n).map(|i| i as f32 - 3.).collect::<Vec<_>>();
+            let result = run_static_metal(&g, &[&x, &w, &vec![0.5; n]])?;
+            assert_eq!(result.len(), 30 * n);
+            for (i, &v) in result.iter().enumerate() {
+                let expected = 0.5
+                    + (0..3)
+                        .map(|k| {
+                            x[i / n / 5 * 15 + k * 5 + i / n % 5]
+                                * w[if trans_b {
+                                    i % n * 3 + k
+                                } else {
+                                    k * n + i % n
+                                }]
+                        })
+                        .sum::<f32>();
+                assert_eq!(v, expected, "lane {i}, n={n}, transB={trans_b}");
+            }
         }
     }
     Ok(())

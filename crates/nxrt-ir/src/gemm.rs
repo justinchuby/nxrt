@@ -14,6 +14,13 @@ pub fn projection_trans_b(graph: &crate::Graph, node: &crate::Node) -> Option<bo
 /// Stored orientation of an unscaled Gemm-29, optionally with bias.
 /// Callers must check the bias shape and type against their kernel contract.
 pub fn linear_trans_b(graph: &crate::Graph, node: &crate::Node) -> Option<bool> {
+    let (trans_a, trans_b) = unscaled_transposes(graph, node)?;
+    (!trans_a).then_some(trans_b)
+}
+
+/// Stored orientations of both operands of an unscaled Gemm-29.
+/// Callers must validate shapes and any bias before choosing a kernel.
+pub fn unscaled_transposes(graph: &crate::Graph, node: &crate::Node) -> Option<(bool, bool)> {
     if node.op_type != "Gemm"
         || !node.is_default_domain()
         || !node.overload.is_empty()
@@ -24,10 +31,13 @@ pub fn linear_trans_b(graph: &crate::Graph, node: &crate::Node) -> Option<bool> 
     {
         return None;
     }
+    let mut trans_a = false;
     let mut trans_b = false;
     for (key, value) in &node.attributes {
         match key.as_str() {
-            "transA" if value.as_int() == Some(0) => (),
+            "transA" if matches!(value.as_int(), Some(0 | 1)) => {
+                trans_a = value.as_int() == Some(1)
+            }
             "transB" if matches!(value.as_int(), Some(0 | 1)) => {
                 trans_b = value.as_int() == Some(1)
             }
@@ -35,7 +45,7 @@ pub fn linear_trans_b(graph: &crate::Graph, node: &crate::Node) -> Option<bool> 
             _ => return None,
         }
     }
-    Some(trans_b)
+    Some((trans_a, trans_b))
 }
 
 #[derive(Clone, Copy, Debug)]

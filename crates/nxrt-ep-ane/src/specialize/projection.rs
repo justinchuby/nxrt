@@ -159,9 +159,9 @@ pub(super) fn gemm(g: &Source, b: &Builder, n: &Node, x: &Tensor) -> Result<Tens
     let nd = g
         .effective_opset(n)
         .is_some_and(|v| v >= nxrt_ir::gemm::ND_GEMM_OPSET);
-    let trans_b = if nd {
-        nxrt_ir::gemm::linear_trans_b(g, n)
-            .ok_or("Gemm requires unit coefficients and untransposed A")?
+    let (trans_a, trans_b) = if nd {
+        nxrt_ir::gemm::unscaled_transposes(g, n)
+            .ok_or("Gemm requires unit coefficients and valid transpose flags")?
     } else {
         if !(2..=3).contains(&n.inputs().len())
             || n.attr("transB").and_then(|a| a.as_int()) != Some(1)
@@ -174,7 +174,7 @@ pub(super) fn gemm(g: &Source, b: &Builder, n: &Node, x: &Tensor) -> Result<Tens
         {
             return Err("legacy Gemm requires transposed weights and unit coefficients".into());
         }
-        true
+        (false, true)
     };
     let weight = input(n, 1)?;
     let dtype = g.value(weight).dtype();
@@ -187,14 +187,15 @@ pub(super) fn gemm(g: &Source, b: &Builder, n: &Node, x: &Tensor) -> Result<Tens
         return Err("Gemm requires matching operand and result types and an untiled input".into());
     }
     let shape = dims(g, weight)?;
-    let geometry = nxrt_ir::gemm::GemmGeometry::new(x.shape(), &shape, false, trans_b, nd)?;
+    let geometry = nxrt_ir::gemm::GemmGeometry::new(x.shape(), &shape, trans_a, trans_b, nd)?;
     let result = n
         .outputs()
         .first()
         .copied()
         .flatten()
         .ok_or("Gemm requires one output")?;
-    geometry.validate_output(x.shape(), &shape, &dims(g, result)?)?;
+    let target = dims(g, result)?;
+    geometry.validate_output(x.shape(), &shape, &target)?;
     let (out, k) = (geometry.n, geometry.k);
     let bias = if n.inputs().len() == 3 {
         let id = input(n, 2)?;
@@ -205,19 +206,38 @@ pub(super) fn gemm(g: &Source, b: &Builder, n: &Node, x: &Tensor) -> Result<Tens
     } else {
         None
     };
-    // MIL can fold the head permutation into linear with the wrong
-    // channel order. Make channels explicit for a pointwise convolution
-    // instead. Keep the original weight packing and fused channel bias.
-    if let [batch, tokens, _] = x.shape()
-        && let Ok(view) = producer(g, input(n, 0)?, "Reshape")
-        && let Ok(tr) = producer(g, input(view, 0)?, "Transpose")
-        && tr.attr("perm").and_then(|a| a.as_ints()) == Some(&[0, 2, 1, 3][..])
-    {
-        let t = b.transpose(x, [0, 2, 1])?;
-        let t = b.reshape(&t, [*batch, k, *tokens, 1])?;
+    // A stored as [..., K, M] already has the channel order needed by
+    // a pointwise convolution. For a single output channel the result
+    // also has the desired element order and only needs a view.
+    let head_view = x.shape().len() == 3
+        && producer(g, input(n, 0)?, "Reshape").is_ok_and(|view| {
+            input(view, 0)
+                .and_then(|v| producer(g, v, "Transpose"))
+                .is_ok_and(|tr| {
+                    tr.attr("perm").and_then(|a| a.as_ints()) == Some(&[0, 2, 1, 3][..])
+                })
+        });
+    if geometry.axes.trans_a || head_view {
+        let (batch, tokens) = (geometry.batch, geometry.m);
+        // MIL can fold the head permutation into linear with the wrong
+        // channel order. Make those channels explicit before convolution.
+        let t = if geometry.axes.trans_a {
+            *x
+        } else {
+            b.transpose(x, [0, 2, 1])?
+        };
+        let t = b.reshape(&t, [batch, k, tokens, 1])?;
         let w = projection_constant(g, b, weight, &[out, k, 1, 1], !trans_b)?;
         let y = b.convolution_2d(&t, &w, bias.as_ref(), &Default::default())?;
-        return Ok(b.transpose(&b.reshape(&y, [*batch, out, *tokens])?, [0, 2, 1])?);
+        let y = if out > 1 && tokens > 1 {
+            b.transpose(&b.reshape(&y, [batch, out, tokens])?, [0, 2, 1])?
+        } else {
+            y
+        };
+        if y.shape() == target {
+            return Ok(y);
+        }
+        return super::reshape(b, &y, &target);
     }
     let w = projection_constant(g, b, weight, &[out, k], !trans_b)?;
     Ok(b.linear(x, &w, bias.as_ref())?)
