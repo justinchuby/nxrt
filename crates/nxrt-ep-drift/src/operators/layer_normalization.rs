@@ -1632,6 +1632,13 @@ pub(crate) fn packed_source(
     group: Option<[i32; 4]>,
     swish: Option<Swish>,
 ) -> String {
+    // Long group rows have at least 128 iterations per thread. Expose
+    // independent loads without reassociating either FP32 moment.
+    let unroll = if group.is_some() && width >= 32768 {
+        "#pragma clang loop unroll_count(8)"
+    } else {
+        ""
+    };
     let reduce = if threads == 1 { "" } else { "simd_sum" };
     let bias = if bias {
         format!(
@@ -1658,6 +1665,7 @@ pub(crate) fn packed_source(
             format!(
                 r#"
   float2 moments = float2(0.0f);
+  {unroll}
   for (int col=lane; col<{width}; col+={threads}) {{
     float v = {load};
     moments += float2(v, v*v);
@@ -1711,6 +1719,7 @@ MAIN_FUNCTION($0) {{
   device const {ty}* gamma = reinterpret_cast<device const {ty}*>(args.scale.GetHandle());
   device {ty}* out = reinterpret_cast<device {ty}*>(args.output.GetHandle()) + start;
   {stats}
+  {unroll}
   for (int col=lane; col<{width}; col+={threads}) {{
     int index = {index};
     float y = float({ty}({normalized})) * float(gamma[index]);
