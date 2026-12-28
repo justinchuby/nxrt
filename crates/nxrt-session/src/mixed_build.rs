@@ -431,7 +431,14 @@ fn try_build_homogeneous_host_cover(
             return Ok(None);
         };
         if !crate::placement::compile_only_host_compiler(provider.provider.as_ref())
-            || !*audit.get_or_init(|| audit_flat_host_source(graph, limits))
+            || !*audit.get_or_init(|| {
+                if graph.subgraphs().is_empty() {
+                    audit_flat_host_source(graph, limits)
+                } else {
+                    crate::hetero::is_portable_host_region_tree(graph)
+                        && crate::hetero::host_source_fits_function_expansion_budget(graph, limits)
+                }
+            })
         {
             return Ok(None);
         }
@@ -791,9 +798,9 @@ fn can_recover_sole_host(
         && if graph.subgraphs().is_empty() {
             crate::hetero::is_unprepared_region_source(graph)
         } else {
-            // Private bodies require an exact whole offer. Live
-            // function calls still require an independent audit.
-            crate::hetero::is_plain_region_tree(graph)
+            // Private bodies require an exact whole offer. Discovery
+            // audits all live calls before asking for that offer.
+            crate::hetero::is_portable_host_region_tree(graph)
         }
 }
 

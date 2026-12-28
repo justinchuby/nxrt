@@ -866,6 +866,69 @@ fn device_resources_reach_both_sides_of_a_split() {
 }
 
 #[test]
+fn private_if_calls_retain_only_their_own_prepared_resources() {
+    let manager = ProcessMemoryManager::new().unwrap();
+    let (cpu, books, buffers) = host_with_buffers(&manager, 1 << 20);
+    let graph = private_if_with_calls();
+    let weights = weights();
+    let limits = OnnxLoadLimits::default();
+    let mut first = grouped_host_compiler(&graph, &[]);
+    first.inner = Arc::into_inner(cpu.fork_for_native_execution().unwrap()).unwrap();
+    let first = Arc::new(first);
+    let owner: Arc<dyn ExecutionProvider> = Arc::new(
+        Arc::into_inner(cpu)
+            .unwrap()
+            .with_host_region_compiler(caller_bound_compiler(&weights, limits)),
+    );
+    let build = || {
+        let (resources, _) = envelope(owner.resource_domain().unwrap());
+        let session = crate::session_build::build_ordered_with_mode(
+            graph.clone(),
+            weights.clone(),
+            crate::ExecutionProviderOrder::new(first.clone()).then(owner.clone()),
+            false,
+            true,
+            None,
+            Some(resources.clone()),
+            &limits,
+        )
+        .unwrap();
+        assert!(Arc::ptr_eq(session.allocation_provider(), &owner));
+        let cover = &session.routing().unwrap().program.plan;
+        assert!(cover.is_compiled_host_cover());
+        assert_eq!(cover.partitions.len(), 1);
+        assert_eq!(cover.partitions[0].ep, EpId(1));
+        let region = session.native_regions().next().unwrap();
+        assert!(Arc::ptr_eq(
+            region.execution_resources().unwrap(),
+            &resources
+        ));
+        (session, Arc::downgrade(&resources))
+    };
+    let (mut a, a_scope) = build();
+    let (mut b, b_scope) = build();
+    assert!(!a_scope.ptr_eq(&b_scope));
+    let x = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
+    let run = |session: &mut SessionPlan, flag| {
+        let condition = Tensor::from_raw(DataType::Bool, vec![], &[flag]).unwrap();
+        session
+            .run(&[("x", &x), ("condition", &condition)])
+            .unwrap()[0]
+            .to_vec_f32()
+    };
+    assert_eq!(run(&mut a, 1), [1., 0., 10., 0.]);
+    assert_eq!(run(&mut b, 0), [-1., 0., -10., 0.]);
+    drop(a);
+    assert!(a_scope.upgrade().is_none());
+    assert!(b_scope.upgrade().is_some());
+    assert_eq!(run(&mut b, 1), [1., 0., 10., 0.]);
+    drop(b);
+    assert!(b_scope.upgrade().is_none());
+    buffers.trim_idle(u64::MAX).unwrap();
+    assert_eq!(books.used(Tier::Host), 0);
+}
+
+#[test]
 fn scoped_host_forks_preserve_the_registered_owner_in_ordered_and_pinned_plans() {
     let manager = ProcessMemoryManager::new().unwrap();
     let (cpu, books, buffers) = host_with_buffers(&manager, 1 << 20);

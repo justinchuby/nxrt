@@ -718,12 +718,10 @@ fn build_ordered_with_policy(
     let primary_has_legacy_whole_fallback = primary.device_type() == DeviceType::Cuda;
     let no_terminal_whole_fallback =
         !primary_has_legacy_whole_fallback && selected.fallback_ep.is_none();
-    let can_recover_host_cover =
-        no_terminal_whole_fallback && selected.execution_resources.is_none();
     // Private bodies prohibit cuts, not an exact whole Host offer. Keep
     // the existing whole-probe priority and do not replace a fallback.
     if (split_eligible && !hetero_enabled)
-        || (can_recover_host_cover && !graph.subgraphs().is_empty())
+        || (no_terminal_whole_fallback && !graph.subgraphs().is_empty())
     {
         let providers = std::iter::once(&primary)
             .chain(&additional)

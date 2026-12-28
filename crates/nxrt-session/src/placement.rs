@@ -1681,7 +1681,7 @@ impl PlacementPlanner {
                     .filter(|candidate| !hard.excluded.contains(&candidate.ep))
                     .all(|candidate| compile_only_host_compiler(candidate.provider.as_ref())))
             || (function_source_with_exact_pins
-                && crate::hetero::is_flat_host_region_source(&source));
+                && crate::hetero::is_portable_host_region_tree(&source));
         let pin_requires_cover = function_pin_requires_cover
             || (unprepared_source
                 && !whole_only
@@ -2370,7 +2370,9 @@ impl PlacementPlanner {
             }
         }
         nxrt_loader::validate_native_source(&source)?;
-        if host_function_source
+        // Whole programs audit the entire tree at Host offer discovery.
+        if !whole_only
+            && host_function_source
             && (region_only_cohort || function_pin_requires_cover)
             && !crate::hetero::host_source_fits_function_expansion_budget(&source, limits)
         {
@@ -3163,6 +3165,9 @@ impl PlacementPlanner {
                             ),
                         }
                     };
+                    if whole_only {
+                        crate::hetero::validate_portable_host_calls(&source, limits)?;
+                    }
                     let mut candidates = [slot.clone()];
                     let cover = match crate::hetero::plan_ordered_host_cover(
                         &Arc::new(source),
