@@ -450,14 +450,60 @@ mod request_tests {
                 config,
             };
             let profile = |n| source.sampling_grid(n);
-            for strength in [None, Some(0.8), Some(0.6), Some(0.2)] {
-                let graph = profile(7)?.build(
-                    nxrt_mobius::builder::Limits {
-                        max_nodes: 256,
-                        max_inline_bytes: 65536,
+            let limits = nxrt_mobius::builder::Limits {
+                max_nodes: 256,
+                max_inline_bytes: 65536,
+            };
+            let overrides = profile(7)?.build_with_geometry(
+                limits,
+                Some(
+                    nxrt_mobius::models::diffusion::policy::schedule::EditStrength::Request {
+                        default: 0.29,
                     },
-                    strength,
-                )?;
+                ),
+                None,
+            )?;
+            let mut edited = InferenceSession::builder()
+                .model_graph(overrides, Arc::new(nxrt_loader::WeightStore::new()))
+                .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused()?)
+                .build()?;
+            let mut run = |steps: i64, value: f32, h: usize, w: usize| -> Result<_> {
+                let n = Tensor::from_i64(&[], &[steps])?;
+                let strength = Tensor::from_f32(&[], &[value])?;
+                Ok(if flow {
+                    let latent = Tensor::from_f32(&[1, 1, h, w], &vec![0.; h * w])?;
+                    edited.run(&[("steps", &n), ("strength", &strength), ("latent", &latent)])
+                } else {
+                    edited.run(&[("steps", &n), ("strength", &strength)])
+                }?)
+            };
+            // Resubmitting the default selects the original f64 count, even
+            // though 0.29f32 * 100 rounds up to exactly 29.
+            for (steps, value, keep) in [
+                (100, 0.29, 28),
+                (5, 0.8, 4),
+                (2, 1., 2),
+                (7, 0.2, 1),
+                (100, 0.29, 28),
+            ] {
+                let result = run(steps, value, 32, 32)?;
+                let expected = keep + usize::from(name == "PNDMScheduler");
+                assert_eq!(result[0].shape, [expected, 4], "{name}");
+                assert_eq!(result[1].to_vec_i64(), [expected as i64]);
+            }
+            for value in [
+                0.,
+                -1.,
+                0.1,
+                1.01,
+                f32::NAN,
+                f32::INFINITY,
+                f32::NEG_INFINITY,
+            ] {
+                assert!(run(5, value, 32, 32).is_err(), "{name} {value}");
+            }
+            for strength in [None, Some(0.8), Some(0.6), Some(0.2)] {
+                let graph = profile(7)?.build(limits, strength)?;
                 let mut session = InferenceSession::builder()
                     .model_graph(graph, Arc::new(nxrt_loader::WeightStore::new()))
                     .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused()?)
@@ -485,6 +531,16 @@ mod request_tests {
                     } else {
                         session.run(&[("steps", &n)])?
                     };
+                    if let Some(value) = strength {
+                        let actual = run(steps as i64, value as f32, h, w)?;
+                        for index in [0, 2, 3, 4] {
+                            assert_eq!(
+                                actual[index].to_vec_f32(),
+                                result[index].to_vec_f32(),
+                                "{name} at {value} and {steps} steps"
+                            );
+                        }
+                    }
                     if flow && strength.is_none() {
                         // Independent Diffusers sigma formula with the two source anchors.
                         let mu = 0.5 + ((h * w / 4) as f64 - 256.) * (1.15 - 0.5) / (4096. - 256.);
