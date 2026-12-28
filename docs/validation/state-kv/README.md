@@ -533,16 +533,35 @@ head can continue. These are simulated device transfers.
 The lower-level MLX quarantine check also passed on Apple M5 Ultra with
 ORT disabled. It executes Add on Metal, injects an error during readback
 after submission, checks that the caller's output is untouched and rejects
-the next submission. Only the C fixture above exercises standby routing.
+the next submission.
+
+On the same machine, `mlx_resident_writer_round_trip` uses two independently
+compiled MLX programs and a Native CPU session. Cancel a submitted forward,
+reserve a replacement before draining and retry from the original Host pin.
+The first successful forward commits a 20 B pair and checkpoint. Widen the
+second slot from [2, 2] to [2, 4] and reverse output order. The transition
+plan uses the checkpoint with 0 B source readback, 36 B upload and 32 B peak
+staging. After dropping both programs, continue on CPU at epoch 3. Check
+both fields and the original checkpoint. The byte counts describe the
+plan, excluding checkpoint creation and verification reads. They do not
+measure physical traffic or latency.
+
+Also run eight recurrent forwards without intermediate Host readback.
+At each commit, a fork prevents reclamation of the previous input pair.
+Drop the fork and use those allocations for the next pair of outputs.
+Compare both final values against the scalar recurrence. A completion
+fence alone cannot authorize multiple dependent calls before a flush.
+Check that fixed-cycle preparation declines and preserves both loans.
 
 With the [scoped SDK](../../../crates/nxrt-ep-mlx/README.md#build-and-verify)
-in `MLX_PREFIX`, build the plugin and run the exact test under the host lock.
+in `MLX_PREFIX`, build the plugin and run these tests under the host lock.
 
 ```sh
-bazelisk build --repo_env=MLX_PREFIX //:nxrt-ep-mlx-cdylib //:_nxrt-ep-api-test
+bazelisk build --repo_env=MLX_PREFIX //:nxrt-ep-mlx-cdylib //:_nxrt-ep-api-test //:_nxrt-session-test
 export NXRT_ORT_LIB=/nonexistent/nxrt-no-ort ONNXRUNTIME_EP_MLX_DEVICE_TENSORS=1
 export NXRT_MLX_PLUGIN_PATH="$PWD/bazel-bin/libnxrt_ep_mlx.dylib"
 bazel-bin/_nxrt-ep-api-test --ignored --exact abi::host::tests::mlx_native_device_add_readback_and_quarantine
+bazel-bin/_nxrt-session-test --ignored --test-threads=1 mlx_resident_
 ```
 
 #### Prepared KV graph and runtime fallback

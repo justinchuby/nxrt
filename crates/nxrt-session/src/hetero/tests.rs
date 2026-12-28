@@ -34452,14 +34452,14 @@ fn exclusive_standard_device_keeps_its_factory_and_reports_the_compiled_ordinal(
     };
     let cpu =
         Arc::new(CpuExecutionProvider::initialized_with_resources(Default::default()).unwrap());
-    let plugin_with_geometry = |enumeration, geometry, ordinal| {
+    let register = |kind, enumeration, geometry, ordinal| {
         // SAFETY: the fixture allocates its own ports and completes writes on Flush.
         let spec = unsafe {
             StrictDevicePluginSpec::new(
                 path.clone(),
                 Some("ordered".into()),
                 "fixture",
-                DeviceType::Custom(42),
+                kind,
                 Default::default(),
                 PluginDeviceFactory::Standard(enumeration),
                 geometry,
@@ -34472,6 +34472,9 @@ fn exclusive_standard_device_keeps_its_factory_and_reports_the_compiled_ordinal(
         } else {
             ep
         })
+    };
+    let plugin_with_geometry = |enumeration, geometry, ordinal| {
+        register(DeviceType::Custom(42), enumeration, geometry, ordinal)
     };
     let plugin = |enumeration, ordinal| {
         plugin_with_geometry(enumeration, PluginDeviceGeometry::Static, ordinal)
@@ -34682,6 +34685,23 @@ fn exclusive_standard_device_keeps_its_factory_and_reports_the_compiled_ordinal(
         [9, 8, 4],
         "a rejected candidate cannot reach GetCapability or Compile"
     );
+    // Unified physical memory does not make a strict plugin's opaque
+    // allocation tokens CPU tensors. Both access paths use its boundary.
+    let unified = register(
+        DeviceType::Mlx,
+        self_enumerated,
+        PluginDeviceGeometry::Static,
+        None,
+    );
+    let mut session = build(graph.clone(), unified).unwrap();
+    assert_eq!(
+        session.heterogeneous_plan().unwrap().partitions[0].device,
+        DeviceId::new(DeviceType::Mlx, 7)
+    );
+    session.resident_program().unwrap();
+    assert_eq!(session.run(&[("x", &input)]).unwrap()[0].to_vec_f32(), [5.]);
+    drop(session);
+
     let mut symbolic = graph;
     let extent = nxrt_ir::Dim::Symbolic(symbolic.intern_symbol("rows"));
     for id in [symbolic.inputs()[0], symbolic.outputs()[0]] {

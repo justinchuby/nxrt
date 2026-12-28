@@ -316,3 +316,77 @@ fn first_device_result_cannot_retire_host_after_a_later_lost_fence() {
     host.check_replica_source(&base).unwrap();
     drop(host.reserve(base.version()).unwrap());
 }
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[test]
+#[ignore = "requires Apple Silicon, NXRT_MLX_PLUGIN_PATH and ONNXRUNTIME_EP_MLX_DEVICE_TENSORS=1"]
+fn mlx_resident_writer_round_trip() {
+    let (group, spec) = profiles();
+    let plan = |width| build_plan(mlx_plugin(), &group, &spec, width);
+    let a = plan(2);
+    let host = StateHandle::new(initial_bundle(&spec));
+    let initial = host.pin().unwrap();
+    let ticket = || host.reserve(initial.version()).unwrap();
+    let writer = ticket();
+    let cancel = writer.cancellation();
+    let discarded = a
+        .stage_from_host(writer, UPLOAD)
+        .unwrap()
+        .enqueue(&[], &mut outputs(&a), &mut vec![])
+        .unwrap();
+    assert_eq!(cancel.cancel(), WriteOutcome::Aborted);
+    let retry = ticket();
+    assert!(matches!(
+        discarded.finish(),
+        Err(SessionError::StateConflict(StateConflict::Cancelled))
+    ));
+    host.check_replica_source(&initial).unwrap();
+    let (device, step) = a
+        .stage_from_host(retry, UPLOAD)
+        .unwrap()
+        .warmup(&[], &mut outputs(&a), 65536)
+        .unwrap()
+        .publish_to_device_with_checkpoint(&HostTensorAllocator::standalone(), 20)
+        .unwrap();
+    assert_eq!(host.version(), Err(StateConflict::Revoked));
+    check_values(&step.state, &[3., 93., 1., 94.], 4.);
+    let saved = step.state.host_standby().unwrap();
+    let b = plan(4);
+    let seed = initializer();
+    let grow = b
+        .plan_transition(reserve(&device), &[change(&seed)])
+        .unwrap();
+    assert_eq!(grow.cost().readback_bytes, 0);
+    assert_eq!(grow.cost().upload_bytes, 36);
+    assert_eq!(grow.cost().peak_staging_bytes, 32);
+    let ready = grow
+        .stage(LIMITS)
+        .unwrap()
+        .enqueue(&[], &mut outputs(&b), &mut vec![])
+        .unwrap()
+        .finish()
+        .unwrap();
+    device.check_replica_source(&step.state).unwrap();
+    let (grown, backup) = ready
+        .publish_with_checkpoint(&HostTensorAllocator::standalone(), 36, |_| {
+            Ok(StateDecision::Publish)
+        })
+        .unwrap()
+        .unwrap();
+    check_values(&grown.state, &[7., 15., 16., 17., 5., 25., 26., 27.], 8.);
+    drop((a, b));
+    let mut cpu = host_profile(&group, &spec, 4);
+    let (resumed, last) = cpu
+        .run_from_resident(reserve(&device), &backup, &[], |_| {
+            Ok(StateDecision::Publish)
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(resumed.version().unwrap().epoch(), 3);
+    assert_eq!(
+        last.state.get().get("x").unwrap().to_vec_f32(),
+        [15., 23., 24., 25., 13., 33., 34., 35.]
+    );
+    assert_eq!(last.state.get().get("v").unwrap().to_vec_f32(), [16.]);
+    assert_eq!(saved.get().get("v").unwrap().to_vec_f32(), [4.]);
+}
