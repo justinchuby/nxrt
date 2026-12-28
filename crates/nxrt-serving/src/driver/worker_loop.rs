@@ -1092,6 +1092,7 @@ pub(super) fn handle_driver_command(
                     owner: Mutex::new(RecoveryOwner {
                         binding: source.binding().clone(),
                         revision,
+                        branch: engine.check_session_branch_policy(id),
                     }),
                 }));
                 Ok((source, point))
@@ -1099,12 +1100,22 @@ pub(super) fn handle_driver_command(
             complete_driver_reply(engine, completion, response, result, ());
         }
         DriverCommand::ImportSession {
+            action,
             source,
             point,
             reservation,
             response,
         } => {
             let result = (|| {
+                let branch =
+                    engine.check_session_branch_policy(source.placement().engine_session_id);
+                if matches!(action, SessionImport::Fork { .. }) {
+                    anyhow::ensure!(
+                        !response.is_closed(),
+                        "checkpoint fork cancelled before restore"
+                    );
+                    branch.clone()?;
+                }
                 // The exact source lease serializes retries on a Disk cursor.
                 let mut file = point.0.payload.reader()?;
                 let worker = reservation.worker();
@@ -1120,22 +1131,52 @@ pub(super) fn handle_driver_command(
                     SessionPlacement::new(worker, session, source.placement().instance());
                 let binding = ModelSessionPlacement::new(source.model().clone(), placement);
                 let publication = (|| {
-                    let revision = match point.0.archive {
+                    match point.0.archive {
                         SessionArchive::Native { limits, .. } => {
                             engine.restore_native_session_state(session, &mut file, limits)?;
-                            engine.observe_native_session_revision(session)?
                         }
                         SessionArchive::Workflow(limits) => {
                             engine.restore_workflow_session_state(session, &mut file, limits)?;
-                            engine.observe_workflow_session_revision(session)?
                         }
                     };
-                    point.0.publish(&source, binding, revision)
+                    match action {
+                        SessionImport::Move => {
+                            let revision = match point.0.archive {
+                                SessionArchive::Native { .. } => {
+                                    engine.observe_native_session_revision(session)?
+                                }
+                                SessionArchive::Workflow(_) => {
+                                    engine.observe_workflow_session_revision(session)?
+                                }
+                            };
+                            point.0.publish_move(
+                                &source,
+                                RecoveryOwner {
+                                    binding,
+                                    revision,
+                                    branch,
+                                },
+                            )
+                        }
+                        SessionImport::Fork { child_id } => {
+                            // The parent lease spans import and publication. Do
+                            // not move the point or retire the parent.
+                            let owner = point.0.publication_owner(&source)?;
+                            owner.branch.clone()?;
+                            let publish = point.0.registry.prepare_fork(child_id)?;
+                            anyhow::ensure!(
+                                !response.is_closed(),
+                                "checkpoint fork cancelled before publication"
+                            );
+                            publish(binding);
+                            Ok(())
+                        }
+                    }
                 })();
                 if let Err(error) = publication {
                     if let Err(close) = engine.close_session(session) {
                         committed.persist();
-                        return Err(close.context(format!("migration publication refused ({error:#}); could not discard unpublished destination session {session}; reload the destination worker")));
+                        return Err(close.context(format!("session transfer publication refused ({error:#}); could not discard unpublished destination session {session}; reload the destination worker")));
                     }
                     return Err(error);
                 }

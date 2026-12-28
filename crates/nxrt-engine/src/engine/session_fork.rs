@@ -90,7 +90,7 @@ impl SessionForkPlan {
 }
 
 /// Actionable semantic-fork admission/publication failure.
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, thiserror::Error)]
 pub enum SessionForkError {
     #[error("session {session} not found")]
     SessionNotFound { session: SessionId },
@@ -272,15 +272,20 @@ impl Engine {
             .ok_or(SessionForkError::SessionNotFound { session: source })
     }
 
-    fn prepare_workflow_session_fork(
-        &self,
-        source: SessionId,
-        position: SessionPosition,
-    ) -> Result<SessionForkPlan, SessionForkError> {
-        self.workflow_sessions
-            .get(&source)
-            .copied()
-            .ok_or(SessionForkError::SessionNotFound { session: source })?;
+    /// Check the same branch permissions and participant closure as a local
+    /// fork, without snapshotting or allocating a second session. A portable
+    /// caller must separately prove a complete cut, identity and freshness.
+    /// The source ID identifies the branch in diagnostics, not authorization.
+    pub fn check_session_branch_policy(&self, source: SessionId) -> Result<(), SessionForkError> {
+        if self.holds_decode_core() {
+            self.check_native_branch_policy()
+        } else {
+            self.check_workflow_branch_kind(source)?;
+            check_workflow_branch_groups(&self.workflow, None)
+        }
+    }
+
+    fn check_workflow_branch_kind(&self, source: SessionId) -> Result<(), SessionForkError> {
         if self.workflow.is_candidate_tree() {
             return Err(SessionForkError::UnsupportedParticipant {
                 participant: "candidate_tree.accepted_path".to_string(),
@@ -307,6 +312,19 @@ impl Engine {
                     .to_string(),
             });
         }
+        Ok(())
+    }
+
+    fn prepare_workflow_session_fork(
+        &self,
+        source: SessionId,
+        position: SessionPosition,
+    ) -> Result<SessionForkPlan, SessionForkError> {
+        self.workflow_sessions
+            .get(&source)
+            .copied()
+            .ok_or(SessionForkError::SessionNotFound { session: source })?;
+        self.check_workflow_branch_kind(source)?;
         let current = self.workflow_committed_token_position(source)?;
         validate_requested_position(
             source,
@@ -449,7 +467,6 @@ fn workflow_fork_participants(
     workflow: &crate::pipeline::WorkflowRuntime,
 ) -> Result<Vec<SessionForkParticipant>, SessionForkError> {
     let backend = "workflow-interpreter";
-    let state_plan = workflow.resolved_state_plan();
     let mut participants = vec![
         SessionForkParticipant::new(
             SessionForkParticipantKind::LogicalPosition,
@@ -470,75 +487,7 @@ fn workflow_fork_participants(
             "runtime",
         ),
     ];
-    let mut roots = BTreeSet::new();
-    for (name, group) in state_plan.opaque_slots().groups() {
-        roots.insert(name.as_str());
-        for (id, slot) in &group.binding.slots {
-            let ty = &slot.value_type;
-            participants.push(SessionForkParticipant::new(
-                SessionForkParticipantKind::OpaqueSlot,
-                id,
-                format!("{}::{} in slot group {name}", ty.domain, ty.name),
-                backend,
-            ));
-        }
-    }
-    for (_, cell) in state_plan
-        .session_cells()
-        .filter(|(_, cell)| cell.transaction.required)
-    {
-        let state_type = format!("{:?}, rank {}", cell.contract.dtype, cell.contract.rank());
-        if cell.lifecycle.management == StateManagement::External {
-            return Err(SessionForkError::UnsupportedParticipant {
-                participant: "workflow.semantic_state".to_string(),
-                state: cell.identity.0.clone(),
-                state_type,
-                backend: backend.to_string(),
-                reason: "external storage exposes no typed clone/import participant".to_string(),
-            });
-        }
-        if let Some(service) = &cell.service {
-            roots.insert(service.group.as_str());
-        }
-        let kind = match cell.semantic_role {
-            StateSemanticRole::AttentionKv => SessionForkParticipantKind::Kv,
-            StateSemanticRole::RecurrentOrConvolution => {
-                SessionForkParticipantKind::RecurrentOrConvolution
-            }
-            StateSemanticRole::TokenContextHistory => {
-                SessionForkParticipantKind::TokenContextHistory
-            }
-            StateSemanticRole::GrammarConstraint => SessionForkParticipantKind::GrammarConstraint,
-            StateSemanticRole::Continuation => SessionForkParticipantKind::ContinuationCursor,
-            StateSemanticRole::GenericFeature => SessionForkParticipantKind::GenericFeatureState,
-        };
-        participants.push(SessionForkParticipant::new(
-            kind,
-            cell.identity.0.clone(),
-            state_type,
-            backend,
-        ));
-    }
-    let unresolved = |name: &str| SessionForkError::UnsupportedParticipant {
-        participant: "workflow.state_service".to_string(),
-        state: name.to_string(),
-        state_type: "unresolved state-service group".to_string(),
-        backend: backend.to_string(),
-        reason: "declare every recovery dependency before preparing a session fork".to_string(),
-    };
-    for name in state_plan.recovery_groups(roots).map_err(unresolved)? {
-        let recovery = state_plan.recovery(name).ok_or_else(|| unresolved(name))?;
-        let kind = state_plan.tensor_group(name).map(|s| s.binding.kind);
-        require_branch_access(name, kind, recovery, backend)?;
-        for to in &recovery.coordinate_with {
-            participants.push(SessionForkParticipant::new(
-                SessionForkParticipantKind::SpeculativeCascade,
-                format!("{name}->{to}"),
-                "transitive state-service fork cascade",
-                backend,
-            ));
-        }
-    }
+    check_workflow_branch_groups(workflow, Some(&mut participants))?;
     for effect in workflow.transaction_effect_domains() {
         participants.push(SessionForkParticipant::new(
             SessionForkParticipantKind::TransactionalEffect,
@@ -559,6 +508,95 @@ fn workflow_fork_participants(
         (left.kind, left.name.as_str()).cmp(&(right.kind, right.name.as_str()))
     });
     Ok(participants)
+}
+
+// Export and restore need the closure check without building a second
+// inventory of diagnostic names for every component, effect and output.
+fn check_workflow_branch_groups(
+    workflow: &crate::pipeline::WorkflowRuntime,
+    mut participants: Option<&mut Vec<SessionForkParticipant>>,
+) -> Result<(), SessionForkError> {
+    let backend = "workflow-interpreter";
+    let state_plan = workflow.resolved_state_plan();
+    let mut roots = BTreeSet::new();
+    for (name, group) in state_plan.opaque_slots().groups() {
+        roots.insert(name.as_str());
+        let Some(participants) = participants.as_deref_mut() else {
+            continue;
+        };
+        for (id, slot) in &group.binding.slots {
+            let ty = &slot.value_type;
+            participants.push(SessionForkParticipant::new(
+                SessionForkParticipantKind::OpaqueSlot,
+                id,
+                format!("{}::{} in slot group {name}", ty.domain, ty.name),
+                backend,
+            ));
+        }
+    }
+    for (_, cell) in state_plan
+        .session_cells()
+        .filter(|(_, cell)| cell.transaction.required)
+    {
+        let state_type = || format!("{:?}, rank {}", cell.contract.dtype, cell.contract.rank());
+        if cell.lifecycle.management == StateManagement::External {
+            return Err(SessionForkError::UnsupportedParticipant {
+                participant: "workflow.semantic_state".to_string(),
+                state: cell.identity.0.clone(),
+                state_type: state_type(),
+                backend: backend.to_string(),
+                reason: "external storage exposes no typed clone/import participant".to_string(),
+            });
+        }
+        if let Some(service) = &cell.service {
+            roots.insert(service.group.as_str());
+        }
+        let Some(participants) = participants.as_deref_mut() else {
+            continue;
+        };
+        let kind = match cell.semantic_role {
+            StateSemanticRole::AttentionKv => SessionForkParticipantKind::Kv,
+            StateSemanticRole::RecurrentOrConvolution => {
+                SessionForkParticipantKind::RecurrentOrConvolution
+            }
+            StateSemanticRole::TokenContextHistory => {
+                SessionForkParticipantKind::TokenContextHistory
+            }
+            StateSemanticRole::GrammarConstraint => SessionForkParticipantKind::GrammarConstraint,
+            StateSemanticRole::Continuation => SessionForkParticipantKind::ContinuationCursor,
+            StateSemanticRole::GenericFeature => SessionForkParticipantKind::GenericFeatureState,
+        };
+        participants.push(SessionForkParticipant::new(
+            kind,
+            cell.identity.0.clone(),
+            state_type(),
+            backend,
+        ));
+    }
+    let unresolved = |name: &str| SessionForkError::UnsupportedParticipant {
+        participant: "workflow.state_service".to_string(),
+        state: name.to_string(),
+        state_type: "unresolved state-service group".to_string(),
+        backend: backend.to_string(),
+        reason: "declare every recovery dependency before preparing a session fork".to_string(),
+    };
+    for name in state_plan.recovery_groups(roots).map_err(unresolved)? {
+        let recovery = state_plan.recovery(name).ok_or_else(|| unresolved(name))?;
+        let kind = state_plan.tensor_group(name).map(|s| s.binding.kind);
+        require_branch_access(name, kind, recovery, backend)?;
+        let Some(participants) = participants.as_deref_mut() else {
+            continue;
+        };
+        for to in &recovery.coordinate_with {
+            participants.push(SessionForkParticipant::new(
+                SessionForkParticipantKind::SpeculativeCascade,
+                format!("{name}->{to}"),
+                "transitive state-service fork cascade",
+                backend,
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn require_branch_access(

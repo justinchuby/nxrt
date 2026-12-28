@@ -572,10 +572,34 @@ failure. Drop stale handles promptly to free space for the next cut.
 Other checkpoints, including independent exports of the same turn, stay
 bound to the previous owner.
 
+A Rust host can also use the point to start an independent child on a
+different worker. This is useful when the source has no spare session slot.
+The peer reads the existing checkpoint and restores private state. No new
+export or intermediate child runs on the source. Budget the restored state
+on the destination in addition to the retained checkpoint.
+
+```rust,ignore
+let child = driver.fork_checkpoint(&point, peer, "experiment".into()).await?;
+```
+
+The source must still be live, idle and at the observed revision. The
+driver holds its lease through publication. Both workers must allow
+branching for every required participant and dependency. Permission to
+move alone is insufficient. A busy or stale parent, damaged checkpoint,
+duplicate child ID or full registry leaves the parent in place. An observed
+cancellation before publication discards the private child. After a lost
+reply, inspect the child ID before retrying.
+
+The point continues to protect the parent. The child inherits the Native
+prefix partition and gets a fresh revision. It has no cross-worker
+promotion rights. Use `fork_session` for a same-worker branch that can
+share local state. Checkpoint the child separately to protect it.
+
 Choose the operation by source status and whether a current point exists.
 
 | Source | Operation | Protection after publication |
 |---|---|---|
+| Live, with a point | `fork_checkpoint` restores a new child on a peer. | The point stays with the parent. |
 | Live, with a point | `migrate_checkpoint` imports that point under its original limits. | The same point follows the move. |
 | Live, without a point | `migrate_session` exports and imports under one lease. | Save a new point on the destination if needed. |
 | Failed and exited | `recover_session` requires the latest committed point. | The same point follows recovery. |

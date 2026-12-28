@@ -237,6 +237,12 @@ pub struct GenerationSession {
     pub(super) receipt: Option<NativeTurnReceipt>,
 }
 
+/// Publication intent for a private, restored session.
+pub enum SessionImport {
+    Move,
+    Fork { child_id: String },
+}
+
 pub enum DriverCommand {
     Shutdown,
     SpeculativeControl {
@@ -283,6 +289,7 @@ pub enum DriverCommand {
         response: oneshot::Sender<anyhow::Result<(SessionLeaseGuard, super::SessionRecoveryPoint)>>,
     },
     ImportSession {
+        action: SessionImport,
         source: SessionLeaseGuard,
         point: super::SessionRecoveryPoint,
         reservation: SessionPlacementReservation,
@@ -703,7 +710,7 @@ pub(super) fn deliver_speech_event(events: &mpsc::Sender<SpeechEvent>, mut event
 
 #[derive(Debug, thiserror::Error)]
 pub enum SessionMigrationError {
-    #[error("migration refused before publication; no placement change was made: {0:#}")]
+    #[error("session transfer refused before publication, no placement change was made: {0:#}")]
     Refused(#[source] anyhow::Error),
     #[error(
         "destination {destination:?} is committed but source {source_placement:?} retirement failed; use the destination and do not retry migration: {error:#}"
@@ -715,7 +722,7 @@ pub enum SessionMigrationError {
         error: anyhow::Error,
     },
     #[error(
-        "migration publication could not be confirmed; inspect placement before retrying: {0:#}"
+        "session transfer publication could not be confirmed, inspect placement before retrying: {0:#}"
     )]
     Uncertain(#[source] anyhow::Error),
 }

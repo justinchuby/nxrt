@@ -191,6 +191,9 @@ CASES = {
         "driver::checkpoint::incomplete_host_checkpoint_refunds_capacity_before_retry",
         "driver::tests::admission_tests::portable_host_checkpoint_clones_share_one_grant_until_last_drop",
         "driver::tests::admission_tests::portable_disk_checkpoint_refuses_overcommit_and_survives_owner_exit",
+        "driver::tests::admission_tests::portable_peer_branch_keeps_parent_cut_until_the_parent_advances",
+        "driver::tests::admission_tests::portable_peer_branch_cancel_and_damage_leave_recovery_available",
+        "driver::tests::admission_tests::portable_peer_branch_requires_permission_even_when_migration_is_allowed",
         "driver::tests::admission_tests::portable_decoder_moves_between_live_workers",
         "driver::tests::admission_tests::portable_decoder_live_checkpoint_survives_disconnect_and_failover",
         "driver::tests::admission_tests::portable_workflow_live_checkpoint_survives_disconnect_and_failover",
@@ -203,6 +206,12 @@ CASES = {
         "driver::tests::admission_tests::portable_native_workflow_retirement_failure_keeps_destination",
         "driver::tests::admission_tests::portable_native_workflow_rearms_only_the_restored_point_across_two_owner_failures",
         "driver::tests::admission_tests::portable_native_workflow_recovers_only_the_last_cut_after_owner_failure",
+    ],
+    "nxrt-engine-test-token_context_workflow": [
+        "branch_denial_on_a_recovery_dependency_refuses_the_whole_session",
+        "semantic_fork_clones_alternate_generic_feature_state",
+        "forked_token_context_sessions_abort_retry_and_commit_independently",
+        "semantic_session_fork_clones_token_and_convolution_histories_for_both_geometries",
     ],
     "nxrt-engine-test-state_kv_pages": [
         "versions::exact_store_rejects_mixed_precision_before_sharing",
