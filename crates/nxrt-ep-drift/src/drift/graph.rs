@@ -215,6 +215,8 @@ fn is_shape_or_const_derived(
             | "Sub"
             | "Mul"
             | "Div"
+            | "Mod"
+            | "Neg"
             | "Min"
             | "Max"
             | "Slice"
@@ -16791,6 +16793,53 @@ fn scatter_can_read_an_index_view_with_an_observable_expand() {
 }
 
 #[cfg(test)]
+#[test]
+fn patch_padding_depends_on_shape_but_never_on_runtime_values() {
+    use nxrt_ir::{TensorData, static_shape};
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let x = g.create_value(DataType::Float32, static_shape([7]));
+    let shape = g.create_value(DataType::Int64, static_shape([1]));
+    let neg = g.create_value(DataType::Int64, static_shape([1]));
+    let step = g.create_value(DataType::Int64, static_shape([1]));
+    g.set_initializer(
+        step,
+        WeightRef::Inline(
+            TensorData::from_raw(DataType::Int64, vec![1], 4_i64.to_le_bytes().to_vec()).into(),
+        ),
+    );
+    let tail = g.create_value(DataType::Int64, static_shape([1]));
+    let pads = g.create_value(DataType::Int64, static_shape([2]));
+    let out = g.create_value(DataType::Float32, static_shape([9]));
+    g.insert_node(Node::new(NodeId(0), "Shape", vec![Some(x)], vec![shape]));
+    g.insert_node(Node::new(NodeId(0), "Neg", vec![Some(shape)], vec![neg]));
+    let unary = g.value(neg).producer().unwrap();
+    g.insert_node(Node::new(
+        NodeId(0),
+        "Mod",
+        vec![Some(neg), Some(step)],
+        vec![tail],
+    ));
+    let mut concat = Node::new(
+        NodeId(0),
+        "Concat",
+        vec![Some(tail), Some(tail)],
+        vec![pads],
+    );
+    concat
+        .attributes
+        .insert("axis".into(), nxrt_ir::Attribute::Int(0));
+    g.insert_node(concat);
+    let pad = Node::new(NodeId(0), "Pad", vec![Some(x), Some(pads)], vec![out]);
+    assert_eq!(runtime_parameter(&g, &pad), None);
+    let data = g.create_value(DataType::Int64, static_shape([1]));
+    g.add_input(data);
+    let mut dynamic = g.node(unary).clone();
+    dynamic.set_input(0, Some(data));
+    g.replace_node(unary, dynamic);
+    assert_eq!(runtime_parameter(&g, &pad), Some(1));
+}
+
 #[test]
 fn whole_partition_admits_shape_derived_reshape_cast_like_and_prunes_empty_branches() {
     use nxrt_ir::{Attribute, Dim, NodeId, SymbolId, TensorData, static_shape};
