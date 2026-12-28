@@ -121,13 +121,8 @@ impl ResidentState {
         host: &HostTensorAllocator,
         check: impl Fn() -> Result<()>,
     ) -> Result<TensorState> {
-        let mut readback = self.readback(host);
-        loop {
-            match readback.advance(self, &check)? {
-                ControlFlow::Continue(next) => readback = next,
-                ControlFlow::Break(complete) => return Ok(self.finish_readback(complete)),
-            }
-        }
+        let slots = self.readback(host).complete(self, check)?;
+        Ok(self.finish_readback(slots))
     }
 
     fn readback<'a>(&self, host: &'a HostTensorAllocator) -> Readback<'a> {
@@ -167,18 +162,57 @@ impl Readback<'_> {
         )
     }
 
+    // Full snapshots retain every slot. Secure all of their final allocations
+    // before starting I/O, even if the logical limit exceeds available credit.
+    fn complete(
+        mut self,
+        source: &ResidentState,
+        check: impl Fn() -> Result<()>,
+    ) -> Result<Vec<PendingHostTensor>> {
+        let reads = (self.pending.len()..source.values.len())
+            .map(|i| {
+                check()?;
+                source.reserve_slot(self.host, i)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        for read in reads {
+            check()?;
+            self.pending.push(read()?);
+        }
+        check()?;
+        Ok(self.pending)
+    }
+
     fn advance(
         mut self,
         source: &ResidentState,
         check: impl Fn() -> Result<()>,
     ) -> Result<ControlFlow<Vec<PendingHostTensor>, Self>> {
+        // Explicit prefetch can yield indefinitely. Fund just the requested
+        // slot and keep the remaining capacity available to other work.
         check()?;
-        let spec = &source.layout.spec;
-        let owner = self.host.provider();
-        let i = self.pending.len();
-        let value = &source.values[i];
-        let slot = &spec.0.slots[i];
-        let dims = &source.layout.slots[i].1;
+        let read = source.reserve_slot(self.host, self.pending.len())?;
+        check()?;
+        self.pending.push(read()?);
+        check()?;
+        if self.pending.len() < source.values.len() {
+            Ok(ControlFlow::Continue(self))
+        } else {
+            Ok(ControlFlow::Break(self.pending))
+        }
+    }
+}
+
+impl ResidentState {
+    fn reserve_slot<'a>(
+        &'a self,
+        host: &'a HostTensorAllocator,
+        i: usize,
+    ) -> Result<impl FnOnce() -> Result<PendingHostTensor> + 'a> {
+        let owner = host.provider();
+        let value = &self.values[i];
+        let slot = &self.layout.spec.0.slots[i];
+        let dims = &self.layout.slots[i].1;
         if nxrt_ir::checked_expected_bytes(slot.dtype, dims) != Some(value.byte_len()) {
             return Err(rejected(format!(
                 "resident slot {:?} has {} bytes for {:?} {dims:?}. Bind a matching Device profile before download",
@@ -187,31 +221,29 @@ impl Readback<'_> {
                 slot.dtype
             )));
         }
-        let mut bytes = source
+        let failure = |source| crate::SessionError::ResidentHandoff {
+            slot: slot.name.clone(),
+            source,
+        };
+        let read = self
             .layout
             .stream
-            .readback_in(value, owner)
-            .map_err(|source| crate::SessionError::ResidentHandoff {
-                slot: slot.name.clone(),
-                source,
-            })?;
-        let buffer = bytes.take_allocation(owner).ok_or_else(|| rejected(format!(
+            .reserve_readback_in(value, owner)
+            .map_err(failure)?;
+        Ok(move || {
+            let mut bytes = read().map_err(failure)?;
+            let buffer = bytes.take_allocation(owner).ok_or_else(|| rejected(format!(
                 "resident slot {:?} readback lost exclusive Host ownership. Use the same allocation provider throughout the transfer",
                 slot.name
             )))?;
-        // SAFETY: readback_in returned a completed, initialized, exact
-        // nonempty Host allocation for this value. take_allocation
-        // proves exclusive ownership by the same provider. The static
-        // profile and checked byte count above establish its geometry.
-        let tensor =
-            unsafe { Tensor::from_owned_buffer(owner.clone(), slot.dtype, dims.clone(), buffer) };
-        self.pending.push(PendingHostTensor::new(tensor));
-        check()?;
-        if self.pending.len() < source.values.len() {
-            Ok(ControlFlow::Continue(self))
-        } else {
-            Ok(ControlFlow::Break(self.pending))
-        }
+            // SAFETY: the completed read initialized this exact, nonempty Host
+            // allocation. take_allocation proves exclusive ownership by the
+            // same provider. The checked static profile establishes geometry.
+            let tensor = unsafe {
+                Tensor::from_owned_buffer(owner.clone(), slot.dtype, dims.clone(), buffer)
+            };
+            Ok(PendingHostTensor::new(tensor))
+        })
     }
 }
 

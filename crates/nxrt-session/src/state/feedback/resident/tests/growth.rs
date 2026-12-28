@@ -1333,6 +1333,9 @@ fn checkpoint_reads_directly_into_governed_host_storage() {
     assert_eq!(x.to_vec_f32(), [1., 91., -1., 92.]);
     assert_eq!(saved.get().get("v").unwrap().to_vec_f32(), [2.]);
     drop(saved);
+    // Successful adoption keeps normal pooling. Only abandoned reservations
+    // and aborted pending tensors require immediate backing release.
+    assert_eq!(memory.retained_bytes(), 20);
     memory.trim_idle(u64::MAX).unwrap();
     assert_eq!(governor.used(Tier::Host), 0);
     assert_eq!(manager.process_used(Tier::Host), 0);
@@ -1347,6 +1350,19 @@ fn refused_host_allocation_releases_partial_checkpoint_and_allows_retry() {
     let (cpu, manager, governor, _memory) = crate::host_tensor_tests::fixture(19);
     let host = HostTensorAllocator::new(cpu).unwrap();
     let before = f.bytes();
+    let pin = head.pin().unwrap();
+    let error = pin
+        .host_checkpoint(&host, 20)
+        .err()
+        .expect("unfunded snapshot");
+    assert!(
+        matches!(&error, SessionError::ResidentHandoff { slot, .. } if slot == "x"),
+        "{error}"
+    );
+    assert_eq!(f.bytes(), before, "snapshot read before complete funding");
+    assert_eq!(governor.used(Tier::Host), 0);
+    assert_eq!(manager.process_used(Tier::Host), 0);
+    drop(pin);
     let ready = |ticket| f.plan.warmup(ticket, &[], &mut f.outputs(), 65536).unwrap();
     let ticket = reserve(&head);
     let receipt = ticket.receipt();
@@ -1358,7 +1374,7 @@ fn refused_host_allocation_releases_partial_checkpoint_and_allows_retry() {
         matches!(&error, SessionError::ResidentHandoff { slot, .. } if slot == "x"),
         "{error}"
     );
-    assert_eq!(f.bytes(), before + 4);
+    assert_eq!(f.bytes(), before, "candidate read before complete funding");
     assert_eq!(governor.used(Tier::Host), 0);
     assert_eq!(manager.process_used(Tier::Host), 0);
     assert_eq!(receipt.outcome(), Some(&WriteOutcome::Aborted));
@@ -1878,8 +1894,17 @@ fn failed_checkpoint_capture_identifies_the_unreadable_slot() {
     let (_dir, a) = fixture("repair-read", "growth-read-failure", &group, &spec, 2);
     let head = start(&a.plan, &spec);
     let base = head.pin().unwrap();
-    let (cpu, manager, governor, memory) = crate::host_tensor_tests::fixture(20);
+    let (cpu, manager, governor, memory) = crate::host_tensor_tests::fixture(24);
     let host = HostTensorAllocator::new(cpu).unwrap();
+    // A reservation owns its destination, but grants no future permission
+    // to submit a read if this stream loses a fence in the meantime.
+    let pending = a
+        .plan
+        .stream()
+        .reserve_readback_in(base.get().get("v").unwrap(), host.provider())
+        .unwrap();
+    assert_eq!(governor.used(Tier::Host), 4);
+    a.plan.stream().ensure_idle().unwrap();
     let error = base
         .host_checkpoint(&host, 20)
         .err()
@@ -1891,6 +1916,11 @@ fn failed_checkpoint_capture_identifies_the_unreadable_slot() {
     assert!(error.to_string().contains("quarantined"), "{error}");
     assert_eq!(head.version().unwrap(), *base.version());
     assert!(a.plan.stream().ensure_idle().is_err());
+    assert_eq!(governor.used(Tier::Host), 20);
+    let before = a.bytes();
+    let err = pending().expect_err("lost fence must stop the reserved read");
+    assert!(err.to_string().contains("Quarantined"), "{err}");
+    assert_eq!(a.bytes(), before);
     // Release the completed first destination. Only the uncertain transfer
     // retains its 16-byte destination and funding in runtime quarantine.
     drop((base, head, a, host));
@@ -1907,12 +1937,12 @@ fn checkpoint_cancellation_retires_even_the_last_completed_destination() {
     let base = head.pin().unwrap();
     let (cpu, manager, governor, _memory) = crate::host_tensor_tests::fixture(20);
     let host = HostTensorAllocator::new(cpu).unwrap();
-    for completed in [4, 20] {
+    for completed in [0, 4, 20] {
         let ticket = reserve(&head);
         let cancellation = ticket.cancellation();
         let before = f.bytes();
         let result = base.get().download_checked(&host, || {
-            if f.bytes() - before == completed {
+            if governor.used(Tier::Host) == 20 && f.bytes() - before == completed {
                 cancellation.cancel();
             }
             ticket.ensure_active()?;
