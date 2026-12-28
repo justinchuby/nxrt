@@ -139,10 +139,35 @@ fn terminal(g: &Graph, id: ValueId) -> bool {
     g.value(id).is_graph_output() && g.uses(id).is_empty()
 }
 
+// A leading singleton leaves flat order and trailing broadcast
+// axes unchanged. Only omit it on private edges with rank-independent math
+// or operations that explicitly remap the logical axes below.
+fn implicit_batch(g: &Graph, id: ValueId, shape: &[usize]) -> bool {
+    matches!(shape, [1, _, _, _, _])
+        && !g.value(id).is_graph_output()
+        && g.value(id).producer().is_some()
+        && g.uses(id)
+            .iter()
+            .all(|&(user, slot)| match g.node(user).op_type.as_str() {
+                "Reshape" | "Split" => slot == 0,
+                "Transpose" => {
+                    slot == 0
+                        && g.node(user)
+                            .output_values()
+                            .all(|y| !g.value(y).is_graph_output())
+                }
+                "Add" | "Mul" | "Sub" | "Div" | "MatMul" | "Concat" => true,
+                _ => false,
+            })
+}
+
 // Keep all five axes for permutation checks and ABI metadata. A dense
 // view may merge adjacent axes on its surface only at the output boundary
 // or just before a terminal permutation that reads the logical extents.
 fn surface_shape(g: &Graph, id: ValueId, logical: Vec<usize>) -> Vec<usize> {
+    if implicit_batch(g, id, &logical) {
+        return logical[1..].to_vec();
+    }
     if let [b, c, d, h, w] = logical[..]
         && let Some(producer) = g.value(id).producer()
         && matches!(g.node(producer).op_type.as_str(), "Transpose" | "Reshape")
@@ -394,6 +419,49 @@ impl Compiler<'_> {
         let target = dims(g, out)?;
         let param = |i| ints(g, input(n, i)?);
         let op = n.op_type.as_str();
+        if implicit_batch(g, out, &target) {
+            match op {
+                "Unsqueeze" if unsqueezed_source(g, out) == Some(id) => {
+                    return reshape(b, &x, &target[1..]);
+                }
+                "Transpose" if n.inputs().len() == 1 && n.attributes.len() == 1 => {
+                    let Some([0, axes @ ..]) = n.attr("perm").and_then(|v| v.as_ints()) else {
+                        return Err("Transpose must preserve implicit batch".into());
+                    };
+                    let perm = axes
+                        .iter()
+                        .map(|&v| usize::try_from(v).ok().and_then(|a| a.checked_sub(1)))
+                        .collect::<Option<Vec<_>>>()
+                        .ok_or("invalid implicit batch permutation")?;
+                    if !implicit_batch(g, id, &dims(g, id)?)
+                        || perm.len() != 4
+                        || !(0..4).all(|i| perm.contains(&i))
+                    {
+                        return Err("expected a private rank-five transpose".into());
+                    }
+                    return Ok(b.transpose(&x, perm)?);
+                }
+                "Concat" if n.attributes.len() == 1 && n.attr("axis").is_some() => {
+                    let axis = movement::axis(n, 5)?
+                        .checked_sub(1)
+                        .ok_or("cannot concatenate implicit batches")?;
+                    let args = n
+                        .input_values()
+                        .map(|v| {
+                            if !implicit_batch(g, v, &dims(g, v)?) {
+                                return Err("expected rank-five Concat inputs".into());
+                            }
+                            self.value(v)
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    return Ok(self
+                        .b
+                        .concat(&args.iter().collect::<Vec<_>>(), axis, false)?);
+                }
+                "Reshape" | "Add" | "Sub" | "Div" | "Mul" | "MatMul" => {}
+                _ => return Err("unsupported implicit batch operator".into()),
+            }
+        }
         match op {
             "GatherND"
                 if n.inputs().len() == 2
