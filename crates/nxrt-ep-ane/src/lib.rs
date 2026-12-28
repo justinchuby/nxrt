@@ -542,12 +542,14 @@ impl FeedSpec {
             let stride = self.dtype.byte_size();
             if transform.subtract.is_some() != rhs.is_some()
                 || stride == 0
-                || bytes.len() != rows * stride
+                || bytes.len() != (rows - transform.fixed_features.len() / width) * stride
                 || rhs.as_ref().is_some_and(|r| r.len() != bytes.len())
             {
                 return Err(invalid());
             }
             let fill = |dst: &mut [f32]| -> Result<()> {
+                let (dst, fixed) = dst.split_at_mut(dst.len() - transform.fixed_features.len());
+                fixed.copy_from_slice(&transform.fixed_features);
                 for (row, (lane, out)) in bytes
                     .chunks_exact(stride)
                     .zip(dst.chunks_exact_mut(width))

@@ -9,6 +9,7 @@ pub(crate) struct Fourier {
     sin_first: bool,
     coordinate_scale: Option<f32>,
     phase_scale: Option<f32>,
+    pub(crate) fixed_features: Vec<f32>,
     pub(crate) subtract: Option<usize>,
 }
 
@@ -84,31 +85,55 @@ impl Fourier {
         // The normal lowering has already checked shape metadata and casts.
         // A timestep may be scaled before the frequency bank. Preserve
         // both FP32 multiplications in their original order.
+        let mut suffix: &[f32] = &[];
         let mut coordinate_scale = None;
         let mut subtract = None;
         while dims(g, x)
             .ok()?
             .iter()
             .try_fold(1usize, |a, &b| a.checked_mul(b))?
-            == rows
+            == rows - suffix.len()
         {
             if let Some(slot) = g.inputs().iter().position(|&v| v == x) {
-                return Some((
-                    slot,
-                    Self {
-                        frequencies: frequencies.into(),
-                        sin_first,
-                        coordinate_scale,
-                        phase_scale,
-                        subtract,
-                    },
-                ));
+                let mut result = Self {
+                    frequencies: frequencies.into(),
+                    sin_first,
+                    coordinate_scale,
+                    phase_scale,
+                    subtract,
+                    fixed_features: Vec::new(),
+                };
+                let mut features = vec![0.; width * suffix.len()];
+                for (&coordinate, row) in suffix.iter().zip(features.chunks_exact_mut(width)) {
+                    result.write_scaled(coordinate, row);
+                }
+                result.fixed_features = features;
+                return Some((slot, result));
             }
             let node = producer(x)?;
             // An intervening nonzero test changes the coordinate, even
             // when a later Cast restores its original floating type.
             if node.op_type == "Cast" && casts_to(node, DataType::Bool) {
                 return None;
+            }
+            // Appended reference coordinates bypass the scale on the live
+            // branch. Precompute their rows once to avoid an ANE concat.
+            if node.op_type == "Concat"
+                && suffix.is_empty()
+                && coordinate_scale.is_none()
+                && let [Some(live), Some(fixed)] = *node.inputs()
+                && movement::axis(node, 1).ok()? == 0
+                && dims(g, x).ok()? == [rows]
+                && dims(g, live).ok()?.len() == 1
+                && dims(g, fixed).ok()?.len() == 1
+                && g.value(live).dtype() == DataType::Float32
+            {
+                suffix = floats(g, fixed).ok()?;
+                if suffix.len() >= rows {
+                    return None;
+                }
+                x = live;
+                continue;
             }
             if coordinate_scale.is_none()
                 && let Some((value, scale)) = product(g, x)
@@ -147,6 +172,10 @@ impl Fourier {
         let coordinate = self
             .coordinate_scale
             .map_or(coordinate, |scale| coordinate * scale);
+        self.write_scaled(coordinate, dst);
+    }
+
+    fn write_scaled(&self, coordinate: f32, dst: &mut [f32]) {
         let (a, b) = dst.split_at_mut(self.frequencies.len());
         let (sin, cos) = if self.sin_first { (a, b) } else { (b, a) };
         for ((s, c), &frequency) in sin.iter_mut().zip(cos).zip(self.frequencies.iter()) {
