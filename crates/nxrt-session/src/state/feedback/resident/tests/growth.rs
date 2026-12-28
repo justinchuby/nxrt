@@ -101,6 +101,21 @@ fn fixture(
     spec: &TensorStateSpec,
     capacity: usize,
 ) -> (impl Drop, Fixture) {
+    fixture_on(label, name, group, spec, capacity, test_cpu())
+}
+
+fn test_cpu() -> Arc<nxrt_ep_cpu::CpuExecutionProvider> {
+    Arc::new(nxrt_ep_cpu::CpuExecutionProvider::new().unwrap())
+}
+
+fn fixture_on(
+    label: &str,
+    name: &str,
+    group: &SharedWeightGroup,
+    spec: &TensorStateSpec,
+    capacity: usize,
+    cpu: Arc<nxrt_ep_cpu::CpuExecutionProvider>,
+) -> (impl Drop, Fixture) {
     let (dir, path) = crate::plugin_provider::domain_tests::device_fixture(label);
     // SAFETY: the test's local C image implements these static two-Add graphs.
     let image = unsafe { libloading::Library::new(&path).unwrap() };
@@ -116,7 +131,7 @@ fn fixture(
         )
     }
     .unwrap();
-    let plan = build_plan(plugin, group, spec, capacity);
+    let plan = build_plan(plugin, group, spec, capacity, cpu);
     (dir, Fixture { plan, image })
 }
 
@@ -125,14 +140,9 @@ fn build_plan(
     group: &SharedWeightGroup,
     spec: &TensorStateSpec,
     capacity: usize,
+    cpu: Arc<nxrt_ep_cpu::CpuExecutionProvider>,
 ) -> ResidentFeedbackSession {
-    let provider = Arc::new(
-        PluginExecutionProvider::new(
-            plugin,
-            Arc::new(nxrt_ep_cpu::CpuExecutionProvider::new().unwrap()),
-        )
-        .unwrap(),
-    );
+    let provider = Arc::new(PluginExecutionProvider::new(plugin, cpu).unwrap());
     let session = InferenceSession::builder()
         .model_graph(profile_graph(capacity), Default::default())
         .execution_provider(provider.clone())
@@ -951,6 +961,98 @@ fn empty_prefix_skips_readback_and_new_inputs_require_exact_scope() {
 }
 
 #[test]
+fn paused_growth_consumes_the_shared_host_budget_until_release() {
+    let (group, spec) = profiles();
+    let (_a, a) = fixture("funded-source", "growth-source", &group, &spec, 2);
+    let (cpu, manager, governor, memory) = crate::host_tensor_tests::fixture(32);
+    let (_b, b) = fixture_on("funded-target", "growth-target", &group, &spec, 4, cpu);
+    let check = |bytes| {
+        assert_eq!(governor.used(Tier::Host), bytes);
+        assert_eq!(manager.process_used(Tier::Host), bytes);
+        assert_eq!(memory.retained_bytes(), 0);
+    };
+    let head = start(&a.plan, &spec);
+    let pin = head.pin().unwrap();
+    let fork = pin.fork();
+    let seed = initializer();
+    let begin = |head: &ResidentHandle| {
+        b.plan
+            .plan_transition(reserve(head), &[change(&seed)])
+            .unwrap()
+            .prefetch(LIMITS)
+            .unwrap()
+    };
+    check(0);
+    let paused = begin(&head).advance().unwrap().continue_value().unwrap();
+    check(4);
+    let paused = paused.advance().unwrap().continue_value().unwrap();
+    check(0);
+    let paused = paused.advance().unwrap().continue_value().unwrap();
+    assert_eq!(
+        paused.next_transfer(),
+        ("x", ResidentTransferStep::Upload(32))
+    );
+    // The 12-byte read occupies a full 32-byte destination until upload.
+    check(32);
+    let before = (a.bytes(), b.bytes(), b.live_allocations());
+    let error = begin(&fork)
+        .advance()
+        .err()
+        .expect("the first transfer holds the entire budget");
+    assert!(error.to_string().contains("Host staging"), "{error}");
+    // A direct cross-runtime import must use the destination's Host
+    // authority too. The source has no quota and cannot fund a bypass.
+    let error = b
+        .plan
+        .stream()
+        .import_resident(a.plan.stream(), pin.get().get("v").unwrap(), 4)
+        .err()
+        .expect("direct import must pay for its own bridge");
+    assert!(error.to_string().contains("Host staging"), "{error}");
+    assert_eq!((a.bytes(), b.bytes(), b.live_allocations()), before);
+    check(32);
+    drop(paused);
+    check(0);
+    head.check_replica_source(&pin).unwrap();
+    drop(reserve(&head));
+    let done = b
+        .plan
+        .plan_transition(reserve(&fork), &[change(&seed)])
+        .unwrap()
+        .stage(LIMITS)
+        .unwrap();
+    check(0);
+    let committed = done
+        .warmup(&[], &mut b.outputs(), 65536)
+        .unwrap()
+        .publish()
+        .unwrap();
+    check_values(
+        &committed.state,
+        &[3., 13., 14., 15., 1., 23., 24., 25.],
+        4.,
+    );
+    check(0);
+
+    // Extend the same stream workspace from 4 to 32 under a hard cap of
+    // 32, then read a smaller payload without dropping the capacity charge.
+    let stream = b.plan.stream();
+    for (slot, capacity) in [("v", 4), ("x", 32), ("v", 32)] {
+        stream
+            .with_readback(committed.state.get().get(slot).unwrap(), |bytes| {
+                assert_eq!(bytes.len(), if slot == "x" { 32 } else { 4 });
+                check(capacity);
+                assert_eq!(stream.trim_host_staging().unwrap(), 0);
+            })
+            .unwrap();
+        check(capacity);
+    }
+    assert_eq!(stream.trim_host_staging().unwrap(), 32);
+    assert_eq!(stream.trim_host_staging().unwrap(), 0);
+    check(0);
+}
+
+#[test]
 fn quarantine_only_the_runtime_that_lost_a_transfer_or_first_fence() {
     for failure in [
         "growth-read-failure",
@@ -968,12 +1070,14 @@ fn quarantine_only_the_runtime_that_lost_a_transfer_or_first_fence() {
             &spec,
             2,
         );
-        let (_b, b) = fixture(
+        let (cpu, manager, governor, _memory) = crate::host_tensor_tests::fixture(32);
+        let (_b, b) = fixture_on(
             &b_label,
             if read { "growth-target" } else { failure },
             &group,
             &spec,
             4,
+            cpu,
         );
         let head = start(&a.plan, &spec);
         let pin = head.pin().unwrap();
@@ -1004,6 +1108,15 @@ fn quarantine_only_the_runtime_that_lost_a_transfer_or_first_fence() {
             );
             assert!(error.to_string().contains("quarantined"), "{error}");
         }
+        // Only an ambiguous transfer retains its Host bridge. A lost
+        // forward fence cannot pin a completed synchronous upload.
+        let retained = if failure == "growth-fence-failure" {
+            0
+        } else {
+            32
+        };
+        assert_eq!(governor.used(Tier::Host), retained);
+        assert_eq!(manager.process_used(Tier::Host), retained);
         assert_eq!(head.version().unwrap(), *pin.version());
         assert_eq!(a.plan.stream().ensure_idle().is_err(), read);
         assert_eq!(b.plan.stream().ensure_idle().is_err(), !read);
@@ -1081,8 +1194,8 @@ fn capture_pair(
 #[ignore = "requires NVIDIA hardware and a matching trusted NXRT_CUDA_PLUGIN_PATH"]
 fn cuda_growth_across_static_profiles() {
     let (group, spec) = profiles();
-    let source = build_plan(cuda_plugin(), &group, &spec, 2);
-    let target = build_plan(cuda_plugin(), &group, &spec, 4);
+    let source = build_plan(cuda_plugin(), &group, &spec, 2, test_cpu());
+    let target = build_plan(cuda_plugin(), &group, &spec, 4, test_cpu());
     let head = upload_pair(&source, &spec);
     let old = head.pin().unwrap();
     let branch = old.fork();

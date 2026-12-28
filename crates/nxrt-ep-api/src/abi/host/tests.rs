@@ -2519,6 +2519,13 @@ impl crate::ExecutionProvider for ScratchProvider {
             .map_err(|error| EpError::KernelFailed(format!("test Host workspace return: {error}")))
     }
 }
+pub(in crate::abi) fn staging_provider() -> Arc<dyn crate::ExecutionProvider> {
+    let (mut provider, _) = scratch_provider(1024);
+    Arc::get_mut(&mut provider).unwrap().output_backing =
+        Some(Arc::new(nxrt_memory_api::HostAllocator));
+    provider
+}
+
 fn scratch_provider(
     budget: u64,
 ) -> (
@@ -2583,7 +2590,7 @@ fn mlx_native_device_add_readback_and_quarantine() {
     graph.add_input(x);
     graph.add_output(y);
     graph.insert_node(Node::new(NodeId(0), "Add", vec![Some(x), Some(x)], vec![y]));
-    let (host, _) = scratch_provider(1024);
+    let host = staging_provider();
     let (claim, kernel) = crate::abi::PluginExecutionPlan::compile_tensor_body(
         &graph,
         None,

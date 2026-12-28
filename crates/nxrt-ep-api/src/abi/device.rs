@@ -1436,47 +1436,55 @@ thread_local! {
     static STAGING_ALLOCS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+type HostProvider = Arc<dyn crate::ExecutionProvider>;
+
+#[cfg(test)]
+use super::host::staging_provider;
+
 pub(super) struct HostStaging {
+    // A transfer may outlive the submitting session or enter quarantine.
+    // Keep physical backing and its funding together until actual retirement.
+    owner: crate::host_output::HostAllocation,
     data: std::ptr::NonNull<u8>,
-    layout: std::alloc::Layout,
-    // The ABI may only see the current payload, even after a larger prefill.
+    // Only the active range is visible to the ABI, even after a larger prefill.
     len: usize,
 }
 
 impl HostStaging {
-    fn new(spec: &TensorSpec) -> Result<Self> {
-        let layout = std::alloc::Layout::from_size_align(spec.len, spec.dtype.byte_size())
-            .map_err(|e| {
-                kernel_error(format!(
-                    "invalid Host staging layout for {:?} {:?}: {e}; reduce the tensor size",
-                    spec.dtype, spec.shape
-                ))
-            })?;
-        Self::allocate(layout)
+    fn new(host: &HostProvider, spec: &TensorSpec) -> Result<Self> {
+        Self::allocate(host, spec.len, spec.dtype.byte_size())
     }
 
-    fn allocate(layout: std::alloc::Layout) -> Result<Self> {
-        if layout.size() == 0 {
+    fn allocate(host: &HostProvider, len: usize, alignment: usize) -> Result<Self> {
+        if len == 0 {
             return Err(kernel_error(
                 "empty Host staging would have no storage; skip the transfer for a zero-length tensor",
             ));
         }
-        // Preserve the original writable allocation pointer.
-        let data = std::ptr::NonNull::new(unsafe { std::alloc::alloc_zeroed(layout) }).ok_or_else(
-            || {
-                kernel_error(format!(
-                    "cannot allocate {} Host staging bytes; reduce the tensor size",
-                    layout.size()
-                ))
-            },
-        )?;
+        // Zero the whole allocation and request physical release on drop.
+        // Only the stream or replay owner can keep a reusable workspace.
+        let mut owner =
+            crate::host_output::HostAllocation::reserve(host, len).map_err(|source| {
+                EpError::Backend {
+                    operation: "reserve Host staging for Device transfer",
+                    source: Box::new(source),
+                }
+            })?;
+        let data =
+            std::ptr::NonNull::new(owner.as_mut_ptr().cast::<u8>()).expect("validated Host buffer");
+        if !data.as_ptr().addr().is_multiple_of(alignment) {
+            return Err(kernel_error(format!(
+                "provider '{}' returned misaligned Host staging for {len} bytes. Supply storage aligned to {alignment}",
+                host.name()
+            )));
+        }
         #[cfg(test)]
         STAGING_ALLOCS.with(|n| n.set(n.get() + 1));
-        Ok(Self {
-            data,
-            layout,
-            len: layout.size(),
-        })
+        Ok(Self { owner, data, len })
+    }
+
+    fn capacity(&self) -> usize {
+        self.owner.buffer().len()
     }
 
     fn reclaim(source: HostOrtValue) -> Self {
@@ -1486,33 +1494,31 @@ impl HostStaging {
         owner
     }
 
-    /// Keep the largest required extent and alignment across refills. The
-    /// caller must overwrite the entire active range before consuming it.
-    fn workspace(previous: Option<Self>, size: usize, alignment: usize) -> Result<Self> {
-        let mut staging = match previous {
-            Some(owner) if owner.layout.size() >= size && owner.layout.align() >= alignment => {
-                owner
+    /// Release the old workspace before requesting larger backing. Every
+    /// Host tensor allocation already satisfies the native dtype alignments.
+    fn workspace(
+        host: &HostProvider,
+        previous: Option<Self>,
+        size: usize,
+        alignment: usize,
+    ) -> Result<Self> {
+        if let Some(mut workspace) = previous {
+            if workspace.capacity() >= size && workspace.ptr().addr().is_multiple_of(alignment) {
+                workspace.len = size;
+                return Ok(workspace);
             }
-            other => {
-                let (len, align) = other.as_ref().map_or((size, alignment), |owner| {
-                    (
-                        owner.layout.size().max(size),
-                        owner.layout.align().max(alignment),
-                    )
-                });
-                let layout = std::alloc::Layout::from_size_align(len, align).map_err(|e| {
-                    kernel_error(format!("invalid Device upload layout of {len} bytes aligned to {align}: {e}; reduce the input size"))
-                })?;
-                drop(other);
-                Self::allocate(layout)?
-            }
-        };
-        staging.len = size;
-        Ok(staging)
+            workspace.owner.release()?;
+        }
+        Self::allocate(host, size, alignment)
     }
 
-    fn refill(previous: Option<Self>, bytes: &[u8], alignment: usize) -> Result<Self> {
-        let staging = Self::workspace(previous, bytes.len(), alignment)?;
+    fn refill(
+        host: &HostProvider,
+        previous: Option<Self>,
+        bytes: &[u8],
+        alignment: usize,
+    ) -> Result<Self> {
+        let staging = Self::workspace(host, previous, bytes.len(), alignment)?;
         // SAFETY: this exclusive allocation has sufficient extent and alignment.
         unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), staging.ptr(), bytes.len()) };
         Ok(staging)
@@ -1530,12 +1536,6 @@ impl HostStaging {
         // SAFETY: allocation zeroes the full capacity. Transfers retain
         // exclusive ownership until completion. Only expose the active range.
         unsafe { std::slice::from_raw_parts(self.ptr(), self.len()) }
-    }
-}
-
-impl Drop for HostStaging {
-    fn drop(&mut self) {
-        unsafe { std::alloc::dealloc(self.ptr(), self.layout) };
     }
 }
 
@@ -1663,7 +1663,7 @@ enum SubmissionInput<'a> {
 /// readback can turn this storage into a result.
 pub(super) trait ReadbackTarget: Copy {
     type Output;
-    fn prepare_readback(self, spec: &TensorSpec) -> Result<HostOrtValue>;
+    fn prepare_readback(self, spec: &TensorSpec, host: &HostProvider) -> Result<HostOrtValue>;
     fn finish(self, host: HostOrtValue) -> Self::Output;
 }
 
@@ -1673,8 +1673,8 @@ pub(super) struct StagedReadback;
 impl ReadbackTarget for StagedReadback {
     type Output = Vec<u8>;
 
-    fn prepare_readback(self, spec: &TensorSpec) -> Result<HostOrtValue> {
-        spec.value(HostOrtValueStorage::Staging(HostStaging::new(spec)?))
+    fn prepare_readback(self, spec: &TensorSpec, host: &HostProvider) -> Result<HostOrtValue> {
+        spec.value(HostOrtValueStorage::Staging(HostStaging::new(host, spec)?))
     }
 
     fn finish(self, host: HostOrtValue) -> Vec<u8> {
@@ -1693,9 +1693,13 @@ struct WorkspaceReadback<'a>(&'a SyncTransfers);
 impl ReadbackTarget for WorkspaceReadback<'_> {
     type Output = HostStaging;
 
-    fn prepare_readback(self, spec: &TensorSpec) -> Result<HostOrtValue> {
-        let workspace =
-            HostStaging::workspace(self.0.staging.take(), spec.len, spec.dtype.byte_size())?;
+    fn prepare_readback(self, spec: &TensorSpec, _host: &HostProvider) -> Result<HostOrtValue> {
+        let workspace = HostStaging::workspace(
+            &self.0.host,
+            self.0.staging.take(),
+            spec.len,
+            spec.dtype.byte_size(),
+        )?;
         spec.value(HostOrtValueStorage::Staging(workspace))
     }
 
@@ -1712,7 +1716,7 @@ struct UploadReadback<'a>(&'a TensorSpec);
 impl ReadbackTarget for UploadReadback<'_> {
     type Output = HostStaging;
 
-    fn prepare_readback(self, source: &TensorSpec) -> Result<HostOrtValue> {
+    fn prepare_readback(self, source: &TensorSpec, host: &HostProvider) -> Result<HostOrtValue> {
         let target = self.0;
         if source.dtype != target.dtype || source.len == 0 || source.len > target.len {
             return Err(kernel_error(format!(
@@ -1720,7 +1724,7 @@ impl ReadbackTarget for UploadReadback<'_> {
                 source.dtype, source.len, target.dtype, target.len
             )));
         }
-        let mut staging = HostStaging::new(target)?;
+        let mut staging = HostStaging::new(host, target)?;
         staging.len = source.len;
         source.value(HostOrtValueStorage::Staging(staging))
     }
@@ -1729,7 +1733,7 @@ impl ReadbackTarget for UploadReadback<'_> {
         let mut staging = HostStaging::reclaim(host);
         // Restore the actual allocation extent only after synchronous
         // completion. The untouched suffix is still zero initialized.
-        staging.len = staging.layout.size();
+        staging.len = staging.capacity();
         staging
     }
 }
@@ -1737,7 +1741,7 @@ impl ReadbackTarget for UploadReadback<'_> {
 impl ReadbackTarget for &Arc<dyn crate::ExecutionProvider> {
     type Output = crate::HostOutputBytes;
 
-    fn prepare_readback(self, spec: &TensorSpec) -> Result<HostOrtValue> {
+    fn prepare_readback(self, spec: &TensorSpec, _host: &HostProvider) -> Result<HostOrtValue> {
         spec.value(HostOrtValueStorage::Output(
             crate::host_output::HostAllocation::new(self, spec.len)?,
         ))
@@ -1761,33 +1765,45 @@ enum SubmissionCompletion {
 
 impl SubmissionCompletion {
     fn streamed(
+        host: &HostProvider,
         contract: &Partition,
         host_slots: &[usize],
         target: impl ReadbackTarget,
     ) -> Result<Self> {
         let staging = host_slots
             .iter()
-            .map(|&index| Ok((index, target.prepare_readback(&contract.outputs[index])?)))
+            .map(|&index| {
+                Ok((
+                    index,
+                    target.prepare_readback(&contract.outputs[index], host)?,
+                ))
+            })
             .collect::<Result<_>>()?;
         Ok(Self::Streamed(staging))
     }
 }
 
 fn staged_value(
+    host: &HostProvider,
     spec: &TensorSpec,
     bytes: &[u8],
     idle: Option<HostStaging>,
 ) -> Result<HostOrtValue> {
     debug_assert_eq!(spec.len, bytes.len());
     spec.value(HostOrtValueStorage::Staging(HostStaging::refill(
+        host,
         idle,
         bytes,
         spec.dtype.byte_size(),
     )?))
 }
 
-fn stage_input(spec: &TensorSpec, bytes: &[u8]) -> Result<SubmissionInput<'static>> {
-    staged_value(spec, bytes, None).map(|value| SubmissionInput::Staged(Some(value)))
+fn stage_input(
+    host: &HostProvider,
+    spec: &TensorSpec,
+    bytes: &[u8],
+) -> Result<SubmissionInput<'static>> {
+    staged_value(host, spec, bytes, None).map(|value| SubmissionInput::Staged(Some(value)))
 }
 
 fn seal_host_indices(staged: &HostOrtValue, spec: &TensorSpec, bound: i64) -> Result<()> {
@@ -1850,14 +1866,16 @@ fn retained_signed_index_seal_checks_owned_staging_bytes() {
             len: 2 * dtype.byte_size(),
         };
         let mut intended = generate([-7, 6]);
-        let SubmissionInput::Staged(Some(owned)) = stage_input(&spec, &intended).unwrap() else {
+        let SubmissionInput::Staged(Some(owned)) =
+            stage_input(&staging_provider(), &spec, &intended).unwrap()
+        else {
             panic!("must seal a Host staging allocation");
         };
         intended.copy_from_slice(&generate([-8, 7]));
         seal_host_indices(&owned, &spec, 7).unwrap();
         for invalid in [[-8, 0], [0, 7], [i64::from(i32::MIN), 0]] {
             let SubmissionInput::Staged(Some(owned)) =
-                stage_input(&spec, &generate(invalid)).unwrap()
+                stage_input(&staging_provider(), &spec, &generate(invalid)).unwrap()
             else {
                 panic!("must seal a Host staging allocation");
             };
@@ -2135,8 +2153,8 @@ fn resident_output(value: HostOrtValue) -> PluginDeviceTensor {
 // A stream and its fixed sequences share synchronous transfers. Check
 // each direction lazily, since a provider may support just one. Remove
 // owners before a copy and only return them after proven completion.
-#[derive(Default)]
 struct SyncTransfers {
+    host: HostProvider,
     upload: std::cell::Cell<Option<Transfer>>,
     readback: std::cell::Cell<Option<Transfer>>,
     local: std::cell::Cell<Option<Transfer>>,
@@ -2144,6 +2162,16 @@ struct SyncTransfers {
 }
 
 impl SyncTransfers {
+    fn new(host: &HostProvider) -> Self {
+        Self {
+            host: host.clone(),
+            upload: Default::default(),
+            readback: Default::default(),
+            local: Default::default(),
+            staging: Default::default(),
+        }
+    }
+
     fn take_local(&self, runtime: &Arc<PluginRuntime>, action: &str) -> Result<Option<Transfer>> {
         if let Some(transfer) = self.local.take() {
             return Ok(Some(transfer));
@@ -2248,10 +2276,10 @@ impl<'a> StagedDeviceInput<'a> {
         let staging = if let Some((stream, tensor, bytes)) = initial {
             let target = UploadReadback(spec);
             target.finish(stream.readback_region(&tensor.0, Some(bytes), |source| {
-                target.prepare_readback(source)
+                target.prepare_readback(source, &shared.host_provider)
             })?)
         } else {
-            HostStaging::new(spec)?
+            HostStaging::new(&shared.host_provider, spec)?
         };
         Ok(Self {
             shared,
@@ -2353,13 +2381,16 @@ fn upload_prepared(
     stream: Option<&PluginDeviceStream>,
     stage: UploadSource<'_>,
 ) -> Result<PluginDeviceTensor> {
-    let transient = SyncTransfers::default();
+    let transient;
     let resources = match stream {
         Some(stream) => stream.upload_resources(shared)?,
-        None => UploadResources {
-            transfers: &transient,
-            allocator: None,
-        },
+        None => {
+            transient = SyncTransfers::new(&shared.host_provider);
+            UploadResources {
+                transfers: &transient,
+                allocator: None,
+            }
+        }
     };
     let runtime = &shared.runtime;
     let boundary = runtime.device.as_ref().expect("prepared Device runtime");
@@ -2424,7 +2455,9 @@ fn upload_reserved(
     let transfer = transfers.take_upload(runtime, action)?;
     let workspace = matches!(stage, UploadSource::Borrowed(_));
     let source = match stage {
-        UploadSource::Borrowed(bytes) => staged_value(spec, bytes, transfers.staging.take())?,
+        UploadSource::Borrowed(bytes) => {
+            staged_value(&transfers.host, spec, bytes, transfers.staging.take())?
+        }
         UploadSource::Retained(bytes) => spec.value(HostOrtValueStorage::Upload(bytes))?,
         UploadSource::Staged(staging) => spec.value(HostOrtValueStorage::Staging(staging))?,
     };
@@ -2468,11 +2501,11 @@ pub(super) fn execute_prepared_device<T: ReadbackTarget>(
             contract
                 .outputs
                 .iter()
-                .map(|spec| target.prepare_readback(spec))
+                .map(|spec| target.prepare_readback(spec, &shared.host_provider))
                 .collect::<Result<_>>()?,
         )
     } else {
-        SubmissionCompletion::streamed(contract, host_slots, target)?
+        SubmissionCompletion::streamed(&shared.host_provider, contract, host_slots, target)?
     };
     let values = submit_device_inputs(shared, contract, inputs, completion, ports, |_| Ok(()))?;
     Ok(values
@@ -2537,7 +2570,7 @@ fn submit_device_inputs(
                 Ok(SubmissionInput::Resident(value))
             }
             PluginDeviceInput::Host([]) => Ok(SubmissionInput::Empty),
-            PluginDeviceInput::Host(bytes) => stage_input(spec, bytes),
+            PluginDeviceInput::Host(bytes) => stage_input(&shared.host_provider, spec, bytes),
         })
         .collect::<Result<_>>()?;
     submit(shared, contract, inputs, completion, before_readback)
@@ -2614,7 +2647,12 @@ impl ExternalDeviceInvocation {
         host_slots: &[usize],
     ) -> Result<HostOrtValue> {
         let contract = self.0.geometry().static_partition()?;
-        let completion = SubmissionCompletion::streamed(contract, host_slots, StagedReadback)?;
+        let completion = SubmissionCompletion::streamed(
+            &self.0.kernel().shared.host_provider,
+            contract,
+            host_slots,
+            StagedReadback,
+        )?;
         let mut outputs = submit(
             &self.0.kernel().shared,
             contract,
@@ -2705,7 +2743,12 @@ pub(super) fn execute(
     let staging = contract
         .outputs
         .iter()
-        .map(|spec| spec.value(HostOrtValueStorage::Staging(HostStaging::new(spec)?)))
+        .map(|spec| {
+            spec.value(HostOrtValueStorage::Staging(HostStaging::new(
+                &shared.host_provider,
+                spec,
+            )?))
+        })
         .collect::<Result<_>>()?;
     let staging = submit_device_inputs(
         shared,
@@ -3677,10 +3720,7 @@ mod tests {
                 index: 0,
                 calls: Default::default(),
                 device_label: "fake".into(),
-                host_provider: Arc::new(super::super::LegacyOrtEp {
-                    _inner: runtime_without_device(&image),
-                    name: "unused".into(),
-                }),
+                host_provider: staging_provider(),
                 resource_domain: None,
                 bound_resources: None,
                 scratch_peak: Default::default(),
@@ -3696,21 +3736,6 @@ mod tests {
                 })),
             })
         };
-        fn runtime_without_device(
-            image: &Arc<super::super::code::NativeCodeImage>,
-        ) -> PluginRuntime {
-            PluginRuntime {
-                initializer_owners: vec![],
-                path: "unused".into(),
-                lib: image.clone(),
-                factory: ptr::null_mut(),
-                ep: ptr::null_mut(),
-                release_factory: None,
-                compute_infos: vec![],
-                registered_device: None,
-                device: None,
-            }
-        }
         let boundary = || Some(DeviceBoundary::new(memory, true, DeviceAccess::Resident));
         let owner = Arc::new(runtime(&mut factory, &mut ep, boundary()));
         let kernel = super::super::PluginCompiledKernel {
@@ -6535,7 +6560,7 @@ mod tests {
             };
             let output = spec
                 .value(HostOrtValueStorage::Staging(
-                    HostStaging::new(&spec).unwrap(),
+                    HostStaging::new(&staging_provider(), &spec).unwrap(),
                 ))
                 .unwrap();
             let mut context = HostKernelContext::device(vec![], vec![output], None);
@@ -6922,12 +6947,15 @@ mod tests {
             spec(DataType::Float32, 5),
             spec(DataType::Int32, 2),
         ] {
-            let error = target.prepare_readback(&invalid).err().unwrap();
+            let error = target
+                .prepare_readback(&invalid, &staging_provider())
+                .err()
+                .unwrap();
             assert!(error.to_string().contains("nonempty source"), "{error}");
         }
         assert_eq!(STAGING_ALLOCS.with(Cell::get), before);
         let host = target
-            .prepare_readback(&spec(DataType::Float32, 2))
+            .prepare_readback(&spec(DataType::Float32, 2), &staging_provider())
             .unwrap();
         assert_eq!(host.byte_len(), 8);
         let HostOrtValueStorage::Staging(staging) = &host.storage else {
@@ -6951,8 +6979,8 @@ mod tests {
     fn fixed_readback_borrows_the_full_workspace_but_exposes_only_the_frame() {
         use std::cell::Cell;
 
-        let transfers = SyncTransfers::default();
-        let owner = HostStaging::refill(None, &[42; 64], 8).unwrap();
+        let transfers = SyncTransfers::new(&staging_provider());
+        let owner = HostStaging::refill(&transfers.host, None, &[42; 64], 8).unwrap();
         let address = owner.ptr();
         transfers.staging.set(Some(owner));
         let target = WorkspaceReadback(&transfers);
@@ -6963,7 +6991,7 @@ mod tests {
                 shape: vec![len / 4],
                 len,
             };
-            let host = target.prepare_readback(&frame).unwrap();
+            let host = target.prepare_readback(&frame, &transfers.host).unwrap();
             assert!(transfers.staging.take().is_none());
             assert_eq!(host.byte_len(), len);
             let HostOrtValueStorage::Staging(range) = &host.storage else {
@@ -6975,7 +7003,7 @@ mod tests {
             let staged = target.finish(host);
             assert_eq!(staged.len(), len);
             assert_eq!(staged.as_bytes(), vec![7; len]);
-            assert_eq!(staged.layout.size(), 64);
+            assert_eq!(staged.capacity(), 64);
             transfers.staging.set(Some(staged));
         }
         assert_eq!(STAGING_ALLOCS.with(Cell::get), before);
@@ -6983,22 +7011,26 @@ mod tests {
 
     #[test]
     fn refill_staging_reuses_the_largest_extent_and_alignment_across_ports() {
-        let mut stage = HostStaging::new(&TensorSpec {
-            dtype: DataType::Uint8,
-            shape: vec![3],
-            len: 3,
-        })
+        let host = staging_provider();
+        let mut stage = HostStaging::new(
+            &host,
+            &TensorSpec {
+                dtype: DataType::Uint8,
+                shape: vec![3],
+                len: 3,
+            },
+        )
         .unwrap();
-        stage = HostStaging::refill(Some(stage), &[1; 33], 1).unwrap();
-        stage = HostStaging::refill(Some(stage), &[2; 8], 8).unwrap();
+        stage = HostStaging::refill(&host, Some(stage), &[1; 33], 1).unwrap();
+        stage = HostStaging::refill(&host, Some(stage), &[2; 8], 8).unwrap();
         let ptr = stage.ptr();
         assert_eq!(ptr.align_offset(8), 0);
         for (len, align) in [(33, 1), (8, 8), (16, 4), (3, 1)] {
             let bytes = vec![len as u8; len];
-            stage = HostStaging::refill(Some(stage), &bytes, align).unwrap();
+            stage = HostStaging::refill(&host, Some(stage), &bytes, align).unwrap();
             assert_eq!(stage.ptr(), ptr);
             assert_eq!(stage.len(), len);
-            assert_eq!(stage.layout.size(), 33);
+            assert_eq!(stage.capacity(), 33);
             assert_eq!(unsafe { std::slice::from_raw_parts(ptr, len) }, bytes);
         }
     }
@@ -7010,7 +7042,7 @@ mod tests {
             shape: vec![1],
             len: 4,
         };
-        let owner = HostStaging::new(&spec).unwrap();
+        let owner = HostStaging::new(&staging_provider(), &spec).unwrap();
         let mut value = spec.value(HostOrtValueStorage::Staging(owner)).unwrap();
         let value_ptr = ptr::from_mut(&mut value).cast();
         unsafe {

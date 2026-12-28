@@ -530,6 +530,16 @@ epoch. Fail the second upload with a healthy primary and check that
 the target is quarantined, the primary receives no read and the original
 head can continue. These are simulated device transfers.
 
+With a 32 B managed Host budget, pause a growing transfer after its
+12 B source read. Both the allocator and process ledger charge 32 B for
+the entire upload destination. A fork cannot start its 4 B read. The
+fixture checks that neither endpoint transferred another byte. Drop the
+paused transfer and retry the fork. A lost read or upload retains 32 B
+in quarantine. A lost forward fence after a completed upload retains
+zero Host staging bytes. A synchronous read workspace grows from 4 B
+to 32 B under that same cap. Reading 4 B again keeps 32 B charged until
+an explicit trim. Trimming during the callback releases nothing.
+
 The lower-level MLX quarantine check also passed on Apple M5 Ultra with
 ORT disabled. It executes Add on Metal, injects an error during readback
 after submission, checks that the caller's output is untouched and rejects
@@ -539,8 +549,10 @@ On the same machine, `mlx_resident_writer_round_trip` uses two independently
 compiled MLX programs and a Native CPU session. Cancel a submitted forward,
 reserve a replacement before draining and retry from the original Host pin.
 The first successful forward commits a 20 B pair and checkpoint. Widen the
-second slot from [2, 2] to [2, 4] and reverse output order. The transition
-plan uses the checkpoint with 0 B source readback, 36 B upload and 32 B peak
+second slot from [2, 2] to [2, 4] and reverse output order. Both sessions share a
+32 B Host budget for transfer buffers. A 4 B idle readback on the first
+session blocks the second session's 32 B request. Release the idle buffer
+and retry at the same version. The transition plan uses the checkpoint with 0 B source readback, 36 B upload and 32 B peak
 staging. After dropping both programs, continue on CPU at epoch 3. Check
 both fields and the original checkpoint. The byte counts describe the
 plan, excluding checkpoint creation and verification reads. They do not

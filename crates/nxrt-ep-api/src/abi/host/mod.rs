@@ -19,6 +19,8 @@ mod graph_view;
 pub(super) mod kvp;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(super) use tests::staging_provider;
 
 pub(super) use c_api::{
     OrtChar, add_graph_support_claim, check_compute_status, check_status, host_create_status,

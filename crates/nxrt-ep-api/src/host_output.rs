@@ -77,6 +77,22 @@ impl HostAllocation {
         Ok(allocation)
     }
 
+    /// Explicit retirement can surface a provider failure. Never retry an
+    /// ambiguous release, including during unwinding.
+    pub(crate) fn release(mut self) -> crate::Result<()> {
+        self.release_buffer()
+    }
+
+    fn release_buffer(&mut self) -> crate::Result<()> {
+        if let Some(mut buffer) = self.buffer.take() {
+            if self.release_unclaimed {
+                buffer.require_backing_release();
+            }
+            self.ep.deallocate(buffer)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn buffer(&self) -> &crate::DeviceBuffer {
         self.buffer.as_ref().expect("live Host output")
     }
@@ -98,12 +114,7 @@ impl AsRef<[u8]> for HostAllocation {
 #[cfg(feature = "ort-bridge")]
 impl Drop for HostAllocation {
     fn drop(&mut self) {
-        if let Some(mut buffer) = self.buffer.take() {
-            if self.release_unclaimed {
-                buffer.require_backing_release();
-            }
-            let _ = self.ep.deallocate(buffer);
-        }
+        let _ = self.release_buffer();
     }
 }
 

@@ -322,7 +322,8 @@ fn first_device_result_cannot_retire_host_after_a_later_lost_fence() {
 #[ignore = "requires Apple Silicon, NXRT_MLX_PLUGIN_PATH and ONNXRUNTIME_EP_MLX_DEVICE_TENSORS=1"]
 fn mlx_resident_writer_round_trip() {
     let (group, spec) = profiles();
-    let plan = |width| build_plan(mlx_plugin(), &group, &spec, width);
+    let (cpu, manager, governor, _memory) = crate::host_tensor_tests::fixture(32);
+    let plan = |width| build_plan(mlx_plugin(), &group, &spec, width, cpu.clone());
     let a = plan(2);
     let host = StateHandle::new(initial_bundle(&spec));
     let initial = host.pin().unwrap();
@@ -353,6 +354,27 @@ fn mlx_resident_writer_round_trip() {
     let saved = step.state.host_standby().unwrap();
     let b = plan(4);
     let seed = initializer();
+    // A completed 4-byte read on A still occupies its reusable workspace.
+    // B cannot allocate 32 more bytes against the same 32-byte Host budget.
+    a.stream()
+        .with_readback(step.state.get().get("v").unwrap(), |bytes| {
+            assert_eq!(bytes, 4f32.to_ne_bytes());
+            assert_eq!(a.stream().trim_host_staging().unwrap(), 0);
+        })
+        .unwrap();
+    assert_eq!(governor.used(Tier::Host), 4);
+    let error = b
+        .plan_transition(reserve(&device), &[change(&seed)])
+        .unwrap()
+        .stage(LIMITS)
+        .err()
+        .expect("the other session holds 4 bytes");
+    assert!(error.to_string().contains("Host staging"), "{error}");
+    device.check_replica_source(&step.state).unwrap();
+    assert_eq!(manager.process_used(Tier::Host), 4);
+    assert_eq!(a.stream().trim_host_staging().unwrap(), 4);
+    assert_eq!(a.stream().trim_host_staging().unwrap(), 0);
+    assert_eq!(governor.used(Tier::Host), 0);
     let grow = b
         .plan_transition(reserve(&device), &[change(&seed)])
         .unwrap();
@@ -367,6 +389,7 @@ fn mlx_resident_writer_round_trip() {
         .finish()
         .unwrap();
     device.check_replica_source(&step.state).unwrap();
+    assert_eq!(manager.process_used(Tier::Host), 0);
     let (grown, backup) = ready
         .publish_with_checkpoint(&HostTensorAllocator::standalone(), 36, |_| {
             Ok(StateDecision::Publish)
