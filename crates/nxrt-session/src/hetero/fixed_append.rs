@@ -17,7 +17,6 @@ pub struct FixedAppendLane<'a> {
     bindings: HostBindings<'static>,
     routes: Vec<Route>,
     replays: Vec<PreparedDeviceReplay>,
-    private: HashSet<ValueId>,
 }
 
 struct Route {
@@ -71,7 +70,6 @@ impl<'a> SessionExecutionLane<'a> {
         }
         let graph = execution.graph();
         let mut bindings = HostBindings::default();
-        let mut private = HashSet::new();
         let mut routes = Vec::with_capacity(requested.len());
         let mut replays: Vec<PreparedDeviceReplay> = Vec::with_capacity(requested.len());
         // Remember only the original upload on the selected destination.
@@ -177,8 +175,10 @@ impl<'a> SessionExecutionLane<'a> {
                 let feed = &part.input_feeds[slot];
                 uploads.insert((feed.value, feed.owner), (replays.len(), slot));
             }
+            // BoundaryPorts::pair excludes passthroughs and shared readers.
+            // One set covers both omitted feeds and private results.
+            bindings.bound.extend(past);
             bindings.bound.extend(present);
-            private.extend(past);
             routes.push(route);
             replays.push(replay);
         }
@@ -191,7 +191,6 @@ impl<'a> SessionExecutionLane<'a> {
             bindings,
             routes,
             replays,
-            private,
         })
     }
 }
@@ -256,8 +255,6 @@ impl FixedAppendLane<'_> {
     /// order. The new prefix becomes visible only after every region and
     /// output conversion succeeds. Retry errors at the last committed position.
     pub fn run(&mut self, inputs: RegionInputs<'_>) -> Result<crate::DeviceBindingOutputs> {
-        self.execution
-            .bind_inputs(inputs, |id| self.private.contains(&id))?;
         // Preserve the inline single-writer path. Larger groups pass their
         // existing allocation to the batch commit after output conversion.
         let mut turns: smallvec::SmallVec<_, 1> = self
@@ -270,18 +267,12 @@ impl FixedAppendLane<'_> {
             turns: &mut turns,
             next: 0,
         };
-        let outputs = RegionOutputs::bound(self.execution.program.outputs.len(), |outputs| {
-            self.execution.execute_bound_plan(
-                self.native,
-                inputs,
-                &mut DeviceLane::default(),
-                Publication {
-                    bindings: Some(&mut self.bindings),
-                    outputs,
-                },
-                Some(binding),
-            )
-        })?;
+        let outputs = self.execution.dispatch_bindings(
+            self.native,
+            inputs,
+            &mut self.bindings,
+            DeviceSubmission::Append(binding),
+        )?;
         match turns.into_inner() {
             Ok([turn]) => turn.commit()?,
             Err(group) => PreparedDeviceReplayTurn::commit_fixed_appends(group.into_vec())?,
@@ -794,6 +785,21 @@ mod tests {
             assert_eq!(prepared[0] - before[0], 7);
             let bytes = ledger.used(Tier::Device);
             assert!(bytes > 0);
+            // The same boundary plan excludes private inputs and outputs.
+            // Reject conflicting feeds before any upload or writer runs.
+            let past = Tensor::from_raw(DataType::Float16, vec![1, 1, 4, 1], &[0; 8]).unwrap();
+            for name in ["pk", "pv"] {
+                let error = lane
+                    .run(RegionInputs::Tensors(&[(name, &past)]))
+                    .unwrap_err();
+                let message = error.to_string();
+                assert!(
+                    message.contains(name) && message.contains("exactly one owner"),
+                    "{message}"
+                );
+            }
+            assert_eq!(counts(), prepared);
+            assert_eq!(ledger.used(Tier::Device), bytes);
             let step = |lane: &mut FixedAppendLane<'_>, pos: i64, tag: u16, idx: i64| {
                 let row = |tag: u16| {
                     Tensor::from_raw(DataType::Float16, vec![1, 1, 1, 1], &tag.to_ne_bytes())

@@ -7542,6 +7542,13 @@ pub(super) fn host_regions_publish_all_outputs(graph: &Graph) -> bool {
         .all(|(index, &value)| host_output_copy(graph, &positions, index, value).is_none())
 }
 
+// A fixed append owns its Device ports and their completion protocol.
+// It cannot submit on an ordinary lane or borrow its capture workspace.
+enum DeviceSubmission<'a, 'turn> {
+    Ordinary(Option<&'a mut DeviceLane>),
+    Append(fixed_append::Submission<'a, 'turn>),
+}
+
 /// Binding routes are local to the cover. Output representation and
 /// repeated-slot ownership are shared with a single Native region.
 struct Publication<'a, 'ports> {
@@ -9783,7 +9790,7 @@ impl RegionRouting {
         self.dispatch(
             native,
             inputs,
-            lane,
+            DeviceSubmission::Ordinary(lane),
             Publication {
                 bindings: None,
                 outputs,
@@ -9795,22 +9802,21 @@ impl RegionRouting {
         &mut self,
         native: &mut [Executor],
         inputs: RegionInputs<'_>,
-        lane: Option<&mut DeviceLane>,
+        submission: DeviceSubmission<'_, '_>,
         target: Publication<'_, '_>,
     ) -> Result<()> {
-        let Some(lane) = lane else {
-            return self.execute_bound_plan(
-                native,
-                inputs,
-                &mut DeviceLane::default(),
-                target,
-                None,
-            );
+        let mut local = DeviceLane::default();
+        let (lane, append) = match submission {
+            DeviceSubmission::Ordinary(Some(lane)) => {
+                if self.program.first_device.is_some() {
+                    lane.workspace.get_or_insert_default();
+                }
+                (lane, None)
+            }
+            DeviceSubmission::Ordinary(None) => (&mut local, None),
+            DeviceSubmission::Append(binding) => (&mut local, Some(binding)),
         };
-        if self.program.first_device.is_some() {
-            lane.workspace.get_or_insert_default();
-        }
-        let result = self.execute_bound_plan(native, inputs, lane, target, None);
+        let result = self.execute_bound_plan(native, inputs, lane, target, append);
         if result.is_err() {
             // Submitted, unfenced loans belong to runtime quarantine.
             // Only previously completed loans can still be here.
@@ -9889,16 +9895,6 @@ impl RegionRouting {
             ));
         }
         self.transfers.settle()?;
-        if append.is_some()
-            && lane
-                .fixed_sequences
-                .as_ref()
-                .is_some_and(|sequences| sequences.policy == FixedSequencePolicy::Automatic)
-        {
-            // Append owns private Device ports. Ordinary Host bindings
-            // cannot reach those ports or change the Device capture key.
-            lane.fixed_sequences = None;
-        }
         if append.is_none() {
             self.ensure_device_stream(lane)?;
         }
