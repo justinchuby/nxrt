@@ -196,9 +196,8 @@ fn place_graph(
     let nodes_before_placement = graph.num_nodes();
     // Save the source before any provider-owned work, including weight
     // derivation. A fallback must see the same graph as the first provider.
-    let graph_before_ep_passes = (authorize_fallback.is_some()
-        && ep.device_type() == DeviceType::Cuda)
-        .then(|| graph.clone());
+    let probe_fallback = authorize_fallback.is_some() && ep.device_type() == DeviceType::Cuda;
+    let graph_before_ep_passes = probe_fallback.then(|| graph.clone());
     optimize_candidate(
         graph,
         ep.as_ref(),
@@ -227,11 +226,13 @@ fn place_graph(
     let mut sequences = Executor::classify_special_values(graph, &order)?.sequences;
     optional_ops::classify_optional_values(graph, &order, &mut sequences)?;
     let exclusive = ep.requires_exclusive_graph_claim();
-    if !exclusive && needs_source_diagnostics(graph) {
-        reject_unsupported_operators(
+    if !exclusive && !probe_fallback && needs_source_diagnostics(graph) {
+        check_operator_coverage(
+            graph,
             graph,
             ep.as_ref(),
             ordered_probe,
+            "graph",
             Coverage::SourceDeclarations,
         )?;
     }
@@ -256,13 +257,22 @@ fn place_graph(
     if !exclusive {
         crate::legalize_declined_model_functions(graph, ep, limits, executor_owns_node)?;
     }
-    reject_unsupported_operators(graph, ep.as_ref(), ordered_probe, Coverage::Prepared)?;
+    if !probe_fallback {
+        check_operator_coverage(
+            graph,
+            graph,
+            ep.as_ref(),
+            ordered_probe,
+            "graph",
+            Coverage::Prepared,
+        )?;
+    }
     let ep_pass_nodes_after = graph.num_nodes();
     // Capacity rewrites must see the stabilized EP graph and remain subject to coverage checks.
     rewrite_kv_capacity_appends(graph, ep.as_ref());
     // An assigned region goes straight to real scoped compilation. A
     // speculative factory probe could publish a second set of artifacts.
-    let mut execution_provider_fallback_report = if authorize_fallback.is_some() {
+    let mut execution_provider_fallback_report = if probe_fallback {
         cuda_fallback_report(
             graph,
             ep.as_ref(),

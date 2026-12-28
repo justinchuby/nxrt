@@ -1290,9 +1290,14 @@ transfer schedule.
 
 Whole-provider candidates and assigned Native regions enter the same selected
 executor build transaction. Only a candidate with a fallback authorizer can
-probe a replacement provider. An assigned region compiles against its own
-executor ID and generation. Its input layout, constant specialization and
-output policy come from the actual compiled kernel after private preparation.
+probe a replacement provider. This includes ordered probes that may decline
+before execution. When placement controls select a single provider for the
+entire graph, that assignment has the same authority as a region in a split.
+Even with a configured CPU fallback, a missing kernel fails the assignment.
+The executor opens the kernel factory during compilation without a speculative
+factory call. An assigned region compiles against its own executor ID and
+generation. Its input layout, constant specialization and output policy
+come from the actual compiled kernel after private preparation.
 Host offers compiled before that transaction still require unscoped artifacts.
 
 For a region with parent-supplied output buffers, the executor checks

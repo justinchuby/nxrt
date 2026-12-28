@@ -24156,6 +24156,65 @@ fn mixed_region_uses_one_live_generation_and_rolls_back_only_the_rejected_build(
     assert_eq!(*audit.drained.lock().unwrap(), [rejected, original]);
 }
 
+fn assigned_whole_cuda(graph: Graph, provider: AcceleratorEp) -> Result<crate::InferenceSession> {
+    crate::InferenceSession::builder()
+        .model_graph(graph, weights())
+        .execution_providers(
+            crate::ExecutionProviderOrder::new(cpu_slot(0).provider).then(Arc::new(provider)),
+        )
+        .cpu_fallback_provider(cpu_slot(2).provider)
+        .placement_control(crate::PlacementControl::new().require_exclusive(EpId(1)))
+        .build()
+}
+
+#[test]
+fn assigned_whole_region_uses_one_scoped_kernel_factory() {
+    let audit = Arc::new(RegionAudit::default());
+    let mut provider = AcceleratorEp::new(vec!["Relu"]);
+    provider.device = DeviceId::cuda(0);
+    provider.audit = Some(audit.clone());
+    let session = assigned_whole_cuda(build_chain(&["Relu"]), provider).unwrap();
+    assert_eq!(session.device_id(), DeviceId::cuda(0));
+    assert!(session.execution_provider_fallback_report().is_none());
+    let compiled = audit.compiled.lock().unwrap().clone();
+    assert_eq!(compiled.len(), 1);
+    assert_eq!(compiled[0].0, session.exec.instance_id());
+    drop(session);
+    assert_eq!(*audit.drained.lock().unwrap(), compiled);
+}
+
+#[test]
+fn assigned_whole_region_cannot_reopen_placement_after_a_factory_miss() {
+    let mut provider = AcceleratorEp::new(vec!["Relu"]);
+    provider.device = DeviceId::cuda(0);
+    provider.missing_leaf_handler = true;
+    let error = assigned_whole_cuda(build_chain(&["Relu"]), provider)
+        .err()
+        .expect("an exclusive placement must not run the selected region on CPU");
+    assert!(error.to_string().contains("Relu"), "{error}");
+}
+
+#[test]
+fn assigned_whole_region_checks_unproduced_device_outputs_without_a_factory_probe() {
+    let mut graph = build_chain(&["Relu"]);
+    let text = graph.create_named_value("passthrough", DataType::String, static_shape([4]));
+    graph.add_input(text);
+    graph.add_output(text);
+    let audit = Arc::new(RegionAudit::default());
+    let mut provider = AcceleratorEp::new(vec!["Relu"]);
+    provider.device = DeviceId::cuda(0);
+    provider.audit = Some(audit.clone());
+    let error = assigned_whole_cuda(graph, provider)
+        .err()
+        .expect("a managed string output cannot be assigned to a Device")
+        .to_string();
+    assert!(
+        error.contains("passthrough") && error.contains("no device representation"),
+        "{error}"
+    );
+    assert!(audit.compiled.lock().unwrap().is_empty());
+}
+
 #[test]
 fn assigned_region_does_not_probe_a_second_cuda_factory_before_compilation() {
     let audit = Arc::new(RegionAudit::default());
