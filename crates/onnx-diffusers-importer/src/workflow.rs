@@ -332,10 +332,13 @@ fn assemble(
         None
     };
     let assets = with_assets.then(|| i.tokenizers(&o)).transpose()?;
-    let mut schedule = i.schedule(o.steps, geometry.map(|grid| grid.rows * grid.columns))?;
+    let grid = i.sampling_grid(o.steps, geometry.map(|grid| grid.rows * grid.columns))?;
     let edit = match o.noise {
         NoiseInput::Edit { strength } | NoiseInput::ImageEdit { strength } => {
-            schedule.start_from_source(strength)?;
+            ensure!(
+                strength <= 1. && strength * o.steps as f64 >= 1.,
+                "edit strength {strength} must be positive, at most 1 and retain at least one step"
+            );
             Some(strength)
         }
         _ => None,
@@ -440,10 +443,8 @@ fn assemble(
     let (conditioned, clip, prediction) =
         conditioning(root, &i, &o, admission, image, geometry, &mut stages)?;
     let wf = conditioned.state("state", cell.clone());
-    stages.push(Stage::policy(
-        "sampling_grid",
-        schedule.grid.build(limits, edit)?,
-    ));
+    let history = grid.uses_history();
+    stages.push(Stage::policy("sampling_grid", grid.build(limits, edit)?));
     let mut workflow = scheduled(wf, o.steps)?.output_raw(
         "image",
         rgb_output(
@@ -470,7 +471,7 @@ fn assemble(
     } else {
         "prediction"
     };
-    let (base, estimate) = if schedule.linear_multistep {
+    let (base, estimate) = if history {
         stages.push(Stage::policy("history", shape.linear_multistep(limits)?));
         for (name, next) in [
             ("oldest", "older"),
@@ -623,10 +624,6 @@ fn assemble(
         ));
     }
     if let Some(graph) = initial {
-        ensure!(
-            schedule.initial_noise_sigma == 1.,
-            "unexpected flow noise scaling"
-        );
         stages.push(Stage::policy("pack", graph));
         stages.push(Stage::policy("unpack", spatial.unpack(limits)?));
         workflow = workflow.step(invoke(
