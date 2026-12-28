@@ -2,7 +2,7 @@ use super::*;
 mod feedback;
 mod queue;
 pub use feedback::{FixedDeviceFeedback, FixedFeedbackRun};
-use queue::QueueEdge;
+use queue::{FixedQueues, QueueEdge};
 
 /// Caller-owned stream and allocator from one exact compiled Device runtime.
 /// This object and its allocations stay on the creating thread.
@@ -214,6 +214,7 @@ pub struct CompletedDeviceDispatch {
 /// outputs remain private because subsequent runs overwrite them in place.
 /// Readback returns an owned Host snapshot after a successful fence.
 pub struct FixedDeviceSequence {
+    queues: Option<Box<FixedQueues>>,
     executable: Option<FixedGraphExecutable>,
     stream: PluginDeviceStream,
     calls: Option<Vec<BoundCall>>,
@@ -624,7 +625,9 @@ impl PluginDeviceStream {
     }
 
     /// Retain the certified compiled calls, their state, and their fixed
-    /// bindings across runs. Calls must have no scratch loans. Preparation
+    /// bindings across runs. Certified queue transitions use new notifications
+    /// each run and preclude single-stream graph capture.
+    /// Calls must have no scratch loans. Preparation
     /// failures leave the calls intact. The sequence cannot expose resident
     /// outputs that would be overwritten by its next run.
     pub fn prepare_fixed_sequence(
@@ -632,11 +635,12 @@ impl PluginDeviceStream {
         dispatches: &mut [PreparedDeviceDispatch],
     ) -> Result<FixedDeviceSequence> {
         let admitted = self.admit_dispatches(dispatches, SequenceAdmission::Fixed)?;
-        Ok(self.fixed_sequence(admitted.calls))
+        Ok(self.fixed_sequence(admitted.calls, admitted.edges))
     }
 
-    fn fixed_sequence(&self, calls: Vec<BoundCall>) -> FixedDeviceSequence {
+    fn fixed_sequence(&self, calls: Vec<BoundCall>, edges: Vec<QueueEdge>) -> FixedDeviceSequence {
         FixedDeviceSequence {
+            queues: FixedQueues::retain(edges),
             executable: None,
             stream: Self {
                 stream: self.stream.clone(),
@@ -691,7 +695,7 @@ impl PluginDeviceStream {
             let stream = call.stream();
             if !Rc::ptr_eq(stream, &self.stream)
                 && (index == 0
-                    || admission != SequenceAdmission::PluginCertified
+                    || admission == SequenceAdmission::CallerCertified
                     || !Arc::ptr_eq(&stream.runtime, runtime))
             {
                 return Err(kernel_error(format!(
@@ -1081,6 +1085,11 @@ impl FixedDeviceSequence {
                 "capture requires a successfully warmed, uncaptured fixed Device sequence; run it before recording",
             ));
         }
+        // V1 records one native stream. The callback cannot record the
+        // other streams or recreate one-shot notifications on graph replay.
+        if self.queues.is_some() {
+            return Ok(false);
+        }
         let runtime = &self.stream.stream.runtime;
         let Some(query) = runtime.lib.extensions().query_bound_device_graph_api else {
             return Ok(false);
@@ -1371,7 +1380,7 @@ impl FixedDeviceSequence {
     }
 
     /// Run independent work after dispatch or graph launch, before waiting
-    /// on the retained stream. The callback cannot borrow this sequence.
+    /// on all touched streams. The callback cannot borrow this sequence.
     pub fn run_during(&mut self, independent: impl FnOnce()) -> Result<()> {
         if self.calls.is_none() {
             return Err(kernel_error(
@@ -1387,6 +1396,12 @@ impl FixedDeviceSequence {
             .expect("Device stream");
         let reservation =
             DispatchReservation::acquire(boundary, DeviceTransaction::PendingDispatch)?;
+        // Finish notification preflight before invalidating a fenced run or
+        // consuming its bindings. Failed renewal is safe to retry.
+        let edges = match &mut self.queues {
+            Some(queues) => queues.prepare(self.calls.as_deref().expect("checked fixed calls"))?,
+            None => Vec::new(),
+        };
         self.completed = false;
         let mut calls = self.calls.take().expect("validated fixed Device sequence");
         if let Some(executable) = self.executable.take() {
@@ -1411,7 +1426,7 @@ impl FixedDeviceSequence {
                 call.context.reset_bound_device_outputs();
             }
             self.calls = Some(
-                PendingCalls::submit(calls, reservation, Vec::new())
+                PendingCalls::submit(calls, reservation, edges)
                     .during(independent)
                     .finish(|calls| {
                         for call in &calls {

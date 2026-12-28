@@ -24509,7 +24509,7 @@ fn ordered_device_region_forwards_unpublished_outputs_across_certified_queues() 
             &label,
             "plugin_ordered_regions.c",
         );
-        let (provider, ledger, stats) = deferred_region_provider(path, profile);
+        let (provider, ledger, stats) = deferred_region_provider(path.clone(), profile);
         let (graph, _) = deferred_device_graph();
         let session = crate::InferenceSession::builder()
             .model_graph(graph, Default::default())
@@ -24523,12 +24523,9 @@ fn ordered_device_region_forwards_unpublished_outputs_across_certified_queues() 
             .unwrap();
         let producer = invocation.open_device_stream().unwrap();
         let consumer = invocation.open_device_stream().unwrap();
-        for (x, cancel) in [(3f32, false), (4., true), (-7., false)] {
-            if cancel && profile != "queues" {
-                continue;
-            }
+        let prepare = |x: f32| {
             let seed = invocation.upload_input(0, &x.to_ne_bytes(), None).unwrap();
-            let mut calls = [
+            let calls = [
                 invocation
                     .prepare_bound_dispatch(
                         &producer,
@@ -24548,6 +24545,45 @@ fn ordered_device_region_forwards_unpublished_outputs_across_certified_queues() 
                     )
                     .unwrap(),
             ];
+            (seed, calls)
+        };
+        if profile == "queues" {
+            // SAFETY: this test owns the fixture image and only reads recording counts.
+            let image = unsafe { libloading::Library::new(&path) }.unwrap();
+            let x = -5f32;
+            let (_, mut calls) = prepare(x);
+            let before = stats();
+            let mut fixed = producer.prepare_fixed_sequence(&mut calls).unwrap();
+            fixed.run_with_capture_attempt().unwrap();
+            assert!(!fixed.is_captured());
+            assert_eq!(fixture_recording_stats(&image), [0, 0]);
+            assert_eq!(stats(), before);
+            assert_eq!(fixed.readback(1, 0).unwrap(), (x + 2.).to_ne_bytes());
+            for input in [9f32, -7.] {
+                fixed.refill_input(0, 0, &input.to_ne_bytes()).unwrap();
+                assert!(fixed.readback(1, 0).is_err());
+                let before = stats();
+                fixed.run().unwrap();
+                assert_eq!(stats(), before);
+                assert_eq!(fixed.readback(0, 0).unwrap(), (input + 1.).to_ne_bytes());
+                assert_eq!(fixed.readback(1, 0).unwrap(), (input + 2.).to_ne_bytes());
+            }
+            // This fixture rejects -1 after submitting the producer.
+            fixed.refill_input(0, 0, &(-1f32).to_ne_bytes()).unwrap();
+            let error = fixed.run().unwrap_err().to_string();
+            assert!(
+                error.contains("ordered fixture failed after enqueue"),
+                "{error}"
+            );
+            assert!(fixed.readback(1, 0).is_err());
+            producer.ensure_idle().unwrap();
+        }
+        assert_eq!(ledger.used(Tier::Device), 0);
+        for (x, cancel) in [(3f32, false), (4., true), (-7., false)] {
+            if cancel && profile != "queues" {
+                continue;
+            }
+            let (_seed, mut calls) = prepare(x);
             let before = stats();
             if cancel {
                 let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

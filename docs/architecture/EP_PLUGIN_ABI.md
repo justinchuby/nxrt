@@ -358,7 +358,12 @@ notifications, streams and calls. Ordinary session scheduling, caller-certified
 unsafe dispatch and fixed graph capture still use one stream.
 
 `prepare_fixed_sequence` retains the same certified compiled states and Device
-bindings across fenced runs. The sequence exposes outputs through owned
+bindings across fenced runs. A fixed sequence with certified queue changes
+retains the transition order and uses fresh one-shot notifications on each
+run. If renewal fails before submission, the bindings and any still-valid
+fenced results remain available. V1 graph recording takes one stream, so
+capture declines for these sequences and the fenced warmup remains usable.
+The sequence exposes outputs through owned
 Host snapshots or scoped reads, so a later run can overwrite its private
 buffers at unchanged addresses. A submitted failure invalidates the plan.
 A missing completion fence quarantines the retained owners.

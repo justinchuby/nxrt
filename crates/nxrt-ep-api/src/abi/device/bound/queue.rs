@@ -3,6 +3,54 @@
 use super::*;
 use crate::abi::host::check_status;
 
+// The compiled calls and their streams are immutable for the lifetime of
+// the fixed plan. Only the notifications are consumed by each submission.
+pub(super) struct FixedQueues {
+    transitions: Box<[Transition]>,
+    initial: Vec<QueueEdge>,
+}
+
+#[derive(Clone, Copy)]
+struct Transition {
+    before: usize,
+    first_use: bool,
+}
+
+impl FixedQueues {
+    pub(super) fn retain(initial: Vec<QueueEdge>) -> Option<Box<Self>> {
+        if initial.is_empty() {
+            return None;
+        }
+        let transitions = initial
+            .iter()
+            .map(|edge| Transition {
+                before: edge.before,
+                first_use: edge.first_use,
+            })
+            .collect();
+        Some(Box::new(Self {
+            transitions,
+            initial,
+        }))
+    }
+
+    pub(super) fn prepare(&mut self, calls: &[BoundCall]) -> Result<Vec<QueueEdge>> {
+        if !self.initial.is_empty() {
+            return Ok(std::mem::take(&mut self.initial));
+        }
+        let mut edges = Vec::with_capacity(self.transitions.len());
+        for &Transition { before, first_use } in &self.transitions {
+            edges.push(QueueEdge::create(
+                before,
+                calls[before - 1].stream(),
+                calls[before].stream(),
+                first_use,
+            )?);
+        }
+        Ok(edges)
+    }
+}
+
 pub(super) struct QueueEdge {
     pub(super) before: usize,
     producer: Rc<InvocationStream>,
@@ -48,6 +96,15 @@ impl QueueEdge {
         {
             return Err(decline());
         }
+        Self::create(before, producer, consumer, first_use)
+    }
+
+    fn create(
+        before: usize,
+        producer: &Rc<InvocationStream>,
+        consumer: &Rc<InvocationStream>,
+        first_use: bool,
+    ) -> Result<Self> {
         // SAFETY: the producer owns a validated plugin stream vtable.
         let create = unsafe { (*producer.raw).CreateNotification }.ok_or_else(|| kernel_error(format!(
             "Device sequence call {before} needs CreateNotification on its producer; use a single stream"
@@ -67,7 +124,7 @@ impl QueueEdge {
                 wait_attempted: false,
             })
         });
-        check_status(&runtime.path, "CreateNotification", status)?;
+        check_status(&producer.runtime.path, "CreateNotification", status)?;
         let owner = owner.ok_or_else(|| kernel_error(format!(
             "CreateNotification before Device call {before} returned no releasable notification; use a complete stream implementation"
         )))?;
