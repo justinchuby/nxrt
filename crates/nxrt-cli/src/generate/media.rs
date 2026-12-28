@@ -18,6 +18,12 @@ pub(crate) struct MediaArgs {
     /// Write one PNG, a directory of ordered PNGs for a batch or video, or a PCM16 WAV.
     #[arg(long, value_name="PATH", conflicts_with_all=["stream","workflow","images","videos","audio","max_new_tokens","max_context","temperature","top_p","top_k","greedy","no_greedy","stop","raw"])]
     pub(super) output: Option<PathBuf>,
+    /// RGB edit input. Repeat for a batch of equal-sized images.
+    #[arg(long, requires = "output", value_name = "PATH")]
+    source_image: Vec<PathBuf>,
+    /// Edit denoising strength in (0, 1]. Defaults to the package setting.
+    #[arg(long, requires = "output")]
+    strength: Option<f32>,
     /// Negative text for workflows with negative prompt rows.
     #[arg(long, requires = "output")]
     negative_prompt: Option<String>,
@@ -75,6 +81,50 @@ fn control<'a>(
     Ok(found)
 }
 
+fn source_pixels(paths: &[PathBuf]) -> Result<Value> {
+    use nxrt_preprocess::image::{
+        ImagePreprocessor, ImageTensorData, MAX_IMAGE_COUNT, encoded_image_dimensions,
+    };
+    use std::io::Read;
+    ensure!(
+        (1..=MAX_IMAGE_COUNT).contains(&paths.len()),
+        "expected 1..={MAX_IMAGE_COUNT} source images"
+    );
+    let mut remaining = 128 * 1024 * 1024_u64;
+    let mut encoded = Vec::with_capacity(paths.len());
+    let mut size = None;
+    for path in paths {
+        let mut bytes = Vec::new();
+        std::fs::File::open(path)
+            .with_context(|| format!("opening {}", path.display()))?
+            .take(remaining + 1)
+            .read_to_end(&mut bytes)?;
+        remaining = remaining
+            .checked_sub(bytes.len() as u64)
+            .context("encoded source images exceed 128 MiB in total")?;
+        let dims = encoded_image_dimensions(&bytes)
+            .with_context(|| format!("reading {}", path.display()))?;
+        ensure!(
+            *size.get_or_insert(dims) == dims,
+            "all source images must have the same dimensions"
+        );
+        encoded.push(bytes);
+    }
+    let (width, height) = size.context("missing source image")?;
+    let shape = [paths.len() as i64, 3, i64::from(height), i64::from(width)];
+    let bundle = ImagePreprocessor::from_input(&shape)?.preprocess_encoded(encoded)?;
+    let pixels = bundle
+        .tensors
+        .into_iter()
+        .find(|t| t.content == "pixels")
+        .context("missing RGB pixels")?;
+    ensure!(pixels.shape == shape, "unexpected source image shape");
+    let ImageTensorData::Fp32(data) = pixels.data else {
+        anyhow::bail!("expected float32 RGB pixels")
+    };
+    Ok(Value::from_vec_f32(data, &shape)?)
+}
+
 impl MediaArgs {
     fn samples(&self, rate: Option<u32>) -> Result<Option<i64>> {
         let Some(seconds) = self.audio_seconds else {
@@ -106,6 +156,25 @@ impl MediaArgs {
                 name,
                 Value::from_raw_bytes(seed.to_le_bytes().to_vec(), &[], DataType::Uint64)?,
             );
+        }
+        if let Some(strength) = self.strength {
+            ensure!(
+                strength > 0.0 && strength <= 1.0,
+                "--strength must be in (0, 1]"
+            );
+            let name =
+                control(spec, None, "strength")?.context("workflow does not accept --strength")?;
+            request = request.with_input(name, Value::from_slice_f32(&[strength], &[])?);
+        }
+        let source = control(spec, None, "source_image")?;
+        if self.source_image.is_empty() {
+            ensure!(
+                !source.is_some_and(|name| spec.inputs[name].required),
+                "workflow requires --source-image"
+            );
+        } else {
+            let name = source.context("workflow does not accept --source-image")?;
+            request = request.with_input(name, source_pixels(&self.source_image)?);
         }
         if let Some(scale) = self.guidance_scale {
             ensure!(scale.is_finite(), "--guidance-scale must be finite");
@@ -371,6 +440,57 @@ mod tests {
         assert!(first.starts_with(b"\x89PNG") && second.starts_with(b"\x89PNG"));
         assert_ne!(first, second);
         assert!(write_images(&path, &pixels, range, false).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn edit_inputs_preserve_batch_layout_and_use_application_names() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let first = root.path().join("first.png");
+        let second = root.path().join("second.png");
+        image::RgbImage::from_fn(4, 2, |x, y| image::Rgb([x as u8 * 80, y as u8 * 255, 0]))
+            .save(&first)?;
+        image::RgbImage::from_pixel(4, 2, image::Rgb([0, 0, 255])).save(&second)?;
+        let workflow = WorkflowBuilder::new()
+            .application_input(
+                "rgb",
+                "source_image",
+                TensorContract::new("float32", [2, 3, 2, 4].map(Dim::Fixed)),
+            )
+            .application_input("amount", "strength", TensorContract::new("float32", []))
+            .build_unexpanded();
+        assert!(
+            MediaArgs::default()
+                .bind(&workflow, &[], GeneratePrompt::Text(String::new()))
+                .is_err()
+        );
+        let mut args = MediaArgs {
+            source_image: vec![first, second.clone()],
+            ..Default::default()
+        };
+        let text = || GeneratePrompt::Text(String::new());
+        assert!(
+            args.bind(&WorkflowBuilder::new().build_unexpanded(), &[], text())
+                .is_err()
+        );
+        let req = args.bind(&workflow, &[], text())?;
+        assert!(!req.inputs.contains_key("amount"));
+        assert_eq!(req.inputs["rgb"].shape(), &[2, 3, 2, 4]);
+        let data = req.inputs["rgb"].to_vec_f32()?;
+        assert!((data[3] - 240.0 / 255.0).abs() < 1e-6);
+        assert_eq!(&data[8..16], &[0., 0., 0., 0., 1., 1., 1., 1.]);
+        assert_eq!(&data[40..], &[1.; 8]);
+        for invalid in [0., f32::NAN, 1.01] {
+            args.strength = Some(invalid);
+            assert!(args.bind(&workflow, &[], text()).is_err());
+        }
+        args.strength = Some(0.75);
+        assert_eq!(
+            args.bind(&workflow, &[], text())?.inputs["amount"].to_vec_f32()?,
+            [0.75]
+        );
+        image::RgbImage::new(2, 4).save(second)?;
+        assert!(args.bind(&workflow, &[], text()).is_err());
         Ok(())
     }
 

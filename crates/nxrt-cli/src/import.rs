@@ -55,6 +55,9 @@ pub struct ImportArgs {
 #[derive(Debug, clap::Args, Default, PartialEq)]
 #[command(next_help_heading = "Diffusers pipeline")]
 struct DiffusionArgs {
+    /// Export an RGB editing workflow with this default denoising strength in (0, 1].
+    #[arg(long, conflicts_with_all=["motion_dir","max_audio_samples"])]
+    edit_strength: Option<f64>,
     /// Raise the audio sample limit per channel, including the denoiser alignment.
     #[arg(long, conflicts_with = "motion_dir")]
     max_audio_samples: Option<std::num::NonZeroUsize>,
@@ -328,7 +331,9 @@ impl DiffusionArgs {
     ) -> anyhow::Result<()> {
         use onnx_diffusers_importer::{NoiseInput, TokenPipelineOptions, import_with_audio_limit};
         let options = TokenPipelineOptions {
-            noise: NoiseInput::Supplied,
+            noise: self.edit_strength.map_or(NoiseInput::Supplied, |strength| {
+                NoiseInput::ImageEdit { strength }
+            }),
             config_limits: Default::default(),
             weight_limits: Default::default(),
             graph_limits: nxrt_mobius::builder::Limits {

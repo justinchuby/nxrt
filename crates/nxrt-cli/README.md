@@ -86,6 +86,18 @@ nxrt generate ./exported "A mountain at sunset" --seed 42 --output sunset.png
 nxrt generate ./exported "A mountain at sunset" --width 1024 --height 768 --steps 30 --guidance-scale 7.5 --negative-prompt "fog" --seed 42 --batch 2 --output sunsets
 ```
 
+For RGB editing, export with a default strength and supply the source at generation time.
+
+```sh
+nxrt import ./pipeline --edit-strength 0.6 --steps 20 --package-dir edit
+nxrt generate ./edit "A snowy mountain" --source-image sunset.png --strength 0.5 --seed 42 --output snow.png
+```
+
+Repeat `--source-image` to edit a batch of equal-sized images (128 MiB total
+encoded input limit). The workflow derives batch and pixel dimensions from the
+sources. Explicit dimensions must agree. Strength is in (0, 1] and must retain
+at least one sampling step. Omitting it uses the package default.
+
 `--output` selects the root workflow's single image, video or audio output by
 metadata role. The file extension does not select a codec. An image is written
 as a PNG to a new file.
