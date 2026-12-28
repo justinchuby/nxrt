@@ -2137,13 +2137,34 @@ if accept(&proposed) {
 ```
 
 The candidate remembers only its direct parent's interpreter identity and
-turn. Promotion stages a normal fork of the winner, including tensor carries
-and output cursors, then replaces the parent under exclusive access. The
-child remains runnable. Failed staging leaves both branches available for
-retry. A successful replacement invalidates sibling candidates even when
-the turn number stays the same. Promote nested choices from the leaves up.
-Ordinary forks and handoffs start independent lineages. The caller must
-withhold speculative outputs and external effects until selection succeeds.
+turn. Use `promote` when the child must keep running. It stages a fork of
+the winner, including tensor carries and output cursors, then replaces the
+parent under exclusive access. Failed staging leaves both branches available
+for retry.
+
+When only the winner needs to survive, reuse its worker and storage grants.
+This also works when the Host budget cannot fund another fork.
+
+```rust,ignore
+let mut trial = program.fork_for_promotion(&state)?;
+program.run_tensors(&mut trial, inputs)?;
+let selected = trial.into_checkpoint()?;
+program.promote_checkpoint(&mut state, selected)?;
+```
+
+To keep exploring past a possible winner, take `program.checkpoint(&trial)?`
+at that turn instead. Both paths require branch permission. Selection consumes
+the checkpoint even on refusal and changes the parent only on success. It
+moves the entire saved worker without copying carries, replaying graphs or
+moving slot payloads between devices. The next turn can reuse a device bank
+only if every slot identity matches. Otherwise it seeds from the selected
+Host values. Pinning a turn does not reserve a bank.
+
+Replacement preserves the destination's replay history and its own right
+to compete one level up. Siblings and children of the moved worker lose
+publication rights even at turn zero. Promote nested choices from the leaves
+up. Ordinary forks, handoffs and restored files start independent lineages.
+Withhold speculative outputs and external effects until selection succeeds.
 
 For later edits, retain `let saved = program.checkpoint(&state)?;` before
 advancing. Use `program.fork_for_replay(&state, &saved)?` in place of

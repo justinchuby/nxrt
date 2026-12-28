@@ -351,6 +351,12 @@ winner one level at a time. The old sibling has the same turn, KV and LSTM
 history but must lose publication rights. Read the pending draw before
 sampling again. Compare the readout and next append to fresh dense execution.
 Check that promotion leaves page counts and store traffic unchanged.
+Select an earlier checkpoint after a rejected suffix. Exhaust Host grants
+so a borrowed promotion fails, then move the winner and verify the next
+turn against the dense oracle. Reject stale siblings and descendants even
+at turn zero. In the [packaged pair](../../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/package/bundle.rs),
+the mock device must see no seed, stage, read or offer at selection. On
+the next turn expect one extra seed only if a later turn displaced the pair.
 
 The cold restart test saves an authorized cut, drops the program, moves
 the archive and starts a separate process with a paged owner. Check the
