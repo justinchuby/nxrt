@@ -164,6 +164,7 @@ CASES = {
         "replica::dispatch::import::incomplete_import_retires_its_pages_and_preserves_the_live_history",
         "replica::dispatch::import::resume_and_reorder_imported_branches",
         "replica::dispatch::import::sessions::sibling_sessions_reuse_the_pool_across_batch_changes",
+        "replica::dispatch::import::sessions::narrow_retry_displaces_cancelled_wide_rows",
         "replica::dispatch::import::sessions::replacement_decoder_inherits_the_live_table",
     ],
     "nxrt-engine-test-ace_music_v1_flash_e2e": [

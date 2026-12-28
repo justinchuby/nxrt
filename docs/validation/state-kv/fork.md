@@ -332,10 +332,69 @@ bazel-bin/_nxrt-engine-test-state_kv_pages --ignored --test-threads=1 --nocaptur
   replica::dispatch::import::sessions::metal_
 ```
 
-Check four passes. On M5 Ultra the previous implementation requested
+Check five passes including the cancellation case below. On M5 Ultra the previous implementation requested
 another 8,196 bytes and failed admission. Sharing the exact single-row
 table let the replacement append at length 32,777 with 256 K/V bytes
 written and zero index bytes changed. Every context matched the running
 mean. The separate budget test admits a different table size only after
 both readers of the old size drop. These are replica payloads and Host
 writes. Each compiled graph can still allocate its own device resources.
+
+### Cancel after a complete wide call
+
+A shared replica can contain rows that no caller has committed. At 32,768
+committed rows, run eight updates with deliberately negative values on the
+wide reader. Verify the complete output and cancel before publication.
+Keep that result alive while the single-row reader publishes a positive
+value at the same position. The cancelled writer must lose its late
+publication attempt. Continue on both widths, checking every context
+against the running mean of committed values. Release both readers and
+reserve the entire grant again. The CPU version uses a 64-row boundary.
+
+[Measurements](sessions.csv) on Apple M5 Ultra, macOS 27.2.1, Bazel debug
+build from a1147412c plus this probe. Each pair lists two fresh processes
+in opposite arm orders. Single-row metrics cover the first narrow call.
+The retry times exclude the cancelled forward.
+
+|Observation|Private replicas|Shared replica|Shared after cancellation|
+|---|---:|---:|---:|
+|Replica grant, B|16,859,288|8,466,568|8,466,568|
+|Largest observed Metal allocation total, B|17,645,568|9,224,192|9,224,192|
+|After dropping both readers, B|720,896|720,896|720,896|
+|Single-row K/V writes, B|8,388,864|256|256|
+|Single-row wall time, ms|41.771 / 41.966|7.288 / 7.300|6.585 / 7.062|
+|Single-row traced wait, ms|4.887 / 4.737|4.641 / 4.025|4.612 / 4.355|
+|Process peak footprint, plain runs, B|2,345,339,376 / 2,342,718,008|2,335,705,608 / 2,333,248,032|2,332,379,656 / 2,334,165,560|
+
+The cancelled call wrote 2,048 K/V bytes and 32 index bytes. All three
+arms wrote 8,192 index bytes on the narrow call. Split transfer traces
+reported 260 Host input bytes on that call, separate from replica writes.
+Tracing transfers split one submission into three. The wait column uses
+timing alone. Plain runs enable neither trace nor allocation sampling.
+Two repetitions show this fixture's costs and cannot rank the two shared
+cases or predict model throughput.
+
+A separate thread polls the default device's `currentAllocatedSize`
+during each `stage_chunks` with a 100 µs timeout between polls. Include
+the readings immediately before and after. Each call had at least 24
+interior polls. This is a sampled lower bound on the process's Metal
+allocation peak. It can miss transients and does not measure physical
+residency. The process footprint from `/usr/bin/time -l` includes startup
+and compilation. These numbers overlap on unified memory.
+
+Reproduce with the trusted plugin and backend paths above. The
+[driver](sessions_probe.py) holds the Darwin lock, checks the host before
+each run, pins artifact digests and keeps the logs in a new directory.
+
+```sh
+bazelisk build //:_nxrt-engine-test-state_kv_pages //:nxrt-ep-drift-cdylib
+export NXRT_TEST_PLUGIN_PATH="$PWD/bazel-bin/libnxrt_ep_drift.dylib"
+python3 docs/validation/state-kv/sessions_probe.py \
+  bazel-bin/_nxrt-engine-test-state_kv_pages /tmp/session-results
+```
+
+SHA-256 digests for these runs
+
+- Test binary `16054ee9fcf3dfed32d96fd05c978a4e1519636dd9b5f62ac619e86cc05e3de5`
+- Plugin `7a8aed2d3eeea66de079a3b7baea6640ea1a8b87975b36b8cb38af4326f0215a`
+- Backend `a9d75ae59cce8648a59cec4bc8d302a5ca9b8becc56184413d6a61d7aab4b143`
