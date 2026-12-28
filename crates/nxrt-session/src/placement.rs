@@ -790,18 +790,13 @@ impl SessionRegionPlanning<'_> {
         };
         // Validate before probing any plugin. Every Device that might share
         // a cut must use the very same CPU instance for Host publication.
-        if !providers
-            .clone()
-            .all(|slot| slot.provider.requires_closed_source_regions())
-        {
-            return Ok(false);
-        }
-        if let Some(host) = governed_device_cohort_host(providers.clone()) {
+        if let Some(host) = closed_device_cohort_host(providers.clone()) {
             resources.validate_provider(host.provider.as_ref())?;
             return Ok(true);
         }
         let mut slots = providers.clone();
         if let (Some(slot), None) = (slots.next(), slots.next())
+            && slot.provider.requires_closed_source_regions()
             && let Some(device) = resident_device_plugin(slot.provider.as_ref())
         {
             if !device.requests_governed_device_cover() {
@@ -1084,7 +1079,9 @@ fn governed_device_cohort_host<'a>(
     let host = providers
         .clone()
         .find(|slot| resident_device_plugin(slot.provider.as_ref()).is_none())?;
-    if !implicit_host_compiler(host.provider.as_ref())
+    // The registered Host remains the allocation owner. Its compiler can
+    // be installed privately once a proposal actually needs Host work.
+    if !allows_implicit_host_compiler(host.provider.as_ref())
         || host.provider.requires_exclusive_graph_claim()
     {
         return None;
@@ -1101,20 +1098,23 @@ fn governed_device_cohort_host<'a>(
         .then_some(host)
 }
 
-fn supports_closed_device_cohort<'a>(
-    providers: impl Iterator<Item = &'a ProviderPlacement> + Clone,
-) -> bool {
+fn closed_device_cohort_host<'a>(
+    mut providers: impl Iterator<Item = &'a ProviderPlacement> + Clone,
+) -> Option<&'a ProviderPlacement> {
+    let host = governed_device_cohort_host(providers.clone())?;
     providers
-        .clone()
-        .all(|slot| slot.provider.requires_closed_source_regions())
-        && governed_device_cohort_host(providers).is_some()
+        .all(|slot| {
+            slot.provider.requires_closed_source_regions()
+                || (slot.ep == host.ep && slot.provider.host_region_compiler().is_none())
+        })
+        .then_some(host)
 }
 
 fn supports_closed_cover_priority(providers: &[ProviderPlacement]) -> bool {
     providers.iter().all(|slot| {
         slot.provider.requires_closed_source_regions()
             && implicit_host_compiler(slot.provider.as_ref())
-    }) || supports_closed_device_cohort(providers.iter())
+    }) || closed_device_cohort_host(providers.iter()).is_some()
 }
 
 fn pinned_live_functions(
@@ -1163,12 +1163,16 @@ pub(super) fn has_governed_host_resources(provider: &dyn ExecutionProvider) -> b
     provider.resource_domain().is_some() || provider.host_payload_funding().is_some()
 }
 
-pub(super) fn validate_unrestricted_host_compiler(
+pub(super) fn validate_host_compiler_fork(
     ep: EpId,
     registration: &Arc<dyn ExecutionProvider>,
     compiler: &Arc<dyn ExecutionProvider>,
+    resources: Option<&Arc<nxrt_ep_api::resources::ExecutionResources>>,
 ) -> Result<()> {
-    let incompatible = if has_governed_host_resources(compiler.as_ref()) {
+    if let Some(resources) = resources {
+        resources.validate_provider(compiler.as_ref())?;
+    }
+    let incompatible = if resources.is_none() && has_governed_host_resources(compiler.as_ref()) {
         Some("the fork introduced governed Host resources")
     } else if !implicit_host_compiler(compiler.as_ref()) {
         Some("the fork cannot offer ordinary caller-bound Host regions")
@@ -1701,8 +1705,8 @@ impl PlacementPlanner {
             && (can_compete || allow_homogeneous_comparison)
             && !source.nodes().is_empty()
         {
-            // Unpinned work may choose an owner only if none of the
-            // remaining providers has a standalone placement alternative.
+            // Each Device must require closed offers. A CPU without a
+            // compiler can lend its own context to a private compiler.
             let assigned: Vec<_> = providers
                 .iter()
                 .filter(|slot| {
@@ -1713,9 +1717,7 @@ impl PlacementPlanner {
                     }
                 })
                 .collect();
-            let closed_cohort = assigned
-                .iter()
-                .all(|slot| slot.provider.requires_closed_source_regions());
+            let closed_cohort = closed_device_cohort_host(assigned.iter().copied()).is_some();
             // Pin every live call before deciding which calls need portable
             // expansion and which must be retained by the Device. A complete
             // owner assignment does not replace that cumulative audit.
@@ -1935,6 +1937,7 @@ impl PlacementPlanner {
                 let mut best: Option<(HeterogeneousPlan, LoweredCoverCost, PreferenceRank)> = None;
                 let mut priority = None;
                 let mut host_work = MixedHostWorkCache::default();
+                let mut host_fork = None;
                 let mut certified_devices = BTreeSet::new();
                 let mut priority_split_probes = HashMap::new();
                 for (remainder, device, order) in
@@ -2028,10 +2031,45 @@ impl PlacementPlanner {
                             order,
                         }
                     };
+                    // Keep a whole Device winner independent of CPU compiler
+                    // availability. Reuse one issuer for all Host proposals
+                    // so the work cache, selected claims and Compile agree.
+                    if host.provider.host_region_compiler().is_none()
+                        && host_fork.is_none()
+                        && (assignment.len() != source.num_nodes()
+                            || assignment.values().any(|owner| *owner == host.ep))
+                    {
+                        let Some(compiler) = crate::session_build::optional_host_compiler(
+                            &host.provider,
+                            weights,
+                            limits,
+                        )?
+                        else {
+                            if best.is_some() {
+                                break;
+                            }
+                            return Ok(None);
+                        };
+                        validate_host_compiler_fork(
+                            host.ep,
+                            &host.provider,
+                            &compiler,
+                            context.resources,
+                        )?;
+                        if let Some(group) = &self.shared_weight_group {
+                            compiler.attach_shared_weight_group(group)?;
+                        }
+                        host_fork = Some(HostCompilerFork {
+                            ep: host.ep,
+                            registration: Arc::downgrade(&host.provider),
+                            compiler,
+                        });
+                    }
                     let keep_searching = SessionPlan::visit_pinned_device_host_covers(
                         &source,
                         weights,
                         [host, device],
+                        host_fork.as_ref(),
                         attempt,
                         &build,
                         remaining,
@@ -2453,7 +2491,12 @@ impl PlacementPlanner {
                 );
                 continue;
             };
-            validate_unrestricted_host_compiler(candidate.ep, &candidate.provider, &compiler)?;
+            validate_host_compiler_fork(
+                candidate.ep,
+                &candidate.provider,
+                &compiler,
+                context.resources,
+            )?;
             forks.push(HostCompilerFork {
                 ep: candidate.ep,
                 registration: Arc::downgrade(&candidate.provider),
@@ -2849,6 +2892,12 @@ impl PlacementPlanner {
             // credits) whenever a selectable provider can use it. Closed
             // owners already joined the group before source discovery.
             (self.shared_weight_group.is_none()
+                || closed_device_cohort_host(
+                    provider_slots
+                        .iter()
+                        .filter(|slot| hard.allows_provider(slot.ep)),
+                )
+                .is_some()
                 || provider_slots
                     .iter()
                     .filter(|slot| hard.allows_provider(slot.ep))

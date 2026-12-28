@@ -88,8 +88,9 @@ domain to prepare the MLX scopes and reserve a separate nonempty Host
 `GovernedDeviceMemory::from_shared_workspace(0, grant)` and pass the scopes
 to the session's `execution_resources`. The port pool shares one hard limit
 across clones. It retains the reservation until the last owner or outstanding
-binding drops. For controlled placement, list the same CPU compiler
-instance used to construct the plugin. Pin only the nodes whose ownership
+binding drops. For controlled placement, list the same CPU provider
+instance used to construct the plugin. An ordinary initialized CPU can
+supply a private compiler on demand. Pin only the nodes whose ownership
 is required. The planner fills in the remaining regions in provider order
 unless a cost model selects another admissible cover.
 

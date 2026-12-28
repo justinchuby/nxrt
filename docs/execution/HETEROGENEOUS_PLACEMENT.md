@@ -627,7 +627,7 @@ If the bounded search hits its limit, an exact whole offer can still win
 from a provider allowed by the ownership rules, including a fixed owner
 with mixing enabled. The opt-out does not make individually offered pieces
 into a cross-provider cover.
-An unpinned governed Device cohort with its original compile-only Host can
+An unpinned governed Device cohort with its original CPU owner can
 likewise compare complete all-Host and all-Device covers under the opt-out,
 without querying mixed alternatives. Missing costs still preserve priority.
 In an unpinned priority search, an admitted cover does not depend on
@@ -748,13 +748,13 @@ spanning regions. The same proof applies to caller-selected exact cuts and
 to the Device remainder derived around selected Host regions. A private symbol
 does not authorize a replacement factory.
 When hard pins fix every source node to an already governed static Device or
-its exact compiling Host context, explicit placement can admit closed offers
-for those assignments without asking for standalone kernels. This path
-requires fixed cut ports, region-local symbols and shape relations, no
-additional memory ceiling, and the original provider resource authority. It
-does not spill pinned work, enlist another provider, or open a replacement
-factory. When those are the only eligible providers and both require closed
-regions, partial pins need not name both owners. An all-Host cover needs
+its exact Host context, explicit placement can admit closed offers for
+those assignments without asking for standalone kernels. This path requires
+fixed cut ports, region-local symbols and shape relations, and the original
+provider resource authority. Modeled ceilings can veto an assignment before
+Compile. Pinned work stays with its owner. Partial pins need not name both
+owners when the Device requires closed regions and its CPU provides or can
+install a compatible compiler. An all-Host cover needs
 no Device capability query. In an all-Device cover, the exact Host context
 supplies allocation and transfer authority without executing any regions.
 Pins keep non-fixed tensor edges together. If pins in a compile-only cohort
@@ -770,13 +770,19 @@ complete lowered region and transfer totals for both whole-remainder
 assignments and bounded split alternatives when those totals are known.
 Explicit placement can also use this search without pins or with multiple
 governed static Device registrations. For work not fully pinned, every
-non-excluded provider must belong to this cohort: the one compile-only Host
-registration or a governed static Device configured for mixed placement
-with that exact Host. Pinned and calibrated comparisons certify independent
-Compile batches before searching; unpinned priority searches certify each
-Device when they reach its proposal. If any slot needs a
-separate placement memory ceiling or governed Host custody, this search
-does not replace existing placement.
+non-excluded provider must be the original CPU or a governed static Device
+configured for mixed placement with that exact CPU. Pinned and calibrated
+comparisons certify independent Compile batches before searching. Unpinned
+priority searches certify each Device when they reach its proposal.
+
+When the CPU has no region compiler installed, the first proposal needing
+Host work can request a private compiling instance from that registration.
+The planner checks the device, resource domain and graph ownership policy
+before querying offers. The same instance serves subsequent proposals and
+compiles its winning claims. The original CPU retains allocation and
+publication authority. A priority search that selects the whole Device
+program first never requests a CPU compiler.
+
 The planner tries whole-remainder owners in provider order, then searches
 each eligible Device's split alternatives in order. Every proposal uses at
 most one Device registration and never introduces a Device-to-Device
@@ -1748,8 +1754,8 @@ the copy path. Caller inputs and initializers retain their original owners.
   The grant pays for port admission once, independently of the execution
   ordinal. It does not grant CPU access or remove transfer fences.
   With prepared execution resources, closed Device candidates can compete
-  alongside their original CPU compiler. Each must retain that exact CPU
-  instance. The planner checks its resource domain before Device discovery.
+  alongside their original CPU provider. Each must retain that exact CPU
+  instance, even if the CPU supplies a private compiler for the plan. The planner checks its resource domain before Device discovery.
   The same search handles partial pins, fully assigned cuts and unpinned
   work. A modeled Device ceiling may rule out an assignment before Compile.
   With mixing disabled only a single provider can own the graph.

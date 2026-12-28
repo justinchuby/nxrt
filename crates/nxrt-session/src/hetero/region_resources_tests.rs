@@ -239,7 +239,108 @@ fn scoped_compiler(
 }
 
 #[test]
+fn controlled_device_covers_create_only_the_selected_host_compiler() {
+    let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+        "controlled-device-host-issuer",
+        "plugin_ordered_regions.c",
+    );
+    let (fixture, ledger, stats) = deferred_region_provider(path, "negating");
+    let graph = |ops: &[&str]| {
+        let mut graph = build_chain(ops);
+        for id in graph.values().keys().collect::<Vec<_>>() {
+            graph.value_mut(id).set_shape(static_shape([1]));
+        }
+        graph
+    };
+    let mixed = graph(&["Neg", "Relu", "Neg"]);
+    let bridge = mixed.topological_order().unwrap()[1];
+    let issuer = Arc::new(grouped_host_compiler(&mixed, &[bridge]));
+    let forks = Arc::new(AtomicUsize::new(0));
+    let mut cpu = AcceleratorEp::new(vec![]);
+    cpu.device = DeviceId::cpu();
+    cpu.host_compiler_forks = Some(forks.clone());
+    cpu.host_compiler_fork_result = Some(issuer.clone());
+    let owner: Arc<dyn ExecutionProvider> = Arc::new(cpu);
+    let device = Arc::new(
+        crate::PluginExecutionProvider::new(fixture.spec().clone(), owner.clone())
+            .unwrap()
+            .with_mixed_device_placement(0)
+            .unwrap(),
+    );
+    let group = crate::SharedWeightGroup::new("selected-host-compiler");
+    let build = |graph| {
+        crate::InferenceSession::builder()
+            .model_graph(graph, weights())
+            .weight_sharing_group(&group)
+            .execution_providers(
+                crate::ExecutionProviderOrder::new(device.clone()).then(owner.clone()),
+            )
+            .placement_control(PlacementControl::new())
+            .build()
+    };
+    let input = Tensor::from_f32(&[1], &[-3.]).unwrap();
+    let mut whole = build(graph(&["Neg"])).unwrap();
+    assert_eq!(whole.run(&[("x", &input)]).unwrap()[0].to_vec_f32(), [3.]);
+    assert_eq!(forks.load(Ordering::Relaxed), 0);
+    assert_eq!(stats()[3], 1);
+    drop(whole);
+    let mut session = build(mixed).unwrap();
+    if !crate::session_build::hetero_placement_env_enabled(true) {
+        // Without pins this registration can still execute the entire
+        // graph using its standalone CPU kernels.
+        let placement = &session
+            .placement_plan()
+            .unwrap()
+            .heterogeneous
+            .node_placement;
+        assert_eq!(placement.len(), 3);
+        assert!(
+            placement.values().all(|owner| *owner == EpId(1)),
+            "{placement:?}"
+        );
+        assert_eq!(
+            session.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
+            [-3.]
+        );
+        assert_eq!(stats()[3], 1);
+        assert!(issuer.compiled_host_claims.lock().unwrap().is_empty());
+        drop(session);
+        assert_eq!(group.stats().active_sessions, 0);
+        return;
+    }
+    assert_eq!(forks.load(Ordering::Relaxed), 1);
+    assert_eq!(stats()[3], 3);
+    let plan = session.heterogeneous_plan().unwrap();
+    let compiler = plan.host_execution_provider(EpId(1), &owner).unwrap();
+    assert!(Arc::ptr_eq(
+        compiler,
+        &(issuer.clone() as Arc<dyn ExecutionProvider>)
+    ));
+    assert!(
+        plan.host_execution_provider(EpId(1), &cpu_slot(1).provider)
+            .is_err()
+    );
+    let events = issuer.host_search_events.as_ref().unwrap().lock().unwrap();
+    assert_eq!(events.first(), Some(&"group"));
+    assert!(events.iter().filter(|event| **event == "offers").count() >= 2);
+    drop(events);
+    assert_eq!(issuer.compiled_host_claims.lock().unwrap().len(), 1);
+    assert_eq!(
+        session.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
+        [-3.]
+    );
+    drop(session);
+    assert_eq!(ledger.used(Tier::Device), 0);
+    assert_eq!(group.stats().active_sessions, 0);
+}
+
+#[test]
 fn controlled_device_covers_validate_and_retain_the_actual_resource_envelope() {
+    check_controlled_device_resources(true);
+    check_controlled_device_resources(false);
+}
+
+fn check_controlled_device_resources(installed: bool) {
     let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
         "pinned-scoped-device-host",
         "plugin_ordered_regions.c",
@@ -252,7 +353,11 @@ fn controlled_device_covers_validate_and_retain_the_actual_resource_envelope() {
     let manager = ProcessMemoryManager::new().unwrap();
     let weights = weights();
     let (cpu, books) = host(&manager);
-    let cpu = scoped_compiler(cpu, &weights);
+    let cpu = if installed {
+        scoped_compiler(cpu, &weights)
+    } else {
+        cpu
+    };
     let device = Arc::new(
         crate::PluginExecutionProvider::new(fixture.spec().clone(), cpu.clone())
             .unwrap()
@@ -304,6 +409,11 @@ fn controlled_device_covers_validate_and_retain_the_actual_resource_envelope() {
         assert_eq!(crate::placement::SCORED_SOURCE_LEAF_PROBES.get(), before);
         assert_eq!(stats()[3], 2 * (index + 1));
         let plan = session.heterogeneous_plan().unwrap();
+        assert_eq!(plan.host_compiler_forks.len(), usize::from(!installed));
+        let owner: Arc<dyn ExecutionProvider> = cpu.clone();
+        let compiler = plan.host_execution_provider(EpId(1), &owner).unwrap();
+        assert_eq!(Arc::ptr_eq(&owner, compiler), installed);
+        assert!(resources.uses_domain(compiler.resource_domain().unwrap()));
         assert_eq!(plan.node_placement[&first], EpId(0));
         assert_eq!(plan.node_placement[&bridge], EpId(1));
         assert_eq!(plan.node_placement[&last], EpId(0));
@@ -1133,7 +1243,7 @@ fn mlx_shared_workspace_funds_whole_and_mixed_device_regions() {
     let manager = ProcessMemoryManager::new().unwrap();
     let weights = weights();
     let (cpu, books, buffers) = host_with_buffers(&manager, 32 << 20);
-    let cpu = scoped_compiler(cpu, &weights);
+    assert!(cpu.host_region_compiler().is_none());
     let domain = cpu.resource_domain().unwrap();
     let funding = domain.funding(DeviceKey::HOST).unwrap();
     let scopes = crate::mlx_input_backing_tests::prepared_resources(&path, cpu.as_ref());
