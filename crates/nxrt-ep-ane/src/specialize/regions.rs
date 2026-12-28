@@ -303,11 +303,14 @@ impl Region {
                 Ok(Some(Self::OverlapAdd(input(conv, 0)?)))
             }
             "ConvTranspose"
-                if lower::static_convolution(g, n)
-                    && n.attr("strides")
-                        .and_then(|a| a.as_ints())
-                        .is_some_and(|s| matches!(s,[1,k] if *k>2))
-                    && dims(g, input(n, 1)?)?.len() == 4 =>
+                if lower::static_convolution_with(g, n, |id| {
+                    g.is_constant_initializer(id)
+                        || projection::widened_weight(g, id).is_some()
+                        || projection::Normalization::detect(g, id).is_some()
+                }) && matches!(
+                (n.attr("strides").and_then(|a| a.as_ints()), dims(g,input(n,1)?)?.len()),
+                (Some([k]),3) | (Some([1,k]),4) if *k>2
+                ) =>
             {
                 Ok(Some(Self::WidthUpsample(id)))
             }

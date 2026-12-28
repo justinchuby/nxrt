@@ -8044,3 +8044,122 @@ fn native_norm_comparisons_preserve_ties() {
         }
     }
 }
+
+#[test]
+fn reciprocal_requires_standard_unary_signature() {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let x = g.create_value(DataType::Float32, static_shape([1, 4, 1]));
+    g.add_input(x);
+    let y = op(&mut g, "Reciprocal", &[x], &[1, 4, 1], &[]);
+    g.add_output(y);
+    plan(&g).unwrap();
+    g.node_mut(NodeId(0))
+        .attributes_mut()
+        .insert("epsilon".into(), Attribute::Float(0.1));
+    assert!(plan(&g).is_err());
+}
+
+fn normalized_audio_filter(
+    stride: usize,
+    storage: DataType,
+    axes: &[i64],
+) -> (Graph, [ValueId; 3]) {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let f = DataType::Float32;
+    let transpose = stride > 1;
+    let n = if transpose { 2 } else { 8 };
+    let x = g.create_value(f, static_shape([1, if transpose { 2 } else { 1 }, n]));
+    g.add_input(x);
+    let mut parameter = |shape: &[usize], values: &[f32]| {
+        let raw = match storage {
+            DataType::Float16 => weight(
+                &mut g,
+                storage,
+                shape,
+                &values
+                    .iter()
+                    .map(|&v| f16::from_f32(v).to_bits())
+                    .collect::<Vec<_>>(),
+            ),
+            DataType::BFloat16 => weight(
+                &mut g,
+                storage,
+                shape,
+                &values
+                    .iter()
+                    .map(|&v| half::bf16::from_f32(v).to_bits())
+                    .collect::<Vec<_>>(),
+            ),
+            _ => weight(&mut g, storage, shape, values),
+        };
+        let value = if storage == f {
+            raw
+        } else {
+            op(&mut g, "Cast", &[raw], shape, &[("to", Attribute::Int(1))])
+        };
+        (raw, value)
+    };
+    let shape = [2, 1, 6];
+    let (v, w) = parameter(&shape, &[3., 0., 0., 0., 4., 0., 0., 4., 0., 0., 0., 3.]);
+    let (gain, magnitude) = parameter(&[2, 1, 1], &[5., -10.]);
+    let ax = weight(&mut g, DataType::Int64, &[axes.len()], axes);
+    let norm = op(&mut g, "ReduceL2", &[w, ax], &[2, 1, 1], &[]);
+    let scale = op(&mut g, "Div", &[magnitude, norm], &[2, 1, 1], &[]);
+    let args = if transpose { [scale, w] } else { [w, scale] };
+    let filter = op(&mut g, "Mul", &args, &shape, &[]);
+    let y = if transpose {
+        let bias = weight(&mut g, f, &[1], &[0.5f32]);
+        op(
+            &mut g,
+            "ConvTranspose",
+            &[x, filter, bias],
+            &[1, 1, stride + 2],
+            &[
+                ("strides", Attribute::Ints(vec![stride as i64])),
+                ("pads", Attribute::Ints(vec![2, 2])),
+            ],
+        )
+    } else {
+        op(&mut g, "Conv", &[x, filter], &[1, 2, 3], &[])
+    };
+    g.add_output(y);
+    (g, [v, gain, ax])
+}
+
+#[test]
+fn normalized_filters_pack_only_complete_immutable_rows() {
+    for stride in [1, 2, 3] {
+        for dtype in [DataType::Float32, DataType::Float16, DataType::BFloat16] {
+            let (g, ids) = normalized_audio_filter(stride, dtype, &[-1, 1]);
+            let p = plan(&g).unwrap();
+            let program = p
+                .graph
+                .program(&p.outputs, &[ane::DataType::Float16])
+                .unwrap();
+            assert!(!program.mil().unwrap().text.contains("reduce_sum"));
+            for id in ids {
+                let mut changed = g.clone();
+                changed.add_input(id);
+                assert!(plan(&changed).is_err());
+            }
+        }
+        for axes in [&[2, 2][..], &[1], &[0, 1]] {
+            assert!(plan(&normalized_audio_filter(stride, DataType::Float32, axes).0).is_err());
+        }
+    }
+    assert!(plan(&normalized_audio_filter(4, DataType::Float32, &[1, 2]).0).is_err());
+}
+
+#[test]
+#[ignore = "requires Apple Neural Engine"]
+fn native_normalized_filters_preserve_channels_phases_and_crop() {
+    for dtype in [DataType::Float32, DataType::Float16, DataType::BFloat16] {
+        let graph = |stride| normalized_audio_filter(stride, dtype, &[1, 2]).0;
+        let out = run_native(graph(1), &[&[1., 2., 3., 4., 5., 6., 7., 8.]]);
+        assert_eq!(out[0], [23., 30., 37., -52., -66., -80.]);
+        let out = run_native(graph(3), &[&[1., 2., 3., 1.]]);
+        assert_eq!(out[0], [0.5, 6.5, -3.5, -17.5, 0.5]);
+    }
+}

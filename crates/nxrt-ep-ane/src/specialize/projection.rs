@@ -57,6 +57,7 @@ pub(super) enum FilterView {
     },
     Scaled(ValueId, f32),
     Expanded(ValueId),
+    Normalized,
 }
 
 impl FilterView {
@@ -70,8 +71,13 @@ impl FilterView {
                 slot == 1 && matches!(g.node(id).op_type.as_str(), "Conv" | "ConvTranspose")
             })
             || g.value(out).dtype() != DataType::Float32
-            || g.value(out).tensor_shape()?.len() != 4
         {
+            return None;
+        }
+        if Normalization::detect(g, out).is_some() {
+            return Some(Self::Normalized);
+        }
+        if g.value(out).tensor_shape()?.len() != 4 {
             return None;
         }
         let target = dims(g, out).ok()?;
@@ -123,10 +129,14 @@ impl FilterView {
     }
 
     pub(super) fn bind(&self, g: &Source, b: &Builder, out: ValueId) -> Result<Tensor> {
-        let shape: [usize; 4] = dims(g, out)?
+        let shape: [usize; 4] = lower::constant_shape(g, out, dims(g, out)?)
             .try_into()
-            .map_err(|_| "expected rank-four filter")?;
+            .map_err(|_| "expected a spatial or temporal filter")?;
         match *self {
+            Self::Normalized => {
+                let n = nxrt_ir::checked_numel(&shape).ok_or("normalized filter size overflow")?;
+                pack_filter(g, b, out, &shape, 0..n)
+            }
             Self::Expanded(raw) => {
                 let w = constant(g, raw, DataType::Float32)?;
                 let row = w
@@ -163,62 +173,175 @@ fn pack(
     indices: Option<impl Iterator<Item = usize>>,
     scale: f32,
 ) -> Result<Tensor> {
-    let id = widened_weight(g, id).unwrap_or(id);
-    let dtype = g.value(id).dtype();
+    let data = Weights::read(g, id)?;
     let shape = if shape.is_empty() { &[1][..] } else { shape };
-    let data = constant(g, id, dtype)?.data;
-    let count = nxrt_ir::checked_numel(shape).ok_or("projection constant size overflow")?;
-    if count.checked_mul(dtype.byte_size()) != Some(data.len()) {
+    if nxrt_ir::checked_numel(shape) != Some(data.len()) {
         return Err(format!("projection constant {id:?} cannot be packed as {shape:?}").into());
     }
-    let direct = indices.is_none();
-    let source = indices
-        .into_iter()
-        .flatten()
-        .chain(if direct { 0..count } else { 0..0 });
-    match dtype {
-        DataType::Float32 => {
-            // A borrowed tensor can start at any byte offset in a checkpoint.
-            embed(
-                b,
-                shape,
-                source.map(|i| {
-                    let start = 4 * i;
-                    f32::from_le_bytes(data[start..start + 4].try_into().unwrap()) * scale
-                }),
-            )
+    if data.dtype == DataType::Float16 && indices.is_none() && scale == 1. {
+        if (0..data.len()).any(|i| !data.at(i).is_finite()) {
+            return Err(format!("projection constant {id:?} requires finite FP16 values").into());
         }
-        DataType::Float16 | DataType::BFloat16 => {
-            let bits = |i: usize| {
-                let offset = 2 * i;
-                u16::from_le_bytes([data[offset], data[offset + 1]])
-            };
-            if dtype == DataType::Float16 && direct && scale == 1. {
-                if (0..count).any(|i| !f16::from_bits(bits(i)).is_finite()) {
-                    return Err(
-                        format!("projection constant {id:?} requires finite FP16 values").into(),
-                    );
-                }
-                return Ok(lower::source(b, shape, Some(data))?);
-            }
-            embed(
-                b,
-                shape,
-                source.map(|i| {
-                    scale
-                        * if dtype == DataType::BFloat16 {
-                            half::bf16::from_bits(bits(i)).to_f32()
-                        } else {
-                            f16::from_bits(bits(i)).to_f32()
-                        }
-                }),
-            )
-        }
-        _ => Err(
-            format!("projection constant {id:?} requires floating-point data, got {dtype:?}")
-                .into(),
-        ),
+        return Ok(lower::source(b, shape, Some(data.data))?);
     }
+    match indices {
+        Some(order) => embed(b, shape, order.map(|i| data.at(i) * scale)),
+        None => embed(b, shape, (0..data.len()).map(|i| data.at(i) * scale)),
+    }
+}
+
+// Standard weight normalization reduces all axes after the first.
+// The first axis is the input channel for ConvTranspose, not the output.
+#[derive(Clone, Copy)]
+pub(super) struct Normalization {
+    direction: ValueId,
+    magnitude: ValueId,
+}
+
+impl Normalization {
+    pub(super) fn detect(g: &Source, out: ValueId) -> Option<Self> {
+        let mul = producer(g, out, "Mul").ok()?;
+        let [Some(a), Some(b)] = *mul.inputs() else {
+            return None;
+        };
+        let shape = dims(g, out).ok()?;
+        if !matches!(shape.len(), 3 | 4)
+            || !mul.attributes.is_empty()
+            || g.value(out).dtype() != DataType::Float32
+        {
+            return None;
+        }
+        let mut reduced = vec![1; shape.len()];
+        reduced[0] = shape[0];
+        let fixed = |id| {
+            g.value(id).dtype() == DataType::Float32
+                && (g.is_constant_initializer(id) || widened_weight(g, id).is_some())
+        };
+        for (direction, scale) in [(a, b), (b, a)] {
+            if !fixed(direction) {
+                continue;
+            }
+            let div = producer(g, scale, "Div").ok()?;
+            let [Some(magnitude), Some(norm)] = *div.inputs() else {
+                return None;
+            };
+            let reduce = producer(g, norm, "ReduceL2").ok()?;
+            let [Some(source), Some(axes)] = *reduce.inputs() else {
+                return None;
+            };
+            if source != direction
+                || !fixed(magnitude)
+                || !div.attributes.is_empty()
+                || !reduce.attributes.iter().all(|(k, a)| match k.as_str() {
+                    "keepdims" => a.as_int() == Some(1),
+                    "noop_with_empty_axes" => matches!(a.as_int(), Some(0 | 1)),
+                    _ => false,
+                })
+                || g.effective_opset(reduce)? < 18
+                || dims(g, direction).ok()? != shape
+                || [magnitude, norm, scale].into_iter().any(|id| {
+                    g.value(id).dtype() != DataType::Float32
+                        || dims(g, id).ok().as_ref() != Some(&reduced)
+                })
+            {
+                return None;
+            }
+            let mut axes = ints(g, axes)
+                .ok()?
+                .into_iter()
+                .map(|a| nxrt_ir::try_resolve_axis(a, shape.len()))
+                .collect::<Option<Vec<_>>>()?;
+            axes.sort_unstable();
+            if axes.into_iter().eq(1..shape.len()) {
+                return Some(Self {
+                    direction,
+                    magnitude,
+                });
+            }
+        }
+        None
+    }
+
+    // Keep only one FP32 factor per row. The second pass writes directly
+    // into the final FP16 constant, even when taps are interleaved.
+    fn factors(self, g: &Source, data: &Weights) -> Result<Vec<f32>> {
+        let magnitude = Weights::read(g, self.magnitude)?;
+        let width = data.len() / magnitude.len();
+        (0..magnitude.len())
+            .map(|r| {
+                let norm = (r * width..(r + 1) * width)
+                    .map(|i| {
+                        let v = data.at(i);
+                        v * v
+                    })
+                    .sum::<f32>()
+                    .sqrt();
+                let scale = magnitude.at(r) / norm;
+                if norm == 0. || !norm.is_finite() || !scale.is_finite() {
+                    return Err("invalid normalized filter row".into());
+                }
+                Ok(scale)
+            })
+            .collect()
+    }
+}
+
+pub(super) struct Weights<'a> {
+    data: &'a [u8],
+    dtype: DataType,
+}
+impl<'a> Weights<'a> {
+    pub(super) fn read(g: &'a Source, id: ValueId) -> Result<Self> {
+        let id = widened_weight(g, id).unwrap_or(id);
+        let dtype = g.value(id).dtype();
+        if !matches!(
+            dtype,
+            DataType::Float32 | DataType::Float16 | DataType::BFloat16
+        ) {
+            return Err("expected floating-point weights".into());
+        }
+        Ok(Self {
+            dtype,
+            data: constant(g, id, dtype)?.data,
+        })
+    }
+    fn len(&self) -> usize {
+        self.data.len() / self.dtype.byte_size()
+    }
+    pub(super) fn at(&self, i: usize) -> f32 {
+        // A borrowed tensor can start at any byte offset in a checkpoint.
+        let bits = || u16::from_le_bytes([self.data[i * 2], self.data[i * 2 + 1]]);
+        match self.dtype {
+            DataType::Float32 => {
+                f32::from_le_bytes(self.data[4 * i..4 * i + 4].try_into().unwrap())
+            }
+            DataType::Float16 => f16::from_bits(bits()).to_f32(),
+            DataType::BFloat16 => half::bf16::from_bits(bits()).to_f32(),
+            _ => unreachable!(),
+        }
+    }
+}
+
+pub(super) fn pack_filter(
+    g: &Source,
+    b: &Builder,
+    id: ValueId,
+    shape: &[usize],
+    indices: impl Iterator<Item = usize>,
+) -> Result<Tensor> {
+    let norm = Normalization::detect(g, id);
+    let raw = norm.map_or(id, |n| n.direction);
+    let data = Weights::read(g, raw)?;
+    if nxrt_ir::checked_numel(shape) != Some(data.len()) {
+        return Err("invalid convolution filter size".into());
+    }
+    let factors = norm.map(|n| n.factors(g, &data)).transpose()?;
+    let width = factors.as_ref().map_or(1, |f| data.len() / f.len());
+    embed(
+        b,
+        shape,
+        indices.map(|i| data.at(i) * factors.as_ref().map_or(1., |f| f[i / width])),
+    )
 }
 
 pub(super) fn gemm(g: &Source, b: &Builder, n: &Node, x: &Tensor) -> Result<Tensor> {
