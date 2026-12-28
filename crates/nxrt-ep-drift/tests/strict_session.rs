@@ -21435,6 +21435,8 @@ fn strict_packed_spatial_convolutions() -> anyhow::Result<()> {
             ((2, 4, 1, 8, 3), 32, 32, true),
             ((1, 6, 1, 16, 3), 64, 32, true),
             ((2, 3, 1, 64, 3), 32, 64, true),
+            // Cross both input and output bank offsets on a wide spatial grid.
+            ((2, 4, 1, 64, 3), 64, 128, true),
             // A second wide output tile must use its own bias and filter offsets.
             ((2, 8, 1, 32, 3), 32, 128, true),
             ((1, 9, 1, 32, 3), 32, 96, true),
