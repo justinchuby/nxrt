@@ -153,7 +153,7 @@ fn released(
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
 }
-fn prepared_resources(
+pub(crate) fn prepared_resources(
     path: &std::ffi::OsStr,
     cpu: &dyn ExecutionProvider,
 ) -> Arc<ExecutionResources> {

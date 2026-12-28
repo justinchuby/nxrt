@@ -1653,10 +1653,13 @@ impl PluginExecutionProvider {
                 cpu.device_id()
             )));
         }
+        let spec = spec.into();
+        spec.contract()
+            .validate_workspace_domain(cpu.resource_domain())?;
         Ok(Self {
             cpu,
             identity: Arc::new(PluginIdentity {
-                spec: spec.into(),
+                spec,
                 image: OnceLock::new(),
             }),
             function_matcher: std::sync::OnceLock::new(),

@@ -1737,8 +1737,17 @@ the copy path. Caller inputs and initializers retain their original owners.
   from the same producing EP. An uploaded Host output stays on its original
   Host allocation for publication. A hardware ordinal alone cannot authorize
   sharing between plugin instances.
-  Placement samples the Device tier for opaque resident bindings, including
-  on unified hardware. Native Host buffers use the Host tier.
+  Placement normally samples the Device tier for opaque resident bindings
+  and the Host tier for Native Host buffers. On shared memory, a caller can
+  explicitly delegate a Host `SessionWorkspace` grant to a governed Device
+  factory. Placement then samples the remaining capacity inside that grant.
+  The grant pays for port admission once, independently of the execution
+  ordinal. It does not grant CPU access or remove transfer fences.
+  An explicit split with prepared execution resources requires a complete
+  assignment by node ID to one closed Device and its exact CPU compiler.
+  Both use the same model resource domain. This path declines additional
+  modeled memory ceilings, speculative assignment and the heterogeneity
+  opt-out.
   Mixed Device placement still requires governed static registration and
   independent compilation for automatic selection. The standard MLX
   Device factory retains whole-program execution. The [governed MLX

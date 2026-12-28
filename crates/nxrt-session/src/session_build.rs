@@ -500,9 +500,9 @@ fn build_ordered_with_policy(
             })
             .collect();
         if plan.has_compiled_device_regions() {
-            if require_cuda || preserve_single_opset || selected.execution_resources.is_some() {
+            if require_cuda || preserve_single_opset {
                 return Err(SessionError::Internal(
-                    "pinned Device/Host cover has incompatible session policies; replan with the requested resources, export and CUDA controls".into(),
+                    "pinned Device/Host cover has incompatible session policies; replan with the requested export and CUDA controls".into(),
                 ));
             }
             return SessionPlan::compile_pinned_device_host_cover(
@@ -515,7 +515,11 @@ fn build_ordered_with_policy(
                     model_path: selected.model_path.as_deref(),
                     preparation,
                     log_growing_symbols,
-                    resources: None,
+                    resources: crate::executor::bind_execution_resources(
+                        primary.as_ref(),
+                        &weights,
+                        selected.execution_resources.as_ref(),
+                    )?,
                 },
             );
         }

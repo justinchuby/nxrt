@@ -33,12 +33,13 @@ unsafe impl NativeResourceLease for Arena {
 }
 
 fn host(manager: &ProcessMemoryManager) -> (Arc<CpuExecutionProvider>, Arc<LedgerGovernor>) {
-    let (cpu, books, _) = host_with_buffers(manager);
+    let (cpu, books, _) = host_with_buffers(manager, 1 << 20);
     (cpu, books)
 }
 
 fn host_with_buffers(
     manager: &ProcessMemoryManager,
+    limit: u64,
 ) -> (
     Arc<CpuExecutionProvider>,
     Arc<LedgerGovernor>,
@@ -47,7 +48,7 @@ fn host_with_buffers(
     let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
         DeviceKey::HOST,
         0,
-        1 << 20,
+        limit,
         0,
     )));
     let buffers = CpuBufferMemory::governed(manager, books.clone()).unwrap();
@@ -82,7 +83,7 @@ fn envelope(domain: &ResourceDomain) -> (Arc<ExecutionResources>, u64) {
 #[test]
 fn routed_output_copies_charge_the_session_even_when_the_compiler_is_separate() {
     let manager = ProcessMemoryManager::new().unwrap();
-    let (cpu, books, buffers) = host_with_buffers(&manager);
+    let (cpu, books, buffers) = host_with_buffers(&manager, 1 << 20);
     let owner: Arc<dyn ExecutionProvider> = cpu;
     let funding = owner
         .resource_domain()
@@ -210,6 +211,109 @@ fn routed_verify_reserves_private_headers_before_build_and_retries_under_pressur
     assert_eq!(books.used(Tier::Host), 0);
 }
 
+fn scoped_device_chain() -> (Graph, [NodeId; 3]) {
+    let (mut graph, first) = deferred_device_graph();
+    let y = graph.outputs()[0];
+    let z = graph.create_named_value("z", DataType::Float32, static_shape([1]));
+    let out = graph.create_named_value("out", DataType::Float32, static_shape([1]));
+    let bridge = graph.insert_node(Node::new(NodeId(0), "Relu", vec![Some(y)], vec![z]));
+    let mut node = Node::new(NodeId(0), "Deferred", vec![Some(z)], vec![out]);
+    node.set_domain("fixture");
+    let last = graph.insert_node(node);
+    graph.set_outputs(vec![out]);
+    (graph, [first, bridge, last])
+}
+
+fn scoped_compiler(
+    cpu: Arc<CpuExecutionProvider>,
+    weights: &Arc<WeightStore>,
+) -> Arc<CpuExecutionProvider> {
+    Arc::new(
+        Arc::into_inner(cpu)
+            .unwrap()
+            .with_host_region_compiler(Arc::new(nxrt_executor::NativeGraphCompiler::new(
+                weights.clone(),
+                OnnxLoadLimits::default(),
+            ))),
+    )
+}
+
+#[test]
+fn pinned_device_cover_validates_and_retains_the_actual_resource_envelope() {
+    let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+        "pinned-scoped-device-host",
+        "plugin_ordered_regions.c",
+    );
+    // SAFETY: the test owns this image and retains it through the last read.
+    let image = unsafe { libloading::Library::new(&path) }.unwrap();
+    let seen =
+        unsafe { image.get::<unsafe extern "C" fn() -> u64>(b"fixture_scope_identity\0") }.unwrap();
+    let (fixture, ledger, stats) = deferred_region_provider(path, "scoped");
+    let manager = ProcessMemoryManager::new().unwrap();
+    let weights = weights();
+    let (cpu, books) = host(&manager);
+    let cpu = scoped_compiler(cpu, &weights);
+    let device = Arc::new(
+        crate::PluginExecutionProvider::new(fixture.spec().clone(), cpu.clone())
+            .unwrap()
+            .with_mixed_device_placement(0)
+            .unwrap(),
+    );
+    let (graph, [first, bridge, last]) = scoped_device_chain();
+    let control = PlacementControl::new()
+        .pin_region(crate::RegionSelector::Nodes([first, last].into()), EpId(0))
+        .pin_region(crate::RegionSelector::Nodes([bridge].into()), EpId(1));
+    let build = |resources, control| {
+        crate::InferenceSession::builder()
+            .model_graph(graph.clone(), weights.clone())
+            .execution_providers(
+                crate::ExecutionProviderOrder::new(device.clone()).then(cpu.clone()),
+            )
+            .execution_resources(resources)
+            .placement_control(control)
+            .build()
+    };
+    let (resources, identity) = envelope(cpu.resource_domain().unwrap());
+    let (foreign, _) = envelope(host(&manager).0.resource_domain().unwrap());
+    let err = build(foreign, control.clone())
+        .err()
+        .expect("foreign envelope must fail");
+    assert!(
+        build(
+            resources.clone(),
+            control.clone().max_device_bytes(EpId(0), 1)
+        )
+        .is_err()
+    );
+    assert_eq!(stats()[3], 0);
+    let weak = Arc::downgrade(&resources);
+    let result = build(resources, control);
+    if !crate::session_build::hetero_placement_env_enabled(true) {
+        assert!(result.is_err());
+        assert_eq!(stats()[3], 0);
+        return;
+    }
+    assert!(err.to_string().contains("different model domains"), "{err}");
+    let mut session = result.unwrap();
+    assert_eq!(stats()[3], 2);
+    for (x, expected) in [(3., 5.), (-4., 1.)] {
+        let input = Tensor::from_f32(&[1], &[x]).unwrap();
+        assert_eq!(
+            session.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
+            [expected]
+        );
+        // SAFETY: Compute has completed and the image is still live.
+        assert_eq!(unsafe { seen() }, identity);
+    }
+    assert!(weak.upgrade().is_some());
+    drop(session);
+    assert!(weak.upgrade().is_none());
+    drop(device);
+    drop(cpu);
+    assert_eq!(books.used(Tier::Host), 0);
+    assert_eq!(ledger.used(Tier::Device), 0);
+}
+
 #[test]
 fn ordered_governed_cover_keeps_the_caller_resource_envelope() {
     let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
@@ -229,15 +333,9 @@ fn ordered_governed_cover_keeps_the_caller_resource_envelope() {
             .with_mixed_device_placement(0)
             .unwrap(),
     );
-    let (mut graph, first) = deferred_device_graph();
-    let y = graph.outputs()[0];
-    let z = graph.create_named_value("z", DataType::Float32, static_shape([1]));
-    let out = graph.create_named_value("out", DataType::Float32, static_shape([1]));
-    let bridge = graph.insert_node(Node::new(NodeId(0), "Relu", vec![Some(y)], vec![z]));
-    let mut node = Node::new(NodeId(0), "Deferred", vec![Some(z)], vec![out]);
-    node.set_domain("fixture");
-    let last = graph.insert_node(node);
-    graph.set_outputs(vec![out]);
+    let (graph, [first, bridge, last]) = scoped_device_chain();
+    let y = graph.node(first).outputs()[0].unwrap();
+    let z = graph.node(bridge).outputs()[0].unwrap();
     let weights = weights();
     let limits = OnnxLoadLimits::default();
     let build = |host, resources| {
@@ -823,4 +921,186 @@ fn host_resources_survive_compiled_cpu_split_and_reject_rebinding() {
     drop(cpu);
     drop(domain);
     assert_eq!(books.used(Tier::Host), 0);
+}
+
+#[test]
+fn shared_device_workspace_keeps_one_physical_budget_until_the_last_binding() {
+    use crate::plugin_interop::{
+        PluginDeviceFactory, PluginDeviceGeometry, StrictDevicePluginSpec,
+    };
+    use nxrt_ep_api::abi::{ForeignDeviceGovernor, GovernedDeviceMemory};
+    let manager = ProcessMemoryManager::new().unwrap();
+    let (cpu, books) = host(&manager);
+    let domain = cpu.resource_domain().unwrap();
+    let funding = domain.funding(DeviceKey::HOST).unwrap();
+    let grant = |class| funding.reserve(class, 4096).unwrap();
+    assert!(
+        GovernedDeviceMemory::from_shared_workspace(7, grant(ResourceClass::StepWorkspace))
+            .is_err()
+    );
+    let memory =
+        GovernedDeviceMemory::from_shared_workspace(7, grant(ResourceClass::SessionWorkspace))
+            .unwrap();
+    let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+        "shared-budget",
+        "plugin_ordered_regions.c",
+    );
+    // SAFETY: the test owns the synchronous fixture and the matching authority.
+    let spec = unsafe {
+        StrictDevicePluginSpec::new(
+            path,
+            Some("ordered".into()),
+            "ordered",
+            DeviceType::Mlx,
+            Default::default(),
+            PluginDeviceFactory::Governed(memory.clone()),
+            PluginDeviceGeometry::Static,
+        )
+    }
+    .unwrap();
+    let foreign = host(&manager).0;
+    let error = crate::PluginExecutionProvider::new(spec.clone(), foreign)
+        .err()
+        .expect("a foreign model must not spend the grant");
+    assert!(
+        error.to_string().contains("another model domain"),
+        "{error}"
+    );
+    let plugin = Arc::new(crate::PluginExecutionProvider::new(spec, cpu).unwrap());
+    let candidate = EpCandidate::from_provider(EpId(1), plugin);
+    // SAFETY: the original memory owner remains live through retain.
+    let producer = unsafe { ForeignDeviceGovernor::retain(&memory.abi()) }.unwrap();
+    let binding = producer.reserve_binding(3072).unwrap();
+    assert_eq!(
+        candidate
+            .clone()
+            .with_memory_governor(books.as_ref())
+            .remaining_device_bytes,
+        Some(1024)
+    );
+    assert_eq!(
+        candidate
+            .clone()
+            .with_remaining_device_bytes(17)
+            .with_memory_governor(books.as_ref())
+            .remaining_device_bytes,
+        Some(17)
+    );
+    assert!(producer.reserve_binding(1025).is_err());
+    let role = nxrt_memory_api::MemoryRole::Activation;
+    let holder = nxrt_memory_governor::HolderId::new(1);
+    assert!(
+        producer
+            .record_committed(Tier::Device, 1025, role, holder)
+            .is_err()
+    );
+    let mut lease = producer
+        .record_committed(Tier::Device, 1024, role, holder)
+        .unwrap();
+    assert!(lease.grow(1).is_err());
+    assert_eq!(producer.used(Tier::Device), 4096);
+    drop(lease);
+    assert_eq!(producer.used(Tier::Device), 3072);
+    assert_eq!(books.used(Tier::Device), 0);
+    drop(candidate);
+    drop(producer);
+    drop(memory);
+    assert_eq!(books.used(Tier::Host), 4096);
+    assert_eq!(manager.process_used(Tier::Host), 4096);
+    drop(binding);
+    assert_eq!(books.used(Tier::Host), 0);
+    assert_eq!(manager.process_used(Tier::Host), 0);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires Metal, NXRT_MLX_PLUGIN_PATH, ONNXRUNTIME_EP_MLX_DEVICE_TENSORS=1 and a fresh MLX trace"]
+fn mlx_shared_workspace_funds_whole_and_mixed_device_regions() {
+    use crate::plugin_interop::{
+        PluginDeviceFactory, PluginDeviceGeometry, StrictDevicePluginSpec,
+    };
+    use nxrt_ep_api::abi::{GovernedDeviceMemory, PluginDeviceIo};
+    let path = std::env::var_os("NXRT_MLX_PLUGIN_PATH").unwrap();
+    let manager = ProcessMemoryManager::new().unwrap();
+    let weights = weights();
+    let (cpu, books, buffers) = host_with_buffers(&manager, 32 << 20);
+    let cpu = scoped_compiler(cpu, &weights);
+    let domain = cpu.resource_domain().unwrap();
+    let funding = domain.funding(DeviceKey::HOST).unwrap();
+    let scopes = crate::mlx_input_backing_tests::prepared_resources(&path, cpu.as_ref());
+    assert_eq!(books.used(Tier::Host), 24 << 20);
+    assert!(
+        funding
+            .reserve(ResourceClass::SessionWorkspace, 9 << 20)
+            .is_err()
+    );
+    let grant = funding
+        .reserve(ResourceClass::SessionWorkspace, 1 << 20)
+        .unwrap();
+    let memory = GovernedDeviceMemory::from_shared_workspace(0, grant).unwrap();
+    // SAFETY: this runner selects the matching trusted MLX image. GPU 0
+    // uses the host-funded Metal heaps and synchronous invocation fences.
+    let spec = unsafe {
+        StrictDevicePluginSpec::new(
+            std::fs::canonicalize(&path).unwrap(),
+            None,
+            "mlx",
+            DeviceType::Mlx,
+            Default::default(),
+            PluginDeviceFactory::Governed(memory),
+            PluginDeviceGeometry::Static,
+        )
+    }
+    .unwrap();
+    let device = Arc::new(
+        crate::PluginExecutionProvider::new(spec, cpu.clone())
+            .unwrap()
+            .with_mixed_device_placement(0)
+            .unwrap(),
+    );
+    let graph = build_chain(&["Neg", "Relu", "Neg"]);
+    let [head, bridge, tail] = graph.topological_order().unwrap().try_into().unwrap();
+    let build = || {
+        crate::InferenceSession::builder()
+            .model_graph(graph.clone(), weights.clone())
+            .execution_resources(scopes.clone())
+    };
+    let mut whole = build().execution_provider(device.clone()).build().unwrap();
+    let mut mixed = build()
+        .execution_providers(crate::ExecutionProviderOrder::new(cpu.clone()).then(device.clone()))
+        .placement_control(
+            PlacementControl::new()
+                .pin_region(crate::RegionSelector::Nodes([head, tail].into()), EpId(1))
+                .pin_region(crate::RegionSelector::Nodes([bridge].into()), EpId(0)),
+        )
+        .build()
+        .unwrap();
+    assert!(
+        matches!(whole.heterogeneous_plan().unwrap().partitions.as_slice(), [one] if one.is_compiled_device())
+    );
+    assert!(
+        matches!(mixed.heterogeneous_plan().unwrap().partitions.as_slice(), [a, b, c] if a.is_compiled_device() && b.device == DeviceId::cpu() && c.is_compiled_device())
+    );
+    drop(scopes);
+    drop(device);
+    for x in [3.0, -2., 3.] {
+        let input = Tensor::from_f32(&[4], &[x, -x, 1., -4.]).unwrap();
+        for (session, regions) in [(&mut whole, 1), (&mut mixed, 2)] {
+            let (outputs, io) = PluginDeviceIo::measure(|| session.run(&[("x", &input)]).unwrap());
+            assert_eq!(outputs[0].to_vec_f32(), [x.min(0.), (-x).min(0.), 0., -4.]);
+            assert_eq!(
+                (io.upload.calls, io.readback.calls, io.flush.calls),
+                (regions, regions, regions)
+            );
+        }
+    }
+    drop(whole);
+    buffers.trim_idle(u64::MAX).unwrap();
+    assert!(books.used(Tier::Host) >= 25 << 20);
+    drop(mixed);
+    drop(cpu);
+    buffers.trim_idle(u64::MAX).unwrap();
+    assert_eq!(books.used(Tier::Device), 0);
+    assert_eq!(books.used(Tier::Host), 0);
+    assert_eq!(manager.process_used(Tier::Host), 0);
 }

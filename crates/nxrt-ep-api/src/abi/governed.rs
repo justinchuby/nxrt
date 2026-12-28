@@ -1,5 +1,6 @@
 //! Device-only lease bridge. Each side allocates and frees its own Rust objects.
 
+use crate::resources::{ResourceClass, ResourceDomain, ResourceGrant};
 use nxrt_memory_api::{DeviceKey, MemoryError, MemoryRole, Tier};
 use nxrt_memory_governor::{
     HolderId, LeaseAccounting, MemoryAuthorityId, MemoryGovernor, MemoryLease,
@@ -17,6 +18,9 @@ pub struct GovernedDeviceMemory(Arc<DeviceMemory>);
 struct DeviceMemory {
     ordinal: u32,
     governor: Arc<dyn MemoryGovernor + Send + Sync>,
+    // One pre-admitted physical reservation for this binding pool. Every
+    // factory clone and outstanding foreign lease retains this same owner.
+    workspace: Option<ResourceGrant>,
 }
 
 impl std::fmt::Debug for GovernedDeviceMemory {
@@ -46,7 +50,62 @@ impl GovernedDeviceMemory {
                 "the host governor owns a different device; bind the authority for the requested ordinal",
             ));
         }
-        Ok(Self(Arc::new(DeviceMemory { ordinal, governor })))
+        Ok(Self(Arc::new(DeviceMemory {
+            ordinal,
+            governor,
+            workspace: None,
+        })))
+    }
+
+    /// Delegate an exclusive slice of the model's Host session workspace
+    /// to opaque Device bindings on shared memory. This consumes the grant.
+    /// The caller must select a plugin whose binding allocations use this
+    /// physical tier. The ordinal only selects execution hardware.
+    ///
+    /// Clones share a single Device budget. The parent pays once, even when
+    /// several compiled programs or views use the same reservation.
+    pub fn from_shared_workspace(ordinal: u32, workspace: ResourceGrant) -> crate::Result<Self> {
+        if workspace.source_device() != DeviceKey::HOST
+            || workspace.class() != ResourceClass::SessionWorkspace
+            || workspace.bytes() == 0
+        {
+            return Err(crate::EpError::KernelFailed(format!(
+                "cannot fund Device {ordinal} bindings with {:?} {:?} ({} bytes). Reserve nonempty Host SessionWorkspace from the model domain",
+                workspace.source_device(),
+                workspace.class(),
+                workspace.bytes()
+            )));
+        }
+        let ledger = nxrt_memory_governor::LeaseLedger::new_for_device(
+            DeviceKey::device(ordinal),
+            workspace.bytes(),
+            0,
+            0,
+        );
+        Ok(Self(Arc::new(DeviceMemory {
+            ordinal,
+            governor: Arc::new(nxrt_memory_governor::LedgerGovernor::new(ledger)),
+            workspace: Some(workspace),
+        })))
+    }
+
+    pub(super) fn validate_domain(&self, domain: Option<&ResourceDomain>) -> crate::Result<()> {
+        if let Some(workspace) = &self.0.workspace
+            && !domain.is_some_and(|domain| workspace.uses_domain(domain))
+        {
+            return Err(crate::EpError::KernelFailed(format!(
+                "Device {} binding workspace belongs to another model domain. Use the original Host provider or reserve a new workspace from this provider",
+                self.ordinal()
+            )));
+        }
+        Ok(())
+    }
+
+    pub(super) fn shared_workspace_available(&self) -> Option<u64> {
+        self.0
+            .workspace
+            .as_ref()
+            .map(|_| self.0.governor.available(Tier::Device))
     }
 
     /// Borrow this authority as a factory ABI record. Keep `self` alive for
@@ -143,10 +202,13 @@ unsafe extern "C" fn reserve(
         let host = unsafe { &*context.cast::<DeviceMemory>() };
         let holder = HolderId::new(NEXT_HOLDER.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
         let lease = match committed {
-            0 => host.governor.reserve(Tier::Device, bytes, role, holder),
-            1 => host
-                .governor
-                .record_committed(Tier::Device, bytes, role, holder),
+            // A delegated reservation has a hard ceiling. Never record
+            // committed bytes beyond the capacity already held on Host.
+            1 if host.workspace.is_none() => {
+                host.governor
+                    .record_committed(Tier::Device, bytes, role, holder)
+            }
+            0 | 1 => host.governor.reserve(Tier::Device, bytes, role, holder),
             _ => return 1,
         };
         match lease {
