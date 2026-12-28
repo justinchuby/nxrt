@@ -77,6 +77,7 @@ struct AcceleratorEp {
     automatic_host_fallback: Option<Arc<dyn ExecutionProvider>>,
     automatic_self_fallback: Option<Weak<Self>>,
     host_search_events: Option<Mutex<Vec<&'static str>>>,
+    host_group_failure: Option<&'static str>,
     host_root_probes: Option<Arc<AtomicUsize>>,
     host_root_rewrite_limits: Mutex<Vec<(bool, bool)>>,
     host_root_output_arities: Mutex<Vec<Vec<usize>>>,
@@ -140,6 +141,7 @@ impl AcceleratorEp {
             automatic_host_fallback: None,
             automatic_self_fallback: None,
             host_search_events: None,
+            host_group_failure: None,
             host_root_probes: None,
             host_root_rewrite_limits: Mutex::default(),
             host_root_output_arities: Mutex::default(),
@@ -198,6 +200,16 @@ impl AcceleratorEp {
 }
 
 impl ExecutionProvider for AcceleratorEp {
+    fn attach_shared_weight_group(&self, _: &crate::SharedWeightGroup) -> EpResult<()> {
+        if let Some(events) = &self.host_search_events {
+            events.lock().unwrap().push("group");
+        }
+        if let Some(reason) = self.host_group_failure {
+            return Err(nxrt_ep_api::EpError::KernelFailed(reason.into()));
+        }
+        Ok(())
+    }
+
     fn requires_closed_source_regions(&self) -> bool {
         self.compiled_regions_only
             || self
@@ -27731,6 +27743,196 @@ fn exact_device_host_cover_keeps_private_symbolic_tensors_inside_their_region() 
     }
     assert_eq!(stats(), before);
     assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
+}
+
+#[test]
+fn grouped_host_callback_keeps_one_session_and_releases_vetoed_candidates() {
+    let group = crate::SharedWeightGroup::new("caller-admitted");
+    let mut excluded = AcceleratorEp::new(vec![]);
+    excluded.host_group_failure = Some("excluded compiler attached to the group");
+    let excluded = Arc::new(excluded);
+    let build = |admit| {
+        let observed = group.clone();
+        crate::InferenceSession::builder()
+            .model_graph(primitive_add_relu_graph(), weights())
+            .weight_sharing_group(&group)
+            .execution_providers(
+                crate::ExecutionProviderOrder::new(excluded.clone()).then(cpu_slot(1).provider),
+            )
+            .placement_control(PlacementControl::new().exclude_ep(EpId(0)))
+            .compiled_host_placement(move |plan| {
+                assert!(plan.is_compiled_host_cover());
+                assert_eq!(observed.stats().unique_weights, 1);
+                Ok(admit)
+            })
+            .build()
+    };
+    let first = build(true).expect("the eligible compiler can share an inline initializer");
+    assert!(first.weight_sharing_group().unwrap().ptr_eq(&group));
+    assert_eq!(group.stats().active_sessions, 1);
+    assert!(build(false).is_err());
+    assert_eq!(group.stats().active_sessions, 1);
+    let mut second = build(true).unwrap();
+    let backing = |session: &crate::InferenceSession| {
+        let WeightRef::Inline(tensor) = session.graph().initializers().values().next().unwrap()
+        else {
+            panic!("expected inline bias")
+        };
+        tensor.clone()
+    };
+    assert!(Arc::ptr_eq(&backing(&first), &backing(&second)));
+    drop(first);
+    let x = Tensor::from_f32(&[4], &[2.; 4]).unwrap();
+    assert_eq!(
+        second.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
+        [3., 0., 12., 0.]
+    );
+    drop(second);
+    assert_eq!(group.stats().active_sessions, 0);
+    assert_eq!(group.stats().unique_weights, 0);
+}
+
+fn grouped_host_compiler(graph: &Graph, members: &[NodeId]) -> AcceleratorEp {
+    let mut provider = AcceleratorEp::new(vec![]);
+    provider.device = DeviceId::cpu();
+    provider.compiled_regions_only = true;
+    provider.legacy_optimizer_decline = Some("ordinary path cannot compile this source");
+    provider.host_model_paths = Some(ModelPathLog::default());
+    provider.host_search_events = Some(Mutex::default());
+    provider.return_host_artifact = true;
+    provider.host_offers = Some(
+        members
+            .iter()
+            .map(|&id| SourceRegionClaim {
+                node_ids: vec![id],
+                input_values: graph.node(id).input_values().collect(),
+                output_values: graph.node(id).output_values().collect(),
+                lowered_work: None,
+            })
+            .collect(),
+    );
+    provider
+}
+
+#[test]
+fn grouped_host_callback_attaches_the_issuing_fork_before_offers() {
+    let graph = build_chain(&["Neg"]);
+    let group = crate::SharedWeightGroup::new("private-host");
+    let issuer = Arc::new(grouped_host_compiler(
+        &graph,
+        &graph.topological_order().unwrap(),
+    ));
+    let mut owner = AcceleratorEp::new(vec![]);
+    owner.device = DeviceId::cpu();
+    owner.host_compiler_forks = Some(Arc::default());
+    owner.host_compiler_fork_result = Some(issuer.clone());
+    owner.host_group_failure = Some("only the selected fork owns the compiled artifacts");
+    let session = crate::InferenceSession::builder()
+        .model_graph(graph, weights())
+        .weight_sharing_group(&group)
+        .execution_provider(Arc::new(owner))
+        .compiled_host_placement(|_| Ok(true))
+        .build()
+        .unwrap();
+    assert_eq!(
+        *issuer.host_search_events.as_ref().unwrap().lock().unwrap(),
+        ["group", "offers"]
+    );
+    assert_eq!(issuer.compiled_host_claims.lock().unwrap().len(), 1);
+    drop(session);
+    assert_eq!(group.stats().active_sessions, 0);
+}
+
+#[test]
+fn grouped_host_recovery_keeps_sole_and_ordered_compiler_ownership() {
+    let graph = build_chain(&["Neg", "Relu"]);
+    let nodes = graph.topological_order().unwrap();
+    let group = crate::SharedWeightGroup::new("host-order");
+    for split in [false, true] {
+        let primary = Arc::new(grouped_host_compiler(
+            &graph,
+            if split { &nodes[..1] } else { &nodes },
+        ));
+        let mut order = crate::ExecutionProviderOrder::new(primary.clone());
+        if split {
+            order = order.then(Arc::new(grouped_host_compiler(&graph, &nodes[1..])));
+        }
+        let result = crate::InferenceSession::builder()
+            .model_graph(graph.clone(), weights())
+            .execution_providers(order)
+            .weight_sharing_group(&group)
+            .build();
+        if split && !crate::session_build::hetero_placement_env_enabled(true) {
+            assert!(result.is_err());
+        } else {
+            let mut session = result.expect("group membership should preserve complete offers");
+            let plan = session.heterogeneous_plan().unwrap();
+            assert!(plan.is_compiled_host_cover());
+            assert_eq!(plan.node_placement[&nodes[1]], EpId(u32::from(split)));
+            assert_eq!(group.stats().active_sessions, 1);
+            let x = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
+            assert_eq!(
+                session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
+                [1., 0., 3., 0.]
+            );
+        }
+        assert_eq!(group.stats().active_sessions, 0);
+    }
+}
+
+#[test]
+fn grouped_host_fallback_joins_before_discovery_only_when_needed() {
+    let mixed = crate::session_build::hetero_placement_env_enabled(true);
+    let graph = build_chain(&["Neg", "Relu"]);
+    let nodes = graph.topological_order().unwrap();
+    let group = crate::SharedWeightGroup::new("host-fallback");
+    for (count, fail) in [(2, true), (1, true), (1, false)] {
+        let mut fallback = grouped_host_compiler(&graph, &nodes[1..]);
+        fallback.host_group_failure = fail.then_some("fallback group mismatch");
+        let fallback = Arc::new(fallback);
+        let mut primary = grouped_host_compiler(&graph, &nodes[..count]);
+        primary.automatic_host_fallback = Some(fallback.clone());
+        let primary = Arc::new(primary);
+        let result = crate::InferenceSession::builder()
+            .model_graph(graph.clone(), weights())
+            .execution_provider(primary.clone())
+            .weight_sharing_group(&group)
+            .build();
+        let events = fallback
+            .host_search_events
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap();
+        if count == 1 && !mixed {
+            assert!(
+                result.is_err(),
+                "one compiler cannot cover the entire graph"
+            );
+            assert!(events.is_empty());
+        } else if count == 1 && fail {
+            let error = result.err().expect("a required group attachment failed");
+            assert!(
+                error.to_string().contains("fallback group mismatch"),
+                "{error}"
+            );
+            assert_eq!(*events, ["group"]);
+            assert!(primary.compiled_host_claims.lock().unwrap().is_empty());
+        } else {
+            let mut session = result.unwrap();
+            if count == 2 {
+                assert!(events.is_empty());
+            } else {
+                assert_eq!(*events, ["group", "offers"]);
+            }
+            let x = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
+            assert_eq!(
+                session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
+                [1., 0., 3., 0.]
+            );
+        }
+        assert_eq!(group.stats().active_sessions, 0);
+    }
 }
 
 #[test]
