@@ -583,6 +583,59 @@ fn split_preserves_live_section_order_and_checks_extents() {
     }
 }
 
+fn video_input_view(swap: bool) -> Graph {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let x = g.create_value(DataType::Float32, static_shape([2, 3, 2, 4, 8]));
+    g.add_input(x);
+    let input = if swap {
+        op(
+            &mut g,
+            "Transpose",
+            &[x],
+            &[2, 2, 3, 4, 8],
+            &[("perm", Attribute::Ints(vec![0, 2, 1, 3, 4]))],
+        )
+    } else {
+        x
+    };
+    let dims = weight(&mut g, DataType::Int64, &[4], &[4i64, 3, 4, 8]);
+    let view = op(&mut g, "Reshape", &[input, dims], &[4, 3, 4, 8], &[]);
+    let y = op(&mut g, "Relu", &[view], &[4, 3, 4, 8], &[]);
+    g.add_output(y);
+    g
+}
+
+#[test]
+fn video_input_keeps_logical_geometry_private() {
+    for swap in [false, true] {
+        let mut g = video_input_view(swap);
+        let plan = build(&g).unwrap();
+        assert_eq!(plan.inputs.keys().next().unwrap().shape(), [2, 3, 8, 8]);
+        let x = g.inputs()[0];
+        let z = op(&mut g, "Relu", &[x], &[2, 3, 2, 4, 8], &[]);
+        g.add_output(z);
+        assert!(build(&g).is_err());
+    }
+}
+
+#[test]
+#[ignore = "requires Apple Neural Engine"]
+fn native_video_input_keeps_frame_order() {
+    let data: Vec<_> = (0..384).map(|i| i as f32).collect();
+    let mut expected = Vec::new();
+    for b in 0..2 {
+        for t in 0..2 {
+            for c in 0..3 {
+                let start = ((b * 3 + c) * 2 + t) * 32;
+                expected.extend_from_slice(&data[start..start + 32]);
+            }
+        }
+    }
+    assert_eq!(run_native(video_input_view(true), &[&data])[0], expected);
+    assert_eq!(run_native(video_input_view(false), &[&data])[0], data);
+}
+
 #[test]
 fn high_rank_shuffle_requires_a_valid_internal_permutation() {
     for (perm, valid) in [(vec![0, 3, 1, 4, 2], true), (vec![0, 3, 1, 1, 2], false)] {

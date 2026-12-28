@@ -288,11 +288,16 @@ impl Region {
             }
             "Reshape"
                 if let Ok(tr) = prev(id, "Transpose")
-                    && let Ok(view) = prev(input(tr, 0)?, "Reshape")
                     && dims(g, id)?.len() > 4 =>
             {
-                let source = input(view, 0)?;
-                let extents = dims(g, input(tr, 0)?)?;
+                let raw_input = input(tr, 0)?;
+                let extents = dims(g, raw_input)?;
+                let view = prev(raw_input, "Reshape").ok();
+                let source = match view {
+                    Some(view) => input(view, 0)?,
+                    None if extents.len() == 5 && g.inputs().contains(&raw_input) => raw_input,
+                    None => return Ok(None),
+                };
                 let raw = tr
                     .attr("perm")
                     .and_then(|a| a.as_ints())
@@ -305,7 +310,7 @@ impl Region {
                 sorted.sort_unstable();
                 if tr.inputs().len() != 1
                     || tr.attributes.len() != 1
-                    || [n, view].iter().any(|r| {
+                    || std::iter::once(n).chain(view).any(|r| {
                         r.inputs().len() != 2 || r.attributes.keys().any(|k| k != "allowzero")
                     })
                     || !sorted.into_iter().eq(0..extents.len())

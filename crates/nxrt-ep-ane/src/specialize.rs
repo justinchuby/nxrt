@@ -819,7 +819,22 @@ fn build_source(g: &Source) -> Result<lower::Plan> {
             [a, b] => c.b.placeholder([a, b], Float32)?,
             [a, b, d] => c.b.placeholder([a, b, d], Float32)?,
             [a, b, d, e] => c.b.placeholder([a, b, d, e], Float32)?,
-            _ => return Err("expected rank 1..4 FP32 input".into()),
+            // Merge depth and height in the physical surface only when
+            // every consumer first restores a dense view or performs a
+            // validated block permutation. Keep logical feed checks intact.
+            [n, channels, d, h, w]
+                if !g.value(id).is_graph_output()
+                    && g.uses(id).into_iter().all(|(consumer, slot)| {
+                        let op = g.node(consumer);
+                        slot == 0
+                            && (op.op_type == "Reshape"
+                                || (op.op_type == "Transpose"
+                                    && op.output_values().all(|v| !live.contains(&v))))
+                    }) =>
+            {
+                c.b.placeholder([n, channels, d * h, w], Float32)?
+            }
+            _ => return Err("expected rank 1..4 FP32 input or a rank-five layout view".into()),
         };
         inputs.insert(t, (slot, None));
         c.values.insert(id, t);
