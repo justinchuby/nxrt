@@ -716,6 +716,67 @@ bazel-bin/_nxrt-ep-api-test --ignored --exact abi::host::tests::mlx_native_devic
 bazel-bin/_nxrt-session-test --ignored --test-threads=1 mlx_resident_
 ```
 
+#### When does a recovery copy pay off?
+
+On one Apple M5 Ultra (macOS 27.2.1, MLX 0.32.4), run two Add nodes on
+each of two independently compiled sessions. The [probe](../../../crates/nxrt-session/src/state/feedback/resident/tests/growth/recovery_probe.rs)
+forks a fixed Host state, uploads two FP32 slots (B bytes total), runs
+session A, publishes, then advances the same writer again. Both steps
+include preparation, enqueue and completion. Save includes the first
+publication. Resume includes the second publication. Validate both
+epochs and download all values on the first and last iterations outside
+the timed intervals. No ORT or CPU operator fallback.
+
+[PluginDeviceIo](../../architecture/EP_PLUGIN_ABI.md) observes two
+stream flushes and the initial B upload on every route. Each additional
+read or write below reached the plugin in two calls totaling B. Shared
+inputs issued zero copies. These are payloads at the ABI, which cannot
+tell us how many bytes moved through DRAM.
+
+| Route | Save after A | Resume |
+| --- | --- | --- |
+| Local control | Publish | A shares |
+| Bridge | Publish | Read A to Host, upload to B |
+| Checkpoint | Read A to Host | Upload checkpoint to B |
+| Standby | Read A to Host, upload to B | B shares |
+
+[Raw runs](resident_recovery.csv). Medians across four rotated processes
+per row, 8 warmups then 64 samples per process, observations disabled.
+Times in µs. Each column aggregates independently. RSS is the process
+high-water mark in MiB including setup, validation and both sessions.
+
+| Bytes | Route | First p50 | Save p50 | Resume p50 / p95 | Total p50 / p95 | RSS |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 65,540 | Local | 228 | <1 | 237 / 314 | 462 / 602 | 61 |
+| | Bridge | 230 | <1 | 240 / 311 | 469 / 603 | 61 |
+| | Checkpoint | 226 | 8 | 221 / 285 | 454 / 573 | 61 |
+| | Standby | 230 | 12 | 226 / 287 | 475 / 610 | 61 |
+| 8,388,612 | Local | 348 | <1 | 238 / 307 | 592 / 688 | 109 |
+| | Bridge | 330 | <1 | 470 / 534 | 801 / 899 | 125 |
+| | Checkpoint | 336 | 144 | 325 / 353 | 808 / 861 | 133 |
+| | Standby | 335 | 251 | 223 / 256 | 809 / 890 | 133 |
+
+At the larger size, standby moves work before the switch. Total p50
+ranges overlap (bridge 786–821 µs, standby 793–841 µs). Choose standby
+when resume latency matters and the next session is known. The smaller
+case has substantial run-to-run noise. This measures planned handoff on
+a healthy device. The fault fixtures above cover failed completion.
+
+The [runner](resident_recovery.py) pins the ordinary Host allocation
+cache floor to the Darwin fallback (1 MiB). With automatic calibration
+the large local control reached ~607 MiB RSS. In a separate diagnostic
+process RSS rose from 26 to 545 MiB during Host seed construction,
+before any forward. With the fixed floor it rose from 26 to 43 MiB.
+The production default is unchanged. Separately, the managed checkpoint
+allocator retained B idle bytes after the last checkpoint and zero on
+the other routes. Trimming released all remaining grants.
+
+```sh
+bazelisk build -c opt --repo_env=MLX_PREFIX //:_nxrt-session-test //:nxrt-ep-mlx-cdylib
+python3 docs/validation/state-kv/resident_recovery.py \
+  bazel-bin/_nxrt-session-test bazel-bin/libnxrt_ep_mlx.dylib /tmp/recovery-new
+```
+
 #### Prepared KV graph and runtime fallback
 
 The [package test](../../../crates/nxrt-engine/tests/state_kv_pages/native.rs)

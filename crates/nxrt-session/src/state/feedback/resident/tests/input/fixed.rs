@@ -1,5 +1,6 @@
 //! Two independently captured recurrences exchange ordinary frames.
 use super::*;
+use crate::plugin_interop::PluginDeviceIo;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Stats {
@@ -57,9 +58,14 @@ fn pipeline(
     let (mut x, mut y) = (1f32, 1f32);
     for _ in 0..8 {
         let frame = upstream.run(reserve(&first)).unwrap().publish().unwrap();
-        let copied = downstream
-            .try_refill_from_device(1, a.stream(), &frame.outputs[0])
-            .unwrap();
+        let (copied, io) = PluginDeviceIo::measure(|| {
+            downstream
+                .try_refill_from_device(1, a.stream(), &frame.outputs[0])
+                .unwrap()
+        });
+        assert_eq!(io.local.calls, u64::from(direct));
+        assert_eq!(io.local.bytes, 4 * u64::from(direct));
+        assert_eq!(io.upload.calls + io.readback.calls + io.local.failures, 0);
         assert_eq!(copied, direct);
         if copied {
             drop(frame);
@@ -247,9 +253,15 @@ fn lost_local_copy_quarantines_both_endpoints_and_never_retries() {
     let (plan, head) = paired_plan(plugin, true);
     let mut cycle = cycle(&plan, &head, 7.);
     let source = plan.upload_input(1, &3f32.to_ne_bytes()).unwrap();
-    let err = cycle
-        .try_refill_from_device(1, plan.stream(), &source)
-        .unwrap_err();
+    let (err, io) = PluginDeviceIo::measure(|| {
+        cycle
+            .try_refill_from_device(1, plan.stream(), &source)
+            .unwrap_err()
+    });
+    assert_eq!(
+        (io.local.calls, io.local.failures, io.local.bytes),
+        (1, 1, 4)
+    );
     assert!(err.to_string().contains("fixture lost completion"), "{err}");
     assert_eq!(stats().copies, 4);
     assert!(

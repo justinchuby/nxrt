@@ -538,13 +538,20 @@ fn shrinking_funds_the_source_span_and_quarantines_the_failed_upload() {
         let label = format!("shrink-fail-{budget}");
         let (_b, narrow) = fixture_on(&label, "growth-upload-failure", &group, &spec, 2, cpu);
         let before = wide.bytes();
-        let err = narrow
-            .plan
-            .plan_transition(reserve(&head), &[change(&seed)])
-            .unwrap()
-            .stage(limits)
-            .err()
-            .unwrap();
+        let (err, io) = crate::plugin_interop::PluginDeviceIo::measure(|| {
+            narrow
+                .plan
+                .plan_transition(reserve(&head), &[change(&seed)])
+                .unwrap()
+                .stage(limits)
+                .err()
+                .unwrap()
+        });
+        assert_eq!(
+            (io.readback.bytes, io.upload.bytes),
+            ((wide.bytes() - before) as u64, narrow.bytes() as u64)
+        );
+        assert_eq!(io.upload.failures, u64::from(budget == 20));
         assert!(
             matches!(&err, SessionError::ResidentHandoff { slot, .. } if slot == "x"),
             "{err}"

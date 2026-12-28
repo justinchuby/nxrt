@@ -84,10 +84,10 @@ pub use device::{
 pub use device::{
     CompletedDeviceDispatch, DeviceDispatchInput, DeviceInputSeed, DeviceInputWorkspace,
     ExternalDeviceInvocation, FixedDeviceFeedback, FixedDeviceSequence, FixedFeedbackRun,
-    PendingDeviceDispatch, PluginDeviceAllocation, PluginDeviceInput, PluginDeviceOutput,
-    PluginDevicePorts, PluginDeviceStream, PluginDeviceTensor, PluginHardwareDevice,
-    PluginOutputDisposition, PreparedBudgetedDispatch, PreparedDeviceDispatch, ReadbackPrefix,
-    StagedDeviceInput, StagedDeviceRefill,
+    PendingDeviceDispatch, PluginCalls, PluginDeviceAllocation, PluginDeviceInput, PluginDeviceIo,
+    PluginDeviceOutput, PluginDevicePorts, PluginDeviceStream, PluginDeviceTensor,
+    PluginHardwareDevice, PluginOutputDisposition, PreparedBudgetedDispatch,
+    PreparedDeviceDispatch, ReadbackPrefix, StagedDeviceInput, StagedDeviceRefill,
 };
 use host::{HostGraph, HostNode, HostSupportInfo, check_status};
 
