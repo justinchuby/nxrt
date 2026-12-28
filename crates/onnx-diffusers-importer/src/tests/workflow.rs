@@ -14,15 +14,19 @@ fn data(n: usize) -> Vec<f32> {
 }
 
 fn snapshot(xl: bool) -> TempDir {
-    let root = unet::checkpoint(xl, "F32");
+    snapshot_with_storage(xl, "F32")
+}
+fn snapshot_with_storage(xl: bool, storage: &str) -> TempDir {
+    let root = unet::checkpoint(xl, storage);
     let p = root.path();
-    let decoder = vae::decoder_fixture(
+    let decoder = vae::decoder_with_storage(
         if xl {
             Pipeline::StableDiffusionXLPipeline
         } else {
             Pipeline::StableDiffusionPipeline
         },
         4,
+        storage,
     );
     for name in ["config.json", "diffusion_pytorch_model.safetensors"] {
         let relative = Path::new("vae").join(name);
@@ -41,6 +45,12 @@ fn snapshot(xl: bool) -> TempDir {
         "scheduler/scheduler_config.json",
         json!({"_class_name":scheduler,"num_train_timesteps":1000,"beta_start":0.00085,"beta_end":0.012,"beta_schedule":"scaled_linear","steps_offset":1,"set_alpha_to_one":false,"clip_sample":false,"timestep_spacing":"leading"}),
     );
+    let dtype = match storage {
+        "F32" => "float32",
+        "F16" => "float16",
+        "BF16" => "bfloat16",
+        _ => unreachable!(),
+    };
     let layers = if xl { 2 } else { 1 };
     for (folder, width, projected) in [("text_encoder", 8, false), ("text_encoder_2", 16, true)]
         .into_iter()
@@ -54,11 +64,11 @@ fn snapshot(xl: bool) -> TempDir {
         write(
             p,
             &format!("{folder}/config.json"),
-            json!({"model_type":"clip_text_model","architectures":[class],"dtype":"float32","vocab_size":16,"max_position_embeddings":3,"hidden_size":width,"num_attention_heads":2,"intermediate_size":width*2,"num_hidden_layers":layers,"projection_dim":width,"eos_token_id":2,"hidden_act":if projected{"gelu"}else{"quick_gelu"}}),
+            json!({"model_type":"clip_text_model","architectures":[class],"dtype":dtype,"vocab_size":16,"max_position_embeddings":3,"hidden_size":width,"num_attention_heads":2,"intermediate_size":width*2,"num_hidden_layers":layers,"projection_dim":width,"eos_token_id":2,"hidden_act":if projected{"gelu"}else{"quick_gelu"}}),
         );
         component_weights(
             &p.join(folder).join("model.safetensors"),
-            "F32",
+            storage,
             data,
             |pair| {
                 pair("text_model.embeddings.token_embedding", &[16, width], false);
@@ -86,6 +96,41 @@ fn snapshot(xl: bool) -> TempDir {
         );
     }
     root
+}
+
+#[test]
+fn checkpoint_precision_text_to_pixels() -> Result<()> {
+    for xl in [false, true] {
+        let run = |storage| -> Result<Vec<f32>> {
+            let root = snapshot_with_storage(xl, storage);
+            write_clip_tokenizers(root.path())?;
+            let mut options = media_options(NoiseInput::Supplied, 1, 2);
+            options.guidance_scale = Some(2.);
+            let model = import_diffusers(root.path(), Arc::new(Admission), options)?;
+            let mut engine = package(root.path(), model)?;
+            let request = PipelineGenerateRequest::new(GenerateRequest::new(GeneratePrompt::Text(
+                "ab".into(),
+            )))
+            .with_input("noise", Tensor::from_slice_f32(&data(60), &[1, 4, 3, 5])?);
+            Ok(engine
+                .run_pipeline_outputs(request)?
+                .aggregate("image")
+                .unwrap()
+                .to_vec_f32()?)
+        };
+        let reference = run("F32")?;
+        for (storage, tolerance) in [("F16", 0.001), ("BF16", 0.006)] {
+            let pixels = run(storage)?;
+            assert_eq!(pixels.len(), reference.len());
+            let mut max_error = 0.0f32;
+            for (&x, &y) in pixels.iter().zip(&reference) {
+                assert!((0.0..=1.).contains(&x));
+                max_error = max_error.max((x - y).abs());
+            }
+            assert!(max_error < tolerance, "xl={xl}, {storage}: {max_error}");
+        }
+    }
+    Ok(())
 }
 
 #[test]
@@ -1089,8 +1134,8 @@ fn rgb_edit_matches_diffusers_posterior_mode() -> Result<()> {
         -0.00568806,
         -0.00266751,
     ];
-    let render = |rgb: bool| -> Result<Vec<f32>> {
-        let root = snapshot(false);
+    let render = |rgb: bool, storage| -> Result<Vec<f32>> {
+        let root = snapshot_with_storage(false, storage);
         let mode = if rgb {
             NoiseInput::ImageEdit { strength: 0.5 }
         } else {
@@ -1120,8 +1165,18 @@ fn rgb_edit_matches_diffusers_posterior_mode() -> Result<()> {
             .unwrap()
             .to_vec_f32()?)
     };
-    let actual = render(true)?;
-    let expected = render(false)?;
+    let actual = render(true, "F32")?;
+    let expected = render(false, "F32")?;
+    for (storage, tolerance) in [("F16", 0.002), ("BF16", 0.012)] {
+        let pixels = render(true, storage)?;
+        assert_eq!(pixels.len(), expected.len());
+        for (i, (a, b)) in pixels.iter().zip(&expected).enumerate() {
+            assert!(
+                (a - b).abs() < tolerance,
+                "{storage} edit pixel {i}: {a} vs {b}"
+            );
+        }
+    }
     assert_eq!(actual.len(), 180);
     for (i, (a, b)) in actual.iter().zip(expected).enumerate() {
         assert!((a - b).abs() < 2e-5, "pixel {i}: {a} vs {b}");

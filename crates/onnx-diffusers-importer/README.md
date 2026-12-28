@@ -83,7 +83,11 @@ Use `import_token_pipeline` for packages without tokenizer assets.
 `import_token_pipeline(root, admission, options)` assembles a portable model
 with a CLIP text encoder, conditional UNet, deterministic scheduler, decode-only
 VAE and RGB normalization. The SD reference profile accepts an unclipped
-epsilon DDIM or skipped-PRK PNDM scheduler and FP32 model inputs.
+epsilon DDIM or skipped-PRK PNDM scheduler. SD and SDXL accept F16,
+BF16 and F32 checkpoints for the UNet and VAE. Scheduler state and
+normalized RGB stay in FP32. Boundary casts adapt activations to the
+component arithmetic, including the VAE upcast policy. Original weight
+storage stays unchanged.
 All components use the unsuffixed checkpoint. The caller supplies pretokenized prompts.
 
 - Provide `input_ids` as fully padded int64 CLIP rows at the encoder context

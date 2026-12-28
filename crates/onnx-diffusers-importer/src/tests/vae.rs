@@ -8,6 +8,9 @@ fn values(n: usize) -> Vec<f32> {
 }
 
 pub(super) fn decoder_fixture(pipeline: Pipeline, channels: usize) -> TempDir {
+    decoder_with_storage(pipeline, channels, "F32")
+}
+pub(super) fn decoder_with_storage(pipeline: Pipeline, channels: usize, storage: &str) -> TempDir {
     let (root, _) = fixture(pipeline);
     let post = pipeline != Pipeline::FluxPipeline;
     let mut config = json!({
@@ -37,10 +40,11 @@ pub(super) fn decoder_fixture(pipeline: Pipeline, channels: usize) -> TempDir {
             json!({"_class_name":"FluxTransformer2DModel","in_channels":8,"pooled_projection_dim":8,"joint_attention_dim":32}),
         );
     }
+    config["force_upcast"] = json!(false);
     write(root.path(), "vae/config.json", config);
     component_weights(
         &root.path().join("vae/diffusion_pytorch_model.safetensors"),
-        "F32",
+        storage,
         values,
         |pair| {
             let mut add = |n: &str, dims: &[usize]| pair(n, dims, true);

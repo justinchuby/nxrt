@@ -366,6 +366,7 @@ fn assemble(
                 limits,
                 admission.clone(),
                 frame_layout,
+                Some(f),
             )?,
         )?
     };
@@ -375,6 +376,7 @@ fn assemble(
         limits,
         admission.clone(),
         matches!(o.noise, NoiseInput::ImageEdit { .. }),
+        Some(f),
     )?;
     let factor = decoder.spatial_factor;
     let image = [
