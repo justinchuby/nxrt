@@ -310,6 +310,13 @@ A fresh mapping must read the bytes again. The session test verifies that
 changing a single interior byte on a replacement mapping changes the
 EPContext key and leaves the original key intact.
 
+Compare nested Native promotion with independent execution for RNG, KV,
+hidden state and pending tokens. Select an earlier cut after advancing a
+leaf. Close the intermediate child, publish its pin and check that the live
+leaf stays unchanged. Exercise same-token stale versions, sibling and foreign
+claims, changed conditioning, cancellation, rewind, cold recomputation,
+import and reset. Inject a failure after CPU KV writes and retry the same pin.
+
 Run identical prompts with two explicit scopes and an ordinary session.
 Check exact restored token counts and cold output parity across fork, reset,
 owner close and SSD reopen. Verify that a shared connector also partitions

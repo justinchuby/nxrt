@@ -214,6 +214,7 @@ impl Engine {
                 quantum,
                 &mut turn,
                 next,
+                false, // Resumption continues an already committed prompt.
                 &response.history_scope,
             )
         })();

@@ -263,6 +263,11 @@ CASES = {
         "prefix_cache::tests::radix_pressure_skips_pinned_and_foreign_snapshots_and_stops_at_budget",
     ],
     "nxrt-engine-test": [
+        "engine::session_fork::native::tests::native_promotion_rolls_back_live_install_and_can_retry",
+        "engine::session_fork::native::tests::native_promotion_selects_nested_pin_without_replaying_or_stealing_the_live_lane",
+        "engine::session_fork::native::tests::native_promotion_rejects_stale_and_foreign_cuts_before_installing_the_winner",
+        "engine::session_fork::native::tests::native_promotion_revokes_replaced_history_only_after_commit",
+        "native_decode::tests::native_core_fork_preserves_conditioning_and_rebuilds_changed_request_kv",
         "connector_bridge::tests::prefix_scope_only_narrows_connector_isolation",
         "engine::runtime::tests::native_delta::prefix_scope_partitions_recurrent_cuts_and_survives_fork_and_reset",
         "engine::runtime::tests::native_delta::prefix_scope_partitions_ram_and_reopened_ssd_blocks",

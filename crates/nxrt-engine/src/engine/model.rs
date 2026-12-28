@@ -213,10 +213,20 @@ impl Engine {
     }
 }
 
+/// Authority to adopt a committed continuation into one exact parent.
+/// Shared only by a fork and checkpoints from its unbroken lineage.
+pub(super) struct NativeForkPoint {
+    pub(super) parent: NativeSessionVersion,
+    pub(super) position: SessionPosition,
+    pub(super) materialized: usize,
+    pub(super) conditioning: Option<crate::native_decode::NativeConditioningIdentity>,
+}
+
 /// Per-conversation state for native session-persistent KV reuse.
 /// The authoritative token history lives here; the `NativeDecodeSession`'s
 /// `current_len` represents the *KV-materialized* position.
 pub(crate) struct NativeSessionState {
+    pub(super) fork_point: Option<std::rc::Rc<NativeForkPoint>>,
     /// Host policy follows the owner across reset and fork, never a restored file.
     pub(crate) prefix_scope: Option<crate::PrefixCacheScope>,
     /// Advances on every committed physical boundary, including no-emission turns.
@@ -237,6 +247,17 @@ pub(crate) struct NativeSessionState {
     pub(crate) generation: u64,
     /// A failed atomic rollback poisons only this exact logical generation.
     pub(crate) poison: Option<String>,
+}
+
+impl NativeSessionState {
+    /// Invalidate ancestry at physical commit, including a streamed step
+    /// whose output cannot subsequently be delivered.
+    pub(super) fn commit_turn(&mut self, revision: NativeSessionCommitVersion, breaks_fork: bool) {
+        self.commit_version = revision;
+        if breaks_fork {
+            self.fork_point = None;
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

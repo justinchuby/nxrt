@@ -114,6 +114,7 @@ impl Engine {
             self.native_sessions.insert(
                 id,
                 NativeSessionState {
+                    fork_point: None,
                     prefix_scope: None,
                     commit_version: super::model::NativeSessionCommitVersion::initial(),
                     retained_execution: None,
