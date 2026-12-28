@@ -118,7 +118,6 @@ pub(super) fn try_build_ordered_host_cover(
             .iter()
             .all(|slot| crate::placement::compile_only_host_compiler(slot.provider.as_ref()));
     let allow_requested_fork = allow_requested_fork
-        && selected.execution_resources.is_none()
         && requested
             .iter()
             .all(|slot| resident_device_plugin(slot.provider.as_ref()).is_none());
@@ -224,13 +223,17 @@ fn plan_ordered_with_host_compiler_forks(
     let (terminal, requested) = providers
         .split_last()
         .expect("ordered Host cover includes a completion slot");
+    let eligible = |slot: &ProviderPlacement| {
+        crate::placement::host_compiler_candidate(
+            slot.provider.as_ref(),
+            selected.execution_resources.as_ref(),
+        )
+    };
     let terminal_kind = (selected
         .fallback_ep
         .as_ref()
         .is_none_or(|fallback| Arc::ptr_eq(fallback, &terminal.provider))
-        && crate::placement::allows_implicit_host_compiler(terminal.provider.as_ref())
-        && !crate::placement::has_governed_host_resources(terminal.provider.as_ref())
-        && resident_device_plugin(terminal.provider.as_ref()).is_none())
+        && eligible(terminal))
     .then_some(if selected.fallback_ep.is_some() {
         OrderedHostTerminal::Configured
     } else {
@@ -279,9 +282,7 @@ fn plan_ordered_with_host_compiler_forks(
         .collect();
     let prepare = |index: usize| {
         let slot = &providers[index];
-        if !crate::placement::allows_implicit_host_compiler(slot.provider.as_ref())
-            || crate::placement::has_governed_host_resources(slot.provider.as_ref())
-        {
+        if !eligible(slot) {
             return Ok(None);
         }
         if slot.provider.host_region_compiler().is_some() {

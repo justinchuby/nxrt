@@ -770,17 +770,6 @@ pub(crate) struct SessionRegionPlanning<'a> {
 }
 
 impl SessionRegionPlanning<'_> {
-    // Resource admission and modeled byte ceilings are independent. The
-    // planner may use a governed owner only with its own prepared domain.
-    fn unbound_host_resources(&self, provider: &dyn ExecutionProvider) -> bool {
-        match self.resources {
-            Some(resources) => !provider
-                .resource_domain()
-                .is_some_and(|domain| resources.uses_domain(domain)),
-            None => has_governed_host_resources(provider),
-        }
-    }
-
     fn admits_providers<'a>(
         &self,
         mut providers: impl Iterator<Item = &'a ProviderPlacement> + Clone,
@@ -807,10 +796,7 @@ impl SessionRegionPlanning<'_> {
         }
         // Do not enroll independent Host owners in a different model's
         // envelope. Preserve ordinary placement for incompatible lists.
-        Ok(providers.all(|slot| {
-            let provider = slot.provider.as_ref();
-            compile_only_host_compiler(provider) && !self.unbound_host_resources(provider)
-        }))
+        Ok(providers.all(|slot| host_compiler_candidate(slot.provider.as_ref(), self.resources)))
     }
 }
 
@@ -1159,8 +1145,28 @@ fn certify_governed_cover_devices<'a>(
     Ok(true)
 }
 
-pub(super) fn has_governed_host_resources(provider: &dyn ExecutionProvider) -> bool {
-    provider.resource_domain().is_some() || provider.host_payload_funding().is_some()
+// A prepared scope authorizes only owners from its own model domain.
+// Without one, discovery cannot introduce a governed allocator. Modeled
+// byte ceilings are a separate constraint on the selected regions.
+fn host_resources_match(
+    provider: &dyn ExecutionProvider,
+    resources: Option<&Arc<nxrt_ep_api::resources::ExecutionResources>>,
+) -> bool {
+    match resources {
+        Some(resources) => provider
+            .resource_domain()
+            .is_some_and(|domain| resources.uses_domain(domain)),
+        None => provider.resource_domain().is_none() && provider.host_payload_funding().is_none(),
+    }
+}
+
+pub(super) fn host_compiler_candidate(
+    provider: &dyn ExecutionProvider,
+    resources: Option<&Arc<nxrt_ep_api::resources::ExecutionResources>>,
+) -> bool {
+    allows_implicit_host_compiler(provider)
+        && resident_device_plugin(provider).is_none()
+        && host_resources_match(provider, resources)
 }
 
 pub(super) fn validate_host_compiler_fork(
@@ -1172,7 +1178,7 @@ pub(super) fn validate_host_compiler_fork(
     if let Some(resources) = resources {
         resources.validate_provider(compiler.as_ref())?;
     }
-    let incompatible = if resources.is_none() && has_governed_host_resources(compiler.as_ref()) {
+    let incompatible = if resources.is_none() && !host_resources_match(compiler.as_ref(), None) {
         Some("the fork introduced governed Host resources")
     } else if !implicit_host_compiler(compiler.as_ref()) {
         Some("the fork cannot offer ordinary caller-bound Host regions")
@@ -1576,7 +1582,7 @@ impl PlacementPlanner {
         // Only a competing cover can use a separate Host allocation owner.
         // Without a configured CPU slot that owner would be the ordinary CPU.
         let restricted_resources = |ep, provider: &dyn ExecutionProvider| {
-            effective_budgets[&ep].is_some() || context.unbound_host_resources(provider)
+            effective_budgets[&ep].is_some() || !host_resources_match(provider, context.resources)
         };
         // An excluded CPU can still be the allocator for a mixed Host
         // plan. A governed Device cover always publishes via its own Host.
@@ -1593,11 +1599,11 @@ impl PlacementPlanner {
         let excluded_modeled_allocator = mixed_allocator.is_some_and(|owner| {
             hard.excluded.contains(&owner.ep)
                 && effective_budgets[&owner.ep].is_some()
-                && !context.unbound_host_resources(owner.provider.as_ref())
+                && host_resources_match(owner.provider.as_ref(), context.resources)
         });
         let supports_fixed_host_budget = |provider: &dyn ExecutionProvider| {
             compile_only_host_compiler(provider)
-                && !context.unbound_host_resources(provider)
+                && host_resources_match(provider, context.resources)
                 && !self.has_executor_placement_fallback(&source)
                 && *fixed_budget_geometry
         };
@@ -1743,7 +1749,8 @@ impl PlacementPlanner {
                     if budgeted_device_cover && slot.ep != host.ep {
                         // The modeled ceiling can only reject offers. Actual
                         // Device backing still requires governed admission.
-                        region_only && !context.unbound_host_resources(slot.provider.as_ref())
+                        region_only
+                            && host_resources_match(slot.provider.as_ref(), context.resources)
                     } else {
                         !restricted_resources(slot.ep, slot.provider.as_ref())
                     }
@@ -2271,7 +2278,7 @@ impl PlacementPlanner {
             && region_only_admission
             && owners.iter().all(|ep| {
                 let provider = candidates[ep].provider.as_ref();
-                !context.unbound_host_resources(provider)
+                host_resources_match(provider, context.resources)
                     && (compile_only_host_compiler(provider)
                         // A mandatory cover may also use an unrestricted
                         // Host compiler that has a standalone path.
@@ -3000,7 +3007,7 @@ impl PlacementPlanner {
                 || (effective_budgets[&slot.ep].is_some()
                     && slot.provider.requires_closed_source_regions()
                     && *budgetable_fixed_source
-                    && region_planning.as_ref().is_some_and(|context| !context.unbound_host_resources(plugin.host_context().as_ref()))
+                    && region_planning.as_ref().is_some_and(|context| host_resources_match(plugin.host_context().as_ref(), context.resources))
                     && !provider_slots.iter().any(|owner| {
                         Arc::ptr_eq(&owner.provider, plugin.host_context())
                             && effective_budgets[&owner.ep].is_some()
@@ -3106,7 +3113,7 @@ impl PlacementPlanner {
                     // The owner is fixed, so the existing footprint estimate
                     // below can veto the whole cover without moving any work.
                     compile_only_host_compiler(provider)
-                        && !context.unbound_host_resources(provider)
+                        && host_resources_match(provider, context.resources)
                         && !self.has_executor_placement_fallback(graph)
                         && crate::hetero::has_fixed_source_budget_geometry(graph)
                 });

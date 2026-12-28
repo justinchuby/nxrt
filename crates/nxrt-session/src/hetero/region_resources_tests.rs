@@ -866,6 +866,170 @@ fn device_resources_reach_both_sides_of_a_split() {
 }
 
 #[test]
+fn scoped_host_forks_preserve_the_registered_owner_in_ordered_and_pinned_plans() {
+    let manager = ProcessMemoryManager::new().unwrap();
+    let (cpu, books, buffers) = host_with_buffers(&manager, 1 << 20);
+    let (resources, _) = envelope(cpu.resource_domain().unwrap());
+    let mut graph = build_chain(&["Neg", "Relu"]);
+    let [neg, relu] = graph.topological_order().unwrap().try_into().unwrap();
+    graph.set_opset_import("fixture.relu", 1);
+    graph.node_mut(relu).set_domain("fixture.relu");
+    let mut peer = grouped_host_compiler(&graph, &[relu]);
+    peer.inner = Arc::into_inner(cpu.fork_for_native_execution().unwrap()).unwrap();
+    peer.compiled_host_source_domain = Some("fixture.relu");
+    let peer = Arc::new(peer);
+    let owner: Arc<dyn ExecutionProvider> = cpu.clone();
+    let order = crate::ExecutionProviderOrder::new(owner.clone()).then(peer.clone());
+    let store = weights();
+    let check = |plan: &mut SessionPlan| {
+        assert!(Arc::ptr_eq(plan.allocation_provider(), &owner));
+        let routing = plan.routing().unwrap();
+        let cover = &routing.program.plan;
+        assert!(cover.is_compiled_host_cover());
+        assert_eq!(
+            cover.node_placement,
+            HashMap::from([(neg, EpId(0)), (relu, EpId(1))])
+        );
+        assert_eq!(cover.host_compiler_forks.len(), 1);
+        let issuer = cover.host_execution_provider(EpId(0), &owner).unwrap();
+        assert!(!Arc::ptr_eq(issuer, &owner));
+        assert!(Arc::ptr_eq(issuer, &routing.program.providers[&EpId(0)]));
+        assert!(owner.host_region_compiler().is_none());
+        for region in plan.native_regions() {
+            assert!(Arc::ptr_eq(
+                region.execution_resources().unwrap(),
+                &resources
+            ));
+        }
+        for (input, expected) in [
+            ([-1., 2., -3., 4.], [1., 0., 3., 0.]),
+            ([5., -6., 7., -8.], [0., 6., 0., 8.]),
+        ] {
+            let x = Tensor::from_f32(&[4], &input).unwrap();
+            assert_eq!(plan.run(&[("x", &x)]).unwrap()[0].to_vec_f32(), expected);
+        }
+    };
+    let before = SOURCE_LEAF_DISCOVERY_CALLS.get();
+    let mut ordered = crate::session_build::build_ordered_with_mode(
+        graph.clone(),
+        store.clone(),
+        order.clone(),
+        false,
+        true,
+        None,
+        Some(resources.clone()),
+        &Default::default(),
+    )
+    .unwrap();
+    check(&mut ordered);
+    assert_eq!(SOURCE_LEAF_DISCOVERY_CALLS.get(), before);
+    let controlled = |resources| {
+        crate::InferenceSession::builder()
+            .model_graph(graph.clone(), store.clone())
+            .execution_providers(order.clone())
+            .execution_resources(resources)
+            .placement_control(
+                PlacementControl::new()
+                    .pin_region(crate::RegionSelector::Nodes([neg].into()), EpId(0))
+                    .pin_region(crate::RegionSelector::Nodes([relu].into()), EpId(1)),
+            )
+            .build()
+    };
+    let foreign = Arc::new(ExecutionResources::new(ResourceDomain::new(&manager), vec![]).unwrap());
+    assert!(controlled(foreign).is_err());
+    assert_eq!(peer.compiled_host_claims.lock().unwrap().len(), 1);
+    let scored = crate::placement::SCORED_SOURCE_LEAF_PROBES.get();
+    let pinned = controlled(resources.clone());
+    if crate::session_build::hetero_placement_env_enabled(true) {
+        let mut pinned = pinned.unwrap();
+        check(&mut pinned.exec);
+        assert_eq!(crate::placement::SCORED_SOURCE_LEAF_PROBES.get(), scored);
+        assert_eq!(peer.compiled_host_claims.lock().unwrap().len(), 2);
+    } else {
+        assert!(pinned.is_err());
+    }
+    drop(ordered);
+    drop(resources);
+    buffers.trim_idle(u64::MAX).unwrap();
+    assert_eq!(books.used(Tier::Host), 0);
+}
+
+#[test]
+fn scoped_host_forks_finish_with_the_configured_cpu_and_reject_a_foreign_issuer() {
+    let manager = ProcessMemoryManager::new().unwrap();
+    let (cpu, books, buffers) = host_with_buffers(&manager, 1 << 20);
+    let graph = build_chain(&["Neg", "Abs", "Relu"]);
+    let [neg, abs, relu] = graph.topological_order().unwrap().try_into().unwrap();
+    let (resources, _) = envelope(cpu.resource_domain().unwrap());
+    let mut head = grouped_host_compiler(&graph, &[neg]);
+    head.inner = Arc::into_inner(cpu.fork_for_native_execution().unwrap()).unwrap();
+    let head = Arc::new(head);
+    let fallback: Arc<dyn ExecutionProvider> = cpu.clone();
+    let build = |issuer: Arc<dyn ExecutionProvider>| {
+        let mut middle = AcceleratorEp::new(vec!["Abs"]);
+        middle.inner = Arc::into_inner(cpu.fork_for_native_execution().unwrap()).unwrap();
+        middle.device = DeviceId::cpu();
+        middle.legacy_optimizer_decline = Some("fixture supports only a region");
+        middle.host_compiler_forks = Some(Arc::default());
+        middle.host_compiler_fork_result = Some(issuer);
+        crate::session_build::build_ordered_with_mode(
+            graph.clone(),
+            weights(),
+            crate::ExecutionProviderOrder::new(head.clone()).then(Arc::new(middle)),
+            false,
+            true,
+            Some(fallback.clone()),
+            Some(resources.clone()),
+            &Default::default(),
+        )
+    };
+    let foreign = Arc::new(grouped_host_compiler(&graph, &[abs]));
+    let err = build(foreign.clone())
+        .err()
+        .expect("a fork cannot replace the model allocator");
+    assert!(
+        err.to_string().contains("changed the resource domain"),
+        "{err}"
+    );
+    assert!(
+        foreign
+            .host_search_events
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(head.compiled_host_claims.lock().unwrap().is_empty());
+    let mut issuer = grouped_host_compiler(&graph, &[abs]);
+    issuer.inner = Arc::into_inner(cpu.fork_for_native_execution().unwrap()).unwrap();
+    let mut session = build(Arc::new(issuer)).unwrap();
+    assert!(Arc::ptr_eq(session.allocation_provider(), &fallback));
+    let plan = &session.routing().unwrap().program.plan;
+    assert!(plan.is_compiled_host_cover());
+    assert_eq!(
+        plan.node_placement,
+        HashMap::from([(neg, EpId(0)), (abs, EpId(1)), (relu, EpId(2))])
+    );
+    assert_eq!(plan.host_compiler_forks.len(), 2);
+    for region in session.native_regions() {
+        assert!(Arc::ptr_eq(
+            region.execution_resources().unwrap(),
+            &resources
+        ));
+    }
+    let x = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
+    assert_eq!(
+        session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
+        [1., 2., 3., 4.]
+    );
+    drop(session);
+    drop(resources);
+    buffers.trim_idle(u64::MAX).unwrap();
+    assert_eq!(books.used(Tier::Host), 0);
+}
+
+#[test]
 fn host_resources_survive_compiled_cpu_split_and_reject_rebinding() {
     use crate::plugin_interop::{NativePluginSpec, PluginPlacement};
     let (_dir, path) = crate::plugin_provider::domain_tests::device_fixture("scoped-host-offer");
@@ -1134,6 +1298,35 @@ fn host_resources_survive_compiled_cpu_split_and_reject_rebinding() {
             [-8., 0.]
         );
         assert_eq!(unsafe { seen() }, identity);
+        drop(session);
+
+        // A compile-only plugin context permits an exact Add pin. Supply
+        // the ordinary CPU separately to compile the remaining source.
+        let (prepared, expected_scope) = envelope(&domain);
+        assert_ne!(unsafe { seen() }, expected_scope);
+        let context = scoped_compiler(cpu.fork_for_native_execution().unwrap(), &store);
+        let closed =
+            Arc::new(crate::PluginExecutionProvider::new(plugin.spec().clone(), context).unwrap());
+        let mut pinned = crate::InferenceSession::builder()
+            .model_graph(graph.clone(), store.clone())
+            .execution_providers(crate::ExecutionProviderOrder::new(closed).then(cpu.clone()))
+            .execution_resources(prepared)
+            .placement_control(
+                PlacementControl::new()
+                    .pin_region(crate::RegionSelector::Nodes([add].into()), EpId(0))
+                    .pin_region(crate::RegionSelector::Nodes([relu, neg].into()), EpId(1)),
+            )
+            .build()
+            .unwrap();
+        let cover = pinned.heterogeneous_plan().unwrap();
+        assert!(cover.is_compiled_host_cover());
+        assert_eq!(cover.host_compiler_forks.len(), 1);
+        assert_eq!(cover.node_placement[&relu], EpId(1));
+        assert_eq!(
+            pinned.run(&[("x", &input), ("bias", &bias)]).unwrap()[0].to_vec_f32(),
+            [-8., 0.]
+        );
+        assert_eq!(unsafe { seen() }, expected_scope);
     }
     drop(primary);
     drop(plugin);
