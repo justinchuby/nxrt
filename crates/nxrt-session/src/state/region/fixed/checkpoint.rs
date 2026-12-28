@@ -85,6 +85,217 @@ impl Field {
     }
 }
 
+/// Keep only ordinary port descriptions with reusable programs. Unsupported
+/// outputs must not disable the caller-buffer or state-only APIs.
+#[derive(Clone)]
+pub(super) enum HostOutputs {
+    Local,
+    Unsupported(Arc<str>),
+    Named(Arc<NamedOutputs>),
+}
+
+pub(super) struct NamedOutputs {
+    fields: Vec<(String, Field)>,
+    bytes: usize,
+}
+
+impl HostOutputs {
+    pub(super) fn capture(source: &NativeStateGraph, bound: bool) -> Self {
+        if !bound {
+            return Self::Local;
+        }
+        match NamedOutputs::capture(source) {
+            Ok(layout) => Self::Named(Arc::new(layout)),
+            Err(reason) => Self::Unsupported(reason.into()),
+        }
+    }
+}
+
+impl NamedOutputs {
+    fn capture(source: &NativeStateGraph) -> std::result::Result<Self, String> {
+        let mut fields = Vec::new();
+        let mut bytes = 0usize;
+        let mut names = HashSet::new();
+        // Native lowering keeps ordinary values in graph order. A state
+        // successor can expand to many fields and never names a tensor link.
+        for &id in source.graph().outputs() {
+            if source.plan().schema().bundle_spec(id).is_some() {
+                continue;
+            }
+            let value = source.graph().value(id);
+            let name = value
+                .name
+                .as_deref()
+                .filter(|n| !n.is_empty() && names.insert(*n))
+                .ok_or_else(|| format!("missing or duplicate output name at {id:?}"))?;
+            let dtype = value
+                .tensor_dtype()
+                .filter(|&d| d != DataType::String)
+                .ok_or_else(|| format!("output {name:?} needs a fixed-width tensor dtype"))?;
+            let shape = value
+                .tensor_shape()
+                .and_then(|s| as_static_shape(s))
+                .ok_or_else(|| format!("output {name:?} needs a static shape"))?;
+            bytes = checked_expected_bytes(dtype, &shape)
+                .and_then(|n| bytes.checked_add(n))
+                .ok_or_else(|| format!("size overflow at output {name:?}"))?;
+            let strides = compute_contiguous_strides(&shape)
+                .map_err(|e| format!("invalid output {name:?} strides: {e}"))?;
+            fields.push((
+                name.to_owned(),
+                Field {
+                    dtype,
+                    shape,
+                    strides,
+                },
+            ));
+        }
+        Ok(Self { fields, bytes })
+    }
+}
+
+/// Private Host destinations for a submitted fixed forward. The pending
+/// operation owns this storage until completion or retirement.
+pub struct FixedHostReadback {
+    layout: Arc<NamedOutputs>,
+    outputs: Vec<PendingHostTensor>,
+    slots: Vec<PendingHostTensor>,
+}
+
+impl FixedBundleProgram {
+    fn host_return(&self) -> Result<(&Slots, &Arc<NamedOutputs>, usize)> {
+        let slots = self.origin.bindings()?;
+        let layout = match &self.origin.outputs {
+            HostOutputs::Named(layout) => layout,
+            HostOutputs::Unsupported(reason) => {
+                return Err(rejected(format!(
+                    "cannot return named fixed outputs to Host: {reason}. Provide named static tensors or use private output buffers"
+                )));
+            }
+            HostOutputs::Local => {
+                return Err(rejected(
+                    "fixed outputs require named slots. Select with explicit checkpoint bindings"
+                        .into(),
+                ));
+            }
+        };
+        let bytes = layout.bytes.checked_add(slots.bytes).ok_or_else(|| {
+            rejected(
+                "combined fixed state and output size overflow. Select a smaller profile".into(),
+            )
+        })?;
+        Ok((slots, layout, bytes))
+    }
+
+    /// Peak Host staging for the complete result, including state fields
+    /// and all ordinary outputs. An input bridge reuses the field buffers.
+    pub fn host_return_bytes(&self) -> Result<usize> {
+        Ok(self.host_return()?.2)
+    }
+
+    pub(super) fn reserve_return(
+        &self,
+        host: &HostTensorAllocator,
+        limits: crate::state::ResidentTransferLimits,
+    ) -> Result<FixedHostReadback> {
+        let (slots, layout, bytes) = self.host_return()?;
+        limits.check("fixed Host result", bytes, 0)?;
+        let outputs = layout
+            .fields
+            .iter()
+            .enumerate()
+            .map(|(index, (_, field))| {
+                host.zeros(field.dtype, field.shape.clone())
+                    .map(PendingHostTensor::new)
+                    .map_err(|source| SessionError::FixedOutputStaging { index, source })
+            })
+            .collect::<Result<_>>()?;
+        Ok(FixedHostReadback {
+            layout: layout.clone(),
+            outputs,
+            slots: slots.reserve(host)?,
+        })
+    }
+}
+
+impl FixedHostReadback {
+    // Seed borrows Host inputs only until it returns. Reuse the eventual
+    // successor allocations for the bridge, even across a slot permutation.
+    pub(super) fn bridge<T>(
+        &mut self,
+        source: &FixedBundleVersion,
+        target: &mut FixedBundleProgram,
+        ticket: &WriteTicket<T>,
+    ) -> Result<FixedBundleVersion> {
+        let layout = target.origin.bindings()?;
+        // Read in producer order directly into the consumer's destinations.
+        let order = source.origin.bindings()?.field_order(layout)?;
+        {
+            let mut fields = layout
+                .fields
+                .iter()
+                .zip(&mut self.slots)
+                .map(|(field, slot)| field.destination(slot))
+                .collect::<Result<Vec<_>>>()?;
+            if let Some(indices) = order.indices() {
+                let mut by_target = fields.into_iter().map(Some).collect::<Vec<_>>();
+                fields = indices
+                    .iter()
+                    .map(|&i| {
+                        by_target[i]
+                            .take()
+                            .expect("field order is a complete permutation")
+                    })
+                    .collect();
+            }
+            source.read(&mut fields)?;
+        }
+        ticket.ensure_active()?;
+        let inputs = layout
+            .fields
+            .iter()
+            .zip(&self.slots)
+            .map(|(field, slot)| field.source(slot.tensor()))
+            .collect::<Result<Vec<_>>>()?;
+        let value = target
+            .kernel
+            .seed(&inputs)
+            .map_err(|e| target.origin.error("checkpoint upload", e))?;
+        Ok(target.origin.version(value))
+    }
+
+    pub(super) fn views(&mut self) -> Result<Vec<TensorMut<'_>>> {
+        self.layout
+            .fields
+            .iter()
+            .zip(&mut self.outputs)
+            .map(|((_, field), tensor)| field.destination(tensor))
+            .collect()
+    }
+
+    pub(super) fn complete<T>(
+        self,
+        ticket: WriteTicket<T>,
+        candidate: FixedBundleVersion,
+    ) -> Result<crate::state::PendingInvocation<T>> {
+        ticket.ensure_active()?;
+        let state = candidate.read_reserved(candidate.origin.bindings()?, self.slots)?;
+        ticket.ensure_active()?;
+        let outputs = self
+            .layout
+            .fields
+            .iter()
+            .zip(self.outputs)
+            .map(|((name, _), tensor)| {
+                (name.clone(), crate::SessionOutput::Tensor(tensor.publish()))
+            })
+            .collect();
+        Ok(crate::state::PendingInvocation::from_fixed(
+            ticket, state, outputs,
+        ))
+    }
+}
+
 struct Slot {
     input: String,
     name: String,
@@ -130,6 +341,24 @@ pub(super) fn local_bytes<'a>(
 }
 
 impl Slots {
+    fn reserve(&self, host: &HostTensorAllocator) -> Result<Vec<PendingHostTensor>> {
+        // Acquire the whole cut before the first provider read. A late
+        // allocation or read failure must release even already-filled fields.
+        self.fields
+            .iter()
+            .enumerate()
+            .map(|(index, f)| {
+                host.zeros(f.dtype, f.shape.clone())
+                    .map(PendingHostTensor::new)
+                    .map_err(|source| SessionError::CheckpointAllocation {
+                        index,
+                        bytes: self.bytes,
+                        source,
+                    })
+            })
+            .collect()
+    }
+
     // Match every slot before asking the EP about physical sharing.
     // Whole slot ranges move together, preserving field order within a slot.
     fn field_order(&self, source: &Self) -> Result<FeedbackFieldOrder> {
@@ -384,22 +613,14 @@ impl FixedBundleVersion {
     }
 
     fn read_slots(&self, host: &HostTensorAllocator, layout: &Slots) -> Result<StateSlots> {
-        // Acquire the whole cut before the first provider read. A late
-        // allocation or read failure must release even already-filled fields.
-        let mut tensors = layout
-            .fields
-            .iter()
-            .enumerate()
-            .map(|(index, f)| {
-                host.zeros(f.dtype, f.shape.clone())
-                    .map(PendingHostTensor::new)
-                    .map_err(|source| SessionError::CheckpointAllocation {
-                        index,
-                        bytes: layout.bytes,
-                        source,
-                    })
-            })
-            .collect::<Result<Vec<_>>>()?;
+        self.read_reserved(layout, layout.reserve(host)?)
+    }
+
+    fn read_reserved(
+        &self,
+        layout: &Slots,
+        mut tensors: Vec<PendingHostTensor>,
+    ) -> Result<StateSlots> {
         if let Some(saved) = &self.standby {
             layout.check_count(saved)?;
             layout.visit_fields(saved, |i, field, tensor| {

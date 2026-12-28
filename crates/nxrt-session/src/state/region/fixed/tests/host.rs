@@ -428,3 +428,282 @@ fn host_and_fixed_calls_can_return_to_the_original_writer_atomically() -> Result
     assert_eq!(outputs, [[7; 4], [0; 4]]);
     Ok(())
 }
+
+fn tapped(names: &[&str], labels: &[&str]) -> Graph {
+    let mut g = graph(names).graph().clone();
+    let taps = g
+        .nodes()
+        .values()
+        .filter(|n| n.op_type == "Relu")
+        .map(|n| n.outputs()[0].unwrap())
+        .collect::<Vec<_>>();
+    let mut outputs = Vec::new();
+    for ((tap, label), successor) in taps.into_iter().zip(labels).zip(g.outputs().to_vec()) {
+        g.value_mut(tap).set_name(Some((*label).into()));
+        outputs.extend([tap, successor]);
+    }
+    g.set_outputs(outputs);
+    g
+}
+
+#[test]
+fn fixed_outputs_feed_the_next_host_graph_under_one_ticket() -> Result<()> {
+    use crate::state::TensorLink;
+    let owner = BundleOwner::new();
+    let bindings = ["a", "b"].map(|input| FixedBundleBinding {
+        input,
+        slot: input,
+        owner: &owner,
+    });
+    let program = bound_source(
+        &NativeStateGraph::new(tapped(&["b", "a"], &["right", "left"]), &[]).unwrap(),
+        &bindings,
+    )?;
+    let prepared = program.prepared().unwrap();
+    drop(program);
+    let mut program = prepared.bind(
+        FeedbackCapacity {
+            max_buffer_bytes: 64,
+            ..LIMIT
+        },
+        &bindings,
+    )?;
+    assert_eq!(program.host_return_bytes()?, 64);
+    let host = HostTensorAllocator::standalone();
+    let head =
+        StateHandle::new(program.seed(&[view(&[7f32.to_bits(); 4]), view(&[2f32.to_bits(); 4])])?);
+    let old = head.pin()?;
+    let limits = ResidentTransferLimits {
+        host_staging: 64,
+        device_inputs: 0,
+    };
+    let mut g = graph(&["a"]).graph().clone();
+    let state = g
+        .nodes()
+        .values()
+        .find(|n| n.op_type == "Relu")
+        .unwrap()
+        .outputs()[0]
+        .unwrap();
+    let input = g.create_named_value("increment", Float32, static_shape([4]));
+    let sum = g.create_named_value("sum", Float32, static_shape([4]));
+    g.add_input(input);
+    g.add_output(sum);
+    g.insert_node(Node::new(
+        NodeId(0),
+        "Add",
+        vec![Some(state), Some(input)],
+        vec![sum],
+    ));
+    let mut cpu = InvocationSession::new(
+        g,
+        Arc::new(nxrt_loader::WeightStore::new()),
+        ExecutionProviderOrder::new(Arc::new(CpuExecutionProvider::new().unwrap())),
+        &[("a", owner.clone())],
+    )?
+    .bind_slots(&[SlotBinding {
+        slot: "a",
+        input: "a",
+        successor: Some("a_next"),
+    }])?;
+    let link = |output| TensorLink {
+        output,
+        input: "increment",
+    };
+    let reserve = || head.reserve(old.version());
+    let first = program
+        .plan_step(reserve()?)?
+        .stage_to_host(&host, limits, &[])?;
+    assert_eq!(first.inspect()?.len(), 2);
+    assert_eq!(
+        first.inspect()?["left"].as_tensor().unwrap().to_vec_f32(),
+        [2.; 4]
+    );
+    assert!(first.then(&mut cpu, &[link("a_next")], &[]).is_err());
+    assert!(std::ptr::eq(head.pin()?.get(), old.get()));
+    let ticket = reserve()?;
+    let cancel = ticket.cancellation();
+    let late = program
+        .plan_step(ticket)?
+        .submit_to_host(&host, limits, &[])?
+        .finish()?
+        .then(&mut cpu, &[link("right")], &[])?;
+    cancel.cancel();
+    let retry = reserve()?;
+    assert!(late.inspect().is_err());
+    assert!(late.publish_to_host().is_err());
+    let receipt = retry.receipt();
+    let pending = program
+        .plan_step(retry)?
+        .submit_to_host(&host, limits, &[])?;
+    drop(program);
+    let pending = pending.finish()?.then(&mut cpu, &[link("right")], &[])?;
+    assert!(receipt.outcome().is_none());
+    assert!(std::ptr::eq(head.pin()?.get(), old.get()));
+    let (moved, result) = pending.publish_to_host()?;
+    assert_eq!(head.version(), Err(StateConflict::Revoked));
+    assert_eq!(moved.version()?.epoch(), 1);
+    assert_eq!(result.outputs.len(), 1);
+    assert_eq!(
+        result.outputs["sum"].as_tensor().unwrap().to_vec_f32(),
+        [9.; 4]
+    );
+    assert_eq!(
+        result.state.get().get("b")?.export_fields()?[0]
+            .1
+            .to_vec_f32(),
+        [7.; 4]
+    );
+    Ok(())
+}
+
+#[test]
+fn fixed_host_result_reserves_the_whole_cut_before_copy_or_dispatch() -> Result<()> {
+    let owner = BundleOwner::new();
+    let bindings = ["a", "b"].map(|input| FixedBundleBinding {
+        input,
+        slot: input,
+        owner: &owner,
+    });
+    let first = bound(&["a", "b"], &bindings)?;
+    let mut target = bound_source(
+        &NativeStateGraph::new(tapped(&["b", "a"], &["right", "left"]), &[]).unwrap(),
+        &bindings,
+    )?;
+    let source = super::transition::Source::default();
+    let head = StateHandle::new(first.origin.version(Box::new(source.clone())));
+    let old = head.pin()?;
+    let reserve = || head.reserve(old.version());
+    let host = HostTensorAllocator::standalone();
+    let limits = ResidentTransferLimits {
+        host_staging: 64,
+        device_inputs: 32,
+    };
+    let err = target
+        .plan_step(reserve()?)?
+        .submit_to_host(
+            &host,
+            ResidentTransferLimits {
+                host_staging: 63,
+                ..limits
+            },
+            &[],
+        )
+        .err()
+        .unwrap();
+    assert!(err.to_string().contains("64 Host staging bytes"), "{err}");
+    let (cpu, _, _, memory) = crate::host_tensor_tests::fixture(48);
+    let small = HostTensorAllocator::new(cpu)?;
+    assert!(matches!(
+        target
+            .plan_step(reserve()?)?
+            .stage_to_host(&small, limits, &[]),
+        Err(SessionError::CheckpointAllocation { index: 1, .. })
+    ));
+    assert_eq!(memory.retained_bytes(), 0);
+    assert_eq!(source.reads.get(), 0);
+    let (cpu, _, _, memory) = crate::host_tensor_tests::fixture(64);
+    let exact = HostTensorAllocator::new(cpu)?;
+    let pending = target
+        .plan_step(reserve()?)?
+        .submit_to_host(&exact, limits, &[])?;
+    let result = pending.finish()?;
+    assert_eq!(
+        result.inspect()?["right"]
+            .as_tensor()
+            .unwrap()
+            .try_as_host_bytes()?,
+        &[2; 16]
+    );
+    assert_eq!(
+        result.inspect()?["left"]
+            .as_tensor()
+            .unwrap()
+            .try_as_host_bytes()?,
+        &[1; 16]
+    );
+    drop(result);
+    memory.trim_idle(u64::MAX)?;
+    assert_eq!(source.reads.get(), 1);
+    assert!(std::ptr::eq(head.pin()?.get(), old.get()));
+
+    // Both ordinary outputs were written before reading the successor failed.
+    let mut faulty = Driver::new(target.storage(), None);
+    faulty.next_result = Some(Box::new(Snapshot(Vec::new().into())));
+    target.kernel = Box::new(faulty);
+    let err = target
+        .plan_step(reserve()?)?
+        .stage_to_host(&exact, limits, &[])
+        .err()
+        .unwrap();
+    assert!(err.to_string().contains("read fault"), "{err}");
+    assert!(std::ptr::eq(head.pin()?.get(), old.get()));
+    let checkpoint = old.host_checkpoint(&host, 32)?;
+    let writer = checkpoint.take_over_fixed(&head)?;
+    let ready = target
+        .plan_step_from_host(writer.reserve(checkpoint.version())?)?
+        .stage_to_host(
+            &host,
+            ResidentTransferLimits {
+                host_staging: 64,
+                ..limits
+            },
+            &[],
+        )?;
+    let result = ready.publish()?;
+    assert_eq!(writer.version()?.epoch(), 1);
+    assert_eq!(
+        result.outputs["right"]
+            .as_tensor()
+            .unwrap()
+            .try_as_host_bytes()?,
+        &[2; 16]
+    );
+    Ok(())
+}
+
+#[test]
+fn host_return_reuses_fields_across_a_three_slot_rotation() -> Result<()> {
+    let owner = BundleOwner::new();
+    let bindings = ["a", "b", "c"].map(|input| FixedBundleBinding {
+        input,
+        slot: input,
+        owner: &owner,
+    });
+    let mut source = bound(&["a", "b", "c"], &bindings)?;
+    let head = StateHandle::new(source.seed(&[view(&[1; 4]), view(&[2; 4]), view(&[3; 4])])?);
+    let graph = tapped(&["c", "a", "b"], &["third", "first", "second"]);
+    let mut target = bound_source(&NativeStateGraph::new(graph, &[]).unwrap(), &bindings)?;
+    let limits = ResidentTransferLimits {
+        host_staging: 96,
+        device_inputs: 48,
+    };
+    let (cpu, _, _, _) = crate::host_tensor_tests::fixture(96);
+    let (_, result) = target
+        .plan_step(head.reserve(&head.version()?)?)?
+        .stage_to_host(&HostTensorAllocator::new(cpu)?, limits, &[])?
+        .publish_to_host()?;
+    // Verification exports independent copies outside the 96-byte grant.
+    let inspection = HostTensorAllocator::standalone();
+    for (slot, name, value) in [("a", "first", 1), ("b", "second", 2), ("c", "third", 3)] {
+        let expected = [value; 4].map(u32::to_ne_bytes).concat();
+        assert_eq!(
+            result.outputs[name]
+                .as_tensor()
+                .unwrap()
+                .try_as_host_bytes()?,
+            expected
+        );
+        assert_eq!(
+            result
+                .state
+                .get()
+                .get(slot)?
+                .export_fields_in(&inspection)?[0]
+                .1
+                .try_as_host_bytes()?,
+            expected
+        );
+    }
+    Ok(())
+}

@@ -423,15 +423,22 @@ use crate::{
 use nxrt_ep_api::{DevicePtr, DevicePtrMut};
 
 fn bound(names: &[&str], bindings: &[FixedBundleBinding<'_>]) -> Result<FixedBundleProgram> {
+    bound_source(&graph(names), bindings)
+}
+
+fn bound_source(
+    source: &NativeStateGraph,
+    bindings: &[FixedBundleBinding<'_>],
+) -> Result<FixedBundleProgram> {
     let ep = CpuExecutionProvider::new().unwrap();
     let storage = FeedbackStorage {
-        state_bytes: 16 * names.len(),
-        bank_bytes: 32 * names.len(),
+        state_bytes: 16 * source.graph().inputs().len(),
+        bank_bytes: 32 * source.graph().inputs().len(),
         ..STORAGE
     };
     let offers = [Offer::Unreachable, Offer::Copy(storage)];
     let choice = FixedBundleProgram::select_from(
-        &graph(names),
+        source,
         offers.iter().map(|c| {
             (
                 &ep as &dyn ExecutionProvider,

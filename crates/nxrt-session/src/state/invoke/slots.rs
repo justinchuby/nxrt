@@ -91,13 +91,14 @@ pub struct PendingInvocation<T = StateSlots> {
 }
 
 impl<T> PendingInvocation<T> {
-    pub(in crate::state) fn from_fixed(ticket: WriteTicket<T>, state: StateSlots) -> Self {
+    pub(in crate::state) fn from_fixed(
+        ticket: WriteTicket<T>,
+        state: StateSlots,
+        outputs: HashMap<String, SessionOutput>,
+    ) -> Self {
         Self {
             ticket,
-            point: Candidate {
-                state,
-                outputs: HashMap::new(),
-            },
+            point: Candidate { state, outputs },
         }
     }
 

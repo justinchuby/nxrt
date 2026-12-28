@@ -139,7 +139,7 @@ impl FixedBundleProgram {
     }
 }
 
-impl<Source> FixedBundleStep<'_, Source> {
+impl<'a, Source> FixedBundleStep<'a, Source> {
     /// Logical transfer payload only. The pool already owns the destination
     /// banks. A fresh readback must stage the entire cut at once.
     pub fn transfer(&self) -> ResidentTransfer {
@@ -171,10 +171,7 @@ impl<Source> FixedBundleStep<'_, Source> {
         inputs: &[TensorView],
         outputs: &mut [TensorMut],
     ) -> Result<ReadyFixedBundleStep<Source>> {
-        let (ticket, candidate) = self.dispatch(host, limits, |target, base| {
-            target.stage(base, inputs, outputs)
-        })?;
-        Ok(ReadyFixedBundleStep { ticket, candidate })
+        self.prepare(host, limits, None)?.stage(inputs, outputs)
     }
 
     /// Once accepted, the submission retains every input lease through
@@ -186,17 +183,55 @@ impl<Source> FixedBundleStep<'_, Source> {
         limits: ResidentTransferLimits,
         inputs: &[TensorView],
     ) -> Result<PendingFixedBundleStep<Source>> {
-        let (ticket, pending) =
-            self.dispatch(host, limits, |target, base| target.submit(base, inputs))?;
-        Ok(PendingFixedBundleStep { ticket, pending })
+        self.prepare(host, limits, None)?.submit(inputs, ())
     }
 
-    fn dispatch<T>(
+    fn reserve_return(
+        &self,
+        host: &HostTensorAllocator,
+        limits: ResidentTransferLimits,
+    ) -> Result<FixedHostReadback> {
+        self.ticket.ensure_active()?;
+        self.transfer().admit(limits)?;
+        self.target.reserve_return(host, limits)
+    }
+
+    /// Run privately and return both the successor slots and ordinary
+    /// outputs for Host chaining under this ticket. Budget host_return_bytes()
+    /// for staging. The input bridge shares those allocations.
+    pub fn stage_to_host(
         self,
         host: &HostTensorAllocator,
         limits: ResidentTransferLimits,
-        run: impl FnOnce(&mut FixedBundleProgram, &FixedBundleVersion) -> Result<T>,
-    ) -> Result<(WriteTicket<Source>, T)> {
+        inputs: &[TensorView],
+    ) -> Result<PendingInvocation<Source>> {
+        let mut destination = self.reserve_return(host, limits)?;
+        let ready = self
+            .prepare(host, limits, Some(&mut destination))?
+            .stage(inputs, &mut destination.views()?)?;
+        destination.complete(ready.ticket, ready.candidate)
+    }
+
+    /// Reserve the complete Host result before submitting the forward.
+    /// Wait or cancel as for a normal fixed submission. Finish takes no
+    /// external buffers and returns the private Host invocation.
+    pub fn submit_to_host(
+        self,
+        host: &HostTensorAllocator,
+        limits: ResidentTransferLimits,
+        inputs: &[TensorView],
+    ) -> Result<PendingFixedBundleStep<Source, FixedHostReadback>> {
+        let mut destination = self.reserve_return(host, limits)?;
+        self.prepare(host, limits, Some(&mut destination))?
+            .submit(inputs, destination)
+    }
+
+    fn prepare(
+        self,
+        host: &HostTensorAllocator,
+        limits: ResidentTransferLimits,
+        reuse: Option<&mut FixedHostReadback>,
+    ) -> Result<PreparedDispatch<'a, Source>> {
         self.ticket.ensure_active()?;
         self.transfer().admit(limits)?;
         // A known shortage should not trigger an expensive readback.
@@ -215,32 +250,72 @@ impl<Source> FixedBundleStep<'_, Source> {
             )));
         }
         self.ticket.ensure_active()?;
-        let mut upload = |checkpoint: &StateSlots| {
-            self.ticket.ensure_active()?;
-            self.target
-                .upload(checkpoint, limits.device_inputs)
-                .map(Backing::Private)
-        };
         let base = match self.input {
             Input::Shared(bank) => bank,
-            Input::Checkpoint(slots) => upload(slots.get())?,
-            Input::ViaHost(source) => upload(&source.get().checkpoint(host, limits.host_staging)?)?,
+            Input::Checkpoint(slots) => {
+                Backing::Private(self.target.upload(slots.get(), limits.device_inputs)?)
+            }
+            Input::ViaHost(source) => Backing::Private(match reuse {
+                Some(scratch) => scratch.bridge(source.get(), self.target, &self.ticket)?,
+                None => {
+                    let saved = source.get().checkpoint(host, limits.host_staging)?;
+                    self.ticket.ensure_active()?;
+                    self.target.upload(&saved, limits.device_inputs)?
+                }
+            }),
         };
         self.ticket.ensure_active()?;
-        let result = run(self.target, base.get())?;
-        Ok((self.ticket, result))
+        Ok(PreparedDispatch {
+            ticket: self.ticket,
+            target: self.target,
+            base,
+        })
+    }
+}
+
+struct PreparedDispatch<'a, Source> {
+    ticket: WriteTicket<Source>,
+    target: &'a mut FixedBundleProgram,
+    base: Backing<FixedBundleVersion>,
+}
+
+impl<Source> PreparedDispatch<'_, Source> {
+    fn stage(
+        self,
+        inputs: &[TensorView],
+        outputs: &mut [TensorMut],
+    ) -> Result<ReadyFixedBundleStep<Source>> {
+        let candidate = self.target.stage(self.base.get(), inputs, outputs)?;
+        Ok(ReadyFixedBundleStep {
+            ticket: self.ticket,
+            candidate,
+        })
+    }
+
+    fn submit<D>(
+        self,
+        inputs: &[TensorView],
+        destination: D,
+    ) -> Result<PendingFixedBundleStep<Source, D>> {
+        let pending = self.target.submit(self.base.get(), inputs)?;
+        Ok(PendingFixedBundleStep {
+            ticket: self.ticket,
+            pending,
+            destination,
+        })
     }
 }
 
 /// On drop, release the ticket before any potentially blocking device wait.
 /// No public operation can reassign the result to a different attempt.
 #[must_use = "finish the step or discard it to abort the write"]
-pub struct PendingFixedBundleStep<Source = FixedBundleVersion> {
+pub struct PendingFixedBundleStep<Source = FixedBundleVersion, Destination = ()> {
     ticket: WriteTicket<Source>,
     pending: PendingFixedBundle,
+    destination: Destination,
 }
 
-impl<Source> PendingFixedBundleStep<Source> {
+impl<Source, Destination> PendingFixedBundleStep<Source, Destination> {
     pub fn wait_timeout(&self, timeout: Duration) -> bool {
         self.pending.wait_timeout(timeout)
     }
@@ -257,7 +332,9 @@ impl<Source> PendingFixedBundleStep<Source> {
         drop(self.ticket);
         self.pending.try_into_drain().map_err(LocalFixedBundleDrain)
     }
+}
 
+impl<Source> PendingFixedBundleStep<Source> {
     /// Finish into private outputs. Skip output delivery if cancellation
     /// already won. The final publication still checks for racing cancels.
     pub fn finish(self, outputs: &mut [TensorMut]) -> Result<ReadyFixedBundleStep<Source>> {
@@ -270,6 +347,23 @@ impl<Source> PendingFixedBundleStep<Source> {
             ticket: self.ticket,
             candidate,
         })
+    }
+}
+
+impl<Source> PendingFixedBundleStep<Source, FixedHostReadback> {
+    pub fn finish(self) -> Result<PendingInvocation<Source>> {
+        let Self {
+            ticket,
+            pending,
+            mut destination,
+        } = self;
+        let submitted = PendingFixedBundleStep {
+            ticket,
+            pending,
+            destination: (),
+        };
+        let ready = submitted.finish(&mut destination.views()?)?;
+        destination.complete(ready.ticket, ready.candidate)
     }
 }
 
@@ -317,7 +411,11 @@ impl<Source> ReadyFixedBundleStep<Source> {
         self.ticket.ensure_active()?;
         let slots = self.candidate.into_slots(host, limit)?;
         self.ticket.ensure_active()?;
-        Ok(PendingInvocation::from_fixed(self.ticket, slots))
+        Ok(PendingInvocation::from_fixed(
+            self.ticket,
+            slots,
+            Default::default(),
+        ))
     }
 
     /// Prepare a complete recovery copy under the same reservation.

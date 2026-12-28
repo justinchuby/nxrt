@@ -4,7 +4,7 @@ mod checkpoint;
 mod step;
 use super::*;
 use crate::state::StateSlots;
-pub use checkpoint::{FixedBundleBinding, FixedBundleUpload};
+pub use checkpoint::{FixedBundleBinding, FixedBundleUpload, FixedHostReadback};
 use nxrt_ep_api::{
     EpError, TensorMut, TensorView,
     state_region::{
@@ -26,6 +26,7 @@ struct Origin {
     provider: String,
     device: DeviceId,
     slots: Option<checkpoint::Slots>,
+    outputs: checkpoint::HostOutputs,
 }
 
 impl Origin {
@@ -70,6 +71,7 @@ pub struct PreparedFixedBundle {
     device: DeviceId,
     state_bytes: usize,
     schema: Vec<(String, BundleSpec)>,
+    outputs: checkpoint::HostOutputs,
     factory: Arc<dyn FixedBundleFactory>,
 }
 
@@ -93,6 +95,7 @@ impl PreparedFixedBundle {
         let origin = Arc::new(Origin {
             provider: self.provider.clone(),
             device: self.device,
+            outputs: self.outputs.clone(),
             slots,
         });
         let kernel = self
@@ -189,6 +192,7 @@ impl FixedBundleProgram {
             let origin = Arc::new(Origin {
                 provider: ep.name().to_owned(),
                 device: ep.device_id(),
+                outputs: checkpoint::HostOutputs::capture(source, slots.is_some()),
                 slots,
             });
             let kernel = compiler
@@ -244,6 +248,7 @@ impl FixedBundleProgram {
             provider: self.origin.provider.clone(),
             device: self.origin.device,
             state_bytes: self.storage.state_bytes,
+            outputs: self.origin.outputs.clone(),
             schema: self
                 .origin
                 .slots

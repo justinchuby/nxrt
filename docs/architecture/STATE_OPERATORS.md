@@ -401,9 +401,32 @@ at its original base.
 `into_host` checks the entire logical payload against the limit. It uses
 the current candidate's own standby if present, otherwise reads back its
 fields. It releases the candidate bank and returns a private Host invocation
-with no ordinary outputs. Only state crosses these boundaries. Inspect
-Host outputs before planning the next device call and keep caller-owned
-device outputs private until commit.
+with no ordinary outputs. Keep caller-owned device outputs private until
+commit. Inspect Host outputs before planning the next device call.
+
+When the next Host graph also consumes ordinary outputs, ask the fixed
+program to return both named tensors and successor slots together.
+
+```rust,ignore
+let bytes = encoder.host_return_bytes()?;
+let plan = first.plan_fixed(&mut encoder)?;
+let limits = choose_limits_for_return(plan.transfer(), bytes)?;
+let encoded = plan.submit_to_host(&host, limits, &input)?.finish()?;
+let links = [TensorLink { output: "features", input: "frame" }];
+let result = encoded.then(&mut check, &links, final_feeds)?.publish()?;
+```
+
+`stage_to_host` is the synchronous equivalent. This route requires bound
+slots and unique, named ordinary outputs with static shapes and fixed-width
+element types. State successors travel by slot and cannot be linked by
+tensor name. The Host allocator reserves all ordinary outputs and all
+fields before transfer or dispatch. Budget the larger of the input bridge
+and `host_return_bytes()` for Host staging, plus the usual device input
+allowance. The bridge reads into the future successor buffers in producer
+order. Once upload returns, those buffers can be overwritten in consumer
+order. A failed readback drops the entire private result. On success the
+Host step can run after the candidate bank is released, still under the
+original reservation.
 
 |Original writer|Final private value|Commit|
 |---|---|---|

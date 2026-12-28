@@ -1116,6 +1116,12 @@ transfer allowance. A 64-byte readback releases the final bank. Both banks
 and the lane are free before publication. The fork advances once and the
 original writer remains unchanged.
 
+The same test links an ordinary ANE output directly into the CPU input.
+With a fresh fork at (5, 12) and input 2, ANE returns 21 and (7, 19).
+The 96-byte Host result frees both banks and the lane before CPU runs.
+CPU consumes 21 and both fields, producing 68 and (28, 47). Check that
+the original fork pin remains current until one publication at epoch 1.
+
 The deterministic tests also refuse a short readback limit, a partial
 group and a second transfer without allowance. Inject source loss,
 cancellation during readback and failure while finishing the second
@@ -1506,6 +1512,7 @@ completed invocation from the caller's decision to publish it.
 |Delayed tool result|Reject the old version even after slot reuse.|
 |Cancel after sampling|Accept two of four candidates. Retry and compare with uninterrupted generation.|
 |Fixed output preservation|Refuse 63 B for 32 B of output plus a 32 B input bridge before readback. Refuse insufficient backing for the second output. Inject failure after writing one output, cancel after completion, discard a pending submission and fail a standby. Check old handles and bytes, then retry both fixed and Host writer publication.|
+|Fixed outputs linked to Host|Fit two 16 B outputs and two 16 B slots into 64 B including the input bridge. Refuse 63 B or a failed slot allocation before the first read. Rotate three slots and verify all names and bytes. Fail readback after writing outputs, reject a state name as a tensor link and cancel after the next Host graph. Retry from the unchanged version.|
 |Sibling failure or veto|Retain the published output and state together. A lost transfer quarantines both endpoints.|
 |Owned Device startup|Fill the entire 20 B Host grant with a 4 B slot and a 16 B slot. Verify the plugin reads the original address, transfers 20 B and starts at epoch zero with exact values. After trimming idle memory, expect 0 B on success and only the second 16 B slot retained after losing its upload fence. A failed upload from a shared checkpoint instead retains its whole 20 B pin.|
 |Device allocation refusal|Let the payload limit pass, then reject the second Device input during startup, checkpoint upload, cross-runtime handoff, standby publication and growth. Expect zero bytes transferred in either direction, no retained inputs, the original version and a successful retry.|
