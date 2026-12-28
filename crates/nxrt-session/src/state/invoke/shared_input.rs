@@ -172,6 +172,18 @@ impl SharedStateInput {
         Ok(self.kv()?.1)
     }
 
+    /// Check that all consumers and the selected store can recover these
+    /// exact rows before acquiring staging storage for a checkpoint.
+    pub fn check_exact_kv_import(&self, history: KvHistory) -> Result<()> {
+        let (owner, requirements) = self.kv()?;
+        if !requirements.accepts(history) {
+            return Err(rejected(format!(
+                "cannot restore KV history {history:?}, select a graph accepting {requirements:?}"
+            )));
+        }
+        owner.check_exact_import(history)
+    }
+
     pub fn bundle_spec(&self) -> Option<&state::BundleSpec> {
         match &self.0 {
             Input::Bundle(b, _) => Some(&b.spec),

@@ -1747,6 +1747,56 @@ The [mixed workflow tests](../../crates/nxrt-engine/tests/state_kv_pages/invoke/
 check same-turn visibility, page release, cancellation, capacity exhaustion,
 isolation and independent forks.
 
+### Managed checkpoint files
+
+An edit within one run can reuse a pinned worker. Restarting after the
+process exits requires the logical values and a fresh owner. For explicit
+`ManagedWorkflow` execution, opt in on **every** opaque group under
+`pipeline.workflow.slot_groups` and allow branching.
+
+```yaml
+recovery: {branch_access: allowed}
+checkpoint: {adapter: pkg.nxrt.state.slots, version: "1"}
+```
+
+```rust,ignore
+let cut = program.checkpoint(&state)?;
+let bytes = program.save_checkpoint(&cut, deployment_digest, path, limits)?;
+// A new process opens the same program, possibly with a different KV store.
+let mut input = std::fs::File::open(path)?;
+let mut state = reopened.read_checkpoint(deployment_digest, &mut input, limits)?;
+let outputs = reopened.run_tensors(&mut state, next_inputs)?;
+```
+
+The application supplies a trusted 32-byte content digest on both ends.
+Cover the selected entrypoint, graphs, external weights, adapters and any
+other dependencies that affect results. For a self-contained archive with
+one entrypoint, use the verified archive digest. For programmatic graphs
+the host owns that identity. NXRT combines it with the resolved workflow.
+Keep the digest independent of the checkpoint and authenticate the file
+before loading. The SHA-256 checksum detects accidental damage.
+
+`NXRTWS01` carries one committed turn, ordered logical slots, semantic
+tensor carries and output cursors. Tensor cells must be workflow-owned.
+Private groups, tensor service groups, runtime-owned cells, hidden kernel
+state and generation accounting are outside this adapter. A direct
+component call or the generation engine cannot provide this service.
+The separate Native component format retains its own identity and marker.
+
+The little-endian payload uses exact FP32 KV pairs and byte-addressable
+numeric bundle fields in schema order. Check the destination contracts,
+store capabilities and KV capacity before reading payloads. File limits
+bound total bytes, manifest size, entries and logical rows per KV slot.
+Budget for the retained cut and Host staging of one slot at a time in
+addition to destination storage. No page tables, device handles, writer
+authority or replay lineage survive restart. Only return a fresh worker
+after validating the complete payload, checksum and EOF.
+
+`save_checkpoint` syncs a staged file and atomically replaces the target
+in the same directory. The host handles directory durability and writer
+coordination. For a custom store, use `write_checkpoint` and publish only
+after successful completion. Discard partial writes.
+
 ### Handing a committed bundle to another workflow
 
 A streaming encoder can pass history to a later processing stage. A prompt

@@ -29,16 +29,22 @@ pub use workflow::{
 
 struct BundlePolicy {
     blocked_branch: Option<String>,
+    private_group: Option<String>,
 }
 
 impl BundlePolicy {
     fn resolve(compiled: &nxrt_metadata::lowering::CompiledWorkflow) -> Result<Self> {
+        use nxrt_metadata::extensions::{
+            ExtensionConsumerSupport, ExtensionSurface, SLOT_CHECKPOINT_V1, admit_exact,
+        };
+        let mut private_group = None;
         let mut blocked_branch = None;
         for (group, g) in compiled.state_plan().tensor_groups() {
             ensure!(
                 g.extension.is_none() && g.checkpoint.is_none() && g.retention.is_none(),
                 "tensor group {group} needs a retention, checkpoint or extension service"
             );
+            private_group.get_or_insert_with(|| format!("tensor group {group}"));
             if g.recovery.branch_access == BranchAccess::Denied {
                 blocked_branch.get_or_insert_with(|| format!("tensor group {group}"));
             }
@@ -46,14 +52,51 @@ impl BundlePolicy {
 
         for (group, g) in compiled.state_plan().opaque_slots().groups() {
             ensure!(
-                g.extension.is_none() && g.checkpoint.is_none() && g.retention.is_none(),
-                "slot_groups.{group} requires an extension, checkpoint or retention service unavailable for direct invocation"
+                g.extension.is_none() && g.retention.is_none(),
+                "slot_groups.{group} requires an unavailable extension or retention service, supply a plain slot group"
             );
+            if let Some(c) = &g.checkpoint {
+                let scope = "explicit managed workflow slots";
+                let support = if c.adapter == SLOT_CHECKPOINT_V1.identity
+                    && c.version == SLOT_CHECKPOINT_V1.version
+                {
+                    ExtensionConsumerSupport::Supported { scope }
+                } else {
+                    ExtensionConsumerSupport::Unsupported {
+                        scope,
+                        reason: "this adapter cannot encode opaque slots",
+                        guidance: "use pkg.nxrt.state.slots@1 or omit checkpoint for private state",
+                    }
+                };
+                admit_exact(
+                    ExtensionSurface::StateCheckpoint,
+                    &c.adapter,
+                    &c.version,
+                    format!("pipeline.workflow.slot_groups.{group}.checkpoint"),
+                    support,
+                    "use pkg.nxrt.state.slots@1 or omit checkpoint for private state",
+                )?;
+            } else {
+                private_group.get_or_insert_with(|| format!("slot_groups.{group}"));
+            }
             if g.recovery.branch_access == BranchAccess::Denied {
                 blocked_branch.get_or_insert_with(|| format!("slot_groups.{group}"));
             }
         }
-        Ok(Self { blocked_branch })
+        Ok(Self {
+            blocked_branch,
+            private_group,
+        })
+    }
+
+    fn require_private(compiled: &nxrt_metadata::lowering::CompiledWorkflow) -> Result<()> {
+        for (name, group) in compiled.state_plan().opaque_slots().groups() {
+            ensure!(
+                group.checkpoint.is_none(),
+                "slot_groups.{name}.checkpoint requires an explicit ManagedWorkflow, omit checkpoint for private execution"
+            );
+        }
+        Ok(())
     }
 
     fn require_branch(&self) -> Result<()> {
@@ -279,6 +322,7 @@ impl ManagedComponents {
                 && compiled.state_plan().tensor_groups().next().is_none(),
             "direct opaque execution cannot coordinate workflow tensor state or external effects"
         );
+        BundlePolicy::require_private(&compiled)?;
         Self::bind_plan(view, &compiled, sessions)
     }
 

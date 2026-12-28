@@ -23,7 +23,7 @@ pub(super) struct Segments {
     // Always a dense, single-field bundle, even after a branch or handoff.
     pub(super) base: StateValue,
     pub(super) bytes: usize,
-    shape: Vec<usize>,
+    pub(super) shape: Vec<usize>,
     axis: usize,
     tail: Arc<Chunk>,
 }

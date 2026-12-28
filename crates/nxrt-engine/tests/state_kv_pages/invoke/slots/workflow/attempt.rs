@@ -657,3 +657,59 @@ fn cancellation_failure_and_discard_release_private_cuts() -> anyhow::Result<()>
     assert_eq!(store.live_page_counts()?, (0, 0));
     Ok(())
 }
+
+#[test]
+fn checkpoint_restores_tensor_carries_rng_and_both_kv_slots() -> anyhow::Result<()> {
+    let mut w = spec()?;
+    let bind = |spec: &WorkflowSpec| {
+        bind_program(
+            &KvOwner::with_store(12.try_into()?, Arc::new(pool(32)?)),
+            spec,
+            ProcessorAllocationScope::standalone(8 * 1024 * 1024),
+        )
+    };
+    let adapter = |version: &str| {
+        serde_json::from_value(
+            serde_json::json!({"adapter":"pkg.nxrt.state.slots","version":version}),
+        )
+    };
+    w.slot_groups.get_mut("history").unwrap().checkpoint = Some(adapter("2")?);
+    assert!(format!("{:#}", bind(&w).err().unwrap()).contains("pkg.nxrt.state.slots"));
+    for group in w.slot_groups.values_mut() {
+        group.checkpoint = Some(adapter("1")?);
+    }
+    // Group consent cannot authorize unrelated runtime-private cells.
+    let private = bind(&w)?;
+    let cut = private.checkpoint(&private.start(&[])?)?;
+    let mut file = Vec::new();
+    let error = private
+        .write_checkpoint(&cut, [7; 32], &mut file, Default::default())
+        .unwrap_err();
+    assert!(error.to_string().contains("private"));
+    assert!(file.is_empty());
+    drop((private, cut));
+    for cell in w.state.values_mut() {
+        cell.management = nxrt_metadata::StateManagement::Workflow;
+        cell.release_boundary = None;
+    }
+    let mut p = bind(&w)?;
+    let mut state = p.start(&[])?;
+    p.run_tensors(&mut state, step_inputs(Some(1.), 1)?)?;
+    p.write_checkpoint(
+        &p.checkpoint(&state)?,
+        [7; 32],
+        &mut file,
+        Default::default(),
+    )?;
+    drop((state, p));
+    let mut p = bind(&w)?;
+    let mut state = p.read_checkpoint([7; 32], &mut file.as_slice(), Default::default())?;
+    assert_eq!(state.turn(), 1);
+    check_output(
+        &p.run_tensors(&mut state, step_inputs(Some(2.), 1)?)?,
+        &[1., 2.],
+        2,
+    )?;
+    history(&state, &[1., 3.])?;
+    Ok(())
+}

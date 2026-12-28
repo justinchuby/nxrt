@@ -268,21 +268,20 @@ impl KvOwner {
     }
 
     pub(super) fn check_migration(&self, source: &StateValue) -> Result<()> {
-        let kv = source.kv()?;
-        if kv.history.length > self.capacity().get() {
+        source.check_exact_export()?;
+        self.check_exact_import(source.history()?)
+    }
+
+    pub(super) fn check_exact_import(&self, history: KvHistory) -> Result<()> {
+        if history.length > self.capacity().get() {
             return Err(rejected(format!(
                 "cannot migrate {} rows into KV capacity {}, choose a larger owner",
-                kv.history.length,
+                history.length,
                 self.capacity()
             )));
         }
-        if let Backing::Stored { value, .. } = &kv.backing
-            && !value.supports_exact_export()
-        {
-            return Err(rejected("store cannot guarantee exact KV export, share the owner or restore a complete history".into()));
-        }
         if let Some(store) = &self.0.store {
-            store.check_exact_import(kv.history)?;
+            store.check_exact_import(history)?;
         }
         Ok(())
     }
@@ -401,6 +400,29 @@ fn kv_export_bytes(h: KvHistory) -> Result<usize> {
 }
 
 impl StateValue {
+    /// Require lossless export before checkpointing. Ordinary inspection
+    /// may also be supported by stores with approximate representations.
+    pub fn check_exact_export(&self) -> Result<()> {
+        if let Snapshot::Kv(kv) = self.0.as_ref()
+            && let Backing::Stored { value, .. } = &kv.backing
+            && !value.supports_exact_export()
+        {
+            return Err(rejected("store cannot guarantee exact KV export, share the owner or restore a complete history".into()));
+        }
+        Ok(())
+    }
+
+    /// Concrete shapes in bundle schema order, without materializing segments.
+    pub fn field_shapes(&self) -> Result<Vec<&[usize]>> {
+        match self.0.as_ref() {
+            Snapshot::Bundle(_, fields) => Ok(fields.iter().map(|f| f.shape.as_slice()).collect()),
+            Snapshot::Segments(parts) => Ok(vec![&parts.shape]),
+            Snapshot::Kv(_) => Err(rejected(
+                "expected TensorBundle, use history for KVCache".into(),
+            )),
+        }
+    }
+
     fn from_kv(kv: KvSnapshot) -> Self {
         Self(Arc::new(Snapshot::Kv(kv)))
     }

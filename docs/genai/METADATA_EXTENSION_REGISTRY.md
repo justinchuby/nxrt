@@ -51,6 +51,7 @@ Packages declare an extension only through its typed declaration location. The r
 | `onnx-genai.adapters.gguf@1` | adapter artifact loader | `v2.0` | `adapters.artifacts.<name>.weights[].loader_capability` | §9 | `nxrt_metadata::validate_adapter_service` | semantic-required (fail closed) | implemented |
 | `onnx-genai.adapters.hf-peft@1` | adapter artifact loader | `v2.0` | `adapters.artifacts.<name>.weights[].loader_capability` | §9 | `nxrt_metadata::validate_adapter_service` | semantic-required (fail closed) | implemented |
 | `onnx-genai.adapters.safetensors@1` | adapter artifact loader | `v2.0` | `adapters.artifacts.<name>.weights[].loader_capability` | §9 | `nxrt_metadata::validate_adapter_service` | semantic-required (fail closed) | implemented |
+| `pkg.nxrt.state.slots@1` | state checkpoint adapter | `v2.0` | `pipeline.workflow.slot_groups.<name>.checkpoint` | STATE_OPERATORS.md#managed-checkpoint-files | `nxrt_engine::managed::ManagedWorkflow` | semantic-required (fail closed) | implemented |
 | `onnx-genai.kv-checkpoint@1` | state checkpoint adapter | `v2.0` | `pipeline.workflow.serving.state_service.groups.<name>.checkpoint` | §12.6 | `nxrt_metadata::validation::validate_checkpoint_extension` | semantic-required (fail closed) | known, but unavailable (fail closed) |
 
 ## Open extension surfaces
