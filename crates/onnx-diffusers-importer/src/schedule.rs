@@ -436,6 +436,42 @@ mod request_tests {
     use std::sync::Arc;
 
     #[test]
+    fn edit_validates_the_full_grid_across_stride_changes() -> Result<()> {
+        // With 12 training entries and offset 2, six steps reach index
+        // 12 while both five and seven steps fit. Editing hides the top.
+        let source = Component {
+            class: "DDIMScheduler".into(),
+            config_path: Default::default(),
+            config: serde_json::json!({
+                "_class_name":"DDIMScheduler", "num_train_timesteps":12,
+                "beta_start":0.00085, "beta_end":0.012, "beta_schedule":"linear",
+                "steps_offset":2, "clip_sample":false
+            }),
+        };
+        let graph = source.sampling_grid(5)?.build(
+            nxrt_mobius::builder::Limits {
+                max_nodes: 256,
+                max_inline_bytes: 65536,
+            },
+            Some(0.5),
+        )?;
+        let mut session = InferenceSession::builder()
+            .model_graph(graph, Arc::new(nxrt_loader::WeightStore::new()))
+            .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused()?)
+            .build()?;
+        for n in (2..=12).chain([5, 6, 7]) {
+            let steps = Tensor::from_i64(&[], &[n])?;
+            let result = session.run(&[("steps", &steps)]);
+            let valid = source.sampling_grid(n as usize).is_ok();
+            assert_eq!(result.is_ok(), valid, "{n} steps");
+            if valid {
+                assert_eq!(result?[1].to_vec_i64(), [n / 2]);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn dynamic_rows_match_each_complete_schedule() -> Result<()> {
         for name in [
             "PNDMScheduler",
@@ -482,6 +518,14 @@ mod request_tests {
                     edited.run(&[("steps", &n), ("strength", &strength)])
                 }?)
             };
+            if !flow {
+                // The retained suffix fits, but the full schedule starts
+                // beyond the training table. Reject before slicing.
+                assert!(profile(1000).is_err());
+                assert!(run(1000, 0.5, 32, 32).is_err(), "{name}");
+                assert!(profile(999).is_ok());
+                run(999, 0.5, 32, 32)?;
+            }
             // Diffusers 0.35.2 get_timesteps, SD/SDXL vs FLUX. Include the
             // f64 default boundary (0.29f32 * 100 rounds up to exactly 29).
             for (steps, value, discrete_keep, flow_keep) in [
