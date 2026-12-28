@@ -8,7 +8,6 @@ use nxrt_ep_api::{
     KernelMatch, OpKey, OpRegistry, Result, TensorMut, TensorView,
 };
 use nxrt_ir::{DataType, DeviceId, DeviceType, Node, NodeId, Shape, TensorLayout, static_shape};
-#[cfg(feature = "ort-bridge")]
 use nxrt_ir::{FrozenGraph, Graph};
 
 /// A trivial kernel that does nothing but report success.
@@ -58,6 +57,7 @@ impl KernelFactory for TaggedFactory {
 struct MockEp {
     registry: OpRegistry,
     initialized: bool,
+    closed_only: bool,
 }
 
 impl MockEp {
@@ -77,11 +77,16 @@ impl MockEp {
         Self {
             registry,
             initialized: false,
+            closed_only: false,
         }
     }
 }
 
 impl ExecutionProvider for MockEp {
+    fn requires_closed_source_regions(&self) -> bool {
+        self.closed_only
+    }
+
     fn name(&self) -> &str {
         "mock_ep"
     }
@@ -283,28 +288,53 @@ fn mock_ep_supports_and_builds_kernel() {
 }
 
 #[test]
-fn ep_registry_lists_candidates_in_priority_order() {
+fn registry_order_preserves_closed_provider_declines_in_source_discovery() {
+    use nxrt_ep_api::source_region::{
+        NativeLeafDecline, NativeLeafNodePolicy, independent_source_regions,
+    };
+
     let mut registry = EpRegistry::new();
-    let id = registry.register(Box::new(MockEp::new()));
-    assert_eq!(registry.priority(), &[id]);
+    let leaf = registry.register(Box::new(MockEp::new()));
+    let mut closed = MockEp::new();
+    closed.closed_only = true;
+    let compiler = registry.register(Box::new(closed));
+    assert_eq!(registry.priority(), &[leaf, compiler]);
+    registry.set_priority(vec![compiler, leaf]);
 
-    let node = add_node();
-    let shapes = vec![static_shape([4]), static_shape([4])];
-    let layouts = vec![TensorLayout::contiguous(), TensorLayout::contiguous()];
-
-    let candidates =
-        registry.candidates_for_op(&node, 17, &shapes, &[DataType::Float32; 2], &layouts);
-    assert_eq!(candidates.len(), 1);
-    assert_eq!(candidates[0].0, id);
-    assert!(candidates[0].1.is_supported());
-
-    // An unsupported op yields no candidates.
-    let unsupported = Node::new(NodeId(1), "NoSuchOp", vec![], vec![]);
-    assert!(
-        registry
-            .candidates_for_op(&unsupported, 17, &[], &[], &[])
-            .is_empty()
+    let frozen = graph_chain(&[("Add", ""), ("NoSuchOp", "")]);
+    let view = frozen.view();
+    let graph = view.graph();
+    let providers = registry
+        .priority()
+        .iter()
+        .map(|&id| registry.get(id).unwrap());
+    let mut rows = independent_source_regions(
+        graph,
+        graph.topological_order().unwrap(),
+        providers,
+        |_, _| NativeLeafNodePolicy::ProbeProvider,
     );
+    for supported in [true, false] {
+        let (node, mut offers) = rows.next().unwrap().unwrap();
+        assert!(matches!(
+            offers.next().unwrap(),
+            Err(NativeLeafDecline::ClosedSourceRequired)
+        ));
+        let offer = offers.next().unwrap();
+        if supported {
+            let claim = offer.unwrap().into_claim(&view).unwrap();
+            assert_eq!(claim.node_ids, [node.id()]);
+            assert_eq!(claim.input_values, graph.inputs());
+            assert_eq!(
+                claim.output_values,
+                node.output_values().collect::<Vec<_>>()
+            );
+        } else {
+            assert!(matches!(offer, Err(NativeLeafDecline::Provider(_))));
+        }
+        assert!(offers.next().is_none());
+    }
+    assert!(rows.next().is_none());
 }
 
 #[test]
@@ -317,7 +347,6 @@ fn mock_ep_allocate_deallocate_roundtrip() {
     ep.deallocate(buf).unwrap();
 }
 
-#[cfg(feature = "ort-bridge")]
 fn graph_chain(ops: &[(&str, &str)]) -> FrozenGraph {
     let mut graph = Graph::new();
     graph.set_opset_import(String::new(), 17);
