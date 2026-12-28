@@ -1175,7 +1175,11 @@ during a Device submission. Reservation skips this table entirely.
 
 Workspace reservation, eager execution and replay share reusable port maps
 keyed by region-local value and role. Each invocation claims its slots again,
-including projected device ports and scoped Host inputs. Duplicate owners
+including projected device ports and scoped Host inputs. Persistent ports
+require the consuming region's provider instance and device. Check these
+before reserving workspace, attaching validation recipients, or changing a
+capture. A sibling sharing the original provider can reuse the binding.
+A different allocator on the same device must use its own binding. Duplicate owners
 are rejected before execution. Unclaimed slots are removed before shape
 binding. Only map and geometry storage survives in scratch, with source
 indices, byte extents and addresses cleared. The same scope guard owns the

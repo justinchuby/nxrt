@@ -16092,6 +16092,73 @@ fn persistent_region_groups_release_callers_and_reuse_only_capacity() {
 }
 
 #[test]
+fn whole_and_mixed_reject_foreign_persistent_ports_before_using_any_address() {
+    for reverse in [false, true] {
+        let [mut whole, mut mixed] = persistent_state_sessions();
+        let (session, other) = if reverse {
+            (&mut mixed, &whole)
+        } else {
+            (&mut whole, &mixed)
+        };
+        for foreign_port in ["x", "present"] {
+            let allocate = |owner: &crate::InferenceSession, name: &str| {
+                let shape = vec![4];
+                if name == "present" {
+                    owner
+                        .allocate_device_output_binding(
+                            name,
+                            DataType::Float32,
+                            shape.clone(),
+                            shape,
+                        )
+                        .unwrap()
+                } else {
+                    owner
+                        .allocate_device_binding(
+                            name,
+                            None::<String>,
+                            DataType::Float32,
+                            shape.clone(),
+                            shape,
+                        )
+                        .unwrap()
+                }
+            };
+            let mut bindings = ["present", "past", "x"].map(|name| allocate(session, name));
+            let index = if foreign_port == "x" { 2 } else { 0 };
+            let mut replacement = allocate(other, foreign_port);
+            assert_eq!(replacement.device(), bindings[index].device());
+            assert!(!Arc::ptr_eq(
+                replacement.allocator(),
+                bindings[index].allocator()
+            ));
+            std::mem::swap(&mut bindings[index], &mut replacement);
+            let tensor = |n| Tensor::from_f32(&[4], &[n; 4]).unwrap();
+            for (binding, n) in bindings.iter_mut().zip([77., 2., 3.]) {
+                binding.write_bytes(0, tensor(n).as_bytes()).unwrap();
+            }
+            let error = session
+                .run_with_device_bindings(&[], &mut bindings)
+                .expect_err("foreign port reached execution");
+            assert!(error.to_string().contains("allocation domain"), "{error}");
+            let error = session
+                .prepare_with_device_bindings(&[], &mut bindings)
+                .expect_err("foreign port reached reservation");
+            assert!(error.to_string().contains("allocation domain"), "{error}");
+            assert_eq!(bindings[0].read_bytes().unwrap(), tensor(77.).as_bytes());
+            std::mem::swap(&mut bindings[index], &mut replacement);
+            bindings[index]
+                .write_bytes(0, tensor(3.).as_bytes())
+                .unwrap();
+            session
+                .run_with_device_bindings(&[], &mut bindings)
+                .unwrap();
+            assert_eq!(bindings[0].read_bytes().unwrap(), tensor(5.).as_bytes());
+        }
+    }
+}
+
+#[test]
 fn persistent_region_rejects_ambiguous_ports_and_foreign_allocators_before_writing() {
     let [whole, mut mixed] = persistent_state_sessions();
     let allocate = |session: &crate::InferenceSession, input, output| {

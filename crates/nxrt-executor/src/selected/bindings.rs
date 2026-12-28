@@ -1876,6 +1876,33 @@ impl Executor {
         })
     }
 
+    /// A persistent port carries its allocator's addresses, validation
+    /// registrations and capture tokens. A matching device alone cannot
+    /// transfer those rights to another provider instance.
+    pub fn validate_binding_domain(&self, binding: &DeviceIoBinding) -> Result<()> {
+        binding.require_usable()?;
+        if !Arc::ptr_eq(binding.allocator(), &self.ep) || binding.device() != self.device_id() {
+            let name = binding
+                .output_name()
+                .unwrap_or_else(|| binding.input_name());
+            return Err(RuntimeError::Internal(format!(
+                "port '{name}' belongs to a different provider allocation domain. Allocate it through this session's '{}' provider on {:?}. Matching device IDs alone do not authorize reuse",
+                self.ep.name(),
+                self.device_id()
+            )));
+        }
+        Ok(())
+    }
+
+    pub(super) fn validate_binding_domains(
+        &self,
+        bindings: &[DeviceIoBinding],
+        regional: &[RegionBinding<'_>],
+    ) -> Result<()> {
+        ports(bindings, regional)
+            .try_for_each(|(binding, _, _)| self.validate_binding_domain(binding))
+    }
+
     pub fn run_with_device_bindings(
         &mut self,
         inputs: &[(&str, &Tensor)],
@@ -1963,6 +1990,7 @@ impl Executor {
                 ),
             ));
         }
+        self.validate_binding_domains(bindings, &[])?;
         if self.cap().device_graph_token.is_some() {
             self.reset_device_graph()?;
         }
@@ -2052,6 +2080,8 @@ impl Executor {
         &mut self,
         bindings: &mut [DeviceIoBinding],
     ) -> Result<DeviceGraphReplayResult> {
+        // A foreign call must not retire the owner's installed graph.
+        self.validate_binding_domains(bindings, &[])?;
         // Fast replay bypasses the scoped runner, so it must drive the same
         // executor-local authority that gates eager execution and capture.
         // Complete any transition published by binding preparation before
@@ -2583,12 +2613,6 @@ impl Executor {
             let dtype = binding.dtype;
             let len = binding.allocation_bytes();
             let device = binding.device();
-            if device != self.ep.device_id() {
-                return Err(RuntimeError::Internal(format!(
-                    "device binding '{input_name}' is on {device:?}, session is on {:?}",
-                    self.ep.device_id()
-                )));
-            }
             let physical_shape = binding.physical_shape();
             let port = DevicePort {
                 source: RunBackingSource::DeviceBinding(binding_index),

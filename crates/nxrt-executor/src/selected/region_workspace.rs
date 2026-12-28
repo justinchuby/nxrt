@@ -33,6 +33,7 @@ impl Executor {
         inputs: &[(&str, &Tensor)],
         bindings: &mut [DeviceIoBinding],
     ) -> Result<WorkspacePreparationReport> {
+        self.validate_binding_domains(bindings, &[])?;
         self.resolve_awaiting_validation()?;
         let scope = BindingScope::persistent(self, bindings, PortGeometry::Capacity)?;
         let request = scope

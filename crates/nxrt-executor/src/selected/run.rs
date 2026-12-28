@@ -117,9 +117,6 @@ impl Executor {
         bindings: &mut [DeviceIoBinding],
         regional: &mut [RegionBinding<'_>],
     ) -> Result<DeviceValidationSubmission> {
-        for binding in bindings.iter().chain(regional.iter().map(|p| &*p.binding)) {
-            binding.require_usable()?;
-        }
         self.resolve_awaiting_validation()?;
         self.workspace_completion = WorkspaceCompletion::Pending;
         let registration = self
