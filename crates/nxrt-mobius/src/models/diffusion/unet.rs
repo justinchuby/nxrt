@@ -18,6 +18,7 @@ pub enum UnetAttention {
 }
 
 pub struct ConditionedLayer {
+    pub motion: Option<Box<super::MotionTransformer>>,
     pub residual: ResidualBlock,
     pub attention: Option<UnetAttention>,
 }
@@ -70,6 +71,9 @@ impl Condition<'_> {
                     op, self.ctx, &y, width, norm, attention, *heads,
                 )?,
             };
+        }
+        if let Some(motion) = &layer.motion {
+            y = motion.forward(op, self.ctx, &y, width)?;
         }
         Ok((y, width))
     }

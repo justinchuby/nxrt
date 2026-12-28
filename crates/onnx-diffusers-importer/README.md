@@ -197,6 +197,19 @@ starts fresh. The model generates an unconditional clip at the checkpoint
 length. There is no text encoder. Use original FP32 SafeTensors weights.
 PyTorch pickle files, custom betas and variable-length cropping are unsupported.
 
+## Video U-Net prediction
+
+Use `VideoUnet { batch, frames, height, width, tokens }.import_motion(...)`
+on a combined `UNetMotionModel` component directory. Call `into_transformer()`
+to package the prediction as a standalone workflow. Supply FP32 `sample`
+[B,C,F,H,W], `timestep` [B] and per-frame `encoder_hidden_states`
+[B*F,tokens,cross_attention_dim] in clip-major order. Read `noise_pred`
+with the sample shape. The graph reads original F16, BF16 or F32 weights
+and the saved position buffers, with FP32 computation. Choose F up to
+`motion_max_seq_length`. The profile supports symmetric block depths,
+optional middle motion and affine or pointwise spatial projections.
+Separate adapters, additional embeddings and asymmetric depths are unsupported.
+
 ## Unconditional pixel diffusion
 
 Use `import_ddim(root, admission, PixelOptions { .. })` for a local

@@ -403,6 +403,7 @@ fn unet_resizes_to_odd_skip_extents_and_consumes_each_skip_once() {
         .unwrap()
     };
     let layer = |up: bool| ConditionedLayer {
+        motion: None,
         residual: ResidualBlock {
             norms: [norm(if up { "wide" } else { "n" }), norm("n")],
             convolutions: [conv(if up { "join" } else { "c" }, 3), conv("c", 3)],

@@ -1296,6 +1296,7 @@ mod prior;
 mod prx;
 mod refiners;
 mod sana;
+mod video_unet;
 mod view;
 mod world;
 mod zimage;
