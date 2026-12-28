@@ -2816,7 +2816,7 @@ fn fixed_banks_cross_compiled_transitions_under_one_authority() -> Result<()> {
         device_inputs: 64,
     };
     let ticket = head.reserve(old.version())?;
-    let step = isolated.plan_step(&ticket)?;
+    let step = isolated.plan_step(ticket)?;
     assert_eq!(
         step.transfer(),
         ResidentTransfer::ViaHost {
@@ -2832,7 +2832,7 @@ fn fixed_banks_cross_compiled_transitions_under_one_authority() -> Result<()> {
     drop(copied);
     // Retry after capacity returns. Discarding the completed destination
     // step must leave the old program and writer usable.
-    let private = isolated.plan_step(&ticket)?.stage(
+    let private = isolated.plan_step(head.reserve(old.version())?)?.stage(
         &allocator,
         limits,
         &[view(&fill(2.))],
@@ -2845,19 +2845,42 @@ fn fixed_banks_cross_compiled_transitions_under_one_authority() -> Result<()> {
     // The target has room for one successor but no additional input.
     let neighbor = mul.seed(&[view(&fill(0.)), view(&fill(1.))])?;
     assert_eq!(mul.availability()?.unwrap().free_banks, 1);
-    let step = mul.plan_step(&ticket)?;
+    let ticket = head.reserve(old.version())?;
+    let receipt = ticket.receipt();
+    let discarded =
+        mul.plan_step(ticket)?
+            .submit(&allocator, Default::default(), &[view(&fill(3.))])?;
+    let drain = discarded
+        .cancel_into_drain()
+        .ok()
+        .expect("movable ANE wait");
+    assert_eq!(
+        receipt.outcome(),
+        Some(&nxrt_session::state::WriteOutcome::Aborted)
+    );
+    let ticket = head.reserve(old.version())?;
+    drain.wait()?;
+    let cancel = ticket.cancellation();
+    let step = mul.plan_step(ticket)?;
     assert_eq!(step.transfer(), ResidentTransfer::Shared { bytes: 64 });
     let cancelled = step.submit(&allocator, Default::default(), &[view(&fill(3.))])?;
-    ticket.cancellation().cancel();
-    let late = cancelled.finish(&mut [out(&mut y)])?;
-    assert_eq!(ticket.publish(late), Err(StateConflict::Cancelled));
-    assert!(std::ptr::eq(head.pin()?.get(), old.get()));
+    cancel.cancel();
     let ticket = head.reserve(old.version())?;
+    // A replacement owns this epoch before the old submission retires.
+    y = fill(-1.);
+    assert!(matches!(
+        cancelled.finish(&mut [out(&mut y)]),
+        Err(nxrt_session::SessionError::StateConflict(
+            StateConflict::Cancelled
+        ))
+    ));
+    assert_eq!(y, fill(-1.));
+    assert!(std::ptr::eq(head.pin()?.get(), old.get()));
     let pending =
-        mul.plan_step(&ticket)?
+        mul.plan_step(ticket)?
             .submit(&allocator, Default::default(), &[view(&fill(2.))])?;
     assert!(std::ptr::eq(head.pin()?.get(), old.get()));
-    ticket.publish(pending.finish(&mut [out(&mut y)])?)?;
+    pending.finish(&mut [out(&mut y)])?.publish()?;
     let (mut a, mut b) = (fill(0.), fill(0.));
     head.pin()?.get().read(&mut [out(&mut a), out(&mut b)])?;
     assert_eq!((a, b, y), (expected_a, expected_b, expected_y));

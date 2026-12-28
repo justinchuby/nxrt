@@ -13,22 +13,23 @@ enum Input {
 }
 
 /// A checked route for one fixed-bundle transition under an existing writer.
-/// Dropping this plan leaves the ticket available for an explicit alternative.
+/// Dropping this plan aborts the attempt. Save a cancellation handle before planning.
 #[must_use = "inspect the transfer, then stage or submit a private transition"]
 pub struct FixedBundleStep<'a> {
     target: &'a mut FixedBundleProgram,
-    ticket: &'a WriteTicket<FixedBundleVersion>,
+    ticket: WriteTicket<FixedBundleVersion>,
     input: Input,
 }
 
 impl FixedBundleProgram {
     /// Plan a first forward across programs without reading or uploading state.
     /// Inspect the route before admitting any copies. Use stage or submit
-    /// directly for subsequent local steps.
-    pub fn plan_step<'a>(
-        &'a mut self,
-        ticket: &'a WriteTicket<FixedBundleVersion>,
-    ) -> Result<FixedBundleStep<'a>> {
+    /// directly for unmanaged local steps. This managed path consumes the
+    /// reservation, including on failure. Retry from the expected version.
+    pub fn plan_step(
+        &mut self,
+        ticket: WriteTicket<FixedBundleVersion>,
+    ) -> Result<FixedBundleStep<'_>> {
         ticket.ensure_active()?;
         let source = ticket.base();
         let input = if let Some(shared) = self.try_share(source)? {
@@ -63,18 +64,23 @@ impl FixedBundleStep<'_> {
         }
     }
 
-    /// Keep outputs private until the caller publishes the returned
-    /// successor with the original ticket. Only ViaHost uses the allocator.
+    /// Recover the reservation before dispatch to select an alternative.
+    pub fn into_ticket(self) -> WriteTicket<FixedBundleVersion> {
+        self.ticket
+    }
+
+    /// Keep ordinary outputs private until the returned step is published.
     pub fn stage(
         self,
         host: &HostTensorAllocator,
         limits: ResidentTransferLimits,
         inputs: &[TensorView],
         outputs: &mut [TensorMut],
-    ) -> Result<FixedBundleVersion> {
-        self.dispatch(host, limits, |target, base| {
+    ) -> Result<ReadyFixedBundleStep> {
+        let (ticket, candidate) = self.dispatch(host, limits, |target, base| {
             target.stage(base, inputs, outputs)
-        })
+        })?;
+        Ok(ReadyFixedBundleStep { ticket, candidate })
     }
 
     /// Once accepted, the submission retains every input lease through
@@ -84,8 +90,10 @@ impl FixedBundleStep<'_> {
         host: &HostTensorAllocator,
         limits: ResidentTransferLimits,
         inputs: &[TensorView],
-    ) -> Result<PendingFixedBundle> {
-        self.dispatch(host, limits, |target, base| target.submit(base, inputs))
+    ) -> Result<PendingFixedBundleStep> {
+        let (ticket, pending) =
+            self.dispatch(host, limits, |target, base| target.submit(base, inputs))?;
+        Ok(PendingFixedBundleStep { ticket, pending })
     }
 
     fn dispatch<T>(
@@ -93,7 +101,7 @@ impl FixedBundleStep<'_> {
         host: &HostTensorAllocator,
         limits: ResidentTransferLimits,
         run: impl FnOnce(&mut FixedBundleProgram, &FixedBundleVersion) -> Result<T>,
-    ) -> Result<T> {
+    ) -> Result<(WriteTicket<FixedBundleVersion>, T)> {
         self.ticket.ensure_active()?;
         self.transfer().admit(limits)?;
         // A known shortage should not trigger an expensive readback.
@@ -112,23 +120,107 @@ impl FixedBundleStep<'_> {
             )));
         }
         self.ticket.ensure_active()?;
-        let checkpoint = match self.input {
-            Input::Shared(pin) => return run(self.target, pin.get()),
-            Input::Checkpoint(pin) => pin,
-            Input::ViaHost => self
-                .ticket
-                .base()
-                .host_checkpoint(host, limits.host_staging)?,
+        let mut upload = |checkpoint: VersionPin<StateSlots>| {
+            self.ticket.ensure_active()?;
+            self.target.replicate(
+                &checkpoint,
+                FixedBundleUpload::DeviceOnly {
+                    max_bytes: limits.device_inputs,
+                },
+            )
+        };
+        let base = match self.input {
+            Input::Shared(pin) => pin,
+            Input::Checkpoint(pin) => upload(pin)?,
+            Input::ViaHost => upload(
+                self.ticket
+                    .base()
+                    .host_checkpoint(host, limits.host_staging)?,
+            )?,
         };
         self.ticket.ensure_active()?;
-        let base = self.target.replicate(
-            &checkpoint,
-            FixedBundleUpload::DeviceOnly {
-                max_bytes: limits.device_inputs,
-            },
-        )?;
-        drop(checkpoint);
+        let result = run(self.target, base.get())?;
+        Ok((self.ticket, result))
+    }
+}
+
+/// On drop, release the ticket before any potentially blocking device wait.
+/// No public operation can reassign the result to a different attempt.
+#[must_use = "finish the step or discard it to abort the write"]
+pub struct PendingFixedBundleStep {
+    ticket: WriteTicket<FixedBundleVersion>,
+    pending: PendingFixedBundle,
+}
+
+impl PendingFixedBundleStep {
+    pub fn wait_timeout(&self, timeout: Duration) -> bool {
+        self.pending.wait_timeout(timeout)
+    }
+
+    /// Abort before waiting for the provider. Report any retirement error.
+    pub fn discard(self) -> Result<()> {
+        drop(self.ticket);
+        self.pending.discard()
+    }
+
+    /// Abort before transferring the wait. Both outcomes release the
+    /// original head and retain only the provider's retirement resources.
+    pub fn cancel_into_drain(self) -> std::result::Result<FixedBundleDrain, LocalFixedBundleDrain> {
+        drop(self.ticket);
+        self.pending.try_into_drain().map_err(LocalFixedBundleDrain)
+    }
+
+    /// Finish into private outputs. Skip output delivery if cancellation
+    /// already won. The final publication still checks for racing cancels.
+    pub fn finish(self, outputs: &mut [TensorMut]) -> Result<ReadyFixedBundleStep> {
+        if let Err(conflict) = self.ticket.ensure_active() {
+            self.discard()?;
+            return Err(conflict.into());
+        }
+        let candidate = self.pending.finish(outputs)?;
+        Ok(ReadyFixedBundleStep {
+            ticket: self.ticket,
+            candidate,
+        })
+    }
+}
+
+/// A cancelled submission whose provider needs to retire it locally.
+/// As with the movable drain, drop can block and no outputs are accessible.
+#[must_use = "wait for local retirement outside coordinator locks"]
+pub struct LocalFixedBundleDrain(PendingFixedBundle);
+
+impl LocalFixedBundleDrain {
+    pub fn wait_timeout(&self, timeout: Duration) -> bool {
+        self.0.wait_timeout(timeout)
+    }
+
+    pub fn wait(self) -> Result<()> {
+        self.0.discard()
+    }
+}
+
+/// A private successor bound to the attempt that produced it. Never expose
+/// the raw version for a retry to publish under a different reservation.
+#[must_use = "publish this step or drop it to abort the write"]
+pub struct ReadyFixedBundleStep {
+    ticket: WriteTicket<FixedBundleVersion>,
+    candidate: FixedBundleVersion,
+}
+
+impl ReadyFixedBundleStep {
+    /// Prepare a complete recovery copy under the same reservation.
+    pub fn with_host_standby(self, host: &HostTensorAllocator, limit: usize) -> Result<Self> {
         self.ticket.ensure_active()?;
-        run(self.target, base.get())
+        let candidate = self.candidate.with_host_standby(host, limit)?;
+        Ok(Self {
+            ticket: self.ticket,
+            candidate,
+        })
+    }
+
+    /// The returned pin identifies exactly this commit, even after another write.
+    pub fn publish(self) -> Result<VersionPin<FixedBundleVersion>> {
+        Ok(self.ticket.publish_pinned(self.candidate)?)
     }
 }
