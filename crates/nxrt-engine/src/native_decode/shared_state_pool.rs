@@ -2,10 +2,68 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, Weak};
 
 use nxrt_ep_api::{ExternalDeviceAllocation, abi::shared_tensor::PluginSharedTensor};
+use nxrt_memory_api::{MemoryError, Tier};
+use nxrt_memory_governor::{PressureRegistration, PressureResponder};
 
-use crate::ProcessorExternalAdmission;
+use crate::{ProcessorAllocationScope, ProcessorExternalAdmission};
 
-pub(super) type Pool = Arc<Mutex<Recycler<Allocation>>>;
+/// The decoder owns the enrollment. Outputs and the registry only hold
+/// weak references, so neither keeps an idle pool alive after decoder drop.
+pub(super) struct Pool<A: PooledBacking = Allocation> {
+    recycler: Arc<Recycler<A>>,
+    _registration: Option<PressureRegistration>,
+}
+
+struct Recycler<A: PooledBacking> {
+    slots: Mutex<Slots<A>>,
+}
+
+impl<A: PooledBacking + Send + 'static> Pool<A> {
+    pub(super) fn new(scope: &ProcessorAllocationScope) -> anyhow::Result<Self> {
+        let recycler = Arc::new(Recycler {
+            slots: Mutex::new(Slots::default()),
+        });
+        let memory = scope.memory_governor();
+        let registration = if let Some(registry) = memory.pressure_registry(Tier::Host) {
+            registry.validate(scope.host_authority_id(), Tier::Host)?;
+            let responder: Arc<dyn PressureResponder> = recycler.clone();
+            Some(registry.register(&responder)?)
+        } else {
+            None
+        };
+        Ok(Self {
+            recycler,
+            _registration: registration,
+        })
+    }
+}
+
+impl<A: PooledBacking + Send> PressureResponder for Recycler<A> {
+    fn on_pressure(&self, tier: Tier, want: u64) -> Result<u64, MemoryError> {
+        if tier != Tier::Host || want == 0 {
+            return Ok(0);
+        }
+        // A claim may come from another worker or reenter during allocation.
+        // Only a final owner returning a buffer can put it in spare.
+        let Ok(mut slots) = self.slots.try_lock() else {
+            return Ok(0);
+        };
+        let mut released = 0u64;
+        let mut retired = Vec::new();
+        for (_, buffer) in slots.spare.extract_if(|_, _| true) {
+            released = released.saturating_add(buffer.backing().byte_len() as u64);
+            retired.push(buffer);
+            if released >= want {
+                break;
+            }
+        }
+        // Plugin destructors and grant settlement can reenter the allocator.
+        drop(slots);
+        drop(retired);
+        Ok(released)
+    }
+}
+
 pub(super) type Buffer = PooledBuffer<Allocation>;
 type Allocation = (PluginSharedTensor, ProcessorExternalAdmission);
 
@@ -48,14 +106,14 @@ pub(super) struct PoolStats {
     pub(super) stale_transient_leaks: u64,
 }
 
-pub(super) struct Recycler<A: PooledBacking> {
+struct Slots<A: PooledBacking> {
     spare: HashMap<usize, PooledBuffer<A>>,
     /// Active `StepTransient` leases keyed by output port slot: `(port_name, count)`.
     transient_leases: HashMap<usize, (String, usize)>,
     stats: PoolStats,
 }
 
-impl<A: PooledBacking> Default for Recycler<A> {
+impl<A: PooledBacking> Default for Slots<A> {
     fn default() -> Self {
         Self {
             spare: HashMap::new(),
@@ -72,13 +130,13 @@ impl<A: PooledBacking> Default for Recycler<A> {
 /// names; in release builds it records telemetry and logs an actionable warning
 /// without panicking.
 pub(super) fn verify_transient_buffers_released<A: PooledBacking>(
-    pool: Option<&Arc<Mutex<Recycler<A>>>>,
+    pool: Option<&Pool<A>>,
 ) -> anyhow::Result<()> {
     let Some(pool) = pool else {
         return Ok(());
     };
     let leaked: Vec<(usize, String, usize)> = {
-        let Ok(mut state) = pool.lock() else {
+        let Ok(mut state) = pool.recycler.slots.lock() else {
             return Ok(());
         };
         let active: Vec<_> = state
@@ -115,11 +173,15 @@ pub(super) fn verify_transient_buffers_released<A: PooledBacking>(
 }
 
 #[cfg(test)]
-pub(super) fn stats<A: PooledBacking>(pool: &Arc<Mutex<Recycler<A>>>) -> PoolStats {
-    pool.lock().map(|guard| guard.stats).unwrap_or_default()
+pub(super) fn stats<A: PooledBacking>(pool: &Pool<A>) -> PoolStats {
+    pool.recycler
+        .slots
+        .lock()
+        .map(|guard| guard.stats)
+        .unwrap_or_default()
 }
 
-type RecycleHandle<A> = (Weak<Mutex<Recycler<A>>>, usize, SlotLifetime);
+type RecycleHandle<A> = (Weak<Recycler<A>>, usize, SlotLifetime);
 
 /// A tensor's guard returns its allocation only when the last view drops.
 /// Neither reset nor a surviving state snapshot keeps the pool alive.
@@ -130,7 +192,7 @@ pub(super) struct PooledBuffer<A: PooledBacking> {
 
 impl<A: PooledBacking> PooledBuffer<A> {
     pub(super) fn acquire(
-        pool: Option<&Arc<Mutex<Recycler<A>>>>,
+        pool: Option<&Pool<A>>,
         slot: usize,
         port_name: &str,
         lifetime: SlotLifetime,
@@ -138,7 +200,7 @@ impl<A: PooledBacking> PooledBuffer<A> {
         allocate: impl FnOnce() -> anyhow::Result<A>,
     ) -> anyhow::Result<Self> {
         let reusable = pool.and_then(|pool| {
-            let mut guard = pool.lock().ok()?;
+            let mut guard = pool.recycler.slots.lock().ok()?;
             let candidate = guard.spare.remove(&slot);
             if let Some(mut buffer) = candidate {
                 if buffer.backing().byte_len() == bytes {
@@ -150,11 +212,14 @@ impl<A: PooledBacking> PooledBuffer<A> {
                             .or_insert_with(|| (port_name.to_owned(), 0));
                         entry.1 = entry.1.saturating_add(1);
                     }
-                    buffer.recycle = Some((Arc::downgrade(pool), slot, lifetime));
+                    buffer.recycle = Some((Arc::downgrade(&pool.recycler), slot, lifetime));
                     return Some(buffer);
                 }
                 guard.stats.size_mismatches = guard.stats.size_mismatches.saturating_add(1);
-                buffer.recycle = None;
+                // Release the mismatched backing outside the pool lock.
+                guard.stats.misses = guard.stats.misses.saturating_add(1);
+                drop(guard);
+                return None;
             }
             guard.stats.misses = guard.stats.misses.saturating_add(1);
             None
@@ -165,7 +230,7 @@ impl<A: PooledBacking> PooledBuffer<A> {
         let allocation = allocate()?;
         if let Some(pool) = pool
             && lifetime == SlotLifetime::StepTransient
-            && let Ok(mut guard) = pool.lock()
+            && let Ok(mut guard) = pool.recycler.slots.lock()
         {
             let entry = guard
                 .transient_leases
@@ -175,7 +240,7 @@ impl<A: PooledBacking> PooledBuffer<A> {
         }
         Ok(Self {
             allocation: Some(allocation),
-            recycle: pool.map(|pool| (Arc::downgrade(pool), slot, lifetime)),
+            recycle: pool.map(|pool| (Arc::downgrade(&pool.recycler), slot, lifetime)),
         })
     }
 
@@ -214,7 +279,7 @@ impl<A: PooledBacking> Drop for PooledBuffer<A> {
         let Some(pool) = pool.upgrade() else {
             return;
         };
-        let Ok(mut state) = pool.lock() else {
+        let Ok(mut state) = pool.slots.lock() else {
             return;
         };
         if lifetime == SlotLifetime::StepTransient
@@ -241,6 +306,135 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    use crate::ProcessorAllocationRole;
+
+    impl PooledBacking for ProcessorExternalAdmission {
+        fn byte_len(&self) -> usize {
+            self.bytes() as usize
+        }
+    }
+
+    #[test]
+    fn peer_claim_reclaims_idle_outputs_without_touching_live_state() -> anyhow::Result<()> {
+        use nxrt_memory_governor::{LeaseLedger, LedgerGovernor, ProcessMemoryManager};
+        let manager = ProcessMemoryManager::new()?;
+        let ledger = LeaseLedger::new_for_device(nxrt_memory_api::DeviceKey::HOST, 0, 128, 0);
+        let memory = Arc::new(LedgerGovernor::new(ledger.clone()));
+        let scope = ProcessorAllocationScope::external_host(memory.clone(), &manager)?;
+        let peer = ProcessorAllocationScope::external_host(memory, &manager)?;
+        let pool = Pool::new(&scope)?;
+        let take = |slot, lifetime, bytes| {
+            PooledBuffer::acquire(Some(&pool), slot, "output", lifetime, bytes, || {
+                scope.reserve_external(bytes as u64, ProcessorAllocationRole::Scratch)
+            })
+        };
+        let state = take(0, SlotLifetime::PersistentState, 32)?;
+        let caller = take(1, SlotLifetime::CallerOwned, 16)?;
+        let scratch = take(2, SlotLifetime::StepTransient, 80)?;
+        assert!(
+            peer.reserve_external(1, ProcessorAllocationRole::Scratch)
+                .is_err()
+        );
+        drop(scratch);
+        drop(take(2, SlotLifetime::StepTransient, 80)?);
+        assert_eq!(stats(&pool).hits, 1);
+        assert_eq!(ledger.used(Tier::Host), 128);
+        let borrowed = std::thread::scope(|threads| {
+            threads
+                .spawn(|| peer.reserve_external(80, ProcessorAllocationRole::Scratch))
+                .join()
+                .unwrap()
+        })?;
+        assert_eq!(ledger.used(Tier::Host), 128);
+        assert_eq!(state.backing().bytes(), 32);
+        assert_eq!(caller.backing().bytes(), 16);
+        assert!(take(2, SlotLifetime::StepTransient, 80).is_err());
+        drop(borrowed);
+        drop(take(2, SlotLifetime::StepTransient, 80)?);
+        assert_eq!(stats(&pool).hits, 1);
+        verify_transient_buffers_released(Some(&pool))?;
+        drop(pool);
+        assert_eq!(ledger.used(Tier::Host), 48);
+        drop((caller, state));
+        assert_eq!(ledger.used(Tier::Host), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn pressure_skips_busy_pools_and_drops_only_requested_spares_outside_the_lock()
+    -> anyhow::Result<()> {
+        // A plugin release can call back into the pool. Detect a held lock
+        // without blocking the test if the release path regresses.
+        struct Probe {
+            owner: Weak<Recycler<Self>>,
+            grant: ProcessorExternalAdmission,
+        }
+        impl PooledBacking for Probe {
+            fn byte_len(&self) -> usize {
+                self.grant.bytes() as usize
+            }
+        }
+        impl Drop for Probe {
+            fn drop(&mut self) {
+                if let Some(owner) = self.owner.upgrade() {
+                    assert!(
+                        owner.slots.try_lock().is_ok(),
+                        "plugin release under pool lock"
+                    );
+                }
+            }
+        }
+        let scope = ProcessorAllocationScope::standalone(128);
+        let host = scope
+            .memory_governor()
+            .pressure_registry(Tier::Host)
+            .unwrap();
+        let pool = Pool::new(&scope)?;
+        let take = |slot, bytes| {
+            PooledBuffer::acquire(
+                Some(&pool),
+                slot,
+                "test",
+                SlotLifetime::CallerOwned,
+                bytes,
+                || {
+                    Ok(Probe {
+                        owner: Arc::downgrade(&pool.recycler),
+                        grant: scope
+                            .reserve_external(bytes as u64, ProcessorAllocationRole::Scratch)?,
+                    })
+                },
+            )
+        };
+        // A shape mismatch must release the old size before allocating again.
+        drop(take(0, 96)?);
+        drop(take(0, 64)?);
+        assert_eq!(stats(&pool).size_mismatches, 1);
+        drop(take(1, 64)?);
+        let memory = scope.memory_governor();
+        assert_eq!(memory.used(Tier::Host), 128);
+        let guard = pool.recycler.slots.lock().unwrap();
+        assert_eq!(host.reclaim(128)?, 0);
+        drop(guard);
+        assert_eq!(
+            memory
+                .pressure_registry(Tier::Device)
+                .unwrap()
+                .reclaim(128)?,
+            0
+        );
+        assert_eq!(host.reclaim(0)?, 0);
+        assert_eq!(host.reclaim(1)?, 64);
+        assert_eq!(memory.used(Tier::Host), 64);
+        assert_eq!(host.reclaim(u64::MAX)?, 64);
+        assert_eq!(memory.used(Tier::Host), 0);
+        drop(take(0, 64)?);
+        drop(pool);
+        assert_eq!(host.reclaim(64)?, 0);
+        assert_eq!(memory.used(Tier::Host), 0);
+        Ok(())
+    }
+
     struct TestBacking {
         id: usize,
         bytes: usize,
@@ -254,7 +448,7 @@ mod tests {
 
     #[test]
     fn transient_acquire_drop_and_reuse_enforces_pre_forward_release() {
-        let pool: Arc<Mutex<Recycler<TestBacking>>> = Arc::new(Mutex::new(Recycler::default()));
+        let pool = Pool::new(&ProcessorAllocationScope::standalone(4096)).unwrap();
         let next_id = AtomicUsize::new(1);
         let alloc = |bytes| {
             let id = next_id.fetch_add(1, Ordering::Relaxed);
@@ -310,7 +504,7 @@ mod tests {
 
     #[test]
     fn persistent_and_caller_owned_buffers_may_outlive_forward_and_still_recycle() {
-        let pool: Arc<Mutex<Recycler<TestBacking>>> = Arc::new(Mutex::new(Recycler::default()));
+        let pool = Pool::new(&ProcessorAllocationScope::standalone(4096)).unwrap();
         let next_id = AtomicUsize::new(1);
         let alloc = |bytes| {
             let id = next_id.fetch_add(1, Ordering::Relaxed);

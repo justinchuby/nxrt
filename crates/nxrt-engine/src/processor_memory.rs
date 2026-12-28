@@ -173,7 +173,6 @@ impl ProcessorAllocationScope {
     pub(crate) fn host_authority_id(&self) -> nxrt_memory_governor::MemoryAuthorityId {
         self.inner.memory.authority_id(Tier::Host)
     }
-    #[cfg(test)]
     pub(crate) fn memory_governor(&self) -> &(dyn MemoryGovernor + Send + Sync) {
         self.inner.memory.as_ref()
     }

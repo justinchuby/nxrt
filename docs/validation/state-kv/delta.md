@@ -143,6 +143,14 @@ governor charges. The test requires release of at least the two FP32
 payloads, 262,144 bytes. The exact ledger delta includes history and
 other owned state and can vary across builds.
 
+The separate shared-output tests use the Native recycler and a Host
+governor with simulated output allocations. Two scopes share 128 bytes.
+A concurrent claim for 80 bytes succeeds once scratch returns to the pool.
+A 32-byte state and 16-byte caller output remain funded across the claim
+and decoder drop. A second test exercises lock contention, whole-buffer
+release and reentrant destruction. These tests count capacity grants,
+without claiming physical device memory savings.
+
 The clock is synthetic. This test covers single-lane reuse, state export
 and exact resumption. It does not measure wall-clock latency, process RSS,
 scratch retention, durable file publication or idle power. The writer
