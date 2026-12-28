@@ -336,7 +336,11 @@ graph {
     let mut set = load(&scope)?;
     set.bind_semantic_payload_scope(scope)?;
     assert_eq!(policy.commits.load(SeqCst), 2);
-    let program = set.prepare_program_sources(&["b".to_string()].into_iter().collect())?;
+    let sources = set.invocation_sources()?;
+    let program = sources.subset(&["b".to_string()].into_iter().collect());
+    assert!(Arc::ptr_eq(&sources.graphs["b"], &program.graphs["b"]));
+    assert!(!program.contains("a"));
+    drop(sources);
     drop(set);
     let sibling = program.build()?;
     assert_eq!(policy.owners.load(SeqCst), 2);

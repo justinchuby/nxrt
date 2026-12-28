@@ -3721,40 +3721,40 @@ impl WorkflowRuntime {
                     "resident program '{name}' requires invocation-local, effect-free workflows on the same graph worker"
                 );
                 None
-            } else if let Some(source) = self.worker.hosted_program_sources.borrow().as_ref() {
-                let prepared = source.subset(&names);
-                for name in &names {
-                    if matches!(
-                        &workflow.components[name].implementation,
-                        ComponentImplementation::Onnx { .. } | ComponentImplementation::Graph
-                    ) {
-                        anyhow::ensure!(
-                            prepared.contains(name),
-                            "named workflow component '{name}' has no original loaded graph/weight owner; include it in the package's admitted component inventory before publication"
-                        );
-                    }
-                }
-                Some(RefCell::new(prepared.build()?))
-            } else if let Some(source) = self.backend.native_components.as_ref() {
-                let prepared = source.borrow().prepare_program_sources(&names)?;
-                for name in &names {
-                    if matches!(
-                        &workflow.components[name].implementation,
-                        ComponentImplementation::Onnx { .. } | ComponentImplementation::Graph
-                    ) {
-                        anyhow::ensure!(
-                            prepared.contains(name),
-                            "named workflow component '{name}' has no original loaded graph/weight owner; include it in the package's admitted component inventory before publication"
-                        );
-                    }
-                }
-                Some(RefCell::new(prepared.build()?))
-            } else if self.plan.decode_backend != EngineDecodeBackend::Native {
-                None
             } else {
-                anyhow::bail!(
-                    "named workflow has no admitted loaded graph/weight source inventory; reload through the Native Engine source loader"
-                );
+                // Release both source borrows before provider callbacks can reenter.
+                let prepared = self
+                    .worker
+                    .hosted_program_sources
+                    .borrow()
+                    .as_ref()
+                    .map(|source| source.subset(&names))
+                    .or_else(|| {
+                        self.backend
+                            .native_components
+                            .as_ref()
+                            .map(|source| source.borrow().program_sources(&names))
+                    });
+                if let Some(prepared) = prepared {
+                    for name in &names {
+                        if matches!(
+                            &workflow.components[name].implementation,
+                            ComponentImplementation::Onnx { .. } | ComponentImplementation::Graph
+                        ) {
+                            anyhow::ensure!(
+                                prepared.contains(name),
+                                "named workflow component '{name}' has no original loaded graph/weight owner; include it in the package's admitted component inventory before publication"
+                            );
+                        }
+                    }
+                    Some(RefCell::new(prepared.build()?))
+                } else {
+                    anyhow::ensure!(
+                        self.plan.decode_backend != EngineDecodeBackend::Native,
+                        "named workflow has no admitted loaded graph/weight source inventory; reload through the Native Engine source loader"
+                    );
+                    None
+                }
             }
         };
         {
@@ -3903,10 +3903,8 @@ impl WorkflowRuntime {
                 .workflow
                 .components
                 .keys()
-                .filter(|candidate| candidate.as_str() != name)
-                .cloned()
-                .collect();
-            sources.include(auxiliary.borrow().prepare_program_sources(&names)?)?;
+                .filter(|candidate| candidate.as_str() != name);
+            sources.include(auxiliary.borrow().program_sources(names))?;
         }
         *self.worker.hosted_program_sources.borrow_mut() = Some(sources);
         Ok(())

@@ -389,7 +389,7 @@ struct NativeComponent {
     trace_session_id: nxrt_tracer::TraceSessionId,
     host_allocator: nxrt_session::HostTensorAllocator,
     // Preserves the exact compiled plugin provider instance when cloning a
-    // runtime graph into an additional workflow program (`prepare_program_sources`).
+    // runtime graph into an additional workflow program (`program_sources`).
     compiled_provider: Option<Arc<dyn nxrt_ep_api::ExecutionProvider>>,
     // Optional Host plugin allocator for isolated outputs and admitted in-place KV.
     shared_output_allocator:
@@ -480,7 +480,7 @@ pub(crate) enum NativeComponentSources<'a> {
         Option<HostBinding<'a>>,
     ),
     BoundGraphs(
-        &'a BTreeMap<String, NativeBoundComponentGraph>,
+        &'a BTreeMap<String, Arc<NativeBoundComponentGraph>>,
         Option<&'a crate::ProcessorAllocationScope>,
     ),
 }
@@ -2801,19 +2801,19 @@ impl NativeComponentSet {
             self.portable_identity.is_none(),
             "portable session profiles require the Native CPU worker factory to preserve file identity"
         );
-        self.prepare_program_sources(&self.components.keys().cloned().collect())
+        Ok(self.program_sources(self.components.keys()))
     }
 
-    pub(crate) fn prepare_program_sources(
+    pub(crate) fn program_sources<'a>(
         &self,
-        names: &std::collections::BTreeSet<String>,
-    ) -> anyhow::Result<NativeProgramSources> {
+        names: impl IntoIterator<Item = &'a String>,
+    ) -> NativeProgramSources {
         let mut graphs = BTreeMap::new();
         for name in names {
             if let Some(component) = self.components.get(name) {
                 graphs.insert(
                     name.clone(),
-                    NativeBoundComponentGraph {
+                    Arc::new(NativeBoundComponentGraph {
                         placement: component
                             .placement_run
                             .as_ref()
@@ -2822,15 +2822,15 @@ impl NativeComponentSet {
                         weights: Arc::clone(component.session.initializer_store()),
                         compiled_provider: component.compiled_provider.clone(),
                         shared_output_allocator: component.shared_output_allocator.clone(),
-                    },
+                    }),
                 );
             }
         }
-        Ok(NativeProgramSources {
+        NativeProgramSources {
             graphs,
             reload: self.reload.clone(),
             scope: self.semantic_payload_scope.clone(),
-        })
+        }
     }
     pub(crate) fn loaded_graph_io(
         &self,
@@ -2859,7 +2859,7 @@ impl NativeComponentSet {
 /// Cold owned sources: release the originating Set's RefCell borrow BEFORE
 /// provider factories/allocators can reenter while constructing new executors.
 pub(crate) struct NativeProgramSources {
-    graphs: BTreeMap<String, NativeBoundComponentGraph>,
+    graphs: BTreeMap<String, Arc<NativeBoundComponentGraph>>,
     reload: crate::native_model_source::NativeExecutorContext,
     scope: Option<crate::ProcessorAllocationScope>,
 }
@@ -2900,13 +2900,13 @@ impl NativeProgramSources {
         Self {
             graphs: BTreeMap::from([(
                 name.to_owned(),
-                NativeBoundComponentGraph {
+                Arc::new(NativeBoundComponentGraph {
                     placement: None,
                     graph: session.graph().clone(),
                     weights: Arc::clone(session.initializer_store()),
                     compiled_provider: None,
                     shared_output_allocator: None,
-                },
+                }),
             )]),
             reload,
             scope,
@@ -2918,18 +2918,7 @@ impl NativeProgramSources {
                 .graphs
                 .iter()
                 .filter(|(name, _)| names.contains(*name))
-                .map(|(name, model)| {
-                    (
-                        name.clone(),
-                        NativeBoundComponentGraph {
-                            placement: model.placement.clone(),
-                            graph: model.graph.clone(),
-                            weights: Arc::clone(&model.weights),
-                            compiled_provider: model.compiled_provider.clone(),
-                            shared_output_allocator: model.shared_output_allocator.clone(),
-                        },
-                    )
-                })
+                .map(|(name, model)| (name.clone(), Arc::clone(model)))
                 .collect(),
             reload: self.reload.clone(),
             scope: self.scope.clone(),

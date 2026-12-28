@@ -112,9 +112,20 @@ fn named_host_plugin_preserves_compiled_identity_across_siblings() -> anyhow::Re
         Ok(())
     };
     run(&mut set)?;
-    let sources = set.prepare_program_sources(&BTreeSet::from(["selected".to_owned()]))?;
+    let sources = set.invocation_sources()?;
+    let selected = sources.subset(&BTreeSet::from(["selected".to_owned()]));
+    std::thread::scope(|scope| -> anyhow::Result<()> {
+        let worker = scope.spawn(move || -> anyhow::Result<()> {
+            let mut sibling = sources.build()?;
+            assert_eq!(sibling.device_label(), "native-cpu [selected=fixture]");
+            assert!(sibling.components.contains_key("other"));
+            run(&mut sibling)
+        });
+        run(&mut set)?;
+        worker.join().unwrap()
+    })?;
     drop(set);
-    run(&mut sources.build()?)
+    run(&mut selected.build()?)
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
