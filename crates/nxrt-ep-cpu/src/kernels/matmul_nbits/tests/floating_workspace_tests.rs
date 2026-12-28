@@ -6,7 +6,9 @@ use std::mem::size_of_val;
 // Baseline grouped-input fixtures keep their original executable decoder
 // bound; optional NN panels affect preferred capacity only.
 fn prefill_bytes() -> u64 {
-    let per_shard = 4usize.div_ceil(rayon::current_num_threads().max(1));
+    // These calls run outside an explicit Rayon pool. The native task
+    // runtime plans their shards even when RAYON_NUM_THREADS is smaller.
+    let per_shard = 4usize.div_ceil(crate::task_runtime::planning_width().max(1));
     (32 + (0..4).step_by(per_shard).count() * 64) as u64
 }
 
