@@ -70,13 +70,15 @@ fn can_tile(geometry: [i32; 16]) -> bool {
 
 // 4 KiB probabilities, 32 FP32 output rows and 32 FP32 rescale factors.
 // Require four full tiles before paying for up to three spare SIMD
-// groups. The last key window already masks its overlap in both paths.
+// groups. Eight query tiles also supply enough work to share V across
+// four SIMD groups for short key sequences. can_tile requires a full
+// key window and both paths mask the final window's overlap.
 fn cooperative_pv(geometry: [i32; 16], bytes: u32) -> bool {
     let [_, _, _, queries, keys, _, width, ..] = geometry;
     (40..=128).contains(&width)
         && width % 8 == 0
         && (queries % 32 == 0 || queries >= 128)
-        && keys >= 512
+        && (keys >= 512 || queries >= 256)
         && bytes >= (32 * 32 + 32 * width as u32 + 32) * 4
 }
 
@@ -771,6 +773,27 @@ mod tests {
     }
 
     #[test]
+    fn cooperative_attention_can_amortize_either_sequence_axis() {
+        for (queries, keys, expected) in [
+            (224, 511, false),
+            (255, 77, false),
+            (255, 512, true),
+            (256, 31, false),
+            (256, 32, true),
+            (257, 77, true),
+            (512, 256, true),
+        ] {
+            let shape = [1, 1, 1, queries, keys, 0, 64, 64, 0, 0, 0, 0, 0, 0, 0, 0];
+            assert_eq!(
+                can_tile(shape) && cooperative_pv(shape, 12416),
+                expected,
+                "{shape:?}"
+            );
+            assert!(!cooperative_pv(shape, 12415));
+        }
+    }
+
+    #[test]
     fn cooperative_attention_respects_tiles_and_scratch() {
         let geom = [1, 4, 2, 32, 512, 0, 64, 64, 4, 0, 0, 0, 0, 0, 0, 0];
         for (index, value) in [(3, 24), (3, 120), (4, 511), (6, 32), (6, 44), (6, 136)] {
@@ -780,6 +803,9 @@ mod tests {
         }
         for (queries, keys, tiles) in [
             (32, 513, 1),
+            (256, 32, 8),
+            (257, 33, 9),
+            (1024, 77, 32),
             (128, 543, 4),
             (129, 513, 5),
             (136, 513, 5),
@@ -903,6 +929,11 @@ mod tests {
                 ([1, 1, 1, 136, 513, 128, 128], false),
                 ([2, 2, 1, 159, 513, 48, 48], false),
                 ([2, 4, 2, 13, 77, 40, 40], false),
+                // One key window, overlapping tails on both axes, and
+                // grouped cross-attention with different batch contents.
+                ([1, 1, 1, 256, 32, 128, 128], false),
+                ([1, 1, 1, 257, 33, 40, 40], false),
+                ([2, 4, 2, 259, 77, 64, 64], false),
                 ([2, 2, 1, 144, 527, 40, 40], false),
                 ([1, 1, 1, 152, 543, 64, 64], false),
                 // The last block overlaps 31 and 19 keys respectively.
