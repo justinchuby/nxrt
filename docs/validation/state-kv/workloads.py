@@ -175,6 +175,9 @@ CASES = {
         "driver::tests::admission_tests::portable_native_workflow_recovers_only_the_last_cut_after_owner_failure",
     ],
     "nxrt-engine-test-state_kv_pages": [
+        "invoke::slots::workflow::attempt::promote_earlier_mixed_checkpoint_and_move_winner_under_pressure",
+        "invoke::slots::workflow::attempt::checkpoint_promotion_rejects_foreign_and_independent_zero_turns",
+        "invoke::slots::workflow::package::bundle::fixed_checkpoint_selection_reuses_only_the_exact_device_pair",
         "invoke::slots::workflow::package::bundle::private_slot_frame_flushes_at_consumer_changes_and_discards_failed_chains",
         "invoke::slots::workflow::package::bundle::fixed_reuse_requires_every_root_even_with_the_same_owner",
         "invoke::slots::workflow::package::bundle::parked_fixed_invocation_rechecks_capacity_and_keeps_a_retryable_factory",

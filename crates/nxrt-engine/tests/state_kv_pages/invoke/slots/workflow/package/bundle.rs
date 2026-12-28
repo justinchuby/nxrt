@@ -675,8 +675,7 @@ fn scoped_package_releases_before_switch_and_retries_from_the_published_cut() ->
     run_fixed_package(false, FixedPoolAllocation::Scoped)
 }
 
-fn run_fixed_package(switched: bool, allocation: FixedPoolAllocation) -> anyhow::Result<()> {
-    use crate::negotiation::fixed::Counter;
+fn fixed_pair_package(switched: bool) -> anyhow::Result<tempfile::TempDir> {
     let root = tempfile::tempdir()?;
     let dst = tempfile::tempdir()?;
     let zip = dst.path().join("pair.nxrtpackage");
@@ -705,7 +704,13 @@ fn run_fixed_package(switched: bool, allocation: FixedPoolAllocation) -> anyhow:
     save(root.path(), &doc)?;
     pack(root.path(), &zip)?;
     root.close()?;
+    Ok(dst)
+}
 
+fn run_fixed_package(switched: bool, allocation: FixedPoolAllocation) -> anyhow::Result<()> {
+    use crate::negotiation::fixed::Counter;
+    let dst = fixed_pair_package(switched)?;
+    let zip = dst.path().join("pair.nxrtpackage");
     let counter = Counter::default();
     let open = |order, device_inputs| -> anyhow::Result<_> {
         let mut opts = options(Arc::new(Mappings::default()))?;
@@ -875,6 +880,56 @@ fn run_fixed_package(switched: bool, allocation: FixedPoolAllocation) -> anyhow:
         binds_before_park + count + 1
     );
     assert_eq!(counter.reads.load(Ordering::Relaxed), 5);
+    Ok(())
+}
+
+#[test]
+fn fixed_checkpoint_selection_reuses_only_the_exact_device_pair() -> anyhow::Result<()> {
+    use crate::negotiation::fixed::Counter;
+    let dst = fixed_pair_package(true)?;
+    for displaced in [false, true] {
+        let counter = Counter::default();
+        let mut opts = options(Arc::new(Mappings::default()))?;
+        opts.resources = fixed_resources(counter.order()?, 12, opts.allocator.clone());
+        let mut p =
+            ManagedWorkflow::open_package(&dst.path().join("pair.nxrtpackage"), None, opts)?;
+        let seed = |name, n| p.initial_fields(name, vec![("sum", Tensor::from_f32(&[1], &[n])?)]);
+        let mut parent = p.start(&[("carry", seed("carry", 1.)?), ("aux", seed("aux", 10.)?)])?;
+        let feeds = || -> anyhow::Result<nxrt_engine::PipelineTensors> {
+            Ok([("x".into(), Value::from_slice_f32(&[2.], &[1])?)]
+                .into_iter()
+                .collect())
+        };
+        let mut trial = p.fork_for_promotion(&parent)?;
+        let output = p.run_tensors(&mut trial, feeds()?)?;
+        assert_eq!(output["total"].to_vec_f32()?, [15.]);
+        let selected = if displaced {
+            let pin = p.checkpoint(&trial)?;
+            p.run_tensors(&mut trial, feeds()?)?;
+            pin
+        } else {
+            trial.into_checkpoint()?
+        };
+        let traffic = || {
+            [
+                counter.seeds.load(Ordering::Relaxed),
+                counter.stages.load(Ordering::Relaxed),
+                counter.reads.load(Ordering::Relaxed),
+                counter.offers.load(Ordering::Relaxed),
+            ]
+        };
+        let before = traffic();
+        p.promote_checkpoint(&mut parent, selected)?;
+        assert_eq!(parent.turn(), 1);
+        assert_eq!(traffic(), before);
+        let output = p.run_tensors(&mut parent, feeds()?)?;
+        assert_eq!(output["total"].to_vec_f32()?, [25.]);
+        assert_eq!(traffic()[0], 1 + usize::from(displaced));
+        assert_eq!(traffic()[1], before[1] + 2);
+        assert_eq!(traffic()[2], before[2] + 1);
+        assert_eq!(parent.export_fields("carry")?[0].1.to_vec_f32(), [16.]);
+        assert_eq!(parent.export_fields("aux")?[0].1.to_vec_f32(), [25.]);
+    }
     Ok(())
 }
 

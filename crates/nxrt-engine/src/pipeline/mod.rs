@@ -2181,6 +2181,17 @@ impl WorkflowRuntime {
         })
     }
 
+    /// Move an idle worker to a new owner at the same committed turn.
+    /// Plans bound to the old worker cannot follow it into another lineage.
+    pub(crate) fn renew_session_incarnation(&mut self, session: &str) -> anyhow::Result<()> {
+        self.require_session_idle(session)?;
+        if let Some(stamp) = self.worker.session_turn_versions.get_mut().get_mut(session) {
+            stamp.invalidate_observers();
+            *stamp = SessionTurnVersion::new(stamp.value());
+        }
+        Ok(())
+    }
+
     pub(crate) fn prepare_session_replacement_version(
         &self,
         target: &str,

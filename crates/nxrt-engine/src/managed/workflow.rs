@@ -50,7 +50,7 @@ pub struct ManagedWorkflowState {
 }
 
 /// An immutable in-process cut of tensor carries, cursors and opaque slots.
-/// Keep it only while replay is useful. It owns a fork's storage grants.
+/// Owns the saved worker's storage grants until dropped or promoted.
 pub struct WorkflowCheckpoint {
     lineage: Arc<()>,
     saved: ManagedWorkflowState,
@@ -158,6 +158,18 @@ impl ManagedWorkflowState {
         next.parent = self.parent.take();
         next.lineage = std::mem::take(&mut self.lineage);
         std::mem::replace(self, next)
+    }
+
+    /// Surrender this worker as an exact in-process checkpoint. No tensor
+    /// carries or slots are copied. A candidate retains its own parent edge,
+    /// but its outstanding children cannot target the worker's next owner.
+    pub fn into_checkpoint(mut self) -> Result<WorkflowCheckpoint> {
+        self.policy.require_branch()?;
+        self.runtime.renew_session_incarnation(SESSION)?;
+        Ok(WorkflowCheckpoint {
+            lineage: self.lineage.take().unwrap_or_else(|| Arc::new(())),
+            saved: self,
+        })
     }
 
     /// Logical payload bytes of one Host export of this committed slot.
@@ -669,10 +681,14 @@ impl ManagedWorkflow {
         })
     }
 
-    /// Retain an independent worker at the committed turn for later replay.
+    /// Retain a committed turn for replay or, on a direct candidate,
+    /// [Self::promote_checkpoint]. The original worker can keep advancing.
     /// This has the same authorization and storage requirements as [Self::fork].
     pub fn checkpoint(&self, state: &ManagedWorkflowState) -> Result<WorkflowCheckpoint> {
-        let saved = self.fork(state)?;
+        let mut saved = self.fork(state)?;
+        // Unlike an independent fork, this pin represents a selected
+        // turn of the original branch. The edge never enters a file.
+        saved.parent = state.parent.clone();
         Ok(WorkflowCheckpoint {
             lineage: state.lineage.get_or_init(|| Arc::new(())).clone(),
             saved,
@@ -830,6 +846,32 @@ impl ManagedWorkflow {
         parent: &mut ManagedWorkflowState,
         child: &ManagedWorkflowState,
     ) -> Result<()> {
+        self.check_promotion(parent, child)?;
+        let next = self.fork(child)?;
+        parent.replace_committed(next);
+        Ok(())
+    }
+
+    /// Select an exact committed turn of a direct candidate. This consumes
+    /// the checkpoint even on refusal. The parent changes only on success.
+    /// Use [Self::checkpoint] to keep exploring, or
+    /// [ManagedWorkflowState::into_checkpoint] to move an existing worker.
+    /// Publication does not fork, execute a graph or transfer slot payloads.
+    pub fn promote_checkpoint(
+        &self,
+        parent: &mut ManagedWorkflowState,
+        selected: WorkflowCheckpoint,
+    ) -> Result<()> {
+        self.check_promotion(parent, &selected.saved)?;
+        parent.replace_committed(selected.saved);
+        Ok(())
+    }
+
+    fn check_promotion(
+        &self,
+        parent: &ManagedWorkflowState,
+        child: &ManagedWorkflowState,
+    ) -> Result<()> {
         self.check(parent)?;
         self.check(child)?;
         let point = child.parent.as_ref().context(
@@ -839,8 +881,6 @@ impl ManagedWorkflow {
             parent.runtime.session_version_matches(SESSION, point),
             "stale or unrelated workflow parent, fork a fresh candidate from the destination or promote nested choices one level at a time"
         );
-        let next = self.fork(child)?;
-        parent.replace_committed(next);
         Ok(())
     }
 

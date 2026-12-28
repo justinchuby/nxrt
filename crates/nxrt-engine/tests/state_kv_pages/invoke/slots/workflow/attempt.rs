@@ -560,6 +560,94 @@ fn nested_replay_replaces_only_draws_at_the_same_turn_and_kv_length() -> anyhow:
 }
 
 #[test]
+fn promote_earlier_mixed_checkpoint_and_move_winner_under_pressure() -> anyhow::Result<()> {
+    let store = pool(64)?;
+    let counts = StoreCounts::chunks();
+    let owner = KvOwner::with_store(12.try_into()?, counts.observe(store.clone()));
+    let budget = 8_u64 * 1024 * 1024;
+    let scope = ProcessorAllocationScope::standalone(budget);
+    let mut p = bind_program(&owner, &spec()?, scope.clone())?;
+    let mut root = p.start(&[])?;
+    p.run_tensors(&mut root, step_inputs(Some(1.), 1)?)?;
+    let base = p.checkpoint(&root)?;
+    let mut child = p.fork_for_promotion(&root)?;
+    let mut leaf = p.fork_for_promotion(&child)?;
+    p.run_tensors(&mut leaf, step_inputs(Some(2.), 1)?)?;
+    let selected = p.checkpoint(&leaf)?;
+    p.run_tensors(&mut leaf, step_inputs(Some(9.), 2)?)?;
+    assert_eq!((selected.turn(), leaf.turn()), (2, 3));
+    let io = || (counts.calls(), counts.reads());
+    let before = io();
+    p.promote_checkpoint(&mut child, selected)?;
+    let grandchild = p.fork_for_promotion(&child)?;
+    let stale = p.fork_for_promotion(&root)?.into_checkpoint()?;
+    let live = store.live_page_counts()?;
+    let pressure: Vec<_> = (0..=budget.ilog2())
+        .rev()
+        .filter_map(|bit| {
+            scope
+                .reserve_external(1 << bit, nxrt_engine::ProcessorAllocationRole::Scratch)
+                .ok()
+        })
+        .collect();
+    let error = p.promote(&mut root, &child).unwrap_err();
+    assert!(format!("{error:#}").contains("Host headroom"), "{error:#}");
+    p.promote_checkpoint(&mut root, child.into_checkpoint()?)?;
+    assert_eq!(root.turn(), 2);
+    assert_eq!(io(), before);
+    assert_eq!(store.live_page_counts()?, live);
+    drop(pressure);
+
+    // The moved worker must no longer match its former child's turn stamp.
+    assert!(p.promote(&mut root, &grandchild).is_err());
+    assert!(p.promote_checkpoint(&mut root, stale).is_err());
+    assert_eq!(root.turn(), 2);
+    history(&leaf, &[1., 3., 12.])?;
+    history(&root, &[1., 3.])?;
+    check_output(
+        &p.run_tensors(&mut root, step_inputs(Some(3.), 1)?)?,
+        &[1., 2., 3.],
+        3,
+    )?;
+    history(&root, &[1., 3., 6.])?;
+    let replay = p.fork_for_replay(&root, &base)?;
+    assert_eq!(replay.turn(), 1);
+    drop((leaf, root, base, grandchild, replay));
+    assert_eq!(store.live_page_counts()?, (0, 0));
+    Ok(())
+}
+
+#[test]
+fn checkpoint_promotion_rejects_foreign_and_independent_zero_turns() -> anyhow::Result<()> {
+    let owner = KvOwner::dense(12.try_into()?);
+    let p = program(&owner)?;
+    let mut parent = p.start(&[])?;
+    let child = p.fork_for_promotion(&parent)?;
+    let sibling = p.fork_for_promotion(&parent)?;
+    let foreign = program(&owner)?;
+    let unrelated = p.fork(&child)?;
+    assert!(
+        p.promote_checkpoint(&mut parent, unrelated.into_checkpoint()?)
+            .is_err()
+    );
+    assert!(
+        foreign
+            .promote_checkpoint(&mut parent, p.checkpoint(&child)?)
+            .is_err()
+    );
+    let grandchild = p.fork_for_promotion(&child)?;
+    p.promote_checkpoint(&mut parent, child.into_checkpoint()?)?;
+    assert_eq!(parent.turn(), 0);
+    for stale in [grandchild, sibling] {
+        assert!(
+            p.promote_checkpoint(&mut parent, stale.into_checkpoint()?)
+                .is_err()
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn promotion_tracks_incarnation_even_at_turn_zero() -> anyhow::Result<()> {
     let owner = KvOwner::dense(12.try_into()?);
     let mut p = program(&owner)?;
