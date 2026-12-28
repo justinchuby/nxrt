@@ -94,6 +94,9 @@ fn projection_regions(
     let matcher = OnceCell::new();
     let eligible = |id| {
         let n = g.node(id);
+        if crate::layer_normalization::Spec::packed_group(g, n).is_some() {
+            return true;
+        }
         n.is_default_domain()
             && n.outputs().len() == 1
             && (half_projection::is_product(g, n)

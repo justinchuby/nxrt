@@ -760,6 +760,136 @@ MAIN_FUNCTION($0) {{
         Some(spec)
     }
 
+    pub(crate) fn packed_group(g: &Graph, n: &Node) -> Option<Self> {
+        if !matches!(n.op_type.as_str(), "GroupNormalization" | GROUP_SWISH)
+            || !n.overload.is_empty()
+            || (n.op_type == "GroupNormalization" && n.has_runtime_artifact())
+        {
+            return None;
+        }
+        let spec = Self::claim_channel(n, g, g.effective_opset(n)?)?;
+        let Kind::Group {
+            groups,
+            per_channel: true,
+            stash: Some(0),
+        } = spec.kind
+        else {
+            return None;
+        };
+        let x = g.value(n.inputs()[0]?);
+        let shape = x.tensor_shape()?;
+        let channels = shape.get(1)?.as_static()?;
+        if !matches!(x.dtype(), DataType::Float16 | DataType::BFloat16)
+            || channels == 0
+            || !channels.is_multiple_of(groups * 2)
+            || shape.iter().any(|d| d.as_static() == Some(0))
+            || n.inputs()
+                .iter()
+                .rev()
+                .take(2)
+                .flatten()
+                .any(|&v| g.value(v).shape() != [nxrt_ir::Dim::Static(channels)])
+        {
+            return None;
+        }
+        Some(spec)
+    }
+
+    pub(crate) fn emit_packed_group(
+        &self,
+        g: &Graph,
+        n: &Node,
+        builder: &mut crate::drift::builder::Builder,
+        inputs: &[crate::drift::builder::Value],
+        target: crate::drift::builder::Tensor,
+        subgroup: bool,
+    ) -> Result<crate::drift::builder::Value> {
+        let logical_shape = |g: &Graph, id| {
+            nxrt_ir::as_static_shape(g.value(id).shape())
+                .ok_or_else(|| failure("group normalization needs resolved shapes"))
+        };
+        let fail = || {
+            failure(
+                "expected dense packed group rows, channel parameters and 256-thread SIMD reduction",
+            )
+        };
+        let Kind::Group { groups, .. } = self.kind else {
+            return Err(fail());
+        };
+        let x = n.inputs()[0].ok_or_else(fail)?;
+        let shape = logical_shape(g, x)?;
+        let y = n.outputs()[0].ok_or_else(fail)?;
+        let count = checked_numel(&shape)
+            .filter(|&v| v > 0 && v <= (i32::MAX - 256) as usize)
+            .ok_or_else(fail)?;
+        let [batch, channels, spatial @ ..] = shape.as_slice() else {
+            return Err(fail());
+        };
+        let rows = batch * groups;
+        let width = count / rows;
+        let add = self.swish.and_then(|v| v.add);
+        if logical_shape(g, y)? != shape
+            || inputs.len() != n.inputs().len()
+            || !subgroup
+            || !builder.supports_x_workgroup(256)?
+            || builder.max_workgroup_bytes()? < 64
+            || !channels.is_multiple_of(groups * 2)
+            || target.shape() != [1, 1, 1, (count / 2) as i32]
+        {
+            return Err(fail());
+        }
+        let mut ports = Vec::new();
+        let mut port = |slot: usize, name, elements: usize| -> Result<()> {
+            let v = inputs.get(slot).ok_or_else(fail)?;
+            if v.shape() != [1, 1, 1, (elements / 2) as i32] {
+                return Err(fail());
+            }
+            ports.push((name, v));
+            Ok(())
+        };
+        port(0, c"source", count)?;
+        if let Some(mode) = add {
+            let rhs = logical_shape(g, n.inputs()[1].ok_or_else(fail)?)?;
+            if !mode.matches(&shape, &rhs, 1) {
+                return Err(fail());
+            }
+            port(1, c"residual", rhs.iter().product())?;
+        }
+        port(inputs.len() - 2, c"scale", *channels)?;
+        port(inputs.len() - 1, c"bias", *channels)?;
+        let ty = if g.value(x).dtype() == DataType::Float16 {
+            "half"
+        } else {
+            "bfloat"
+        };
+        let source = packed_source(
+            ty,
+            width as i32,
+            self.epsilon,
+            true,
+            256,
+            Some([
+                1,
+                *batch as i32,
+                *channels as i32,
+                spatial.iter().product::<usize>() as i32,
+            ]),
+            self.swish,
+        );
+        // SAFETY: each workgroup owns one even-width row. Port checks above
+        // cover every full activation, optional addend and affine channel.
+        let out = unsafe {
+            builder.shader(
+                &source,
+                &ports,
+                &[(c"output", target)],
+                Some([256, rows as u32, 1]),
+                Some([256, 1, 1]),
+            )
+        }?;
+        Ok(out[0].clone())
+    }
+
     pub(super) fn claim_channel(node: &Node, graph: &Graph, opset: u64) -> Option<Self> {
         if node.op_type == GROUP_SWISH
             && node.domain() == crate::drift::DRIFT_DOMAIN

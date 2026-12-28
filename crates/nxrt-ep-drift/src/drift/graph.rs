@@ -629,6 +629,9 @@ fn admits_source_node<'g>(
     grouped_matcher: &OnceCell<Option<MatchSession<'g>>>,
     supports_whole_graph: &impl Fn() -> bool,
 ) -> bool {
+    if crate::layer_normalization::Spec::packed_group(graph, node).is_some() {
+        return true;
+    }
     let specialized = specialize_gguf_for_graph(node);
     let effective = specialized.as_ref().unwrap_or(node);
     let version = if specialized.is_some() {
@@ -10814,6 +10817,16 @@ fn emit(
             projection_view,
         );
     }
+    if let Some(spec) = crate::layer_normalization::Spec::packed_group(graph, node) {
+        return spec.emit_packed_group(
+            graph,
+            node,
+            builder,
+            inputs,
+            tensor(graph, output)?,
+            subgroup,
+        );
+    }
     let version = graph
         .effective_opset(node)
         .filter(|_| {
@@ -16542,6 +16555,129 @@ fn whole_graph_rms_admission_proves_scale_broadcast_and_storage() {
             "{dtype:?} scale [{channels}]"
         );
     }
+}
+
+#[cfg(test)]
+fn normalized_conv(dtype: DataType, gated: bool) -> Graph {
+    use nxrt_ir::{Attribute, static_shape};
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let [x, sum, norm, gate, y] =
+        std::array::from_fn(|_| g.create_value(dtype, static_shape([2, 8, 17])));
+    let [w, b] = std::array::from_fn(|_| g.create_value(dtype, static_shape([8])));
+    let r = g.create_value(dtype, static_shape([2, 8, 1]));
+    let filter = g.create_value(dtype, static_shape([8, 8, 1]));
+    let mut gn = Node::new(
+        NodeId(1),
+        "GroupNormalization",
+        vec![Some(if gated { sum } else { x }), Some(w), Some(b)],
+        vec![norm],
+    );
+    gn.attributes.insert("num_groups".into(), Attribute::Int(4));
+    gn.attributes.insert("epsilon".into(), Attribute::Float(0.));
+    if gated {
+        g.insert_node(Node::new(
+            NodeId(0),
+            "Add",
+            vec![Some(x), Some(r)],
+            vec![sum],
+        ));
+        g.set_inputs(vec![x, w, b, filter, r]);
+    } else {
+        g.set_inputs(vec![x, w, b, filter]);
+    }
+    g.insert_node(gn);
+    if gated {
+        g.insert_node(Node::new(NodeId(2), "Swish", vec![Some(norm)], vec![gate]));
+    }
+    g.insert_node(Node::new(
+        NodeId(3),
+        "Conv",
+        vec![Some(if gated { gate } else { norm }), Some(filter)],
+        vec![y],
+    ));
+    g.set_outputs(vec![y]);
+    crate::layer_normalization::FuseSwish { tensor_ops: true }
+        .run(&mut g, &PassContext::new())
+        .unwrap();
+    g
+}
+
+#[test]
+fn packed_group_requires_even_channel_groups_and_float_statistics() {
+    for dtype in [DataType::Float16, DataType::BFloat16] {
+        let mut g = normalized_conv(dtype, false);
+        assert!(admits_source(&g));
+        assert!(admits_source(&normalized_conv(dtype, true)));
+        for (attr, v) in [("num_groups", 8), ("stash_type", 10)] {
+            let n = g
+                .nodes()
+                .values()
+                .find(|n| n.op_type == "GroupNormalization")
+                .unwrap()
+                .id();
+            let mut node = g.node_mut(n);
+            let attrs = node.attributes_mut();
+            attrs.insert("num_groups".into(), nxrt_ir::Attribute::Int(4));
+            attrs.insert(attr.into(), nxrt_ir::Attribute::Int(v));
+            assert!(!admits_source(&g));
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires the native Drift Metal backend"]
+fn metal_group_conv_keeps_per_batch_conditioning() -> anyhow::Result<()> {
+    for dtype in [DataType::Float16, DataType::BFloat16] {
+        let bits = |v| {
+            if dtype == DataType::Float16 {
+                half::f16::from_f32(v).to_bits()
+            } else {
+                half::bf16::from_f32(v).to_bits()
+            }
+        };
+        let w = [bits(1.); 8];
+        let bias = [bits(0.); 8];
+        let eye: Vec<_> = (0..64)
+            .map(|i| bits(if i % 9 == 0 { 1. } else { 0. }))
+            .collect();
+        let offsets: Vec<_> = (0..16)
+            .map(|i| {
+                bits(if i < 8 {
+                    0.
+                } else if i % 2 == 0 {
+                    3.
+                } else {
+                    -3.
+                })
+            })
+            .collect();
+        let x: Vec<_> = (0..272)
+            .map(|i| bits(if i / 17 % 2 == 0 { -1. } else { 1. }))
+            .collect();
+        for gated in [false, true] {
+            let g = normalized_conv(dtype, gated);
+            let mut args = vec![x.as_slice(), &w, &bias, &eye];
+            if gated {
+                args.push(&offsets);
+            }
+            let result = run_typed_metal(&g, &args, dtype, 0xdead)?;
+            for (i, &v) in result.iter().enumerate() {
+                let sign = if (i / 17 % 2 == 0) ^ (gated && i >= 136) {
+                    -1f32
+                } else {
+                    1.
+                };
+                let expected = if gated {
+                    sign / (1. + (-sign).exp())
+                } else {
+                    sign
+                };
+                assert_eq!(v, bits(expected), "{dtype:?} gated={gated} lane={i}");
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
