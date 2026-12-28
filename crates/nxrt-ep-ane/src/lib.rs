@@ -470,7 +470,7 @@ impl FeedSpec {
         let dense = host::dense_bytes(v)?;
         let bytes = dense.as_ref();
         if let Some(specialize::Transform::Mask(mask)) = &self.transform {
-            if self.dtype != DataType::Float32 {
+            if self.dtype != mask.dtype() {
                 return Err(error("invalid mask binding"));
             }
             return write_features(buf, |dst| mask.write(bytes, dst));

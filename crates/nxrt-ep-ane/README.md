@@ -333,11 +333,15 @@ compiler keeps the spatial width separate instead of flattening every
 element in the group into one MIL dimension. A channel split followed by
 a key transpose can move the intact channel block before splitting it.
 The FP32 specialization also accepts INT64 tensors if all uses
-lead to explicit FP32 or Boolean casts through supported views or
-concatenation of promoted tensors. Conversion
+lead to explicit FP32 or Boolean casts through supported views, fixed-index Gather
+or concatenation of promoted tensors. Conversion
 happens directly in the FP32 input surface, including padded rows.
 Boolean feeds may also branch to an explicit FP32 cast and a predicate.
-Integer computation and integer outputs are excluded.
+For pairwise equality of a batch of segment labels, the provider assigns
+each distinct INT64 label in a row an exactly representable code before
+narrowing. It uploads one code per token and constructs the square visibility
+matrix on ANE. This accepts up to 4096 tokens per row. Other integer
+arithmetic and integer outputs are excluded.
 
 The ignored `strict_graph` test upgrades the loaded graph in memory with
 the runtime version converter, then runs constant folding, shape inference,
