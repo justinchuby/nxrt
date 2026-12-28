@@ -3,15 +3,21 @@
 use super::*;
 use nxrt_ep_api::abi::{NativeLeafDecline, NativeLeafSingleton};
 
-pub(super) struct NodeDecision {
+#[derive(Clone, Copy)]
+pub(super) struct RankedCandidate {
     pub(super) ep: EpId,
-    pinned: bool,
-    score: f64,
     pub(super) compute_cost: Option<Cost>,
     pub(super) regime: RooflineRegime,
+    // None when the candidate would mix a structural priority with a
+    // calibrated duration. Such a move remains possible as a last resort.
+    score: Option<f64>,
+}
+
+pub(super) struct NodeDecision {
+    pub(super) selected: RankedCandidate,
+    pinned: bool,
     pub(super) rationale: PlacementRationale,
-    /// Eligible candidates ordered best-first for deterministic budget spilling.
-    ranked_alternatives: Vec<(EpId, f64, Option<Cost>, RooflineRegime)>,
+    ranked_alternatives: Vec<RankedCandidate>,
 }
 
 pub(super) struct SingletonInputs<'a> {
@@ -24,7 +30,82 @@ pub(super) struct SingletonInputs<'a> {
     pub(super) held: &'a PlacementPins,
 }
 
+/// Inbound values already placed on a destination are shared by all
+/// later consumers there. Candidate probes cannot commit a realization.
+/// The final region plan recomputes physical copies after budget spills.
+#[derive(Default)]
+struct SelectedInputs<'a> {
+    producers: HashMap<ValueId, &'a EpCandidate>,
+    realized: HashSet<(ValueId, EpId)>,
+    sharing: crate::hetero::HostBoundaryProofs,
+}
+
+impl<'a> SelectedInputs<'a> {
+    fn select(
+        &mut self,
+        inputs: &[(ValueId, &EpCandidate)],
+        node: &nxrt_ir::Node,
+        owner: &'a EpCandidate,
+    ) {
+        self.realized.extend(
+            inputs
+                .iter()
+                .filter(|(_, producer)| producer.ep != owner.ep)
+                .map(|(value, _)| (*value, owner.ep)),
+        );
+        self.producers
+            .extend(node.output_values().map(|value| (value, owner)));
+    }
+
+    fn inbound_cost(
+        &mut self,
+        planner: &PlacementPlanner,
+        graph: &Graph,
+        inputs: &[(ValueId, &EpCandidate)],
+        candidate: &EpCandidate,
+    ) -> Option<Cost> {
+        let mut total = Cost::zero();
+        for &(value, producer) in inputs {
+            let Some(transfer) = Transfer::crossing(
+                value,
+                (producer.ep, producer.provider.device_id()),
+                (candidate.ep, candidate.provider.device_id()),
+            ) else {
+                continue;
+            };
+            if self.realized.contains(&transfer.realization())
+                || self.sharing.borrows(&transfer, || {
+                    Some((&producer.provider, &candidate.provider))
+                })
+            {
+                continue;
+            }
+            total = total.checked_add(planner.estimate_boundary_copy(
+                graph.value(value),
+                &transfer,
+                false,
+            )?)?;
+        }
+        Some(total)
+    }
+}
+
 impl PlacementPlanner {
+    fn singleton_compute(
+        &self,
+        candidate: &EpCandidate,
+        analysis: &NodeWorkloadAnalysis,
+    ) -> (Option<Cost>, RooflineRegime) {
+        PlacementCostModel::op_cost_detailed_with_profile(
+            &analysis.structure,
+            self.effective_device_profile(candidate, candidate.provider.device_id()),
+            candidate.hardware_profile.effective_parallelism(),
+        )
+        .map_or((None, RooflineRegime::Unknown), |estimate| {
+            (Some(estimate.cost), estimate.regime)
+        })
+    }
+
     pub(super) fn score_singletons(
         &self,
         inputs: SingletonInputs<'_>,
@@ -56,7 +137,9 @@ impl PlacementPlanner {
         };
 
         let mut decisions: HashMap<NodeId, NodeDecision> = HashMap::with_capacity(topo_order.len());
-        let mut value_producer_ep: HashMap<ValueId, EpId> = HashMap::new();
+        let mut selected = SelectedInputs::default();
+        let mut seen = HashSet::new();
+        let mut inputs = Vec::new();
         for &nid in &topo_order {
             let node = planned_graph.node(nid);
             let analysis = &analyses[&nid];
@@ -152,6 +235,14 @@ impl PlacementPlanner {
                 ));
             }
 
+            // Preserve port order for locality, but charge repeated operands once.
+            inputs.clear();
+            seen.clear();
+            inputs.extend(node.input_values().filter_map(|value| {
+                let producer = *selected.producers.get(&value)?;
+                seen.insert(value).then_some((value, producer))
+            }));
+
             // Enforce hard pin_region.
             if let Some((pin_ep, selector_desc)) = pinned_target {
                 let Some((cand, _)) = eligible.iter().find(|(c, _)| c.ep == pin_ep).copied() else {
@@ -165,27 +256,21 @@ impl PlacementPlanner {
                         pin_ep.0, node.name, node.op_type, nid.0
                     )));
                 };
-                let (compute_cost, _transfer_cost, regime) = self.evaluate_node_costs(
-                    planned_graph,
-                    nid,
-                    cand,
-                    analysis,
-                    &value_producer_ep,
-                );
+                let (compute_cost, regime) = self.singleton_compute(cand, analysis);
                 let decision = NodeDecision {
-                    ep: pin_ep,
+                    selected: RankedCandidate {
+                        ep: pin_ep,
+                        score: None,
+                        compute_cost,
+                        regime,
+                    },
                     pinned: true,
-                    score: 0.0,
-                    compute_cost,
-                    regime,
                     rationale: PlacementRationale::PinnedByCaller {
                         selector: selector_desc,
                     },
-                    ranked_alternatives: vec![(pin_ep, 0.0, compute_cost, regime)],
+                    ranked_alternatives: Vec::new(),
                 };
-                for out in node.output_values() {
-                    value_producer_ep.insert(out, pin_ep);
-                }
+                selected.select(&inputs, node, cand);
                 decisions.insert(nid, decision);
                 continue;
             }
@@ -195,6 +280,7 @@ impl PlacementPlanner {
             struct ScoredCandidate<'a> {
                 cand: &'a EpCandidate,
                 cand_idx: usize,
+                unpriced_copy: bool,
                 score: f64,
                 compute_cost: Option<Cost>,
                 regime: RooflineRegime,
@@ -203,19 +289,16 @@ impl PlacementPlanner {
             let mut scored: Vec<ScoredCandidate<'_>> = Vec::with_capacity(eligible.len());
 
             // An unmeasured link or latency is not a free provider crossing.
-            let mut all_calibrated = true;
+            let mut links_known = true;
+            let mut compute_known = true;
             let mut raw_evals = Vec::with_capacity(eligible.len());
             for &(cand, cand_idx) in &eligible {
-                let (compute_cost, transfer_cost, regime) = self.evaluate_node_costs(
-                    planned_graph,
-                    nid,
-                    cand,
-                    analysis,
-                    &value_producer_ep,
-                );
-                if compute_cost.is_none() || transfer_cost.is_none_or(|cost| cost.is_lower_bound) {
-                    all_calibrated = false;
-                }
+                let (compute_cost, regime) = self.singleton_compute(cand, analysis);
+                let transfer_cost = selected
+                    .inbound_cost(self, planned_graph, &inputs, cand)
+                    .filter(|cost| !cost.is_lower_bound);
+                compute_known &= compute_cost.is_some_and(|cost| !cost.is_lower_bound);
+                links_known &= transfer_cost.is_some();
                 let ridge = analysis.structure.compute_dtype.and_then(|dt| {
                     let eff = self.effective_device_profile(cand, cand.provider.device_id());
                     let bw = eff
@@ -227,14 +310,14 @@ impl PlacementPlanner {
                 raw_evals.push((cand, cand_idx, compute_cost, transfer_cost, regime, ridge));
             }
 
-            // Upstream producer locality: which EP produced most of this node's
-            // non-initializer inputs?
-            let primary_upstream_ep = node
-                .inputs()
-                .iter()
-                .flatten()
-                .filter_map(|v| value_producer_ep.get(v).copied())
-                .next();
+            let primary_upstream_ep = inputs.first().map(|(_, producer)| producer.ep);
+            // When compute is calibrated, an unmeasured crossing must not
+            // displace a priced route just because its provider comes first.
+            // Explicit KV policy still decides attention placement.
+            let compare_costs = compute_known
+                && (links_known
+                    || kv_pref == KvPlacementPreference::Auto
+                    || analysis.workload_class != WorkloadClass::Attention);
 
             for (cand, cand_idx, compute_cost, transfer_cost, regime, ridge) in raw_evals {
                 let is_host = cand.provider.device_id().is_host_accessible();
@@ -242,9 +325,11 @@ impl PlacementPlanner {
                     cand.hardware_profile.memory_topology == MemoryTopology::DiscreteDevice;
                 let inc_bytes = node_incremental_bytes(cand, analysis);
 
-                let (mut score, mut rationale) = if all_calibrated {
-                    let comp_s = compute_cost.map_or(0.0, |c| c.time.as_secs_f64());
-                    let xfer_s = transfer_cost.map_or(0.0, |c| c.time.as_secs_f64());
+                let (mut score, mut rationale) = if compare_costs
+                    && let (Some(compute), Some(transfer)) = (compute_cost, transfer_cost)
+                {
+                    let comp_s = compute.time.as_secs_f64();
+                    let xfer_s = transfer.time.as_secs_f64();
                     let switch_s = if primary_upstream_ep.is_some_and(|up| up != cand.ep) {
                         cand.hardware_profile
                             .effective_dispatch_overhead()
@@ -378,6 +463,7 @@ impl PlacementPlanner {
                 scored.push(ScoredCandidate {
                     cand,
                     cand_idx,
+                    unpriced_copy: compare_costs && transfer_cost.is_none(),
                     score,
                     compute_cost,
                     regime,
@@ -386,18 +472,19 @@ impl PlacementPlanner {
             }
 
             scored.sort_by(|a, b| {
-                a.score
-                    .partial_cmp(&b.score)
-                    .unwrap_or(std::cmp::Ordering::Equal)
+                a.unpriced_copy
+                    .cmp(&b.unpriced_copy)
+                    .then_with(|| {
+                        a.score
+                            .partial_cmp(&b.score)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    })
                     .then_with(|| a.cand_idx.cmp(&b.cand_idx))
             });
 
             let best = scored[0].clone();
             let best_cand = best.cand;
             let best_idx = best.cand_idx;
-            let best_score = best.score;
-            let best_comp = best.compute_cost;
-            let best_regime = best.regime;
             let mut best_rat = best.rationale;
 
             // If every higher-priority candidate (lower cand_idx) was rejected,
@@ -427,22 +514,22 @@ impl PlacementPlanner {
                 };
             }
 
-            let ranked_alternatives = scored
+            let ranked_alternatives: Vec<_> = scored
                 .iter()
-                .map(|s| (s.cand.ep, s.score, s.compute_cost, s.regime))
+                .map(|s| RankedCandidate {
+                    ep: s.cand.ep,
+                    score: (!s.unpriced_copy || best.unpriced_copy).then_some(s.score),
+                    compute_cost: s.compute_cost,
+                    regime: s.regime,
+                })
                 .collect();
 
-            for out in node.output_values() {
-                value_producer_ep.insert(out, best_cand.ep);
-            }
+            selected.select(&inputs, node, best_cand);
             decisions.insert(
                 nid,
                 NodeDecision {
-                    ep: best_cand.ep,
+                    selected: ranked_alternatives[0],
                     pinned: self.control.require_exclusive.is_some(),
-                    score: best_score,
-                    compute_cost: best_comp,
-                    regime: best_regime,
                     rationale: best_rat,
                     ranked_alternatives,
                 },
@@ -460,22 +547,19 @@ impl PlacementPlanner {
             if decisions[&nid].pinned {
                 continue;
             }
-            let Some(anchor_ep) = decisions.get(&anchor).map(|d| d.ep) else {
+            let Some(anchor_ep) = decisions.get(&anchor).map(|d| d.selected.ep) else {
                 continue;
             };
-            if decisions[&nid].ep == anchor_ep {
+            if decisions[&nid].selected.ep == anchor_ep {
                 continue;
             }
-            if let Some(&(alt_ep, alt_score, alt_comp, alt_reg)) = decisions[&nid]
+            if let Some(&target) = decisions[&nid]
                 .ranked_alternatives
                 .iter()
-                .find(|(ep, _, _, _)| *ep == anchor_ep)
+                .find(|alt| alt.ep == anchor_ep)
             {
                 let dec = decisions.get_mut(&nid).unwrap();
-                dec.ep = alt_ep;
-                dec.score = alt_score;
-                dec.compute_cost = alt_comp;
-                dec.regime = alt_reg;
+                dec.selected = target;
                 dec.rationale = PlacementRationale::HardwareCapabilityMatch {
                     detail: format!(
                         "co-located with recognized pattern anchor node#{} for intact EP fusion",
@@ -493,12 +577,14 @@ impl PlacementPlanner {
          -> u64 {
             let mut footprint = ModeledFootprint::default();
             for (&nid, dec) in decisions {
-                if dec.ep == ep {
+                if dec.selected.ep == ep {
                     footprint.include(&analyses[&nid], init_byte_sizes);
                 }
             }
             if let Some(extra_nid) = trial_add
-                && decisions.get(&extra_nid).is_none_or(|d| d.ep != ep)
+                && decisions
+                    .get(&extra_nid)
+                    .is_none_or(|d| d.selected.ep != ep)
             {
                 footprint.include(&analyses[&extra_nid], init_byte_sizes);
             }
@@ -520,85 +606,70 @@ impl PlacementPlanner {
                     continue;
                 }
 
-                // Collect spillable nodes currently assigned to `cand.ep` that
-                // have an eligible fallback EP with room.
-                let mut candidates_to_spill: Vec<(
-                    NodeId,
-                    usize,
-                    EpId,
-                    f64,
-                    Option<Cost>,
-                    RooflineRegime,
-                )> = Vec::new();
-
-                for (topo_idx, &nid) in topo_order.iter().enumerate() {
-                    let dec = &decisions[&nid];
-                    if dec.ep != cand.ep || dec.pinned {
-                        continue;
-                    }
-                    let analysis = &analyses[&nid];
-                    let node_bytes = node_incremental_bytes(cand, analysis);
-
-                    // Evaluate trial-move footprint on `alt_ep` using the exact
-                    // same initializer-deduplicating + peak-activation formula
-                    // as final accounting so destinations already holding the
-                    // weight are never spuriously rejected.
-                    let best_fallback = dec.ranked_alternatives.iter().find_map(
-                        |&(alt_ep, alt_score, alt_comp, alt_reg)| {
-                            if alt_ep == cand.ep {
-                                return None;
-                            }
-                            if let Some(alt_budget) =
-                                effective_budgets.get(&alt_ep).copied().flatten()
-                            {
-                                let trial_total =
-                                    compute_ep_footprint(alt_ep, &decisions, Some(nid));
-                                if trial_total > alt_budget {
-                                    return None;
-                                }
-                            }
-                            let benefit = (alt_score - dec.score).max(0.0);
-                            let density = benefit / (node_bytes.max(1) as f64);
-                            Some((alt_ep, density, alt_comp, alt_reg))
-                        },
-                    );
-                    if let Some((alt_ep, density, alt_comp, alt_reg)) = best_fallback {
-                        candidates_to_spill
-                            .push((nid, topo_idx, alt_ep, density, alt_comp, alt_reg));
-                    }
-                }
-
-                if candidates_to_spill.is_empty() {
+                // Spilling must not subtract a provider priority from a
+                // duration. Prefer comparable losses, then later nodes so
+                // earlier producer chains stay together on ties.
+                let best_move = topo_order
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, &nid)| {
+                        let dec = &decisions[&nid];
+                        if dec.selected.ep != cand.ep || dec.pinned {
+                            return None;
+                        }
+                        let target = dec.ranked_alternatives.iter().copied().find(|alt| {
+                            alt.ep != cand.ep
+                                && effective_budgets
+                                    .get(&alt.ep)
+                                    .copied()
+                                    .flatten()
+                                    .is_none_or(|limit| {
+                                        compute_ep_footprint(alt.ep, &decisions, Some(nid)) <= limit
+                                    })
+                        })?;
+                        let bytes = node_incremental_bytes(cand, &analyses[&nid]).max(1) as f64;
+                        let density = target.score.map(|cost| {
+                            dec.selected
+                                .score
+                                .map_or(0.0, |current| (cost - current).max(0.0) / bytes)
+                        });
+                        Some((nid, index, target, density))
+                    })
+                    .min_by(|a, b| {
+                        match (a.3, b.3) {
+                            (Some(x), Some(y)) => x.total_cmp(&y),
+                            (Some(_), None) => std::cmp::Ordering::Less,
+                            (None, Some(_)) => std::cmp::Ordering::Greater,
+                            (None, None) => std::cmp::Ordering::Equal,
+                        }
+                        .then_with(|| b.1.cmp(&a.1))
+                    });
+                let Some((spill_nid, _, target, density)) = best_move else {
                     return Err(SessionError::Internal(format!(
                         "EP '{}' (EpId({})) requires {total_used} bytes which exceeds its budget of {budget} bytes, and no spillable nodes have an eligible fallback EP with available budget; raise max_device_bytes, add a fallback EP, or relax pin_region/require_exclusive constraints",
                         cand.provider.name(),
                         cand.ep.0
                     )));
-                }
-
-                // Spill the lowest benefit-per-byte node first (ties broken by
-                // later topological order so earlier producer chains stay together).
-                candidates_to_spill.sort_by(|a, b| {
-                    a.3.partial_cmp(&b.3)
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                        .then_with(|| b.1.cmp(&a.1))
-                });
-                let (spill_nid, _, target_ep, _, target_comp, target_reg) = candidates_to_spill[0];
-                let target_cand = self.candidates.iter().find(|c| c.ep == target_ep).unwrap();
-
+                };
+                let target_cand = self.candidates.iter().find(|c| c.ep == target.ep).unwrap();
                 let dec = decisions.get_mut(&spill_nid).unwrap();
-                dec.ep = target_ep;
-                dec.compute_cost = target_comp;
-                dec.regime = target_reg;
+                dec.selected = target;
                 dec.rationale = PlacementRationale::BudgetFallback {
                     preferred_ep: cand.ep,
                     preferred_ep_name: cand.provider.name().to_string(),
                     required_bytes: total_used,
                     available_bytes: budget,
-                    reason: format!(
-                        "spilled lowest benefit-per-byte node to '{}'",
-                        target_cand.provider.name()
-                    ),
+                    reason: if density.is_none() {
+                        format!(
+                            "spilled to '{}' with unpriced transfer",
+                            target_cand.provider.name()
+                        )
+                    } else {
+                        format!(
+                            "spilled lowest benefit-per-byte node to '{}'",
+                            target_cand.provider.name()
+                        )
+                    },
                 };
                 spilled_any = true;
                 break;

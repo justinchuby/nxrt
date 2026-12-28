@@ -303,6 +303,26 @@ pub struct Transfer {
     pub to: DeviceId,
 }
 
+impl Transfer {
+    pub(super) fn crossing(
+        value: ValueId,
+        (from_ep, from): (EpId, DeviceId),
+        (to_ep, to): (EpId, DeviceId),
+    ) -> Option<Self> {
+        (from_ep != to_ep).then_some(Self {
+            value,
+            from_ep,
+            to_ep,
+            from,
+            to,
+        })
+    }
+
+    pub(super) fn realization(&self) -> (ValueId, EpId) {
+        (self.value, self.to_ep)
+    }
+}
+
 /// The immutable heterogeneous execution plan.
 #[derive(Clone, Debug)]
 pub struct HeterogeneousPlan {
@@ -638,7 +658,7 @@ fn plan_transfers(
 ) -> Result<Vec<Transfer>> {
     // Dedup by (value, destination EP); a value fanning out to several
     // partitions on the same provider is materialized once.
-    let mut seen: HashSet<(u32, EpId)> = HashSet::new();
+    let mut seen = HashSet::new();
     let mut transfers = Vec::new();
     for part in partitions {
         for &input in &part.inputs {
@@ -649,9 +669,12 @@ fn plan_transfers(
                 continue;
             };
             let producer = &partitions[producer_index];
-            let from = producer.device;
-            let to = part.device;
-            if producer.ep != part.ep && seen.insert((input.0, part.ep)) {
+            if let Some(transfer) = Transfer::crossing(
+                input,
+                (producer.ep, producer.device),
+                (part.ep, part.device),
+            ) && seen.insert(transfer.realization())
+            {
                 // An opaque cut can exchange bytes only with a compiled
                 // Host port. Matching hardware labels never make a plugin
                 // allocation a CPU pointer or authorize peer copies.
@@ -667,13 +690,7 @@ fn plan_transfers(
                         ),
                     });
                 }
-                transfers.push(Transfer {
-                    value: input,
-                    from_ep: producer.ep,
-                    to_ep: part.ep,
-                    from,
-                    to,
-                });
+                transfers.push(transfer);
             }
         }
     }
@@ -6286,26 +6303,45 @@ fn finalize_host_cover<'a>(
     Ok(resolve_host_boundaries(plan, provider))
 }
 
-/// Borrowing is a property of the two allocation contexts, independent
-/// of how their regions were selected. Execution checks the proof again
-/// before building any region against the caller's providers.
+/// The same allocation proof applies while comparing candidates and
+/// binding a cover. Each search owns its cache: a different provider
+/// instance can reuse an EpId but cannot inherit its predecessor's proof.
+#[derive(Default)]
+pub(super) struct HostBoundaryProofs {
+    pairs: HashMap<(EpId, EpId), bool>,
+}
+
+impl HostBoundaryProofs {
+    pub(super) fn borrows<'a>(
+        &mut self,
+        transfer: &Transfer,
+        providers: impl FnOnce() -> Option<(
+            &'a Arc<dyn ExecutionProvider>,
+            &'a Arc<dyn ExecutionProvider>,
+        )>,
+    ) -> bool {
+        if transfer.from != transfer.to || !transfer.from.is_host_accessible() {
+            return false;
+        }
+        *self
+            .pairs
+            .entry((transfer.from_ep, transfer.to_ep))
+            .or_insert_with(|| providers().is_some_and(|(from, to)| shares_host_boundary(from, to)))
+    }
+}
+
 fn resolve_host_boundaries<'a>(
     mut plan: HeterogeneousPlan,
     provider: impl Fn(EpId) -> Option<&'a Arc<dyn ExecutionProvider>>,
 ) -> HeterogeneousPlan {
-    let mut checked = HashMap::new();
+    let mut proofs = HostBoundaryProofs::default();
     plan.transfers.retain(|transfer| {
-        if transfer.from != transfer.to || !transfer.from.is_host_accessible() {
-            return true;
-        }
-        let pair = (transfer.from_ep, transfer.to_ep);
-        !*checked.entry(pair).or_insert_with(|| {
-            provider(pair.0)
-                .zip(provider(pair.1))
-                .is_some_and(|(from, to)| shares_host_boundary(from, to))
+        !proofs.borrows(transfer, || {
+            provider(transfer.from_ep).zip(provider(transfer.to_ep))
         })
     });
-    let mut shared: Vec<_> = checked
+    let mut shared: Vec<_> = proofs
+        .pairs
         .into_iter()
         .filter_map(|(pair, shared)| shared.then_some(pair))
         .collect();
