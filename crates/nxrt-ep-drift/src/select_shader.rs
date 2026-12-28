@@ -15,6 +15,8 @@ const LANES: [char; 4] = ['x', 'y', 'z', 'w'];
 const PAIRS: [(char, char); 2] = [('x', 'y'), ('z', 'w')];
 pub(super) const F64_ADD: u32 = 31;
 pub(super) const F64_DIV: u32 = 32;
+pub(super) const I64_NEG: u32 = 33;
+pub(super) const I64_ABS: u32 = 34;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Words {
@@ -53,7 +55,11 @@ pub(super) fn compile(
         },
         Operation::Int64Predicate(_) => unreachable!("handled above"),
         Operation::Words(words) => (
-            if words.code == 18 { 1 } else { 2 },
+            if matches!(words.code, 18 | I64_NEG | I64_ABS) {
+                1
+            } else {
+                2
+            },
             true,
             false,
             words.width == 8,
@@ -346,6 +352,31 @@ fn word_source(code: &mut String, words: Words) -> Result<()> {
         23 | 24 => float_mod(code, words.code == 23),
         25..=29 if words.width == 8 && words.signed => integer_arithmetic(code, words.code),
         30 if words.width == 8 && words.signed => integer_division(code),
+        I64_NEG | I64_ABS if words.width == 8 && words.signed => {
+            // Unsigned subtraction implements wrapping two's complement,
+            // including INT64_MIN, without narrowing the low word to float.
+            let negate = if words.code == I64_NEG {
+                "true"
+            } else {
+                "(hi & 0x80000000u) != 0u"
+            };
+            for (l, h) in PAIRS {
+                writeln!(
+                    code,
+                    r#"  {{
+    uint lo = ucl::Reinterpret<int, uint>(a.{l});
+    uint hi = ucl::Reinterpret<int, uint>(a.{h});
+    if ({negate}) {{
+      hi = 0u - hi - (lo != 0u ? 1u : 0u);
+      lo = 0u - lo;
+    }}
+    result.{l} = ucl::Reinterpret<uint, int>(lo);
+    result.{h} = ucl::Reinterpret<uint, int>(hi);
+  }}"#
+                )
+                .unwrap();
+            }
+        }
         F64_ADD | F64_DIV if words.width == 8 => float64_arithmetic(code, words.code),
         other => {
             return Err(EpError::KernelFailed(format!(

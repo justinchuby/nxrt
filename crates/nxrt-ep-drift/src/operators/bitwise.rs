@@ -5,7 +5,7 @@ use std::{
 
 use nxrt_ep_api::{EpError, Kernel, Result, TensorMut, TensorView};
 use nxrt_ep_ops::arithmetic::SignedBinary;
-use nxrt_ir::{DataType, Node, Shape};
+use nxrt_ir::{DataType, Graph, Node, Shape};
 
 use super::{
     Backend, DeviceGraph, diagnostic,
@@ -48,6 +48,82 @@ pub(super) fn supports_paired_shapes(shapes: &[Shape]) -> bool {
         .collect::<Vec<Vec<usize>>>();
     extents.iter().any(|shape| shape.contains(&0))
         || Bitwise::arithmetic(0, &extents).is_some_and(|spec| spec.words_fit())
+}
+
+pub(super) struct SignedUnary {
+    integer: u32,
+    pub(super) float: u32,
+}
+
+impl SignedUnary {
+    pub(super) fn claim(graph: &Graph, node: &Node, opset: u64) -> Option<Self> {
+        let ([Some(x)], [Some(y)]) = (node.inputs(), node.outputs()) else {
+            return None;
+        };
+        if !cfg!(target_endian = "little")
+            || !node.is_default_domain()
+            || opset < 6
+            || !node.attributes.is_empty()
+            || node.has_runtime_artifact()
+            || !node.overload.is_empty()
+            || [x, y]
+                .iter()
+                .any(|&&id| graph.value(id).dtype() != DataType::Int64)
+        {
+            return None;
+        }
+        let super::Lowering::Elementwise {
+            code: float,
+            inputs: 1,
+        } = super::opcode(node, opset)?
+        else {
+            return None;
+        };
+        let code = match node.op_type.as_str() {
+            "Neg" => select_shader::I64_NEG,
+            "Abs" => select_shader::I64_ABS,
+            _ => return None,
+        };
+        let dims = graph
+            .value(*x)
+            .tensor_shape()?
+            .iter()
+            .map(|d| d.as_static().unwrap_or(1))
+            .collect();
+        Bitwise::arithmetic(code, &[dims])?
+            .words_fit()
+            .then_some(Self {
+                integer: code,
+                float,
+            })
+    }
+
+    pub(super) fn prepare(self, backend: Arc<Backend>) -> Box<dyn Kernel> {
+        super::runtime_geometry::prepare("signed unary", move |shapes| {
+            let spec = Bitwise::arithmetic(self.integer, shapes)
+                .filter(|s| s.words_fit())
+                .ok_or_else(|| {
+                    EpError::KernelFailed("ML Drift signed unary exceeds word geometry".into())
+                })?;
+            Ok(spec.prepare(Arc::clone(&backend)))
+        })
+    }
+}
+
+#[test]
+fn signed_unary_checks_word_capacity_and_port_types() {
+    use nxrt_ir::{NodeId, static_shape};
+    let mut graph = Graph::new();
+    let x = graph.create_value(DataType::Int64, static_shape([3]));
+    let y = graph.create_value(DataType::Int64, static_shape([3]));
+    let node = Node::new(NodeId(0), "Neg", vec![Some(x)], vec![y]);
+    assert!(SignedUnary::claim(&graph, &node, 29).is_some());
+    assert!(SignedUnary::claim(&graph, &node, 5).is_none());
+    graph.value_mut(x).set_shape(static_shape([1 << 30]));
+    assert!(SignedUnary::claim(&graph, &node, 29).is_none());
+    let x = graph.create_value(DataType::Float32, static_shape([3]));
+    let node = Node::new(NodeId(0), "Abs", vec![Some(x)], vec![y]);
+    assert!(SignedUnary::claim(&graph, &node, 29).is_none());
 }
 
 /// Arithmetic and ordering on tensors carried as paired words.
@@ -274,29 +350,20 @@ impl Bitwise {
         if node.inputs().len() != shapes.len() {
             return None;
         }
-        let actual_output = shapes.iter().try_fold(Vec::new(), |output, input| {
-            nxrt_ir::broadcast_shapes(&output, input).ok()
-        })?;
-        let (output_shape, inputs, output) = if actual_output.contains(&0) {
-            if shapes.iter().any(|shape| shape.len() > 4) {
-                return None;
-            }
-            (actual_output, vec![[1; 4]; shapes.len()], [1; 4])
-        } else {
-            select_shape(shapes)?
-        };
-        Some(Self {
-            code,
-            opset,
-            input_shapes: shapes.to_vec(),
-            output_shape,
-            inputs,
-            output,
-        })
+        let mut spec = Self::arithmetic(code, shapes)?;
+        spec.opset = opset;
+        Some(spec)
     }
 
     fn arithmetic(code: u32, shapes: &[Vec<usize>]) -> Option<Self> {
-        let (output_shape, inputs, output) = select_shape(shapes)?;
+        let (output_shape, inputs, output) = if shapes.iter().any(|s| s.contains(&0)) {
+            let shape = shapes.iter().try_fold(Vec::new(), |output, input| {
+                nxrt_ir::broadcast_shapes(&output, input).ok()
+            })?;
+            (shape, vec![[1; 4]; shapes.len()], [1; 4])
+        } else {
+            select_shape(shapes)?
+        };
         Some(Self {
             code,
             opset: 0,
@@ -322,7 +389,10 @@ impl Bitwise {
     }
 
     fn wire_width(&self, dtype: DataType) -> Option<usize> {
-        if (25..=30).contains(&self.code) {
+        if matches!(
+            self.code,
+            25..=30 | select_shader::I64_NEG | select_shader::I64_ABS
+        ) {
             return (dtype == DataType::Int64).then_some(8);
         }
         if matches!(self.code, F64_ADD | F64_DIV) {

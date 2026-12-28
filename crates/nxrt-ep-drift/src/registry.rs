@@ -23,6 +23,7 @@ pub(super) enum GraphOp<'a> {
     Decode(image_decoder::DecodeImage),
     SigmoidMul(usize),
     NarrowAdd,
+    SignedUnary(bitwise::SignedUnary),
     CastView,
     Region,
 }
@@ -88,6 +89,9 @@ impl<'a> GraphOp<'a> {
     // kernels that use the source graph for port metadata alone may
     // dispatch from the converted node without rewriting its siblings.
     pub(super) fn resolve_ports(graph: &Graph, node: &Node, opset: u64) -> Option<Self> {
+        if let Some(op) = bitwise::SignedUnary::claim(graph, node, opset) {
+            return Some(Self::SignedUnary(op));
+        }
         elementwise::claims_narrow_add(node, graph, opset).then_some(Self::NarrowAdd)
     }
 
@@ -123,6 +127,11 @@ impl<'a> GraphOp<'a> {
                 Ok(elementwise::prepare_sigmoid_mul(Arc::clone(backend), slot))
             }
             // Use checked kernel metadata sizing instead of the generic broadcast rule.
+            Self::SignedUnary(op) => Ok(elementwise::prepare_signed_unary(
+                Arc::clone(backend),
+                node.op_type.clone(),
+                op,
+            )),
             Self::NarrowAdd => Ok(elementwise::prepare(
                 Arc::clone(backend),
                 node.op_type.clone(),
