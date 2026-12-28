@@ -156,11 +156,15 @@ pub(crate) struct OwnedSibling {
     _header_credit: SiblingHeaderCredit,
 }
 impl OwnedSibling {
-    pub(crate) fn new(executor: SessionPlan, credit: SiblingHeaderCredit) -> Self {
-        Self {
+    /// A new compiler product can have a different inventory from its
+    /// source. Only explicit ports can carry state between execution plans.
+    pub(crate) fn try_new(executor: SessionPlan, credit: SiblingHeaderCredit) -> Result<Self> {
+        let sibling = Self {
             backing: Box::new(executor),
             _header_credit: credit,
-        }
+        };
+        sibling.require_stateless_regions()?;
+        Ok(sibling)
     }
 }
 impl std::ops::Deref for OwnedSibling {
@@ -302,6 +306,7 @@ mod managed_entry_tests {
     use nxrt_memory_api::{DeviceKey, Tier};
     use nxrt_memory_governor::{LeaseLedger, LedgerGovernor, MemoryGovernor, ProcessMemoryManager};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     use nxrt_ep_api::resources::ResourceDomain;
     use nxrt_ep_api::{DeviceBuffer, EpConfig, ExecutionProvider, Fence, Kernel};
@@ -347,6 +352,7 @@ mod managed_entry_tests {
         cpu: Arc<CpuExecutionProvider>,
         domain: ResourceDomain,
         attestation: HostAttestation,
+        refuse_inventory: AtomicBool,
     }
     impl ExecutionProvider for DomainView {
         fn name(&self) -> &str {
@@ -383,6 +389,18 @@ mod managed_entry_tests {
         ) -> nxrt_ep_api::KernelMatch {
             self.cpu.supports_op(node, opset, shapes, dtypes, layouts)
         }
+        fn create_node_run_state(
+            &self,
+            node: &nxrt_ir::Node,
+            opset: u64,
+        ) -> nxrt_ep_api::Result<Option<Box<dyn nxrt_ep_api::NodeRunState>>> {
+            if self.refuse_inventory.load(Ordering::Relaxed) {
+                return Err(nxrt_ep_api::EpError::KernelFailed(
+                    "fixture cannot certify the rebuilt state inventory".into(),
+                ));
+            }
+            self.cpu.create_node_run_state(node, opset)
+        }
         fn get_kernel(
             &self,
             node: &nxrt_ir::Node,
@@ -417,6 +435,59 @@ mod managed_entry_tests {
             self.cpu.sync()
         }
     }
+    #[test]
+    fn verify_rechecks_rebuilt_inventory_before_install_and_refunds_header_on_refusal() {
+        use nxrt_ir::{DataType, Dim, Graph, Node, NodeId};
+
+        let host = host_fixture(1 << 20);
+        let provider = Arc::new(DomainView {
+            cpu: host.cpu.clone(),
+            domain: host.domain.clone(),
+            attestation: HostAttestation::ActualAllocator,
+            refuse_inventory: AtomicBool::new(false),
+        });
+        let mut graph = Graph::new();
+        graph.set_opset_import("", 29);
+        let [x, y] = ["x", "y"]
+            .map(|name| graph.create_named_value(name, DataType::Float32, vec![Dim::Static(1)]));
+        graph.add_input(x);
+        graph.add_output(y);
+        graph.insert_node(Node::new(NodeId(0), "Neg", vec![Some(x)], vec![y]));
+        let mut session = crate::InferenceSession::builder()
+            .model_graph(graph, Arc::new(nxrt_loader::WeightStore::new()))
+            .execution_provider(provider.clone())
+            .build()
+            .unwrap();
+        host.memory.trim_idle(u64::MAX).unwrap();
+        let before = host.books.used(Tier::Host);
+        provider.refuse_inventory.store(true, Ordering::Relaxed);
+        session.exec.require_stateless_regions().unwrap();
+        let error = session.enable_verify_sibling().unwrap_err();
+        assert!(
+            error.to_string().contains("fixture cannot certify"),
+            "{error}"
+        );
+        assert!(!session.verify_sibling_ready());
+        // The CPU pool may retain ordinary tensor backing after the
+        // rejected build. A live sibling charge cannot be trimmed.
+        host.memory.trim_idle(u64::MAX).unwrap();
+        assert_eq!(host.books.used(Tier::Host), before);
+        assert_eq!(host.manager.process_used(Tier::Host), before);
+
+        provider.refuse_inventory.store(false, Ordering::Relaxed);
+        assert!(session.enable_verify_sibling().unwrap());
+        let input = crate::Tensor::from_f32(&[1], &[3.]).unwrap();
+        let result = session
+            .run_verify_sibling_with_device_bindings(&[("x", &input)], &mut [])
+            .unwrap();
+        assert_eq!(result[0].as_ref().unwrap().to_vec_f32(), [-3.]);
+        drop(result);
+        drop(session);
+        host.memory.trim_idle(u64::MAX).unwrap();
+        assert_eq!(host.books.used(Tier::Host), 0);
+        assert_eq!(host.manager.process_used(Tier::Host), 0);
+    }
+
     fn empty_builder() -> crate::SessionBuilder {
         crate::InferenceSession::builder().model_graph(
             nxrt_ir::Graph::new(),
@@ -434,6 +505,7 @@ mod managed_entry_tests {
             cpu: b.cpu.clone(),
             domain: a.domain.clone(),
             attestation: HostAttestation::ActualAllocator,
+            refuse_inventory: AtomicBool::new(false),
         });
         let mut session = empty_builder()
             .execution_provider(provider)
@@ -484,6 +556,7 @@ mod managed_entry_tests {
             ),
             domain: a.domain.clone(),
             attestation: HostAttestation::SystemHost,
+            refuse_inventory: AtomicBool::new(false),
         });
         let mut session = empty_builder()
             .execution_provider(primary)

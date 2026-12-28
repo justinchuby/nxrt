@@ -54,10 +54,15 @@ context retains its own argument positions. Each invocation
 binds current shapes and storage. A rejected bind clears its positions and
 leaves the other context unchanged.
 
-The session reserves the verification headers before building fresh Native
-executors under the original compiler and resource policy. Both contexts
-must prove that all mutable model state is explicit. The primary writer's
-in-place authorization stays private. Bind a separate verification output.
+Before reserving verification headers the session resolves pending validation
+and checks the primary plan for implicit node state, including nested graphs.
+It checks the rebuilt executors again before installing a graph slot or
+warming boundaries. Direct and routed plans both require a complete, empty
+inventory because a rejected step cannot roll back an implicit cursor.
+The same inventory checks apply to single-trip Scan specialization so a
+switch from prefill to decode cannot restart a hidden random stream.
+The primary writer's in-place authorization stays private. Bind a separate
+verification output.
 `run_verify_sibling_with_device_bindings` also supports one-shot execution
 without retaining a lane.
 

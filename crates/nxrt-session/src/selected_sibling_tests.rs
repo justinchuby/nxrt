@@ -236,6 +236,39 @@ fn build_main_exec(graph: Graph) -> crate::session_plan::SessionPlan {
     )
 }
 
+#[test]
+fn decode_inline_refuses_to_fork_the_scan_body_random_stream() {
+    let mut graph = recurrent_state_graph();
+    let (_, body) = graph.subgraphs_mut().next().unwrap();
+    let scan_input = body.inputs()[1];
+    let output = body.outputs()[1];
+    let producer = body.value(output).producer().unwrap();
+    let mut random = Node::new(
+        producer,
+        "RandomUniformLike",
+        vec![Some(scan_input)],
+        vec![output],
+    );
+    random
+        .attributes
+        .insert("seed".into(), Attribute::Float(42.));
+    body.replace_node(producer, random);
+    let mut reference = build_main_exec(graph.clone());
+    let mut main = build_main_exec(graph);
+    let past = Tensor::from_f32(&[3], &[1., 2., 3.]).unwrap();
+    let x = Tensor::from_f32(&[1, 3], &[0., 1., 2.]).unwrap();
+    let feeds = [("past_state", &past), ("x", &x)];
+    let next =
+        |plan: &mut crate::session_plan::SessionPlan| plan.run(&feeds).unwrap()[1].to_vec_f32();
+    assert_eq!(next(&mut main), next(&mut reference));
+    let Err(error) = session_build::build_decode_inline_sibling(&main, Default::default(), None)
+    else {
+        panic!("an inline sibling would start its own random stream");
+    };
+    assert!(error.to_string().contains("implicit node state"), "{error}");
+    assert_eq!(next(&mut main), next(&mut reference));
+}
+
 /// Guard #1: N single-token decode steps through the Scan child-session plan
 /// vs. the decode-inline plan produce byte-identical per-token outputs AND an
 /// identical final recurrent state — the primary semantics-preservation proof.
