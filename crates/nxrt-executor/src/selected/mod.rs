@@ -1049,20 +1049,22 @@ impl Executor {
     /// lending live codecs or constructing initial ones.
     pub fn require_stateless_inventory(&self) -> Result<()> {
         self.node_state_scope()
-            .map_or(Ok(()), |scope| scope.ensure_inventory(true))
+            .map_or(Ok(()), NodeStateScope::require_stateless_inventory)
     }
 
     /// All lexical scopes are inventoried before the first codec is lent.
     pub fn visit_node_execution_states(&mut self, visitor: &mut StateVisitor<'_>) -> Result<()> {
-        self.node_state_scope()
-            .map_or(Ok(()), |scope| scope.visit_live(visitor))
+        crate::RegionNodeStates::default()
+            .with_identity(crate::RegionStateAccess::Live(self))?
+            .visit(visitor)
     }
     pub fn visit_initial_node_execution_states(
         &self,
         visitor: &mut StateVisitor<'_>,
     ) -> Result<()> {
-        self.node_state_scope()
-            .map_or(Ok(()), |scope| scope.visit_initial(&self.graph, visitor))
+        crate::RegionNodeStates::default()
+            .with_identity(crate::RegionStateAccess::Initial(self))?
+            .visit(visitor)
     }
 }
 

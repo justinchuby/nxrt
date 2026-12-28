@@ -1486,7 +1486,10 @@ CPU work overlapping Device submissions still require stateless participants.
 A portable codec alone cannot roll back an advancing generator.
 
 For ordinary capture, reset and restore, the session checks all Native
-inventories before lending the first codec. Extracted regions use compact
+inventories before lending the first codec. Both identity and remapped
+ports use one ordered inventory of lexical paths. Initial capture builds
+all fresh codecs before callbacks, so a later factory failure cannot expose
+a partial reset. No registry lock is held during a callback. Extracted regions use compact
 local node IDs. A live codec must match its original member slot, operation
 and ordered source results after private preparation. The session visits
 codecs in source node order even if regions execute in a different order.

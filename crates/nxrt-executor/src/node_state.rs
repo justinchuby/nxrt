@@ -17,19 +17,35 @@ pub type StateVisitor<'a> =
 
 /// A scoped plan can retain state across shape changes. A certified flat
 /// stateless plan has no registry and rejects every mutable kernel binding.
-pub struct NodeRunStateRegistry {
-    declarations: Declarations,
-    states: Mutex<BTreeMap<NodeId, Arc<dyn NodeRunState>>>,
+pub struct NodeRunStateRegistry(Registry);
+
+struct DeclaredState {
+    schema: &'static str,
+    codec: Arc<dyn NodeRunState>,
 }
 
-enum Declarations {
-    // Capture the source schema separately from the mutable live codec.
-    Complete(BTreeMap<NodeId, &'static str>),
-    // Ordinary execution can discover a codec on a source node only.
-    Unknown(BTreeSet<NodeId>),
+enum Registry {
+    // The table is immutable even though each codec owns mutable state.
+    Complete(BTreeMap<NodeId, DeclaredState>),
+    // Ordinary execution may still discover a codec on a source node.
+    Unknown {
+        ids: BTreeSet<NodeId>,
+        states: Mutex<BTreeMap<NodeId, Arc<dyn NodeRunState>>>,
+        failure: InventoryFailure,
+    },
 }
 
 impl NodeRunStateRegistry {
+    fn admitted(&self) -> Result<&BTreeMap<NodeId, DeclaredState>> {
+        match &self.0 {
+            Registry::Complete(states) => Ok(states),
+            Registry::Unknown { failure, .. } => Err(RuntimeError::NodeExecutionStateInventory {
+                node: failure.node.clone(),
+                source: Arc::clone(&failure.source),
+            }),
+        }
+    }
+
     pub(crate) fn bind(
         registry: Option<&Self>,
         node: NodeId,
@@ -42,29 +58,29 @@ impl NodeRunStateRegistry {
             ))
         };
         let registry = registry.ok_or_else(undeclared)?;
-        match &registry.declarations {
-            Declarations::Complete(schemas) => {
-                let schema = schemas.get(&node).ok_or_else(undeclared)?;
-                if *schema != initial.portable_schema() {
+        let states = match &registry.0 {
+            Registry::Complete(states) => {
+                let DeclaredState { schema, codec } = states.get(&node).ok_or_else(undeclared)?;
+                if *schema != initial.portable_schema() || *schema != codec.portable_schema() {
                     return Err(EpError::KernelFailed(format!(
-                        "node #{} kernel state schema '{}' differs from logical schema '{schema}'; preserve semantic state identity in provider rewrites",
+                        "node #{} kernel state schema '{}' or retained schema '{}' differs from logical schema '{schema}'. Preserve semantic state identity in provider rewrites",
                         node.0,
-                        initial.portable_schema()
+                        initial.portable_schema(),
+                        codec.portable_schema()
                     )));
                 }
+                return Ok(Arc::clone(codec));
             }
-            Declarations::Unknown(ids) if !ids.contains(&node) => {
+            Registry::Unknown { ids, .. } if !ids.contains(&node) => {
                 return Err(EpError::KernelFailed(format!(
-                    "mutable compiled node #{} has no logical source identity; preserve semantic-node provenance in provider rewrites",
+                    "mutable compiled node #{} has no logical source identity. Preserve semantic-node provenance in provider rewrites",
                     node.0
                 )));
             }
-            Declarations::Unknown(_) => {}
-        }
-        let mut states = registry.states.lock().map_err(|_| EpError::KernelFailed(
-            "logical semantic-state registry is poisoned; reload this session before executing or restoring it".into()))?;
-        // A complete inventory constructed every state at admission. Only
-        // unknown inventories may discover a codec when a kernel binds.
+            Registry::Unknown { states, .. } => states,
+        };
+        let mut states = states.lock().map_err(|_| EpError::KernelFailed(
+            "logical semantic-state registry is poisoned. Reload this session before executing or restoring it".into()))?;
         if let Some(existing) = states.get(&node) {
             if existing.portable_schema() != initial.portable_schema() {
                 return Err(EpError::KernelFailed(format!(
@@ -95,7 +111,6 @@ pub struct NodeStateScope {
     imports: HashMap<String, u64>,
     registry: Arc<NodeRunStateRegistry>,
     children: BTreeMap<(NodeId, GraphAttribute), Arc<NodeStateScope>>,
-    failure: Option<InventoryFailure>,
     mixed_placement: Mutex<bool>,
 }
 
@@ -202,20 +217,29 @@ impl NodeStateScope {
         });
         // Unknown inventory remains usable for ordinary execution but can
         // never certify a portable boundary.
-        let registry = Arc::new(NodeRunStateRegistry {
-            declarations: if failure.is_some() {
-                Declarations::Unknown(graph.nodes().keys().collect())
-            } else {
-                Declarations::Complete(
-                    inventory
-                        .states
-                        .iter()
-                        .map(|(&id, state)| (id, state.portable_schema()))
-                        .collect(),
-                )
-            },
-            states: Mutex::new(inventory.states),
-        });
+        let registry = Arc::new(NodeRunStateRegistry(if let Some(failure) = failure {
+            Registry::Unknown {
+                ids: graph.nodes().keys().collect(),
+                states: Mutex::new(inventory.states),
+                failure,
+            }
+        } else {
+            Registry::Complete(
+                inventory
+                    .states
+                    .into_iter()
+                    .map(|(node, codec)| {
+                        (
+                            node,
+                            DeclaredState {
+                                schema: codec.portable_schema(),
+                                codec,
+                            },
+                        )
+                    })
+                    .collect(),
+            )
+        }));
         let imports = inherited.clone();
         let children = graph
             .subgraphs()
@@ -245,7 +269,6 @@ impl NodeStateScope {
             imports,
             registry,
             children,
-            failure,
             mixed_placement: Mutex::new(false),
         })
     }
@@ -273,16 +296,17 @@ impl NodeStateScope {
         {
             return Ok(());
         }
-        let empty = self
-            .registry
-            .states
-            .lock()
-            .map_err(|_| {
-                RuntimeError::Internal(
-                    "logical semantic-state registry is poisoned; reload this session".into(),
-                )
-            })?
-            .is_empty();
+        let empty = match &self.registry.0 {
+            Registry::Complete(states) => states.is_empty(),
+            Registry::Unknown { states, .. } => states
+                .lock()
+                .map_err(|_| {
+                    RuntimeError::Internal(
+                        "logical semantic-state registry is poisoned. Reload this session".into(),
+                    )
+                })?
+                .is_empty(),
+        };
         if empty {
             // Ordinary shape fallback remains valid before any semantic state
             // exists. It invalidates portable inventory instead of certifying
@@ -339,14 +363,7 @@ impl NodeStateScope {
                 ),
             });
         }
-        if let Some(failure) = &self.failure {
-            return Err(RuntimeError::NodeExecutionStateInventory {
-                node: failure.node.clone(),
-                source: Arc::clone(&failure.source),
-            });
-        }
-        let states = self.registry.states.lock().map_err(|_| RuntimeError::Internal(
-            "logical semantic-state registry is poisoned; reload the session before capture or restore".into()))?;
+        let states = self.registry.admitted()?;
         if require_empty && let Some((&node, state)) = states.first_key_value() {
             let path = NodeExecutionStatePath {
                 graphs: Arc::clone(&self.path),
@@ -355,75 +372,19 @@ impl NodeStateScope {
             return Err(RuntimeError::UnsupportedExecutionState {
                 reason: format!(
                     "implicit node state at {path} ({}) on '{}' prevents stateless execution; supply explicit state ports or use ordinary execution with codec capture and restore",
-                    state.portable_schema(),
+                    state.schema,
                     self.provider.name()
                 ),
             });
         }
-        drop(states);
         for child in self.children.values() {
             child.ensure_inventory(require_empty)?;
         }
         Ok(())
     }
-    pub fn visit_live(&self, visitor: &mut StateVisitor<'_>) -> Result<()> {
-        self.ensure_inventory(false)?;
-        self.visit_live_admitted(visitor)
-    }
-
-    fn visit_live_admitted(&self, visitor: &mut StateVisitor<'_>) -> Result<()> {
-        let states = self.registry.states.lock().map_err(|_| RuntimeError::Internal(
-            "logical semantic-state registry is poisoned; reload the session before capture or restore".into()))?;
-        for (&node, state) in states.iter() {
-            let path = NodeExecutionStatePath {
-                graphs: Arc::clone(&self.path),
-                node,
-            };
-            visitor(&path, state.as_ref()).map_err(|source| {
-                RuntimeError::ExecutionStateVisitor {
-                    node: path.clone(),
-                    source,
-                }
-            })?;
-        }
-        drop(states);
-        for child in self.children.values() {
-            child.visit_live_admitted(visitor)?;
-        }
-        Ok(())
-    }
-    pub fn visit_initial(&self, graph: &Graph, visitor: &mut StateVisitor<'_>) -> Result<()> {
-        self.ensure_inventory(false)?;
-        self.visit_initial_admitted(graph, visitor)
-    }
-
-    fn visit_initial_admitted(&self, graph: &Graph, visitor: &mut StateVisitor<'_>) -> Result<()> {
-        let states = self.registry.states.lock().map_err(|_| RuntimeError::Internal(
-            "logical semantic-state registry is poisoned; reload the session before initial capture".into()))?;
-        for &node in states.keys() {
-            let path = NodeExecutionStatePath {
-                graphs: Arc::clone(&self.path),
-                node,
-            };
-            let state = self.initial_codec(graph, &path, states[&node].portable_schema())?;
-            visitor(&path, state.as_ref()).map_err(|source| {
-                RuntimeError::ExecutionStateVisitor {
-                    node: path.clone(),
-                    source,
-                }
-            })?;
-        }
-        drop(states);
-        for (key, child) in &self.children {
-            let graph = graph.subgraphs().get(key).ok_or_else(|| {
-                RuntimeError::Internal(format!(
-                    "logical subgraph node#{}/{} is missing; preserve source graph provenance",
-                    key.0.0, key.1
-                ))
-            })?;
-            child.visit_initial_admitted(graph, visitor)?;
-        }
-        Ok(())
+    /// Require an empty logical inventory, including unexecuted lexical bodies.
+    pub fn require_stateless_inventory(&self) -> Result<()> {
+        self.ensure_inventory(true)
     }
 
     fn initial_codec(
@@ -458,78 +419,127 @@ impl NodeStateScope {
     }
 }
 
-/// Collect a flat cover before lending any codecs. Live handles stay private
-/// and cannot outlive exclusive access to every contributing executor.
+/// Live codecs can be lent only while the contributing executor is exclusive.
+/// Initial codecs are freshly created and cannot mutate live progression.
+pub enum RegionStateAccess<'a> {
+    Initial(&'a Executor),
+    Live(&'a mut Executor),
+}
+
+enum Codec<'a> {
+    Initial(Box<dyn NodeRunState>),
+    Live(&'a dyn NodeRunState),
+}
+
+type Remap<'a> = dyn Fn(NodeId, &Graph) -> Result<NodeId> + 'a;
+
+/// Resolve every address and construct every requested codec before lending
+/// the first one. No registry lock crosses a visitor or provider call.
 #[derive(Default)]
 pub struct RegionNodeStates<'a> {
-    states: BTreeMap<NodeId, Arc<dyn NodeRunState>>,
-    borrowed: std::marker::PhantomData<&'a mut Executor>,
+    states: smallvec::SmallVec<(NodeExecutionStatePath, Codec<'a>), 2>,
 }
 
 impl<'a> RegionNodeStates<'a> {
-    pub fn add_live(
-        &mut self,
-        executor: &'a mut Executor,
-        source: impl Fn(NodeId, &Graph) -> Result<NodeId>,
-    ) -> Result<()> {
-        self.add(executor, source, false)
+    /// Consume the builder on admission. An error discards even the valid
+    /// prefix, so it can never be visited as a complete inventory.
+    pub fn with_identity(mut self, region: RegionStateAccess<'a>) -> Result<Self> {
+        self.add(region, None)?;
+        Ok(self)
     }
 
-    pub fn add_initial(
-        &mut self,
-        executor: &Executor,
+    pub fn with_mapped(
+        mut self,
+        region: RegionStateAccess<'a>,
         source: impl Fn(NodeId, &Graph) -> Result<NodeId>,
-    ) -> Result<()> {
-        self.add(executor, source, true)
+    ) -> Result<Self> {
+        self.add(region, Some(&source))?;
+        Ok(self)
     }
 
-    fn add(
-        &mut self,
-        executor: &Executor,
-        source: impl Fn(NodeId, &Graph) -> Result<NodeId>,
-        initial: bool,
-    ) -> Result<()> {
+    fn add(&mut self, region: RegionStateAccess<'a>, source: Option<&Remap<'_>>) -> Result<()> {
+        let (executor, initial): (&'a Executor, _) = match region {
+            RegionStateAccess::Initial(exec) => (exec, true),
+            RegionStateAccess::Live(exec) => (&*exec, false),
+        };
         let Some(scope) = executor.node_state_scope() else {
             return Ok(());
         };
         scope.ensure_inventory(false)?;
-        // Routed extraction only maps root nodes. Never flatten a private
-        // graph attribute into its owner's address.
-        for child in scope.children.values() {
-            child.ensure_inventory(true)?;
-        }
-        let states = scope.registry.states.lock().map_err(|_| RuntimeError::Internal(
-            "logical semantic-state registry is poisoned; reload the session before visiting region state".into()))?;
-        for (&local, state) in states.iter() {
-            let node = source(local, executor.graph())?;
-            let std::collections::btree_map::Entry::Vacant(slot) = self.states.entry(node) else {
+        self.collect(scope, executor.graph(), initial, source)
+    }
+
+    fn collect(
+        &mut self,
+        scope: &'a NodeStateScope,
+        graph: &Graph,
+        initial: bool,
+        source: Option<&Remap<'_>>,
+    ) -> Result<()> {
+        // Only complete declarations pass inventory admission. Use their
+        // immutable schema instead of asking mutable codecs during reset.
+        for (&local, state) in scope.registry.admitted()? {
+            let mut path = NodeExecutionStatePath {
+                graphs: Arc::clone(&scope.path),
+                node: local,
+            };
+            let mapped = match source {
+                Some(map) => map(local, graph)?,
+                None => local,
+            };
+            if state.codec.portable_schema() != state.schema {
                 return Err(RuntimeError::UnsupportedExecutionState {
                     reason: format!(
-                        "multiple region codecs claim source node #{}; preserve one owner per semantic node",
-                        node.0
+                        "retained codec for {path} no longer matches '{}'. Reload with a provider preserving logical codec identity",
+                        state.schema
                     ),
                 });
-            };
-            slot.insert(if initial {
-                let path = NodeExecutionStatePath {
-                    graphs: Arc::clone(&scope.path),
-                    node: local,
-                };
-                Arc::from(scope.initial_codec(executor.graph(), &path, state.portable_schema())?)
+            }
+            let codec = if initial {
+                Codec::Initial(scope.initial_codec(graph, &path, state.schema)?)
             } else {
-                Arc::clone(state)
-            });
+                Codec::Live(state.codec.as_ref())
+            };
+            path.node = mapped;
+            self.states.push((path, codec));
+        }
+
+        for (key, child) in &scope.children {
+            // Extraction proves root results only. A private body cannot be
+            // flattened or guessed from the enclosing operation's address.
+            if source.is_some() {
+                child.ensure_inventory(true)?;
+                continue;
+            }
+            let body = graph.subgraphs().get(key).ok_or_else(|| {
+                RuntimeError::Internal(format!(
+                    "logical subgraph node#{}/{} is missing. Preserve source graph provenance",
+                    key.0.0, key.1
+                ))
+            })?;
+            self.collect(child, body, initial, None)?;
         }
         Ok(())
     }
 
-    pub fn visit(self, visitor: &mut StateVisitor<'_>) -> Result<()> {
-        for (node, state) in self.states {
-            let path = NodeExecutionStatePath {
-                graphs: Arc::from([]),
-                node,
+    pub fn visit(mut self, visitor: &mut StateVisitor<'_>) -> Result<()> {
+        self.states.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        for pair in self.states.windows(2) {
+            if pair[0].0 == pair[1].0 {
+                return Err(RuntimeError::UnsupportedExecutionState {
+                    reason: format!(
+                        "multiple region codecs claim {}. Preserve one owner per semantic node",
+                        pair[0].0
+                    ),
+                });
+            }
+        }
+        for (path, codec) in self.states {
+            let state = match &codec {
+                Codec::Live(state) => *state,
+                Codec::Initial(state) => state.as_ref(),
             };
-            visitor(&path, state.as_ref())
+            visitor(&path, state)
                 .map_err(|source| RuntimeError::ExecutionStateVisitor { node: path, source })?;
         }
         Ok(())

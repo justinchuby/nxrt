@@ -8132,11 +8132,6 @@ impl NativeRegionBuild {
     }
 }
 
-pub(crate) enum RegionStateAccess<'a> {
-    Initial(&'a Executor),
-    Live(&'a mut Executor),
-}
-
 impl RegionRouting {
     pub(crate) fn record_whole_device(&self, report: &mut crate::PlacementPlan) -> Result<()> {
         let plan = &self.program.plan;
@@ -8159,36 +8154,39 @@ impl RegionRouting {
     }
 
     /// Device invocation admission already proved an empty inventory.
-    /// Native regions are stored in partition order, skipping Device calls.
+    /// Only extracted ports require a translation back to source nodes.
     pub(crate) fn visit_region_states<'a>(
-        &self,
-        native: impl ExactSizeIterator<Item = RegionStateAccess<'a>>,
+        routes: Option<&Self>,
+        native: impl Iterator<Item = nxrt_executor::RegionStateAccess<'a>>,
         visitor: &mut nxrt_executor::StateVisitor<'_>,
     ) -> Result<()> {
         let mut states = nxrt_executor::RegionNodeStates::default();
-        let mut native = native.enumerate();
-        for (partition, _, index) in self.program.native_steps() {
-            let Some((_, executor)) = native.next().filter(|(i, _)| *i == index.0) else {
-                return Err(SessionError::Internal(
-                    "region state inventory lost Native executor order; rebuild the session".into(),
-                ));
-            };
-            let source =
-                |local, graph: &Graph| partition.state_source(&self.program.graph, local, graph);
-            match executor {
-                RegionStateAccess::Initial(exec) => states.add_initial(exec, source),
-                RegionStateAccess::Live(exec) => states.add_live(exec, source),
+        let mut mapping = routes.map(|r| (&r.program.graph, r.program.native_steps()));
+        for (index, region) in native.enumerate() {
+            if let Some((graph, steps)) = &mut mapping {
+                let Some((partition, _, _)) = steps.next().filter(|(_, _, id)| id.0 == index)
+                else {
+                    return Err(SessionError::Internal(
+                        "region state inventory lost Native executor order. Rebuild the session"
+                            .into(),
+                    ));
+                };
+                states = states
+                    .with_mapped(region, |local, prepared| {
+                        partition.state_source(graph, local, prepared)
+                    })
+                    .map_err(|error| SessionError::UnsupportedExecutionState {
+                        reason: format!(
+                            "Native executor {index} cannot map its semantic state: {error}"
+                        ),
+                    })?;
+            } else {
+                states = states.with_identity(region)?;
             }
-            .map_err(|error| SessionError::UnsupportedExecutionState {
-                reason: format!(
-                    "Native executor {} cannot map its semantic state: {error}",
-                    index.0
-                ),
-            })?;
         }
-        if native.len() != 0 {
+        if mapping.is_some_and(|(_, mut steps)| steps.next().is_some()) {
             return Err(SessionError::Internal(
-                "region state inventory omitted Native executors; rebuild the session".into(),
+                "region state inventory omitted Native executors. Rebuild the session".into(),
             ));
         }
         Ok(states.visit(visitor)?)
