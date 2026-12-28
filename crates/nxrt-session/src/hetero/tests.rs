@@ -25750,7 +25750,10 @@ fn routed_verify_retiring_one_recording_keeps_the_other_lane_replaying() {
     assert_eq!(ledger.used(Tier::Device), 16);
     step(&mut verify, 3.);
     step(&mut primary, 6.);
-    assert!(verify.retire_fixed_sequence_capture(0).unwrap());
+    assert!(verify.reset_device_graph().unwrap());
+    assert!(!verify.reset_device_graph().unwrap());
+    assert_eq!(ledger.used(Tier::Device), 16);
+    step(&mut verify, 8.);
     assert_eq!(verify.captured_device_sequence_count(), 0);
     assert_eq!(primary.captured_device_sequence_count(), 1);
     step(&mut primary, 4.);
@@ -25763,7 +25766,7 @@ fn routed_verify_retiring_one_recording_keeps_the_other_lane_replaying() {
     let after = stats();
     assert_eq!(after[0], warm[0]);
     assert_eq!(after[3], before[3]);
-    assert_eq!((after[1] - before[1], after[2] - before[2]), (24, 24));
+    assert_eq!((after[1] - before[1], after[2] - before[2]), (28, 28));
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -25839,6 +25842,8 @@ fn declined_verify_recording_keeps_primary_replay_and_allows_explicit_retry() {
     assert_eq!(verify.captured_device_sequence_count(), 0);
     assert_eq!(recording_stats(), [1, 2]);
     assert!(verify.request_fixed_sequence_recapture(0).unwrap());
+    // Reset only installed executables, preserving this pending request.
+    assert!(!verify.reset_device_graph().unwrap());
     let before = overlaps();
     step(&mut verify, 4.);
     assert_eq!(
@@ -36701,6 +36706,8 @@ fn check_terminal_host_writers(profile: &str) {
     let error = step(-2., &state, &mut other).unwrap_err().to_string();
     assert!(error.contains("fixture replay fence failed"), "{error}");
     assert_eq!(other.to_vec_f32(), [16.]);
+    let error = lane.reset_device_graph().unwrap_err();
+    assert!(error.to_string().contains("Quarantined"), "{error}");
     drop(lane);
     let before = stats();
     let error = session.warmup(&[]).unwrap_err();
