@@ -224,7 +224,7 @@ fn place_graph(
             .unwrap_or_else(|| std::path::Path::new("."));
         let eps: [(nxrt_ep_api::EpId, &dyn ExecutionProvider); 1] =
             [(nxrt_ep_api::EpId(0), ep.as_ref())];
-        crate::restore_ep_context_nodes(graph, model_dir, &eps)?;
+        crate::restore_ep_context_nodes(graph, model_dir, Some(weights), &eps)?;
     }
     if !exclusive {
         crate::legalize_declined_model_functions(graph, ep, limits, executor_owns_node)?;

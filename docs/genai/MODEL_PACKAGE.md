@@ -1328,6 +1328,20 @@ After graph load, every EPContext node is dispatched only by its `source`
 through `EpContextRegistry`; package `ep` is not a substitute for the node's
 source key. Duplicate source registrations remain fatal.
 
+When the selected **source graph** contains an external primary
+(`embed_mode=0`), `PackageGraphs` resolves the sidecar relative to that
+graph. It charges the existing mapping budget and pins the file or verified
+stored ZIP region. Keep the package immutable while any mapping is live.
+Pass the graph and its store together. Native providers borrow those bytes
+at bind time. Stage and managed checkpoint identity include the contents
+of every referenced sidecar, so replacing a binary under the same name
+invalidates reuse even when the graph and file length are unchanged.
+
+Plugin passes that consume filenames cannot borrow a pinned region. Use
+`embed_mode=1` for those packaged graphs. Standalone ONNX sessions still
+resolve external contexts relative to the model directory. Separately
+authorized `prepared_v1` wrappers must remain self-contained.
+
 Validation before `load_context()`:
 
 - graph and external blob exist and remain inside the resolved package/asset;

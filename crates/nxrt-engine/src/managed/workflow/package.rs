@@ -711,10 +711,10 @@ impl ManagedWorkflow {
                     .with_context(context)?;
             }
             if let Some(hash) = &mut declaration.checkpoint {
-                // Bind the admitted graph and actual initializer contents before
+                // Bind the graph, initializers and compiled sidecars before
                 // projection or EP preparation. No path is reopened at save time.
                 let stage = nxrt_session::compute_stage_fingerprint(&graph, &store)
-                    .with_context(|| format!("identify loaded component {id:?} for checkpointing, verify all initializer bindings"))?;
+                    .with_context(|| format!("identify loaded component {id:?} for checkpointing, verify initializer and EPContext sidecar bindings"))?;
                 for field in [id, &stage.graph, &stage.weights] {
                     crate::state_identity::part(hash, field.as_bytes());
                 }

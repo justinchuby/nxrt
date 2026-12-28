@@ -7677,8 +7677,8 @@ pub enum EmbedMode { Embedded, ExternalFile }
 
 /// Where the compiled blob physically lives after load-time resolution.
 pub enum EpContextBlob<'g> {
-    /// embed_mode=1 borrows the attribute in the graph.
-    Embedded(&'g [u8]),
+    /// Borrow the graph attribute or a pinned package member.
+    Borrowed(&'g [u8]),
     /// embed_mode=0: mmap of an external file resolved *relative to the model dir*.
     External { path: PathBuf, map: Mmap },
 }

@@ -879,6 +879,7 @@ fn hash_symbol_facts(h: &mut Sha256, graph: &Graph) {
 // Keep the canonical postorder of graph bodies, including empty bodies.
 // Borrow the sorted slots so a hit needs no second IR walk or sort.
 struct Initializers<'g> {
+    sidecars: Vec<&'g str>,
     graph: &'g Graph,
     dense: Vec<(&'g nxrt_ir::ValueId, &'g WeightRef)>,
     sparse: Vec<(&'g nxrt_ir::ValueId, &'g nxrt_ir::onnx::SparseTensorProto)>,
@@ -923,10 +924,16 @@ fn hash_graph_body<'g>(
 
     // 3. Nodes in topological order (including canonical ValueId edges,
     //    effective opset, local version, overload, and subgraphs).
+    let mut sidecars = Vec::new();
     let order = graph.topological_order()?;
     h.update((order.len() as u64).to_le_bytes());
     for nid in order {
         let node = graph.node(nid);
+        if let Some(context) = nxrt_loader::EpContextNode::from_node(node)
+            && let Some(name) = context.sidecar()?
+        {
+            sidecars.push(name);
+        }
         if node.has_runtime_artifact() {
             return Err(SessionError::Internal(format!(
                 "cannot fingerprint process-local artifact on node {nid:?} ({}), use the graph before provider preparation",
@@ -1012,6 +1019,7 @@ fn hash_graph_body<'g>(
         hash_value_ref(h, graph, id);
     }
     bindings.push(Initializers {
+        sidecars,
         graph,
         dense: inits,
         sparse,
@@ -1037,7 +1045,9 @@ impl<'g> StageLayout<'g> {
 
     fn weight_digest(self, weights: &WeightStore) -> Result<[u8; 32]> {
         let mut bindings = Sha256::new();
+        let mut sidecars = BTreeSet::new();
         for body in self.bindings {
+            sidecars.extend(body.sidecars);
             // Bind contents to exact slots. Swapping equal-shape weights
             // must invalidate a hit even if the set of digests is unchanged.
             bindings.update((body.dense.len() as u64).to_le_bytes());
@@ -1063,6 +1073,16 @@ impl<'g> StageLayout<'g> {
                 hash_bytes(&mut bindings, &tensor.encode_to_vec());
             }
         }
+        // The IR already binds each node to a name. Read each referenced
+        // payload once, after a graph hit, independent of storage and node IDs.
+        if !sidecars.is_empty() {
+            bindings.update(b"nxrt-epcontext-sidecars-v1");
+            bindings.update((sidecars.len() as u64).to_le_bytes());
+            for name in sidecars {
+                hash_str(&mut bindings, name);
+                hash_bytes(&mut bindings, weights.package_context_bytes(name)?);
+            }
+        }
         Ok(bindings.finalize().into())
     }
 }
@@ -1076,7 +1096,8 @@ pub struct StageFingerprint {
     pub weights: String,
 }
 
-/// Fingerprint the effective IR and its admitted initializer bindings.
+/// Fingerprint the effective IR, admitted initializers and compiled sidecars.
+/// External EPContext primaries require a store bound by PackageGraphs.
 /// No plugin file, directory, mapping address or live invocation is needed.
 /// Compute on the same projection revision at warmup and restore. Changing
 /// local SSA numbering may conservatively require a new plan.

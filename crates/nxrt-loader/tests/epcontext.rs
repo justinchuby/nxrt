@@ -152,7 +152,7 @@ fn embedded_blob_resolves_to_matching_bytes() {
 
     let blob = resolve_ep_context(Path::new("."), n).expect("resolve embedded");
     match blob {
-        EpContextBlob::Embedded(b) => {
+        EpContextBlob::Borrowed(b) => {
             assert_eq!(b, payload, "embedded bytes must match exactly");
             let nxrt_ir::Attribute::String(raw) = &n.inner().attributes["ep_cache_context"] else {
                 panic!("expected a raw STRING attribute");
@@ -199,7 +199,7 @@ fn external_blob_mmaps_and_matches() {
             assert_eq!(path, bin_path, "resolved path joins model dir + relative");
             assert_eq!(&map[..], payload.as_slice(), "mmap'd bytes must match file");
         }
-        EpContextBlob::Embedded(_) => panic!("expected External, got Embedded"),
+        EpContextBlob::Borrowed(_) => panic!("expected External, got Embedded"),
     }
 
     let _ = std::fs::remove_dir_all(&base);

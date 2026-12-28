@@ -3001,6 +3001,10 @@ impl InferenceSession {
         // providers restore their own nodes while compiling the candidate.
         let ep = &providers.primary;
         if ep.handles_ep_context_in_custom_passes() {
+            // A filename passed to a plugin cannot represent a pinned package mapping.
+            if weights.is_package_backed() {
+                epcontext::require_embedded(&graph)?;
+            }
             epcontext::validate_ep_context_nodes_before_plugin(&graph, model_dir)?;
         } else {
             let eps: [(nxrt_ep_api::EpId, &dyn nxrt_ep_api::ExecutionProvider); 1] =
@@ -3009,6 +3013,7 @@ impl InferenceSession {
             nxrt_executor::bind_ep_context_nodes(
                 &mut graph,
                 model_dir,
+                &weights,
                 &eps,
                 shared_weights.as_deref(),
             )?;
