@@ -138,7 +138,6 @@ impl nxrt_ep_api::GraphKernelCompiler for HostGapCompiler {
         retained: &[&[NodeId]],
         storage: nxrt_ep_api::TensorBodyOutputStorage,
         scope: nxrt_ep_api::GraphKernelScope,
-        search: nxrt_ep_api::HostRegionSearch,
     ) -> nxrt_ep_api::Result<Vec<nxrt_ep_api::SourceRegionClaim>> {
         // A retained-only Host supplies a remainder after Device discovery.
         if self.requires_device_offer && retained.is_empty() {
@@ -163,7 +162,7 @@ impl nxrt_ep_api::GraphKernelCompiler for HostGapCompiler {
             .collect();
         let mut offers = self
             .native
-            .claim_host_regions(graph, leaf, &retained, storage, scope, search)?;
+            .claim_host_regions(graph, leaf, &retained, storage, scope)?;
         if self.op_filter.is_some()
             && let Some(offer) = offers.iter().find(|offer| offer.node_ids.len() > 1)
         {

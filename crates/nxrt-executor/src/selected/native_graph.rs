@@ -4,9 +4,9 @@ use super::*;
 use crate::host_graph::SourceHostShapes;
 use crate::{NativeGraphKernel, ScopedHostGraph};
 use nxrt_ep_api::{
-    GraphKernelCompiler, GraphKernelRequest, GraphKernelScope, HostRegionSearch, SourceRegionClaim,
-    TensorBodyOutputStorage, TensorBodyRequest, abi::OrtGraphView, capability::is_optional_op,
-    resources::ExecutionResources,
+    GraphKernelCompiler, GraphKernelRequest, GraphKernelScope, HostRootOffer, NativeHostRegion,
+    SourceRegionClaim, TensorBodyOutputStorage, TensorBodyRequest, abi::OrtGraphView,
+    capability::is_optional_op, resources::ExecutionResources,
 };
 use nxrt_ir::graph_rewrite::PassContext;
 
@@ -307,6 +307,57 @@ impl GraphKernelCompiler for NativeGraphCompiler {
         Ok(claims)
     }
 
+    fn offer_host_root(
+        &self,
+        graph: &Graph,
+        leaf: Arc<dyn ExecutionProvider>,
+    ) -> nxrt_ep_api::Result<Option<HostRootOffer>> {
+        if let Some((namespace, _)) = &self.root_weights
+            && *namespace != leaf.shared_weight_namespace()
+        {
+            tracing::trace!(%namespace, provider = leaf.name(), "declining Host root with a different weight namespace");
+            return Ok(None);
+        }
+        if let Err(errors) = graph.validate() {
+            tracing::trace!(
+                provider = leaf.name(),
+                ?errors,
+                "leaving malformed Host source to ordinary preparation"
+            );
+            return Ok(None);
+        }
+        if let Err(reason) = Self::validate_root_host_program(graph, leaf.as_ref()) {
+            tracing::trace!(provider = leaf.name(), %reason, "declining root Host offer");
+            return Ok(None);
+        }
+        let cache = nxrt_ir::GraphViewCache::build(graph)?;
+        let view = nxrt_ir::GraphView::new(graph, &cache);
+        let nodes: Vec<_> = view.nodes().collect();
+        let claim = SourceRegionClaim::from_membership(&view, &nodes, |_| true);
+        if claim.output_values.is_empty() {
+            return Ok(None);
+        }
+        let Some(private) = self.prepare_host_root(graph, leaf.as_ref())? else {
+            return Ok(None);
+        };
+        let offer = HostRootOffer {
+            claim,
+            region: NativeHostRegion {
+                graph: Box::new(private),
+                leaf,
+            },
+        };
+        if let Some(id) = offer.changed_tensor_port(graph) {
+            tracing::trace!(
+                provider = offer.region.leaf.name(),
+                ?id,
+                "declining Host lowering with a changed tensor port"
+            );
+            return Ok(None);
+        }
+        Ok(Some(offer))
+    }
+
     fn claim_host_regions(
         &self,
         graph: &Graph,
@@ -314,48 +365,9 @@ impl GraphKernelCompiler for NativeGraphCompiler {
         retained: &[&[NodeId]],
         output_storage: TensorBodyOutputStorage,
         scope: GraphKernelScope,
-        search: HostRegionSearch,
     ) -> nxrt_ep_api::Result<Vec<SourceRegionClaim>> {
-        let complete = search == HostRegionSearch::CompleteGraph;
-        if complete {
-            if scope != GraphKernelScope::Unscoped
-                || output_storage != TensorBodyOutputStorage::KernelOwned
-                || !retained.is_empty()
-            {
-                return Ok(Vec::new());
-            }
-            if let Some((namespace, _)) = &self.root_weights
-                && *namespace != leaf_provider.shared_weight_namespace()
-            {
-                tracing::trace!(%namespace, provider = leaf_provider.name(), "declining Host root with a different weight namespace");
-                return Ok(Vec::new());
-            }
-            if let Err(errors) = graph.validate() {
-                tracing::trace!(
-                    provider = leaf_provider.name(),
-                    ?errors,
-                    "leaving malformed Host source to ordinary preparation"
-                );
-                return Ok(Vec::new());
-            }
-            if let Err(reason) = Self::validate_root_host_program(graph, leaf_provider) {
-                tracing::trace!(provider = leaf_provider.name(), %reason, "declining root Host offer");
-                return Ok(Vec::new());
-            }
-        }
         let cache = nxrt_ir::GraphViewCache::build(graph)?;
         let view = nxrt_ir::GraphView::new(graph, &cache);
-        if complete {
-            let nodes: Vec<_> = view.nodes().collect();
-            let claim = SourceRegionClaim::from_membership(&view, &nodes, |_| true);
-            return if !claim.output_values.is_empty()
-                && self.admits_lowered_host_root(graph, leaf_provider)?
-            {
-                Ok(vec![claim])
-            } else {
-                Ok(Vec::new())
-            };
-        }
         let partition = OrtGraphView::new(&view);
         let allow_random = output_storage == TensorBodyOutputStorage::KernelOwned
             && matches!(scope, GraphKernelScope::Executor { .. });
@@ -595,10 +607,15 @@ impl NativeGraphCompiler {
     pub fn compile_host_root(
         &self,
         graph: &Graph,
-        offer: nxrt_ep_api::HostRootOffer,
+        offer: HostRootOffer,
         pass_context: &PassContext,
     ) -> Result<Executor> {
-        let nxrt_ep_api::HostRootOffer { claim, leaf } = offer;
+        let changed_port = offer.changed_tensor_port(graph);
+        let HostRootOffer { claim, region } = offer;
+        let NativeHostRegion {
+            graph: private,
+            leaf,
+        } = region;
         let cache = nxrt_ir::GraphViewCache::build(graph)?;
         let view = nxrt_ir::GraphView::new(graph, &cache);
         if claim.node_ids.len() != graph.num_nodes()
@@ -619,10 +636,19 @@ impl NativeGraphCompiler {
                 "selected Host leaf '{}' changed weight namespace {namespace}. Keep the registration that owns the admitted weights", leaf.name()
             )).into());
         }
-        Self::validate_root_host_program(graph, leaf.as_ref())
+        if let Some(id) = changed_port {
+            return Err(RuntimeError::UnsupportedModel {
+                reason: format!(
+                    "Host root on '{}' changed tensor port {id:?}. Preserve source IDs, dtype, shape and layout during private lowering",
+                    leaf.name()
+                ),
+            });
+        }
+        Self::validate_root_ports(graph, &private)?;
+        Self::validate_root_host_program(&private, leaf.as_ref())
             .map_err(|reason| RuntimeError::UnsupportedModel { reason })?;
         let mut executor = Executor::build_fixed_host_graph(
-            graph.clone(),
+            *private,
             self.weights.clone(),
             leaf,
             self.prepared_root_resources.clone(),
@@ -655,6 +681,24 @@ impl NativeGraphCompiler {
                     expected.collect::<Vec<_>>(),
                     actual.collect::<Vec<_>>(),
                 )));
+            }
+        }
+        // An overridable default is part of the call interface. Keep the
+        // same backing without reading any inline payload or mapped bytes.
+        for &id in source.inputs() {
+            let unchanged = match (source.initializer(id), root.initializer(id)) {
+                (Some(nxrt_ir::WeightRef::Inline(a)), Some(nxrt_ir::WeightRef::Inline(b))) => {
+                    Arc::ptr_eq(a, b)
+                }
+                (a, b) => a == b,
+            };
+            if !unchanged {
+                return Err(RuntimeError::UnsupportedModel {
+                    reason: format!(
+                        "Host root changed the initializer default for input {:?} ({id:?}). Keep the original backing and allow runtime overrides",
+                        source.value(id).name
+                    ),
+                });
             }
         }
         if !root.preserves_varying_boundary_extents(source) {
@@ -788,19 +832,19 @@ impl NativeGraphCompiler {
         Ok(())
     }
 
-    fn admits_lowered_host_root(
+    fn prepare_host_root(
         &self,
         graph: &Graph,
         leaf: &dyn ExecutionProvider,
-    ) -> nxrt_ep_api::Result<bool> {
-        let lowered = match leaf.lower_closed_region(graph) {
+    ) -> nxrt_ep_api::Result<Option<Graph>> {
+        let mut lowered = match leaf.lower_closed_region(graph) {
             Ok(lowered) => lowered,
             Err(
                 error @ (nxrt_ir::graph_rewrite::OptimizerError::ProviderDeclined { .. }
                 | nxrt_ir::graph_rewrite::OptimizerError::RequiredRewrite { .. }),
             ) => {
                 tracing::trace!(provider = leaf.name(), %error, "declining root Host offer");
-                return Ok(false);
+                return Ok(None);
             }
             Err(error) => {
                 return Err(EpError::KernelFailed(format!(
@@ -809,20 +853,38 @@ impl NativeGraphCompiler {
                 )));
             }
         };
-        if let Some(lowered) = &lowered {
+        if let Some(lowered) = &mut lowered {
+            // Conversion can infer a fresh symbol or a branch-local constant.
+            // Keep the caller's symbolic axes on computed model outputs before
+            // querying capabilities. Never repair a rank or static conflict.
+            for &id in graph.outputs() {
+                let source = graph.value(id);
+                if source.producer().is_some()
+                    && let Some(declared) = source.tensor_shape()
+                    && let Some(local) = lowered.try_value(id).and_then(|v| v.tensor_shape())
+                    && declared.len() == local.len()
+                    && declared != local
+                    && declared
+                        .iter()
+                        .zip(local)
+                        .all(|(a, b)| !a.is_static() || a == b)
+                {
+                    lowered.value_mut(id).set_shape(declared.clone());
+                }
+            }
             let validated = Self::validate_tensor_program(lowered, TensorProgramPolicy::Root)
                 .and_then(|()| Self::root_private_managed_values(lowered));
             if let Err(reason) = validated {
                 tracing::trace!(provider = leaf.name(), %reason, "declining root Host offer");
-                return Ok(false);
+                return Ok(None);
             }
         }
         let candidate = lowered.as_ref().unwrap_or(graph);
         if let Some(reason) = self.unsupported_reason(candidate, leaf, candidate.opset_imports()) {
             tracing::trace!(provider = leaf.name(), %reason, "declining root Host offer");
-            return Ok(false);
+            return Ok(None);
         }
-        Ok(true)
+        Ok(Some(lowered.unwrap_or_else(|| graph.clone())))
     }
 
     fn host_tensor_storage(value: &nxrt_ir::Value, allow_strings: bool) -> bool {

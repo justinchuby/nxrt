@@ -3,7 +3,7 @@
 use super::{CpuExecutionContext, CpuExecutionProvider};
 use nxrt_ep_api::{
     EpError, ExecutionProvider, GraphKernelScope, GraphPreparationScope, HostRegionCompiler,
-    HostRegionSearch, Kernel, KernelSizedOutput, PreparedHostRegion, Result, SourceRegionClaim,
+    Kernel, KernelSizedOutput, NativeHostRegion, PreparedHostRegion, Result, SourceRegionClaim,
     TensorBodyOutputStorage, TensorBodyRequest, TensorMut, TensorView,
     resources::{ExecutionResources, KernelExecutionContext},
     source_region::SourceRegionView,
@@ -115,7 +115,6 @@ impl CpuExecutionProvider {
             retained,
             output_storage,
             scope,
-            HostRegionSearch::Cover,
         )
     }
 
@@ -671,10 +670,10 @@ impl HostRegionCompiler for CpuExecutionProvider {
             },
             leaf.as_ref(),
         )? {
-            return Ok(PreparedHostRegion::Native {
+            return Ok(PreparedHostRegion::Native(NativeHostRegion {
                 graph: Box::new(graph),
                 leaf,
-            });
+            }));
         }
         self.compile_host_artifact(request, context, leaf, Vec::new())
             .map(|(node, _)| PreparedHostRegion::Artifact(Box::new(node)))

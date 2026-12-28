@@ -1483,15 +1483,48 @@ pub trait HostRegionCompiler: Send + Sync {
     ) -> Result<PreparedHostRegion>;
 }
 
+/// A private graph and its execution context. Whole and routed Host
+/// regions transfer the same admitted lowering to the selected executor.
+/// The leaf retains the registration's device, allocation and weights.
+pub struct NativeHostRegion {
+    pub graph: Box<Graph>,
+    pub leaf: Arc<dyn ExecutionProvider>,
+}
+
+impl NativeHostRegion {
+    /// Both graphs use source value IDs for the external tensor boundary.
+    /// Check tensor facts independently of the selected port order and names.
+    pub fn changed_tensor_port(source: &Graph, private: &Graph) -> Option<ValueId> {
+        Self::changed_port(source, private, false)
+    }
+
+    fn changed_port(source: &Graph, private: &Graph, infer_output_rank: bool) -> Option<ValueId> {
+        private
+            .inputs()
+            .iter()
+            .chain(private.outputs())
+            .copied()
+            .find(|&id| {
+                let (Some(original), Some(local)) = (source.try_value(id), private.try_value(id))
+                else {
+                    return true;
+                };
+                original.tensor_dtype() != local.tensor_dtype()
+                    || original.layout != local.layout
+                    || (original.tensor_shape() != local.tensor_shape()
+                        && !(infer_output_rank
+                            && original.tensor_shape().is_none()
+                            && original.producer().is_some()
+                            && original.is_graph_output()
+                            && !original.is_graph_input()))
+            })
+    }
+}
+
 /// The result of compiling one selected Host offer, with its original
 /// ordered boundary. Both representations use the same region executor.
 pub enum PreparedHostRegion {
-    /// A privately lowered graph. The leaf retains this registration's
-    /// device, allocation and weight authorities.
-    Native {
-        graph: Box<Graph>,
-        leaf: Arc<dyn ExecutionProvider>,
-    },
+    Native(NativeHostRegion),
     /// A node with an unscoped runtime artifact and a local opset if it
     /// introduces a new domain. The offering provider executes the node.
     Artifact(Box<Node>),
@@ -1760,38 +1793,14 @@ pub enum NestedGraphPolicy {
 /// This in-process result never crosses the ORT plugin ABI.
 pub struct HostRootOffer {
     pub claim: SourceRegionClaim,
-    pub leaf: Arc<dyn ExecutionProvider>,
+    pub region: NativeHostRegion,
 }
 
-/// Whether discovery should attempt partial regions for this Host invocation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum HostRegionSearch {
-    Cover,
-    /// Only prepare a candidate if one region covers the complete source,
-    /// for adoption by the session rather than use as an unscoped kernel.
-    CompleteGraph,
-}
-
-impl dyn GraphKernelCompiler + '_ {
-    /// Select a single complete offer. The executor checks the claim against
-    /// the original source before preparing the selected leaf.
-    pub fn offer_host_root(
-        &self,
-        graph: &Graph,
-        leaf: Arc<dyn ExecutionProvider>,
-    ) -> Result<Option<HostRootOffer>> {
-        let mut offers = self.claim_host_regions(
-            graph,
-            leaf.as_ref(),
-            &[],
-            TensorBodyOutputStorage::KernelOwned,
-            GraphKernelScope::Unscoped,
-            HostRegionSearch::CompleteGraph,
-        )?;
-        if offers.len() != 1 || offers[0].node_ids.len() != graph.num_nodes() {
-            return Ok(None);
-        }
-        Ok(offers.pop().map(|claim| HostRootOffer { claim, leaf }))
+impl HostRootOffer {
+    /// An unranked, computed model output may acquire a rank during
+    /// conversion. No external region has yet bound storage for it.
+    pub fn changed_tensor_port(&self, source: &Graph) -> Option<ValueId> {
+        NativeHostRegion::changed_port(source, &self.region.graph, true)
     }
 }
 
@@ -1811,6 +1820,18 @@ pub trait GraphKernelCompiler: Send + Sync {
         leaf_provider: &dyn ExecutionProvider,
     ) -> Result<Vec<NodeId>>;
 
+    /// Admit one complete graph with its original public interface.
+    /// This call always uses an unscoped root with executor-owned results.
+    /// Return the private graph that passed admission. Partial regions and
+    /// caller-bound outputs belong to `claim_host_regions`.
+    fn offer_host_root(
+        &self,
+        _graph: &Graph,
+        _leaf: Arc<dyn ExecutionProvider>,
+    ) -> Result<Option<HostRootOffer>> {
+        Ok(None)
+    }
+
     /// Discover closed source-coordinate Host regions for a compile-only
     /// facade. Use the same private preparation and caller-output admission
     /// as `compile_tensor_body`. Discovery must not compile or publish artifacts.
@@ -1821,7 +1842,6 @@ pub trait GraphKernelCompiler: Send + Sync {
         _retained: &[&[NodeId]],
         _output_storage: TensorBodyOutputStorage,
         _scope: GraphKernelScope,
-        _search: HostRegionSearch,
     ) -> Result<Vec<SourceRegionClaim>> {
         Ok(Vec::new())
     }

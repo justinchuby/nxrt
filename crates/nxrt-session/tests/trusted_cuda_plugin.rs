@@ -4179,7 +4179,6 @@ impl nxrt_ep_api::GraphKernelCompiler for RetainedQ8Tail {
         retained: &[&[NodeId]],
         storage: nxrt_ep_api::TensorBodyOutputStorage,
         scope: nxrt_ep_api::GraphKernelScope,
-        search: nxrt_ep_api::HostRegionSearch,
     ) -> nxrt_ep_api::Result<Vec<nxrt_ep_api::SourceRegionClaim>> {
         if !retained
             .iter()
@@ -4188,7 +4187,7 @@ impl nxrt_ep_api::GraphKernelCompiler for RetainedQ8Tail {
             return Ok(Vec::new());
         }
         self.native
-            .claim_host_regions(graph, leaf, retained, storage, scope, search)
+            .claim_host_regions(graph, leaf, retained, storage, scope)
     }
 
     fn compile_host_region(

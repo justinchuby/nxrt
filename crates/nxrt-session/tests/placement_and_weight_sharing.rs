@@ -59,6 +59,8 @@ type PrepareHook = Box<dyn FnOnce() -> EpResult<()> + Send>;
 struct WeightSharingCpuEp {
     root_leaf: std::sync::OnceLock<std::sync::Weak<dyn ExecutionProvider>>,
     roots: AtomicUsize,
+    lowered: AtomicUsize,
+    optimization_inputs: std::sync::Mutex<Vec<Option<u64>>>,
     before_prepare: std::sync::Mutex<Option<PrepareHook>>,
     inner: CpuExecutionProvider,
     attach_calls: Arc<AtomicUsize>,
@@ -77,6 +79,8 @@ impl WeightSharingCpuEp {
         Arc::new(Self {
             root_leaf: Default::default(),
             roots: AtomicUsize::new(0),
+            lowered: AtomicUsize::new(0),
+            optimization_inputs: Default::default(),
             before_prepare: Default::default(),
             inner,
             attach_calls,
@@ -101,6 +105,27 @@ impl ExecutionProvider for WeightSharingCpuEp {
 
     fn can_share_prepared_host_graph(&self) -> bool {
         self.inner.can_share_prepared_host_graph()
+    }
+
+    fn lower_closed_region(&self, source: &Graph) -> nxrt_ir::graph_rewrite::Result<Option<Graph>> {
+        let private = self.inner.lower_closed_region(source)?;
+        self.lowered
+            .fetch_add(usize::from(private.is_some()), Ordering::SeqCst);
+        Ok(private)
+    }
+
+    fn optimize_graph(
+        &self,
+        graph: &mut Graph,
+        _: &nxrt_ir::graph_rewrite::PassContext,
+        _: Option<&Arc<nxrt_ep_api::resources::ExecutionResources>>,
+        _: nxrt_ep_api::GraphPreparationScope,
+    ) -> nxrt_ir::graph_rewrite::Result<()> {
+        self.optimization_inputs
+            .lock()
+            .unwrap()
+            .push(graph.opset_import(""));
+        Ok(())
     }
 
     fn select_host_root(
@@ -656,6 +681,38 @@ fn child_weight_scope_survives_specialization_and_retry() {
     assert_eq!(drops.load(Ordering::SeqCst), 1);
     drop(independent);
     assert_eq!(drops.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn host_root_moves_the_admitted_lowering_into_optimization_once() {
+    let ep = WeightSharingCpuEp::new(Arc::default(), Arc::default(), Arc::default());
+    let leaf: Arc<dyn ExecutionProvider> = ep.clone();
+    ep.root_leaf.set(Arc::downgrade(&leaf)).unwrap();
+    let source = make_linear_graph(1, &[1.; 16], None);
+    let mut session = SessionBuilder::new()
+        .model_graph(source.clone(), Arc::new(WeightStore::new()))
+        .execution_provider(ep.clone())
+        .build()
+        .unwrap();
+    assert_eq!(ep.roots.load(Ordering::SeqCst), 1);
+    assert_eq!(ep.lowered.load(Ordering::SeqCst), 1);
+    let target = Some(nxrt_ir::TARGET_ONNX_OPSET);
+    assert_eq!(*ep.optimization_inputs.lock().unwrap(), [target]);
+    assert_eq!(session.graph().opset_import(""), target);
+    assert_eq!(source.opset_import(""), Some(21));
+    assert!(session.enable_verify_sibling().unwrap());
+    for sign in [1., -1.] {
+        let x = Tensor::from_f32(&[1, 1, 4], &[sign, 2., 3., 4.]).unwrap();
+        let inputs = [("x", &x)];
+        let output = session.run(&inputs).unwrap();
+        assert_eq!(output[0].to_vec_f32(), [sign + 9.; 4]);
+        let verify = session
+            .run_verify_sibling_with_device_bindings(&inputs, &mut [])
+            .unwrap();
+        assert_eq!(verify[0].as_ref().unwrap().as_bytes(), output[0].as_bytes());
+    }
+    assert_eq!(ep.lowered.load(Ordering::SeqCst), 1);
+    assert_eq!(*ep.optimization_inputs.lock().unwrap(), [target]);
 }
 
 #[test]

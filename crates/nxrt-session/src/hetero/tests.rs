@@ -2683,7 +2683,11 @@ fn linked_compile_only_cpu_executes_a_privately_upgraded_source_region() {
             None,
         )
         .unwrap();
-    let nxrt_ep_api::PreparedHostRegion::Native { graph: body, leaf } = prepared else {
+    let nxrt_ep_api::PreparedHostRegion::Native(nxrt_ep_api::NativeHostRegion {
+        graph: body,
+        leaf,
+    }) = prepared
+    else {
         panic!("the linked compiler must return its privately lowered graph");
     };
     assert_eq!(body.inputs(), &[input]);
@@ -2823,7 +2827,6 @@ fn compile_only_cpu_declines_incomplete_or_serializable_covers_without_replacing
             retained: &[&[NodeId]],
             output_storage: nxrt_ep_api::TensorBodyOutputStorage,
             scope: nxrt_ep_api::GraphKernelScope,
-            search: nxrt_ep_api::HostRegionSearch,
         ) -> EpResult<Vec<SourceRegionClaim>> {
             if let Some((caller_bound, owned)) = &self.offers {
                 return Ok(match output_storage {
@@ -2838,7 +2841,7 @@ fn compile_only_cpu_declines_incomplete_or_serializable_covers_without_replacing
                 });
             }
             self.native
-                .claim_host_regions(graph, leaf, retained, output_storage, scope, search)
+                .claim_host_regions(graph, leaf, retained, output_storage, scope)
         }
 
         fn compile(
@@ -9211,8 +9214,8 @@ fn caller_bound_compiler(
     limits: OnnxLoadLimits,
 ) -> Arc<dyn nxrt_ep_api::GraphKernelCompiler> {
     use nxrt_ep_api::{
-        GraphKernelCompiler, GraphKernelRequest, GraphKernelScope, HostRegionSearch,
-        TensorBodyOutputStorage, TensorBodyRequest,
+        GraphKernelCompiler, GraphKernelRequest, GraphKernelScope, TensorBodyOutputStorage,
+        TensorBodyRequest,
     };
 
     struct CallerBoundCompiler(nxrt_executor::NativeGraphCompiler);
@@ -9229,13 +9232,12 @@ fn caller_bound_compiler(
             retained: &[&[NodeId]],
             storage: TensorBodyOutputStorage,
             scope: GraphKernelScope,
-            search: HostRegionSearch,
         ) -> EpResult<Vec<SourceRegionClaim>> {
             if scope != GraphKernelScope::Unscoped || graph.subgraphs().is_empty() {
                 return Ok(Vec::new());
             }
             self.0
-                .claim_host_regions(graph, leaf, retained, storage, scope, search)
+                .claim_host_regions(graph, leaf, retained, storage, scope)
         }
 
         fn compile_host_region(
@@ -13872,7 +13874,6 @@ fn compile_only_host_search_reserves_a_later_whole_offer() {
             retained: &[&[NodeId]],
             storage: nxrt_ep_api::TensorBodyOutputStorage,
             scope: nxrt_ep_api::GraphKernelScope,
-            search: nxrt_ep_api::HostRegionSearch,
         ) -> EpResult<Vec<SourceRegionClaim>> {
             let prefix = graph
                 .nodes()
@@ -13894,7 +13895,7 @@ fn compile_only_host_search_reserves_a_later_whole_offer() {
             if let Some(native) = &self.0 {
                 offers.extend(
                     native
-                        .claim_host_regions(graph, leaf, retained, storage, scope, search)?
+                        .claim_host_regions(graph, leaf, retained, storage, scope)?
                         .into_iter()
                         .filter(|claim| claim.node_ids.len() == graph.num_nodes()),
                 );
@@ -14349,7 +14350,6 @@ fn exclusive_custom_host_placement_names_a_rejected_internal_cut() {
             _: &[&[NodeId]],
             _: nxrt_ep_api::TensorBodyOutputStorage,
             _: nxrt_ep_api::GraphKernelScope,
-            _: nxrt_ep_api::HostRegionSearch,
         ) -> EpResult<Vec<SourceRegionClaim>> {
             let cache = GraphViewCache::build(graph).unwrap();
             let view = nxrt_ir::GraphView::new(graph, &cache);
@@ -18907,7 +18907,6 @@ impl nxrt_ep_api::GraphKernelCompiler for SubsetCompiler {
         retained: &[&[NodeId]],
         storage: nxrt_ep_api::TensorBodyOutputStorage,
         scope: nxrt_ep_api::GraphKernelScope,
-        search: nxrt_ep_api::HostRegionSearch,
     ) -> EpResult<Vec<SourceRegionClaim>> {
         if self.requires_retained && retained.is_empty() {
             return Ok(Vec::new());
@@ -18926,7 +18925,7 @@ impl nxrt_ep_api::GraphKernelCompiler for SubsetCompiler {
             .chain(blocked.iter().map(|one| one.as_slice()))
             .collect();
         self.native
-            .claim_host_regions(graph, leaf, &retained, storage, scope, search)
+            .claim_host_regions(graph, leaf, &retained, storage, scope)
     }
 
     fn compile_host_region(
@@ -20177,7 +20176,6 @@ fn homogeneous_host_retry_can_complete_a_cover_with_a_live_function() {
             retained: &[&[NodeId]],
             _: nxrt_ep_api::TensorBodyOutputStorage,
             scope: nxrt_ep_api::GraphKernelScope,
-            _: nxrt_ep_api::HostRegionSearch,
         ) -> EpResult<Vec<SourceRegionClaim>> {
             if matches!(scope, nxrt_ep_api::GraphKernelScope::Unscoped) {
                 self.discovered.fetch_add(1, Ordering::SeqCst);
@@ -29962,7 +29960,6 @@ fn partially_pinned_priority_device_cover_can_recover_after_a_host_first_miss() 
             retained: &[&[NodeId]],
             storage: nxrt_ep_api::TensorBodyOutputStorage,
             scope: nxrt_ep_api::GraphKernelScope,
-            search: nxrt_ep_api::HostRegionSearch,
         ) -> EpResult<Vec<SourceRegionClaim>> {
             if !self
                 .writers
@@ -29972,7 +29969,7 @@ fn partially_pinned_priority_device_cover_can_recover_after_a_host_first_miss() 
                 return Ok(Vec::new());
             }
             self.inner
-                .claim_host_regions(graph, leaf, retained, storage, scope, search)
+                .claim_host_regions(graph, leaf, retained, storage, scope)
         }
 
         fn compile_host_region(
@@ -32010,12 +32007,11 @@ fn partially_pinned_priority_recovery_uses_the_remaining_device_budget() {
             retained: &[&[NodeId]],
             storage: nxrt_ep_api::TensorBodyOutputStorage,
             scope: nxrt_ep_api::GraphKernelScope,
-            search: nxrt_ep_api::HostRegionSearch,
         ) -> EpResult<Vec<SourceRegionClaim>> {
             if !retained.is_empty() {
                 return self
                     .native
-                    .claim_host_regions(graph, leaf, retained, storage, scope, search);
+                    .claim_host_regions(graph, leaf, retained, storage, scope);
             }
             let concat = graph
                 .nodes()
@@ -32175,12 +32171,11 @@ fn priority_device_recovery_waits_for_later_host_first_offers() {
             retained: &[&[NodeId]],
             storage: nxrt_ep_api::TensorBodyOutputStorage,
             scope: nxrt_ep_api::GraphKernelScope,
-            search: nxrt_ep_api::HostRegionSearch,
         ) -> EpResult<Vec<SourceRegionClaim>> {
             let gap = [self.unseeded_gap.as_slice()];
             let retained = if retained.is_empty() { &gap } else { retained };
             self.native
-                .claim_host_regions(graph, leaf, retained, storage, scope, search)
+                .claim_host_regions(graph, leaf, retained, storage, scope)
         }
 
         fn compile_host_region(
@@ -32602,7 +32597,6 @@ fn pinned_trial_reuses_device_confirmation_without_losing_a_host_completion() {
             retained: &[&[NodeId]],
             _: nxrt_ep_api::TensorBodyOutputStorage,
             _: nxrt_ep_api::GraphKernelScope,
-            _: nxrt_ep_api::HostRegionSearch,
         ) -> EpResult<Vec<SourceRegionClaim>> {
             let cache = GraphViewCache::build(graph)?;
             let view = nxrt_ir::GraphView::new(graph, &cache);
@@ -33626,8 +33620,8 @@ fn unpinned_device_host_placement_compares_splits_with_whole_covers() {
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn check_calibrated_split_covers(require_split: bool, with_pins: bool) {
     use nxrt_ep_api::{
-        GraphKernelCompiler, GraphKernelRequest, GraphKernelScope, HostRegionSearch,
-        TensorBodyOutputStorage, TensorBodyRequest,
+        GraphKernelCompiler, GraphKernelRequest, GraphKernelScope, TensorBodyOutputStorage,
+        TensorBodyRequest,
     };
 
     struct SplitCostCompiler {
@@ -33654,7 +33648,6 @@ fn check_calibrated_split_covers(require_split: bool, with_pins: bool) {
             retained: &[&[NodeId]],
             storage: TensorBodyOutputStorage,
             scope: GraphKernelScope,
-            search: HostRegionSearch,
         ) -> EpResult<Vec<SourceRegionClaim>> {
             let mut retained = retained.to_vec();
             if let Some(denied) = &self.denied
@@ -33664,7 +33657,7 @@ fn check_calibrated_split_covers(require_split: bool, with_pins: bool) {
             }
             let mut offers = self
                 .native
-                .claim_host_regions(graph, leaf, &retained, storage, scope, search)?;
+                .claim_host_regions(graph, leaf, &retained, storage, scope)?;
             if !retained
                 .iter()
                 .any(|region| region.contains(&self.optional[0]))
@@ -33672,7 +33665,7 @@ fn check_calibrated_split_covers(require_split: bool, with_pins: bool) {
                 retained.push(&self.optional);
                 let alternate = self
                     .native
-                    .claim_host_regions(graph, leaf, &retained, storage, scope, search)?;
+                    .claim_host_regions(graph, leaf, &retained, storage, scope)?;
                 for offer in alternate {
                     if !offers.contains(&offer) {
                         offers.push(offer);
@@ -34244,8 +34237,8 @@ fn split_remainder_host_selection_honors_pins_and_can_defer_optional_work() {
 #[test]
 fn partially_pinned_device_host_placement_tries_another_host_cut_after_device_declines() {
     use nxrt_ep_api::{
-        GraphKernelCompiler, GraphKernelRequest, GraphKernelScope, HostRegionSearch,
-        TensorBodyOutputStorage, TensorBodyRequest,
+        GraphKernelCompiler, GraphKernelRequest, GraphKernelScope, TensorBodyOutputStorage,
+        TensorBodyRequest,
     };
 
     struct PrefixFirst(SubsetCompiler);
@@ -34266,11 +34259,10 @@ fn partially_pinned_device_host_placement_tries_another_host_cut_after_device_de
             retained: &[&[NodeId]],
             storage: TensorBodyOutputStorage,
             scope: GraphKernelScope,
-            search: HostRegionSearch,
         ) -> EpResult<Vec<SourceRegionClaim>> {
             let mut offers = self
                 .0
-                .claim_host_regions(graph, leaf, retained, storage, scope, search)?;
+                .claim_host_regions(graph, leaf, retained, storage, scope)?;
             if let Some(pair) = offers.iter().find(|claim| claim.node_ids.len() == 2) {
                 let first = pair.node_ids[0];
                 let cache = source_view_cache(graph).unwrap();

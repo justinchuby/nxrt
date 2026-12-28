@@ -6601,14 +6601,7 @@ fn preserves_host_ports(source: &Graph, claim: &SourceRegionClaim, graph: &Graph
         .copied()
         .filter(|&id| !source.is_initializer(id)))
         && graph.outputs() == claim.output_values
-        && graph.inputs().iter().chain(graph.outputs()).all(|&id| {
-            let original = source.value(id);
-            graph.try_value(id).is_some_and(|local| {
-                original.tensor_dtype() == local.tensor_dtype()
-                    && original.tensor_shape() == local.tensor_shape()
-                    && original.layout == local.layout
-            })
-        })
+        && nxrt_ep_api::NativeHostRegion::changed_tensor_port(source, graph).is_none()
 }
 
 fn extract_compiled_host_region(
@@ -6628,7 +6621,7 @@ fn extract_compiled_host_region(
     let prepared =
         compiler.compile_selected_host_region(source, claim, context, execution_resources)?;
     let (mut graph, leaf) = match prepared {
-        nxrt_ep_api::PreparedHostRegion::Native { graph, leaf } => {
+        nxrt_ep_api::PreparedHostRegion::Native(nxrt_ep_api::NativeHostRegion { graph, leaf }) => {
             if leaf.device_id() != provider.device_id()
                 || !leaf.device_id().is_host_accessible()
                 || leaf.synchronous_host_workspace().is_none()
