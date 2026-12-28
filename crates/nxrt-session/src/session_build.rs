@@ -1142,6 +1142,7 @@ pub(crate) fn build_logical_child_with_heterogeneous_enabled(
             ep,
             fallback_ep: None,
             node_state_scope: child_scope,
+            shared_weights: None,
             execution_resources: None,
             load_limits: *limits,
         },

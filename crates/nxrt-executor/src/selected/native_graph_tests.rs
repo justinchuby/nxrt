@@ -440,8 +440,12 @@ fn native_compiler_executes_arbitrary_if_bodies_and_rebinds_dynamic_inputs() {
     assert_eq!(executor.graph.inputs().len(), 2);
     assert_eq!(executor.control_flow_stats().subgraph_runs, 3);
     for child in executor.subgraph_execs.values() {
-        assert!(Arc::ptr_eq(&executor.ep, &child.ep));
-        assert!(Arc::ptr_eq(executor.weights(), &child.weights));
+        assert!(Arc::ptr_eq(
+            &child.context,
+            executor.child_context.as_ref().unwrap()
+        ));
+        assert!(Arc::ptr_eq(&executor.ep, &child.context.ep));
+        assert!(Arc::ptr_eq(executor.weights(), &child.context.weights));
     }
 }
 
@@ -583,8 +587,12 @@ fn native_compiler_executes_loop_and_scan_with_the_same_leaf_and_weight_store() 
             let executor = native.inspect_execution().unwrap();
             assert_eq!(executor.control_flow_stats().subgraph_runs, 6);
             for child in executor.subgraph_execs.values() {
-                assert!(Arc::ptr_eq(&executor.ep, &child.ep));
-                assert!(Arc::ptr_eq(&weights, &child.weights));
+                assert!(Arc::ptr_eq(
+                    &child.context,
+                    executor.child_context.as_ref().unwrap()
+                ));
+                assert!(Arc::ptr_eq(&executor.ep, &child.context.ep));
+                assert!(Arc::ptr_eq(&weights, &child.context.weights));
             }
         }
     }

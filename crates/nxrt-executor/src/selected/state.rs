@@ -146,7 +146,7 @@ pub struct Executor {
     pub(super) graph: crate::SelectedGraph,
     pub(super) ep: Arc<dyn ExecutionProvider>,
     pub(super) fallback_ep: Option<Arc<dyn ExecutionProvider>>,
-    pub(super) child_compiler: ChildCompiler,
+    pub(super) child_context: Option<Arc<ChildBuildContext>>,
     /// Which of the EP's captured-graph slots this executor drives. Every
     /// executor gets its own independent CUDA-graph slot on the shared EP: the
     /// main/inline decode executors default to [`DeviceGraphSlot::Primary`]
@@ -2178,7 +2178,21 @@ pub(super) struct CompiledChildPlan {
     pub(super) signature: Vec<ChildInputSignature>,
 }
 
+/// Immutable selection shared by all bodies and specializations of one executor.
+/// A flat graph needs neither the context nor a retained child compiler.
+pub(super) struct ChildBuildContext {
+    pub(super) compiler: ChildCompiler,
+    pub(super) weights: Arc<WeightStore>,
+    pub(super) ep: Arc<dyn ExecutionProvider>,
+    pub(super) fallback_ep: Option<Arc<dyn ExecutionProvider>>,
+    pub(super) execution_resources: Option<Arc<nxrt_ep_api::resources::ExecutionResources>>,
+    pub(super) load_limits: nxrt_loader::OnnxLoadLimits,
+    pub(super) shared_weights: Option<Arc<nxrt_ep_api::SharedWeightSessionGuard>>,
+}
+
 pub struct ChildBuildRequest {
+    /// The parent's existing session membership, shared across all shapes.
+    pub shared_weights: Option<Arc<nxrt_ep_api::SharedWeightSessionGuard>>,
     pub graph: Graph,
     pub weights: Arc<WeightStore>,
     pub ep: Arc<dyn ExecutionProvider>,
@@ -2220,15 +2234,9 @@ pub(super) struct ChildInputSignature {
 /// deterministic LRU keyed by external-input dtype/shapes, so alternating
 /// Loop/Scan/If signatures reuse prior plans instead of recompiling each switch.
 pub(crate) struct ChildExecutor {
-    pub(super) load_limits: nxrt_loader::OnnxLoadLimits,
-    pub(super) compiler: ChildCompiler,
-    pub(super) execution_resources: Option<Arc<nxrt_ep_api::resources::ExecutionResources>>,
+    pub(super) context: Arc<ChildBuildContext>,
     pub(super) name: String,
     pub(super) template: Graph,
-    pub(super) inherited_opsets: HashMap<String, u64>,
-    pub(super) weights: Arc<WeightStore>,
-    pub(super) ep: Arc<dyn ExecutionProvider>,
-    pub(super) fallback_ep: Option<Arc<dyn ExecutionProvider>>,
     pub(super) formal_names: Vec<String>,
     pub(super) capture_names: Vec<String>,
     pub(super) input_names: Vec<String>,

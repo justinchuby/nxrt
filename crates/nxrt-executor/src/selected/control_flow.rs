@@ -153,24 +153,16 @@ impl ChildExecutor {
     /// `body.inputs` and `body.outputs` are the loader-preserved ordered formal
     /// signature. Producer-less named values that are neither formals nor local
     /// initializers are lexical captures and are bound from `outer_scope`.
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "Cold child compilation inherits immutable load limits and explicit logical ownership."
-    )]
     pub(super) fn new(
         name: impl Into<String>,
         mut body: Graph,
         inherited_opsets: HashMap<String, u64>,
-        weights: Arc<WeightStore>,
-        ep: Arc<dyn ExecutionProvider>,
-        fallback_ep: Option<Arc<dyn ExecutionProvider>>,
-        node_state_scope: Option<Arc<NodeStateScope>>,
-        compiler: ChildCompiler,
-        limits: &nxrt_loader::OnnxLoadLimits,
+        context: Arc<ChildBuildContext>,
+        node_state_scope: Arc<NodeStateScope>,
     ) -> Result<Self> {
-        body.set_opset_imports(inherited_opsets.clone());
-        let node_state_scope =
-            node_state_scope.unwrap_or_else(|| NodeStateScope::root(&body, Arc::clone(&ep)));
+        // GraphProto inherits the enclosing model's imports. Every shape
+        // specialization starts from a clone of this template.
+        body.set_opset_imports(inherited_opsets);
         let name = name.into();
         let formal_names = body
             .inputs()
@@ -193,15 +185,9 @@ impl ChildExecutor {
             .collect();
 
         Ok(Self {
-            load_limits: *limits,
-            compiler,
-            execution_resources: None,
+            context,
             name,
             template: body,
-            inherited_opsets,
-            weights,
-            ep,
-            fallback_ep,
             formal_names,
             capture_names,
             input_names,
@@ -241,9 +227,6 @@ impl ChildExecutor {
 
     pub(super) fn compile(&self, externals: Vec<ChildInputSignature>) -> Result<CompiledChildPlan> {
         let mut graph = self.template.clone();
-        // GraphProto has no opset table: nested graphs inherit the model-level
-        // imports from their enclosing graph.
-        graph.set_opset_imports(self.inherited_opsets.clone());
 
         let mut body_names = graph
             .values()
@@ -291,18 +274,24 @@ impl ChildExecutor {
         // Seeded formal/capture shapes let inference resolve the body once.
         // Truly data-dependent outputs remain on Executor's JIT shape path.
         let registry = InferenceRegistry::native_runtime_registry();
-        registry.infer_graph(&mut graph, &self.inherited_opsets, MergePolicy::Permissive)?;
+        registry.infer_graph(
+            &mut graph,
+            self.template.opset_imports(),
+            MergePolicy::Permissive,
+        )?;
 
         Ok(CompiledChildPlan {
             exec: {
-                let mut exec = self.compiler.compile(ChildBuildRequest {
+                let context = &self.context;
+                let mut exec = context.compiler.compile(ChildBuildRequest {
                     graph,
-                    weights: Arc::clone(&self.weights),
-                    ep: Arc::clone(&self.ep),
-                    fallback_ep: self.fallback_ep.clone(),
+                    weights: context.weights.clone(),
+                    ep: context.ep.clone(),
+                    fallback_ep: context.fallback_ep.clone(),
                     node_state_scope: Arc::clone(&self.node_state_scope),
-                    execution_resources: self.execution_resources.clone(),
-                    load_limits: self.load_limits,
+                    execution_resources: context.execution_resources.clone(),
+                    load_limits: context.load_limits,
+                    shared_weights: context.shared_weights.clone(),
                 })?;
                 exec.set_trace_context(self.trace.clone());
                 exec.set_release_dead_values(self.release_dead_values);
@@ -965,14 +954,11 @@ impl Executor {
                 format!("node#{}/{}", key.0.0, key.1),
                 body,
                 self.graph.opset_imports().clone(),
-                Arc::clone(self.graph.weights()),
-                self.ep.clone(),
-                self.fallback_ep.clone(),
-                Some(scope.child(key)?),
-                self.child_compiler.clone(),
-                &self.load_limits,
+                self.child_context.clone().ok_or_else(|| {
+                    RuntimeError::Internal("subgraph has no parent build context".into())
+                })?,
+                scope.child(key)?,
             )?;
-            child.execution_resources = self.execution_resources.clone();
             child.set_trace_context(self.trace.clone());
             child.set_release_dead_values(self.release_dead_values_enabled);
             self.subgraph_execs.insert(key.clone(), child);
