@@ -61,6 +61,23 @@ extern "C" size_t nxrt_drift_metal_pipeline_cache_name_v1(char *out,
 namespace nxrt_drift {
 namespace {
 
+// A concurrent encoder trades explicit barriers for overlapping independent
+// dispatches. Reserve automatic scheduling for small, dispatch-bound graphs.
+// Cap the lookahead work and avoid changing large weight or image workloads.
+constexpr bool CompactGraphSize(size_t nodes) {
+  return nodes >= 64 && nodes <= 1024;
+}
+
+// At least one in four serial dispatch boundaries must disappear for
+// overlapping work to pay for the explicit inter-batch memory barriers.
+constexpr bool CompactSchedule(size_t nodes, size_t batches) {
+  return CompactGraphSize(nodes) && batches <= nodes * 3 / 4;
+}
+static_assert(CompactSchedule(100, 75));
+static_assert(!CompactSchedule(100, 76));
+static_assert(!CompactSchedule(63, 1));
+static_assert(!CompactSchedule(1025, 1));
+
 bool MetalTimingEnabled() {
   static const bool enabled = std::getenv("NXRT_DRIFT_METAL_TIMING") != nullptr;
   return enabled;
@@ -1439,7 +1456,18 @@ public:
       }
       if (!known_dispatches.empty()) {
         FindStableInputStorage(model, known_dispatches);
-        if (want_concurrent) PlanConcurrentRanges(model, known_dispatches);
+        const auto small_buffer = [](const auto &entry) {
+          return entry.second.GetStorageType() == ml_drift::TensorStorageType::kBuffer &&
+                 entry.second.GetMemorySizeInBytes() <= 256 * 1024;
+        };
+        const bool compact =
+            !want_concurrent && CompactGraphSize(model.nodes.size()) &&
+            std::all_of(known_dispatches.begin(), known_dispatches.end(),
+                        [](bool known) { return known; }) &&
+            std::all_of(model.tensors.begin(), model.tensors.end(), small_buffer) &&
+            std::all_of(model.const_tensors.begin(), model.const_tensors.end(), small_buffer);
+        if (want_concurrent || compact)
+          PlanConcurrentRanges(model, known_dispatches, compact);
       }
     }
   }
@@ -2310,7 +2338,8 @@ public:
 
 private:
   void PlanConcurrentRanges(const ml_drift::GpuModel &model,
-                            const std::vector<bool> &known_dispatches) {
+                            const std::vector<bool> &known_dispatches,
+                            bool automatic) {
     struct Resource {
       const void *identity;
       size_t begin, end;
@@ -2403,6 +2432,8 @@ private:
           const auto &buffer = resources.buffers.front().second;
           if (!buffer.handle) return false;
           const auto bytes = tensor->GetMemorySizeInBytes();
+          if (buffer.offset > buffer.handle.length ||
+              bytes > buffer.handle.length - buffer.offset) return false;
           current.push_back({(__bridge const void *)buffer.handle, buffer.offset,
                              buffer.offset + bytes, write});
         }
@@ -2421,6 +2452,11 @@ private:
     }
     flush_window();
     finish(model.nodes.size());
+    if (automatic && !CompactSchedule(model.nodes.size(), batches)) {
+      concurrent_order_.clear();
+      concurrent_ends_.clear();
+      return;
+    }
     if (MetalTimingEnabled())
       std::fprintf(stderr, "drift-metal-concurrent nodes=%zu batches=%zu parallel=%zu\n",
                    model.nodes.size(), batches, parallel_batches);
