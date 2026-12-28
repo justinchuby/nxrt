@@ -43,6 +43,7 @@ pub fn default_fill_byte(dtype: DataType) -> u8 {
     }
 }
 
+#[derive(PartialEq, Eq)]
 pub struct PackedAxis {
     pub crop_start: usize,
     pub cropped: usize,

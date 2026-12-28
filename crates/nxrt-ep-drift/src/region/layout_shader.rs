@@ -160,3 +160,51 @@ MAIN_FUNCTION($0) {{
 "#
     )
 }
+
+// Flatten high-rank constant padding into a single pass over dense storage.
+// Compute indices only for interior coordinates, including after cropping.
+pub(super) fn flat_constant_pad(
+    input: &[usize],
+    plan: &[nxrt_ir::pad::PackedAxis],
+    bits: u32,
+) -> String {
+    use std::fmt::Write;
+    let mut index = String::new();
+    let mut stride = 1;
+    for (axis, &extent) in plan.iter().zip(input).rev() {
+        writeln!(
+            index,
+            r#"
+    {{
+      int pos = rem % {} - {};
+      rem /= {};
+      if (pos < 0 || pos >= {}) {{ valid = false; break; }}
+      src_idx += (pos + {}) * {};
+    }}"#,
+            axis.output, axis.pad_begin, axis.output, axis.cropped, axis.crop_start, stride
+        )
+        .unwrap();
+        stride *= extent;
+    }
+    format!(
+        r#"
+MAIN_FUNCTION($0) {{
+  int s = ucl::GetGlobalId<2>();
+  if (ucl::GetGlobalId<0>() != 0 || ucl::GetGlobalId<1>() != 0 || s >= args.output.Slices()) return;
+  float4 result = ucl::Init<float4>(ucl::Reinterpret<uint, float>(0x{bits:08x}u));
+  for (int lane=0; lane<4; ++lane) {{
+    int rem=s*4+lane;
+    if (rem >= args.output.Channels()) break;
+    int src_idx=0;
+    bool valid=true;
+    do {{ {index} }} while (false);
+    if (valid) {{
+      float4 source = args.src.Read(0, 0, src_idx / 4, 0);
+      result[lane] = source[src_idx % 4];
+    }}
+  }}
+  args.output.Write(result, 0, 0, s, 0);
+}}
+"#
+    )
+}

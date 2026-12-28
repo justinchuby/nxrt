@@ -3838,14 +3838,24 @@ pub(super) struct PadKernel {
 
 #[derive(PartialEq, Eq)]
 struct PadGeometry {
-    starts: [i32; 4],
-    cropped: [i32; 4],
-    padding: [i32; 8],
-    output: [i32; 4],
+    plan: Vec<nxrt_ir::pad::PackedAxis>,
     fill: u32,
 }
 
 impl PadKernel {
+    fn accepts_input(spec: &nxrt_ir::pad::Parameters, shape: &[usize]) -> bool {
+        if shape.len() <= 4 {
+            return shape.contains(&0) || bhwc(shape).is_some();
+        }
+        spec.mode == nxrt_ir::pad::Mode::Constant
+            && (shape.contains(&0) || Self::flat(shape).is_some())
+    }
+
+    fn flat(shape: &[usize]) -> Option<[i32; 4]> {
+        let n = nxrt_ir::checked_numel(shape)?;
+        (n > 0 && n <= (i32::MAX - 3) as usize).then_some([1, 1, 1, n as i32])
+    }
+
     pub(super) fn supports(
         spec: &nxrt_ir::pad::Parameters,
         shapes: &[nxrt_ir::Shape],
@@ -3883,7 +3893,7 @@ impl PadKernel {
         }
         let Some(input) = shapes
             .first()
-            .filter(|shape| shape.len() <= 4 && (shape.contains(&0) || bhwc(shape).is_some()))
+            .filter(|shape| Self::accepts_input(spec, shape))
         else {
             return false;
         };
@@ -3920,10 +3930,11 @@ impl PadKernel {
     ) -> Result<Box<dyn Kernel>> {
         let input = shapes
             .first()
-            .filter(|shape| shape.len() <= 4 && (shape.contains(&0) || bhwc(shape).is_some()))
+            .filter(|shape| Self::accepts_input(&spec, shape))
             .ok_or_else(|| {
                 EpError::KernelFailed(
-                    "ML Drift Pad needs a rank-four-or-less input within GPU index capacity".into(),
+                    "ML Drift Pad needs a representable input and constant mode above rank four"
+                        .into(),
                 )
             })?;
         Ok(Box::new(Self {
@@ -4074,31 +4085,10 @@ impl PadKernel {
                 .fill(fill);
             return Ok(());
         }
-        let invalid_geometry = || {
-            EpError::KernelFailed(
-            "ML Drift Pad requires nonempty cropped and padded tensors within GPU index capacity".into(),
-        )
-        };
-        let cropped: Vec<_> = plan.iter().map(|axis| axis.cropped).collect();
-        let mut geometry = PadGeometry {
-            starts: [0; 4],
-            cropped: bhwc(&cropped).ok_or_else(invalid_geometry)?,
-            padding: [0; 8],
-            output: bhwc(&expected).ok_or_else(invalid_geometry)?,
+        let geometry = PadGeometry {
+            plan,
             fill: fill.to_bits(),
         };
-        let shift = 4 - self.input.len();
-        for (axis, entry) in plan.iter().enumerate() {
-            let before = i32::try_from(entry.pad_begin).map_err(|_| invalid_geometry())?;
-            let after = geometry.output[axis + shift] - geometry.cropped[axis + shift] - before;
-            if after < 0 {
-                return Err(invalid_geometry());
-            }
-            geometry.starts[axis + shift] =
-                i32::try_from(entry.crop_start).map_err(|_| invalid_geometry())?;
-            geometry.padding[axis + shift] = before;
-            geometry.padding[axis + shift + 4] = after;
-        }
         let source = data.data_ptr::<f32>();
         if source.is_null() || !source.is_aligned() {
             return Err(EpError::KernelFailed(
@@ -4112,31 +4102,7 @@ impl PadKernel {
             .as_ref()
             .is_some_and(|(previous, _)| *previous == geometry)
         {
-            let input = bhwc(&self.input).ok_or_else(invalid_geometry)?;
-            let mut program = RegionProgram::new(vec![input]);
-            let fill_id = if self.spec.mode == Mode::Constant {
-                program.constant(fill)
-            } else {
-                0
-            };
-            let crop = if geometry.cropped != input {
-                let [b, h, w, c] = geometry.starts;
-                program.emit(SLICE, 0, 0, geometry.cropped, [b, h, w, c, 1, 1, 1, 1])
-            } else {
-                0
-            };
-            let operation = match self.spec.mode {
-                Mode::Constant => 52,
-                Mode::Reflect => 53,
-                Mode::Edge => 54,
-                Mode::Wrap => 55,
-            };
-            let result = if geometry.padding == [0; 8] {
-                program.pointwise(RESHAPE, crop, 0, geometry.output)
-            } else {
-                program.emit(operation, crop, fill_id, geometry.output, geometry.padding)
-            };
-            let handle = program.compile_handle(&self.backend, &[result], "compile Pad")?;
+            let handle = self.compile(&geometry.plan, &expected, fill)?;
             *guard = Some((
                 geometry,
                 DeviceGraph {
@@ -4145,7 +4111,9 @@ impl PadKernel {
                 },
             ));
         }
-        let (_, graph) = guard.as_ref().ok_or_else(invalid_geometry)?;
+        let (_, graph) = guard
+            .as_ref()
+            .ok_or_else(|| EpError::KernelFailed("ML Drift Pad graph missing".into()))?;
         let mut error = [0; 1024];
         // SAFETY: buffers span the checked graph geometry through the synchronous run.
         let status = unsafe {
@@ -4157,6 +4125,67 @@ impl PadKernel {
             return Err(diagnostic("execute Pad", &error));
         }
         Ok(())
+    }
+    fn compile(
+        &self,
+        plan: &[nxrt_ir::pad::PackedAxis],
+        expected: &[usize],
+        fill: f32,
+    ) -> Result<crate::drift::HostExecutable> {
+        use nxrt_ir::pad::Mode;
+        let invalid_geometry = || {
+            EpError::KernelFailed("ML Drift Pad requires nonempty cropped and padded tensors within GPU index capacity".into())
+        };
+        if self.input.len() > 4 {
+            let mut b = builder::Builder::new(&self.backend.builder_api)?;
+            let input = b.float_input(Self::flat(&self.input).ok_or_else(invalid_geometry)?)?;
+            let output = Self::flat(expected).ok_or_else(invalid_geometry)?;
+            let code = layout_shader::flat_constant_pad(&self.input, plan, fill.to_bits());
+            let result = b.named_shader([(c"src", input)], output, &code)?;
+            return b.finish(&[result]);
+        }
+        let cropped: Vec<_> = plan.iter().map(|axis| axis.cropped).collect();
+        let mut starts = [0; 4];
+        let cropped = bhwc(&cropped).ok_or_else(invalid_geometry)?;
+        let mut padding = [0; 8];
+        let output = bhwc(expected).ok_or_else(invalid_geometry)?;
+        let shift = 4 - self.input.len();
+        for (axis, entry) in plan.iter().enumerate() {
+            let before = i32::try_from(entry.pad_begin).map_err(|_| invalid_geometry())?;
+            let after = output[axis + shift] - cropped[axis + shift] - before;
+            if after < 0 {
+                return Err(invalid_geometry());
+            }
+            starts[axis + shift] =
+                i32::try_from(entry.crop_start).map_err(|_| invalid_geometry())?;
+            padding[axis + shift] = before;
+            padding[axis + shift + 4] = after;
+        }
+        let input = bhwc(&self.input).ok_or_else(invalid_geometry)?;
+        let mut program = RegionProgram::new(vec![input]);
+        let fill_id = if self.spec.mode == Mode::Constant {
+            program.constant(fill)
+        } else {
+            0
+        };
+        let crop = if cropped != input {
+            let [b, h, w, c] = starts;
+            program.emit(SLICE, 0, 0, cropped, [b, h, w, c, 1, 1, 1, 1])
+        } else {
+            0
+        };
+        let operation = match self.spec.mode {
+            Mode::Constant => 52,
+            Mode::Reflect => 53,
+            Mode::Edge => 54,
+            Mode::Wrap => 55,
+        };
+        let result = if padding == [0; 8] {
+            program.pointwise(RESHAPE, crop, 0, output)
+        } else {
+            program.emit(operation, crop, fill_id, output, padding)
+        };
+        program.compile_handle(&self.backend, &[result], "compile Pad")
     }
 }
 
