@@ -184,49 +184,6 @@ pub struct SubmittedPrefill {
     pub result: oneshot::Receiver<Result<nxrt_engine::PrefillResult, DriverFailure>>,
 }
 
-/// A child placement awaiting registry publication. Its acknowledgement keeps
-/// the worker's actual source lease alive. Dropping this value closes the
-/// unpublished child on that worker, independently of async route cancellation.
-#[must_use = "commit registry publication or cancel/drop the unpublished child"]
-pub struct SessionForkPublication {
-    pub(super) placement: SessionPlacement,
-    pub(super) acknowledgement: std::sync::mpsc::SyncSender<()>,
-    pub(super) completion: oneshot::Receiver<anyhow::Result<ForkPublicationOutcome>>,
-}
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ForkPublicationOutcome {
-    Published,
-    Cancelled,
-}
-impl SessionForkPublication {
-    pub fn placement(&self) -> SessionPlacement {
-        self.placement
-    }
-    pub async fn commit(self) -> anyhow::Result<()> {
-        self.finish(ForkPublicationOutcome::Published).await
-    }
-    pub async fn cancel(self) -> anyhow::Result<()> {
-        self.finish(ForkPublicationOutcome::Cancelled).await
-    }
-    pub(super) async fn finish(self, expected: ForkPublicationOutcome) -> anyhow::Result<()> {
-        let Self {
-            acknowledgement,
-            completion,
-            ..
-        } = self;
-        match expected {
-            ForkPublicationOutcome::Published => acknowledgement.send(()).map_err(|_| anyhow::anyhow!("fork worker stopped before registry publication acknowledgement; remove the unpublished child binding and retry on a live model"))?,
-            ForkPublicationOutcome::Cancelled => drop(acknowledgement),
-        }
-        let actual = completion.await.context("fork worker stopped before completing child publication or cleanup; reload the model and retry")??;
-        anyhow::ensure!(
-            actual == expected,
-            "fork worker completed {actual:?} while caller requested {expected:?}; reload the model before retrying publication"
-        );
-        Ok(())
-    }
-}
-
 #[derive(Debug, Clone)]
 pub enum SpeculativeControlOp {
     Status,
@@ -262,9 +219,9 @@ pub enum DriverCommand {
         source: SessionLeaseGuard,
         position: nxrt_engine::SessionPosition,
         reservation: SessionPlacementReservation,
-        acknowledgement: std::sync::mpsc::Receiver<()>,
-        publication_done: oneshot::Sender<anyhow::Result<ForkPublicationOutcome>>,
-        response: tokio::sync::oneshot::Sender<anyhow::Result<SessionId>>,
+        registry: crate::session::SessionRegistry,
+        child_id: String,
+        response: oneshot::Sender<anyhow::Result<()>>,
     },
     CloseSession {
         lease: SessionLeaseGuard,

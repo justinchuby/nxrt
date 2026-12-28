@@ -79,7 +79,7 @@ mod admission_tests {
         }
     }
 
-    async fn block_worker(driver: &EngineDriver) -> std::sync::mpsc::SyncSender<()> {
+    pub(super) async fn block_worker(driver: &EngineDriver) -> std::sync::mpsc::SyncSender<()> {
         let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
         let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
         driver
@@ -98,7 +98,7 @@ mod admission_tests {
         release_tx
     }
 
-    async fn wait_for_prior_commands(driver: &EngineDriver) {
+    pub(super) async fn wait_for_prior_commands(driver: &EngineDriver) {
         let release = block_worker(driver).await;
         release.send(()).unwrap();
     }
@@ -2666,26 +2666,73 @@ mod native_fork_publication_tests {
                 .insert("source".into(), binding.clone())?
                 .is_none()
         );
-        let lease = state.sessions.acquire(binding.clone(), "source")?;
-        let publication = handle
-            .engine
-            .fork_session(lease, nxrt_engine::SessionPosition::new(0))
+        let driver = &handle.engine;
+        let fork = |id: &str| -> anyhow::Result<_> {
+            let lease = state.sessions.acquire(binding.clone(), "source")?;
+            Ok(Box::pin(driver.fork_session(
+                state.sessions.clone(),
+                lease,
+                nxrt_engine::SessionPosition::new(0),
+                id.to_owned(),
+            )))
+        };
+        let live = || driver.worker_statuses()[0].worker.live_sessions;
+
+        // Hold the registry decision while the worker creates the child.
+        // Cancel after engine admission but before publication.
+        let mut pending = fork("cancelled")?;
+        let gate = state.sessions.prepare_fork("gate".into())?;
+        tokio::select! {
+            biased;
+            result = &mut pending => panic!("unexpected publication: {result:?}"),
+            _ = tokio::task::yield_now() => {}
+        }
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while live() != 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+        assert!(state.sessions.leases().is_held(&binding));
+        drop(pending);
+        assert!(state.sessions.leases().is_held(&binding));
+        drop(gate);
+        admission_tests::wait_for_prior_commands(driver).await;
+        assert!(state.sessions.inspect_placement("cancelled")?.is_none());
+        assert_eq!(live(), 1);
+
+        // A worker can publish and take the next command without the
+        // caller polling an intermediate offer. Losing the reply after
+        // this decision must leave the committed binding intact.
+        let release = admission_tests::block_worker(driver).await;
+        let mut pending = fork("published")?;
+        tokio::select! {
+            biased;
+            result = &mut pending => panic!("fork ran on a blocked worker: {result:?}"),
+            _ = tokio::task::yield_now() => {}
+        }
+        assert!(state.sessions.acquire(binding.clone(), "source").is_err());
+        release.send(()).unwrap();
+        admission_tests::wait_for_prior_commands(driver).await;
+        drop(pending);
+        assert!(!state.sessions.leases().is_held(&binding));
+        let child = state
+            .sessions
+            .inspect_placement("published")?
+            .context("missing committed child")?;
+        assert_eq!(driver.session_token_count(child.placement()).await?, 0);
+        assert_eq!(live(), 2);
+
+        let error = fork("published")?.await.unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<crate::session::SessionRegistryError>(),
+            Some(crate::session::SessionRegistryError::AlreadyBound)
+        ));
+        assert_eq!(state.sessions.inspect_placement("published")?, Some(child));
+        assert_eq!(live(), 2);
+        driver
+            .close_session(state.sessions.take_for_close("published")?)
             .await?;
-        assert!(
-            state.sessions.acquire(binding.clone(), "source").is_err(),
-            "the worker must retain its actual source lease while the publication acknowledgement remains pending"
-        );
-        let child = publication.placement();
-        drop(publication);
-        assert!(
-            tokio::time::timeout(
-                std::time::Duration::from_secs(10),
-                handle.engine.session_token_count(child)
-            )
-            .await?
-            .is_err(),
-            "dropping unpublished output must make the owning worker close the child before its next command, even without an async route cleanup future"
-        );
         let source_lease = state.sessions.take_for_close("source")?;
         handle.engine.close_session(source_lease).await?;
         Ok(())
