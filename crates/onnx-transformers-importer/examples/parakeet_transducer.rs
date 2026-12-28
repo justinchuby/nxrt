@@ -260,8 +260,13 @@ fn run() -> Result<()> {
             .context("Parakeet frame position overflows; check the duration table")?;
         state = out_names
             .iter()
-            .map(|name| result.state(name).cloned())
-            .collect::<std::result::Result<Vec<_>, _>>()?;
+            .map(|name| {
+                result
+                    .state(name)
+                    .cloned()
+                    .with_context(|| format!("read Parakeet decoder state {name}"))
+            })
+            .collect::<Result<Vec<_>>>()?;
     }
     ensure!(
         frame >= valid,

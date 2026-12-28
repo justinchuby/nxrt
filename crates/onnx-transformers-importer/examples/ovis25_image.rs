@@ -180,7 +180,7 @@ fn run() -> Result<()> {
                 .enumerate()
                 .map(|(axis, dim)| {
                     dim.as_static()
-                        .or_else(|| match axis {
+                        .or(match axis {
                             0 => Some(1),
                             2 => Some(0),
                             _ => None,

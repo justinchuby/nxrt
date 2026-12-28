@@ -114,10 +114,10 @@ impl Stage {
         for (_, output, tensor) in &mut self.feedback {
             *tensor = outputs[*output].clone();
         }
-        Ok(outputs
+        outputs
             .into_iter()
             .next()
-            .context("graph returned no primary output")?)
+            .context("graph returned no primary output")
     }
 }
 
