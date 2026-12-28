@@ -2234,20 +2234,19 @@ impl PageTable {
             });
         }
         if self.hot_used_count() >= self.hot_capacity {
-            self.evict_lru_hot(Some(page_id))?;
+            // Hold both old stores until both replacements are ready.
+            let victim = self.lru_hot(Some(page_id))?;
+            self.migrate_residency_set([(victim, Device::Cpu), (page_id, Device::Gpu(0))])?;
+            self.stats.hot_evictions += 1;
+            self.publish_counters();
+        } else {
+            self.migrate_page(page_id, Device::Gpu(0))?;
         }
-        self.migrate_page(page_id, Device::Gpu(0))?;
-        let page = self
-            .pages
-            .get_mut(&page_id)
-            .ok_or(KvError::PageNotFound(page_id))?;
-        self.clock += 1;
-        page.last_access = self.clock;
+        self.touch(page_id);
         Ok(())
     }
 
-    /// Evict the least-recently-used hot page to the cold CPU tier.
-    pub fn evict_lru_hot(&mut self, exclude: Option<PageId>) -> Result<PageId, KvError> {
+    fn lru_hot(&self, exclude: Option<PageId>) -> Result<PageId, KvError> {
         let Some((&victim_id, _)) = self
             .pages
             .iter()
@@ -2263,6 +2262,12 @@ impl PageTable {
                 available: 0,
             });
         };
+        Ok(victim_id)
+    }
+
+    /// Evict the least-recently-used hot page to the cold CPU tier.
+    pub fn evict_lru_hot(&mut self, exclude: Option<PageId>) -> Result<PageId, KvError> {
+        let victim_id = self.lru_hot(exclude)?;
         self.migrate_page(victim_id, Device::Cpu)?;
         self.stats.hot_evictions += 1;
         self.publish_counters();
@@ -2299,13 +2304,41 @@ impl PageTable {
 
     /// Restore all retained pages together, or leave the prior residency intact.
     pub(crate) fn restore_sequence_to_hot(&mut self, seq: SequenceId) -> Result<usize, KvError> {
-        let mut retained = self
+        let retained = self
             .sequences
             .get(&seq)
             .ok_or(KvError::SequenceNotFound(seq))?
             .clone();
-        retained.sort_unstable();
-        retained.dedup();
+        self.restore_pages_to_hot(retained)
+    }
+
+    /// Protect the whole requested set, including pages that were already hot.
+    pub(crate) fn restore_pages_to_hot(
+        &mut self,
+        mut retained: Vec<PageId>,
+    ) -> Result<usize, KvError> {
+        if let [id] = retained.as_slice() {
+            let page = self.pages.get(id).ok_or(KvError::PageNotFound(*id))?;
+            let cold = !matches!(page.residency(), Device::Gpu(_));
+            self.promote_to_hot(*id)?;
+            return Ok(usize::from(cold));
+        }
+        if retained.len() <= self.hot_capacity
+            && retained.iter().all(|id| {
+                self.pages
+                    .get(id)
+                    .is_some_and(|page| matches!(page.residency(), Device::Gpu(_)))
+            })
+        {
+            for id in retained {
+                self.touch(id);
+            }
+            return Ok(0);
+        }
+        // Preserve logical access order for the LRU clock. Physical page IDs
+        // can run backwards or be reused by the allocator.
+        let mut protected = std::collections::HashSet::with_capacity(retained.len());
+        retained.retain(|id| protected.insert(*id));
         let mut promotions = Vec::new();
         for &id in &retained {
             let page = self.pages.get(&id).ok_or(KvError::PageNotFound(id))?;
@@ -2332,7 +2365,7 @@ impl PageTable {
                 .filter_map(|(&id, page)| {
                     (page.ref_count > 0
                         && matches!(page.residency(), Device::Gpu(_))
-                        && retained.binary_search(&id).is_err())
+                        && !protected.contains(&id))
                     .then_some((page.last_access, id))
                 })
                 .collect()
@@ -2462,6 +2495,68 @@ mod migration_tests {
         drop(table);
         assert_eq!(meter.page_traffic().store_bytes, 0);
         assert_eq!(meter.page_traffic().peak_store_bytes, bytes);
+    }
+
+    #[test]
+    fn promotion_failure_preserves_the_live_victim_and_retry_order() {
+        use crate::{KvCacheOps, PagedKvCache};
+        for singleton in [true, false] {
+            let mut cache = PagedKvCache::new_with_tensor_config(
+                PageTensorConfig {
+                    num_layers: 1,
+                    num_kv_heads: 1,
+                    head_dim: 2,
+                    page_size: 1,
+                    dtype: KvDType::F32,
+                },
+                2,
+            );
+            let wanted = cache.create_sequence();
+            let peer = cache.create_sequence();
+            for seq in [wanted, wanted, peer, peer] {
+                let key = [cache.len(seq).unwrap() as f32, seq as f32];
+                cache
+                    .append_token_kv(
+                        seq,
+                        &[crate::LayerKv {
+                            key: &key,
+                            value: &[1., 2.],
+                        }],
+                    )
+                    .unwrap();
+            }
+            let expected = cache.materialize_sequence(wanted).unwrap();
+            let peer_state = cache.materialize_sequence(peer).unwrap();
+            let page = cache.page_table.get_sequence(wanted).unwrap()[0];
+            let victim = cache.page_table.get_sequence(peer).unwrap()[0];
+            let table = &mut cache.page_table;
+            let old_clock = table.clock;
+            let evictions = table.stats.hot_evictions;
+            table.set_migration_factory(Arc::new(FailSecondMigration::default()));
+            let promote = |cache: &mut PagedKvCache| {
+                if singleton {
+                    cache.page_table.promote_to_hot(page)
+                } else {
+                    cache.prefetch(wanted, 0, 2).map(|_| ())
+                }
+            };
+            let err = promote(&mut cache).unwrap_err();
+            assert!(err.to_string().contains("second page refused"));
+            assert_eq!(cache.sequence_hot_pages(peer), 2);
+            assert_eq!(cache.sequence_hot_pages(wanted), 0);
+            assert_eq!(cache.page_table.clock, old_clock);
+            assert_eq!(cache.page_table.stats.hot_evictions, evictions);
+            cache
+                .page_table
+                .set_migration_factory(Arc::new(HostPageStoreFactory));
+            promote(&mut cache).unwrap();
+            let moved = if singleton { 1 } else { 2 };
+            assert_eq!(cache.sequence_hot_pages(wanted), moved);
+            assert_eq!(cache.sequence_hot_pages(peer), 2 - moved);
+            assert_eq!(cache.page_table.pages[&victim].residency(), Device::Cpu);
+            assert_eq!(cache.materialize_sequence(wanted).unwrap(), expected);
+            assert_eq!(cache.materialize_sequence(peer).unwrap(), peer_state);
+        }
     }
 
     #[test]

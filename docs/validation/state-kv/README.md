@@ -322,6 +322,14 @@ abandon the token. Count-only appends cannot verify bounded rows. Checks
 recompute the round trip for policy-selected conversions, with no scratch
 tensor. Direct source codecs and unchanged FP32 rows skip this scan.
 
+Prefetch requires all distinct pages in the requested range to fit in the
+hot tier together. A range can lie in the pinned prefix or the retained
+window. It cannot cross an evicted gap. Full restore includes both runs.
+Promotions and peer evictions stage all replacements while the original
+stores remain live. A failed copy or reservation leaves residency and LRU
+order unchanged and releases temporary grants. Under pressure, request a
+smaller range or free capacity before retrying.
+
 The [agent traces](delta.md) cover a 32K prompt with 100 tool returns,
 a simulated wait with peer traffic and a middle edit. A separate recurrent
 case extends a shorter saved prefix after cancellation and compares the
