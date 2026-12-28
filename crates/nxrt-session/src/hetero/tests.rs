@@ -35794,7 +35794,7 @@ fn synchronous_device_regions_bind_all_ports_and_publish_only_after_readback() {
                 .map(|t| t.to_vec_f32()[0])
                 .collect::<Vec<_>>();
             let workspace = lane.device.workspace.as_ref().unwrap();
-            assert_eq!(workspace.ports.len(), 3);
+            assert_eq!(workspace.bindings.ports.len(), 3);
             assert!(workspace.region_scratch.is_empty());
             if mixed {
                 assert_eq!(values, [x, 1. - x, x - 1., 2. - x]);
@@ -37110,10 +37110,22 @@ fn mixed_lane_reclaims_direct_outputs_only_after_readback() {
     let mut lane = session.execution_lane();
     lane.disable_fixed_sequences();
     let snapshot = lane.run(&inputs).unwrap();
+    let cache = lane.device.workspace.as_ref().unwrap();
+    assert!(cache.bindings.output_slots.is_empty());
+    assert!(cache.bindings.output_slots.capacity() > 0);
+    let slots = cache.bindings.output_slots.as_ptr();
+    assert!(cache.dispatches.is_empty() && cache.dispatches.capacity() > 0);
+    let calls = cache.dispatches.as_ptr();
     let before = stats();
     let changed = lane
         .run(&[("a", &a), ("x", &second), ("idx", &idx), ("past", &a)])
         .unwrap();
+    let cache = lane.device.workspace.as_ref().unwrap();
+    assert!(cache.dispatches.is_empty());
+    assert_eq!(cache.dispatches.as_ptr(), calls);
+    assert_eq!(cache.bindings.output_slots.as_ptr(), slots);
+    assert!(cache.bindings.output_slots.is_empty());
+    assert!(cache.region_scratch.is_empty());
     assert_eq!(changed[1].to_vec_f32(), [10.]);
     assert_eq!(snapshot[1].to_vec_f32(), [3.]);
     assert_byte_identical(&reference, &snapshot);
@@ -37128,7 +37140,15 @@ fn mixed_lane_reclaims_direct_outputs_only_after_readback() {
     assert_eq!(lane.captured_device_sequence_count(), 0);
     assert_eq!(stats()[0] - before[0], 2);
     assert_eq!(ledger.used(Tier::Device), 8);
-    assert!(lane.device.workspace.as_ref().unwrap().ports.is_empty());
+    assert!(
+        lane.device
+            .workspace
+            .as_ref()
+            .unwrap()
+            .bindings
+            .ports
+            .is_empty()
+    );
     assert_byte_identical(&lane.run(&inputs).unwrap(), &reference);
     assert_eq!(stats()[0] - before[0], 2);
     drop(lane);
@@ -37326,10 +37346,24 @@ fn mixed_lane_reuses_fenced_scratch_and_rechecks_each_request() {
     let a = Tensor::from_f32(&[1], &[4.]).unwrap();
     let idx = Tensor::from_i64(&[1], &[0]).unwrap();
     let mut lane = session.execution_lane();
+    let mut slots = None;
     let mut run = |n: f32| {
         let x = Tensor::from_f32(&[1], &[n]).unwrap();
-        lane.run(&[("a", &a), ("x", &x), ("idx", &idx)])
-            .map(|out| out.iter().map(|v| v.to_vec_f32()[0]).collect::<Vec<_>>())
+        let result = lane.run(&[("a", &a), ("x", &x), ("idx", &idx)]);
+        if let Some(cache) = lane.device.workspace.as_ref() {
+            assert!(result.is_ok());
+            assert!(cache.bindings.output_slots.is_empty());
+            assert!(cache.bindings.output_slots.capacity() > 0);
+            assert_eq!(
+                *slots.get_or_insert(cache.bindings.output_slots.as_ptr()),
+                cache.bindings.output_slots.as_ptr()
+            );
+            assert_eq!(cache.region_scratch.len(), usize::from(n != 0.));
+        } else {
+            assert!(result.is_err());
+            slots = None;
+        }
+        result.map(|out| out.iter().map(|v| v.to_vec_f32()[0]).collect::<Vec<_>>())
     };
     // Two four-byte ports stay live. Only a new scratch extent needs
     // another allocation, even when an invocation skips scratch entirely.
@@ -37360,7 +37394,7 @@ fn mixed_lane_reuses_fenced_scratch_and_rechecks_each_request() {
     assert_eq!(stats()[0] - before[0], 3);
     assert_eq!(ledger.used(Tier::Device), 16);
     let workspace = lane.device.workspace.as_deref_mut().unwrap();
-    assert!(workspace.ports.take(16).is_none());
+    assert!(workspace.bindings.ports.take(16).is_none());
     assert_eq!(ledger.used(Tier::Device), 8);
     drop(lane);
     assert_eq!(ledger.used(Tier::Device), 0);

@@ -1709,7 +1709,9 @@ fn prepare_call<'a>(
     let outputs = partition
         .outputs
         .iter()
-        .zip(std::mem::take(outputs))
+        // Move the loans into the bound call but leave the empty port
+        // table available for the next region, even before this one fences.
+        .zip(outputs.drain(..))
         .map(|(spec, output)| spec.value(HostOrtValueStorage::BoundDeviceOutput(Rc::new(output.0))))
         .collect::<Result<_>>()?;
     Ok(bind_call(state, inputs, outputs, live, queued, forwarded))
