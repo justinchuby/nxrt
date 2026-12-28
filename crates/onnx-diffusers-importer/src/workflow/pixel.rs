@@ -50,12 +50,13 @@ pub fn import_ddim(
         .context("missing UNet sample type")?;
     let primary = Stage::learned("unet", model)?;
     let stages = [
+        Stage::policy("sampling_grid", schedule.grid.build(limits, None)?),
         Stage::policy("prepare", shape.prepare(limits, false, f)?),
         Stage::policy("solver", shape.solver(limits, f)?),
         transform("pixels", limits, &dims, 0.5, 0.5, true)?,
     ];
     let port = contract("float32", &dims)?;
-    let wf = scheduled(WorkflowBuilder::new(), schedule.rows)?
+    let wf = scheduled(WorkflowBuilder::new(), o.steps)?
         .application_input("noise", "noise", port.clone())
         .state("state", state_cell(port.clone(), "noise"))
         .output_raw("image", rgb_output(port, false));

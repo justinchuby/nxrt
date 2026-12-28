@@ -61,7 +61,7 @@ struct DiffusionArgs {
     /// Width of the latent grid, before VAE decoding.
     #[arg(long)]
     latent_width: Option<std::num::NonZeroUsize>,
-    /// Fixed inference steps in this export profile.
+    /// Default inference steps for the scalar steps request input.
     #[arg(long)]
     steps: Option<std::num::NonZeroUsize>,
     /// Fixed batch size in this export profile (default 1).

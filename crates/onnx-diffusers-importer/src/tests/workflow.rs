@@ -308,7 +308,7 @@ fn native_token_pipeline() -> Result<()> {
                 batch: 1,
                 latent_height: 3,
                 latent_width: 5,
-                steps,
+                steps: 3,
                 guidance_scale: guided.then_some(2.),
             },
         )?;
@@ -338,6 +338,8 @@ fn native_token_pipeline() -> Result<()> {
         } else {
             request
         };
+        // The exported default is deliberately different from every reference trajectory.
+        let request = request.with_input("steps", Tensor::from_slice_i64(&[steps as i64], &[])?);
         let outputs = engine.run_pipeline_outputs(request)?;
         let mut actual = Vec::new();
         for publication in outputs.publications() {
@@ -371,7 +373,7 @@ fn native_token_pipeline() -> Result<()> {
         }
         let image = outputs.aggregate("image").unwrap();
         assert_eq!(image.shape(), [1, 3, 6, 10]);
-        assert_eq!(engine.native_component_run_count(), Some(count));
+        assert_eq!(engine.native_component_run_count(), Some(count + 1));
         assert!(image.to_vec_f32()?.iter().all(|v| (0.0..=1.).contains(v)));
         for (j, (a, b)) in image.to_vec_f32()?.into_iter().zip(expected).enumerate() {
             assert!(
@@ -589,7 +591,7 @@ fn native_flow_pipeline_matches_two_step_diffusers() -> Result<()> {
         let outputs = engine.run_pipeline_outputs(request)?;
         let image = outputs.aggregate("image").unwrap();
         assert_eq!(image.shape(), [1, 3, 4, 8]);
-        assert_eq!(engine.native_component_run_count(), Some(14 * invocation));
+        assert_eq!(engine.native_component_run_count(), Some(15 * invocation));
         if invocation == 2 {
             let actual = image.to_vec_f32()?;
             assert!(actual.iter().all(|x| x.is_finite()));
@@ -657,6 +659,19 @@ fn seeded_noise_is_request_local_and_replays_after_bad_input() -> Result<()> {
     };
     let first = run(&mut engine, request(42, true)?)?;
     assert!(first.iter().all(|v| v.is_finite()));
+    let with_steps = |n| -> Result<_> {
+        Ok(request(42, true)?.with_input("steps", Tensor::from_slice_i64(&[n], &[])?))
+    };
+    let three = run(&mut engine, with_steps(3)?)?;
+    assert_ne!(first, three);
+    for invalid in [i64::MIN, -1, 0, 1000, 1001, i64::MAX] {
+        assert!(
+            run(&mut engine, with_steps(invalid)?).is_err(),
+            "accepted steps={invalid}"
+        );
+    }
+    assert_eq!(first, run(&mut engine, request(42, true)?)?);
+    assert_eq!(three, run(&mut engine, with_steps(3)?)?);
     let other = (1 << 32) + 42;
     let second = run(&mut engine, request(other, true)?)?;
     assert_ne!(first, second);
@@ -765,10 +780,32 @@ fn packaged_text_assets_prepare_independent_clip_rows() -> Result<()> {
             "{errors:?}"
         );
     }
+    let alternate = |engine: &mut Engine| -> Result<_> {
+        let mut run = |steps: Option<i64>| -> Result<Vec<f32>> {
+            let mut req = PipelineGenerateRequest::new(GenerateRequest::new(GeneratePrompt::Text(
+                "  AB   a ".into(),
+            )))
+            .with_input("noise", Tensor::from_slice_f32(&data(60), &[1, 4, 3, 5])?);
+            if let Some(n) = steps {
+                req = req.with_input("steps", Tensor::from_slice_i64(&[n], &[])?);
+            }
+            Ok(engine
+                .run_pipeline_outputs(req)?
+                .aggregate("image")
+                .unwrap()
+                .to_vec_f32()?)
+        };
+        let first = run(None)?;
+        let other = run(Some(3))?;
+        assert_ne!(first, other);
+        assert_eq!(first, run(None)?);
+        Ok((first, other))
+    };
+    let mut pairs = Vec::new();
     for format in [ModelFormat::TextProto, ModelFormat::ProtoJson] {
         let bundle = path.join(format.extension());
         WorkflowPackage::from_assembly(&model)?.write(&bundle, format, WeightExport::External)?;
-        drop(open_engine(&bundle)?);
+        pairs.push(alternate(&mut open_engine(&bundle)?)?);
         let variant = bundle.join("portable");
         assert_eq!(
             fs::read_dir(&variant)?.count(),
@@ -810,6 +847,8 @@ fn packaged_text_assets_prepare_independent_clip_rows() -> Result<()> {
         )?;
     }
     let mut engine = package(path, model)?;
+    let binary = alternate(&mut engine)?;
+    assert!(pairs.iter().all(|pair| *pair == binary));
     let mut render = |scale: Option<f32>| -> Result<Vec<f32>> {
         let mut request = PipelineGenerateRequest::new(GenerateRequest {
             prompt: GeneratePrompt::TokenIds(Vec::new()),

@@ -1,5 +1,5 @@
 //! Portable FP32 tensor policies for denoising.
-//! The frontend supplies schedule rows [model_time, input_scale, state_gain,
+//! The sampling grid supplies rows [model_time, input_scale, state_gain,
 //! estimate_gain]. Each step reads the unscaled state. No sampler runs in the host.
 use super::invalid;
 use crate::{
@@ -7,6 +7,8 @@ use crate::{
     builder::{GraphBuilder, Input, Limits, OpBuilder, Value},
 };
 use nxrt_ir::{Attribute, DataType, Dim, Graph};
+
+pub mod schedule;
 
 const F: DataType = DataType::Float32;
 

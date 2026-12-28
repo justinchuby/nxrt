@@ -1,0 +1,269 @@
+//! Portable request-time sampling coefficients. Only the training grid is constant.
+use super::*;
+use nxrt_ir::TensorData;
+
+pub enum Grid {
+    Epsilon {
+        alpha: Vec<f64>,
+        offset: usize,
+        terminal_one: bool,
+        retry: bool,
+    },
+    Euler {
+        alpha: Vec<f64>,
+        offset: usize,
+    },
+    Flow {
+        shift: f32,
+    },
+}
+
+fn table(op: &mut OpBuilder<'_>, values: impl Iterator<Item = f32>) -> Result<Value> {
+    let data: Vec<_> = values.flat_map(f32::to_le_bytes).collect();
+    op.constant(&TensorData::from_raw(F, vec![data.len() / 4], data))
+}
+fn gather(op: &mut OpBuilder<'_>, data: &Value, index: &Value) -> Result<Value> {
+    op.onnx("Gather", &[data.into(), index.into()], &[])
+}
+// Skipped-PRK startup evaluates a second model coordinate with the
+// previous update gains. After an edit skips one row the first two
+// model times coincide, but the retry still uses the original gains.
+fn coordinates(
+    op: &mut OpBuilder,
+    steps: &Value,
+    keep: &Value,
+    retry: bool,
+) -> Result<(Value, Value)> {
+    let top = op.onnx("Sub", &[keep.into(), Input::I64(1)], &[])?;
+    let start = if retry { keep } else { &top };
+    let seq = op.onnx(
+        "Range",
+        &[start.into(), Input::I64(-1), Input::I64(-1)],
+        &[],
+    )?;
+    if !retry {
+        return Ok((seq.clone(), seq));
+    }
+    let full = op.onnx("Sub", &[steps.into(), Input::I64(1)], &[])?;
+    let retry_gain = op.onnx("Min", &[(&full).into(), keep.into()], &[])?;
+    let retry_time = op.onnx("Sub", &[(&retry_gain).into(), Input::I64(1)], &[])?;
+    let skipped_one = op.onnx("Equal", &[keep.into(), (&full).into()], &[])?;
+    let first = op.onnx(
+        "Where",
+        &[(&skipped_one).into(), (&top).into(), (&retry_gain).into()],
+        &[],
+    )?;
+    let head = op.onnx("Equal", &[(&seq).into(), keep.into()], &[])?;
+    let second = op.onnx("Equal", &[(&seq).into(), (&top).into()], &[])?;
+    let base = op.onnx(
+        "Where",
+        &[(&head).into(), (&first).into(), (&seq).into()],
+        &[],
+    )?;
+    let mut replace =
+        |v: &Value| op.onnx("Where", &[(&second).into(), v.into(), (&base).into()], &[]);
+    Ok((replace(&retry_time)?, replace(&retry_gain)?))
+}
+
+impl Grid {
+    pub fn build(self, limits: Limits, strength: Option<f64>) -> Result<Graph> {
+        let mut g = GraphBuilder::new(limits);
+        let requested = g.input("steps", DataType::Int64, vec![])?;
+        let mut op = g.ops();
+        let retry = matches!(self, Self::Epsilon { retry: true, .. });
+        let max = match &self {
+            Self::Flow { .. } => 10000,
+            Self::Euler { alpha, .. } | Self::Epsilon { alpha, .. } => alpha.len().min(10000),
+        };
+        if max == 0 {
+            return Err(invalid("empty training grid"));
+        }
+        // Map out-of-domain inputs to an invalid Gather index before Range.
+        // This also prevents negative Gather indexing and unbounded allocations.
+        let strength = strength.unwrap_or(1.);
+        if !strength.is_finite() || strength <= 0. || strength > 1. {
+            return Err(invalid("expected edit strength in (0, 1]"));
+        }
+        let min = (if retry { 2 } else { 1 }..=max)
+            .find(|&n| strength * n as f64 >= 1.)
+            .ok_or_else(|| invalid("edit retains no steps"))?;
+        let low = op.onnx("Less", &[(&requested).into(), Input::I64(min as i64)], &[])?;
+        let high = op.onnx(
+            "Greater",
+            &[(&requested).into(), Input::I64(max as i64)],
+            &[],
+        )?;
+        let bad = op.onnx("Or", &[(&low).into(), (&high).into()], &[])?;
+        let idx = op.cast(&bad, DataType::Int64)?;
+        let guard = op.onnx("Gather", &[Input::Ints(&[0]), (&idx).into()], &[])?;
+        let safe = op.onnx(
+            "Where",
+            &[(&bad).into(), Input::I64(1), (&requested).into()],
+            &[],
+        )?;
+        let steps = op.add(&safe, &guard)?;
+        let one = op.constant(&TensorData::from_raw(
+            F,
+            vec![],
+            1f32.to_le_bytes().to_vec(),
+        ))?;
+        // Preserve the frontend's f64 floor even at integer boundaries.
+        let keep = if strength == 1. {
+            steps.clone()
+        } else {
+            let lengths = table(
+                &mut op,
+                (0..=max).map(|n| (strength * n as f64).floor() as f32),
+            )?;
+            let k = gather(&mut op, &lengths, &steps)?;
+            op.cast(&k, DataType::Int64)?
+        };
+        let (times, seq) = coordinates(&mut op, &steps, &keep, retry)?;
+        let shape = op.shape(&seq)?;
+        let unit = op.onnx("Expand", &[(&one).into(), (&shape).into()], &[])?;
+        let (time, scale, state, estimate, sigma, source, noise) = match self {
+            Self::Flow { shift } => {
+                if !shift.is_finite() || shift <= 0. {
+                    return Err(invalid("invalid flow shift"));
+                }
+                let n = op.cast(&steps, F)?;
+                let k = op.cast(&seq, F)?;
+                let next = op.add(&k, &unit)?;
+                let mut shifted = |i: &Value| -> Result<Value> {
+                    let u = op.div(i, &n)?;
+                    let numerator = op.onnx("Mul", &[(&u).into(), Input::F32(shift)], &[])?;
+                    let rest = op.sub(&unit, &u)?;
+                    let denominator = op.add(&rest, &numerator)?;
+                    op.div(&numerator, &denominator)
+                };
+                let t = shifted(&next)?;
+                let prev = shifted(&k)?;
+                let gain = op.sub(&prev, &t)?;
+                let noise = column(&mut op, &t, 0)?;
+                let source = op.sub(&one, &noise)?;
+                (t, unit.clone(), unit, gain, one, source, noise)
+            }
+            grid => {
+                let (alpha, offset, euler, terminal_one) = match grid {
+                    Self::Euler { alpha, offset } => (alpha, offset, true, false),
+                    Self::Epsilon {
+                        alpha,
+                        offset,
+                        terminal_one,
+                        ..
+                    } => (alpha, offset, false, terminal_one),
+                    _ => unreachable!(),
+                };
+                let n = alpha.len() as i64;
+                if offset >= alpha.len() || alpha.iter().any(|&x| !(0.0 < x && x <= 1.0)) {
+                    return Err(invalid("invalid training grid"));
+                }
+                let stride = op.onnx("Div", &[Input::I64(n), (&steps).into()], &[])?;
+                let base = op.mul(&seq, &stride)?;
+                let t = op.onnx("Add", &[(&base).into(), Input::I64(offset as i64)], &[])?;
+                let model_t = if retry {
+                    let base = op.mul(&times, &stride)?;
+                    op.onnx("Add", &[(&base).into(), Input::I64(offset as i64)], &[])?
+                } else {
+                    t.clone()
+                };
+                let prior = op.sub(&t, &stride)?;
+
+                let prev = op.onnx("Max", &[(&prior).into(), Input::I64(0)], &[])?;
+                let time = op.cast(&model_t, F)?;
+                if euler {
+                    let values =
+                        table(&mut op, alpha.iter().map(|a| ((1. - a) / a).sqrt() as f32))?;
+                    let s = gather(&mut op, &values, &t)?;
+                    let p = gather(&mut op, &values, &prev)?;
+                    let end = op.onnx("Equal", &[(&seq).into(), Input::I64(0)], &[])?;
+                    let p = op.onnx("Where", &[(&end).into(), Input::F32(0.), (&p).into()], &[])?;
+                    let delta = op.sub(&p, &s)?;
+                    let norm = table(&mut op, alpha.iter().map(|a| a.sqrt().recip() as f32))?;
+                    let top = op.onnx("Sub", &[(&steps).into(), Input::I64(1)], &[])?;
+                    let top = op.mul(&top, &stride)?;
+                    let top = op.onnx("Add", &[(&top).into(), Input::I64(offset as i64)], &[])?;
+                    let sigma = gather(&mut op, &norm, &top)?;
+                    let norm = gather(&mut op, &norm, &t)?;
+                    let scale = op.div(&unit, &norm)?;
+                    (
+                        time,
+                        scale,
+                        unit,
+                        delta,
+                        sigma,
+                        one,
+                        column(&mut op, &s, 0)?,
+                    )
+                } else {
+                    let last = op.onnx("Less", &[(&prior).into(), Input::I64(0)], &[])?;
+                    let coefficients =
+                        |op: &mut OpBuilder, values: Value, final_value: f32| -> Result<_> {
+                            let a = gather(op, &values, &t)?;
+                            let p = gather(op, &values, &prev)?;
+                            let p = if terminal_one {
+                                op.onnx(
+                                    "Where",
+                                    &[(&last).into(), Input::F32(final_value), (&p).into()],
+                                    &[],
+                                )?
+                            } else {
+                                p
+                            };
+                            Ok((a, p))
+                        };
+                    let signal = table(&mut op, alpha.iter().map(|a| a.sqrt() as f32))?;
+                    let (a, p) = coefficients(&mut op, signal, 1.)?;
+                    let noise = table(&mut op, alpha.iter().map(|a| (1. - a).sqrt() as f32))?;
+                    let (s, q) = coefficients(&mut op, noise, 0.)?;
+                    let gain = op.div(&p, &a)?;
+                    let term = op.mul(&gain, &s)?;
+                    let delta = op.sub(&q, &term)?;
+                    (
+                        time,
+                        unit,
+                        gain,
+                        delta,
+                        one,
+                        column(&mut op, &a, 0)?,
+                        column(&mut op, &s, 0)?,
+                    )
+                }
+            }
+        };
+        let mut cols = Vec::new();
+        for v in [time, scale, state, estimate] {
+            cols.push(op.reshape_to(&v, &[-1, 1])?);
+        }
+        let rows = op.onnx(
+            "Concat",
+            &cols.iter().map(Into::into).collect::<Vec<_>>(),
+            &[("axis", Attribute::Int(1))],
+        )?;
+        let shape = op.shape(&rows)?;
+        let count = column(&mut op, &shape, 0)?;
+        g.output("rows", &rows)?;
+        g.output("evaluations", &count)?;
+        g.output("sigma", &sigma)?;
+        g.output("source_gain", &source)?;
+        g.output("noise_gain", &noise)?;
+        g.finish()
+    }
+}
+
+/// Initial state for pure noise or a noised source latent.
+pub fn initialize(limits: Limits, latent: [usize; 4], edit: bool) -> Result<Graph> {
+    let mut g = GraphBuilder::new(limits);
+    let dims = || latent.into_iter().map(Into::into).collect();
+    let noise = g.input("noise", F, dims())?;
+    let gain = g.input("noise_gain", F, vec![])?;
+    let mut mixed = g.ops().mul(&noise, &gain)?;
+    if edit {
+        let source = g.input("source", F, dims())?;
+        let gain = g.input("source_gain", F, vec![])?;
+        let x = g.ops().mul(&source, &gain)?;
+        mixed = g.ops().add(&x, &mixed)?;
+    }
+    g.output("mixed", &mixed)?;
+    g.finish()
+}
