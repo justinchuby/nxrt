@@ -1157,10 +1157,21 @@ fn check_attention_tiles(heads: usize, rows: usize) {
 }
 
 fn fourier_pair(runtime_weight: bool) -> Graph {
+    fourier_graph(runtime_weight, None)
+}
+
+fn fourier_graph(runtime_weight: bool, scaled: Option<bool>) -> Graph {
     let mut g = Graph::new();
     g.set_opset_import("", 29);
     let x = g.create_value(DataType::Float32, static_shape([1]));
     g.add_input(x);
+    let x = if let Some(reverse) = scaled {
+        let scale = weight(&mut g, DataType::Float32, &[], &[1000f32]);
+        let args = if reverse { [scale, x] } else { [x, scale] };
+        op(&mut g, "Mul", &args, &[1], &[])
+    } else {
+        x
+    };
     let axes = weight(&mut g, DataType::Int64, &[1], &[0i64]);
     let row = op(&mut g, "Unsqueeze", &[x, axes], &[1, 1], &[]);
     let frequencies = weight(
@@ -1186,6 +1197,56 @@ fn fourier_pair(runtime_weight: bool) -> Graph {
         g.add_output(y);
     }
     g
+}
+
+#[test]
+fn fourier_scaling_preserves_order_and_rejects_runtime_factors() {
+    for reverse in [false, true] {
+        let mut g = fourier_graph(false, Some(reverse));
+        let plan = build(&g).unwrap();
+        let mut count = 0;
+        for (slot, f) in plan.inputs.values() {
+            let Some(f) = f else { continue };
+            assert_eq!(*slot, 0);
+            let mut dst = [0.; 6];
+            f.write(0.43123, &mut dst);
+            let (sin, cos) = (0.43123f32 * 1000. * 0.94537).sin_cos();
+            assert!([(sin, cos), (cos, sin)].contains(&(dst[0], dst[3])));
+            count += 1;
+        }
+        assert_eq!(count, 2);
+        let scale = g
+            .nodes()
+            .values()
+            .find(|n| n.op_type == "Mul" && n.input_values().any(|v| v == g.inputs()[0]))
+            .unwrap()
+            .input_values()
+            .find(|&v| v != g.inputs()[0])
+            .unwrap();
+        g.add_input(scale);
+        for node in g.nodes().values().filter(|n| n.op_type == "Concat") {
+            assert!(
+                Fourier::detect(
+                    &Source::from(&g),
+                    node,
+                    node.output_values().next().unwrap()
+                )
+                .is_none()
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires Apple Neural Engine"]
+fn native_fourier_scales_singleton_before_frequency_multiply() {
+    let outputs = run_native(fourier_graph(false, Some(false)), &[&[0.43]]);
+    for (i, w) in [0.94537, 0.5002, -0.24433].into_iter().enumerate() {
+        let (s, c) = (0.43f32 * 1000. * w).sin_cos();
+        for (row, a, b) in [(&outputs[0], s, c), (&outputs[1], c, s)] {
+            assert!((row[i] + a).abs() < 0.001 && (row[i + 3] + b).abs() < 0.001);
+        }
+    }
 }
 
 #[test]

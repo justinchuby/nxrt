@@ -7,6 +7,7 @@ use std::sync::Arc;
 pub(crate) struct Fourier {
     frequencies: Arc<[f32]>,
     sin_first: bool,
+    coordinate_scale: Option<f32>,
 }
 
 impl Fourier {
@@ -47,7 +48,9 @@ impl Fourier {
             return None;
         }
         // The normal lowering has already checked shape metadata and casts.
-        // Only walk views that preserve exactly one scalar.
+        // A timestep may be scaled before the frequency bank. Preserve
+        // both FP32 multiplications in their original order.
+        let mut coordinate_scale = None;
         while dims(g, x).ok()?.iter().all(|&d| d == 1) {
             if let Some(slot) = g.inputs().iter().position(|&v| v == x) {
                 return Some((
@@ -55,10 +58,27 @@ impl Fourier {
                     Self {
                         frequencies: frequencies.into(),
                         sin_first,
+                        coordinate_scale,
                     },
                 ));
             }
             let node = producer(x)?;
+            if node.op_type == "Mul"
+                && coordinate_scale.is_none()
+                && let [Some(a), Some(b)] = *node.inputs()
+                && [a, b, x]
+                    .iter()
+                    .all(|&v| g.value(v).dtype() == DataType::Float32)
+            {
+                let (value, scale) = if g.is_constant_initializer(a) {
+                    (b, a)
+                } else {
+                    (a, b)
+                };
+                coordinate_scale = Some(scalar_float(g, scale).ok()?);
+                x = value;
+                continue;
+            }
             if !matches!(
                 node.op_type.as_str(),
                 "Cast" | "Reshape" | "Unsqueeze" | "Expand" | "Identity"
@@ -71,6 +91,9 @@ impl Fourier {
     }
 
     pub(crate) fn write(&self, coordinate: f32, dst: &mut [f32]) {
+        let coordinate = self
+            .coordinate_scale
+            .map_or(coordinate, |scale| coordinate * scale);
         let (a, b) = dst.split_at_mut(self.frequencies.len());
         let (sin, cos) = if self.sin_first { (a, b) } else { (b, a) };
         for ((s, c), &frequency) in sin.iter_mut().zip(cos).zip(self.frequencies.iter()) {
