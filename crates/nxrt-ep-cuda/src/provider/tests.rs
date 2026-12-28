@@ -2686,17 +2686,14 @@ fn async_pagein_no_wait_apparatus_validates_poison_and_early_copy_control() -> R
     fixture.finish(primary)
 }
 
-/// Regression for the MTP dual-slot graph-replay crash: a kernel-variant
-/// eviction resets BOTH the `Primary` (M=1 decode) and `Verify` (M=K
-/// speculative) EP graph slots out-of-band while the executor's host-side
-/// capture signature/schedule stay live. The next replay would then hit an
-/// emptied slot and hard-error ("no executable is installed"). The executor's
-/// pre-replay guard relies on [`ExecutionProvider::has_device_graph_in`]
-/// reporting the real per-slot liveness so it can re-warm instead of crashing.
-/// This locks that contract: after an out-of-band reset of both slots (exactly
-/// what `evict_surplus_variants` does), the trait method reports no executable.
+/// The executor must detect eviction even if its Host capture schedule
+/// survives. Revoking one installation must leave the other role live.
 #[test]
-fn has_device_graph_in_tracks_out_of_band_slot_eviction() {
+#[cfg_attr(
+    not(feature = "gpu-tests"),
+    ignore = "requires CUDA device and gpu-tests"
+)]
+fn owned_device_graph_tracks_out_of_band_eviction_by_generation() {
     use cudarc::driver::{LaunchConfig, PushKernelArg};
     use nxrt_ep_api::{CaptureSupport, Kernel, TensorMut, TensorView};
 
@@ -2718,10 +2715,8 @@ if (i < n) y[i] = x[i] + 1.0f;
         }
     }
 
-    let Ok(ep) = CudaExecutionProvider::initialized(0) else {
-        eprintln!("skipping slot-eviction liveness test: CUDA EP unavailable");
-        return;
-    };
+    let ep =
+        CudaExecutionProvider::initialized(0).expect("CUDA graph ownership test requires CUDA");
     let runtime = ep.runtime().clone();
     let add_one = runtime.nvrtc_function(MODULE, SOURCE, "add_one").unwrap();
 
@@ -2745,45 +2740,78 @@ if (i < n) y[i] = x[i] + 1.0f;
         }
     };
 
-    // Install a captured graph into each slot (as the M=1 base decode and the
-    // M=K verify forward do).
-    let kernels: [&dyn Kernel; 1] = [&CapturableKernel];
-    ep.begin_device_graph_capture_in(DeviceGraphSlot::Primary, &kernels)
-        .unwrap();
+    let write = |ptr, value: f32| {
+        let bytes = value.to_le_bytes().repeat(n);
+        // SAFETY: the input is a live allocation of exactly n f32 values.
+        unsafe { runtime.htod(&bytes, ptr) }.unwrap();
+    };
+    let check = |ptr, value: f32| {
+        let mut bytes = vec![0u8; size];
+        // SAFETY: the output remains allocated through the synchronous read.
+        unsafe { runtime.dtoh(&mut bytes, ptr) }.unwrap();
+        assert_eq!(bytes, value.to_le_bytes().repeat(n));
+    };
+    write(p_in, 2.0);
+    write(v_in, 9.0);
+    let owner = DeviceGraphOwner::new();
+    let record = |slot, src, dst| {
+        let kernels: [&dyn Kernel; 1] = [&CapturableKernel];
+        let token = ep
+            .begin_owned_device_graph_capture(owner, slot, None, &kernels, Vec::new())
+            .unwrap();
+        launch(src, dst);
+        ep.end_owned_device_graph_capture(token).unwrap();
+        let executable = ep
+            .retain_owned_device_graph_executable(token)
+            .unwrap()
+            .unwrap();
+        assert!(ep.has_owned_device_graph(token).unwrap());
+        assert!(executable.is_live());
+        (token, executable)
+    };
+    let (primary, old) = record(DeviceGraphSlot::Primary, p_in, p_out);
+    let (verify, sibling) = record(DeviceGraphSlot::Verify, v_in, v_out);
+    assert!(!runtime.has_graph_executable().unwrap());
+    assert!(!runtime.reset_graph().unwrap());
+    runtime.begin_graph_capture(&[&CapturableKernel]).unwrap();
     launch(p_in, p_out);
-    ep.end_device_graph_capture_in(DeviceGraphSlot::Primary)
-        .unwrap();
-    ep.begin_device_graph_capture_in(DeviceGraphSlot::Verify, &kernels)
-        .unwrap();
-    launch(v_in, v_out);
-    ep.end_device_graph_capture_in(DeviceGraphSlot::Verify)
-        .unwrap();
-
-    // Both slots hold a replayable executable.
-    assert!(
-        ep.has_device_graph_in(DeviceGraphSlot::Primary).unwrap(),
-        "Primary must report an installed graph after capture"
-    );
-    assert!(
-        ep.has_device_graph_in(DeviceGraphSlot::Verify).unwrap(),
-        "Verify must report an installed graph after capture"
-    );
-
-    // Kernel-variant eviction resets BOTH slots out-of-band (mirrors
-    // `evict_surplus_variants`), without touching the executor's host state.
-    ep.reset_device_graph_in(DeviceGraphSlot::Primary).unwrap();
-    ep.reset_device_graph_in(DeviceGraphSlot::Verify).unwrap();
-
-    // The liveness signal the executor's pre-replay guard reads must now show
-    // both slots emptied, so it re-warms instead of replaying nothing.
-    assert!(
-        !ep.has_device_graph_in(DeviceGraphSlot::Primary).unwrap(),
-        "Primary must report no executable after out-of-band eviction"
-    );
-    assert!(
-        !ep.has_device_graph_in(DeviceGraphSlot::Verify).unwrap(),
-        "Verify must report no executable after out-of-band eviction"
-    );
+    runtime.end_graph_capture().unwrap();
+    runtime.replay_graph().unwrap();
+    check(p_out, 3.0);
+    #[cfg(feature = "gpu-tests")]
+    {
+        let counts = runtime.executor_graph_execution_counts();
+        assert_eq!((counts.captures, counts.replays), (2, 0));
+    }
+    assert!(ep.reset_owned_device_graph(primary).unwrap());
+    assert!(!ep.has_owned_device_graph(primary).unwrap());
+    assert!(!old.is_live());
+    assert!(sibling.is_live());
+    let (new_primary, new) = record(DeviceGraphSlot::Primary, p_in, p_out);
+    assert_ne!(primary, new_primary);
+    assert!(!ep.has_owned_device_graph(primary).unwrap());
+    assert!(old.replay_segment(0).is_err());
+    assert!(new.is_live());
+    assert!(runtime.has_graph_executable().unwrap());
+    assert!(runtime.reset_graph().unwrap());
+    write(p_in, 5.0);
+    new.replay_segment(0).unwrap();
+    check(p_out, 6.0);
+    assert!(ep.has_owned_device_graph(verify).unwrap());
+    sibling.replay_segment(0).unwrap();
+    check(v_out, 10.0);
+    #[cfg(feature = "gpu-tests")]
+    {
+        let counts = runtime.executor_graph_execution_counts();
+        assert_eq!((counts.captures, counts.replays), (3, 2));
+    }
+    assert!(ep.reset_owned_device_graph(new_primary).unwrap());
+    assert!(ep.reset_owned_device_graph(verify).unwrap());
+    assert!(!ep.has_owned_device_graph(verify).unwrap());
+    assert!(!sibling.is_live());
+    assert!(!new.is_live());
+    drop((new, sibling, old));
+    ep.retire_owned_device_graphs(owner).unwrap();
 
     // SAFETY: both slots reset, dropping all graph ownership before frees.
     unsafe {

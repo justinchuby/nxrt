@@ -3374,7 +3374,7 @@ fn glm52_real_gated_top8_runs_through_production_session_with_f64_oracle() {
         observer
             .reset_phase(nxrt_session::BlockQuantizedMoeTrafficPhase::Decode)
             .unwrap();
-        let captures_before = runtime.graph_execution_counts().captures;
+        let before = runtime.executor_graph_execution_counts();
         let capture = observer
             .try_capture_with_device_bindings(&[], &mut bindings)
             .unwrap();
@@ -3432,9 +3432,10 @@ fn glm52_real_gated_top8_runs_through_production_session_with_f64_oracle() {
                 < decode_broad_traffic.unique_selected_expert_bytes
         );
         assert_eq!(actual_low, repeat_low, "{} repeatability", case.label);
+        let after=runtime.executor_graph_execution_counts();
         assert!(
-            runtime.graph_execution_counts().captures > captures_before,
-            "{} must capture the production path",
+            after.captures>before.captures && after.replays>before.replays,
+            "{} must capture and replay the production path",
             case.label
         );
         assert_eq!(

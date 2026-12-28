@@ -982,7 +982,7 @@ impl Executor {
     }
 
     /// Gather the warmed, capturable kernels backing one captured segment, in
-    /// plan order, ready to hand to the EP's `begin_device_graph_capture` audit.
+    /// plan order, ready to hand to the EP's `begin_owned_device_graph_capture` audit.
     pub(super) fn collect_segment_kernels(
         &self,
         seg: &ScheduledSegment,

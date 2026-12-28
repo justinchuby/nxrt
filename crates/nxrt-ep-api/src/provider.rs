@@ -318,22 +318,9 @@ impl ArgmaxTieBreak {
     }
 }
 
-/// Which captured device-graph slot an EP graph operation targets.
-///
-/// A decode EP historically owns exactly one captured graph (the `Primary`
-/// slot): the shape-invariant M=1 decode step it replays every token. MTP
-/// self-speculative decode adds a *second*, differently-shaped forward — the
-/// fixed-width `M = k+1` verify step — that must be captured and replayed
-/// independently of the M=1 step, because the two graphs bake different query
-/// geometries and cannot share one slot without invalidating each other every
-/// step (the empirically-measured `replays=0` MTP blocker; see
-/// `gaff-mtp-graph-retain-capture-unsafe-blocker.md`). `Verify` names that
-/// second slot so the executor can hold and replay both graphs by shape key on
-/// the same EP/stream (one CUDA graph per shape, no per-step recapture).
-///
-/// EPs that support only a single captured graph (the historical behaviour)
-/// accept `Primary` and reject `Verify`; the CUDA EP owns one
-/// [`CudaGraphLifecycle`](../../nxrt_ep_cuda) per slot.
+/// Scheduling role within one executor's graph namespace. A role selects
+/// the decode or verification geometry. Only a provider-issued installation
+/// token identifies a live graph for replay, continuation or retirement.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
 pub enum DeviceGraphSlot {
     /// The shape-invariant M=1 decode graph (the only slot before MTP).
@@ -2982,158 +2969,6 @@ pub trait ExecutionProvider: Send + Sync {
         )))
     }
 
-    /// Begin recording the supplied, already-compiled kernel sequence into a
-    /// device graph. EPs without graph support reject the request.
-    fn begin_device_graph_capture(&self, _kernels: &[&dyn Kernel]) -> Result<()> {
-        Err(EpError::KernelFailed(format!(
-            "{}: device graph capture is not supported",
-            self.name()
-        )))
-    }
-
-    /// End device-graph capture and install the resulting executable.
-    fn end_device_graph_capture(&self) -> Result<()> {
-        Err(EpError::KernelFailed(format!(
-            "{}: device graph capture is not supported",
-            self.name()
-        )))
-    }
-
-    /// Abort an in-progress device-graph capture, returning the stream and
-    /// lifecycle to a clean idle state so a subsequent [`reset_device_graph`]
-    /// succeeds. Called on the error path of segmented capture when a node
-    /// fails mid-record: the capture must always be ended before reset, so the
-    /// stream is not left wedged in capture mode. EPs without device graphs have
-    /// nothing to abort.
-    ///
-    /// [`reset_device_graph`]: ExecutionProvider::reset_device_graph
-    fn abort_device_graph_capture(&self) -> Result<()> {
-        Ok(())
-    }
-
-    /// Replay the installed device graph.
-    ///
-    /// When the EP holds multiple captured **segments** (segmented capture), this
-    /// replays every installed segment in capture order. For the single-graph
-    /// fast path (one whole-subgraph capture) that is exactly the one graph.
-    fn replay_device_graph(&self) -> Result<()> {
-        Err(EpError::KernelFailed(format!(
-            "{}: device graph replay is not supported",
-            self.name()
-        )))
-    }
-
-    /// Replay one captured **segment** by its zero-based capture-order index.
-    ///
-    /// Segmented capture claims a whole subgraph even when only parts are
-    /// device-graph capturable: the executor captures each maximal capturable
-    /// run as its own segment and, at replay time, launches the segment graphs
-    /// in order while running the non-capturable seam nodes eagerly in between.
-    /// EPs without segmented graph support reject the request.
-    fn replay_device_graph_segment(&self, _index: usize) -> Result<()> {
-        Err(EpError::KernelFailed(format!(
-            "{}: segmented device graph replay is not supported",
-            self.name()
-        )))
-    }
-
-    /// Destroy any installed device graph before its referenced buffers move or
-    /// are released.
-    fn reset_device_graph(&self) -> Result<bool> {
-        Ok(false)
-    }
-
-    /// Slot-parameterized [`begin_device_graph_capture`]. The default routes the
-    /// [`DeviceGraphSlot::Primary`] slot to the single-slot method and rejects
-    /// any other slot, so EPs that own only one captured graph are unchanged.
-    /// Multi-slot EPs (the CUDA EP) override this to record into the named slot.
-    ///
-    /// [`begin_device_graph_capture`]: ExecutionProvider::begin_device_graph_capture
-    fn begin_device_graph_capture_in(
-        &self,
-        slot: DeviceGraphSlot,
-        kernels: &[&dyn Kernel],
-    ) -> Result<()> {
-        match slot {
-            DeviceGraphSlot::Primary => self.begin_device_graph_capture(kernels),
-            other => Err(unsupported_graph_slot(self.name(), other)),
-        }
-    }
-
-    /// Slot-parameterized [`end_device_graph_capture`].
-    ///
-    /// [`end_device_graph_capture`]: ExecutionProvider::end_device_graph_capture
-    fn end_device_graph_capture_in(&self, slot: DeviceGraphSlot) -> Result<()> {
-        match slot {
-            DeviceGraphSlot::Primary => self.end_device_graph_capture(),
-            other => Err(unsupported_graph_slot(self.name(), other)),
-        }
-    }
-
-    /// Slot-parameterized [`abort_device_graph_capture`].
-    ///
-    /// [`abort_device_graph_capture`]: ExecutionProvider::abort_device_graph_capture
-    fn abort_device_graph_capture_in(&self, slot: DeviceGraphSlot) -> Result<()> {
-        match slot {
-            DeviceGraphSlot::Primary => self.abort_device_graph_capture(),
-            other => Err(unsupported_graph_slot(self.name(), other)),
-        }
-    }
-
-    /// Slot-parameterized [`replay_device_graph`].
-    ///
-    /// [`replay_device_graph`]: ExecutionProvider::replay_device_graph
-    fn replay_device_graph_in(&self, slot: DeviceGraphSlot) -> Result<()> {
-        match slot {
-            DeviceGraphSlot::Primary => self.replay_device_graph(),
-            other => Err(unsupported_graph_slot(self.name(), other)),
-        }
-    }
-
-    /// Slot-parameterized [`replay_device_graph_segment`].
-    ///
-    /// [`replay_device_graph_segment`]: ExecutionProvider::replay_device_graph_segment
-    fn replay_device_graph_segment_in(&self, slot: DeviceGraphSlot, index: usize) -> Result<()> {
-        match slot {
-            DeviceGraphSlot::Primary => self.replay_device_graph_segment(index),
-            other => Err(unsupported_graph_slot(self.name(), other)),
-        }
-    }
-
-    /// Slot-parameterized [`reset_device_graph`]. A multi-slot EP resets only the
-    /// named slot, leaving the other slot's installed graph intact.
-    ///
-    /// [`reset_device_graph`]: ExecutionProvider::reset_device_graph
-    fn reset_device_graph_in(&self, slot: DeviceGraphSlot) -> Result<bool> {
-        match slot {
-            DeviceGraphSlot::Primary => self.reset_device_graph(),
-            // No graph is ever installed in a non-Primary slot on a single-slot
-            // EP, so there is nothing to reset (mirrors `reset_device_graph`'s
-            // "no graph" return rather than erroring, so unconditional
-            // per-slot reset sweeps are safe on every EP).
-            DeviceGraphSlot::Verify => Ok(false),
-        }
-    }
-
-    /// Whether the named slot currently holds a replayable installed graph
-    /// executable.
-    ///
-    /// The executor uses this as a pre-replay liveness check: an installed graph
-    /// can be reset out-of-band (e.g. a kernel-variant eviction retires kernels
-    /// baked into a captured graph and resets its slot) while the executor's
-    /// host-side capture signature/schedule stays live. Replaying an emptied slot
-    /// would hard-error; querying this first lets the executor detect the
-    /// desync and re-warm/re-capture gracefully instead.
-    ///
-    /// The default reports `true` ("assume present, replay as usual") so EPs that
-    /// never lose an installed graph out-of-band keep their existing behavior;
-    /// only EPs whose slots can be emptied out-of-band (the CUDA EP) override this
-    /// with the real per-slot check.
-    fn has_device_graph_in(&self, slot: DeviceGraphSlot) -> Result<bool> {
-        let _ = slot;
-        Ok(true)
-    }
-
     /// Begin capture in an executor-owned namespace and return the exact
     /// installation token. `continuation` is supplied for later segments of the
     /// same capture and must identify the already-installed generation. Caller
@@ -4010,13 +3845,6 @@ pub trait ExecutionProvider: Send + Sync {
 fn unsupported_owned_graph(ep: &str) -> EpError {
     EpError::KernelFailed(format!(
         "{ep}: executor-owned device graphs are not supported; use eager execution or implement exact owner and generation checks"
-    ))
-}
-
-/// Error for a graph-slot operation on an EP that does not own that slot.
-fn unsupported_graph_slot(ep: &str, slot: DeviceGraphSlot) -> EpError {
-    EpError::KernelFailed(format!(
-        "{ep}: device graph slot {slot:?} is not supported (this EP owns only the Primary slot)"
     ))
 }
 

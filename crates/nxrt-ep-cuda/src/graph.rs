@@ -783,66 +783,6 @@ impl CudaGraphLifecycle {
         Ok(self.lock()?.installation)
     }
 
-    pub(crate) fn begin_current(
-        &self,
-        resources: Vec<DeviceGraphResource>,
-    ) -> Result<DeviceGraphToken> {
-        let continuation = self.current_token()?;
-        self.begin(continuation, resources)
-    }
-
-    pub(crate) fn finish_current(&self, action: CaptureFinish) -> Result<CaptureCompletion> {
-        let Some(token) = self.current_token()? else {
-            return if action == CaptureFinish::Abort {
-                Ok(CaptureCompletion::Idle)
-            } else {
-                Err(EpError::KernelFailed(
-                    "cuda_ep: cannot end CUDA graph capture without an installation token".into(),
-                ))
-            };
-        };
-        self.finish(token, action)
-    }
-
-    pub(crate) fn replay_current(&self) -> Result<()> {
-        let token = self.current_token()?.ok_or_else(|| {
-            EpError::KernelFailed(
-                "cuda_ep: cannot replay CUDA graph because no executable is installed".into(),
-            )
-        })?;
-        self.replay(token)
-    }
-
-    pub(crate) fn replay_current_segment(&self, index: usize) -> Result<()> {
-        let token = self.current_token()?.ok_or_else(|| {
-            EpError::KernelFailed(
-                "cuda_ep: cannot replay CUDA graph because no executable is installed".into(),
-            )
-        })?;
-        self.replay_segment(token, index)
-    }
-
-    pub(crate) fn reset_current(&self) -> Result<bool> {
-        let Some(token) = self.current_token()? else {
-            return Ok(false);
-        };
-        self.reset(token).map(|(_, had_graph)| had_graph)
-    }
-
-    pub(crate) fn has_current_executable(&self) -> Result<bool> {
-        let Some(token) = self.current_token()? else {
-            return Ok(false);
-        };
-        self.has_executable(token)
-    }
-
-    pub(crate) fn current_segment_count(&self) -> Result<usize> {
-        let Some(token) = self.current_token()? else {
-            return Ok(0);
-        };
-        self.segment_count(token)
-    }
-
     #[cfg(all(test, feature = "gpu-tests"))]
     pub(crate) fn test_with_lock<T>(&self, action: impl FnOnce() -> T) -> Result<T> {
         let _state = self.lock()?;

@@ -225,7 +225,7 @@ pub struct Executor {
     /// pooled-memory unmap synchronizes the copy stream, which CUDA rejects
     /// during stream capture), so `install_view_outputs` parks the orphaned
     /// allocation here and [`Self::run_plan_segmented`] flushes it (a normal
-    /// `deallocate`) once `end_device_graph_capture` has closed the capture.
+    /// `deallocate`) once `end_owned_device_graph_capture` has closed the capture.
     /// Empty outside an in-progress capture pass.
     pub(super) capture_deferred_frees: Vec<DeviceBuffer>,
     /// Loader-produced (possibly symbolic) shape of every value.

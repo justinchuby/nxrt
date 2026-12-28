@@ -77,6 +77,12 @@ against CPU. It is a regional check, not a GPT-2 acceptance test.
 
 ### Optional CUDA graph executable tail
 
+Rust providers use an executor owner, scheduling role and installation
+generation. The role alone grants no permission to replay or retire a graph.
+CUDA allocates the lifecycle on first capture. Direct CUDA kernel fixtures
+have a separate namespace in the same registry. A numeric owner on the wire
+cannot select their recordings, even if both libraries issued the same ID.
+
 The device-graph table keeps its original token callback prefix. A caller
 that supplies space for the complete executable tail can retain a sealed,
 opaque graph executable, query its segment count, replay by segment index,
