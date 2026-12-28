@@ -122,7 +122,21 @@ fn mlx_resident_first_device_standby() {
     let (cpu, manager, governor, _) = crate::host_tensor_tests::fixture(16);
     let a = build_plan(mlx_plugin(), &group, &spec, 2, cpu.clone());
     let b = build_plan(mlx_plugin(), &group, &spec, 2, cpu);
-    move_with_standby(&spec, &a, &b, |_| {});
+    move_with_standby(&spec, &a, &b, |head| {
+        use crate::plugin_interop::PluginDeviceIo;
+        let (_, io) = PluginDeviceIo::measure(|| {
+            for plan in [&b, &a] {
+                let pin = head.pin().unwrap();
+                plan.plan_handoff(&pin)
+                    .unwrap()
+                    .stage(head, Default::default())
+                    .unwrap()
+                    .install_with_standby(head, Some(ResidentStandby::Device(&pin)))
+                    .unwrap();
+            }
+        });
+        assert_eq!(io, PluginDeviceIo::default());
+    });
     assert_eq!(manager.process_used(Tier::Host), 0);
     assert_eq!(governor.used(Tier::Host), 0);
 }
