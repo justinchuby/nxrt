@@ -115,7 +115,7 @@ struct DeferredCall {
     struct ResidentStream *stream;
 };
 
-static bool pair_decline, pair_feed, pair_no_local, emit_pair;
+static bool pair_decline, pair_feed, pair_no_local, emit_pair, restore_whole_pair;
 static size_t fail_copy_at;
 struct ResidentStream {
     OrtSyncStreamImpl api;
@@ -192,6 +192,10 @@ static OrtStatus *check_model_path(const OrtGraph *graph, int allow_first_claim)
     return NULL;
 }
 
+static size_t whole_node_count(void) {
+    return restore_whole_pair ? 1 : mode == 10 ? 4 : 2;
+}
+
 static OrtStatus *capability(OrtEp *ep, const OrtGraph *graph, OrtEpGraphSupportInfo *support) {
     ++capability_calls;
     if (mode == 16)
@@ -204,13 +208,19 @@ static OrtStatus *capability(OrtEp *ep, const OrtGraph *graph, OrtEpGraphSupport
     if ((mode == 17 || mode == 19 || mode == 20)
             ? count > (offer_all_profile_nodes ? sizeof(nodes) / sizeof(nodes[0])
                 : reports_device_work && deferred_relu ? 8 : 4)
-            : count != (mode == 10 ? 4 : 2))
+            : count != whole_node_count())
         return api->CreateStatus(ORT_FAIL, "fixture received the wrong graph node count");
     if (mode == 13)
         CHECK(check_model_path(graph, 1));
     status = api->Graph_GetNodes(graph, nodes, count);
     if (status)
         return status;
+    if (restore_whole_pair) {
+        const char *op;
+        CHECK(api->Node_GetOperatorType(nodes[0], &op));
+        if (strcmp(op, "EPContext"))
+            return api->CreateStatus(ORT_FAIL, "expected a single restored EPContext");
+    }
     if (offer_reordered_owned_remainder) {
         OrtNodeFusionOptions owns = {ORT_API_VERSION, true};
         if (device_proposals && count >= 2) {
@@ -929,7 +939,8 @@ static OrtStatus *compile(OrtEp *ep, const OrtGraph **graphs, const OrtNode **fu
     if (status)
         return status;
     bool retained_pair = mode == 20 && offer_retained_neg_identity && nodes == 2;
-    if (!retained_pair && nodes != (mode == 10 ? 4 : (mode == 6 || mode == 17 || mode == 19 || mode == 20) ? 1 : 2))
+    bool single = mode == 6 || mode == 17 || mode == 19 || mode == 20;
+    if (!retained_pair && nodes != (single ? 1 : whole_node_count()))
         return api->CreateStatus(ORT_FAIL, "fixture compiled region had the wrong node count");
     if (mode == 13)
         CHECK(check_model_path(graphs[0], 0));
@@ -1357,6 +1368,7 @@ OrtStatus *CreateEpFactories(const char *name, const OrtApiBase *base,
     refuse_second_growth_allocation = name && !strcmp(name, "growth-allocation-failure");
     growth_bytes = 0;
     pair_no_local = name && !strcmp(name, "feedback-no-local");
+    restore_whole_pair = name && !strcmp(name, "validate-whole-pair");
     emit_pair = name && !strcmp(name, "emit-pair");
     pair_feed = fail_copy_at || pair_no_local || (name && !strcmp(name, "feedback-feed"));
     pair_decline = name && !strcmp(name, "feedback-decline");
@@ -1381,7 +1393,7 @@ OrtStatus *CreateEpFactories(const char *name, const OrtApiBase *base,
            name && !strcmp(name, "staged-pair") ? 22 :
            (emit_pair || pair_feed || pair_decline || (name && !strcmp(name, "feedback-pair"))) ? 18 : 0;
     if (name && !strncmp(name, "validate-", 9)) {
-        mode = !strcmp(name, "validate-pair") ? 18 : 1;
+        mode = (restore_whole_pair || !strcmp(name, "validate-pair")) ? 18 : 1;
         explicit_context = !strcmp(name, "validate-explicit");
         factory.ort_version_supported = !strcmp(name, "validate-future-abi")
                                           ? ORT_API_VERSION + 1 : ORT_API_VERSION;

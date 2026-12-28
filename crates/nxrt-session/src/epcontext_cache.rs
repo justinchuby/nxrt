@@ -298,7 +298,7 @@ pub(super) fn publish_context(
     atomic_write(path, bytes)
 }
 
-fn valid_compatibility(info: &str) -> bool {
+pub(super) fn valid_compatibility(info: &str) -> bool {
     !info.trim().is_empty() && !info.contains('\0')
 }
 

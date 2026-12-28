@@ -2,6 +2,7 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 
 use nxrt_ep_api::{EpContext, EpId, ExecutionProvider};
 pub use nxrt_executor::EpContextPlacement;
@@ -12,6 +13,48 @@ use nxrt_loader::{
 };
 
 use crate::error::{Result, SessionError};
+
+/// One pending export per actual tensor stage. Only the builder can deliver it.
+pub(super) struct StageCapture {
+    pub slot: Arc<OnceLock<crate::EmbeddedEpContext>>,
+    sink: Arc<crate::CaptureContext>,
+    identity: crate::StageFingerprint,
+}
+
+impl StageCapture {
+    pub fn new(sink: Arc<crate::CaptureContext>, identity: crate::StageFingerprint) -> Self {
+        Self {
+            slot: Arc::default(),
+            sink,
+            identity,
+        }
+    }
+
+    pub fn finish(self, source: &Graph, limits: &nxrt_loader::OnnxLoadLimits) -> Result<()> {
+        let artifact = Arc::into_inner(self.slot)
+                .and_then(OnceLock::into_inner)
+                .ok_or_else(|| nxrt_loader::LoaderError::EpContext(
+                    "primary plugin did not produce a complete EPContext, disable capture or select a plugin supporting embedded export".into()
+                ))?;
+        if let Some(info) = &artifact.compatibility
+            && !crate::epcontext_cache::valid_compatibility(info)
+        {
+            return Err(nxrt_loader::LoaderError::EpContext(
+                "invalid captured compatibility data, expected nonempty plugin data without NUL"
+                    .into(),
+            )
+            .into());
+        }
+        {
+            let (mut compiled, _owner) =
+                nxrt_loader::load_inline_model_bytes(&artifact.wrapper, limits)?;
+            require_embedded(&compiled)?;
+            validate_ep_context_nodes_before_plugin(&compiled, Path::new(""))?;
+            crate::epcontext_cache::restore_boundary(source, &mut compiled)?;
+        }
+        (self.sink)(self.identity, artifact).map_err(SessionError::ExecutionPolicy)
+    }
+}
 
 /// Restore compiled contexts using the caller-selected provider registry.
 pub fn load_ep_context_nodes(
