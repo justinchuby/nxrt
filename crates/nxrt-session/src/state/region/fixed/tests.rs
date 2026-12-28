@@ -127,20 +127,25 @@ impl FixedBundleFactory for Repeat {
         Ok(Box::new(Driver::new(self.0, None)))
     }
 }
-struct Snapshot(Vec<Vec<u8>>);
+#[derive(Clone)]
+struct Snapshot(Arc<[Vec<u8>]>);
 impl FeedbackSnapshot for Snapshot {
     fn read(&self, out: &mut [TensorMut]) -> EpResult<()> {
         if self.0.is_empty() {
             return Err(EpError::KernelFailed("read fault".into()));
         }
         assert_eq!(out.len(), self.0.len());
-        for (tensor, bytes) in out.iter_mut().zip(&self.0) {
+        for (tensor, bytes) in out.iter_mut().zip(self.0.iter()) {
             nxrt_ep_api::tensor::host::write_dense_bytes(tensor, bytes)?;
         }
         Ok(())
     }
 }
 impl FixedBundleKernel for Driver {
+    fn share_snapshot(&self, source: &dyn FeedbackSnapshot) -> Option<Box<dyn FeedbackSnapshot>> {
+        let snapshot = (source as &dyn std::any::Any).downcast_ref::<Snapshot>()?;
+        Some(Box::new(snapshot.clone()))
+    }
     fn factory(&self) -> Option<Arc<dyn FixedBundleFactory>> {
         Some(Arc::new(Repeat(self.storage)))
     }
@@ -154,11 +159,11 @@ impl FixedBundleKernel for Driver {
         let bytes = fields
             .iter()
             .map(nxrt_ep_api::tensor::host::to_dense_bytes)
-            .collect::<EpResult<_>>()?;
+            .collect::<EpResult<Vec<_>>>()?;
         if let Some(hook) = self.on_seed.take() {
             hook()?;
         }
-        Ok(Box::new(Snapshot(bytes)))
+        Ok(Box::new(Snapshot(bytes.into())))
     }
     fn stage(
         &mut self,
@@ -230,7 +235,7 @@ fn movable_drain_reports_late_failure_and_local_decline_preserves_finish() -> Re
         }
         fn finish(self: Box<Self>, _: &mut [TensorMut]) -> EpResult<Box<dyn FeedbackSnapshot>> {
             assert!(self.1.is_none());
-            Ok(Box::new(Snapshot(vec![self.0.to_vec()])))
+            Ok(Box::new(Snapshot(Arc::from([self.0.to_vec()]))))
         }
     }
     let plan = select(&[Offer::Bind(STORAGE)])?.program.unwrap();
@@ -499,6 +504,7 @@ fn prepared_code_rechecks_capacity_and_never_inherits_slot_authority() -> Result
         }],
     )?;
     assert!(isolated.replicate(&cut, upload).is_err());
+    assert!(isolated.try_share(&old).is_err());
     let mut renamed = prepared.bind(
         LIMIT,
         &[FixedBundleBinding {
@@ -507,8 +513,10 @@ fn prepared_code_rechecks_capacity_and_never_inherits_slot_authority() -> Result
         }],
     )?;
     assert!(renamed.replicate(&cut, upload).is_err());
+    assert!(renamed.try_share(&old).is_err());
     let mut local = prepared.bind(LIMIT, &[])?;
     assert!(local.replicate(&cut, upload).is_err());
+    assert!(local.try_share(&old).is_err());
     assert!(local.prepared().unwrap().bind(LIMIT, &[binding]).is_err());
     let mut authorized = prepared.bind(LIMIT, &[binding])?;
     assert!(authorized.submit(old.get(), &[]).is_err());
@@ -517,6 +525,61 @@ fn prepared_code_rechecks_capacity_and_never_inherits_slot_authority() -> Result
     restored.get().read(&mut [output(&mut values)])?;
     assert_eq!(values, [42; 4]);
     assert_eq!(head.version()?, *cut.version());
+    Ok(())
+}
+
+#[test]
+fn shared_bank_pins_storage_and_standby_without_moving_the_writer() -> Result<()> {
+    let host = HostTensorAllocator::standalone();
+    let binding = FixedBundleBinding {
+        input: "a",
+        slot: "history",
+        owner: &BundleOwner::new(),
+    };
+    let mut first = bound(&["a"], &[binding])?;
+    let target = bound(
+        &["b"],
+        &[FixedBundleBinding {
+            input: "b",
+            ..binding
+        }],
+    )?;
+    let seed = first
+        .seed(&[view(&[11; 4])])?
+        .with_host_standby(&host, 16)?;
+    let head = StateHandle::new(seed);
+    let pin = head.pin()?;
+    assert!(std::ptr::eq(
+        first.try_share(&pin)?.unwrap().get(),
+        pin.get()
+    ));
+    drop(first);
+    let ticket = head.reserve(pin.version())?;
+    let replica = target.try_share(&pin)?.unwrap();
+    fn bank(state: &FixedBundleVersion) -> &Arc<[Vec<u8>]> {
+        &(state.value.as_ref() as &dyn std::any::Any)
+            .downcast_ref::<Snapshot>()
+            .unwrap()
+            .0
+    }
+    assert!(Arc::ptr_eq(bank(pin.get()), bank(replica.get())));
+    assert!(std::ptr::eq(
+        pin.host_standby().unwrap().get(),
+        replica.host_standby().unwrap().get()
+    ));
+    assert_eq!(replica.version(), pin.version());
+    assert!(matches!(
+        target.take_over_replica(&head, &replica),
+        Err(SessionError::StateConflict(StateConflict::Busy))
+    ));
+    drop(ticket);
+    let moved = target.take_over_replica(&head, &replica)?;
+    assert_eq!(head.version(), Err(StateConflict::Revoked));
+    assert_eq!(moved.version()?, *pin.version());
+    drop((head, pin, replica, target));
+    let mut values = [0; 4];
+    moved.pin()?.get().read(&mut [output(&mut values)])?;
+    assert_eq!(values, [11; 4]);
     Ok(())
 }
 
@@ -622,6 +685,7 @@ fn checkpoint_reorders_by_slot_and_requires_the_entire_authorized_set() -> Resul
     let upload = FixedBundleUpload::KeepHost { max_bytes: 32 };
     let wrong = BundleOwner::new();
     let mut foreign = bound(&["a", "b"], &[a, FixedBundleBinding { owner: &wrong, ..b }])?;
+    assert!(foreign.try_share(&pin).is_err());
     let reason = foreign
         .take_over_checkpoint(&head, &checkpoint, upload)
         .err()
@@ -631,12 +695,14 @@ fn checkpoint_reorders_by_slot_and_requires_the_entire_authorized_set() -> Resul
         "{reason}"
     );
     let mut partial = bound(&["a"], &[a])?;
+    assert!(partial.try_share(&pin).is_err());
     assert!(
         partial
             .take_over_checkpoint(&head, &checkpoint, upload)
             .is_err()
     );
     let mut second = bound(&["z", "a"], &[a, FixedBundleBinding { input: "z", ..b }])?;
+    assert!(second.try_share(&pin).is_err());
     let writer = head.reserve(pin.version())?;
     assert!(matches!(
         second.take_over_checkpoint(&head, &checkpoint, upload),
@@ -824,7 +890,7 @@ fn standby_and_device_share_one_publication_decision() -> Result<()> {
         let write = head.reserve(base.version())?;
         let receipt = write.receipt();
         let attempt = || -> Result<()> {
-            let failed = plan.origin.version(Box::new(Snapshot(vec![])));
+            let failed = plan.origin.version(Box::new(Snapshot(Arc::from([]))));
             write.publish(failed.with_host_standby(&host, limit)?)?;
             Ok(())
         };

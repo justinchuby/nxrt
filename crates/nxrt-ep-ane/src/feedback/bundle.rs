@@ -123,6 +123,18 @@ impl FixedBundleFactory for PreparedFeedback {
 }
 
 impl FixedBundleKernel for AneFeedback {
+    fn share_snapshot(&self, source: &dyn FeedbackSnapshot) -> Option<Box<dyn FeedbackSnapshot>> {
+        let source = (source as &dyn Any).downcast_ref::<AneFeedbackState>()?;
+        // Only bindings of the same loaded projection have the same
+        // IOSurface contract. Keep the destination's instance guard.
+        Arc::ptr_eq(&self.layout.projection, &source.layout.projection).then(|| {
+            Box::new(AneFeedbackState {
+                layout: self.layout.clone(),
+                bank: source.bank.clone(),
+            }) as Box<dyn FeedbackSnapshot>
+        })
+    }
+
     fn factory(&self) -> Option<Arc<dyn FixedBundleFactory>> {
         Some(self.prepared.clone())
     }

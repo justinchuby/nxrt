@@ -3,7 +3,7 @@ use super::*;
 use ane::{TensorData, TensorSpec};
 use nxrt_ep_api::resources::{ResourceClass, ResourceFunding, ResourceGrant};
 use nxrt_memory_api::DeviceKey;
-use std::sync::Arc;
+use std::{borrow::Cow, sync::Arc};
 
 mod pending;
 pub use pending::PendingAneFeedback;
@@ -13,7 +13,10 @@ mod bundle;
 pub(crate) mod funding_tests;
 use nxrt_ep_api::state_region::{FeedbackAvailability, FeedbackCapacity, FeedbackStorage};
 
+#[derive(Clone)]
 struct Layout {
+    // A snapshot may outlive its compiled program. Keep only its identity.
+    projection: Arc<()>,
     dtype: DataType,
     shapes: Vec<Vec<usize>>,
 }
@@ -21,6 +24,7 @@ struct Layout {
 // A bank can outlive the program. Keep its capacity with the surfaces,
 // and release it last, including when completion or validation fails.
 struct Bank {
+    home: Arc<Layout>,
     fields: Vec<TensorData>,
     _grant: Option<ResourceGrant>,
 }
@@ -331,7 +335,11 @@ impl AneExecutionProvider {
             output_shapes: plan.output_shapes,
             restore_nan: (0..g.outputs().len()).map(|o| restore_nan(g, o)).collect(),
             links: links.to_vec(),
-            layout: Layout { dtype, shapes },
+            layout: Layout {
+                projection: Arc::new(()),
+                dtype,
+                shapes,
+            },
             state_bytes,
         })
         .instantiate(capacity)
@@ -437,6 +445,7 @@ impl PreparedFeedback {
             }));
         }
         let staging_bytes = budget.used;
+        let layout = Arc::new(self.layout.clone());
         let mut pool = Vec::new();
         for _ in 0..banks {
             let grant = self.provider.reserve_feedback(bank_bytes)?;
@@ -454,16 +463,14 @@ impl PreparedFeedback {
                 bank.push(data);
             }
             pool.push(Arc::new(Bank {
+                home: layout.clone(),
                 fields: bank,
                 _grant: grant,
             }));
         }
         Ok(AneFeedback {
             program,
-            layout: Arc::new(Layout {
-                dtype,
-                shapes: shapes.clone(),
-            }),
+            layout,
             banks: pool,
             prepared: self.clone(),
             lanes: staging,
@@ -478,8 +485,8 @@ impl PreparedFeedback {
     }
 }
 
-// Only the plan and its outstanding results own these allocations. A
-// pending request keeps all three leases until the completion fence.
+// An imported snapshot pins the home bank too. Pending requests keep
+// their input, output and lane leases until the completion fence.
 fn unleased<T: ?Sized>(pool: &mut [Arc<T>]) -> impl Iterator<Item = &Arc<T>> {
     pool.iter_mut()
         .filter_map(|item| Arc::get_mut(item).is_some().then_some(&*item))
@@ -496,7 +503,7 @@ fn available(banks: &mut [Arc<Bank>]) -> Result<&Arc<Bank>> {
 }
 
 struct Dispatch<'a> {
-    program: &'a ane::Executable,
+    program: Cow<'a, ane::Executable>,
     inputs: Vec<&'a TensorData>,
     outputs: Vec<&'a TensorData>,
     lane: &'a Arc<Lane>,
@@ -604,8 +611,16 @@ impl AneFeedback {
                 Port::State(i) => &bank.fields[i],
             })
             .collect::<Vec<_>>();
+        // A cached request retains every bound IOSurface. Do not keep
+        // another instance's surfaces mapped past the last funded reader.
+        // Async submissions own their mapping until the fence drains.
+        let program = if Arc::ptr_eq(&base.bank.home, &self.layout) {
+            Cow::Borrowed(&self.program)
+        } else {
+            Cow::Owned(self.program.with_private_requests().map_err(error)?)
+        };
         Ok(Dispatch {
-            program: &self.program,
+            program,
             inputs: feeds,
             outputs: results,
             lane,

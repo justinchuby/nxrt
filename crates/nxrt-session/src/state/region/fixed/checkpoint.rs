@@ -287,6 +287,50 @@ impl VersionPin<StateSlots> {
 }
 
 impl FixedBundleProgram {
+    /// Pin the same completed bank for use on this program without an
+    /// upload. Both programs must authorize the same ordered logical slots.
+    /// A physical decline returns None. Use an explicit Host checkpoint
+    /// for conversion or reordering. No writer moves until take_over_replica.
+    pub fn try_share(
+        &self,
+        source: &VersionPin<FixedBundleVersion>,
+    ) -> Result<Option<VersionPin<FixedBundleVersion>>> {
+        let base = source.get();
+        if Arc::ptr_eq(&base.origin, &self.origin) {
+            return Ok(Some(source.clone()));
+        }
+        let (Some(from), Some(to)) = (&base.origin.slots, &self.origin.slots) else {
+            return Err(rejected(
+                "local fixed bundle cannot cross programs. Bind named slots on both programs"
+                    .into(),
+            ));
+        };
+        if from.slots.len() != to.slots.len() {
+            return Err(rejected(format!(
+                "fixed bundle sharing requires all {} source slots, got {}. Bind the entire atomic group",
+                from.slots.len(),
+                to.slots.len()
+            )));
+        }
+        for (a, b) in from.slots.iter().zip(&to.slots) {
+            if a.name != b.name {
+                return Err(rejected(format!(
+                    "fixed bundle sharing expected slot {:?}, got {:?}. Match slot order or upload a named Host checkpoint",
+                    a.name, b.name
+                )));
+            }
+            b.binding.clone().intersect(a.binding.clone())?;
+        }
+        if self.device() != base.origin.device {
+            return Ok(None);
+        }
+        Ok(self.kernel.share_snapshot(&*base.value).map(|shared| {
+            let mut replica = self.origin.version(shared);
+            replica.standby = base.standby.clone();
+            source.verified_replica(replica)
+        }))
+    }
+
     /// Upload a read-only replica of the exact pin, without reserving,
     /// retiring or advancing a writer. The source may be historical.
     /// Fork the result to diverge, or promote a verified child through

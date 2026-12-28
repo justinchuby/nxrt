@@ -2818,6 +2818,13 @@ fn opaque_fp16_fields_share_one_publication() -> Result<()> {
     assert!(refused.to_string().contains("cannot reserve"), "{refused}");
     books.check(bank);
     books.limit(bank + total);
+    // Matching slots and device alone cannot prove the surface contract.
+    let independent = FixedBundleProgram::select(&source, &[&ep], capacity, &bindings)?
+        .program
+        .unwrap();
+    assert!(independent.try_share(&old)?.is_none());
+    drop(independent);
+    books.check(bank);
     drop(ep);
     let mut next = prepared.bind(capacity, &bindings)?;
     let slots = |free_banks, free_lanes| {
@@ -2839,7 +2846,27 @@ fn opaque_fp16_fields_share_one_publication() -> Result<()> {
     // contains the exact recovery cut. A fresh upload cannot fit.
     let neighbor = next.seed(&[view(&fill(3.)), view(&fill(-2.))])?;
     assert_eq!(next.availability()?, slots(1, 1));
+    // A Host upload would consume the only bank needed by the successor.
+    // The original program is gone. Use its pinned bank directly.
+    let shared = next.try_share(&old)?.expect("same compiled projection");
+    assert_eq!(shared.version(), old.version());
+    assert_eq!(next.availability()?, slots(1, 1));
+    let staged = next.stage(shared.get(), &[view(&fill(2.))], &mut [out(&mut y)])?;
+    assert_eq!(y, fill(21.));
+    drop(staged);
+    let pending = next.submit(shared.get(), &[view(&fill(2.))])?;
+    drop(shared);
+    assert_eq!(next.availability()?, slots(0, 0));
+    let successor = pending.finish(&mut [out(&mut y)])?;
+    successor.read(&mut [out(&mut a), out(&mut b)])?;
+    assert_eq!((a, b, y), (fill(7.), fill(19.), fill(21.)));
+    assert_eq!(head.version()?, *old.version());
+    drop(successor);
+    assert_eq!(next.availability()?, slots(1, 1));
+    books.check(bank + total);
     let replica = next.replicate(&cut, upload)?;
+    assert_eq!(next.availability()?, slots(0, 1));
+    assert!(next.try_share(&old)?.is_some());
     assert_eq!(next.availability()?, slots(0, 1));
     let busy = next
         .take_over_checkpoint(&head, &cut, upload)
@@ -2970,8 +2997,19 @@ fn opaque_fp16_fields_share_one_publication() -> Result<()> {
             .try_as_host_bytes()?,
         bytemuck::cast_slice::<_, u8>(&fill(54.))
     );
-    drop(old);
+    // Only the in-flight reader now pins the original instance's bank.
+    // Cancellation releases no funding until the drain retires.
+    let shared = next.try_share(&old)?.unwrap();
+    let pending = next.submit(shared.get(), &[view(&fill(3.))])?;
+    drop((old, shared));
+    let drain = pending
+        .try_into_drain()
+        .unwrap_or_else(|_| panic!("expected movable ANE drain"));
+    books.check(bank + total);
+    assert_eq!(next.availability()?, slots(1, 0));
+    drain.wait()?;
     books.check(total);
+    assert_eq!(next.availability()?, slots(2, 1));
 
     // Transfer alone must preserve field bits even when the compute
     // program would change them. Do not run a forward on these values.

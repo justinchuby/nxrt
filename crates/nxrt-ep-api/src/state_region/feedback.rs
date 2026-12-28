@@ -121,6 +121,16 @@ pub trait FixedBundleFactory: Send + Sync {
 /// Ordinary ports stay in graph order. Check all Host views and reject
 /// foreign versions before execution. Never retain borrowed Host storage.
 pub trait FixedBundleKernel {
+    /// Opt into rebinding a completed snapshot as a local read-only input.
+    /// Prove physical compatibility, including device context, layout and
+    /// synchronization. Pin the original storage and funding through the
+    /// last reader or submission, even after the source kernel is dropped.
+    /// Never copy payloads, reserve a bank or submit work here. Return None
+    /// when unsupported. Logical slot authorization belongs to the caller.
+    fn share_snapshot(&self, _source: &dyn FeedbackSnapshot) -> Option<Box<dyn FeedbackSnapshot>> {
+        None
+    }
+
     /// Opt in only when fresh, independent execution instances can be
     /// created without reusing this instance's mutable resources.
     fn factory(&self) -> Option<Arc<dyn FixedBundleFactory>> {
