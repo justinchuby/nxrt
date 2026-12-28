@@ -1347,9 +1347,17 @@ fn edits_resolve_source_geometry_before_noise_and_reject_broadcasts() -> Result<
     for (xl, flow, rgb) in [
         (false, false, true),
         (true, false, false),
+        (true, false, true),
         (false, true, false),
     ] {
         let root = if flow { flow_snapshot()? } else { snapshot(xl) };
+        let default_euler = xl && rgb;
+        if default_euler {
+            let path = "scheduler/scheduler_config.json";
+            let mut cfg: Value = read_json(&root.path().join(path), Limits::default())?;
+            cfg.as_object_mut().unwrap().remove("timestep_spacing");
+            write(root.path(), path, cfg);
+        }
         let mut options = if flow {
             flow_options()
         } else {
@@ -1424,6 +1432,26 @@ fn edits_resolve_source_geometry_before_noise_and_reject_broadcasts() -> Result<
         }
         for value in [0., 1.1, f32::NAN, f32::INFINITY] {
             assert!(engine.run_pipeline_outputs(with_strength(value)?).is_err());
+        }
+        if default_euler {
+            let edit = |steps, strength| -> Result<_> {
+                Ok(with_strength(strength)?.with_input("steps", scalar(steps)?))
+            };
+            // The last row is always t=0. Any edit retaining only this row
+            // must match the default two-step schedule at half strength.
+            for (steps, strength) in [(1, 1.), (6, 0.25)] {
+                assert_eq!(
+                    baseline,
+                    render(&mut engine, edit(steps, strength)?, 1, 2, 4)?
+                );
+            }
+            // Both retain three evaluations, at different fractional times.
+            let six = render(&mut engine, edit(6, 0.5)?, 1, 2, 4)?;
+            let eight = render(&mut engine, edit(8, 0.375)?, 1, 2, 4)?;
+            assert_ne!(six, eight);
+            assert!(engine.run_pipeline_outputs(edit(1, 0.5)?).is_err());
+            assert_eq!(six, render(&mut engine, edit(6, 0.5)?, 1, 2, 4)?);
+            assert_eq!(baseline, render(&mut engine, seeded(1, 2, 4)?, 1, 2, 4)?);
         }
         let inferred = render(&mut engine, seeded(2, 4, 2)?, 2, 4, 2)?;
         let explicit = seeded(2, 4, 2)?
