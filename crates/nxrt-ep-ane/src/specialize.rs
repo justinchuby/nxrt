@@ -317,6 +317,20 @@ impl Compiler<'_> {
         let param = |i| ints(g, input(n, i)?);
         let op = n.op_type.as_str();
         match op {
+            "Where"
+                if n.attributes.is_empty()
+                    && n.inputs().len() == 3
+                    && g.value(id).dtype() == DataType::Bool
+                    && n.input_values()
+                        .skip(1)
+                        .all(|v| g.value(v).dtype() == DataType::Float32) =>
+            {
+                let yes = self.value(input(n, 1)?)?;
+                let no = self.value(input(n, 2)?)?;
+                Ok(self
+                    .b
+                    .select(&self.b.greater_than(&x, &scalar(&self.b, 0.)?)?, &yes, &no)?)
+            }
             "Resize" => vision::resize(g, b, n, &x, &target),
             "Cast" if casts_to(n, g.value(out).dtype()) => Ok(x),
             "Identity" if n.inputs().len() == 1 && n.attributes.is_empty() => Ok(x),
@@ -574,6 +588,22 @@ impl Compiler<'_> {
                     .input_values()
                     .map(|v| self.value(v))
                     .collect::<Result<Vec<_>>>()?;
+                if op == "Attention"
+                    && args.len() == 4
+                    && g.value(input(n, 3)?).dtype() == DataType::Bool
+                    && n.input_values()
+                        .take(3)
+                        .all(|v| g.value(v).dtype() == DataType::Float32)
+                {
+                    return Ok(lower::op_with_mask(
+                        &self.b,
+                        n,
+                        g.effective_opset(n).unwrap_or(0),
+                        &args[..3],
+                        true,
+                        Some(&args[3]),
+                    )?);
+                }
                 Ok(lower::op(
                     &self.b,
                     n,
@@ -637,7 +667,9 @@ fn promoted_inputs(g: &Graph, order: &[nxrt_ir::NodeId]) -> Result<HashSet<Value
     // replicates that value. Never use floating point for integer math.
     let mut promoted = HashSet::new();
     for &v in g.inputs() {
-        if g.value(v).dtype() == DataType::Int64 && dims(g, v)? == [1] {
+        if g.value(v).dtype() == DataType::Bool
+            || (g.value(v).dtype() == DataType::Int64 && dims(g, v)? == [1])
+        {
             promoted.insert(v);
         }
     }
@@ -647,12 +679,31 @@ fn promoted_inputs(g: &Graph, order: &[nxrt_ir::NodeId]) -> Result<HashSet<Value
     for &node in order {
         let n = g.node(node);
         for (slot, value) in n.inputs().iter().enumerate() {
-            if !value.is_some_and(|v| promoted.contains(&v)) {
+            let Some(value) = value.filter(|v| promoted.contains(v)) else {
+                continue;
+            };
+            let &[Some(out)] = n.outputs() else {
+                return Err("feed promotion requires a single output".into());
+            };
+            // Keep visibility separate from floating-point additive bias.
+            // Only view changes can precede a predicate consumer.
+            if g.value(value).dtype() == DataType::Bool {
+                match (slot, n.op_type.as_str(), g.value(out).dtype()) {
+                    (0, "Unsqueeze", DataType::Bool)
+                        if n.inputs().len() == 2 && n.attributes.is_empty() =>
+                    {
+                        promoted.insert(out);
+                    }
+                    (3, "Attention", DataType::Float32) if n.inputs().len() == 4 => {}
+                    (0, "Where", DataType::Float32) if n.inputs().len() == 3 => {}
+                    _ => {
+                        return Err(
+                            format!("unsupported Bool mask use at {node:?} input {slot}").into(),
+                        );
+                    }
+                }
                 continue;
             }
-            let &[Some(out)] = n.outputs() else {
-                return Err("singleton promotion requires a single output".into());
-            };
             match (slot, n.op_type.as_str(), g.value(out).dtype()) {
                 (0, "Cast", DataType::Float32) if casts_to_fp32(n) => {}
                 (0, "Expand" | "Unsqueeze" | "Reshape", DataType::Int64)
@@ -671,7 +722,7 @@ fn promoted_inputs(g: &Graph, order: &[nxrt_ir::NodeId]) -> Result<HashSet<Value
         }
     }
     if g.outputs().iter().any(|v| promoted.contains(v)) {
-        return Err("cannot expose a promoted INT64 output".into());
+        return Err("cannot expose a promoted integer or mask output".into());
     }
     Ok(promoted)
 }
@@ -808,7 +859,8 @@ fn build_source(g: &Source) -> Result<lower::Plan> {
         }
         if g.value(id).dtype() != DataType::Float32 && !promoted.contains(&id) {
             return Err(
-                "expected FP32 runtime inputs or singleton INT64 inputs cast to FP32".into(),
+                "expected FP32 runtime inputs, Bool masks or singleton INT64 inputs cast to FP32"
+                    .into(),
             );
         }
         let t = match dims(g, id)?[..] {
