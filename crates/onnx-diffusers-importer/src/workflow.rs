@@ -136,6 +136,22 @@ fn contract(dtype: &str, dims: &[usize]) -> Result<TensorContract> {
     })
 }
 
+// Both frame sequences and stills publish normalized, channel-first RGB.
+fn rgb_output(contract: TensorContract, sequence: bool) -> nxrt_metadata::WorkflowOutput {
+    nxrt_metadata::WorkflowOutput {
+        contract,
+        role: if sequence {
+            WorkflowOutputRole::Video
+        } else {
+            WorkflowOutputRole::Image
+        },
+        family: nxrt_metadata::WorkflowOutputFamily::Materialized,
+        value_range: Some(nxrt_metadata::PixelValueRange::ZeroToOne),
+        stage: nxrt_metadata::OutputStage::PreAdapter,
+        media: None,
+    }
+}
+
 fn transform(
     name: &'static str,
     limits: GraphLimits,
@@ -385,11 +401,17 @@ fn assemble(
     )];
     let (conditioned, clip, prediction) =
         conditioning(root, &i, &o, admission, image, geometry, &mut stages)?;
-    let mut workflow = scheduled(conditioned.state("state", cell.clone()), schedule.rows)?.output(
-        "image",
-        WorkflowOutputRole::Tensor,
-        contract("float32", &image)?,
-    );
+    let mut workflow = scheduled(conditioned.state("state", cell.clone()), schedule.rows)?
+        .output_raw(
+            "image",
+            rgb_output(
+                contract("float32", &image)?,
+                matches!(
+                    o.noise,
+                    NoiseInput::FrameWalk | NoiseInput::AnchoredFrameWalk
+                ),
+            ),
+        );
     body.push(prediction);
     let estimate = if let Some(scale) = o.guidance_scale.filter(|_| guided) {
         workflow = workflow.literal_input(
