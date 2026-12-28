@@ -154,9 +154,11 @@ The export sets defaults. Each request
 can set `--frames` from 2 through the smaller of 4096 and the motion
 position capacity, subject to the token and pixel budgets. Use `--frames`
 instead of `--batch` for video. Declared safety checks run on every frame.
-The output is a new
-directory of ordered PNGs starting at `0000.png`. Choose the frame rate
-and container when assembling the clip.
+By default the output is a new directory of ordered PNGs starting at
+`0000.png`. Use `--output clip.mp4 --fps 8` for a playable H.264 video.
+Playback rate is independent of generation. For example, 16 frames at
+8 fps play for two seconds. The built-in encoder uses uncompressed I_PCM
+macroblocks and requires even dimensions. Files can be large.
 
 Dance Diffusion produces one buffered PCM16 WAV at the checkpoint sample
 rate. Use `--audio-seconds` (rounded down to whole samples) or
