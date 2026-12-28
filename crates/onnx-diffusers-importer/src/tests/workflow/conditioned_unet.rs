@@ -536,5 +536,6 @@ fn independent_audio_contexts() -> Result<()> {
     }
     Ok(())
 }
+mod cascade;
 mod kandinsky3;
 mod lite;

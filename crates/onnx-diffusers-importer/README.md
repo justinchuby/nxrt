@@ -197,6 +197,15 @@ starts fresh. The model generates an unconditional clip at the checkpoint
 length. There is no text encoder. Use original FP32 SafeTensors weights.
 PyTorch pickle files, custom betas and variable-length cropping are unsupported.
 
+## Stable Cascade prediction
+
+`StableCascade::import` binds a standalone `StableCascadeUNet` prior or decoder.
+Supply NCHW samples with dimensions divisible by the patch and enabled sampling
+strides, a per-row timestep ratio and configured `sca` / `crp` ratios (zero for
+absent conditions), and pooled CLIP text shaped [batch, 1, width]. Supply paired
+text and image tokens or explicit EfficientNet and pixel rasters as configured.
+The graph returns one noise prediction. Encoders and scheduling remain external.
+
 ## Kandinsky 3 prediction
 
 Call `Kandinsky3 { batch, height, width, tokens }.import(...)` with a local
