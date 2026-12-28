@@ -682,7 +682,7 @@ static initializers, and private tensors with symbolic extents or undeclared
 rank. The plugin owns that internal geometry. A tensor of undeclared rank
 must have a known element type and cannot cross a cut.
 If the caller fixes a strict Device owner for a plain tensor graph without
-budget or soft placement controls, an incompatible public boundary is
+a caller byte ceiling, an incompatible public boundary is
 reported before querying region coverage.
 If the whole program declines, an
 already governed static registration can look for cuts, but compiles only a
@@ -773,8 +773,12 @@ Host region with static, addressable ports. A symbolic value that crosses
 a region boundary still requires specialization before placement.
 With mixed placement enabled, a pinned Host assignment can also use this path
 when every eligible provider can compile closed offers and no governed Host
-allocation or soft placement preference applies. A fully pinned graph queries
-only assigned providers. For flat source without live model-local calls or
+allocation applies. A fully pinned graph queries only assigned providers.
+Latency and KV preferences rank competing owners. They leave fixed Host,
+Device and mixed assignments eligible for region compilation. The active
+phase can reset either preference to its default. Pins and exclusions for
+that phase protect source coordinates just like base controls.
+For flat source without live model-local calls or
 prepared runtime artifacts, a compile-only Host cohort can retry a failed
 search around partial pins, including for custom-domain operators. If the
 offers still cannot cover the graph, the planner reports the cover failure
@@ -973,17 +977,17 @@ For example, linked CPU can offer both the whole graph and the residual after
 an accelerator region, letting the same search price either cover.
 When using hard placement controls, `query_with_control` applies them to
 discovery too: it skips disallowed providers and doesn't retain offers that
-conflict with pins as cuts. It rejects memory ceilings and soft preferences;
-use only hard controls here and pass those same controls to the comparison.
+conflict with pins as cuts. Pass those same controls to the comparison.
 `HostRegionOffers::plan` compares complete covers of those offers after
 the caller admits their memory and residency. Its `PlacementControl` applies
 pins, exclusions, and exclusive placement, including the active phase's hard
 overrides. A provider that requires exclusive graph ownership can only be
 selected in a cover it owns entirely. An incompatible cover is skipped, never
 split or reassigned.
-The comparison rejects memory ceilings and soft preferences rather than
-pretending to price memory it does not know. It neither rediscovers nor
-compiles the offers. A calibrated alternative must be strictly faster
+Discovery and comparison reject memory ceilings. Non-default latency or
+KV preferences require all nodes pinned or only one allowed provider.
+Comparison neither rediscovers nor compiles the offers.
+A calibrated alternative must be strictly faster
 to displace a priced priority cover; missing work, lower bounds, and ties
 preserve priority. An explicit placement report sets `selected_by_region_cost`
 only when a complete calibrated cover displaces the first admitted one.

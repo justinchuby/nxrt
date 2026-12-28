@@ -4754,12 +4754,115 @@ fn fixed_host_placement_keeps_a_partial_pin_on_a_lone_provider_on_its_previous_p
 }
 
 #[test]
+fn fixed_host_preferences_preserve_region_admission() {
+    check_closed_host_admission(
+        PlacementControl::new()
+            .latency_vs_memory_bias(1.0)
+            .kv_placement(crate::KvPlacementPreference::DeviceStatic),
+    );
+}
+
+#[test]
+fn only_active_phase_ownership_controls_fix_source_preparation() {
+    for overrides in [
+        crate::PhasePlacementOverride {
+            excluded_eps: [EpId(1)].into(),
+            ..Default::default()
+        },
+        crate::PhasePlacementOverride {
+            pinned_regions: vec![(
+                crate::RegionSelector::TopologicalSlice { start: 0, end: 1 },
+                EpId(0),
+            )],
+            ..Default::default()
+        },
+    ] {
+        let control = PlacementControl::new().phase_override(crate::PhaseKind::Decode, overrides);
+        assert!(!control.fixes_source());
+        assert!(
+            control
+                .phase(crate::ExecutionPhase::Decode { batch_size: 1 })
+                .fixes_source()
+        );
+    }
+}
+
+#[test]
+fn host_offer_preferences_require_fixed_owners_or_neutral_phase() {
+    let graph = build_chain(&["Neg", "Relu"]);
+    let weights = weights();
+    let limits = OnnxLoadLimits::default();
+    let candidates = vec![
+        EpCandidate::from_provider(EpId(0), linked_compile_only_cpu(&weights, limits)),
+        EpCandidate::from_provider(EpId(1), linked_compile_only_cpu(&weights, limits)),
+    ];
+    let query = |control| {
+        HostRegionOffers::query_with_control(
+            &graph,
+            weights.clone(),
+            None,
+            candidates.clone(),
+            &limits,
+            control,
+        )
+    };
+    let preference = PlacementControl::new()
+        .latency_vs_memory_bias(0.0)
+        .kv_placement(crate::KvPlacementPreference::DeviceStatic);
+    let pin = |end| {
+        preference.clone().pin_region(
+            crate::RegionSelector::TopologicalSlice { start: 0, end },
+            EpId(1),
+        )
+    };
+    assert!(matches!(query(pin(1)),
+        Err(SessionError::HeterogeneousExecutionUnsupported { placement_summary })
+            if placement_summary.contains("competing owners")
+    ));
+    assert!(query(pin(2).max_device_bytes(EpId(1), 1)).is_err());
+    let neutral = preference.clone().phase_override(
+        crate::PhaseKind::General,
+        crate::PhasePlacementOverride {
+            latency_vs_memory_bias: Some(0.5),
+            kv_placement: Some(crate::KvPlacementPreference::Auto),
+            ..Default::default()
+        },
+    );
+    for (control, expected) in [
+        (pin(2), EpId(1)),
+        (preference.clone().exclude_ep(EpId(0)), EpId(1)),
+        (neutral, EpId(0)),
+    ] {
+        let offers = query(control.clone()).unwrap();
+        assert!(
+            offers
+                .search(PlacementCostModel::new(), preference.clone(), |_| Ok(true))
+                .is_err()
+        );
+        let selected = offers
+            .search(PlacementCostModel::new(), control, |_| Ok(true))
+            .unwrap();
+        assert!(
+            selected
+                .plan()
+                .node_placement
+                .values()
+                .all(|ep| *ep == expected)
+        );
+    }
+}
+
+#[test]
 fn public_placement_and_session_share_closed_host_admission() {
+    check_closed_host_admission(PlacementControl::new().require_exclusive(EpId(0)));
+}
+
+fn check_closed_host_admission(control: PlacementControl) {
+    let preference = control.kv_placement;
     let graph = build_chain(&["Neg", "Relu"]);
     let weights = weights();
     let limits = OnnxLoadLimits::default();
     let provider = linked_compile_only_cpu(&weights, limits);
-    let control = PlacementControl::new().require_exclusive(EpId(0));
     let planner =
         PlacementPlanner::new(vec![EpCandidate::from_provider(EpId(0), provider.clone())])
             .with_control(control.clone());
@@ -4775,6 +4878,7 @@ fn public_placement_and_session_share_closed_host_admission() {
     for store in [Some(&weights), None] {
         let report = planner.plan(&graph, store, &limits).unwrap();
         assert!(report.heterogeneous.is_compiled_host_cover());
+        assert_eq!(report.kv_placement, preference);
         assert_eq!(report.heterogeneous.node_placement, expected.node_placement);
         assert_eq!(
             report.heterogeneous.partitions.len(),
@@ -10627,7 +10731,14 @@ fn admitted_host_cover_comparison_accounts_for_the_boundary_and_keeps_priority()
             PlacementControl::new().max_device_bytes(EpId(0), 1024),
         )
         .unwrap_err();
-    assert!(unsupported.to_string().contains("not memory ceilings"));
+    assert!(
+        matches!(&unsupported,
+            SessionError::HeterogeneousExecutionUnsupported { placement_summary }
+                if placement_summary.contains("memory ceilings")
+                    && placement_summary.contains("Admit resources")
+        ),
+        "{unsupported}"
+    );
     let mut visited = Vec::new();
     let automatic = offers
         .search(model.clone(), PlacementControl::default(), |cover| {
@@ -26577,6 +26688,13 @@ fn check_fixed_device_policy_defers_admission() {
     incomplete.node_mut(second).set_domain("");
     let device = DeviceId::new(DeviceType::Custom(42), 7);
     for (control, rationale) in [
+        (
+            exclusive
+                .clone()
+                .latency_vs_memory_bias(0.0)
+                .kv_placement(crate::KvPlacementPreference::HostDynamic),
+            PlacementRationale::ExclusiveRequirement,
+        ),
         (exclusive, PlacementRationale::ExclusiveRequirement),
         (
             PlacementControl::new().exclude_ep(EpId(0)),
@@ -27411,6 +27529,7 @@ fn fully_pinned_device_host_placement_uses_closed_offers() {
     }
     let [first, bridge, last] = graph.topological_order().unwrap().try_into().unwrap();
     let control = PlacementControl::new()
+        .latency_vs_memory_bias(1.0)
         .pin_region(crate::RegionSelector::Nodes([first, last].into()), EpId(1))
         .pin_region(crate::RegionSelector::Nodes([bridge].into()), EpId(0));
     let graph = Arc::new(graph);

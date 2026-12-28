@@ -3503,8 +3503,9 @@ impl HostRegionOffers {
     /// agree on one provider because offers cover the whole graph.
     ///
     /// Use the same controls when comparing the resulting covers. Discovery
-    /// does not authorize or compile any cover. It rejects memory ceilings
-    /// and soft preferences; admit resources for complete alternatives.
+    /// does not authorize or compile any cover. Admit memory separately.
+    /// Non-default latency or KV preferences require a fixed assignment
+    /// (all nodes pinned or one allowed provider).
     pub fn query_with_control(
         graph: &Graph,
         weights: Arc<WeightStore>,
