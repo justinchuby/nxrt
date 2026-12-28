@@ -189,9 +189,18 @@ fn bind_host(
     spec: &TensorStateSpec,
     graph: Graph,
 ) -> crate::state::FeedbackSession {
+    bind_host_on(group, spec, graph, test_cpu())
+}
+
+fn bind_host_on(
+    group: &SharedWeightGroup,
+    spec: &TensorStateSpec,
+    graph: Graph,
+    cpu: Arc<nxrt_ep_cpu::CpuExecutionProvider>,
+) -> crate::state::FeedbackSession {
     InferenceSession::builder()
         .model_graph(graph, Default::default())
-        .device(DevicePreference::Cpu)
+        .execution_provider(cpu)
         .weight_sharing_group(group)
         .build()
         .unwrap()
@@ -2073,7 +2082,7 @@ fn failed_checkpoint_capture_identifies_the_unreadable_slot() {
     let pending = a
         .plan
         .stream()
-        .reserve_readback_in(base.get().get("v").unwrap(), host.provider())
+        .reserve_readback_in(base.get().get("v").unwrap(), host.provider(), None)
         .unwrap();
     assert_eq!(governor.used(Tier::Host), 4);
     a.plan.stream().ensure_idle().unwrap();
@@ -2679,7 +2688,7 @@ fn takeover_rejects_a_shared_symbol_conflict_before_retiring_device_access() {
     assert!(error.to_string().contains("extent"), "{error}");
     let seed = initializer();
     let error = target
-        .plan_from_resident(reserve(&source), &checkpoint, &[change(&seed)])
+        .plan_from_resident(reserve(&source), Some(&checkpoint), &[change(&seed)])
         .err()
         .unwrap();
     assert!(error.to_string().contains("extent"), "{error}");

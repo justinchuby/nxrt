@@ -1,5 +1,6 @@
 //! Fixed-shape, thread-local feedback on a strict Device plugin. A pending
 //! call owns the actual submitted loans. The coordinator owns the write ticket.
+use super::growth::{InputProfile, PrefixFill, PrefixSource, ProfileSource};
 use super::{
     GraphStateBinding, PortMap, Result, StateDecision, TensorState, TensorStateSpec, VersionPin,
     WriteTicket, rejected,
@@ -12,7 +13,7 @@ use crate::{
     },
     state::{PublicationGuard, ResidentTransfer, ResidentTransferLimits, StateHandle},
 };
-use nxrt_ep_api::abi::{DeviceInputSeed, FixedFeedbackRun};
+use nxrt_ep_api::abi::{DeviceInputSeed, FixedFeedbackRun, ReadbackPrefix};
 use std::{ops::ControlFlow, rc::Rc, sync::Arc};
 
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
@@ -93,6 +94,16 @@ impl PublicationGuard<ResidentState> for ResidentPublication {
     }
 }
 
+impl ProfileSource for ResidentState {
+    const DEVICE: bool = true;
+    fn spec(&self) -> &TensorStateSpec {
+        &self.layout.spec
+    }
+    fn geometry(&self, index: usize) -> (&[usize], usize) {
+        (&self.layout.slots[index].1, self.values[index].byte_len())
+    }
+}
+
 impl ResidentState {
     pub fn get(&self, slot: &str) -> Option<&PluginDeviceTensor> {
         self.layout.spec.index(slot).ok().map(|i| &self.values[i])
@@ -115,7 +126,7 @@ impl ResidentState {
     fn readback<'a>(&self, host: &'a HostTensorAllocator) -> Readback<'a> {
         Readback {
             host,
-            saved: None,
+            plan: ReadbackPlan::Exact,
             pending: Vec::with_capacity(self.values.len()),
         }
     }
@@ -138,8 +149,14 @@ impl ResidentState {
 // check. Dropping an incomplete readback refunds them without pooling.
 struct Readback<'a> {
     host: &'a HostTensorAllocator,
-    saved: Option<&'a TensorState>,
+    plan: ReadbackPlan<'a>,
     pending: Vec<PendingHostTensor>,
+}
+
+enum ReadbackPlan<'a> {
+    Exact,
+    Saved(&'a TensorState),
+    Profile(&'a InputProfile<'a>),
 }
 
 impl<'a> Readback<'a> {
@@ -157,16 +174,30 @@ impl<'a> Readback<'a> {
             Device(F),
             Host(&'b Tensor, PendingHostTensor),
         }
-        let copy = match self.saved {
-            None => SlotRead::Device(source.reserve_slot(self.host, i)?),
-            Some(saved) => {
-                let value = &saved.values[i];
+        let (host_value, fill) = match self.plan {
+            ReadbackPlan::Exact => (None, None),
+            ReadbackPlan::Saved(saved) => (Some(&saved.values[i]), None),
+            ReadbackPlan::Profile(profile) => {
+                // An empty prefix needs only the seed, even on a lost Device.
+                let fill = profile.changes.get(i).and_then(Option::as_ref);
+                let seed = fill
+                    .filter(|f| f.readback_bytes() == 0)
+                    .map(PrefixFill::seed);
+                (seed, fill)
+            }
+        };
+        let copy = match host_value {
+            None => SlotRead::Device(source.reserve_slot(self.host, i, fill)?),
+            Some(value) => {
                 let output = match self.host.zeros(value.dtype, value.shape.clone()) {
                     Ok(tensor) => tensor,
                     Err(error) => {
                         return Err(crate::SessionError::CheckpointAllocation {
                             index: i,
-                            bytes: source.checkpoint_bytes()?,
+                            bytes: match self.plan {
+                                ReadbackPlan::Profile(profile) => profile.destination_bytes()?,
+                                _ => source.checkpoint_bytes()?,
+                            },
                             source: error,
                         });
                     }
@@ -239,6 +270,7 @@ impl ResidentState {
         &'a self,
         host: &'a HostTensorAllocator,
         i: usize,
+        fill: Option<&'a PrefixFill<'a>>,
     ) -> Result<impl FnOnce() -> Result<PendingHostTensor> + 'a> {
         let owner = host.provider();
         let value = &self.values[i];
@@ -256,13 +288,26 @@ impl ResidentState {
             slot: slot.name.clone(),
             source,
         };
+        let prefix = fill.map(|f| ReadbackPrefix {
+            bytes: f.readback_bytes(),
+            destination_bytes: f.destination_bytes(),
+        });
+        let dims = fill.map_or(dims, |f| &f.seed().shape);
         let read = self
             .layout
             .stream
-            .reserve_readback_in(value, owner)
+            .reserve_readback_in(value, owner, prefix)
             .map_err(failure)?;
         Ok(move || {
             let mut bytes = read().map_err(failure)?;
+            if nxrt_ir::checked_expected_bytes(slot.dtype, dims) != Some(bytes.len()) {
+                return Err(rejected(format!(
+                    "resident slot {:?} returned {} Host bytes for {:?} {dims:?}. Rebuild the readback with the destination profile",
+                    slot.name,
+                    bytes.len(),
+                    slot.dtype
+                )));
+            }
             let buffer = bytes.take_allocation(owner).ok_or_else(|| rejected(format!(
                 "resident slot {:?} readback lost exclusive Host ownership. Use the same allocation provider throughout the transfer",
                 slot.name
@@ -273,7 +318,16 @@ impl ResidentState {
             let tensor = unsafe {
                 Tensor::from_owned_buffer(owner.clone(), slot.dtype, dims.clone(), buffer)
             };
-            Ok(PendingHostTensor::new(tensor))
+            let mut output = PendingHostTensor::new(tensor);
+            if let Some(fill) = fill {
+                fill.write(
+                    PrefixSource::Staged(fill.readback_bytes()),
+                    fill.seed().try_as_host_bytes()?,
+                    output.unique_host_bytes_mut()?,
+                )
+                .map_err(|e| failure(nxrt_ep_api::EpError::KernelFailed(e.to_string())))?;
+            }
+            Ok(output)
         })
     }
 }

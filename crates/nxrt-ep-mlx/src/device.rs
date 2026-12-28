@@ -44,6 +44,7 @@ struct Loaded {
 
 struct Stored {
     handle: usize,
+    dtype: u32,
     host_views: HashMap<(u32, Vec<i64>), usize>,
     bytes: usize,
     thread: ThreadId,
@@ -170,7 +171,21 @@ fn metadata(
     Ok((data, shape, dtype, bytes))
 }
 
-fn load(data: *const c_void, bytes: usize, dtype: u32, shape: &[i64]) -> Result<Loaded, MlxError> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Access {
+    Exact,
+    // The transfer consumes only the requested bytes. Never expose a
+    // larger backing array to a graph input or another Device binding.
+    HostCopy,
+}
+
+fn load(
+    data: *const c_void,
+    bytes: usize,
+    dtype: u32,
+    shape: &[i64],
+    access: Access,
+) -> Result<Loaded, MlxError> {
     if bytes == 0 {
         let (shape, mlx_dtype) = if crate::registry::is_movable(dtype) {
             (
@@ -209,9 +224,19 @@ fn load(data: *const c_void, bytes: usize, dtype: u32, shape: &[i64]) -> Result<
             "MLX device tensor exceeds its allocation; check shape and output bindings".into(),
         );
     }
-    let entry = allocation.entries.get(&offset)
-        .filter(|entry| entry.bytes == bytes)
-        .ok_or("MLX device tensor has no initialized payload; upload data or bind a producer output first")?;
+    let entry = allocation.entries.get(&offset).ok_or(
+        "MLX device tensor has no initialized payload; upload data or bind a producer output first",
+    )?;
+    let is_prefix = access == Access::HostCopy
+        && bytes < entry.bytes
+        && dtype == entry.dtype
+        && crate::registry::is_movable(dtype);
+    if bytes != entry.bytes && !is_prefix {
+        return Err(format!(
+            "MLX device binding requests {bytes} bytes from a {} byte payload. Bind the entire tensor or read a same-dtype prefix to Host",
+            entry.bytes
+        ));
+    }
     if entry.thread != std::thread::current().id() {
         return Err("MLX device tensors must be consumed on their producer's run thread; keep inference and device-tensor transfers on one thread".into());
     }
@@ -219,7 +244,14 @@ fn load(data: *const c_void, bytes: usize, dtype: u32, shape: &[i64]) -> Result<
         ctx: entry.handle as *mut c_void,
     }));
     let mut array = borrowed.retained()?;
+    drop(index);
     let stream_kind = default_stream_kind(dtype, array.dtype());
+    if is_prefix {
+        if array.dtype() != mlx_dtype_from_onnx(dtype) || !bytes.is_multiple_of(array.itemsize()) {
+            return Err("MLX readback requires a prefix of whole elements in the original Device dtype. Request the complete tensor for reinterpretation".into());
+        }
+        return Ok(Loaded { array, stream_kind });
+    }
     if crate::registry::is_movable(dtype) && array.dtype() != mlx_dtype_from_onnx(dtype) {
         let actual_dtype = array.dtype();
         let declared_dtype = mlx_dtype_from_onnx(dtype);
@@ -267,7 +299,7 @@ fn load(data: *const c_void, bytes: usize, dtype: u32, shape: &[i64]) -> Result<
     Ok(Loaded { array, stream_kind })
 }
 
-fn store(data: *const c_void, bytes: usize, _dtype: u32, array: &Array) -> Result<(), MlxError> {
+fn store(data: *const c_void, bytes: usize, dtype: u32, array: &Array) -> Result<(), MlxError> {
     if array.size().checked_mul(array.itemsize()) != Some(bytes) {
         return Err(
             "MLX device output byte count differs from the ORT tensor; check dtype and shape"
@@ -296,6 +328,7 @@ fn store(data: *const c_void, bytes: usize, _dtype: u32, array: &Array) -> Resul
     allocation.entries.insert(
         offset,
         Stored {
+            dtype,
             handle: retained.as_raw().ctx as usize,
             host_views: HashMap::new(),
             bytes,
@@ -316,7 +349,7 @@ fn loaded_array(
         return Ok(None);
     }
     let (data, shape, dtype, bytes) = metadata(api, value)?;
-    Ok(Some(load(data, bytes, dtype, &shape)?))
+    Ok(Some(load(data, bytes, dtype, &shape, Access::Exact)?))
 }
 
 pub(crate) fn array(
@@ -550,8 +583,13 @@ unsafe extern "C" fn copy_tensors(
                             "MLX device transfer requires matching shapes and dtypes".into()
                         );
                     }
-                    if let Some(array) = array(api, source)? {
-                        if !assign(api, destination, &array)? {
+                    if enabled() && is_device_tensor(api, source)? {
+                        if is_device_tensor(api, destination)? {
+                            let source = load(data, bytes, dtype, &shape, Access::Exact)?;
+                            store(dst, bytes, dtype, &source.array)?;
+                        } else {
+                            let Loaded { array, .. } =
+                                load(data, bytes, dtype, &shape, Access::HostCopy)?;
                             let tracer = crate::trace::tracer();
                             let mut arrays = VectorArray::new();
                             arrays.append(array.as_raw());
@@ -562,7 +600,14 @@ unsafe extern "C" fn copy_tensors(
                             }
                             let started = tracer.active().then(std::time::Instant::now);
                             if bytes > 0 {
-                                ptr::copy(array.data_bytes(), dst.cast_mut().cast(), bytes);
+                                let contiguous = crate::shadow::ensure_row_contiguous_array(
+                                    &array, None, None, true,
+                                )?;
+                                let source = contiguous.as_ref().unwrap_or(&array);
+                                // A Host prefix starts at the retained entry. The
+                                // allocation size and destination descriptor were
+                                // checked above. Never copy the unused suffix.
+                                ptr::copy(source.data_bytes(), dst.cast_mut().cast(), bytes);
                             }
                             if let Some(started) = started {
                                 tracer.record_copyout(false, bytes as u64, started.elapsed());
@@ -729,12 +774,51 @@ mod tests {
             std::mem::size_of::<f32>(),
             ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
             &[1],
+            Access::Exact,
         );
         let Err(error) = result else {
             panic!("foreign GPU pointer unexpectedly imported");
         };
         assert!(error.contains("not backed by its public device allocator"));
         assert!(error.contains("copy it to CPU with the owning execution provider"));
+    }
+
+    #[test]
+    fn only_host_copy_can_borrow_a_shorter_initialized_payload() {
+        let dtype = ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
+        let values = [1_f32, 2., 3., 4.];
+        let array = Array::from_data(values.as_ptr().cast(), &[2, 2], mlx::mlx_dtype__MLX_FLOAT32);
+        // SAFETY: these callbacks ignore their allocator argument. Free
+        // exactly this device token after the last access on this thread.
+        let token = unsafe { allocate(ptr::null_mut(), 32) };
+        assert!(!token.is_null());
+        store(token, 16, dtype, &array).unwrap();
+        assert!(load(token, 12, dtype, &[3], Access::HostCopy).is_ok());
+        assert!(load(token, 12, dtype, &[3], Access::Exact).is_err());
+        assert!(load(token, 20, dtype, &[5], Access::HostCopy).is_err());
+        assert!(load(token, 11, dtype, &[3], Access::HostCopy).is_err());
+        assert!(
+            load(
+                token,
+                12,
+                ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32,
+                &[3],
+                Access::HostCopy
+            )
+            .is_err()
+        );
+        assert!(
+            load(
+                token.wrapping_byte_add(4),
+                12,
+                dtype,
+                &[3],
+                Access::HostCopy
+            )
+            .is_err()
+        );
+        assert!(load(token, 16, dtype, &[2, 2], Access::Exact).is_ok());
+        unsafe { free(ptr::null_mut(), token) };
     }
 
     #[test]

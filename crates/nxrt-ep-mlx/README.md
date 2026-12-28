@@ -82,6 +82,12 @@ submitting thread. It provides no external Metal event or queue handle.
 The [hardware test](../../docs/validation/state-kv/README.md#reuse-recovery-copies-during-device-handoff)
 moves a two-slot writer from CPU through two MLX programs and back.
 
+A Device → Host copy may read a shorter prefix starting at an initialized
+array binding. Keep the original numeric dtype and request whole elements.
+MLX makes noncontiguous arrays row-contiguous before copying. The requested
+byte count bounds the Host transfer, independent of internal MLX workspace.
+Graph inputs and Device → Device copies still require the full byte extent.
+
 ## Implementation
 
 * [nxrt-mlx-sys](../nxrt-mlx-sys) generates the mlx-c bindings and bridges

@@ -45,7 +45,7 @@ impl ResidentState {
         let source = self.preferred_standby(None).map_or(self, Arc::as_ref);
         let mut readback = source.readback(host);
         if let Some(Recovery::Host(saved)) = &self.recovery {
-            readback.saved = Some(saved);
+            readback.plan = super::ReadbackPlan::Saved(saved);
         }
         (source, readback)
     }
@@ -199,7 +199,7 @@ impl FeedbackSession {
         if !Arc::ptr_eq(&self.spec.0, &host.spec.0) {
             return Err(rejected("foreign checkpoint spec. Bind the Host session with the source TensorStateSpec and weight group".into()));
         }
-        self.check_slot_profiles(|i| &host.values[i])
+        self.check_slot_profiles(|i| &host.values[i].shape)
     }
 }
 
