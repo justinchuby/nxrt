@@ -154,6 +154,11 @@ when the graph cannot split; all effective pins must agree. Explicit resource
 admission can compare such offers across providers without splitting the
 graph. The provider compiles the bodies under the same Host resource scope.
 A partial offer cannot turn a control-flow body into a region boundary.
+The native graph compiler treats a single control-flow owner and its nested
+bodies as one closed tensor region. Discovery and compilation use the same
+private lowering before checking leaf support. Newly introduced literals
+stay private. For kernel-owned results, actual shapes must satisfy the
+original port constraints, including the ABI slots of lexical captures.
 In Host cover planning with pins or exclusions, a hardware limit on a required
 owner is reported before asking for offers when there is no standalone
 alternative. An unassigned node can still be covered by another provider.

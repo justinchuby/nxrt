@@ -54,6 +54,13 @@ pub(super) enum TensorProgramPolicy {
 }
 
 impl BodyOutputContract {
+    const GRAPH_KERNEL: Self = Self {
+        storage: TensorBodyOutputStorage::KernelOwned,
+        selected_host_region: false,
+        owns_random: false,
+        whole_caller_bound_region: false,
+    };
+
     fn for_request(request: &TensorBodyRequest<'_>, selected_host_region: bool) -> Self {
         let owns_random = selected_host_region
             && request.output_storage == TensorBodyOutputStorage::KernelOwned
@@ -131,8 +138,8 @@ impl NativeGraphCompiler {
                 node.op_type
             )));
         }
-        let boundary = Self::boundary(graph, node);
-        for &value in &boundary {
+        let mut inputs = Self::boundary(graph, node);
+        for &value in &inputs {
             if graph.is_constant_initializer(value)
                 && graph
                     .initializers()
@@ -145,62 +152,28 @@ impl NativeGraphCompiler {
                 )));
             }
         }
-        let mut program = graph
-            .isolate_region(
-                &[node.id()],
-                &boundary,
-                &node.output_values().collect::<Vec<_>>(),
-            )
-            .map_err(|error| EpError::KernelFailed(error.to_string()))?;
-        let runtime: Vec<_> = boundary
-            .into_iter()
-            .filter(|value| {
-                !(graph.is_constant_initializer(*value)
-                    && graph
-                        .initializers()
-                        .get(value)
-                        .is_some_and(|weight| self.weights.bytes(weight).is_some()))
-            })
-            .collect();
-        // Runtime boundary arguments are explicitly rebound on each call. An
-        // unavailable immutable declaration is not fabricated as retained data.
-        for value in &runtime {
-            program.remove_initializer(*value);
-            program.remove_sparse_initializer(*value);
-        }
-        program.set_inputs(runtime);
-        self.prepare_program(program, provider, false)
-    }
-
-    fn prepare_program(
-        &self,
-        program: Graph,
-        provider: &dyn ExecutionProvider,
-        check_owned_shapes: bool,
-    ) -> nxrt_ep_api::Result<PreparedGraph> {
-        if program
-            .inputs()
-            .iter()
-            .chain(program.outputs())
-            .any(|&value| {
-                program
-                    .value(value)
-                    .tensor_dtype()
-                    .is_none_or(|dtype| dtype.bit_size() == 0)
-            })
-        {
+        // Immutable captures stay with their retained source owner. The
+        // tensor-body extractor removes initializer defaults on runtime ports.
+        inputs.retain(|&value| !graph.is_constant_initializer(value));
+        let outputs: Vec<_> = node.output_values().collect();
+        if inputs.iter().chain(&outputs).any(|&value| {
+            graph
+                .try_value(value)
+                .is_some_and(|v| v.tensor_dtype().is_none_or(|dtype| dtype.bit_size() == 0))
+        }) {
             return Ok(PreparedGraph::Declined("native graph boundaries require fixed-width tensor metadata; provide known tensor dtypes instead of string or container boundaries".into()));
         }
-        // Discovery only asks the registered source operators about metadata.
-        // The native build applies EP passes once, with its real ownership and
-        // admission context; capability queries must not fold/pack weight bytes.
-        if let Some(reason) = self.unsupported_reason(&program, provider, program.opset_imports()) {
-            return Ok(PreparedGraph::Declined(reason));
-        }
-        Ok(PreparedGraph::Ready {
-            graph: Box::new(program),
-            check_owned_shapes,
-        })
+        let request = TensorBodyRequest {
+            initializer_resolver: None,
+            execution_resources: None,
+            output_storage: BodyOutputContract::GRAPH_KERNEL.storage,
+            scope: GraphKernelScope::Unscoped,
+            graph,
+            nodes: &[node.id()],
+            inputs: &inputs,
+            outputs: &outputs,
+        };
+        self.prepare_tensor_body(&request, provider, BodyOutputContract::GRAPH_KERNEL)
     }
 
     fn unsupported_reason(
@@ -461,31 +434,19 @@ impl GraphKernelCompiler for NativeGraphCompiler {
                 shapes.len()
             )));
         }
-        let graph = match self.prepare(request.graph, request.node, leaf_provider.as_ref())? {
-            PreparedGraph::Ready { graph, .. } => *graph,
-            PreparedGraph::Declined(reason) => {
-                return Err(EpError::KernelFailed(format!(
-                    "compile native graph node #{}: {reason}",
-                    request.node.id().0
-                )));
-            }
-        };
-        Ok(Box::new(self.compile_program(
-            graph,
+        let prepared = self.prepare(request.graph, request.node, leaf_provider.as_ref())?;
+        self.compile_program(
+            prepared,
+            request.graph,
             request.inputs,
             leaf_provider,
             HostProgramBuild {
-                output: BodyOutputContract {
-                    storage: TensorBodyOutputStorage::KernelOwned,
-                    selected_host_region: false,
-                    owns_random: false,
-                    whole_caller_bound_region: false,
-                },
+                output: BodyOutputContract::GRAPH_KERNEL,
                 label: &format!("native graph node #{}", request.node.id().0),
                 resources: request.execution_resources,
                 pass_context: None,
             },
-        )?))
+        )
     }
 
     fn compile_tensor_body(
@@ -666,21 +627,11 @@ impl NativeGraphCompiler {
             return Err(EpError::KernelFailed("native tensor-body compilation requires a host-accessible provider; use a device tensor-body compiler for device execution".into()));
         }
         let output = BodyOutputContract::for_request(&request, pass_context.is_some());
-        let (graph, check_owned_shapes) =
-            match self.prepare_tensor_body(&request, leaf_provider.as_ref(), output)? {
-                PreparedGraph::Ready {
-                    graph,
-                    check_owned_shapes,
-                } => (*graph, check_owned_shapes),
-                PreparedGraph::Declined(reason) => {
-                    return Err(EpError::KernelFailed(format!(
-                        "compile native tensor body: {reason}"
-                    )));
-                }
-            };
+        let prepared = self.prepare_tensor_body(&request, leaf_provider.as_ref(), output)?;
         let boundary: Vec<_> = request.inputs.iter().copied().map(Some).collect();
-        let kernel = self.compile_program(
-            graph,
+        self.compile_program(
+            prepared,
+            request.graph,
             &boundary,
             leaf_provider,
             HostProgramBuild {
@@ -689,17 +640,7 @@ impl NativeGraphCompiler {
                 resources: request.execution_resources,
                 pass_context,
             },
-        )?;
-        let kernel = if check_owned_shapes {
-            kernel.with_source_shapes(SourceHostShapes::new(
-                request.graph,
-                request.inputs,
-                request.outputs,
-            ))?
-        } else {
-            kernel
-        };
-        Ok(Box::new(kernel))
+        )
     }
     fn admits_host_region(
         &self,
@@ -858,7 +799,6 @@ impl NativeGraphCompiler {
             return Ok(PreparedGraph::Declined(reason));
         }
         let mut graph = request.isolate()?;
-        let mut check_owned_shapes = false;
         if output.requires_scoped_host_proof() {
             if let Err(reason) =
                 Self::validate_scoped_host_body(&graph, leaf, output, false, "native tensor body")
@@ -892,46 +832,62 @@ impl NativeGraphCompiler {
                 }
                 graph = expanded;
             }
-            let lowered = match leaf.lower_closed_region(&graph) {
-                Ok(lowered) => lowered,
-                Err(nxrt_ir::graph_rewrite::OptimizerError::ProviderDeclined {
-                    reason, ..
-                }) => {
-                    return Ok(PreparedGraph::Declined(reason));
-                }
-                Err(error) => {
-                    return Err(EpError::KernelFailed(format!(
-                        "prepare native tensor body on '{}': {error}",
-                        leaf.name(),
-                    )));
-                }
-            };
-            if let Some(lowered) = lowered {
-                if !Self::preserves_source_ports(&graph, &lowered, output) {
-                    return Ok(PreparedGraph::Declined(
-                        "private lowering changed the source port order, dtype, shape, or layout"
-                            .into(),
-                    ));
-                }
-                graph = lowered;
+        }
+        // Every closed body, including a lone control-flow owner, uses the
+        // same private conversion. Discovery stays metadata-only. Folding
+        // and packing still require the execution context at compile time.
+        let lowered = match leaf.lower_closed_region(&graph) {
+            Ok(lowered) => lowered,
+            Err(nxrt_ir::graph_rewrite::OptimizerError::ProviderDeclined { reason, .. }) => {
+                return Ok(PreparedGraph::Declined(reason));
             }
-            if output.is_selected_owned() {
-                check_owned_shapes = match Self::needs_owned_shape_validation(request, &graph) {
-                    Ok(needed) => needed,
-                    Err(reason) => return Ok(PreparedGraph::Declined(reason.into())),
-                };
+            Err(error @ nxrt_ir::graph_rewrite::OptimizerError::RequiredRewrite { .. })
+                if !output.requires_scoped_host_proof() =>
+            {
+                return Ok(PreparedGraph::Declined(error.to_string()));
             }
-            if let Err(reason) = Self::validate_scoped_host_body(
+            Err(error) => {
+                return Err(EpError::KernelFailed(format!(
+                    "prepare native tensor body on '{}': {error}",
+                    leaf.name(),
+                )));
+            }
+        };
+        if let Some(lowered) = lowered {
+            if !Self::preserves_source_ports(&graph, &lowered, output) {
+                return Ok(PreparedGraph::Declined(
+                    "private lowering changed the source port order, dtype, shape, or layout"
+                        .into(),
+                ));
+            }
+            graph = lowered;
+        }
+        let check_owned_shapes = if output.storage == TensorBodyOutputStorage::KernelOwned {
+            match Self::needs_owned_shape_validation(request, &graph) {
+                Ok(needed) => needed,
+                Err(reason) => return Ok(PreparedGraph::Declined(reason.into())),
+            }
+        } else {
+            false
+        };
+        if output.requires_scoped_host_proof()
+            && let Err(reason) = Self::validate_scoped_host_body(
                 &graph,
                 leaf,
                 output,
                 false,
                 "lowered native tensor body",
-            ) {
-                return Ok(PreparedGraph::Declined(reason.to_string()));
-            }
+            )
+        {
+            return Ok(PreparedGraph::Declined(reason.to_string()));
         }
-        self.prepare_program(graph, leaf, check_owned_shapes)
+        if let Some(reason) = self.unsupported_reason(&graph, leaf, graph.opset_imports()) {
+            return Ok(PreparedGraph::Declined(reason));
+        }
+        Ok(PreparedGraph::Ready {
+            graph: Box::new(graph),
+            check_owned_shapes,
+        })
     }
 
     fn preserves_source_ports(source: &Graph, lowered: &Graph, output: BodyOutputContract) -> bool {
@@ -963,7 +919,7 @@ impl NativeGraphCompiler {
             && source
                 .outputs()
                 .iter()
-                .all(|&id| same_port(id, output.is_selected_owned()))
+                .all(|&id| same_port(id, output.storage == TensorBodyOutputStorage::KernelOwned))
     }
 
     fn needs_owned_shape_validation(
@@ -1366,17 +1322,31 @@ impl NativeGraphCompiler {
 
     fn compile_program(
         &self,
-        mut graph: Graph,
+        prepared: PreparedGraph,
+        source: &Graph,
         input_boundary: &[Option<ValueId>],
         leaf_provider: Arc<dyn ExecutionProvider>,
         build: HostProgramBuild<'_>,
-    ) -> nxrt_ep_api::Result<NativeGraphKernel<Executor>> {
+    ) -> nxrt_ep_api::Result<Box<dyn Kernel>> {
         let HostProgramBuild {
             output,
             label: context,
             resources: execution_resources,
             pass_context,
         } = build;
+        let (mut graph, check_owned_shapes) = match prepared {
+            PreparedGraph::Ready {
+                graph,
+                check_owned_shapes,
+            } => (*graph, check_owned_shapes),
+            PreparedGraph::Declined(reason) => {
+                return Err(EpError::KernelFailed(format!(
+                    "compile {context}: {reason}"
+                )));
+            }
+        };
+        let source_shapes = check_owned_shapes
+            .then(|| SourceHostShapes::new(source, graph.inputs(), graph.outputs()));
         if output.requires_scoped_host_proof()
             && let Some(expected) = execution_resources
             && !Arc::ptr_eq(
@@ -1388,13 +1358,11 @@ impl NativeGraphCompiler {
                 "{context} needs additional initializer sources outside its caller's resource envelope; bind the source mappings before compiling scoped Host regions",
             )));
         }
-        let output_slots = graph.outputs().len();
         let admitted_control_flow = !graph.subgraphs().is_empty();
-        let selected_ports = output
-            .selected_host_region
-            .then(|| (graph.inputs().to_vec(), graph.outputs().to_vec()));
-        let mut inputs = Vec::new();
-        for value in graph.inputs().to_vec() {
+        let input_ids = graph.inputs().to_vec();
+        let output_ids = graph.outputs().to_vec();
+        let mut inputs = Vec::with_capacity(input_ids.len());
+        for &value in &input_ids {
             let slot = input_boundary.iter().position(|&input| input == Some(value)).ok_or_else(|| EpError::KernelFailed(format!("{context} has no ABI slot for capture {:?} (value#{}); send the complete graph and lexical input boundary", graph.value(value).name, value.0)))?;
             let name = if let Some(name) = graph
                 .value(value)
@@ -1433,11 +1401,9 @@ impl NativeGraphCompiler {
         if executor.execution_provider_fallback_report().is_some() {
             return Err(EpError::KernelFailed("native graph compilation changed execution providers; decline this claim instead of switching resource contexts".into()));
         }
-        if selected_ports.is_some_and(|(inputs, outputs)| {
-            inputs != executor.graph.inputs() || outputs != executor.graph.outputs()
-        }) {
+        if input_ids != executor.graph.inputs() || output_ids != executor.graph.outputs() {
             return Err(EpError::KernelFailed(format!(
-                "{context} optimization changed the ordered ports; keep the original selected region boundary"
+                "{context} optimization changed the ordered ports; keep the original region boundary"
             )));
         }
         if output.allows_private_bodies()
@@ -1459,14 +1425,18 @@ impl NativeGraphCompiler {
         }
         // The child's initializer catalog is derived without changing the
         // caller's prepared envelope, which remains the invocation contract.
-        NativeGraphKernel::new(
+        let kernel = NativeGraphKernel::new(
             executor,
             execution_resources.cloned(),
             inputs,
             input_boundary.len(),
-            output_slots,
+            output_ids.len(),
             output.storage,
-        )
+        )?;
+        Ok(Box::new(match source_shapes {
+            Some(shapes) => kernel.with_source_shapes(shapes)?,
+            None => kernel,
+        }))
     }
 }
 
