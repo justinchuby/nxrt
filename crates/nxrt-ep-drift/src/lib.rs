@@ -1187,6 +1187,18 @@ fn admission_input_shape(node: &Node, opset: u64, shapes: &[Shape]) -> Option<Ve
             .map(|(axis, d)| {
                 d.as_static().or_else(|| match axis {
                     0 => Some(1),
+                    // Per-channel affine vectors constrain C even after a
+                    // dynamic Reshape. Older GroupNormalization uses groups.
+                    1 if matches!(
+                        node.op_type.as_str(),
+                        "InstanceNormalization" | "BatchNormalization"
+                    ) || (node.op_type == "GroupNormalization" && opset >= 21) =>
+                    {
+                        let [channels] = shapes.get(1)?.as_slice() else {
+                            return None;
+                        };
+                        channels.as_static().filter(|&n| n > 0)
+                    }
                     1 => None,
                     _ if node.op_type == "ConvTranspose" => {
                         region::Deconvolution::representative_extent(
@@ -1200,9 +1212,9 @@ fn admission_input_shape(node: &Node, opset: u64, shapes: &[Shape]) -> Option<Ve
             })
             .collect();
     }
-    let prefix = if node.op_type == "Gemm" {
+    if node.op_type == "Gemm" {
+        use nxrt_ir::gemm::{GemmAxes, ND_GEMM_OPSET};
         if shape.len() < 2
-            || (opset < nxrt_ir::gemm::ND_GEMM_OPSET && shape.len() != 2)
             || node.attr("transA").is_some_and(|v| v.as_int() != Some(0))
             || shapes
                 .get(2)
@@ -1210,14 +1222,35 @@ fn admission_input_shape(node: &Node, opset: u64, shapes: &[Shape]) -> Option<Ve
         {
             return None;
         }
-        shape.len() - 1
-    } else {
-        1
-    };
+        let weights = shapes.get(1)?;
+        let trans_b = match node.attr("transB").map(|value| value.as_int()) {
+            None | Some(Some(0)) => false,
+            Some(Some(1)) => true,
+            _ => return None,
+        };
+        let axes = GemmAxes::new(
+            shape.len(),
+            weights.len(),
+            false,
+            trans_b,
+            opset >= ND_GEMM_OPSET,
+        )
+        .ok()?;
+        let k = weights[axes.b_k].as_static().filter(|&n| n > 0)?;
+        return Some(
+            shape
+                .iter()
+                .map(|d| {
+                    d.as_static()
+                        .unwrap_or(if *d == shape[axes.a_k] { k } else { 1 })
+                })
+                .collect(),
+        );
+    }
     shape
         .iter()
         .enumerate()
-        .map(|(i, d)| d.as_static().or_else(|| (i < prefix).then_some(1)))
+        .map(|(i, d)| d.as_static().or_else(|| (i == 0).then_some(1)))
         .collect()
 }
 
@@ -3414,6 +3447,42 @@ mod tests {
     }
 
     #[test]
+    fn symbolic_channel_admission_requires_per_channel_affine() {
+        use nxrt_ir::{Dim, SymbolId, ValueId, static_shape};
+        let sym = |i| Dim::Symbolic(SymbolId(i));
+        let input = vec![sym(0), sym(1), sym(2), sym(3)];
+        for op in [
+            "GroupNormalization",
+            "InstanceNormalization",
+            "BatchNormalization",
+        ] {
+            let mut node = Node::new(
+                NodeId(0),
+                op,
+                vec![Some(ValueId(0)), Some(ValueId(1)), Some(ValueId(2))],
+                vec![ValueId(3)],
+            );
+            let mut shapes = vec![input.clone(), static_shape([8]), static_shape([8])];
+            if op == "GroupNormalization" {
+                node.attributes
+                    .insert("num_groups".into(), Attribute::Int(4));
+                assert_eq!(admission_input_shape(&node, 20, &shapes), None);
+                let accepts = |shape| {
+                    region::Normalization::new(&node, 29, &[shape, vec![8], vec![8]]).is_some()
+                };
+                assert!(accepts(vec![2, 8, 5, 32]));
+                assert!(!accepts(vec![2, 4, 5, 32]));
+            }
+            assert_eq!(
+                admission_input_shape(&node, 29, &shapes),
+                Some(vec![1, 8, 1, 1])
+            );
+            shapes[1] = vec![sym(1)];
+            assert_eq!(admission_input_shape(&node, 29, &shapes), None);
+        }
+    }
+
+    #[test]
     fn transposed_convolution_admits_symbolic_lengths_with_cropping() {
         use nxrt_ir::{Dim, SymbolId, ValueId, static_shape};
         let mut node = Node::new(
@@ -3449,7 +3518,7 @@ mod tests {
     }
 
     #[test]
-    fn symbolic_gemm_only_specializes_independent_rows() {
+    fn symbolic_gemm_uses_the_stored_weight_orientation() {
         use nxrt_ir::{Dim, SymbolId, static_shape};
         let mut n = Node::new(NodeId(0), "Gemm", vec![], vec![]);
         let seq = Dim::Symbolic(SymbolId(0));
@@ -3464,7 +3533,13 @@ mod tests {
         assert_eq!(admission_input_shape(&n, 29, &shapes), None);
         shapes.pop();
         shapes[0][2] = seq;
+        assert_eq!(admission_input_shape(&n, 29, &shapes), Some(vec![3, 8, 8]));
+        shapes[0][2] = Dim::Symbolic(SymbolId(1));
+        n.attributes.insert("transB".into(), Attribute::Int(1));
+        assert_eq!(admission_input_shape(&n, 29, &shapes), Some(vec![3, 1, 16]));
+        shapes[1][1] = seq;
         assert_eq!(admission_input_shape(&n, 29, &shapes), None);
+        shapes[1] = static_shape([16, 8]);
         shapes[0][2] = Dim::Static(8);
         n.attributes.insert("transA".into(), Attribute::Int(1));
         assert_eq!(admission_input_shape(&n, 29, &shapes), None);
