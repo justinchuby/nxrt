@@ -323,6 +323,12 @@ impl SessionRegistry {
         Ok(evicted)
     }
 
+    /// Reject a known conflict before allocating a child. This snapshot
+    /// reserves nothing, so publication must still call prepare_fork.
+    pub(crate) fn check_fork(&self, client_id: &str) -> Result<(), SessionRegistryError> {
+        self.fork_slot(client_id).map(drop)
+    }
+
     /// Reserve a publication decision without evicting any conversation.
     /// The closure holds the registry lock. Only check cancellation and
     /// publish here. Drop it before running any cleanup or sending a reply.
@@ -330,8 +336,16 @@ impl SessionRegistry {
         &self,
         client_id: String,
     ) -> Result<impl FnOnce(ModelSessionPlacement) + '_, SessionRegistryError> {
-        let mut inner = self.lock()?;
-        if inner.sessions.contains_key(&client_id) {
+        let mut inner = self.fork_slot(&client_id)?;
+        Ok(move |binding| inner.bind(client_id, binding))
+    }
+
+    fn fork_slot(
+        &self,
+        client_id: &str,
+    ) -> Result<std::sync::MutexGuard<'_, SessionRegistryInner>, SessionRegistryError> {
+        let inner = self.lock()?;
+        if inner.sessions.contains_key(client_id) {
             return Err(SessionRegistryError::AlreadyBound);
         }
         if inner.sessions.len() >= self.max_sessions {
@@ -339,7 +353,7 @@ impl SessionRegistry {
                 bound: self.max_sessions,
             });
         }
-        Ok(move |binding| inner.bind(client_id, binding))
+        Ok(inner)
     }
 
     pub(crate) fn publish_migration(

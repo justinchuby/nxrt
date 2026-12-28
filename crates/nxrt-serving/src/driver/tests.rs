@@ -1034,8 +1034,7 @@ mod admission_tests {
             assert!(branch("busy").await.is_err());
             drop(busy);
 
-            // A duplicate ID refuses after private restore. Nothing leaks,
-            // even with only one physical slot per worker.
+            // Refuse a duplicate before reserving the peer's only slot.
             let err = branch("parent").await.unwrap_err();
             assert!(
                 matches!(err, SessionMigrationError::Refused(ref e) if e.is::<crate::session::SessionRegistryError>()),
@@ -1077,6 +1076,72 @@ mod admission_tests {
             assert!(registry.inspect_placement("stale")?.is_none());
             driver.shutdown();
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn portable_peer_branch_rechecks_the_slot_after_queued_competition() -> anyhow::Result<()>
+    {
+        use crate::session::SessionRegistryError;
+
+        let driver = portable_decoder(3)?;
+        let registry = SessionRegistry::new(2);
+        let parent = driver
+            .register_session(&registry, "parent".into(), Some(WorkerId::new(1)), None)
+            .await?;
+        session_turn(&driver, &registry, "parent", vec![1]).await?;
+        let point = driver
+            .checkpoint_session(registry.clone(), "parent".into(), Default::default())
+            .await?;
+        let branch = |id: &str| driver.fork_checkpoint(&point, WorkerId::PRIMARY, id.to_owned());
+        let release = block_worker(&driver).await;
+        let mut pending = std::pin::pin!(branch("child"));
+        tokio::select! {
+            biased;
+            result = &mut pending => panic!("blocked peer completed: {result:?}"),
+            () = std::future::ready(()) => {}
+        }
+        assert!(registry.leases().is_held(&parent.binding));
+        let winner = driver
+            .register_session(&registry, "child".into(), Some(WorkerId::new(2)), None)
+            .await?;
+        assert!(winner.evicted.is_none());
+        release.send(()).unwrap();
+        assert!(matches!(
+            pending.await,
+            Err(SessionMigrationError::Refused(error))
+                if matches!(error.downcast_ref(), Some(SessionRegistryError::AlreadyBound))
+        ));
+        assert_eq!(driver.worker_statuses()[0].worker.live_sessions, 0);
+        assert_eq!(registry.inspect_placement("child")?, Some(winner.binding));
+
+        // Both refusals must be synchronous while the destination is blocked.
+        let release = block_worker(&driver).await;
+        for id in ["child", "overflow"] {
+            let error = tokio::select! {
+                biased;
+                result = branch(id) => result.unwrap_err(),
+                () = std::future::ready(()) => panic!("dispatched impossible fork {id}"),
+            };
+            let SessionMigrationError::Refused(error) = error else {
+                panic!("unexpected fork outcome: {error:#}");
+            };
+            assert!(matches!(
+                (id, error.downcast_ref()),
+                ("child", Some(SessionRegistryError::AlreadyBound))
+                    | (
+                        "overflow",
+                        Some(SessionRegistryError::ForkAtCapacity { bound: 2 })
+                    )
+            ));
+            assert!(!registry.leases().is_held(&parent.binding));
+        }
+        release.send(()).unwrap();
+        driver
+            .close_session(registry.take_for_close("child")?)
+            .await?;
+        assert_eq!(branch("child").await?.worker, WorkerId::PRIMARY);
+        driver.shutdown();
         Ok(())
     }
 
@@ -3970,13 +4035,15 @@ mod native_fork_publication_tests {
 
         // Hold the registry decision while the worker creates the child.
         // Cancel after engine admission but before publication.
+        let release = admission_tests::block_worker(driver).await;
         let mut pending = fork("cancelled")?;
-        let gate = state.sessions.prepare_fork("gate".into())?;
         tokio::select! {
             biased;
             result = &mut pending => panic!("unexpected publication: {result:?}"),
             _ = tokio::task::yield_now() => {}
         }
+        let gate = state.sessions.prepare_fork("gate".into())?;
+        release.send(()).unwrap();
         tokio::time::timeout(Duration::from_secs(10), async {
             while live() != 2 {
                 tokio::task::yield_now().await;
@@ -4013,7 +4080,14 @@ mod native_fork_publication_tests {
         assert_eq!(driver.session_token_count(child.placement()).await?, 0);
         assert_eq!(live(), 2);
 
-        let error = fork("published")?.await.unwrap_err();
+        // An impossible fork must complete without waiting for the worker.
+        let release = admission_tests::block_worker(driver).await;
+        let error = tokio::select! {
+            biased;
+            result = fork("published")? => result.unwrap_err(),
+            () = std::future::ready(()) => panic!("dispatched a duplicate fork"),
+        };
+        release.send(()).unwrap();
         assert!(matches!(
             error.downcast_ref::<crate::session::SessionRegistryError>(),
             Some(crate::session::SessionRegistryError::AlreadyBound)

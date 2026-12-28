@@ -192,6 +192,7 @@ CASES = {
         "driver::tests::admission_tests::portable_host_checkpoint_clones_share_one_grant_until_last_drop",
         "driver::tests::admission_tests::portable_disk_checkpoint_refuses_overcommit_and_survives_owner_exit",
         "driver::tests::admission_tests::portable_peer_branch_keeps_parent_cut_until_the_parent_advances",
+        "driver::tests::admission_tests::portable_peer_branch_rechecks_the_slot_after_queued_competition",
         "driver::tests::admission_tests::portable_peer_branch_cancel_and_damage_leave_recovery_available",
         "driver::tests::admission_tests::portable_peer_branch_requires_permission_even_when_migration_is_allowed",
         "driver::tests::admission_tests::portable_decoder_moves_between_live_workers",

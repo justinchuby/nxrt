@@ -590,6 +590,11 @@ duplicate child ID or full registry leaves the parent in place. An observed
 cancellation before publication discards the private child. After a lost
 reply, inspect the child ID before retrying.
 
+Local and peer forks check the child ID and registry capacity before
+reserving a worker slot. This check holds no space. If another request
+claims the name or fills the registry during the fork, publication checks
+again under the registry lock and discards the losing child without eviction.
+
 The point continues to protect the parent. The child inherits the Native
 prefix partition and gets a fresh revision. It has no cross-worker
 promotion rights. Use `fork_session` for a same-worker branch that can
