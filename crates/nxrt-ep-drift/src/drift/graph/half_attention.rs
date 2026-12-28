@@ -1,5 +1,5 @@
 //! Sequence-first and head-first attention over flat pairs of FP16 or BF16 elements.
-//! Each group owns a tile of one query row and streams the KV head with online softmax.
+//! Each group streams the KV head for one query or a tile of eight queries.
 use super::*;
 use crate::attention::AttentionSpec;
 
@@ -51,6 +51,144 @@ fn key_splits(rows: i32, keys: i32, vd: i32) -> i32 {
         return 1;
     }
     (2048 / rows).clamp(1, 128).min(keys / 32)
+}
+
+// Dense, noncausal attention only. Preserve the ordered reduction for
+// decode, cache writes, masking, clipping and partial tiles.
+fn can_tile(geometry: [i32; 16]) -> bool {
+    let [_, _, _, q, k, past, d, v, flags, _, cap, _, _, window, ..] = geometry;
+    flags & !4 == 0
+        && past == 0
+        && f32::from_bits(cap as u32) == 0.
+        && window <= 0
+        && q >= 8
+        && q % 8 == 0
+        && k >= 128
+        && k % 32 == 0
+        && d == v
+        && (8..=128).contains(&d)
+        && d % 8 == 0
+}
+
+// A SIMD group owns eight queries for one head. Reuse each K/V block
+// across the queries, keeping the online softmax and both sums in FP32.
+fn tiled_source(geometry: [i32; 16], scale: f32, elem: &str) -> String {
+    let [_, heads, kv_heads, queries, keys, _, width, _, flags, ..] = geometry;
+    let seq = flags & 4 != 0;
+    let q_stride = if seq { heads } else { 1 };
+    let kv_stride = if seq { kv_heads } else { 1 };
+    let ratio = heads / kv_heads;
+    let blocks = width / 8;
+    let q_base = if seq {
+        format!("(b * {queries} + pos) * {heads} + h")
+    } else {
+        format!("bh * {queries} + pos")
+    };
+    let kv_base = if seq {
+        format!("b * {keys} * {kv_heads} + h / {ratio}")
+    } else {
+        format!("(bh / {ratio}) * {keys}")
+    };
+    format!(
+        r#"
+MAIN_FUNCTION($0) {{
+  int tile_id = ucl::GetGroupId<1>();
+  int bh = tile_id / ({queries}/8);
+  int b = bh / {heads}, h = bh % {heads};
+  int pos = (tile_id % ({queries}/8)) * 8;
+  int lane = ucl::GetLocalId<0>();
+  int row = lane >> 2, col = (lane & 3) * 8;
+  int qi = ({q_base}) * {width};
+  int ki = ({kv_base}) * {width};
+  device const {elem}* q = reinterpret_cast<device const {elem}*>(args.query.GetHandle()) + qi;
+  device const {elem}* k = reinterpret_cast<device const {elem}*>(args.key.GetHandle()) + ki;
+  device const {elem}* v = reinterpret_cast<device const {elem}*>(args.value.GetHandle()) + ki;
+  device {elem}* out = reinterpret_cast<device {elem}*>(args.output.GetHandle()) + qi;
+  threadgroup float scores[8][32];
+  threadgroup float factor[8][8];
+  simdgroup_{elem}8x8 query_tile[{blocks}];
+  simdgroup_float8x8 acc[{blocks}];
+  #pragma unroll
+  for (int d=0; d<{blocks}; ++d) {{
+    simdgroup_load(query_tile[d], q+d*8, {q_stride}*{width});
+    acc[d] = simdgroup_float8x8(0.0f);
+  }}
+  float peak = -INFINITY, norm = 0.0f;
+  for (int start=0; start<{keys}; start+=32) {{
+    #pragma unroll
+    for (int j=0; j<32; j+=8) {{
+      simdgroup_float8x8 dot = simdgroup_float8x8(0.0f);
+      #pragma unroll
+      for (int d=0; d<{blocks}; ++d) {{
+        simdgroup_{elem}8x8 kt;
+        simdgroup_load(kt,k+(start+j)*{kv_stride}*{width}+d*8,{kv_stride}*{width},ulong2(0),true);
+        simdgroup_multiply_accumulate(dot,query_tile[d],kt,dot);
+      }}
+      simdgroup_store(dot,&scores[0][j],32);
+    }}
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    float p[8];
+    float next = peak;
+    #pragma unroll
+    for (int i=0;i<8;++i) {{
+      p[i]=scores[row][col+i]*{scale:e}f;
+      next=max(next,p[i]);
+    }}
+    next=max(next,simd_shuffle_xor(next,1));
+    next=max(next,simd_shuffle_xor(next,2));
+    float decay=exp(peak-next);
+    float mass=0.0f;
+    #pragma unroll
+    for(int i=0;i<8;++i) {{
+      float w=exp(p[i]-next);
+      mass+=w;
+      scores[row][col+i]=w;
+    }}
+    mass+=simd_shuffle_xor(mass,1);
+    mass+=simd_shuffle_xor(mass,2);
+    norm=fma(norm,decay,mass);
+    peak=next;
+    factor[row][(lane&3)*2]=decay;
+    factor[row][(lane&3)*2+1]=decay;
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    simdgroup_float8x8 f;
+    simdgroup_load(f,&factor[0][0],8);
+    #pragma unroll
+    for (int d=0;d<{blocks};++d) {{
+      acc[d].thread_elements()[0]*=f.thread_elements()[0];
+      acc[d].thread_elements()[1]*=f.thread_elements()[1];
+    }}
+    #pragma unroll
+    for(int j=0;j<32;j+=8) {{
+      simdgroup_float8x8 prob;
+      simdgroup_load(prob,&scores[0][j],32);
+      #pragma unroll
+      for(int d=0;d<{blocks};++d) {{
+        simdgroup_{elem}8x8 val;
+        simdgroup_load(val,v+(start+j)*{kv_stride}*{width}+d*8,{kv_stride}*{width});
+        simdgroup_float8x8 vf;
+        vf.thread_elements()[0]=float(val.thread_elements()[0]);
+        vf.thread_elements()[1]=float(val.thread_elements()[1]);
+        simdgroup_multiply_accumulate(acc[d],prob,vf,acc[d]);
+      }}
+    }}
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+  }}
+  factor[row][(lane&3)*2]=norm;
+  factor[row][(lane&3)*2+1]=norm;
+  simdgroup_barrier(mem_flags::mem_threadgroup);
+  simdgroup_float8x8 denom;
+  simdgroup_load(denom,&factor[0][0],8);
+  #pragma unroll
+  for(int d=0;d<{blocks};++d) {{
+    simdgroup_{elem}8x8 result;
+    result.thread_elements()[0]={elem}(acc[d].thread_elements()[0]/denom.thread_elements()[0]);
+    result.thread_elements()[1]={elem}(acc[d].thread_elements()[1]/denom.thread_elements()[1]);
+    simdgroup_store(result,out+d*8,{q_stride}*{width});
+  }}
+}}
+"#
+    )
 }
 
 pub(super) fn emit(
@@ -214,6 +352,19 @@ pub(super) fn emit(
         (format!("({head}) * {keys}"), 1)
     };
     let mut bindings = vec![(c"query", query), (c"key", key), (c"value", value)];
+    if parallel && extra.is_empty() && can_tile(geometry) && builder.supports_tensor_ops()? {
+        // SAFETY: exact query and key tiles, with eight-column-aligned
+        // heads. Packed geometry bounds all offsets and output rows.
+        return unsafe {
+            builder.shader(
+                &tiled_source(geometry, scale, elem),
+                &bindings,
+                &[(c"output", tensor(g, *output)?)],
+                Some([32, (rows / 8) as u32, 1]),
+                Some([32, 1, 1]),
+            )
+        };
+    }
     // Private read-only cache specialization. Only the valid prefix and
     // the newly projected rows participate in the online softmax.
     let (history, select) = match extra {
@@ -470,6 +621,31 @@ mod tests {
     }
 
     #[test]
+    fn dense_tiles_require_complete_unmasked_blocks() {
+        let mut geom = [2, 4, 2, 64, 128, 0, 40, 40, 0, 0, 0, 0, 0, 0, 0, 0];
+        for layout in [0, 4] {
+            geom[8] = layout;
+            assert!(can_tile(geom));
+            for (index, value) in [
+                (3, 63),
+                (4, 127),
+                (4, 129),
+                (5, 1),
+                (7, 48),
+                (8, layout | 1),
+                (8, layout | 2),
+                (8, layout | 8),
+                (10, 1f32.to_bits() as i32),
+                (13, 32),
+            ] {
+                let mut other = geom;
+                other[index] = value;
+                assert!(!can_tile(other), "{other:?}");
+            }
+        }
+    }
+
+    #[test]
     fn split_keys_bound_work_and_scratch() {
         assert_eq!(key_splits(16, 4096, 256), 128);
         assert_eq!(key_splits(16, 255, 256), 1);
@@ -547,6 +723,8 @@ mod tests {
                 }
             };
             for (dims, causal, right, sequence_first) in [
+                ([2, 4, 2, 16, 128, 40, 40], false),
+                ([1, 2, 2, 8, 160, 128, 128], false),
                 ([1, 8, 2, 8, 33, 256, 256], false),
                 // 33 keys per split, with a short final split and value stripe.
                 ([1, 4, 2, 3, 259, 128, 129], false),

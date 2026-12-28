@@ -117,6 +117,14 @@ publish just the new block from the GPU. The host still supplies and
 receives dense logical histories. Online softmax accumulates in FP32.
 A local left window requires exact positions and skips padded reuse.
 
+For dense, unmasked FP16 and BF16 attention on Metal 4, a SIMD group
+can stream blocks of 32 keys across eight queries. Both matrix products
+accumulate in FP32. The blockwise softmax changes reduction order, so
+outputs can differ slightly from the row kernel. This path requires
+complete tiles, at least 128 keys, and equal query and value head widths
+divisible by eight up to 128. Masking, windows, soft caps and cache
+updates retain their existing kernels.
+
 For eligible single-query attention with more than 256 keys, Drift
 partitions unpacked FP32 KV across 16 workgroups per query head. The
 merge combines their partial results, so changing split boundaries can
