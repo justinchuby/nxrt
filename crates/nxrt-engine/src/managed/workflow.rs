@@ -15,7 +15,7 @@ use nxrt_metadata::{
 use nxrt_session::InferenceSession;
 pub use package::{
     ManagedEngineBindings, ManagedEntrypoint, ManagedLoadOptions, ManagedPreparation,
-    PreparedWorkflowPackage,
+    ManagedWorkerFactory, PreparedWorkflowPackage,
 };
 use sha2::{Digest, Sha256};
 use std::{cell::OnceCell, collections::BTreeSet};
@@ -192,6 +192,7 @@ enum Driver {
 
 // Resolve file permission before opening any component. Only the opt-in
 // path inspects immutable contents, before ownership passes to providers.
+#[derive(Clone)]
 struct Declaration {
     workflow: nxrt_metadata::WorkflowSpec,
     compiled: nxrt_metadata::lowering::CompiledWorkflow,
@@ -326,7 +327,7 @@ impl ManagedWorkflow {
         tensors: BTreeMap<String, InferenceSession>,
         allocator: HostTensorAllocator,
         scope: crate::ProcessorAllocationScope,
-        assets: Option<nxrt_model_io::PipelineAssets>,
+        assets: Option<Arc<nxrt_model_io::PipelineAssets>>,
     ) -> Result<Self> {
         let Declaration {
             workflow: w,

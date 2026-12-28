@@ -455,7 +455,7 @@ archive or its expanded directory. Both accept `.nxpkg` and
 ```sh
 nxrt show assistant.nxpkg
 nxrt generate assistant.nxpkg --prompt "Hello" --stream
-nxrt-server assistant.nxpkg --model-id assistant --managed-kv paged
+nxrt-server assistant.nxpkg --model-id assistant --managed-kv paged --parallel 2
 ```
 
 `show` reports declared components, ports, state groups and prompt assets.
@@ -471,9 +471,19 @@ use the ordinary driver. An optional `generation` contract controls the
 sampling defaults and permitted sampling overrides. Preset defaults cannot
 replace it. The model declares its tool protocol in `package.tool_protocol`.
 
-The loader passes the selected archive to the worker without reopening it.
-Keep the package immutable. The service currently admits one Native CPU
-owner and one sequence per turn. Concurrent clients queue independently.
+Keep the package immutable while serving it. Managed generation uses one
+Native owner by default (including `--parallel -1`). Set `--parallel N` to
+run up to N independent requests at once. Each owner runs one sequence per
+turn and reserves its own placement resources. Size the shared memory budget
+for all active sessions. Increasing the owner count does not enable batching.
+
+For multiple owners, the loader admits the selected graphs and external
+mappings once. Owners share immutable assets, Host weights and a memory
+authority. Each builds private executable sessions, KV stores and histories.
+In Rust, call `PreparedWorkflowPackage::into_worker_factory` once and call
+`build_worker` on each execution thread. Drop the factory after startup if
+no further workers are needed. For a single owner, `into_engine` avoids
+retaining the full set of source graphs.
 
 Send `X-Session-Id` to reuse a committed history. For plain session chat,
 send the additional content in the last message. The response reports

@@ -360,9 +360,16 @@ zero and overflowing page sizes at load. An addressable 32 MiB page on a
 explicit contiguous bank for that slot admits the same request.
 
 The [HTTP checks](../../../crates/nxrt-server/src/tests/managed_package.rs)
-run the default and paged policies on the relocated archive, then run
-contiguous storage on the expanded directory. Each checks session forks,
-request isolation and streaming through the owner thread.
+run the default policy with one owner and paged storage with two on the
+relocated archive, then contiguous storage on the expanded directory.
+Check session forks, isolation and streaming. Block one request at token
+selection, finish a second on the peer, disconnect the first and retry.
+
+For paged and contiguous storage, move the package after admission and build
+two owners on different threads. Check weight reuse, shared accounting and
+different histories under identical session names. Drop the peer and factory,
+run again and check that releasing the last owner and its response returns
+the Host ledger to zero.
 
 With a dedicated seven-page budget two independent sessions pin six pages.
 Refuse a private append that needs two more. Verify the cursor, both

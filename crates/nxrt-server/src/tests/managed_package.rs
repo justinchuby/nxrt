@@ -47,7 +47,12 @@ async fn post_turn(url: &str, body: Value, session: Option<&str>) -> anyhow::Res
     Ok(text)
 }
 
-async fn exercise(root: &Path, expected: &str, args: &[&str]) -> anyhow::Result<()> {
+async fn exercise(
+    root: &Path,
+    expected: &str,
+    args: &[&str],
+    parallel: ParallelWorkerCount,
+) -> anyhow::Result<()> {
     use clap::Parser;
     #[derive(Parser)]
     struct Runtime {
@@ -61,10 +66,17 @@ async fn exercise(root: &Path, expected: &str, args: &[&str]) -> anyhow::Result<
         Some("served".into()),
         ServerConfig {
             engine_config: engine.to_config()?,
+            parallel,
             ..Default::default()
         },
     )?;
     let handle = state.registry.lookup_loaded("served")?.unwrap();
+    let expected_owners = match parallel {
+        ParallelWorkerCount::Auto => 1,
+        ParallelWorkerCount::Fixed(n) => n.get(),
+    };
+    assert_eq!(handle.engine.worker_count(), expected_owners);
+    assert_eq!(handle.engine.parallel_policy.requested, parallel);
     assert_eq!(
         handle.generation_defaults().and_then(|d| d.do_sample),
         Some(false)
@@ -180,13 +192,25 @@ async fn loopback_uses_the_same_generation_after_relocation_and_restart() -> any
     let archive = clean.path().join("only.nxrtpackage");
     pack(&original, &archive)?;
     source.close()?;
-    exercise(&archive, &expected, &[]).await?;
-    exercise(&archive, &expected, &["--managed-kv", "paged"]).await?;
+    exercise(&archive, &expected, &[], ParallelWorkerCount::Auto).await?;
+    exercise(
+        &archive,
+        &expected,
+        &["--managed-kv", "paged"],
+        ParallelWorkerCount::new(2).unwrap(),
+    )
+    .await?;
     let dir = clean.path().join("expanded");
     fixture(&dir)?;
     save(&dir, &metadata)?;
     fs::write(dir.join("chat_template.jinja"), "{% invalid %}")?;
-    exercise(&dir, &expected, &["--managed-kv", "contiguous"]).await?;
+    exercise(
+        &dir,
+        &expected,
+        &["--managed-kv", "contiguous"],
+        ParallelWorkerCount::ONE,
+    )
+    .await?;
     Ok(())
 }
 
@@ -229,6 +253,13 @@ fn malformed_packages_fail_before_publication() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn disconnect_cancels_real_selection_and_the_owner_can_retry() -> anyhow::Result<()> {
+    for owners in [1, 2] {
+        disconnect_with_owners(owners).await?;
+    }
+    Ok(())
+}
+
+async fn disconnect_with_owners(owners: usize) -> anyhow::Result<()> {
     let directory = tempfile::tempdir()?;
     fixture(directory.path())?;
     let expected = local(directory.path())?;
@@ -238,7 +269,8 @@ async fn disconnect_cancels_real_selection_and_the_owner_can_retry() -> anyhow::
     let (release, wait) = std::sync::mpsc::channel();
     let first = std::sync::Mutex::new(Some((send, wait)));
     let gate = nxrt_engine::test_support::WorkflowSelectionTestGate::new(move |_, control| {
-        if let Some((send, wait)) = first.lock().unwrap().take() {
+        let blocked = first.lock().unwrap().take();
+        if let Some((send, wait)) = blocked {
             let _ = send.send(control);
             let _ = wait.recv_timeout(Duration::from_secs(15));
         }
@@ -247,6 +279,7 @@ async fn disconnect_cancels_real_selection_and_the_owner_can_retry() -> anyhow::
         directory.path(),
         Some("served".into()),
         ServerConfig {
+            parallel: ParallelWorkerCount::new(owners).unwrap(),
             engine_config: EngineConfig {
                 decode_backend: EngineDecodeBackend::Native,
                 ..Default::default()
@@ -268,6 +301,14 @@ async fn disconnect_cancels_real_selection_and_the_owner_can_retry() -> anyhow::
     let probe = timeout(Duration::from_secs(8), recv)
         .await??
         .expect("HTTP request must carry cancellation");
+    if owners > 1 {
+        // A second owner must finish before we release the blocked one.
+        let peer: Value = serde_json::from_str(
+            &timeout(Duration::from_secs(8), post(&url, request.clone())).await??,
+        )?;
+        assert_eq!(peer["choices"][0]["message"]["content"], expected);
+        assert!(!probe.observe()?);
+    }
     client.abort();
     assert!(client.await.unwrap_err().is_cancelled());
     timeout(Duration::from_secs(5), async {
