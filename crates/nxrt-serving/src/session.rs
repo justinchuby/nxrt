@@ -98,7 +98,7 @@ pub enum SessionRegistryError {
     ForkAtCapacity { bound: usize },
     /// The client id is already bound. Callers that mint their own id mint a
     /// fresh one; callers that take an id from a client use
-    /// [`SessionRegistry::claim`], which resolves the collision instead.
+    /// the atomic claim path, which resolves the collision instead.
     AlreadyBound,
 }
 
@@ -145,9 +145,51 @@ impl fmt::Display for SessionCloseError {
 
 impl std::error::Error for SessionCloseError {}
 
+/// Result of publishing a newly created owner. The binding identifies
+/// the new session. Close any victim on the driver named by its binding.
+#[derive(Debug)]
+#[must_use = "close any evicted session on its owning driver"]
+pub struct SessionRegistration {
+    pub binding: ModelSessionPlacement,
+    pub evicted: Option<SessionRetirement>,
+}
+
+/// Exclusive permission to close a detached placement. It cannot be
+/// cloned or used to submit a turn.
+#[derive(Debug)]
+#[must_use = "pass this retirement to EngineDriver::close_session"]
+pub struct SessionRetirement(pub(crate) SessionLeaseGuard);
+
+impl SessionRetirement {
+    pub fn binding(&self) -> &ModelSessionPlacement {
+        self.0.binding()
+    }
+
+    pub fn model(&self) -> &crate::lease::ModelKey {
+        self.0.model()
+    }
+
+    pub fn placement(&self) -> crate::worker::SessionPlacement {
+        self.0.placement()
+    }
+}
+
+/// The selected driver does not own the detached placement. No command
+/// was enqueued. Retry on the original driver with the returned retirement.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "session cannot be closed on model '{model}'. Use the driver that issued its placement. {cause:#}"
+)]
+pub struct SessionCloseMismatch {
+    pub retirement: SessionRetirement,
+    pub(crate) model: crate::lease::ModelKey,
+    #[source]
+    pub(crate) cause: anyhow::Error,
+}
+
 /// The outcome of binding a client id to an engine session.
 #[derive(Debug)]
-pub enum SessionClaim {
+pub(crate) enum SessionClaim {
     /// Another request bound this client id first; use its session and release
     /// the one this caller opened.
     Existing(ModelSessionPlacement),
@@ -157,7 +199,7 @@ pub enum SessionClaim {
     /// exclusive lease* so the caller can close it on the model that owns it
     /// without racing a turn: nothing else can start one while the guard lives,
     /// and the guard is released when the close returns.
-    Claimed { evicted: Option<SessionLeaseGuard> },
+    Claimed { evicted: Option<SessionRetirement> },
 }
 
 /// One client id's binding: which conversation it names, and when it was last
@@ -238,8 +280,18 @@ impl SessionRegistry {
         self.leases.acquire(binding, client_id)
     }
 
+    /// A fork or migration may publish only under the lease authority
+    /// that protects the source. Clones share that authority.
+    pub(crate) fn validate_source(&self, source: &SessionLeaseGuard) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            source.belongs_to(&self.leases),
+            "session lease belongs to another registry. Publish through the registry that issued it"
+        );
+        Ok(())
+    }
+
     /// Lease a newly opened placement before it is published or discarded.
-    pub fn acquire_unpublished(
+    pub(crate) fn acquire_unpublished(
         &self,
         binding: ModelSessionPlacement,
         client_id: &str,
@@ -257,11 +309,11 @@ impl SessionRegistry {
     ///
     /// Refuses with [`SessionRegistryError::AtCapacity`] rather than admitting
     /// one over the bound when every binding is busy.
-    pub fn insert(
+    pub(crate) fn insert(
         &self,
         client_id: String,
         binding: ModelSessionPlacement,
-    ) -> Result<Option<SessionLeaseGuard>, SessionRegistryError> {
+    ) -> Result<Option<SessionRetirement>, SessionRegistryError> {
         let mut inner = self.lock()?;
         if inner.sessions.contains_key(&client_id) {
             return Err(SessionRegistryError::AlreadyBound);
@@ -290,12 +342,13 @@ impl SessionRegistry {
         Ok(move |binding| inner.bind(client_id, binding))
     }
 
-    pub fn publish_migration(
+    pub(crate) fn publish_migration(
         &self,
         client_id: &str,
         source: &SessionLeaseGuard,
         destination: ModelSessionPlacement,
     ) -> anyhow::Result<()> {
+        self.validate_source(source)?;
         let mut inner = self.lock()?;
         let entry = inner.sessions.get_mut(client_id).filter(|entry| &entry.binding == source.binding())
             .ok_or_else(|| anyhow::anyhow!("session binding changed before migration publication; leave the source in place and refresh its placement"))?;
@@ -311,7 +364,7 @@ impl SessionRegistry {
     /// conversations and one of them is silently lost. The decision is made
     /// under one lock instead, and the caller that loses closes the session it
     /// had already opened.
-    pub fn claim(
+    pub(crate) fn claim(
         &self,
         client_id: String,
         binding: ModelSessionPlacement,
@@ -359,7 +412,7 @@ impl SessionRegistry {
     ///
     /// The returned guard names the model, so the caller closes on the engine
     /// that owns the conversation instead of on a default that may not.
-    pub fn take_for_close(&self, client_id: &str) -> Result<SessionLeaseGuard, SessionCloseError> {
+    pub fn take_for_close(&self, client_id: &str) -> Result<SessionRetirement, SessionCloseError> {
         let mut inner = self.lock().map_err(SessionCloseError::Registry)?;
         let binding = inner
             .sessions
@@ -377,7 +430,7 @@ impl SessionRegistry {
             removed.binding, binding,
             "the binding removed must be the binding leased",
         );
-        Ok(guard)
+        Ok(SessionRetirement(guard))
     }
 
     pub fn next_client_id(&self) -> anyhow::Result<String> {
@@ -427,7 +480,7 @@ impl SessionRegistry {
     fn make_room(
         &self,
         inner: &mut SessionRegistryInner,
-    ) -> Result<Option<SessionLeaseGuard>, SessionRegistryError> {
+    ) -> Result<Option<SessionRetirement>, SessionRegistryError> {
         if inner.sessions.len() < self.max_sessions {
             return Ok(None);
         }
@@ -524,7 +577,7 @@ impl Drop for SessionRegistryInner {
 fn evict_lru(
     inner: &mut SessionRegistryInner,
     leases: &Arc<SessionLeases>,
-) -> Result<SessionLeaseGuard, SessionRegistryError> {
+) -> Result<SessionRetirement, SessionRegistryError> {
     let mut candidates: Vec<(u64, &str, ModelSessionPlacement)> = inner
         .sessions
         .iter()
@@ -554,7 +607,7 @@ fn evict_lru(
         lease.binding(),
         "the binding evicted must be the binding leased",
     );
-    Ok(lease)
+    Ok(SessionRetirement(lease))
 }
 
 fn hex_token(bytes: &[u8]) -> String {
@@ -612,7 +665,7 @@ mod tests {
 
     /// What was evicted, by binding, so a test can assert on it after the
     /// guard that carried it has been released.
-    fn evicted_binding(evicted: &Option<SessionLeaseGuard>) -> Option<ModelSessionPlacement> {
+    fn evicted_binding(evicted: &Option<SessionRetirement>) -> Option<ModelSessionPlacement> {
         evicted.as_ref().map(|lease| lease.binding().clone())
     }
 

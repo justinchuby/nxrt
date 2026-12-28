@@ -334,6 +334,14 @@ resumed output against a control. The [HTTP tests](../../../crates/nxrt-server/t
 cross the standalone engine's default limit and verify registry LRU order.
 The standalone engine still evicts locally.
 
+Race two workers registering one client id on both decoder and workflow
+paths. Verify one owner survives and the losing registration releases its
+slot. Reuse the id before closing its previous owner. Reject the old
+binding and checkpoint, then close the old placement while the new one
+is leased. Check cross-registry fork refusal and retry a misrouted
+retirement on the original model. Run `cargo test --doc -p nxrt-serving`
+for the public API restrictions.
+
 For both Native decoders and workflows, reserve the entire worker queue.
 Evict one binding and explicitly delete another, then disconnect both
 callers before either close can enter the queue. Check the leases until
