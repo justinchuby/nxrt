@@ -1,6 +1,5 @@
 use crate::RegionInputs;
-use crate::executor::RegionOutputs;
-use crate::executor::{Executor, bind_kv_tails};
+use crate::executor::{Executor, HostWriter, RegionOutputs, bind_kv_tails};
 use crate::hetero::{DeviceLane, RegionRouting, RegionStateAccess};
 use crate::{
     CacheStats, ControlFlowStats, DeviceBindingOutputs, DeviceGraphCaptureResult,
@@ -456,6 +455,18 @@ impl SessionPlan {
         })
     }
 
+    pub(crate) fn host_writer(
+        &self,
+        input: &str,
+        output: &str,
+        slot: &str,
+    ) -> Option<HostWriter<'_>> {
+        match &self.routes {
+            Some(routes) => routes.host_alias_writer(&self.native, input, output, slot),
+            None => self.native[0].host_writer(input, output, slot),
+        }
+    }
+
     pub(crate) fn run_with_caller_sized_kv_tails(
         &mut self,
         inputs: &[(&str, HostTensorRef<'_>)],
@@ -464,31 +475,21 @@ impl SessionPlan {
         positions: &str,
         require_retained: bool,
     ) -> Result<DeviceBindingOutputs> {
-        let Some(routes) = &mut self.routes else {
-            return Ok(self.native[0].run_with_caller_sized_kv_tails(
-                inputs,
-                bindings,
-                pairs,
-                positions,
-                require_retained,
-            )?);
-        };
-        let tails = bind_kv_tails(
-            routes.graph(),
-            |past, present, slot| routes.host_alias_writer(&self.native, past, present, slot),
+        let call = bind_kv_tails(
+            self.graph(),
+            |past, present, slot| self.host_writer(past, present, slot),
             inputs,
             bindings,
             pairs,
             positions,
             require_retained,
         )?;
-        routes.run_projected(
-            &mut self.native,
-            RegionInputs::ScopedHost(inputs),
-            bindings,
-            None,
-            Some(&tails),
-        )
+        match &mut self.routes {
+            None => Ok(call.execute(&mut self.native[0])?),
+            Some(routes) => call.project(|inputs, bindings, tails| {
+                routes.run_projected(&mut self.native, inputs, bindings, None, Some(tails))
+            }),
+        }
     }
 
     pub(crate) fn try_capture_with_device_bindings(

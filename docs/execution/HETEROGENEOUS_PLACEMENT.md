@@ -1282,9 +1282,12 @@ comes through another region or the compiled writer cannot be identified.
 
 For speculative verification, `allocate_retained_kv_tail` reserves just the
 draft rows on a certified Host writer. `run_host_inputs_with_retained_kv_tails`
-checks all pairs before dispatch. Each history must have a live aligned
-original owner and one compiled reader. The separate terminal output must
-match the draft width, heads, channels and storage dtype. The plugin sees
+uses the same writer lookup as allocation and checks all pairs before
+dispatch. A single invocation holds the original feeds and exclusive
+destination loans from admission through execution. Each history must have
+a live aligned original owner and exactly one consuming input slot. The
+separate terminal output must match the draft width, heads, channels and
+storage dtype. The plugin sees
 the original port names. Each proof is attached to its caller binding before
 grouping by region. A projected port borrows the proof and checks the actual
 executor, local output ID, dtype and draft shape. Both direct and routed

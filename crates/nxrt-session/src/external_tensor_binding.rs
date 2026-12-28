@@ -175,13 +175,7 @@ impl InferenceSession {
         output: &str,
         slot: &str,
     ) -> Option<&nxrt_ir::Node> {
-        let writer = match self.exec.routing() {
-            Some(routes) => {
-                routes.host_alias_writer(self.exec.native_regions().as_slice(), input, output, slot)
-            }
-            None => self.exec.single()?.host_writer(input, output, slot),
-        }?;
-        Some(writer.node())
+        Some(self.exec.host_writer(input, output, slot)?.node())
     }
 
     /// Execute one eager forward and return transfer statistics in binding order.

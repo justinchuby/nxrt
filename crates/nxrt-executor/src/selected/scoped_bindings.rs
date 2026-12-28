@@ -38,7 +38,8 @@ impl Executor {
         let index = external(slot)?;
         let out = *self.output_index.get(output)?;
         let node = graph.node(graph.value(out).producer()?);
-        (matches!(graph.uses(past).as_slice(), [(id, _)] if *id == node.id())
+        (graph.num_uses(past) == 1
+            && node.inputs().contains(&Some(past))
             && node.inputs().contains(&Some(index))
             && !graph.outputs().contains(&past)
             && !graph
@@ -102,17 +103,55 @@ impl KvTails {
     }
 }
 
+/// An admitted invocation holds the original feeds and exclusive output
+/// loans until they move together into direct execution or region projection.
+pub struct KvTailRun<'a> {
+    inputs: &'a [(&'a str, crate::HostTensorRef<'a>)],
+    bindings: &'a mut [DeviceIoBinding],
+    tails: KvTails,
+}
+
+impl KvTailRun<'_> {
+    pub fn execute(self, executor: &mut Executor) -> Result<crate::DeviceBindingOutputs> {
+        // A direct call has no projection step to check the destination.
+        for (index, port) in self.bindings.iter().enumerate() {
+            if let Some(tail) = self.tails.get(index) {
+                tail.validate(executor, port.output_name().unwrap_or_default(), port)?;
+            }
+        }
+        executor.run_scoped_bound_outputs(
+            Some(self.inputs),
+            &[],
+            self.bindings,
+            &mut [],
+            Some(&self.tails),
+            &mut [],
+        )
+    }
+
+    pub fn project<T>(
+        self,
+        dispatch: impl FnOnce(RegionInputs<'_>, &mut [DeviceIoBinding], &KvTails) -> T,
+    ) -> T {
+        dispatch(
+            RegionInputs::ScopedHost(self.inputs),
+            self.bindings,
+            &self.tails,
+        )
+    }
+}
+
 /// Check source geometry against the actual compiled writer. The writer
 /// resolves the three source names and proves exclusive use of the history.
-pub fn bind_kv_tails<'a>(
+pub fn bind_kv_tails<'a, 'call>(
     graph: &Graph,
     writer: impl Fn(&str, &str, &str) -> Option<HostWriter<'a>>,
-    inputs: &[(&str, crate::HostTensorRef<'_>)],
-    bindings: &[DeviceIoBinding],
+    inputs: &'call [(&'call str, crate::HostTensorRef<'call>)],
+    bindings: &'call mut [DeviceIoBinding],
     pairs: &[(&str, &str)],
     positions: &str,
     require_retained: bool,
-) -> Result<KvTails> {
+) -> Result<KvTailRun<'call>> {
     let invalid = |reason: String| RuntimeError::UnsupportedModel {
         reason: format!("caller-sized compact KV: {reason}"),
     };
@@ -252,7 +291,11 @@ pub fn bind_kv_tails<'a>(
             )));
         }
     }
-    Ok(tails)
+    Ok(KvTailRun {
+        inputs,
+        bindings,
+        tails,
+    })
 }
 
 /// Owns the executor's one port table until the last use of its borrowed
@@ -735,26 +778,6 @@ impl Executor {
         self.run_scoped_bound_outputs(Some(inputs), &[], bindings, &mut [], None, &mut [])
     }
 
-    pub fn run_with_caller_sized_kv_tails(
-        &mut self,
-        inputs: &[(&str, crate::HostTensorRef<'_>)],
-        bindings: &mut [DeviceIoBinding],
-        pairs: &[(&str, &str)],
-        positions: &str,
-        require_retained: bool,
-    ) -> Result<crate::DeviceBindingOutputs> {
-        let tails = bind_kv_tails(
-            self.graph(),
-            |past, present, slot| self.host_writer(past, present, slot),
-            inputs,
-            bindings,
-            pairs,
-            positions,
-            require_retained,
-        )?;
-        self.run_scoped_bound_outputs(Some(inputs), &[], bindings, &mut [], Some(&tails), &mut [])
-    }
-
     pub(super) fn run_device_bindings<I: RunInput>(
         &mut self,
         inputs: &[(&str, I)],
@@ -901,18 +924,29 @@ fn compact_kv_proof_follows_the_bound_port_and_its_writer() {
     };
     let mut full = [allocate("y", 5)];
     let mut compact = allocate("z", 2);
-    let proof = KvTail {
+    let make_proof = || KvTail {
         owner: exec.instance_id(),
         output: exec.output_index["z"],
         dtype: DataType::Float32,
         full: [1, 2, 5, 3],
         rows: 2,
     };
+    let proof = make_proof();
     assert!(proof.validate(&exec, "y", &compact).is_err());
     assert!(proof.validate(&exec, "z", &full[0]).is_err());
     compact.dtype = DataType::Int32;
     assert!(proof.validate(&exec, "z", &compact).is_err());
     compact.dtype = DataType::Float32;
+    // A direct call must reject the same private output ID on a foreign
+    // executor before evaluating even an empty feed list.
+    let direct = KvTailRun {
+        inputs: &[],
+        bindings: std::slice::from_mut(&mut compact),
+        tails: KvTails(SmallVec::from_iter([Some(proof)])),
+    };
+    let error = direct.execute(&mut other).unwrap_err();
+    assert!(error.to_string().contains("certified writer"), "{error}");
+    let proof = make_proof();
     let mut projected = [RegionBinding::new(&mut compact, None, Some("z".into())).unwrap()];
     projected[0].project_tail(&exec, &proof).unwrap();
     // Identical output IDs and shapes cannot delegate a second executor.
