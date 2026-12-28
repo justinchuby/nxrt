@@ -90,6 +90,14 @@ impl ForkPoint {
     pub fn parent(&self) -> &StateVersion {
         &self.parent
     }
+
+    fn check(&self, parent: &StateVersion, selected: &StateVersion) -> Result<(), StateConflict> {
+        self.parent.check(parent)?;
+        if !Arc::ptr_eq(&self.child, &selected.lineage) {
+            return Err(StateConflict::WrongBranch);
+        }
+        Ok(())
+    }
 }
 
 /// An explicit, repeatable read, including after reset or executor destruction.
@@ -540,10 +548,7 @@ impl<T, G: PublicationGuard<T>> WriteTicket<T, G> {
         point: &ForkPoint,
         selected: &VersionPin<T, G>,
     ) -> Result<VersionPin<T, G>, G::Error> {
-        point.parent.check(self.base.version())?;
-        if !Arc::ptr_eq(&point.child, &selected.version.lineage) {
-            return Err(StateConflict::WrongBranch.into());
-        }
+        point.check(self.base.version(), selected.version())?;
         self.commit(selected.value.clone())
     }
 
@@ -575,9 +580,24 @@ impl<T> WriteTicket<T> {
         self,
         candidate: U,
     ) -> Result<(StateHandle<U>, VersionPin<U>), StateConflict> {
+        self.move_into(Arc::new(candidate))
+    }
+
+    /// The adapter checks the complete state contract across representations.
+    /// Only the parent lineage and epoch change. The selected backing stays pinned.
+    pub(super) fn promote_into<U>(
+        self,
+        point: &ForkPoint,
+        selected: &VersionPin<U>,
+    ) -> Result<(StateHandle<U>, VersionPin<U>), StateConflict> {
+        point.check(self.base.version(), selected.version())?;
+        self.move_into(selected.value.clone())
+    }
+
+    fn move_into<U>(self, value: Arc<U>) -> Result<(StateHandle<U>, VersionPin<U>), StateConflict> {
         let committed = VersionPin {
             version: self.successor_version(),
-            value: Arc::new(candidate),
+            value,
             guard: PhantomData,
         };
         let destination = StateHandle::from_pin(committed.clone());

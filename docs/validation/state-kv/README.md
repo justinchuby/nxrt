@@ -562,8 +562,13 @@ publishing epoch 4. Cancel a later submission and retain its drain.
 With both banks and the lane busy, stage CPU output 41 from the standby.
 Cancel before publication and verify the ANE writer remains at epoch 4.
 Fork the standby on CPU and check output 41. Refuse upload while the
-drain holds the second bank and the lane, then wait on a worker.
-Check that one bank and one lane become reusable. Upload the
+drain holds the second bank and the lane. While both banks are still
+pinned, let an independent fixed parent accept its CPU child on Host.
+Check that the same Host allocation backs the new epoch. Drain on a
+worker, upload a child of that Host version into the only free bank
+and promote it back to ANE. Check bank identity and the complete pair
+(11, 39). Release the branch and verify one bank and one lane are free.
+Upload the original
 child into the freed ANE bank and verify (11, 39) while the parent
 remains at epoch 4. Promote to epoch 5 and verify the Host allocation
 is shared. Reject takeover by the child or the stale parent. Resume from
@@ -580,7 +585,9 @@ Check that exactly one handle can advance and that the receipt agrees.
 Run two Host invocations under one fixed reservation and preserve an
 untouched slot. Reject stale or foreign checkpoints, missing slots and
 partial device returns. Cancel during upload and after dispatch, then
-retry against the same version.
+retry against the same version. Promote a nested branch from Host to
+fixed and back to Host one edge at a time. Reject skipped generations,
+foreign owners, partial resets and promotion into an advanced parent.
 
 The CPU/mock matrix tests two slots in reversed port order. With a
 32-byte payload a 31-byte staging or input limit, a missing lane or

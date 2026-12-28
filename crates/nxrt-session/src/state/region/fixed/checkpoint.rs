@@ -4,7 +4,7 @@
 use super::*;
 use crate::{
     HostTensorAllocator, PendingHostTensor, Tensor,
-    state::{BundleOwner, SharedStateInput, StateHandle, VersionPin},
+    state::{BundleOwner, ForkPoint, SharedStateInput, StateHandle, VersionPin, WriteTicket},
 };
 use nxrt_ep_api::{DevicePtr, DevicePtrMut};
 use nxrt_ir::{DataType, as_static_shape, checked_expected_bytes, compute_contiguous_strides};
@@ -219,25 +219,49 @@ impl Slots {
             fields,
         }))
     }
-}
 
-impl Origin {
-    pub(super) fn upload_layout(&self, slots: &StateSlots, limit: usize) -> Result<&Slots> {
-        let layout = self.transfer(limit)?;
-        if layout.slots.len() != slots.slot_count() {
+    fn check_count(&self, slots: &StateSlots) -> Result<()> {
+        if self.slots.len() != slots.slot_count() {
             return Err(rejected(format!(
                 "fixed feedback expects {} complete slots, got {}. Bind the entire atomic group",
-                layout.slots.len(),
+                self.slots.len(),
                 slots.slot_count()
             )));
         }
+        Ok(())
+    }
+}
+
+impl Origin {
+    fn bindings(&self) -> Result<&Slots> {
+        self.slots.as_ref().ok_or_else(|| rejected(format!(
+            "{} program has no checkpoint bindings, select it with one FixedBundleBinding per input", self.provider
+        )))
+    }
+
+    pub(super) fn upload_layout(&self, slots: &StateSlots, limit: usize) -> Result<&Slots> {
+        let layout = self.transfer(limit)?;
+        layout.check_count(slots)?;
         Ok(layout)
     }
 
+    // Match logical bindings only. Neither side needs a spare bank or a
+    // readable device to publish an already completed child snapshot.
+    fn check_group(&self, slots: &StateSlots) -> Result<()> {
+        let layout = self.bindings()?;
+        layout.check_count(slots)?;
+        for slot in &layout.slots {
+            slot.binding
+                .validate(slots.get(&slot.name)?)
+                .map_err(|error| {
+                    rejected(format!("cannot promote slot {:?}: {error}", slot.name))
+                })?;
+        }
+        Ok(())
+    }
+
     fn transfer(&self, limit: usize) -> Result<&Slots> {
-        let slots = self.slots.as_ref().ok_or_else(|| rejected(format!(
-            "{} program has no checkpoint bindings, select it with one FixedBundleBinding per input", self.provider
-        )))?;
+        let slots = self.bindings()?;
         if slots.bytes > limit {
             return Err(rejected(format!(
                 "fixed bundle transfer requires {} payload bytes, limit {limit}. Increase the transfer limit or keep the original version",
@@ -245,6 +269,35 @@ impl Origin {
             )));
         }
         Ok(slots)
+    }
+}
+
+impl WriteTicket<FixedBundleVersion> {
+    /// Accept a direct child's complete Host cut as the next parent epoch.
+    /// Retire the fixed writer atomically without uploading the winner.
+    pub fn promote_to_host(
+        self,
+        point: &ForkPoint,
+        selected: &VersionPin<StateSlots>,
+    ) -> Result<(StateHandle<StateSlots>, VersionPin<StateSlots>)> {
+        self.base().get().origin.check_group(selected.get())?;
+        Ok(self.promote_into(point, selected)?)
+    }
+}
+
+impl WriteTicket<StateSlots> {
+    /// Continue the parent on a direct child's completed bank, retaining
+    /// its existing standby policy. No readback or new bank is required.
+    pub fn promote_to_fixed(
+        self,
+        point: &ForkPoint,
+        selected: &VersionPin<FixedBundleVersion>,
+    ) -> Result<(
+        StateHandle<FixedBundleVersion>,
+        VersionPin<FixedBundleVersion>,
+    )> {
+        selected.get().origin.check_group(self.base().get())?;
+        Ok(self.promote_into(point, selected)?)
     }
 }
 
