@@ -1465,6 +1465,42 @@ covers every group in the bundle. This API does not transfer state across
 workflow owners. See the [nested two-slot test](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/recovery.rs)
 for selection at empty, partial and full page boundaries.
 
+### Replacing a suffix without first publishing a rewind
+
+An edited document or corrected audio segment may invalidate several
+steps. Two versions matter. The retained checkpoint supplies the data.
+The current parent version determines whether replacement is still safe.
+
+```text
+                  source @2             observed @7       committed @8
+parent   ────────────●──────────────────────●──────────────────●
+                     │                      │                  ▲
+                     └── share @2 ──► replay privately ────────┘
+                                         discard if @7 changed
+```
+
+```rust,ignore
+let expected = state.version()?;
+let (trial, point) = state.fork_for_replay(&expected, &checkpoint)?;
+for inputs in corrected {
+    components.run("advance", &trial, &inputs)?;
+}
+let accepted = state.promote(&point, &trial.snapshot()?)?;
+```
+
+`ManagedState` requires branch access. At the session level,
+`StateHandle::fork_for_replay` accepts an immutable pin from the same
+lineage, including a Host checkpoint of a fixed parent. Use
+`point.source_epoch()` for the starting cut and `point.parent()` when
+reserving the writer. The child starts at its own epoch zero. Keep the
+parent available during replay. A competing commit invalidates the
+selection even if it restores identical data. Discard a failed trial.
+An older checkpoint still cannot take over at the current epoch.
+
+The application verifies which prefix is still valid, supplies replacement
+inputs and reconciles any external effects. Keep trial outputs private.
+Only retain checkpoints that fit alongside the live parent and the trial.
+
 ### Selecting a retained outcome
 
 A component invocation is an observable boundary. The runtime cannot assume
@@ -1687,6 +1723,17 @@ retry. A successful replacement invalidates sibling candidates even when
 the turn number stays the same. Promote nested choices from the leaves up.
 Ordinary forks and handoffs start independent lineages. The caller must
 withhold speculative outputs and external effects until selection succeeds.
+
+For later edits, retain `let saved = program.checkpoint(&state)?;` before
+advancing. Use `program.fork_for_replay(&state, &saved)?` in place of
+`fork_for_promotion` above to recompute from that cut. A checkpoint
+retains an in-process worker with the same costs as a fork. It shares
+immutable slots and captures tensor carries and output cursors together.
+Replay creates another worker. Drop saved cuts to release their grants.
+They survive ordinary commits and candidate selection on the same run.
+Another run, a sibling or a round trip through handoff cannot use them.
+The accepted turn count follows the selected history and may decrease.
+The interpreter identity changes on promotion even at equal turn counts.
 
 Use `run` with a generation control for cancellation. The state already
 identifies the session. A failed graph, invalid output or cancellation before

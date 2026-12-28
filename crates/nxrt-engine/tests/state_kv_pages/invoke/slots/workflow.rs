@@ -305,6 +305,7 @@ fn managed_workflow_refuses_ambiguous_ownership_and_wrong_ports() -> anyhow::Res
     );
     assert!(a.fork(&state).is_err());
     assert!(a.fork_for_promotion(&state).is_err());
+    assert!(a.checkpoint(&state).is_err());
     assert!(
         a.attempt(&mut state, NonZeroUsize::MIN, GenerationControl::new())
             .is_err()

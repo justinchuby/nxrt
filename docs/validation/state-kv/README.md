@@ -302,6 +302,16 @@ runs against the paged cache. Run [scheduler fairness](fair-prefill.md)
 separately. External tool journaling, compaction policy and end-to-end agent
 latency belong to separate application experiments.
 
+The [suffix replay cases](../../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/recovery.rs)
+keep the parent readable while recomputing two slots from an earlier
+checkpoint. Exhaust one slot, reclaim the trial pages, then compare a
+shorter replacement and the next step to fresh dense execution. Run with
+direct pages and tensor lowering. The mixed workflow checks both KV
+histories, LSTM state, Philox counter and pending draw. A relocated
+`.nxrtpackage` replaces the last input at capacity, checking the exact KV
+rows and recurrent fields under three placements. A sibling at the same
+turn must lose its publication rights.
+
 ### Execution paths
 
 |Path|What establishes the result|
@@ -574,7 +584,10 @@ remains at epoch 4. Promote to epoch 5 and verify the Host allocation
 is shared. Reject takeover by the child or the stale parent. Resume from
 the promoted standby and commit CPU output 54 at epoch 6. Move back
 only after the first successful ANE forward. Check fields (15, 67),
-output 69 and a matching Host standby at epoch 7. The old pin
+output 69 and a matching Host standby at epoch 7. Hold both banks and
+the lane, fork from the Host checkpoint at epoch 2 and reproduce 21
+and 30 on CPU. Accept both steps together at epoch 8 and verify the
+next output is 41 before draining the device. The old pin
 still reads (5, 12). Submit it through a shared pin and drop both pins.
 The outstanding drain retains the original 32,768-byte bank alongside
 98,304 destination bytes. Waiting on the drain releases the original

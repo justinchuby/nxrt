@@ -697,6 +697,70 @@ fn passive_receipt_crosses_threads_without_retaining_or_aborting_the_owner() {
 }
 
 #[test]
+fn replay_separates_the_retained_cut_from_the_parent_compare_and_swap() {
+    let head = StateHandle::new(vec![1u32]);
+    let seed = head.pin().unwrap();
+    let append = |head: &StateHandle<Vec<u32>>, value| {
+        let ticket = head.reserve(&head.version().unwrap()).unwrap();
+        let mut next = ticket.base().get().clone();
+        next.push(value);
+        ticket.publish_pinned(next).unwrap()
+    };
+    let current = append(&head, 2);
+    assert!(matches!(
+        head.fork_for_replay(seed.version(), &seed),
+        Err(StateConflict::Stale { .. })
+    ));
+    let foreign = seed.fork().pin().unwrap();
+    assert_eq!(
+        head.fork_for_replay(current.version(), &foreign).err(),
+        Some(StateConflict::Foreign)
+    );
+    let (replay, point) = head.fork_for_replay(current.version(), &seed).unwrap();
+    assert!(std::ptr::eq(replay.pin().unwrap().get(), seed.get()));
+    assert_eq!(point.parent(), current.version());
+    assert_eq!(point.source_epoch(), seed.version().epoch());
+    let result = append(&replay, 3);
+    // A concurrent writer can even restore the same physical cut. Its
+    // epoch still invalidates this attempt, including under a fresh ticket.
+    let winner = head
+        .reserve(current.version())
+        .unwrap()
+        .restore(&seed)
+        .unwrap();
+    assert_eq!(
+        head.reserve(&winner)
+            .unwrap()
+            .promote(&point, &result)
+            .err(),
+        Some(StateConflict::Stale {
+            expected: 1,
+            actual: 2
+        })
+    );
+    assert!(std::ptr::eq(head.pin().unwrap().get(), seed.get()));
+    let (retry, next) = head.fork_for_replay(&winner, &seed).unwrap();
+    let ticket = head.reserve(&winner).unwrap();
+    assert_eq!(
+        ticket.promote(&next, &result).err(),
+        Some(StateConflict::WrongBranch)
+    );
+    let accepted = head
+        .reserve(&winner)
+        .unwrap()
+        .promote(&next, &append(&retry, 4))
+        .unwrap();
+    assert_eq!(accepted.get(), &[1, 4]);
+    assert_eq!(accepted.version().epoch(), 3);
+    assert_eq!(current.get(), &[1, 2]);
+    head.revoke();
+    assert_eq!(
+        head.fork_for_replay(accepted.version(), &seed).err(),
+        Some(StateConflict::Revoked)
+    );
+}
+
+#[test]
 fn promotion_requires_both_ends_of_the_exact_fork() {
     let parent = StateHandle::new(String::from("base"));
     let base = parent.pin().unwrap();

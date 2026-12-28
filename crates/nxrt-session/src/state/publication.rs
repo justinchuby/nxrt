@@ -63,10 +63,15 @@ impl StateVersion {
         self.epoch
     }
 
-    pub(super) fn check(&self, actual: &Self) -> Result<(), StateConflict> {
+    fn check_lineage(&self, actual: &Self) -> Result<(), StateConflict> {
         if !Arc::ptr_eq(&self.lineage, &actual.lineage) {
             return Err(StateConflict::Foreign);
         }
+        Ok(())
+    }
+
+    pub(super) fn check(&self, actual: &Self) -> Result<(), StateConflict> {
+        self.check_lineage(actual)?;
         if self.epoch != actual.epoch {
             return Err(StateConflict::Stale {
                 expected: self.epoch,
@@ -77,11 +82,12 @@ impl StateVersion {
     }
 }
 
-/// Proof of one direct fork. Retains only lineage identities and the
-/// parent epoch. It cannot keep old payloads or coordinators alive.
+/// Proof of one direct fork. The source and destination epochs belong
+/// to the same lineage. Neither payload nor coordinator is retained.
 #[derive(Clone, Debug)]
 pub struct ForkPoint {
     parent: StateVersion,
+    source_epoch: u64,
     child: Arc<()>,
 }
 
@@ -89,6 +95,11 @@ impl ForkPoint {
     /// Reserve this exact parent version when the winner is known.
     pub fn parent(&self) -> &StateVersion {
         &self.parent
+    }
+
+    /// Epoch of the original pin. Replay can start before [Self::parent].
+    pub fn source_epoch(&self) -> u64 {
+        self.source_epoch
     }
 
     fn check(&self, parent: &StateVersion, selected: &StateVersion) -> Result<(), StateConflict> {
@@ -169,8 +180,13 @@ impl<T, G> VersionPin<T, G> {
     /// Like [Self::fork], with the option to publish a complete child
     /// snapshot back to this exact parent version via [WriteTicket::promote].
     pub fn fork_for_promotion(&self) -> (StateHandle<T, G>, ForkPoint) {
+        self.fork_at(self.version.clone())
+    }
+
+    fn fork_at(&self, parent: StateVersion) -> (StateHandle<T, G>, ForkPoint) {
         let point = ForkPoint {
-            parent: self.version.clone(),
+            parent,
+            source_epoch: self.version.epoch(),
             child: Arc::new(()),
         };
         let child = StateHandle::from_shared(self.value.clone(), point.child.clone());
@@ -285,6 +301,24 @@ impl<T, G> StateHandle<T, G> {
 
     pub fn pin(&self) -> Result<VersionPin<T, G>, StateConflict> {
         Ok(lock(&self.0).current()?.clone())
+    }
+
+    /// Recompute from a retained cut while keeping the expected head live.
+    /// The child shares the checkpoint's representation, even if the parent
+    /// moved devices. Only promotion against the observed head can replace it.
+    /// No writer is reserved during replay. The caller must verify that the
+    /// checkpoint is a valid starting point for the replacement inputs.
+    pub fn fork_for_replay<U, H>(
+        &self,
+        expected: &StateVersion,
+        checkpoint: &VersionPin<U, H>,
+    ) -> Result<(StateHandle<U, H>, ForkPoint), StateConflict> {
+        let parent = self.version()?;
+        expected.check(&parent)?;
+        // A committed pin from this lineage cannot be newer than the head
+        // observed above. Even a restore publishes at a fresh epoch.
+        parent.check_lineage(checkpoint.version())?;
+        Ok(checkpoint.fork_at(parent))
     }
 
     /// Capture committed versions that coexisted at one instant, in input
@@ -554,9 +588,7 @@ impl<T, G: PublicationGuard<T>> WriteTicket<T, G> {
 
     /// Restore exact data from this lineage at a fresh epoch.
     pub fn restore(self, snapshot: &VersionPin<T, G>) -> Result<StateVersion, G::Error> {
-        if !Arc::ptr_eq(&self.base.version.lineage, &snapshot.version.lineage) {
-            return Err(StateConflict::Foreign.into());
-        }
+        self.base.version.check_lineage(snapshot.version())?;
         self.commit(snapshot.value.clone()).map(|pin| pin.version)
     }
 
