@@ -13,6 +13,7 @@ pub(super) struct StoreCounts {
     reads: AtomicUsize,
     replacements: AtomicUsize,
     fail_read: AtomicUsize,
+    fail_export: AtomicUsize,
 }
 impl StoreCounts {
     // Ordinary observers deliberately exercise singleton-only fallback.
@@ -35,6 +36,9 @@ impl StoreCounts {
 
     pub(super) fn exported_bytes(&self) -> usize {
         self.exported_bytes.load(Ordering::Relaxed)
+    }
+    pub(super) fn fail_on_export(&self, n: usize) {
+        self.fail_export.store(n, Ordering::Relaxed);
     }
     pub(super) fn fail_on_read(&self, n: usize) {
         self.fail_read.store(n, Ordering::Relaxed);
@@ -102,8 +106,14 @@ impl StoredKv for CountOperations<Box<dyn StoredKv>> {
         }
         Ok(())
     }
-    fn export_into(&self, destination: KvExport<'_>) -> StoreResult<()> {
-        self.counts.exports.fetch_add(1, Ordering::Relaxed);
+    fn export_into(&self, mut destination: KvExport<'_>) -> StoreResult<()> {
+        let n = self.counts.exports.fetch_add(1, Ordering::Relaxed) + 1;
+        if self.counts.fail_export.load(Ordering::Relaxed) == n {
+            destination.head_mut(0, 0)?[0].fill(0xab);
+            return Err(nxrt_session::SessionError::UnsupportedExecutionState {
+                reason: format!("injected failure after writing first key head on export {n}"),
+            });
+        }
         let h = destination.history();
         self.inner.export_into(destination)?;
         self.counts.exported_bytes.fetch_add(

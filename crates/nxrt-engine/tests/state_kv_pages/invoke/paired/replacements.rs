@@ -156,6 +156,79 @@ fn migration_rejects_a_withdrawn_block_offer_before_import() -> anyhow::Result<(
 }
 
 #[test]
+fn direct_migration_funds_the_bank_before_export_and_discards_partial_rows() -> anyhow::Result<()> {
+    let (pool, _) = pages(4)?;
+    let counts = StoreCounts::chunks();
+    // The observer offers exact export but no range export.
+    let owner = KvOwner::with_store(8.try_into()?, counts.observe(pool.clone()));
+    let mut pair = data(8, 20)?;
+    pair[0] = Tensor::from_f32(
+        &[1, 2, 8, 1],
+        &std::array::from_fn::<_, 16, _>(|i| match i {
+            1 => -0.,
+            11 => f32::from_bits(0x7fc0_1234),
+            _ => i as f32,
+        }),
+    )?;
+    let old = bank(None, owner, false)?.initial("bank", pair.clone())?;
+    let verify = |value: &StateValue| -> anyhow::Result<()> {
+        for (got, want) in value.export()?.iter().zip(&pair) {
+            assert_eq!(got.try_as_host_bytes()?, want.try_as_host_bytes()?);
+        }
+        Ok(())
+    };
+    // 192 live bytes. Each bank has a physical stride larger than 8.
+    // No temporary tensor pair (or even one row) fits the staging grant.
+    let (allocator, staging, _memory) = staging_allocator(1)?;
+    let target = |store: ContiguousKvStore| -> anyhow::Result<_> {
+        let owner = KvOwner::with_store(8.try_into()?, Arc::new(store));
+        Ok(bank(None, owner, false)?.shared_state_input("bank")?)
+    };
+    let (tight, tight_books) = contiguous(11, 263);
+    assert!(
+        target(tight)?
+            .plan_migration(&old)?
+            .unwrap()
+            .stage(&allocator)
+            .is_err()
+    );
+    assert_eq!(tight_books.used(Tier::Host), 0);
+    assert_eq!(counts.calls().1, 0);
+
+    let (store, books) = contiguous(11, 264);
+    let dest = target(store)?;
+    counts.fail_on_export(1);
+    let plan = dest.plan_migration(&old)?.unwrap();
+    assert_eq!(plan.payload_bytes(), 192);
+    assert_eq!(plan.kv_staging_bytes(), 0);
+    let err = plan.stage(&allocator).err().expect("partial bank");
+    assert!(format!("{err:#}").contains("first key head"), "{err:#}");
+    assert_eq!(books.used(Tier::Host), 0);
+    assert_eq!(counts.calls().1, 1);
+    verify(&old)?;
+    let moved = dest.plan_migration(&old)?.unwrap().stage(&allocator)?;
+    dest.validate(&moved)?;
+    assert_eq!(books.used(Tier::Host), 264);
+    assert_eq!(counts.calls().1, 3);
+    drop(old);
+    assert_eq!(pool.live_page_counts()?, (0, 0));
+    verify(&moved)?;
+
+    let (next, next_books) = contiguous(9, 216);
+    let plan = target(next)?;
+    let plan = plan.plan_migration(&moved)?.unwrap();
+    assert_eq!(plan.kv_staging_bytes(), 0);
+    let shifted = plan.stage(&allocator)?;
+    drop(moved);
+    assert_eq!(books.used(Tier::Host), 0);
+    verify(&shifted)?;
+    drop(shifted);
+    assert_eq!(next_books.used(Tier::Host), 0);
+    assert_eq!(staging.used(Tier::Host), 0);
+    Ok(())
+}
+
+#[test]
 fn exact_migration_reuses_one_page_across_misaligned_banks() -> anyhow::Result<()> {
     let capacity = 8.try_into()?;
     let geometry = nxrt_kv::LayerTensorConfig::with_widths(2, 1, 2);

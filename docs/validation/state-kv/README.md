@@ -454,6 +454,49 @@ also compares canonical checkpoint bytes after resume, including output
 cursors. Change the loaded seed, external weights or graph independently.
 Each must fail before admitting the transfer.
 
+#### Direct import into a contiguous KV bank
+
+The [migration tests](../../../crates/nxrt-engine/tests/state_kv_pages/invoke/paired/replacements.rs)
+move 192 B of live FP32 K/V from pages into a 264 B contiguous bank
+and then into a 216 B bank. The two heads use different K and V widths.
+A 1 B staging grant rules out a temporary pair or even one row. Check
+signed zero and NaN payloads bitwise. A 263 B destination grant prevents
+the first export. A failure after writing one head refunds the whole bank
+and leaves the paged source readable for retry.
+
+The [package test](../../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/package/mixed.rs)
+switches storage after three committed turns. The logical move still costs
+72 B including the recurrent carry and output. KV staging costs 0 B.
+Discard the first destination forward, check that its 256 B bank is
+released, then retry and publish. Compare turn four, both histories,
+both recurrent fields and the output with uninterrupted dense execution.
+These are logical payloads and allocator grants, excluding process overhead.
+
+The [tensor fallback test](../../../crates/nxrt-engine/tests/state_kv_pages/invoke.rs)
+uses two heads and different K and V widths. Extend an empty bank, then
+append two rows with the three-row parent pinned. Reject a divergent
+extension under a one-bank limit. Verify the pinned child and the parent,
+release the child, then retry from the parent with a different suffix.
+Compare all resulting K and V bytes with dense execution.
+
+For the Metal variant, use the [Drift plugin and bridge](#distributing-metal-pipeline-archives)
+and disable ORT. The test takes the shared host lock.
+
+```sh
+NXRT_DRIFT_COMPILE_PARTITION=1 NXRT_DRIFT_METAL_TIMING=1 \
+  NXRT_DRIFT_METAL_TRANSFER_TIMING=1 \
+  bazel-bin/_nxrt-engine-test-state_kv_pages --ignored --exact \
+  invoke::slots::workflow::package::mixed::resume_paged_package_on_metal_with_contiguous_history \
+  --test-threads=1 --nocapture
+```
+
+On M5 Ultra, the initial implementation migrated into one 256 B Host bank
+but failed after the first Metal forward when it requested a second 256 B
+bank. With verified suffix writes, discard and retry both fit the original
+256 B bank budget. Two Metal dispatches each reported 72 B of Host inputs
+and 88 B of direct outputs. These execution tensors are separate from the
+migration staging and bank budgets. KV storage remains on Host.
+
 #### Publish a provider change with its first turn
 
 The [mixed package test](../../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/package/mixed.rs)

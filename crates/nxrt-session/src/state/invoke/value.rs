@@ -8,10 +8,13 @@ use std::num::NonZeroUsize;
 mod segments;
 
 /// Exact import capability for this geometry. Every store accepts a
-/// complete pair. A block offer also bounds staging for range exporters.
+/// complete pair. Stored sources can export directly into a private bank
+/// or stream ranges to a block importer when the destination opts in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KvImport {
     Pair,
+    /// A private Host destination can receive an exact export in place.
+    Direct,
     Blocks(NonZeroUsize),
 }
 
@@ -32,6 +35,16 @@ pub trait KvRowStore: Send + Sync {
     fn check_exact_import(&self, _history: KvHistory) -> Result<KvImport> {
         Err(rejected(
             "store cannot guarantee exact KV import, share the owner or choose a lossless store"
+                .into(),
+        ))
+    }
+
+    /// Required for a Direct offer. Allocate an unpublished bank first,
+    /// then fill it from the source without holding a shared store lock.
+    /// Discard the bank on any error. A failed export is never retried.
+    fn import_direct(&self, _source: KvDirect<'_>) -> Result<Box<dyn StoredKv>> {
+        Err(rejected(
+            "store offered direct KV import without a receiver, implement import_direct or offer Pair"
                 .into(),
         ))
     }
@@ -96,6 +109,7 @@ impl KvBlocks<'_> {
             self.value.export_into(KvExport {
                 history: h,
                 rows: start..start + block.length,
+                stride: block.length,
                 fields: [
                     &mut key.unique_host_bytes_mut()?[..k * size_of::<f32>()],
                     &mut val.unique_host_bytes_mut()?[..v * size_of::<f32>()],
@@ -130,11 +144,80 @@ fn export_pair(
     Ok([allocate(history.key_width)?, allocate(history.value_width)?])
 }
 
-/// Two provisional, contiguous Host destinations. The session supplies the
-/// allocation authority and publishes neither field until both are complete.
+/// A single exact export into destination-owned FP32 storage. The source
+/// sees only live rows. It cannot reach spare capacity between heads.
+pub struct KvDirect<'a> {
+    history: KvHistory,
+    value: &'a dyn StoredKv,
+}
+
+impl KvDirect<'_> {
+    pub fn history(&self) -> KvHistory {
+        self.history
+    }
+
+    /// Supply exclusive, initialized [batch, heads, capacity, width] banks
+    /// in K, V order. No store lock may be held across the source callback.
+    pub fn fill(self, capacity: usize, fields: [&mut [f32]; 2]) -> Result<()> {
+        let h = self.history;
+        if capacity < h.length {
+            return Err(rejected(format!(
+                "direct KV import needs {} rows per head, got {capacity}. Allocate a larger bank",
+                h.length
+            )));
+        }
+        for ((name, field), width) in ["key", "value"]
+            .into_iter()
+            .zip(&fields)
+            .zip([h.key_width, h.value_width])
+        {
+            let words = h
+                .batch
+                .checked_mul(h.heads)
+                .and_then(|n| n.checked_mul(capacity))
+                .and_then(|n| n.checked_mul(width));
+            if words != Some(field.len()) {
+                return Err(rejected(format!(
+                    "direct KV {name} bank has {} FP32 elements, supply [{}, {}, {capacity}, {width}]",
+                    field.len(),
+                    h.batch,
+                    h.heads
+                )));
+            }
+        }
+        let [key, value] = fields;
+        fn bytes(field: &mut [f32]) -> &mut [u8] {
+            // SAFETY: initialized f32 has no padding, every bit pattern is
+            // valid and the byte view exclusively reborrows the whole slice.
+            unsafe { field.align_to_mut::<u8>().1 }
+        }
+        self.value.export_into(KvExport {
+            history: h,
+            rows: 0..h.length,
+            stride: capacity,
+            fields: [bytes(key), bytes(value)],
+        })?;
+        // Tensor exports use little-endian bytes. Bank consumers use native FP32.
+        #[cfg(target_endian = "big")]
+        for (field, width) in [(key, h.key_width), (value, h.value_width)] {
+            if !field.is_empty() {
+                for head in field.chunks_exact_mut(capacity * width) {
+                    for word in &mut head[..h.length * width] {
+                        *word = f32::from_le_bytes(word.to_ne_bytes());
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A scoped Host destination. The receiving owner decides head spacing.
+/// Neither field is published before both are complete.
 pub struct KvExport<'a> {
     history: KvHistory,
     rows: std::ops::Range<usize>,
+    stride: usize,
     fields: [&'a mut [u8]; 2],
 }
 
@@ -151,6 +234,7 @@ impl<'a> KvExport<'a> {
         value.export_into(KvExport {
             history,
             rows: 0..history.length,
+            stride: history.length,
             fields: [key.unique_host_bytes_mut()?, val.unique_host_bytes_mut()?],
         })?;
         Ok([key.publish(), val.publish()])
@@ -167,10 +251,32 @@ impl<'a> KvExport<'a> {
         self.rows.clone()
     }
 
-    /// Writable K and V bytes in [batch, heads, rows.len(), width] order,
-    /// encoded as little-endian FP32. Fill every element before returning.
-    pub fn fields(self) -> [&'a mut [u8]; 2] {
-        self.fields
+    /// Writable K and V bytes for one head, encoded as little-endian FP32.
+    /// Each slice starts at rows().start and spans exactly rows().len() rows.
+    pub fn head_mut(&mut self, batch: usize, head: usize) -> Result<[&mut [u8]; 2]> {
+        let h = self.history;
+        if batch >= h.batch || head >= h.heads {
+            return Err(rejected(format!(
+                "KV export batch {batch}, head {head} outside {h:?}. Use the pinned history dimensions"
+            )));
+        }
+        // Construction checked both field extents, including the physical
+        // stride. Empty exports need no offset arithmetic.
+        let len = self.rows.len();
+        let offset = if len == 0 {
+            0
+        } else {
+            (batch * h.heads + head) * self.stride
+        };
+        let range = |width: usize| {
+            let bytes = |n: usize| n * width * size_of::<f32>();
+            bytes(offset)..bytes(offset + len)
+        };
+        let [key, value] = &mut self.fields;
+        Ok([
+            &mut key[range(h.key_width)],
+            &mut value[range(h.value_width)],
+        ])
     }
 }
 
@@ -237,11 +343,11 @@ pub struct ProjectedKv<'a> {
 impl<'a> ProjectedKv<'a> {
     /// Borrow the complete result for a suffix import if the first `rows`
     /// of every batch, head and component match the source exactly.
-    pub fn verified_prefix(
-        self,
-        rows: NonZeroUsize,
-    ) -> Result<Option<(KvHistory, &'a [Tensor; 2])>> {
-        let rows = rows.get();
+    /// Zero permits reuse of empty capacity only. Write the whole result.
+    pub fn verified_prefix(self, rows: usize) -> Result<Option<(KvHistory, &'a [Tensor; 2])>> {
+        if rows == 0 {
+            return Ok(Some((self.history, self.pair)));
+        }
         for (old, new) in self.prior.iter().zip(self.pair) {
             if rows > old.shape[2] || old.shape.contains(&0) {
                 return Ok(None);
@@ -375,6 +481,9 @@ impl KvOwner {
         let (Some(_), Backing::Stored { value, .. }) = (&self.0.store, &kv.backing) else {
             return Ok((KvImport::Pair, 0));
         };
+        if offer == KvImport::Direct {
+            return Ok((offer, 0));
+        }
         let mut staging = kv.history;
         if let KvImport::Blocks(rows) = offer
             && staging.length != 0
@@ -418,6 +527,13 @@ impl KvOwner {
             let pair = match &kv.backing {
                 Backing::Dense(pair) => pair.as_ref(),
                 Backing::Stored { value, .. } => {
+                    if route == KvImport::Direct {
+                        let child = store.import_direct(KvDirect {
+                            history: kv.history,
+                            value: value.as_ref(),
+                        })?;
+                        return Ok(self.imported(kv.history, child));
+                    }
                     if let KvImport::Blocks(rows) = route {
                         let child = store.import_blocks(KvBlocks {
                             rows,
@@ -675,7 +791,6 @@ impl StateValue {
             ..kv.history
         };
         if let (Backing::Stored { value, .. }, Some(prior)) = (&kv.backing, prior)
-            && kv.history.length > 0
             && history.length > kv.history.length
             && history == extended
             && value.supports_exact_export()
@@ -901,6 +1016,61 @@ mod tests {
     use super::*;
 
     #[test]
+    fn direct_export_grants_only_live_rows_after_checking_both_banks() -> Result<()> {
+        struct Source;
+        impl StoredKv for Source {
+            fn export_into(&self, mut dst: KvExport<'_>) -> Result<()> {
+                let h = dst.history();
+                assert!(dst.head_mut(h.batch, 0).is_err());
+                assert!(dst.head_mut(0, h.heads).is_err());
+                for b in 0..h.batch {
+                    for head in 0..h.heads {
+                        let [k, v] = dst.head_mut(b, head)?;
+                        assert_eq!((k.len(), v.len()), (4, 8));
+                        let x = (b * h.heads + head) as f32;
+                        k.copy_from_slice(&x.to_le_bytes());
+                        v[..4].copy_from_slice(&(-x).to_le_bytes());
+                        v[4..].copy_from_slice(&(-0f32).to_le_bytes());
+                    }
+                }
+                Ok(())
+            }
+            fn read(&self, _: RowRead<'_>) -> Result<()> {
+                unreachable!()
+            }
+            fn append(&self, _: RowAppend<'_>) -> Result<Box<dyn StoredKv>> {
+                unreachable!()
+            }
+        }
+        let direct = || KvDirect {
+            history: KvHistory {
+                batch: 2,
+                heads: 2,
+                length: 1,
+                key_width: 1,
+                value_width: 2,
+            },
+            value: &Source,
+        };
+        let mut key = [7.; 8];
+        let mut val = [8.; 16];
+        for capacity in [0, usize::MAX] {
+            assert!(direct().fill(capacity, [&mut key, &mut val]).is_err());
+        }
+        assert!(direct().fill(2, [&mut key, &mut val[..15]]).is_err());
+        assert_eq!(key, [7.; 8]);
+        assert_eq!(val, [8.; 16]);
+        direct().fill(2, [&mut key, &mut val])?;
+        assert_eq!(key, [0., 7., 1., 7., 2., 7., 3., 7.]);
+        for (i, head) in val.chunks_exact(4).enumerate() {
+            assert_eq!(head[0].to_bits(), (-(i as f32)).to_bits());
+            assert_eq!(head[1].to_bits(), (-0f32).to_bits());
+            assert_eq!(head[2..], [8., 8.]);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn projection_checks_every_lane_and_component_bitwise() -> Result<()> {
         let history = KvHistory {
             batch: 2,
@@ -929,18 +1099,9 @@ mod tests {
                 history,
                 pair: &pair,
             };
-            assert!(request().verified_prefix(NonZeroUsize::MIN)?.is_some());
-            assert_eq!(
-                request()
-                    .verified_prefix(NonZeroUsize::new(2).unwrap())?
-                    .is_some(),
-                changed.is_none()
-            );
-            assert!(
-                request()
-                    .verified_prefix(NonZeroUsize::new(3).unwrap())?
-                    .is_none()
-            );
+            assert!(request().verified_prefix(1)?.is_some());
+            assert_eq!(request().verified_prefix(2)?.is_some(), changed.is_none());
+            assert!(request().verified_prefix(3)?.is_none());
         }
         Ok(())
     }

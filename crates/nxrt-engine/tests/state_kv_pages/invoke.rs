@@ -696,6 +696,57 @@ fn a_singleton_provider_does_not_inherit_chunk_support_from_the_store() -> anyho
 }
 
 #[test]
+fn projected_contiguous_append_protects_every_pinned_tail() -> anyhow::Result<()> {
+    const BANK: u64 = 8 * 2 * (2 + 3) * 4;
+    let (store, books) = contiguous(8, BANK);
+    let owner = store.owner();
+    let tensor = ExecutionProviderOrder::new(Arc::new(CpuExecutionProvider::for_ort_plugin()?));
+    let mut projected = session(dynamic()?, tensor, &owner)?;
+    assert!(projected.row_provider().is_none());
+    let empty = projected.empty("kv_tensor_0")?;
+    let parent = chunk(&mut projected, &empty, 3, 1.)?.state("next")?.clone();
+    drop(empty);
+    let before = parent.export()?;
+    let mut reference = session(dynamic()?, cpu()?, &KvOwner::dense(8.try_into()?))?;
+    let dense = reference.initial("kv_tensor_0", before.clone())?;
+    let first = chunk(&mut projected, &parent, 2, 20.)?;
+    assert!(projected.has_tensor_projection());
+    let first_ref = chunk(&mut reference, &dense, 2, 20.)?;
+    // The parent sees an older cut. A divergent result needs independent
+    // storage while the longer result is still pinned.
+    let error = chunk(&mut projected, &parent, 3, 30.)
+        .err()
+        .expect("only one bank");
+    assert!(
+        format!("{error:#}").contains("reserving a contiguous Host KV bank"),
+        "{error:#}"
+    );
+    let compare =
+        |result: &InvocationOutputs, expected: &InvocationOutputs| -> anyhow::Result<()> {
+            for (got, want) in result
+                .state("next")?
+                .export()?
+                .iter()
+                .zip(expected.state("next")?.export()?)
+            {
+                assert_eq!(got.as_bytes(), want.as_bytes());
+            }
+            Ok(())
+        };
+    compare(&first, &first_ref)?;
+    drop(first);
+    let retry = chunk(&mut projected, &parent, 3, 30.)?;
+    compare(&retry, &chunk(&mut reference, &dense, 3, 30.)?)?;
+    for (got, want) in parent.export()?.iter().zip(before) {
+        assert_eq!(got.as_bytes(), want.as_bytes());
+    }
+    assert_eq!(books.used(Tier::Host), BANK);
+    drop((retry, parent));
+    assert_eq!(books.used(Tier::Host), 0);
+    Ok(())
+}
+
+#[test]
 fn projected_chunks_keep_full_pages_and_rebuild_only_the_tail() -> anyhow::Result<()> {
     for rows in [2, 3] {
         // Two rows per page. With the original pinned, only one more page
