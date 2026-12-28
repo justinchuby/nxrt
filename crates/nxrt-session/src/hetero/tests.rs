@@ -24176,6 +24176,104 @@ fn assigned_whole_cuda(graph: Graph, provider: AcceleratorEp) -> Result<crate::I
 }
 
 #[test]
+fn ordered_coverage_decline_builds_only_the_terminal_candidate_after_rollback() {
+    for (hetero, configured) in [(false, false), (false, true), (true, false), (true, true)] {
+        let mut graph = build_chain(&["Relu", "Abs"]);
+        let audit = Arc::new(RegionAudit::default());
+        let mut first = AcceleratorEp::new(vec!["Relu"]);
+        first.device = DeviceId::cuda(0);
+        first.audit = Some(audit.clone());
+        // A symbolic output prevents the compatibility split. Both
+        // requested providers decline the whole graph.
+        if hetero {
+            let y = graph.outputs()[0];
+            let n = graph.intern_symbol("n");
+            graph
+                .value_mut(y)
+                .set_shape(vec![nxrt_ir::Dim::Symbolic(n)]);
+        }
+        let fallback = configured.then(|| cpu_slot(2).provider);
+        let mut session = crate::session_build::build_ordered_with_mode(
+            graph,
+            weights(),
+            crate::ExecutionProviderOrder::new(Arc::new(first))
+                .then(Arc::new(AcceleratorEp::new(vec![]))),
+            false,
+            hetero,
+            fallback,
+            None,
+            &OnnxLoadLimits::default(),
+        )
+        .unwrap();
+        let compiled = audit.compiled.lock().unwrap().clone();
+        assert_eq!(
+            compiled.len(),
+            1,
+            "hetero={hetero}, configured={configured}"
+        );
+        assert_eq!(*audit.drained.lock().unwrap(), compiled);
+        assert_eq!(session.device_id(), DeviceId::cpu());
+        let exec = session.single().unwrap();
+        assert_ne!(exec.instance_id(), compiled[0].0);
+        let report = exec.execution_provider_fallback_report().unwrap();
+        assert_eq!(report.fallback_provider, exec.provider().name());
+        assert_eq!(report.declines.len(), 1);
+        assert_eq!(report.declines[0].op_type, "Abs");
+        assert_eq!(report.assigned_node_count, 2);
+        let x = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
+        assert_eq!(
+            session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
+            [0., 2., 0., 4.]
+        );
+        drop(session);
+        assert_eq!(*audit.drained.lock().unwrap(), compiled);
+    }
+}
+
+#[test]
+fn coverage_rollback_failure_blocks_both_next_provider_and_fallback() {
+    for ordered in [false, true] {
+        let mut first = AcceleratorEp::new(vec!["Relu"]);
+        first.device = DeviceId::cuda(0);
+        first.host_rollback_failure = true;
+        let first_audit = Arc::new(RegionAudit::default());
+        first.audit = Some(first_audit.clone());
+        let other_audit = Arc::new(RegionAudit::default());
+        let mut order = crate::ExecutionProviderOrder::new(Arc::new(first));
+        if ordered {
+            let mut next = AcceleratorEp::new(vec!["Relu", "Abs"]);
+            next.audit = Some(other_audit.clone());
+            order = order.then(Arc::new(next));
+        }
+        let mut fallback = AcceleratorEp::new(vec!["Relu", "Abs"]);
+        fallback.device = DeviceId::cpu();
+        fallback.audit = Some(other_audit.clone());
+        let result = crate::session_build::build_ordered_with_mode(
+            build_chain(&["Relu", "Abs"]),
+            weights(),
+            order,
+            false,
+            false,
+            Some(Arc::new(fallback)),
+            None,
+            &OnnxLoadLimits::default(),
+        );
+        let Err(error) = result else {
+            panic!("failed rollback must stop selection");
+        };
+        let message = error.to_string();
+        assert!(
+            message.contains("injected whole Host rollback failure"),
+            "{message}"
+        );
+        assert!(message.contains("Abs"), "{message}");
+        assert!(!message.contains("assigned to CPU"), "{message}");
+        assert_eq!(first_audit.compiled.lock().unwrap().len(), 1);
+        assert!(other_audit.compiled.lock().unwrap().is_empty());
+    }
+}
+
+#[test]
 fn whole_candidate_adopts_each_scoped_factory_once() {
     for (ordered, strict) in [(false, false), (false, true), (true, false)] {
         let audit = Arc::new(RegionAudit::default());

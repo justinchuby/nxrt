@@ -687,15 +687,17 @@ pub(super) fn build_host_candidate(
     }
 }
 
-pub(super) fn authorize_cuda_fallback(
-    request: FallbackRequest<'_>,
+pub(super) fn authorize_whole_fallback(
+    source: &Graph,
+    requested: Arc<dyn ExecutionProvider>,
+    environment: &BuildEnvironment,
     placement: BuildPlacement,
 ) -> Result<Arc<dyn ExecutionProvider>> {
-    let cpu = resolve_cpu_fallback(request.fallback)?;
+    let cpu = resolve_cpu_fallback(environment.fallback_ep.as_ref())?;
     let providers = [
         ProviderPlacement {
             ep: EpId(0),
-            provider: Arc::clone(request.requested),
+            provider: requested,
         },
         ProviderPlacement {
             ep: EpId(1),
@@ -703,10 +705,10 @@ pub(super) fn authorize_cuda_fallback(
         },
     ];
     match crate::hetero::guard_heterogeneous_fallback(
-        request.before_provider_passes,
+        source,
         &providers,
         placement.hetero_enabled,
-        request.limits,
+        &environment.load_limits,
     ) {
         Ok(()) => {}
         Err(error @ SessionError::UnsupportedOp { .. }) if placement.unclaimed_host_discovery => {
@@ -1165,6 +1167,12 @@ fn prepare_device_build<'a>(
     })
 }
 
+#[derive(Default)]
+pub(super) struct WholeProbe {
+    device: std::cell::OnceCell<String>,
+    pub(super) coverage: Option<Box<nxrt_executor::selected::CoverageDecline>>,
+}
+
 /// Compile a prepared candidate. An ordered whole-provider probe may not
 /// complete a partial Device claim with Host regions.
 pub(super) fn build_whole_candidate(
@@ -1172,7 +1180,7 @@ pub(super) fn build_whole_candidate(
     weights: Arc<WeightStore>,
     ep: Arc<dyn ExecutionProvider>,
     environment: SessionBuildEnvironment,
-    whole_decline: Option<&std::cell::OnceCell<String>>,
+    whole_decline: Option<&mut WholeProbe>,
 ) -> Result<SessionPlan> {
     let Some(CertifiedDevice {
         plugin,
@@ -1186,14 +1194,25 @@ pub(super) fn build_whole_candidate(
         false,
     )?
     else {
-        return build_selected_for_session(
+        return match build_selected_for_session_with_failure_phase(
             Arc::unwrap_or_clone(graph),
             weights,
             ep,
             environment.placement_mode,
             environment.selected,
-        )
-        .map(SessionPlan::direct);
+        ) {
+            Ok(exec) => Ok(SessionPlan::direct(exec)),
+            Err(SelectedBuildFailure::ProviderPreparation(
+                nxrt_executor::RuntimeError::CoverageDeclined(report),
+            )) => {
+                let reason = report.to_string();
+                if let Some(probe) = whole_decline {
+                    probe.coverage = Some(report);
+                }
+                Err(SessionError::OrderedProviderDeclined { reason })
+            }
+            Err(failure) => Err(failure.into_error().into()),
+        };
     };
     let mode = environment.placement_mode;
     let selected = environment.selected;
@@ -1232,10 +1251,9 @@ pub(super) fn build_whole_candidate(
             ep.clone(),
             scratch_bytes,
             policy,
-            whole_decline.map_or(
-                WholeDeviceAdmission::Probe,
-                WholeDeviceAdmission::RecordDecline,
-            ),
+            whole_decline.map_or(WholeDeviceAdmission::Probe, |probe| {
+                WholeDeviceAdmission::RecordDecline(&probe.device)
+            }),
         ),
         #[cfg(any(target_os = "linux", all(test, target_os = "macos")))]
         DevicePlacement::Probe { ordinal } => {
@@ -1298,7 +1316,7 @@ pub(super) fn try_build_ordered_device_host_cover(
     mode: BuildPlacement,
     selected: &BuildEnvironment,
     audit_function_cuts: bool,
-    whole_declines: &[std::cell::OnceCell<String>],
+    whole_declines: &[WholeProbe],
 ) -> Result<Option<SessionPlan>> {
     if !mode.hetero_enabled || mode.require_cuda {
         return Ok(None);
@@ -1375,6 +1393,7 @@ pub(super) fn try_build_ordered_device_host_cover(
                     optional: true,
                 },
                 whole_decline
+                    .device
                     .get()
                     .map_or(WholeDeviceAdmission::Probe, |reason| {
                         WholeDeviceAdmission::PreviousDecline(reason)

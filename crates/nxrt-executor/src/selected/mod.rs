@@ -944,13 +944,12 @@ pub use state::{ChildBuildRequest, ChildCompiler, Executor};
 mod kernel_cache;
 use build::*;
 pub use build::{
-    BuildEnvironment, DefaultHostProvider, FallbackAuthorizer, FallbackRequest,
-    SelectedBuildFailure, SelectedBuildOptions, bind_execution_resources,
-    ensure_execution_supported, prepare_execution,
+    BuildEnvironment, DefaultHostProvider, RegionAdmission, SelectedBuildFailure,
+    SelectedBuildOptions, bind_execution_resources, ensure_execution_supported, prepare_execution,
 };
 use capture::*;
 pub use capture::{
-    CaptureDecline, CaptureDeclineReport, CapturePathKind, ControlFlowStats,
+    CaptureDecline, CaptureDeclineReport, CapturePathKind, ControlFlowStats, CoverageDecline,
     DeviceAllocationCounts, DeviceGraphCaptureResult, DeviceGraphReplayResult,
     ExecutionProviderDecline, ExecutionProviderFallbackReport, SeamReason,
 };

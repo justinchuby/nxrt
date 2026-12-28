@@ -545,7 +545,10 @@ impl ArtifactBuildTransaction {
         Ok(&self.authority.ep)
     }
 
-    pub fn rebind(&mut self, ep: Arc<dyn ExecutionProvider>) -> Result<()> {
+    // Exercise generation isolation under the same executor ID in tests.
+    // A production transaction never changes its provider.
+    #[cfg(test)]
+    pub(crate) fn rebind(&mut self, ep: Arc<dyn ExecutionProvider>) -> Result<()> {
         if !self.active || self.issued_compiled_owner {
             return Err(RuntimeError::Internal(
                 "provider replacement must occur before selected runtime assembly; start a new build to change this provider".into(),

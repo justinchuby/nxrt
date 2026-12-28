@@ -199,6 +199,44 @@ pub struct ExecutionProviderDecline {
     pub reason: String,
 }
 
+/// Evidence from a rejected candidate. Only the replacement graph can
+/// establish the actual assignment, which can differ after EP rewrites.
+#[derive(Debug)]
+pub struct CoverageDecline {
+    pub(super) requested_provider: String,
+    pub(super) declines: Vec<ExecutionProviderDecline>,
+}
+
+impl std::fmt::Display for CoverageDecline {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "GPU EP {} did not claim {} node(s): {}",
+            self.requested_provider,
+            self.declines.len(),
+            format_cuda_coverage_issues(&self.declines),
+        )
+    }
+}
+
+impl CoverageDecline {
+    pub(super) fn into_report(
+        self,
+        graph: &Graph,
+        provider: &str,
+    ) -> ExecutionProviderFallbackReport {
+        let mut assigned_ops = BTreeSet::new();
+        let assigned_node_count = collect_executable_ops(graph, &mut assigned_ops);
+        ExecutionProviderFallbackReport {
+            requested_provider: self.requested_provider,
+            fallback_provider: provider.to_owned(),
+            assigned_node_count,
+            assigned_ops: assigned_ops.into_iter().collect(),
+            declines: self.declines,
+        }
+    }
+}
+
 /// Structured report for an accelerator request that executes on CPU.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExecutionProviderFallbackReport {

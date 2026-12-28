@@ -3941,9 +3941,10 @@ fn cuda_coverage_report_groups_all_distinct_failure_classes_deterministically() 
     let transaction = ArtifactBuildTransaction::begin(ep.clone()).unwrap();
     let artifact_config = transaction.scope();
     let report = || {
-        cuda_fallback_report(&graph, ep.as_ref(), artifact_config, false, false, None)
+        cuda_coverage_decline(&graph, ep.as_ref(), artifact_config, false, false, None)
             .unwrap()
-            .expect("CUDA declines must produce a fallback report")
+            .expect("the candidate must report missing nodes")
+            .into_report(&graph, "cpu_ep")
             .to_string()
     };
     let first = report();
@@ -5524,7 +5525,7 @@ fn strict_cuda_partial_multinode_admission_rolls_back_once() {
 }
 
 #[test]
-fn non_strict_cpu_fallback_rebinds_after_rolling_back_cuda_scope_once() {
+fn non_strict_cpu_fallback_builds_after_rolling_back_cuda_scope_once() {
     let ep = Arc::new(BuildTransactionProbeEp::new().with_fail_node("decline"));
     let executor = crate::session_build::build_with_cuda_requirement(
         build_transaction_probe_graph(&["producer", "decline"]),

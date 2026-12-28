@@ -4,7 +4,7 @@ use crate::PendingInitializerBuffers;
 
 #[path = "provider_graph.rs"]
 mod provider_graph;
-pub use provider_graph::{FallbackAuthorizer, FallbackRequest, bind_execution_resources};
+pub use provider_graph::{RegionAdmission, bind_execution_resources};
 
 struct NameIndexes {
     input_ports: super::input_presence::InputPorts,
@@ -486,14 +486,14 @@ fn reject_managed_device_strings(
     Ok(())
 }
 
-pub(super) fn cuda_fallback_report(
+pub(super) fn cuda_coverage_decline(
     graph: &Graph,
     ep: &dyn ExecutionProvider,
     artifact_config: ArtifactScope,
     ordered_probe: bool,
     require_cuda: bool,
     admitted: Option<&mut crate::kernel::AdmittedLeaves>,
-) -> Result<Option<ExecutionProviderFallbackReport>> {
+) -> Result<Option<CoverageDecline>> {
     if ep.device_type() != DeviceType::Cuda {
         return Ok(None);
     }
@@ -514,13 +514,8 @@ pub(super) fn cuda_fallback_report(
         return Ok(None);
     }
 
-    let mut assigned_ops = BTreeSet::new();
-    let assigned_node_count = collect_executable_ops(graph, &mut assigned_ops);
-    Ok(Some(ExecutionProviderFallbackReport {
+    Ok(Some(CoverageDecline {
         requested_provider: ep.name().to_string(),
-        fallback_provider: "cpu_ep".to_string(),
-        assigned_node_count,
-        assigned_ops: assigned_ops.into_iter().collect(),
         declines: issues,
     }))
 }
@@ -998,6 +993,7 @@ impl Drop for PendingExecutorBuild<'_, '_> {
     }
 }
 
+#[derive(Clone)]
 pub struct BuildEnvironment {
     pub load_limits: nxrt_loader::OnnxLoadLimits,
     pub node_state_scope: Option<Arc<NodeStateScope>>,
@@ -1146,7 +1142,7 @@ impl Executor {
                 child_compiler: fixed_host_child_compiler(policy.tensor_only_children),
                 default_host_provider: None,
             },
-            None,
+            RegionAdmission::Assigned,
         )
     }
 
@@ -1156,17 +1152,10 @@ impl Executor {
         ep: Arc<dyn ExecutionProvider>,
         environment: BuildEnvironment,
         options: SelectedBuildOptions,
-        authorize_fallback: Option<FallbackAuthorizer<'_>>,
+        admission: RegionAdmission,
     ) -> Result<Self> {
-        Self::build_selected_with_failure_phase(
-            graph,
-            weights,
-            ep,
-            environment,
-            options,
-            authorize_fallback,
-        )
-        .map_err(SelectedBuildFailure::into_error)
+        Self::build_selected_with_failure_phase(graph, weights, ep, environment, options, admission)
+            .map_err(SelectedBuildFailure::into_error)
     }
 
     #[doc(hidden)]
@@ -1176,19 +1165,19 @@ impl Executor {
         ep: Arc<dyn ExecutionProvider>,
         environment: BuildEnvironment,
         options: SelectedBuildOptions,
-        authorize_fallback: Option<FallbackAuthorizer<'_>>,
+        admission: RegionAdmission,
     ) -> std::result::Result<Self, SelectedBuildFailure> {
         ensure_provider_supports_initializer_defaults(&graph, ep.as_ref())
             .map_err(SelectedBuildFailure::Build)?;
-        Self::build_transaction(ep, options.preallocated_outputs, |ep, transaction| {
+        Self::build_transaction(ep, options.preallocated_outputs, |ep, artifacts| {
             provider_graph::prepare(
                 graph,
                 weights,
                 ep,
-                transaction,
+                artifacts,
                 environment,
                 options,
-                authorize_fallback,
+                admission,
             )
         })
     }
@@ -1264,15 +1253,12 @@ impl Executor {
     fn build_transaction(
         ep: Arc<dyn ExecutionProvider>,
         preallocated_outputs: bool,
-        prepare: impl FnOnce(
-            Arc<dyn ExecutionProvider>,
-            &mut ArtifactBuildTransaction,
-        ) -> Result<PreparedProviderGraph>,
+        prepare: impl FnOnce(Arc<dyn ExecutionProvider>, ArtifactScope) -> Result<PreparedProviderGraph>,
     ) -> std::result::Result<Self, SelectedBuildFailure> {
         let mut artifact_transaction = ArtifactBuildTransaction::begin(Arc::clone(&ep))
             .map_err(SelectedBuildFailure::Build)?;
         let instance_id = artifact_transaction.scope().executor();
-        let prepared = prepare(ep, &mut artifact_transaction);
+        let prepared = prepare(ep, artifact_transaction.scope());
         let preparation_failed = prepared.is_err();
         let build = prepared.and_then(|prepared| {
             Self::build_prepared_graph(
