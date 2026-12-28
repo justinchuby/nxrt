@@ -23,6 +23,14 @@ pub enum Grid {
     EulerTrailing {
         alpha: Vec<f64>,
     },
+    /// Default scheduler linspace between shifted training endpoints.
+    FlowLinspace {
+        shift: f64,
+        training_steps: usize,
+        /// Multiplier from scheduler sigma to model time.
+        time_scale: f32,
+    },
+    /// Explicit unit sigmas from 1 to 1 / steps, in normalized time.
     Flow {
         shift: FlowShift,
     },
@@ -172,6 +180,26 @@ fn table(op: &mut OpBuilder<'_>, values: impl Iterator<Item = f32>) -> Result<Va
 fn gather(op: &mut OpBuilder<'_>, data: &Value, index: &Value) -> Result<Value> {
     op.onnx("Gather", &[data.into(), index.into()], &[])
 }
+fn shift_sigma(op: &mut OpBuilder<'_>, u: &Value, unit: &Value, shift: Input<'_>) -> Result<Value> {
+    let numerator = op.onnx("Mul", &[u.into(), shift], &[])?;
+    let rest = op.sub(unit, u)?;
+    let denominator = op.add(&rest, &numerator)?;
+    op.div(&numerator, &denominator)
+}
+
+// Use the next retained sigma, including the terminal zero.
+fn sigma_delta(op: &mut OpBuilder<'_>, s: &Value, keep: &Value, seq: &Value) -> Result<Value> {
+    let zero = table(op, std::iter::once(0.))?;
+    let padded = op.onnx(
+        "Concat",
+        &[s.into(), (&zero).into()],
+        &[("axis", Attribute::Int(0))],
+    )?;
+    let next = op.sub(keep, seq)?;
+    let p = gather(op, &padded, &next)?;
+    op.sub(&p, s)
+}
+
 // Skipped-PRK startup evaluates a second model coordinate with the
 // previous update gains. After an edit skips one row the first two
 // model times coincide, but the retry still uses the original gains.
@@ -354,7 +382,7 @@ impl Grid {
         let mut op = g.ops();
         let retry = self.uses_history();
         let max = match &self {
-            Self::Flow { .. } => 10000,
+            Self::Flow { .. } | Self::FlowLinspace { .. } => 10000,
             Self::DdimLinspace { alpha, .. }
             | Self::EulerLinspace { alpha }
             | Self::EulerTrailing { alpha } => alpha.len().min(10000),
@@ -383,6 +411,46 @@ impl Grid {
         let shape = op.shape(&seq)?;
         let unit = op.onnx("Expand", &[(&one).into(), (&shape).into()], &[])?;
         let (time, scale, state, estimate, sigma, source, noise) = match self {
+            Self::FlowLinspace {
+                shift,
+                training_steps,
+                time_scale,
+            } => {
+                if !time_scale.is_finite() || time_scale <= 0. {
+                    return Err(invalid("expected positive finite flow time scale"));
+                }
+                if !(1..=1_000_000).contains(&training_steps) {
+                    return Err(invalid("invalid flow training length"));
+                }
+                let shift = FlowShift::Fixed(shift).at(None)? as f32;
+                let training = training_steps as f32;
+                // Diffusers first shifts the training grid, then shifts the
+                // inference linspace again. A single step starts at sigma 1.
+                let minimum = shift / (training - 1. + shift);
+                let intervals = op.onnx("Sub", &[(&steps).into(), Input::I64(1)], &[])?;
+                let divisor = op.onnx("Max", &[(&intervals).into(), Input::I64(1)], &[])?;
+                let divisor = op.cast(&divisor, F)?;
+                let k = op.cast(&seq, F)?;
+                let fraction = op.div(&k, &divisor)?;
+                let span = op.onnx("Mul", &[(&fraction).into(), Input::F32(1. - minimum)], &[])?;
+                let u = op.onnx("Add", &[(&span).into(), Input::F32(minimum)], &[])?;
+                let single = op.onnx("Equal", &[(&steps).into(), Input::I64(1)], &[])?;
+                let u = op.onnx(
+                    "Where",
+                    &[(&single).into(), (&unit).into(), (&u).into()],
+                    &[],
+                )?;
+                let s = shift_sigma(&mut op, &u, &unit, Input::F32(shift))?;
+                let t = if time_scale == 1. {
+                    s.clone()
+                } else {
+                    op.onnx("Mul", &[(&s).into(), Input::F32(time_scale)], &[])?
+                };
+                let gain = sigma_delta(&mut op, &s, &keep, &seq)?;
+                let noise = column(&mut op, &s, 0)?;
+                let source = op.sub(&one, &noise)?;
+                (t, unit.clone(), unit, gain, one, source, noise)
+            }
             Self::Flow { shift } => {
                 let shift = shift.build(&mut op, latent.as_ref())?;
                 let n = op.cast(&steps, F)?;
@@ -390,10 +458,7 @@ impl Grid {
                 let next = op.add(&k, &unit)?;
                 let mut shifted = |i: &Value| -> Result<Value> {
                     let u = op.div(i, &n)?;
-                    let numerator = op.mul(&u, &shift)?;
-                    let rest = op.sub(&unit, &u)?;
-                    let denominator = op.add(&rest, &numerator)?;
-                    op.div(&numerator, &denominator)
+                    shift_sigma(&mut op, &u, &unit, (&shift).into())
                 };
                 let t = shifted(&next)?;
                 let prev = shifted(&k)?;
@@ -416,16 +481,7 @@ impl Grid {
                 let top = op.onnx("Mul", &[(&top).into(), Input::I64(last)], &[])?;
                 let sigma = gather(&mut op, &values, &top)?;
                 let (time, s) = linspace_sigma(&mut op, &values, &seq, &divisor, last)?;
-                // Reuse the next row's sigma, including the terminal zero.
-                let zero = table(&mut op, std::iter::once(0.))?;
-                let padded = op.onnx(
-                    "Concat",
-                    &[(&s).into(), (&zero).into()],
-                    &[("axis", Attribute::Int(0))],
-                )?;
-                let next = op.sub(&keep, &seq)?;
-                let p = gather(&mut op, &padded, &next)?;
-                let delta = op.sub(&p, &s)?;
+                let delta = sigma_delta(&mut op, &s, &keep, &seq)?;
                 let squared = op.mul(&s, &s)?;
                 let norm = op.add(&squared, &unit)?;
                 let norm = op.onnx("Sqrt", &[(&norm).into()], &[])?;
