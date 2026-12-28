@@ -3166,3 +3166,41 @@ placement and any eager compilation. First call includes lazy compilation.
 Skip eight more calls and take nearest-rank p50 and p95 over 64 calls.
 Call 74 checks history addresses before and after publication or tensor
 replacement. This measures relocation at that boundary only.
+
+## Alternating two Native models
+
+```sh
+bazelisk build //:nxrt-serving-test
+uv run --no-project --with onnx==1.24.0 python docs/validation/state-kv/rotation.py
+```
+
+The [runner](rotation.py) compares keeping both models and their sessions
+resident (R) with a one-model publication limit (P). P checkpoints to Host
+and parks after each turn. The next load retires the previous pool. Each
+process starts with A loaded and runs AB four times. B uses the same
+tiny-llm fixture with the FP32 feed-forward width increased from 32 to
+262144 (33 MiB of synthetic projections and bias). Both paths append one
+input token and generate two tokens per turn. All token IDs and committed
+positions matched across arms. Closing or dropping the last owners and
+unloading both models returned the shared Host charge to zero every time.
+
+Apple M5 Ultra, macOS 27.2.1, Native CPU, Bazel fastbuild, ORT disabled.
+Each round ran R P P R R P with a fresh process per arm and a cooperative
+host lock. Filesystem caches and background load can vary. Each timing
+below is the median of six switches after the initial AB pair, from park
+of the previous session through load and binding of the next. It excludes
+generation. RSS is the kernel high-water mark for the whole child process.
+
+|Round|Arm|Loads after startup / retirements before teardown|Switch µs, three processes|Peak RSS MiB|
+|---|---|---|---|---|
+|1|R|1 / 0|1.5, 1.5, 1.5|165.81, 165.95, 165.69|
+|1|P|7 / 7|169716, 167948, 169408|171.95, 166.92, 171.70|
+|2|R|1 / 0|3, 2.5, 2.5|166.75, 167.03, 166.64|
+|2|P|7 / 7|205629, 199027, 190163|175.42, 176.95, 176.73|
+
+Reload dominated P. Its last small-model turn held 29,347 governed Host
+bytes versus 68,189,988 for R. Peak RSS did not improve. The large model
+dominates the pair and count-based admission allows construction to
+overlap the incumbent. Use this probe for lifecycle and churn checks.
+Production latency and device memory require measurements on the target
+model pair and provider.

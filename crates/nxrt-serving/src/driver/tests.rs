@@ -997,6 +997,173 @@ mod admission_tests {
         Ok(())
     }
 
+    fn rotation_runtime(limit: usize, large: std::path::PathBuf) -> anyhow::Result<crate::Runtime> {
+        let small = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/tiny-llm");
+        let specs = [("a", small), ("b", large)]
+            .into_iter()
+            .map(|(id, path)| crate::ModelSpec {
+                id: id.into(),
+                path: path.into(),
+                eager: id == "a",
+                package_variant: None,
+                preset: None,
+                warmup: false,
+                pinned: false,
+            })
+            .collect();
+        let mut config = crate::RuntimeConfig {
+            max_loaded_models: Some(limit),
+            parallel: crate::ParallelWorkerCount::ONE,
+            ..Default::default()
+        };
+        config.engine_config.native_state_files = nxrt_engine::NativeStateFilePolicy::Required;
+        crate::Runtime::load_from_specs(specs, config)
+    }
+
+    #[tokio::test]
+    async fn model_lru_protects_pending_and_idle_sessions_until_parked() -> anyhow::Result<()> {
+        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/tiny-llm");
+        let runtime = rotation_runtime(1, path)?;
+        let registry = &runtime.registry;
+        let sessions = &runtime.sessions;
+        let worker = WorkerId::PRIMARY;
+        let a = registry.lookup_loaded("a")?.unwrap();
+        let driver = a.engine.clone();
+        let bytes = a.resident_bytes();
+        assert!(bytes > 0);
+        drop(a);
+
+        let pending = driver.workers.reserve_session_on(worker)?;
+        let err = registry
+            .load("b")
+            .await
+            .err()
+            .context("LRU evicted a pending session")?;
+        assert!(err.to_string().contains("session"), "{err:#}");
+        drop(pending);
+        let registered = driver
+            .register_session(sessions, "idle".into(), Some(worker), None)
+            .await?;
+        assert!(registered.evicted.is_none());
+        let tokens = session_turn(&driver, sessions, "idle", vec![1]).await?;
+        let err = registry
+            .enforce_memory_eviction_for_test(bytes, 1, "b")
+            .unwrap_err();
+        assert!(err.to_string().contains("session"), "{err:#}");
+        let err = registry
+            .load("b")
+            .await
+            .err()
+            .context("LRU evicted an idle session")?;
+        assert!(err.to_string().contains("--max-loaded-models"), "{err:#}");
+        let point = driver
+            .checkpoint_session(sessions.clone(), "idle".into(), Default::default())
+            .await?;
+        driver.park_checkpoint(&point).await?;
+        drop(registry.load("b").await?);
+        assert!(registry.lookup_loaded("a")?.is_none());
+        assert!(driver.workers.reserve_session_on(worker).is_err());
+        let reloaded = registry.load("a").await?;
+        assert!(registry.lookup_loaded("b")?.is_none());
+        let restored = reloaded.engine.resume_checkpoint(&point, worker).await?;
+        assert_ne!(restored.instance(), driver.model_instance());
+        assert_eq!(
+            reloaded.engine.session_token_count(restored).await?,
+            1 + tokens.len()
+        );
+        reloaded
+            .engine
+            .close_session(sessions.take_for_close("idle")?)
+            .await?;
+        drop(reloaded);
+        drop(registry.load("b").await?);
+        Ok(())
+    }
+
+    /// Run each arm in a fresh process via docs/validation/state-kv/rotation.py.
+    #[tokio::test]
+    #[ignore = "requires the generated rotation fixture and an isolated process"]
+    async fn model_rotation_trace() -> anyhow::Result<()> {
+        use std::time::Instant;
+        let limit = std::env::var("NXRT_TRACE_MODELS")?.parse()?;
+        assert!(matches!(limit, 1 | 2));
+        let runtime = rotation_runtime(limit, std::env::var("NXRT_TRACE_PEER")?.into())?;
+        let registry = &runtime.registry;
+        let sessions = &runtime.sessions;
+        let worker = WorkerId::PRIMARY;
+        let ledger = registry
+            .lookup_loaded("a")?
+            .unwrap()
+            .engine
+            .memory_accounting
+            .clone()
+            .unwrap();
+        let mut prompts = [vec![1], vec![1]];
+        let mut points = [None, None];
+        let mut trace = Vec::new();
+        for turn in 0..4 {
+            for (i, id) in ["a", "b"].into_iter().enumerate() {
+                let miss = registry.lookup_loaded(id)?.is_none();
+                let start = Instant::now();
+                let model = registry.load(id).await?;
+                let loaded = start.elapsed().as_micros();
+                let driver = &model.engine;
+                let placement = if let Some(point) = points[i].take() {
+                    driver.resume_checkpoint(&point, worker).await?
+                } else if turn == 0 {
+                    let created = driver
+                        .register_session(sessions, id.into(), Some(worker), None)
+                        .await?;
+                    assert!(created.evicted.is_none());
+                    created.binding.placement()
+                } else {
+                    sessions.inspect_placement(id)?.unwrap().placement()
+                };
+                let ready = start.elapsed().as_micros();
+                let tokens = session_turn(driver, sessions, id, prompts[i].clone()).await?;
+                let generated = start.elapsed().as_micros();
+                prompts[i].extend(&tokens);
+                let cursor = driver.session_token_count(placement).await?;
+                assert_eq!(cursor, prompts[i].len());
+                prompts[i].push(1);
+                let park = Instant::now();
+                if limit == 1 {
+                    let point = driver
+                        .checkpoint_session(sessions.clone(), id.into(), Default::default())
+                        .await?;
+                    driver.park_checkpoint(&point).await?;
+                    points[i] = Some(point);
+                }
+                let park_us = park.elapsed().as_micros();
+                let count = registry.ids()?.len();
+                assert!(count <= limit);
+                trace.push(serde_json::json!({
+                    "turn": turn, "model": id, "miss": miss, "models": count,
+                    "load_us": loaded, "bind_us": ready - loaded, "generate_us": generated - ready,
+                    "park_us": park_us, "tokens": tokens, "cursor": cursor,
+                    "host_bytes": ledger.host_snapshot().used,
+                }));
+            }
+        }
+        drop(points);
+        for id in registry.ids()? {
+            if limit == 2 {
+                let model = registry.lookup_loaded(&id)?.unwrap();
+                model
+                    .engine
+                    .close_session(sessions.take_for_close(&id)?)
+                    .await?;
+            }
+            registry.unload(&id)?;
+        }
+        assert!(sessions.is_empty());
+        assert_eq!(ledger.host_snapshot().used, 0);
+        println!("ROTATION {}", serde_json::to_string(&trace)?);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn parked_decoder_reloads_only_under_matching_authority_and_content() -> anyhow::Result<()>
     {

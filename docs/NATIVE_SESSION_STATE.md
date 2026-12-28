@@ -609,6 +609,14 @@ retry after any outstanding transfer releases its lease.
 
 #### Unload and reload between turns
 
+Automatic model eviction protects pending and live sessions, including
+idle ones between turns. If no eligible victim can make room, a load
+returns HTTP 503. Park or close sessions and drop any remaining model
+handles before retrying. The model count limits published models. During
+construction both models can coexist. The byte budget can evict before
+construction using source estimates. Neither limit bounds process RSS.
+
+Explicit administrative unload remains a separate operation.
 If a different model needs the memory, park all sessions you plan to
 keep and close the rest before unloading. Keep the server and its
 session registry alive. Drop the loaded model handles to let the old
