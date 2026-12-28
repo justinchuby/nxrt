@@ -745,6 +745,127 @@ fn embedded_feedback_requires_the_exact_target_and_source_before_publication() {
 }
 
 #[test]
+fn explicit_device_context_keeps_source_ports_and_exports_the_whole_claim() {
+    for (label, wrapper) in [("export-pair", false), ("source-wrapper", true)] {
+        let (_dir, plugin) = pair_fixture(
+            label,
+            if wrapper {
+                "feedback-pair"
+            } else {
+                "emit-pair"
+            },
+        );
+        let dir = plugin.spec().library().parent().unwrap();
+        let output = dir.join("plugin_ctx.onnx");
+        let spec = if wrapper {
+            plugin.spec().clone()
+        } else {
+            plugin
+                .spec()
+                .with_ep_context_options(true, Some(&output))
+                .unwrap()
+        };
+        let provider = Arc::new(
+            PluginExecutionProvider::new(
+                spec,
+                Arc::new(nxrt_ep_cpu::CpuExecutionProvider::new().unwrap()),
+            )
+            .unwrap(),
+        );
+        let (group, state) = paired_schema(false);
+        let graph = if wrapper {
+            paired_wrapper()
+        } else {
+            paired_graph()
+        };
+        let session = InferenceSession::builder()
+            .model_graph(graph.clone(), Default::default())
+            .execution_provider(provider.clone())
+            .weight_sharing_group(&group)
+            .build()
+            .unwrap();
+        check_paired_publication(&provider, &session, &state, wrapper);
+        if wrapper {
+            assert!(!output.exists());
+        } else {
+            let bytes = std::fs::read(&output).unwrap();
+            let mut cached = nxrt_loader::load_model_bytes(&bytes, &Default::default()).unwrap();
+            crate::epcontext_cache::restore_boundary(&graph, &mut cached).unwrap();
+            assert_eq!(cached.num_nodes(), 1);
+            assert!(crate::epcontext_cache::has_context(&cached));
+        }
+    }
+}
+
+#[test]
+fn explicit_device_context_requires_a_write_but_optional_cache_keeps_running() {
+    for optional in [false, true] {
+        let (_dir, plugin) = pair_fixture("failed-export", "emit-pair");
+        let dir = plugin.spec().library().parent().unwrap();
+        let invalid = dir.join("file").join("export.onnx");
+        std::fs::write(dir.join("file"), b"not a directory").unwrap();
+        let cpu = Arc::new(nxrt_ep_cpu::CpuExecutionProvider::new().unwrap());
+        let provider = Arc::new(if optional {
+            PluginExecutionProvider::new(plugin, cpu)
+                .unwrap()
+                .with_ep_context_cache_target(&invalid)
+                .unwrap()
+        } else {
+            PluginExecutionProvider::new(
+                plugin
+                    .spec()
+                    .with_ep_context_options(true, Some(&invalid))
+                    .unwrap(),
+                cpu,
+            )
+            .unwrap()
+        });
+        let (group, state) = paired_schema(false);
+        let built = InferenceSession::builder()
+            .model_graph(paired_graph(), Default::default())
+            .execution_provider(provider.clone())
+            .weight_sharing_group(&group)
+            .build();
+        if optional {
+            check_paired_publication(&provider, &built.unwrap(), &state, false);
+        } else {
+            let error = built.err().unwrap().to_string();
+            assert!(error.contains("write plugin EPContext model"), "{error}");
+        }
+        assert!(!invalid.exists());
+    }
+}
+
+#[test]
+fn session_device_context_exports_serializable_source_from_a_whole_region() {
+    let (_dir, plugin) = pair_fixture("session-export", "feedback-pair");
+    let dir = plugin.spec().library().parent().unwrap();
+    let output = dir.join("session_ctx.onnx");
+    let provider = Arc::new(
+        PluginExecutionProvider::new(
+            plugin,
+            Arc::new(nxrt_ep_cpu::CpuExecutionProvider::new().unwrap()),
+        )
+        .unwrap(),
+    );
+    let (group, state) = paired_schema(false);
+    let session = InferenceSession::builder()
+        .model_graph(paired_graph(), Default::default())
+        .execution_provider(provider.clone())
+        .weight_sharing_group(&group)
+        .option("ep.context_enable", "1")
+        .option("ep.context_file_path", output.to_str().unwrap())
+        .build()
+        .unwrap();
+    check_paired_publication(&provider, &session, &state, false);
+    session.export_ep_context(&output, &[]).unwrap();
+    let bytes = std::fs::read(output).unwrap();
+    let source = nxrt_loader::load_model_bytes(&bytes, &Default::default()).unwrap();
+    assert_eq!(source.num_nodes(), 2);
+    assert!(source.nodes().values().all(|node| node.op_type == "Add"));
+}
+
+#[test]
 fn cold_device_region_publishes_the_accepted_context_and_exact_compatibility() {
     use crate::epcontext_cache::{EpContextDiskCache, restore_boundary};
     let (_dir, plugin) = pair_fixture("emit-context", "emit-pair");

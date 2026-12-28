@@ -1048,7 +1048,6 @@ fn certified_device_settings<'a>(
     audited_function_cuts: bool,
 ) -> Result<Option<CertifiedDevice<'a>>> {
     if (mode.require_cuda && ep.device_type() != DeviceType::Cuda)
-        || mode.preserve_single_opset
         || selected.node_state_scope.is_some()
     {
         return Ok(None);
@@ -1056,8 +1055,20 @@ fn certified_device_settings<'a>(
     let Some(plugin) = resident_device_plugin(ep) else {
         return Ok(None);
     };
-    let Some(memory) = plugin.device_placement()? else {
-        return Ok(None);
+    // Keep export sources serializable and consume an already-compiled
+    // context only as a complete program on the primary.
+    let memory = if crate::epcontext_cache::has_context(graph) {
+        if !matches!(mode.selection, Selection::Automatic) {
+            return Ok(None);
+        }
+        DevicePlacement::Whole
+    } else if mode.preserve_single_opset {
+        DevicePlacement::Whole
+    } else {
+        let Some(memory) = plugin.device_placement()? else {
+            return Ok(None);
+        };
+        memory
     };
     let cpu = plugin.host_context();
     // Splitting cannot change the verified function catalog. Shared weights

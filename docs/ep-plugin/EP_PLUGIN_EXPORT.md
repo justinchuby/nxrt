@@ -79,6 +79,8 @@ selective output dispositions, or external producer bindings; those remain
 exclusive to the strict whole-session Device constructor.
 
 For explicit resident dispatch, resolve the complete Device region once.
+This requires an accepted whole region in the session plan, including
+when compiling for export or loading a validated EPContext wrapper.
 When a specific provider is required, check its identity before inspecting
 the source or preparing output policies.
 
