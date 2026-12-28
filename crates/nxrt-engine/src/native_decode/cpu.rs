@@ -3184,9 +3184,17 @@ impl NativeDecodeSession {
         // A fixed Host prefill can explicitly borrow the next decoder's
         // shared allocator without also opting into plugin aliasing.
         let shared_outputs = self.uses_shared_outputs();
-        let shared_pool =
-            (scoped_inputs.is_none() && shared_outputs && self.semantic_payload_scope.is_some())
-                .then(|| &*self.shared_state_pool.get_or_insert_with(Default::default));
+        let shared_pool = if scoped_inputs.is_none()
+            && shared_outputs
+            && let Some(scope) = &self.semantic_payload_scope
+        {
+            if self.shared_state_pool.is_none() {
+                self.shared_state_pool = Some(shared_state_pool::Pool::new(scope)?);
+            }
+            self.shared_state_pool.as_ref()
+        } else {
+            None
+        };
         let mut invocation = self.fixed_pipeline.as_mut().map(|pipeline| {
             pipeline.begin(
                 sequence_rows,

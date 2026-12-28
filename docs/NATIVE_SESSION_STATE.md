@@ -94,6 +94,12 @@ before writing. Save while active when the caller requires a guaranteed
 opportunity to export. The file writer borrows a retained boundary directly.
 The separate `capture_native_session` API still copies from the active owner.
 
+A Native decoder can keep returned plugin output buffers warm across
+calls. When its Host authority supports pressure callbacks, other
+allocations on that authority can reclaim those idle buffers. The callback
+skips a busy pool and never takes a live output or a committed state tensor.
+The next forward allocates a replacement only if it needs the evicted slot.
+
 ### Versioned turns on a serving worker
 
 An in-process client can release a worker during a tool wait. Save the stamp
