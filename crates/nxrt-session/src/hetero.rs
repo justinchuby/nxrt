@@ -188,6 +188,14 @@ pub struct Partition {
 }
 
 impl Partition {
+    pub(super) fn is_compiled_host(&self) -> bool {
+        matches!(self.execution, PartitionExecution::CompiledHost(_))
+    }
+
+    pub(super) fn is_extracted(&self) -> bool {
+        matches!(self.execution, PartitionExecution::Extracted)
+    }
+
     pub(crate) fn is_compiled_device(&self) -> bool {
         matches!(self.execution, PartitionExecution::CompiledDevice(..))
     }
@@ -343,7 +351,7 @@ impl HeterogeneousPlan {
         forks.retain(|fork| {
             self.partitions
                 .iter()
-                .any(|partition| partition.ep == fork.ep)
+                .any(|partition| partition.ep == fork.ep && partition.is_compiled_host())
         });
         self.host_compiler_forks = forks;
     }
@@ -1054,7 +1062,7 @@ pub(crate) fn plan_automatic_host_cover(
         limits,
         model_path,
         HostOfferMode::Automatic,
-        compile_fallback,
+        compile_fallback.map(|prepare| (HostTerminal::Configured, prepare)),
     )?
     else {
         return Ok(AutomaticHostCover::NoRetainedRegion);
@@ -1095,7 +1103,7 @@ pub(crate) fn plan_ordered_host_cover(
     limits: &OnnxLoadLimits,
     model_path: Option<&Path>,
     preparation: crate::PreparationOptions,
-    compile_fallback: Option<&PrepareHostFallback<'_>>,
+    compile_fallback: Option<(HostTerminal, &PrepareHostFallback<'_>)>,
 ) -> Result<Option<HeterogeneousPlan>> {
     if !graph.subgraphs().is_empty()
         && compile_fallback.is_none()
@@ -1138,10 +1146,7 @@ pub(crate) fn plan_ordered_host_cover(
     else {
         return Ok(None);
     };
-    if !regions
-        .iter()
-        .any(|region| matches!(region.execution, PartitionExecution::CompiledHost(_)))
-    {
+    if !regions.iter().any(Partition::is_compiled_host) {
         return Ok(None);
     }
     bind_discovered_host_cover(
@@ -1167,12 +1172,7 @@ pub(super) fn bind_discovered_host_cover(
         host_provider(providers, ep)
     })?;
     plan.host_model_path = model_path.map(Path::to_path_buf);
-    if preparation.is_some()
-        || plan
-            .partitions
-            .iter()
-            .any(|region| matches!(region.execution, PartitionExecution::CompiledHost(_)))
-    {
+    if preparation.is_some() || plan.partitions.iter().any(Partition::is_compiled_host) {
         plan.retain_host_discovery_context(weights, preparation)?;
     }
     Ok(plan)
@@ -1185,22 +1185,19 @@ fn discover_host_cover_with_fallback(
     limits: &OnnxLoadLimits,
     model_path: Option<&Path>,
     mode: HostOfferMode,
-    compile_fallback: Option<&PrepareHostFallback<'_>>,
+    compile_fallback: Option<(HostTerminal, &PrepareHostFallback<'_>)>,
 ) -> Result<Option<Vec<Partition>>> {
     let prepared = std::cell::OnceCell::new();
     let prepare = || {
-        let compile = compile_fallback.expect("only called with a fallback compiler");
+        let (_, compile) = compile_fallback.expect("only called with a fallback compiler");
         let slot = providers.last().expect("validated provider list");
-        let provider = compile()?.ok_or_else(|| SessionError::HeterogeneousExecutionUnsupported {
-            placement_summary: format!(
-                "provider '{}' cannot compile the unclaimed Host regions; configure a compiling Host fallback or use whole-graph placement",
-                slot.provider.name(),
-            ),
-        })?;
-        Ok(prepared.get_or_init(|| ProviderPlacement {
+        let Some(provider) = compile()? else {
+            return Ok(None);
+        };
+        Ok(Some(prepared.get_or_init(|| ProviderPlacement {
             ep: slot.ep,
             provider,
-        }))
+        })))
     };
     let regions = discover_host_region_cover(
         graph,
@@ -1209,15 +1206,18 @@ fn discover_host_cover_with_fallback(
         limits,
         model_path,
         mode,
-        compile_fallback.map(|_| HostCandidatePreparation::Terminal(&prepare)),
+        compile_fallback.map(|(authority, _)| HostCandidatePreparation::Terminal {
+            authority,
+            prepare: &prepare,
+        }),
     );
     // Only an accepted compiled offer belongs to the fork. A standalone
     // completion must keep its original issuer for binding and execution.
     if let Some(slot) = prepared.into_inner()
         && let Ok(Some(cover)) = &regions
-        && cover.iter().any(|part| {
-            part.ep == slot.ep && matches!(part.execution, PartitionExecution::CompiledHost(_))
-        })
+        && cover
+            .iter()
+            .any(|part| part.ep == slot.ep && part.is_compiled_host())
     {
         *providers.last_mut().expect("validated provider list") = slot;
     }
@@ -1227,16 +1227,28 @@ fn discover_host_cover_with_fallback(
 type PrepareRequestedHost<'a> = dyn Fn(usize) -> Result<Option<&'a ProviderPlacement>> + 'a;
 
 #[derive(Clone, Copy)]
-pub(super) enum OrderedHostTerminal {
+pub(super) enum HostTerminal {
     Configured,
     Implicit,
 }
 
+impl HostTerminal {
+    fn admits(self, retained: &[Partition]) -> bool {
+        let Some((first, rest)) = retained.split_first() else {
+            return false;
+        };
+        matches!(self, Self::Configured) || rest.iter().any(|region| region.ep != first.ep)
+    }
+}
+
 enum HostCandidatePreparation<'a, 'b> {
-    Terminal(&'b dyn Fn() -> Result<&'a ProviderPlacement>),
+    Terminal {
+        authority: HostTerminal,
+        prepare: &'b dyn Fn() -> Result<Option<&'a ProviderPlacement>>,
+    },
     Requested {
         first_fork: usize,
-        terminal: Option<OrderedHostTerminal>,
+        terminal: Option<HostTerminal>,
         prepare: &'b PrepareRequestedHost<'a>,
     },
 }
@@ -1252,7 +1264,7 @@ pub(super) fn discover_ordered_host_cover_with_compilers<'a>(
     limits: &OnnxLoadLimits,
     model_path: Option<&Path>,
     first_fork: usize,
-    terminal: Option<OrderedHostTerminal>,
+    terminal: Option<HostTerminal>,
     prepare: &PrepareRequestedHost<'a>,
 ) -> Result<Option<Vec<Partition>>> {
     discover_host_region_cover(
@@ -5575,6 +5587,7 @@ fn select_priority_regions<'a>(
         .as_ref()
         .is_some_and(|discovery| matches!(discovery.mode, HostOfferMode::PreferWhole));
     let mut retained_requested_fork = false;
+    let mut standalone_completion = None;
     for (index, slot) in providers.iter().enumerate() {
         if covered.len() == graph.num_nodes() {
             break;
@@ -5600,8 +5613,30 @@ fn select_priority_regions<'a>(
             && ordered_host_discovery
             && slot.provider.requires_exclusive_graph_claim()
             && crate::plugin_provider::resident_device_plugin(slot.provider.as_ref()).is_none();
-        let slot = match &prepare {
-            Some(HostCandidatePreparation::Terminal(prepare)) if last && !skip_exclusive => {
+        // Save the exact prefix before the terminal compiler can claim
+        // any nodes. A missing compiler and a partial cover both leave
+        // the original CPU responsible for the entire remainder.
+        let completion = match &prepare {
+            Some(HostCandidatePreparation::Terminal { authority, .. }) => Some(*authority),
+            _ => terminal,
+        };
+        if last
+            && !skip_exclusive
+            && completion.is_some_and(|policy| policy.admits(&regions))
+            && regions.iter().any(Partition::is_compiled_host)
+            && !regions.iter().any(|region| {
+                host_provider(providers, region.ep)
+                    .is_some_and(|owner| owner.requires_exclusive_graph_claim())
+            })
+            && !slot.provider.requires_closed_source_regions()
+            && !slot.provider.requires_exclusive_graph_claim()
+            && crate::placement::allows_implicit_host_compiler(slot.provider.as_ref())
+            && crate::plugin_provider::resident_device_plugin(slot.provider.as_ref()).is_none()
+        {
+            standalone_completion = Some((slot, regions.len()));
+        }
+        let candidate = match &prepare {
+            Some(HostCandidatePreparation::Terminal { prepare, .. }) if last && !skip_exclusive => {
                 if regions.is_empty() {
                     // The terminal fallback only completes retained work.
                     return Ok(PriorityRegionSelection::NoRetainedRegion);
@@ -5609,15 +5644,14 @@ fn select_priority_regions<'a>(
                 prepare()?
             }
             Some(HostCandidatePreparation::Requested { .. }) if skip_exclusive && !is_terminal => {
-                slot
+                Some(slot)
             }
             Some(HostCandidatePreparation::Requested { prepare, .. }) => {
                 if is_terminal {
                     // An implicit CPU cannot take the place of the requested
                     // peer that justified trying a leading compiler fork.
                     if !retained_requested_fork
-                        || (matches!(terminal, Some(OrderedHostTerminal::Implicit))
-                            && !regions.iter().any(|region| region.ep != providers[0].ep))
+                        || !terminal.is_some_and(|authority| authority.admits(&regions))
                     {
                         return Ok(PriorityRegionSelection::NoRetainedRegion);
                     }
@@ -5633,12 +5667,15 @@ fn select_priority_regions<'a>(
                 if index != 0 && regions.is_empty() && is_requested_fork {
                     return Ok(PriorityRegionSelection::NoRetainedRegion);
                 }
-                let Some(prepared) = prepare(index)? else {
-                    return Ok(PriorityRegionSelection::NoRetainedRegion);
-                };
-                prepared
+                prepare(index)?
             }
-            _ => slot,
+            _ => Some(slot),
+        };
+        let Some(slot) = candidate else {
+            if standalone_completion.is_some() {
+                break;
+            }
+            return Ok(PriorityRegionSelection::NoRetainedRegion);
         };
         if let Some(discovery) = &host_discovery
             && (skip_exclusive || slot.provider.host_region_compiler().is_some())
@@ -5796,6 +5833,8 @@ fn select_priority_regions<'a>(
             continue;
         }
         recovery_batches = None;
+        // This provider already participates in standalone discovery.
+        standalone_completion = None;
         let closed_regions_only = slot.provider.requires_closed_source_regions();
         if closed_regions_only
             && *skip_closed_leaf_discovery.get_or_init(|| is_unprepared_region_source(graph))
@@ -5848,43 +5887,34 @@ fn select_priority_regions<'a>(
     if covered.len() != graph.num_nodes()
         && let Some((id, node)) = graph.nodes().iter().find(|(id, _)| !covered.contains(id))
     {
-        if let (Some(mut batches), Some(discovery)) = (recovery_batches, host_discovery.as_ref()) {
-            if let Some(recovered) = recover_priority_host_cover(
+        if let (Some(mut batches), Some(discovery)) = (recovery_batches, host_discovery.as_ref())
+            && let Some(recovered) = recover_priority_host_cover(
                 graph,
                 &offer_view,
                 shape_cuts.get_or_init(|| HostShapeCuts::new(graph)),
                 discovery,
                 &mut batches,
                 &regions,
-            )? {
-                return Ok(PriorityRegionSelection::Cover(recovered));
-            }
-            // A CPU compiler can decline stateful work that its original
-            // provider executes directly. Exhaust closed alternatives first.
-            // Discard the compiler's partial tail as a unit: the original and
-            // its fork cannot both own a single provider slot.
-            if let [primary, cpu] = providers
-                && matches!(prepare, Some(HostCandidatePreparation::Terminal(_)))
-                && matches!(discovery.mode, HostOfferMode::Automatic)
-                && regions.first().is_some_and(|part| part.ep == primary.ep)
-                && !cpu.provider.requires_closed_source_regions()
-                && !cpu.provider.requires_exclusive_graph_claim()
-                && !primary.provider.requires_exclusive_graph_claim()
-            {
-                regions.retain(|part| part.ep == primary.ep);
-                let mut complete = true;
-                let offers =
-                    standalone_region_offers(&offer_view, cpu, &regions, false, |_, _| {
-                        complete = false
-                    })?;
-                if complete && let NativeLeafRegionOffers::Partial(offers) = offers {
-                    regions.extend(
-                        offers
-                            .into_iter()
-                            .map(|offer| partition_from_offer(cpu, offer)),
-                    );
-                    return Ok(PriorityRegionSelection::Cover(regions));
-                }
+            )?
+        {
+            return Ok(PriorityRegionSelection::Cover(recovered));
+        }
+        // Exhaust complete compiler covers first. The original provider
+        // can own stateful work such as random streams. It must take the
+        // entire remainder, never share a slot with a partial compiler.
+        if let Some((cpu, prefix)) = standalone_completion {
+            regions.truncate(prefix);
+            let mut complete = true;
+            let offers = standalone_region_offers(&offer_view, cpu, &regions, false, |_, _| {
+                complete = false
+            })?;
+            if complete && let NativeLeafRegionOffers::Partial(offers) = offers {
+                regions.extend(
+                    offers
+                        .into_iter()
+                        .map(|offer| partition_from_offer(cpu, offer)),
+                );
+                return Ok(PriorityRegionSelection::Cover(regions));
             }
         }
         if let [owner] = providers

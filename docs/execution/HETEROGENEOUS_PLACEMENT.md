@@ -125,8 +125,8 @@ compile the complete tail. If that fork cannot finish, ordinary discovery
 retains that provider's standalone priority. A leading provider such as
 Native CPU can also use a fork to offer the prefix when a later compile-only
 provider can finish the cover. The planner prepares each fork only when work
-reaches its slot, stops discovery once the cover is complete, and does not
-assign extracted leaf regions in that trial. On sources without live calls,
+reaches its slot and stops discovery once the cover is complete. Requested
+forks contribute only compiled offers. On sources without live calls,
 a complete installed prefix is reused without a second discovery pass or
 preparing any forks. If the requested providers cannot finish a cover that
 uses a requested fork, an eligible Host fallback can complete it in its
@@ -495,14 +495,17 @@ checks as a provider-selected pair before standalone discovery.
 Neither path overrides a provider-selected fallback or authorizes
 the CPU to take the whole graph.
 
-When the completion compiler cannot cover the remainder, automatic
-placement exhausts alternative closed covers first. If the original CPU
-permits standalone work, it can then offer regions just for the remainder.
-The primary keeps its selected offers. A partial CPU compiler tail is
-discarded together so a fork and its original never share a provider
-slot. For example, a compiled projection can feed an ordinary CPU random
-operator without querying the projection again. A selected Compile
-failure remains terminal.
+Automatic and ordered placement exhaust alternative closed covers first.
+If the completion compiler is unavailable or cannot cover the remainder,
+the original CPU can offer standalone regions for just the uncovered work
+when its policy allows it. In an ordered plan this requires an explicit
+fallback or retained work from at least two distinct requested providers.
+Several regions from a single provider count as one owner. The planner
+keeps the requested regions and discards a partial CPU compiler tail as
+a unit, so a fork and its original never share a provider slot. For
+example, two compiled projections can feed a CPU random operator without
+probing either projection again. A selected Compile failure remains terminal.
+
 Outputs, inputs that a region reads or uses to constrain shapes, and cuts
 must prove fixed geometry. Symbolic values may stay private to a compiled
 region.

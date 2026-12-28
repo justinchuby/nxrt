@@ -1,7 +1,7 @@
 use super::*;
 use crate::hetero::{
     AutomaticHostCover, DeviceBuild, DeviceCoverPolicy, DeviceSearch, HeterogeneousPlan,
-    HostCompilerFork, OrderedDeviceOffers, OrderedHostTerminal, Partition, PlacementDecision,
+    HostCompilerFork, HostTerminal, OrderedDeviceOffers, Partition, PlacementDecision,
     ProviderPlacement, RegionSource, bind_discovered_host_cover,
 };
 use crate::plugin_provider::{DevicePlacement, resident_device_plugin};
@@ -186,7 +186,7 @@ pub(super) fn try_build_ordered_host_cover(
         limits,
         model_path,
         preparation,
-        Some(&compile_fallback),
+        Some((HostTerminal::for_session(selected), &compile_fallback)),
     ) {
         Ok(Some(plan)) => plan,
         Ok(_)
@@ -208,6 +208,16 @@ pub(super) fn try_build_ordered_host_cover(
         preparation,
         selected,
     )
+}
+
+impl HostTerminal {
+    fn for_session(selected: &BuildEnvironment) -> Self {
+        if selected.fallback_ep.is_some() {
+            Self::Configured
+        } else {
+            Self::Implicit
+        }
+    }
 }
 
 fn plan_ordered_with_host_compiler_forks(
@@ -233,11 +243,7 @@ fn plan_ordered_with_host_compiler_forks(
         .as_ref()
         .is_none_or(|fallback| Arc::ptr_eq(fallback, &terminal.provider))
         && eligible(terminal))
-    .then_some(if selected.fallback_ep.is_some() {
-        OrderedHostTerminal::Configured
-    } else {
-        OrderedHostTerminal::Implicit
-    });
+    .then_some(HostTerminal::for_session(selected));
     let Some(index) = requested
         .iter()
         .position(|slot| slot.provider.host_region_compiler().is_none())
@@ -336,7 +342,9 @@ fn plan_ordered_with_host_compiler_forks(
         }
         for (candidate, fork) in candidates.to_mut().iter_mut().zip(prepared) {
             if let Some(fork) = fork.into_inner()
-                && regions.iter().any(|region| region.ep == fork.ep)
+                && regions
+                    .iter()
+                    .any(|region| region.ep == fork.ep && region.is_compiled_host())
             {
                 forks.push(HostCompilerFork {
                     ep: fork.ep,
@@ -649,6 +657,16 @@ pub(super) fn build_host_candidate(
                 "mixed Host cover has no Host allocation owner; rebuild it with the configured CPU fallback".into(),
             )
         })?;
+        if let Some(terminal) = providers.last()
+            && Arc::ptr_eq(&terminal.provider, cpu)
+            && cpu.host_region_compiler().is_none()
+            && plan
+                .partitions
+                .iter()
+                .any(|region| region.ep == terminal.ep && region.is_extracted())
+        {
+            attach_host_compiler(cpu, selected.shared_weights.as_deref())?;
+        }
         // An appended, unused CPU need not join the caller's resource domain.
         match &selected.execution_resources {
             Some(resources)
@@ -1605,14 +1623,6 @@ fn try_build(
             Some(&prepare),
         ) {
             Ok(AutomaticHostCover::Regions(plan)) => {
-                if providers[1].provider.host_region_compiler().is_none()
-                    && plan
-                        .partitions
-                        .iter()
-                        .any(|part| part.ep == providers[1].ep)
-                {
-                    attach_host_compiler(&cpu, environment.selected.shared_weights.as_deref())?;
-                }
                 let session = build_host_candidate(
                     plan,
                     graph,

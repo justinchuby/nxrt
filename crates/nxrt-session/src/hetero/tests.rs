@@ -18412,7 +18412,7 @@ fn priority_host_cover_recovers_from_an_incomplete_greedy_prefix() {
                 &limits,
                 None,
                 Default::default(),
-                Some(&prepare),
+                Some((HostTerminal::Configured, &prepare)),
             )
         } else {
             plan_automatic_host_cover(
@@ -21466,6 +21466,219 @@ fn ordered_host_cover_can_complete_across_requested_and_fallback_compiler_forks(
 }
 
 #[test]
+fn ordered_host_cover_retains_compilers_when_the_cpu_tail_needs_session_state() {
+    let mut graph = build_chain(&["Neg", "Abs", "Relu", "RandomUniformLike"]);
+    let ids = graph.topological_order().unwrap();
+    let mut random = graph.node(ids[3]).clone();
+    random
+        .attributes
+        .insert("seed".into(), Attribute::Float(13.));
+    graph.replace_node(ids[3], random);
+    let relu = graph.node(ids[2]).output_values().next().unwrap();
+    graph.set_outputs(vec![relu, graph.outputs()[0]]);
+    let input = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
+    let feeds = [("x", &input)];
+    let limits = OnnxLoadLimits::default();
+    let issuer = |op| {
+        let mut ep = AcceleratorEp::new(vec![op]);
+        ep.device = DeviceId::cpu();
+        ep.compiled_regions_only = true;
+        ep.host_model_paths = Some(ModelPathLog::default());
+        ep.return_host_artifact = true;
+        ep.legacy_optimizer_decline = Some("only the selected region can run");
+        Arc::new(ep)
+    };
+    for (fork_middle, configured, compilerless) in [
+        (false, true, false),
+        (true, true, false),
+        (false, false, false),
+        (true, false, false),
+        (false, true, true),
+        (true, true, true),
+    ] {
+        let head = issuer("Neg");
+        let middle = issuer("Abs");
+        let forks = Arc::new(AtomicUsize::new(0));
+        let registration: Arc<dyn ExecutionProvider> = if fork_middle {
+            let mut ep = AcceleratorEp::new(Vec::new());
+            ep.device = DeviceId::cpu();
+            ep.legacy_optimizer_decline = Some("only a private compiler can run");
+            ep.host_compiler_forks = Some(forks.clone());
+            ep.host_compiler_fork_result = Some(middle.clone());
+            Arc::new(ep)
+        } else {
+            middle.clone()
+        };
+        let cpu = configured.then(|| {
+            if !compilerless {
+                return cpu_slot(2).provider;
+            }
+            let mut cpu = AcceleratorEp::new(vec!["Relu", "RandomUniformLike"]);
+            cpu.device = DeviceId::cpu();
+            cpu.must_not_probe = vec!["Neg", "Abs"];
+            Arc::new(cpu) as Arc<dyn ExecutionProvider>
+        });
+        let before = ORDERED_LEGACY_DISCOVERY_CALLS.get();
+        let probes = SOURCE_LEAF_DISCOVERY_CALLS.get();
+        let mut plan = crate::session_build::build_ordered_with_mode(
+            graph.clone(),
+            weights(),
+            crate::ExecutionProviderOrder::new(head.clone()).then(registration),
+            false,
+            true,
+            cpu.clone(),
+            None,
+            &limits,
+        )
+        .unwrap_or_else(|error| {
+            panic!(
+                "fork={fork_middle} configured={configured} compilerless={compilerless}: {error}"
+            )
+        });
+        let route = plan.routing().expect("keep both requested regions");
+        assert_eq!(ORDERED_LEGACY_DISCOVERY_CALLS.get(), before);
+        assert_eq!(SOURCE_LEAF_DISCOVERY_CALLS.get() - probes, 1);
+        let selected = &route.program.plan;
+        assert_eq!(selected.partitions.len(), 3);
+        for (index, ep) in [head, middle].iter().enumerate() {
+            let part = &selected.partitions[index];
+            assert_eq!(part.nodes, [ids[index]]);
+            assert_eq!(part.ep, EpId(index as u32));
+            assert!(matches!(
+                part.execution,
+                PartitionExecution::CompiledHost(_)
+            ));
+            assert_eq!(ep.compiled_host_claims.lock().unwrap().len(), 1);
+            assert_eq!(
+                ep.host_model_paths.as_ref().unwrap().lock().unwrap().len(),
+                2
+            );
+        }
+        assert_eq!(forks.load(Ordering::Relaxed), usize::from(fork_middle));
+        let tail = &selected.partitions[2];
+        assert_eq!(tail.ep, EpId(2));
+        assert_eq!(tail.nodes, ids[2..]);
+        assert_eq!(tail.execution, PartitionExecution::Extracted);
+        assert!(
+            selected
+                .host_compiler_forks
+                .iter()
+                .all(|fork| fork.ep == EpId(1))
+        );
+        assert_eq!(selected.host_compiler_forks.len(), usize::from(fork_middle));
+        assert!(Arc::ptr_eq(
+            &route.program.providers[&tail.ep],
+            plan.allocation_provider()
+        ));
+        if let Some(cpu) = &cpu {
+            assert!(Arc::ptr_eq(plan.allocation_provider(), cpu));
+        }
+        let mut direct = crate::session_build::build(
+            graph.clone(),
+            weights(),
+            cpu_slot(0).provider,
+            None,
+            None,
+            &limits,
+        )
+        .unwrap();
+        let first = plan.run(&feeds).unwrap();
+        assert_byte_identical(&first, &direct.run(&feeds).unwrap());
+        let next = plan.run(&feeds).unwrap();
+        assert_ne!(first[1].as_bytes(), next[1].as_bytes());
+        assert_byte_identical(&next, &direct.run(&feeds).unwrap());
+        let mut session = crate::InferenceSession::from_region_plan(plan);
+        // The random stream remains owned by the CPU. Neither mock
+        // accelerator supplies a portable inventory, so a checkpoint
+        // must not silently contain only the CPU tail.
+        for result in [
+            session.visit_initial_node_execution_states(|_, _| panic!("partial initial inventory")),
+            session.visit_node_execution_states(|_, _| panic!("partial live inventory")),
+        ] {
+            let error = result.unwrap_err().to_string();
+            assert!(
+                error.contains("no portable semantic-state inventory"),
+                "{error}"
+            );
+        }
+        assert_byte_identical(&session.run(&feeds).unwrap(), &direct.run(&feeds).unwrap());
+    }
+}
+
+#[test]
+fn ordered_host_completion_checks_authority_before_probing_the_remainder() {
+    let graph = Arc::new(build_chain(&["Neg", "Abs", "Relu"]));
+    let cache = source_view_cache(&graph).unwrap();
+    let view = nxrt_ir::GraphView::new(&graph, &cache);
+    let nodes = view.nodes().collect::<Vec<_>>();
+    let issuer = |offers| -> Arc<dyn ExecutionProvider> {
+        let mut provider = AcceleratorEp::new(vec![]);
+        provider.device = DeviceId::cpu();
+        provider.host_model_paths = Some(ModelPathLog::default());
+        provider.host_offers = Some(offers);
+        Arc::new(provider)
+    };
+    let primary = issuer(
+        nodes[..2]
+            .iter()
+            .map(|node| {
+                SourceRegionClaim::from_membership(&view, std::slice::from_ref(node), |id| {
+                    id == *node
+                })
+            })
+            .collect(),
+    );
+    // Two distinct claims from one requested owner cannot authorize an
+    // implicit fallback. Even a configured provider can decline the tail.
+    for (authority, closed, exclusive, supports, probe) in [
+        (HostTerminal::Implicit, false, false, true, false),
+        (HostTerminal::Configured, true, false, true, false),
+        (HostTerminal::Configured, false, true, true, false),
+        (HostTerminal::Configured, false, false, false, true),
+        (HostTerminal::Configured, false, false, true, true),
+    ] {
+        let mut cpu = AcceleratorEp::new(if supports { vec!["Relu"] } else { vec![] });
+        cpu.device = DeviceId::cpu();
+        cpu.compiled_regions_only = closed;
+        cpu.exclusive_host = exclusive;
+        cpu.must_not_probe = vec!["Neg", "Abs"];
+        let original: Arc<dyn ExecutionProvider> = Arc::new(cpu);
+        let mut slots = [
+            ProviderPlacement {
+                ep: EpId(0),
+                provider: primary.clone(),
+            },
+            ProviderPlacement {
+                ep: EpId(1),
+                provider: original.clone(),
+            },
+        ];
+        let before = SOURCE_LEAF_DISCOVERY_CALLS.get();
+        let plan = plan_ordered_host_cover(
+            &graph,
+            &mut slots,
+            &weights(),
+            &OnnxLoadLimits::default(),
+            None,
+            Default::default(),
+            Some((authority, &|| Ok(Some(issuer(vec![]))))),
+        );
+        assert_eq!(
+            SOURCE_LEAF_DISCOVERY_CALLS.get() - before,
+            usize::from(probe)
+        );
+        assert!(Arc::ptr_eq(&original, &slots[1].provider));
+        if probe && supports {
+            let plan = plan.unwrap().unwrap();
+            assert_eq!(plan.partitions.len(), 3);
+            assert!(plan.partitions[2].is_extracted());
+        } else {
+            assert!(!matches!(plan, Ok(Some(_))));
+        }
+    }
+}
+
+#[test]
 fn ordered_host_cover_recovers_later_fork_before_querying_another_provider() {
     let graph = build_chain(&["Neg", "Abs", "Relu", "Neg", "Relu"]);
     let cache = source_view_cache(&graph).unwrap();
@@ -21838,7 +22051,7 @@ fn ordered_host_cover_exhausts_requested_recovery_before_terminal_completion() {
             &OnnxLoadLimits::default(),
             None,
             1,
-            Some(OrderedHostTerminal::Implicit),
+            Some(HostTerminal::Implicit),
             &|index| {
                 if index == terminal_index {
                     terminal_queries.set(terminal_queries.get() + 1);
@@ -21904,8 +22117,8 @@ fn ordered_host_cover_implicit_completion_requires_a_second_requested_owner() {
     let weights = weights();
     let limits = OnnxLoadLimits::default();
     for (terminal, admitted) in [
-        (OrderedHostTerminal::Implicit, false),
-        (OrderedHostTerminal::Configured, true),
+        (HostTerminal::Implicit, false),
+        (HostTerminal::Configured, true),
     ] {
         let regions = discover_ordered_host_cover_with_compilers(
             &graph,
