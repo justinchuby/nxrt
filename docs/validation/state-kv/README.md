@@ -322,6 +322,15 @@ abandon the token. Count-only appends cannot verify bounded rows. Checks
 recompute the round trip for policy-selected conversions, with no scratch
 tensor. Direct source codecs and unchanged FP32 rows skip this scan.
 
+Both `KvPageStore::copy_to` and `copy_from_host` return the encoded
+`PageStoreLayout` they actually transferred. Forward the destination's
+receipt for delegated uploads. Migration and copy-on-write check the
+counts of 16-bit, FP32, INT8, FP8 and scale elements before publishing.
+Padding counts toward memory grants only. Host views are cross-checked
+when present. Opaque devices report their own counts without a readback.
+This checks transfer shape and assumes a backend that faithfully reports
+the data it copied.
+
 Prefetch requires all distinct pages in the requested range to fit in the
 hot tier together. A range can lie in the pinned prefix or the retained
 window. It cannot cross an evicted gap. Full restore includes both runs.

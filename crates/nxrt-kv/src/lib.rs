@@ -344,8 +344,13 @@ pub enum KvError {
         "Page {0} is not host-addressable; explicitly materialize it before requesting host slices"
     )]
     PageNotHostAddressable(PageId),
-    #[error("KV page stores have incompatible storage layouts")]
-    PageStoreLayoutMismatch,
+    #[error(
+        "KV page copy expected {expected:?}, got {actual:?}. Copy every encoded component and scale, excluding allocation padding"
+    )]
+    PageStoreLayoutMismatch {
+        expected: PageStoreLayout,
+        actual: PageStoreLayout,
+    },
     #[error("KV page store cannot copy from {from:?} to {to:?}")]
     PageStoreCopyUnsupported { from: Device, to: Device },
     #[error("KV page store factory returned residency {actual:?} when {requested:?} was requested")]

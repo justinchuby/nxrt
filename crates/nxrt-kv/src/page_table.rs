@@ -64,8 +64,10 @@ pub trait KvPageStore: fmt::Debug + Send + Sync {
     fn host_view(&self) -> Option<HostPageStoreView<'_>>;
     fn host_view_mut(&mut self) -> Option<HostPageStoreViewMut<'_>>;
     fn device_span(&self) -> Option<DevicePageSpan>;
-    /// Copy this store's complete payload into an already allocated target.
-    fn copy_to(&self, target: &mut dyn KvPageStore) -> Result<u64, KvError>;
+    /// Copy the complete encoded page synchronously. Return the component
+    /// counts actually transferred, including scales and excluding padding.
+    /// Forward the target's receipt when delegating to copy_from_host.
+    fn copy_to(&self, target: &mut dyn KvPageStore) -> Result<PageStoreLayout, KvError>;
     /// Opt in only if a synchronous `copy_to` between two opted-in stores
     /// completely overwrites an idle target without a prior reset, and any
     /// error leaves both stores unchanged. Neither store may change size.
@@ -73,11 +75,15 @@ pub trait KvPageStore: fmt::Debug + Send + Sync {
     fn supports_atomic_copy(&self) -> bool {
         false
     }
-    /// Accept a complete payload from host-addressable storage.
+    /// Accept a complete payload from host-addressable storage and report
+    /// the component counts installed in this store.
     ///
     /// A future device store can implement this with an explicit host-to-device
     /// transfer. The default refuses rather than hiding a copy.
-    fn copy_from_host(&mut self, _source: HostPageStoreView<'_>) -> Result<(), KvError> {
+    fn copy_from_host(
+        &mut self,
+        _source: HostPageStoreView<'_>,
+    ) -> Result<PageStoreLayout, KvError> {
         Err(KvError::PageStoreCopyUnsupported {
             from: Device::Cpu,
             to: self.residency(),
@@ -97,6 +103,16 @@ pub struct PageStoreLayout {
 }
 
 impl PageStoreLayout {
+    fn check(self, actual: Self) -> Result<(), KvError> {
+        if actual != self {
+            return Err(KvError::PageStoreLayoutMismatch {
+                expected: self,
+                actual,
+            });
+        }
+        Ok(())
+    }
+
     pub fn host_allocated_bytes(self) -> u64 {
         (self.f32_len as u64 + self.scale_len as u64) * size_of::<f32>() as u64
             + self.f16_len as u64 * size_of::<half::f16>() as u64
@@ -161,6 +177,19 @@ pub struct HostPageStoreView<'a> {
     pub f16_data: &'a [half::f16],
     pub fp8_data: &'a [u8],
     pub quant_scales: &'a [f32],
+}
+
+impl HostPageStoreView<'_> {
+    /// Encoded elements in this view, independent of allocation padding.
+    pub fn layout(&self) -> PageStoreLayout {
+        PageStoreLayout {
+            f16_len: self.f16_data.len(),
+            f32_len: self.data.len(),
+            int8_len: self.quantized_data.len(),
+            fp8_len: self.fp8_data.len(),
+            scale_len: self.quant_scales.len(),
+        }
+    }
 }
 
 /// Mutable host slices for a page store.
@@ -247,9 +276,8 @@ impl KvPageStore for HostPageStore {
         None
     }
 
-    fn copy_to(&self, target: &mut dyn KvPageStore) -> Result<u64, KvError> {
-        target.copy_from_host(self.host_view().expect("host store"))?;
-        Ok(self.allocated_bytes())
+    fn copy_to(&self, target: &mut dyn KvPageStore) -> Result<PageStoreLayout, KvError> {
+        target.copy_from_host(self.host_view().expect("host store"))
     }
 
     fn supports_atomic_copy(&self) -> bool {
@@ -257,21 +285,18 @@ impl KvPageStore for HostPageStore {
         true
     }
 
-    fn copy_from_host(&mut self, source: HostPageStoreView<'_>) -> Result<(), KvError> {
-        if self.data.len() != source.data.len()
-            || self.quantized_data.len() != source.quantized_data.len()
-            || self.f16_data.len() != source.f16_data.len()
-            || self.fp8_data.len() != source.fp8_data.len()
-            || self.quant_scales.len() != source.quant_scales.len()
-        {
-            return Err(KvError::PageStoreLayoutMismatch);
-        }
+    fn copy_from_host(
+        &mut self,
+        source: HostPageStoreView<'_>,
+    ) -> Result<PageStoreLayout, KvError> {
+        let layout = self.host_view().expect("host store").layout();
+        layout.check(source.layout())?;
         self.data.copy_from_slice(source.data);
         self.quantized_data.copy_from_slice(source.quantized_data);
         self.f16_data.copy_from_slice(source.f16_data);
         self.fp8_data.copy_from_slice(source.fp8_data);
         self.quant_scales.copy_from_slice(source.quant_scales);
-        Ok(())
+        Ok(layout)
     }
 
     fn clone_store(&self) -> Box<dyn KvPageStore> {
@@ -800,6 +825,42 @@ impl Page {
         self.store.device_span()
     }
 
+    /// Use the logical layout recorded when the page was allocated. The
+    /// source and target can both have padding or expose no host view.
+    fn copy_payload(&self, target: &mut dyn KvPageStore) -> Result<u64, KvError> {
+        let expected = self.store_layout;
+        if let Some(view) = self.host_view() {
+            expected.check(view.layout())?;
+        }
+        if let Some(view) = target.host_view() {
+            expected.check(view.layout())?;
+        }
+        let allocated = target.allocated_bytes();
+        let residency = target.residency();
+        let receipt = self.store.copy_to(target)?;
+        // Even an atomic backend may have written the idle slot before
+        // returning a malformed success. Leave it clean for the next owner.
+        let validate = || {
+            expected.check(receipt)?;
+            if let Some(view) = target.host_view() {
+                expected.check(view.layout())?;
+            }
+            if target.allocated_bytes() != allocated {
+                return Err(KvError::MigrationLeaseInvariant(
+                    "target changed size during copy, allocate the complete store in create",
+                ));
+            }
+            if target.residency() != residency {
+                return Err(KvError::PageStoreWrongResidency {
+                    requested: residency,
+                    actual: target.residency(),
+                });
+            }
+            Ok(expected.host_allocated_bytes())
+        };
+        validate().inspect_err(|_| target.reset_storage())
+    }
+
     /// Copy the complete physical payload to a candidate destination store.
     fn prepare_migration(
         &self,
@@ -838,16 +899,10 @@ impl Page {
             }));
         }
         let bytes_copied = self
-            .store
-            .copy_to(replacement.as_mut())
+            .copy_payload(replacement.as_mut())
             .map_err(migration_error)?;
         if let Some(t) = &telemetry.0 {
             t.note_migration(bytes_copied);
-        }
-        if replacement.allocated_bytes() != allocated {
-            return Err(migration_error(KvError::MigrationLeaseInvariant(
-                "target changed size during copy, allocate the complete store in create",
-            )));
         }
         Ok(PreparedMigration {
             replacement,
@@ -1500,7 +1555,8 @@ impl PageTable {
         let [from, to] = self.pages.get_disjoint_mut([&source, &target]);
         let from = from.ok_or(KvError::PageNotFound(source))?;
         let to = to.ok_or(KvError::PageNotFound(target))?;
-        let copied = from.store.copy_to(to.store.as_mut())?;
+        from.store_layout.check(to.store_layout)?;
+        let copied = from.copy_payload(to.store.as_mut())?;
         if let Some(t) = &self.telemetry.0 {
             t.note_cow(copied);
         }
@@ -2726,6 +2782,7 @@ mod migration_tests {
         ) -> Result<Box<dyn KvPageStore>, KvError> {
             Ok(Box::new(CopyFailureStore {
                 inner: HostPageStore::new(residency, layout),
+                atomic: false,
             }))
         }
     }
@@ -2733,6 +2790,7 @@ mod migration_tests {
     #[derive(Debug, Clone)]
     struct CopyFailureStore {
         inner: HostPageStore,
+        atomic: bool,
     }
 
     impl KvPageStore for CopyFailureStore {
@@ -2760,16 +2818,28 @@ mod migration_tests {
             None
         }
 
-        fn copy_to(&self, target: &mut dyn KvPageStore) -> Result<u64, KvError> {
-            self.inner.copy_to(target)
+        fn copy_to(&self, target: &mut dyn KvPageStore) -> Result<PageStoreLayout, KvError> {
+            let mut receipt = self.inner.copy_to(target)?;
+            receipt.scale_len = receipt.scale_len.saturating_sub(1);
+            Ok(receipt)
         }
 
-        fn copy_from_host(&mut self, source: HostPageStoreView<'_>) -> Result<(), KvError> {
-            self.inner.copy_from_host(source)?;
+        fn copy_from_host(
+            &mut self,
+            source: HostPageStoreView<'_>,
+        ) -> Result<PageStoreLayout, KvError> {
+            let receipt = self.inner.copy_from_host(source)?;
+            if self.atomic {
+                return Ok(receipt);
+            }
             Err(KvError::PageStoreCopyUnsupported {
                 from: Device::Cpu,
                 to: self.residency(),
             })
+        }
+
+        fn supports_atomic_copy(&self) -> bool {
+            self.atomic
         }
 
         fn clone_store(&self) -> Box<dyn KvPageStore> {
@@ -2777,8 +2847,10 @@ mod migration_tests {
         }
     }
 
-    #[derive(Debug)]
-    struct DeviceOnlyFactory;
+    #[derive(Debug, Default)]
+    struct DeviceOnlyFactory {
+        receipt: Option<PageStoreLayout>,
+    }
 
     impl KvPageStoreFactory for DeviceOnlyFactory {
         fn allocation_bytes(&self, _residency: Device, layout: PageStoreLayout) -> u64 {
@@ -2793,6 +2865,7 @@ mod migration_tests {
         ) -> Result<Box<dyn KvPageStore>, KvError> {
             Ok(Box::new(DeviceOnlyStore {
                 residency,
+                receipt: self.receipt,
                 bytes: vec![0; self.allocation_bytes(residency, layout) as usize],
             }))
         }
@@ -2801,6 +2874,7 @@ mod migration_tests {
     #[derive(Debug, Clone)]
     struct DeviceOnlyStore {
         residency: Device,
+        receipt: Option<PageStoreLayout>,
         bytes: Vec<u8>,
     }
 
@@ -2829,14 +2903,17 @@ mod migration_tests {
             None
         }
 
-        fn copy_to(&self, _target: &mut dyn KvPageStore) -> Result<u64, KvError> {
+        fn copy_to(&self, _target: &mut dyn KvPageStore) -> Result<PageStoreLayout, KvError> {
             Err(KvError::PageStoreCopyUnsupported {
                 from: self.residency,
                 to: Device::Cpu,
             })
         }
 
-        fn copy_from_host(&mut self, source: HostPageStoreView<'_>) -> Result<(), KvError> {
+        fn copy_from_host(
+            &mut self,
+            source: HostPageStoreView<'_>,
+        ) -> Result<PageStoreLayout, KvError> {
             let mut offset = 0;
             for value in source.data.iter().chain(source.quant_scales) {
                 let bytes = value.to_ne_bytes();
@@ -2856,7 +2933,7 @@ mod migration_tests {
                 self.bytes[offset] = *value;
                 offset += 1;
             }
-            Ok(())
+            Ok(self.receipt.unwrap_or_else(|| source.layout()))
         }
 
         fn clone_store(&self) -> Box<dyn KvPageStore> {
@@ -3026,6 +3103,92 @@ mod migration_tests {
     }
 
     #[test]
+    fn incomplete_copy_cannot_replace_a_live_page_or_publish_a_branch() {
+        for (migration, atomic) in [(true, false), (false, false), (false, true)] {
+            let (mut table, id) = mixed_pool(2);
+            let gpu = Device::Gpu(0);
+            let original = snapshot(&table.pages[&id]);
+            let layout = table.pages[&id].store_layout;
+            let mut source = HostPageStore::new(gpu, layout);
+            source
+                .copy_from_host(table.pages[&id].host_view().unwrap())
+                .unwrap();
+            let good = std::mem::replace(
+                &mut table.pages.get_mut(&id).unwrap().store,
+                Box::new(CopyFailureStore {
+                    inner: source,
+                    atomic,
+                }),
+            );
+            let idle = table.free_pages[&gpu][0];
+            let clean = snapshot(&table.pages[&idle]);
+            let generation = table.pages[&idle].allocation_generation();
+            let meter = Arc::new(KvTelemetry::default());
+            table.attach_telemetry(meter.clone());
+            let copy = |table: &mut PageTable| {
+                if migration {
+                    table.migrate_page(id, Device::Cpu).map(|_| id)
+                } else {
+                    table.copy_for_write(id, gpu)
+                }
+            };
+            let err = copy(&mut table).unwrap_err();
+            assert!(err.to_string().contains("scale_len"), "{err}");
+            assert_eq!(table.pages[&id].residency(), gpu);
+            assert_eq!(snapshot(&table.pages[&id]), original);
+            assert_eq!(table.free_pages[&gpu], [idle]);
+            assert_eq!(snapshot(&table.pages[&idle]), clean);
+            assert_eq!(table.pages[&idle].allocation_generation(), generation);
+            assert_eq!(meter.page_traffic().migration_pages, 0);
+            assert_eq!(meter.page_traffic().cow_pages, 0);
+            assert_eq!(
+                meter.page_traffic().snapshot_pages,
+                u64::from(!migration && !atomic)
+            );
+            table.pages.get_mut(&id).unwrap().store = good;
+            let result = copy(&mut table).unwrap();
+            assert_eq!(snapshot(&table.pages[&result]), original);
+        }
+    }
+
+    #[test]
+    fn opaque_upload_rejects_wrong_components_even_with_equal_bytes() {
+        let (mut table, id) = mixed_table();
+        let layout = table.pages[&id].store_layout;
+        let original = snapshot(&table.pages[&id]);
+        let mut wrong = layout;
+        wrong.fp8_len += wrong.int8_len;
+        wrong.int8_len = 0;
+        assert_ne!(layout, wrong);
+        assert_eq!(layout.host_allocated_bytes(), wrong.host_allocated_bytes());
+        let meter = Arc::new(KvTelemetry::default());
+        table.attach_telemetry(meter.clone());
+        table.set_migration_factory(Arc::new(DeviceOnlyFactory {
+            receipt: Some(wrong),
+        }));
+        let err = table
+            .migrate_page(id, Device::Gpu(1))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("int8_len") && err.contains("fp8_len") && err.contains("padding"),
+            "{err}"
+        );
+        assert_eq!(table.pages[&id].residency(), Device::Gpu(0));
+        assert_eq!(snapshot(&table.pages[&id]), original);
+        assert_eq!(meter.page_traffic().migration_bytes, 0);
+        assert_eq!(
+            meter.page_traffic().store_bytes,
+            layout.host_allocated_bytes()
+        );
+        table.set_migration_factory(Arc::new(DeviceOnlyFactory::default()));
+        let moved = table.migrate_page(id, Device::Gpu(1)).unwrap();
+        assert_eq!(moved.bytes_copied, layout.host_allocated_bytes());
+        assert_eq!(meter.page_traffic().store_bytes, moved.bytes_copied + 64);
+        assert!(table.pages[&id].host_view().is_none());
+    }
+
+    #[test]
     fn atomic_split_rejects_the_last_component_before_writing_and_retries() {
         let (mut table, source) = mixed_pool(4);
         let device = Device::Gpu(0);
@@ -3048,7 +3211,7 @@ mod migration_tests {
         let before = meter.page_traffic();
         assert!(matches!(
             table.copy_for_write(source, device),
-            Err(KvError::PageStoreLayoutMismatch)
+            Err(KvError::PageStoreLayoutMismatch { .. })
         ));
         assert_eq!(meter.page_traffic(), before);
         assert_eq!(snapshot(&table.pages[&target]), clean);
@@ -3171,7 +3334,7 @@ mod migration_tests {
         let meter = Arc::new(KvTelemetry::default());
         table.attach_telemetry(meter.clone());
         let bytes = table.pool_bytes();
-        table.set_migration_factory(Arc::new(DeviceOnlyFactory));
+        table.set_migration_factory(Arc::new(DeviceOnlyFactory::default()));
         table.migrate_page(page_id, Device::Gpu(1)).unwrap();
         let moved = meter.page_traffic();
         assert_eq!(moved.migration_bytes, bytes);
