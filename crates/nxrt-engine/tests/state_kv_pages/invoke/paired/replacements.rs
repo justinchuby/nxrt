@@ -93,6 +93,110 @@ fn data(count: usize, start: usize) -> anyhow::Result<[Tensor; 2]> {
 }
 
 #[test]
+fn exact_migration_reuses_one_page_across_misaligned_banks() -> anyhow::Result<()> {
+    let capacity = 8.try_into()?;
+    let geometry = nxrt_kv::LayerTensorConfig::with_widths(2, 1, 2);
+    let target = PagedKvStore::new(PagedKvCache::new_with_layer_tensor_configs(
+        3,
+        KvDType::F32,
+        vec![geometry],
+        6,
+    ))?;
+    let input = |pool: &PagedKvStore| -> anyhow::Result<_> {
+        let owner = KvOwner::with_store(capacity, Arc::new(pool.clone()));
+        Ok(bank(None, owner, false)?.shared_state_input("bank")?)
+    };
+    let destination = input(&target)?;
+    let source = limited_pool(4, geometry)?;
+    let (linear, _ledger) = contiguous(8, 192);
+    let expected = [
+        Tensor::from_f32(
+            &[1, 2, 8, 1],
+            &std::array::from_fn::<_, 16, _>(|i| match i {
+                3 => -0.,
+                14 => f32::from_bits(0x7fc0_1234),
+                _ => i as f32,
+            }),
+        )?,
+        data(8, 200)?[1].clone(),
+    ];
+    let verify = |value: &StateValue| -> anyhow::Result<()> {
+        for (actual, reference) in value.export()?.iter().zip(&expected) {
+            assert_eq!(actual.try_as_host_bytes()?, reference.try_as_host_bytes()?);
+        }
+        Ok(())
+    };
+
+    // Two heads, widths 1 and 2, three rows. The full pair needs 192 bytes.
+    let (allocator, books, _memory) = staging_allocator(72)?;
+    let (short, short_books, _short_memory) = staging_allocator(71)?;
+    let (small, small_owner) = pages(1)?;
+    let limited = bank(None, small_owner, false)?.shared_state_input("bank")?;
+    for owner in [
+        KvOwner::with_store(capacity, Arc::new(source)),
+        KvOwner::with_store(capacity, Arc::new(linear)),
+    ] {
+        let old = bank(None, owner, false)?.initial("bank", expected.clone())?;
+        assert!(
+            destination
+                .plan_migration(&old)?
+                .unwrap()
+                .stage(&short)
+                .is_err()
+        );
+        assert_eq!(short_books.used(Tier::Host), 0);
+        assert_eq!(target.live_page_counts()?, (0, 0));
+        // Exhaust the destination after one successful block.
+        assert!(
+            limited
+                .plan_migration(&old)?
+                .unwrap()
+                .stage(&allocator)
+                .is_err()
+        );
+        assert_eq!(small.live_page_counts()?, (0, 0));
+        assert_eq!(books.used(Tier::Host), 0);
+        verify(&old)?;
+
+        let plan = destination.plan_migration(&old)?.unwrap();
+        assert_eq!(plan.payload_bytes(), 192);
+        let moved = plan.stage(&allocator)?;
+        destination.validate(&moved)?;
+        verify(&moved)?;
+        assert_eq!(books.used(Tier::Host), 0);
+        // Two owners over one pool must not nest read/write loans or alias.
+        let sibling = input(&target)?
+            .plan_migration(&moved)?
+            .unwrap()
+            .stage(&allocator)?;
+        assert_eq!(target.live_page_counts()?, (6, 0));
+        drop(moved);
+        verify(&sibling)?;
+        drop(sibling);
+        assert_eq!(target.live_page_counts()?, (0, 0));
+    }
+    // An exact exporter without range support still receives one full pair.
+    let counts = StoreCounts::chunks();
+    let owner = KvOwner::with_store(capacity, counts.observe(limited_pool(4, geometry)?));
+    let old = bank(None, owner, false)?.initial("bank", expected.clone())?;
+    assert!(
+        destination
+            .plan_migration(&old)?
+            .unwrap()
+            .stage(&allocator)
+            .is_err()
+    );
+    assert_eq!(counts.calls().1, 0);
+    let moved = destination
+        .plan_migration(&old)?
+        .unwrap()
+        .stage(&nxrt_session::HostTensorAllocator::standalone())?;
+    assert_eq!(counts.calls().1, 1);
+    verify(&moved)?;
+    Ok(())
+}
+
+#[test]
 fn guarded_writes_match_dense_and_detach_each_page_once() -> anyhow::Result<()> {
     for (mode, slots, detached) in [
         (None, Tensor::from_i64(&[1, 2], &[-1, 6])?, 1),

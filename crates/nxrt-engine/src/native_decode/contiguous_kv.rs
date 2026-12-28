@@ -461,6 +461,10 @@ impl StoredKv for Version {
         Ok(bank.pin(writer.rows.history))
     }
 
+    fn supports_range_export(&self) -> bool {
+        true
+    }
+
     fn export_into(&self, destination: KvExport<'_>) -> Result<()> {
         let h = self.h;
         if destination.history() != h {
@@ -473,6 +477,7 @@ impl StoredKv for Version {
             return Ok(());
         }
         let fields = loan(self.bank.data.try_read())?;
+        let rows = destination.rows();
         for ((bytes, field), width) in destination
             .fields()
             .into_iter()
@@ -481,7 +486,10 @@ impl StoredKv for Version {
         {
             let mut words = bytes.chunks_exact_mut(size_of::<f32>());
             for head in field.chunks_exact(self.bank.store.0.capacity.get() * width) {
-                for (&v, dest) in head[..h.length * width].iter().zip(&mut words) {
+                for (&v, dest) in head[rows.start * width..rows.end * width]
+                    .iter()
+                    .zip(&mut words)
+                {
                     dest.copy_from_slice(&v.to_le_bytes());
                 }
             }

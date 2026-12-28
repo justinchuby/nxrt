@@ -7,18 +7,22 @@ use nxrt_kv::{KvKind, LayerKv, PagedKvCache, SequenceId};
 use nxrt_session::{
     SessionError, Tensor,
     state::{
-        ExactKvPrefixes, KvExport, KvRowStore, ProjectedKv, RowAppend, RowRead, RowReplacement,
-        StoredKv,
+        ExactKvPrefixes, KvBlocks, KvExport, KvRowStore, ProjectedKv, RowAppend, RowRead,
+        RowReplacement, StoredKv,
     },
 };
 
 type Result<T> = std::result::Result<T, SessionError>;
 
 fn failure(error: impl Into<anyhow::Error>) -> SessionError {
-    SessionError::Ep(nxrt_ep_api::EpError::Backend {
+    SessionError::Ep(access_error(error))
+}
+
+fn access_error(error: impl Into<anyhow::Error>) -> nxrt_ep_api::EpError {
+    nxrt_ep_api::EpError::Backend {
         operation: "accessing paged KV history for a raw invocation",
         source: error.into().into_boxed_dyn_error(),
-    })
+    }
 }
 
 fn check(cache: &PagedKvCache, h: KvHistory) -> anyhow::Result<()> {
@@ -50,6 +54,31 @@ impl KvRowStore for PagedKvStore {
     fn supports_import_prefixes(&self) -> bool {
         // Import admits only a complete, untrimmed FP32 history.
         true
+    }
+
+    fn try_import_blocks(&self, source: KvBlocks<'_>) -> Result<Option<Box<dyn StoredKv>>> {
+        let (mut child, rows) = {
+            let mut loan = self.write().map_err(failure)?;
+            let cache = loan.cache();
+            check(cache, source.history()).map_err(failure)?;
+            let rows =
+                std::num::NonZeroUsize::new(cache.page_table.page_size).ok_or_else(|| {
+                    failure(anyhow::anyhow!("KV migration needs a nonzero page size"))
+                })?;
+            (self.create_history(cache), rows)
+        };
+        // Owners may use the same pool. Never hold a write loan during
+        // source export. Dropping the child retires even a partial import.
+        let mut scratch = RowScratch::default();
+        source.visit(rows, |block, pair| {
+            let mut loan = self.write().map_err(access_error)?;
+            scratch
+                .append(loan.cache(), child.sequence, block, pair, 0)
+                .map_err(access_error)?;
+            child.length += block.length;
+            Ok(())
+        })?;
+        Ok(Some(Box::new(child)))
     }
 
     fn import(&self, history: KvHistory, tensors: &[Tensor; 2]) -> Result<Box<dyn StoredKv>> {
@@ -94,12 +123,8 @@ impl PagedKvStore {
         let k = component(0, h.key_width)?;
         let v = component(1, h.value_width)?;
         // Dropping a partial import retires the sequence, even on pressure.
-        let mut child = PagedHistory {
-            store: self.clone(),
-            sequence: cache.create_sequence(),
-            length: 0,
-        };
-        append_block(cache, child.sequence, h, [k, v], 0)?;
+        let mut child = self.create_history(cache);
+        RowScratch::default().append(cache, child.sequence, h, [k, v], 0)?;
         child.length = h.length;
         Ok(child)
     }
@@ -111,56 +136,69 @@ impl ExactKvPrefixes for PagedHistory {
     }
 }
 
-fn append_block(
-    cache: &mut PagedKvCache,
-    sequence: SequenceId,
-    h: KvHistory,
-    step: [&[f32]; 2],
-    start: usize,
-) -> anyhow::Result<()> {
-    visit_block(h, step, start, |row| {
-        cache.append_token_kv(sequence, &[row])?;
-        Ok(())
-    })
+/// Reuse the gather row across an entire import, even with tiny pages.
+#[derive(Default)]
+struct RowScratch {
+    key: Vec<f32>,
+    value: Vec<f32>,
 }
 
-/// Visit a head-major update in input order. Single rows and single heads
-/// borrow their inputs. A multi-head block gathers one row at a time.
-fn visit_block(
-    h: KvHistory,
-    [k, v]: [&[f32]; 2],
-    start: usize,
-    mut visit: impl FnMut(LayerKv<'_>) -> anyhow::Result<()>,
-) -> anyhow::Result<()> {
-    if start == h.length {
-        return Ok(());
+impl RowScratch {
+    fn append(
+        &mut self,
+        cache: &mut PagedKvCache,
+        sequence: SequenceId,
+        h: KvHistory,
+        step: [&[f32]; 2],
+        start: usize,
+    ) -> anyhow::Result<()> {
+        self.visit(h, step, start, |row| {
+            cache.append_token_kv(sequence, &[row])?;
+            Ok(())
+        })
     }
-    if h.length == 1 || h.heads == 1 {
-        for (key, value) in k
-            .chunks_exact(h.heads * h.key_width)
-            .zip(v.chunks_exact(h.heads * h.value_width))
-            .skip(start)
-        {
-            visit(LayerKv { key, value })?;
+
+    /// Visit a head-major update in input order. Single rows and single heads
+    /// borrow their inputs. A multi-head block gathers one row at a time.
+    fn visit(
+        &mut self,
+        h: KvHistory,
+        [k, v]: [&[f32]; 2],
+        start: usize,
+        mut visit: impl FnMut(LayerKv<'_>) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        if start == h.length {
+            return Ok(());
         }
-        return Ok(());
-    }
-    let mut key = vec![0.; h.heads * h.key_width];
-    let mut value = vec![0.; h.heads * h.value_width];
-    for position in start..h.length {
-        for (source, target, width) in [(k, &mut key, h.key_width), (v, &mut value, h.value_width)]
-        {
-            for (head, row) in target.chunks_exact_mut(width).enumerate() {
-                let offset = (head * h.length + position) * width;
-                row.copy_from_slice(&source[offset..offset + width]);
+        if h.length == 1 || h.heads == 1 {
+            for (key, value) in k
+                .chunks_exact(h.heads * h.key_width)
+                .zip(v.chunks_exact(h.heads * h.value_width))
+                .skip(start)
+            {
+                visit(LayerKv { key, value })?;
             }
+            return Ok(());
         }
-        visit(LayerKv {
-            key: &key,
-            value: &value,
-        })?;
+        self.key.resize(h.heads * h.key_width, 0.);
+        self.value.resize(h.heads * h.value_width, 0.);
+        for position in start..h.length {
+            for (source, target, width) in [
+                (k, &mut self.key, h.key_width),
+                (v, &mut self.value, h.value_width),
+            ] {
+                for (head, row) in target.chunks_exact_mut(width).enumerate() {
+                    let offset = (head * h.length + position) * width;
+                    row.copy_from_slice(&source[offset..offset + width]);
+                }
+            }
+            visit(LayerKv {
+                key: &self.key,
+                value: &self.value,
+            })?;
+        }
+        Ok(())
     }
-    Ok(())
 }
 
 struct BlockWriter<'a> {
@@ -169,12 +207,12 @@ struct BlockWriter<'a> {
 }
 impl KvRowWriter for BlockWriter<'_> {
     fn append(&mut self, step: [&[f32]; 2]) -> nxrt_ep_api::Result<&dyn KvRowReader> {
-        append_block(self.layer.cache, self.layer.sequence, self.block, step, 0).map_err(|e| {
-            nxrt_ep_api::EpError::Backend {
+        RowScratch::default()
+            .append(self.layer.cache, self.layer.sequence, self.block, step, 0)
+            .map_err(|e| nxrt_ep_api::EpError::Backend {
                 operation: "staging a private KV chunk",
                 source: e.into_boxed_dyn_error(),
-            }
-        })?;
+            })?;
         Ok(&self.layer)
     }
 }
@@ -230,6 +268,10 @@ impl StoredKv for PagedHistory {
         Some(self)
     }
 
+    fn supports_range_export(&self) -> bool {
+        true
+    }
+
     fn export_into(&self, destination: KvExport<'_>) -> Result<()> {
         let loan = self.store.read().map_err(failure)?;
         let cache = loan.cache();
@@ -254,10 +296,14 @@ impl StoredKv for PagedHistory {
                 self.sequence
             ))
         })?;
-        // Each page is head-major, but the destination stride is the full
-        // logical length. Never expose padding or a sibling's longer tail.
+        // The compact destination stride can span part of either end page.
+        // Never expose padding or a sibling's longer tail.
+        let range = destination.rows();
         let mut fields = destination.fields();
-        for (index, start) in (0..h.length).step_by(table.page_size).enumerate() {
+        let mut start = range.start;
+        while start < range.end {
+            let index = start / table.page_size;
+            let within = start % table.page_size;
             let page = pages
                 .get(index)
                 .and_then(|id| table.pages.get(id))
@@ -266,17 +312,17 @@ impl StoredKv for PagedHistory {
                         "missing KV page {index}, restore the complete history before export"
                     ))
                 })?;
-            let rows = table.page_size.min(h.length - start);
+            let rows = (table.page_size - within).min(range.end - start);
             for (component, width) in [h.key_width, h.value_width].into_iter().enumerate() {
                 let stride = width * size_of::<f32>();
                 let field = &mut fields[component];
                 for head in 0..h.heads {
-                    let offset = (head * h.length + start) * stride;
+                    let offset = (head * range.len() + (start - range.start)) * stride;
                     for (row, target) in field[offset..offset + rows * stride]
                         .chunks_exact_mut(stride)
                         .enumerate()
                     {
-                        let source = page.head_token_f32(table.page_size, component, head, row)
+                        let source = page.head_token_f32(table.page_size, component, head, within + row)
                             .ok_or_else(|| failure(anyhow::anyhow!("KV page {index} component {component} needs Host FP32 storage, materialize it before export")))?;
                         for (word, value) in target.chunks_exact_mut(size_of::<f32>()).zip(source) {
                             word.copy_from_slice(&value.to_le_bytes());
@@ -284,6 +330,7 @@ impl StoredKv for PagedHistory {
                     }
                 }
             }
+            start += rows;
         }
         Ok(())
     }
@@ -327,7 +374,9 @@ impl StoredKv for PagedHistory {
             .map_err(failure)?;
         let child = Candidate::fork(cache, self.sequence, prefix.get()).map_err(failure)?;
         let seq = child.sequence();
-        append_block(child.cache, seq, h, [k, v], prefix.get()).map_err(failure)?;
+        RowScratch::default()
+            .append(child.cache, seq, h, [k, v], prefix.get())
+            .map_err(failure)?;
         Ok(Some(Box::new(PagedHistory {
             store: self.store.clone(),
             sequence: child.commit(),
@@ -352,12 +401,13 @@ impl StoredKv for PagedHistory {
             length: request.row_count(),
             ..h
         };
-        visit_block(block, request.updates(), 0, |row| {
-            let slot = slots.next().expect("one slot per checked update");
-            child.cache.write_token_kv(seq, slot, &[row])?;
-            Ok(())
-        })
-        .map_err(failure)?;
+        RowScratch::default()
+            .visit(block, request.updates(), 0, |row| {
+                let slot = slots.next().expect("one slot per checked update");
+                child.cache.write_token_kv(seq, slot, &[row])?;
+                Ok(())
+            })
+            .map_err(failure)?;
         Ok(Box::new(PagedHistory {
             store: self.store.clone(),
             sequence: child.commit(),
