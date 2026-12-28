@@ -90,10 +90,12 @@ impl<'a> ExternalTensorBinding<'a> {
         matches!(self.access, Access::Write(_) | Access::Host(None, _))
     }
 
-    pub(crate) fn host_ports(&self) -> Option<(Option<&str>, &str)> {
-        match self.access {
-            Access::Host(Some(output), _) => Some((Some(self.name), output)),
-            Access::Host(None, _) => Some((None, self.name)),
+    pub(crate) fn host_ports(&self) -> Option<(Option<&str>, Option<&str>)> {
+        match &self.access {
+            Access::Read(owner) if owner.is_host_accessible() => Some((Some(self.name), None)),
+            Access::Write(owner) if owner.is_host_accessible() => Some((None, Some(self.name))),
+            Access::Host(Some(output), _) => Some((Some(self.name), Some(output))),
+            Access::Host(None, _) => Some((None, Some(self.name))),
             _ => None,
         }
     }
@@ -104,13 +106,9 @@ impl<'a> ExternalTensorBinding<'a> {
     pub(crate) unsafe fn loan(
         &mut self,
         exec: &crate::executor::Executor,
-        regional: Option<(Option<String>, String)>,
+        regional: Option<(Option<&str>, Option<&str>)>,
     ) -> Result<crate::DeviceIoBinding> {
-        let mut spec = self.memory_spec(exec.device_id())?;
-        if let Some((input, output)) = regional {
-            spec.input_name = input.unwrap_or_default();
-            spec.output_name = Some(output);
-        }
+        let spec = self.memory_spec(exec.device_id(), regional)?;
         // SAFETY: the caller holds the exclusive allocation until completion.
         let mut loan = unsafe { exec.device_binding_from_external_memory(spec) }?;
         if let Access::Host(Some(_), state) = &self.access
@@ -122,13 +120,20 @@ impl<'a> ExternalTensorBinding<'a> {
         Ok(loan)
     }
 
-    fn memory_spec(&mut self, device: nxrt_ir::DeviceId) -> Result<ExternalMemorySpec> {
+    fn memory_spec(
+        &mut self,
+        device: nxrt_ir::DeviceId,
+        regional: Option<(Option<&str>, Option<&str>)>,
+    ) -> Result<ExternalMemorySpec> {
+        let (input, output) = regional.unwrap_or_default();
+        let input = input.unwrap_or(self.name);
+        let destination = output.unwrap_or(self.name);
         Ok(match &mut self.access {
             Access::Read(owner) => {
-                ExternalMemorySpec::dense_input(self.name, self.dtype, self.shape, *owner)
+                ExternalMemorySpec::dense_input(input, self.dtype, self.shape, *owner)
             }
             Access::Write(owner) => {
-                ExternalMemorySpec::dense_output(self.name, self.dtype, self.shape, *owner)
+                ExternalMemorySpec::dense_output(destination, self.dtype, self.shape, *owner)
             }
             Access::Host(present, state) => {
                 if state.device() != device || !state.layout.is_contiguous(&state.shape) {
@@ -141,10 +146,10 @@ impl<'a> ExternalTensorBinding<'a> {
                 let bytes = state.unique_host_bytes_mut()?;
                 let ptr = bytes.as_mut_ptr().cast();
                 let len = bytes.len();
-                if let Some(output) = present {
+                if let Some(present) = present {
                     ExternalMemorySpec::input(
-                        self.name,
-                        Some(*output),
+                        input,
+                        Some(output.unwrap_or(*present)),
                         self.dtype,
                         shape.clone(),
                         shape,
@@ -153,7 +158,7 @@ impl<'a> ExternalTensorBinding<'a> {
                     )
                 } else {
                     ExternalMemorySpec::output(
-                        self.name,
+                        destination,
                         self.dtype,
                         shape.clone(),
                         shape,
@@ -182,8 +187,9 @@ impl InferenceSession {
     /// Use [`crate::RegionInputs::ScopedHost`] to borrow eligible read-only
     /// inputs alongside writable state on a synchronous Host plan.
     /// The temporary bindings cannot be extracted or retained by the caller.
-    /// Mixed plans accept exclusive Host outputs and aliases confined to one
-    /// synchronous region. Every bound output must be terminal across regions.
+    /// Mixed plans accept explicitly Host-accessible allocations and exclusive
+    /// Host tensors. Each input or alias must be confined to one synchronous
+    /// Host region. Every bound output must be terminal across regions.
     /// With Device submissions use ordinary tensor or Host feeds. Host
     /// bindings never enter a Device submission. A later failure can leave
     /// earlier writes visible, so publish separate next-state buffers only

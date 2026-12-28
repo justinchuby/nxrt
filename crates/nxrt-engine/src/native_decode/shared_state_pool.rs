@@ -200,6 +200,10 @@ unsafe impl ExternalDeviceAllocation for Buffer {
     fn byte_len(&self) -> usize {
         self.tensor().byte_len()
     }
+
+    fn is_host_accessible(&self) -> bool {
+        self.tensor().is_host_accessible()
+    }
 }
 
 impl<A: PooledBacking> Drop for PooledBuffer<A> {

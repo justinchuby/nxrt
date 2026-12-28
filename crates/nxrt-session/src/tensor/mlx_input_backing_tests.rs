@@ -1872,6 +1872,123 @@ fn mlx_recycles_completed_cpu_boundaries() {
 }
 
 #[test]
+#[ignore = "requires MLX and Drift Metal plugins with the same Host memory access"]
+fn mlx_mixed_borrows_drift_external_tensors_in_both_directions()
+-> std::result::Result<(), Box<dyn std::error::Error>> {
+    use crate::plugin_interop::{NativePluginSpec, PluginPlacement};
+    use crate::{ExternalTensorBinding, InferenceSession, PluginExecutionProvider, RegionInputs};
+    use nxrt_ep_api::ExternalDeviceAllocation;
+    use nxrt_ir::static_shape;
+
+    let MixedFixture {
+        mut session,
+        shape,
+        memory,
+        manager,
+        books,
+    } = mixed_fixture(MixedGraph::Product, true);
+    let cpu = Arc::new(CpuExecutionProvider::initialized_with_resources(
+        CpuMemoryResources::default().with_buffer_memory(memory.clone())?,
+    )?);
+    let plugin = Arc::new(PluginExecutionProvider::new(
+        NativePluginSpec::host(
+            std::env::var_os("NXRT_ML_DRIFT_TEST_PLUGIN")
+                .unwrap()
+                .into(),
+            Some("ml_drift:metal".into()),
+            "ml_drift",
+            "metal",
+            Default::default(),
+            PluginPlacement::Exclusive,
+        )?,
+        cpu,
+    )?);
+    let allocator = plugin
+        .shared_tensor_allocator()?
+        .expect("Metal shared storage");
+    let dtype = DataType::Float32;
+    let mut factor = allocator.allocate(dtype, &shape)?;
+    let mut product = allocator.allocate(dtype, &shape)?;
+    assert!(factor.is_host_accessible() && product.is_host_accessible());
+    let addresses = [factor.address(), product.address()];
+    assert_ne!(addresses[0], addresses[1]);
+
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    let [input, square, output] =
+        ["a", "square", "b"].map(|name| graph.create_named_value(name, dtype, static_shape(shape)));
+    graph.add_input(input);
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "Mul",
+        vec![Some(input), Some(input)],
+        vec![square],
+    ));
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "Neg",
+        vec![Some(square)],
+        vec![output],
+    ));
+    graph.add_output(output);
+    let mut drift = InferenceSession::builder()
+        .model_graph(graph, Default::default())
+        .execution_provider(plugin)
+        .build()?;
+    session.warmup(&[])?;
+    for (value, byte, scale) in [(2., 0x38, 1.), (3., 0x40, 2.), (1., 0x44, 3.)] {
+        let a = Tensor::from_f32(&shape, &vec![value; shape[0]])?;
+        let x = Tensor::from_raw(
+            DataType::Float8E4M3FN,
+            shape.to_vec(),
+            &vec![byte; shape[0]],
+        )?;
+        // SAFETY: each synchronous call finishes before the next borrow.
+        // Both allocations are dense, Host-accessible and disjoint. Only
+        // successful complete writes are passed on to the next reader.
+        let result = unsafe {
+            let (written, stats) = drift.run_with_external_tensor_bindings(
+                RegionInputs::Tensors(&[("a", &a)]),
+                &mut [ExternalTensorBinding::output(
+                    "b",
+                    dtype,
+                    &shape,
+                    &mut factor,
+                )],
+            )?;
+            assert!(matches!(written.as_slice(), [None]));
+            assert_eq!(stats, [Default::default()]);
+            let (written, stats) = session.run_with_external_tensor_bindings(
+                RegionInputs::Tensors(&[("x", &x)]),
+                &mut [
+                    ExternalTensorBinding::input("z", dtype, &shape, &factor),
+                    ExternalTensorBinding::output("y", dtype, &shape, &mut product),
+                ],
+            )?;
+            assert!(matches!(written.as_slice(), [None]));
+            assert_eq!(stats, [Default::default(); 2]);
+            let (outputs, stats) = drift.run_with_external_tensor_bindings(
+                RegionInputs::Tensors(&[]),
+                &mut [ExternalTensorBinding::input("a", dtype, &shape, &product)],
+            )?;
+            assert_eq!(stats, [Default::default()]);
+            outputs
+        };
+        assert_eq!([factor.address(), product.address()], addresses);
+        let y = value * value * scale;
+        assert_eq!(
+            result[0].as_ref().unwrap().to_vec_f32(),
+            vec![-y * y; shape[0]]
+        );
+    }
+    drop((session, drift, factor, product, allocator));
+    memory.trim_idle(u64::MAX)?;
+    assert_eq!(manager.process_used(Tier::Host), 0);
+    assert_eq!(books.used(Tier::Host), 0);
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires NXRT_MLX_PLUGIN_PATH, fresh trace and actual Metal"]
 fn mlx_routed_verify_interleaves_scoped_host_boundaries() {
     let trace = std::env::var_os("ONNXRUNTIME_EP_MLX_TRACE").unwrap();

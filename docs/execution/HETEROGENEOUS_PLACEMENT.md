@@ -1177,6 +1177,29 @@ the private Device ports can enter a recording, and a failed transfer can
 quarantine its staging without keeping a caller pointer. These uploads
 still count as transfers.
 
+A caller can loan a dense external allocation to a routed Host port with
+`run_with_external_tensor_bindings`. The allocation must certify direct CPU
+access through `ExternalDeviceAllocation::is_host_accessible`. The default
+is false. Plugin tensors and pooled buffers preserve the allocator's answer
+from the shared tensor ABI. This grants no import rights on a Device stream.
+The caller keeps the allocation valid and synchronized for the loan.
+
+The input must belong to a single synchronous Host region. An output must
+be terminal across regions. The scheduler checks the port, static shape,
+dtype and Host access before borrowing the address. The executor checks
+capacity before dispatch. Each call maps the current pointers to local
+ports and reports transfers in caller order. Only the caller can publish a
+written buffer after the full run succeeds.
+
+The ignored Metal test
+`mlx_mixed_borrows_drift_external_tensors_in_both_directions` exercises
+Drift → CPU/MLX → Drift with two caller-owned plugin allocations.
+Configure `NXRT_MLX_PLUGIN_PATH`, `NXRT_ML_DRIFT_TEST_PLUGIN` and
+`NXRT_ML_DRIFT_BACKEND_LIBRARY` for the built Metal libraries. Use a
+fresh `ONNXRUNTIME_EP_MLX_TRACE` file to inspect `managed_copied_bytes`
+and `full_copyout_bytes` separately from the binding transfer counters.
+Stable addresses alone do not prove zero-copy GPU access.
+
 The routing context checks each exclusive source input and terminal output
 against one set of bound value IDs. Reservation validates the same provider,
 shape, alias and storage constraints as execution without creating region

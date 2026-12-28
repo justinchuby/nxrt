@@ -24065,6 +24065,86 @@ fn extracted_partitions_keep_port_order_and_model_metadata() {
 }
 
 #[test]
+fn mixed_external_allocations_require_host_proof_and_rebind_each_run() {
+    use crate::{ExternalTensorBinding, InferenceSession, RegionInputs};
+    use nxrt_ep_api::ExternalDeviceAllocation;
+    use std::{cell::UnsafeCell, ffi::c_void, ptr::NonNull};
+
+    #[repr(align(64))]
+    struct Dense(UnsafeCell<[f32; 4]>, bool);
+
+    // SAFETY: each aligned block is initialized, stable while borrowed and
+    // never read during its exclusive output loan.
+    unsafe impl ExternalDeviceAllocation for Dense {
+        fn address(&self) -> NonNull<c_void> {
+            assert!(
+                self.1,
+                "must reject unproven storage before requesting an address"
+            );
+            NonNull::new(self.0.get().cast()).unwrap()
+        }
+        fn byte_len(&self) -> usize {
+            size_of::<[f32; 4]>()
+        }
+        fn is_host_accessible(&self) -> bool {
+            self.1
+        }
+    }
+
+    let graph = build_chain(&["Relu", "Neg", "Abs"]);
+    let providers = [accel_slot(0, vec!["Neg"]), cpu_slot(1)];
+    let limits = OnnxLoadLimits::default();
+    let regions = SessionPlan::build(
+        plan(&graph, &providers, &limits).unwrap(),
+        &graph,
+        &weights(),
+        &providers,
+        &providers[1].provider,
+        None,
+        &limits,
+    )
+    .unwrap();
+    let mut session = InferenceSession::from_region_plan(regions);
+    assert_eq!(session.heterogeneous_plan().unwrap().partitions.len(), 3);
+    let mut run = |bindings: &mut [ExternalTensorBinding<'_>]| {
+        // SAFETY: disjoint initialized storage is held until synchronous return.
+        unsafe { session.run_with_external_tensor_bindings(RegionInputs::Tensors(&[]), bindings) }
+    };
+    let dtype = DataType::Float32;
+    let mut out = Dense(UnsafeCell::new([99.; 4]), true);
+    let mut private = Dense(UnsafeCell::new([0.; 4]), false);
+    let err = run(&mut [
+        ExternalTensorBinding::output("t2", dtype, &[4], &mut out),
+        ExternalTensorBinding::input("x", dtype, &[4], &private),
+    ])
+    .unwrap_err();
+    assert!(err.to_string().contains("certified Host access"), "{err}");
+    let err = run(&mut [ExternalTensorBinding::output(
+        "t2",
+        dtype,
+        &[4],
+        &mut private,
+    )])
+    .unwrap_err();
+    assert!(err.to_string().contains("certified Host access"), "{err}");
+    let err = run(&mut [ExternalTensorBinding::output("t0", dtype, &[4], &mut out)]).unwrap_err();
+    assert!(err.to_string().contains("consuming region"), "{err}");
+    assert_eq!(*out.0.get_mut(), [99.; 4]);
+    let inputs =
+        [[-1., 2., 3., -4.], [7., -8., 9., 1.]].map(|data| Dense(UnsafeCell::new(data), true));
+    for (input, expected) in inputs.iter().zip([[0., 2., 3., 0.], [7., 0., 9., 1.]]) {
+        let (outputs, stats) = run(&mut [
+            ExternalTensorBinding::output("t2", dtype, &[4], &mut out),
+            ExternalTensorBinding::input("x", dtype, &[4], input),
+        ])
+        .unwrap();
+        assert!(matches!(outputs.as_slice(), [None]));
+        assert_eq!(stats, [Default::default(); 2]);
+        assert_eq!(*out.0.get_mut(), expected);
+    }
+}
+
+#[test]
 fn mixed_host_output_uses_terminal_owner_and_preserves_unbound_order() {
     use crate::{ExternalTensorBinding, InferenceSession};
     let mut graph = build_chain(&["Relu", "Neg"]);

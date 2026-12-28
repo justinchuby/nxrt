@@ -645,22 +645,22 @@ impl RegionRouting {
             for (index, binding) in external.iter_mut().enumerate() {
                 let (input, output) = binding.host_ports().ok_or_else(|| {
                     unsupported(format!(
-                        "'{}' requires an exclusive Host tensor for mixed execution",
+                        "'{}' requires an allocation with certified Host access for mixed execution",
                         binding.name()
                     ))
                 })?;
                 let (route, child) = routes.host_route(
                     native,
                     input,
-                    Some(output),
+                    output,
                     binding.dtype(),
                     binding.shape(),
                 )?;
                 route.claim(&mut plan.bound, &routes.program.graph)?;
                 let group = plan.group(route.region);
                 let regional = (
-                    route.input.map(|port| port.local.to_string()),
-                    route.output.expect("external output").local.to_string(),
+                    route.input.map(|port| port.local.as_ref()),
+                    route.output.map(|port| port.local.as_ref()),
                 );
                 // SAFETY: the mapped ports are exclusive to this region, and the
                 // caller keeps each allocation borrowed until all loans retire.

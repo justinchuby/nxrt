@@ -132,6 +132,11 @@ unsafe impl nxrt_ep_api::ExternalDeviceAllocation for SharedTensor {
     fn byte_len(&self) -> usize {
         self.bytes
     }
+
+    fn is_host_accessible(&self) -> bool {
+        // Same CPU-visible Metal backing exposed by the shared allocator ABI.
+        true
+    }
 }
 
 impl Drop for SharedTensor {

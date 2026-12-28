@@ -1887,6 +1887,13 @@ pub struct RawDeviceAllocationSiteStats {
 pub unsafe trait ExternalDeviceAllocation {
     fn address(&self) -> NonNull<c_void>;
     fn byte_len(&self) -> usize;
+
+    /// Opt into borrowing this allocation as dense Host memory. Returning
+    /// true guarantees direct CPU access with the requested read or write
+    /// rights for the lifetime of the loan. It grants no Device import rights.
+    fn is_host_accessible(&self) -> bool {
+        false
+    }
 }
 
 /// An optional source of dense shared backing for synchronous Host regions.
