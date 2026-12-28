@@ -11,6 +11,7 @@ mod mask;
 #[derive(Clone)]
 pub(super) enum Transform {
     Fourier(Fourier),
+    Indices(usize),
     Mask(mask::Visibility),
 }
 mod fourier;
@@ -328,6 +329,11 @@ impl Compiler<'_> {
             && n.attributes.keys().all(|k| k == "axis")
             && !dims(g, input(n, 1)?)?.is_empty()
         {
+            if let Some(&indices) = self.values.get(&input(n, 1)?)
+                && indices.data_type() == ane::DataType::UInt16
+            {
+                return movement::embedding(g, &self.b, id, indices);
+            }
             if let Some(axis) = movement::reverse_axis(g, n)? {
                 let x = self.value(id)?;
                 if x.shape() != dims(g, id)? {
@@ -711,13 +717,16 @@ fn promoted_inputs(
     g: &Graph,
     order: &[nxrt_ir::NodeId],
     masks: &HashMap<ValueId, (usize, mask::Visibility)>,
+    indices: &HashMap<ValueId, usize>,
 ) -> Result<HashSet<ValueId>> {
     // INT64 feeds can be cast once while writing the input surface
     // when every use up to the explicit FP32 or Bool cast only rearranges or
     // replicates the values. Never use floating point for integer math.
     let mut promoted: HashSet<_> = masks.keys().copied().collect();
     for &v in g.inputs() {
-        if matches!(g.value(v).dtype(), DataType::Bool | DataType::Int64) {
+        if !indices.contains_key(&v)
+            && matches!(g.value(v).dtype(), DataType::Bool | DataType::Int64)
+        {
             promoted.insert(v);
         }
     }
@@ -839,7 +848,12 @@ fn build_source(g: &Source) -> Result<lower::Plan> {
         .iter()
         .filter_map(|&id| mask::Visibility::detect(g, g.node(id)))
         .collect::<HashMap<_, _>>();
-    let promoted = promoted_inputs(g, &order, &masks)?;
+    let indices = g
+        .inputs()
+        .iter()
+        .filter_map(|&id| movement::index_rows(g, id).map(|n| (id, n)))
+        .collect::<HashMap<_, _>>();
+    let promoted = promoted_inputs(g, &order, &masks, &indices)?;
     let mut live: HashSet<_> = g.outputs().iter().copied().collect();
     let mut regions = HashMap::new();
     let mut filters = HashMap::new();
@@ -933,6 +947,16 @@ fn build_source(g: &Source) -> Result<lower::Plan> {
         // A plugin may preserve original boundary slots after replacing every
         // use of a proven constant with its private initializer.
         if g.is_initializer(id) && g.uses(id).is_empty() && !g.value(id).is_graph_output() {
+            continue;
+        }
+        if let Some(&rows) = indices.get(&id) {
+            let port = match dims(g, id)?[..] {
+                [n] => c.b.placeholder([n], ane::DataType::UInt16)?,
+                [m, n] => c.b.placeholder([m, n], ane::DataType::UInt16)?,
+                _ => return Err("expected vector or matrix indices".into()),
+            };
+            inputs.insert(port, (slot, Some(Transform::Indices(rows))));
+            c.values.insert(id, port);
             continue;
         }
         if g.value(id).dtype() != DataType::Float32 && !promoted.contains(&id) {

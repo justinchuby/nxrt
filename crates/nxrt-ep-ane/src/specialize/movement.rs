@@ -181,6 +181,64 @@ pub(super) fn reverse_axis(g: &Source, n: &Node) -> Result<Option<usize>> {
     Ok(reversed.then_some(axis))
 }
 
+// A UInt16 surface can be shared only when all reads normalize negative
+// indices against the same number of rows. No integer math is promoted.
+pub(super) fn index_rows(g: &Graph, id: ValueId) -> Option<usize> {
+    if g.value(id).dtype() != DataType::Int64
+        || !matches!(dims(g, id).ok()?.len(), 1 | 2)
+        || g.value(id).is_graph_output()
+    {
+        return None;
+    }
+    let mut rows = None;
+    for (node, slot) in g.uses(id) {
+        let n = g.node(node);
+        if slot != 1
+            || n.op_type != "Gather"
+            || n.inputs().len() != 2
+            || n.attributes.keys().any(|k| k != "axis")
+            || axis(n, 2).ok()? != 0
+        {
+            return None;
+        }
+        let table = input(n, 0).ok()?;
+        let [count, _] = dims(g, table).ok()?[..] else {
+            return None;
+        };
+        if !g.is_constant_initializer(table)
+            || g.value(table).dtype() != DataType::Float32
+            // Native Gather can round 2049 to 2050 even with a UInt16
+            // input. Only admit tables whose full row domain tested exact.
+            || count > 2048
+            || rows.is_some_and(|r| r != count)
+        {
+            return None;
+        }
+        rows = Some(count);
+    }
+    rows
+}
+
+pub(super) fn embedding(
+    g: &Source,
+    b: &Builder,
+    table: ValueId,
+    indices: Tensor,
+) -> Result<Tensor> {
+    let [rows, width] = dims(g, table)?[..] else {
+        return Err("expected embedding matrix".into());
+    };
+    // MIL Gather operates on the innermost axis. Pack the table in
+    // that order once and restore the feature axis after selection.
+    let weights = projection::projection_constant(g, b, table, &[width, rows], true)?;
+    let selected = b.gather(&weights, &indices, 1)?;
+    Ok(match indices.shape() {
+        [_] => b.transpose(&selected, [1, 0])?,
+        [_, _] => b.transpose(&selected, [1, 2, 0])?,
+        _ => return Err("expected vector or matrix indices".into()),
+    })
+}
+
 pub(super) fn gather(g: &Source, b: &Builder, n: &Node) -> Result<Tensor> {
     let data = input(n, 0)?;
     let [rows, width] = dims(g, data)?[..] else {

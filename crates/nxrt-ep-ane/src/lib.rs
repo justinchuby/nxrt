@@ -412,6 +412,24 @@ struct Feed {
     resident: Option<std::cell::Cell<bool>>,
 }
 
+fn checked_indices(bytes: &[u8], rows: usize) -> Result<&[[u8; 8]]> {
+    let (lanes, tail) = bytes.as_chunks::<8>();
+    if !tail.is_empty() {
+        return Err(error("expected complete INT64 indices"));
+    }
+    let bound = rows as i64;
+    if let Some(bad) = lanes
+        .iter()
+        .map(|&lane| i64::from_ne_bytes(lane))
+        .find(|v| !(-bound..bound).contains(v))
+    {
+        return Err(error(format!(
+            "Gather index {bad} outside [-{rows}, {rows})"
+        )));
+    }
+    Ok(lanes)
+}
+
 impl FeedSpec {
     fn validate(&self, present: bool, dtype: DataType, shape: &[usize]) -> Result<()> {
         if !present || dtype != self.dtype || shape != self.shape {
@@ -437,6 +455,19 @@ impl FeedSpec {
                 return buf.write(&tmp).map_err(error);
             }
             return mask.write(bytes, &mut buf.as_f32_slice_mut().map_err(error)?);
+        }
+        if let Some(specialize::Transform::Indices(rows)) = self.transform {
+            if self.dtype != DataType::Int64 {
+                return Err(error("expected INT64 Gather input"));
+            }
+            let lanes = checked_indices(bytes, rows)?;
+            let bound = rows as i64;
+            return buf
+                .write_u16_from(lanes, |&lane| {
+                    let index = i64::from_ne_bytes(lane);
+                    (if index < 0 { index + bound } else { index }) as u16
+                })
+                .map_err(error);
         }
         if self.transform.is_none() {
             match self.dtype {
