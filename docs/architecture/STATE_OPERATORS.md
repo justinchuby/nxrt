@@ -2085,6 +2085,37 @@ need space. Installation exchanges the worker and slots together, starts
 a fresh lineage and grants no promotion or replay rights from the previous
 worker. A failed import leaves the source runnable at the original turn.
 
+#### Commit the provider change with its first successful turn
+
+When the first forward may exceed the new provider's capacity, keep the
+original worker in charge through the decision. Use the same package
+admission and copy budget as `plan_resume`. The destination also needs
+enough memory for a private forward while the original cut stays pinned.
+
+```rust,ignore
+let one = std::num::NonZeroUsize::MIN;
+let pending = source.attempt(&mut state, one, control)?
+    .advance_resumed(&mut destination, inputs, max_host_bytes)?;
+let outputs = pending.publish(one)?;
+```
+
+```text
+committed A, turn n ──► private copy or shared pin on B ──► B runs turn n+1
+        │                                                        │
+        ├─ migration or execution error, drop, cancel ◄───────────┤
+        │  A still owns n. Retry explicitly.                     │
+        └─ publish wins ◄─────────────────────────────────────────┘
+           B owns n+1. Return accepted outputs once.
+```
+
+Each `advance_resumed` stages one move from the last retained turn. Use
+`advance` on the current program for subsequent local turns. Inspect
+provisional tensors under a borrow. Only the published prefix decides
+ownership. Rewind removes the discarded provider changes along with their
+outputs. A committed round trip A → B → A starts a fresh lineage, even
+though it ends on A. If every move was discarded, the original replay and
+promotion rights survive. No failed dispatch implicitly runs a second time.
+
 ### Opening a managed package
 
 A selected program can own its graph bindings. The application supplies

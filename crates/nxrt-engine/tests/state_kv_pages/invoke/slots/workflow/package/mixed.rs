@@ -1057,19 +1057,23 @@ fn cold_restart_rebinds_mixed_slots_after_package_relocation() -> anyhow::Result
     Ok(())
 }
 
+fn pack_resumable(root: &Path, archive: &Path) -> anyhow::Result<()> {
+    let mut doc = manifest()?;
+    doc["pipeline"]["workflow"]["slot_groups"]["coupled"]["checkpoint"] =
+        json!({"adapter":"pkg.nxrt.state.slots","version":"1"});
+    fs::write(root.join("step.onnx"), bytes()?)?;
+    save(root, &doc)?;
+    pack(root, archive)
+}
+
 fn committed_mixed_package(
     digest: [u8; 32],
     limits: nxrt_engine::WorkflowStateFileLimits,
 ) -> anyhow::Result<tempfile::TempDir> {
     let source = tempfile::tempdir()?;
     let dest = tempfile::tempdir()?;
-    let mut doc = manifest()?;
-    doc["pipeline"]["workflow"]["slot_groups"]["coupled"]["checkpoint"] =
-        json!({"adapter":"pkg.nxrt.state.slots","version":"1"});
-    fs::write(source.path().join("step.onnx"), bytes()?)?;
-    save(source.path(), &doc)?;
     let path = dest.path().join("feedback.nxrtpackage");
-    pack(source.path(), &path)?;
+    pack_resumable(source.path(), &path)?;
     source.close()?;
     let mut p = ManagedWorkflow::open_package(&path, None, options(Arc::default())?)?;
     let seed = p.initial_fields("carry", initial()?)?;
@@ -1117,14 +1121,9 @@ fn live_resume_from_cpu_through_metal_back_to_paged_rows() -> anyhow::Result<()>
 
 fn live_resume(providers: ExecutionProviderOrder) -> anyhow::Result<()> {
     let root = tempfile::tempdir()?;
-    let mut doc = manifest()?;
-    doc["pipeline"]["workflow"]["slot_groups"]["coupled"]["checkpoint"] =
-        json!({"adapter":"pkg.nxrt.state.slots","version":"1"});
-    fs::write(root.path().join("step.onnx"), bytes()?)?;
-    save(root.path(), &doc)?;
     let dest = tempfile::tempdir()?;
     let archive = dest.path().join("live.nxrtpackage");
-    pack(root.path(), &archive)?;
+    pack_resumable(root.path(), &archive)?;
     let pages = limited_pool(2, nxrt_kv::LayerTensorConfig::with_widths(1, 2, 2))?;
     let history = KvOwner::with_store(16.try_into()?, Arc::new(pages.clone()));
     let carry = BundleOwner::new();
@@ -1215,6 +1214,125 @@ fn live_resume(providers: ExecutionProviderOrder) -> anyhow::Result<()> {
         want["result"].to_vec_f32()?.try_into().unwrap(),
     );
     compare_mixed_cut(&state, &reference, 3)
+}
+
+#[test]
+fn resume_waits_for_a_successful_turn_before_transferring_authority() -> anyhow::Result<()> {
+    resume_attempt(cpu()?)
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires the Drift Metal plugin and bridge"]
+fn metal_resume_can_be_cancelled_after_dispatch_then_retried_on_cpu() -> anyhow::Result<()> {
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open("/tmp/onnx-genai-hostlock-darwin.flock")?;
+    lock.lock()?;
+    resume_attempt(ExecutionProviderOrder::new(crate::replica::metal()?))
+}
+
+fn resume_attempt(providers: ExecutionProviderOrder) -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let archive = dir.path().join("attempt.nxrtpackage");
+    pack_resumable(tempfile::tempdir()?.path(), &archive)?;
+    let open = |pages: &PagedKvStore, order: ExecutionProviderOrder| {
+        let mut opts = options(Arc::default())?;
+        opts.resources = order.into();
+        opts.owners.insert(
+            "history".into(),
+            KvOwner::with_store(opts.capacity, Arc::new(pages.clone())).into(),
+        );
+        ManagedWorkflow::open_package(&archive, None, opts)
+    };
+    let source_pages = pool(4)?;
+    let mut source = open(&source_pages, cpu()?)?;
+    let mut oracle = ManagedWorkflow::open_package(&archive, None, options(Arc::default())?)?;
+    let seed = |p: &mut ManagedWorkflow| -> anyhow::Result<_> {
+        let mut state = p.start(&[("carry", p.initial_fields("carry", initial()?)?)])?;
+        p.run_tensors(&mut state, feeds([1., 2.])?)?;
+        Ok(state)
+    };
+    let mut state = seed(&mut source)?;
+    let mut reference = seed(&mut oracle)?;
+    let old = source.checkpoint(&state)?;
+    let one = NonZeroUsize::MIN;
+    let x = [3., 4.];
+    // The import fits but there is no page for the private forward.
+    let tight = limited_pool(1, nxrt_kv::LayerTensorConfig::with_widths(1, 2, 2))?;
+    let mut blocked = open(&tight, cpu()?)?;
+    let err = source
+        .attempt(&mut state, one, GenerationControl::new())?
+        .advance_resumed(&mut blocked, feeds(x)?, 40)
+        .err()
+        .unwrap();
+    let reason = format!("{err:#}");
+    assert!(
+        reason.contains("invoke managed graph step")
+            && reason.contains("cannot reserve transient KV migration memory"),
+        "{reason}"
+    );
+    assert_eq!(tight.live_page_counts()?, (0, 0));
+    compare_mixed_cut(&state, &reference, 1)?;
+
+    let target_pages = pool(4)?;
+    let mut target = open(&target_pages, providers)?;
+    let control = GenerationControl::new();
+    let cancel = control.clone();
+    let control = control.with_checkpoint(move |at| {
+        if at == GenerationBoundary::BeforeSemanticCommit {
+            assert!(cancel.cancel());
+        }
+        Ok(())
+    });
+    let pending =
+        source
+            .attempt(&mut state, one, control)?
+            .advance_resumed(&mut target, feeds(x)?, 40)?;
+    let preview = pending.inspect(one, "result")?;
+    assert_eq!(preview.bytes.len(), 8);
+    let pair = std::array::from_fn(|i| {
+        f32::from_ne_bytes(preview.bytes[4 * i..4 * i + 4].try_into().unwrap())
+    });
+    assert_eq!(target_pages.live_page_counts()?, (1, 0));
+    let err = pending.publish(one).err().unwrap();
+    assert!(err.is::<nxrt_engine::GenerationCancelled>(), "{err:#}");
+    assert_eq!(target_pages.live_page_counts()?, (0, 0));
+    drop(source.fork_for_replay(&state, &old)?);
+    compare_mixed_cut(&state, &reference, 1)?;
+
+    // Retry the same input explicitly on the original worker.
+    let retry = source.run_tensors(&mut state, feeds(x)?)?;
+    let expected = oracle.run_tensors(&mut reference, feeds(x)?)?;
+    close(&retry["result"].to_vec_f32()?, pair);
+    close(
+        &retry["result"].to_vec_f32()?,
+        expected["result"].to_vec_f32()?.try_into().unwrap(),
+    );
+    compare_mixed_cut(&state, &reference, 2)?;
+    drop(old);
+
+    let next = [-4., 6.];
+    let control = GenerationControl::new();
+    let outputs = source
+        .attempt(&mut state, one, control.clone())?
+        .advance_resumed(&mut target, feeds(next)?, 56)?
+        .publish(one)?;
+    assert!(!control.cancel());
+    assert_eq!(outputs.len(), 1);
+    assert!(source.fork(&state).is_err());
+    drop(target.fork(&state)?);
+    assert_eq!(source_pages.live_page_counts()?, (0, 0));
+    let expected = oracle.run_tensors(&mut reference, feeds(next)?)?;
+    close(
+        &outputs[0]["result"].to_vec_f32()?,
+        expected["result"].to_vec_f32()?.try_into().unwrap(),
+    );
+    compare_mixed_cut(&state, &reference, 3)?;
+    drop(state);
+    assert_eq!(target_pages.live_page_counts()?, (0, 0));
+    Ok(())
 }
 
 #[test]

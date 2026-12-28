@@ -713,3 +713,150 @@ fn checkpoint_restores_tensor_carries_rng_and_both_kv_slots() -> anyhow::Result<
     history(&state, &[1., 3.])?;
     Ok(())
 }
+
+#[test]
+fn resumed_attempt_publishes_only_the_selected_owner_and_rng_cut() -> anyhow::Result<()> {
+    // Exercise the complete package identity with two independent workers,
+    // two KV stores, LSTM state, a pending draw and a Philox counter.
+    let root = tempfile::tempdir()?;
+    let mut w = spec()?;
+    for cell in w.state.values_mut() {
+        cell.management = nxrt_metadata::StateManagement::Workflow;
+        cell.release_boundary = None;
+    }
+    let mut w = serde_json::to_value(w)?;
+    w["slot_groups"]["history"]["checkpoint"] =
+        json!({"adapter":"pkg.nxrt.state.slots","version":"1"});
+    for (id, graph) in [
+        ("populate", pair_graph()?),
+        ("inspect", reader_graph()?),
+        ("sum", sum_graph()?),
+        ("cell_graph", cell()?),
+        ("sample", sampler()?),
+        ("readout", readout()?),
+    ] {
+        let file = format!("{id}.onnx");
+        std::fs::write(
+            root.path().join(&file),
+            nxrt_loader::encode_model(&nxrt_loader::Model::new(&graph))?,
+        )?;
+        w["components"][id]["implementation"] = json!({"kind":"onnx", "artifact":file});
+    }
+    std::fs::write(
+        root.path().join("inference_metadata.json"),
+        serde_json::to_vec(&json!({"schema_version":"v2", "pipeline":{"workflow":w}}))?,
+    )?;
+    let open = |pages: &PagedKvStore| -> anyhow::Result<_> {
+        let owner = KvOwner::with_store(12.try_into()?, Arc::new(pages.clone()));
+        ManagedWorkflow::open_package(
+            root.path(),
+            None,
+            nxrt_engine::managed::ManagedLoadOptions {
+                resources: cpu()?.into(),
+                scope: ProcessorAllocationScope::standalone(8 * 1024 * 1024),
+                allocator: HostTensorAllocator::standalone(),
+                owners: ["left", "right"]
+                    .map(|id| (id.into(), owner.clone().into()))
+                    .into(),
+                capacity: 12.try_into()?,
+                limits: Default::default(),
+                mapping_admission: None,
+            },
+        )
+    };
+    let (pa, pb) = (pool(32)?, pool(32)?);
+    let (mut a, mut b) = (open(&pa)?, open(&pb)?);
+    let mut parent = a.start(&[])?;
+    a.run_tensors(&mut parent, step_inputs(Some(1.), 1)?)?;
+    let mut state = a.fork_for_promotion(&parent)?;
+    let old = a.checkpoint(&state)?;
+    let one = NonZeroUsize::MIN;
+    let two = 2.try_into()?;
+    let budget = b.plan_resume(&mut state, u64::MAX)?.host_copy_bytes();
+    assert!(budget > 0);
+    assert!(
+        a.attempt(&mut state, one, GenerationControl::new())?
+            .advance_resumed(&mut b, step_inputs(Some(2.), 1)?, budget - 1)
+            .is_err()
+    );
+    assert!(
+        a.attempt(&mut state, one, GenerationControl::new())?
+            .advance_resumed(&mut b, PipelineTensors::new(), budget)
+            .is_err()
+    );
+    assert_eq!(pb.live_page_counts()?, (0, 0));
+
+    // Cancel after sampling on B. Retrying on A must draw the same block.
+    let control = GenerationControl::new();
+    let attempt = a
+        .attempt(&mut state, one, control.clone())?
+        .advance_resumed(&mut b, step_inputs(Some(2.), 1)?, budget)?;
+    assert_eq!(
+        words(attempt.inspect(one, "preview_draw")?.bytes),
+        BLOCKS[2]
+    );
+    assert!(control.cancel());
+    assert!(
+        attempt
+            .publish(one)
+            .err()
+            .unwrap()
+            .is::<nxrt_engine::GenerationCancelled>()
+    );
+    assert_eq!(pb.live_page_counts()?, (0, 0));
+    assert_eq!(state.turn(), 1);
+    history(&state, &[1.])?;
+    drop(a.fork_for_replay(&state, &old)?);
+
+    // Returning to the parent discards the provisional executor too.
+    let rewound = a
+        .attempt(&mut state, one, GenerationControl::new())?
+        .advance_resumed(&mut b, step_inputs(Some(9.), 2)?, budget)?
+        .rewind(0)?;
+    assert_eq!(pb.live_page_counts()?, (0, 0));
+    assert!(rewound.advance(&mut b, step_inputs(Some(1.), 1)?).is_err());
+
+    // Discard the only move in the suffix. Original replay and parent
+    // promotion rights must survive the selected local prefix.
+    let out = a
+        .attempt(&mut state, two, GenerationControl::new())?
+        .advance(&mut a, step_inputs(Some(2.), 1)?)?
+        .advance_resumed(&mut b, step_inputs(Some(8.), 2)?, 4096)?
+        .publish(one)?;
+    assert_eq!(out.len(), 1);
+    check_output(&out[0], &[1., 2.], 2)?;
+    assert_eq!(pb.live_page_counts()?, (0, 0));
+    drop(a.fork_for_replay(&state, &old)?);
+    a.promote(&mut parent, &state)?;
+
+    // Publish a round trip. Matching the original program does not restore
+    // old lineage or promotion rights.
+    let mut branch = a.fork_for_promotion(&parent)?;
+    let before = a.checkpoint(&branch)?;
+    let out = a
+        .attempt(&mut branch, two, GenerationControl::new())?
+        .advance_resumed(&mut b, step_inputs(Some(3.), 1)?, 4096)?
+        .advance_resumed(&mut a, step_inputs(Some(4.), 1)?, 4096)?
+        .publish(two)?;
+    assert_eq!(branch.turn(), 4);
+    check_output(&out[0], &[1., 2., 3.], 3)?;
+    check_output(&out[1], &[1., 2., 3., 4.], 4)?;
+    history(&branch, &[1., 3., 6., 10.])?;
+    assert!(a.fork_for_replay(&branch, &before).is_err());
+    assert!(a.promote(&mut parent, &branch).is_err());
+    assert_eq!(pb.live_page_counts()?, (0, 0));
+
+    let control = GenerationControl::new();
+    let out = a
+        .attempt(&mut parent, two, control.clone())?
+        .advance_resumed(&mut b, step_inputs(Some(3.), 1)?, 4096)?
+        .advance(&mut b, step_inputs(Some(4.), 1)?)?
+        .publish(two)?;
+    assert!(!control.cancel());
+    assert!(a.fork(&parent).is_err());
+    check_output(&out[1], &[1., 2., 3., 4.], 4)?;
+    let next = b.run_tensors(&mut parent, step_inputs(Some(5.), 1)?)?;
+    check_output(&next, &[1., 2., 3., 4., 5.], 5)?;
+    history(&parent, &[1., 3., 6., 10., 15.])?;
+    Ok(())
+}

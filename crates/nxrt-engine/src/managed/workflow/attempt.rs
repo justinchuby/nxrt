@@ -7,6 +7,9 @@ use crate::{GenerationBoundary, GenerationControl, PipelineTensors};
 struct Turn {
     state: ManagedWorkflowState,
     outputs: PipelineOutputs,
+    // A round trip may end on the original program but still crosses an
+    // ownership boundary. Rewinding must also rewind this fact.
+    crossed_owner: bool,
 }
 
 /// Read-only host view of an uncommitted output. Borrowing the attempt
@@ -83,10 +86,31 @@ impl WorkflowAttempt<'_> {
 
     /// Run a complete tensor turn on a private fork. This consumes the
     /// attempt so a later failure cannot accidentally publish an earlier cut.
-    pub fn advance(
+    pub fn advance(self, program: &mut ManagedWorkflow, inputs: PipelineTensors) -> Result<Self> {
+        self.advance_inner(program, inputs, None)
+    }
+
+    /// Resume on another load of the same package and execute its first
+    /// turn privately. [ManagedWorkflow::plan_resume] defines identity,
+    /// authorization and the copy budget for this move. No files are written.
+    ///
+    /// Publishing a prefix containing the move transfers execution rights
+    /// and starts a fresh lineage. A discarded suffix grants no rights.
+    /// Failure drops the entire attempt. Retry explicitly from the parent.
+    pub fn advance_resumed(
+        self,
+        destination: &mut ManagedWorkflow,
+        inputs: PipelineTensors,
+        max_host_bytes: u64,
+    ) -> Result<Self> {
+        self.advance_inner(destination, inputs, Some(max_host_bytes))
+    }
+
+    fn advance_inner(
         mut self,
         program: &mut ManagedWorkflow,
         inputs: PipelineTensors,
+        resume_budget: Option<u64>,
     ) -> Result<Self> {
         ensure!(
             self.turns() < self.limit.get(),
@@ -97,8 +121,17 @@ impl WorkflowAttempt<'_> {
         self.turns
             .try_reserve(1)
             .context("reserve a retained workflow turn")?;
-        let source = self.turns.last().map_or(&*self.parent, |t| &t.state);
-        let mut state = program.fork(source)?;
+        let (source, crossed_owner) = match self.turns.last_mut() {
+            Some(last) => (&mut last.state, last.crossed_owner),
+            None => (&mut *self.parent, false),
+        };
+        let mut state = match resume_budget {
+            Some(limit) => {
+                let (_, staged) = program.plan_resume(source, limit)?.stage()?;
+                staged
+            }
+            None => program.fork(source)?,
+        };
         // An inner commit belongs only to the private worker. It observes
         // cancellation but cannot consume the outer publication authority.
         let outer = self.control.clone();
@@ -106,12 +139,17 @@ impl WorkflowAttempt<'_> {
             GenerationControl::from_cancellation_probe(move || outer.cancellation_requested());
         let request = tensor_request(inputs).with_generation_control(local);
         let outputs = program.run(&mut state, request)?;
-        self.turns.push(Turn { state, outputs });
+        self.turns.push(Turn {
+            state,
+            outputs,
+            crossed_owner: crossed_owner || resume_budget.is_some(),
+        });
         Ok(self)
     }
 
     /// Discard a suffix before taking a different path. Zero returns to the
-    /// parent. No participant is sliced or inferred from a token count.
+    /// parent. The next ordinary advance must use the retained worker's
+    /// program. No participant is sliced or inferred from a token count.
     pub fn rewind(mut self, turns: usize) -> Result<Self> {
         ensure!(
             turns <= self.turns(),
@@ -138,7 +176,13 @@ impl WorkflowAttempt<'_> {
             .control
             .check(GenerationBoundary::BeforeAcceptedPrefixCommit)?;
         selected.control.require_commit()?;
-        let old = selected.parent.replace_committed(last.state);
+        let old = if last.crossed_owner {
+            // As in immediate installation, retire old replay and promotion
+            // rights only when the move actually wins publication.
+            std::mem::replace(selected.parent, last.state)
+        } else {
+            selected.parent.replace_committed(last.state)
+        };
         selected.control.finish_commit();
         drop(old);
         Ok(outputs)

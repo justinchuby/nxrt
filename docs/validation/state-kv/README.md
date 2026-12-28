@@ -454,6 +454,30 @@ also compares canonical checkpoint bytes after resume, including output
 cursors. Change the loaded seed, external weights or graph independently.
 Each must fail before admitting the transfer.
 
+#### Publish a provider change with its first turn
+
+The [mixed package test](../../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/package/mixed.rs)
+admits the destination import, then denies the memory needed by its
+first graph call. Verify that dropping the failed attempt refunds the
+page and leaves the source runnable. With working storage, inspect a
+completed private result and cancel at the outer commit. Retry the same
+input once on the CPU source. Publish a later turn on the destination.
+Check both histories, recurrent fields, turn numbers and outputs against
+an independent dense CPU run.
+
+For the hardware variant use the preceding Metal environment and select
+`invoke::slots::workflow::package::mixed::metal_resume_can_be_cancelled_after_dispatch_then_retried_on_cpu`.
+On M5 Ultra, with ORT disabled, Drift logged exactly two Metal graph runs.
+The cancelled result used 40 B of Host input and 56 B of direct output.
+The later successful turn used 56 B and 72 B respectively. The retry ran
+on CPU. This exercises cancellation after completion, with Host KV storage.
+
+The [multi-turn test](../../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/attempt.rs)
+also checks the LSTM recurrence, two paged KV slots, pending sample and
+next Philox block. Reject a short copy budget and invalid feed, rewind a
+move, accept only the local prefix and commit a round trip. Verify that
+only a published move retires prior replay and parent promotion rights.
+
 #### Reuse recovery copies during Device handoff
 
 The [resident standby tests](../../../crates/nxrt-session/src/state/feedback/resident/tests/growth/standby.rs)
