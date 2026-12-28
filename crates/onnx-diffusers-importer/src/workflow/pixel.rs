@@ -50,7 +50,7 @@ pub fn import_ddim(
         .context("missing UNet sample type")?;
     let primary = Stage::learned("unet", model)?;
     let (wf, draw) = noise::choice(limits, &dims)?;
-    let wf = scheduled(wf, o.steps, &schedule)?;
+    let wf = scheduled(wf, o.steps, &schedule, None)?;
     let stages = [
         draw,
         Stage::policy("sampling_grid", schedule.build(limits, None)?),

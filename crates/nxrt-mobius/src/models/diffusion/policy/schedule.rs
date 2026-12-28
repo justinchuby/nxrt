@@ -151,9 +151,20 @@ impl Grid {
     }
 
     pub fn build(self, limits: Limits, strength: Option<f64>) -> Result<Graph> {
+        self.build_with_geometry(limits, strength, None)
+    }
+
+    /// Validate explicit latent geometry before creating a schedule. The optional
+    /// time IDs describe the actual decoded image with no crop.
+    pub fn build_with_geometry(
+        self,
+        limits: Limits,
+        strength: Option<f64>,
+        image: Option<geometry::ImageGeometry>,
+    ) -> Result<Graph> {
         let mut g = GraphBuilder::new(limits);
         let requested = g.input("steps", DataType::Int64, vec![])?;
-        let latent = if self.uses_latent_shape() {
+        let latent = if self.uses_latent_shape() || image.is_some() {
             let dims = ["batch", "channels", "height", "width"]
                 .into_iter()
                 .map(|s| g.symbol(s))
@@ -161,6 +172,12 @@ impl Grid {
             Some(g.input("latent", F, dims)?)
         } else {
             None
+        };
+        let (requested, time_ids) = if let (Some(profile), Some(latent)) = (image, latent.as_ref())
+        {
+            profile.check(&mut g, latent, &requested)?
+        } else {
+            (requested, None)
         };
         let mut op = g.ops();
         let retry = self.uses_history();
@@ -338,6 +355,9 @@ impl Grid {
         g.output("sigma", &sigma)?;
         g.output("source_gain", &source)?;
         g.output("noise_gain", &noise)?;
+        if let Some(ids) = time_ids {
+            g.output("time_ids", &ids)?;
+        }
         g.finish()
     }
 }
@@ -345,12 +365,19 @@ impl Grid {
 /// Initial state for pure noise or a noised source latent.
 pub fn initialize(limits: Limits, latent: [usize; 4], edit: bool) -> Result<Graph> {
     let mut g = GraphBuilder::new(limits);
-    let dims = || latent.into_iter().map(Into::into).collect();
-    let noise = g.input("noise", F, dims())?;
+    let [batch, channels, height, width] = latent;
+    let dims = LatentShape::Spatial {
+        batch,
+        channels,
+        height,
+        width,
+    }
+    .dims(&mut g, false)?;
+    let noise = g.input("noise", F, dims.clone())?;
     let gain = g.input("noise_gain", F, vec![])?;
     let mut mixed = g.ops().mul(&noise, &gain)?;
     if edit {
-        let source = g.input("source", F, dims())?;
+        let source = g.input("source", F, dims)?;
         let gain = g.input("source_gain", F, vec![])?;
         let x = g.ops().mul(&source, &gain)?;
         mixed = g.ops().add(&x, &mixed)?;

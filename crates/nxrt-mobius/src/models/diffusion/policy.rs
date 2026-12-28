@@ -8,6 +8,7 @@ use crate::{
 };
 use nxrt_ir::{Attribute, DataType, Dim, Graph};
 
+pub mod geometry;
 pub mod schedule;
 
 const F: DataType = DataType::Float32;

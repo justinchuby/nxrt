@@ -314,7 +314,6 @@ impl OpBuilder<'_> {
         like: &Value,
         distribution: RngDistribution,
     ) -> Result<(Value, Value)> {
-        self.check_stream(input)?;
         self.draw_like(input, like, distribution)
     }
 
@@ -326,14 +325,26 @@ impl OpBuilder<'_> {
     ) -> Result<(Value, Value)> {
         let shape = self.shape(like)?;
         let size = self.unary("Size", like)?;
+        self.philox_draw_sized(input, &shape, &size, distribution)
+    }
+
+    /// Use an already validated shape and element count without materializing a template.
+    pub(crate) fn philox_draw_sized(
+        &mut self,
+        input: &Value,
+        shape: &Value,
+        size: &Value,
+        distribution: RngDistribution,
+    ) -> Result<(Value, Value)> {
+        self.check_stream(input)?;
         // Keep ceil(n/4) exact for the full INT64 Size range without n+3.
-        let inputs = [(&size).into(), Input::I64(4)];
+        let inputs = [size.into(), Input::I64(4)];
         let full = self.onnx("Div", &inputs, &[])?;
         let lanes = self.onnx("Mod", &inputs, &[])?;
         let tail = self.onnx("Min", &[(&lanes).into(), Input::I64(1)], &[])?;
         let blocks = self.add(&full, &tail)?;
         let (samples, next) = self.philox(input, Some((&blocks).into()), distribution)?;
-        let end = self.onnx("Unsqueeze", &[(&size).into(), Input::Ints(&[0])], &[])?;
+        let end = self.onnx("Unsqueeze", &[size.into(), Input::Ints(&[0])], &[])?;
         let live = self.onnx(
             "Slice",
             &[(&samples).into(), Input::Ints(&[0]), (&end).into()],
@@ -341,7 +352,7 @@ impl OpBuilder<'_> {
         )?;
         let output = self.onnx(
             "Reshape",
-            &[(&live).into(), (&shape).into()],
+            &[(&live).into(), shape.into()],
             &[("allowzero", Attribute::Int(1))],
         )?;
         Ok((output, next))

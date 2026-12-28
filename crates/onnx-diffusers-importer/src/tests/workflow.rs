@@ -1811,3 +1811,103 @@ mod sana;
 mod view;
 mod world;
 mod zimage;
+
+#[test]
+fn spatial_requests_reuse_one_package_and_restore_defaults() -> Result<()> {
+    for xl in [false, true] {
+        let root = snapshot(xl);
+        write_clip_tokenizers(root.path())?;
+        let build = |noise, h, w| -> Result<_> {
+            let mut options = media_options(noise, 1, 2);
+            options.max_output_pixels = 96;
+            options.latent_height = h;
+            options.latent_width = w;
+            options.guidance_scale = Some(2.);
+            import_diffusers(root.path(), Arc::new(Admission), options)
+        };
+        let mut engine = package(root.path(), build(NoiseInput::Supplied, 3, 5)?)?;
+        let request = || {
+            PipelineGenerateRequest::new(GenerateRequest::new(GeneratePrompt::Text("ab".into())))
+                .with_negative_prompt("b")
+        };
+        let scalar = |n| Tensor::from_slice_i64(&[n], &[]);
+        let seeded = || -> Result<_> {
+            Ok(request().with_input(
+                "seed",
+                Tensor::from_raw_bytes(
+                    42u64.to_le_bytes().to_vec(),
+                    &[],
+                    nxrt_model_io::DataType::Uint64,
+                )?,
+            ))
+        };
+        let render = |engine: &mut Engine, req, h: i64, w: i64| -> Result<_> {
+            let result = engine.run_pipeline_outputs(req)?;
+            let image = result.aggregate("image").unwrap();
+            assert_eq!(image.shape(), [1, 3, h, w]);
+            let pixels = image.to_vec_f32()?;
+            assert!(pixels.iter().all(|x| (0.0..=1.0).contains(x)));
+            Ok(pixels)
+        };
+        let default = render(&mut engine, seeded()?, 6, 10)?;
+        for (h, w) in [(8, 8), (10, 6), (6, 16)] {
+            let req = seeded()?
+                .with_input("height", scalar(h)?)
+                .with_input("width", scalar(w)?);
+            let actual = render(&mut engine, req, h, w)?;
+            // Fixed-shape stream export is independent of the new draw path and time IDs.
+            let dir = tempdir()?;
+            let mut fixed = package(
+                dir.path(),
+                build(NoiseInput::Philox, h as usize / 2, w as usize / 2)?,
+            )?;
+            let words = PhiloxSeed::new(42)
+                .root()
+                .into_iter()
+                .flat_map(u32::to_le_bytes)
+                .collect();
+            let req = request().with_input(
+                "stream",
+                Tensor::from_raw_bytes(words, &[6], nxrt_model_io::DataType::Uint32)?,
+            );
+            assert_eq!(actual, render(&mut fixed, req, h, w)?);
+        }
+        let supplied = || -> Result<_> {
+            Ok(request().with_input("noise", Tensor::from_slice_f32(&data(64), &[1, 4, 4, 4])?))
+        };
+        let implicit = render(&mut engine, supplied()?, 8, 8)?;
+        assert_eq!(
+            implicit,
+            render(
+                &mut engine,
+                supplied()?.with_input("width", scalar(8)?),
+                8,
+                8
+            )?
+        );
+        assert!(
+            engine
+                .run_pipeline_outputs(supplied()?.with_input("height", scalar(6)?))
+                .is_err()
+        );
+        for (h, w) in [
+            (0, 4),
+            (-2, 4),
+            (8, 7),
+            (10, 10),
+            (i64::MIN, 2),
+            (2, i64::MAX),
+            (i64::MAX - 1, i64::MAX - 1),
+        ] {
+            let req = seeded()?
+                .with_input("height", scalar(h)?)
+                .with_input("width", scalar(w)?);
+            assert!(
+                engine.run_pipeline_outputs(req).is_err(),
+                "accepted {h}x{w}"
+            );
+        }
+        assert_eq!(default, render(&mut engine, seeded()?, 6, 10)?);
+    }
+    Ok(())
+}

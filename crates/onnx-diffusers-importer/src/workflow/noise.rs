@@ -11,9 +11,79 @@ pub(super) fn choice(limits: GraphLimits, shape: &[usize]) -> Result<(WorkflowBu
     let root = op.philox_root(&seed)?;
     let (samples, _) = op.philox_draw(&root, shape, RngDistribution::Normal)?;
     graph.output("samples", &samples)?;
-    let stage = Stage::policy("draw_noise", graph.finish()?);
+    select(
+        WorkflowBuilder::new(),
+        contract("float32", shape)?,
+        graph.finish()?,
+        vec![("seed", "seed")],
+    )
+}
 
-    let draw = invoke("draw_noise", [("seed", "seed")], [("samples", "samples")]);
+pub(super) fn spatial(
+    limits: GraphLimits,
+    latent: [usize; 4],
+    profile: ImageGeometry,
+) -> Result<(WorkflowBuilder, Stage)> {
+    let mut wf = WorkflowBuilder::new();
+    for (name, role, extent) in [
+        ("height", nxrt_metadata::RuntimeInputRole::Height, latent[2]),
+        ("width", nxrt_metadata::RuntimeInputRole::Width, latent[3]),
+    ] {
+        let predicate = format!("{name}_present");
+        let default = format!("default_{name}");
+        wf = wf
+            .optional_application_control(
+                name,
+                name,
+                contract("int64", &[])?,
+                role,
+                predicate.clone(),
+            )
+            .literal_input(
+                &default,
+                contract("int64", &[])?,
+                LiteralValue::Scalar(ScalarValue::Integer(i64::try_from(
+                    extent * profile.expansion,
+                )?)),
+            )
+            .step(WorkflowStep::Branch {
+                predicate,
+                cases: ["true", "false"]
+                    .map(|key| (key.into(), WorkflowStep::Sequence { steps: vec![] }))
+                    .into(),
+                default: None,
+                outputs: BTreeMap::from([(
+                    format!("requested_{name}"),
+                    WorkflowBranchOutput {
+                        cases: BTreeMap::from([
+                            ("true".into(), name.into()),
+                            ("false".into(), default),
+                        ]),
+                        default: None,
+                    },
+                )]),
+            });
+    }
+    select(
+        wf,
+        spatial_contract(&latent, "latent")?,
+        profile.draw(limits)?,
+        vec![
+            ("seed", "seed"),
+            ("height", "requested_height"),
+            ("width", "requested_width"),
+        ],
+    )
+}
+
+fn select(
+    wf: WorkflowBuilder,
+    noise: TensorContract,
+    graph: Graph,
+    inputs: Vec<(&str, &str)>,
+) -> Result<(WorkflowBuilder, Stage)> {
+    let stage = Stage::policy("draw_noise", graph);
+    let draw = invoke("draw_noise", inputs, [("samples", "samples")]);
     // A missing branch case rejects the invalid combination before invoking a tower.
     let only_noise = WorkflowStep::Branch {
         predicate: "seed_present".into(),
@@ -34,14 +104,8 @@ pub(super) fn choice(limits: GraphLimits, shape: &[usize]) -> Result<(WorkflowBu
         )]),
     };
     Ok((
-        WorkflowBuilder::new()
-            .optional_application_input("seed", "seed", contract("uint64", &[])?, "seed_present")
-            .optional_application_input(
-                "noise",
-                "noise",
-                contract("float32", shape)?,
-                "noise_present",
-            )
+        wf.optional_application_input("seed", "seed", contract("uint64", &[])?, "seed_present")
+            .optional_application_input("noise", "noise", noise, "noise_present")
             .step(WorkflowStep::Branch {
                 predicate: "noise_present".into(),
                 cases: BTreeMap::from([("true".into(), only_noise), ("false".into(), only_seed)]),
