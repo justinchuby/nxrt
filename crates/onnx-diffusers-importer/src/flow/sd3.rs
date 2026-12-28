@@ -44,6 +44,16 @@ pub fn import_sd3(
         "SD3Transformer2DModel".into(),
         config,
     )?;
+    prediction(&source, geometry, limits, budget, admission)
+}
+
+pub(crate) fn prediction(
+    source: &Component,
+    geometry: FlowGeometry,
+    limits: WeightLimits,
+    budget: GraphLimits,
+    admission: Arc<dyn ExternalMappingAdmission>,
+) -> Result<ComponentGraph> {
     let c: Snapshot =
         serde_json::from_value(source.config.clone()).context("transformer/config.json")?;
     let d = c

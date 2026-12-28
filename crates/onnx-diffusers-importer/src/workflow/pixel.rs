@@ -86,39 +86,13 @@ pub fn import_ddim(
         .state("state", state_cell(port.clone(), "initial_noise"))
         .output_raw("image", rgb_output(port, false));
     let (wf, model) = register_stages(wf, primary, stages)?;
-    let body = vec![
-        invoke(
-            "prepare",
-            [
-                ("state", "state"),
-                ("schedule", "schedule"),
-                ("step", "index"),
-            ],
-            [("sample", "sample"), ("timestep", "time")],
-        ),
-        invoke(
-            "unet",
-            [("sample", "sample"), ("timestep", "time")],
-            [("noise_pred", "prediction")],
-        ),
-        invoke(
-            "solver",
-            [
-                ("state", "state"),
-                ("estimate", "prediction"),
-                ("schedule", "schedule"),
-                ("step", "index"),
-            ],
-            [("next_state", "updated")],
-        ),
-    ];
-    let carry = WorkflowCarry {
-        cell: "state".into(),
-        initial: Some("initial_noise".into()),
-        next: "updated".into(),
-    };
+    let prediction = invoke(
+        "unet",
+        [("sample", "sample"), ("timestep", "time")],
+        [("noise_pred", "prediction")],
+    );
     let wf = wf
-        .step(sampling_loop(body, vec![carry])?)
+        .step(first_order_loop(prediction, false)?)
         .step(invoke("pixels", [("x", "state")], [("y", "rgb")]))
         .emit("image", "rgb", WorkflowEmitMode::Replace);
     Ok(model

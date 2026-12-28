@@ -1,0 +1,212 @@
+use super::*;
+use nxrt_session::{InferenceSession, Tensor as CpuTensor};
+
+#[test]
+fn conditioned_flow_decodes_reference_steps() -> Result<()> {
+    for (class, pipeline, sd3, dual) in [
+        (
+            "StableDiffusion3Pipeline",
+            "SD3Transformer2DModel",
+            true,
+            false,
+        ),
+        (
+            "StableDiffusion3Pipeline",
+            "SD3Transformer2DModel",
+            true,
+            true,
+        ),
+        (
+            "AuraFlowPipeline",
+            "AuraFlowTransformer2DModel",
+            false,
+            false,
+        ),
+    ] {
+        let dir = if sd3 {
+            sd3::snapshot(dual, "F32", 2)
+        } else {
+            aura::snapshot("F32", 2)
+        };
+        let root = dir.path();
+        let decoder = super::super::vae::decoder_fixture(Pipeline::StableDiffusionPipeline, 2);
+        let mut inventory = inspect_diffusers(decoder.path(), Limits::default())?;
+        let vae = inventory.components.get_mut(&Role::Autoencoder).unwrap();
+        vae.config["scaling_factor"] = json!(0.75);
+        let shift = if sd3 { 0.125 } else { 0. };
+        vae.config["shift_factor"] = json!(shift);
+        write(root, "vae/config.json", vae.config.clone());
+        let weights = "vae/diffusion_pytorch_model.safetensors";
+        fs::copy(decoder.path().join(weights), root.join(weights))?;
+        write(
+            root,
+            "model_index.json",
+            json!({"_class_name":class, "transformer":["diffusers",pipeline],
+            "scheduler":["diffusers","FlowMatchEulerDiscreteScheduler"],"vae":["diffusers","AutoencoderKL"]}),
+        );
+        let scheduler = json!({"_class_name":"FlowMatchEulerDiscreteScheduler","num_train_timesteps":1000,"shift":3.,
+            "use_dynamic_shifting":false,"use_karras_sigmas":false,"time_shift_type":"exponential","stochastic_sampling":false});
+        write(root, "scheduler/scheduler_config.json", scheduler.clone());
+        let build = |budget, scale| {
+            let mut o = media_options(NoiseInput::Supplied, 1, 2);
+            o.max_output_pixels = budget;
+            o.latent_height = Some(4);
+            o.latent_width = Some(6);
+            o.guidance_scale = scale;
+            import_conditioned_image_flow(root, 3, Arc::new(Admission), o)
+        };
+        assert!(build(95, None).is_err());
+        let package_dir = tempdir()?;
+        let mut engine = package(package_dir.path(), build(96, None)?)?;
+        let geometry = FlowGeometry {
+            batch: 1,
+            text_tokens: 3,
+            rows: 2,
+            columns: 3,
+        };
+        let import = if sd3 { import_sd3 } else { import_auraflow };
+        let model = import(
+            &root.join("transformer"),
+            geometry,
+            Limits::default(),
+            WeightLimits::default(),
+            dance::limits(),
+            Arc::new(Admission),
+        )?;
+        let session = |m: ComponentGraph| -> Result<_> {
+            Ok(InferenceSession::builder()
+                .model_graph_with_keyed_weights(m.graph, m.weights.keyed_files())
+                .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused()?)
+                .build()?)
+        };
+        let mut dit = session(model)?;
+        let mut decoder = session(
+            inventory
+                .import_decoder(
+                    None,
+                    WeightLimits::default(),
+                    dance::limits(),
+                    Arc::new(Admission),
+                )?
+                .component,
+        )?;
+        let context = CpuTensor::from_f32(&[1, 3, 10], &data(30))?;
+        let pool = CpuTensor::from_f32(&[1, 6], &data(6))?;
+        let request = |batch: usize| -> Result<_> {
+            let rows = |n| {
+                let mut values = vec![0.; n * (batch - 1)];
+                values.extend(data(n));
+                values
+            };
+            let mut req = PipelineGenerateRequest::new(GenerateRequest::new(
+                GeneratePrompt::TokenIds(vec![]),
+            ))
+            .with_input("noise", Tensor::from_slice_f32(&data(48), &[1, 2, 4, 6])?)
+            .with_input(
+                "encoder_hidden_states",
+                Tensor::from_slice_f32(&rows(30), &[batch as i64, 3, 10])?,
+            );
+            if sd3 {
+                req = req.with_input(
+                    "pooled_projections",
+                    Tensor::from_slice_f32(&rows(6), &[batch as i64, 6])?,
+                );
+            }
+            Ok(req)
+        };
+        for steps in [2, 1] {
+            let req = if steps == 2 {
+                request(1)?
+            } else {
+                request(1)?.with_input("steps", Tensor::from_slice_i64(&[steps], &[])?)
+            };
+            let actual = engine.run_pipeline_outputs(req)?;
+            let pixels = actual.aggregate("image").unwrap();
+            assert_eq!(pixels.shape(), [1, 3, 8, 12]);
+            assert_eq!(engine.component_invocations()["transformer"], steps as u64);
+            // Diffusers 0.35.2, shift=3. Use standalone components and a host
+            // Euler step so the test catches wrong time units and latent gains.
+            let mut z = data(48);
+            let times = if steps == 2 {
+                vec![1000., 8.928572, 0.]
+            } else {
+                vec![1000., 0.]
+            };
+            for pair in times.windows(2) {
+                let time =
+                    CpuTensor::from_f32(&[1], &[if sd3 { pair[0] } else { pair[0] / 1000. }])?;
+                let sample = CpuTensor::from_f32(&[1, 2, 4, 6], &z)?;
+                let mut inputs = vec![
+                    ("sample", &sample),
+                    ("encoder_hidden_states", &context),
+                    ("timestep", &time),
+                ];
+                if sd3 {
+                    inputs.push(("pooled_projections", &pool));
+                }
+                let y = dit.run(&inputs)?[0].to_vec_f32();
+                for (x, v) in z.iter_mut().zip(y) {
+                    *x += (pair[1] - pair[0]) / 1000. * v;
+                }
+            }
+            for x in &mut z {
+                *x = *x / 0.75 + shift;
+            }
+            let latent = CpuTensor::from_f32(&[1, 2, 4, 6], &z)?;
+            let expected = decoder.run(&[("latent", &latent)])?[0].to_vec_f32();
+            for (a, b) in pixels.to_vec_f32()?.iter().zip(expected) {
+                assert!(
+                    (a - (b * 0.5 + 0.5).clamp(0., 1.)).abs() < 2e-5,
+                    "{class} {steps}: {a} vs {b}"
+                );
+            }
+            if steps == 2 {
+                let guided_dir = tempdir()?;
+                let mut guided = package(guided_dir.path(), build(96, Some(4.))?)?;
+                let out = guided.run_pipeline_outputs(
+                    request(2)?.with_input("guidance_scale", Tensor::from_slice_f32(&[1.], &[])?),
+                )?;
+                assert_prompt_batch_parity(
+                    &pixels.to_vec_f32()?,
+                    &out.aggregate("image").unwrap().to_vec_f32()?,
+                );
+            }
+        }
+        let seeded = || -> Result<_> {
+            let mut req = request(1)?;
+            req.inputs.remove("noise");
+            Ok(req.with_input(
+                "seed",
+                Tensor::from_raw_bytes(
+                    42u64.to_le_bytes().to_vec(),
+                    &[],
+                    nxrt_model_io::DataType::Uint64,
+                )?,
+            ))
+        };
+        let first = engine.run_pipeline_outputs(seeded()?)?;
+        assert!(
+            engine
+                .run_pipeline_outputs(
+                    request(1)?.with_input("steps", Tensor::from_slice_i64(&[0], &[])?)
+                )
+                .is_err()
+        );
+        let replay = engine.run_pipeline_outputs(seeded()?)?;
+        assert_eq!(
+            first.aggregate("image").unwrap().to_vec_f32()?,
+            replay.aggregate("image").unwrap().to_vec_f32()?
+        );
+        for key in [
+            "stochastic_sampling",
+            "invert_sigmas",
+            "use_dynamic_shifting",
+        ] {
+            let mut cfg = scheduler.clone();
+            cfg[key] = json!(true);
+            write(root, "scheduler/scheduler_config.json", cfg);
+            assert!(build(96, None).is_err());
+        }
+    }
+    Ok(())
+}

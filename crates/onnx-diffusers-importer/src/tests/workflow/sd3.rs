@@ -1,7 +1,7 @@
 use super::*;
-fn snapshot(dual: bool, dtype: &str) -> TempDir {
+pub(super) fn snapshot(dual: bool, dtype: &str, out: usize) -> TempDir {
     let root = tempdir().unwrap();
-    let mut cfg = json!({"_class_name":"SD3Transformer2DModel","sample_size":8,"patch_size":2,"in_channels":2,"out_channels":1,
+    let mut cfg = json!({"_class_name":"SD3Transformer2DModel","sample_size":8,"patch_size":2,"in_channels":2,"out_channels":out,
  "num_layers":2,"attention_head_dim":8,"num_attention_heads":2,"joint_attention_dim":10,"caption_projection_dim":16,
  "pooled_projection_dim":6,"pos_embed_max_size":5});
     if dual {
@@ -78,7 +78,7 @@ fn snapshot(dual: bool, dtype: &str) -> TempDir {
                 }
             }
             linear("norm_out.linear", 16, 32);
-            linear("proj_out", 16, 4);
+            linear("proj_out", 16, 4 * out);
         },
     );
     root
@@ -132,7 +132,7 @@ fn native_sd3_rectangular_positions_and_dual_attention() -> Result<()> {
     ] {
         let w = 24 / h;
         for dtype in ["F32", "BF16"] {
-            let root = snapshot(dual, dtype);
+            let root = snapshot(dual, dtype, 1);
             let dir = root.path().join("transformer");
             let build = |rows| {
                 import_sd3(

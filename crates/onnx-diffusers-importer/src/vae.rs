@@ -110,6 +110,36 @@ impl Inventory {
             .components
             .get(&Role::Autoencoder)
             .context("missing VAE")?;
+        Codec {
+            source,
+            channels: usize::try_from(self.latent_channels)?,
+            default_scale: (self.pipeline == Pipeline::StableDiffusionPipeline).then_some(0.18215),
+            fixed_grid: None,
+            default_shift: (self.pipeline != Pipeline::FluxPipeline).then_some(0.),
+        }
+        .build(variant, limits, budget, admission, encode, ports)
+    }
+}
+
+pub(super) struct Codec<'a> {
+    pub source: &'a Component,
+    pub channels: usize,
+    pub default_scale: Option<f32>,
+    pub default_shift: Option<f32>,
+    pub fixed_grid: Option<[usize; 3]>,
+}
+
+impl Codec<'_> {
+    pub fn build(
+        self,
+        variant: Option<&str>,
+        limits: WeightLimits,
+        budget: GraphLimits,
+        admission: Arc<dyn ExternalMappingAdmission>,
+        encode: bool,
+        ports: Option<DataType>,
+    ) -> Result<(DecoderGraph, Option<nxrt_ir::Graph>)> {
+        let source = self.source;
         let mut c: Config =
             serde_json::from_value(source.config.clone()).context("vae/config.json")?;
         let n = c.block_out_channels.len();
@@ -119,7 +149,7 @@ impl Inventory {
                 && c.in_channels == 3
                 && c.out_channels == 3
                 && c.latent_channels > 0
-                && c.latent_channels == usize::try_from(self.latent_channels)?
+                && c.latent_channels == self.channels
                 && c.sample_size != Some(0),
             "expected an RGB AutoencoderKL with matching latent channels"
         );
@@ -143,23 +173,19 @@ impl Inventory {
             c.latents_mean.is_none() && c.latents_std.is_none(),
             "per-channel latent statistics are unsupported"
         );
-        let scaling_factor = match (c.scaling_factor, self.pipeline) {
-            (Some(scale), _) => scale,
-            (None, Pipeline::StableDiffusionPipeline) => 0.18215,
-            _ => bail!(
-                "missing explicit VAE scaling_factor for {:?}",
-                self.pipeline
-            ),
-        };
-        let shift_factor = match (c.shift_factor, self.pipeline) {
-            (None, Pipeline::FluxPipeline) => bail!("missing FLUX shift_factor"),
-            (value, _) => value.unwrap_or(0.),
-        };
+        let scaling_factor = c
+            .scaling_factor
+            .or(self.default_scale)
+            .context("missing explicit VAE scaling_factor")?;
+        let shift_factor = c
+            .shift_factor
+            .or(self.default_shift)
+            .context("missing explicit VAE shift_factor")?;
         ensure!(
             scaling_factor.is_finite() && scaling_factor > 0. && shift_factor.is_finite(),
             "invalid VAE latent transform"
         );
-        let inspected = self.inspect_weights(Role::Autoencoder, variant, limits)?;
+        let inspected = source.inspect_weights(Role::Autoencoder, variant, limits)?;
         let encoder = if encode {
             c.encoding = true;
             let b = Bindings::new(&c, &inspected)?;
@@ -190,9 +216,10 @@ impl Inventory {
         let bindings = Bindings::new(&c, &inspected)?;
         let decoder = bindings.decoder()?;
         let mut g = GraphBuilder::new(budget);
-        let b = g.symbol("batch")?;
-        let h = g.symbol("height")?;
-        let w = g.symbol("width")?;
+        let [b, h, w] = match self.fixed_grid {
+            Some(dims) => dims.map(Into::into),
+            None => [g.symbol("batch")?, g.symbol("height")?, g.symbol("width")?],
+        };
         let io = ports.unwrap_or(bindings.dtype);
         let x = g.input("latent", io, vec![b, c.latent_channels.into(), h, w])?;
         let ctx = SpatialContext {

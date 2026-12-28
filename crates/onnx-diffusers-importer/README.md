@@ -773,6 +773,27 @@ Control frames may cover a shorter clip in whole temporal patches. The graph
 pads the projected sequence to the sample length. Changing scales between
 requests reuses the same package.
 
+### Conditioned image generation with SD3, SD3.5 and AuraFlow
+
+Use `import_conditioned_image_flow(root, text_tokens, admission, options)`
+on a local pipeline containing the transformer, scheduler and AutoencoderKL.
+Set `NoiseInput::Supplied`, explicit latent height and width, and leave
+`t5_tokens` unset. Grid size, batch, caption length and guidance layout
+are fixed at export. This entry point takes precomputed text states.
+It does not load tokenizers or text encoders.
+
+Supply `encoder_hidden_states` and, for SD3 and SD3.5, `pooled_projections`
+as described below. When exporting with a guidance scale, pass all negative
+rows followed by all positive rows. Both groups are always evaluated in this
+paired profile. The request scale linearly combines them, with 1 selecting
+the positive prediction. Noise has only the original batch size.
+
+Supply one UINT64 `seed` or FP32 NCHW `noise`. The workflow computes a
+fixed-shift FlowMatch Euler schedule for the requested `steps`, applies
+the model's time units, reverses VAE latent normalization, then returns
+`image` in [0,1] as FP32 NCHW. Dynamic shifts, custom sigmas and stochastic
+Euler updates are unsupported.
+
 ### Stable Diffusion 3 and 3.5
 
 Call `import_sd3` on an SD3 transformer directory, then `into_transformer()`.

@@ -2197,6 +2197,7 @@ mod aura;
 mod chroma;
 mod fibo2;
 mod flux2;
+mod image_flow;
 
 mod conditioned_unet;
 mod cosmos;

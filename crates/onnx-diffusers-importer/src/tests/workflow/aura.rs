@@ -1,13 +1,13 @@
 use super::*;
 
-fn snapshot(dtype: &str) -> TempDir {
+pub(super) fn snapshot(dtype: &str, out: usize) -> TempDir {
     let root = tempdir().unwrap();
     write(
         root.path(),
         "transformer/config.json",
         json!({
         "_class_name":"AuraFlowTransformer2DModel","sample_size":8,"patch_size":2,"in_channels":2,"num_mmdit_layers":1,"num_single_dit_layers":1,
-        "attention_head_dim":8,"num_attention_heads":2,"joint_attention_dim":10,"caption_projection_dim":16,"out_channels":1,"pos_embed_max_size":16
+        "attention_head_dim":8,"num_attention_heads":2,"joint_attention_dim":10,"caption_projection_dim":16,"out_channels":out,"pos_embed_max_size":16
         }),
     );
     named_weights(
@@ -51,7 +51,7 @@ fn snapshot(dtype: &str) -> TempDir {
                 }
             }
             linear("norm_out.linear", 16, 32, false);
-            linear("proj_out", 16, 4, false);
+            linear("proj_out", 16, 4 * out, false);
         },
     );
     root
@@ -89,7 +89,7 @@ fn native_auraflow_registers_and_patch_orientation() -> Result<()> {
     ] {
         let w = 24 / h;
         for (batch, dtype) in [(1, "F32"), (2, "BF16")] {
-            let root = snapshot(dtype);
+            let root = snapshot(dtype, 1);
             let dir = root.path().join("transformer");
             let build = |rows| {
                 import_auraflow(
