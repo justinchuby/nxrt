@@ -95,6 +95,16 @@ fn projection_regions(
             && (half_projection::is_product(g, n)
                 || half_attention::is_half(g, n)
                 || half_layer::epsilon(g, n).is_some()
+                || (matches!(n.op_type.as_str(), "SwiGLU" | "GeGLU")
+                    && math29::parse(g, n, g.effective_opset(n).unwrap_or(0)).is_some())
+                || (crate::slice::is_slice(n, g.effective_opset(n).unwrap_or(0))
+                    && n.input_values().next().is_some_and(|x| {
+                        matches!(g.value(x).dtype(), DataType::Float16 | DataType::BFloat16)
+                    })
+                    && n.input_values().skip(1).all(|id| {
+                        g.is_constant_initializer(id)
+                            && matches!(g.initializer(id), Some(WeightRef::Inline(_)))
+                    }))
                 || (n.op_type == "Add"
                     && crate::elementwise::narrow_add_ports(
                         n,
@@ -477,6 +487,59 @@ mod tests {
             nxrt_ir::TensorData::from_raw(DataType::Int64, dims, value.to_le_bytes().to_vec());
         g.set_initializer(id, WeightRef::Inline(data.into()));
         id
+    }
+
+    #[test]
+    fn gated_projection_keeps_exposed_slice_and_its_producer() {
+        for dtype in [DataType::Float16, DataType::BFloat16] {
+            for op in ["GeGLU", "SwiGLU"] {
+                for visible in [false, true] {
+                    let mut g = Graph::new();
+                    g.set_opset_import("", 29);
+                    let [x, gate, up, product, y, side] =
+                        std::array::from_fn(|_| g.create_value(dtype, static_shape([3, 32])));
+                    let w = g.create_value(dtype, static_shape([32, 64]));
+                    let out = g.create_value(dtype, static_shape([32, 32]));
+                    let both = g.create_value(dtype, static_shape([3, 64]));
+                    g.set_inputs(vec![x, w, out]);
+                    let [zero, mid, end, axis] = [0, 32, 64, -1].map(|v| index(&mut g, v, vec![1]));
+                    for (i, (name, inputs, output)) in [
+                        ("Gemm", vec![x, w], both),
+                        ("Slice", vec![both, zero, mid, axis], gate),
+                        ("Slice", vec![both, mid, end, axis], up),
+                        (op, vec![gate, up], product),
+                        ("Gemm", vec![product, out], y),
+                        ("Swish", vec![x], side),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        g.insert_node(Node::new(
+                            NodeId(i as _),
+                            name,
+                            inputs.into_iter().map(Some).collect(),
+                            vec![output],
+                        ));
+                    }
+                    let outputs = if visible {
+                        vec![y, side, gate]
+                    } else {
+                        vec![y, side]
+                    };
+                    g.set_outputs(outputs.clone());
+                    Fuse.run(&mut g, &PassContext::new()).unwrap();
+                    g.validate().unwrap();
+                    assert_eq!(g.outputs(), outputs);
+                    let mut regions = g.nodes().values().filter_map(|n| body(&g, n));
+                    let inner = regions.next().unwrap();
+                    inner.validate().unwrap();
+                    assert!(regions.next().is_none());
+                    assert_eq!(inner.inputs().contains(&gate), visible);
+                    assert_eq!(inner.inputs().contains(&both), visible);
+                    assert_eq!(inner.num_nodes(), if visible { 3 } else { 5 });
+                }
+            }
+        }
     }
 
     #[test]
