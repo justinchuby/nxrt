@@ -257,15 +257,17 @@ fn prepared_target(capacity: String) -> onnx_model_package::PreparedTarget {
     onnx_model_package::PreparedTarget {
         graph: "two-readers-v1".into(),
         weights: "none-v1".into(),
-        semantics: format!("kv-{VERSION}"),
-        provider_abi: "cpu-v1".into(),
-        compiler_abi: "lower-kv-v1".into(),
-        runtime_abi: "tensor-v1".into(),
-        device: "cpu".into(),
-        precision: "fp32".into(),
-        shape: "one-row".into(),
-        capacity,
-        options: "default".into(),
+        profile: onnx_model_package::PreparedProfile {
+            semantics: format!("kv-{VERSION}"),
+            provider_abi: "cpu-v1".into(),
+            compiler_abi: "lower-kv-v1".into(),
+            runtime_abi: "tensor-v1".into(),
+            device: "cpu".into(),
+            precision: "fp32".into(),
+            shape: "one-row".into(),
+            capacity,
+            options: "default".into(),
+        },
     }
 }
 
@@ -283,7 +285,10 @@ fn prepared_file_admission_is_lazy_bounded_and_reentrant() -> anyhow::Result<()>
     let (source, binding) = reload()?;
     let target = prepared_target(binding.capacity.to_string());
     let wrong = PreparedTarget {
-        device: "other".into(),
+        profile: onnx_model_package::PreparedProfile {
+            device: "other".into(),
+            ..target.profile.clone()
+        },
         ..target.clone()
     };
     let plan = b"approved payload".repeat(16384);
@@ -406,7 +411,10 @@ fn prepared_kv_and_runtime_lowering_share_history_from_one_archive() -> anyhow::
             assert!(graph.initializers().is_empty());
             assert_eq!(encode_model(&Model::new(&graph)).unwrap(), original);
             let profile = PreparedTarget {
-                capacity: capacity.to_string(),
+                profile: onnx_model_package::PreparedProfile {
+                    capacity: capacity.to_string(),
+                    ..target.profile.clone()
+                },
                 ..target.clone()
             };
             // Keep the opened archive but replace its pathname before reading the plan.

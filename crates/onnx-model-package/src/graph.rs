@@ -250,6 +250,12 @@ impl ArchiveGraphIndex {
         &self.model
     }
 
+    /// Check the selected index without hashing weights or opening payloads.
+    /// A matching profile still requires exact graph and weight identities.
+    pub fn has_prepared_profile(&self, profile: &PreparedProfile) -> Result<bool, PackageError> {
+        self.executor.has_prepared_profile(&self.variant, profile)
+    }
+
     /// Read at most one matched member. Supply the original archive's checked
     /// read operation, then independently authorize the returned bytes.
     pub fn load_prepared(

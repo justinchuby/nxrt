@@ -166,8 +166,8 @@ fn projected_context_reads_the_pinned_package_only_after_row_decline() -> anyhow
         state::{NativeKvInput, NativeStateGraph},
     };
     use nxrt_loader::{Model, encode_model};
-    use nxrt_session::{EmbeddedEpContext, SessionResources, compute_stage_fingerprint};
-    use onnx_model_package::{PreparedSelection, PreparedTarget, SelectionRequest};
+    use nxrt_session::{SessionResources, compute_stage_fingerprint};
+    use onnx_model_package::{PreparedTarget, SelectionRequest};
     use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 
     let original = dynamic()?;
@@ -208,15 +208,17 @@ fn projected_context_reads_the_pinned_package_only_after_row_decline() -> anyhow
     let target = PreparedTarget {
         graph: producer.graph,
         weights: producer.weights,
-        semantics: "causal-v1".into(),
-        provider_abi: "test-concat-v1".into(),
-        compiler_abi: "concat-v1".into(),
-        runtime_abi: "tensor-v1".into(),
-        device: "cpu".into(),
-        precision: "fp32".into(),
-        shape: "dynamic".into(),
-        capacity: capacity.to_string(),
-        options: "default".into(),
+        profile: onnx_model_package::PreparedProfile {
+            semantics: "causal-v1".into(),
+            provider_abi: "test-concat-v1".into(),
+            compiler_abi: "concat-v1".into(),
+            runtime_abi: "tensor-v1".into(),
+            device: "cpu".into(),
+            precision: "fp32".into(),
+            shape: "dynamic".into(),
+            capacity: capacity.to_string(),
+            options: "default".into(),
+        },
     };
     let (dir, archive) = native::write_package(&source, &wrapper, &target)?;
     for path in [dir.path(), archive.as_path()] {
@@ -229,30 +231,23 @@ fn projected_context_reads_the_pinned_package_only_after_row_decline() -> anyhow
         )?;
         let attempts = Arc::new(AtomicUsize::new(0));
         let seen = attempts.clone();
-        let (profile, authorized, stage) = (target.clone(), wrapper.clone(), expected.clone());
+        let (expected_target, authorized) = (target.clone(), wrapper.clone());
+        let resolve = nxrt_engine::packaged_ep_context(
+            artifacts,
+            target.profile.clone(),
+            authorized.len() as u64,
+            move |actual, bytes| {
+                assert_eq!(actual, &expected_target);
+                assert_eq!(bytes, authorized);
+                anyhow::ensure!(seen.fetch_add(1, SeqCst) != 0, "signature denied");
+                Ok(nxrt_engine::EpContextApproval::Native)
+            },
+        );
+        let stage = expected.clone();
         let resources = SessionResources::from(negotiation::replay_concat()?).ep_context_resolver(
             move |graph, weights| {
                 assert_eq!(encode_model(&Model::new(graph))?, stage);
-                let live = compute_stage_fingerprint(graph, weights)?;
-                let requested = PreparedTarget {
-                    graph: live.graph,
-                    weights: live.weights,
-                    ..profile.clone()
-                };
-                assert_eq!(requested, profile);
-                let attempt = seen.fetch_add(1, SeqCst);
-                let selection = artifacts.load_prepared(
-                    &requested,
-                    authorized.len() as u64,
-                    |actual, bytes| attempt != 0 && actual == &profile && bytes == authorized,
-                )?;
-                let PreparedSelection::Admitted(wrapper) = selection else {
-                    panic!("exact stage must have a prepared member")
-                };
-                Ok(Some(EmbeddedEpContext {
-                    wrapper,
-                    compatibility: None,
-                }))
+                resolve(graph, weights)
             },
         );
         let counts = Arc::new(StoreCounts::default());
@@ -279,6 +274,10 @@ fn projected_context_reads_the_pinned_package_only_after_row_decline() -> anyhow
         let before = (counts.calls(), counts.reads());
         let error = chunk(&mut s, parent, 2, 3.).err().expect("approval denied");
         assert!(format!("{error:#}").contains("prepared"), "{error:#}");
+        assert!(
+            format!("{error:#}").contains("signature denied"),
+            "{error:#}"
+        );
         assert_eq!((counts.calls(), counts.reads()), before);
         assert!(!s.has_tensor_projection());
         assert_eq!(attempts.load(SeqCst), 1);

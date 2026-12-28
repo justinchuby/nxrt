@@ -744,14 +744,15 @@ let (graph, weights, artifacts) = nxrt_model_io::open_package_graph_with_artifac
 
 At warmup and on each receiver, derive the graph and weight identities
 from the same stage of preparation. The host supplies the remaining
-`PreparedTarget` fields independently from trusted policy and live resources.
+fields in `PreparedProfile` independently from trusted policy and live resources.
+The serialized `prepared_v1` target keeps all eleven fields at the same level.
 
 ```rust,ignore
 let live = nxrt_session::compute_stage_fingerprint(&graph, &weights)?;
 let target = onnx_model_package::PreparedTarget {
     graph: live.graph,
     weights: live.weights,
-    ..host.execution_profile()?
+    profile: host.execution_profile()?,
 };
 ```
 
@@ -802,63 +803,52 @@ and publish it under a host-chosen name only after admission. Discard the
 temporary file on failure. Budget for one file on disk and a verification
 read. Neither host callback holds the archive lock.
 
-For a tensor graph whose approved member is an ONNX wrapper with embedded
-EPContext data, reuse the configured source builder. The host authenticates
-the graph, weights, semantics, target and any plugin compatibility string
-together with the bytes. A matching interface alone cannot prove equivalence.
+#### Binding embedded EPContext wrappers
+
+Opt in with `nxrt_engine::packaged_ep_context` when the prepared member is
+an ONNX wrapper containing its own EPContext data. Include the artifact kind
+and version in the host profile. The resolver owns the pinned source and
+can outlive the loading call.
 
 ```rust,ignore
-use onnx_model_package::PreparedSelection;
-let selection = artifacts.load_prepared(&target, max_bytes,
-    |profile, bytes| host.approves(profile, bytes))?;
-let builder = InferenceSession::builder()
-    .model_graph(graph, weights)
-    .execution_provider(provider)
-    .weight_sharing_group(&group);
-let session = match selection {
-    PreparedSelection::Absent | PreparedSelection::Incompatible => builder.build()?,
-    PreparedSelection::Admitted(bytes) => {
-        builder.build_with_embedded_ep_context(&bytes, compatibility.as_deref())?
-    }
-};
-```
+let resolve = nxrt_engine::packaged_ep_context(
+    artifacts, host.execution_profile()?, max_bytes,
+    move |target, bytes| {
+        host.verify_native_wrapper(target, bytes)?;
+        Ok(nxrt_engine::EpContextApproval::Native)
+    },
+);
+let resources = SessionResources::from(providers)
+    .weight_sharing_group(&group)
+    .ep_context_resolver(resolve);
 
-An explicit compatibility string requires a positive primary plugin verdict.
-Omit it for a native EP that validates its own binary. The session rejects
-external tensor data, external context blobs and incompatible ports. Keep
-disk caching, context export and compiled Host covers disabled for this call.
-Surface errors on the selected artifact to the host.
+// For a tensor graph
+let session = resources.builder().model_graph(graph, weights).build()?;
 
-An opaque invocation can prepare several tensor stages, sometimes only
-when a later call has a width the native provider declines. Defer artifact
-selection to each actual stage. Bind the host policy to the original
-program, live provider options and state capacity before constructing the
-resources. Decline unrelated stages. Lazy preparation can outlive the
-original loading call.
-
-```rust,ignore
-let resources = SessionResources::from(providers).ep_context_resolver(move |stage, weights| {
-    let live = nxrt_session::compute_stage_fingerprint(stage, weights)?;
-    let target = onnx_model_package::PreparedTarget {
-        graph: live.graph,
-        weights: live.weights,
-        ..host.execution_profile()?
-    };
-    let selected = artifacts.load_prepared(&target, max_bytes,
-        |profile, bytes| host.approves(profile, bytes))?;
-    Ok(match selected {
-        PreparedSelection::Absent | PreparedSelection::Incompatible => None,
-        PreparedSelection::Admitted(wrapper) => Some(EmbeddedEpContext {
-            wrapper, compatibility: host.plugin_claim(&target),
-        }),
-    })
-});
+// Alternatively, for opaque state inputs
 let session = InvocationSession::new(graph, weights, resources, &owners)?;
 ```
 
-A resolver and a direct wrapper are mutually exclusive. A miss keeps
-runtime planning available. Neither a cache hit nor an approval failure
-changes the source graph's state effects.
+The host must authorize the exact bytes together with the full target.
+For plugin compatibility checks return `EpContextApproval::Plugin(claim)`
+after authenticating the claim as well. The primary plugin must accept it.
+Return an error to deny execution. A matching interface alone cannot prove
+equivalence. The session rejects external tensor data, external context
+blobs and incompatible ports. Keep direct wrappers, disk caching, context
+export and compiled Host covers disabled when using this resolver.
+
+Each tensor stage uses its actual graph and bound weights. A native row can
+complete before the first lookup. An absent index or a different deployment
+profile skips fingerprinting. An exact profile with a different graph or
+weights skips the payload. Both cases keep ordinary runtime planning.
+A malformed index, failed read, denial or failed restore surfaces an error.
+No lookup grants access to mutable state.
+
+Bind fresh resources when capacity, options or other profile facts change.
+For stages with different policies, supply a custom
+`SessionResources::ep_context_resolver` that routes by stage or returns
+`Ok(None)` for unrelated graphs. Hosts using only the session and package
+crates can pass admitted bytes to `build_with_embedded_ep_context` directly.
 
 #### Repacking after warmup
 

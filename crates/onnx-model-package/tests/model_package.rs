@@ -453,15 +453,17 @@ fn prepared_plans_require_exact_targets_and_independent_host_approval() {
     let target = PreparedTarget {
         graph: "graph-1".into(),
         weights: "weights-1".into(),
-        semantics: "full-attention-v1".into(),
-        provider_abi: "ep-1".into(),
-        compiler_abi: "compiler-1".into(),
-        runtime_abi: "runtime-1".into(),
-        device: "target-1".into(),
-        precision: "fp32".into(),
-        shape: "1x16".into(),
-        capacity: "64".into(),
-        options: "default".into(),
+        profile: onnx_model_package::PreparedProfile {
+            semantics: "full-attention-v1".into(),
+            provider_abi: "ep-1".into(),
+            compiler_abi: "compiler-1".into(),
+            runtime_abi: "runtime-1".into(),
+            device: "target-1".into(),
+            precision: "fp32".into(),
+            shape: "1x16".into(),
+            capacity: "64".into(),
+            options: "default".into(),
+        },
     };
     let candidate = PreparedArtifact {
         target: target.clone(),
@@ -486,10 +488,27 @@ fn prepared_plans_require_exact_targets_and_independent_host_approval() {
         "full validation needs even unselected files"
     );
     let original = serde_json::to_value(&target).unwrap();
+    assert_eq!(original.as_object().unwrap().len(), 11);
+    assert_eq!(original["semantics"], "full-attention-v1");
+    let mut unknown = original.clone();
+    unknown["unrecognized"] = "future".into();
+    assert!(serde_json::from_value::<PreparedTarget>(unknown).is_err());
+    assert!(index.has_prepared_profile(&target.profile).unwrap());
+    let mut invalid = target.profile.clone();
+    invalid.options = " ".into();
+    assert!(index.has_prepared_profile(&invalid).is_err());
     for key in original.as_object().unwrap().keys() {
+        let mut missing = original.clone();
+        missing.as_object_mut().unwrap().remove(key);
+        assert!(serde_json::from_value::<PreparedTarget>(missing).is_err());
         let mut edited = original.clone();
         edited[key] = "incompatible".into();
-        let other = serde_json::from_value(edited).unwrap();
+        let other: PreparedTarget = serde_json::from_value(edited).unwrap();
+        assert_eq!(
+            index.has_prepared_profile(&other.profile).unwrap(),
+            matches!(key.as_str(), "graph" | "weights"),
+            "{key}"
+        );
         assert_eq!(
             index
                 .load_prepared(&other, 4, |_, _| panic!("unmatched plan read"))
@@ -533,10 +552,12 @@ fn prepared_plans_require_exact_targets_and_independent_host_approval() {
             .to_string()
             .contains("ambiguous")
     );
+    assert!(index.has_prepared_profile(&target.profile).is_err());
     let empty = manifest(vec![]);
     let index = empty
         .select_index("model", &SelectionRequest::default())
         .unwrap();
+    assert!(!index.has_prepared_profile(&target.profile).unwrap());
     assert_eq!(
         index.load_prepared(&target, 4, verify).unwrap(),
         PreparedSelection::Absent
