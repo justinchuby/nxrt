@@ -9,8 +9,10 @@ use nxrt_mobius::{
 };
 use std::sync::Arc;
 mod audio;
+mod kandinsky;
 mod lite;
 pub use audio::AudioUnet;
+pub use kandinsky::Kandinsky3;
 pub use lite::DreamLite;
 mod bind;
 mod config;
