@@ -945,11 +945,10 @@ Choose a distinct format in the profile and a private directory on a trusted
 volume. Configure the provider to see that cache before its first compile.
 
 ```rust,ignore
-let stage = nxrt_engine::StagePreparation::file(
-    host.pipeline_profile()?, max_bytes, private_directory,
+let stage = nxrt_engine::StagePreparation::immutable_file(
+    host.pipeline_profile()?, max_bytes, host.absolute_cache_path()?,
     move |target, stream| verifier.authenticate_entire_stream(target, stream),
-    move |target, file| cache.install_verified(target, file),
-);
+)?;
 let resources = SessionResources::from(providers)
     .ep_context_resolver(stage.resolver(artifacts));
 ```
@@ -957,10 +956,21 @@ let resources = SessionResources::from(providers)
 A miss touches no cache files. On a match, the engine streams the member
 into a fresh file and requires the verifier to consume it through EOF.
 Read errors, refusal, incomplete verification or failed installation abort
-the build. The installer takes ownership of the rewound `NamedTempFile`.
-It can read the handle directly or persist it under a host-selected name.
-Choose an isolated destination or coordinate concurrent installs and
-verify existing entries before reuse. Never use package paths for installation.
+the build. Select the absolute destination from trusted host configuration.
+Give different artifacts distinct names. Keep the directory private and
+the files immutable. Never use a sender path for installation.
+
+Workers can prepare the same entry concurrently. The first complete
+file wins. A later worker still verifies its own package member and
+compares the existing regular file to those verified bytes in bounded
+chunks. A symbolic link, different length or different content fails the build
+without overwriting the destination. Allow disk space for a staging file
+per concurrent verifier. Reuse avoids replacement and retains the
+verification reads.
+
+For a provider that modifies its cache, merges artifacts or consumes an
+open handle, use `StagePreparation::file` with a custom installer. It takes
+ownership of a rewound `NamedTempFile` and must handle concurrent installs.
 Unpublished temporary files are removed on drop. A successful install
 returns `Ok(None)` to the session so normal source planning continues.
 The cache may survive a later compile failure. Never store live state in it.

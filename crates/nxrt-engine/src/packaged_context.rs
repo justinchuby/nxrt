@@ -6,7 +6,12 @@ use nxrt_loader::WeightStore;
 use nxrt_model_io::GraphArtifacts;
 use nxrt_session::{ContextResolution, EmbeddedEpContext, compute_stage_fingerprint_if};
 use onnx_model_package::{PreparedProfile, PreparedSelection, PreparedTarget};
-use std::{io::Read, path::PathBuf, sync::Arc};
+use std::{
+    fs::{self, File},
+    io::{self, Read},
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 use tempfile::NamedTempFile;
 
 /// Explicit host approval for one authenticated wrapper and exact target.
@@ -134,6 +139,42 @@ impl StagePreparation {
         }
     }
 
+    /// Install a verified artifact at a trusted, absolute local path. Multiple
+    /// workers can share the entry when its bytes match exactly. Every worker
+    /// still authenticates its own package member and target before reuse.
+    ///
+    /// Keep the directory private and the published files immutable. For
+    /// mutable caches or a provider-specific merge policy use [Self::file].
+    pub fn immutable_file(
+        profile: PreparedProfile,
+        byte_limit: u64,
+        destination: PathBuf,
+        authorize: impl Fn(&PreparedTarget, &mut dyn Read) -> Result<()> + Send + Sync + 'static,
+    ) -> Result<Self> {
+        anyhow::ensure!(
+            destination.is_absolute() && destination.file_name().is_some(),
+            "invalid prepared cache destination {destination:?}, choose an absolute file path in a private host directory"
+        );
+        let directory = destination
+            .parent()
+            .context("choose a cache file inside a private host directory")?
+            .to_owned();
+        Ok(Self::file(
+            profile,
+            byte_limit,
+            directory,
+            authorize,
+            move |_, file| {
+                install_immutable(file, &destination).with_context(|| {
+                    format!(
+                        "install immutable cache entry {destination:?}, use a private directory \
+                         with a distinct path per artifact"
+                    )
+                })
+            },
+        ))
+    }
+
     /// Bind a pinned index for [session preparation](nxrt_session::SessionResources::ep_context_resolver).
     /// Absent and incompatible targets keep ordinary planning. Read,
     /// authorization, installation and restore failures abort the build.
@@ -160,4 +201,52 @@ impl StagePreparation {
             Ok((self.deliver)(&artifacts, &target, self.byte_limit)?)
         }
     }
+}
+
+// The only valid collision is a complete, byte-identical publication.
+// Compare the winning file against the admitted handle, never a reopened
+// package path or a digest supplied by the package.
+fn install_immutable(file: NamedTempFile, destination: &Path) -> Result<()> {
+    let mut verified = match file.persist_noclobber(destination) {
+        Ok(_) => return Ok(()),
+        Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => error.file,
+        Err(error) => return Err(error.error.into()),
+    };
+    let meta = fs::symlink_metadata(destination)?;
+    anyhow::ensure!(
+        meta.is_file(),
+        "existing cache entry must be a regular file, refuse links and special files"
+    );
+    let mut options = File::options();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let mut existing = options.open(destination)?;
+    let mut remaining = verified.as_file().metadata()?.len();
+    let current = existing.metadata()?;
+    anyhow::ensure!(
+        current.is_file() && current.len() == remaining,
+        "expected {remaining} verified bytes in an existing cache file, found {} bytes",
+        current.len()
+    );
+    let mut expected = [0; 8192];
+    let mut actual = [0; 8192];
+    while remaining != 0 {
+        let n = remaining.min(expected.len() as u64) as usize;
+        verified.read_exact(&mut expected[..n])?;
+        existing.read_exact(&mut actual[..n])?;
+        anyhow::ensure!(
+            actual[..n] == expected[..n],
+            "existing cache contents differ from the verified artifact"
+        );
+        remaining -= n as u64;
+    }
+    anyhow::ensure!(
+        existing.read(&mut [0])? == 0,
+        "existing cache file grew during verification"
+    );
+    Ok(())
 }
