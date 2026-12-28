@@ -13,6 +13,9 @@ pub enum Grid {
         alpha: Vec<f64>,
         offset: usize,
     },
+    EulerLinspace {
+        alpha: Vec<f64>,
+    },
     EulerTrailing {
         alpha: Vec<f64>,
     },
@@ -108,6 +111,34 @@ pub(super) fn rows_and_count<const N: usize>(
     let shape = op.shape(&rows)?;
     let count = column(op, &shape, 0)?;
     Ok((rows, count))
+}
+
+// Interpolate training sigmas, never alpha or the final input scale.
+fn linspace_sigma(
+    op: &mut OpBuilder<'_>,
+    values: &Value,
+    index: &Value,
+    divisor: &Value,
+    last: i64,
+) -> Result<(Value, Value)> {
+    let numerator = op.onnx("Mul", &[index.into(), Input::I64(last)], &[])?;
+    // Keep the integral part exact even when index * last exceeds 2^24.
+    let lo = op.div(&numerator, divisor)?;
+    let whole = op.mul(&lo, divisor)?;
+    let rem = op.sub(&numerator, &whole)?;
+    let rem = op.cast(&rem, F)?;
+    let denominator = op.cast(divisor, F)?;
+    let fraction = op.div(&rem, &denominator)?;
+    let base = op.cast(&lo, F)?;
+    let time = op.add(&base, &fraction)?;
+    let hi = op.onnx("Add", &[(&lo).into(), Input::I64(1)], &[])?;
+    let hi = op.onnx("Min", &[(&hi).into(), Input::I64(last)], &[])?;
+    let a = gather(op, values, &lo)?;
+    let b = gather(op, values, &hi)?;
+    let fraction = op.sub(&time, &base)?;
+    let difference = op.sub(&b, &a)?;
+    let extra = op.mul(&difference, &fraction)?;
+    Ok((time, op.add(&a, &extra)?))
 }
 
 // Diffusers rounds each trailing coordinate to nearest, ties to even.
@@ -316,7 +347,7 @@ impl Grid {
         let retry = self.uses_history();
         let max = match &self {
             Self::Flow { .. } => 10000,
-            Self::EulerTrailing { alpha } => alpha.len().min(10000),
+            Self::EulerLinspace { alpha } | Self::EulerTrailing { alpha } => alpha.len().min(10000),
             Self::Euler { alpha, offset } | Self::Epsilon { alpha, offset, .. } => {
                 // Stride is at least one, so all steps must fit after the
                 // offset. For offsets zero and one this bound is exact.
@@ -360,6 +391,44 @@ impl Grid {
                 let noise = column(&mut op, &t, 0)?;
                 let source = op.sub(&one, &noise)?;
                 (t, unit.clone(), unit, gain, one, source, noise)
+            }
+            Self::EulerLinspace { alpha } => {
+                if alpha.iter().any(|&x| !(0.0 < x && x <= 1.0)) {
+                    return Err(invalid("invalid training grid"));
+                }
+                let last = alpha.len() as i64 - 1;
+                let values = table(&mut op, alpha.iter().map(|a| ((1. - a) / a).sqrt() as f32))?;
+                // A one-point linspace selects zero. Edits keep the original
+                // denominator even when only the last few rows are retained.
+                let intervals = op.onnx("Sub", &[(&steps).into(), Input::I64(1)], &[])?;
+                let divisor = op.onnx("Max", &[(&intervals).into(), Input::I64(1)], &[])?;
+                let top = op.onnx("Min", &[(&intervals).into(), Input::I64(1)], &[])?;
+                let top = op.onnx("Mul", &[(&top).into(), Input::I64(last)], &[])?;
+                let sigma = gather(&mut op, &values, &top)?;
+                let (time, s) = linspace_sigma(&mut op, &values, &seq, &divisor, last)?;
+                // Reuse the next row's sigma, including the terminal zero.
+                let zero = table(&mut op, std::iter::once(0.))?;
+                let padded = op.onnx(
+                    "Concat",
+                    &[(&s).into(), (&zero).into()],
+                    &[("axis", Attribute::Int(0))],
+                )?;
+                let next = op.sub(&keep, &seq)?;
+                let p = gather(&mut op, &padded, &next)?;
+                let delta = op.sub(&p, &s)?;
+                let squared = op.mul(&s, &s)?;
+                let norm = op.add(&squared, &unit)?;
+                let norm = op.onnx("Sqrt", &[(&norm).into()], &[])?;
+                let scale = op.div(&unit, &norm)?;
+                (
+                    time,
+                    scale,
+                    unit,
+                    delta,
+                    sigma,
+                    one,
+                    column(&mut op, &s, 0)?,
+                )
             }
             grid => {
                 let trailing = matches!(grid, Self::EulerTrailing { .. });
