@@ -20185,6 +20185,49 @@ fn check_window_pool(
 
 #[test]
 #[ignore = "requires built Drift plugin and native backend libraries"]
+fn strict_high_rank_axis_views() -> anyhow::Result<()> {
+    let build = strict_test_builder()?;
+    // Exercise both shared slabs and the graph path above 32 KiB.
+    for inner in [3, 513] {
+        let mut g = Graph::new();
+        g.set_opset_import("", 29);
+        let mut data = |name, width| {
+            g.create_named_value(
+                name,
+                DataType::Float32,
+                static_shape([2, 2, width, 2, inner]),
+            )
+        };
+        let x = data("x", 5);
+        let a = data("a", 2);
+        let b = data("b", 3);
+        let y = data("y", 5);
+        let sizes = g.create_named_value("sizes", DataType::Int64, static_shape([2]));
+        g.set_inputs(vec![x, sizes]);
+        g.set_outputs(vec![a, b, y]);
+        let mut split = Node::new(NodeId(0), "Split", vec![Some(x), Some(sizes)], vec![a, b]);
+        let mut concat = Node::new(NodeId(1), "Concat", vec![Some(b), Some(a)], vec![y]);
+        for node in [&mut split, &mut concat] {
+            node.attributes.insert("axis".into(), Attribute::Int(-3));
+        }
+        g.insert_node(split);
+        g.insert_node(concat);
+        let mut session = build(g)?;
+        let values: Vec<_> = (0..40 * inner).map(|x| x as f32).collect();
+        let x = Tensor::from_f32(&[2, 2, 5, 2, inner], &values)?;
+        let sizes = Tensor::from_i64(&[2], &[2, 3])?;
+        let out = session.run(&[("x", &x), ("sizes", &sizes)])?;
+        let mut expected = values;
+        for row in expected.chunks_exact_mut(10 * inner) {
+            row.rotate_left(4 * inner);
+        }
+        assert_eq!(out[2].to_vec_f32(), expected);
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
 fn strict_symbolic_split_changes_sequence_length() -> anyhow::Result<()> {
     let mut graph = Graph::new();
     graph.set_opset_import("", 29);
