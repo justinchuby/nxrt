@@ -742,10 +742,16 @@ impl EpRegistry {
     pub fn register(&mut self, ep: Box<dyn ExecutionProvider>) -> EpId;
     pub fn load_legacy(&mut self, path: &Path, config: &EpConfig) -> Result<EpId>;
     pub fn set_priority(&mut self, order: Vec<EpId>);
-    /// Get all EPs that can handle a specific op, with costs.
-    pub fn candidates_for_op(&self, op: &Node, shapes: &[Shape], layouts: &[TensorLayout]) -> Vec<(EpId, KernelMatch)>;
+    pub fn priority(&self) -> &[EpId];
+    pub fn get(&self, id: EpId) -> Option<&dyn ExecutionProvider>;
 }
 ```
+
+The registry holds providers in the caller's preferred order. Placement
+selects whole source region claims. For independently movable kernels,
+`nxrt_ep_api::source_region::independent_source_regions` queries the
+providers against the original graph and retains each decline. A private
+kernel match alone cannot admit a provider that requires closed regions.
 
 ---
 

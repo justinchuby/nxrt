@@ -4,12 +4,12 @@ use std::collections::HashMap;
 #[cfg(feature = "ort-bridge")]
 use std::path::Path;
 
-use nxrt_ir::{DataType, Node, Shape, TensorLayout};
+use nxrt_ir::{DataType, Node, Shape};
 
 #[cfg(feature = "ort-bridge")]
 use crate::abi::LegacyOrtEp;
 use crate::error::Result;
-use crate::kernel::{Kernel, KernelMatch, WorkspacePlanning};
+use crate::kernel::{Kernel, WorkspacePlanning};
 #[cfg(feature = "ort-bridge")]
 use crate::provider::EpConfig;
 use crate::provider::{EpId, ExecutionProvider};
@@ -533,7 +533,9 @@ mod tests {
     }
 }
 
-/// Ordered set of execution providers with a priority list.
+/// Ordered set of execution providers. Use the providers in priority
+/// order for source region discovery. A kernel lookup cannot authorize
+/// graph placement on a provider that requires a closed region.
 #[derive(Default)]
 pub struct EpRegistry {
     eps: Vec<Box<dyn ExecutionProvider>>,
@@ -577,27 +579,6 @@ impl EpRegistry {
     /// The priority order.
     pub fn priority(&self) -> &[EpId] {
         &self.priority
-    }
-
-    /// All EPs (in priority order) that can handle `op`, with their match info.
-    pub fn candidates_for_op(
-        &self,
-        op: &Node,
-        opset: u64,
-        shapes: &[Shape],
-        input_dtypes: &[DataType],
-        layouts: &[TensorLayout],
-    ) -> Vec<(EpId, KernelMatch)> {
-        let mut out = Vec::new();
-        for &id in &self.priority {
-            if let Some(ep) = self.get(id) {
-                let m = ep.supports_op(op, opset, shapes, input_dtypes, layouts);
-                if m.is_supported() {
-                    out.push((id, m));
-                }
-            }
-        }
-        out
     }
 }
 
