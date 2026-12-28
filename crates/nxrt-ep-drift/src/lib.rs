@@ -1244,6 +1244,11 @@ impl ExecutionProvider for DriftProvider {
             }));
             passes.push(Box::new(drift::graph::prefix::Fuse));
         }
+        if is_metal && self.backend.builder_api.supports_subgroup() {
+            passes.push(Box::new(layer_normalization::FuseSwish {
+                tensor_ops: self.backend.builder_api.supports_tensor_ops(),
+            }));
+        }
         passes.push(Box::new(region_defaults()));
         passes.push(Box::new(region::FuseRegions));
         passes.push(Box::new(elementwise::FuseSigmoidMul));
