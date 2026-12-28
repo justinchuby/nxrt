@@ -4,7 +4,7 @@ use super::*;
 use crate::{
     FixedFeedbackOptions, HostTensorAllocator,
     state::{
-        FixedBundleBinding, FixedBundleProgram,
+        FixedBundleBinding,
         region::{FixedBase, FixedInvocation, FixedStep},
     },
 };
@@ -62,10 +62,10 @@ impl Fixed {
                 })
             })
             .collect::<Vec<_>>();
-        let selection = FixedBundleProgram::select(graph, &providers, options.capacity, &slots)?;
+        let selection = FixedInvocation::select(graph, &providers, options, &slots)?;
         let plan = selection.program.ok_or_else(|| {
             rejected(format!(
-                "no provider accepted required fixed bundle feedback: {:?}. Check the static profile and buffer budget or omit fixed_bundle_feedback",
+                "no provider accepted required fixed bundle feedback: {:?}. Check the static profile, allocation policy and buffer budget or omit fixed_bundle_feedback",
                 selection.declines
             ))
         })?;
@@ -84,7 +84,7 @@ impl Fixed {
             })
             .collect();
         Ok(Self {
-            program: FixedInvocation::new(plan, options.limits)?,
+            program: plan,
             links,
         })
     }
@@ -92,10 +92,6 @@ impl Fixed {
     pub(super) fn bind_slots(&mut self, bindings: &[SlotBinding<'_>]) {
         let names = bindings.iter().map(|b| (b.input, b.slot)).collect();
         self.program.bind_slots(&names);
-    }
-
-    pub(super) fn placement(&self) -> (&str, nxrt_ep_api::state_region::FeedbackStorage) {
-        self.program.placement()
     }
 
     pub(super) fn invoke(

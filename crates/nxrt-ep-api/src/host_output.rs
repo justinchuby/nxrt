@@ -5,7 +5,6 @@ use std::{fmt, ops::Deref, sync::Arc};
 #[derive(Clone)]
 enum Storage {
     Bytes(Vec<u8>),
-    #[cfg(feature = "ort-bridge")]
     Provider(Arc<HostAllocation>),
     Retained(Arc<dyn AsRef<[u8]> + Send + Sync>),
 }
@@ -28,7 +27,46 @@ impl<T> AsRef<[u8]> for RetainedBytes<T> {
     }
 }
 
-#[cfg(feature = "ort-bridge")]
+/// Proof that ordinary Host output allocations can move between facades
+/// of one live allocator context. Issuer and context are both pinned.
+pub struct HostOutputDomain {
+    issuer: Arc<dyn crate::ExecutionProvider>,
+    context: Arc<dyn std::any::Any + Send + Sync>,
+}
+
+impl HostOutputDomain {
+    /// # Safety
+    /// All issuers certifying this exact context and device must be able to
+    /// use and release each other's ordinary Host outputs interchangeably.
+    /// Keep the allocation, accounting and retirement policy fixed throughout
+    /// the issuer's lifetime. A device ordinal or a raw allocator is insufficient.
+    pub unsafe fn new(
+        issuer: Arc<dyn crate::ExecutionProvider>,
+        context: Arc<dyn std::any::Any + Send + Sync>,
+    ) -> Self {
+        Self { issuer, context }
+    }
+
+    fn compatible(
+        a: &Arc<dyn crate::ExecutionProvider>,
+        b: &Arc<dyn crate::ExecutionProvider>,
+    ) -> bool {
+        if Arc::ptr_eq(a, b) {
+            return true;
+        }
+        let Some(source) = a.clone().host_output_domain() else {
+            return false;
+        };
+        let Some(target) = b.clone().host_output_domain() else {
+            return false;
+        };
+        Arc::ptr_eq(a, &source.issuer)
+            && Arc::ptr_eq(b, &target.issuer)
+            && a.device_id() == b.device_id()
+            && Arc::ptr_eq(&source.context, &target.context)
+    }
+}
+
 pub(crate) struct HostAllocation {
     ep: Arc<dyn crate::ExecutionProvider>,
     buffer: Option<crate::DeviceBuffer>,
@@ -83,6 +121,20 @@ impl HostAllocation {
         self.release_buffer()
     }
 
+    pub(crate) fn provider(&self) -> &Arc<dyn crate::ExecutionProvider> {
+        &self.ep
+    }
+
+    pub(crate) fn into_buffer(mut self) -> crate::DeviceBuffer {
+        self.buffer.take().expect("live Host output")
+    }
+
+    pub(crate) fn as_mut_ptr(&mut self) -> *mut std::ffi::c_void {
+        self.buffer.as_mut().expect("live Host output").as_mut_ptr()
+    }
+}
+
+impl HostAllocation {
     fn release_buffer(&mut self) -> crate::Result<()> {
         if let Some(mut buffer) = self.buffer.take() {
             if self.release_unclaimed {
@@ -93,20 +145,11 @@ impl HostAllocation {
         Ok(())
     }
 
-    pub(crate) fn provider(&self) -> &Arc<dyn crate::ExecutionProvider> {
-        &self.ep
-    }
-
     pub(crate) fn buffer(&self) -> &crate::DeviceBuffer {
         self.buffer.as_ref().expect("live Host output")
     }
-
-    pub(crate) fn as_mut_ptr(&mut self) -> *mut std::ffi::c_void {
-        self.buffer.as_mut().expect("live Host output").as_mut_ptr()
-    }
 }
 
-#[cfg(feature = "ort-bridge")]
 impl AsRef<[u8]> for HostAllocation {
     fn as_ref(&self) -> &[u8] {
         let buf = self.buffer();
@@ -115,24 +158,45 @@ impl AsRef<[u8]> for HostAllocation {
     }
 }
 
-#[cfg(feature = "ort-bridge")]
 impl Drop for HostAllocation {
     fn drop(&mut self) {
-        let _ = self.release_buffer();
+        if let Err(error) = self.release_buffer() {
+            eprintln!(
+                "Host output retirement failed through '{}': {error}. Inspect provider allocation ownership before retrying execution.",
+                self.ep.name()
+            );
+        }
     }
 }
 
 /// Immutable host output with a stable owner.
 #[derive(Clone)]
 pub struct HostOutputBytes(Storage);
-#[cfg(feature = "ort-bridge")]
 impl HostOutputBytes {
     pub(crate) fn from_allocation(owner: HostAllocation) -> Self {
         Self(Storage::Provider(Arc::new(owner)))
     }
 
-    /// Move only unique backing issued by this exact provider. Retained
-    /// snapshots, other allocators and shared payloads keep their copy path.
+    /// Retain an initialized, independently owned Host output without copying.
+    ///
+    /// # Safety
+    /// The complete buffer must be initialized, contiguous, aligned, readable
+    /// on Host and exclusively owned by the supplied provider. It must be an
+    /// ordinary writable output with no additional lifetime or release guard.
+    #[doc(hidden)]
+    pub unsafe fn from_owned_buffer(
+        ep: Arc<dyn crate::ExecutionProvider>,
+        buffer: crate::DeviceBuffer,
+    ) -> Self {
+        Self::from_allocation(HostAllocation {
+            ep,
+            buffer: Some(buffer),
+            release_unclaimed: false,
+        })
+    }
+
+    /// Move only unique backing issued in the destination's allocation
+    /// domain. Shared snapshots and foreign allocations retain their owner.
     pub fn take_allocation(
         &mut self,
         ep: &Arc<dyn crate::ExecutionProvider>,
@@ -141,7 +205,7 @@ impl HostOutputBytes {
             return None;
         };
         let owner = Arc::get_mut(owner)?;
-        if !Arc::ptr_eq(ep, &owner.ep) {
+        if !HostOutputDomain::compatible(&owner.ep, ep) {
             return None;
         }
         let buffer = owner.buffer.take();
@@ -189,7 +253,6 @@ impl AsRef<[u8]> for HostOutputBytes {
     fn as_ref(&self) -> &[u8] {
         match &self.0 {
             Storage::Bytes(bytes) => bytes,
-            #[cfg(feature = "ort-bridge")]
             Storage::Provider(owner) => owner.as_ref().as_ref(),
             Storage::Retained(bytes) => bytes.as_ref().as_ref(),
         }

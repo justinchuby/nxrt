@@ -7444,8 +7444,9 @@ fn fixed_invocation_reuses_only_exact_snapshots_across_private_frames() -> Resul
             &[("prior", owner.clone())],
         )?)
     };
-    let profile = |host_staging, device_inputs| {
+    let configure = |allocation, host_staging, device_inputs| {
         resources.clone().fixed_bundle_feedback(
+            allocation,
             FeedbackCapacity {
                 banks: 2,
                 lanes: 1,
@@ -7458,7 +7459,14 @@ fn fixed_invocation_reuses_only_exact_snapshots_across_private_frames() -> Resul
             host.clone(),
         )
     };
-    for limits in [profile(95, 96), profile(96, 95)] {
+    use nxrt_session::state::FixedPoolAllocation::{Eager, OnDemand, Scoped};
+    let profile = |h, d| configure(Eager, h, d);
+    for limits in [
+        profile(95, 96),
+        profile(96, 95),
+        configure(OnDemand, 95, 96),
+        configure(OnDemand, 96, 95),
+    ] {
         let err = open(limits).err().unwrap();
         assert!(
             err.to_string()
@@ -7469,7 +7477,7 @@ fn fixed_invocation_reuses_only_exact_snapshots_across_private_frames() -> Resul
     }
     let session = open(profile(96, 96))?;
     assert!(!session.has_tensor_projection());
-    assert_eq!(session.fixed_feedback().unwrap().1.state_bytes, 64);
+    assert_eq!(session.fixed_feedback().unwrap().state_bytes, 64);
     let tensor = |n| {
         host.from_raw(
             DataType::Float16,
@@ -7584,7 +7592,8 @@ fn fixed_invocation_reuses_only_exact_snapshots_across_private_frames() -> Resul
         (traffic.seed, traffic.input, traffic.output, traffic.read),
         (0, 32, 32, 64)
     );
-    let (abandoned, result) = SlotFrame::new(&mut calls, peer_cut).apply("cell", &[(input, &x)])?;
+    let (abandoned, result) =
+        SlotFrame::new(&mut calls, peer_cut.clone()).apply("cell", &[(input, &x)])?;
     assert_eq!(
         result[output].as_tensor().unwrap().try_as_host_bytes()?,
         bytemuck::cast_slice::<_, u8>(&fill(1163.))
@@ -7592,8 +7601,188 @@ fn fixed_invocation_reuses_only_exact_snapshots_across_private_frames() -> Resul
     drop(abandoned);
     let traffic = take_traffic();
     assert_eq!((traffic.seed, traffic.read), (0, 0));
+
+    // Release the execution instances and their grants, keeping only
+    // compiled programs. The last Host cut needs no further readback.
+    let size = |name: &str| {
+        let pool = calls[name]
+            .session()
+            .fixed_feedback()
+            .unwrap()
+            .resident
+            .unwrap();
+        pool.bank_bytes + pool.staging_bytes
+    };
+    let one = size("cell");
+    let both = one + size("peer");
+    books.check(both);
+    for call in calls.values_mut() {
+        assert!(call.park_fixed_feedback().is_some());
+        assert!(call.park_fixed_feedback().is_none());
+    }
+    books.check(0);
+    books.limit(one - 1);
+    let err = SlotFrame::new(&mut calls, peer_cut.clone())
+        .apply("cell", &[(input, &x)])
+        .err()
+        .unwrap();
+    assert!(err.to_string().contains("bind fixed feedback"), "{err}");
+    books.check(0);
+    let traffic = take_traffic();
+    assert_eq!(
+        (traffic.seed, traffic.input, traffic.output, traffic.read),
+        (0, 0, 0, 0)
+    );
+
+    books.limit(one);
+    let (resumed, result) = SlotFrame::new(&mut calls, peer_cut).apply("cell", &[(input, &x)])?;
+    let cut = resumed.finish()?;
+    assert_eq!(
+        result[output].as_tensor().unwrap().try_as_host_bytes()?,
+        bytemuck::cast_slice::<_, u8>(&fill(1163.))
+    );
+    let traffic = take_traffic();
+    assert_eq!(
+        (traffic.seed, traffic.input, traffic.output, traffic.read),
+        (64, 32, 32, 64)
+    );
+    books.check(one);
+    // The restored peer can still borrow the exact bank.
+    books.limit(both);
+    let delta = tensor(-2.)?;
+    let (resumed, result) = SlotFrame::new(&mut calls, cut).apply("peer", &[(input, &delta)])?;
+    resumed.finish()?;
+    assert_eq!(
+        result[output].as_tensor().unwrap().try_as_host_bytes()?,
+        bytemuck::cast_slice::<_, u8>(&fill(1159.))
+    );
+    let traffic = take_traffic();
+    assert_eq!((traffic.seed, traffic.read), (0, 64));
+    books.check(both);
+    eprintln!("fixed feedback grants: both={both}, parked=0, one={one}");
     drop(calls);
     books.check(0);
+    // Prepare two graphs while even one lane is unaffordable. Failure on
+    // the first real use leaves both compiled factories ready for retry.
+    books.limit(1);
+    let pair = |policy| -> Result<_> {
+        let lazy = configure(policy, 96, 96);
+        let add = open(lazy.clone())?.bind_slots(&binding)?;
+        let multiply = InvocationSession::new(
+            mul.graph().clone(),
+            Arc::new(nxrt_loader::WeightStore::new()),
+            lazy,
+            &[("prior", owner.clone())],
+        )?
+        .bind_slots(&binding)?;
+        Ok(std::collections::BTreeMap::from([
+            ("add".to_owned(), add),
+            ("multiply".to_owned(), multiply),
+        ]))
+    };
+    let mut waiting = pair(OnDemand)?;
+    for call in waiting.values_mut() {
+        let status = call.session().fixed_feedback().unwrap();
+        assert_eq!(status.state_bytes, 64);
+        assert!(status.resident.is_none());
+        assert!(call.park_fixed_feedback().is_none());
+    }
+    books.check(0);
+    take_traffic();
+    let denied = SlotFrame::new(&mut waiting, final_cut.clone())
+        .apply("add", &[(input, &x)])
+        .err()
+        .unwrap();
+    assert!(
+        denied.to_string().contains("bind fixed feedback"),
+        "{denied}"
+    );
+    books.check(0);
+    let traffic = take_traffic();
+    assert_eq!(
+        (traffic.seed, traffic.input, traffic.output, traffic.read),
+        (0, 0, 0, 0)
+    );
+    assert!(
+        waiting
+            .values()
+            .all(|call| call.session().fixed_feedback().unwrap().resident.is_none())
+    );
+    books.limit(one);
+    let (frame, out) =
+        SlotFrame::new(&mut waiting, final_cut.clone()).apply("add", &[(input, &x)])?;
+    assert_eq!(
+        out[output].as_tensor().unwrap().try_as_host_bytes()?,
+        bytemuck::cast_slice::<_, u8>(&fill(69.))
+    );
+    frame.finish()?;
+    assert_eq!(take_traffic().seed, 64);
+    books.check(one);
+    assert!(
+        waiting["add"]
+            .session()
+            .fixed_feedback()
+            .unwrap()
+            .resident
+            .is_some()
+    );
+    assert!(
+        waiting["multiply"]
+            .session()
+            .fixed_feedback()
+            .unwrap()
+            .resident
+            .is_none()
+    );
+    assert!(
+        waiting
+            .get_mut("add")
+            .unwrap()
+            .park_fixed_feedback()
+            .is_some()
+    );
+    books.check(0);
+    drop(waiting);
+
+    // Repeat the direct chain with room for just one pool. A scoped
+    // instance lives through consecutive calls but never across a switch.
+    let mut scoped = pair(Scoped)?;
+    books.check(0);
+    take_traffic();
+    let (frame, _) = SlotFrame::new(&mut scoped, final_cut.clone()).apply("add", &[(input, &x)])?;
+    books.check(one);
+    let (frame, _) = frame.apply("add", &[(input, &x)])?;
+    books.check(one);
+    drop(frame);
+    books.check(0);
+    let traffic = take_traffic();
+    assert_eq!((traffic.seed, traffic.read), (64, 0));
+
+    let mut frame = SlotFrame::new(&mut scoped, final_cut.clone());
+    for (name, expected, read) in [("add", 69., 0), ("multiply", 1141., 64), ("add", 1160., 64)] {
+        let (next, outputs) = frame.apply(name, &[(input, &x)])?;
+        books.check(one);
+        let traffic = take_traffic();
+        assert_eq!(
+            (traffic.seed, traffic.input, traffic.output, traffic.read),
+            (64, 32, 32, read)
+        );
+        assert_eq!(
+            outputs[output].as_tensor().unwrap().try_as_host_bytes()?,
+            bytemuck::cast_slice::<_, u8>(&fill(expected))
+        );
+        frame = next;
+    }
+    frame.finish()?;
+    assert_eq!(take_traffic().read, 64);
+    books.check(0);
+    let mut single = final_cut.clone();
+    scoped
+        .get_mut("add")
+        .unwrap()
+        .apply(&mut single, &[(input, &x)])?;
+    books.check(0);
+    drop(scoped);
     let mut sibling = open(ExecutionProviderOrder::new(cpu).into())?.bind_slots(&binding)?;
     let resumed = sibling.apply(&mut restored, &[(input, &x)])?;
     assert_eq!(

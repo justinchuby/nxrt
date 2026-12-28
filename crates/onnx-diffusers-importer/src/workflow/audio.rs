@@ -112,7 +112,21 @@ impl DanceDiffusion {
                 contract("bool", &[])?,
                 LiteralValue::Scalar(ScalarValue::Bool(true)),
             )
-            .output("audio", WorkflowOutputRole::Tensor, wave.clone());
+            .media_output(
+                "audio",
+                WorkflowOutputRole::Audio,
+                nxrt_metadata::OutputStage::PreAdapter,
+                wave.clone(),
+                nxrt_metadata::schema::MediaOutputContract {
+                    container: nxrt_metadata::schema::MediaContainer::Wav,
+                    encoding: nxrt_metadata::schema::MediaEncoding::PcmS16Le,
+                    sample_rate_hz: Some(self.sample_rate().try_into()?),
+                    source_sample_rate_hz: None,
+                    channels: Some(self.channels().try_into()?),
+                    delivery: Default::default(),
+                    prevent_clipping: false,
+                },
+            );
         let mut carried = vec![];
         for (name, next) in [
             ("wave", "updated"),

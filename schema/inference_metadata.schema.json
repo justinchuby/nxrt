@@ -4169,6 +4169,13 @@
           ],
           "description": "Typed still-image preprocessing program and its named tensor outputs."
         },
+        "text": {
+          "additionalProperties": {
+            "$ref": "#/$defs/TextTokenization"
+          },
+          "description": "Fixed token matrices keyed by workflow application input.",
+          "type": "object"
+        },
         "video": {
           "anyOf": [
             {
@@ -6652,6 +6659,47 @@
       "required": [
         "kind",
         "layout"
+      ],
+      "type": "object"
+    },
+    "TextRow": {
+      "oneOf": [
+        {
+          "enum": [
+            "prompt"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "empty",
+          "description": "Encode the empty string, including special tokens and padding.",
+          "type": "string"
+        }
+      ]
+    },
+    "TextTokenization": {
+      "additionalProperties": false,
+      "description": "Encode request text with the tokenizer declared for a workflow component.",
+      "properties": {
+        "component": {
+          "type": "string"
+        },
+        "rows": {
+          "description": "One entry per output row, in the exact order consumed by the graph.",
+          "items": {
+            "$ref": "#/$defs/TextRow"
+          },
+          "type": "array"
+        },
+        "tokenizer": {
+          "description": "Location of a standalone JSON artifact in package.tokenizer.artifacts.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "component",
+        "tokenizer",
+        "rows"
       ],
       "type": "object"
     },

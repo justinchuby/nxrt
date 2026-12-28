@@ -476,19 +476,19 @@ impl RegionRouting {
         result
     }
 
-    fn dispatch_host_bindings(
+    pub(super) fn dispatch_bindings(
         &mut self,
         native: &mut [Executor],
         inputs: RegionInputs<'_>,
         plan: &mut HostBindings<'_>,
-        lane: Option<&mut DeviceLane>,
+        submission: DeviceSubmission<'_, '_>,
     ) -> Result<DeviceBindingOutputs> {
         self.bind_inputs(inputs, |id| plan.bound.contains(&id))?;
         RegionOutputs::bound(self.program.outputs.len(), |outputs| {
             self.dispatch(
                 native,
                 inputs,
-                lane,
+                submission,
                 Publication {
                     bindings: (!plan.bound.is_empty()).then_some(plan),
                     outputs,
@@ -520,7 +520,7 @@ impl RegionRouting {
                 }
                 plan.group(route.region).persistent.push(port);
             }
-            routes.dispatch_host_bindings(native, inputs, plan, lane)
+            routes.dispatch_bindings(native, inputs, plan, DeviceSubmission::Ordinary(lane))
         })
     }
 
@@ -668,7 +668,7 @@ impl RegionRouting {
                 group.loans.push(loan);
                 group.order.push(index);
             }
-            let outputs = routes.dispatch_host_bindings(native, inputs, plan, lane)?;
+            let outputs = routes.dispatch_bindings(native, inputs, plan, DeviceSubmission::Ordinary(lane))?;
             let mut stats = vec![DeviceBindingTransferStats::default(); external.len()];
             for group in &plan.groups {
                 for (&index, loan) in group.order.iter().zip(&group.loans) {

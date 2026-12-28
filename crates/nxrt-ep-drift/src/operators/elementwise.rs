@@ -41,7 +41,7 @@ fn compatible_broadcast(left: &[Dim], right: &[Dim]) -> bool {
         })
 }
 
-pub(super) fn narrow_add_format(dtype: DataType) -> Option<WordFormat> {
+pub(super) fn narrow_format(dtype: DataType) -> Option<WordFormat> {
     match dtype {
         DataType::Float16 if cfg!(target_endian = "little") => Some(WordFormat::Float16),
         DataType::BFloat16 if cfg!(target_endian = "little") => Some(WordFormat::BFloat16),
@@ -54,37 +54,42 @@ pub(super) fn narrow_add_ports<'g>(
     graph: &'g Graph,
     opset: u64,
 ) -> Option<[&'g nxrt_ir::Value; 3]> {
-    if node.has_runtime_artifact()
-        || !node.overload.is_empty()
-        || !matches!(
-            super::opcode(node, opset),
-            Some(super::Lowering::Elementwise {
-                code: super::ADD_CODE,
-                ..
-            })
-        )
-    {
+    let (code, ports) = narrow_binary_ports(node, graph, opset)?;
+    (code == super::ADD_CODE).then_some(ports)
+}
+
+pub(super) fn narrow_binary_ports<'g>(
+    node: &Node,
+    graph: &'g Graph,
+    opset: u64,
+) -> Option<(u32, [&'g nxrt_ir::Value; 3])> {
+    if node.has_runtime_artifact() || !node.overload.is_empty() {
         return None;
     }
+    let super::Lowering::Elementwise {
+        code: code @ (super::ADD_CODE | super::MUL_CODE | super::SUB_CODE),
+        inputs: 2,
+    } = super::opcode(node, opset)?
+    else {
+        return None;
+    };
     let ([Some(left), Some(right)], [Some(output)]) = (node.inputs(), node.outputs()) else {
         return None;
     };
     let [left, right, output] = [*left, *right, *output].map(|id| graph.value(id));
     let dtype = output.dtype();
-    narrow_add_format(dtype)?;
-    (left.dtype() == dtype && right.dtype() == dtype).then_some([left, right, output])
+    narrow_format(dtype)?;
+    (left.dtype() == dtype && right.dtype() == dtype).then_some((code, [left, right, output]))
 }
 
-pub(super) fn claims_narrow_add(node: &Node, graph: &Graph, opset: u64) -> bool {
-    let Some([left, right, output]) = narrow_add_ports(node, graph, opset) else {
-        return false;
-    };
+pub(super) fn narrow_binary_code(node: &Node, graph: &Graph, opset: u64) -> Option<u32> {
+    let (code, [left, right, output]) = narrow_binary_ports(node, graph, opset)?;
     let (Some(left), Some(right), Some(output)) = (
         left.tensor_shape(),
         right.tensor_shape(),
         output.tensor_shape(),
     ) else {
-        return false;
+        return None;
     };
     // Native can allocate a caller-sized output before Compute. Allow a
     // dynamic broadcast only if the result cannot exceed the larger input.
@@ -106,38 +111,40 @@ pub(super) fn claims_narrow_add(node: &Node, graph: &Graph, opset: u64) -> bool 
         || output.contains(&Dim::Static(0))
         || nxrt_ir::as_static_shape(output)
             .is_some_and(|shape| super::checked_dims(&shape).is_some());
-    bounded && supports_narrow_add(left, right)
+    (bounded && supports_narrow_binary(left, right)).then_some(code)
 }
 
-fn supports_narrow_add(left: &[Dim], right: &[Dim]) -> bool {
+fn supports_narrow_binary(left: &[Dim], right: &[Dim]) -> bool {
     match (
         nxrt_ir::as_static_shape(left),
         nxrt_ir::as_static_shape(right),
     ) {
-        (Some(left), Some(right)) => NarrowAddGeometry::checked(&left, &right).is_ok(),
+        (Some(left), Some(right)) => NarrowBinaryGeometry::checked(&left, &right).is_ok(),
         _ => compatible_broadcast(left, right),
     }
 }
 
-pub(super) enum NarrowAddGeometry {
+pub(super) enum NarrowBinaryGeometry {
     Empty(Vec<usize>),
     Dense(BroadcastShape),
 }
 
-impl NarrowAddGeometry {
+impl NarrowBinaryGeometry {
     pub(super) fn checked(left: &[usize], right: &[usize]) -> Result<Self> {
         if (left.len().max(right.len()) <= 4 || left == right)
             && (left.contains(&0) || right.contains(&0))
         {
             return nxrt_ir::broadcast_shapes(left, right)
                 .map(Self::Empty)
-                .map_err(|error| EpError::KernelFailed(format!("ML Drift narrow Add: {error}")));
+                .map_err(|error| {
+                    EpError::KernelFailed(format!("ML Drift packed arithmetic: {error}"))
+                });
         }
         broadcast_shape(&[left, right])
             .map(Self::Dense)
             .ok_or_else(|| {
                 EpError::KernelFailed(format!(
-                    "ML Drift narrow Add cannot broadcast inputs {left:?} and {right:?}; use compatible shapes within GPU indexing limits"
+                    "ML Drift packed arithmetic cannot broadcast inputs {left:?} and {right:?}; use compatible shapes within GPU indexing limits"
                 ))
             })
     }
@@ -393,7 +400,9 @@ enum Program {
 impl Program {
     fn narrow_format(&self, dtype: DataType) -> Option<WordFormat> {
         match self {
-            Self::Pointwise(super::ADD_CODE) => narrow_add_format(dtype),
+            Self::Pointwise(super::ADD_CODE | super::MUL_CODE | super::SUB_CODE) => {
+                narrow_format(dtype)
+            }
             _ => None,
         }
     }
@@ -411,14 +420,16 @@ impl Program {
             {
                 if left.dtype != right.dtype {
                     return Err(EpError::KernelFailed(format!(
-                        "ML Drift narrow Add requires matching operand dtypes, got {:?} and {:?}",
+                        "ML Drift packed arithmetic requires matching operand dtypes, got {:?} and {:?}",
                         left.dtype, right.dtype
                     )));
                 }
-                Ok(match NarrowAddGeometry::checked(left.shape, right.shape)? {
-                    NarrowAddGeometry::Empty(shape) => shape,
-                    NarrowAddGeometry::Dense(geometry) => geometry.output,
-                })
+                Ok(
+                    match NarrowBinaryGeometry::checked(left.shape, right.shape)? {
+                        NarrowBinaryGeometry::Empty(shape) => shape,
+                        NarrowBinaryGeometry::Dense(geometry) => geometry.output,
+                    },
+                )
             }
             [left, right] => nxrt_ir::broadcast_shapes(left.shape, right.shape)
                 .map_err(|error| EpError::KernelFailed(format!("ML Drift {name}: {error}"))),
@@ -457,28 +468,33 @@ struct Elementwise {
 
 enum Compiled {
     Float(DriftKernel),
-    Narrow(NarrowAdd),
+    Narrow(NarrowBinary),
 }
 
-struct NarrowAdd {
+struct NarrowBinary {
     graph: DeviceGraph,
     input_shapes: [Vec<usize>; 2],
     format: WordFormat,
 }
 
-impl NarrowAdd {
+impl NarrowBinary {
     fn compile(
         backend: &Arc<Backend>,
         input_shapes: [Vec<usize>; 2],
         format: WordFormat,
         geometry: BroadcastShape,
+        op: u32,
     ) -> Result<Self> {
         let mut builder = Builder::new(&backend.builder_api)?;
         let words = |dims: [i32; 4]| [1, 1, 1, (dims.iter().product::<i32>() + 1) / 2];
         let left = builder.word_input(words(geometry.left))?;
         let right = builder.word_input(words(geometry.right))?;
-        let (grid, code) =
-            region::word_cast_shader::packed_add(&geometry, format, builder.supports_subgroup())?;
+        let (grid, code) = region::word_cast_shader::packed_binary(
+            &geometry,
+            format,
+            builder.supports_subgroup(),
+            op,
+        )?;
         let result = builder.named_word_shader(
             [(c"left", left), (c"right", right)],
             words(geometry.output_bhwc),
@@ -564,7 +580,7 @@ impl Kernel for Elementwise {
             )));
         }
         if let Some((_, format)) = narrow {
-            return self.execute_narrow_add(inputs, output, format);
+            return self.execute_narrow_binary(inputs, output, format);
         }
         let expected = match inputs {
             [input] => input.shape.to_vec(),
@@ -702,7 +718,7 @@ MAIN_FUNCTION($0) {{
 }
 
 impl Elementwise {
-    fn execute_narrow_add(
+    fn execute_narrow_binary(
         &self,
         inputs: &[TensorView<'_>],
         output: &mut TensorMut<'_>,
@@ -710,14 +726,14 @@ impl Elementwise {
     ) -> Result<()> {
         let [left, right] = inputs else {
             return Err(EpError::KernelFailed(
-                "ML Drift narrow Add requires two inputs".into(),
+                "ML Drift packed arithmetic requires two inputs".into(),
             ));
         };
         let inputs = [left, right];
-        let geometry = NarrowAddGeometry::checked(left.shape, right.shape)?;
+        let geometry = NarrowBinaryGeometry::checked(left.shape, right.shape)?;
         if output.shape != geometry.output() {
             return Err(EpError::KernelFailed(format!(
-                "ML Drift narrow Add expected output shape {:?}, got {:?}",
+                "ML Drift packed arithmetic expected output shape {:?}, got {:?}",
                 geometry.output(),
                 output.shape
             )));
@@ -728,19 +744,19 @@ impl Elementwise {
                 .any(|input| !input.device.is_host_accessible())
         {
             return Err(EpError::KernelFailed(
-                "ML Drift narrow Add requires host-accessible FP16 or BF16 buffers".into(),
+                "ML Drift packed arithmetic requires host-accessible FP16 or BF16 buffers".into(),
             ));
         }
         for input in inputs {
             input.validate()?;
         }
         output.validate()?;
-        let NarrowAddGeometry::Dense(geometry) = geometry else {
+        let NarrowBinaryGeometry::Dense(geometry) = geometry else {
             return Ok(());
         };
         let mut cache = self.compiled.lock().map_err(|_| {
             EpError::KernelFailed(
-                "ML Drift narrow Add graph cache is poisoned; recreate the Session".into(),
+                "ML Drift packed arithmetic graph cache is poisoned; recreate the Session".into(),
             )
         })?;
         if let Some(Compiled::Narrow(kernel)) = cache.as_ref()
@@ -749,20 +765,24 @@ impl Elementwise {
         {
             return kernel.run(inputs, output);
         }
-        let kernel = NarrowAdd::compile(
+        let Program::Pointwise(code) = self.program else {
+            unreachable!("validated packed arithmetic")
+        };
+        let kernel = NarrowBinary::compile(
             &self.backend,
             inputs.map(|input| input.shape.to_vec()),
             format,
             geometry,
+            code,
         )?;
         let Compiled::Narrow(kernel) = cache.insert(Compiled::Narrow(kernel)) else {
-            unreachable!("just installed the narrow Add executable")
+            unreachable!("just installed the packed arithmetic executable")
         };
         kernel.run(inputs, output)
     }
 }
 
-impl NarrowAdd {
+impl NarrowBinary {
     fn run(&self, inputs: [&TensorView<'_>; 2], output: &mut TensorMut<'_>) -> Result<()> {
         let sources = inputs.map(|input| {
             // SAFETY: the validated nonempty input spans its logical dense bytes.
@@ -783,7 +803,7 @@ impl NarrowAdd {
                             .handle
                             .run(&pointers, &[destination.cast()], &mut error);
                     if status != 0 {
-                        return Err(super::diagnostic("execute narrow Add", &error));
+                        return Err(super::diagnostic("execute packed arithmetic", &error));
                     }
                     Ok(())
                 },
@@ -808,19 +828,19 @@ mod tests {
             let b = g.create_value(dtype, vec![n, width]);
             let y = g.create_value(dtype, vec![m, width]);
             let node = Node::new(NodeId(0), "Add", vec![Some(a), Some(b)], vec![y]);
-            assert!(claims_narrow_add(&node, &g, 29));
+            assert!(narrow_binary_code(&node, &g, 29).is_some());
             g.value_mut(b).set_shape(vec![width]);
-            assert!(claims_narrow_add(&node, &g, 29));
+            assert!(narrow_binary_code(&node, &g, 29).is_some());
             g.value_mut(a).set_shape(vec![m, Dim::Static(1)]);
             g.value_mut(b).set_shape(vec![Dim::Static(1), n]);
             g.value_mut(y).set_shape(vec![m, n]);
-            assert!(!claims_narrow_add(&node, &g, 29));
+            assert!(narrow_binary_code(&node, &g, 29).is_none());
         }
     }
 
     #[test]
     fn narrow_add_rejects_broadcast_output_beyond_gpu_indexing() {
-        assert!(!supports_narrow_add(
+        assert!(!supports_narrow_binary(
             &static_shape([65_536, 1]),
             &static_shape([1, 65_536])
         ));

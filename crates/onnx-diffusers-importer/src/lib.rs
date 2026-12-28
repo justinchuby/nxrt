@@ -134,7 +134,9 @@ impl Component {
 mod tests;
 
 mod unet;
-pub use unet::{AudioUnet, DreamLite, Kandinsky3, StableCascade, UnetGraph, VideoUnet};
+pub use unet::{
+    AudioUnet, DreamLite, Kandinsky3, StableCascade, UnetGraph, VideoCompute, VideoUnet,
+};
 
 mod spatial;
 pub use spatial::ComponentGraph;
@@ -144,7 +146,9 @@ pub use vae::DecoderGraph;
 mod tokenizer;
 mod workflow;
 pub use nxrt_mobius::state::PhiloxSeed;
-pub use workflow::{NoiseInput, TokenPipelineOptions, import_diffusers, import_token_pipeline};
+pub use workflow::{
+    NoiseInput, TokenPipelineOptions, import_animatediff, import_diffusers, import_token_pipeline,
+};
 mod flow;
 pub use flow::aura::import_auraflow;
 pub use flow::chroma::import_chroma;

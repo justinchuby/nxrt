@@ -16005,7 +16005,10 @@ fn check_narrow_add(
     ] {
         let rhs = [midpoint, 1., -1.];
         let right = tensor(dtype, &[1, 3], &rhs)?;
-        for rows in [1, 0, 3] {
+        for (rows, op) in [1, 0, 3]
+            .into_iter()
+            .flat_map(|n| ["Add", "Sub", "Mul"].map(|op| (n, op)))
+        {
             let mut graph = Graph::new();
             graph.set_opset_import("", 13);
             let left_rows = Dim::Symbolic(graph.intern_symbol("rows"));
@@ -16022,7 +16025,7 @@ fn check_narrow_add(
             graph.set_outputs(vec![output]);
             graph.insert_node(Node::new(
                 NodeId(0),
-                "Add",
+                op,
                 vec![Some(a), Some(b)],
                 vec![output],
             ));
@@ -16031,7 +16034,13 @@ fn check_narrow_add(
             let lhs = &[1., -2., 4.][..rows];
             let expected: Vec<_> = lhs
                 .iter()
-                .flat_map(|&a| rhs.into_iter().map(move |b| a + b))
+                .flat_map(|&a| {
+                    rhs.into_iter().map(move |b| match op {
+                        "Mul" => a * b,
+                        "Sub" => a - b,
+                        _ => a + b,
+                    })
+                })
                 .collect();
             let expected = tensor(dtype, &[rows, 3], &expected)?;
             for columns in [1, 3, 1] {
@@ -16052,7 +16061,7 @@ fn check_narrow_add(
             let incompatible = tensor(dtype, &[rows, 2], &vec![0.; rows * 2])?;
             let error = session
                 .run(&[("left", &incompatible), ("right", &right)])
-                .expect_err("incompatible narrow Add operands must fail even with an empty axis");
+                .expect_err("incompatible packed operands must fail even with an empty axis");
             assert!(format!("{error:#}").contains("broadcast"), "{error:#}");
         }
     }
@@ -21437,10 +21446,23 @@ fn strict_packed_spatial_convolutions() -> anyhow::Result<()> {
         // Complete pointwise tiles can cross rows and span many channels.
         .chain([
             ((2, 4, 1, 24, 1), 64, 96, true),
+            // An odd row stride, an exact 8-pixel tail and two different
+            // partial windows. The 33rd pixel belongs to the second group.
+            ((2, 3, 1, 11, 1), 24, 48, true),
+            ((2, 8, 1, 10, 1), 24, 48, true),
+            ((1, 8, 1, 9, 1), 24, 48, false),
+            ((2, 1, 1, 15, 1), 16, 32, false),
+            ((2, 4, 1, 9, 1), 32, 32, true),
             // Padded tensor tiles cover four rows, two rows or a fraction of a row.
             ((2, 4, 1, 8, 3), 32, 32, true),
             ((1, 6, 1, 16, 3), 64, 32, true),
             ((2, 3, 1, 64, 3), 32, 64, true),
+            // Fragments can wrap to the next row inside one matrix tile.
+            // Exercise both incomplete vectors and a partially occupied tile.
+            ((1, 5, 1, 24, 3), 32, 32, false),
+            ((2, 3, 1, 12, 3), 32, 32, true),
+            ((1, 5, 1, 11, 3), 32, 64, true),
+            ((3, 3, 1, 5, 3), 32, 32, false),
             // Cross both input and output bank offsets on a wide spatial grid.
             ((2, 4, 1, 64, 3), 64, 128, true),
             // A second wide output tile must use its own bias and filter offsets.
@@ -21553,7 +21575,7 @@ fn strict_packed_spatial_convolutions() -> anyhow::Result<()> {
                     "{dtype:?} height={height} stride={stride} sign={sign}"
                 );
             }
-            if stride == 1 && height >= 3 && kernel_width == 3 && width % 8 == 0 {
+            if stride == 1 && height >= 3 && kernel_width == 3 && (width % 8 == 0 || inputs == 32) {
                 // A padded tap must be skipped, even with nonfinite weights.
                 let ones = Tensor::from_raw(dtype, xs, &encode(&vec![1.; values.len()]))?;
                 let mut weights = vec![0.; ws.iter().product()];

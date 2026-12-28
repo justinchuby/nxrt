@@ -136,6 +136,22 @@ fn contract(dtype: &str, dims: &[usize]) -> Result<TensorContract> {
     })
 }
 
+// Both frame sequences and stills publish normalized, channel-first RGB.
+fn rgb_output(contract: TensorContract, sequence: bool) -> nxrt_metadata::WorkflowOutput {
+    nxrt_metadata::WorkflowOutput {
+        contract,
+        role: if sequence {
+            WorkflowOutputRole::Video
+        } else {
+            WorkflowOutputRole::Image
+        },
+        family: nxrt_metadata::WorkflowOutputFamily::Materialized,
+        value_range: Some(nxrt_metadata::PixelValueRange::ZeroToOne),
+        stage: nxrt_metadata::OutputStage::PreAdapter,
+        media: None,
+    }
+}
+
 fn transform(
     name: &'static str,
     limits: GraphLimits,
@@ -172,17 +188,30 @@ pub fn import_token_pipeline(
     admission: Arc<dyn ExternalMappingAdmission>,
     o: TokenPipelineOptions,
 ) -> Result<ModelArtifact<WeightStore>> {
-    assemble(root, admission, o, false)
+    assemble(root, admission, o, false, None)
 }
 
-/// Include bounded tokenizer assets for application-side prompt preparation.
+/// Bind the packaged tokenizers to the workflow for direct text requests.
 /// The numerical workflow receives padded IDs in negative-first batch order.
 pub fn import_diffusers(
     root: &Path,
     admission: Arc<dyn ExternalMappingAdmission>,
     options: TokenPipelineOptions,
 ) -> Result<ModelArtifact<WeightStore>> {
-    assemble(root, admission, options, true)
+    assemble(root, admission, options, true, None)
+}
+
+/// Assemble one clip from a Stable Diffusion base directory and a complete
+/// UNetMotionModel checkpoint. The batch axis is the ordered frame axis.
+/// The base UNet weights are not required. Both noise and RGB use TCHW.
+pub fn import_animatediff(
+    root: &Path,
+    motion: &Path,
+    compute: VideoCompute,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: TokenPipelineOptions,
+) -> Result<ModelArtifact<WeightStore>> {
+    assemble(root, admission, options, true, Some((motion, compute)))
 }
 
 fn assemble(
@@ -190,8 +219,17 @@ fn assemble(
     admission: Arc<dyn ExternalMappingAdmission>,
     o: TokenPipelineOptions,
     with_assets: bool,
+    motion: Option<(&Path, VideoCompute)>,
 ) -> Result<ModelArtifact<WeightStore>> {
     let i = inspect_diffusers(root, o.config_limits)?;
+    if motion.is_some() {
+        ensure!(
+            i.pipeline == Pipeline::StableDiffusionPipeline
+                && matches!(o.noise, NoiseInput::Supplied | NoiseInput::Philox)
+                && (2..=4096).contains(&o.batch),
+            "AnimateDiff requires a Stable Diffusion base and supplied or Philox noise for 2 to 4096 frames"
+        );
+    }
     let flow = i.pipeline == Pipeline::FluxPipeline;
     ensure!(
         flow == o.t5_tokens.is_some(),
@@ -302,7 +340,19 @@ fn assemble(
     };
 
     let prep = Stage::policy("prepare", shape.prepare(limits, guided, f)?);
-    let denoiser = if let Some(grid) = geometry {
+    let denoiser = if let Some((dir, compute)) = motion {
+        let video = VideoUnet {
+            compute,
+            batch: if guided { 2 } else { 1 },
+            frames: b,
+            height: h,
+            width: w,
+            tokens: i.components[&Role::TextEncoder]
+                .dimension("max_position_embeddings")?
+                .try_into()?,
+        };
+        Stage::learned("unet", video.motion_frames(dir, &o, admission.clone(), &i)?)?
+    } else if let Some(grid) = geometry {
         Stage::learned(
             "transformer",
             i.import_flow_transformer(grid, None, o.weight_limits, limits, admission.clone())?,
@@ -385,11 +435,18 @@ fn assemble(
     )];
     let (conditioned, clip, prediction) =
         conditioning(root, &i, &o, admission, image, geometry, &mut stages)?;
-    let mut workflow = scheduled(conditioned.state("state", cell.clone()), schedule.rows)?.output(
-        "image",
-        WorkflowOutputRole::Tensor,
-        contract("float32", &image)?,
-    );
+    let mut workflow = scheduled(conditioned.state("state", cell.clone()), schedule.rows)?
+        .output_raw(
+            "image",
+            rgb_output(
+                contract("float32", &image)?,
+                motion.is_some()
+                    || matches!(
+                        o.noise,
+                        NoiseInput::FrameWalk | NoiseInput::AnchoredFrameWalk
+                    ),
+            ),
+        );
     body.push(prediction);
     let estimate = if guided {
         stages.push(Stage::policy("guidance", shape.guidance(limits, f)?));
@@ -610,26 +667,45 @@ fn assemble(
     };
     let mut builder = MetadataBuilder::new().workflow(workflow.build()?);
     if let Some(assets) = assets {
+        use nxrt_metadata::schema::{PreprocessingSpec, TextRow, TextTokenization};
+        let mut preprocessing = PreprocessingSpec::default();
         let mut artifacts = Vec::new();
         for (name, bytes) in assets {
+            let (input, component) = match name {
+                "tokenizer.json" => ("input_ids", "clip"),
+                "tokenizer_2.json" => ("input_ids_2", if flow { "t5" } else { "clip2" }),
+                _ => anyhow::bail!("unknown text tokenizer {name}"),
+            };
+            let mut rows = vec![TextRow::Empty; if guided { o.batch } else { 0 }];
+            rows.extend(std::iter::repeat_n(TextRow::Prompt, o.batch));
+            preprocessing.text.insert(
+                input.into(),
+                TextTokenization {
+                    component: component.into(),
+                    tokenizer: name.into(),
+                    rows,
+                },
+            );
             model = model.asset(name, bytes.into())?;
             artifacts.push(nxrt_metadata::schema::TokenizerArtifact {
                 location: name.into(),
                 format: nxrt_metadata::TokenizerArtifactFormat::HuggingFaceJson,
             });
         }
-        builder = builder.package(nxrt_metadata::PackageFacts {
-            tokenizer: Some(nxrt_metadata::TokenizerFacts {
-                algorithm: Some("bpe".into()),
-                byte_level: true,
-                vocab_size: Some(usize::try_from(
-                    i.components[&Role::TextEncoder].dimension("vocab_size")?,
-                )?),
-                artifacts,
-                special_tokens: None,
-            }),
-            ..Default::default()
-        });
+        builder = builder
+            .preprocessing(preprocessing)
+            .package(nxrt_metadata::PackageFacts {
+                tokenizer: Some(nxrt_metadata::TokenizerFacts {
+                    algorithm: Some("bpe".into()),
+                    byte_level: true,
+                    vocab_size: Some(usize::try_from(
+                        i.components[&Role::TextEncoder].dimension("vocab_size")?,
+                    )?),
+                    artifacts,
+                    special_tokens: None,
+                }),
+                ..Default::default()
+            });
     }
     let metadata = builder.build()?;
     Ok(model.metadata(metadata)?.finish()?)

@@ -299,13 +299,8 @@ impl Bindings<'_, Config> {
                 })
             })
             .collect::<Result<_>>()?;
-        let geometry = c
-            .motion
-            .as_ref()
-            .map(|m| m.geometry)
-            .or_else(|| c.temporal.as_ref().map(|t| t.geometry));
         Ok(ConditionalUnet {
-            clips: geometry.map(|g| [g.batch as i64, g.frames as i64]),
+            clips: c.video_profile().map(|g| [g.batch as i64, g.frames as i64]),
             output_channels: c.output_channels,
             channels: c.channels,
             input: self.conv("conv_in", c.channels, first, 3, 1)?,

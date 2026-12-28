@@ -1615,7 +1615,10 @@ let outputs = lane.run(RegionInputs::Tensors(&feeds))?;
 ```
 
 Each compiled Device writer must authorize private, in-place updates of
-both buffers. Omit past tensors from the feeds. Each writer checks its own
+both buffers. The ordinary binding plan tracks both ends of each pair.
+Omit past tensors from the feeds. Supplying a private input a second time
+fails before any upload or writer runs. Private results occupy their original
+output slots and return `None`. Each writer checks its own
 positions against its committed length. Supply the same contiguous range to
 each. When writers share one position input, the first uploads and seals it
 once. Later writers borrow that exact read-only Device allocation after its
@@ -1827,8 +1830,10 @@ the copy path. Caller inputs and initializers retain their original owners.
   sequence. Each submission binds prior
   results as residents and uses precomputed producer ports for results within
   the sequence, including non-adjacent producers. Admission checks all links
-  before enqueue. Certified single calls follow the same path. Other calls
-  retain per-call scratch budgets and fences. The `session.device_sequence`
+  before enqueue. A single certified call uses the same admission checks
+  and the same inline pending storage and completion as a single call with
+  dynamic scratch. Only longer eager batches need a dispatch table. Dynamic
+  calls retain per-call scratch budgets and fences. The `session.device_sequence`
   trace records the number of certified calls in `calls`. Ordinary `run` stays eager.
 - After a successful stream submission (including a single call with
   dynamic scratch) or any fixed-sequence replay, the calling thread
@@ -1847,15 +1852,25 @@ the copy path. Caller inputs and initializers retain their original owners.
   A lane borrows the session exclusively and retains the Device stream across
   runs on the same thread. Retained lanes reclaim exact-size eager port
   allocations after the last consumer or readback and recheck dynamic scratch
-  requests on every call. A streamed Device result consumed privately by
-  Native regions can reuse a Host readback port on this lane. Eager and
-  fixed-sequence downloads borrow only exact-size backing from the same
-  allocating provider. The transfer owns it through the fence. The final
-  reader returns it to the lane, a size or owner miss releases incompatible
-  idle ports, and an ambiguous transfer quarantines the loan. A graph result
-  keeps independent backing even if it is also a Host input. Host-only plans
-  never open a stream. Temporary Host
-  arenas still require a fully synchronous plan without Device calls.
+  requests on every call. A Device result consumed privately by Native
+  regions can reuse a Host readback port on this lane. For a synchronous
+  kernel the planner binds a private result with one Host destination
+  directly to that destination during Compute. Several readers on the
+  same provider share it. Public results and multiple destinations keep
+  the normal publication path. Synchronous, streamed and fixed-sequence
+  downloads borrow only exact-size backing from the same provider. The
+  transfer owns it through the fence. The final reader returns it to the
+  lane, a size or owner miss releases incompatible idle ports, and an
+  ambiguous transfer quarantines the loan. Host-only plans never open a
+  stream. Temporary Host arenas still require a fully synchronous plan
+  without Device calls.
+- A completed Device download has one owner. The same Rust port carries
+  the allocation and its provider through eager execution, replay, fixed
+  append and reserved state export. An earlier reader or a different
+  provider gets its own copy. Only the last matching reader can move the
+  backing into a tensor. A graph result stays independent of the lane
+  even when a Host region also reads it. Immutable snapshots and retained
+  uploads can still share their owners.
 - Retained lanes automatically reuse fixed bindings when one eligible
   certified eager batch already contains all Device work. This doesn't
   lengthen the eager submission or allocate a second set of ports.

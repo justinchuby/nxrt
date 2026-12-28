@@ -7,11 +7,22 @@ Graph kernels use the same typed lookup during partitioning and compilation.
 The [native bridge](native) exposes ML Drift primitives through
 [`mldrift.h`](../nxrt-mldrift-sys/include/mldrift.h).
 
-On supported Metal devices, aligned dense FP16 and BF16 3×3 convolutions
+On supported Metal devices, dense FP16 and BF16 3×3 convolutions with
+unit stride and dilation, one-pixel padding and channel counts divisible by 32
 read the original OIHW filter in blocks of 16 input channels. The kernel
-stages a local pixel tile in matching tap order and accumulates in FP32.
+stages four eight-pixel fragments per tile and accumulates in FP32.
+Fragments can come from different rows. Each one checks its own left
+and right boundaries. Rows that end inside a four-element vector use
+individual half elements from the original packed buffer.
 This changes reduction order, so results can differ from the scalar path.
 No transformed filter or full im2col buffer is required.
+
+For packed FP16 and BF16 pointwise convolutions on Metal, the SIMD
+kernel treats the dense spatial plane as one dimension. It needs at
+least eight pixels, input channels divisible by eight and output channels
+divisible by 16. The last partial matrix reads an overlapping window
+and writes only new pixels. It uses 128 bytes of local storage and
+requires no padding of individual rows.
 
 For compact Metal graphs, immediately recycling scratch buffers can
 force independent branches to wait for a previous read. The automatic
@@ -87,14 +98,18 @@ On backends with subgroup support, Drift can fold a private trailing-axis
 `pkg.nxrt._private.drift::FusedMatMul`. It leaves shared transposes and packed
 projection candidates intact; direct `com.microsoft::FusedMatMul` ingress is unchanged.
 
-Standard ONNX `Add` accepts FP16 and BF16 operands with matching dtypes
+Standard ONNX `Add`, `Sub` and `Mul` accept FP16 and BF16 operands of the same dtype
 and checked broadcasting. Arithmetic is performed in FP32, then rounded to
-the original dtype at each `Add` output in both partition and per-node
+the original dtype at each operator output in both partition and per-node
 execution. This preserves intermediate rounding for ingress-lowered `BiasAdd`.
 Whole-graph execution requires a statically verified, nonempty broadcast;
 per-node execution also checks concrete broadcasts but only claims outputs whose
 element count is bounded by the declared shape. A static zero axis proves an
 empty output even when other extents are dynamic.
+
+Static packed `Expand` uses zero strides on broadcast axes and preserves
+the original half bits. Standalone `Expand` copies sub-word elements
+directly in host-accessible memory.
 
 ## Verify on Metal
 
@@ -141,8 +156,10 @@ widths divisible by eight up to 128. Partial tiles overlap their
 predecessors and suppress duplicate keys and output writes.
 
 For widths of at least 40, four SIMD groups can share the value matrix
-across 32 queries when the device has enough workgroup memory. This
-requires at least 512 keys or 256 queries. Below 128 queries, the query
+across 32 queries when the device has enough workgroup memory. For head
+widths of 96–128 the FP32 output tile reuses the 32×32 probability buffer
+after the last value product, saving 4 KiB per workgroup. The cooperative
+path requires at least 512 keys or 256 queries. Below 128 queries, the query
 count must also be a multiple of 32 for the cooperative path. Masking,
 windows, soft caps and cache updates retain their existing kernels.
 

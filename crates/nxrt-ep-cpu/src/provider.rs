@@ -1554,6 +1554,17 @@ impl ExecutionProvider for CpuExecutionProvider {
         passes
     }
 
+    fn host_output_domain(self: std::sync::Arc<Self>) -> Option<nxrt_ep_api::HostOutputDomain> {
+        if !self.initialized {
+            return None;
+        }
+        let context = self.context.clone();
+        // SAFETY: compiler forks share this immutable CPU execution context,
+        // including the exact managed resources or raw backing used by both
+        // allocate and deallocate. The consumer checks the device separately.
+        Some(unsafe { nxrt_ep_api::HostOutputDomain::new(self, context) })
+    }
+
     fn host_payload_funding(&self) -> Option<nxrt_ep_api::HostPayloadFunding> {
         self.context
             .resources

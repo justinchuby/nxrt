@@ -121,7 +121,7 @@ cut needs to survive device teardown or transfer to a sibling session.
 
 ```rust
 let fixed = SessionResources::from(order)
-    .fixed_bundle_feedback(capacity, limits, host.clone());
+    .fixed_bundle_feedback(FixedPoolAllocation::OnDemand, capacity, limits, host.clone());
 // Use these resources for InvocationSession::new or a package component.
 let mut entry = ManagedEntrypoint::default();
 entry.components.insert("step", &fixed);
@@ -132,7 +132,13 @@ let programs = ManagedWorkflow::open_package_group(path, &[entry], options)?;
   Use dense checkpoints, static ports, inline constants and a provider
   that accepts exact transfer and a movable instance. Incompatible profiles
   and tensor EPContext policies fail during preparation. Inspect
-  `InvocationSession::fixed_feedback()` for the provider and pool size.
+  `InvocationSession::fixed_feedback()` for the provider, logical state
+  bytes and capacity. Its `resident` field reports the current pool, if any.
+- All policies compile and check static capacity and cold transfer limits
+  at open. Deferred allocation requires a movable factory. An EP without
+  one can decline so the next EP can try. Compilation errors stop selection.
+  Every bind checks actual storage. A failed bind leaves the factory and
+  published cut available for retry.
 - `device_inputs` covers all ordinary inputs plus a cold seed.
   `host_staging` covers all ordinary outputs plus the entire successor.
   These limits apply per invocation. Bank capacity is separate. Managed
@@ -142,6 +148,23 @@ let programs = ManagedWorkflow::open_package_group(path, &[entry], options)?;
   most one movable bank across Host cuts. A thread-local snapshot stays
   within a private run. A fork may reuse a replica while the entire tuple
   matches. Without one complete match the receiver uploads all fields.
+
+Choose a private pool lifetime per component with `FixedPoolAllocation`.
+
+|Policy|Allocate|Release|State across components|
+|---|---|---|---|
+|`Eager`|At open|Explicit park if supported, or drop|Can borrow exact peer banks|
+|`OnDemand`|At first use|Explicit park or drop|Can borrow exact peer banks|
+|`Scoped`|At the start of each chain|Finish, switch, error or drop|Complete private Host cut|
+
+Use `Scoped` when the individual pools fit but their sum would exceed
+the budget. In one frame, consecutive complete replacements by the same
+component share a pool. If either endpoint is scoped, switching components
+materializes the pending tuple before binding the receiver. A scoped
+producer releases its pool at this boundary. The private Host cut becomes
+visible only after outer publication. A single raw call owns one chain.
+Retained components keep their pools even when a scoped neighbor runs.
+Other frames and external device leases have separate lifetimes.
 
 `InvocationSession::invoke` and `BoundInvocation::apply` return exact Host
 state after each call. The managed interpreter uses `SlotFrame` to delay
@@ -161,7 +184,7 @@ A frame borrows its component map exclusively. It holds at most one pending
 tuple and one set of Host destinations, reserved before the first dispatch.
 A tensor-only node can run between steps without touching the tuple.
 
-When switching fixed components, match the entire group by logical slot
+When switching between retained fixed components, match the entire group by logical slot
 name, owner and field schema. Graph port names and order may differ. The
 receiving EP must accept the immutable bank on the same device. Apply the
 field permutation to the empty Host destinations, or reserve fresh ones
@@ -170,7 +193,7 @@ EP decline takes the Host path. A conflicting owner or schema fails the
 call. An allocation or dispatch failure after acceptance aborts the frame
 without replay. Partial updates use ordinary per-call execution.
 
-The same rule applies between turns. At a Host boundary a fixed writer
+The same rule applies between turns. At a Host boundary a retained fixed writer
 prefers its local replica. On a miss it checks the other fixed writers in
 the frame for a single exact match in producer slot order. An unrelated
 component, a new value with identical bytes or a mixture of two versions
@@ -189,6 +212,39 @@ let (frame, second) = frame.apply("step", &[("x", first["score"].as_tensor().unw
 let candidate = frame.finish()?;
 // Publish the candidate and selected outputs together under the outer writer.
 ```
+
+### Relinquish idle fixed buffers
+
+A long wait between turns should not force a host to choose between
+keeping every feedback buffer resident and unloading the model. At an
+idle boundary the caller can explicitly relinquish the pools.
+
+```rust
+let released = workflow.park_fixed_feedback();
+for (component, pool) in released {
+    record_pool(component, pool.bank_bytes, pool.staging_bytes);
+}
+// A later turn supplies the same committed state.
+let outputs = workflow.run_tensors(&mut state, inputs)?;
+```
+
+`InvocationSession` and `BoundInvocation` return the released pool, if
+any. `ManagedComponents` and `ManagedWorkflow` report released pools by
+component. Exclusive access excludes an active frame. Components without
+a reusable EP factory keep their execution instance. Calling again on a
+parked component releases nothing.
+
+Parking drops the execution instance and its replica together. It keeps
+the compiled factory, bindings, placement and caller-owned Host snapshots.
+The report covers relinquished banks and staging. Consult the governor
+for completed reclamation and account separately for compiled programs,
+driver allocations and Host results.
+
+Only an invoked component rebinds. The original capacity, state size and
+movability checks apply again before dispatch. A failed bind leaves the
+factory available for retry. Earlier components may have reacquired their
+pools, but the turn publishes nothing. Retry from the same committed cut
+after restoring capacity. The usual peer sharing rules apply on resume.
 
 ### Direct fixed programs
 

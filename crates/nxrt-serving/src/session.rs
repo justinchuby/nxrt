@@ -31,9 +31,6 @@ pub struct SessionRegistry {
     /// only map any of them consults.
     leases: Arc<SessionLeases>,
     max_sessions: usize,
-    /// Where the size of the map is reported. Bound once at construction so
-    /// that no mutation site can pick a different destination.
-    gauge: SessionGauge,
 }
 
 /// Where the registry reports that the number of live conversations changed.
@@ -76,6 +73,9 @@ impl SessionGauge {
 
 #[derive(Debug)]
 struct SessionRegistryInner {
+    // The last owner of the map retires the remaining count, even if the
+    // worker and request drop their registry handles concurrently.
+    gauge: SessionGauge,
     sessions: HashMap<String, SessionEntry>,
     access_clock: u64,
 }
@@ -183,10 +183,10 @@ impl SessionRegistry {
             inner: Arc::new(Mutex::new(SessionRegistryInner {
                 sessions: HashMap::new(),
                 access_clock: 0,
+                gauge,
             })),
             leases: SessionLeases::new(),
             max_sessions,
-            gauge,
         }
     }
 
@@ -267,18 +267,17 @@ impl SessionRegistry {
             return Err(SessionRegistryError::AlreadyBound);
         }
         let evicted = self.make_room(&mut inner)?;
-        inner.bind(client_id, binding, &self.gauge);
+        inner.bind(client_id, binding);
         Ok(evicted)
     }
 
-    /// Publish a fork without removing any existing conversation. The capacity
-    /// decision and binding share one lock, so concurrent publishers cannot
-    /// overshoot the bound or evict the source they are copying.
-    pub fn insert_fork(
+    /// Reserve a publication decision without evicting any conversation.
+    /// The closure holds the registry lock. Only check cancellation and
+    /// publish here. Drop it before running any cleanup or sending a reply.
+    pub(crate) fn prepare_fork(
         &self,
         client_id: String,
-        binding: ModelSessionPlacement,
-    ) -> Result<(), SessionRegistryError> {
+    ) -> Result<impl FnOnce(ModelSessionPlacement) + '_, SessionRegistryError> {
         let mut inner = self.lock()?;
         if inner.sessions.contains_key(&client_id) {
             return Err(SessionRegistryError::AlreadyBound);
@@ -288,8 +287,7 @@ impl SessionRegistry {
                 bound: self.max_sessions,
             });
         }
-        inner.bind(client_id, binding, &self.gauge);
-        Ok(())
+        Ok(move |binding| inner.bind(client_id, binding))
     }
 
     pub fn publish_migration(
@@ -323,7 +321,7 @@ impl SessionRegistry {
             return Ok(SessionClaim::Existing(existing));
         }
         let evicted = self.make_room(&mut inner)?;
-        inner.bind(client_id, binding, &self.gauge);
+        inner.bind(client_id, binding);
         Ok(SessionClaim::Claimed { evicted })
     }
 
@@ -373,7 +371,7 @@ impl SessionRegistry {
             .acquire(binding.clone(), client_id)
             .map_err(SessionCloseError::Busy)?;
         let removed = inner
-            .unbind(client_id, &self.gauge)
+            .unbind(client_id)
             .expect("entry read under the same lock");
         debug_assert_eq!(
             removed.binding, binding,
@@ -433,7 +431,7 @@ impl SessionRegistry {
         if inner.sessions.len() < self.max_sessions {
             return Ok(None);
         }
-        evict_lru(inner, &self.leases, &self.gauge).map(Some)
+        evict_lru(inner, &self.leases).map(Some)
     }
 }
 
@@ -463,7 +461,7 @@ impl SessionRegistryInner {
     /// from the `HashMap` call itself makes the gauge a function of what the map
     /// actually did — a rebind that displaces an entry is a replacement, not an
     /// addition, and is reported as neither.
-    fn bind(&mut self, client_id: String, binding: ModelSessionPlacement, gauge: &SessionGauge) {
+    fn bind(&mut self, client_id: String, binding: ModelSessionPlacement) {
         self.access_clock = self.access_clock.saturating_add(1);
         let last_access = self.access_clock;
         let displaced = self.sessions.insert(
@@ -474,7 +472,7 @@ impl SessionRegistryInner {
             },
         );
         if displaced.is_none() {
-            gauge.added(1);
+            self.gauge.added(1);
         }
     }
 
@@ -483,22 +481,18 @@ impl SessionRegistryInner {
     /// The counterpart of [`SessionRegistryInner::bind`], and the only place an
     /// entry leaves the map while the registry is alive: eviction and close
     /// both go through it, so neither can decrement twice or forget to.
-    fn unbind(&mut self, client_id: &str, gauge: &SessionGauge) -> Option<SessionEntry> {
+    fn unbind(&mut self, client_id: &str) -> Option<SessionEntry> {
         let removed = self.sessions.remove(client_id);
         if removed.is_some() {
-            gauge.removed(1);
+            self.gauge.removed(1);
         }
         removed
     }
 }
 
-impl Drop for SessionRegistry {
+impl Drop for SessionRegistryInner {
     fn drop(&mut self) {
-        if Arc::strong_count(&self.inner) == 1
-            && let Ok(inner) = self.inner.lock()
-        {
-            self.gauge.removed(inner.sessions.len());
-        }
+        self.gauge.removed(self.sessions.len());
     }
 }
 
@@ -530,7 +524,6 @@ impl Drop for SessionRegistry {
 fn evict_lru(
     inner: &mut SessionRegistryInner,
     leases: &Arc<SessionLeases>,
-    gauge: &SessionGauge,
 ) -> Result<SessionLeaseGuard, SessionRegistryError> {
     let mut candidates: Vec<(u64, &str, ModelSessionPlacement)> = inner
         .sessions
@@ -554,7 +547,7 @@ fn evict_lru(
         return Err(SessionRegistryError::AtCapacity { bound });
     };
     let removed = inner
-        .unbind(&client_id, gauge)
+        .unbind(&client_id)
         .expect("victim read under the same lock");
     debug_assert_eq!(
         &removed.binding,
@@ -1144,6 +1137,19 @@ mod tests {
             counter.load(Ordering::SeqCst)
         }
 
+        #[test]
+        fn worker_and_caller_share_one_registry_count_until_final_drop() {
+            let counter = counter();
+            let registry = SessionRegistry::with_local_gauge(2, &counter);
+            registry.insert("source".into(), binding(1)).unwrap();
+            let worker = registry.clone();
+            worker.prepare_fork("child".into()).unwrap()(binding(2));
+            drop(registry);
+            assert_eq!(live(&counter), 2);
+            drop(worker);
+            assert_eq!(live(&counter), 0);
+        }
+
         /// Churn at the bound is a replacement, not growth.
         ///
         /// The regression this pins had `insert` increment unconditionally while
@@ -1285,7 +1291,7 @@ mod tests {
             // through it is a replacement even if a caller ever reaches it.
             {
                 let mut inner = registry.lock().expect("registry lock");
-                inner.bind("sess-a".to_string(), binding(3), &registry.gauge);
+                inner.bind("sess-a".to_string(), binding(3));
             }
             assert_eq!(live(&counter), 1, "a displacement is not an addition");
             assert_eq!(registry.len(), 1, "and the map did not grow either");
@@ -1403,7 +1409,7 @@ mod tests {
     fn a_registry_built_the_production_way_reports_to_the_global_gauge() {
         let registry = SessionRegistry::new(4);
         assert!(
-            matches!(registry.gauge, SessionGauge::Global),
+            matches!(registry.lock().unwrap().gauge, SessionGauge::Global),
             "SessionRegistry::new must report to the process-global gauge",
         );
     }
@@ -1448,7 +1454,7 @@ mod tests {
         registry.insert("source".into(), source.clone()).unwrap();
         registry.insert("other".into(), other.clone()).unwrap();
         assert!(matches!(
-            registry.insert_fork("child".into(), binding(3)),
+            registry.prepare_fork("child".into()),
             Err(SessionRegistryError::ForkAtCapacity { bound: 2 })
         ));
         assert_eq!(registry.get("source").unwrap(), Some(source));
@@ -1456,7 +1462,7 @@ mod tests {
         assert_eq!(registry.len(), 2);
         assert_eq!(counter.load(std::sync::atomic::Ordering::SeqCst), 2);
         drop(registry.take_for_close("other").unwrap());
-        registry.insert_fork("child".into(), binding(3)).unwrap();
+        registry.prepare_fork("child".into()).unwrap()(binding(3));
         assert_eq!(registry.len(), 2);
         assert_eq!(counter.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
@@ -1475,7 +1481,9 @@ mod tests {
                 let barrier = barrier.clone();
                 tasks.push(scope.spawn(move || {
                     barrier.wait();
-                    registry.insert_fork(format!("child-{id}"), binding(id))
+                    registry
+                        .prepare_fork(format!("child-{id}"))
+                        .map(|publish| publish(binding(id)))
                 }));
             }
             barrier.wait();

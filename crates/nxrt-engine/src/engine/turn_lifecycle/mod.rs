@@ -22,9 +22,8 @@ mod native_participant;
 pub(crate) use native_participant::CudaOwnerSwapUndo;
 pub(crate) use native_participant::{
     NativeBufferedExecution, NativeCommittedTurn, NativeDecoderTurnParticipant,
-    NativePreparedSessionPrompt, NativeSessionTarget, NativeTurnBaseline,
-    NativeTurnOutputAuthority, NativeTurnPreparation, native_semantic_prefix_key,
-    native_state_boundary,
+    NativeSessionTarget, NativeTurnBaseline, NativeTurnOutputAuthority, NativeTurnPreparation,
+    native_semantic_prefix_key, native_state_boundary,
 };
 
 /// Map a turn execution error to its canonical [`TurnAbortReason`].

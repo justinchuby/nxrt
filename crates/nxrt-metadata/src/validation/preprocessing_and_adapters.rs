@@ -123,10 +123,69 @@ pub(super) fn validate_program_companion_roles(
     }
 }
 
+fn validate_text_inputs(metadata: &InferenceMetadata, errors: &mut Vec<String>) {
+    use crate::schema::{TensorDimension::Fixed, TextRow, WorkflowInputSource};
+    let Some(spec) = &metadata.preprocessing else {
+        return;
+    };
+    let mut sources = BTreeMap::new();
+    for (name, binding) in &spec.text {
+        let location = format!("preprocessing.text.{name}");
+        let Some(workflow) = metadata.pipeline.as_ref().map(|p| &p.workflow) else {
+            errors.push(format!("{location} requires a workflow"));
+            continue;
+        };
+        if !workflow.components.contains_key(&binding.component) {
+            errors.push(format!(
+                "{location} needs a declared component, got {:?}",
+                binding.component
+            ));
+        }
+        if sources
+            .insert(&binding.component, &binding.tokenizer)
+            .is_some_and(|old| old != &binding.tokenizer)
+        {
+            errors.push(format!(
+                "{location} conflicts with another tokenizer for component {:?}",
+                binding.component
+            ));
+        }
+        let declared = metadata
+            .package
+            .as_ref()
+            .and_then(|p| p.tokenizer.as_ref())
+            .is_some_and(|t| {
+                t.artifacts
+                    .iter()
+                    .any(|a| a.location == binding.tokenizer && a.format.is_standalone_json())
+            });
+        if !declared {
+            errors.push(format!(
+                "{location} must reference a declared standalone JSON tokenizer, got {:?}",
+                binding.tokenizer
+            ));
+        }
+        let valid = workflow.inputs.get(name).is_some_and(|input| {
+            let [Fixed(rows), Fixed(width)] = input.contract.shape.as_slice() else {
+                return false;
+            };
+            matches!(input.source, WorkflowInputSource::Application { .. })
+                && input.default.is_none()
+                && input.contract.dtype == "int64"
+                && *width > 0
+                && usize::try_from(*rows).ok() == Some(binding.rows.len())
+        });
+        if !valid || !binding.rows.contains(&TextRow::Prompt) {
+            errors.push(format!("{location} requires a prompt row and a matching fixed int64 [rows, tokens] application input without a default"));
+        }
+    }
+}
+
 pub(super) fn validate_preprocessing_workflow(
     metadata: &InferenceMetadata,
     errors: &mut Vec<String>,
 ) {
+    validate_text_inputs(metadata, errors);
     let Some(workflow) = metadata
         .pipeline
         .as_ref()

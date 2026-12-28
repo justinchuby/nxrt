@@ -95,8 +95,8 @@ and `--guidance-scale` as needed. FLUX also requires `--t5-tokens`.
 For guided profiles, `--guidance-scale` sets an overridable FP32 scalar
 workflow input named `guidance_scale`. Batch, geometry, steps and FLUX
 token length are fixed for this export profile.
-The package includes tokenizer assets. Supply padded token IDs and FP32
-noise at execution. With `--exclude-weights`, bind the original SafeTensors
+The package includes tokenizer assets. Supply a text prompt or padded token IDs
+and FP32 noise at execution. With `--exclude-weights`, bind the original SafeTensors
 shards separately for each graph, since component tensor names can overlap.
 
 Directory packages own independent copies of the weight files. On macOS,

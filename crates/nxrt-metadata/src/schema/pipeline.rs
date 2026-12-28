@@ -34,6 +34,10 @@ pub struct PipelineSpec {
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PreprocessingSpec {
+    /// Fixed token matrices keyed by workflow application input.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub text: BTreeMap<String, TextTokenization>,
+
     /// Typed still-image preprocessing program and its named tensor outputs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image: Option<VisionPreprocessingProgram>,
@@ -52,6 +56,25 @@ pub struct PreprocessingSpec {
     /// Typed audio preprocessing transform program and its named tensor outputs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio: Option<AudioPreprocessingProgram>,
+}
+
+/// Encode request text with the tokenizer declared for a workflow component.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TextTokenization {
+    pub component: String,
+    /// Location of a standalone JSON artifact in package.tokenizer.artifacts.
+    pub tokenizer: String,
+    /// One entry per output row, in the exact order consumed by the graph.
+    pub rows: Vec<TextRow>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TextRow {
+    Prompt,
+    /// Encode the empty string, including special tokens and padding.
+    Empty,
 }
 
 /// Generic pixel preprocessing program: an ordered transform pipeline plus the

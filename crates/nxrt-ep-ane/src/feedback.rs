@@ -326,6 +326,16 @@ impl AneExecutionProvider {
         links: &[(usize, usize)],
         capacity: FeedbackCapacity,
     ) -> Result<AneFeedback> {
+        self.prepare_feedback(graph, links, capacity)?
+            .instantiate(capacity)
+    }
+
+    fn prepare_feedback(
+        &self,
+        graph: &Graph,
+        links: &[(usize, usize)],
+        capacity: FeedbackCapacity,
+    ) -> Result<Arc<PreparedFeedback>> {
         capacity.validate()?;
         if links.is_empty() {
             return Err(error("feedback needs at least one input/output link"));
@@ -391,7 +401,7 @@ impl AneExecutionProvider {
                 })
             })
             .collect::<Result<Arc<[_]>>>()?;
-        Arc::new(PreparedFeedback {
+        Ok(Arc::new(PreparedFeedback {
             program,
             provider: self.clone(),
             feeds,
@@ -407,12 +417,57 @@ impl AneExecutionProvider {
                 shapes,
             },
             state_bytes,
-        })
-        .instantiate(capacity)
+        }))
     }
 }
 
 impl PreparedFeedback {
+    fn output_specs(&self) -> Result<Vec<&TensorSpec>> {
+        self.program
+            .target_tensors()
+            .iter()
+            .map(|&t| self.program.output(t).map_err(error))
+            .collect()
+    }
+
+    fn requirements(
+        &self,
+        capacity: FeedbackCapacity,
+        specs: &[&TensorSpec],
+    ) -> Result<(usize, usize)> {
+        let FeedbackCapacity { banks, lanes, .. } = capacity;
+        // The compiler may require additional padding. Check every binding
+        // before allocating, then charge the actual OS sizes independently.
+        let mut requested = Budget {
+            limit: capacity.max_buffer_bytes,
+            used: 0,
+        };
+        for feed in &self.feeds {
+            if matches!(self.inputs[feed.index], Port::Host(_)) {
+                requested.charge(&feed.spec, lanes)?;
+            }
+        }
+        for (&port, spec) in self.outputs.iter().zip(specs) {
+            if matches!(port, Port::Host(_)) {
+                requested.charge(spec, lanes)?;
+            }
+        }
+        let lane_bytes = requested.used / lanes;
+        let staging_capacity = requested.used;
+        for (o, (&port, spec)) in self.outputs.iter().zip(specs).enumerate() {
+            if let Port::State(slot) = port {
+                if self.restore_nan[o] || self.layout.shapes[slot] != self.output_shapes[o] {
+                    return Err(error(format!(
+                        "output {o} requires host restoration, use host feedback"
+                    )));
+                }
+                requested.charge(spec, banks)?;
+            }
+        }
+        let bank_bytes = (requested.used - staging_capacity) / banks;
+        Ok((lane_bytes, bank_bytes))
+    }
+
     fn instantiate(self: Arc<Self>, capacity: FeedbackCapacity) -> Result<AneFeedback> {
         capacity.validate()?;
         let FeedbackCapacity {
@@ -431,37 +486,9 @@ impl PreparedFeedback {
             links,
             ..
         } = &*self;
-        let shapes = &self.layout.shapes;
+        let specs = self.output_specs()?;
+        let (lane_bytes, bank_bytes) = self.requirements(capacity, &specs)?;
         let program = self.program.with_private_requests().map_err(error)?;
-        let specs = program
-            .target_tensors()
-            .iter()
-            .map(|&t| program.output(t).map_err(error))
-            .collect::<Result<Vec<_>>>()?;
-        // The compiler may require additional padding. Check every binding
-        // before allocating, then charge the actual OS sizes independently.
-        let mut requested = Budget {
-            limit: max_buffer_bytes,
-            used: 0,
-        };
-        for feed in feeds {
-            if matches!(inputs[feed.index], Port::Host(_)) {
-                requested.charge(&feed.spec, lanes)?;
-            }
-        }
-        for (&port, spec) in outputs.iter().zip(&specs) {
-            if matches!(port, Port::Host(_)) {
-                requested.charge(spec, lanes)?;
-            }
-        }
-        let lane_bytes = requested.used / lanes;
-        let staging_capacity = requested.used;
-        for (&port, spec) in outputs.iter().zip(&specs) {
-            if matches!(port, Port::State(_)) {
-                requested.charge(spec, banks)?;
-            }
-        }
-        let bank_bytes = (requested.used - staging_capacity) / banks;
         let mut staging = Vec::new();
         for _ in 0..lanes {
             let grant = self.provider.reserve_feedback(lane_bytes)?;
@@ -474,19 +501,12 @@ impl PreparedFeedback {
             }
             let mut host_outputs = Vec::new();
             for (o, spec) in specs.iter().enumerate() {
-                let restore_nan = self.restore_nan[o];
-                match outputs[o] {
-                    Port::State(slot) if restore_nan || shapes[slot] != self.output_shapes[o] => {
-                        return Err(error(format!(
-                            "output {o} requires host restoration, use host feedback"
-                        )));
-                    }
-                    Port::State(_) => (),
-                    Port::Host(_) => host_outputs.push(HostOutput {
+                if matches!(outputs[o], Port::Host(_)) {
+                    host_outputs.push(HostOutput {
                         data: budget.allocate(spec, grant.is_some())?,
                         shape: self.output_shapes[o].clone(),
-                        restore_nan,
-                    }),
+                        restore_nan: self.restore_nan[o],
+                    });
                 }
             }
             staging.push(Arc::new(Lane {

@@ -1468,6 +1468,48 @@ fn native_branch_materializes_a_strided_view_of_scoped_capture() {
 }
 
 #[test]
+fn native_output_moves_through_parent_dispatch_across_branch_changes() {
+    let weights = Arc::new(WeightStore::new());
+    let parent = provider(weights.clone());
+    let (graph, _) = if_graph();
+    let mut executor =
+        crate::session_build::build(graph, weights, parent, None, None, &Default::default())
+            .unwrap();
+    let noise = Tensor::from_f32(&[2], &[0.; 2]).unwrap();
+    let mut run = |branch, value| {
+        let condition = Tensor::from_raw(DataType::Bool, vec![], &[branch]).unwrap();
+        let bank = Tensor::from_f32(&[4], &[value; 4]).unwrap();
+        executor
+            .run(&[
+                ("noise", &noise),
+                ("condition", &condition),
+                ("bank", &bank),
+            ])
+            .unwrap()
+            .remove(0)
+    };
+    let _lock = phase_profile::globals_lock();
+    let enabled = phase_profile::enabled();
+    phase_profile::force_enabled(true);
+    let moved = || {
+        phase_profile::snapshot("kernel_sized.moved_host_bytes")
+            .unwrap_or_default()
+            .0
+    };
+    let before = moved();
+    let first = run(1, 1.);
+    let second = run(0, 3.);
+    let third = run(1, 7.);
+    let transferred = moved() - before;
+    phase_profile::force_enabled(enabled);
+    assert_eq!(first.to_vec_f32(), [2.; 4]);
+    assert_eq!(second.to_vec_f32(), [3.; 8]);
+    assert_eq!(third.to_vec_f32(), [8.; 4]);
+    // Concurrent tests can contribute to this process-wide counter.
+    assert!(transferred >= 64, "transferred {transferred} bytes");
+}
+
+#[test]
 fn native_output_retains_the_admitted_tensor_instead_of_copying_its_payload() {
     use nxrt_memory_api::{DeviceAllocator, DeviceKey, HostAllocator, MemoryError};
     use std::ptr::NonNull;
@@ -1513,6 +1555,7 @@ fn native_output_retains_the_admitted_tensor_instead_of_copying_its_payload() {
     ep.initialize(&EpConfig::default()).unwrap();
     let (graph, node) = if_graph();
     let kernel = compile(&graph, node, &ep);
+    let parent: Arc<dyn ExecutionProvider> = Arc::new(ep);
     let condition = Tensor::from_raw(DataType::Bool, vec![], &[1]).unwrap();
     let bank = Tensor::from_f32(&[4], &[1., 2., 3., 4.]).unwrap();
     let first = kernel
@@ -1528,7 +1571,7 @@ fn native_output_retains_the_admitted_tensor_instead_of_copying_its_payload() {
         "the returned bytes must use the admitted output Tensor allocation, not a new global Vec"
     );
     let next_bank = Tensor::from_f32(&[4], &[9.; 4]).unwrap();
-    let next = kernel
+    let mut next = kernel
         .execute_kernel_sized(
             &[view(&condition, &[]), view(&next_bank, &[1])],
             &[true],
@@ -1537,11 +1580,38 @@ fn native_output_retains_the_admitted_tensor_instead_of_copying_its_payload() {
         .unwrap();
     assert_eq!(floats(&first), [2., 3., 4., 5.]);
     assert_eq!(floats(&next), [10.; 4]);
+    // A separately initialized CPU uses the same hardware and even the
+    // same raw allocator here. Only the actual compiler fork is compatible.
+    let mut unrelated = CpuExecutionProvider::new()
+        .unwrap()
+        .with_memory(allocations.clone())
+        .unwrap();
+    unrelated.initialize(&EpConfig::default()).unwrap();
+    let unrelated: Arc<dyn ExecutionProvider> = Arc::new(unrelated);
+    let payload = &mut next[0].as_mut().unwrap().bytes;
+    let original = payload.as_ptr();
+    assert!(payload.take_allocation(&unrelated).is_none());
+    let snapshot = payload.clone();
+    assert!(payload.take_allocation(&parent).is_none());
+    drop(snapshot);
+    let buffer = payload
+        .take_allocation(&parent)
+        .expect("a unique child output must move into the parent execution context");
+    assert_eq!(buffer.as_ptr().cast::<u8>(), original);
+    assert!(payload.is_empty());
+    parent.deallocate(buffer).unwrap();
+    assert!(
+        !allocations
+            .live
+            .lock()
+            .unwrap()
+            .contains(&(original as usize))
+    );
     let cloned = first[0].as_ref().unwrap().bytes.clone();
     drop(first);
     drop(next);
     drop(kernel);
-    drop(ep);
+    drop(parent);
     assert!(allocations.live.lock().unwrap().contains(&pointer));
     assert_eq!(
         nxrt_ir::read_vec_le::<f32>(&cloned).unwrap(),

@@ -347,6 +347,12 @@ impl BoundInvocation {
         &self.session
     }
 
+    /// See [InvocationSession::park_fixed_feedback]. A private frame
+    /// holds an exclusive borrow until all of its steps are finished.
+    pub fn park_fixed_feedback(&mut self) -> Option<nxrt_ep_api::state_region::FeedbackStorage> {
+        self.session.park_fixed_feedback()
+    }
+
     fn evaluate(
         &mut self,
         base: &StateSlots,

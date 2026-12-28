@@ -2325,7 +2325,7 @@ impl PreparedDeviceReplayTurn<'_> {
         extents: &HashMap<SymbolId, usize>,
         owner: &Arc<dyn crate::ExecutionProvider>,
         source_turn: Option<&PreparedDeviceReplayTurn<'_>>,
-    ) -> Result<Vec<Option<crate::HostOutputBytes>>> {
+    ) -> Result<Vec<Option<PluginHostReadback>>> {
         self.progress
             .run(self.plan, inputs, extents, source_turn, owner)
     }

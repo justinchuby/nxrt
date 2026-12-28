@@ -47,7 +47,7 @@ pub mod gemm;
 pub mod host_buffer;
 mod host_output;
 pub mod host_parallel;
-pub use host_output::HostOutputBytes;
+pub use host_output::{HostOutputBytes, HostOutputDomain};
 #[doc(hidden)]
 pub mod device_recording;
 mod host_tensor_ref;

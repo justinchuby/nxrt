@@ -10,6 +10,12 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Counter {
+    pub prepared: Arc<AtomicUsize>,
+    pub eager: Arc<AtomicUsize>,
+    pub rebinds: Arc<AtomicUsize>,
+    pub refuse_bind: Arc<AtomicUsize>,
+    pub oversize: Arc<AtomicBool>,
+    pub no_factory: Arc<AtomicBool>,
     pub offers: Arc<AtomicUsize>,
     pub seeds: Arc<AtomicUsize>,
     pub fail: Arc<AtomicBool>,
@@ -31,11 +37,23 @@ impl FixedBundleCompiler for Counter {
         assert_eq!(graph.links.len(), 2);
         StateSupport::Whole
     }
+    fn prepare_movable(
+        &self,
+        _: &FixedBundleFeedback,
+        _: FeedbackCapacity,
+    ) -> EpResult<Option<Arc<dyn FixedBundleFactory>>> {
+        if self.no_factory.load(Relaxed) {
+            return Ok(None);
+        }
+        self.prepared.fetch_add(1, Relaxed);
+        Ok(Some(Arc::new(self.clone())))
+    }
     fn compile(
         &self,
         _: &FixedBundleFeedback,
         _: FeedbackCapacity,
     ) -> EpResult<Box<dyn FixedBundleKernel>> {
+        self.eager.fetch_add(1, Relaxed);
         Ok(Box::new(self.clone()))
     }
 }
@@ -66,7 +84,27 @@ impl FeedbackSnapshot for Pair {
 fn scalar(t: &TensorView) -> EpResult<f32> {
     Ok(f32::from_ne_bytes(to_dense_bytes(t)?.try_into().unwrap()))
 }
+impl FixedBundleFactory for Counter {
+    fn bind(self: Arc<Self>, capacity: FeedbackCapacity) -> EpResult<Box<dyn FixedBundleKernel>> {
+        assert_eq!(
+            (capacity.banks, capacity.lanes, capacity.max_buffer_bytes),
+            (2, 1, 24)
+        );
+        let n = self.rebinds.fetch_add(1, Relaxed) + 1;
+        if self.refuse_bind.load(Relaxed) == n {
+            return Err(EpError::KernelFailed("pool funding refused".into()));
+        }
+        Ok(Box::new((*self).clone()))
+    }
+}
+
 impl FixedBundleKernel for Counter {
+    fn factory(&self) -> Option<Arc<dyn FixedBundleFactory>> {
+        if self.no_factory.load(Relaxed) {
+            return None;
+        }
+        Some(Arc::new(self.clone()))
+    }
     fn into_movable(self: Box<Self>) -> Option<Box<dyn FixedBundleKernel + Send>> {
         Some(self)
     }
@@ -75,7 +113,7 @@ impl FixedBundleKernel for Counter {
             banks: 2,
             lanes: 1,
             state_bytes: 8,
-            bank_bytes: 16,
+            bank_bytes: if self.oversize.load(Relaxed) { 17 } else { 16 },
             staging_bytes: 8,
         }
     }

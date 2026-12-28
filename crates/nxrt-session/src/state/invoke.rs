@@ -180,14 +180,26 @@ impl InvocationSession {
             Execution::Tensor(_) | Execution::Appends | Execution::Fixed(_) => None,
         }
     }
-    /// Whole fixed feedback with exact Host results. The storage report
-    /// covers the private provider pool, independent of Host result memory.
-    pub fn fixed_feedback(&self) -> Option<(&str, nxrt_ep_api::state_region::FeedbackStorage)> {
+    /// Inspect the fixed profile and current pool without binding it.
+    pub fn fixed_feedback(&self) -> Option<crate::state::FixedFeedbackStatus<'_>> {
         match &self.execution {
-            Execution::Fixed(plan) => Some(plan.placement()),
+            Execution::Fixed(plan) => Some(plan.program.status()),
             _ => None,
         }
     }
+    /// Drop private feedback buffers and the optional Device replica
+    /// between calls. Keep compiled code and all caller-owned Host cuts.
+    /// Reports the pool relinquished by this invocation. Use the governor
+    /// to observe completed memory reclamation.
+    /// None means already parked, non-fixed, or no EP factory. The next
+    /// invocation can fail to reacquire capacity and may be retried.
+    pub fn park_fixed_feedback(&mut self) -> Option<nxrt_ep_api::state_region::FeedbackStorage> {
+        match &mut self.execution {
+            Execution::Fixed(plan) => plan.program.park(),
+            _ => None,
+        }
+    }
+
     /// Whether full-history tensor execution has been prepared.
     /// Ordinary tensor producers before a row kernel do not export history.
     pub fn has_tensor_projection(&self) -> bool {

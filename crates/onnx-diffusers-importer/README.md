@@ -108,13 +108,14 @@ projection. Every other weight must be used. The decoder accepts either the comp
 Call `import_diffusers(root, admission, options)` with `TokenPipelineOptions`
 to include fixed-length tokenizer assets in the model artifact. CLIP needs
 `vocab.json` and `merges.txt`. T5 needs a Unigram `tokenizer.json` with
-the standard trailing EOS template. At the application boundary, load
-`tokenizer.json` from the artifact with `nxrt_model_io::Tokenizer::from_json_bytes`
-and call `encode_i64` on each prompt to prepare `input_ids`. For SDXL and
-FLUX, repeat with `tokenizer_2.json` and the same prompts for `input_ids_2`.
-Each tower applies its own padding and truncation. Pass the resulting
-tensors to the workflow. Use `import_token_pipeline` when supplying your own
-tokenizers.
+the standard trailing EOS template. The importer binds each application input
+to its tower and packaged tokenizer in `preprocessing.text`. Pass
+`GeneratePrompt::Text` to `run_pipeline_outputs` along with the noise input
+described below. Each tower applies its own padding and truncation.
+The workflow repeats one prompt across the batch. With guidance, the
+first half contains tokenized empty strings. Supply explicit token tensors
+to override those rows for custom negatives or different prompts per image.
+Use `import_token_pipeline` for packages without tokenizer assets.
 
 ## Token-conditioned reference workflow
 
@@ -130,7 +131,7 @@ All components use the unsuffixed checkpoint. The caller supplies pretokenized p
 - With `NoiseInput::Supplied`, provide `noise` as FP32 NCHW for the original batch at latent resolution.
   The workflow initializes it once, reads actual timesteps from the schedule
   and carries only the original batch between iterations.
-- Read `image` as FP32 NCHW RGB in [0, 1]. Set `max_output_pixels` for the
+- Read `image` as FP32 NCHW RGB in [0, 1]. The output declares the image role and pixel range. Set `max_output_pixels` for the
   whole decoded batch. Image geometry and the step count are import options.
 
 The offline Native Engine regression serializes the assembled components,
@@ -212,7 +213,8 @@ normal `start_noise` and `end_noise` tensors of shape [1,C,H,W] and one
 prompt row per frame, repeated for a fixed prompt. CFG still groups all
 negative rows first. An ONNX stage mixes the endpoints with cosine and
 sine gains over a quarter turn, preserving unit variance for independent
-inputs. Read `image` as [frames,3,height,width] at an application-selected
+inputs. The `image` output declares the video role and [0, 1] range.
+Read it as [frames,3,height,width] at an application-selected
 frame rate. This is an image model animation technique. It adds no temporal
 attention, optical flow or container encoding.
 
@@ -232,7 +234,10 @@ analytic `IPNDMScheduler`. Use the resulting inventory's `sample_rate()`,
 `import_pipeline(steps, weight_limits, graph_limits, admission)` to assemble
 the Native workflow. It takes standard normal FP32 `noise` and returns
 clipped FP32 `audio` in [-1, 1], both [1,channels,samples]. Each invocation
-starts fresh. The model generates an unconditional clip at the checkpoint
+starts fresh. The audio contract carries the checkpoint rate and channel
+count. Use `engine.encode_audio_output(&outputs, "audio", AudioOutputFormat::Wav)`
+to obtain a buffered PCM16 WAV from the emitted waveform.
+The model generates an unconditional clip at the checkpoint
 length. There is no text encoder. Use original FP32 SafeTensors weights.
 PyTorch pickle files, custom betas and variable-length cropping are unsupported.
 
@@ -298,13 +303,31 @@ are separate stages.
 
 ## Video U-Net prediction
 
-Use `VideoUnet { batch, frames, height, width, tokens }.import_motion(...)`
+Set `compute: VideoCompute::Checkpoint` on `VideoUnet` to run convolutions,
+attention and projections in the stored F16, BF16 or F32 precision.
+Choose `VideoCompute::Float32` for FP32 reference computation. Both
+modes keep graph inputs and outputs in FP32 and bind the same original
+weights. Time features and temporal mixing coefficients are evaluated
+in FP32 before casting to the activation type. Lower precision can change
+the prediction and the sampled trajectory.
+
+Use `import_animatediff(base, motion, compute, admission, options)` to build
+a text-to-video workflow. The Stable Diffusion base directory provides
+the tokenizer, CLIP, scheduler, VAE, optional checker and original UNet
+configuration. Only the combined motion directory supplies UNet weights.
+Set `options.batch` to the frame count (2 through the smaller of 4096 and
+the checkpoint capacity). Use supplied TCHW noise or a Philox stream.
+Pass raw prompt text or explicit token rows in the same order as SD.
+The output key `image` carries a video of shape [frames,3,height,width]
+in [0,1]. Choose the playback rate and container in the application.
+
+Use `VideoUnet { batch, frames, height, width, tokens, compute }.import_motion(...)`
 on a combined `UNetMotionModel` component directory. Call `into_transformer()`
 to package the prediction as a standalone workflow. Supply FP32 `sample`
 [B,C,F,H,W], `timestep` [B] and per-frame `encoder_hidden_states`
 [B*F,tokens,cross_attention_dim] in clip-major order. Read `noise_pred`
 with the sample shape. The graph reads original F16, BF16 or F32 weights
-and the saved position buffers, with FP32 computation. Choose F up to
+and the saved position buffers. Choose F up to
 `motion_max_seq_length`. The profile supports symmetric block depths,
 optional middle motion and affine or pointwise spatial projections.
 Separate adapters, additional embeddings and asymmetric depths are unsupported.

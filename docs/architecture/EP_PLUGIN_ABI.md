@@ -366,7 +366,10 @@ unless the whole sequence succeeds. This is not capture admission or ordinary
 mixed-session scheduling.
 
 `run_certified_dispatches` admits the same sequence without a caller override.
-It uses the size-negotiated `CAP_ORDERED_DEVICE_COMPUTE_V1` callback from the
+The single-call form `run_certified_dispatch_during` admits a one-element
+slice and returns one completion directly. It leaves the call intact on
+admission failure and consumes it on submission, including a failed Compute.
+Both forms use the size-negotiated `CAP_ORDERED_DEVICE_COMPUTE_V1` callback from the
 pinned image to check every live `ComputeInfo` on the exact native stream.
 The host limits this route to prebound, static strict Device invocations.
 A missing or declined certificate leaves all preparations usable with
@@ -766,10 +769,16 @@ For a synchronous Host graph kernel, `KernelContext_GetOutput` can allocate
 a fresh output through the selected provider as soon as the plugin supplies
 concrete dimensions. The plugin still borrows the pointer only for the
 duration of Compute. Acquiring the same slot twice requires identical
-dimensions. The executor validates all payloads before moving unique,
-same-provider allocations into its buffer table. Failure releases pending
-allocations through their original provider. Existing destinations, bound
-outputs, and empty tensors keep their ordinary publication paths.
+dimensions. The executor validates all payloads before moving unique
+allocations into its buffer table. Native graph kernels can transfer an
+exact, initialized Host tensor through the same path. By default only the
+original provider can take the allocation. CPU compiler forks also qualify
+when both providers certify the same live allocation context and device.
+Matching device IDs or raw allocators alone do not authorize a transfer.
+Guarded, padded, shared and release-required tensors retain their owners
+and use ordinary publication. Failure releases pending allocations through
+their original provider. Existing destinations, bound outputs, and empty
+tensors keep their ordinary publication paths.
 
 The executor phase counter `kernel_sized.moved_host_bytes` reports the
 payload bytes moved by ownership transfer. It excludes staging or layout

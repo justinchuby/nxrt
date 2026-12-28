@@ -4,10 +4,7 @@ use super::*;
 pub(super) struct PausedNativeResponse {
     pub(super) cursor: NativeGenerationCursor,
     pub(super) history_scope: crate::ProcessorAllocationScope,
-    pub(super) snapshot: Option<(
-        Vec<TokenId>,
-        std::sync::Arc<crate::engine::model::NativePrefixSnapshot>,
-    )>,
+    pub(super) pending_prefix: Option<PendingNativePrefix>,
     pub(super) budget_cap: Option<GenerationBudgetCap>,
     pub(super) authority: StreamingGenerationControl,
 }
@@ -248,9 +245,8 @@ impl Engine {
                     .as_ref()
                     .context("missing Native decoder")?
                     .current_len();
-                if let Some((key, snapshot)) = response.snapshot {
-                    self.prefix_cache.insert_snapshot(&key, snapshot);
-                    self.native_recurrent_prefix_stats.stores += 1;
+                if let Some(prefix) = response.pending_prefix {
+                    prefix.publish(self);
                 }
                 self.publish_connector(id);
                 self.evict_native_sessions(id);
@@ -263,6 +259,49 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn tiered_prefix_remains_private_across_priority_suspension() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let mut engine =
+            crate::engine::runtime::tests::compressed_native_engine(directory.path(), true)?;
+        let store = Arc::new(nxrt_kv::TieredPrefixStore::open(
+            nxrt_kv::TieredPrefixConfig {
+                block_tokens: 3,
+                ram_max_bytes: 1 << 20,
+                ..Default::default()
+            },
+        )?);
+        engine.tiered_prefix_store = Some(store.clone());
+        let id = engine.create_session()?;
+        let mut request = GenerateRequest::new(GeneratePrompt::TokenIds(vec![1, 2, 3, 4, 5, 6, 7]));
+        request.options.max_new_tokens = 3;
+        request.options.stop_on_eos = false;
+        request.options.greedy = true;
+        let mut paused = None;
+        let result = engine.start_priority_response(
+            PrioritizedGenerateRequest {
+                session_id: id,
+                request,
+                priority: Priority::Low,
+            },
+            &mut paused,
+        )?;
+        assert!(result.is_none());
+        for final_step in [false, true] {
+            let response = paused.take().unwrap();
+            assert!(matches!(
+                response.pending_prefix,
+                Some(PendingNativePrefix::Tiered(_))
+            ));
+            assert_eq!(store.stats().puts, 0);
+            let result = engine.resume_priority_response(id, response, &mut paused)?;
+            assert_eq!(result.is_some(), final_step);
+        }
+        assert_eq!(store.stats().puts, 1);
+        assert_eq!(store.stats().ram_blocks, 1);
+        Ok(())
+    }
+
     #[test]
     fn native_priority_switch_parks_and_restores_physical_kv() -> anyhow::Result<()> {
         let root =

@@ -169,8 +169,32 @@ fn original_f32_gguf_q_lora_uses_real_sources_full_scores_cached_steps_and_retry
         adapter.canonicalize().unwrap().as_path(),
         "runtime service must retain the real external factor path rather than invent a package-relative adapter file"
     );
+    let store = std::sync::Arc::new(
+        nxrt_kv::TieredPrefixStore::open(nxrt_kv::TieredPrefixConfig {
+            block_tokens: 2,
+            ram_max_bytes: 1 << 20,
+            ..Default::default()
+        })
+        .unwrap(),
+    );
+    engine.tiered_prefix_store = Some(store.clone());
     for scale in [0., 1., -1., 0.5, 0.] {
+        let before = store.stats();
         gguf_q_lora_assert_actual(&mut engine, scale, &a, &b, gguf_lora_request(Some(scale)));
+        if scale != 0. {
+            assert!(
+                engine
+                    .native_decode_session_mut()
+                    .unwrap()
+                    .conditioning_identity()
+                    .is_some()
+            );
+            assert_eq!(
+                store.stats(),
+                before,
+                "active factors must bypass unconditioned blocks"
+            );
+        }
     }
     let mut bad = gguf_lora_request(None);
     bad.options.adapter_selection = Some(

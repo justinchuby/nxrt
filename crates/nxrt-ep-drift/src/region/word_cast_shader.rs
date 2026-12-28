@@ -35,18 +35,29 @@ pub(crate) fn packed(width: i32, format: WordFormat, unpack: bool) -> ([i32; 3],
 }
 
 /// Read both broadcast operands directly from their original word buffers.
-/// The only rounding boundary is the store to the declared Add result type.
-pub(crate) fn packed_add(
+/// The only rounding boundary is the store to the declared result type.
+pub(crate) fn packed_binary(
     shape: &crate::BroadcastShape,
     format: WordFormat,
     metal: bool,
+    op: u32,
 ) -> crate::Result<([i32; 3], String)> {
+    let symbol = match op {
+        crate::ADD_CODE => "+",
+        crate::SUB_CODE => "-",
+        crate::MUL_CODE => "*",
+        _ => {
+            return Err(nxrt_ep_api::EpError::KernelFailed(format!(
+                "unsupported packed arithmetic opcode {op}"
+            )));
+        }
+    };
     let (unpack, pack) = match format {
         WordFormat::Float16 => (UNPACK_F16, PACK_F16),
         WordFormat::BFloat16 => (UNPACK_BF16, PACK_BF16),
         WordFormat::Float8E4M3Fn => {
             return Err(nxrt_ep_api::EpError::KernelFailed(
-                "packed Add requires FP16 or BF16 storage".into(),
+                "packed arithmetic requires FP16 or BF16 storage".into(),
             ));
         }
     };
@@ -83,7 +94,7 @@ pub(crate) fn packed_add(
   for (int i = 0; i < 4; ++i) {{
     float2 a = float2(as_type<half2>(lhs[i]));
     float2 b = float2(as_type<half2>(rhs[i]));
-    result[i] = as_type<int>(half2(a + b));
+    result[i] = as_type<int>(half2(a {symbol} b));
   }}
   args.output.Write(result, 0, 0, slice);
 }}
@@ -117,7 +128,7 @@ pub(crate) fn packed_add(
             &load("right", shape.right),
             &PACK_VALUE.replace(
                 "args.src.Read(0, 0, index / 4)[index % 4]",
-                "left_value + right_value",
+                &format!("left_value {symbol} right_value"),
             ),
             pack,
             PACK_END,

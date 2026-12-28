@@ -310,6 +310,13 @@ A fresh mapping must read the bytes again. The session test verifies that
 changing a single interior byte on a replacement mapping changes the
 EPContext key and leaves the original key intact.
 
+For tiered prefixes, check that a recurrent sidecar cannot override a group
+denial. Fail after capturing six rows of a seven-token prompt. Check the
+original version and zero RAM or SSD publications. Retry cold, flush, reopen
+the store and require a six-row SSD hit in a second session. During priority
+suspension require zero publications until the terminal response. Test
+private proposer state and request conditioning independently.
+
 The [suffix replay cases](../../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/recovery.rs)
 keep the parent readable while recomputing two slots from an earlier
 checkpoint. Exhaust one slot, reclaim the trial pages, then compare a
@@ -319,6 +326,13 @@ histories, LSTM state, Philox counter and pending draw. A relocated
 `.nxrtpackage` replaces the last input at capacity, checking the exact KV
 rows and recurrent fields under three placements. A sibling at the same
 turn must lose its publication rights.
+
+The [nested choices](../../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/attempt.rs)
+include a replay that changes only the number of Philox draws. Promote the
+winner one level at a time. The old sibling has the same turn, KV and LSTM
+history but must lose publication rights. Read the pending draw before
+sampling again. Compare the readout and next append to fresh dense execution.
+Check that promotion leaves page counts and store traffic unchanged.
 
 The cold restart test saves an authorized cut, drops the program, moves
 the archive and starts a separate process with a paged owner. Check the
@@ -379,6 +393,11 @@ truncation and a broken checksum without replacing the destination.
 Move two opaque histories with a tensor accumulator at zero logical tokens.
 Reject a different external weight before reading the inventory, invalidate
 a stale fork plan at the same token count and verify both next outputs.
+
+Fail two Native CPU owners in succession. Drop the first recovery caller
+after enqueue. On a third worker, resume from a clone of the restored
+point and compare the next tokens to uninterrupted execution. Reject an
+independent export of the same turn and a point whose new owner advanced.
 
 With a dedicated seven-page budget two independent sessions pin six pages.
 Refuse a private append that needs two more. Verify the cursor, both
@@ -1001,6 +1020,38 @@ Neither uploads state. Mul reads back 64 bytes on finish and dropping
 the Add frame reads none. After ANE teardown the CPU sibling resumes the earlier cut with score 69. These are
 logical payload counts from a functional test.
 
+The same hardware check parks both feedback instances while retaining
+the Host cut and compiled factories. On M5 Ultra the process manager and
+funding ledger both move from 196,608 B to zero for feedback allocations.
+At 98,303 B, reacquiring Add fails without any payload transfers or leaked
+grants. At 98,304 B only Add resumes. It uploads the 64-byte checkpoint
+and returns 1163. Restoring the full budget lets Mul borrow the new bank
+and return 1159 without another upload. Teardown returns both counters
+to zero. These counts exclude compiled code and driver memory.
+
+With `OnDemand` the same test prepares Add and Mul under a 1 B feedback
+limit. Both start without a pool. A denied Add call transfers zero bytes
+and leaves both factories available. Raising the limit to 98,304 B lets
+Add produce 69 while Mul stays unbound. Parking Add returns both counters
+to zero. The portable test
+`fixed_package_defers_all_pools_until_invoked_and_retries_first_bind`
+also verifies that an unsupported factory never invokes eager compilation
+and a failed first bind leaves the relocated package ready for retry.
+
+With `Scoped`, Add → Mul → Add returns the same 69, 1141 and 1160 with
+a 98,304 B feedback grant limit. Both counters show one pool after each
+step and zero after finish. Each switch adds a 64 B read and a 64 B seed.
+Two consecutive Add calls in an abandoned frame upload only once and
+release the pool without readback. A standalone call also releases the
+pool on return. These figures cover the test's feedback buffers only.
+
+`scoped_package_releases_before_switch_and_retries_from_the_published_cut`
+checks one bind per chain, a failed field read and a refused second bind
+after a successful private readback. Neither failure advances the turn.
+`scoped_switch_checks_owners_and_preserves_retained_peer_reuse` checks both
+directions across a scoped boundary, including owner mismatch before
+readback. The next retained pair can still share its bank directly.
+
 The portable package check `fixed_package_maps_reversed_successors_and_retries_a_failed_readback`
 loads a relocated archive with two same-schema slots and a mock compiler.
 Each turn feeds the first score into a second invocation with a single
@@ -1015,7 +1066,11 @@ published tuple once. Frame tests cover partial overlap, EP decline via
 Host, foreign owners before provider access and receiver budget failure
 before dispatch. `fixed_frame_resumes_only_exact_peer_snapshots_across_turns`
 also abandons a peer, retries from a cloned slot map and combines two
-different cuts to force an upload.
+different cuts to force an upload. Parking the package and denying the
+last component's rebind leaves both slots and the turn unchanged. Retry
+provisions only missing pools. The raw invocation test
+`parked_fixed_invocation_rechecks_capacity_and_keeps_a_retryable_factory`
+also checks an unsupported factory and an oversized replacement pool.
 
 On Apple M5 Ultra, `fixed_banks_cross_compiled_transitions_under_one_authority`
 also completes an asynchronous forward with only one free bank and

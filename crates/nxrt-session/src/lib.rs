@@ -893,6 +893,7 @@ type CaptureContext = dyn Fn(
     + Sync;
 
 struct FixedFeedbackOptions {
+    allocation: state::FixedPoolAllocation,
     capacity: nxrt_ep_api::state_region::FeedbackCapacity,
     limits: state::ResidentTransferLimits,
     host: HostTensorAllocator,
@@ -929,14 +930,19 @@ impl SessionResources {
     /// Every such component needs static feedback, an exact movable EP and a
     /// Host allocator. Budgets apply per component, including a cold upload
     /// and all Host outputs. KV and ordinary tensor sessions are unaffected.
+    /// On-demand and scoped allocation require a reusable factory at open.
+    /// Each new pool must obtain funding and can retry after a refusal.
+    /// Scoped components exchange complete Host cuts on component switches.
     #[must_use]
     pub fn fixed_bundle_feedback(
         mut self,
+        allocation: state::FixedPoolAllocation,
         capacity: nxrt_ep_api::state_region::FeedbackCapacity,
         limits: state::ResidentTransferLimits,
         host: HostTensorAllocator,
     ) -> Self {
         self.fixed_bundles = Some(std::sync::Arc::new(FixedFeedbackOptions {
+            allocation,
             capacity,
             limits,
             host,

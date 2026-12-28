@@ -1,7 +1,9 @@
 //! Host-visible invocation with one opportunistic, exact Device replica.
 //! A miss always restarts from the caller's entire immutable input tuple.
 use super::*;
-use crate::state::{ResidentTransferLimits, StateValue, invoke::SnapshotIdentity};
+use crate::state::{
+    FixedFeedbackStatus, FixedPoolAllocation, StateValue, invoke::SnapshotIdentity,
+};
 
 struct Replica {
     keys: Vec<SnapshotIdentity>,
@@ -19,9 +21,22 @@ impl Replica {
 
 pub(in crate::state) struct FixedInvocation {
     origin: Arc<Origin>,
-    kernel: Box<dyn FixedBundleKernel + Send>,
-    storage: FeedbackStorage,
-    replica: Option<Replica>,
+    capacity: FeedbackCapacity,
+    state_bytes: usize,
+    pool: Pool,
+}
+
+type Kernel = Box<dyn FixedBundleKernel + Send>;
+
+enum Pool {
+    Live {
+        storage: FeedbackStorage,
+        factory: Option<Arc<dyn FixedBundleFactory>>,
+        kernel: Kernel,
+        replica: Option<Replica>,
+    },
+    Parked(Arc<dyn FixedBundleFactory>),
+    Scoped(Arc<dyn FixedBundleFactory>),
 }
 
 // The last completed bank and one reservation for the eventual Host cut.
@@ -29,6 +44,9 @@ pub(in crate::state) struct FixedInvocation {
 pub(in crate::state) struct FixedStep {
     candidate: FixedBundleVersion,
     fields: Vec<PendingHostTensor>,
+    // The private chain owns scoped execution. Dropping a frame therefore
+    // retires its pool even if finish is never called.
+    scoped: Option<Kernel>,
 }
 
 pub(in crate::state) enum FixedBase<R> {
@@ -37,26 +55,145 @@ pub(in crate::state) enum FixedBase<R> {
 }
 
 impl FixedInvocation {
-    pub(in crate::state) fn new(
-        plan: FixedBundleProgram,
-        limits: ResidentTransferLimits,
-    ) -> Result<Self> {
-        let inputs = plan.origin.inputs.layout("input")?.bytes;
-        let cold = inputs
-            .checked_add(plan.storage.state_bytes)
-            .ok_or_else(|| {
+    pub(in crate::state) fn select(
+        source: &NativeStateGraph,
+        providers: &[&dyn ExecutionProvider],
+        options: &crate::FixedFeedbackOptions,
+        bindings: &[FixedBundleBinding<'_>],
+    ) -> Result<StateSelection<Self>> {
+        let capacity = options.capacity;
+        let selection = match options.allocation {
+            FixedPoolAllocation::Eager => {
+                let selected = FixedBundleProgram::select(source, providers, capacity, bindings)?;
+                StateSelection {
+                    declines: selected.declines,
+                    program: selected
+                        .program
+                        .map(|plan| Self::live(plan, capacity, None))
+                        .transpose()?,
+                }
+            }
+            FixedPoolAllocation::OnDemand | FixedPoolAllocation::Scoped => {
+                FixedBundleProgram::choose(
+                    source,
+                    providers.iter().map(|&ep| (ep, ep.fixed_bundle_compiler())),
+                    capacity,
+                    bindings,
+                    |compiler, graph| compiler.prepare_movable(graph, capacity),
+                    |origin, factory, state_bytes| {
+                        Ok(Self {
+                            origin,
+                            capacity,
+                            state_bytes,
+                            pool: if options.allocation == FixedPoolAllocation::Scoped {
+                                Pool::Scoped(factory)
+                            } else {
+                                Pool::Parked(factory)
+                            },
+                        })
+                    },
+                )?
+            }
+        };
+        if let Some(plan) = &selection.program {
+            let inputs = plan.origin.inputs.layout("input")?.bytes;
+            let cold = inputs.checked_add(plan.state_bytes).ok_or_else(|| {
                 rejected("fixed invocation input bytes overflow. Select a smaller profile".into())
             })?;
-        limits.check("fixed invocation", plan.host_return_bytes()?, cold)?;
-        let kernel = plan.kernel.into_movable().ok_or_else(|| rejected(format!(
-            "{} only offers thread-local fixed feedback. Use FixedBundleProgram directly or select a movable provider", plan.origin.provider
-        )))?;
+            options
+                .limits
+                .check("fixed invocation", plan.origin.host_return()?.2, cold)?;
+        }
+        Ok(selection)
+    }
+
+    fn live(
+        plan: FixedBundleProgram,
+        capacity: FeedbackCapacity,
+        factory: Option<Arc<dyn FixedBundleFactory>>,
+    ) -> Result<Self> {
+        let kernel = Self::movable(&plan.origin, plan.kernel)?;
         Ok(Self {
             origin: plan.origin,
-            kernel,
-            storage: plan.storage,
-            replica: None,
+            capacity,
+            state_bytes: plan.storage.state_bytes,
+            pool: Pool::Live {
+                storage: plan.storage,
+                factory,
+                kernel,
+                replica: None,
+            },
         })
+    }
+
+    fn movable(origin: &Origin, kernel: Box<dyn FixedBundleKernel>) -> Result<Kernel> {
+        kernel.into_movable().ok_or_else(|| rejected(format!(
+            "{} only offers thread-local fixed feedback. Use FixedBundleProgram directly or select a movable provider", origin.provider
+        )))
+    }
+
+    /// Scoped banks cannot outlive their component. Still reject a
+    /// conflicting binding before reading or lending any private fields.
+    pub(in crate::state) fn requires_host_cut(&self, prior: Option<&FixedStep>) -> Result<bool> {
+        let scoped = matches!(self.pool, Pool::Scoped(_));
+        let Some(step) = prior else {
+            return Ok(scoped);
+        };
+        if !scoped && step.scoped.is_none() {
+            return Ok(false);
+        }
+        self.origin
+            .bindings()?
+            .match_order(step.candidate.origin.bindings()?)?;
+        Ok(true)
+    }
+
+    // All published states already have a Host cut. Discard the replica
+    // and private buffers together, only if the EP can provision them again.
+    pub(in crate::state) fn park(&mut self) -> Option<FeedbackStorage> {
+        let Pool::Live {
+            kernel,
+            storage,
+            factory,
+            ..
+        } = &self.pool
+        else {
+            return None;
+        };
+        let released = *storage;
+        self.pool = Pool::Parked(factory.clone().or_else(|| kernel.factory())?);
+        Some(released)
+    }
+
+    pub(in crate::state) fn activate(&mut self) -> Result<()> {
+        let Pool::Parked(factory) = &self.pool else {
+            return Ok(());
+        };
+        let plan = self.bind(factory)?;
+        // Keep the factory for a later retry on any admission failure.
+        *self = Self::live(plan, self.capacity, Some(factory.clone()))?;
+        Ok(())
+    }
+
+    fn bind(&self, factory: &Arc<dyn FixedBundleFactory>) -> Result<FixedBundleProgram> {
+        let kernel = factory
+            .clone()
+            .bind(self.capacity)
+            .map_err(|e| self.origin.error("bind fixed feedback", e))?;
+        // Same graph, ports and logical bytes keep the original transfer
+        // proof. Validate the new physical pool against the original cap.
+        FixedBundleProgram::checked(self.origin.clone(), kernel, self.capacity, self.state_bytes)
+    }
+
+    pub(in crate::state) fn is_parked(&self) -> bool {
+        matches!(self.pool, Pool::Parked(_))
+    }
+
+    fn kernel(&self) -> &dyn FixedBundleKernel {
+        let Pool::Live { kernel, .. } = &self.pool else {
+            unreachable!("only an active receiver can import a bank")
+        };
+        &**kernel
     }
 
     // Binding consumes the raw invocation session. No private step can
@@ -84,7 +221,10 @@ impl FixedInvocation {
 
     fn exact_replica(&self, slots: &StateSlots) -> Option<&Replica> {
         // Match in producer order even when the receiver reverses ports.
-        self.replica
+        let Pool::Live { replica, .. } = &self.pool else {
+            return None;
+        };
+        replica
             .as_ref()
             .filter(|r| r.matches(self.slot_names().map(|name| slots.lookup(name))))
     }
@@ -112,11 +252,12 @@ impl FixedInvocation {
             };
             if let Some(candidate) =
                 self.origin
-                    .import_bank(&*self.kernel, &peer.origin, &*replica.bank, &order)
+                    .import_bank(self.kernel(), &peer.origin, &*replica.bank, &order)
             {
                 return Ok(Some(FixedStep {
                     candidate,
                     fields: layout.reserve(host)?,
+                    scoped: None,
                 }));
             }
         }
@@ -136,7 +277,7 @@ impl FixedInvocation {
             return Ok(false);
         };
         let Some(candidate) = self.origin.import_bank(
-            &*self.kernel,
+            self.kernel(),
             &step.candidate.origin,
             &*step.candidate.value,
             &order,
@@ -155,25 +296,53 @@ impl FixedInvocation {
         Ok(true)
     }
 
-    pub(in crate::state) fn placement(&self) -> (&str, FeedbackStorage) {
-        (&self.origin.provider, self.storage)
+    pub(in crate::state) fn status(&self) -> FixedFeedbackStatus<'_> {
+        FixedFeedbackStatus {
+            provider: &self.origin.provider,
+            capacity: self.capacity,
+            state_bytes: self.state_bytes,
+            resident: match &self.pool {
+                Pool::Live { storage, .. } => Some(*storage),
+                Pool::Parked(_) | Pool::Scoped(_) => None,
+            },
+        }
     }
 
     pub(in crate::state) fn stage<'a, 'b>(
         &mut self,
         host: &HostTensorAllocator,
         feeds: impl Iterator<Item = Result<(&'a str, crate::HostTensorRef<'a>)>>,
-        base: FixedBase<impl ExactSizeIterator<Item = &'b StateValue> + Clone>,
+        mut base: FixedBase<impl ExactSizeIterator<Item = &'b StateValue> + Clone>,
     ) -> Result<(HashMap<String, crate::SessionOutput>, FixedStep)> {
+        self.activate()?;
         let origin = &self.origin;
         let layout = origin.bindings()?;
         let inputs = origin.inputs.layout("input")?.host_views(feeds)?;
         let mut outputs = FixedOutputReadback::reserve(origin.outputs.layout("output")?, host)?;
+        let mut scoped = match &mut base {
+            FixedBase::Step(previous) => {
+                self.check(previous)?;
+                previous.scoped.take()
+            }
+            FixedBase::Roots(_) => match &self.pool {
+                Pool::Scoped(factory) => Some(Self::movable(origin, self.bind(factory)?.kernel)?),
+                _ => None,
+            },
+        };
+        let (kernel, replica) = match (&mut self.pool, &mut scoped) {
+            (
+                Pool::Live {
+                    kernel, replica, ..
+                },
+                None,
+            ) => (kernel, Some(replica)),
+            (Pool::Scoped(_), Some(kernel)) => (kernel, None),
+            _ => unreachable!("a fixed chain stays on its original instance"),
+        };
         let (base, fields) = match base {
             FixedBase::Step(previous) => {
-                self.check(&previous)?;
                 // A borrowed input supersedes any old local replica.
-                self.replica = None;
+                drop(replica.and_then(Option::take));
                 (previous.candidate.value, previous.fields)
             }
             FixedBase::Roots(roots) => {
@@ -187,9 +356,8 @@ impl FixedInvocation {
                         roots.len()
                     )));
                 }
-                let cached = self
-                    .replica
-                    .take()
+                let cached = replica
+                    .and_then(Option::take)
                     .filter(|r| r.matches(roots.clone().map(Some)));
                 // On a miss the stale bank must be free before seed (two banks suffice).
                 let base: Box<dyn FeedbackSnapshot> = match cached {
@@ -202,9 +370,9 @@ impl FixedInvocation {
                             .map(|(slot, value)| (slot.name.as_str(), value.clone()))
                             .collect::<Vec<_>>();
                         origin.upload(
-                            &mut *self.kernel,
+                            &mut **kernel,
                             &StateSlots::new(&values)?,
-                            self.storage.state_bytes,
+                            self.state_bytes,
                         )?
                     }
                 };
@@ -213,12 +381,18 @@ impl FixedInvocation {
         };
         let mut views = outputs.views()?;
         origin.check_backing(&inputs)?;
-        let next = self
-            .kernel
+        let next = kernel
             .stage(&*base, &inputs, &mut views)
             .map_err(|e| origin.error("stage", e))?;
         let candidate = origin.version(next);
-        Ok((outputs.into_map(), FixedStep { candidate, fields }))
+        Ok((
+            outputs.into_map(),
+            FixedStep {
+                candidate,
+                fields,
+                scoped,
+            },
+        ))
     }
 
     fn check(&self, step: &FixedStep) -> Result<()> {
@@ -233,16 +407,22 @@ impl FixedInvocation {
 
     pub(in crate::state) fn finish(&mut self, step: FixedStep) -> Result<StateSlots> {
         self.check(&step)?;
-        let FixedStep { candidate, fields } = step;
+        let FixedStep {
+            candidate,
+            fields,
+            scoped: _pool,
+        } = step;
         let layout = self.origin.bindings()?;
         let result = candidate.read_reserved(layout, fields)?;
-        if let Some(bank) = candidate.value.into_movable() {
+        if let Pool::Live { replica, .. } = &mut self.pool
+            && let Some(bank) = candidate.value.into_movable()
+        {
             let keys = layout
                 .slots
                 .iter()
                 .map(|s| Ok(result.get(&s.name)?.identity()))
                 .collect::<Result<_>>()?;
-            self.replica = Some(Replica { keys, bank });
+            *replica = Some(Replica { keys, bank });
         }
         Ok(result)
     }

@@ -1,7 +1,7 @@
 //! One stochastic recurrence through named calls, slots and packaged execution.
 use super::*;
 use nxrt_mobius::state::{BundleField, BundleSpec, RngDistribution};
-use nxrt_session::state::{BundleOwner, SlotRecovery};
+use nxrt_session::state::{BundleOwner, FixedPoolAllocation, SlotRecovery};
 
 fn source(schema: &str) -> anyhow::Result<Vec<u8>> {
     let mut g = GraphBuilder::new(Limits {
@@ -598,9 +598,19 @@ fn fixed_resources(
     device_inputs: usize,
     host: HostTensorAllocator,
 ) -> nxrt_session::SessionResources {
+    pool_resources(order, device_inputs, host, FixedPoolAllocation::Eager)
+}
+
+fn pool_resources(
+    order: nxrt_session::ExecutionProviderOrder,
+    device_inputs: usize,
+    host: HostTensorAllocator,
+    allocation: FixedPoolAllocation,
+) -> nxrt_session::SessionResources {
     use nxrt_ep_api::state_region::FeedbackCapacity;
     use nxrt_session::state::ResidentTransferLimits;
     nxrt_session::SessionResources::from(order).fixed_bundle_feedback(
+        allocation,
         FeedbackCapacity {
             banks: 2,
             lanes: 1,
@@ -645,15 +655,27 @@ fn fixed_reuse_requires_every_root_even_with_the_same_owner() -> anyhow::Result<
 
 #[test]
 fn fixed_package_maps_reversed_successors_and_retries_a_failed_readback() -> anyhow::Result<()> {
-    run_fixed_package(false)
+    run_fixed_package(false, FixedPoolAllocation::Eager)
 }
 
 #[test]
 fn fixed_package_switches_components_by_logical_slot_without_host_staging() -> anyhow::Result<()> {
-    run_fixed_package(true)
+    run_fixed_package(true, FixedPoolAllocation::Eager)
 }
 
-fn run_fixed_package(switched: bool) -> anyhow::Result<()> {
+#[test]
+fn fixed_package_defers_all_pools_until_invoked_and_retries_first_bind() -> anyhow::Result<()> {
+    run_fixed_package(true, FixedPoolAllocation::OnDemand)
+}
+
+#[test]
+fn scoped_package_releases_before_switch_and_retries_from_the_published_cut() -> anyhow::Result<()>
+{
+    run_fixed_package(true, FixedPoolAllocation::Scoped)?;
+    run_fixed_package(false, FixedPoolAllocation::Scoped)
+}
+
+fn run_fixed_package(switched: bool, allocation: FixedPoolAllocation) -> anyhow::Result<()> {
     use crate::negotiation::fixed::Counter;
     let root = tempfile::tempdir()?;
     let dst = tempfile::tempdir()?;
@@ -687,17 +709,38 @@ fn run_fixed_package(switched: bool) -> anyhow::Result<()> {
     let counter = Counter::default();
     let open = |order, device_inputs| -> anyhow::Result<_> {
         let mut opts = options(Arc::new(Mappings::default()))?;
-        opts.resources = fixed_resources(order, device_inputs, opts.allocator.clone());
+        opts.resources = pool_resources(order, device_inputs, opts.allocator.clone(), allocation);
         ManagedWorkflow::open_package(&zip, None, opts)
     };
     for (order, limit, reason) in [
         (cpu()?, 12, "no fixed bundle compiler"),
-        (counter.order()?, 11, "12 new Device input bytes"),
+        (Counter::default().order()?, 11, "12 new Device input bytes"),
     ] {
         let err = open(order, limit).err().unwrap();
         assert!(format!("{err:#}").contains(reason), "{err:#}");
     }
+    let count = if switched { 2 } else { 1 };
+    let deferred = allocation != FixedPoolAllocation::Eager;
+    if deferred {
+        counter.no_factory.store(true, Ordering::Relaxed);
+        let err = open(counter.order()?, 12).err().unwrap();
+        assert!(
+            format!("{err:#}").contains("no on-demand movable feedback factory"),
+            "{err:#}"
+        );
+        counter.no_factory.store(false, Ordering::Relaxed);
+    }
     let mut program = open(counter.order()?, 12)?;
+    let binds_before_park = if deferred { count + 1 } else { 0 };
+    assert_eq!(
+        counter.prepared.load(Ordering::Relaxed),
+        if deferred { count } else { 0 }
+    );
+    assert_eq!(
+        counter.eager.load(Ordering::Relaxed),
+        if deferred { 0 } else { count }
+    );
+    assert_eq!(counter.rebinds.load(Ordering::Relaxed), 0);
     let seed = |name, n| program.initial_fields(name, vec![("sum", Tensor::from_f32(&[1], &[n])?)]);
     let mut state = program.start(&[("carry", seed("carry", 1.)?), ("aux", seed("aux", 10.)?)])?;
     let feeds = || -> anyhow::Result<nxrt_engine::PipelineTensors> {
@@ -705,6 +748,64 @@ fn run_fixed_package(switched: bool) -> anyhow::Result<()> {
             .into_iter()
             .collect())
     };
+    if deferred {
+        assert!(program.park_fixed_feedback().is_empty());
+        counter.refuse_bind.store(1, Ordering::Relaxed);
+        let err = program.run_tensors(&mut state, feeds()?).err().unwrap();
+        assert!(
+            format!("{err:#}").contains("pool funding refused"),
+            "{err:#}"
+        );
+        assert_eq!(state.turn(), 0);
+        assert_eq!(counter.seeds.load(Ordering::Relaxed), 0);
+        assert_eq!(counter.stages.load(Ordering::Relaxed), 0);
+        assert!(program.park_fixed_feedback().is_empty());
+        // Retain the original factory even if an individual kernel
+        // cannot issue another one.
+        counter.no_factory.store(true, Ordering::Relaxed);
+    }
+    if allocation == FixedPoolAllocation::Scoped {
+        // A failed intermediate read must not wake the next component.
+        counter.fail.store(true, Ordering::Relaxed);
+        let err = program.run_tensors(&mut state, feeds()?).err().unwrap();
+        assert!(
+            format!("{err:#}").contains("second field transfer failed"),
+            "{err:#}"
+        );
+        assert_eq!(counter.rebinds.load(Ordering::Relaxed), 2);
+        assert_eq!(state.turn(), 0);
+        assert_eq!(state.export_fields("carry")?[0].1.to_vec_f32(), [1.]);
+        assert_eq!(state.export_fields("aux")?[0].1.to_vec_f32(), [10.]);
+        assert!(program.park_fixed_feedback().is_empty());
+
+        for expected in if switched { [15., 25.] } else { [6., 16.] } {
+            let out = program.run_tensors(&mut state, feeds()?)?;
+            assert_eq!(out["total"].to_vec_f32()?, [expected]);
+            assert!(program.park_fixed_feedback().is_empty());
+        }
+        // One bind, seed and read per contiguous chain, including
+        // the failed read. No peer may extend a scoped bank's lifetime.
+        assert_eq!(counter.rebinds.load(Ordering::Relaxed), 2 * count + 2);
+        assert_eq!(counter.seeds.load(Ordering::Relaxed), 2 * count + 1);
+        assert_eq!(counter.reads.load(Ordering::Relaxed), 2 * count + 1);
+        assert_eq!(counter.offers.load(Ordering::Relaxed), 0);
+        if switched {
+            let second = counter.rebinds.load(Ordering::Relaxed) + 2;
+            counter.refuse_bind.store(second, Ordering::Relaxed);
+            let err = program.run_tensors(&mut state, feeds()?).err().unwrap();
+            assert!(
+                format!("{err:#}").contains("pool funding refused"),
+                "{err:#}"
+            );
+            assert_eq!(state.turn(), 2);
+            assert_eq!(state.export_fields("carry")?[0].1.to_vec_f32(), [16.]);
+            assert_eq!(state.export_fields("aux")?[0].1.to_vec_f32(), [25.]);
+            let out = program.run_tensors(&mut state, feeds()?)?;
+            assert_eq!(out["total"].to_vec_f32()?, [45.]);
+            assert_eq!(state.turn(), 3);
+        }
+        return Ok(());
+    }
     for expected in if switched { [15., 25.] } else { [6., 16.] } {
         let out = program.run_tensors(&mut state, feeds()?)?;
         assert_eq!(out["total"].to_vec_f32()?, [expected]);
@@ -738,6 +839,42 @@ fn run_fixed_package(switched: bool) -> anyhow::Result<()> {
     );
     assert_eq!(counter.reads.load(Ordering::Relaxed), 4);
     assert_eq!(counter.stages.load(Ordering::Relaxed), 8);
+
+    assert_eq!(counter.rebinds.load(Ordering::Relaxed), binds_before_park);
+    let pools = program.park_fixed_feedback();
+    assert_eq!(pools.len(), count);
+    assert_eq!(pools["step"].bank_bytes, 16);
+    assert!(program.park_fixed_feedback().is_empty());
+    // Fail the last binding. A partial private chain never reaches
+    // workflow publication, and retry only provisions missing pools.
+    counter
+        .refuse_bind
+        .store(binds_before_park + count, Ordering::Relaxed);
+    let turn = state.turn();
+    let err = program.run_tensors(&mut state, feeds()?).err().unwrap();
+    assert!(
+        format!("{err:#}").contains("pool funding refused"),
+        "{err:#}"
+    );
+    assert_eq!(state.turn(), turn);
+    assert_eq!(state.export_fields("carry")?[0].1.to_vec_f32(), [36.]);
+    assert_eq!(state.export_fields("aux")?[0].1.to_vec_f32(), [45.]);
+    assert_eq!(
+        counter.stages.load(Ordering::Relaxed),
+        8 + usize::from(switched)
+    );
+    assert_eq!(counter.reads.load(Ordering::Relaxed), 4);
+    let out = program.run_tensors(&mut state, feeds()?)?;
+    assert_eq!(
+        out["total"].to_vec_f32()?,
+        [if switched { 85. } else { 76. }]
+    );
+    assert_eq!(state.turn(), turn + 1);
+    assert_eq!(
+        counter.rebinds.load(Ordering::Relaxed),
+        binds_before_park + count + 1
+    );
+    assert_eq!(counter.reads.load(Ordering::Relaxed), 5);
     Ok(())
 }
 
@@ -825,26 +962,29 @@ fn fixed_frame_group(
     use crate::negotiation::fixed::Counter;
     use nxrt_session::state::{SlotBinding, StateSlots};
     let owner = BundleOwner::new();
-    let bind = |ep: &Counter, second: &str, right: &BundleOwner, host| -> anyhow::Result<_> {
-        Ok(InvocationSession::new(
-            fixed_pair_graph()?,
-            Arc::new(nxrt_loader::WeightStore::new()),
-            fixed_resources(ep.order()?, 12, host),
-            &[("prior", owner.clone()), ("other", right.clone())],
-        )?
-        .bind_slots(&[
-            SlotBinding {
-                slot: "a",
-                input: "prior",
-                successor: Some("next"),
-            },
-            SlotBinding {
-                slot: second,
-                input: "other",
-                successor: Some("updated"),
-            },
-        ])?)
-    };
+    let prepare =
+        |ep: &Counter, second: &str, right: &BundleOwner, host, allocation| -> anyhow::Result<_> {
+            Ok(InvocationSession::new(
+                fixed_pair_graph()?,
+                Arc::new(nxrt_loader::WeightStore::new()),
+                pool_resources(ep.order()?, 12, host, allocation),
+                &[("prior", owner.clone()), ("other", right.clone())],
+            )?
+            .bind_slots(&[
+                SlotBinding {
+                    slot: "a",
+                    input: "prior",
+                    successor: Some("next"),
+                },
+                SlotBinding {
+                    slot: second,
+                    input: "other",
+                    successor: Some("updated"),
+                },
+            ])?)
+        };
+    let bind =
+        |ep, second, right, host| prepare(ep, second, right, host, FixedPoolAllocation::Eager);
     let host = HostTensorAllocator::standalone();
     let source = bind(pool, "b", &owner, host.clone())?;
     let seed = |n| -> anyhow::Result<_> {
@@ -859,6 +999,20 @@ fn fixed_frame_group(
     ])?);
     let components = BTreeMap::from([
         ("src".into(), source),
+        (
+            "scoped".into(),
+            prepare(pool, "b", &owner, host.clone(), FixedPoolAllocation::Scoped)?,
+        ),
+        (
+            "foreign_scoped".into(),
+            prepare(
+                pool,
+                "b",
+                &BundleOwner::new(),
+                host.clone(),
+                FixedPoolAllocation::Scoped,
+            )?,
+        ),
         ("peer".into(), bind(pool, "b", &owner, host.clone())?),
         (
             "foreign".into(),
@@ -869,6 +1023,39 @@ fn fixed_frame_group(
         ("decline".into(), bind(other, "b", &owner, host)?),
     ]);
     Ok((components, base))
+}
+
+#[test]
+fn scoped_switch_checks_owners_and_preserves_retained_peer_reuse() -> anyhow::Result<()> {
+    use crate::negotiation::fixed::Counter;
+    use nxrt_session::state::SlotFrame;
+    use std::sync::atomic::Ordering::Relaxed;
+    let pool = Counter::default();
+    let (mut components, base) =
+        fixed_frame_group(&pool, &pool, HostTensorAllocator::standalone())?;
+    let x = Tensor::from_f32(&[1], &[2.])?;
+    let feeds = [("x", &x)];
+    for (from, to) in [("scoped", "foreign"), ("src", "foreign_scoped")] {
+        let (frame, _) = SlotFrame::new(&mut components, base.clone()).apply(from, &feeds)?;
+        let err = frame.apply(to, &feeds).err().unwrap();
+        assert!(
+            err.to_string().contains("foreign TensorBundle owner"),
+            "{err}"
+        );
+        assert_eq!(pool.reads.load(Relaxed), 0);
+        assert_eq!(pool.offers.load(Relaxed), 0);
+    }
+    let mut frame = SlotFrame::new(&mut components, base.clone());
+    for (name, reads) in [("src", 0), ("scoped", 1), ("src", 2), ("peer", 2)] {
+        frame = frame.apply(name, &feeds)?.0;
+        assert_eq!(pool.reads.load(Relaxed), reads);
+    }
+    let cut = frame.finish()?;
+    assert_eq!(pool.offers.load(Relaxed), 1);
+    assert_eq!(pool.reads.load(Relaxed), 3);
+    assert_eq!(cut.get("a")?.export_fields()?[0].1.to_vec_f32(), [9.]);
+    assert_eq!(cut.get("b")?.export_fields()?[0].1.to_vec_f32(), [18.]);
+    Ok(())
 }
 
 #[test]
@@ -997,5 +1184,56 @@ fn fixed_frame_resumes_only_exact_peer_snapshots_across_turns() -> anyhow::Resul
     assert_eq!(other.seeds.load(Relaxed), 1);
     assert_eq!(declined.get("b")?.export_fields()?[0].1.to_vec_f32(), [14.]);
     assert_eq!(cut.get("b")?.export_fields()?[0].1.to_vec_f32(), [12.]);
+    Ok(())
+}
+
+#[test]
+fn parked_fixed_invocation_rechecks_capacity_and_keeps_a_retryable_factory() -> anyhow::Result<()> {
+    use crate::negotiation::fixed::Counter;
+    use std::sync::atomic::Ordering::Relaxed;
+    let pool = Counter::default();
+    let owner = BundleOwner::new();
+    let mut call = InvocationSession::new(
+        fixed_pair_graph()?,
+        Arc::new(nxrt_loader::WeightStore::new()),
+        fixed_resources(pool.order()?, 12, HostTensorAllocator::standalone()),
+        &[("prior", owner.clone()), ("other", owner)],
+    )?;
+    let a = call.initial_fields("prior", vec![("sum", Tensor::from_f32(&[1], &[1.])?)])?;
+    let b = call.initial_fields("other", vec![("sum", Tensor::from_f32(&[1], &[10.])?)])?;
+    let x = Tensor::from_f32(&[1], &[2.])?;
+    let feeds = [("x", &x)];
+    let first = call.invoke(&feeds, &[("prior", &a), ("other", &b)])?;
+    let roots = [
+        ("prior", first.state("next")?),
+        ("other", first.state("updated")?),
+    ];
+    pool.no_factory.store(true, Relaxed);
+    assert!(call.park_fixed_feedback().is_none());
+    let second = call.invoke(&feeds, &roots)?;
+    assert_eq!(pool.seeds.load(Relaxed), 1);
+    assert_eq!(pool.rebinds.load(Relaxed), 0);
+    pool.no_factory.store(false, Relaxed);
+    let released = call.park_fixed_feedback().unwrap();
+    assert_eq!((released.bank_bytes, released.staging_bytes), (16, 8));
+    let next = [
+        ("prior", second.state("next")?),
+        ("other", second.state("updated")?),
+    ];
+    pool.oversize.store(true, Relaxed);
+    let err = call.invoke(&feeds, &next).err().unwrap();
+    assert!(err.to_string().contains("buffer limit"), "{err}");
+    assert_eq!(pool.seeds.load(Relaxed), 1);
+    assert_eq!(pool.stages.load(Relaxed), 2);
+    assert!(call.park_fixed_feedback().is_none());
+    pool.oversize.store(false, Relaxed);
+    let third = call.invoke(&feeds, &next)?;
+    assert_eq!(third.tensor("score")?.to_vec_f32(), [7.]);
+    assert_eq!(
+        third.state("updated")?.export_fields()?[0].1.to_vec_f32(),
+        [16.]
+    );
+    assert_eq!(pool.seeds.load(Relaxed), 2);
+    assert_eq!(pool.rebinds.load(Relaxed), 2);
     Ok(())
 }

@@ -26,8 +26,42 @@ pub struct PluginDevicePorts {
 pub struct PluginHostReadback(crate::host_output::HostAllocation);
 
 impl PluginHostReadback {
+    pub(super) fn completed(value: HostOrtValue) -> Self {
+        let HostOrtValueStorage::Output(storage) = value.storage else {
+            unreachable!("owned Host port")
+        };
+        Self(storage)
+    }
+
+    /// Provider responsible for releasing this exact allocation.
+    pub fn provider(&self) -> &Arc<dyn crate::ExecutionProvider> {
+        self.0.provider()
+    }
+
+    /// Move the initialized backing and its release authority together.
+    /// The caller must return the buffer to this provider after its last use.
+    pub fn into_parts(self) -> (Arc<dyn crate::ExecutionProvider>, crate::DeviceBuffer) {
+        (self.provider().clone(), self.0.into_buffer())
+    }
+
     pub fn buffer(&self) -> &crate::DeviceBuffer {
         self.0.buffer()
+    }
+}
+
+impl std::ops::Deref for PluginHostReadback {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        self.0.as_ref()
+    }
+}
+
+impl std::fmt::Debug for PluginHostReadback {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PluginHostReadback")
+            .field("bytes", &self.len())
+            .finish_non_exhaustive()
     }
 }
 
@@ -75,6 +109,36 @@ impl PluginDevicePorts {
             old.0.release()?;
         }
         crate::host_output::HostAllocation::new(owner, len)
+    }
+
+    pub(in crate::abi) fn submit_inline<'a>(
+        &mut self,
+        shared: &Arc<PluginKernelShared>,
+        contract: &Partition,
+        inputs: Vec<PluginDeviceInput<'_>>,
+        public: &HostProvider,
+        private: impl Fn(usize) -> Option<&'a HostProvider>,
+    ) -> Result<Vec<PluginHostReadback>> {
+        let prepare = |ports: &mut Self| {
+            contract
+                .outputs
+                .iter()
+                .enumerate()
+                .map(|(slot, spec)| {
+                    let Some(owner) = private(slot) else {
+                        return public.prepare_readback(spec, &shared.host_provider);
+                    };
+                    spec.value(HostOrtValueStorage::Output(
+                        ports.take_readback(owner, spec.len)?,
+                    ))
+                })
+                .collect::<Result<_>>()
+        };
+        let values = run_inline(shared, contract, inputs, prepare, self, |_| Ok(()))?;
+        Ok(values
+            .into_iter()
+            .map(PluginHostReadback::completed)
+            .collect())
     }
 
     /// Release all idle ports before changing the lane's binding policy.
@@ -229,10 +293,16 @@ struct PendingCalls<C: AsRef<[BoundCall]>> {
     edges: Vec<QueueEdge>,
 }
 
-struct AdmittedCalls<'a> {
-    calls: Vec<BoundCall>,
+struct AdmittedCalls<'a, C = Vec<BoundCall>> {
+    calls: C,
     edges: Vec<QueueEdge>,
     reservation: DispatchReservation<'a>,
+}
+
+impl<C: AsRef<[BoundCall]> + AsMut<[BoundCall]>> AdmittedCalls<'_, C> {
+    fn submit(self) -> PendingCalls<C> {
+        PendingCalls::submit(self.calls, self.reservation, self.edges)
+    }
 }
 
 /// A budgeted invocation on the caller's Device stream. It may
@@ -664,6 +734,25 @@ impl PluginDeviceStream {
         self.run_dispatches_impl(dispatches, SequenceAdmission::PluginCertified, independent)
     }
 
+    /// Admit one ordered call under the same stream and dependency checks
+    /// as a longer sequence. Keep both the pending call and its completion
+    /// inline. Rejection leaves the prepared call intact.
+    pub fn run_certified_dispatch_during(
+        &self,
+        dispatch: &mut PreparedDeviceDispatch,
+        independent: impl FnOnce(),
+    ) -> Result<CompletedDeviceDispatch> {
+        let admitted = self.admit_into(
+            std::slice::from_mut(dispatch),
+            SequenceAdmission::PluginCertified,
+            |calls| [calls[0].take_admitted()],
+        )?;
+        let pending = PendingDeviceDispatch {
+            pending: admitted.submit(),
+        };
+        pending.finish_during(independent)
+    }
+
     /// Retain the certified compiled calls, their state, and their fixed
     /// bindings across runs. Certified queue transitions use new notifications
     /// each run and preclude single-stream graph capture.
@@ -699,7 +788,8 @@ impl PluginDeviceStream {
         independent: impl FnOnce(),
     ) -> Result<Vec<CompletedDeviceDispatch>> {
         let admitted = self.admit_dispatches(dispatches, admission)?;
-        PendingCalls::submit(admitted.calls, admitted.reservation, admitted.edges)
+        admitted
+            .submit()
             .during(independent)
             .finish(|calls| calls.into_iter().map(BoundCall::publish).collect())
     }
@@ -709,6 +799,22 @@ impl PluginDeviceStream {
         dispatches: &mut [PreparedDeviceDispatch],
         admission: SequenceAdmission,
     ) -> Result<AdmittedCalls<'_>> {
+        self.admit_into(dispatches, admission, |calls| {
+            calls
+                .iter_mut()
+                .map(PreparedDeviceDispatch::take_admitted)
+                .collect()
+        })
+    }
+
+    // Validate the entire batch before moving any calls into their pending
+    // storage. Single submissions use the same inline array as enqueue().
+    fn admit_into<C: AsMut<[BoundCall]>>(
+        &self,
+        dispatches: &mut [PreparedDeviceDispatch],
+        admission: SequenceAdmission,
+        take: impl FnOnce(&mut [PreparedDeviceDispatch]) -> C,
+    ) -> Result<AdmittedCalls<'_, C>> {
         if dispatches.is_empty() {
             return Err(kernel_error(
                 "Device dispatch sequence is empty; provide at least one prepared call",
@@ -820,12 +926,9 @@ impl PluginDeviceStream {
                 forwarding.push((index, link.input, buffer.token, input));
             }
         }
-        let mut calls: Vec<_> = dispatches
-            .iter_mut()
-            .map(|dispatch| dispatch.call.take().expect("checked Device dispatch"))
-            .collect();
+        let mut calls = take(dispatches);
         for (call, slot, token, input) in forwarding {
-            let context = &mut calls[call].context;
+            let context = &mut calls.as_mut()[call].context;
             context.device_inputs_mut()[slot] = Some(input);
             context
                 .device_scratch()
@@ -1007,21 +1110,13 @@ impl PluginDeviceStream {
         self.readback_value(&tensor.0, consume)
     }
 
-    /// Download a completed tensor directly into provider-owned Host storage.
-    pub fn readback_in(
-        &self,
-        tensor: &PluginDeviceTensor,
-        owner: &Arc<dyn crate::ExecutionProvider>,
-    ) -> Result<crate::HostOutputBytes> {
-        Ok(owner.finish(self.readback_staging(&tensor.0, owner)?))
-    }
-
-    /// Download into an exclusive Host port. No port is returned on failure.
+    /// Download into an exclusive Host port. Supply a lane for a private
+    /// mirror, or None for a fresh result. No port escapes on failure.
     pub fn readback_port(
         &self,
         tensor: &PluginDeviceTensor,
         owner: &Arc<dyn crate::ExecutionProvider>,
-        ports: &mut PluginDevicePorts,
+        ports: Option<&mut PluginDevicePorts>,
     ) -> Result<PluginHostReadback> {
         self.readback_port_value(&tensor.0, owner, ports)
     }
@@ -1030,26 +1125,26 @@ impl PluginDeviceStream {
         &self,
         value: &HostOrtValue,
         owner: &Arc<dyn crate::ExecutionProvider>,
-        ports: &mut PluginDevicePorts,
+        ports: Option<&mut PluginDevicePorts>,
     ) -> Result<PluginHostReadback> {
         // Always transfer the full logical range. The transaction owns the
         // destination through the fence, including runtime quarantine.
         let result = self.readback_region(value, None, |spec| {
+            let Some(ports) = ports else {
+                return owner.prepare_readback(spec, &self.transfers.host);
+            };
             spec.value(HostOrtValueStorage::Output(
                 ports.take_readback(owner, spec.len)?,
             ))
         })?;
-        let HostOrtValueStorage::Output(storage) = result.storage else {
-            unreachable!("owned Host port")
-        };
-        Ok(PluginHostReadback(storage))
+        Ok(PluginHostReadback::completed(result))
     }
 
     /// Fund the final Host destination now and return a single-use synchronous
     /// read. Reserve a whole set before issuing any of its transfers. Dropping
     /// an unclaimed destination requests backing release. No stream transaction
     /// spans the reservation. Execution rechecks the runtime and quarantines
-    /// both ends on ambiguous completion, just like [Self::readback_in].
+    /// both ends on ambiguous completion, just like [Self::readback_port].
     /// Pass `None` for an exact tensor. A prefix reserves the entire
     /// destination up front and returns the untouched suffix as zeroes.
     pub fn reserve_readback_in<'a>(
@@ -1057,7 +1152,7 @@ impl PluginDeviceStream {
         tensor: &'a PluginDeviceTensor,
         owner: &'a Arc<dyn crate::ExecutionProvider>,
         prefix: Option<ReadbackPrefix>,
-    ) -> Result<impl FnOnce() -> Result<crate::HostOutputBytes> + 'a> {
+    ) -> Result<impl FnOnce() -> Result<PluginHostReadback> + 'a> {
         self.ensure_idle()?;
         let buffer = self.source_buffer(tensor)?;
         let destination = if let Some(ReadbackPrefix {
@@ -1085,9 +1180,7 @@ impl PluginDeviceStream {
                 spec.value(destination)
             })?;
             if prefix.is_some() {
-                Ok(crate::HostOutputBytes::from_allocation(
-                    HostStaging::reclaim(host).owner,
-                ))
+                Ok(PluginHostReadback(HostStaging::reclaim(host).owner))
             } else {
                 Ok(owner.finish(host))
             }
@@ -1614,24 +1707,14 @@ impl FixedDeviceSequence {
             .readback_value(self.completed_output(call, output)?, consume)
     }
 
-    /// Download a completed replay output into a new, independently owned Host buffer.
-    pub fn readback_in(
-        &self,
-        call: usize,
-        output: usize,
-        owner: &Arc<dyn crate::ExecutionProvider>,
-    ) -> Result<crate::HostOutputBytes> {
-        let value = self.completed_output(call, output)?;
-        Ok(owner.finish(self.stream.readback_staging(value, owner)?))
-    }
-
-    /// Download a fenced fixed-sequence output into a private Host port.
+    /// Download a fenced fixed-sequence output. Only private mirrors
+    /// can borrow a port from the supplied lane.
     pub fn readback_port(
         &self,
         call: usize,
         output: usize,
         owner: &Arc<dyn crate::ExecutionProvider>,
-        ports: &mut PluginDevicePorts,
+        ports: Option<&mut PluginDevicePorts>,
     ) -> Result<PluginHostReadback> {
         self.stream
             .readback_port_value(self.completed_output(call, output)?, owner, ports)
@@ -1664,7 +1747,7 @@ pub(super) fn run_inline(
     shared: &Arc<PluginKernelShared>,
     contract: &Partition,
     inputs: Vec<PluginDeviceInput<'_>>,
-    mut readbacks: Vec<HostOrtValue>,
+    prepare: impl FnOnce(&mut PluginDevicePorts) -> Result<Vec<HostOrtValue>>,
     ports: &mut PluginDevicePorts,
     before_readback: impl FnOnce(&mut [HostOrtValue]) -> Result<()>,
 ) -> Result<Vec<HostOrtValue>> {
@@ -1672,6 +1755,10 @@ pub(super) fn run_inline(
     let boundary = runtime.device.as_ref().expect("Device boundary");
     let mut reservation =
         DispatchReservation::acquire(boundary, DeviceTransaction::PreparingDispatch)?;
+    validate_device_inputs(contract, &inputs, true)?;
+    // A poisoned runtime must reject retries before borrowing or allocating
+    // any new Host destination.
+    let mut readbacks = prepare(ports)?;
     let resources = match &ports.inline {
         Some(owner) if Arc::ptr_eq(&owner.allocator.runtime, runtime) => owner.clone(),
         Some(_) => {
@@ -1924,6 +2011,10 @@ fn bind_call(
 }
 
 impl PreparedDeviceDispatch {
+    fn take_admitted(&mut self) -> BoundCall {
+        self.call.take().expect("checked Device dispatch")
+    }
+
     /// Call the compiled Compute using the bound stream. This bridge does not
     /// flush it. A Compute error still needs an explicit completion fence.
     /// A busy runtime leaves this preparation intact for a later enqueue.
@@ -1942,11 +2033,7 @@ impl PreparedDeviceDispatch {
         let reservation =
             DispatchReservation::acquire(boundary, DeviceTransaction::PendingDispatch)?;
         Ok(PendingDeviceDispatch {
-            pending: PendingCalls::submit(
-                [self.call.take().expect("checked Device dispatch")],
-                reservation,
-                Vec::new(),
-            ),
+            pending: PendingCalls::submit([self.take_admitted()], reservation, Vec::new()),
         })
     }
 }
@@ -2128,7 +2215,16 @@ fn readback_ports_require_exclusive_matching_host_storage() {
     let shorter = ports.take_readback(&b, 8).unwrap();
     assert_eq!(shorter.buffer().len(), 8);
     assert!(ports.readbacks.is_empty());
+    let longer = ports.take_readback(&b, 16).unwrap();
+    let (small, large) = (shorter.buffer().as_ptr(), longer.buffer().as_ptr());
     ports.reclaim_readback(PluginHostReadback(shorter));
+    ports.reclaim_readback(PluginHostReadback(longer));
+    let shorter = ports.take_readback(&b, 8).unwrap();
+    let longer = ports.take_readback(&b, 16).unwrap();
+    assert_eq!(shorter.buffer().as_ptr(), small);
+    assert_eq!(longer.buffer().as_ptr(), large);
+    ports.reclaim_readback(PluginHostReadback(shorter));
+    ports.reclaim_readback(PluginHostReadback(longer));
     ports.clear();
     assert!(ports.readbacks.is_empty());
 }

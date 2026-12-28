@@ -16,7 +16,7 @@ use nxrt_ep_api::{
         FixedBundleFactory, FixedBundleKernel,
     },
 };
-use nxrt_ir::state::{BundleSpec, NativeStateGraph};
+use nxrt_ir::state::{BundleSpec, FixedBundleFeedback, NativeStateGraph};
 use std::time::Duration;
 pub use step::{
     FixedBundleStep, LocalFixedBundleDrain, PendingFixedBundleStep, PreservedFixedBundleStep,
@@ -167,6 +167,32 @@ impl FixedBundleProgram {
         capacity: FeedbackCapacity,
         bindings: &[FixedBundleBinding<'_>],
     ) -> Result<StateSelection<Self>> {
+        Self::choose(
+            source,
+            offers,
+            capacity,
+            bindings,
+            |compiler, graph| compiler.compile(graph, capacity).map(Some),
+            |origin, kernel, bytes| Self::checked(origin, kernel, capacity, bytes),
+        )
+    }
+
+    fn choose<'a, C, P>(
+        source: &NativeStateGraph,
+        offers: impl Iterator<
+            Item = (
+                &'a dyn ExecutionProvider,
+                Option<&'a dyn FixedBundleCompiler>,
+            ),
+        >,
+        capacity: FeedbackCapacity,
+        bindings: &[FixedBundleBinding<'_>],
+        compile: impl Fn(
+            &dyn FixedBundleCompiler,
+            &FixedBundleFeedback,
+        ) -> nxrt_ep_api::Result<Option<C>>,
+        finish: impl FnOnce(Arc<Origin>, C, usize) -> Result<P>,
+    ) -> Result<StateSelection<P>> {
         capacity.validate().map_err(|e| rejected(e.to_string()))?;
         let schema = source.graph().inputs().iter().filter_map(|&id| {
             let spec = source.plan().schema().bundle_spec(id)?;
@@ -210,7 +236,18 @@ impl FixedBundleProgram {
             // caller did not authorize Host transfers. Size it only on acceptance.
             let state_bytes = match &slots {
                 Some(layout) => layout.bytes,
-                None => checkpoint::local_bytes(schema)?,
+                None => checkpoint::local_bytes(schema.clone())?,
+            };
+            let Some(compiled) =
+                compile(compiler, graph).map_err(|source| SessionError::StateProvider {
+                    profile: PROFILE,
+                    phase: "compile",
+                    provider: ep.name().to_owned(),
+                    source,
+                })?
+            else {
+                declines.push(decline("no on-demand movable feedback factory"));
+                continue;
             };
             let origin = Arc::new(Origin {
                 provider: ep.name().to_owned(),
@@ -229,12 +266,9 @@ impl FixedBundleProgram {
                 ),
                 slots,
             });
-            let kernel = compiler
-                .compile(graph, capacity)
-                .map_err(|e| origin.error("compile", e))?;
             return Ok(StateSelection {
                 declines,
-                program: Some(Self::checked(origin, kernel, capacity, state_bytes)?),
+                program: Some(finish(origin, compiled, state_bytes)?),
             });
         }
         Ok(StateSelection {

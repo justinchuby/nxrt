@@ -574,6 +574,28 @@ fn native_mtp_complete_file_rejects_proposer_inventory_before_any_target_payload
 }
 
 #[test]
+fn tiered_prefix_excludes_an_independently_stateful_proposer() -> anyhow::Result<()> {
+    let root = session_fixture()?;
+    let mut engine = engine(root.path())?;
+    let store = Arc::new(nxrt_kv::TieredPrefixStore::open(
+        nxrt_kv::TieredPrefixConfig {
+            block_tokens: 3,
+            ram_max_bytes: 1 << 20,
+            ..Default::default()
+        },
+    )?);
+    engine.tiered_prefix_store = Some(store.clone());
+    let head = engine.native_proposer.take();
+    assert!(engine.reusable_tiered_prefix_store()?.is_some());
+    engine.native_proposer = head;
+    assert!(engine.reusable_tiered_prefix_store()?.is_none());
+    let id = engine.create_session()?;
+    engine.generate_in_session(id, request([0, 1, 2, 3, 4, 5, 6, 7], 2))?;
+    assert_eq!(store.stats(), nxrt_kv::TieredPrefixStats::default());
+    Ok(())
+}
+
+#[test]
 fn native_mtp_required_head_alone_makes_owner_admission_atomic() -> anyhow::Result<()> {
     use nxrt_memory_api::Tier;
     use nxrt_memory_governor::MemoryGovernor;

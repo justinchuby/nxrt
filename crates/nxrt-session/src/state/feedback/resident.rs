@@ -326,7 +326,7 @@ impl ResidentState {
             .reserve_readback_in(value, owner, prefix)
             .map_err(failure)?;
         Ok(move || {
-            let mut bytes = read().map_err(failure)?;
+            let bytes = read().map_err(failure)?;
             if required < logical || required != bytes.len() {
                 return Err(rejected(format!(
                     "resident slot {:?} returned {} Host bytes, expected {required} for {:?} {dims:?}. Rebuild the readback with the destination profile",
@@ -341,16 +341,11 @@ impl ResidentState {
             } else {
                 dims.clone()
             };
-            let buffer = bytes.take_allocation(owner).ok_or_else(|| rejected(format!(
-                "resident slot {:?} readback lost exclusive Host ownership. Use the same allocation provider throughout the transfer",
-                slot.name
-            )))?;
-            // SAFETY: the completed read initialized this exact, nonempty Host
-            // allocation. take_allocation proves exclusive ownership by the
-            // same provider. PrefixFill checks whole-element strides, so even
-            // an oversized read is an exact flat array of the same dtype.
-            let tensor =
-                unsafe { Tensor::from_owned_buffer(owner.clone(), slot.dtype, shape, buffer) };
+            let (provider, buffer) = bytes.into_parts();
+            // SAFETY: the fenced read handed over its unique, initialized
+            // allocation with its provider. PrefixFill checks whole-element
+            // strides, so a larger workspace is a flat array of this dtype.
+            let tensor = unsafe { Tensor::from_owned_buffer(provider, slot.dtype, shape, buffer) };
             let mut output = PendingHostTensor::new(tensor);
             if let Some(fill) = fill {
                 fill.write(

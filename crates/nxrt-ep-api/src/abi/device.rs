@@ -1813,7 +1813,7 @@ impl UploadReadback<'_> {
 }
 
 impl ReadbackTarget for &Arc<dyn crate::ExecutionProvider> {
-    type Output = crate::HostOutputBytes;
+    type Output = PluginHostReadback;
 
     fn prepare_readback(self, spec: &TensorSpec, _host: &HostProvider) -> Result<HostOrtValue> {
         spec.value(HostOrtValueStorage::Output(
@@ -1821,11 +1821,8 @@ impl ReadbackTarget for &Arc<dyn crate::ExecutionProvider> {
         ))
     }
 
-    fn finish(self, host: HostOrtValue) -> crate::HostOutputBytes {
-        let HostOrtValueStorage::Output(owner) = host.storage else {
-            unreachable!("provider-owned Host readback")
-        };
-        crate::HostOutputBytes::from_allocation(owner)
+    fn finish(self, host: HostOrtValue) -> PluginHostReadback {
+        PluginHostReadback::completed(host)
     }
 }
 
@@ -2664,14 +2661,11 @@ pub(super) fn execute_prepared_device<T: ReadbackTarget>(
         .collect())
 }
 
-fn submit_device_inputs(
-    shared: &Arc<PluginKernelShared>,
+fn validate_device_inputs(
     contract: &Partition,
-    inputs: Vec<PluginDeviceInput<'_>>,
-    completion: SubmissionCompletion,
-    ports: &mut PluginDevicePorts,
-    before_readback: impl FnOnce(&mut [HostOrtValue]) -> Result<()>,
-) -> Result<Vec<HostOrtValue>> {
+    inputs: &[PluginDeviceInput<'_>],
+    inline: bool,
+) -> Result<()> {
     if inputs.len() != contract.inputs.len() {
         return Err(kernel_error(format!(
             "expected {} resident invocation inputs, got {}",
@@ -2679,13 +2673,7 @@ fn submit_device_inputs(
             inputs.len()
         )));
     }
-    let inline = !shared
-        .runtime
-        .device
-        .as_ref()
-        .expect("Device boundary")
-        .stream_aware;
-    for (index, (spec, input)) in contract.inputs.iter().zip(&inputs).enumerate() {
+    for (index, (spec, input)) in contract.inputs.iter().zip(inputs).enumerate() {
         match input {
             PluginDeviceInput::Host(bytes) if bytes.len() != spec.len => {
                 return Err(kernel_error(format!(
@@ -2700,12 +2688,37 @@ fn submit_device_inputs(
             _ => {}
         }
     }
+    Ok(())
+}
+
+fn submit_device_inputs(
+    shared: &Arc<PluginKernelShared>,
+    contract: &Partition,
+    inputs: Vec<PluginDeviceInput<'_>>,
+    completion: SubmissionCompletion,
+    ports: &mut PluginDevicePorts,
+    before_readback: impl FnOnce(&mut [HostOrtValue]) -> Result<()>,
+) -> Result<Vec<HostOrtValue>> {
+    let inline = !shared
+        .runtime
+        .device
+        .as_ref()
+        .expect("Device boundary")
+        .stream_aware;
     if inline {
         let SubmissionCompletion::Blocking(readbacks) = completion else {
             return Err(requires_stream());
         };
-        return bound::run_inline(shared, contract, inputs, readbacks, ports, before_readback);
+        return bound::run_inline(
+            shared,
+            contract,
+            inputs,
+            |_| Ok(readbacks),
+            ports,
+            before_readback,
+        );
     }
+    validate_device_inputs(contract, &inputs, false)?;
     let inputs = contract
         .inputs
         .iter()
@@ -4475,7 +4488,12 @@ mod tests {
             assert_eq!(counters.flush.calls, 0);
             assert_eq!(&expanded[..4], &seed);
             assert_eq!(&expanded[4..], &[0; 12]);
-            drop(expanded);
+            let address = expanded.as_ptr();
+            let (allocator, buffer) = expanded.into_parts();
+            assert!(Arc::ptr_eq(&allocator, &provider));
+            assert_eq!(address, buffer.as_ptr().cast::<u8>());
+            assert_eq!(buffer.len(), 16);
+            allocator.deallocate(buffer).unwrap();
             let foreign = other
                 .prepare_device_invocation(&resident_only[..1])
                 .unwrap()
@@ -4952,6 +4970,14 @@ mod tests {
             ];
             let rejected = stream.prepare_fixed_sequence(&mut calls).err().unwrap();
             assert!(rejected.to_string().contains("does not certify"));
+            let mut single = prepare(&seed, vec![]);
+            let before = (COMPUTES.load(Relaxed), FLUSHES.load(Relaxed));
+            let rejected = stream
+                .run_certified_dispatch_during(&mut single, || panic!("not admitted"))
+                .err()
+                .unwrap();
+            assert!(rejected.to_string().contains("does not certify"));
+            assert_eq!((COMPUTES.load(Relaxed), FLUSHES.load(Relaxed)), before);
             CERTIFIED_STREAM.with(|expected| expected.set(LAST_STREAM.with(Cell::get)));
             {
                 let linked = |call| {
@@ -4967,6 +4993,11 @@ mod tests {
                 };
                 let computes = COMPUTES.load(Relaxed);
                 let flushes = FLUSHES.load(Relaxed);
+                let rejected = stream
+                    .run_certified_dispatch_during(&mut calls[1], || panic!("unbound predecessor"))
+                    .err()
+                    .unwrap();
+                assert!(rejected.to_string().contains("strictly earlier producer"));
                 let mut invalid = [prepare(&seed, vec![]), linked(0), linked(2)];
                 let error = stream.run_certified_dispatches(&mut invalid).err().unwrap();
                 assert!(error.to_string().contains("strictly earlier producer"));
@@ -5014,12 +5045,26 @@ mod tests {
                 }));
                 assert!(unwind.is_err());
                 assert_eq!(FLUSHES.load(Relaxed), flushes + 1);
-                let mut single = [prepare(&seed, vec![])];
-                let result = stream.run_certified_dispatches(&mut single).unwrap();
+                // Admission failures preserved both the singleton and the
+                // forwarded input used in the fixed sequence below.
+                let mut ran = false;
+                let result = stream
+                    .run_certified_dispatch_during(&mut single, || {
+                        ran = true;
+                        assert_eq!(FLUSHES.load(Relaxed), flushes + 1);
+                    })
+                    .unwrap();
+                assert!(ran);
+                assert_eq!(FLUSHES.load(Relaxed), flushes + 2);
                 assert_eq!(
-                    stream.readback(&result[0].outputs[0]).unwrap(),
+                    stream.readback(&result.outputs[0]).unwrap(),
                     8_u32.to_ne_bytes()
                 );
+                let rejected = stream
+                    .run_certified_dispatch_during(&mut single, || panic!("duplicate Compute"))
+                    .err()
+                    .unwrap();
+                assert!(rejected.to_string().contains("already enqueued"));
             }
             let mut scratch_bound = [prepare(&seed, vec![stream.allocate(4).unwrap()])];
             let rejected = stream

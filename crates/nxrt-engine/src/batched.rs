@@ -1900,11 +1900,7 @@ impl Engine {
             .model
             .as_ref()
             .and_then(|model| model.max_sequence_length);
-        let tiered_prefix_store = if self.tiered_prefix_reuse_permitted() {
-            self.tiered_prefix_store.clone()
-        } else {
-            None
-        };
+        let tiered_prefix_store = self.reusable_tiered_prefix_store()?;
         let tiered_prefix_model_hint = self.tiered_prefix_model_hint.clone();
         let use_slot_batch = self
             .native_session
