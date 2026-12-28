@@ -3,6 +3,7 @@
 Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
+- Encode named top-level weights without storage paths for caller-supplied keyed containers. Keep inline graph constants intact.
 - Include supported GGUF model-local functions when externalizing packed weights.
 - Write named ONNX artifacts with the same classifier and descriptor as file loading. Preserve external ranges for all representations.
 - Classify named ONNX files and package members. Bound TextFormat and optional ProtoJSON input before shared wire admission. Keep untagged byte APIs binary.

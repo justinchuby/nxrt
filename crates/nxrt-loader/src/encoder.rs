@@ -310,7 +310,27 @@ impl crate::ModelFormat {
         model: &Model,
         locations: &std::collections::BTreeMap<PathBuf, String>,
     ) -> Result<Vec<u8>, LoaderError> {
-        let mut proto = external_proto(model, locations)?;
+        self.encode_projected(model, external_proto(model, locations)?)
+    }
+
+    /// Encode root external initializers by ONNX name alone. Supply the
+    /// corresponding containers to [`crate::load_model_with_keyed_weights`].
+    /// Inline graph constants remain inline.
+    pub fn encode_with_weight_keys(self, model: &Model<'_>) -> Result<Vec<u8>, LoaderError> {
+        let store = model.weights.ok_or_else(|| {
+            LoaderError::GraphBuild(
+                "export by name requires bound GGUF or SafeTensors weights".into(),
+            )
+        })?;
+        let proto = project_model(model, Initializers::ByName(model.graph, store))?;
+        self.encode_projected(model, proto)
+    }
+
+    fn encode_projected(
+        self,
+        model: &Model<'_>,
+        mut proto: ModelProto,
+    ) -> Result<Vec<u8>, LoaderError> {
         if model
             .graph
             .nodes()
@@ -815,6 +835,7 @@ enum Initializers<'a> {
         weights: &'a WeightStore,
         locations: &'a std::collections::BTreeMap<PathBuf, String>,
     },
+    ByName(&'a Graph, &'a WeightStore),
     KeyedIdentity,
 }
 
@@ -958,7 +979,34 @@ fn encode_graph_proto<'a>(
     for vid in &init_ids {
         let weight = &graph.initializers()[vid];
         let iname = names.get(*vid).to_string();
-        let mut encoded = encode_weight(iname, weight, weights)?;
+        let mut encoded = match (weights, weight) {
+            (Initializers::ByName(root, store), WeightRef::External { dtype, dims, .. }) => {
+                if !std::ptr::eq(graph, root) || graph.value(*vid).name.as_deref() != Some(&iname) {
+                    return Err(LoaderError::GraphBuild(format!(
+                        "export by name requires a named top-level initializer for {iname:?}, use ordinary external data"
+                    )));
+                }
+                let original = store.named_initializer(&iname).ok_or_else(|| {
+                    LoaderError::GraphBuild(format!(
+                        "export by name has no original initializer named {iname:?}, use the bound checkpoint graph"
+                    ))
+                })?;
+                if original.weight().dims() != dims {
+                    return Err(LoaderError::GraphBuild(format!(
+                        "initializer {iname:?} was reshaped after binding, export the original checkpoint graph"
+                    )));
+                }
+                store.validate_shared_backing(original.weight(), store, weight)?;
+                TensorProto {
+                    name: iname,
+                    data_type: dtype.to_onnx(),
+                    dims: dims.iter().map(|&d| d as i64).collect(),
+                    data_location: onnx::tensor_proto::DataLocation::External as i32,
+                    ..Default::default()
+                }
+            }
+            _ => encode_weight(iname, weight, weights)?,
+        };
         encoded.metadata_props = graph.value(*vid).initializer_metadata_props.clone();
         initializer.push(encoded);
     }

@@ -253,6 +253,7 @@ fn unified_import_writes_readable_files_and_packages() {
         &["-o", "x.onnx", "--model-format", "json"],
         &["--package-dir", "bad", "--model-format", "bad"],
         &["-o", "x.onnx", "--package-dir", "bad"],
+        &["--exclude-weights", "--package-dir", "bad"],
     ] {
         assert!(!import(args).status.success(), "{args:?}");
     }

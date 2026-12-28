@@ -96,11 +96,67 @@ fn decoder_export_reuses_the_original_ranges() {
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
-            assert_eq!(
+            let copy = variant.join("weights-0.bin");
+            assert!(copy.symlink_metadata().unwrap().is_file());
+            assert_ne!(
                 source.metadata().unwrap().ino(),
-                variant.join("weights-0.bin").metadata().unwrap().ino()
+                copy.metadata().unwrap().ino()
             );
+            assert_eq!(copy.metadata().unwrap().nlink(), 1);
         }
+        drop((other, owner));
+        let copy = variant.join("weights-0.bin");
+        assert_eq!(fs::read(&copy).unwrap(), original);
+        fs::write(&copy, b"private change").unwrap();
+        assert_eq!(fs::read(&source).unwrap(), original);
+
+        let package = format!("{format}-keys");
+        let result = import(&[
+            "--package-dir",
+            &package,
+            "--model-format",
+            format,
+            "--exclude-weights",
+        ]);
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let dir = root.join(package).join("portable");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+        let keyed = dir.join(format!("model.{suffix}"));
+        let bytes = nxrt_loader::read_model_binary(&keyed, &limits).unwrap();
+        let proto = nxrt_loader::proto::decode_model(&bytes, &limits).unwrap();
+        let tensors = proto.graph.unwrap().initializer;
+        let external: Vec<_> = tensors
+            .iter()
+            .filter(|t| {
+                t.data_location
+                    == nxrt_loader::proto::onnx::tensor_proto::DataLocation::External as i32
+            })
+            .collect();
+        assert!(!external.is_empty());
+        assert!(
+            external
+                .iter()
+                .all(|t| !t.name.is_empty() && t.external_data.is_empty() && t.raw_data.is_empty())
+        );
+        let err = nxrt_loader::load_model_ir_with_weights(&keyed, &limits)
+            .err()
+            .unwrap();
+        assert!(
+            err.to_string().contains("keyed GGUF or SafeTensors"),
+            "{err}"
+        );
+        let (bound, store) = nxrt_loader::load_model_with_keyed_weights(
+            &keyed,
+            &[nxrt_loader::KeyedWeightFile::safetensors(&source)],
+            &limits,
+        )
+        .unwrap();
+        assert_eq!(bound.num_nodes(), graph.num_nodes());
+        assert_eq!(store.mapped_external_bytes(), original.len() as u64);
     }
     assert!(!import(&["-o", "decoder.onnx"]).status.success());
     assert_eq!(fs::read(source).unwrap(), original);
@@ -113,4 +169,10 @@ fn decoder_export_reuses_the_original_ranges() {
     assert!(String::from_utf8_lossy(&failed.stderr).contains("eos_token_id"));
     assert!(!root.join("missing-eos").exists());
     assert!(import(&["-o", "graph.onnx"]).status.success());
+    fs::create_dir(root.join("elsewhere")).unwrap();
+    assert!(
+        import(&["-o", "elsewhere/graph.onnx", "--exclude-weights"])
+            .status
+            .success()
+    );
 }

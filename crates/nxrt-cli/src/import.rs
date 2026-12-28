@@ -1,5 +1,5 @@
 //! Shared by the unified CLI and the standalone PT2 tool.
-use nxrt_model_io::{ModelFormat, write_model_package};
+use nxrt_model_io::{ModelFormat, WeightExport, write_model_package};
 use onnx_torch_importer::{ImportOptions, MetadataPolicy, import_pt2};
 use std::path::PathBuf;
 
@@ -33,6 +33,9 @@ pub struct ImportArgs {
     /// Package graph representation (binary by default, textproto or json).
     #[arg(long, requires = "package_dir", conflicts_with = "output", value_parser = model_format)]
     model_format: Option<ModelFormat>,
+    /// Omit GGUF or SafeTensors weights. Keep inline constants and supply weights by name at load time.
+    #[arg(long)]
+    exclude_weights: bool,
     /// Optional path to write synthesized `inference_metadata.json`.
     #[arg(long)]
     metadata_out: Option<PathBuf>,
@@ -61,6 +64,7 @@ impl ImportArgs {
             output,
             package_dir,
             model_format,
+            exclude_weights,
             metadata_out,
             model,
             no_optimize,
@@ -114,8 +118,16 @@ impl ImportArgs {
                 package_dir,
                 metadata_out,
                 always_metadata,
+                if exclude_weights {
+                    WeightExport::ByName
+                } else {
+                    WeightExport::External
+                },
             )
             .map_err(|error| format!("{error:#}"));
+        }
+        if exclude_weights {
+            return Err("--exclude-weights requires a GGUF decoder or Transformers directory, PT2 embeds its initializers".into());
         }
         let opts = ImportOptions {
             model_name: model,
@@ -130,7 +142,8 @@ impl ImportArgs {
         };
         let imported = import_pt2(&archive, &opts).map_err(|e| e.to_string())?;
         if let Some(dir) = package_dir {
-            write_model_package(&dir, &imported.to_onnx_model()).map_err(|e| format!("{e:#}"))?;
+            write_model_package(&dir, &imported.to_onnx_model(), WeightExport::External)
+                .map_err(|e| format!("{e:#}"))?;
             println!("Wrote ONNX package to {}", dir.display());
             return Ok(());
         }
@@ -184,6 +197,7 @@ fn checkpoint(
     package: Option<PathBuf>,
     sidecar: Option<PathBuf>,
     always: bool,
+    mode: WeightExport,
 ) -> anyhow::Result<()> {
     use anyhow::Context;
     use onnx_transformers_importer::{decoder_export_metadata, import_checkpoint};
@@ -215,11 +229,11 @@ fn checkpoint(
         ));
     }
     if let Some(dir) = package {
-        write_model_package(&dir, &model)?;
+        write_model_package(&dir, &model, mode)?;
         println!("Wrote ONNX package to {}", dir.display());
     } else {
         let path = output.context("choose --output or --package-dir")?;
-        nxrt_model_io::write_external_graph(&path, &model)?;
+        nxrt_model_io::write_external_graph(&path, &model, mode)?;
         println!("Wrote ONNX model to {}", path.display());
         if let Some(sidecar) = sidecar {
             let json = model

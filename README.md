@@ -71,6 +71,7 @@ a standalone GGUF decoder. A file destination selects its encoding. A new packag
 nxrt import ./checkpoint -o ./checkpoint/decoder.onnx.json
 nxrt import ./checkpoint --package-dir decoder-package --model-format textproto
 nxrt import model.gguf -o decoder.onnx
+nxrt import model.gguf --package-dir graph-only --exclude-weights
 nxrt import model.gguf --package-dir gguf-package --model-format json
 nxrt import model.pt2 -o decoder.onnx
 nxrt import model.pt2 -o decoder.onnx.textproto
@@ -86,11 +87,31 @@ beside the source. Packed weights retain their original byte ranges. The writer
 includes ONNX function bodies for supported GGUF operators. Other operators
 still require runtime support.
 
-A directory package hard-links the immutable shards and requires a filesystem
-supporting hard links on the same volume. Changes to either link affect both.
+Directory packages own independent copies of the weight files. On macOS,
+the writer tries a copy-on-write clone on supported APFS volumes and falls
+back to a regular copy when cloning is unavailable. No hard links or symlinks
+are needed.
+
+Use `--exclude-weights` for a loose graph or package that will receive its
+GGUF or SafeTensors files at load time. External initializers retain their
+names, types and shapes without paths, offsets or payloads. Graph constants
+stay inline. This option does not apply to PT2. A package exported this way
+cannot run on its own. Bind the graph explicitly in Native.
+
+```rust,ignore
+let session = nxrt_session::InferenceSession::builder()
+    .model("graph-only/portable/model.onnx")
+    .keyed_weight_file(nxrt_loader::KeyedWeightFile::gguf("model.gguf"))
+    .build()?;
+```
+
+For SafeTensors, supply each shard via `KeyedWeightFile::safetensors`. For
+split GGUF, supply all entries from `AdmittedGgufGroup::keyed_files()` to
+retain the validated group encoding. Keep the files immutable while mapped.
+
 Package and metadata export use `eos_token_id` in `config.json` for Transformers
 and the embedded tokenizer facts for GGUF.
-Graph-only export needs no tokenizer facts. The command exports the model,
+A loose graph without workflow metadata needs no tokenizer facts. The command exports the model,
 without bundling tokenizer files or chat templates. Imports admit up to 1 TiB
 of aggregate mapped checkpoint files per job.
 

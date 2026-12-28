@@ -3,7 +3,7 @@
 Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
-- Preserve external checkpoint ranges and hard-link immutable backing files in new packages.
+- Publish independent copies of external weight files by default. Omit checkpoint files when the caller requests binding by name.
 - Publish a single-graph portable directory with the manifest and sidecar bound to the embedded workflow artifact.
 - Discover ONNX representations via the loader classifier. Respect explicit artifact choices, then decoder names and binary, TextFormat, ProtoJSON precedence.
 

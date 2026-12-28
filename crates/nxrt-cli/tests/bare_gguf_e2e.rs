@@ -186,8 +186,7 @@ fn import_gguf_retains_split_weights_and_decoder_logits() {
         std::fs::write(member(i + 1), part).unwrap();
     }
     let expected = fixture.reference(&[1, 3], 1.0, 1);
-    let check = |path: &Path| {
-        let mut session = InferenceSession::load(path).unwrap();
+    let check = |mut session: InferenceSession| {
         let ids = Tensor::from_i64(&[1, 2], &[1, 3]).unwrap();
         let pos = Tensor::from_i64(&[1, 2], &[0, 1]).unwrap();
         let empty = Tensor::from_f32(&[1, 1, 0, 8], &[]).unwrap();
@@ -223,7 +222,28 @@ fn import_gguf_retains_split_weights_and_decoder_logits() {
             .unwrap()
             .contains("single.onnx")
     );
-    check(&root.join("single.onnx"));
+    check(InferenceSession::load(root.join("single.onnx")).unwrap());
+    visible(convert(
+        &single,
+        &[
+            "--exclude-weights",
+            "--package-dir",
+            "keys",
+            "--model-format",
+            "json",
+        ],
+    ));
+    let variant = root.join("keys/portable");
+    assert_eq!(std::fs::read_dir(&variant).unwrap().count(), 2);
+    let keyed = variant.join("model.onnx.json");
+    assert!(InferenceSession::load(&keyed).is_err());
+    check(
+        InferenceSession::builder()
+            .model(&keyed)
+            .keyed_weight_file(nxrt_loader::KeyedWeightFile::gguf(&single))
+            .build()
+            .unwrap(),
+    );
     for (format, suffix) in [
         ("binary", "onnx"),
         ("textproto", "onnx.textproto"),
@@ -231,7 +251,7 @@ fn import_gguf_retains_split_weights_and_decoder_logits() {
     ] {
         let file = format!("decoder.{suffix}");
         visible(run(&["-o", &file]));
-        check(&root.join(file));
+        check(InferenceSession::load(root.join(file)).unwrap());
         visible(run(&["--package-dir", format, "--model-format", format]));
         let package = root.join(format);
         let (_, owner) = nxrt_model_io::open_package_graph(
@@ -246,6 +266,9 @@ fn import_gguf_retains_split_weights_and_decoder_logits() {
             owner.mapped_external_bytes(),
             (parts[1].len() + parts[2].len()) as u64
         );
-        check(&package.join("portable").join(format!("model.{suffix}")));
+        check(
+            InferenceSession::load(package.join("portable").join(format!("model.{suffix}")))
+                .unwrap(),
+        );
     }
 }
