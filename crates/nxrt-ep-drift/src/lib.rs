@@ -376,6 +376,7 @@ impl Lowering {
 }
 
 const ADD_CODE: u32 = 0;
+const MUL_CODE: u32 = 1;
 const SUB_CODE: u32 = 29;
 
 fn opcode(node: &Node, opset: u64) -> Option<Lowering> {
@@ -387,7 +388,13 @@ fn opcode(node: &Node, opset: u64) -> Option<Lowering> {
             },
             7,
         ),
-        "Mul" => (Lowering::Elementwise { code: 1, inputs: 2 }, 7),
+        "Mul" => (
+            Lowering::Elementwise {
+                code: MUL_CODE,
+                inputs: 2,
+            },
+            7,
+        ),
         "Div" => (Lowering::Elementwise { code: 2, inputs: 2 }, 7),
         "Pow" => (Lowering::Elementwise { code: 3, inputs: 2 }, 7),
         "Cos" => (Lowering::Elementwise { code: 4, inputs: 1 }, 7),
@@ -2065,7 +2072,7 @@ impl ExecutionProvider for DriftProvider {
         } else if is_expand(node, opset) || is_tile(node, opset) {
             Some((
                 repeat::supports(is_tile(node, opset), shapes, dtypes),
-                "ML Drift Expand or Tile needs FP32 or INT64 data and a rank-one INT64 shape. Expand also accepts Boolean data",
+                "ML Drift Expand or Tile needs FP32 or INT64 data and a rank-one INT64 shape. Expand also accepts Boolean, FP16 and BF16 data",
             ))
         } else if constant_fill(node, opset).is_some() {
             Some((

@@ -19,7 +19,12 @@ pub(super) fn is_tile(node: &Node, opset: u64) -> bool {
 }
 
 fn supports_data(tile: bool, dtype: DataType) -> bool {
-    matches!(dtype, DataType::Float32 | DataType::Int64) || (!tile && dtype == DataType::Bool)
+    matches!(dtype, DataType::Float32 | DataType::Int64)
+        || (!tile
+            && matches!(
+                dtype,
+                DataType::Bool | DataType::Float16 | DataType::BFloat16
+            ))
 }
 
 pub(super) fn supports(tile: bool, shapes: &[Shape], dtypes: &[DataType]) -> bool {
@@ -174,12 +179,14 @@ impl Kernel for RepeatKernel {
         if expected.contains(&0) {
             return Ok(());
         }
-        // Unfused Boolean Expand has byte-addressed storage. Use the
+        // Unfused sub-word Expand can copy dense elements directly. Use the
         // same host copy as small index broadcasts, avoiding word staging.
-        if input.dtype == DataType::Bool
-            || output
-                .checked_byte_size()
-                .is_some_and(|bytes| bytes <= MAX_HOST_LAYOUT_BYTES)
+        if matches!(
+            input.dtype,
+            DataType::Bool | DataType::Float16 | DataType::BFloat16
+        ) || output
+            .checked_byte_size()
+            .is_some_and(|bytes| bytes <= MAX_HOST_LAYOUT_BYTES)
         {
             // SAFETY: The kernel caller supplies live backing for both
             // views, with readable input and writable output for this run.

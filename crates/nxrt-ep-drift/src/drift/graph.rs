@@ -21,7 +21,7 @@ use nxrt_optimizer::{
     },
 };
 
-use crate::{elementwise::NarrowAddGeometry, scatter::TensorScatterBounds};
+use crate::{elementwise::NarrowBinaryGeometry, scatter::TensorScatterBounds};
 
 use super::{
     Api, Buffer, Device, Dispatch, Result,
@@ -827,13 +827,14 @@ fn admits_source_node<'g>(
                         )
                     });
     }
-    if effective.op_type == "Add"
+    if matches!(effective.op_type.as_str(), "Add" | "Mul" | "Sub")
         && effective
             .input_values()
             .chain(effective.output_values())
-            .any(|id| crate::elementwise::narrow_add_format(graph.value(id).dtype()).is_some())
+            .any(|id| crate::elementwise::narrow_format(graph.value(id).dtype()).is_some())
     {
-        let Some(ports) = crate::elementwise::narrow_add_ports(effective, graph, version) else {
+        let Some((_, ports)) = crate::elementwise::narrow_binary_ports(effective, graph, version)
+        else {
             return false;
         };
         // Equal symbolic dimensions and literal singleton axes prove the
@@ -884,8 +885,8 @@ fn admits_source_node<'g>(
             return false;
         };
         return matches!(
-            NarrowAddGeometry::checked(&a, &b),
-            Ok(NarrowAddGeometry::Dense(geometry)) if geometry.output == y
+            NarrowBinaryGeometry::checked(&a, &b),
+            Ok(NarrowBinaryGeometry::Dense(geometry)) if geometry.output == y
         );
     }
     if crate::linear_attention::matches(effective, version) {
@@ -9009,13 +9010,13 @@ fn emit_view(
     if dtype != graph.value(output).dtype()
         || !(matches!(dtype, DataType::Float32 | DataType::Bool | DataType::Int64)
             || (matches!(dtype, DataType::Float16 | DataType::BFloat16)
-                && crate::slice::is_slice(node, opset))
+                && (crate::slice::is_slice(node, opset) || crate::repeat::is_expand(node, opset)))
             || (is_flat_packed_float(dtype)
                 && crate::word_layout::WordLayout::for_node(node, opset).is_some()))
     {
         return Err(unsupported(
             node,
-            "view requires matching FP32, BOOL or INT64 storage, a packed half Slice, or a shape-only packed float layout",
+            "view requires matching FP32, BOOL or INT64 storage, a packed half Slice or Expand, or a shape-only packed float layout",
         ));
     }
     if node.op_type == "Pad" {
@@ -9141,6 +9142,21 @@ fn emit_view(
             ));
         }
         let descriptor = tensor(graph, output)?;
+        if matches!(dtype, DataType::Float16 | DataType::BFloat16) {
+            // A broadcast is a strided read with zero stride on repeated axes.
+            let mut padded = vec![1; inferred.len() - shape.len()];
+            padded.extend_from_slice(&shape);
+            let plan = padded
+                .iter()
+                .zip(&inferred)
+                .map(|(&src, &count)| nxrt_ep_api::slice::SliceAxisPlan {
+                    start: 0,
+                    step: i64::from(src != 1),
+                    count,
+                })
+                .collect::<Vec<_>>();
+            return half_layout::slice(builder, input, &padded, &inferred, &plan, descriptor);
+        }
         if inferred.len() > 4 {
             let wire = aligned_wire(&shape, &inferred)
                 .ok_or_else(|| unsupported(node, "Expand alignment exceeds BHWC limits"))?;
@@ -11507,32 +11523,35 @@ fn emit(
         return Ok(result[0].clone());
     }
     let dtype = graph.value(output).dtype();
-    if crate::elementwise::narrow_add_ports(node, graph, version).is_some() {
+    if let Some((code, _)) = crate::elementwise::narrow_binary_ports(node, graph, version) {
         let ([left, right], [Some(a), Some(b)]) = (inputs, node.inputs()) else {
-            return Err(unsupported(node, "narrow Add requires two inputs"));
+            return Err(unsupported(node, "packed arithmetic requires two inputs"));
         };
         let geometry =
-            NarrowAddGeometry::checked(&logical_shape(graph, *a)?, &logical_shape(graph, *b)?)
+            NarrowBinaryGeometry::checked(&logical_shape(graph, *a)?, &logical_shape(graph, *b)?)
                 .map_err(|error| unsupported(node, error))?;
-        let NarrowAddGeometry::Dense(geometry) = geometry else {
+        let NarrowBinaryGeometry::Dense(geometry) = geometry else {
             return Err(unsupported(
                 node,
-                "empty narrow Add requires per-node dispatch",
+                "empty packed arithmetic requires per-node dispatch",
             ));
         };
         if geometry.output != logical_shape(graph, output)? {
             return Err(unsupported(
                 node,
-                "narrow Add broadcast result differs from the declared shape",
+                "packed arithmetic broadcast result differs from the declared shape",
             ));
         }
-        let format = crate::elementwise::narrow_add_format(dtype)
-            .ok_or_else(|| unsupported(node, "expected FP16 or BF16 Add"))?;
+        let format = crate::elementwise::narrow_format(dtype)
+            .ok_or_else(|| unsupported(node, "expected FP16 or BF16 arithmetic"))?;
         let (grid, code) =
-            crate::region::word_cast_shader::packed_add(&geometry, format, subgroup)?;
+            crate::region::word_cast_shader::packed_binary(&geometry, format, subgroup, code)?;
         let words = |dims: [i32; 4]| [1, 1, 1, (dims.iter().product::<i32>() + 1) / 2];
         if left.shape() != words(geometry.left) || right.shape() != words(geometry.right) {
-            return Err(unsupported(node, "expected densely packed Add operands"));
+            return Err(unsupported(
+                node,
+                "expected densely packed arithmetic operands",
+            ));
         }
         // SAFETY: The checked broadcast maps every logical output to a valid
         // element in each flat input. The shader zeroes unused word lanes.
@@ -17631,6 +17650,38 @@ fn packed_add_graph(dtype: DataType, shapes: [nxrt_ir::Shape; 3]) -> Graph {
 }
 
 #[test]
+fn packed_arithmetic_preserves_add_only_fusion_guards() {
+    use nxrt_ir::static_shape;
+    for dtype in [DataType::Float16, DataType::BFloat16] {
+        let mut g = packed_add_graph(
+            dtype,
+            [
+                static_shape([3, 5]),
+                static_shape([5]),
+                static_shape([3, 5]),
+            ],
+        );
+        for (op, code) in [
+            ("Add", crate::ADD_CODE),
+            ("Sub", crate::SUB_CODE),
+            ("Mul", crate::MUL_CODE),
+        ] {
+            g.node_mut(NodeId(0)).set_op_type(op);
+            let n = g.node(NodeId(0));
+            assert_eq!(
+                crate::elementwise::narrow_binary_code(n, &g, 29),
+                Some(code)
+            );
+            assert_eq!(
+                crate::elementwise::narrow_add_ports(n, &g, 29).is_some(),
+                op == "Add"
+            );
+            assert!(admits_source(&g));
+        }
+    }
+}
+
+#[test]
 fn packed_add_accepts_proven_symbolic_extents() {
     use nxrt_ir::{
         Dim::{Static, Symbolic},
@@ -17716,7 +17767,7 @@ fn packed_residual_and_bias_use_one_shader() -> anyhow::Result<()> {
 #[cfg(test)]
 #[test]
 fn packed_add_vectorizes_only_complete_metal_half_slices() {
-    use crate::region::{builder::WordFormat, word_cast_shader::packed_add};
+    use crate::region::{builder::WordFormat, word_cast_shader::packed_binary};
     for (lhs, rhs, aligned) in [
         ([3, 2, 8], [1, 2, 8], true),
         ([3, 2, 8], [3, 2, 8], true),
@@ -17726,8 +17777,8 @@ fn packed_add_vectorizes_only_complete_metal_half_slices() {
     ] {
         let shape = crate::broadcast_shape(&[lhs, rhs]).unwrap();
         for format in [WordFormat::Float16, WordFormat::BFloat16] {
-            let (grid, portable) = packed_add(&shape, format, false).unwrap();
-            let (actual, code) = packed_add(&shape, format, true).unwrap();
+            let (grid, portable) = packed_binary(&shape, format, false, crate::ADD_CODE).unwrap();
+            let (actual, code) = packed_binary(&shape, format, true, crate::ADD_CODE).unwrap();
             assert_eq!(actual, grid);
             assert_eq!(code != portable, aligned && format == WordFormat::Float16);
         }
@@ -17746,21 +17797,62 @@ fn metal_packed_add_broadcasts_without_widened_buffers() -> anyhow::Result<()> {
                 half::bf16::from_f32(x).to_bits()
             }
         };
+        let mut expand = Graph::new();
+        expand.set_opset_import("", 29);
+        let x = expand.create_value(dt, static_shape([1, 3]));
+        let dims = expand.create_value(DataType::Int64, static_shape([3]));
+        expand.set_initializer(
+            dims,
+            nxrt_ir::WeightRef::Inline(
+                nxrt_ir::TensorData::from_raw(
+                    DataType::Int64,
+                    vec![3],
+                    [3i64, 5, 1]
+                        .into_iter()
+                        .flat_map(i64::to_le_bytes)
+                        .collect(),
+                )
+                .into(),
+            ),
+        );
+        let y = expand.create_value(dt, static_shape([3, 5, 3]));
+        expand.set_inputs(vec![x]);
+        expand.set_outputs(vec![y]);
+        expand.insert_node(Node::new(
+            NodeId(0),
+            "Expand",
+            vec![Some(x), Some(dims)],
+            vec![y],
+        ));
+        let raw = [0x8000u16, 0x7fc1, 1];
+        assert_eq!(
+            run_typed_metal(&expand, &[&raw], dt, 0xdead)?,
+            raw.repeat(15)
+        );
         for rows in [1, 3, 4097] {
             let x = static_shape([rows, 1, 5]);
             let y = static_shape([1, 3, 1]);
             let out = static_shape([rows, 3, 5]);
-            let g = packed_add_graph(dt, [x, y, out]);
+            let mut g = packed_add_graph(dt, [x, y, out]);
             let left = (0..rows * 5)
                 .map(|i| encode((i % 17) as f32 - 8.))
                 .collect::<Vec<_>>();
             let rhs = [0.5, -2., 0.00390625];
             let right = rhs.map(encode);
-            let actual = run_typed_metal(&g, &[&left, &right], dt, 0xdead)?;
-            for (i, &value) in actual.iter().enumerate() {
-                let source = i / 15 * 5 + i % 5;
-                let expected = encode((source % 17) as f32 - 8. + rhs[i / 5 % 3]);
-                assert_eq!(value, expected, "{dt:?} row count {rows} lane {i}");
+            for op in ["Add", "Mul", "Sub"] {
+                g.node_mut(NodeId(0)).set_op_type(op);
+                let actual = run_typed_metal(&g, &[&left, &right], dt, 0xdead)?;
+                for (i, &value) in actual.iter().enumerate() {
+                    let source = i / 15 * 5 + i % 5;
+                    let a = (source % 17) as f32 - 8.;
+                    let b = rhs[i / 5 % 3];
+                    let expected = encode(match op {
+                        "Mul" => a * b,
+                        "Sub" => a - b,
+                        _ => a + b,
+                    });
+                    assert_eq!(value, expected, "{dt:?} {op} row count {rows} lane {i}");
+                }
             }
         }
     }
@@ -17818,11 +17910,10 @@ fn narrow_add_uses_whole_graph_only_for_a_proven_nonempty_broadcast() {
             vec![Some(left), Some(right)],
             vec![output],
         ));
-        assert!(crate::elementwise::claims_narrow_add(
-            graph.node(id),
-            &graph,
-            13
-        ));
+        assert_eq!(
+            crate::elementwise::narrow_binary_code(graph.node(id), &graph, 13),
+            Some(crate::ADD_CODE)
+        );
         assert_eq!(admits_source(&graph), whole);
     }
 }

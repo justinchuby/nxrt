@@ -16005,7 +16005,10 @@ fn check_narrow_add(
     ] {
         let rhs = [midpoint, 1., -1.];
         let right = tensor(dtype, &[1, 3], &rhs)?;
-        for rows in [1, 0, 3] {
+        for (rows, op) in [1, 0, 3]
+            .into_iter()
+            .flat_map(|n| ["Add", "Sub", "Mul"].map(|op| (n, op)))
+        {
             let mut graph = Graph::new();
             graph.set_opset_import("", 13);
             let left_rows = Dim::Symbolic(graph.intern_symbol("rows"));
@@ -16022,7 +16025,7 @@ fn check_narrow_add(
             graph.set_outputs(vec![output]);
             graph.insert_node(Node::new(
                 NodeId(0),
-                "Add",
+                op,
                 vec![Some(a), Some(b)],
                 vec![output],
             ));
@@ -16031,7 +16034,13 @@ fn check_narrow_add(
             let lhs = &[1., -2., 4.][..rows];
             let expected: Vec<_> = lhs
                 .iter()
-                .flat_map(|&a| rhs.into_iter().map(move |b| a + b))
+                .flat_map(|&a| {
+                    rhs.into_iter().map(move |b| match op {
+                        "Mul" => a * b,
+                        "Sub" => a - b,
+                        _ => a + b,
+                    })
+                })
                 .collect();
             let expected = tensor(dtype, &[rows, 3], &expected)?;
             for columns in [1, 3, 1] {
@@ -16052,7 +16061,7 @@ fn check_narrow_add(
             let incompatible = tensor(dtype, &[rows, 2], &vec![0.; rows * 2])?;
             let error = session
                 .run(&[("left", &incompatible), ("right", &right)])
-                .expect_err("incompatible narrow Add operands must fail even with an empty axis");
+                .expect_err("incompatible packed operands must fail even with an empty axis");
             assert!(format!("{error:#}").contains("broadcast"), "{error:#}");
         }
     }
