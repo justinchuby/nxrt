@@ -1790,7 +1790,6 @@ impl SessionBuilder {
             && !self.runtime_policy.require_cuda
             && !self.runtime_policy.log_growing_symbols
             && self.sibling_storage.is_none()
-            && self.weight_sharing_group.is_none()
             && sources.is_none_or(|sources| sources.is_empty());
         let preparation = if ep_context_config.enable {
             PreparationOptions::Export

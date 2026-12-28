@@ -1229,6 +1229,8 @@ impl PlacementPlanner {
     }
 
     /// Model a standalone plan against this group's resident artifacts.
+    /// Only preparation with known leaf consumers can credit packed weights.
+    /// Closed region offers are budgeted at their full initializer footprint.
     /// Session builds derive this from the live membership so reusing
     /// placement preferences cannot transfer another group's credits.
     #[must_use]
@@ -2760,7 +2762,19 @@ impl PlacementPlanner {
             .collect();
 
         let region_planning = region_planning.filter(|_| {
-            self.shared_weight_group.is_none()
+            // With a group, retain leaf preparation (and its residency
+            // credits) whenever a selectable provider can use it. Closed
+            // owners already joined the group before source discovery.
+            (self.shared_weight_group.is_none()
+                || provider_slots
+                    .iter()
+                    .filter(|slot| hard.allows_provider(slot.ep))
+                    .all(|slot| {
+                        let provider = slot.provider.as_ref();
+                        provider.requires_closed_source_regions()
+                            && (implicit_host_compiler(provider)
+                                || resident_device_plugin(provider).is_some())
+                    }))
                 && nxrt_loader::ep_context_nodes(graph).next().is_none()
                 && !graph
                     .nodes()
@@ -3136,12 +3150,19 @@ impl PlacementPlanner {
                 ),
             },
         };
+        // Canonical initializer backing is shared by all paths. A closed
+        // claim does not promise to consume a sibling's packed leaf artifact,
+        // so only leaf selection may pin it or discount its bytes.
+        let leaf_group = self
+            .shared_weight_group
+            .as_ref()
+            .filter(|_| declared_cover.is_none() && assigned_device.is_none());
         let mut shared_weights = HashMap::new();
         let mut init_byte_sizes: HashMap<ValueId, u64> = HashMap::new();
         for (&vid, wref) in planned_graph.initializers() {
             let bytes = initializer_storage_bytes(wref);
             init_byte_sizes.insert(vid, bytes);
-            if self.shared_weight_group.is_some()
+            if leaf_group.is_some()
                 && let Some(store) = weights
                 && let Some(digest) = store.content_digest(wref)
             {
@@ -3150,7 +3171,7 @@ impl PlacementPlanner {
         }
 
         let mut held = PlacementPins::new();
-        if let Some(group) = &self.shared_weight_group
+        if let Some(group) = leaf_group
             && !shared_weights.is_empty()
         {
             let ids = shared_weights.values().map(|&(id, _)| id).collect();

@@ -317,7 +317,8 @@ keeps the whole-fallback path.
 `governed_rocm_recovers_private_symbols_after_whole_host_fallback_declines`
 exercises this path with the configured fallback in the final Host slot.
 Ordered Device/Host recovery keeps both original provider slots and requires
-mixed placement without shared weights. An already governed Device may
+mixed placement. A private Host compiler joins the same weight group before
+offering the uncovered regions. An already governed Device may
 complete a cover under the caller's resource scope: its original Host context
 and all compiled regions use the same prepared envelope without opening a
 replacement Device factory. The GPU-free
@@ -958,6 +959,21 @@ A supplied cost model requests comparison of unpinned covers, even when the
 calibration lives on the individual candidates. Without a model the planner
 preserves provider order for closed covers.
 
+### Shared initializers and placement budgets
+
+A shared weight group canonicalizes matching inline initializers before
+discovery. Controlled placement can select closed Host and Device covers
+when every allowed provider requires closed regions and has a compiler.
+A closed offer does not identify which packed leaf artifacts it will use.
+Count its full initializer footprint even when a sibling has packed the
+same bytes. The sessions can still retain the same Host backing.
+
+When a candidate can prepare standalone kernels, the planner preserves
+leaf scoring and pins credited artifacts through preparation. A complete
+Host program and its fixed children use the same session guard to prepare
+constants. If its proposed leaf changes the artifact namespace, decline
+the root and let the selected provider prepare the graph directly.
+
 Mixed placement is not a speed guarantee: numeric splitting needs
 transfer-cost and end-to-end measurements across representative graphs and devices.
 `PlacementPlanner::estimate_lowered_cover` prices a finalized cover from
@@ -1314,11 +1330,11 @@ validation to a later read on providers that support it.
 
 ### Explicit tensor feedback across regions
 
-A session using automatic Device placement and a shared weight group can
-complete a partial Device claim with a compatible Host compiler. The compiler
-joins the same group before discovery. Native regions receive the existing
-session guard for constant preparation. Whole-only placement, assigned
-providers and ordered candidates keep their original restrictions.
+Automatic and ordered Device placement can complete a partial Device claim
+with a compatible Host compiler in the same weight group. The session keeps
+one group membership across the complete plan. Each Native region receives
+that session guard when preparing its constants. Whole-only placement still
+requires a complete Device program.
 
 `InferenceSession::bind_state` can then bind a graph input to a final output
 across a Device-to-Host edge. Device invocation preparation certifies an
