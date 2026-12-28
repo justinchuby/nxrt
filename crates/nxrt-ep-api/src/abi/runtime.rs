@@ -1069,9 +1069,8 @@ impl PreparedDeviceInvocation {
         )
     }
 
-    /// Fill one input-sized Host range and upload it synchronously. An
-    /// optional (issuing stream, completed tensor, prefix bytes) seeds the
-    /// range by synchronous readback. The prefix must be nonempty, cover
+    /// Fill one input-sized Host range and upload it synchronously. For
+    /// a Device readback seed, the prefix must be nonempty, cover
     /// whole elements of the same dtype and fit both tensors. All other
     /// bytes start at zero.
     ///
@@ -1082,32 +1081,32 @@ impl PreparedDeviceInvocation {
         &self,
         slot: usize,
         extents: Option<&HashMap<nxrt_ir::SymbolId, usize>>,
-        initial: Option<(
-            &super::PluginDeviceStream,
-            &super::PluginDeviceTensor,
-            usize,
-        )>,
+        initial: super::DeviceInputSeed<'_>,
         fill: impl FnOnce(&mut [u8]) -> Result<()>,
     ) -> Result<super::PluginDeviceTensor> {
-        let mut staged = self.stage_input(slot, extents, initial)?;
+        let mut staged = self.stage_input(slot, extents, initial, None)?;
         fill(staged.bytes_mut())?;
         staged.upload(None, &mut None)
     }
 
+    /// Fund the largest staged input once before a series of copies.
+    pub fn reserve_input_workspace(&self, bytes: usize) -> Result<super::DeviceInputWorkspace> {
+        super::DeviceInputWorkspace::reserve(&self.kernel.shared.host_provider, bytes)
+    }
+
     /// Prepare the same bytes as [Self::upload_input_with] but allow a
     /// scheduling or cancellation decision between readback and upload.
+    /// Pass a funded workspace to avoid another Host allocation. Its
+    /// provider and size are checked before any source read.
     pub fn stage_input(
         &self,
         slot: usize,
         extents: Option<&HashMap<nxrt_ir::SymbolId, usize>>,
-        initial: Option<(
-            &super::PluginDeviceStream,
-            &super::PluginDeviceTensor,
-            usize,
-        )>,
+        initial: super::DeviceInputSeed<'_>,
+        workspace: Option<super::DeviceInputWorkspace>,
     ) -> Result<super::StagedDeviceInput<'_>> {
         let contract = self.geometry().invocation_partition(extents)?;
-        super::StagedDeviceInput::new(&self.kernel.shared, contract, slot, initial)
+        super::StagedDeviceInput::new(&self.kernel.shared, contract, slot, initial, workspace)
     }
 
     /// Synchronously upload an input into exact caller-owned Device

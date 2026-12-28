@@ -82,11 +82,12 @@ pub use device::{
     PreparedDeviceReplay, PreparedDeviceReplayTurn, RecurrentReplaceRole, SharedReplayPositions,
 };
 pub use device::{
-    CompletedDeviceDispatch, DeviceDispatchInput, ExternalDeviceInvocation, FixedDeviceFeedback,
-    FixedDeviceSequence, FixedFeedbackRun, PendingDeviceDispatch, PluginDeviceAllocation,
-    PluginDeviceInput, PluginDeviceOutput, PluginDevicePorts, PluginDeviceStream,
-    PluginDeviceTensor, PluginHardwareDevice, PluginOutputDisposition, PreparedBudgetedDispatch,
-    PreparedDeviceDispatch, StagedDeviceInput, StagedDeviceRefill,
+    CompletedDeviceDispatch, DeviceDispatchInput, DeviceInputSeed, DeviceInputWorkspace,
+    ExternalDeviceInvocation, FixedDeviceFeedback, FixedDeviceSequence, FixedFeedbackRun,
+    PendingDeviceDispatch, PluginDeviceAllocation, PluginDeviceInput, PluginDeviceOutput,
+    PluginDevicePorts, PluginDeviceStream, PluginDeviceTensor, PluginHardwareDevice,
+    PluginOutputDisposition, PreparedBudgetedDispatch, PreparedDeviceDispatch, StagedDeviceInput,
+    StagedDeviceRefill,
 };
 use host::{HostGraph, HostNode, HostSupportInfo, check_status};
 

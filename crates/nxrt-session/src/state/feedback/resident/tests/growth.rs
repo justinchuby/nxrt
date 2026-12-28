@@ -961,6 +961,50 @@ fn empty_prefix_skips_readback_and_new_inputs_require_exact_scope() {
 }
 
 #[test]
+fn eager_transfers_fund_the_largest_bridge_before_copying_the_first_slot() {
+    let (group, spec) = profiles();
+    let (cpu, manager, governor, memory) = crate::host_tensor_tests::fixture(15);
+    let (_seed, seed_target) = fixture_on("short-seed", "growth-source", &group, &spec, 2, cpu);
+    let before = (seed_target.bytes(), seed_target.live_allocations());
+    let error = seed_target
+        .plan
+        .start(&initial_bundle(&spec))
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("Host staging"), "{error}");
+    assert_eq!(
+        (seed_target.bytes(), seed_target.live_allocations()),
+        before
+    );
+    assert_eq!(governor.used(Tier::Host), 0);
+    assert_eq!(manager.process_used(Tier::Host), 0);
+    assert_eq!(memory.retained_bytes(), 0);
+
+    let (_a, a) = fixture("eager-source", "growth-source", &group, &spec, 2);
+    let (cpu, manager, governor, memory) = crate::host_tensor_tests::fixture(31);
+    let (_b, b) = fixture_on("short-growth", "growth-target", &group, &spec, 4, cpu);
+    let head = start(&a.plan, &spec);
+    let pin = head.pin().unwrap();
+    let seed = initializer();
+    let before = (a.bytes(), b.bytes(), b.live_allocations());
+    let error = b
+        .plan
+        .plan_transition(reserve(&head), &[change(&seed)])
+        .unwrap()
+        .stage(LIMITS)
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("Host staging"), "{error}");
+    // v fits, but x needs a full 32-byte destination even for a 12-byte prefix.
+    assert_eq!((a.bytes(), b.bytes(), b.live_allocations()), before);
+    assert_eq!(governor.used(Tier::Host), 0);
+    assert_eq!(manager.process_used(Tier::Host), 0);
+    assert_eq!(memory.retained_bytes(), 0);
+    head.check_replica_source(&pin).unwrap();
+    drop(reserve(&head));
+}
+
+#[test]
 fn paused_growth_consumes_the_shared_host_budget_until_release() {
     let (group, spec) = profiles();
     let (_a, a) = fixture("funded-source", "growth-source", &group, &spec, 2);
@@ -1056,6 +1100,7 @@ fn paused_growth_consumes_the_shared_host_budget_until_release() {
 fn quarantine_only_the_runtime_that_lost_a_transfer_or_first_fence() {
     for failure in [
         "growth-read-failure",
+        "growth-first-upload-failure",
         "growth-upload-failure",
         "growth-fence-failure",
     ] {
@@ -1101,9 +1146,15 @@ fn quarantine_only_the_runtime_that_lost_a_transfer_or_first_fence() {
                 "{error}"
             );
         } else {
-            let error = staged.err().expect("fixture fails on the changing slot");
+            let error = staged.err().expect("fixture fails during transfer");
+            // Failure on the first 4-byte upload retains the entire workspace.
+            let failed_slot = if failure == "growth-first-upload-failure" {
+                "v"
+            } else {
+                "x"
+            };
             assert!(
-                matches!(&error, SessionError::ResidentHandoff { slot, .. } if slot == "x"),
+                matches!(&error, SessionError::ResidentHandoff { slot, .. } if slot == failed_slot),
                 "{error}"
             );
             assert!(error.to_string().contains("quarantined"), "{error}");

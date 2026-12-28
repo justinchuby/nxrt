@@ -5,7 +5,10 @@ use super::handoff::HandoffInput;
 use super::{
     PluginDeviceTensor, ResidentFeedbackSession, ResidentState, ResidentTransitionCost, Result,
 };
-use nxrt_ep_api::abi::{PluginDeviceAllocation, StagedDeviceInput};
+use nxrt_ep_api::abi::{
+    DeviceInputSeed, DeviceInputWorkspace, PluginDeviceAllocation, PluginDeviceStream,
+    StagedDeviceInput,
+};
 use std::ops::ControlFlow;
 
 impl HandoffInput<'_> {
@@ -49,18 +52,48 @@ pub enum ResidentTransferStep {
     Upload(usize),
 }
 
+#[derive(Default)]
+pub(super) struct ReservedInputs {
+    pub(super) device: Vec<Option<PluginDeviceAllocation>>,
+    pub(super) workspace: Option<DeviceInputWorkspace>,
+}
+
+impl ReservedInputs {
+    pub(super) fn upload(
+        &mut self,
+        staged: StagedDeviceInput<'_>,
+        stream: &PluginDeviceStream,
+        loan: &mut Option<PluginDeviceAllocation>,
+    ) -> nxrt_ep_api::Result<PluginDeviceTensor> {
+        if self.device.is_empty() {
+            // A yielding cursor holds no capacity for a later slot.
+            return staged.upload(Some(stream), loan);
+        }
+        let (value, workspace) = staged.upload_reusing(Some(stream), loan)?;
+        self.workspace = Some(workspace);
+        Ok(value)
+    }
+}
+
 impl ResidentFeedbackSession {
     // Resident slots are nonempty. A zero upload means the destination
     // shares a completed tensor and needs no new backing.
     pub(super) fn reserve_inputs(
         &self,
-        upload_bytes: impl Fn(usize) -> usize,
+        slot_cost: impl Fn(usize) -> ResidentTransitionCost,
         check: impl Fn() -> Result<()>,
-    ) -> Result<Vec<Option<PluginDeviceAllocation>>> {
-        (0..self.layout.slots.len())
+    ) -> Result<ReservedInputs> {
+        let mut peak = 0;
+        let mut largest = 0;
+        let device = (0..self.layout.slots.len())
             .map(|i| {
                 check()?;
-                let bytes = upload_bytes(i);
+                let cost = slot_cost(i);
+                if cost.peak_staging_bytes > peak {
+                    peak = cost.peak_staging_bytes;
+                    largest = i;
+                }
+                let bytes = cost.upload_bytes;
                 if bytes == 0 {
                     return Ok(None);
                 }
@@ -71,7 +104,19 @@ impl ResidentFeedbackSession {
                     }
                 })
             })
-            .collect()
+            .collect::<Result<_>>()?;
+        let workspace = if peak == 0 {
+            None
+        } else {
+            check()?;
+            Some(self.plan.reserve_input_workspace(peak).map_err(|source| {
+                crate::SessionError::ResidentHandoff {
+                    slot: self.layout.spec.0.slots[largest].name.clone(),
+                    source,
+                }
+            })?)
+        };
+        Ok(ReservedInputs { device, workspace })
     }
 }
 
@@ -80,7 +125,7 @@ impl ResidentFeedbackSession {
 pub(super) struct Transfers<'a> {
     target: &'a ResidentFeedbackSession,
     values: Vec<PluginDeviceTensor>,
-    reserved: Vec<Option<PluginDeviceAllocation>>,
+    reserved: ReservedInputs,
     staged: Option<StagedDeviceInput<'a>>,
 }
 
@@ -89,7 +134,7 @@ impl<'a> Transfers<'a> {
         Self {
             target,
             values: Vec::with_capacity(target.layout.slots.len()),
-            reserved: Vec::new(),
+            reserved: ReservedInputs::default(),
             staged: None,
         }
     }
@@ -115,7 +160,7 @@ impl<'a> Transfers<'a> {
         self.reserved = self.target.reserve_inputs(
             |i| {
                 let fill = changes.get(i).and_then(Option::as_ref);
-                source.slot_cost(self.target, i, fill).upload_bytes
+                source.slot_cost(self.target, i, fill)
             },
             check,
         )?;
@@ -165,24 +210,29 @@ impl<'a> Transfers<'a> {
             let HandoffInput::Device(state) = source else {
                 unreachable!("only Device slots need readback")
             };
-            let initial = (&state.layout.stream, &state.values[i], bytes);
+            let initial = DeviceInputSeed::Readback(&state.layout.stream, &state.values[i], bytes);
             self.staged = Some(
                 target
                     .plan
-                    .stage_input(input, None, Some(initial))
+                    .stage_input(input, None, initial, self.reserved.workspace.take())
                     .map_err(failure)?,
             );
             check()?;
             return Ok(ControlFlow::Continue(self));
         }
-        let mut loan = self.reserved.get_mut(i).and_then(Option::take);
+        let mut loan = self.reserved.device.get_mut(i).and_then(Option::take);
         let transfer = if let Some(fill) = fill {
             target.stream().ensure_not_quarantined().map_err(failure)?;
             let mut prepared = match self.staged.take() {
                 Some(staged) => staged,
                 None => target
                     .plan
-                    .stage_input(input, None, None)
+                    .stage_input(
+                        input,
+                        None,
+                        DeviceInputSeed::Zeroed,
+                        self.reserved.workspace.take(),
+                    )
                     .map_err(failure)?,
             };
             let data = match source {
@@ -194,9 +244,9 @@ impl<'a> Transfers<'a> {
             fill.write(data, fill.seed().try_as_host_bytes()?, prepared.bytes_mut())
                 .map_err(|e| failure(nxrt_ep_api::EpError::KernelFailed(e.to_string())))?;
             check()?;
-            prepared.upload(Some(target.stream()), &mut loan)
+            self.reserved.upload(prepared, target.stream(), &mut loan)
         } else if let Some(staged) = self.staged.take() {
-            staged.upload(Some(target.stream()), &mut loan)
+            self.reserved.upload(staged, target.stream(), &mut loan)
         } else {
             // A zero staging limit permits only sharing or direct pinned upload.
             match source {

@@ -12,7 +12,7 @@ use crate::{
     },
     state::{PublicationGuard, ResidentTransfer, ResidentTransferLimits, StateHandle},
 };
-use nxrt_ep_api::abi::FixedFeedbackRun;
+use nxrt_ep_api::abi::{DeviceInputSeed, FixedFeedbackRun};
 use std::{ops::ControlFlow, rc::Rc, sync::Arc};
 
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
@@ -395,16 +395,33 @@ impl ResidentFeedbackSession {
     // caller storage. Handoffs retain a pin through provider completion.
     fn upload_seed(&self, source: &TensorState) -> Result<ResidentState> {
         self.host_payload(source)?;
-        let mut loans = self.reserve_inputs(|i| source.values[i].as_bytes().len(), || Ok(()))?;
+        let mut inputs = self.reserve_inputs(
+            |i| {
+                let bytes = source.values[i].as_bytes().len();
+                ResidentTransitionCost {
+                    upload_bytes: bytes,
+                    peak_staging_bytes: bytes,
+                    ..Default::default()
+                }
+            },
+            || Ok(()),
+        )?;
         let mut values = Vec::with_capacity(source.values.len());
         for (i, ((pair, _), tensor)) in self.layout.slots.iter().zip(&source.values).enumerate() {
+            let failure = |source| crate::SessionError::ResidentHandoff {
+                slot: self.layout.spec.0.slots[i].name.clone(),
+                source,
+            };
+            let seed = DeviceInputSeed::Host(tensor.try_as_host_bytes()?);
+            let staged = self
+                .plan
+                .stage_input(pair.input, None, seed, inputs.workspace.take())
+                .map_err(failure)?;
+            let mut loan = inputs.device[i].take();
             values.push(
-                self.plan
-                    .upload_input_into(pair.input, tensor.try_as_host_bytes()?, &mut loans[i], None)
-                    .map_err(|source| crate::SessionError::ResidentHandoff {
-                        slot: self.layout.spec.0.slots[i].name.clone(),
-                        source,
-                    })?,
+                inputs
+                    .upload(staged, self.stream(), &mut loan)
+                    .map_err(failure)?,
             );
         }
         Ok(ResidentState {

@@ -3015,14 +3015,17 @@ When pressure comes from an idle readback or refill workspace, call
 then reserve the still-current head and replan. This releases neither
 a pinned checkpoint nor any in-flight or quarantined allocation.
 
-**When is Device memory committed?** Starting from a seed, synchronous
-handoff, repair, growth and publication with a standby reserve all new
-Device inputs before the first state transfer. An allocator refusal releases
-the other reservations without reading or uploading a slot. Each upload
-uses its final allocation. Shared slots need no new allocation. This
-guarantee covers input backing only. Host staging, plugin scratch and
-transfers can still fail. An explicit prefetch cursor allocates on each
-upload so a pause never holds capacity for future slots.
+**When is memory committed?** Synchronous startup, handoff, repair,
+growth and publication with a standby reserve all new Device inputs and
+one Host workspace large enough for the largest staged input before the
+first copy. An allocator refusal releases the other reservations without
+reading or uploading a slot. Each successful upload returns the workspace
+for reuse. A copy with uncertain completion retains the whole allocation
+in quarantine, even for a short prefix. Shared slots need no new backing.
+Uploading from a retained Host pin needs no workspace unless the layout
+changes. Plugin scratch and transfers can still fail. An explicit prefetch
+cursor acquires staging and Device backing as needed for each slot, so a
+pause never holds capacity for future slots.
 
 **Keep a standby without moving the writer.** A completed transfer can
 become a read pin. The caller owns its lifetime and pays for any retained
