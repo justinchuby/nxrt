@@ -828,7 +828,13 @@ ordered invocation when required-only preparation allows pricing.
 Host-first mixed discovery also counts each distinct Host invocation once
 before searching for Device complements. A work estimate alone does not
 create a different invocation.
-This does not bypass a budget or governor on the shared Host allocation owner.
+For a flat, statically sized graph with only ungoverned compile-only Host
+providers, the first CPU's modeled ceiling applies to its own assignments
+when every output is produced once by a region. Each producer publishes
+through its own provider. The first CPU may own no regions at all. A
+forwarded input or initializer, or a repeated output, can require a separate
+copy from the shared output allocator. Those graphs retain the shared
+allocator restriction, as do governed allocators and excluded CPU owners.
 When an eligible static cover is fixed to that compile-only provider, it owns
 all regions and the allocator is not shared. Its modeled ceiling can reject
 the required assignment before discovery; a real Host governor still keeps

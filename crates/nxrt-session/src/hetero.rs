@@ -7189,6 +7189,33 @@ enum OutputSlot {
     Repeat(usize),
 }
 
+/// A Native producer publishes through its own provider. Only forwarding
+/// and repetition need a separate allocation from the Host output owner.
+fn host_output_copy(
+    graph: &Graph,
+    positions: &OutputPositions,
+    index: usize,
+    value: ValueId,
+) -> Option<OutputSlot> {
+    if let Some(slot) = positions.repeated_from(index, value) {
+        return Some(OutputSlot::Repeat(slot));
+    }
+    graph
+        .try_value(value)
+        .and_then(|port| port.producer())
+        .is_none()
+        .then_some(OutputSlot::Forward(value))
+}
+
+pub(super) fn host_regions_publish_all_outputs(graph: &Graph) -> bool {
+    let positions = OutputPositions::new(graph, |_| false);
+    graph
+        .outputs()
+        .iter()
+        .enumerate()
+        .all(|(index, &value)| host_output_copy(graph, &positions, index, value).is_none())
+}
+
 /// Binding routes are local to the cover. Output representation and
 /// repeated-slot ownership are shared with a single Native region.
 struct Publication<'a, 'ports> {
@@ -7246,11 +7273,8 @@ fn plan_outputs(
         .iter()
         .enumerate()
         .map(|(index, &value)| {
-            if let Some(slot) = positions.repeated_from(index, value) {
-                return Ok(OutputSlot::Repeat(slot));
-            }
-            if graph.value(value).producer().is_none() {
-                return Ok(OutputSlot::Forward(value));
+            if let Some(copy) = host_output_copy(graph, &positions, index, value) {
+                return Ok(copy);
             }
             let owner = owners.get(&value).ok_or_else(|| {
                 SessionError::Internal(format!(
