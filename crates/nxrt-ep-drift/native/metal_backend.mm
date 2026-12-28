@@ -1445,8 +1445,19 @@ public:
               }));
         }
       }
+      const auto small_buffer = [](const auto &entry) {
+        return entry.second.GetStorageType() == ml_drift::TensorStorageType::kBuffer &&
+               entry.second.GetMemorySizeInBytes() <= 256 * 1024;
+      };
+      const bool compact =
+          !want_concurrent && !known_dispatches.empty() && CompactGraphSize(model.nodes.size()) &&
+          std::all_of(known_dispatches.begin(), known_dispatches.end(),
+                      [](bool known) { return known; }) &&
+          std::all_of(model.tensors.begin(), model.tensors.end(), small_buffer) &&
+          std::all_of(model.const_tensors.begin(), model.const_tensors.end(), small_buffer);
       Check("Compile ML Drift Metal graph",
-            inference_.InitFromGpuModel(compile_options, &model, &environment_));
+            inference_.InitFromGpuModel(compile_options, &model, &environment_,
+                                        nullptr, compact));
       for (const auto &[id, descriptor] : compile_options.external_mutable_tensors) {
         auto port = std::make_unique<ExternalPort>();
         Check("Create idle ML Drift Metal port",
@@ -1456,16 +1467,6 @@ public:
       }
       if (!known_dispatches.empty()) {
         FindStableInputStorage(model, known_dispatches);
-        const auto small_buffer = [](const auto &entry) {
-          return entry.second.GetStorageType() == ml_drift::TensorStorageType::kBuffer &&
-                 entry.second.GetMemorySizeInBytes() <= 256 * 1024;
-        };
-        const bool compact =
-            !want_concurrent && CompactGraphSize(model.nodes.size()) &&
-            std::all_of(known_dispatches.begin(), known_dispatches.end(),
-                        [](bool known) { return known; }) &&
-            std::all_of(model.tensors.begin(), model.tensors.end(), small_buffer) &&
-            std::all_of(model.const_tensors.begin(), model.const_tensors.end(), small_buffer);
         if (want_concurrent || compact)
           PlanConcurrentRanges(model, known_dispatches, compact);
       }
