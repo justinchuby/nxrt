@@ -2914,6 +2914,18 @@ fn compile_graph(
         .map_err(|errors| invalid(format!("invalid ONNX graph: {errors:?}")))?;
     let device_info = device.info()?;
     let subgroup = device_info.capabilities & u64::from(ffi::NXRT_DRIFT_FFI_SUBGROUP_32) != 0;
+    // A concrete whole graph can reach the compiler without having
+    // passed through the partition optimizer. Avoid cloning an already
+    // fused graph or a graph containing only standalone normalization.
+    let fuse_groups = subgroup
+        && graph.nodes().values().any(|n| {
+            n.op_type == "Swish"
+                && n.is_default_domain()
+                && n.input_values()
+                    .next()
+                    .and_then(|x| graph.value(x).producer())
+                    .is_some_and(|id| graph.node(id).op_type == "GroupNormalization")
+        });
     let fuse_stream_slices = subgroup
         && graph
             .nodes()
@@ -2969,6 +2981,7 @@ fn compile_graph(
         || !gguf_rewrites.is_empty()
         || fuse_packed
         || fuse_writeback
+        || fuse_groups
         || fuse_stream_slices
         || !projection_gemms.is_empty()
     {
@@ -3096,6 +3109,14 @@ fn compile_graph(
             .map_err(|error| invalid(format!("pruning the concrete Drift graph: {error}")))?;
         if fold_shapes && has_symbolic_shapes(&candidate) {
             infer_shapes(&mut candidate)?;
+        }
+        if fuse_groups {
+            crate::layer_normalization::FuseSwish {
+                tensor_ops: device_info.capabilities & u64::from(ffi::NXRT_DRIFT_FFI_TENSOR_OPS)
+                    != 0,
+            }
+            .run(&mut candidate, &context)
+            .map_err(|error| invalid(format!("rewriting Drift group normalization: {error}")))?;
         }
         if fuse_writeback {
             super::stream_writeback::Fuse
@@ -17375,6 +17396,48 @@ fn normalized_conv(dtype: DataType, gated: bool) -> Graph {
         .run(&mut g, &PassContext::new())
         .unwrap();
     g
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn concrete_group_swish_uses_one_shader_without_partition_rewrites() -> anyhow::Result<()> {
+    use nxrt_ir::{Attribute, static_shape};
+    for residual in [None, Some(1), Some(16385)] {
+        let mut g = Graph::new();
+        g.set_opset_import("", 29);
+        let mut port = |shape: &[usize]| {
+            g.create_value(DataType::Float16, static_shape(shape.iter().copied()))
+        };
+        let [x, sum, mid, y] = std::array::from_fn(|_| port(&[2, 4, 16385]));
+        let [gamma, beta] = std::array::from_fn(|_| port(&[4]));
+        g.set_inputs(vec![x, gamma, beta]);
+        let activation = if let Some(width) = residual {
+            let r = g.create_value(DataType::Float16, static_shape([2, 4, width]));
+            g.add_input(r);
+            g.insert_node(Node::new(
+                NodeId(0),
+                "Add",
+                vec![Some(x), Some(r)],
+                vec![sum],
+            ));
+            sum
+        } else {
+            x
+        };
+        let mut norm = Node::new(
+            NodeId(1),
+            "GroupNormalization",
+            vec![Some(activation), Some(gamma), Some(beta)],
+            vec![mid],
+        );
+        norm.attributes
+            .insert("num_groups".into(), Attribute::Int(2));
+        g.insert_node(norm);
+        g.insert_node(Node::new(NodeId(2), "Swish", vec![Some(mid)], vec![y]));
+        g.add_output(y);
+        crate::drift::tests::assert_single_shader(&g)?;
+    }
+    Ok(())
 }
 
 #[test]

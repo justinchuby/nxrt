@@ -2625,7 +2625,13 @@ fn check_high_rank_transpose(
 fn strict_residual_group_swish() -> anyhow::Result<()> {
     let build = strict_test_builder()?;
     for dtype in [DataType::Float16, DataType::BFloat16] {
-        for (dense, width) in [(true, 33), (false, 33), (false, 3)] {
+        for (dense, width) in [
+            (true, 33),
+            (false, 33),
+            (false, 3),
+            (true, 16384),
+            (false, 16385),
+        ] {
             let shape = [2, 4, width];
             let rhs_shape = if dense { shape } else { [2, 4, 1] };
             let x = elementary_contrib_tensor(
