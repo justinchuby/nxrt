@@ -332,7 +332,17 @@ Separate UInt16 surfaces select neighboring rows for each doubling step
 and the final segment ends. Only the indices are prepared on the host.
 Repeated destinations sum on ANE, with a zero sentinel for empty rows.
 The flattened row count including the sentinel is limited to 2048 and
-the update width to 16384. Other scatter patterns are unsupported.
+the update width to 16384.
+
+Descending last-axis TopK can route rows entirely on ANE. The compiler
+tracks private INT64 indices through views and addition of bounded
+offsets, including constant positive-step Range. Every intermediate
+index must be in [0, 2048) and every destination must fit its table.
+The index arithmetic is exact in FP16. Scores still use FP16 compute,
+so nearby scores may tie or change order. Axis-zero Gather reads a
+vector or matrix, and additive ScatterND selects and sums all updates
+per row, including duplicates. The dense selection is limited to
+1,048,576 elements (rows × updates × channels).
 Gemm can read an immutable reshaped matrix directly from the checkpoint,
 including an exact FP16 or BF16 widening before the view.
 

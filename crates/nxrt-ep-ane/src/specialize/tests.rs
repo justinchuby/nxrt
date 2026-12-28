@@ -7177,3 +7177,93 @@ fn boolean_mask_can_be_padded_after_widening() {
     visibility.write(&[0, 1, 1, 0], &mut out).unwrap();
     assert_eq!(out, [1., 0., 1., 1., 1., 1., 1., 0., 1., 1.]);
 }
+
+fn routed_rows(rows: usize, step: i64) -> (Graph, ValueId, ValueId) {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let scores = g.create_value(DataType::Float32, static_shape([2, 2, 3]));
+    let table = g.create_value(DataType::Float32, static_shape([rows, 2]));
+    g.set_inputs(vec![scores, table]);
+    let k = weight(&mut g, DataType::Int64, &[1], &[1i64]);
+    let v = g.create_value(DataType::Float32, static_shape([2, 2, 1]));
+    let i = g.create_value(DataType::Int64, static_shape([2, 2, 1]));
+    g.insert_node(Node::new(
+        NodeId(0),
+        "TopK",
+        vec![Some(scores), Some(k)],
+        vec![v, i],
+    ));
+    let range = [0, step * 2, step].map(|s| weight(&mut g, DataType::Int64, &[], &[s]));
+    let shape = weight(&mut g, DataType::Int64, &[3], &[2i64, 1, 1]);
+    let flat = weight(&mut g, DataType::Int64, &[1], &[4i64]);
+    let column = weight(&mut g, DataType::Int64, &[2], &[4i64, 1]);
+    let mut int = |kind: &str, args: &[ValueId], shape: &[usize]| {
+        let y = g.create_value(DataType::Int64, static_shape(shape.iter().copied()));
+        g.insert_node(Node::new(
+            NodeId(0),
+            kind,
+            args.iter().copied().map(Some).collect(),
+            vec![y],
+        ));
+        y
+    };
+    let offsets = int("Range", &range, &[2]);
+    let offsets = int("Reshape", &[offsets, shape], &[2, 1, 1]);
+    let ids = int("Add", &[i, offsets], &[2, 2, 1]);
+    let index = int("Reshape", &[ids, flat], &[4]);
+    let dest = int("Reshape", &[ids, column], &[4, 1]);
+    let selected = op(&mut g, "Gather", &[table, index], &[4, 2], &[]);
+    let sum = op(
+        &mut g,
+        "ScatterND",
+        &[table, dest, selected],
+        &[rows, 2],
+        &[("reduction", Attribute::String(b"add".to_vec()))],
+    );
+    let size = weight(&mut g, DataType::Int64, &[1], &[rows as i64]);
+    let zero = op(&mut g, "ConstantOfShape", &[size], &[rows], &[]);
+    let updates = op(&mut g, "Reshape", &[v, flat], &[4], &[]);
+    let totals = op(
+        &mut g,
+        "ScatterND",
+        &[zero, dest, updates],
+        &[rows],
+        &[("reduction", Attribute::String(b"add".to_vec()))],
+    );
+    let gathered = op(&mut g, "Gather", &[totals, index], &[4], &[]);
+    let matrices = weight(&mut g, DataType::Float32, &[2, 1, 2], &[1f32, 2., 3., 4.]);
+    let projected = op(&mut g, "MatMul", &[v, matrices], &[2, 2, 2], &[]);
+    g.add_output(v);
+    g.add_output(selected);
+    g.add_output(sum);
+    g.add_output(gathered);
+    g.add_output(projected);
+    (g, k, i)
+}
+
+#[test]
+fn routing_requires_private_exact_indices_and_static_k() {
+    assert!(build(&routed_rows(6, 3).0).is_ok());
+    assert!(build(&routed_rows(5, 3).0).is_err());
+    assert!(build(&routed_rows(6, -3).0).is_err());
+    assert!(build(&routed_rows(2049, 3).0).is_err());
+    let (mut g, k, _) = routed_rows(6, 3);
+    g.add_input(k);
+    assert!(build(&g).is_err());
+    let (mut g, _, i) = routed_rows(6, 3);
+    g.add_output(i);
+    assert!(build(&g).is_err());
+}
+
+#[test]
+#[ignore = "requires Apple Neural Engine"]
+fn native_routing_preserves_ties_batch_offsets_and_repeated_updates() {
+    let scores = [3., 3., 2., 4., 2., 1., 1., 2., 5., 1., 6., 6.];
+    let table = [1., 2., 3., 4., 5., 6., 7., 8., 9., 10., 11., 12.];
+    let out = run_native(routed_rows(6, 3).0, &[&scores, &table]);
+    assert_eq!(out[0], [3., 4., 5., 6.]);
+    assert_eq!(out[1], [1., 2., 1., 2., 11., 12., 9., 10.]);
+    assert_eq!(out[2], [3., 6., 3., 4., 5., 6., 7., 8., 18., 20., 22., 24.]);
+    assert_eq!(out[3], [7., 7., 5., 6.]);
+    assert_eq!(out[4], [3., 6., 4., 8., 15., 20., 18., 24.]);
+}

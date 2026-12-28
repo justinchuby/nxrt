@@ -25,6 +25,7 @@ mod linear_attention;
 mod movement;
 mod projection;
 mod regions;
+mod routing;
 mod vision;
 use regions::Region;
 #[cfg(test)]
@@ -645,7 +646,8 @@ impl Compiler<'_> {
             "MatMul"
                 if n.inputs().len() == 2
                     && n.attributes.is_empty()
-                    && g.is_constant_initializer(input(n, 1)?) =>
+                    && g.is_constant_initializer(input(n, 1)?)
+                    && dims(g, input(n, 1)?)?.len() == 2 =>
             {
                 let w = input(n, 1)?;
                 let [k, width] = dims(g, w)?[..] else {
@@ -1202,6 +1204,7 @@ fn build_source(g: &Source) -> Result<lower::Plan> {
         .iter()
         .filter_map(|&id| mask::PrefixRows::detect(g, g.node(id), &mut captured))
         .collect::<HashMap<_, _>>();
+    let routes = routing::bounds(g, &order)?;
     let promoted = promoted_inputs(g, &order, &masks, &indices, &offsets)?;
     let mut live: HashSet<_> = g.outputs().iter().copied().collect();
     let mut regions = HashMap::new();
@@ -1222,6 +1225,7 @@ fn build_source(g: &Source) -> Result<lower::Plan> {
                         && !truncated.contains_key(&v)
                         && !promoted.contains(&v)
                         && !selectors.contains_key(&v)
+                        && !routes.contains_key(&v)
                         && !projection_result(g, n, v)
                         && !projection::bf16_round_trip(g, n, v)
                 })
@@ -1238,7 +1242,7 @@ fn build_source(g: &Source) -> Result<lower::Plan> {
         }
         if matches!(
             n.op_type.as_str(),
-            "Split" | "CausalConvWithState" | "LinearAttention"
+            "Split" | "CausalConvWithState" | "LinearAttention" | "TopK"
         ) {
             // Packed head fusion may have bypassed every output.
             if n.outputs().iter().flatten().any(|v| live.contains(v)) {
@@ -1369,6 +1373,12 @@ fn build_source(g: &Source) -> Result<lower::Plan> {
     let mut tiled = HashMap::new();
     for id in order {
         let n = g.node(id);
+        if n.op_type == "TopK" {
+            if n.outputs().iter().flatten().any(|v| live.contains(v)) {
+                c.top_k(n)?;
+            }
+            continue;
+        }
         if n.op_type == "LinearAttention" {
             if n.outputs().iter().flatten().any(|v| live.contains(v)) {
                 c.linear_attention(n, &live)
@@ -1458,6 +1468,14 @@ fn build_source(g: &Source) -> Result<lower::Plan> {
             .map_err(|e| format!("checking {id:?} {} time layout: {e}", n.op_type))?;
         let t = if let Some(r) = regions.remove(&out) {
             c.region(r, out)
+        } else if n.op_type == "Range" && routes.contains_key(&out) {
+            routing::range(g, n, out).and_then(|r| embed(&c.b, &[r.len()], r.into_iter()))
+        } else if n.op_type == "ConstantOfShape" {
+            routing::zeros(g, &c.b, n, out)
+        } else if matches!(n.op_type.as_str(), "Gather" | "ScatterND")
+            && routes.contains_key(&input(n, 1)?)
+        {
+            c.route(n)
         } else {
             c.node(n, out)
         }
