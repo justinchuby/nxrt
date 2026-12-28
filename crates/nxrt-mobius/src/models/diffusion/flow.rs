@@ -526,7 +526,13 @@ const F: DataType = DataType::Float32;
 fn slice(op: &mut OpBuilder<'_>, x: &Value, start: i64, end: i64) -> Result<Value> {
     slice_axis(op, x, start, end, 1)
 }
-fn slice_axis(op: &mut OpBuilder<'_>, x: &Value, start: i64, end: i64, axis: i64) -> Result<Value> {
+pub(super) fn slice_axis(
+    op: &mut OpBuilder<'_>,
+    x: &Value,
+    start: i64,
+    end: i64,
+    axis: i64,
+) -> Result<Value> {
     op.onnx(
         "Slice",
         &[

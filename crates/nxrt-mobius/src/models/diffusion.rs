@@ -287,6 +287,7 @@ mod tests {
     }
 }
 
+pub use attention::MotionTransformer;
 pub mod flow;
 pub mod policy;
 #[cfg(test)]

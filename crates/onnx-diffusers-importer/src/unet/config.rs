@@ -1,7 +1,16 @@
 use super::*;
 use serde_json::json;
 
+pub(super) struct Motion {
+    pub geometry: VideoUnet,
+    pub heads: Vec<usize>,
+    pub depths: Vec<usize>,
+    pub capacity: usize,
+    pub middle: Option<usize>,
+}
+
 pub(super) struct Config {
+    pub motion: Option<Motion>,
     pub frame_layout: Option<[std::num::NonZeroUsize; 2]>,
     pub widths: Vec<usize>,
     pub heads: Vec<usize>,
@@ -41,13 +50,21 @@ impl Config {
             .get(&Role::Denoiser)
             .context("missing denoiser")?
             .config;
-        Self::read(c, Some(i), xl)
+        Self::read(c, Some(i), xl, None)
     }
     pub(super) fn pixel(c: &Value) -> Result<Self> {
-        Self::read(c, None, false)
+        Self::read(c, None, false, None)
     }
-    fn read(c: &Value, inventory: Option<&Inventory>, xl: bool) -> Result<Self> {
-        let pixel = inventory.is_none();
+    pub(super) fn video(c: &Value, geometry: VideoUnet) -> Result<Self> {
+        Self::read(c, None, false, Some(geometry))
+    }
+    fn read(
+        c: &Value,
+        inventory: Option<&Inventory>,
+        xl: bool,
+        video: Option<VideoUnet>,
+    ) -> Result<Self> {
+        let pixel = inventory.is_none() && video.is_none();
         let mut fields = c.as_object().context("expected config object")?.clone();
         for key in [
             "_diffusers_version",
@@ -56,6 +73,21 @@ impl Config {
             "addition_embed_type_num_heads",
         ] {
             fields.remove(key);
+        }
+        if video.is_some() {
+            for key in [
+                "reverse_motion_num_attention_heads",
+                "reverse_temporal_transformer_layers_per_block",
+            ] {
+                ensure!(
+                    fields.remove(key).is_none_or(|v| v.is_null()),
+                    "unsupported {key}"
+                );
+            }
+            ensure!(
+                fields.remove("mid_block_layers").is_none_or(|v| v == 1),
+                "expected one middle attention"
+            );
         }
         let mid_attention = if pixel {
             for (key, expected) in [
@@ -85,6 +117,8 @@ impl Config {
                 "_class_name",
                 json!(if pixel {
                     "UNet2DModel"
+                } else if video.is_some() {
+                    "UNetMotionModel"
                 } else {
                     "UNet2DConditionModel"
                 }),
@@ -125,7 +159,6 @@ impl Config {
             "encoder_hid_dim",
             "encoder_hid_dim_type",
             "mid_block_only_cross_attention",
-            "num_attention_heads",
             "num_class_embeds",
             "only_cross_attention",
             "resnet_skip_time_act",
@@ -144,7 +177,14 @@ impl Config {
         let widths: Vec<usize> = serde_json::from_value(take("block_out_channels"))?;
         let n = widths.len();
         ensure!((1..=16).contains(&n), "expected 1 to 16 resolutions");
-        let mut heads = per_stage(&take("attention_head_dim"), n).context("attention_head_dim")?;
+        let head_key = if video.is_some() {
+            "num_attention_heads"
+        } else {
+            let h = take("num_attention_heads");
+            ensure!(h.is_null() || h == false, "unsupported num_attention_heads");
+            "attention_head_dim"
+        };
+        let mut heads = per_stage(&take(head_key), n).context(head_key)?;
         let depth = take("transformer_layers_per_block");
         let depths = if depth.is_null() {
             vec![1; n]
@@ -174,6 +214,49 @@ impl Config {
                 *head = width / *head;
             }
         }
+        let motion = if let Some(geometry) = video {
+            let heads = per_stage(&take("motion_num_attention_heads"), n)?;
+            let depths = per_stage(&take("temporal_transformer_layers_per_block"), n)?;
+            let capacity: usize = serde_json::from_value(take("motion_max_seq_length"))?;
+            ensure!(
+                geometry.frames <= capacity && capacity <= 65536,
+                "invalid motion position capacity"
+            );
+            for j in 0..n {
+                ensure!(
+                    heads[j] > 0
+                        && widths[j].is_multiple_of(heads[j])
+                        && widths[j].is_multiple_of(2)
+                        && (1..=64).contains(&depths[j]),
+                    "invalid motion head count or depth at level {j}"
+                );
+            }
+            let middle_depth: usize =
+                serde_json::from_value(take("temporal_transformer_layers_per_mid_block"))?;
+            ensure!(
+                (1..=64).contains(&middle_depth),
+                "invalid temporal middle depth"
+            );
+            let middle = serde_json::from_value::<bool>(take("use_motion_mid_block"))?
+                .then_some(middle_depth);
+            Some(Motion {
+                geometry,
+                heads,
+                depths,
+                capacity,
+                middle,
+            })
+        } else {
+            None
+        };
+        if video.is_some() {
+            let mid = take("transformer_layers_per_mid_block");
+            ensure!(
+                mid.is_null() || mid == depths[n - 1],
+                "unsupported middle transformer depth"
+            );
+        }
+        let suffix = if video.is_some() { "Motion" } else { "2D" };
         let prefix = if pixel { "Attn" } else { "CrossAttn" };
         let blocks = |v: Value, kind: &str| -> Result<Vec<bool>> {
             let names: Vec<String> = serde_json::from_value(v)?;
@@ -181,10 +264,10 @@ impl Config {
             names
                 .into_iter()
                 .map(|s| {
-                    if s == format!("{prefix}{kind}Block2D") {
+                    if s == format!("{prefix}{kind}Block{suffix}") {
                         Ok(true)
                     } else {
-                        ensure!(s == format!("{kind}Block2D"), "unsupported block {s}");
+                        ensure!(s == format!("{kind}Block{suffix}"), "unsupported block {s}");
                         Ok(false)
                     }
                 })
@@ -209,6 +292,10 @@ impl Config {
                 "check latent and text widths"
             );
             Some(cross)
+        } else if video.is_some() {
+            let d: usize = serde_json::from_value(take("cross_attention_dim"))?;
+            ensure!((1..=65536).contains(&d), "invalid context width");
+            Some(d)
         } else {
             ensure!(channels == 3, "DDIM image generation requires RGB channels");
             None
@@ -252,6 +339,7 @@ impl Config {
         );
         let time = widths[0] * 4;
         Ok(Self {
+            motion,
             frame_layout: None,
             mid_attention,
             widths,

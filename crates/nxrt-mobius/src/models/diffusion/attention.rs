@@ -25,6 +25,27 @@ impl Module for ContextBlock {
     type Inputs = (Value, Value);
     type Outputs = Value;
     fn forward(&self, op: &mut OpBuilder<'_>, (rows, context): Self::Inputs) -> Result<Value> {
+        self.attend(op, rows, Some(context), None)
+    }
+}
+
+impl ContextBlock {
+    // Temporal blocks use a second self-attention and add the same position
+    // table after both norms. Spatial blocks use external keys and values.
+    fn attend(
+        &self,
+        op: &mut OpBuilder<'_>,
+        rows: Value,
+        context: Option<Value>,
+        positions: Option<&Value>,
+    ) -> Result<Value> {
+        let normalize = |op: &mut OpBuilder<'_>, i: usize, x: &Value| -> Result<Value> {
+            let norm = self.norms[i].forward(op, x.clone())?;
+            match positions {
+                Some(p) => op.add(&norm, p),
+                None => Ok(norm),
+            }
+        };
         let heads = i64::try_from(self.heads.get())
             .map_err(|_| invalid("head count exceeds Int64; check the attention profile"))?;
         let width = self.output.output_width();
@@ -51,7 +72,7 @@ impl Module for ContextBlock {
                 "self attention and gated projection do not match the residual width; check the original matrices",
             ));
         }
-        let norm = self.norms[0].forward(op, rows.clone())?;
+        let norm = normalize(op, 0, &rows)?;
         let attended = if let Some([groups, frames]) = self.frame_layout {
             let groups =
                 i64::try_from(groups.get()).map_err(|_| invalid("too many frame groups"))?;
@@ -76,7 +97,8 @@ impl Module for ContextBlock {
                 .forward(op, [&norm, &norm, &norm], heads, None)?
         };
         let rows = op.add(&rows, &attended)?;
-        let norm = self.norms[1].forward(op, rows.clone())?;
+        let norm = normalize(op, 1, &rows)?;
+        let context = context.unwrap_or_else(|| norm.clone());
         let attended = self
             .context
             .forward(op, [&norm, &context, &context], heads, None)?;
@@ -180,4 +202,49 @@ pub(super) fn raster_rows(
 pub(super) fn restore_raster(op: &mut OpBuilder<'_>, rows: &Value, shape: &Value) -> Result<Value> {
     let raster = op.transpose(rows, &[0, 2, 1])?;
     op.reshape(&raster, shape)
+}
+
+/// A sequence of frame-wise self-attention pairs at each spatial location.
+pub struct MotionTransformer {
+    pub batch: usize,
+    pub frames: usize,
+    pub norm: GroupNorm,
+    pub input: Linear,
+    pub layers: Vec<(ContextBlock, crate::builder::Parameter)>,
+    pub output: Linear,
+}
+impl MotionTransformer {
+    pub(super) fn forward(
+        &self,
+        op: &mut OpBuilder<'_>,
+        ctx: &SpatialContext<'_>,
+        x: &Value,
+        channels: usize,
+    ) -> Result<Value> {
+        let [b, f, c] = [self.batch, self.frames, channels].map(i64::try_from);
+        let (Ok(b @ 1..), Ok(f @ 1..), Ok(c @ 1..)) = (b, f, c) else {
+            return Err(invalid("invalid motion dimensions"));
+        };
+        if self.layers.is_empty() {
+            return Err(invalid("empty motion module"));
+        }
+        let shape = op.shape(x)?;
+        // Normalize the whole clip per channel group, including the frame axis.
+        let y = op.reshape_to(x, &[b, f, c, -1])?;
+        let y = op.transpose(&y, &[0, 2, 1, 3])?;
+        let y = self.norm.forward(op, ctx, &y, channels)?;
+        let y = op.transpose(&y, &[0, 3, 2, 1])?;
+        let y = op.reshape_to(&y, &[-1, f, c])?;
+        let mut rows = self.input.forward(op, y)?;
+        for (block, table) in &self.layers {
+            let pos = crate::nn::read_parameter(op, table, ctx.dtype)?;
+            let pos = super::flow::slice_axis(op, &pos, 0, f, 1)?;
+            rows = block.attend(op, rows, None, Some(&pos))?;
+        }
+        let y = self.output.forward(op, rows)?;
+        let y = op.reshape_to(&y, &[b, -1, f, c])?;
+        let y = op.transpose(&y, &[0, 2, 3, 1])?;
+        let y = op.reshape(&y, &shape)?;
+        op.add(x, &y)
+    }
 }

@@ -14,7 +14,15 @@ use crate::spatial::{Bindings, SpatialProfile};
 use config::Config;
 
 pub type UnetGraph = ComponentGraph;
-impl crate::spatial::SourceProfile for Config {}
+impl crate::spatial::SourceProfile for Config {
+    fn compute_dtype(&self, stored: DataType) -> DataType {
+        if self.motion.is_some() {
+            DataType::Float32
+        } else {
+            stored
+        }
+    }
+}
 impl SpatialProfile for Config {
     fn groups(&self) -> usize {
         self.groups
@@ -141,4 +149,105 @@ pub(super) fn pixel(
     let inspected = component.inspect_weights(Role::Denoiser, None, limits)?;
     let bindings = Bindings::new(&config, &inspected)?;
     bindings.finish(bindings.graph(budget)?, inspected, admission)
+}
+
+/// Fixed clip geometry. The motion model accepts per-frame encoder states.
+#[derive(Clone, Copy)]
+pub struct VideoUnet {
+    pub batch: usize,
+    pub frames: usize,
+    pub height: usize,
+    pub width: usize,
+    pub tokens: usize,
+}
+impl VideoUnet {
+    pub fn import_motion(
+        self,
+        dir: &Path,
+        config: Limits,
+        limits: WeightLimits,
+        budget: GraphLimits,
+        admission: Arc<dyn ExternalMappingAdmission>,
+    ) -> Result<UnetGraph> {
+        let source = Component::read(dir.into(), Role::Denoiser, "UNetMotionModel".into(), config)?;
+        let c = Config::video(&source.config, self)?;
+        let Self {
+            batch,
+            frames,
+            height,
+            width,
+            tokens,
+        } = self;
+        let cross = c.cross.context("missing context width")?;
+        for dims in [
+            [batch, frames, height, width, c.channels],
+            [batch, frames, tokens, cross, 1],
+        ] {
+            ensure!(
+                dims.into_iter()
+                    .try_fold(1usize, usize::checked_mul)
+                    .is_some_and(|n| n > 0 && i64::try_from(n).is_ok()),
+                "invalid video dimensions"
+            );
+        }
+        let inspected = source.inspect_weights(Role::Denoiser, None, limits)?;
+        let bindings = Bindings::new(&c, &inspected)?;
+        let dtype = bindings.dtype;
+        let mut g = GraphBuilder::new(budget);
+        let sample = g.input(
+            "sample",
+            dtype,
+            vec![
+                batch.into(),
+                c.channels.into(),
+                frames.into(),
+                height.into(),
+                width.into(),
+            ],
+        )?;
+        let step = g.input("timestep", DataType::Float32, vec![batch.into()])?;
+        let text = g.input(
+            "encoder_hidden_states",
+            dtype,
+            vec![(batch * frames).into(), tokens.into(), cross.into()],
+        )?;
+        let mut op = g.ops();
+        let x = op.transpose(&sample, &[0, 2, 1, 3, 4])?;
+        let x = op.reshape_to(&x, &[-1, c.channels as i64, height as i64, width as i64])?;
+        // A single projected timestep broadcasts at every residual addition.
+        let step = if batch == 1 || frames == 1 {
+            step
+        } else {
+            let step = op.reshape_to(&step, &[-1, 1])?;
+            let step = op.onnx(
+                "Expand",
+                &[
+                    (&step).into(),
+                    nxrt_mobius::builder::Input::Ints(&[batch as i64, frames as i64]),
+                ],
+                &[],
+            )?;
+            op.reshape_to(&step, &[-1])?
+        };
+        let ctx = SpatialContext {
+            tensors: &bindings.tensors,
+            dtype,
+        };
+        let out = bindings
+            .model()?
+            .forward(&mut op, &ctx, &x, step, Some(&text), None)?;
+        let out = op.reshape_to(
+            &out,
+            &[
+                batch as i64,
+                frames as i64,
+                c.channels as i64,
+                height as i64,
+                width as i64,
+            ],
+        )?;
+        let out = op.transpose(&out, &[0, 2, 1, 3, 4])?;
+        g.output("noise_pred", &out)?;
+        bindings.finish(g.finish()?, inspected, admission)
+    }
 }
