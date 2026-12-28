@@ -1923,6 +1923,9 @@ pub(super) struct InInfo {
 #[derive(Clone, Copy, Debug)]
 pub(super) enum RunBackingSource {
     DeviceBinding(usize),
+    // Terminal, output-only port. Its bound shape gives the draft geometry.
+    // Only the full history capacity differs, and only for this invocation.
+    CompactKvOutput { capacity: usize },
     RegionBuffer(usize),
     HostInput(usize),
     ParentValue(ValueId),
@@ -2016,8 +2019,7 @@ pub(super) struct ExternalBindings<'input> {
     pub(super) disjoint_host_outputs: bool,
     pub(super) inputs: FastMap<ValueId, ExternalValue>,
     pub(super) outputs: FastMap<ValueId, ExternalValue>,
-    pub(super) direct_tails: Option<&'input KvTails>,
-    pub(super) projected_tails: bool,
+    pub(super) has_compact_tails: bool,
 }
 
 /// One persistent (device-bound) I/O binding's identity for capture: its value,
@@ -2054,24 +2056,6 @@ impl<'input> ExternalBindings<'input> {
             .retain(|_, value| value.backing_source.is_some());
     }
 
-    pub(super) fn has_compact_tails(&self) -> bool {
-        self.direct_tails.is_some() || self.projected_tails
-    }
-
-    /// The claimed output determines which proof to use. Source and local
-    /// graph IDs need not agree, nor must two regions use disjoint IDs.
-    pub(super) fn compact_tail(&self, value: &ExternalValue) -> Option<&KvTail> {
-        let RunBackingSource::DeviceBinding(index) = value.backing_source? else {
-            return None;
-        };
-        if index < self.device_bindings.len() {
-            return self.direct_tails?.get(index);
-        }
-        self.regional
-            .get(index - self.device_bindings.len())?
-            .compact_history
-    }
-
     pub(super) fn supplies(&self, id: ValueId) -> bool {
         self.inputs.contains_key(&id) || self.map_input(id).is_some()
     }
@@ -2100,6 +2084,7 @@ impl<'input> ExternalBindings<'input> {
                         .map(|port| &*port.binding)
                 })?
                 .borrowed_input_backing(),
+            RunBackingSource::CompactKvOutput { .. } => None,
             RunBackingSource::RegionBuffer(index) => match self.region_buffers.get(index)? {
                 RegionBuffer::Input { retained, .. } => *retained,
                 RegionBuffer::Output { .. } => None,

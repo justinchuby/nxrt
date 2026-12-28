@@ -3212,7 +3212,7 @@ impl InferenceSession {
         positions: &str,
     ) -> Result<DeviceBindingOutputs> {
         self.exec
-            .run_with_caller_sized_kv_tails(inputs, bindings, pairs, positions, true)
+            .run_with_caller_sized_kv_tails(inputs, bindings, pairs, positions, true, None)
     }
 
     /// Evidence-only synchronous run with exact draft-shaped loans for named,
@@ -3228,7 +3228,7 @@ impl InferenceSession {
         positions: &str,
     ) -> Result<DeviceBindingOutputs> {
         self.exec
-            .run_with_caller_sized_kv_tails(inputs, bindings, pairs, positions, false)
+            .run_with_caller_sized_kv_tails(inputs, bindings, pairs, positions, false, None)
     }
 
     /// Arm production BlockQuantizedMoE traffic before capture and hold

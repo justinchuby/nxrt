@@ -312,6 +312,13 @@ pub(super) enum PortGeometry {
     Capacity,
 }
 
+/// Compact writes can only be authorized for the current eager call.
+/// Capacity planning and graph capture require ordinary persistent ports.
+pub(super) enum PortMode<'a> {
+    Persistent(PortGeometry),
+    Scoped(Option<&'a KvTails>),
+}
+
 impl<'exec, 'input> BindingScope<'exec, 'input> {
     // Refill device ports first. Keep unused slots until any Host loans and
     // interior buffers have been claimed, then call finish_ports.
@@ -319,24 +326,20 @@ impl<'exec, 'input> BindingScope<'exec, 'input> {
         executor: &'exec mut Executor,
         bindings: &'input mut [DeviceIoBinding],
         regional: &'input mut [RegionBinding<'_>],
-        geometry: PortGeometry,
-        lifetime: RunBindingLifetime,
+        mode: PortMode<'_>,
     ) -> Result<Self> {
+        let (geometry, lifetime, direct_tails) = match mode {
+            PortMode::Persistent(geometry) => (geometry, RunBindingLifetime::Persistent, None),
+            PortMode::Scoped(tails) => (PortGeometry::Current, RunBindingLifetime::Scoped, tails),
+        };
         let mut scope = Self::from_scratch(executor, (), lifetime);
-        for tail in regional.iter().filter_map(|port| port.compact_history) {
-            // The projection exclusively borrows the validated destination.
-            // The receiving executor must still be the certified writer.
-            if tail.owner != scope.executor.instance_id() {
-                return Err(RuntimeError::Internal(
-                    "compact KV loan belongs to another executor. Bind it on the certified writer"
-                        .into(),
-                ));
-            }
-            scope.bindings.projected_tails = true;
-        }
-        scope
-            .executor
-            .bind_device_ports(&mut scope.bindings, bindings, regional, geometry)?;
+        scope.executor.bind_device_ports(
+            &mut scope.bindings,
+            bindings,
+            regional,
+            geometry,
+            direct_tails,
+        )?;
         Ok(scope)
     }
 
@@ -346,13 +349,7 @@ impl<'exec, 'input> BindingScope<'exec, 'input> {
         bindings: &'input mut [DeviceIoBinding],
         geometry: PortGeometry,
     ) -> Result<Self> {
-        let mut scope = Self::device(
-            executor,
-            bindings,
-            &mut [],
-            geometry,
-            RunBindingLifetime::Persistent,
-        )?;
+        let mut scope = Self::device(executor, bindings, &mut [], PortMode::Persistent(geometry))?;
         scope.bindings.finish_ports();
         Ok(scope)
     }
@@ -363,20 +360,14 @@ impl<'exec, 'input> BindingScope<'exec, 'input> {
         executor: &'exec mut Executor,
         bindings: &'input mut [DeviceIoBinding],
         regional: &'input mut [RegionBinding<'_>],
-        lifetime: RunBindingLifetime,
+        mode: PortMode<'_>,
     ) -> Result<(Self, DeviceValidationSubmission)> {
         for binding in bindings.iter().chain(regional.iter().map(|p| &*p.binding)) {
             executor.validate_binding_domain(binding)?;
         }
         let submission =
             executor.begin_device_validation_submission_for_bindings(bindings, regional)?;
-        let scope = Self::device(
-            executor,
-            bindings,
-            regional,
-            PortGeometry::Current,
-            lifetime,
-        )?;
+        let scope = Self::device(executor, bindings, regional, mode)?;
         Ok((scope, submission))
     }
 }
@@ -785,9 +776,9 @@ impl Executor {
         &mut self,
         inputs: &[(&str, I)],
         bindings: &mut [DeviceIoBinding],
-        lifetime: RunBindingLifetime,
+        mode: PortMode<'_>,
     ) -> Result<crate::DeviceBindingOutputs> {
-        let (mut scope, submission) = BindingScope::eager(self, bindings, &mut [], lifetime)?;
+        let (mut scope, submission) = BindingScope::eager(self, bindings, &mut [], mode)?;
         scope.bindings.finish_ports();
         scope.execute_bound_region(inputs, submission)
     }
@@ -808,8 +799,7 @@ impl Executor {
         }
         let inputs = host.unwrap_or_default();
         let (mut scope, submission) =
-            BindingScope::eager(self, bindings, regional, RunBindingLifetime::Scoped)?;
-        scope.bindings.direct_tails = direct_tails;
+            BindingScope::eager(self, bindings, regional, PortMode::Scoped(direct_tails))?;
         scope
             .executor
             .bind_region_buffers(&mut scope.bindings, buffers)?;
@@ -950,37 +940,77 @@ fn compact_kv_proof_follows_the_bound_port_and_its_writer() {
     let error = direct.execute(&mut other).unwrap_err();
     assert!(error.to_string().contains("certified writer"), "{error}");
     let proof = make_proof();
+    let direct = KvTails(SmallVec::from_iter([Some(make_proof())]));
+    {
+        let scope = BindingScope::device(
+            &mut exec,
+            std::slice::from_mut(&mut compact),
+            &mut [],
+            PortMode::Scoped(Some(&direct)),
+        )
+        .unwrap();
+        assert!(scope.bindings.has_compact_tails);
+        assert!(matches!(
+            scope.bindings.outputs[&z].backing_source,
+            Some(RunBackingSource::CompactKvOutput { capacity: 5 })
+        ));
+        assert!(scope.bindings.input_backing(z).is_none());
+    }
+    // A later ordinary binding of the very same slot must not inherit
+    // the compact write, even when its physical address is unchanged.
+    {
+        let scope = BindingScope::persistent(
+            &mut exec,
+            std::slice::from_mut(&mut compact),
+            PortGeometry::Current,
+        )
+        .unwrap();
+        assert!(!scope.bindings.has_compact_tails);
+        assert!(matches!(
+            scope.bindings.outputs[&z].backing_source,
+            Some(RunBackingSource::DeviceBinding(0))
+        ));
+    }
     let mut projected = [RegionBinding::new(&mut compact, None, Some("z".into())).unwrap()];
     projected[0].project_tail(&exec, &proof).unwrap();
+    for geometry in [PortGeometry::Capacity, PortGeometry::Current] {
+        let error = BindingScope::device(
+            &mut exec,
+            &mut [],
+            &mut projected,
+            PortMode::Persistent(geometry),
+        )
+        .err()
+        .expect("persistent ports must reject compact writes");
+        assert!(error.to_string().contains("scoped"), "{error}");
+        assert!(
+            exec.port_storage
+                .outputs
+                .values()
+                .all(|value| value.backing_source.is_none())
+        );
+    }
     // Identical output IDs and shapes cannot delegate a second executor.
-    let error = BindingScope::device(
-        &mut other,
-        &mut [],
-        &mut projected,
-        PortGeometry::Current,
-        RunBindingLifetime::Scoped,
-    )
-    .err()
-    .unwrap();
+    let error = BindingScope::device(&mut other, &mut [], &mut projected, PortMode::Scoped(None))
+        .err()
+        .unwrap();
     assert!(error.to_string().contains("certified writer"), "{error}");
-    let mut scope = BindingScope::device(
-        &mut exec,
-        &mut full,
-        &mut projected,
-        PortGeometry::Current,
-        RunBindingLifetime::Scoped,
-    )
-    .unwrap();
+    let mut scope =
+        BindingScope::device(&mut exec, &mut full, &mut projected, PortMode::Scoped(None)).unwrap();
     scope.bindings.finish_ports();
     let external = &scope.bindings;
-    assert!(external.has_compact_tails());
-    assert!(external.compact_tail(&external.outputs[&y]).is_none());
-    assert!(std::ptr::eq(
-        external.compact_tail(&external.outputs[&z]).unwrap(),
-        &proof
+    assert!(external.has_compact_tails);
+    assert!(matches!(
+        external.outputs[&y].backing_source,
+        Some(RunBackingSource::DeviceBinding(0))
     ));
+    assert!(matches!(
+        external.outputs[&z].backing_source,
+        Some(RunBackingSource::CompactKvOutput { capacity: 5 })
+    ));
+    assert!(external.input_backing(z).is_none());
     drop(scope);
     let scope = BindingScope::persistent(&mut exec, &mut full, PortGeometry::Current).unwrap();
-    assert!(!scope.bindings.has_compact_tails());
+    assert!(!scope.bindings.has_compact_tails);
     assert!(!scope.bindings.outputs.contains_key(&z));
 }

@@ -15434,6 +15434,7 @@ fn mixed_plan_uses_one_legalized_graph_for_metadata_and_binding_diagnostics() {
             &[("past", "y")],
             "positions",
             false,
+            None,
         )
         .unwrap_err();
     assert!(

@@ -3004,8 +3004,7 @@ fn prepared_device_ports_reuse_storage_across_projection_and_reservation() {
             executor,
             local,
             &mut ports,
-            PortGeometry::Current,
-            RunBindingLifetime::Scoped,
+            PortMode::Scoped(None),
         )
         .unwrap();
         scope.bindings.finish_ports();
@@ -3136,8 +3135,7 @@ fn bound_ports_reject_duplicate_projections_and_forget_omitted_slots() {
             &mut executor,
             &mut direct,
             &mut [port],
-            PortGeometry::Current,
-            RunBindingLifetime::Scoped,
+            PortMode::Scoped(None),
         )
         .err()
         .unwrap();

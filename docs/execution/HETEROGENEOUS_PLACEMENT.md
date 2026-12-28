@@ -1395,8 +1395,11 @@ storage dtype. The plugin sees
 the original port names. Each proof is attached to its caller binding before
 grouping by region. A projected port borrows the proof and checks the actual
 executor, local output ID, dtype and draft shape. Both direct and routed
-dispatch resolve it through the current output binding, without rebuilding
-a per-region table. The proof expires with the call. The graph retains its full shape,
+plans mark the validated output with the full history capacity at binding.
+Dispatch reads this local port without indexing the caller's binding list.
+A retained execution lane accepts the same compact calls and can reuse its
+private Device resources across steps. The marker expires with each loan,
+even after an error. The graph retains its full shape,
 so ordinary execution refuses a short routed destination. A downstream CPU
 region may consume logits while the caller decides which rows to publish.
 Discard all candidates after failure and retry from the committed history.
