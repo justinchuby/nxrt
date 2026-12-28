@@ -257,10 +257,13 @@ impl ArchiveGraphIndex {
         &self.model
     }
 
-    /// Check the selected index without hashing weights or opening payloads.
-    /// A matching profile still requires exact graph and weight identities.
-    pub fn has_prepared_profile(&self, profile: &PreparedProfile) -> Result<bool, PackageError> {
-        self.executor.has_prepared_profile(&self.variant, profile)
+    /// Candidate graphs for this profile, without opening payloads.
+    /// A candidate still requires an exact target and host approval.
+    pub fn prepared_graphs(
+        &self,
+        profile: &PreparedProfile,
+    ) -> Result<std::collections::BTreeSet<String>, PackageError> {
+        self.executor.prepared_graphs(&self.variant, profile)
     }
 
     /// Read at most one matched member. Supply the original archive's checked

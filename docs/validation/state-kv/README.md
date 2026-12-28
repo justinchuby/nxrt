@@ -701,7 +701,10 @@ and the bridge above, separate export and import runs each verified
 four replay hits and zero misses. The incompatible control rebuilt all
 four pipelines. The [assembly test](../../../crates/nxrt-engine/tests/mobius_assembly_package.rs)
 also moves external SafeTensors weights from a directory into a ZIP.
-A one-byte bias change must miss without opening the omitted plan.
+With the same deployment profile, changing only the graph revision must
+leave the external weight digest cache empty. A matching graph must
+populate the cache. A one-byte bias change must miss without opening the
+omitted plan.
 The [lazy projection test](../../../crates/nxrt-engine/tests/state_kv_pages/invoke/provenance.rs)
 checks matching identities and retry after denied approval on both media.
 

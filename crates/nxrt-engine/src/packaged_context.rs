@@ -4,7 +4,7 @@ use anyhow::Context;
 use nxrt_ir::Graph;
 use nxrt_loader::WeightStore;
 use nxrt_model_io::GraphArtifacts;
-use nxrt_session::{ContextResolution, EmbeddedEpContext, compute_stage_fingerprint};
+use nxrt_session::{ContextResolution, EmbeddedEpContext, compute_stage_fingerprint_if};
 use onnx_model_package::{PreparedProfile, PreparedSelection, PreparedTarget};
 
 /// Explicit host approval for one authenticated wrapper and exact target.
@@ -37,10 +37,15 @@ pub fn packaged_ep_context(
     move |graph, weights| {
         // Wait for an actual tensor stage. A foreign device or ABI should
         // never fault in a model's weights just to discover a cache miss.
-        if !artifacts.has_prepared_profile(&profile)? {
+        let candidates = artifacts.prepared_graphs(&profile)?;
+        if candidates.is_empty() {
             return Ok(None);
         }
-        let live = compute_stage_fingerprint(graph, weights)?;
+        let Some(live) =
+            compute_stage_fingerprint_if(graph, weights, |id| candidates.contains(id))?
+        else {
+            return Ok(None);
+        };
         let target = PreparedTarget {
             graph: live.graph,
             weights: live.weights,

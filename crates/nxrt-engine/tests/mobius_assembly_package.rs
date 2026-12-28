@@ -471,6 +471,13 @@ fn ordinary_and_guarded_sessions_share_packaged_projection_and_bias() -> anyhow:
                 ))
             },
         );
+        // Another tensor stage can share this profile and the complete
+        // external mapping. A graph miss must leave its weights cold.
+        let mut sibling = g.clone();
+        sibling.ir_version = Some(g.ir_version.unwrap_or_default() + 1);
+        assert_eq!(weights.cached_digest_count(), 0);
+        assert!(resolve(&sibling, &weights).unwrap().is_none());
+        assert_eq!(weights.cached_digest_count(), 0, "graph miss read weights");
         let selected = resolve(&g, &weights).unwrap();
         assert!(weights.cached_digest_count() > 0);
         let live = nxrt_session::compute_stage_fingerprint(&g, &weights)?;

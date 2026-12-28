@@ -558,8 +558,10 @@ can finish before the first lookup. On a later width decline, lower the
 admitted source, match the effective tensor graph and weights, then restore
 or plan that stage. Use `nxrt_session::compute_stage_fingerprint` at warmup.
 The [package resolver](../genai/MODEL_PACKAGE.md#binding-embedded-epcontext-wrappers)
-uses the same function after matching the host's `PreparedProfile`, including
-the state semantics and capacity. Install the stage only
+checks the host's `PreparedProfile`, including state semantics and capacity.
+It uses `compute_stage_fingerprint_if` to reject unrelated graphs before
+reading initializer contents. A candidate still needs the exact weight
+identity from the same ordered slots as warmup. Install the stage only
 after all signature and state checks.
 Failure leaves the row path and its original graph available for retry.
 

@@ -677,12 +677,10 @@ pub fn collect_graph_weight_ids(graph: &Graph, weights: &WeightStore) -> Result<
     }
     Ok(ids.into_iter().collect())
 }
-fn hash_attr(
+fn hash_attr<'g>(
     h: &mut Sha256,
-    bindings: &mut Sha256,
-    attr: &Attribute,
-    weights: &WeightStore,
-    shared_group: Option<&SharedWeightGroup>,
+    bindings: &mut Vec<Initializers<'g>>,
+    attr: &'g Attribute,
 ) -> Result<()> {
     match attr {
         Attribute::Int(v) => {
@@ -724,13 +722,13 @@ fn hash_attr(
         }
         Attribute::Graph(sub) => {
             h.update([8u8]);
-            hash_graph_body(h, bindings, sub, weights, shared_group)?;
+            hash_graph_body(h, bindings, sub)?;
         }
         Attribute::Graphs(subs) => {
             h.update([9u8]);
             h.update((subs.len() as u64).to_le_bytes());
             for sub in subs {
-                hash_graph_body(h, bindings, sub, weights, shared_group)?;
+                hash_graph_body(h, bindings, sub)?;
             }
         }
         Attribute::Ref { name, kind } => {
@@ -918,12 +916,18 @@ fn hash_symbol_facts(h: &mut Sha256, graph: &Graph) {
     }
 }
 
-fn hash_graph_body(
+// Keep the canonical postorder of graph bodies, including empty bodies.
+// Borrow the sorted slots so a hit needs no second IR walk or sort.
+struct Initializers<'g> {
+    graph: &'g Graph,
+    dense: Vec<(&'g nxrt_ir::ValueId, &'g WeightRef)>,
+    sparse: Vec<(&'g nxrt_ir::ValueId, &'g nxrt_ir::onnx::SparseTensorProto)>,
+}
+
+fn hash_graph_body<'g>(
     h: &mut Sha256,
-    bindings: &mut Sha256,
-    graph: &Graph,
-    weights: &WeightStore,
-    shared_group: Option<&SharedWeightGroup>,
+    bindings: &mut Vec<Initializers<'g>>,
+    graph: &'g Graph,
 ) -> Result<()> {
     // 1. IR version, model metadata properties, & opset imports (sorted).
     h.update(graph.ir_version.unwrap_or(0).to_le_bytes());
@@ -1004,7 +1008,7 @@ fn hash_graph_body(
         h.update((attrs.len() as u64).to_le_bytes());
         for (k, v) in attrs {
             hash_str(h, k);
-            hash_attr(h, bindings, v, weights, shared_group)?;
+            hash_attr(h, bindings, v)?;
         }
         let mut subs: Vec<(&nxrt_ir::GraphAttribute, &Graph)> = graph
             .subgraphs()
@@ -1016,7 +1020,7 @@ fn hash_graph_body(
         for (loc, sub) in subs {
             hash_str(h, &loc.name);
             h.update(loc.index.map_or(u64::MAX, |i| i as u64).to_le_bytes());
-            hash_graph_body(h, bindings, sub, weights, shared_group)?;
+            hash_graph_body(h, bindings, sub)?;
         }
     }
 
@@ -1029,44 +1033,82 @@ fn hash_graph_body(
         hash_str(h, &key.name);
         hash_str(h, &key.overload);
         hash_bytes(h, &func.declaration.encode_to_vec());
-        hash_graph_body(h, bindings, &func.body, weights, shared_group)?;
+        hash_graph_body(h, bindings, &func.body)?;
     }
 
-    // 5. Bind contents to their exact slots in traversal order. A sorted
-    // set of content IDs alone cannot distinguish swapped equal-shape weights.
+    // 5. Hash slot geometry now. Defer reading payloads until requested.
     let mut inits = graph.initializers().iter().collect::<Vec<_>>();
     inits.sort_unstable_by_key(|(id, _)| id.0);
     h.update((inits.len() as u64).to_le_bytes());
-    bindings.update((inits.len() as u64).to_le_bytes());
-    for (&id, weight) in inits {
-        let name = graph.value(id).name.as_deref().unwrap_or("");
+    for &(&id, weight) in &inits {
         hash_value_ref(h, graph, id);
         h.update((weight.dtype().to_onnx() as u32).to_le_bytes());
         hash_dims(h, weight.dims());
-        bindings.update(id.0.to_le_bytes());
-        hash_str(bindings, name);
-        bindings.update(resolve_weight_digest(name, weight, weights, shared_group)?);
     }
     let mut sparse = graph.sparse_initializers().iter().collect::<Vec<_>>();
     sparse.sort_unstable_by_key(|(id, _)| id.0);
     h.update((sparse.len() as u64).to_le_bytes());
-    bindings.update((sparse.len() as u64).to_le_bytes());
-    for (&id, tensor) in sparse {
-        if tensor
-            .values
-            .iter()
-            .chain(&tensor.indices)
-            .any(|t| !t.external_data.is_empty() || t.data_location != 0)
-        {
-            return Err(SessionError::Internal(format!(
-                "cannot fingerprint external sparse initializer {id:?}, materialize its values and indices first"
-            )));
-        }
+    for &(&id, _) in &sparse {
         hash_value_ref(h, graph, id);
-        bindings.update(id.0.to_le_bytes());
-        hash_bytes(bindings, &tensor.encode_to_vec());
     }
+    bindings.push(Initializers {
+        graph,
+        dense: inits,
+        sparse,
+    });
     Ok(())
+}
+
+struct StageLayout<'g> {
+    graph: [u8; 32],
+    bindings: Vec<Initializers<'g>>,
+}
+
+impl<'g> StageLayout<'g> {
+    fn inspect(graph: &'g Graph) -> Result<Self> {
+        let mut structure = Sha256::new();
+        let mut bindings = Vec::new();
+        hash_graph_body(&mut structure, &mut bindings, graph)?;
+        Ok(Self {
+            graph: structure.finalize().into(),
+            bindings,
+        })
+    }
+
+    fn weight_digest(
+        self,
+        weights: &WeightStore,
+        shared_group: Option<&SharedWeightGroup>,
+    ) -> Result<[u8; 32]> {
+        let mut bindings = Sha256::new();
+        for body in self.bindings {
+            // Bind contents to exact slots. Swapping equal-shape weights
+            // must invalidate a hit even if the set of digests is unchanged.
+            bindings.update((body.dense.len() as u64).to_le_bytes());
+            for (&id, weight) in body.dense {
+                let name = body.graph.value(id).name.as_deref().unwrap_or("");
+                bindings.update(id.0.to_le_bytes());
+                hash_str(&mut bindings, name);
+                bindings.update(resolve_weight_digest(name, weight, weights, shared_group)?);
+            }
+            bindings.update((body.sparse.len() as u64).to_le_bytes());
+            for (&id, tensor) in body.sparse {
+                if tensor
+                    .values
+                    .iter()
+                    .chain(&tensor.indices)
+                    .any(|t| !t.external_data.is_empty() || t.data_location != 0)
+                {
+                    return Err(SessionError::Internal(format!(
+                        "cannot fingerprint external sparse initializer {id:?}, materialize its values and indices first"
+                    )));
+                }
+                bindings.update(id.0.to_le_bytes());
+                hash_bytes(&mut bindings, &tensor.encode_to_vec());
+            }
+        }
+        Ok(bindings.finalize().into())
+    }
 }
 
 /// Provider-independent identities of one concrete stage. Compare both
@@ -1083,22 +1125,27 @@ pub struct StageFingerprint {
 /// Compute on the same projection revision at warmup and restore. Changing
 /// local SSA numbering may conservatively require a new plan.
 pub fn compute_stage_fingerprint(graph: &Graph, weights: &WeightStore) -> Result<StageFingerprint> {
-    let (graph, weights) = stage_digests(graph, weights, None)?;
-    Ok(StageFingerprint {
-        graph: format!("nxrt-graph-v1:{}", encode_hex(&graph)),
-        weights: format!("nxrt-weights-v1:{}", encode_hex(&weights)),
-    })
+    Ok(compute_stage_fingerprint_if(graph, weights, |_| true)?.expect("unconditional fingerprint"))
 }
 
-fn stage_digests(
+/// Probe the live graph identity before resolving any initializer contents.
+/// A negative answer skips weight hashing. A positive answer still requires
+/// matching the full fingerprint and independently authorizing the artifact.
+pub fn compute_stage_fingerprint_if(
     graph: &Graph,
     weights: &WeightStore,
-    shared_group: Option<&SharedWeightGroup>,
-) -> Result<([u8; 32], [u8; 32])> {
-    let mut structure = Sha256::new();
-    let mut bindings = Sha256::new();
-    hash_graph_body(&mut structure, &mut bindings, graph, weights, shared_group)?;
-    Ok((structure.finalize().into(), bindings.finalize().into()))
+    candidate: impl FnOnce(&str) -> bool,
+) -> Result<Option<StageFingerprint>> {
+    let layout = StageLayout::inspect(graph)?;
+    let graph = format!("nxrt-graph-v1:{}", encode_hex(&layout.graph));
+    if !candidate(&graph) {
+        return Ok(None);
+    }
+    let digest = layout.weight_digest(weights, None)?;
+    Ok(Some(StageFingerprint {
+        graph,
+        weights: format!("nxrt-weights-v1:{}", encode_hex(&digest)),
+    }))
 }
 
 /// Compute a deterministic SHA-256 cache key for `(graph, weights, plugin_spec)`.
@@ -1125,9 +1172,9 @@ fn compute_model_fingerprint_inner(
     let mut h = Sha256::new();
     h.update(CACHE_SCHEMA_TAG);
 
-    let (structure, bindings) = stage_digests(graph, weights, shared_group)?;
-    h.update(structure);
-    h.update(bindings);
+    let layout = StageLayout::inspect(graph)?;
+    h.update(layout.graph);
+    h.update(layout.weight_digest(weights, shared_group)?);
 
     // Target plugin identity & effective options (excluding ep.context_*).
     hash_str(&mut h, plugin.provider_name());
@@ -1276,6 +1323,15 @@ mod tests {
             compute_stage_fingerprint(&graph, &WeightStore::new())
         };
         let first = stage(1., 2., false).unwrap();
+        // Freeze the v1 identities from the original eager traversal.
+        assert_eq!(
+            first.graph,
+            "nxrt-graph-v1:ac608fed8d416858f48457e88f6ca2ea21adb0285539c075de91fc847ea95773"
+        );
+        assert_eq!(
+            first.weights,
+            "nxrt-weights-v1:166696e176afa2d10f3a9680d7a04f5d34acd8e36494abae11bf7c5b8513aa58"
+        );
         assert_eq!(first, stage(1., 2., false).unwrap());
         for other in [stage(3., 2., false), stage(1., 4., false)] {
             let other = other.unwrap();

@@ -493,10 +493,13 @@ fn prepared_plans_require_exact_targets_and_independent_host_approval() {
     let mut unknown = original.clone();
     unknown["unrecognized"] = "future".into();
     assert!(serde_json::from_value::<PreparedTarget>(unknown).is_err());
-    assert!(index.has_prepared_profile(&target.profile).unwrap());
+    assert_eq!(
+        index.prepared_graphs(&target.profile).unwrap(),
+        [target.graph.clone()].into()
+    );
     let mut invalid = target.profile.clone();
     invalid.options = " ".into();
-    assert!(index.has_prepared_profile(&invalid).is_err());
+    assert!(index.prepared_graphs(&invalid).is_err());
     for key in original.as_object().unwrap().keys() {
         let mut missing = original.clone();
         missing.as_object_mut().unwrap().remove(key);
@@ -505,8 +508,11 @@ fn prepared_plans_require_exact_targets_and_independent_host_approval() {
         edited[key] = "incompatible".into();
         let other: PreparedTarget = serde_json::from_value(edited).unwrap();
         assert_eq!(
-            index.has_prepared_profile(&other.profile).unwrap(),
-            matches!(key.as_str(), "graph" | "weights"),
+            index
+                .prepared_graphs(&other.profile)
+                .unwrap()
+                .contains(&other.graph),
+            key == "weights",
             "{key}"
         );
         assert_eq!(
@@ -541,6 +547,24 @@ fn prepared_plans_require_exact_targets_and_independent_host_approval() {
             .to_string()
             .contains("host rejected")
     );
+    // Different weight sets may legitimately share the same graph.
+    // Only the exact target's file exists, last in manifest order.
+    let mut sibling = candidate.clone();
+    sibling.target.graph = "graph-2".into();
+    sibling.file = "absent-stage.bin".into();
+    let mut other = candidate.clone();
+    other.target.weights = "weights-2".into();
+    other.file = "absent-weights.bin".into();
+    let multi = manifest(vec![sibling, other, candidate.clone()]);
+    let index = multi
+        .select_index("model", &SelectionRequest::default())
+        .unwrap();
+    assert_eq!(
+        index.prepared_graphs(&target.profile).unwrap(),
+        [target.graph.clone(), "graph-2".into()].into()
+    );
+    write(&path, "plan");
+    assert_eq!(index.load_prepared(&target, 4, verify).unwrap(), admitted);
     let duplicated = manifest(vec![candidate.clone(), candidate]);
     let index = duplicated
         .select_index("model", &SelectionRequest::default())
@@ -552,12 +576,12 @@ fn prepared_plans_require_exact_targets_and_independent_host_approval() {
             .to_string()
             .contains("ambiguous")
     );
-    assert!(index.has_prepared_profile(&target.profile).is_err());
+    assert!(index.prepared_graphs(&target.profile).is_err());
     let empty = manifest(vec![]);
     let index = empty
         .select_index("model", &SelectionRequest::default())
         .unwrap();
-    assert!(!index.has_prepared_profile(&target.profile).unwrap());
+    assert!(index.prepared_graphs(&target.profile).unwrap().is_empty());
     assert_eq!(
         index.load_prepared(&target, 4, verify).unwrap(),
         PreparedSelection::Absent
