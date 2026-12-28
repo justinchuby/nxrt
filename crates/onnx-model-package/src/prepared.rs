@@ -104,16 +104,18 @@ pub enum PreparedSelection<T = Vec<u8>> {
 }
 
 impl ExecutorInfo {
-    pub(super) fn has_prepared_profile(
+    pub(super) fn prepared_graphs(
         &self,
         variant: &str,
         profile: &PreparedProfile,
-    ) -> Result<bool, PackageError> {
+    ) -> Result<std::collections::BTreeSet<String>, PackageError> {
         profile.validate()?;
         Ok(self
             .prepared_artifacts(variant)?
-            .iter()
-            .any(|a| &a.target.profile == profile))
+            .into_iter()
+            .filter(|a| &a.target.profile == profile)
+            .map(|a| a.target.graph)
+            .collect())
     }
 
     pub(super) fn prepared_artifacts(
@@ -234,11 +236,14 @@ impl ExecutorInfo {
 }
 
 impl SelectedVariantIndex {
-    /// Check the selected index without hashing weights or opening payloads.
-    /// A matching profile still requires exact graph and weight identities.
-    pub fn has_prepared_profile(&self, profile: &PreparedProfile) -> Result<bool, PackageError> {
+    /// Candidate graphs for this profile, without opening payloads.
+    /// A candidate still requires an exact target and host approval.
+    pub fn prepared_graphs(
+        &self,
+        profile: &PreparedProfile,
+    ) -> Result<std::collections::BTreeSet<String>, PackageError> {
         self.executor_info
-            .has_prepared_profile(&self.variant_name, profile)
+            .prepared_graphs(&self.variant_name, profile)
     }
 
     /// Resolve at most one exact candidate under the package path policy.

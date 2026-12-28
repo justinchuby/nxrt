@@ -43,11 +43,14 @@ enum Source {
 }
 
 impl GraphArtifacts {
-    /// Inspect the pinned index without reading any prepared member.
-    pub fn has_prepared_profile(&self, profile: &PreparedProfile) -> Result<bool> {
+    /// Candidate graph identities in the pinned index. No member reads.
+    pub fn prepared_graphs(
+        &self,
+        profile: &PreparedProfile,
+    ) -> Result<std::collections::BTreeSet<String>> {
         match &self.0 {
-            Source::Directory(index) => index.has_prepared_profile(profile),
-            Source::Archive(index, _) => index.has_prepared_profile(profile),
+            Source::Directory(index) => index.prepared_graphs(profile),
+            Source::Archive(index, _) => index.prepared_graphs(profile),
         }
         .map_err(|e| ModelIoError::InvalidArgument(format!("check prepared graph profile: {e}")))
     }

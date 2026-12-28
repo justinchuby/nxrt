@@ -31,6 +31,7 @@ pub use epcontext_cache::{
     EpContextCacheEntry, EpContextCacheKey, EpContextCacheLookup, EpContextDiskCache,
     EpContextGroupManifest, EpContextProfileEntry, StageFingerprint, collect_graph_weight_ids,
     compat_sidecar_path, compute_model_fingerprint, compute_stage_fingerprint,
+    compute_stage_fingerprint_if,
 };
 pub use error::SessionError;
 pub use executor::{

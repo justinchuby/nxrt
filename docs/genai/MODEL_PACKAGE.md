@@ -839,8 +839,12 @@ export and compiled Host covers disabled when using this resolver.
 
 Each tensor stage uses its actual graph and bound weights. A native row can
 complete before the first lookup. An absent index or a different deployment
-profile skips fingerprinting. An exact profile with a different graph or
-weights skips the payload. Both cases keep ordinary runtime planning.
+profile skips fingerprinting. For a matching profile, `prepared_graphs`
+lists candidate identities. The resolver checks the live graph before
+hashing its initializer contents. Tensor attributes remain part of the
+graph identity. A graph miss skips weight digests and a weight miss skips
+the wrapper. Both cases keep ordinary runtime planning. Multiple weight
+sets can share one graph. Authorization still requires the full target.
 A malformed index, failed read, denial or failed restore surfaces an error.
 No lookup grants access to mutable state.
 

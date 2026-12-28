@@ -26,6 +26,7 @@ CASES = {
         "selected::tests::stateless::container_predictions_need_no_state_scope_and_do_not_hide_mutable_nodes",
     ],
     "nxrt-session-test": [
+        "epcontext_cache::tests::stage_includes_sparse_values_and_retained_function_bindings",
         "epcontext_cache::tests::device_cache_validates_registered_hardware_before_creating_an_ep",
         "epcontext_cache::tests::reload_restores_varying_axes_and_requires_the_ordered_feedback_interface",
         "plugin_interop::cuda::tests::runtime_api_table_validation_rejects_incomplete_or_mismatched_tables",
@@ -65,6 +66,9 @@ CASES = {
         "state::tests::conformance::native_loop::loop_cancellation_rolls_back_both_fields_and_the_next_draw",
         "state::tests::conformance::native_loop::loop_scope_does_not_admit_captures_or_implicit_draws",
         "state::tests::conformance::native_scan::chunked_scan_retries_the_whole_sequence_and_hands_off_the_final_carry",
+    ],
+    "nxrt-engine-test-mobius_assembly_package": [
+        "ordinary_and_guarded_sessions_share_packaged_projection_and_bias",
     ],
     "nxrt-engine-test-state_kv_pages": [
         "native::old_version_read_and_read_only_export_preserve_source",
