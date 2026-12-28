@@ -74,12 +74,15 @@ impl FilterView {
             Some((_, v)) => (v, Some(conv.op_type == "ConvTranspose")),
             None => (out, None),
         };
-        let raw = filter_source(g, view)?;
+        let raw = unsqueezed_source(g, view).or_else(|| filter_source(g, view))?;
         if raw == view && channels_last.is_none() {
             return None;
         }
+        let gathered = channels_last.is_none()
+            && producer(g, raw, "Gather")
+                .is_ok_and(|n| n.input_values().all(|v| g.is_constant_initializer(v)));
         (g.value(raw).dtype() == DataType::Float32
-            && (g.is_constant_initializer(raw) || widened_weight(g, raw).is_some()))
+            && (gathered || g.is_constant_initializer(raw) || widened_weight(g, raw).is_some()))
         .then_some(Self { raw, channels_last })
     }
 
@@ -87,6 +90,9 @@ impl FilterView {
         let shape: [usize; 4] = dims(g, out)?
             .try_into()
             .map_err(|_| "expected rank-four filter")?;
+        if let Ok(n) = producer(g, self.raw, "Gather") {
+            return movement::gather(g, b, n, &shape);
+        }
         pack(
             g,
             b,
@@ -416,18 +422,10 @@ pub(super) fn bf16_round_trip(g: &Graph, n: &Node, out: ValueId) -> bool {
     n.op_type == "Cast"
         && casts_to(n, DataType::BFloat16)
         && g.value(out).dtype() == DataType::BFloat16
-        && !g.value(out).is_graph_output()
         && n.input_values().next().is_some_and(|x| {
             g.value(x).dtype() == DataType::Float32 && g.value(x).producer().is_some()
         })
-        && !g.uses(out).is_empty()
-        && g.uses(out).iter().all(|&(id, slot)| {
-            let next = g.node(id);
-            slot == 0
-                && next.op_type == "Cast"
-                && casts_to_fp32(next)
-                && matches!(next.outputs(), [Some(y)] if g.value(*y).dtype() == DataType::Float32)
-        })
+        && private_fp32_consumers(g, out)
 }
 
 // Round an FP16 activation to the BF16 significand without leaving ANE.
