@@ -1031,7 +1031,7 @@ mod routed_program_tests;
 mod host_arena;
 mod scoped_bindings;
 pub use host_arena::HostArenaTicket;
-use scoped_bindings::{BindingScope, PortGeometry};
+use scoped_bindings::{BindingScope, PortGeometry, PortMode};
 pub use scoped_bindings::{HostWriter, KvTail, KvTailRun, KvTails, bind_kv_tails};
 
 #[cfg(test)]

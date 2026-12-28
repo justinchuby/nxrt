@@ -1570,6 +1570,27 @@ impl<'a> SessionExecutionLane<'a> {
             .run_bound(inputs, bindings, Some(&mut self.device))
     }
 
+    /// Run with the same compact terminal writes as
+    /// [`crate::InferenceSession::run_host_inputs_with_retained_kv_tails`].
+    /// The lane can retain private Device workspaces and recordings. The
+    /// original Host history and draft output loans expire on return.
+    pub fn run_host_inputs_with_retained_kv_tails(
+        &mut self,
+        inputs: &[(&str, crate::HostTensorRef<'_>)],
+        bindings: &mut [DeviceIoBinding],
+        pairs: &[(&str, &str)],
+        positions: &str,
+    ) -> Result<crate::DeviceBindingOutputs> {
+        self.plan.run_with_caller_sized_kv_tails(
+            inputs,
+            bindings,
+            pairs,
+            positions,
+            true,
+            Some(&mut self.device),
+        )
+    }
+
     /// Use the session's external binding contract with this lane's Device
     /// stream, workspace and captures. Caller bindings last for this run only.
     ///

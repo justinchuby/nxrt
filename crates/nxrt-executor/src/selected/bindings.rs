@@ -1936,7 +1936,11 @@ impl Executor {
         inputs: &[(&str, &Tensor)],
         bindings: &mut [DeviceIoBinding],
     ) -> Result<crate::DeviceBindingOutputs> {
-        self.run_device_bindings(inputs, bindings, RunBindingLifetime::Persistent)
+        self.run_device_bindings(
+            inputs,
+            bindings,
+            PortMode::Persistent(PortGeometry::Current),
+        )
     }
 
     /// Temporary bindings and any borrowed inputs share a single completion
@@ -1948,10 +1952,10 @@ impl Executor {
     ) -> Result<crate::DeviceBindingOutputs> {
         match inputs {
             RegionInputs::Tensors(values) => {
-                self.run_device_bindings(values, bindings, RunBindingLifetime::Scoped)
+                self.run_device_bindings(values, bindings, PortMode::Scoped(None))
             }
             RegionInputs::Host(values) => {
-                self.run_device_bindings(values, bindings, RunBindingLifetime::Scoped)
+                self.run_device_bindings(values, bindings, PortMode::Scoped(None))
             }
             RegionInputs::ScopedHost(values) => {
                 self.run_scoped_host_inputs_with_device_bindings(values, bindings)
@@ -2619,18 +2623,26 @@ impl Executor {
         bindings: &'input mut [DeviceIoBinding],
         regional: &'input mut [RegionBinding<'_>],
         geometry: PortGeometry,
+        direct_tails: Option<&KvTails>,
     ) -> Result<()> {
         for (binding, _, _) in ports(bindings, regional) {
             binding.require_usable()?;
         }
-        let local = bindings.iter_mut().map(|binding| (binding, None));
+        let local = bindings.iter_mut().enumerate().map(|(index, binding)| {
+            (
+                binding,
+                None,
+                direct_tails.and_then(|tails| tails.get(index)),
+            )
+        });
         let mapped = regional.iter_mut().map(|p| {
             (
                 &mut *p.binding,
                 Some((p.input.as_deref().unwrap_or_default(), p.output.as_deref())),
+                p.compact_history,
             )
         });
-        for (binding_index, (binding, names)) in local.chain(mapped).enumerate() {
+        for (binding_index, (binding, names, tail)) in local.chain(mapped).enumerate() {
             let ptr = binding.device_ptr_mut();
             let (input_name, output_name) =
                 names.unwrap_or_else(|| (binding.input_name(), binding.output_name()));
@@ -2639,8 +2651,25 @@ impl Executor {
             let len = binding.allocation_bytes();
             let device = binding.device();
             let physical_shape = binding.physical_shape();
+            // Resolve the writer in local coordinates once. Dispatch must
+            // never interpret an index in the caller's pre-projection order.
+            let source = if let Some(tail) = tail {
+                if external.lifetime != RunBindingLifetime::Scoped {
+                    return Err(RuntimeError::Internal(format!(
+                        "compact KV output '{}' requires a scoped invocation. Use full outputs for persistent binding or capture",
+                        output_name.unwrap_or_default()
+                    )));
+                }
+                tail.validate(self, output_name.unwrap_or_default(), binding)?;
+                external.has_compact_tails = true;
+                RunBackingSource::CompactKvOutput {
+                    capacity: tail.history()[2],
+                }
+            } else {
+                RunBackingSource::DeviceBinding(binding_index)
+            };
             let port = DevicePort {
-                source: RunBackingSource::DeviceBinding(binding_index),
+                source,
                 dtype,
                 device,
                 len,

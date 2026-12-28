@@ -1336,12 +1336,19 @@ impl Executor {
             }
         }
 
-        if external.has_compact_tails() {
+        if external.has_compact_tails {
             for (&output, shape) in outputs.iter().zip(&mut output_shapes) {
                 if let Some(binding) = external.outputs.get(&output)
-                    && let Some(tail) = external.compact_tail(binding)
+                    && let Some(RunBackingSource::CompactKvOutput { capacity }) =
+                        binding.backing_source
                 {
-                    let full = tail.history();
+                    let [batch, heads, _, width] = binding.shape.as_slice() else {
+                        return Err(RuntimeError::Internal(format!(
+                            "compact KV output value#{} lost its four-dimensional binding. Rebuild the region bindings",
+                            output.0
+                        )));
+                    };
+                    let full = [*batch, *heads, capacity, *width];
                     if shape.as_slice() != full {
                         return Err(RuntimeError::Internal(format!(
                             "certified KV output value#{} resolves to {shape:?}, incompatible with its full history shape {full:?}; bind ordinary full output",
@@ -2371,7 +2378,6 @@ fn build_output_bindings_into<'o>(
     outs.clear();
     outs.reserve(outputs.len());
     let has_ext_outputs = !external.outputs.is_empty();
-    let has_compact_tail = external.has_compact_tails();
     for (index, &vid) in outputs.iter().enumerate() {
         let (ptr, len, device, compact) = if has_ext_outputs
             && let Some(value) = external.outputs.get(&vid)
@@ -2380,7 +2386,10 @@ fn build_output_bindings_into<'o>(
                 value.ptr as *mut std::ffi::c_void,
                 value.len,
                 value.device,
-                has_compact_tail && external.compact_tail(value).is_some(),
+                matches!(
+                    value.backing_source,
+                    Some(RunBackingSource::CompactKvOutput { .. })
+                ),
             )
         } else {
             let buffer = buffers.get_mut(&vid).ok_or_else(|| {

@@ -712,6 +712,7 @@ fn mlx_retained_kv_tail_uses_exact_compiled_rows() {
         // Keep the original Host-feed case, then put the compact destination
         // on either side of another binding. In mixed plans they belong to
         // different regions, so the local index can differ from the caller's.
+        let mut lane = session.execution_lane();
         for (base, valid, output_slot) in [
             (0, true, 0),
             (5, false, 1),
@@ -740,7 +741,7 @@ fn mlx_retained_kv_tail_uses_exact_compiled_rows() {
             bindings[1 - output_slot]
                 .write_bytes(0, patch.as_bytes())
                 .unwrap();
-            let invoke = |session: &mut crate::InferenceSession,
+            let invoke = |lane: &mut crate::SessionExecutionLane<'_>,
                           history: &Tensor,
                           bindings: &mut [DeviceIoBinding],
                           pairs: &[(&str, &str)]| {
@@ -750,7 +751,7 @@ fn mlx_retained_kv_tail_uses_exact_compiled_rows() {
                     (name, patch.borrow_host().unwrap()),
                 ];
                 let host_patch = base == 0;
-                session.run_host_inputs_with_retained_kv_tails(
+                lane.run_host_inputs_with_retained_kv_tails(
                     if host_patch { &feeds } else { &feeds[..2] },
                     if host_patch {
                         &mut bindings[..1]
@@ -763,7 +764,7 @@ fn mlx_retained_kv_tail_uses_exact_compiled_rows() {
             };
             let pair = ("history", "next");
             if base == 0 {
-                let error = invoke(&mut session, &make(), &mut bindings, &[pair]).unwrap_err();
+                let error = invoke(&mut lane, &make(), &mut bindings, &[pair]).unwrap_err();
                 assert!(error.to_string().contains("live original"), "{error}");
                 assert_eq!(
                     bindings[output_slot].read_bytes_range(0, n).unwrap(),
@@ -771,15 +772,14 @@ fn mlx_retained_kv_tail_uses_exact_compiled_rows() {
                 );
             }
             if output_slot == 1 && valid {
-                let error =
-                    invoke(&mut session, &history, &mut bindings, &[pair, pair]).unwrap_err();
+                let error = invoke(&mut lane, &history, &mut bindings, &[pair, pair]).unwrap_err();
                 assert!(error.to_string().contains("requested twice"), "{error}");
                 assert_eq!(
                     bindings[output_slot].read_bytes_range(0, n).unwrap(),
                     expected
                 );
             }
-            let result = invoke(&mut session, &history, &mut bindings, &[pair]);
+            let result = invoke(&mut lane, &history, &mut bindings, &[pair]);
             if valid {
                 assert!(result.unwrap()[0].is_none());
                 let full = reference
@@ -792,7 +792,7 @@ fn mlx_retained_kv_tail_uses_exact_compiled_rows() {
                     .collect();
                 writes.push(n as u64);
                 // Querying the capability must leave ordinary full outputs intact.
-                let ordinary = session
+                let ordinary = lane
                     .run(&[("history", &history), ("positions", &slot), (name, &patch)])
                     .unwrap();
                 assert_eq!(ordinary[0].as_bytes(), full[0].as_bytes());

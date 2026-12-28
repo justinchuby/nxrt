@@ -104,14 +104,8 @@ fn persistent_region_preserves_owners_after_direct_ports_and_releases_scratch() 
     } = fixture();
     let (direct, projected) = bindings.split_at_mut(1);
     let mut ports = [RegionBinding::new(&mut projected[0], Some("other".into()), None).unwrap()];
-    let mut scope = BindingScope::device(
-        &mut executor,
-        direct,
-        &mut ports,
-        PortGeometry::Current,
-        RunBindingLifetime::Scoped,
-    )
-    .unwrap();
+    let mut scope =
+        BindingScope::device(&mut executor, direct, &mut ports, PortMode::Scoped(None)).unwrap();
     scope.bindings.finish_ports();
     for (id, identity) in values.into_iter().zip(identities) {
         assert_eq!(

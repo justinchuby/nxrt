@@ -498,6 +498,7 @@ impl SessionPlan {
         pairs: &[(&str, &str)],
         positions: &str,
         require_retained: bool,
+        lane: Option<&mut DeviceLane>,
     ) -> Result<DeviceBindingOutputs> {
         let call = bind_kv_tails(
             self.graph(),
@@ -511,7 +512,7 @@ impl SessionPlan {
         match &mut self.routes {
             None => Ok(call.execute(&mut self.native[0])?),
             Some(routes) => call.project(|inputs, bindings, tails| {
-                routes.run_projected(&mut self.native, inputs, bindings, None, Some(tails))
+                routes.run_projected(&mut self.native, inputs, bindings, lane, Some(tails))
             }),
         }
     }
