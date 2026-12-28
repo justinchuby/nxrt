@@ -251,6 +251,7 @@ fn run() -> Result<()> {
             .model_graph(graph, weights)
             .execution_provider(cpu_allocator())
             .build()
+            .context("build SAM3 video inference session")
     };
     ensure!(
         tokens.len() <= prompt.max_sequence_length
@@ -309,6 +310,7 @@ fn run() -> Result<()> {
             ExecutionProviderOrder::new(cpu_allocator()),
             &[("prior_frames", owner.clone())],
         )
+        .context("build SAM3 frame bank session")
     };
     let mut bank = FrameBankRuntime::new_zeroed(
         native(reader.graph, reader.weights)?,
