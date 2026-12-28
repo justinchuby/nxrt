@@ -18,7 +18,7 @@ impl From<PromptAttention> for StreamAttention {
 }
 impl StreamAttention {
     /// Spatial Q/K normalization is per head. Keep grouped K/V packed.
-    fn spatial_forward(
+    pub(super) fn spatial_forward(
         &self,
         op: &mut OpBuilder<'_>,
         [x, source]: [&Value; 2],

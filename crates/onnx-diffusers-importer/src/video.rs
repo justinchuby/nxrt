@@ -1,5 +1,6 @@
 //! Volumetric video and image editing with caption and optional visual context.
 use super::*;
+mod motion;
 use crate::spatial::{Bindings, SourceProfile};
 use nxrt_ir::DataType;
 use nxrt_loader::ExternalMappingAdmission;
@@ -34,6 +35,12 @@ pub enum VideoDenoiser<'a> {
     },
     Wan {
         extent: [usize; 3],
+    },
+    WanAnimate {
+        /// Includes the leading reference frame.
+        extent: [usize; 3],
+        /// RGB frames before two causal stride-two reductions.
+        face_frames: usize,
     },
     WanVace {
         extent: [usize; 3],
@@ -118,13 +125,19 @@ impl VideoDenoiser<'_> {
             Self::AnyFlow { extent } => ("AnyFlowTransformer3DModel", extent),
             Self::AnyFlowFar { extent, .. } => ("AnyFlowFARTransformer3DModel", extent),
             Self::ChronoEdit { extent } => ("ChronoEditTransformer3DModel", extent),
+            Self::WanAnimate { extent, .. } => ("WanAnimateTransformer3DModel", extent),
             Self::Wan { extent } => ("WanTransformer3DModel", extent),
             Self::WanVace { extent, .. } => ("WanVACETransformer3DModel", extent),
             Self::SkyReelsV2 { extent } => ("SkyReelsV2Transformer3DModel", extent),
         };
         let source = Component::read(dir.into(), Role::Denoiser, name.into(), config)?;
-        let c: Config =
-            serde_json::from_value(source.config.clone()).context("transformer/config.json")?;
+        let mut cfg = source.config.clone();
+        let motion = if let Self::WanAnimate { face_frames, .. } = self {
+            Some((motion::Settings::extract(&mut cfg)?, face_frames))
+        } else {
+            None
+        };
+        let c: Config = serde_json::from_value(cfg).context("transformer/config.json")?;
         ensure!(
             !c.inject_sample_info.unwrap_or(false),
             "FPS injection is unsupported"
@@ -282,6 +295,7 @@ impl VideoDenoiser<'_> {
             Self::Helios { .. }
             | Self::AnyFlow { .. }
             | Self::AnyFlowFar { .. }
+            | Self::WanAnimate { .. }
             | Self::Wan { .. }
             | Self::WanVace { .. }
             | Self::ChronoEdit { .. } => {
@@ -552,6 +566,8 @@ impl VideoDenoiser<'_> {
                 history,
             };
             model.build_dual(budget, &dual)?
+        } else if let Some((motion, frames)) = motion {
+            model.build_animation(budget, &motion.bind(&b, d, frames)?)?
         } else {
             model.build(budget)?
         };
