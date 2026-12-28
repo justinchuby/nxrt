@@ -532,6 +532,29 @@ fn render_clip(guidance: Option<f32>, xl: bool) -> Result<()> {
             assert!((a - b).abs() < 2e-5, "frame count {frames}: {a} vs {b}");
         }
     }
+    let select = |n| -> Result<_> {
+        Ok(seeded()?
+            .with_input("batch", scalar(5)?)
+            .with_input("output_frames", scalar(n)?))
+    };
+    let full = engine.run_pipeline_outputs(select(5)?)?;
+    let full = full.aggregate("image").unwrap().to_vec_f32()?;
+    let few = engine.run_pipeline_outputs(select(4)?)?;
+    let calls = engine.component_invocations();
+    assert_eq!(calls["vae"], 4);
+    if checked {
+        assert_eq!(calls["checker"], 4);
+        assert_eq!(few.aggregate("flagged").unwrap().shape(), [4]);
+    }
+    let row = full.len() / 5;
+    let pixels = few.aggregate("image").unwrap().to_vec_f32()?;
+    assert_eq!(pixels.len(), row * 4);
+    for (i, j) in [0, 1, 3, 4].into_iter().enumerate() {
+        assert_eq!(pixels[i * row..(i + 1) * row], full[j * row..(j + 1) * row]);
+    }
+    for n in [i64::MIN, 0, 1, 6, i64::MAX] {
+        assert!(engine.run_pipeline_outputs(select(n)?).is_err());
+    }
     for n in [1, 6, i64::MAX] {
         assert!(
             engine

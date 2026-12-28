@@ -494,6 +494,11 @@ the checkpoint capacity). Use supplied TCHW noise or a Philox stream.
 With `NoiseInput::Supplied`, the workflow binds the frame
 count through the `batch` input (CLI `--frames`). Explicit noise can supply
 the count. Width, height, steps and guidance follow the base pipeline request contract.
+Dynamic AnimateDiff workflows accept an optional scalar INT64 `output_frames`
+between 2 and the actual denoised frame count N. Omission selects all rows.
+For K output frames, row i uses the nearest latent to i × (N − 1) / (K − 1),
+rounding ties up. This preserves both endpoints and skips VAE and checker
+calls for unselected frames. Denoising and admission still use the full clip.
 The motion position capacity and the whole-clip pixel and token budgets
 apply to each request. Explicit stream profiles use fixed grids.
 Pass raw prompt text or explicit token rows in the same order as the base pipeline.

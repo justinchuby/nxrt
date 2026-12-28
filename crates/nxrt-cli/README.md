@@ -160,6 +160,13 @@ Playback rate is independent of generation. For example, 16 frames at
 8 fps play for two seconds. The built-in encoder uses uncompressed I_PCM
 macroblocks and requires even dimensions. Files can be large.
 
+Some motion adapters work best at their training clip length. For a shorter
+preview, keep that temporal context and decode fewer frames. For example,
+`--frames 16 --output-frames 8 --fps 8 --output preview.mp4` denoises 16
+frames together and plays eight evenly spaced frames in one second.
+The VAE and any declared safety checker process only the eight output frames.
+Omit `--output-frames` to decode the entire sequence.
+
 Dance Diffusion produces one buffered PCM16 WAV at the checkpoint sample
 rate. Use `--audio-seconds` (rounded down to whole samples) or
 `--audio-samples` (per channel) to change the clip length. The default and
