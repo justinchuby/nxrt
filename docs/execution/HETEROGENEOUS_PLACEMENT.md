@@ -1194,6 +1194,13 @@ written buffer after the full run succeeds.
 The ignored Metal test
 `mlx_mixed_borrows_drift_external_tensors_in_both_directions` exercises
 Drift → CPU/MLX → Drift with two caller-owned plugin allocations.
+Run `mlx_mixed_reuses_registered_drift_output` in a separate process to
+compare the same graph with Drift writing into a retained Host tensor.
+The retained allocation lets MLX import the first output once and reuse
+it across subsequent writes. A scoped raw pointer only authorizes access
+for the duration of the call. Both cases return the product through a
+Drift allocation and check changing values at fixed addresses.
+
 Configure `NXRT_MLX_PLUGIN_PATH`, `NXRT_ML_DRIFT_TEST_PLUGIN` and
 `NXRT_ML_DRIFT_BACKEND_LIBRARY` for the built Metal libraries. Use a
 fresh `ONNXRUNTIME_EP_MLX_TRACE` file to inspect `managed_copied_bytes`
