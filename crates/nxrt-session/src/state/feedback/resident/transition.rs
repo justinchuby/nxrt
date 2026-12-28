@@ -1,6 +1,6 @@
 //! Switch resident programs and run the first step in one transaction.
 //! The intermediate inputs never become a published representation.
-use super::super::growth::{PrefixFill, PrefixGrowth};
+use super::super::growth::{FeedbackGrowth, GrowthCost, PrefixFill, PrefixGrowth};
 use super::handoff::HandoffInput;
 use super::transfer::{ResidentTransferStep, Transfers};
 use super::{
@@ -28,33 +28,37 @@ pub struct ResidentTransitionCost {
 }
 
 #[must_use = "stage the transition or drop it to release the write ticket"]
-pub struct ResidentTransition<'a> {
+pub struct ResidentTransition<'a, T = ResidentState, G = ResidentPublication> {
     target: &'a ResidentFeedbackSession,
-    ticket: ResidentTicket,
+    ticket: WriteTicket<T, G>,
     source: TransitionSource,
     changes: Vec<Option<PrefixFill<'a>>>,
     cost: ResidentTransitionCost,
 }
 
-// The default route borrows the ticket's own pin. Only an alternate
-// source needs an additional owner between planning and staging.
+// The writer determines who may commit. The selected immutable pin
+// determines shape, cost and backing, even after a primary loses its fence.
 enum TransitionSource {
-    Ticket,
+    Primary(ResidentPin),
     Replica(ResidentPin),
     Checkpoint(VersionPin<TensorState>),
 }
 
 impl TransitionSource {
-    fn input<'a>(
-        &'a self,
-        ticket: &'a ResidentTicket,
-        target: &ResidentFeedbackSession,
-        growing: bool,
-    ) -> HandoffInput<'a> {
+    fn input(&self, target: &ResidentFeedbackSession, growing: bool) -> HandoffInput<'_> {
         match self {
-            Self::Ticket => HandoffInput::primary_or_host(ticket.base().get(), target, growing),
+            Self::Primary(pin) => HandoffInput::primary_or_host(pin.get(), target, growing),
             Self::Replica(pin) => HandoffInput::Device(pin.get()),
             Self::Checkpoint(pin) => HandoffInput::Host(pin.shared_value()),
+        }
+    }
+}
+
+impl HandoffInput<'_> {
+    fn geometry(&self, i: usize) -> (&[usize], usize) {
+        match self {
+            Self::Device(state) => (&state.layout.slots[i].1, state.values[i].byte_len()),
+            Self::Host(pin) => (&pin.values[i].shape, pin.values[i].as_bytes().len()),
         }
     }
 }
@@ -89,19 +93,20 @@ impl ResidentFeedbackSession {
         let base = ticket.base();
         let source = match base.get().preferred_standby(Some(self)) {
             Some(saved) => TransitionSource::Replica(base.verified_replica(saved.clone())),
-            None => TransitionSource::Ticket,
+            None => TransitionSource::Primary(base.clone()),
         };
         self.plan_transition_from(ticket, source, prefixes)
     }
 
-    /// Switch directly from a verified Device replica. Keep the original
-    /// writer and publish only the first completed destination step.
-    pub fn plan_transition_from_replica<'a>(
+    /// Use a verified Device replica of a Host or Device writer. Its exact
+    /// version must match the ticket. Stage with default limits to require
+    /// sharing, or explicitly budget a transfer or a larger profile.
+    pub fn plan_transition_from_replica<'a, T, G>(
         &'a self,
-        ticket: ResidentTicket,
+        ticket: WriteTicket<T, G>,
         replica: &ResidentPin,
         prefixes: &[PrefixGrowth<'a>],
-    ) -> Result<ResidentTransition<'a>> {
+    ) -> Result<ResidentTransition<'a, T, G>> {
         self.plan_transition_from(ticket, TransitionSource::Replica(replica.clone()), prefixes)
     }
 
@@ -121,24 +126,41 @@ impl ResidentFeedbackSession {
         )
     }
 
-    fn plan_transition_from<'a>(
+    /// Move a Host writer on the first successful Device forward. Use an
+    /// empty slice for matching extents. Grow directly into the upload
+    /// workspace without publishing or retaining a padded Host checkpoint.
+    pub fn plan_transition_from_host<'a>(
         &'a self,
-        ticket: ResidentTicket,
+        ticket: WriteTicket<TensorState>,
+        prefixes: &[PrefixGrowth<'a>],
+    ) -> Result<ResidentTransition<'a, TensorState, ()>> {
+        let source = TransitionSource::Checkpoint(ticket.base().clone());
+        self.plan_transition_from(ticket, source, prefixes)
+    }
+
+    fn plan_transition_from<'a, T, G>(
+        &'a self,
+        ticket: WriteTicket<T, G>,
         source: TransitionSource,
         prefixes: &[PrefixGrowth<'a>],
-    ) -> Result<ResidentTransition<'a>> {
+    ) -> Result<ResidentTransition<'a, T, G>> {
         ticket.ensure_active()?;
         // Only verified replicas retain the version across storage
         // types. This proves the schema, slot order and old extents.
         let expected = ticket.base().version();
         match &source {
-            TransitionSource::Ticket => {}
-            TransitionSource::Replica(pin) => pin.version().check(expected)?,
+            TransitionSource::Primary(pin) | TransitionSource::Replica(pin) => {
+                pin.version().check(expected)?
+            }
             TransitionSource::Checkpoint(pin) => pin.version().check(expected)?,
         }
-        let base = ticket.base().get();
+        let base = source.input(self, false);
+        let source_spec = match base {
+            HandoffInput::Device(state) => &state.layout.spec,
+            HandoffInput::Host(pin) => &pin.spec,
+        };
         let spec = &self.layout.spec;
-        if !Arc::ptr_eq(&spec.0, &base.layout.spec.0) {
+        if !Arc::ptr_eq(&spec.0, &source_spec.0) {
             return Err(rejected(
                 "foreign resident transition source, bind both profiles with the same TensorStateSpec"
                     .into(),
@@ -147,7 +169,7 @@ impl ResidentFeedbackSession {
         // Equal profiles need no per-slot growth descriptors.
         let mut changes = Vec::new();
         if !prefixes.is_empty() {
-            changes.resize_with(base.values.len(), || None);
+            changes.resize_with(self.layout.slots.len(), || None);
         }
         for prefix in prefixes {
             let i = spec.index(prefix.slot)?;
@@ -159,11 +181,12 @@ impl ResidentFeedbackSession {
             }
             let slot = &spec.0.slots[i];
             slot.check(prefix.initializer)?;
+            let (dims, bytes) = base.geometry(i);
             changes[i] = Some(PrefixFill::plan(
                 prefix.slot,
                 slot.dtype,
-                &base.layout.slots[i].1,
-                base.values[i].byte_len(),
+                dims,
+                bytes,
                 prefix.initializer,
                 prefix.axis,
                 prefix.live,
@@ -171,7 +194,7 @@ impl ResidentFeedbackSession {
         }
         let mut cost = ResidentTransitionCost::default();
         for (i, (_, shape)) in self.layout.slots.iter().enumerate() {
-            let previous = &base.layout.slots[i].1;
+            let (previous, _) = base.geometry(i);
             let fill = changes.get(i).and_then(Option::as_ref);
             let actual = fill.map_or(previous, |p| &p.seed().shape);
             if actual != shape {
@@ -180,7 +203,7 @@ impl ResidentFeedbackSession {
                     spec.0.slots[i].name
                 )));
             }
-            let input = source.input(&ticket, self, fill.is_some());
+            let input = source.input(self, fill.is_some());
             let slot = input.slot_cost(self, i, fill);
             cost.shared_bytes = cost
                 .shared_bytes
@@ -209,15 +232,15 @@ impl ResidentFeedbackSession {
 /// A single writer owns all private inputs and at most one Host range.
 /// Dropping this cursor discards the transition without publishing a version.
 #[must_use = "advance the transfer or drop it to abort the transition"]
-pub struct ResidentTransitionPrefetch<'a> {
-    plan: ResidentTransition<'a>,
+pub struct ResidentTransitionPrefetch<'a, T = ResidentState, G = ResidentPublication> {
+    plan: ResidentTransition<'a, T, G>,
     copies: Transfers<'a>,
 }
 
-impl<'a> ResidentTransition<'a> {
+impl<'a, T, G> ResidentTransition<'a, T, G> {
     fn input(&self, i: usize) -> (HandoffInput<'_>, Option<&PrefixFill<'a>>) {
         let fill = self.changes.get(i).and_then(Option::as_ref);
-        let source = self.source.input(&self.ticket, self.target, fill.is_some());
+        let source = self.source.input(self.target, fill.is_some());
         (source, fill)
     }
 
@@ -226,19 +249,20 @@ impl<'a> ResidentTransition<'a> {
     }
 
     /// Populate every input synchronously, checking cancellation between copies.
-    pub fn stage(self, limits: ResidentTransferLimits) -> Result<StagedResidentTransition<'a>> {
+    pub fn stage(
+        self,
+        limits: ResidentTransferLimits,
+    ) -> Result<StagedResidentTransition<'a, T, G>> {
         let mut pending = self.prefetch(limits)?;
         let plan = &pending.plan;
         // Every changed slot reserves the full destination regardless of
         // its source. Only unchanged slots can avoid the reservation.
-        pending.copies.reserve_all(
-            plan.source.input(&plan.ticket, plan.target, false),
-            &plan.changes,
-            || {
+        pending
+            .copies
+            .reserve_all(plan.source.input(plan.target, false), &plan.changes, || {
                 plan.ticket.ensure_active()?;
                 Ok(())
-            },
-        )?;
+            })?;
         loop {
             match pending.advance()? {
                 ControlFlow::Break(ready) => return Ok(ready),
@@ -252,7 +276,7 @@ impl<'a> ResidentTransition<'a> {
     pub fn prefetch(
         self,
         limits: ResidentTransferLimits,
-    ) -> Result<ResidentTransitionPrefetch<'a>> {
+    ) -> Result<ResidentTransitionPrefetch<'a, T, G>> {
         self.ticket.ensure_active()?;
         limits.check(
             "transition",
@@ -262,9 +286,7 @@ impl<'a> ResidentTransition<'a> {
         let target = self.target;
         // A different source for an unchanged slot is always a shared
         // input on the target, whose stream is checked below.
-        let source = self
-            .source
-            .input(&self.ticket, target, !self.changes.is_empty());
+        let source = self.source.input(target, !self.changes.is_empty());
         if let HandoffInput::Device(state) = source {
             state.layout.stream.ensure_idle()?;
         }
@@ -276,7 +298,7 @@ impl<'a> ResidentTransition<'a> {
     }
 }
 
-impl<'a> ResidentTransitionPrefetch<'a> {
+impl<'a, T, G> ResidentTransitionPrefetch<'a, T, G> {
     pub fn next_transfer(&self) -> (&str, ResidentTransferStep) {
         let (source, fill) = self.plan.input(self.copies.slot());
         self.copies.next(source, fill)
@@ -284,7 +306,7 @@ impl<'a> ResidentTransitionPrefetch<'a> {
 
     /// Complete a single synchronous copy or share. No stream transaction remains
     /// active between calls. Only a complete bundle can run the destination graph.
-    pub fn advance(self) -> Result<ControlFlow<StagedResidentTransition<'a>, Self>> {
+    pub fn advance(self) -> Result<ControlFlow<StagedResidentTransition<'a, T, G>, Self>> {
         let Self { plan, copies } = self;
         let (source, fill) = plan.input(copies.slot());
         let next = copies.advance(source, fill, || {
@@ -340,53 +362,6 @@ impl<T, G> StagedResidentTransition<'_, T, G> {
     }
 }
 
-impl ResidentFeedbackSession {
-    /// Upload an exact Host base privately. Inspect the cost in advance
-    /// with plan_upload. Only the first committed forward moves the writer.
-    pub fn stage_from_host(
-        &self,
-        ticket: WriteTicket<TensorState>,
-        limits: ResidentTransferLimits,
-    ) -> Result<StagedResidentTransition<'_, TensorState, ()>> {
-        ticket.ensure_active()?;
-        let inputs = self
-            .plan_upload(ticket.base())?
-            .copy_checked(limits, || {
-                ticket.ensure_active()?;
-                Ok(())
-            })?
-            .state;
-        Ok(StagedResidentTransition {
-            target: self,
-            ticket,
-            inputs,
-        })
-    }
-
-    /// Use an already uploaded copy of this exact Host cut. Reject a
-    /// different runtime instead of silently funding another transfer.
-    pub fn stage_from_host_replica(
-        &self,
-        ticket: WriteTicket<TensorState>,
-        replica: &ResidentPin,
-    ) -> Result<StagedResidentTransition<'_, TensorState, ()>> {
-        ticket.ensure_active()?;
-        replica.version().check(ticket.base().version())?;
-        let inputs = self
-            .shared_replica(replica)?
-            .copy_checked(ResidentTransferLimits::default(), || {
-                ticket.ensure_active()?;
-                Ok(())
-            })?
-            .state;
-        Ok(StagedResidentTransition {
-            target: self,
-            ticket,
-            inputs,
-        })
-    }
-}
-
 impl ReadyResidentStep<TensorState, ()> {
     /// Inspect ordinary outputs privately. Drop the step to veto the move.
     pub fn candidate(&self) -> Result<ResidentCandidate<'_, TensorState, ()>> {
@@ -428,22 +403,48 @@ impl ReadyResidentStep<TensorState, ()> {
     }
 }
 
+/// An authorized Device checkpoint and its first Host forward. The
+/// checkpoint stays immutable and the Device writer lives until commit.
+#[must_use = "run the Host transition or drop it to abort the move"]
+pub struct HostTransition<'a> {
+    ticket: ResidentTicket,
+    profile: FeedbackGrowth<'a>,
+}
+
 impl FeedbackSession {
-    /// Execute from an exact Host copy under the original Device ticket.
-    /// The device can be inaccessible. Decide on all graph outputs in order,
-    /// as in run_with_decision. A veto leaves the Device head untouched.
-    pub fn run_from_resident<'a>(
-        &mut self,
+    /// Plan from an exact Host copy under the original Device ticket.
+    /// A larger Host profile needs explicit live prefixes and seed values.
+    /// The Device can be inaccessible throughout planning and execution.
+    pub fn plan_from_resident<'a>(
+        &'a mut self,
         ticket: ResidentTicket,
-        checkpoint: &VersionPin<TensorState>,
-        inputs: impl Into<StateInputs<'a>>,
-        decide: impl FnOnce(&[crate::Tensor]) -> Result<StateDecision>,
-    ) -> Result<Option<(StateHandle<TensorState>, PublishedStep)>> {
+        checkpoint: &'a VersionPin<TensorState>,
+        prefixes: &[PrefixGrowth<'a>],
+    ) -> Result<HostTransition<'a>> {
         ticket.ensure_active()?;
         checkpoint.version().check(ticket.base().version())?;
-        self.check_checkpoint(checkpoint.get())?;
-        let Some(staged) = self.decide_step(&ticket, checkpoint.get(), inputs.into(), decide)?
-        else {
+        let profile = self.plan_profile(checkpoint.get(), prefixes)?;
+        Ok(HostTransition { ticket, profile })
+    }
+}
+
+impl HostTransition<'_> {
+    pub fn cost(&self) -> GrowthCost {
+        self.profile.cost()
+    }
+
+    /// Budget only new Host inputs. Decide on the complete graph outputs
+    /// in order. A veto leaves the Device head untouched.
+    pub fn run<'a>(
+        self,
+        inputs: impl Into<StateInputs<'a>>,
+        destination_byte_limit: usize,
+        decide: impl FnOnce(&[crate::Tensor]) -> Result<StateDecision>,
+    ) -> Result<Option<(StateHandle<TensorState>, PublishedStep)>> {
+        let Self { ticket, profile } = self;
+        ticket.ensure_active()?;
+        let (session, result) = profile.evaluate(inputs.into(), destination_byte_limit)?;
+        let Some(staged) = session.accept_step(&ticket, result, decide)? else {
             return Ok(None);
         };
         let (head, state) = ticket.move_into(staged.state)?;

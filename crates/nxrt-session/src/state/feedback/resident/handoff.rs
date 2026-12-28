@@ -195,29 +195,11 @@ impl FeedbackSession {
         Ok(head.transfer_to(&source, checkpoint.clone())?)
     }
 
-    pub(super) fn check_checkpoint(&self, host: &TensorState) -> Result<()> {
+    fn check_checkpoint(&self, host: &TensorState) -> Result<()> {
         if !Arc::ptr_eq(&self.spec.0, &host.spec.0) {
             return Err(rejected("foreign checkpoint spec. Bind the Host session with the source TensorStateSpec and weight group".into()));
         }
-        // A slot can fit its own bounds but contradict a symbolic
-        // extent shared with another slot in this particular graph.
-        let mut symbols = std::collections::HashMap::new();
-        for (port, slot) in &self.inputs {
-            let value = &host.values[*slot];
-            self.spec.0.slots[*slot].check_profile(port, value)?;
-            for (axis, (dim, &actual)) in port.shape.iter().zip(&value.shape).enumerate() {
-                if let nxrt_ir::Dim::Symbolic(symbol) = dim {
-                    let expected = *symbols.entry(symbol).or_insert(actual);
-                    if actual != expected {
-                        return Err(rejected(format!(
-                            "checkpoint port {:?} axis {axis} has extent {actual}, expected {expected} for {symbol:?}. Select a compatible Host graph",
-                            port.name
-                        )));
-                    }
-                }
-            }
-        }
-        Ok(())
+        self.check_slot_profiles(|i| &host.values[i])
     }
 }
 
@@ -619,10 +601,7 @@ impl ResidentFeedbackSession {
     }
 
     // The caller authorizes this exact replica, never its standby.
-    pub(super) fn shared_replica<'a>(
-        &'a self,
-        replica: &'a ResidentPin,
-    ) -> Result<ResidentHandoff<'a>> {
+    fn shared_replica<'a>(&'a self, replica: &'a ResidentPin) -> Result<ResidentHandoff<'a>> {
         let route = self.direct_handoff(replica)?;
         if !route.input.shares_with(self) {
             return Err(rejected(

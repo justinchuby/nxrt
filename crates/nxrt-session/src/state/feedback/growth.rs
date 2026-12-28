@@ -250,18 +250,30 @@ impl FeedbackSession {
         base: &'a TensorState,
         prefixes: &[PrefixGrowth<'a>],
     ) -> Result<FeedbackGrowth<'a>> {
-        if !Arc::ptr_eq(&self.spec.0, &base.spec.0) {
-            return Err(rejected(
-                "foreign growth source, bind both executors with the same TensorStateSpec".into(),
-            ));
-        }
         if prefixes.is_empty() {
             return Err(rejected(
                 "no growing slots supplied, use ordinary feedback staging for matching profiles"
                     .into(),
             ));
         }
-        let mut changes: Vec<_> = self.inputs.iter().map(|_| None).collect();
+        self.plan_profile(base, prefixes)
+    }
+
+    // Moving a writer can also use the existing profile with no new storage.
+    pub(super) fn plan_profile<'a>(
+        &'a mut self,
+        base: &'a TensorState,
+        prefixes: &[PrefixGrowth<'a>],
+    ) -> Result<FeedbackGrowth<'a>> {
+        if !Arc::ptr_eq(&self.spec.0, &base.spec.0) {
+            return Err(rejected(
+                "foreign feedback source, bind both executors with the same TensorStateSpec".into(),
+            ));
+        }
+        let mut changes = Vec::new();
+        if !prefixes.is_empty() {
+            changes.resize_with(self.inputs.len(), || None);
+        }
         for prefix in prefixes {
             let i = self.spec.index(prefix.slot)?;
             if changes[i].is_some() {
@@ -294,23 +306,20 @@ impl FeedbackSession {
             })?;
             Ok(())
         };
-        for (port, i) in &self.inputs {
-            let value = match &changes[*i] {
-                Some(copy) => {
-                    add(&mut cost.copied_bytes, copy.copied_bytes())?;
-                    add(
-                        &mut cost.initialized_bytes,
-                        copy.destination_bytes() - copy.copied_bytes(),
-                    )?;
-                    copy.fill.seed
-                }
-                None => {
-                    let value = &base.values[*i];
-                    add(&mut cost.borrowed_bytes, value.try_as_host_bytes()?.len())?;
-                    value
-                }
-            };
-            self.spec.0.slots[*i].check_profile(port, value)?;
+        self.check_slot_profiles(|i| match changes.get(i).and_then(Option::as_ref) {
+            Some(copy) => copy.fill.seed,
+            None => &base.values[i],
+        })?;
+        for (i, value) in base.values.iter().enumerate() {
+            if let Some(copy) = changes.get(i).and_then(Option::as_ref) {
+                add(&mut cost.copied_bytes, copy.copied_bytes())?;
+                add(
+                    &mut cost.initialized_bytes,
+                    copy.destination_bytes() - copy.copied_bytes(),
+                )?;
+            } else {
+                add(&mut cost.borrowed_bytes, value.try_as_host_bytes()?.len())?;
+            }
         }
         Ok(FeedbackGrowth {
             session: self,
@@ -321,7 +330,7 @@ impl FeedbackSession {
     }
 }
 
-impl FeedbackGrowth<'_> {
+impl<'s> FeedbackGrowth<'s> {
     pub fn cost(&self) -> GrowthCost {
         self.cost
     }
@@ -334,6 +343,19 @@ impl FeedbackGrowth<'_> {
         inputs: impl Into<StateInputs<'a>>,
         destination_byte_limit: usize,
     ) -> Result<StagedFeedback> {
+        let (session, result) = self.evaluate(inputs.into(), destination_byte_limit)?;
+        session.collect_feedback(result)
+    }
+
+    pub(super) fn evaluate(
+        self,
+        inputs: StateInputs<'_>,
+        destination_byte_limit: usize,
+    ) -> Result<(&'s FeedbackSession, Vec<Tensor>)> {
+        if self.changes.is_empty() {
+            let result = self.session.evaluate(self.base, inputs)?;
+            return Ok((self.session, result));
+        }
         let required = self
             .cost
             .copied_bytes
@@ -352,9 +374,9 @@ impl FeedbackGrowth<'_> {
             .into_iter()
             .map(|change| change.map(|p| p.materialize(&allocator)).transpose())
             .collect::<Result<Vec<_>>>()?;
-        let result = self.session.evaluate_slots(inputs.into(), |i| {
+        let result = self.session.evaluate_slots(inputs, |i| {
             grown[i].as_ref().unwrap_or(&self.base.values[i])
         })?;
-        self.session.collect_feedback(result)
+        Ok((self.session, result))
     }
 }

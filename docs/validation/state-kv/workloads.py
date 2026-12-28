@@ -75,6 +75,8 @@ CASES = {
         "state::feedback::resident::tests::growth::prefetch_budgets_the_full_destination_and_reclaims_cancelled_slots",
         "state::feedback::resident::tests::growth::upload_releases_the_pin_only_after_proven_completion",
         "state::feedback::resident::tests::growth::moves::first_forward_moves_the_writer_in_both_directions",
+        "state::feedback::resident::tests::growth::moves::grow_and_move_on_first_forward_then_recover_after_device_loss",
+        "state::feedback::resident::tests::growth::takeover_rejects_a_shared_symbol_conflict_before_retiring_device_access",
         "state::feedback::resident::tests::growth::moves::upload_fence_and_backup_failures_leave_host_authoritative",
         "state::feedback::resident::tests::growth::moves::preuploaded_move_rechecks_identity_and_discards_cancelled_outputs",
         "state::feedback::resident::tests::growth::moves::first_device_outputs_stay_scoped_until_commit",

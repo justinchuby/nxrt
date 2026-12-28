@@ -24,7 +24,7 @@ mod input;
 pub use input::{ResidentInput, StagedResidentInput};
 mod transition;
 pub use transition::{
-    ResidentTransition, ResidentTransitionCost, ResidentTransitionPrefetch,
+    HostTransition, ResidentTransition, ResidentTransitionCost, ResidentTransitionPrefetch,
     StagedResidentTransition,
 };
 mod handoff;

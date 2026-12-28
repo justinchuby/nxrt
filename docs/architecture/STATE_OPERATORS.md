@@ -3446,7 +3446,10 @@ Host n+2 ◄── publish once ◄── accept Host forward ◄── checkpoi
 
 ```rust
 let ticket = host_head.reserve(&expected)?;
-let inputs = target.stage_from_host(ticket, limits)?;
+// Supply &[] for an exact fit or a PrefixGrowth for each widened slot.
+let upload = target.plan_transition_from_host(ticket, &device_changes)?;
+let cost = upload.cost();
+let inputs = upload.stage(limits)?;
 let pending = inputs.enqueue(&feeds, &mut outputs, &mut scratch)?;
 let ready = pending.finish()?;
 // Optional bounded inspection via ready.candidate()?.with_readback(...).
@@ -3454,18 +3457,32 @@ let ready = pending.finish()?;
 let (device, committed) =
     ready.publish_to_device_with_checkpoint(&allocator, checkpoint_limit)?;
 let saved = committed.state.host_standby().unwrap();
-let result = cpu.run_from_resident(
-    device.reserve(saved.version())?, &saved, host_feeds,
-    |_outputs| Ok(StateDecision::Publish),
+let recovery = cpu.plan_from_resident(
+    device.reserve(saved.version())?, &saved, &host_changes,
 )?;
+let cost = recovery.cost();
+let result = recovery.run(host_feeds, host_input_limit, |_outputs| Ok(StateDecision::Publish))?;
 ```
 
-Both programs bind the same tensor spec and weight scope. Use
-`plan_upload(&pin)?.transfer()` to inspect the full input budget. For
-a prefetched pin, `stage_from_host_replica(ticket, &replica)` requires
-the exact version on the destination runtime and shares its buffers.
-The checkpoint budget covers the **new** epoch. A short grant or a lost
-fence aborts the move. The original Host state remains usable.
+Both programs bind the same tensor spec and weight scope. The writer
+authorizes a commit. The selected pin supplies the bytes. For a Device
+replica of either writer, use `plan_transition_from_replica(ticket, &replica, &[])`.
+Stage with default limits to require shared storage. A different runtime
+or a larger profile needs an explicit transfer budget.
+
+Capacity can change on either move. For example, a Host profile accepts
+width 1, the Device requires width 2, and the recovery graph requires
+width 4. Declare the live prefix and initialization tensor at each boundary.
+The Device upload fills widened slots directly in the reusable workspace.
+Unchanged Host slots upload from the pin. Use `prefetch(limits)` instead of
+`stage(limits)` to pause between slots. The checkpoint budget covers the
+**new** epoch. A short grant or a lost fence aborts the move. The original
+Host state remains usable.
+
+For Host recovery, budget the sum of copied and initialized bytes. Unchanged
+slots borrow the checkpoint. Check shared symbolic dimensions against the
+resulting shapes before allocating. No matching intermediate session or
+extra committed epoch is needed.
 
 The reverse call reads only the exact Host pin, even after Device loss.
 The decision sees all graph outputs in order. Abort returns `None`.

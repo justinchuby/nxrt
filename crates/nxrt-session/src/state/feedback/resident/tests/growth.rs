@@ -2671,9 +2671,15 @@ fn takeover_rejects_a_shared_symbol_conflict_before_retiring_device_access() {
         ));
         graph.add_output(output);
     }
-    let target = bind_host(&group, &spec, graph);
+    let mut target = bind_host(&group, &spec, graph);
     let error = target
         .take_over_checkpoint(&source, &checkpoint)
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("extent"), "{error}");
+    let seed = initializer();
+    let error = target
+        .plan_from_resident(reserve(&source), &checkpoint, &[change(&seed)])
         .err()
         .unwrap();
     assert!(error.to_string().contains("extent"), "{error}");

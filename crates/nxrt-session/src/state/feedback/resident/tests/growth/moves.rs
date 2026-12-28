@@ -18,7 +18,9 @@ fn first_forward_moves_the_writer_in_both_directions() {
     let receipt = ticket.receipt();
     let pending = gpu
         .plan
-        .stage_from_host(ticket, UPLOAD)
+        .plan_transition_from_host(ticket, &[])
+        .unwrap()
+        .stage(UPLOAD)
         .unwrap()
         .enqueue(&[], &mut gpu.outputs(), &mut vec![])
         .unwrap();
@@ -53,32 +55,34 @@ fn first_forward_moves_the_writer_in_both_directions() {
     let before = gpu.bytes();
     let accept = |_: &[Tensor]| Ok(StateDecision::Publish);
     assert!(matches!(
-        cpu.run_from_resident(reserve(&device), &initial, &[], accept),
+        cpu.plan_from_resident(reserve(&device), &initial, &[]),
         Err(SessionError::StateConflict(StateConflict::Stale { .. }))
     ));
     assert!(matches!(
-        cpu.run_from_resident(reserve(&step.state.fork()), &saved, &[], accept),
+        cpu.plan_from_resident(reserve(&step.state.fork()), &saved, &[]),
         Err(SessionError::StateConflict(StateConflict::Foreign))
     ));
     assert!(
         host_profile(&group, &spec, 4)
-            .run_from_resident(reserve(&device), &saved, &[], |_| panic!(
-                "incompatible profile reached decision"
-            ))
+            .plan_from_resident(reserve(&device), &saved, &[])
             .is_err()
     );
     let ticket = reserve(&device);
     let cancel = ticket.cancellation();
     assert!(matches!(
-        cpu.run_from_resident(ticket, &saved, &[], |results| {
-            assert_eq!(results[0].to_vec_f32(), [7., 97., 5., 98.]);
-            assert_eq!(cancel.cancel(), WriteOutcome::Aborted);
-            Ok(StateDecision::Publish)
-        }),
+        cpu.plan_from_resident(ticket, &saved, &[])
+            .unwrap()
+            .run(&[], 0, |results| {
+                assert_eq!(results[0].to_vec_f32(), [7., 97., 5., 98.]);
+                assert_eq!(cancel.cancel(), WriteOutcome::Aborted);
+                Ok(StateDecision::Publish)
+            }),
         Err(SessionError::StateConflict(StateConflict::Cancelled))
     ));
     assert!(
-        cpu.run_from_resident(reserve(&device), &saved, &[], |_| Ok(StateDecision::Abort))
+        cpu.plan_from_resident(reserve(&device), &saved, &[])
+            .unwrap()
+            .run(&[], 0, |_| Ok(StateDecision::Abort))
             .unwrap()
             .is_none()
     );
@@ -86,7 +90,9 @@ fn first_forward_moves_the_writer_in_both_directions() {
     let ticket = reserve(&device);
     let receipt = ticket.receipt();
     let (resumed, second) = cpu
-        .run_from_resident(ticket, &saved, &[], accept)
+        .plan_from_resident(ticket, &saved, &[])
+        .unwrap()
+        .run(&[], 0, accept)
         .unwrap()
         .unwrap();
     assert_eq!(device.version(), Err(StateConflict::Revoked));
@@ -124,7 +130,9 @@ fn upload_fence_and_backup_failures_leave_host_authoritative() {
         let receipt = ticket.receipt();
         let result = gpu
             .plan
-            .stage_from_host(ticket, UPLOAD)
+            .plan_transition_from_host(ticket, &[])
+            .unwrap()
+            .stage(UPLOAD)
             .and_then(|staged| staged.warmup(&[], &mut gpu.outputs(), 65536))
             .and_then(|ready| {
                 ready.publish_to_device_with_checkpoint(&HostTensorAllocator::standalone(), 20)
@@ -140,19 +148,20 @@ fn upload_fence_and_backup_failures_leave_host_authoritative() {
     let (_dir, gpu) = fixture("move-budget", "growth-target", &group, &spec, 2);
     assert!(
         gpu.plan
-            .stage_from_host(
-                writer(),
-                ResidentTransferLimits {
-                    device_inputs: 19,
-                    ..UPLOAD
-                }
-            )
+            .plan_transition_from_host(writer(), &[])
+            .unwrap()
+            .stage(ResidentTransferLimits {
+                device_inputs: 19,
+                ..UPLOAD
+            })
             .is_err()
     );
     assert_eq!(gpu.bytes(), 0);
     let ready = gpu
         .plan
-        .stage_from_host(writer(), UPLOAD)
+        .plan_transition_from_host(writer(), &[])
+        .unwrap()
+        .stage(UPLOAD)
         .unwrap()
         .warmup(&[], &mut gpu.outputs(), 65536)
         .unwrap();
@@ -181,26 +190,41 @@ fn preuploaded_move_rechecks_identity_and_discards_cancelled_outputs() {
     let base = host.pin().unwrap();
     let writer = || host.reserve(base.version()).unwrap();
     let copy = a.plan.upload_checkpoint(&base, UPLOAD).unwrap();
-    assert!(b.plan.stage_from_host_replica(writer(), &copy).is_err());
+    let cross = b
+        .plan
+        .plan_transition_from_replica(writer(), &copy, &[])
+        .unwrap();
+    assert_eq!(cross.cost().readback_bytes, 20);
+    assert!(cross.stage(Default::default()).is_err());
     assert_eq!(b.bytes(), 0);
     let branch = base.fork();
     assert!(matches!(
-        a.plan
-            .stage_from_host_replica(branch.reserve(&branch.version().unwrap()).unwrap(), &copy),
+        a.plan.plan_transition_from_replica(
+            branch.reserve(&branch.version().unwrap()).unwrap(),
+            &copy,
+            &[]
+        ),
         Err(SessionError::StateConflict(StateConflict::Foreign))
     ));
     let ticket = writer();
     let cancel = ticket.cancellation();
     let late = a
         .plan
-        .stage_from_host_replica(ticket, &copy)
+        .plan_transition_from_replica(ticket, &copy, &[])
+        .unwrap()
+        .stage(Default::default())
         .unwrap()
         .enqueue(&[], &mut a.outputs(), &mut vec![])
         .unwrap()
         .finish()
         .unwrap();
     assert_eq!(cancel.cancel(), WriteOutcome::Aborted);
-    let next = a.plan.stage_from_host_replica(writer(), &copy).unwrap();
+    let plan = a
+        .plan
+        .plan_transition_from_replica(writer(), &copy, &[])
+        .unwrap();
+    assert_eq!(plan.cost().shared_bytes, 20);
+    let next = plan.stage(Default::default()).unwrap();
     drop(copy);
     assert!(matches!(
         late.publish_to_device(),
@@ -230,7 +254,9 @@ fn first_device_outputs_stay_scoped_until_commit() {
     let base = host.pin().unwrap();
     let feed = plan.upload_input(1, &2f32.to_ne_bytes()).unwrap();
     let run = || {
-        plan.stage_from_host(host.reserve(base.version()).unwrap(), UPLOAD)
+        plan.plan_transition_from_host(host.reserve(base.version()).unwrap(), &[])
+            .unwrap()
+            .stage(UPLOAD)
             .unwrap()
             .warmup(&[&feed], &mut loans(&plan), 65536)
             .unwrap()
@@ -271,12 +297,16 @@ fn first_device_outputs_stay_scoped_until_commit() {
         .unwrap();
     let v = Tensor::from_f32(&[1], &[2.]).unwrap();
     assert!(
-        cpu.run_from_resident(reserve(&head), &saved, &[], |_| panic!("missing feed"))
+        cpu.plan_from_resident(reserve(&head), &saved, &[])
+            .unwrap()
+            .run(&[], 0, |_| panic!("missing feed"))
             .is_err()
     );
     head.check_replica_source(&step.state).unwrap();
     let (_, result) = cpu
-        .run_from_resident(reserve(&head), &saved, &[("v", &v)], |values| {
+        .plan_from_resident(reserve(&head), &saved, &[])
+        .unwrap()
+        .run(&[("v", &v)], 0, |values| {
             assert_eq!(values[0].to_vec_f32(), [6.]);
             assert_eq!(values[1].to_vec_f32(), [10.]);
             Ok(StateDecision::Publish)
@@ -298,7 +328,9 @@ fn first_device_result_cannot_retire_host_after_a_later_lost_fence() {
     let receipt = ticket.receipt();
     let ready = gpu
         .plan
-        .stage_from_host(ticket, UPLOAD)
+        .plan_transition_from_host(ticket, &[])
+        .unwrap()
+        .stage(UPLOAD)
         .unwrap()
         .warmup(&[], &mut gpu.outputs(), 65536)
         .unwrap();
@@ -317,6 +349,175 @@ fn first_device_result_cannot_retire_host_after_a_later_lost_fence() {
     drop(host.reserve(base.version()).unwrap());
 }
 
+// The Host owns width 1, the Device only accepts width 2, and the
+// recovery graph only accepts width 4. Neither intermediate can be run
+// or published on the old profile.
+fn growing_round_trip(
+    group: &SharedWeightGroup,
+    spec: &TensorStateSpec,
+    target: &ResidentFeedbackSession,
+    after_commit: impl FnOnce(&ResidentHandle),
+) {
+    let host = spec
+        .start(vec![
+            ("x", Tensor::from_f32(&[2, 1], &[1., -1.]).unwrap()),
+            ("v", Tensor::from_f32(&[1], &[2.]).unwrap()),
+        ])
+        .unwrap();
+    let saved = host.pin().unwrap();
+    let writer = || host.reserve(saved.version()).unwrap();
+    let seed = Tensor::from_f32(&[2, 2], &[0., 91., 0., 92.]).unwrap();
+    let plan = |ticket| {
+        target
+            .plan_transition_from_host(ticket, &[change(&seed)])
+            .unwrap()
+    };
+    let limits = ResidentTransferLimits {
+        host_staging: 16,
+        device_inputs: 20,
+    };
+    assert!(target.plan_transition_from_host(writer(), &[]).is_err());
+    assert_eq!(
+        plan(writer()).cost(),
+        ResidentTransitionCost {
+            shared_bytes: 0,
+            readback_bytes: 0,
+            upload_bytes: 20,
+            peak_staging_bytes: 16,
+        }
+    );
+    let short = plan(writer())
+        .stage(ResidentTransferLimits {
+            host_staging: 15,
+            ..limits
+        })
+        .err()
+        .unwrap();
+    assert!(
+        short.to_string().contains("16 Host staging bytes"),
+        "{short}"
+    );
+
+    let ticket = writer();
+    let cancel = ticket.cancellation();
+    let pending = plan(ticket).prefetch(limits).unwrap();
+    assert_eq!(
+        pending.next_transfer(),
+        ("v", ResidentTransferStep::Upload(4))
+    );
+    let pending = pending.advance().unwrap().continue_value().unwrap();
+    assert_eq!(
+        pending.next_transfer(),
+        ("x", ResidentTransferStep::Upload(16))
+    );
+    assert_eq!(cancel.cancel(), WriteOutcome::Aborted);
+    let retry = writer();
+    assert!(matches!(
+        pending.advance(),
+        Err(SessionError::StateConflict(StateConflict::Cancelled))
+    ));
+    let ready = plan(retry)
+        .stage(limits)
+        .unwrap()
+        .warmup(&[], &mut outputs(target), 65536)
+        .unwrap();
+    host.check_replica_source(&saved).unwrap();
+    let (device, step) = ready
+        .publish_to_device_with_checkpoint(&HostTensorAllocator::standalone(), 20)
+        .unwrap();
+    assert_eq!(host.version(), Err(StateConflict::Revoked));
+    let checkpoint = step.state.host_standby().unwrap();
+    assert_eq!(checkpoint.version().epoch(), 1);
+    assert_eq!(
+        checkpoint.get().get("x").unwrap().to_vec_f32(),
+        [3., 93., 1., 94.]
+    );
+    after_commit(&device);
+
+    let mut cpu = host_profile(group, spec, 4);
+    let seed = initializer();
+    let changes = [change(&seed)];
+    let prepare = cpu
+        .plan_from_resident(reserve(&device), &checkpoint, &changes)
+        .unwrap();
+    let cost = prepare.cost();
+    assert_eq!(
+        (
+            cost.copied_bytes,
+            cost.initialized_bytes,
+            cost.borrowed_bytes
+        ),
+        (8, 24, 4)
+    );
+    let short = prepare
+        .run(&[], 31, |_| panic!("short input budget"))
+        .err()
+        .unwrap();
+    assert!(
+        short.to_string().contains("32 destination bytes"),
+        "{short}"
+    );
+    let ticket = reserve(&device);
+    let cancel = ticket.cancellation();
+    let trial = cpu
+        .plan_from_resident(ticket, &checkpoint, &changes)
+        .unwrap();
+    let expected = [7., 15., 16., 17., 5., 25., 26., 27.];
+    assert!(matches!(
+        trial.run(&[], 32, |outputs| {
+            assert_eq!(outputs[1].to_vec_f32(), expected);
+            assert_eq!(cancel.cancel(), WriteOutcome::Aborted);
+            Ok(StateDecision::Publish)
+        }),
+        Err(SessionError::StateConflict(StateConflict::Cancelled))
+    ));
+    device.check_replica_source(&step.state).unwrap();
+    let (resumed, result) = cpu
+        .plan_from_resident(reserve(&device), &checkpoint, &changes)
+        .unwrap()
+        .run(&[], 32, |_| Ok(StateDecision::Publish))
+        .unwrap()
+        .unwrap();
+    assert_eq!(device.version(), Err(StateConflict::Revoked));
+    assert_eq!(resumed.version().unwrap().epoch(), 2);
+    assert_eq!(result.state.get().get("x").unwrap().to_vec_f32(), expected);
+    assert_eq!(result.state.get().get("v").unwrap().to_vec_f32(), [8.]);
+    assert_eq!(
+        checkpoint.get().get("x").unwrap().to_vec_f32(),
+        [3., 93., 1., 94.]
+    );
+    assert_eq!(saved.get().get("x").unwrap().to_vec_f32(), [1., -1.]);
+}
+
+#[test]
+fn grow_and_move_on_first_forward_then_recover_after_device_loss() {
+    let (group, spec) = profiles();
+    let (_dir, gpu) = fixture("grow-move", "growth-late-failure", &group, &spec, 2);
+    growing_round_trip(&group, &spec, &gpu.plan, |device| {
+        // One cancelled 4 B upload, one complete upload and one checkpoint.
+        assert_eq!(gpu.bytes(), 44);
+        assert!(
+            gpu.plan
+                .warmup(reserve(device), &[], &mut gpu.outputs(), 65536)
+                .is_err()
+        );
+        assert!(gpu.plan.stream().is_quarantined().unwrap());
+    });
+    assert_eq!(gpu.bytes(), 44);
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[test]
+#[ignore = "requires Apple Silicon, NXRT_MLX_PLUGIN_PATH and ONNXRUNTIME_EP_MLX_DEVICE_TENSORS=1"]
+fn mlx_resident_growth_on_both_writer_moves() {
+    let (group, spec) = profiles();
+    let (cpu, manager, governor, _) = crate::host_tensor_tests::fixture(16);
+    let target = build_plan(mlx_plugin(), &group, &spec, 2, cpu);
+    growing_round_trip(&group, &spec, &target, |_| {});
+    assert_eq!(manager.process_used(Tier::Host), 0);
+    assert_eq!(governor.used(Tier::Host), 0);
+}
+
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 #[test]
 #[ignore = "requires Apple Silicon, NXRT_MLX_PLUGIN_PATH and ONNXRUNTIME_EP_MLX_DEVICE_TENSORS=1"]
@@ -331,7 +532,9 @@ fn mlx_resident_writer_round_trip() {
     let writer = ticket();
     let cancel = writer.cancellation();
     let discarded = a
-        .stage_from_host(writer, UPLOAD)
+        .plan_transition_from_host(writer, &[])
+        .unwrap()
+        .stage(UPLOAD)
         .unwrap()
         .enqueue(&[], &mut outputs(&a), &mut vec![])
         .unwrap();
@@ -343,7 +546,9 @@ fn mlx_resident_writer_round_trip() {
     ));
     host.check_replica_source(&initial).unwrap();
     let (device, step) = a
-        .stage_from_host(retry, UPLOAD)
+        .plan_transition_from_host(retry, &[])
+        .unwrap()
+        .stage(UPLOAD)
         .unwrap()
         .warmup(&[], &mut outputs(&a), 65536)
         .unwrap()
@@ -400,9 +605,9 @@ fn mlx_resident_writer_round_trip() {
     drop((a, b));
     let mut cpu = host_profile(&group, &spec, 4);
     let (resumed, last) = cpu
-        .run_from_resident(reserve(&device), &backup, &[], |_| {
-            Ok(StateDecision::Publish)
-        })
+        .plan_from_resident(reserve(&device), &backup, &[])
+        .unwrap()
+        .run(&[], 0, |_| Ok(StateDecision::Publish))
         .unwrap()
         .unwrap();
     assert_eq!(resumed.version().unwrap().epoch(), 3);
