@@ -45,15 +45,50 @@ pub use worker_loop::handle_or_defer_during_batch;
 use worker_loop::*;
 
 /// An opt-in, in-process backup of exactly one registered workflow revision.
-/// Dropping it releases the private file. It retains no worker or session lease.
+/// Clones share one private file and track the same successful recoveries.
+/// The last handle releases the file. No worker or session lease is retained.
 /// Only the originating model instance may use it after its source owner fails.
-pub struct WorkflowRecoveryPoint {
+#[derive(Clone)]
+pub struct WorkflowRecoveryPoint(Arc<SavedWorkflow>);
+
+struct SavedWorkflow {
     registry: crate::session::SessionRegistry,
     client_id: String,
-    binding: ModelSessionPlacement,
-    file: Arc<std::fs::File>,
+    file: std::fs::File,
     limits: nxrt_engine::WorkflowStateFileLimits,
+    // Hold only for lease acquisition or the final routing decision.
+    // Always lock the point before the registry, never during I/O.
+    owner: Mutex<RecoveryOwner>,
+}
+
+struct RecoveryOwner {
+    binding: ModelSessionPlacement,
     revision: nxrt_engine::WorkflowRevision,
+}
+
+impl SavedWorkflow {
+    fn owner(&self) -> anyhow::Result<std::sync::MutexGuard<'_, RecoveryOwner>> {
+        self.owner.lock().map_err(|_| anyhow::anyhow!(
+            "workflow recovery owner changed during a panic, inspect placement and checkpoint the live session again"
+        ))
+    }
+
+    fn publish(
+        &self,
+        source: &SessionLeaseGuard,
+        binding: ModelSessionPlacement,
+        revision: nxrt_engine::WorkflowRevision,
+    ) -> anyhow::Result<()> {
+        let mut owner = self.owner()?;
+        anyhow::ensure!(
+            source.binding() == &owner.binding && owner.revision.is_current(),
+            "workflow checkpoint is stale, obtain a new point from the current owner"
+        );
+        self.registry
+            .publish_migration(&self.client_id, source, binding.clone())?;
+        *owner = RecoveryOwner { binding, revision };
+        Ok(())
+    }
 }
 
 #[derive(Clone)]
@@ -1009,14 +1044,16 @@ impl EngineDriver {
         let (source, file, revision) = exported
             .await
             .context("source worker did not acknowledge workflow export")??;
-        let point = WorkflowRecoveryPoint {
+        let point = WorkflowRecoveryPoint(Arc::new(SavedWorkflow {
             registry,
             client_id,
-            binding: source.binding().clone(),
-            file: Arc::new(file),
+            file,
             limits,
-            revision,
-        };
+            owner: Mutex::new(RecoveryOwner {
+                binding: source.binding().clone(),
+                revision,
+            }),
+        }));
         Ok((source, point))
     }
 
@@ -1050,12 +1087,8 @@ impl EngineDriver {
         destination
             .send(DriverCommand::ImportWorkflowSession {
                 source,
-                registry: point.registry.clone(),
-                client_id: point.client_id.clone(),
+                point: point.clone(),
                 reservation,
-                model_instance: self.workers.model_instance(),
-                file: Arc::clone(&point.file),
-                limits: point.limits,
                 response,
             })
             .await
@@ -1069,17 +1102,21 @@ impl EngineDriver {
 
     /// Resume on a surviving owner after failed thread exit. No replay or
     /// rollback to an older cut is permitted. A refused import can be retried
-    /// with the same point. Inspect placement after an uncertain reply.
+    /// with the same point. Success moves that point to the new owner, so
+    /// it can recover again until a commit, replacement or close. Inspect
+    /// placement after an uncertain reply.
     pub async fn recover_workflow_session(
         &self,
         point: &WorkflowRecoveryPoint,
         target: WorkerId,
     ) -> Result<SessionPlacement, WorkflowMigrationError> {
         let prepare = || -> anyhow::Result<_> {
-            self.validate_session_binding(&point.binding)?;
+            let point = &point.0;
+            let owner = point.owner()?;
+            self.validate_session_binding(&owner.binding)?;
             let source = point
                 .registry
-                .acquire(point.binding.clone(), &point.client_id)?;
+                .acquire(owner.binding.clone(), &point.client_id)?;
             let from = source.placement().worker;
             anyhow::ensure!(
                 from != target,
@@ -1090,7 +1127,7 @@ impl EngineDriver {
                 "workflow owner has not failed and exited; migrate live sessions or wait for failure cleanup"
             );
             anyhow::ensure!(
-                point.revision.is_current(),
+                owner.revision.is_current(),
                 "workflow checkpoint is stale; recovery requires the last committed revision"
             );
             let reservation = self.workers.reserve_session_on(target)?;

@@ -171,6 +171,7 @@ CASES = {
         "driver::tests::admission_tests::portable_native_workflow_missing_ack_is_uncertain",
         "driver::tests::admission_tests::portable_native_workflow_migrates_between_two_real_serving_workers",
         "driver::tests::admission_tests::portable_native_workflow_retirement_failure_keeps_destination",
+        "driver::tests::admission_tests::portable_native_workflow_rearms_only_the_restored_point_across_two_owner_failures",
         "driver::tests::admission_tests::portable_native_workflow_recovers_only_the_last_cut_after_owner_failure",
     ],
     "nxrt-engine-test-state_kv_pages": [
