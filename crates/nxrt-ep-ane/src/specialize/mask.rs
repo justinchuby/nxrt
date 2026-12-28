@@ -28,29 +28,10 @@ impl Visibility {
         }
         let (src, left, right, fill) = if let Some(id) = g.value(x).producer() {
             let pad = g.node(id);
-            if pad.op_type != "Pad"
-                || !(2..=3).contains(&pad.inputs().len())
-                || !pad
-                    .attributes
-                    .iter()
-                    .all(|(k, v)| k == "mode" && v.as_str() == Some("constant"))
-            {
-                return None;
-            }
-            let [0, l, 0, r]: [i64; 4] = ints(g, pad.inputs()[1]?).ok()?.try_into().ok()? else {
+            let ([0, 0, left, right], fill) = movement::constant_padding(g, pad).ok()? else {
                 return None;
             };
-            let fill = if pad.inputs().len() == 3 {
-                scalar_float(g, pad.inputs()[2]?).ok()? != 0.
-            } else {
-                false
-            };
-            (
-                pad.inputs()[0]?,
-                usize::try_from(l).ok()?,
-                usize::try_from(r).ok()?,
-                fill,
-            )
+            (pad.inputs()[0]?, left, right, fill != 0.)
         } else {
             (x, 0, 0, false)
         };

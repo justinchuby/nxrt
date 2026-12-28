@@ -8,48 +8,75 @@ fn axis(n: &Node, rank: usize) -> Result<usize> {
         .ok_or_else(|| format!("invalid {} axis for rank {rank}", n.op_type).into())
 }
 
+// Resolve the same ONNX axes for MIL padding and direct mask packing.
+// Only the last two logical dimensions map to MIL's spatial padding.
+pub(super) fn constant_padding(g: &Source, n: &Node) -> Result<([usize; 4], f32)> {
+    let spec =
+        nxrt_ir::pad::Parameters::parse(n, g.effective_opset(n).ok_or("missing Pad opset")?)?;
+    let shape = dims(g, input(n, 0)?)?;
+    if spec.mode != nxrt_ir::pad::Mode::Constant || !(1..=4).contains(&shape.len()) {
+        return Err("Pad requires rank 1..4 and constant mode".into());
+    }
+    let vector = |slot| -> Result<Vec<i64>> {
+        let v = input(n, slot)?;
+        if dims(g, v)?.len() != 1 {
+            return Err("Pad widths and axes must be vectors".into());
+        }
+        if slot == 3 && g.value(v).dtype() == DataType::Int32 {
+            let axes = constant(g, v, DataType::Int32)?;
+            if axes.dims[0] > shape.len() {
+                return Err("too many Pad axes".into());
+            }
+            return Ok(axes
+                .data
+                .chunks_exact(4)
+                .map(|v| i64::from(i32::from_le_bytes(v.try_into().unwrap())))
+                .collect());
+        }
+        ints(g, v)
+    };
+    let pads = vector(1)?;
+    let axes = spec.axes_input.then(|| vector(3)).transpose()?;
+    let plan = spec.plan(&shape, Some(&pads), axes.as_deref())?;
+    let fill = if spec.value_input {
+        scalar_float(g, input(n, 2)?)?
+    } else {
+        0.
+    };
+    if pads.iter().any(|&v| !(0..=i32::MAX as i64).contains(&v)) {
+        return Err("Pad requires nonnegative INT32 widths".into());
+    }
+    if !plan
+        .iter()
+        .map(|a| a.output)
+        .eq(dims(g, n.outputs()[0].unwrap())?)
+    {
+        return Err("Pad widths disagree with output dimensions".into());
+    }
+    let mut padding = [0; 4];
+    for (i, (a, &dim)) in plan.iter().zip(&shape).rev().enumerate() {
+        if a.output == dim {
+            continue;
+        }
+        if i >= 2 {
+            return Err("Pad supports the last two axes only".into());
+        }
+        let start = 2 - 2 * i;
+        padding[start] = a.pad_begin as usize;
+        padding[start + 1] = a.output - dim - padding[start];
+    }
+    Ok((padding, fill))
+}
+
 pub(super) fn pad(g: &Source, b: &Builder, n: &Node, x: &Tensor) -> Result<Tensor> {
-    if !(2..=3).contains(&n.inputs().len())
-        || !(1..=4).contains(&x.shape().len())
-        || x.shape() != dims(g, input(n, 0)?)?
-        || !n
-            .attributes
-            .iter()
-            .all(|(key, a)| key == "mode" && a.as_str() == Some("constant"))
-    {
-        return Err("Pad requires untiled rank 1..4 input and constant mode".into());
+    if x.shape() != dims(g, input(n, 0)?)? {
+        return Err("Pad requires untiled input".into());
     }
-    let pads = ints(g, input(n, 1)?)?;
-    // MIL pads the final two logical axes. Never reinterpret a batch
-    // or channel pad by flattening it into the trailing dimensions.
-    let rank = x.shape().len();
-    if pads.len() != 2 * rank || dims(g, input(n, 1)?)? != [pads.len()] {
-        return Err("Pad requires two widths per input axis".into());
+    let (padding, fill) = constant_padding(g, n)?;
+    if !f16::from_f32(fill).is_finite() {
+        return Err("Pad requires finite FP16 fill".into());
     }
-    let (begin, end) = pads.split_at(rank);
-    let trailing = |side: &[i64]| match side {
-        [w] => Some([0, *w]),
-        [prefix @ .., h, w] if prefix.iter().all(|&p| p == 0) => Some([*h, *w]),
-        _ => None,
-    };
-    let [top, left] = trailing(begin).ok_or("Pad supports the last two axes only")?;
-    let [bottom, right] = trailing(end).ok_or("Pad supports the last two axes only")?;
-    let fill = match n.inputs().get(2) {
-        Some(Some(id)) => scalar_float(g, *id)?,
-        _ => 0.,
-    };
-    let padding = [top, bottom, left, right];
-    if !f16::from_f32(fill).is_finite()
-        || padding.iter().any(|&v| !(0..=i32::MAX as i64).contains(&v))
-    {
-        return Err("Pad requires nonnegative INT32 widths and finite FP16 fill".into());
-    }
-    Ok(b.pad(
-        x,
-        padding.map(|v| v as usize),
-        ane::PadFillMode::Constant,
-        fill,
-    )?)
+    Ok(b.pad(x, padding, ane::PadFillMode::Constant, fill)?)
 }
 
 pub(super) fn slice(g: &Source, b: &Builder, n: &Node, x: &Tensor) -> Result<Tensor> {
