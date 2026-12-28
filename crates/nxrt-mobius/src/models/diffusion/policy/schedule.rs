@@ -13,6 +13,9 @@ pub enum Grid {
         alpha: Vec<f64>,
         offset: usize,
     },
+    EulerTrailing {
+        alpha: Vec<f64>,
+    },
     Flow {
         shift: FlowShift,
     },
@@ -105,6 +108,22 @@ pub(super) fn rows_and_count<const N: usize>(
     let shape = op.shape(&rows)?;
     let count = column(op, &shape, 0)?;
     Ok((rows, count))
+}
+
+// Diffusers rounds each trailing coordinate to nearest, ties to even.
+// Keep the ratio integral so large training grids cannot lose a step in f32.
+fn trailing_time(op: &mut OpBuilder<'_>, index: &Value, n: i64, steps: &Value) -> Result<Value> {
+    let numerator = op.onnx("Mul", &[index.into(), Input::I64(n)], &[])?;
+    let q = op.div(&numerator, steps)?;
+    let product = op.mul(&q, steps)?;
+    let r = op.sub(&numerator, &product)?;
+    let twice = op.add(&r, &r)?;
+    let odd = op.onnx("Mod", &[(&q).into(), Input::I64(2)], &[])?;
+    let adjusted = op.add(&twice, &odd)?;
+    let up = op.onnx("Greater", &[(&adjusted).into(), steps.into()], &[])?;
+    let bump = op.cast(&up, DataType::Int64)?;
+    let rounded = op.add(&q, &bump)?;
+    op.onnx("Sub", &[(&rounded).into(), Input::I64(1)], &[])
 }
 
 fn table(op: &mut OpBuilder<'_>, values: impl Iterator<Item = f32>) -> Result<Value> {
@@ -297,6 +316,7 @@ impl Grid {
         let retry = self.uses_history();
         let max = match &self {
             Self::Flow { .. } => 10000,
+            Self::EulerTrailing { alpha } => alpha.len().min(10000),
             Self::Euler { alpha, offset } | Self::Epsilon { alpha, offset, .. } => {
                 // Stride is at least one, so all steps must fit after the
                 // offset. For offsets zero and one this bound is exact.
@@ -342,8 +362,10 @@ impl Grid {
                 (t, unit.clone(), unit, gain, one, source, noise)
             }
             grid => {
+                let trailing = matches!(grid, Self::EulerTrailing { .. });
                 let (alpha, offset, euler, terminal_one) = match grid {
                     Self::Euler { alpha, offset } => (alpha, offset, true, false),
+                    Self::EulerTrailing { alpha } => (alpha, 0, true, false),
                     Self::Epsilon {
                         alpha,
                         offset,
@@ -370,16 +392,24 @@ impl Grid {
                 } else {
                     stride
                 };
-                let base = op.mul(&seq, &stride)?;
-                let t = op.onnx("Add", &[(&base).into(), Input::I64(offset as i64)], &[])?;
+                let (t, prior) = if trailing {
+                    let next = op.onnx("Add", &[(&seq).into(), Input::I64(1)], &[])?;
+                    (
+                        trailing_time(&mut op, &next, n, &steps)?,
+                        trailing_time(&mut op, &seq, n, &steps)?,
+                    )
+                } else {
+                    let base = op.mul(&seq, &stride)?;
+                    let t = op.onnx("Add", &[(&base).into(), Input::I64(offset as i64)], &[])?;
+                    let prior = op.sub(&t, &stride)?;
+                    (t, prior)
+                };
                 let model_t = if retry {
                     let base = op.mul(&times, &stride)?;
                     op.onnx("Add", &[(&base).into(), Input::I64(offset as i64)], &[])?
                 } else {
                     t.clone()
                 };
-                let prior = op.sub(&t, &stride)?;
-
                 let prev = op.onnx("Max", &[(&prior).into(), Input::I64(0)], &[])?;
                 let time = op.cast(&model_t, F)?;
                 if euler {
@@ -391,10 +421,15 @@ impl Grid {
                     let p = op.onnx("Where", &[(&end).into(), Input::F32(0.), (&p).into()], &[])?;
                     let delta = op.sub(&p, &s)?;
                     let norm = table(&mut op, alpha.iter().map(|a| a.sqrt().recip() as f32))?;
-                    let top = op.onnx("Sub", &[(&steps).into(), Input::I64(1)], &[])?;
-                    let top = op.mul(&top, &stride)?;
-                    let top = op.onnx("Add", &[(&top).into(), Input::I64(offset as i64)], &[])?;
-                    let sigma = gather(&mut op, &norm, &top)?;
+                    let sigma = if trailing {
+                        op.onnx("Gather", &[(&values).into(), Input::I64(n - 1)], &[])?
+                    } else {
+                        let top = op.onnx("Sub", &[(&steps).into(), Input::I64(1)], &[])?;
+                        let top = op.mul(&top, &stride)?;
+                        let top =
+                            op.onnx("Add", &[(&top).into(), Input::I64(offset as i64)], &[])?;
+                        gather(&mut op, &norm, &top)?
+                    };
                     let norm = gather(&mut op, &norm, &t)?;
                     let scale = op.div(&unit, &norm)?;
                     (

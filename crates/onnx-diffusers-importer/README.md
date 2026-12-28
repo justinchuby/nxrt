@@ -321,7 +321,7 @@ the input and uses the deterministic VAE posterior mean. Both directions
 share the admitted original VAE files. Text-only generation omits the encoder.
 
 
-Use `NoiseInput::Edit { strength: 0.6 }` with DDIM, skipped-PRK PNDM, leading Euler or flow
+Use `NoiseInput::Edit { strength: 0.6 }` with DDIM, skipped-PRK PNDM, leading or trailing Euler, or flow
 matching. Supply an FP32 NCHW `source_latent` at latent resolution with a `seed` or
 independent standard normal `noise` of the same shape. The source is already in scheduler coordinates
 after applying the VAE shift and scale. The workflow adds noise at the first

@@ -24,6 +24,9 @@ struct Discrete {
     trained_betas: Option<Vec<f32>>,
     steps_offset: Option<usize>,
     timestep_spacing: Option<String>,
+    timestep_type: Option<String>,
+    sigma_min: Option<f64>,
+    sigma_max: Option<f64>,
     prediction_type: Option<String>,
     set_alpha_to_one: Option<bool>,
     clip_sample: Option<bool>,
@@ -99,7 +102,7 @@ impl Schedule {
 }
 
 impl Inventory {
-    /// Deterministic DDIM, leading Euler, PNDM with skipped PRK, or FLUX flow matching.
+    /// Deterministic DDIM, leading or trailing Euler, PNDM with skipped PRK, or FLUX flow matching.
     /// For dynamic FLUX shifting pass the packed image sequence length.
     pub fn schedule(&self, steps: usize, packed_tokens: Option<usize>) -> Result<Schedule> {
         Schedule::inspect(self.sampling_grid(steps)?, steps, packed_tokens)
@@ -156,14 +159,16 @@ impl Discrete {
                 && self.beta_end < 1.,
             "invalid beta interval or training length {n}"
         );
+        let spacing =
+            self.timestep_spacing
+                .as_deref()
+                .unwrap_or(if euler { "linspace" } else { "leading" });
+        let trailing = euler && spacing == "trailing";
         ensure!(
             self.prediction_type.as_deref().unwrap_or("epsilon") == "epsilon"
-                && self.timestep_spacing.as_deref().unwrap_or(if euler {
-                    "linspace"
-                } else {
-                    "leading"
-                }) == "leading",
-            "expected leading epsilon prediction"
+                && self.timestep_type.as_deref().unwrap_or("discrete") == "discrete"
+                && (spacing == "leading" || trailing),
+            "expected leading epsilon prediction or trailing discrete Euler"
         );
         ensure!(
             self.trained_betas.is_none()
@@ -173,14 +178,20 @@ impl Discrete {
             "expected unclipped schedule without trained betas, thresholding or SNR rescaling"
         );
         ensure!(
-            !self.use_karras_sigmas.unwrap_or(false)
+            self.sigma_min.is_none()
+                && self.sigma_max.is_none()
+                && !self.use_karras_sigmas.unwrap_or(false)
                 && !self.use_exponential_sigmas.unwrap_or(false)
                 && !self.use_beta_sigmas.unwrap_or(false)
                 && self.interpolation_type.as_deref().unwrap_or("linear") == "linear"
                 && self.final_sigmas_type.as_deref().unwrap_or("zero") == "zero",
             "unsupported Euler interpolation or sigma schedule"
         );
-        let offset = self.steps_offset.unwrap_or(0);
+        let offset = if trailing {
+            0
+        } else {
+            self.steps_offset.unwrap_or(0)
+        };
         let stride = n / steps;
         ensure!(
             offset < n - (steps - 1) * stride,
@@ -209,7 +220,9 @@ impl Discrete {
                 .all(|&a| a > 0. && (a.sqrt().recip() as f32).is_finite()),
             "nonfinite training coefficients, check scheduler_config.json"
         );
-        Ok(if euler {
+        Ok(if trailing {
+            Grid::EulerTrailing { alpha }
+        } else if euler {
             Grid::Euler { alpha, offset }
         } else {
             Grid::Epsilon {
@@ -254,14 +267,9 @@ impl Schedule {
     fn inspect(grid: Grid, steps: usize, packed: Option<usize>) -> Result<Self> {
         let result = match grid {
             Grid::Flow { shift } => Self::flow(shift.at(packed)?, steps),
-            Grid::Euler { alpha, offset } => Self::discrete(&alpha, offset, steps, true, false),
-            Grid::Epsilon {
-                alpha,
-                offset,
-                terminal_one,
-                retry,
-            } => {
-                let mut schedule = Self::discrete(&alpha, offset, steps, false, terminal_one);
+            grid => {
+                let retry = grid.uses_history();
+                let mut schedule = Self::discrete(&grid, steps);
                 if retry {
                     let mut correction = schedule.rows[0];
                     correction[0] = schedule.rows[1][0];
@@ -280,35 +288,45 @@ impl Schedule {
         Ok(result)
     }
 
-    fn discrete(
-        alpha: &[f64],
-        offset: usize,
-        steps: usize,
-        euler: bool,
-        terminal_one: bool,
-    ) -> Self {
+    fn discrete(grid: &Grid, steps: usize) -> Self {
+        let (alpha, offset) = match grid {
+            Grid::EulerTrailing { alpha } => (alpha, 0),
+            Grid::Euler { alpha, offset } | Grid::Epsilon { alpha, offset, .. } => (alpha, *offset),
+            Grid::Flow { .. } => unreachable!(),
+        };
         let stride = alpha.len() / steps;
+        let time = |i: usize| match grid {
+            Grid::EulerTrailing { .. } => {
+                (((i + 1) * alpha.len()) as f64 / steps as f64).round_ties_even() as usize - 1
+            }
+            _ => i * stride + offset,
+        };
         let sigma = |t: usize| ((1. - alpha[t]) / alpha[t]).sqrt();
-        let top = (steps - 1) * stride + offset;
-        let initial_noise_sigma = if euler {
-            sigma(top).hypot(1.) as f32
-        } else {
-            1.
+        let initial_noise_sigma = match grid {
+            Grid::Euler { .. } => sigma(time(steps - 1)).hypot(1.) as f32,
+            Grid::EulerTrailing { .. } => sigma(time(steps - 1)) as f32,
+            _ => 1.,
         };
         let mut rows = Vec::with_capacity(steps);
         let mut source_noise = Vec::with_capacity(steps);
         for i in (0..steps).rev() {
-            let t = i * stride + offset;
-            let row = if euler {
+            let t = time(i);
+            let row = if matches!(grid, Grid::Euler { .. } | Grid::EulerTrailing { .. }) {
                 let s = sigma(t);
                 source_noise.push([1., s as f32]);
-                let next = if i == 0 { 0. } else { sigma(t - stride) };
+                let next = if i == 0 { 0. } else { sigma(time(i - 1)) };
                 [t as f32, s.hypot(1.).recip() as f32, 1., (next - s) as f32]
             } else {
                 source_noise.push([alpha[t].sqrt() as f32, (1. - alpha[t]).sqrt() as f32]);
                 let prev = if t >= stride {
                     alpha[t - stride]
-                } else if terminal_one {
+                } else if matches!(
+                    grid,
+                    Grid::Epsilon {
+                        terminal_one: true,
+                        ..
+                    }
+                ) {
                     1.
                 } else {
                     alpha[0]
@@ -407,6 +425,30 @@ mod tests {
     }
 
     #[test]
+    fn trailing_euler_matches_diffusers() -> Result<()> {
+        // Diffusers 0.35.2 EulerDiscreteScheduler.from_pretrained on SD 1.5.
+        let cfg: Discrete = serde_json::from_value(json!({
+            "_class_name":"EulerDiscreteScheduler","num_train_timesteps":1000,
+            "beta_start":0.00085,"beta_end":0.012,"beta_schedule":"linear",
+            "steps_offset":1,"timestep_spacing":"trailing","timestep_type":"discrete",
+            "sigma_min":null,"sigma_max":null,"clip_sample":false
+        }))?;
+        assert!(cfg.grid(4, false, false).is_err());
+        let schedule = Schedule::inspect(cfg.grid(4, true, false)?, 4, None)?;
+        let sigmas = [25.146116_f32, 6.5572124, 2.2759624, 0.86702025, 0.];
+        assert!((schedule.initial_noise_sigma - sigmas[0]).abs() < 2e-5);
+        for (i, row) in schedule.rows.iter().enumerate() {
+            assert_eq!(row[0], (999 - 250 * i) as f32);
+            assert!((row[1] - sigmas[i].hypot(1.).recip()).abs() < 2e-6);
+            assert!((row[3] - (sigmas[i + 1] - sigmas[i])).abs() < 2e-5);
+        }
+        let ties = Schedule::inspect(cfg.grid(16, true, false)?, 16, None)?;
+        assert_eq!(ties.rows[1][0], 937.);
+        assert_eq!(ties.rows[3][0], 811.);
+        Ok(())
+    }
+
+    #[test]
     fn flux_uses_explicit_pipeline_sigmas_and_model_time() {
         let mut cfg:Flow=serde_json::from_value(json!({"_class_name":"FlowMatchEulerDiscreteScheduler","num_train_timesteps":1000,"shift":3.0,"use_dynamic_shifting":false,"base_image_seq_len":256,"max_image_seq_len":4096,"base_shift":0.5,"max_shift":1.15})).unwrap();
         let schedule = Schedule::inspect(cfg.grid().unwrap(), 4, None).unwrap();
@@ -473,17 +515,18 @@ mod request_tests {
 
     #[test]
     fn dynamic_rows_match_each_complete_schedule() -> Result<()> {
-        for name in [
-            "PNDMScheduler",
-            "DDIMScheduler",
-            "EulerDiscreteScheduler",
-            "FlowMatchEulerDiscreteScheduler",
+        for (name, spacing) in [
+            ("PNDMScheduler", "leading"),
+            ("DDIMScheduler", "leading"),
+            ("EulerDiscreteScheduler", "leading"),
+            ("EulerDiscreteScheduler", "trailing"),
+            ("FlowMatchEulerDiscreteScheduler", "leading"),
         ] {
             let flow = name.starts_with("Flow");
             let config = if flow {
                 serde_json::json!({"_class_name":name,"num_train_timesteps":1000,"shift":1.0,"use_dynamic_shifting":true,"base_shift":0.5,"max_shift":1.15,"base_image_seq_len":256,"max_image_seq_len":4096})
             } else {
-                serde_json::json!({"_class_name":name,"num_train_timesteps":1000,"beta_start":0.00085,"beta_end":0.012,"beta_schedule":"scaled_linear","steps_offset":1,"set_alpha_to_one":false,"clip_sample":false,"skip_prk_steps":true,"timestep_spacing":"leading"})
+                serde_json::json!({"_class_name":name,"num_train_timesteps":1000,"beta_start":0.00085,"beta_end":0.012,"beta_schedule":"scaled_linear","steps_offset":1,"set_alpha_to_one":false,"clip_sample":false,"skip_prk_steps":true,"timestep_spacing":spacing})
             };
             let source = Component {
                 class: name.into(),
@@ -518,7 +561,10 @@ mod request_tests {
                     edited.run(&[("steps", &n), ("strength", &strength)])
                 }?)
             };
-            if !flow {
+            if spacing == "trailing" {
+                run(1000, 0.5, 32, 32)?;
+                assert!(run(1001, 0.5, 32, 32).is_err());
+            } else if !flow {
                 // The retained suffix fits, but the full schedule starts
                 // beyond the training table. Reject before slicing.
                 assert!(profile(1000).is_err());
@@ -583,7 +629,13 @@ mod request_tests {
                         );
                     }
                 }
-                for (steps, h, w) in [(5, 32, 32), (7, 48, 64), (20, 128, 128), (5, 32, 32)] {
+                for (steps, h, w) in [
+                    (5, 32, 32),
+                    (7, 48, 64),
+                    (16, 64, 64),
+                    (20, 128, 128),
+                    (5, 32, 32),
+                ] {
                     let mut reference = Schedule::inspect(profile(steps)?, steps, Some(h * w / 4))?;
                     let mix = strength
                         .map(|s| reference.start_from_source(s, flow))
