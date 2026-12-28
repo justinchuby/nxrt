@@ -1001,7 +1001,7 @@ impl Engine {
                     };
                     let out = driver
                         .generate_prepared(
-                            prompt_tokens,
+                            prompt,
                             prepared.prefix,
                             &options,
                             &chain,
