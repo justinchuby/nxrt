@@ -350,26 +350,31 @@ macro_rules! conv3d_window {
 }
 
 #[test]
-fn half_mma_requires_half_activations_for_fp16_weights() {
-    for packed in [true, false] {
-        let source = build_conv3d_half_program(
-            true,
-            true,
-            1,
-            32,
-            None,
-            nxrt_ir::DataType::Float16,
-            packed,
-            [1, 32, 32],
-            [1, 3, 3],
-            [1, 32, 32],
-            [1, 1, 1],
-            [1, 1, 1],
-            [0, 1, 1],
-            32,
-        )
-        .code;
-        assert_eq!(source.contains("simdgroup_half8x8"), packed);
+fn narrow_mma_requires_matching_activation_precision() {
+    for (dtype, fragment) in [
+        (nxrt_ir::DataType::Float16, "simdgroup_half8x8"),
+        (nxrt_ir::DataType::BFloat16, "simdgroup_bfloat8x8"),
+    ] {
+        for packed in [true, false] {
+            let source = build_conv3d_half_program(
+                true,
+                true,
+                1,
+                32,
+                None,
+                dtype,
+                packed,
+                [1, 32, 32],
+                [1, 3, 3],
+                [1, 32, 32],
+                [1, 1, 1],
+                [1, 1, 1],
+                [0, 1, 1],
+                32,
+            )
+            .code;
+            assert_eq!(source.contains(fragment), packed);
+        }
     }
 }
 
@@ -632,10 +637,9 @@ pub(super) fn build_conv3d_half_program(
     let valid_in_row_w = if pair_rows { ow + kw - 1 } else { 32 + kw - 1 };
     let row_stride = 48; // bank-conflict-free >= 24 + 23
     let src_slices = (iw + 3) / 4;
-    // Float16 MMA is lossless at the input only when the activation
-    // already came from a half port. Keep full range for FP32 activations.
-    let use_native_half_mma =
-        supports_tensor_ops && kw <= 3 && (weight_dtype == DataType::BFloat16 || packed_input);
+    // Narrow weights do not authorize rounding FP32 activations. Only
+    // packed activation ports already have the corresponding precision.
+    let use_native_half_mma = supports_tensor_ops && kw <= 3 && packed_input;
     let (sram_ty, mma_ty, zero_sram, cast_in, w_load_sram) =
         if use_native_half_mma && weight_dtype == DataType::Float16 {
             (
