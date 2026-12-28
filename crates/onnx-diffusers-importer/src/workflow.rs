@@ -488,10 +488,7 @@ fn assemble(
             .with_context(||format!("invalid flow schedule at latent grid {h} by {w}, check the scheduler shift and set --latent-height and --latent-width within its range"))?;
     }
     if let Some((_, strength)) = edit {
-        ensure!(
-            strength <= 1. && strength * o.steps as f64 >= 1.,
-            "edit strength {strength} must be positive, at most 1 and retain at least one step"
-        );
+        grid.edit_steps(o.steps, strength)?;
     }
 
     let prep = Stage::policy("prepare", shape.prepare(limits, guided, f)?);

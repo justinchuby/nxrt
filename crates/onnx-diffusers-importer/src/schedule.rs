@@ -60,10 +60,15 @@ struct Flow {
 
 impl Schedule {
     #[cfg(test)]
-    pub(super) fn start_from_source(&mut self, strength: f64) -> Result<[f32; 2]> {
+    pub(super) fn start_from_source(&mut self, strength: f64, flow: bool) -> Result<[f32; 2]> {
         // Skipped-PRK PNDM adds one startup evaluation to the requested steps.
         let steps = self.rows.len() - usize::from(self.linear_multistep);
-        let keep = (strength * steps as f64).floor() as usize;
+        let keep = if flow {
+            let start = (steps as f64 - strength * steps as f64).floor() as usize;
+            steps.saturating_sub(start)
+        } else {
+            (strength * steps as f64).floor() as usize
+        };
         ensure!(
             strength <= 1. && keep > 0,
             "edit strength {strength} must be positive, at most 1 and retain at least one of {steps} steps"
@@ -477,29 +482,44 @@ mod request_tests {
                     edited.run(&[("steps", &n), ("strength", &strength)])
                 }?)
             };
-            // Resubmitting the default selects the original f64 count, even
-            // though 0.29f32 * 100 rounds up to exactly 29.
-            for (steps, value, keep) in [
-                (100, 0.29, 28),
-                (5, 0.8, 4),
-                (2, 1., 2),
-                (7, 0.2, 1),
-                (100, 0.29, 28),
+            // Diffusers 0.35.2 get_timesteps, SD/SDXL vs FLUX. Include the
+            // f64 default boundary (0.29f32 * 100 rounds up to exactly 29).
+            for (steps, value, discrete_keep, flow_keep) in [
+                (100, 0.29, 28, 29),
+                (5, 0.8, 4, 4),
+                (2, 1., 2, 2),
+                (7, 0.2, 1, 2),
+                (7, 0.6, 4, 5),
+                (5, 0.1, 0, 1),
+                (100, 0.29, 28, 29),
             ] {
-                let result = run(steps, value, 32, 32)?;
+                let keep = if flow { flow_keep } else { discrete_keep };
+                let result = run(steps, value, 32, 32);
+                if keep == 0 {
+                    assert!(result.is_err());
+                    continue;
+                }
+                let result = result?;
                 let expected = keep + usize::from(name == "PNDMScheduler");
                 assert_eq!(result[0].shape, [expected, 4], "{name}");
                 assert_eq!(result[1].to_vec_i64(), [expected as i64]);
             }
-            for value in [
-                0.,
-                -1.,
-                0.1,
-                1.01,
-                f32::NAN,
-                f32::INFINITY,
-                f32::NEG_INFINITY,
-            ] {
+            if flow {
+                // Diffusers 0.35.2 FlowMatchEulerDiscreteScheduler.scale_noise
+                // after get_timesteps, mu=0.5, source=0.25 and noise=-0.5.
+                for (steps, strength, first_time, initial) in [
+                    (7, 0.2, 0.39740473, -0.048053548),
+                    (7, 0.6, 0.8047562, -0.35356718),
+                    (5, 0.1, 0.29187512, 0.031093657),
+                    (100, 0.29, 0.40242186, -0.05181639),
+                ] {
+                    let result = run(steps, strength, 32, 32)?;
+                    let mixed = 0.25 * result[3].to_vec_f32()[0] - 0.5 * result[4].to_vec_f32()[0];
+                    assert!((result[0].to_vec_f32()[0] - first_time).abs() < 2e-6);
+                    assert!((mixed - initial).abs() < 2e-6);
+                }
+            }
+            for value in [0., -1., 1.01, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
                 assert!(run(5, value, 32, 32).is_err(), "{name} {value}");
             }
             for strength in [None, Some(0.8), Some(0.6), Some(0.2)] {
@@ -522,7 +542,7 @@ mod request_tests {
                 for (steps, h, w) in [(5, 32, 32), (7, 48, 64), (20, 128, 128), (5, 32, 32)] {
                     let mut reference = Schedule::inspect(profile(steps)?, steps, Some(h * w / 4))?;
                     let mix = strength
-                        .map(|s| reference.start_from_source(s))
+                        .map(|s| reference.start_from_source(s, flow))
                         .transpose()?;
                     let n = Tensor::from_i64(&[], &[steps as i64])?;
                     let result = if flow {
