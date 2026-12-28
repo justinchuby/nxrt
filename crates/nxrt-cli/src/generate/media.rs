@@ -39,6 +39,9 @@ pub(crate) struct MediaArgs {
     /// Requested padded T5 length for packages exposing a text sequence control.
     #[arg(long, requires="output", value_parser=clap::value_parser!(i64).range(1..))]
     t5_tokens: Option<i64>,
+    /// Number of ordered frames for a video workflow.
+    #[arg(long, requires="output", conflicts_with="batch", value_parser=clap::value_parser!(i64).range(1..))]
+    frames: Option<i64>,
     /// Number of images to generate together.
     #[arg(long, requires="output", value_parser=clap::value_parser!(i64).range(1..))]
     batch: Option<i64>,
@@ -117,7 +120,7 @@ impl MediaArgs {
         for (role, key, value, dimension) in [
             (Role::MaxIterations, "steps", self.steps, None),
             (Role::TextSequenceLength, "t5_tokens", self.t5_tokens, None),
-            (Role::BatchSize, "batch", self.batch, batch),
+            (Role::BatchSize, "batch", self.batch.or(self.frames), batch),
             (Role::Height, "height", self.height, h),
             (Role::Width, "width", self.width, w),
         ] {
@@ -230,6 +233,10 @@ pub(super) fn render(
     ensure!(
         options.negative_prompt.is_none() || assets.negative_prompt_inputs().next().is_some(),
         "workflow does not accept --negative-prompt"
+    );
+    ensure!(
+        video || options.frames.is_none(),
+        "--frames requires video output"
     );
     let mut request = options.bind(spec, &port.contract.shape, prompt)?;
     if let Some(n) = options.samples(port.media.as_ref().and_then(|m| m.sample_rate_hz))? {
@@ -418,6 +425,10 @@ mod tests {
         let request = args.bind(&workflow, &variable, text())?;
         assert_eq!(request.inputs["count"].to_vec_i64()?, [2]);
         args.batch = None;
+        args.frames = Some(5);
+        let request = args.bind(&workflow, &variable, text())?;
+        assert_eq!(request.inputs["count"].to_vec_i64()?, [5]);
+        args.frames = None;
         args.width = Some(128);
         assert!(args.bind(&workflow, &shape, text()).is_err());
         args.width = None;

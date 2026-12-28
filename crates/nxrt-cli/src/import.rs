@@ -61,7 +61,7 @@ struct DiffusionArgs {
     /// Complete AnimateDiff UNetMotionModel directory for a Stable Diffusion base.
     #[arg(long, requires="frames", conflicts_with_all=["t5_tokens","batch"])]
     motion_dir: Option<PathBuf>,
-    /// Fixed frames in the generated clip, within the motion checkpoint's capacity.
+    /// Default frames in the generated clip, within the motion checkpoint's capacity.
     #[arg(long, requires="motion_dir", value_parser=clap::value_parser!(u16).range(2..=4096))]
     frames: Option<u16>,
     /// Height of the latent grid, before VAE decoding. Dynamic defaults use UNet sample_size or 128 for FLUX.

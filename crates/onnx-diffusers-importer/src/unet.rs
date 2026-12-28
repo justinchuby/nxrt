@@ -219,6 +219,7 @@ pub struct VideoUnet {
 enum VideoLayout {
     Clip,
     FrameBatch,
+    DynamicFrames,
 }
 
 impl VideoUnet {
@@ -240,7 +241,8 @@ impl VideoUnet {
         options: &TokenPipelineOptions,
         admission: Arc<dyn ExternalMappingAdmission>,
         inventory: &Inventory,
-    ) -> Result<UnetGraph> {
+        dynamic: bool,
+    ) -> Result<(UnetGraph, usize)> {
         let source = Component::read(
             dir.into(),
             Role::Denoiser,
@@ -253,13 +255,22 @@ impl VideoUnet {
                 && source.dimension("cross_attention_dim")? == inventory.conditioning_width,
             "motion channels and context width must agree with the base VAE and CLIP"
         );
-        self.build(
-            source,
-            options.weight_limits,
-            options.graph_limits,
-            admission,
-            VideoLayout::FrameBatch,
-        )
+        let capacity = usize::try_from(source.dimension("motion_max_seq_length")?)?.min(4096);
+        let layout = if dynamic {
+            VideoLayout::DynamicFrames
+        } else {
+            VideoLayout::FrameBatch
+        };
+        Ok((
+            self.build(
+                source,
+                options.weight_limits,
+                options.graph_limits,
+                admission,
+                layout,
+            )?,
+            capacity,
+        ))
     }
     /// Image-conditioned video with per-clip context and additional time IDs.
     pub fn import_spatio_temporal(
@@ -315,25 +326,51 @@ impl VideoUnet {
         } else {
             [c.channels, frames]
         };
-        let flat = layout == VideoLayout::FrameBatch;
-        let rows = if flat { batch * frames } else { batch };
-        let dims = if flat {
-            vec![rows, c.channels, height, width]
+        let flat = layout != VideoLayout::Clip;
+        let dynamic = layout == VideoLayout::DynamicFrames;
+        let rows = if dynamic {
+            g.symbol("frame_rows")?
+        } else if flat {
+            (batch * frames).into()
         } else {
-            vec![batch, first, second, height, width]
+            batch.into()
         };
-        let sample = g.input(
-            "sample",
-            DataType::Float32,
-            dims.into_iter().map(Into::into).collect(),
-        )?;
-        let step = g.input("timestep", DataType::Float32, vec![rows.into()])?;
-        let contexts = if svd { batch } else { batch * frames };
+        let dims = if dynamic {
+            vec![
+                rows,
+                c.channels.into(),
+                g.symbol("height")?,
+                g.symbol("width")?,
+            ]
+        } else if flat {
+            vec![rows, c.channels.into(), height.into(), width.into()]
+        } else {
+            vec![
+                rows,
+                first.into(),
+                second.into(),
+                height.into(),
+                width.into(),
+            ]
+        };
+        let sample = g.input("sample", DataType::Float32, dims)?;
+        let step = g.input("timestep", DataType::Float32, vec![rows])?;
+        let contexts = if flat || svd {
+            rows
+        } else {
+            (batch * frames).into()
+        };
         let text = g.input(
             "encoder_hidden_states",
             DataType::Float32,
-            vec![contexts.into(), tokens.into(), cross.into()],
+            vec![contexts, tokens.into(), cross.into()],
         )?;
+        let mut model = bindings.model()?;
+        if dynamic {
+            model.clips = Some(ClipLayout::SharedStep {
+                frames: g.input("frames", DataType::Int64, vec![])?,
+            });
+        }
         let extra = if let Some(time) = &c.temporal {
             Some(bindings.time_ids(&mut g, "added_time_ids", batch, time.dim, time.ids)?)
         } else {
@@ -345,7 +382,7 @@ impl VideoUnet {
         let text = op.cast(&text, dtype)?;
         // The spatial scheduler repeats a scalar time across the frame batch.
         // Motion blocks take one time per clip and expand it internally.
-        let step = if flat {
+        let step = if flat && !dynamic {
             use nxrt_mobius::builder::Input;
             let times = op.reshape_to(&step, &[batch as i64, frames as i64])?;
             op.onnx(
@@ -370,10 +407,7 @@ impl VideoUnet {
             tensors: &bindings.tensors,
             dtype,
         };
-        let out =
-            bindings
-                .model()?
-                .forward(&mut op, &ctx, &x, step, Some(&text), extra.as_ref())?;
+        let out = model.forward(&mut op, &ctx, &x, step, Some(&text), extra.as_ref())?;
         let out = if flat {
             out
         } else {

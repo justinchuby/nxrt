@@ -21,7 +21,11 @@ impl PromptLayout {
 pub enum ImageBatch {
     Fixed,
     SharedPrompt(usize),
-    PromptRows { layout: PromptLayout, limit: usize },
+    PromptRows {
+        layout: PromptLayout,
+        minimum: usize,
+        limit: usize,
+    },
 }
 
 impl ImageBatch {
@@ -68,7 +72,14 @@ impl ImageGeometry {
             return Err(invalid("pixel budget cannot fit a latent cell"));
         }
         let cap = self.batch.limit().unwrap_or(limit).min(limit);
-        let valid = op.onnx("Greater", &[b.into(), Input::I64(0)], &[])?;
+        let minimum = match self.batch {
+            ImageBatch::PromptRows { minimum, .. } => i64::try_from(minimum)
+                .ok()
+                .filter(|&n| n > 0)
+                .ok_or_else(|| invalid("invalid minimum row count"))?,
+            _ => 1,
+        };
+        let valid = op.onnx("GreaterOrEqual", &[b.into(), Input::I64(minimum)], &[])?;
         let small = op.onnx("LessOrEqual", &[b.into(), Input::I64(cap as i64)], &[])?;
         let valid = op.onnx("And", &[(&valid).into(), (&small).into()], &[])?;
         let safe_b = op.onnx("Where", &[(&valid).into(), b.into(), Input::I64(1)], &[])?;

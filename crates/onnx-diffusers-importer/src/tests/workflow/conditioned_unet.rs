@@ -251,10 +251,11 @@ fn render_clip(guidance: Option<f32>) -> Result<()> {
     });
     // Package only the motion checkpoint. The base supplies the CLIP, scheduler and VAE.
     fs::remove_file(path.join("unet").join(file))?;
-    let build = |frames| {
-        let mut options = media_options(NoiseInput::Supplied, frames, 2);
-        options.latent_height = Some(2);
-        options.latent_width = Some(4);
+    let export = |noise, frames, h, w, guidance| {
+        let mut options = media_options(noise, frames, 2);
+        options.max_output_pixels = 256;
+        options.latent_height = Some(h);
+        options.latent_width = Some(w);
         options.guidance_scale = guidance;
         import_animatediff(
             path,
@@ -264,6 +265,7 @@ fn render_clip(guidance: Option<f32>) -> Result<()> {
             options,
         )
     };
+    let build = |frames| export(NoiseInput::Supplied, frames, 2, 4, guidance);
     assert!(build(1).is_err());
     assert!(build(6).is_err());
     let model = build(3)?;
@@ -295,6 +297,73 @@ fn render_clip(guidance: Option<f32>) -> Result<()> {
         .aggregate("image")
         .unwrap()
         .to_vec_f32()?;
+    let scalar = |n| Tensor::from_slice_i64(&[n], &[]);
+    // Compare both CFG branches against separately exported static clip layouts.
+    for (frames, h, w, scale) in [(2, 4, 2, Some(2.)), (5, 2, 4, None)] {
+        let request = seeded()?
+            .with_input("batch", scalar(frames)?)
+            .with_input("height", scalar(h * 2)?)
+            .with_input("width", scalar(w * 2)?)
+            .with_input(
+                "guidance_scale",
+                Tensor::from_slice_f32(&[scale.unwrap_or(1.)], &[])?,
+            );
+        let outputs = engine.run_pipeline_outputs(request)?;
+        let video = outputs.aggregate("image").unwrap();
+        assert_eq!(video.shape(), [frames, 3, h * 2, w * 2]);
+        let fixed = export(
+            NoiseInput::Philox,
+            frames as usize,
+            h as usize,
+            w as usize,
+            scale,
+        )?;
+        let tmp = tempdir()?;
+        let mut reference = package(tmp.path(), fixed)?;
+        let words = PhiloxSeed::new(42)
+            .root()
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        let request =
+            PipelineGenerateRequest::new(GenerateRequest::new(GeneratePrompt::Text("ab".into())))
+                .with_input(
+                    "stream",
+                    Tensor::from_raw_bytes(words, &[6], nxrt_model_io::DataType::Uint32)?,
+                );
+        let expected = reference.run_pipeline_outputs(request)?;
+        let expected = expected.aggregate("image").unwrap();
+        assert_eq!(video.shape(), expected.shape());
+        for (a, b) in video.to_vec_f32()?.iter().zip(expected.to_vec_f32()?) {
+            assert!((a - b).abs() < 2e-5, "frame count {frames}: {a} vs {b}");
+        }
+    }
+    for n in [1, 6, i64::MAX] {
+        assert!(
+            engine
+                .run_pipeline_outputs(seeded()?.with_input("batch", scalar(n)?))
+                .is_err()
+        );
+    }
+    let supplied = || -> Result<_> {
+        Ok(
+            PipelineGenerateRequest::new(GenerateRequest::new(GeneratePrompt::Text("ab".into())))
+                .with_input("noise", Tensor::from_slice_f32(&values(64), &[2, 4, 2, 4])?),
+        )
+    };
+    assert_eq!(
+        engine
+            .run_pipeline_outputs(supplied()?)?
+            .aggregate("image")
+            .unwrap()
+            .shape(),
+        [2, 3, 4, 8]
+    );
+    assert!(
+        engine
+            .run_pipeline_outputs(supplied()?.with_input("batch", scalar(3)?))
+            .is_err()
+    );
     let mut render = |noise: &[f32]| -> Result<Vec<f32>> {
         let request =
             PipelineGenerateRequest::new(GenerateRequest::new(GeneratePrompt::Text("ab".into())))
