@@ -4,8 +4,8 @@ use super::*;
 use crate::{
     HostTensorAllocator,
     state::{
-        PendingInvocation, ResidentTransfer, ResidentTransferLimits, StateHandle, VersionPin,
-        WriteTicket,
+        PendingInvocation, ResidentTransfer, ResidentTransferLimits, ResidentTransitionCost,
+        StateHandle, StateInputs, TensorLink, VersionPin, WriteTicket,
     },
 };
 
@@ -27,10 +27,7 @@ impl<T> Backing<T> {
 
 enum Input {
     Shared(Backing<FixedBundleVersion>),
-    Checkpoint {
-        slots: Backing<StateSlots>,
-        upload_bytes: usize,
-    },
+    Checkpoint(Backing<StateSlots>),
     ViaHost(Backing<FixedBundleVersion>),
 }
 
@@ -41,6 +38,7 @@ pub struct FixedBundleStep<'a, Source = FixedBundleVersion> {
     target: &'a mut FixedBundleProgram,
     ticket: WriteTicket<Source>,
     input: Input,
+    transfer: ResidentTransfer,
 }
 
 impl FixedBundleProgram {
@@ -53,7 +51,7 @@ impl FixedBundleProgram {
         ticket: WriteTicket<FixedBundleVersion>,
     ) -> Result<FixedBundleStep<'_>> {
         let base = Backing::Pinned(ticket.base().shared_value().clone());
-        self.plan_device(ticket, base)
+        self.plan_device(ticket, base, 0)
     }
 
     /// Upload the entire Host slot group and run privately. The Host
@@ -85,17 +83,7 @@ impl FixedBundleProgram {
         ticket.ensure_active()?;
         self.origin
             .upload_layout(slots.get(), self.storage.state_bytes)?;
-        let upload_bytes = self.storage.state_bytes.checked_add(ordinary_bytes).ok_or_else(|| rejected(
-            "fixed Host inputs and state exceed the addressable range. Select a smaller profile".into()
-        ))?;
-        Ok(FixedBundleStep {
-            target: self,
-            input: Input::Checkpoint {
-                slots,
-                upload_bytes,
-            },
-            ticket,
-        })
+        FixedBundleStep::new(self, ticket, Input::Checkpoint(slots), ordinary_bytes)
     }
 
     /// Recover from an exact Host pin even if the original device is
@@ -128,13 +116,14 @@ impl FixedBundleProgram {
     ) -> Result<FixedBundleStep<'_>> {
         ticket.ensure_active()?;
         replica.version().check(ticket.base().version())?;
-        self.plan_device(ticket, Backing::Pinned(replica.shared_value().clone()))
+        self.plan_device(ticket, Backing::Pinned(replica.shared_value().clone()), 0)
     }
 
     fn plan_device<T>(
         &mut self,
         ticket: WriteTicket<T>,
         source: Backing<FixedBundleVersion>,
+        ordinary_bytes: usize,
     ) -> Result<FixedBundleStep<'_, T>> {
         ticket.ensure_active()?;
         let input = if self.owns(source.get()) {
@@ -142,34 +131,48 @@ impl FixedBundleProgram {
         } else if let Some(shared) = self.import_bank(source.get())? {
             Input::Shared(Backing::Private(shared))
         } else if let Some(saved) = &source.get().standby {
-            Input::Checkpoint {
-                slots: Backing::Pinned(saved.clone()),
-                upload_bytes: self.storage.state_bytes,
-            }
+            Input::Checkpoint(Backing::Pinned(saved.clone()))
         } else {
             Input::ViaHost(source)
         };
-        Ok(FixedBundleStep {
-            target: self,
-            ticket,
-            input,
-        })
+        FixedBundleStep::new(self, ticket, input, ordinary_bytes)
     }
 }
 
 impl<'a, Source> FixedBundleStep<'a, Source> {
-    /// Logical transfer payload only. The pool already owns the destination
-    /// banks. A fresh readback must stage the entire cut at once.
+    fn new(
+        target: &'a mut FixedBundleProgram,
+        ticket: WriteTicket<Source>,
+        input: Input,
+        ordinary_bytes: usize,
+    ) -> Result<Self> {
+        let bytes = target.storage.state_bytes;
+        let shared = matches!(input, Input::Shared(_));
+        let upload_bytes = ordinary_bytes.checked_add(if shared { 0 } else { bytes }).ok_or_else(|| rejected(
+            "fixed Host inputs and state exceed the addressable range. Select a smaller profile".into()
+        ))?;
+        let transfer = if matches!(input, Input::Checkpoint(_)) {
+            ResidentTransfer::Checkpoint { upload_bytes }
+        } else if ordinary_bytes == 0 {
+            ResidentTransfer::device(shared, bytes, bytes)
+        } else {
+            ResidentTransfer::Mixed(ResidentTransitionCost {
+                upload_bytes,
+                ..ResidentTransitionCost::device(shared, bytes)
+            })
+        };
+        Ok(Self {
+            target,
+            ticket,
+            input,
+            transfer,
+        })
+    }
+
+    /// State transfer plus any named ordinary inputs. Unmanaged positional
+    /// feeds and provider-owned banks are outside this payload budget.
     pub fn transfer(&self) -> ResidentTransfer {
-        let bytes = self.target.storage.state_bytes;
-        match self.input {
-            Input::Shared(_) => ResidentTransfer::Shared { bytes },
-            Input::Checkpoint { upload_bytes, .. } => ResidentTransfer::Checkpoint { upload_bytes },
-            Input::ViaHost(_) => ResidentTransfer::ViaHost {
-                bytes_per_direction: bytes,
-                peak_staging_bytes: bytes,
-            },
-        }
+        self.transfer
     }
 
     /// Recover the original reservation before dispatch to restart from
@@ -224,7 +227,7 @@ impl<'a, Source> FixedBundleStep<'a, Source> {
         let mut destination = self.reserve_return(host, limits)?;
         let ready = self
             .prepare(host, limits, Some(&mut destination))?
-            .stage(inputs, &mut destination.views()?)?;
+            .stage(inputs, &mut destination.ordinary.views()?)?;
         destination.complete(ready.ticket, ready.candidate)
     }
 
@@ -240,6 +243,41 @@ impl<'a, Source> FixedBundleStep<'a, Source> {
         let mut destination = self.reserve_return(host, limits)?;
         self.prepare(host, limits, Some(&mut destination))?
             .submit(inputs, destination)
+    }
+
+    fn reserve_link(
+        &self,
+        host: &HostTensorAllocator,
+        limits: ResidentTransferLimits,
+    ) -> Result<FixedOutputReadback> {
+        self.ticket.ensure_active()?;
+        self.transfer
+            .admit_with_staging(limits, self.target.host_output_bytes()?)?;
+        self.target.reserve_ordinary(host)
+    }
+
+    /// Stage named outputs on Host for a subsequent fixed step. Keep the
+    /// private state resident. Budget the output payload plus any input bridge.
+    pub fn stage_for_link(
+        self,
+        host: &HostTensorAllocator,
+        limits: ResidentTransferLimits,
+        inputs: &[TensorView],
+    ) -> Result<ReadyFixedBundleStep<Source, FixedOutputReadback>> {
+        let mut outputs = self.reserve_link(host, limits)?;
+        let ready = self.stage(host, limits, inputs, &mut outputs.views()?)?;
+        ready.attach(outputs)
+    }
+
+    /// As [Self::stage_for_link], with deferred completion.
+    pub fn submit_for_link(
+        self,
+        host: &HostTensorAllocator,
+        limits: ResidentTransferLimits,
+        inputs: &[TensorView],
+    ) -> Result<PendingFixedBundleStep<Source, FixedOutputReadback>> {
+        let outputs = self.reserve_link(host, limits)?;
+        self.prepare(host, limits, None)?.submit(inputs, outputs)
     }
 
     fn prepare(
@@ -268,7 +306,7 @@ impl<'a, Source> FixedBundleStep<'a, Source> {
         self.ticket.ensure_active()?;
         let base = match self.input {
             Input::Shared(bank) => bank,
-            Input::Checkpoint { slots, .. } => {
+            Input::Checkpoint(slots) => {
                 Backing::Private(self.target.upload(slots.get(), limits.device_inputs)?)
             }
             Input::ViaHost(source) => Backing::Private(match reuse {
@@ -305,6 +343,7 @@ impl<Source> PreparedDispatch<'_, Source> {
         Ok(ReadyFixedBundleStep {
             ticket: self.ticket,
             candidate,
+            outputs: (),
         })
     }
 
@@ -362,24 +401,36 @@ impl<Source> PendingFixedBundleStep<Source> {
         Ok(ReadyFixedBundleStep {
             ticket: self.ticket,
             candidate,
+            outputs: (),
         })
+    }
+}
+
+impl<Source, Destination> PendingFixedBundleStep<Source, Destination> {
+    fn split(self) -> (PendingFixedBundleStep<Source>, Destination) {
+        (
+            PendingFixedBundleStep {
+                ticket: self.ticket,
+                pending: self.pending,
+                destination: (),
+            },
+            self.destination,
+        )
     }
 }
 
 impl<Source> PendingFixedBundleStep<Source, FixedHostReadback> {
     pub fn finish(self) -> Result<PendingInvocation<Source>> {
-        let Self {
-            ticket,
-            pending,
-            mut destination,
-        } = self;
-        let submitted = PendingFixedBundleStep {
-            ticket,
-            pending,
-            destination: (),
-        };
-        let ready = submitted.finish(&mut destination.views()?)?;
+        let (submitted, mut destination) = self.split();
+        let ready = submitted.finish(&mut destination.ordinary.views()?)?;
         destination.complete(ready.ticket, ready.candidate)
+    }
+}
+
+impl<Source> PendingFixedBundleStep<Source, FixedOutputReadback> {
+    pub fn finish(self) -> Result<ReadyFixedBundleStep<Source, FixedOutputReadback>> {
+        let (submitted, mut outputs) = self.split();
+        submitted.finish(&mut outputs.views()?)?.attach(outputs)
     }
 }
 
@@ -401,19 +452,60 @@ impl LocalFixedBundleDrain {
 /// A private successor bound to the attempt that produced it. Never expose
 /// the raw version for a retry to publish under a different reservation.
 #[must_use = "publish this step or drop it to abort the write"]
-pub struct ReadyFixedBundleStep<Source = FixedBundleVersion> {
+pub struct ReadyFixedBundleStep<Source = FixedBundleVersion, Outputs = ()> {
     ticket: WriteTicket<Source>,
     candidate: FixedBundleVersion,
+    outputs: Outputs,
+}
+
+impl<Source> ReadyFixedBundleStep<Source, FixedOutputReadback> {
+    /// Borrow the preceding ordinary outputs and extra feeds in consumer
+    /// order. Negotiate state separately without publishing the intermediate.
+    pub fn with_fixed<'a, R, E: From<crate::SessionError>>(
+        self,
+        target: &mut FixedBundleProgram,
+        links: &[TensorLink<'_>],
+        tensors: impl Into<StateInputs<'a>>,
+        run: impl FnOnce(FixedBundleStep<'_, Source>, &[TensorView<'_>]) -> std::result::Result<R, E>,
+    ) -> std::result::Result<R, E> {
+        self.ticket
+            .ensure_active()
+            .map_err(crate::SessionError::from)?;
+        TensorLink::with_fixed_inputs(
+            &self.outputs.into_map(),
+            target,
+            links,
+            tensors.into(),
+            |target, bytes, inputs| {
+                run(
+                    target.plan_device(self.ticket, Backing::Private(self.candidate), bytes)?,
+                    inputs,
+                )
+            },
+        )?
+    }
 }
 
 impl<Source> ReadyFixedBundleStep<Source> {
+    fn attach(
+        self,
+        outputs: FixedOutputReadback,
+    ) -> Result<ReadyFixedBundleStep<Source, FixedOutputReadback>> {
+        self.ticket.ensure_active()?;
+        Ok(ReadyFixedBundleStep {
+            ticket: self.ticket,
+            candidate: self.candidate,
+            outputs,
+        })
+    }
+
     /// Continue on this or another program without publishing the intermediate
     /// bank. Inspect and admit the next transfer as for the initial step.
     pub fn plan_fixed(
         self,
         target: &mut FixedBundleProgram,
     ) -> Result<FixedBundleStep<'_, Source>> {
-        target.plan_device(self.ticket, Backing::Private(self.candidate))
+        target.plan_device(self.ticket, Backing::Private(self.candidate), 0)
     }
 
     /// Return the complete private successor to Host under the same ticket.
@@ -433,14 +525,18 @@ impl<Source> ReadyFixedBundleStep<Source> {
             Default::default(),
         ))
     }
+}
 
+impl<Source, Outputs> ReadyFixedBundleStep<Source, Outputs> {
     /// Prepare a complete recovery copy under the same reservation.
     pub fn with_host_standby(self, host: &HostTensorAllocator, limit: usize) -> Result<Self> {
         self.ticket.ensure_active()?;
         let candidate = self.candidate.with_host_standby(host, limit)?;
+        self.ticket.ensure_active()?;
         Ok(Self {
             ticket: self.ticket,
             candidate,
+            outputs: self.outputs,
         })
     }
 }

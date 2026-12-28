@@ -3845,6 +3845,84 @@ fn opaque_fp16_fields_share_one_publication() -> Result<()> {
         assert_eq!(host_head.version()?, *cut.version());
         books.check(bank + total);
     }
+    // Transfer only the ordinary result between two fixed instances.
+    // A state round trip cannot fit either edge's allowance.
+    {
+        use crate::feedback::funding_tests::take_traffic;
+        use nxrt_session::state::{ResidentTransfer, ResidentTransferLimits, TensorLink};
+        books.limit(bank + total * 2);
+        let mut peer = prepared.bind(capacity, &bindings)?;
+        let branch = cut.fork();
+        let base = branch.pin()?;
+        let ticket = branch.reserve(base.version())?;
+        let receipt = ticket.receipt();
+        assert_eq!(next.host_output_bytes()?, 32);
+        take_traffic();
+        let first = next
+            .plan_step_from_host(ticket)?
+            .submit_for_link(
+                &host,
+                ResidentTransferLimits {
+                    host_staging: 32,
+                    device_inputs: 64,
+                },
+                &[view(&fill(2.))],
+            )?
+            .finish()?;
+        let copied = take_traffic();
+        assert_eq!(
+            (copied.seed, copied.read, copied.input, copied.output),
+            (64, 0, 32, 32)
+        );
+        assert_eq!(next.availability()?, slots(1, 1));
+        let second = first.with_fixed(
+            &mut peer,
+            &[TensorLink { output, input }],
+            &[],
+            |step, inputs| -> Result<_> {
+                let ResidentTransfer::Mixed(cost) = step.transfer() else {
+                    panic!("expected the ANE bank and a linked frame")
+                };
+                assert_eq!(
+                    (
+                        cost.shared_bytes,
+                        cost.readback_bytes,
+                        cost.upload_bytes,
+                        cost.peak_staging_bytes
+                    ),
+                    (64, 0, 32, 0)
+                );
+                Ok(step.submit(
+                    &host,
+                    ResidentTransferLimits {
+                        host_staging: 0,
+                        device_inputs: 32,
+                    },
+                    inputs,
+                )?)
+            },
+        )?;
+        // The peer's outstanding submission must keep the borrowed bank
+        // after the intermediate result and Host views have dropped.
+        assert_eq!(next.availability()?, slots(1, 1));
+        assert_eq!(peer.availability()?, slots(1, 0));
+        let final_step = second.finish(&mut [out(&mut y)])?;
+        let copied = take_traffic();
+        assert_eq!(
+            (copied.seed, copied.read, copied.input, copied.output),
+            (0, 0, 32, 32)
+        );
+        assert_eq!(next.availability()?, slots(2, 1));
+        assert!(receipt.outcome().is_none());
+        assert!(std::ptr::eq(base.get(), branch.pin()?.get()));
+        let (writer, result) = final_step.publish_to_fixed()?;
+        assert_eq!(result.version().epoch(), 1);
+        result.get().read(&mut [out(&mut a), out(&mut b)])?;
+        assert_eq!((a, b, y), (fill(28.), fill(47.), fill(68.)));
+        drop((writer, result, peer));
+        books.check(bank + total);
+        books.limit(bank + total);
+    }
     // Link ordinary tensors both ways. The ANE submission must own every
     // in-flight input after the CPU result and scoped views go away.
     {

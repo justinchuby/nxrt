@@ -29,6 +29,28 @@ impl TensorLink<'_> {
                 "cannot link output {output:?} to input {input:?}, select a tensor output of the preceding invocation"
             )))
     }
+
+    pub(in crate::state) fn with_fixed_inputs<'a, R>(
+        outputs: &HashMap<String, SessionOutput>,
+        target: &mut FixedBundleProgram,
+        links: &[TensorLink<'_>],
+        tensors: StateInputs<'a>,
+        run: impl FnOnce(&mut FixedBundleProgram, usize, &[nxrt_ep_api::TensorView<'_>]) -> R,
+    ) -> Result<R> {
+        let linked = links
+            .iter()
+            .map(|link| Ok((link.input, link.resolve(outputs)?.borrow_host()?)));
+        let extra = tensors.iter().map(|(name, input)| {
+            Ok((
+                name,
+                match input {
+                    Input::Tensor(value) => value.borrow_host()?,
+                    Input::Host(value) => *value,
+                },
+            ))
+        });
+        target.with_host_inputs(linked.chain(extra), run)
+    }
 }
 
 /// One immutable version of a caller-defined atomic bundle.
@@ -137,21 +159,15 @@ impl<T> PendingInvocation<T> {
             .ensure_active()
             .map_err(crate::SessionError::from)?;
         let Candidate { state, outputs } = self.point;
-        let linked = links
-            .iter()
-            .map(|link| Ok((link.input, link.resolve(&outputs)?.borrow_host()?)));
-        let extra = tensors.into().iter().map(|(name, input)| {
-            Ok((
-                name,
-                match input {
-                    Input::Tensor(value) => value.borrow_host()?,
-                    Input::Host(value) => *value,
-                },
-            ))
-        });
-        target.with_host_inputs(linked.chain(extra), |target, bytes, inputs| {
-            run(target.plan_private_host(self.ticket, state, bytes)?, inputs)
-        })?
+        TensorLink::with_fixed_inputs(
+            &outputs,
+            target,
+            links,
+            tensors.into(),
+            |target, bytes, inputs| {
+                run(target.plan_private_host(self.ticket, state, bytes)?, inputs)
+            },
+        )?
     }
 
     /// Provisional outputs for the decision maker. Drop to abort.

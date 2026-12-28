@@ -741,6 +741,232 @@ fn linked_pair(owner: &BundleOwner) -> Result<(BoundInvocation, FixedBundleProgr
 }
 
 #[test]
+fn linked_fixed_steps_share_state_and_reject_cancelled_results() -> Result<()> {
+    let owner = BundleOwner::new();
+    let (_, mut first) = linked_pair(&owner)?;
+    let (_, mut last) = linked_pair(&owner)?;
+    let head = StateHandle::new(first.seed(&[view(&[7; 4]), view(&[2; 4])])?);
+    let host = HostTensorAllocator::standalone();
+    let old = head.pin()?;
+    let reserve = || head.reserve(old.version());
+    let links = [
+        TensorLink {
+            output: "left",
+            input: "frame",
+        },
+        TensorLink {
+            output: "right",
+            input: "bias",
+        },
+    ];
+    let inputs = [view(&[0; 4]), view(&[1; 4])];
+    let limits = ResidentTransferLimits {
+        host_staging: 32,
+        device_inputs: 0,
+    };
+    assert_eq!(first.host_output_bytes()?, 32);
+    assert_eq!(first.host_return_bytes()?, 64);
+    let ticket = reserve()?;
+    let cancel = ticket.cancellation();
+    let late = first
+        .plan_step(ticket)?
+        .submit_for_link(&host, limits, &inputs)?
+        .finish()?;
+    cancel.cancel();
+    let retry = reserve()?;
+    assert!(
+        late.with_fixed(&mut last, &links, &[], |_, _| -> Result<()> {
+            panic!("cancelled intermediate reached the consumer")
+        })
+        .is_err()
+    );
+    let ready = first
+        .plan_step(retry)?
+        .stage_for_link(&host, limits, &inputs)?;
+    let error = ready
+        .with_fixed(&mut last, &links, &[], |step, views| {
+            step.submit(
+                &host,
+                ResidentTransferLimits {
+                    host_staging: 0,
+                    device_inputs: 31,
+                },
+                views,
+            )
+        })
+        .err()
+        .unwrap();
+    assert!(
+        error.to_string().contains("32 new Device input bytes"),
+        "{error}"
+    );
+    assert!(std::ptr::eq(old.get(), head.pin()?.get()));
+    let ticket = reserve()?;
+    let receipt = ticket.receipt();
+    let pending = first
+        .plan_step(ticket)?
+        .submit_for_link(&host, limits, &inputs)?;
+    drop(first);
+    let next = pending
+        .finish()?
+        .with_fixed(&mut last, &links, &[], |step, views| {
+            let ResidentTransfer::Mixed(cost) = step.transfer() else {
+                panic!("expected mixed route")
+            };
+            assert_eq!(
+                (
+                    cost.shared_bytes,
+                    cost.readback_bytes,
+                    cost.upload_bytes,
+                    cost.peak_staging_bytes
+                ),
+                (32, 0, 32, 0)
+            );
+            for (v, expected) in views.iter().zip([7u32, 2]) {
+                assert_eq!(
+                    nxrt_ep_api::tensor::host::to_dense_bytes(v)?,
+                    expected.to_ne_bytes().repeat(4)
+                );
+            }
+            step.submit(
+                &host,
+                ResidentTransferLimits {
+                    host_staging: 0,
+                    device_inputs: 32,
+                },
+                views,
+            )
+        })?;
+    let (mut a, mut b) = ([0; 4], [0; 4]);
+    let ready = next.finish(&mut [output(&mut a), output(&mut b)])?;
+    assert!(receipt.outcome().is_none());
+    assert!(std::ptr::eq(old.get(), head.pin()?.get()));
+    assert_eq!(ready.publish()?.version().epoch(), 1);
+    assert_eq!((a, b), ([7; 4], [2; 4]));
+    Ok(())
+}
+
+#[test]
+fn linked_fixed_bridge_budgets_state_and_ordinary_tensors_together() -> Result<()> {
+    let owner = BundleOwner::new();
+    let bindings = ["a", "b"].map(|input| FixedBundleBinding {
+        input,
+        slot: input,
+        owner: &owner,
+    });
+    let mut first = bound_source(
+        &NativeStateGraph::new(tapped(&["a", "b"], &["left", "right"]), &[]).unwrap(),
+        &bindings,
+    )?;
+    let (_, mut last) = linked_pair(&owner)?;
+    let head = StateHandle::new(first.seed(&[view(&[2; 4]), view(&[7; 4])])?);
+    let host = HostTensorAllocator::standalone();
+    let old = head.pin()?;
+    let links = [
+        TensorLink {
+            output: "left",
+            input: "frame",
+        },
+        TensorLink {
+            output: "right",
+            input: "bias",
+        },
+    ];
+    // A private standby also covers the changed slot order. It removes
+    // the input readback but still charges both uploads and the new outputs.
+    let saved = first
+        .plan_step(head.reserve(old.version())?)?
+        .stage_for_link(
+            &host,
+            ResidentTransferLimits {
+                host_staging: 32,
+                device_inputs: 0,
+            },
+            &[],
+        )?
+        .with_host_standby(&host, 32)?;
+    let linked = saved.with_fixed(&mut last, &links, &[], |step, inputs| {
+        assert_eq!(
+            step.transfer(),
+            ResidentTransfer::Checkpoint { upload_bytes: 64 }
+        );
+        step.submit_for_link(
+            &host,
+            ResidentTransferLimits {
+                host_staging: 32,
+                device_inputs: 64,
+            },
+            inputs,
+        )
+    })?;
+    linked.discard()?;
+    assert!(std::ptr::eq(head.pin()?.get(), old.get()));
+
+    let mut stage = |limits| {
+        first
+            .plan_step(head.reserve(old.version())?)?
+            .stage_for_link(
+                &host,
+                ResidentTransferLimits {
+                    host_staging: 32,
+                    device_inputs: 0,
+                },
+                &[],
+            )?
+            .with_fixed(&mut last, &links, &[], |step, inputs| {
+                let ResidentTransfer::Mixed(cost) = step.transfer() else {
+                    panic!("expected bridge")
+                };
+                assert_eq!(
+                    (
+                        cost.shared_bytes,
+                        cost.readback_bytes,
+                        cost.upload_bytes,
+                        cost.peak_staging_bytes
+                    ),
+                    (0, 32, 64, 32)
+                );
+                step.stage_for_link(&host, limits, inputs)
+            })
+    };
+    for (host_staging, device_inputs) in [(63, 64), (64, 63)] {
+        let error = stage(ResidentTransferLimits {
+            host_staging,
+            device_inputs,
+        })
+        .err()
+        .unwrap();
+        assert!(
+            error
+                .to_string()
+                .contains("64 Host staging bytes and 64 new Device input bytes"),
+            "{error}"
+        );
+        assert!(std::ptr::eq(head.pin()?.get(), old.get()));
+    }
+    let ready = stage(ResidentTransferLimits {
+        host_staging: 64,
+        device_inputs: 64,
+    })?;
+    let limits = ResidentTransferLimits {
+        host_staging: 64,
+        device_inputs: 32,
+    };
+    let next = ready.with_fixed(&mut last, &links, &[], |step, views| {
+        for (v, expected) in views.iter().zip([7u32, 2]) {
+            assert_eq!(
+                nxrt_ep_api::tensor::host::to_dense_bytes(v)?,
+                expected.to_ne_bytes().repeat(4)
+            );
+        }
+        step.stage_to_host(&host, limits, views)
+    })?;
+    assert!(std::ptr::eq(head.pin()?.get(), old.get()));
+    assert_eq!(next.publish_to_host()?.1.state.version().epoch(), 1);
+    Ok(())
+}
+
+#[test]
 fn fixed_links_borrow_inputs_in_graph_order_and_charge_the_complete_upload() -> Result<()> {
     use crate::{HostTensorRef, state::StateInputs};
     let owner = BundleOwner::new();

@@ -11,7 +11,10 @@ use crate::{
         CompletedDeviceDispatch, PendingDeviceDispatch, PluginDeviceAllocation, PluginDeviceStream,
         PluginDeviceTensor, PluginOutputDisposition, PreparedDeviceInvocation, ResidentProgram,
     },
-    state::{PublicationGuard, ResidentTransfer, ResidentTransferLimits, StateHandle},
+    state::{
+        PublicationGuard, ResidentTransfer, ResidentTransferLimits, ResidentTransitionCost,
+        StateHandle,
+    },
 };
 use nxrt_ep_api::abi::{FixedFeedbackRun, ReadbackPrefix};
 use std::{ops::ControlFlow, rc::Rc, sync::Arc};
@@ -25,8 +28,7 @@ mod input;
 pub use input::{ResidentInput, ResidentInputs, StagedResidentInput};
 mod transition;
 pub use transition::{
-    HostTransition, ResidentTransition, ResidentTransitionCost, ResidentTransitionPrefetch,
-    StagedResidentTransition,
+    HostTransition, ResidentTransition, ResidentTransitionPrefetch, StagedResidentTransition,
 };
 mod handoff;
 pub use handoff::{
