@@ -192,7 +192,9 @@ the standard trailing EOS template. The importer binds each application input
 to its tower and packaged tokenizer in `preprocessing.text`. Pass
 `GeneratePrompt::Text` to `run_pipeline_outputs` along with the noise input
 described below. Each tower applies its own padding and truncation.
-The workflow repeats one prompt across the batch. With guidance, the
+Dynamic SD, SDXL and AnimateDiff encode a shared prompt once per active guidance group,
+then gather the resulting embeddings for each image or frame. Explicit token matrices keep
+per-image conditioning. With guidance, the
 first half contains the negative prompt, defaulting to the empty string.
 Use `with_negative_prompt` or `nxrt generate --negative-prompt` to supply
 it. Each tower encodes the same text with its own tokenizer. For different

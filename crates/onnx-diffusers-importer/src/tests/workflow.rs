@@ -14,6 +14,15 @@ fn data(n: usize) -> Vec<f32> {
     (0..n).map(|i| ((i % 17) as f32 - 8.) / 32.).collect()
 }
 
+// Compact and explicitly repeated prompts change the CLIP matrix dimensions.
+// Allow FP32 accumulation differences only across these two executions.
+fn assert_prompt_batch_parity(actual: &[f32], expected: &[f32]) {
+    assert_eq!(actual.len(), expected.len());
+    for (i, (&a, &b)) in actual.iter().zip(expected).enumerate() {
+        assert!((a - b).abs() <= 1e-6, "pixel {i}: {a} vs {b}");
+    }
+}
+
 fn snapshot(xl: bool) -> TempDir {
     snapshot_with_storage(xl, "F32")
 }
@@ -251,10 +260,10 @@ fn native_token_pipeline() -> Result<()> {
         ],
     ];
     for (((xl, guided, steps, count), expected), trace) in [
-        // Total component calls include one schedule and one prompt selection per request.
-        (false, true, 2, 15),
-        (false, false, 2, 13),
-        (false, true, 5, 37),
+        // Total component calls include one schedule, prompt selection and embedding gather per request.
+        (false, true, 2, 16),
+        (false, false, 2, 14),
+        (false, true, 5, 38),
         (true, true, 2, 17),
     ]
     .into_iter()
@@ -1067,9 +1076,9 @@ fn negative_text_matches_explicit_rows_and_is_request_local() -> Result<()> {
         }
         let expected = render(&mut engine, raw)?;
         assert_ne!(baseline, expected);
-        assert_eq!(
-            render(&mut engine, request()?.with_negative_prompt("b"))?,
-            expected
+        assert_prompt_batch_parity(
+            &render(&mut engine, request()?.with_negative_prompt("b"))?,
+            &expected,
         );
         let before = engine.native_component_run_count();
         let port = if xl { "input_ids_2" } else { "input_ids" };
@@ -2426,7 +2435,8 @@ fn cfg_switch_matches_fixed_branches_and_restores_positive_default() -> Result<(
         let positive = fixed(None)?;
         let guided = fixed(Some(3.))?;
         assert_ne!(positive, guided);
-        assert_eq!(render(&mut dynamic, seeded()?)?, positive);
+        let baseline = render(&mut dynamic, seeded()?)?;
+        assert_prompt_batch_parity(&baseline, &positive);
         for scale in [3., 1., 0., -1., 3.] {
             let mut req =
                 seeded()?.with_input("guidance_scale", Tensor::from_slice_f32(&[scale], &[])?);
@@ -2434,9 +2444,56 @@ fn cfg_switch_matches_fixed_branches_and_restores_positive_default() -> Result<(
                 req = req.with_negative_prompt("b");
             }
             let expected = if scale > 1. { &guided } else { &positive };
-            assert_eq!(&render(&mut dynamic, req)?, expected);
+            assert_prompt_batch_parity(&render(&mut dynamic, req)?, expected);
         }
-        assert_eq!(render(&mut dynamic, seeded()?)?, positive);
+        assert_eq!(render(&mut dynamic, seeded()?)?, baseline);
+    }
+    Ok(())
+}
+
+#[test]
+fn shared_prompts_reach_both_clip_towers_once_per_active_group() -> Result<()> {
+    use nxrt_mobius::models::diffusion::policy::{geometry::PromptLayout, guidance_rows};
+    use nxrt_session::{InferenceSession, Tensor};
+    let graph = guidance_rows(
+        media_options(NoiseInput::Supplied, 1, 2).graph_limits,
+        true,
+        PromptLayout::NegativeFirst,
+    )?;
+    let mut session = InferenceSession::builder()
+        .model_graph(graph, Arc::new(nxrt_loader::WeightStore::new()))
+        .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused()?)
+        .build()?;
+    for (scale, rows, expected, mapping) in [
+        (1., 2, vec![1], vec![0, 0, 0]),
+        (2., 2, vec![0, 1], vec![0, 0, 0, 1, 1, 1]),
+        (1., 6, vec![3, 4, 5], vec![0, 1, 2]),
+        (2., 6, vec![0, 1, 2, 3, 4, 5], vec![0, 1, 2, 3, 4, 5]),
+    ] {
+        let ids = Tensor::from_i64(&[rows, 1], &(0..rows as i64).collect::<Vec<_>>())?;
+        let second = Tensor::from_i64(&[rows, 1], &(10..10 + rows as i64).collect::<Vec<_>>())?;
+        let result = session.run(&[
+            ("ids", &ids),
+            ("ids_2", &second),
+            ("scale", &Tensor::from_f32(&[], &[scale])?),
+            ("batch", &Tensor::from_i64(&[], &[3])?),
+            ("time_ids", &Tensor::from_f32(&[1, 6], &[1.; 6])?),
+        ])?;
+        let get = |name: &str| {
+            &result[session
+                .outputs()
+                .iter()
+                .position(|o| o.name == name)
+                .unwrap()]
+        };
+        assert_eq!(get("tokens").to_vec_i64(), expected);
+        assert_eq!(
+            get("tokens_2").to_vec_i64(),
+            expected.iter().map(|i| i + 10).collect::<Vec<_>>()
+        );
+        assert_eq!(get("attention").shape, [expected.len(), 1]);
+        assert_eq!(get("conditioning_rows").to_vec_i64(), mapping);
+        assert_eq!(get("geometry").shape, [mapping.len(), 6]);
     }
     Ok(())
 }
@@ -2564,7 +2621,7 @@ fn image_batch_reuses_one_engine_across_request_sizes() -> Result<()> {
                 }
                 Ok(req)
             };
-            assert_eq!(actual, render(&mut engine, explicit()?, b)?);
+            assert_prompt_batch_parity(&actual, &render(&mut engine, explicit()?, b)?);
             assert!(
                 engine
                     .run_pipeline_outputs(explicit()?.with_input("batch", scalar(1)?))
@@ -2581,7 +2638,7 @@ fn image_batch_reuses_one_engine_across_request_sizes() -> Result<()> {
                 "stream",
                 Tensor::from_raw_bytes(words, &[6], nxrt_model_io::DataType::Uint32)?,
             );
-            assert_eq!(actual, render(&mut reference, req, b)?);
+            assert_prompt_batch_parity(&actual, &render(&mut reference, req, b)?);
         }
         let supplied = || -> Result<_> {
             Ok(request().with_input("noise", Tensor::from_slice_f32(&data(120), &[2, 4, 3, 5])?))
