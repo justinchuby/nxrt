@@ -408,14 +408,20 @@ fn direct_half_ports_require_complete_input_and_output_vectors() {
 }
 
 #[test]
-fn pointwise_tiles_require_dense_planes_and_complete_channels() {
+fn pointwise_tiles_cover_ragged_planes_and_require_complete_channels() {
     for dtype in [nxrt_ir::DataType::Float16, nxrt_ir::DataType::BFloat16] {
         for (ic, oc, h, w, fast) in [
             (64, 96, 4, 24, true),
             (24, 48, 1, 32, true),
             (12, 48, 1, 32, false),
             (24, 40, 1, 32, false),
-            (24, 48, 1, 36, false),
+            (24, 48, 1, 36, true),
+            (24, 48, 1, 7, false),
+            (24, 48, 1, 8, true),
+            (24, 48, 8, 10, true),
+            (24, 48, 3, 11, true),
+            (24, 48, 8, 9, true),
+            (24, 48, 9, 11, true),
         ] {
             let p = build_conv3d_half_program(
                 true,
@@ -436,10 +442,19 @@ fn pointwise_tiles_require_dense_planes_and_complete_channels() {
             );
             assert_eq!(p.code.contains("simdgroup_load(bias_tile"), fast);
             if fast {
-                assert!(!p.code.contains("threadgroup "));
+                assert!(p.direct);
+                let pixels = if h * w % 32 == 16 { 16 } else { 32 };
+                if h * w % 8 == 0 {
+                    assert!(!p.code.contains("threadgroup "));
+                } else {
+                    assert!(p.code.contains("edge[64]"));
+                }
                 assert_eq!(
                     p.workgroup,
-                    Some(([32, 2 * (h * w / 32), oc / 16], [32, 1, 1]))
+                    Some((
+                        [32, 2 * ((h * w + pixels - 1) / pixels), oc / 16],
+                        [32, 1, 1]
+                    ))
                 );
             }
         }
@@ -873,15 +888,16 @@ pub(super) fn build_conv3d_half_program(
     // by addressing individual half elements.
     let direct = packed_input && use_native_half_mma && iw % 4 == 0 && ow % 4 == 0;
     // In a dense pointwise convolution the entire spatial plane is one
-    // matrix dimension. One SIMD group accumulates 16 channels by 32
-    // pixels directly from the original buffers, without a packing pass.
-    if direct
+    // matrix dimension, so row alignment does not matter. One SIMD
+    // group accumulates 16 channels by up to 32 pixels. The shortest
+    // plane must still admit one complete 8-column matrix load.
+    if use_native_half_mma
         && k_dhw == [1; 3]
         && pads == [0; 3]
         && strides == [1; 3]
         && in_dhw == out_dhw
         && let Some(area) = od.checked_mul(oh).and_then(|n| n.checked_mul(ow))
-        && area % 32 == 0
+        && area >= 8
         && ic % 8 == 0
         && oc % 16 == 0
         && bias_dtype.is_none_or(|dtype| dtype == weight_dtype)
@@ -900,27 +916,62 @@ pub(super) fn build_conv3d_half_program(
         } else {
             (String::new(), "")
         };
+        // Two 8-column products per group cover a half-tile remainder
+        // exactly and avoid masking every iteration of the channel loop.
+        let pixels = if area % 32 == 16 { 16 } else { 32 };
+        let steps = pixels / 8;
+        let tiles = (area - 1) / pixels + 1;
+        let skip = if area % pixels == 0 {
+            String::new()
+        } else {
+            format!("if (p + j*8 >= {area}) continue;")
+        };
+        let (offset, tail) = if area % 8 == 0 {
+            ("j*8".to_owned(), String::new())
+        } else {
+            // Slide the last matrix load back into the plane. Only write
+            // its new columns so neighboring groups never race.
+            let remaining = area % 8;
+            (
+                format!("min(j*8, {area}-8-p)"),
+                format!(
+                    r#"
+      if (p + j*8 + 8 > {area}) {{
+        threadgroup {sram_ty} edge[64];
+        simdgroup_store(y, edge, 8);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        for (int i = ucl::GetLocalId<0>(); i < 64; i += 32) {{
+          int col = i%8 - (8-{remaining});
+          if (col >= 0) yp[(r*8 + i/8)*{area} + j*8 + col] = edge[i];
+        }}
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        continue;
+      }}"#
+                ),
+            )
+        };
         let code = format!(
             r#"
 MAIN_FUNCTION($0) {{
   int gid = ucl::GetGroupId<1>();
-  int b = gid / ({area}/32);
-  int p = (gid % ({area}/32)) * 32;
+  int b = gid / {tiles};
+  int p = (gid % {tiles}) * {pixels};
   int o = ucl::GetGroupId<2>() * 16;
   device const {sram_ty}* xp = reinterpret_cast<device const {sram_ty}*>(args.src.GetHandle()) + b*{ic}*{area} + p;
   device const {sram_ty}* wp = reinterpret_cast<device const {sram_ty}*>(args.weights.GetHandle()) + o*{ic};
   device {sram_ty}* yp = reinterpret_cast<device {sram_ty}*>(args.output.GetHandle()) + (b*{oc}+o)*{area} + p;
-  simdgroup_float8x8 acc[2][4];
+  simdgroup_float8x8 acc[2][{steps}];
   #pragma unroll
-  for (int i = 0; i < 8; ++i) acc[i/4][i%4] = simdgroup_float8x8(0.0f);
+  for (int i = 0; i < 2*{steps}; ++i) acc[i/{steps}][i%{steps}] = simdgroup_float8x8(0.0f);
   for (int c = 0; c < {ic}; c += 8) {{
     {mma_ty} wt[2];
     #pragma unroll
     for (int r = 0; r < 2; ++r) simdgroup_load(wt[r], wp + r*8*{ic} + c, {ic});
     #pragma unroll
-    for (int j = 0; j < 4; ++j) {{
+    for (int j = 0; j < {steps}; ++j) {{
+      {skip}
       {mma_ty} xt;
-      simdgroup_load(xt, xp + c*{area} + j*8, {area});
+      simdgroup_load(xt, xp + c*{area} + {offset}, {area});
       #pragma unroll
       for (int r = 0; r < 2; ++r) simdgroup_multiply_accumulate(acc[r][j], wt[r], xt, acc[r][j]);
     }}
@@ -928,12 +979,13 @@ MAIN_FUNCTION($0) {{
   #pragma unroll
   for (int r = 0; r < 2; ++r) {{{load_bias}
     #pragma unroll
-    for (int j = 0; j < 4; ++j) {{
+    for (int j = 0; j < {steps}; ++j) {{
+      {skip}
       {mma_ty} y;
       #pragma unroll
       for (int l = 0; l < 2; ++l) {{
         y.thread_elements()[l] = {sram_ty}(acc[r][j].thread_elements()[l]{add_bias});
-      }}
+      }}{tail}
       simdgroup_store(y, yp + r*8*{area} + j*8, {area});
     }}
   }}
@@ -941,10 +993,10 @@ MAIN_FUNCTION($0) {{
 "#
         );
         return Conv3dProgram {
-            direct,
+            direct: true,
             code,
             output_shape,
-            workgroup: Some(([32, batch * (area / 32), oc / 16], [32, 1, 1])),
+            workgroup: Some(([32, batch * tiles, oc / 16], [32, 1, 1])),
         };
     }
     let read = |row: &str, ch: &str, sl: &str| {
@@ -1836,8 +1888,9 @@ fn emit_graph_program(
         sh_ins.push((c"bias", b));
     }
     // SAFETY: Both callers validate dense logical extents and packed filter
-    // and bias spans. Unaligned direct 3x3 rows guard individual elements.
-    // Other direct programs consume complete vectors in flat words.
+    // and bias spans. Direct pointwise kernels guard the spatial tail,
+    // direct 3x3 kernels guard row tails and other direct programs consume
+    // complete vectors in flat words.
     // Staged programs use the matching FP32 shapes.
     let res = unsafe {
         builder.shader(
