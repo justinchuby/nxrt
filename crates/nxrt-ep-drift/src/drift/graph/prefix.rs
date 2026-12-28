@@ -81,6 +81,34 @@ impl OptimizationPass for Fuse {
     }
 }
 
+// A private Shape is resolved when the region specializes on concrete
+// input dimensions. Never feed an external shape tensor to a packed view.
+fn projection_view(g: &Graph, n: &Node) -> bool {
+    let mut inputs = n.input_values();
+    let narrow = |x| matches!(g.value(x).dtype(), DataType::Float16 | DataType::BFloat16);
+    if !inputs.next().is_some_and(narrow) {
+        return false;
+    }
+    let inline = |id| {
+        g.is_constant_initializer(id) && matches!(g.initializer(id), Some(WeightRef::Inline(_)))
+    };
+    match n.op_type.as_str() {
+        "Shape" => true,
+        "Reshape" => inputs.next().is_some_and(|id| {
+            inline(id)
+                || (!g.value(id).is_graph_output()
+                    && g.uses(id).len() == 1
+                    && g.value(id).producer().is_some_and(|p| {
+                        let shape = g.node(p);
+                        shape.is_default_domain()
+                            && shape.op_type == "Shape"
+                            && shape.input_values().next().is_some_and(narrow)
+                    }))
+        }),
+        _ => crate::slice::is_slice(n, g.effective_opset(n).unwrap_or(0)) && inputs.all(inline),
+    }
+}
+
 // Walk backwards from each result. A producer can join once all of its
 // consumers are inside, including a normalization shared by Q, K and V.
 fn projection_regions(
@@ -101,19 +129,12 @@ fn projection_regions(
             && n.outputs().len() == 1
             && (half_projection::is_product(g, n)
                 || packed_convolution(g, n)
+                || projection_view(g, n)
                 || half_attention::is_half(g, n)
                 || (n.op_type == "Transpose" && half_layout::permutation(g, n).is_some())
                 || half_layer::epsilon(g, n).is_some()
                 || (matches!(n.op_type.as_str(), "SwiGLU" | "GeGLU")
                     && math29::parse(g, n, g.effective_opset(n).unwrap_or(0)).is_some())
-                || (crate::slice::is_slice(n, g.effective_opset(n).unwrap_or(0))
-                    && n.input_values().next().is_some_and(|x| {
-                        matches!(g.value(x).dtype(), DataType::Float16 | DataType::BFloat16)
-                    })
-                    && n.input_values().skip(1).all(|id| {
-                        g.is_constant_initializer(id)
-                            && matches!(g.initializer(id), Some(WeightRef::Inline(_)))
-                    }))
                 || (n.op_type == "Add"
                     && crate::elementwise::narrow_add_ports(
                         n,
@@ -124,7 +145,7 @@ fn projection_regions(
             && admits_source_node(g, n, &matcher, &|| true)
     };
     for &sink in order.iter().rev() {
-        if visited.contains(&sink) || !eligible(sink) {
+        if visited.contains(&sink) || g.node(sink).op_type == "Shape" || !eligible(sink) {
             continue;
         }
         let mut members = HashSet::from([sink]);
@@ -542,6 +563,50 @@ mod tests {
             nxrt_ir::TensorData::from_raw(DataType::Int64, dims, value.to_le_bytes().to_vec());
         g.set_initializer(id, WeightRef::Inline(data.into()));
         id
+    }
+
+    #[test]
+    fn projection_views_keep_only_private_shapes() {
+        for exposed in [false, true] {
+            let mut g = Graph::new();
+            g.set_opset_import("", 29);
+            let [x, y, out] =
+                std::array::from_fn(|_| g.create_value(DataType::Float16, static_shape([2, 32])));
+            let w = g.create_value(DataType::Float16, static_shape([32, 32]));
+            let flat = g.create_value(DataType::Float16, static_shape([64]));
+            let dims = g.create_value(DataType::Int64, static_shape([2]));
+            let target = index(&mut g, -1, vec![1]);
+            g.set_inputs(vec![x, w]);
+            for (id, name, inputs, result) in [
+                (0, "Gemm", vec![x, w], y),
+                (1, "Shape", vec![y], dims),
+                (2, "Reshape", vec![y, target], flat),
+                (3, "Reshape", vec![flat, dims], out),
+            ] {
+                g.insert_node(Node::new(
+                    NodeId(id),
+                    name,
+                    inputs.into_iter().map(Some).collect(),
+                    vec![result],
+                ));
+            }
+            g.set_outputs(if exposed { vec![out, dims] } else { vec![out] });
+            let order = g.topological_order().unwrap();
+            let positions = order
+                .iter()
+                .copied()
+                .enumerate()
+                .map(|(i, id)| (id, i))
+                .collect();
+            let groups = projection_regions(&g, &order, &positions);
+            if exposed {
+                assert!(groups.is_empty());
+            } else {
+                assert_eq!(groups.len(), 1);
+                assert_eq!(groups[0].0.len(), 4);
+                assert_eq!(groups[0].1.output_values().collect::<Vec<_>>(), vec![out]);
+            }
+        }
     }
 
     #[test]
