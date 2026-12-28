@@ -11,7 +11,10 @@ use nxrt_mobius::{
     assembly::{ModelArtifact, ModelAssembly, tensor_contract},
     builder::{GraphBuilder, Limits as GraphLimits},
     component::ComponentArtifact,
-    models::diffusion::policy::{LatentShape, geometry::ImageGeometry},
+    models::diffusion::policy::{
+        LatentShape,
+        geometry::{ImageBatch, ImageGeometry},
+    },
 };
 use onnx_transformers_importer::{
     ImportOptions, import_clip_text_checkpoint, import_clip_text_conditioning,
@@ -300,8 +303,8 @@ fn assemble(
         o.guidance_scale.get_or_insert(1.);
     }
     let guided = !flow && o.guidance_scale.is_some();
-    let rows = o
-        .batch
+    let prompt_batch = if dynamic && flow { 1 } else { o.batch };
+    let rows = prompt_batch
         .checked_mul(if guided { 2 } else { 1 })
         .context("conditioning batch overflow")?;
     if flow {
@@ -379,7 +382,7 @@ fn assemble(
     });
     let (shape, state_shape) = if let Some(grid) = geometry {
         ensure!(
-            grid.text_tokens <= 512 && b.saturating_mul(grid.text_tokens) <= 1_048_576,
+            grid.text_tokens <= 512 && b.saturating_mul(grid.text_tokens) <= MAX_TEXT_TOKENS,
             "FLUX T5 context exceeds the token budget"
         );
         let packed = spatial.packed()?;
@@ -498,21 +501,27 @@ fn assemble(
             && vae.graph.value(vae.graph.inputs()[0]).tensor_dtype() == Some(f),
         "this reference workflow requires FP32 graph inputs"
     );
-    let max_batch = if switchable {
+    let batch = if switchable {
         let seq = usize::try_from(
             i.components[&Role::TextEncoder].dimension("max_position_embeddings")?,
         )?;
-        Some(
+        ImageBatch::PromptPairs(
             MAX_TEXT_TOKENS
                 .checked_div(2)
                 .and_then(|n| n.checked_div(seq))
                 .context("invalid CLIP length")?,
         )
+    } else if flow && dynamic {
+        ImageBatch::SharedPrompt(MAX_TEXT_TOKENS / o.t5_tokens.context("missing T5 capacity")?)
     } else {
-        None
+        ImageBatch::Fixed
     };
+    ensure!(
+        batch.limit().is_none_or(|limit| b <= limit),
+        "image batch exceeds the text budget"
+    );
     let profile = dynamic.then_some(ImageGeometry {
-        max_batch,
+        batch,
         patch: if flow {
             std::num::NonZeroUsize::new(2).unwrap()
         } else {
@@ -527,6 +536,7 @@ fn assemble(
     let cell = state_cell(
         if dynamic && flow {
             let mut packed = contract("float32", &state_shape)?;
+            packed.shape[0] = TensorDimension::Symbol("image_batch".into());
             packed.shape[1] = TensorDimension::Symbol("patches".into());
             packed
         } else if dynamic {
@@ -615,7 +625,7 @@ fn assemble(
         "image",
         rgb_output(
             if dynamic {
-                spatial_contract(&image, "image", switchable)?
+                spatial_contract(&image, "image", batch.dynamic())?
             } else {
                 contract("float32", &image)?
             },
@@ -784,7 +794,7 @@ fn assemble(
         )];
         let mut packed_outputs = vec![("tokens", "initial"), ("grid", "patch_grid")];
         if dynamic {
-            feeds.push(("text_length", "text_length"));
+            feeds.extend([("text_length", "text_length"), ("batch", "actual_batch")]);
             packed_outputs.extend([("cos", "rotary_cos"), ("sin", "rotary_sin")]);
         }
         workflow = workflow.step(invoke("pack", feeds, packed_outputs));
@@ -843,7 +853,7 @@ fn assemble(
                 "tokenizer_2.json" => ("input_ids_2", if flow { "t5" } else { "clip2" }),
                 _ => anyhow::bail!("unknown text tokenizer {name}"),
             };
-            let copies = if switchable { 1 } else { o.batch };
+            let copies = if switchable { 1 } else { prompt_batch };
             let mut rows = vec![TextRow::NegativePrompt; if guided { copies } else { 0 }];
             rows.extend(std::iter::repeat_n(TextRow::Prompt, copies));
             preprocessing.text.insert(
@@ -892,7 +902,7 @@ fn flow_text_inputs(
     let Some(length) = o.t5_tokens.map(|v| v.get()) else {
         return Ok(workflow);
     };
-    let mut ids = contract("int64", &[o.batch, length])?;
+    let mut ids = contract("int64", &[if dynamic { 1 } else { o.batch }, length])?;
     if dynamic && text_default.is_none() {
         ids.shape[1] = TensorDimension::Symbol("text_tokens".into());
     }
@@ -1261,7 +1271,7 @@ fn scheduled(
             ("height_present", "height_present"),
             ("width_present", "width_present"),
         ]);
-        if image.max_batch.is_some() {
+        if image.batch.dynamic() {
             inputs.extend([
                 ("batch", "requested_batch"),
                 ("batch_present", "batch_present"),

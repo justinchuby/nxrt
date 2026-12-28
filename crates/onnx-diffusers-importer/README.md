@@ -52,8 +52,7 @@ guidance (CFG). At or below 1, only the positive rows reach the text encoders
 and UNet. Explicit token matrices for these packages always contain both
 groups, negative first. The workflow selects rows before running CLIP.
 Fixed profiles retain their exported layout and expose the input only
-when guidance is enabled. FLUX expands distilled guidance once per request
-to one value per batch row.
+when guidance is enabled. Dynamic FLUX shares the distilled guidance value across images.
 
 SD and SDXL still-image text workflows without a safety checker accept
 optional scalar INT64 `width` and `height` in pixels. With a seed, omitted
@@ -63,13 +62,19 @@ Both dimensions must be positive multiples of the VAE expansion. The
 exported pixel limit covers the whole batch. SDXL derives original and
 target sizes from the request and uses a zero crop.
 
-Dynamic text packages accept an optional positive INT64 scalar `batch`
+Dynamic SD and SDXL text packages accept an optional positive INT64 scalar `batch`
 (role `batch_size`). Explicit noise determines the batch when omitted.
 With a seed, a full negative-first token matrix of 2B rows determines B.
 A single pair broadcasts to all images and uses the export default when
 no size is requested. Both towers must agree and explicit sizes must match.
 The limit is 1,048,576 padded tokens per tower across both groups, in
 addition to the pixel budget. One Philox draw spans the full NCHW tensor.
+
+Dynamic FLUX text and token packages also accept `batch`. They encode
+one CLIP row and one T5 row per request. Each image uses independent
+noise. Explicit noise supplies the batch size unless specified, in which
+case both must agree. Seeded requests default to the exported batch size.
+The batch times the package T5 capacity must fit 1,048,576 tokens.
 
 Other profiles retain fixed batch. Checked images, frame sequences,
 editing and explicit stream profiles still require their exported dimensions.

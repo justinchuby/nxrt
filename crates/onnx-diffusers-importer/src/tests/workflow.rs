@@ -2289,8 +2289,7 @@ fn flow_rectangles_share_one_denoiser_and_match_static_phases() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn flow_text_lengths_match_fixed_tokenizers_and_preserve_eos() -> Result<()> {
+fn flow_text_snapshot() -> Result<TempDir> {
     let root = flow_snapshot()?;
     let path = root.path();
     write_clip_tokenizers(path)?;
@@ -2314,6 +2313,85 @@ fn flow_text_lengths_match_fixed_tokenizers_and_preserve_eos() -> Result<()> {
                 "special_tokens":{"</s>":{"id":"</s>","ids":[1],"tokens":["</s>"]}}}
         }),
     );
+    Ok(root)
+}
+
+#[test]
+fn flow_batch_shares_one_prompt_and_matches_independent_images() -> Result<()> {
+    let root = flow_text_snapshot()?;
+    let path = root.path();
+    let mut options = flow_options();
+    options.max_output_pixels = 96;
+    options.batch = 2;
+    let mut engine = package(path, import_diffusers(path, Arc::new(Admission), options)?)?;
+    let request =
+        || PipelineGenerateRequest::new(GenerateRequest::new(GeneratePrompt::Text("ababa".into())));
+    let scalar = |n| Tensor::from_slice_i64(&[n], &[]);
+    let seeded = || -> Result<_> {
+        Ok(request().with_input(
+            "seed",
+            Tensor::from_raw_bytes(
+                42u64.to_le_bytes().to_vec(),
+                &[],
+                nxrt_model_io::DataType::Uint64,
+            )?,
+        ))
+    };
+    let render = |engine: &mut Engine, req, batch| -> Result<_> {
+        let result = engine.run_pipeline_outputs(req)?;
+        let image = result.aggregate("image").unwrap();
+        assert_eq!(image.shape(), [batch, 3, 4, 8]);
+        Ok(image.to_vec_f32()?)
+    };
+    let baseline = render(&mut engine, seeded()?, 2)?;
+    for (batch, length) in [(3, 2), (1, 8), (2, 4)] {
+        let noise = data(32 * batch);
+        let explicit = |values: &[f32]| -> Result<_> {
+            Ok(request()
+                .with_input("t5_tokens", scalar(length)?)
+                .with_input(
+                    "noise",
+                    Tensor::from_slice_f32(values, &[(values.len() / 32) as i64, 4, 2, 4])?,
+                ))
+        };
+        let images = render(&mut engine, explicit(&noise)?, batch as i64)?;
+        for (image, row) in images.chunks_exact(96).zip(noise.chunks_exact(32)) {
+            let single = render(&mut engine, explicit(row)?, 1)?;
+            for (a, b) in image.iter().zip(single) {
+                assert!((a - b).abs() < 2e-5, "{a} vs {b}");
+            }
+        }
+        let size = batch as i64;
+        let seeded_images = render(
+            &mut engine,
+            seeded()?.with_input("batch", scalar(size)?),
+            size,
+        )?;
+        // Changing batch size may change the FP32 reduction order.
+        for (a, b) in seeded_images[..96].iter().zip(&baseline[..96]) {
+            assert!((a - b).abs() < 2e-5, "{a} vs {b}");
+        }
+        assert!(
+            engine
+                .run_pipeline_outputs(explicit(&noise)?.with_input("batch", scalar(size % 3 + 1)?))
+                .is_err()
+        );
+    }
+    for invalid in [0, -1, 4, i64::MAX] {
+        assert!(
+            engine
+                .run_pipeline_outputs(seeded()?.with_input("batch", scalar(invalid)?))
+                .is_err()
+        );
+    }
+    assert_eq!(render(&mut engine, seeded()?, 2)?, baseline);
+    Ok(())
+}
+
+#[test]
+fn flow_text_lengths_match_fixed_tokenizers_and_preserve_eos() -> Result<()> {
+    let root = flow_text_snapshot()?;
+    let path = root.path();
     let build = |noise, n| {
         let mut options = flow_options();
         options.noise = noise;

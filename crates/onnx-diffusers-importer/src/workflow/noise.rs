@@ -37,7 +37,7 @@ pub(super) fn spatial(
             latent[3] * profile.expansion,
         ),
     ];
-    if profile.max_batch.is_some() {
+    if profile.batch.dynamic() {
         axes.push((
             "batch",
             nxrt_metadata::RuntimeInputRole::BatchSize,
@@ -90,7 +90,7 @@ pub(super) fn spatial(
         ("height", "requested_height"),
         ("width", "requested_width"),
     ];
-    if profile.max_batch.is_some() {
+    if matches!(profile.batch, ImageBatch::PromptPairs(_)) {
         feeds.extend([("batch_present", "batch_present"), ("ids", "input_ids")]);
         if profile.time_id_rows.is_some() {
             feeds.push(("ids_2", "input_ids_2"));
@@ -98,7 +98,7 @@ pub(super) fn spatial(
     }
     select(
         wf,
-        spatial_contract(&latent, "latent", profile.max_batch.is_some())?,
+        spatial_contract(&latent, "latent", profile.batch.dynamic())?,
         profile.draw(limits)?,
         feeds,
     )
