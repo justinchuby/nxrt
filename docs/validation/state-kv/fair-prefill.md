@@ -9,6 +9,45 @@ the one-based manager step that publishes the finished event, including queue
 delay. Steps can have different costs. These counts establish service order
 only. Device throughput and end-to-end time after tool use remain unmeasured.
 
+## Waiting for a slot
+
+ContinuousBatchManager::submit keeps FIFO order for ordinary requests.
+Use submit_with_admission to set a priority and an optional exclusive
+start_before deadline on the local monotonic clock. For example, a tool
+result can request High priority while an offline run uses Low.
+
+```rust
+use nxrt_engine::{AdmissionOptions, Priority};
+use std::time::{Duration, Instant};
+
+let handle = manager.submit_with_admission(request, AdmissionOptions {
+    priority: Priority::High,
+    start_before: Some(Instant::now() + Duration::from_millis(250)),
+})?;
+```
+
+Selection prefers higher priority, then earlier deadlines within a
+priority, then arrival order. After a bypass the oldest waiter gets the
+next selection. A request with N older waiters therefore gets a turn
+within 2(N + 1) selections if it stays queued and slots keep opening.
+There is no wall-clock bound on slot availability. The default FIFO path
+takes constant time per queue removal and skips clock reads. A ranked
+selection scans the queue. Expiry drains due requests in one pass.
+
+A deadline already missed during submission returns AdmissionExpired.
+The manager checks queued deadlines at admission polls, including when
+all slots are busy. Each expired waiter receives one Rejected admission
+with the same typed error and no token or terminal event. Pending
+cancellation removes the waiter silently. Selection ends the deadline.
+Active rows keep their state and existing cancellation boundaries.
+
+The single-slot test queues ordinary work, admits an urgent request,
+cancels one waiting sibling and advances the clock to another sibling's
+deadline. Only the overdue waiter is rejected. The live row completes,
+then the oldest request runs ahead of a second urgent arrival. The
+scheduler tests also exercise 32 successive high-priority arrivals, FIFO
+ties, an earlier cancelled timer and expiry at equality.
+
 ## One build log and 32 short requests
 
 Three slots accept a 1,536-token log and 32 requests of 16 tokens each.

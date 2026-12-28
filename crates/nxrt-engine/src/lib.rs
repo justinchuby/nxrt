@@ -118,7 +118,8 @@ pub use config::{
     BackendConfig, DecoderAdmissionPolicy, NativeStateFilePolicy, ProcessorAdmissionRequirement,
     ProcessorConfigurationError,
 };
-pub use nxrt_scheduler::SchedulerAdmissionError;
+pub use nxrt_scheduler::policy::{AdmissionExpired, AdmissionOptions};
+pub use nxrt_scheduler::{Priority, SchedulerAdmissionError};
 
 pub use batched::{
     BatchOccupancy, BatchingCapability, ContinuousBatchAdmission, ContinuousBatchDiagnostic,
