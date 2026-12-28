@@ -297,6 +297,9 @@ CASES = {
         "value::reference_owner_tests::invalid_deferred_int64_cannot_expose_a_pointer_even_through_a_window",
     ],
     "nxrt-engine-test": [
+        "batched::tests::independent_row_failure_rolls_back_only_the_affected_slot",
+        "batched::tests::coupled_row_failure_preserves_batch_wide_abort",
+        "batched::tests::native_row_failure_keeps_siblings_and_recycles_the_bad_slot",
         "pipeline::workflow::tests::workflow_sampling_binding_tests::deferred_prompt_carry_reads_the_verified_prefix_once_after_a_yield",
         "engine::session_fork::native::tests::native_promotion_checks_live_versions_before_capture_and_shares_a_dormant_cut",
         "engine::session_fork::native::tests::native_promotion_rolls_back_live_install_and_can_retry",

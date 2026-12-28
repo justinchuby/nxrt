@@ -39,6 +39,22 @@ each row three times in succession, finishing at steps 4, 7, 10 and 13.
 Rotating through all four rows finishes at 10, 11, 12 and 13. Completion
 spread drops from nine steps to three at the cost of a later first result.
 
+## Failure isolation
+
+Independent slots can share a scheduling step while owning separate
+forwards. Opt in through `interleaves_independent_rows` only when a failed
+row leaves its siblings valid. A rejected restore, mismatched cursor or
+failed forward then retracts that request's staged tokens and restores
+its admitted baseline. Rollback failure still stops the manager. A coupled
+backend aborts every potentially affected row, including rows it may have
+written before returning an error.
+
+The `row_failure_` tests cover the first, middle and last slots of one
+batch. A scripted decoder fails in the middle after two completed steps,
+during prefill or at prefix restore. A shared forward fails after partial
+writes. The Native CPU test triggers an invalid embedding lookup and
+compares both siblings and a replacement request with separate greedy runs.
+
 ## Reproduce
 
 ```sh

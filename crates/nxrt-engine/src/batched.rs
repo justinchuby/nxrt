@@ -82,6 +82,39 @@ struct ContinuousBatchRow {
     turn: ContinuousBatchTurn,
 }
 
+impl ContinuousBatchRow {
+    fn resume_position(
+        &mut self,
+        decode: &mut dyn BatchedDecodeSession<'_>,
+        index: usize,
+    ) -> anyhow::Result<usize> {
+        let len = decode
+            .row_len(index)
+            .with_context(|| format!("read continuous row {index} length"))?;
+        anyhow::ensure!(
+            len < self.context_tokens.len(),
+            "continuous row {index} has no token at cursor {len} for {} context tokens; reset the row before retrying",
+            self.context_tokens.len()
+        );
+        if len != 0 || self.options.cold_start || self.context_tokens.len() <= 1 {
+            return Ok(len);
+        }
+        let restored = decode
+            .try_restore_prefix_for_row(index, &self.context_tokens)
+            .with_context(|| format!("restore continuous row {index} prefix"))?;
+        if restored > 0 {
+            let actual = decode.row_len(index)?;
+            anyhow::ensure!(
+                actual == restored && restored < self.context_tokens.len(),
+                "continuous row {index} reported {restored} cached rows at cursor {actual} for {} tokens; restore an exact prefix and leave the final logits row",
+                self.context_tokens.len()
+            );
+            self.state.prefix_cache_hit_len = restored;
+        }
+        Ok(restored)
+    }
+}
+
 /// A row's prepared next-token input after one decode step.
 ///
 /// The per-row router decides this at extraction time so `advance_row` never
@@ -703,17 +736,24 @@ impl<'a> ContinuousBatchManager<'a> {
                     .then_some(row_index)
             })
             .collect::<Vec<_>>();
-        if let Err(error) = self.decode_next_pending_rows() {
-            let message = format!("{error:#}");
-            for row_index in advancing_rows {
-                if self.rows[row_index].is_some() {
-                    self.abort_row(
-                        row_index,
-                        crate::pipeline::TurnAbortReason::ExecutionFailure,
-                        message.clone(),
-                    )?;
-                }
-            }
+        // Only proven independent forwards may report individual failures.
+        // A shared failure invalidates every row that could have advanced.
+        let failures = self
+            .decode_next_pending_rows(&advancing_rows)
+            .unwrap_or_else(|error| {
+                let message = format!("{error:#}");
+                advancing_rows
+                    .into_iter()
+                    .map(|row| (row, message.clone()))
+                    .collect()
+            });
+        for (row_index, message) in failures {
+            committed[row_index] = None;
+            self.abort_row(
+                row_index,
+                crate::pipeline::TurnAbortReason::ExecutionFailure,
+                message,
+            )?;
         }
         if let Err(error) = self.publish_row_outputs(request, &committed) {
             let message = format!("{error:#}");
@@ -1402,29 +1442,27 @@ impl<'a> ContinuousBatchManager<'a> {
             crate::execution_metrics::BusyRequests(self.rows.iter().flatten().count()),
         )
     }
-    fn decode_next_pending_rows(&mut self) -> anyhow::Result<()> {
-        let advancing_rows = self
-            .rows
-            .iter()
-            .enumerate()
-            .filter_map(|(row_index, row)| {
-                row.as_ref()
-                    .is_some_and(|row| row.pending.is_none())
-                    .then_some(row_index)
-            })
-            .collect::<Vec<_>>();
+    fn decode_next_pending_rows(
+        &mut self,
+        advancing_rows: &[usize],
+    ) -> anyhow::Result<Vec<(usize, String)>> {
         if advancing_rows.is_empty() {
-            return Ok(());
+            return Ok(Vec::new());
         }
         if self.decode.supports_chunked_prefill() {
             return self.decode_next_pending_rows_chunked(advancing_rows);
         }
+        self.decode_fused_rows(advancing_rows)?;
+        Ok(Vec::new())
+    }
+
+    fn decode_fused_rows(&mut self, advancing_rows: &[usize]) -> anyhow::Result<()> {
         // One physical batch owns one rate observation. Each pending row keeps
         // a share across scheduler yields; only the last selection/abort flushes
         // its duration and all selected rows into a scrape window together.
         let rate = crate::execution_metrics::rate_step();
         let _rate_binding = rate.enter();
-        for &index in &advancing_rows {
+        for &index in advancing_rows {
             if let Some(row) = &mut self.rows[index] {
                 row.pending_rate = Some(rate.clone());
             }
@@ -1501,7 +1539,7 @@ impl<'a> ContinuousBatchManager<'a> {
                 completes_context[row_index] = row_len + 1 == row.context_tokens.len();
             }
         }
-        let execution = self.observe_forward(&advancing_rows, &position_ids);
+        let execution = self.observe_forward(advancing_rows, &position_ids);
         let _batch_owner =
             crate::execution_metrics::phase(crate::execution_metrics::ExecutionClass::NestedBatch);
         let mut logits = self
@@ -1539,35 +1577,25 @@ impl<'a> ContinuousBatchManager<'a> {
     /// governed by [`DecodeRepayPacer`].
     fn decode_next_pending_rows_chunked(
         &mut self,
-        advancing_rows: Vec<usize>,
-    ) -> anyhow::Result<()> {
+        advancing_rows: &[usize],
+    ) -> anyhow::Result<Vec<(usize, String)>> {
+        let independent = self.decode.interleaves_independent_rows();
+        let mut failures = Vec::new();
         let mut prefill = self.prefill_pacer.round();
         let mut decode_rows = Vec::new();
-        for row_index in advancing_rows {
-            let mut row_len = self
-                .decode
-                .row_len(row_index)
-                .map_err(|e| anyhow::anyhow!("Failed to read continuous row length: {e}"))?;
+        for &row_index in advancing_rows {
             let row = self.rows[row_index]
                 .as_mut()
                 .context("advancing continuous row is not assigned")?;
             let context_len = row.context_tokens.len();
-            if row_len == 0 && !row.options.cold_start && context_len > 1 {
-                let restored = self
-                    .decode
-                    .try_restore_prefix_for_row(row_index, &row.context_tokens)
-                    .map_err(|e| {
-                        anyhow::anyhow!(
-                            "Failed to restore tiered prefix for continuous row {row_index}: {e}"
-                        )
-                    })?;
-                if restored > 0 {
-                    row_len = self.decode.row_len(row_index).map_err(|e| {
-                        anyhow::anyhow!("Failed to read continuous row length: {e}")
-                    })?;
-                    row.state.prefix_cache_hit_len = restored;
+            let row_len = match row.resume_position(self.decode.as_mut(), row_index) {
+                Ok(position) => position,
+                Err(error) if independent => {
+                    failures.push((row_index, format!("{error:#}")));
+                    continue;
                 }
-            }
+                Err(error) => return Err(error),
+            };
             if row_len + 1 < context_len {
                 prefill.offer(
                     row_index,
@@ -1579,106 +1607,120 @@ impl<'a> ContinuousBatchManager<'a> {
             }
         }
 
-        if let Some(PrefillChunk {
+        if let Some(chunk) = prefill.admit(decode_rows.len()) {
+            let index = chunk.row;
+            if let Err(error) = self.run_prefill_chunk(chunk) {
+                if !independent {
+                    return Err(error);
+                }
+                failures.push((index, format!("{error:#}")));
+            }
+        }
+        if independent {
+            for (index, position) in decode_rows {
+                if let Err(error) = self.decode_interleaved_row(index, position) {
+                    failures.push((
+                        index,
+                        format!("continuous decode row {index} failed: {error:#}"),
+                    ));
+                }
+            }
+        } else if !decode_rows.is_empty() {
+            self.decode_coupled_rows(decode_rows)?;
+        }
+        Ok(failures)
+    }
+
+    fn run_prefill_chunk(&mut self, chunk: PrefillChunk) -> anyhow::Result<()> {
+        let PrefillChunk {
             row: row_index,
             tokens,
             want_logits,
-        }) = prefill.admit(decode_rows.len())
-        {
-            let row_len = tokens.start;
-            let end = tokens.end;
-            let token_ids: Vec<i64> = {
-                let row = self.rows[row_index]
-                    .as_ref()
-                    .context("prefill continuous row is not assigned")?;
-                row.context_tokens[tokens]
-                    .iter()
-                    .map(|&t| i64::from(t))
-                    .collect()
-            };
-            let rate = if want_logits {
-                let rate = crate::execution_metrics::rate_step();
-                if let Some(row) = &mut self.rows[row_index] {
-                    row.pending_rate = Some(rate.clone());
-                }
-                Some(rate)
-            } else {
-                None
-            };
-            let _rate_binding = rate.as_ref().map(|r| r.enter());
-            self.record_forward(1, "prefill_row_chunk");
-            let execution = crate::execution_metrics::BatchForwardObservation::new(
-                crate::execution_metrics::ExecutedTokens(token_ids.len()),
-                crate::execution_metrics::ForwardRows(0),
-                crate::execution_metrics::SequenceLength(end),
-                crate::execution_metrics::BusyRequests(self.rows.iter().flatten().count()),
-            );
-            let _batch_owner = crate::execution_metrics::phase(
-                crate::execution_metrics::ExecutionClass::NestedBatch,
-            );
-            let started = std::time::Instant::now();
-            let maybe_logits = self
-                .decode
-                .prefill_row_chunk(row_index, &token_ids, row_len, want_logits)
-                .map_err(|e| {
-                    crate::execution_metrics::uncovered_operation();
-                    anyhow::anyhow!("Continuous chunked prefill failed for row {row_index}: {e}")
-                })?;
-            let elapsed_ms = started.elapsed().as_secs_f64() * 1_000.0;
-            execution.completed();
-            drop(_batch_owner);
-            self.prefill_pacer.charge_prefill(elapsed_ms);
-            if want_logits {
-                let row_logits = maybe_logits.with_context(|| {
-                    format!(
-                        "chunked prefill for row {row_index} completed prompt without returning logits"
-                    )
-                })?;
-                let mut wrapped =
-                    nxrt_decode::batch::BatchStepLogits::HostRows(vec![Some(row_logits)]);
-                self.take_row_pending(&mut wrapped, row_index, 0)?;
-            }
-        }
-
-        if decode_rows.is_empty() {
-            return Ok(());
-        }
-
-        // Independent slots share a scheduler turn, not a physical forward.
-        // Keep a separate rate owner per selection so a failed later row
-        // cannot hide work that has already completed.
-        if self.decode.interleaves_independent_rows() {
-            for (index, position) in decode_rows {
-                let rate = crate::execution_metrics::rate_step();
-                let _binding = rate.enter();
-                let row = self.rows[index]
-                    .as_mut()
-                    .context("missing interleaved row")?;
-                let token = *row
-                    .context_tokens
-                    .get(position)
-                    .context("missing interleaved token")?;
+        } = chunk;
+        let row_len = tokens.start;
+        let end = tokens.end;
+        let token_ids: Vec<i64> = {
+            let row = self.rows[row_index]
+                .as_ref()
+                .context("prefill continuous row is not assigned")?;
+            row.context_tokens[tokens]
+                .iter()
+                .map(|&t| i64::from(t))
+                .collect()
+        };
+        let rate = if want_logits {
+            let rate = crate::execution_metrics::rate_step();
+            if let Some(row) = &mut self.rows[row_index] {
                 row.pending_rate = Some(rate.clone());
-                self.record_forward(1, "interleaved_row");
-                let observation = self.observe_forward(&[index], &[position as i64]);
-                let phase = crate::execution_metrics::phase(
-                    crate::execution_metrics::ExecutionClass::NestedBatch,
-                );
-                let start = std::time::Instant::now();
-                let logits = self
-                    .decode
-                    .prefill_row_chunk(index, &[i64::from(token)], position, true)
-                    .inspect_err(|_| crate::execution_metrics::uncovered_operation())?
-                    .context("interleaved single-row forward returned no logits")?;
-                let elapsed = start.elapsed().as_secs_f64() * 1000.0;
-                observation.completed();
-                drop(phase);
-                self.prefill_pacer.repay_decode(elapsed);
-                let mut wrapped = nxrt_decode::batch::BatchStepLogits::HostRows(vec![Some(logits)]);
-                self.take_row_pending(&mut wrapped, index, 0)?;
             }
-            return Ok(());
+            Some(rate)
+        } else {
+            None
+        };
+        let _rate_binding = rate.as_ref().map(|r| r.enter());
+        self.record_forward(1, "prefill_row_chunk");
+        let execution = crate::execution_metrics::BatchForwardObservation::new(
+            crate::execution_metrics::ExecutedTokens(token_ids.len()),
+            crate::execution_metrics::ForwardRows(0),
+            crate::execution_metrics::SequenceLength(end),
+            crate::execution_metrics::BusyRequests(self.rows.iter().flatten().count()),
+        );
+        let _batch_owner =
+            crate::execution_metrics::phase(crate::execution_metrics::ExecutionClass::NestedBatch);
+        let started = std::time::Instant::now();
+        let maybe_logits = self
+            .decode
+            .prefill_row_chunk(row_index, &token_ids, row_len, want_logits)
+            .map_err(|e| {
+                crate::execution_metrics::uncovered_operation();
+                anyhow::anyhow!("Continuous chunked prefill failed for row {row_index}: {e}")
+            })?;
+        let elapsed_ms = started.elapsed().as_secs_f64() * 1_000.0;
+        execution.completed();
+        drop(_batch_owner);
+        self.prefill_pacer.charge_prefill(elapsed_ms);
+        if want_logits {
+            let row_logits = maybe_logits.with_context(|| {
+                format!(
+                    "chunked prefill for row {row_index} completed prompt without returning logits"
+                )
+            })?;
+            let mut wrapped = nxrt_decode::batch::BatchStepLogits::HostRows(vec![Some(row_logits)]);
+            self.take_row_pending(&mut wrapped, row_index, 0)?;
         }
+        Ok(())
+    }
+
+    fn decode_interleaved_row(&mut self, index: usize, position: usize) -> anyhow::Result<()> {
+        let rate = crate::execution_metrics::rate_step();
+        let _binding = rate.enter();
+        let row = self.rows[index]
+            .as_mut()
+            .context("missing interleaved row")?;
+        let token = *row
+            .context_tokens
+            .get(position)
+            .context("missing interleaved token")?;
+        row.pending_rate = Some(rate.clone());
+        self.record_forward(1, "interleaved_row");
+        let observation = self.observe_forward(&[index], &[position as i64]);
+        let phase =
+            crate::execution_metrics::phase(crate::execution_metrics::ExecutionClass::NestedBatch);
+        let start = std::time::Instant::now();
+        let logits = self
+            .decode
+            .prefill_row_chunk(index, &[i64::from(token)], position, true)
+            .inspect_err(|_| crate::execution_metrics::uncovered_operation())?
+            .context("interleaved single-row forward returned no logits")?;
+        let elapsed = start.elapsed().as_secs_f64() * 1000.0;
+        observation.completed();
+        drop(phase);
+        self.prefill_pacer.repay_decode(elapsed);
+        let mut wrapped = nxrt_decode::batch::BatchStepLogits::HostRows(vec![Some(logits)]);
+        self.take_row_pending(&mut wrapped, index, 0)
+    }
+
+    fn decode_coupled_rows(&mut self, decode_rows: Vec<(usize, usize)>) -> anyhow::Result<()> {
         let rate = crate::execution_metrics::rate_step();
         let _rate_binding = rate.enter();
         for &(row_index, _) in &decode_rows {
@@ -4327,7 +4369,17 @@ mod tests {
         assert_eq!(occupancy.max_batch, 1);
     }
 
+    #[derive(Clone, Copy, PartialEq)]
+    enum RowFault {
+        Restore,
+        WrongCursor,
+        Fused,
+        Forward(usize),
+    }
+
     struct ScriptedChunkedDecode {
+        independent: bool,
+        fault: Option<RowFault>,
         chunked: bool,
         batch: usize,
         vocab: usize,
@@ -4346,6 +4398,8 @@ mod tests {
         fn new(row_logits: Vec<Vec<f32>>, vocab: usize, prefix_restore_len: usize) -> Self {
             let batch = row_logits.len();
             Self {
+                independent: false,
+                fault: None,
                 chunked: true,
                 batch,
                 vocab,
@@ -4438,6 +4492,12 @@ mod tests {
                 assert_eq!(position_ids[row] as usize, self.row_len[row]);
                 self.row_tokens[row].push(next_token_ids[row]);
                 self.row_len[row] += 1;
+                if row == 1 && self.fault == Some(RowFault::Fused) {
+                    self.fault = None;
+                    return Err(ModelIoError::InvalidArgument(
+                        "injected row failure in shared forward".into(),
+                    ));
+                }
                 stepped.push(row);
                 rows[row] = Some(self.row_logits[row].clone());
             }
@@ -4465,6 +4525,10 @@ mod tests {
             Ok(BatchStepLogits::HostRows(rows))
         }
 
+        fn interleaves_independent_rows(&self) -> bool {
+            self.independent
+        }
+
         fn supports_chunked_prefill(&self) -> bool {
             self.chunked
         }
@@ -4474,6 +4538,18 @@ mod tests {
             row: usize,
             prompt_tokens: &[u32],
         ) -> nxrt_model_io::Result<usize> {
+            if row == 1 && self.fault == Some(RowFault::WrongCursor) {
+                self.row_len[row] = 1;
+                self.fault = None;
+                return Ok(2);
+            }
+            if row == 1 && self.fault == Some(RowFault::Restore) {
+                self.row_len[row] = 1;
+                self.fault = None;
+                return Err(ModelIoError::InvalidArgument(
+                    "injected row failure after restore".into(),
+                ));
+            }
             if self.prefix_restore_len > 0 && prompt_tokens.len() > self.prefix_restore_len {
                 self.row_len[row] = self.prefix_restore_len;
                 self.row_tokens[row] = prompt_tokens[..self.prefix_restore_len]
@@ -4496,6 +4572,12 @@ mod tests {
             assert_eq!(start_pos, self.row_len[row]);
             self.row_tokens[row].extend_from_slice(token_ids);
             self.row_len[row] += token_ids.len();
+            if row == 1 && self.fault == Some(RowFault::Forward(start_pos)) {
+                self.fault = None;
+                return Err(ModelIoError::InvalidArgument(
+                    "injected row failure after write".into(),
+                ));
+            }
             self.prefill_chunks
                 .borrow_mut()
                 .push((row, token_ids.len(), want_logits));
@@ -4506,6 +4588,96 @@ mod tests {
             let _ = self.vocab;
             Ok(want_logits.then(|| self.row_logits[row].clone()))
         }
+    }
+
+    fn check_chunked_failure(fault: RowFault, independent: bool, prompt_len: usize) {
+        let tokenizer = test_tokenizer();
+        let mut backend =
+            ScriptedChunkedDecode::new((1..=3).map(|token| one_hot(8, token)).collect(), 8, 0);
+        backend.independent = independent;
+        backend.fault = Some(fault);
+        let restored = backend.restored_rows.clone();
+        let mut manager = ContinuousBatchManager::new(
+            Box::new(backend),
+            &tokenizer,
+            crate::engine::EndTokenPolicy::new(Vec::new(), None).unwrap(),
+            None,
+            Some(8),
+            3,
+            batch_runtime(),
+            crate::ProcessorAllocationScope::standalone(1 << 20),
+        )
+        .unwrap();
+        let mut victim = greedy_req(1);
+        victim.prompt = GeneratePrompt::TokenIds(vec![1; prompt_len]);
+        let first = manager.submit(greedy_req(1)).unwrap();
+        let failed = manager.submit(victim.clone()).unwrap();
+        let last = manager.submit(greedy_req(1)).unwrap();
+
+        // A restore or prefill can fail before the first selection. A
+        // subsequent decode can fail after every row has staged a token.
+        let prior_steps = match fault {
+            RowFault::Forward(position) => position,
+            _ => 0,
+        };
+        for _ in 0..prior_steps {
+            manager.step().unwrap();
+            assert!(manager.poll().is_empty());
+        }
+        manager.step().unwrap();
+        let mut aborted = Vec::new();
+        for event in manager.poll() {
+            let ContinuousBatchEvent::Aborted { handle, error, .. } = event else {
+                panic!("provisional output leaked");
+            };
+            let expected = if fault == RowFault::WrongCursor {
+                "2 cached rows at cursor 1"
+            } else {
+                "injected row failure"
+            };
+            assert!(error.contains(expected), "{error}");
+            aborted.push(handle);
+        }
+        let view = manager.diagnostic().unwrap();
+        assert!(view.committed_output_journal.iter().all(Vec::is_empty));
+        if independent {
+            assert_eq!(aborted, [failed]);
+            assert_eq!(restored.borrow().as_slice(), [1]);
+            for (slot, handle) in [(0, first), (2, last)] {
+                assert_eq!(view.rows[slot].handle, Some(handle));
+                assert_eq!(view.rows[slot].resident_tokens, prior_steps + 1);
+            }
+        } else {
+            assert_eq!(aborted, [first, failed, last]);
+            assert_eq!(restored.borrow().as_slice(), [0, 1, 2]);
+        }
+        assert_eq!(view.rows[1].resident_tokens, 0);
+        let retry = manager.submit(victim).unwrap();
+        let tokens = drive_to_completion(&mut manager);
+        manager.drain().unwrap();
+        if independent {
+            assert_eq!(tokens[&first.id], vec![1; 6]);
+            assert_eq!(tokens[&retry.id], vec![2; 6]);
+            assert_eq!(tokens[&last.id], vec![3; 6]);
+        } else {
+            assert_eq!(tokens[&retry.id], vec![1; 6]);
+        }
+        assert!(!tokens.contains_key(&failed.id));
+    }
+
+    #[test]
+    fn independent_row_failure_rolls_back_only_the_affected_slot() {
+        check_chunked_failure(RowFault::Forward(2), true, 1);
+        check_chunked_failure(RowFault::WrongCursor, true, 3);
+        check_chunked_failure(RowFault::Forward(0), true, 3);
+        check_chunked_failure(RowFault::Restore, true, 3);
+    }
+
+    #[test]
+    fn coupled_row_failure_preserves_batch_wide_abort() {
+        check_chunked_failure(RowFault::Fused, false, 1);
+        check_chunked_failure(RowFault::Forward(0), false, 3);
+        check_chunked_failure(RowFault::Restore, false, 3);
     }
 
     // One greedy token isolates time to first publication in manager steps.
@@ -4783,6 +4955,45 @@ mod tests {
                 .token_ids,
             vec![3, 3, 3]
         );
+    }
+
+    #[test]
+    fn native_row_failure_keeps_siblings_and_recycles_the_bad_slot() -> anyhow::Result<()> {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-llm");
+        let open = |batch| {
+            Engine::from_dir(
+                &fixture,
+                crate::EngineConfig {
+                    native_device: Some(crate::NativeDecodeDevice::Cpu),
+                    native_decode_batch: Some(batch),
+                    ..Default::default()
+                },
+            )
+        };
+        let mut oracle = open(1)?;
+        let expected = [1, 2, 3].map(|token| oracle.generate(greedy_req(token)).unwrap().token_ids);
+        let mut engine = open(3)?;
+        let mut manager = engine.continuous_batch_manager(3)?;
+        let first = manager.submit(greedy_req(1))?;
+        // The embedding lookup fails during the middle slot's forward.
+        let bad = manager.submit(greedy_req(u32::MAX))?;
+        let last = manager.submit(greedy_req(3))?;
+        manager.step()?;
+        let events = manager.poll();
+        assert!(
+            matches!(events.as_slice(), [ContinuousBatchEvent::Aborted { handle, outcome: crate::pipeline::TurnTransactionOutcome::AbortToBaseline {
+            reason: crate::pipeline::TurnAbortReason::ExecutionFailure, ..
+        }, .. }] if *handle == bad),
+            "{events:?}"
+        );
+        let replacement = manager.submit(greedy_req(2))?;
+        let tokens = drive_to_completion(&mut manager);
+        manager.drain()?;
+        assert!(!tokens.contains_key(&bad.id));
+        for (handle, expected) in [first, replacement, last].into_iter().zip(expected) {
+            assert_eq!(tokens[&handle.id], expected);
+        }
+        Ok(())
     }
 
     #[test]

@@ -245,9 +245,11 @@ pub trait BatchedDecodeSession<'a> {
     fn supports_chunked_prefill(&self) -> bool {
         false
     }
-    /// Whether advancing N rows issues N independent forwards. Such a
-    /// decoder also supports single-token calls to `prefill_row_chunk`.
-    /// The manager times these separately from a fused device batch.
+    /// Whether chunked rows execute independently, including on failure.
+    /// A backend returning true accepts one-token `prefill_row_chunk` calls
+    /// and guarantees a failed row read, prefix restore or forward leaves
+    /// sibling state valid. The manager can then finish those siblings and
+    /// restore only the failed rows. Keep false for a shared failure domain.
     fn interleaves_independent_rows(&self) -> bool {
         false
     }
