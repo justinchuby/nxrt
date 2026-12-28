@@ -26,9 +26,11 @@ fn request(tokens: impl AsRef<[TokenId]>, count: usize) -> GenerateRequest {
 fn native_fork_requires_permission_and_complete_dependency_coverage() -> anyhow::Result<()> {
     let mut engine = engine("tiny-native-engine")?;
     let source = engine.create_session()?;
+    engine.generate_in_session(source, request([0], 2))?;
+    let pin = engine.checkpoint_native_session(source)?;
     let mut io = engine.metadata.decoder_io().unwrap().clone();
     let original = io.clone();
-    let position = SessionPosition::new(0);
+    let position = pin.position();
     io.state_groups[0].recovery.branch_access = nxrt_metadata::BranchAccess::Denied;
     engine.metadata.set_derived_decoder_io(io);
     let error = engine.prepare_session_fork(source, position).unwrap_err();
@@ -270,6 +272,12 @@ fn native_core_fork_foreign_engine_and_provider_reject_before_publication() -> a
     let plan = a.prepare_session_fork(source, position)?;
     let count = a.native_sessions.len();
     std::mem::swap(&mut a.native_session, &mut b.native_session);
+    let refused = a.prepare_session_fork(source, position).unwrap_err();
+    assert!(
+        refused
+            .to_string()
+            .contains("different decoder/provider instance")
+    );
     let error = a.fork_session(plan).unwrap_err();
     assert!(
         error
@@ -299,6 +307,18 @@ fn native_core_fork_actual_no_emission_commit_invalidates_plan() -> anyhow::Resu
         tokens.as_slice()
     );
     assert_ne!(engine.native_sessions[&source].commit_version, version);
+    // The same active owner and identical token history can still have
+    // different semantic state. Do not reuse the earlier funded snapshot.
+    let fresh = engine.prepare_session_fork(source, SessionPosition::new(1))?;
+    let (PreparedSessionFork::Native(old), PreparedSessionFork::Native(new)) =
+        (&plan.prepared, &fresh.prepared)
+    else {
+        panic!("expected two Native plans")
+    };
+    assert!(!std::ptr::eq(
+        old.boundary.snapshot(),
+        new.boundary.snapshot()
+    ));
     assert!(matches!(
         engine.fork_session(plan),
         Err(SessionForkError::StalePlan { .. })

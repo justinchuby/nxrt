@@ -89,6 +89,8 @@ pub struct Engine {
     pub(crate) native_sessions: HashMap<SessionId, NativeSessionState>,
     /// Which native session currently has its KV state loaded in `native_session`.
     pub(crate) native_active_session: Option<SessionId>,
+    /// At most one physical owner is active. Its readers fund the cut.
+    pub(super) native_active_cut: NativeActiveCut,
     /// Mints native session ids, in their own shared namespace.
     pub(crate) native_session_ids: SharedSessionIds,
     /// Monotonic counter for LRU access stamps. Kept separate from the id
@@ -189,6 +191,7 @@ impl Engine {
             memory_strategy_plan,
             native_sessions: HashMap::new(),
             native_active_session: None,
+            native_active_cut: Default::default(),
             native_session_ids: SharedSessionIds::new(),
             native_access_counter: 0,
             native_default_session: None,
@@ -280,6 +283,50 @@ struct NativeFundedBoundary {
     proposer: super::native_proposer_state::NativeProposerState,
     physical_origin: std::sync::Arc<()>,
 }
+
+/// A lookup hint for an already funded immutable boundary. Never keep
+/// the payload or its grant alive just because the decoder is still active.
+#[derive(Default)]
+pub(super) struct NativeActiveCut {
+    entry: Option<(NativeSessionVersion, std::rc::Weak<NativeFundedBoundary>)>,
+}
+
+impl NativeActiveCut {
+    pub(super) fn remember(
+        &mut self,
+        version: NativeSessionVersion,
+        cut: &NativeRetainedExecution,
+    ) {
+        self.entry = Some((version, std::rc::Rc::downgrade(&cut.0)));
+    }
+
+    pub(super) fn get(
+        &self,
+        current: NativeSessionVersion,
+        native: &crate::native_decode::NativeDecodeSession,
+        proposer: Option<&NativeProposerModel>,
+    ) -> anyhow::Result<Option<NativeRetainedExecution>> {
+        let Some((version, weak)) = &self.entry else {
+            return Ok(None);
+        };
+        if *version != current {
+            return Ok(None);
+        }
+        let Some(saved) = weak.upgrade() else {
+            return Ok(None);
+        };
+        let cut = NativeRetainedExecution(saved);
+        cut.ensure_origin(native.physical_output_origin())?;
+        if cut.snapshot().len() != native.current_len()
+            || cut.snapshot().conditioning_identity() != native.conditioning_identity()
+        {
+            return Ok(None);
+        }
+        cut.proposer().validate(proposer)?;
+        Ok(Some(cut))
+    }
+}
+
 impl NativeRetainedExecution {
     pub(crate) fn new(
         mut snapshot: crate::native_decode::NativePastSnapshot,

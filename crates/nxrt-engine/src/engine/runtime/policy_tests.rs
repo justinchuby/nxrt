@@ -505,14 +505,20 @@ mod native_owner_pressure_tests {
     #[test]
     fn native_core_fork_advisory_kv_pressure_preserves_ordinary_switch_and_prepared_capsule()
     -> anyhow::Result<()> {
-        for fixture in ["tiny-native-engine", "tiny-native-random-state"] {
+        for (fixture, keep) in [
+            ("tiny-native-engine", false),
+            ("tiny-native-engine", true),
+            ("tiny-native-random-state", false),
+            ("tiny-native-random-state", true),
+        ] {
             let mut engine = engine(fixture)?;
             let source = engine.create_session()?;
             let target = engine.create_session()?;
             engine.generate_in_session(source, request([0], 2))?;
             let tokens = engine.native_sessions[&source].tokens.clone();
             let position = SessionPosition::new(tokens.len());
-            let plan = engine.prepare_session_fork(source, position)?;
+            // A dropped plan must release its payload even on the active owner.
+            let plan = keep.then_some(engine.prepare_session_fork(source, position)?);
             let version = engine.native_sessions[&source].commit_version;
             let baseline = engine.native_session.as_mut().unwrap().snapshot_past()?;
             let required = engine
@@ -530,13 +536,37 @@ mod native_owner_pressure_tests {
                 session_id: target,
                 generation: engine.native_sessions[&target].generation,
             };
-            let switched = engine.retain_active_native_owner().and_then(|()| {
+            let switch = |engine: &mut Engine| -> anyhow::Result<_> {
+                engine.retain_active_native_owner()?;
                 engine.prepare_native_semantic_owner(
                     NativeSessionTarget::Conversation(target),
                     identity,
                 )
-            });
-            if required {
+            };
+            let mut switched = switch(&mut engine);
+            // Pinning the source covers its exact outgoing cut. A new
+            // target still needs funding to initialize its own kernels.
+            if keep && required {
+                let error = switched.as_ref().unwrap_err();
+                assert!(
+                    format!("{error:#}").contains("capture admitted initial Native semantic state"),
+                    "{error:#}"
+                );
+                assert_eq!(engine.native_active_session, Some(source));
+                assert!(engine.native_sessions[&source].retained_execution.is_some());
+            }
+            drop(pressure);
+            if keep && required {
+                let actual = engine.native_session.as_mut().unwrap().snapshot_past()?;
+                assert_eq!(actual.semantic_contents(), baseline.semantic_contents());
+                switched = switch(&mut engine);
+            }
+            if keep {
+                assert_eq!(switched?, Some(false));
+                assert_eq!(engine.native_active_session, Some(target));
+                assert!(engine.native_sessions[&source].retained_execution.is_some());
+                engine.prepare_session_fork(source, position)?;
+            } else if required {
                 assert!(
                     format!("{:#}", switched.unwrap_err())
                         .contains("admit dormant Native owner state")
@@ -556,12 +586,12 @@ mod native_owner_pressure_tests {
                 engine.native_sessions[&source].tokens.as_slice(),
                 tokens.as_slice()
             );
-            drop(pressure);
-            if required {
+            if required && !keep {
                 let actual = engine.native_session.as_mut().unwrap().snapshot_past()?;
                 assert_eq!(actual.host_contents(), baseline.host_contents());
                 assert_eq!(actual.semantic_contents(), baseline.semantic_contents());
             }
+            let Some(plan) = plan else { continue };
             let child = engine.fork_session(plan)?;
             let expected = engine.generate_in_session(source, request(&tokens, 2))?;
             let actual = engine.generate_in_session(child, request(&tokens, 2))?;

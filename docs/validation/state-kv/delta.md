@@ -163,3 +163,29 @@ not measure RSS or latency.
 bazelisk test //:nxrt-kv-test //:nxrt-engine-test \
   --test_env=NXRT_ORT_LIB=/nonexistent/nxrt-no-ort --test_arg=radix
 ```
+
+## Eight forks from a 32K prompt
+
+The [Native CPU test](../../../crates/nxrt-engine/src/engine/runtime/tests/native_delta.rs)
+keeps eight branches at the same version after 32,768 prompt rows and one
+pending token. The comparison holds eight independently owned snapshots
+of that source. On Apple M5 Ultra, macOS 27.2.1, with ORT disabled, the
+governed Host bytes above the prefilled baseline were as follows.
+
+| Retained at the fork point | Independent snapshots | Eight forks |
+| --- | ---: | ---: |
+| Before sharing (f25cfda36 with the test added) | 2,110,104 | 2,110,104 |
+| With active snapshot sharing | 2,110,104 | 263,763 |
+
+The 87.5% reduction applies to retained snapshot grants in this fixture.
+The test checks the ratio without fixing a byte size. The final pin must
+release the grant. Export must write identical bytes with the same total
+Host charge at the first write. Each branch then gets a distinct three-bit
+suffix in a second run. Check every key and cumulative value, the next
+token and the original parent's continuation. Mutable decoder restores,
+file scratch, RSS and execution time are outside the fork-point comparison.
+
+```sh
+bazelisk test //:nxrt-engine-test --test_env=NXRT_ORT_LIB=/nonexistent/nxrt-no-ort \
+  --test_arg=eight_forks_share_one_32k --test_arg=--nocapture --test_output=all
+```

@@ -294,12 +294,14 @@ the run even if libtest exits successfully. Keep the default
 such as `--jobs=4` go to Bazel. The suite uses Native CPU and local plugin
 fixtures with ORT disabled. No weights, live tools or accelerator are required.
 
-The three [agent traces](delta.md) cover a 32K prompt with 100 tool returns,
+The [agent traces](delta.md) cover a 32K prompt with 100 tool returns,
 a simulated wait with peer traffic and a middle edit. A separate recurrent
 case extends a shorter saved prefix after cancellation and compares the
-result with fresh segmented and whole-prompt execution. The eight-way fork
-runs against the paged cache. Run [scheduler fairness](fair-prefill.md)
-separately. External tool journaling, compaction policy and end-to-end agent
+result with fresh segmented and whole-prompt execution. Eight-way forks exercise the paged cache and
+a Native CPU decoder. The latter compares the Host budget of eight
+independent snapshots with eight branches from one 32K version.
+Run [scheduler fairness](fair-prefill.md) separately.
+External tool journaling, compaction policy and end-to-end agent
 latency belong to separate application experiments.
 
 The [versioned serving tests](../../../crates/nxrt-serving/src/driver/tests.rs)
