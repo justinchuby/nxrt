@@ -143,11 +143,13 @@ nxrt generate ./pixels --seed 42 --output sample.png
 nxrt generate ./pixels --seed 42 --batch 2 --height 32 --width 64 --steps 15 --output rectangles
 ```
 
-Pass a Diffusers `MotionAdapter` directory to use the original SD UNet
+Pass a Diffusers `MotionAdapter` directory to use the original SD or SDXL UNet
 and adapter weights together. Use matching checkpoint precision, block
 widths, layer counts and normalization groups. You can also pass a complete
 `UNetMotionModel`, which requires only the UNet config from the base.
-Both paths use the SD tokenizer, CLIP, scheduler and VAE.
+Both paths use the base tokenizers, CLIP towers, scheduler and VAE.
+For SDXL use a matching SDXL motion checkpoint. The workflow supplies
+pooled text and size conditioning for the requested frame dimensions.
 The export sets defaults. Each request
 can set `--frames` from 2 through the smaller of 4096 and the motion
 position capacity, subject to the token and pixel budgets. Use `--frames`

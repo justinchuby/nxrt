@@ -98,6 +98,40 @@ impl Inventory {
 }
 
 impl Bindings<'_, Config> {
+    fn text_time(
+        &self,
+        g: &mut GraphBuilder,
+        b: nxrt_ir::Dim,
+        ports: DataType,
+    ) -> Result<Option<nxrt_mobius::builder::Value>> {
+        let c = self.config;
+        let dtype = self.dtype;
+        Ok(if let Some((dim, pooled)) = c.extra {
+            let p = g.input("text_embeds", ports, vec![b, pooled.into()])?;
+            let ids = g.input("time_ids", DataType::Float32, vec![b, 6.into()])?;
+            let mut op = g.ops();
+            let p = port_cast(&mut op, p, ports, dtype)?;
+            let flat = op.reshape_to(&ids, &[-1])?;
+            let f = features(dim).forward(&mut op, flat)?;
+            let rows = op.reshape_to(&f, &[-1, i64::try_from(6 * dim)?])?;
+            let rows = op.cast(&rows, dtype)?;
+            let joined = op.onnx(
+                "Concat",
+                &[(&p).into(), (&rows).into()],
+                &[("axis", Attribute::Int(1))],
+            )?;
+            let proj = self
+                .linear("add_embedding.linear_1", pooled + 6 * dim, c.time, true)?
+                .forward(&mut op, joined)?;
+            let active = Activation::Silu.forward(&mut op, proj)?;
+            Some(
+                self.linear("add_embedding.linear_2", c.time, c.time, true)?
+                    .forward(&mut op, active)?,
+            )
+        } else {
+            None
+        })
+    }
     fn graph(&self, budget: GraphLimits, ports: DataType) -> Result<Graph> {
         let model = self.model()?;
         let c = self.config;
@@ -123,31 +157,7 @@ impl Bindings<'_, Config> {
         } else {
             None
         };
-        let extra = if let Some((dim, pooled)) = c.extra {
-            let p = g.input("text_embeds", ports, vec![b, pooled.into()])?;
-            let ids = g.input("time_ids", DataType::Float32, vec![b, 6.into()])?;
-            let mut op = g.ops();
-            let p = port_cast(&mut op, p, ports, dtype)?;
-            let flat = op.reshape_to(&ids, &[-1])?;
-            let f = features(dim).forward(&mut op, flat)?;
-            let rows = op.reshape_to(&f, &[-1, i64::try_from(6 * dim)?])?;
-            let rows = op.cast(&rows, dtype)?;
-            let joined = op.onnx(
-                "Concat",
-                &[(&p).into(), (&rows).into()],
-                &[("axis", Attribute::Int(1))],
-            )?;
-            let proj = self
-                .linear("add_embedding.linear_1", pooled + 6 * dim, c.time, true)?
-                .forward(&mut op, joined)?;
-            let active = Activation::Silu.forward(&mut op, proj)?;
-            Some(
-                self.linear("add_embedding.linear_2", c.time, c.time, true)?
-                    .forward(&mut op, active)?,
-            )
-        } else {
-            None
-        };
+        let extra = self.text_time(&mut g, b, ports)?;
         // Keep the scheduler and text towers independent of checkpoint storage.
         let x = port_cast(&mut g.ops(), x, ports, dtype)?;
         let text = text
@@ -272,12 +282,10 @@ impl VideoUnet {
             }
             (config, base.join_disjoint(adapter)?)
         } else {
-            let config = Config::video(&source.config, self)?;
+            let config = Config::motion(&source.config, self, inventory)?;
             ensure!(
-                config.channels == usize::try_from(inventory.latent_channels)?
-                    && config.output_channels == config.channels
-                    && config.cross == Some(usize::try_from(inventory.conditioning_width)?),
-                "motion channels and context width must agree with the base VAE and CLIP"
+                config.output_channels == config.channels,
+                "motion output channels must match the base VAE"
             );
             (
                 config,
@@ -393,7 +401,16 @@ impl VideoUnet {
             ]
         };
         let sample = g.input("sample", DataType::Float32, dims)?;
-        let times = if dynamic { g.symbol("frames")? } else { rows };
+        // SDXL text-time conditioning has one row per frame and guidance
+        // group. Broadcast the shared noise timestep before adding those rows.
+        let shared_step = dynamic || c.extra.is_some();
+        let times = if dynamic {
+            g.symbol("frames")?
+        } else if shared_step {
+            frames.into()
+        } else {
+            rows
+        };
         let step = g.input("timestep", DataType::Float32, vec![times])?;
         let contexts = if flat || svd {
             rows
@@ -406,13 +423,13 @@ impl VideoUnet {
             vec![contexts, tokens.into(), cross.into()],
         )?;
         let mut model = bindings.model()?;
-        if dynamic {
+        if shared_step {
             model.clips = Some(ClipLayout::SharedStep);
         }
         let extra = if let Some(time) = &c.temporal {
             Some(bindings.time_ids(&mut g, "added_time_ids", batch, time.dim, time.ids)?)
         } else {
-            None
+            bindings.text_time(&mut g, rows, DataType::Float32)?
         };
         let mut op = g.ops();
         // Keep the public clip and conditioning ports in FP32.
@@ -420,7 +437,7 @@ impl VideoUnet {
         let text = op.cast(&text, dtype)?;
         // The spatial scheduler repeats a scalar time across the frame batch.
         // Motion blocks take one time per clip and expand it internally.
-        let step = if flat && !dynamic {
+        let step = if flat && !shared_step {
             use nxrt_mobius::builder::Input;
             let times = op.reshape_to(&step, &[batch as i64, frames as i64])?;
             op.onnx(
