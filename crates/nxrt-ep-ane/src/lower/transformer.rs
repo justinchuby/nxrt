@@ -58,6 +58,8 @@ pub(crate) enum Mask<'a> {
     // Numeric visibility, one for an allowed key. The caller checks that
     // every query has a visible key before dispatching this specialization.
     Visible(&'a Tensor),
+    // ONNX also permits rows with no visible keys.
+    Boolean(&'a Tensor),
 }
 
 // Keep the key axis intact for softmax. Size the initial split from the
@@ -196,13 +198,21 @@ pub(crate) fn attention(
                     &b.constant(&[f32::NEG_INFINITY], [1])?,
                 )?
             }
-            Mask::Visible(m) => b.select(
+            Mask::Visible(m) | Mask::Boolean(m) => b.select(
                 &b.greater_than(m, &b.constant(&[0.], [1])?)?,
                 &scores,
                 &b.constant(&[f32::NEG_INFINITY], [1])?,
             )?,
         };
         let weights = b.soft_max(&scores, -1)?;
+        // Softmax of a fully hidden row can be NaN. Select rather than
+        // multiply by zero so it contributes exactly zero to the result.
+        let weights = if let Mask::Boolean(m) = mask {
+            let zero = b.constant(&[0.], [1])?;
+            b.select(&b.greater_than(m, &zero)?, &weights, &zero)?
+        } else {
+            weights
+        };
         let weights = b.reshape(&weights, [batch, kh, rows, t])?;
         let out = b.matrix_multiplication(&weights, v, false, false)?;
         b.reshape(&out, [batch, h, s, vd])

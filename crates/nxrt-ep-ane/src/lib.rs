@@ -220,7 +220,7 @@ impl AneExecutionProvider {
         Ok((plan, dtype))
     }
 
-    /// Explicit FP16 compute with FP32 ports and optional singleton INT64
+    /// Explicit FP16 compute with FP32 ports, BOOL masks and optional singleton INT64
     /// feeds whose values are explicitly cast to FP32. Specializes a symbolic
     /// leading batch to one and validates that contract on every invocation.
     pub fn compile_fp32_with_fp16_compute(&self, g: &Graph) -> Result<Box<dyn Kernel>> {
@@ -408,6 +408,22 @@ impl FeedSpec {
         let i = self.index;
         let dense = host::dense_bytes(v)?;
         let bytes = dense.as_ref();
+        if self.dtype == DataType::Bool {
+            if buf.spec().element_count() != bytes.len() || self.fourier.is_some() {
+                return Err(error(format!(
+                    "mask input {i} requires one surface lane per Bool"
+                )));
+            }
+            let values = bytes.iter().map(|&byte| f32::from(byte != 0));
+            if !buf.spec().is_contiguous() {
+                return buf.write(&values.collect::<Vec<_>>()).map_err(error);
+            }
+            let mut dst = buf.as_f32_slice_mut().map_err(error)?;
+            for (lane, value) in dst.iter_mut().zip(values) {
+                *lane = value;
+            }
+            return Ok(());
+        }
         let converted;
         let bytes = if self.dtype == DataType::Int64 {
             let value = i64::from_ne_bytes(

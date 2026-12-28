@@ -547,6 +547,17 @@ pub(super) fn op(
     args: &[Tensor],
     materialize: bool,
 ) -> Result<Tensor> {
+    op_with_mask(b, n, version, args, materialize, None)
+}
+
+pub(super) fn op_with_mask(
+    b: &Builder,
+    n: &Node,
+    version: u64,
+    args: &[Tensor],
+    materialize: bool,
+    visible: Option<&Tensor>,
+) -> Result<Tensor> {
     if n.domain() == "ai.onnx.ml" && n.op_type == "TreeEnsemble" && n.overload.is_empty() {
         return tree::lower(b, n, version, args);
     }
@@ -639,7 +650,12 @@ pub(super) fn op(
                 .attr("scale")
                 .map(|a| a.as_float().ok_or_else(unsupported))
                 .transpose()?;
-            let mask = if causal { Mask::Causal } else { Mask::None };
+            let mask = match (causal, visible) {
+                (true, Some(_)) => return Err(unsupported()),
+                (false, Some(m)) => Mask::Boolean(m),
+                (true, None) => Mask::Causal,
+                (false, None) => Mask::None,
+            };
             let heads = |key| {
                 n.attr(key)
                     .and_then(|a| a.as_int())

@@ -1999,10 +1999,74 @@ fn causal_state_checks_dilation_and_live_history() {
     }
 }
 
+fn visibility_graph(dtype: DataType) -> Graph {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let q = g.create_value(DataType::Float32, static_shape([1, 2, 2, 8]));
+    let [k, v] =
+        std::array::from_fn(|_| g.create_value(DataType::Float32, static_shape([1, 1, 3, 8])));
+    let raw = g.create_value(dtype, static_shape([1, 2, 3]));
+    g.set_inputs(vec![q, k, v, raw]);
+    let axes = weight(&mut g, DataType::Int64, &[1], &[1i64]);
+    let mask = g.create_value(dtype, static_shape([1, 1, 2, 3]));
+    g.insert_node(Node::new(
+        NodeId(0),
+        "Unsqueeze",
+        vec![Some(raw), Some(axes)],
+        vec![mask],
+    ));
+    let y = op(&mut g, "Attention", &[q, k, v, mask], &[1, 2, 2, 8], &[]);
+    g.add_output(y);
+    g
+}
+
+#[test]
+fn boolean_visibility_requires_predicate_consumers() {
+    let mut g = visibility_graph(DataType::Bool);
+    plan(&g).unwrap();
+    let attn = g.value(g.outputs()[0]).producer().unwrap();
+    let mask = g.node(attn).inputs()[3].unwrap();
+    g.node_mut(attn)
+        .attributes_mut()
+        .insert("is_causal".into(), Attribute::Int(1));
+    assert!(plan(&g).is_err());
+    g.node_mut(attn).attributes_mut().clear();
+    g.add_output(mask);
+    assert!(plan(&g).is_err());
+    assert!(plan(&visibility_graph(DataType::Float32)).is_err());
+}
+
+#[test]
+#[ignore = "requires Apple Neural Engine"]
+fn native_boolean_visibility_zeroes_all_hidden_rows() {
+    let mut g = visibility_graph(DataType::Bool);
+    let attn = g.value(g.outputs()[0]).producer().unwrap();
+    let mask = g.node(attn).inputs()[3].unwrap();
+    let yes = weight(&mut g, DataType::Float32, &[1, 1, 2, 3], &[2f32; 6]);
+    let no = weight(&mut g, DataType::Float32, &[1], &[-1f32]);
+    let w = op(&mut g, "Where", &[mask, yes, no], &[1, 1, 2, 3], &[]);
+    g.add_output(w);
+    let values = [[2.; 8], [8.; 8], [4.; 8]].concat();
+    let out = run_native_inputs(
+        g,
+        &[&[0.; 32], &[0.; 24], &values],
+        Some(&[1, 0, 1, 0, 0, 0]),
+    );
+    for head in out[0].chunks_exact(16) {
+        assert!(head[..8].iter().all(|&v| (v - 3.).abs() < 0.01), "{head:?}");
+        assert_eq!(head[8..], [0.; 8]);
+    }
+    assert_eq!(out[1], [2., -1., 2., -1., -1., -1.]);
+}
+
 fn run_native(g: Graph, data: &[&[f32]]) -> Vec<Vec<f32>> {
+    run_native_inputs(g, data, None)
+}
+
+fn run_native_inputs(g: Graph, data: &[&[f32]], mask: Option<&[u8]>) -> Vec<Vec<f32>> {
     use nxrt_ep_api::{DevicePtr, DevicePtrMut, TensorMut, TensorView};
     use nxrt_ir::{DeviceId, compute_contiguous_strides};
-    assert_eq!(data.len(), g.inputs().len());
+    assert_eq!(data.len() + usize::from(mask.is_some()), g.inputs().len());
     let k = crate::AneExecutionProvider::default()
         .compile_fp32_with_fp16_compute(&g)
         .unwrap();
@@ -2013,7 +2077,7 @@ fn run_native(g: Graph, data: &[&[f32]]) -> Vec<Vec<f32>> {
     };
     let feeds = g.inputs().iter().map(layout).collect::<Vec<_>>();
     let dst = g.outputs().iter().map(layout).collect::<Vec<_>>();
-    let inputs = feeds
+    let mut inputs = feeds
         .iter()
         .zip(data)
         .map(|((d, s), x)| {
@@ -2027,6 +2091,17 @@ fn run_native(g: Graph, data: &[&[f32]]) -> Vec<Vec<f32>> {
             )
         })
         .collect::<Vec<_>>();
+    if let Some(mask) = mask {
+        let (d, s) = feeds.last().unwrap();
+        assert_eq!(d.iter().product::<usize>(), mask.len());
+        inputs.push(TensorView::new(
+            DevicePtr(mask.as_ptr().cast()),
+            DataType::Bool,
+            d,
+            s,
+            DeviceId::cpu(),
+        ));
+    }
     let mut out = dst
         .iter()
         .map(|(d, _)| vec![0f32; d.iter().product()])
