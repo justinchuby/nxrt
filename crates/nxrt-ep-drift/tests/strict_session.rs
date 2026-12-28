@@ -27275,6 +27275,49 @@ fn strict_selection_scans_keep_indices_and_visible_prefixes() -> anyhow::Result<
 
 #[test]
 #[ignore = "requires built Drift plugin and native backend libraries"]
+fn strict_signed_unary_words() -> anyhow::Result<()> {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let count = Dim::Symbolic(g.intern_symbol("count"));
+    let mut port = |name| g.create_named_value(name, DataType::Int64, vec![count]);
+    let x = port("x");
+    let neg = port("neg");
+    let abs = port("abs");
+    g.set_inputs(vec![x]);
+    g.set_outputs(vec![neg, abs]);
+    for (id, op, out) in [(0, "Neg", neg), (1, "Abs", abs)] {
+        g.insert_node(Node::new(NodeId(id), op, vec![Some(x)], vec![out]));
+    }
+    let mut session = strict_test_builder()?(g)?;
+    let values = [
+        i64::MIN,
+        i64::MAX,
+        -1,
+        0,
+        1,
+        -(1 << 32),
+        1 << 32,
+        -(1 << 49) + 1,
+        (1 << 55) + 7,
+    ];
+    for n in [9, 2, 0, 7] {
+        let v = &values[..n];
+        let x = Tensor::from_i64(&[n], v)?;
+        let out = session.run(&[("x", &x)])?;
+        assert_eq!(
+            out[0].to_vec_i64(),
+            v.iter().copied().map(i64::wrapping_neg).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            out[1].to_vec_i64(),
+            v.iter().copied().map(i64::wrapping_abs).collect::<Vec<_>>()
+        );
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
 fn strict_high_rank_broadcast_views() -> anyhow::Result<()> {
     let mut g = Graph::new();
     g.set_opset_import("", 29);

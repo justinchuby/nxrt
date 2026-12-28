@@ -199,6 +199,16 @@ pub(super) fn prepare(
     from_parts(backend, name, Program::Pointwise(code), arity, None)
 }
 
+pub(super) fn prepare_signed_unary(
+    backend: Arc<Backend>,
+    name: String,
+    op: super::bitwise::SignedUnary,
+) -> Box<dyn Kernel> {
+    let program = Program::Pointwise(op.float);
+    let paired = op.prepare(Arc::clone(&backend));
+    from_parts(backend, name, program, 1, Some(Mutex::new(paired)))
+}
+
 pub(super) fn prepare_word_arithmetic(
     backend: Arc<Backend>,
     name: String,
