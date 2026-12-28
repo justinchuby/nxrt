@@ -22,6 +22,27 @@ pub(super) struct NodeDecision {
     ranked_alternatives: Vec<RankedCandidate>,
 }
 
+impl NodeDecision {
+    fn for_owner(&self, ep: EpId) -> Option<RankedCandidate> {
+        if self.selected.ep == ep {
+            Some(self.selected)
+        } else {
+            // Pinned decisions have no alternatives.
+            self.ranked_alternatives
+                .iter()
+                .find(|alt| alt.ep == ep)
+                .copied()
+        }
+    }
+}
+
+pub(super) struct IndependentSelection {
+    pub(super) plan: HeterogeneousPlan,
+    pub(super) cost: LoweredCoverCost,
+    pub(super) decisions: HashMap<NodeId, NodeDecision>,
+    pub(super) by_cost: bool,
+}
+
 pub(super) struct RankingInputs<'a> {
     pub(super) graph: &'a Graph,
     pub(super) analyses: &'a HashMap<NodeId, NodeWorkloadAnalysis>,
@@ -223,22 +244,128 @@ impl PlacementPlanner {
         })
     }
 
-    pub(super) fn rank_independent_regions<'a>(
+    pub(super) fn select_independent_cover<'a>(
+        &'a self,
+        providers: &[ProviderPlacement],
+        regions: impl Iterator<Item = Result<RegionCandidates<'a>>>,
+        topo_order: &[NodeId],
+        mut inputs: RankingInputs<'_>,
+    ) -> Result<IndependentSelection> {
+        let mut decisions = self.rank_independent_regions(regions, topo_order, &mut inputs)?;
+        let graph = inputs.graph;
+        let mut plan = plan_assigned(std::borrow::Cow::Borrowed(graph), false, providers, |id| {
+            decisions.get(&id).map(|dec| dec.selected.ep)
+        })?;
+        let price = |cover: &HeterogeneousPlan| {
+            self.price_cover(graph, cover, |part| {
+                let candidate = self
+                    .candidates
+                    .iter()
+                    .find(|c| c.ep == part.ep)
+                    .ok_or_else(|| {
+                        SessionError::Internal(format!(
+                            "unknown independent region owner EpId({})",
+                            part.ep.0
+                        ))
+                    })?;
+                let dispatch =
+                    Cost::region_dispatch(self.region_dispatch_overhead(candidate, part.device));
+                Ok(part.nodes.iter().try_fold(dispatch, |total, id| {
+                    total.checked_add(decisions[id].for_owner(part.ep)?.compute_cost?)
+                }))
+            })
+        };
+        let mut cost = price(&plan)?;
+        let mut winner = None;
+        // Greedy entry pricing cannot amortize a dispatch across future
+        // launches. Compare at most one complete assignment per provider,
+        // using only the offers already admitted for every source node.
+        if providers.len() > 1
+            && self.control.effective_preferences() == (1.0, KvPlacementPreference::Auto)
+            && cost.comparable_time().is_some()
+        {
+            for (candidate, slot) in self.candidates.iter().zip(providers) {
+                let ep = candidate.ep;
+                if decisions.values().all(|dec| dec.selected.ep == ep) {
+                    continue;
+                }
+                // One dispatch is an optimistic floor. Only build the actual
+                // cuts if even this floor could strictly beat the incumbent.
+                let dispatch = Cost::region_dispatch(
+                    self.region_dispatch_overhead(candidate, candidate.provider.device_id()),
+                );
+                let floor = decisions.values().try_fold(dispatch, |total, dec| {
+                    total.checked_add(dec.for_owner(ep)?.compute_cost?)
+                });
+                if !floor.is_some_and(|estimate| {
+                    !estimate.is_lower_bound
+                        && cost
+                            .comparable_time()
+                            .is_some_and(|best| estimate.time < best)
+                }) {
+                    continue;
+                }
+                if let Some(limit) = inputs.effective_budgets.get(&ep).copied().flatten() {
+                    let mut footprint = ModeledFootprint::default();
+                    for id in topo_order {
+                        footprint.include(&inputs.analyses[id], inputs.init_byte_sizes);
+                    }
+                    let credit = Self::shared_credit(
+                        inputs.held,
+                        ep,
+                        inputs.shared_weights,
+                        &footprint.initializers,
+                    );
+                    if footprint.total_bytes(credit) > limit {
+                        continue;
+                    }
+                }
+                let trial = plan_assigned(
+                    std::borrow::Cow::Borrowed(graph),
+                    false,
+                    std::slice::from_ref(slot),
+                    |_| Some(ep),
+                )?;
+                let estimate = price(&trial)?;
+                if estimate.is_cheaper_than(&cost) {
+                    plan = trial;
+                    cost = estimate;
+                    winner = Some(ep);
+                }
+            }
+        }
+        if let Some(ep) = winner {
+            for dec in decisions.values_mut() {
+                dec.selected = dec.for_owner(ep).expect("complete cover priced every node");
+                if !dec.pinned {
+                    dec.rationale = PlacementRationale::CheaperRegionCover;
+                }
+            }
+        }
+        Ok(IndependentSelection {
+            plan,
+            cost,
+            decisions,
+            by_cost: winner.is_some(),
+        })
+    }
+
+    fn rank_independent_regions<'a>(
         &'a self,
         regions: impl Iterator<Item = Result<RegionCandidates<'a>>>,
         topo_order: &[NodeId],
-        inputs: RankingInputs<'_>,
+        inputs: &mut RankingInputs<'_>,
     ) -> Result<HashMap<NodeId, NodeDecision>> {
         let RankingInputs {
             graph: planned_graph,
             analyses,
             excluded,
-            mut pins,
+            ref mut pins,
             effective_budgets,
             init_byte_sizes,
             shared_weights,
             held,
-        } = inputs;
+        } = *inputs;
 
         let phase = self.control.phase;
         let phase_ov = self.control.active_override();
@@ -329,8 +456,22 @@ impl PlacementPlanner {
                 let transfer_cost = selected
                     .inbound_cost(self, planned_graph, &inputs, cand)
                     .filter(|cost| !cost.is_lower_bound);
-                compute_known &= compute_cost.is_some_and(|cost| !cost.is_lower_bound);
-                links_known &= transfer_cost.is_some();
+                // Price entry into a new region, including the graph root.
+                // A local producer can extend its region. Convex cuts and
+                // budget moves are priced from the final cover below.
+                let work = compute_cost.and_then(|cost| {
+                    if inputs.iter().any(|(_, producer)| producer.ep == cand.ep) {
+                        Some(cost)
+                    } else {
+                        Cost::region_dispatch(
+                            self.region_dispatch_overhead(cand, cand.provider.device_id()),
+                        )
+                        .checked_add(cost)
+                    }
+                });
+                compute_known &= work.is_some_and(|cost| !cost.is_lower_bound);
+                let increment = work.and_then(|cost| cost.checked_add(transfer_cost?));
+                links_known &= increment.is_some();
                 let ridge = analysis.structure.compute_dtype.and_then(|dt| {
                     let eff = self.effective_device_profile(cand, cand.provider.device_id());
                     let bw = eff
@@ -339,7 +480,7 @@ impl PlacementPlanner {
                     let tp = eff.compute_throughput.get(dt)?;
                     (bw > 0.0 && tp > 0.0).then_some(tp / bw)
                 });
-                raw_evals.push((cand, cand_idx, compute_cost, transfer_cost, regime, ridge));
+                raw_evals.push((cand, cand_idx, compute_cost, increment, regime, ridge));
             }
 
             let primary_upstream_ep = inputs.first().map(|(_, producer)| producer.ep);
@@ -351,25 +492,14 @@ impl PlacementPlanner {
                     || kv_pref == KvPlacementPreference::Auto
                     || analysis.workload_class != WorkloadClass::Attention);
 
-            for (cand, cand_idx, compute_cost, transfer_cost, regime, ridge) in raw_evals {
+            for (cand, cand_idx, compute_cost, increment, regime, ridge) in raw_evals {
                 let is_host = cand.provider.device_id().is_host_accessible();
                 let is_discrete =
                     cand.hardware_profile.memory_topology == MemoryTopology::DiscreteDevice;
                 let inc_bytes = node_incremental_bytes(cand, analysis);
 
-                let (mut score, mut rationale) = if compare_costs
-                    && let (Some(compute), Some(transfer)) = (compute_cost, transfer_cost)
-                {
-                    let comp_s = compute.time.as_secs_f64();
-                    let xfer_s = transfer.time.as_secs_f64();
-                    let switch_s = if primary_upstream_ep.is_some_and(|up| up != cand.ep) {
-                        cand.hardware_profile
-                            .effective_dispatch_overhead()
-                            .as_secs_f64()
-                    } else {
-                        0.0
-                    };
-                    let total_s = comp_s + xfer_s + switch_s;
+                let (mut score, mut rationale) = if compare_costs && let Some(cost) = increment {
+                    let total_s = cost.time.as_secs_f64();
                     let latency_weight = 0.1 + 1.9 * (bias as f64);
                     let mut s = total_s * latency_weight;
 
@@ -495,7 +625,7 @@ impl PlacementPlanner {
                 scored.push(ScoredCandidate {
                     cand,
                     cand_idx,
-                    unpriced_copy: compare_costs && transfer_cost.is_none(),
+                    unpriced_copy: compare_costs && increment.is_none(),
                     score,
                     compute_cost,
                     regime,

@@ -311,11 +311,6 @@ impl EpHardwareProfile {
         }
     }
 
-    /// Effective per-partition dispatch overhead (`Duration::ZERO` if unmeasured).
-    pub fn effective_dispatch_overhead(&self) -> Duration {
-        self.dispatch_overhead.unwrap_or(Duration::ZERO)
-    }
-
     /// Active parallelism to query for bandwidth lookups (always `>= 1`).
     pub fn effective_parallelism(&self) -> u32 {
         self.default_parallelism.max(1)

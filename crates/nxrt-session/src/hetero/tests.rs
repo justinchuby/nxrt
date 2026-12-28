@@ -15571,7 +15571,7 @@ fn region_cost_borrows_only_from_the_certified_cpu_instance() {
         EpCandidate::new(
             slot.ep,
             slot.provider.clone(),
-            EpHardwareProfile::from_device_profile(profile),
+            EpHardwareProfile::from_device_profile(profile).with_dispatch_overhead(Duration::ZERO),
         )
     };
     for (owner, borrow) in [(cpu_slot(1), false), (cpu, true)] {
