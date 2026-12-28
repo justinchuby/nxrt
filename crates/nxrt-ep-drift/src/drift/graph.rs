@@ -288,17 +288,23 @@ fn specialize_gguf_for_graph(node: &Node) -> Option<Node> {
     }
 }
 
+enum CenteredNorm {
+    Layer,
+    Instance,
+    Group,
+}
+
 fn normalize_centered(
     builder: &mut Builder,
     x: &Value,
     mask: u32,
     eps: f32,
-    recenter: bool,
+    kind: CenteredNorm,
 ) -> Result<Value> {
     let mean = builder.reduce(crate::drift::builder::Reduction::Mean, x, mask)?;
     let centered = builder.binary(Binary::Sub, x, &mean)?;
     // Match the channel kernel's residual-mean correction for large offsets.
-    let centered = if recenter {
+    let centered = if matches!(kind, CenteredNorm::Instance) {
         let residual = builder.reduce(crate::drift::builder::Reduction::Mean, &centered, mask)?;
         builder.binary(Binary::Sub, &centered, &residual)?
     } else {
@@ -309,11 +315,26 @@ fn normalize_centered(
     let eps_c = builder.constant(Tensor::new([1; 4], Scalar::F32)?, &eps.to_le_bytes())?;
     let var_eps = builder.binary(Binary::Add, &var, &eps_c)?;
     let std = builder.unary(Unary::Sqrt, &var_eps)?;
-    builder.binary(Binary::Div, &centered, &std)
+    if matches!(kind, CenteredNorm::Group) {
+        // Match RegionProgram::normalize_rows, including the rounding
+        // of the inverse before multiplication on deep residual paths.
+        let one = builder.constant(Tensor::new([1; 4], Scalar::F32)?, &1f32.to_le_bytes())?;
+        let one = expand_wire(builder, &one, std.shape())?;
+        let inverse = builder.binary(Binary::Div, &one, &std)?;
+        builder.binary(Binary::Mul, &centered, &inverse)
+    } else {
+        builder.binary(Binary::Div, &centered, &std)
+    }
 }
 
-fn graph_instance_norm(graph: &Graph, node: &Node, version: u64) -> Option<f32> {
-    if node.op_type != "InstanceNormalization" {
+fn graph_channel_norm(graph: &Graph, node: &Node, version: u64) -> Option<f32> {
+    if node.op_type != "InstanceNormalization"
+        && !(node.op_type == "GroupNormalization"
+            && version >= 21
+            && node
+                .attr("stash_type")
+                .is_none_or(|v| v.as_int() == Some(1)))
+    {
         return None;
     }
     let spec = crate::layer_normalization::Spec::channel(node, graph, version)?;
@@ -859,7 +880,7 @@ fn admits_source_node<'g>(
         || graph_dft(graph, effective).is_some()
         || admits_float_operator(graph, effective, version)
         || is_graph_layer_norm(effective, version)
-        || graph_instance_norm(graph, effective, version).is_some()
+        || graph_channel_norm(graph, effective, version).is_some()
         || is_graph_resize(graph, effective)
         || (effective.op_type == "ConstantOfShape"
             && matches!(
@@ -11303,6 +11324,12 @@ fn emit(
             &logical_shape(graph, output)?,
         );
     }
+    if is_graph_resize(graph, node) {
+        let [x] = inputs else {
+            return Err(unsupported(node, "Resize expects one data operand"));
+        };
+        return emit_graph_resize(graph, builder, node, x, output);
+    }
     if node
         .input_values()
         .chain([output])
@@ -11324,12 +11351,6 @@ fn emit(
         }
         return crate::rotary::Rotary::emit_graph(builder, node, version, inputs, &shapes, &dtypes)
             .map_err(|error| unsupported(node, error));
-    }
-    if is_graph_resize(graph, node) {
-        let [x] = inputs else {
-            return Err(unsupported(node, "Resize expects one data operand"));
-        };
-        return emit_graph_resize(graph, builder, node, x, output);
     }
     if crate::dropout::Dropout::legacy_identity(node, version)
         && let [x] = inputs
@@ -11705,8 +11726,8 @@ MAIN_FUNCTION($0) {{
             }
             .map(|mut outs| outs.pop().expect("gelu output"))
         }
-        ("InstanceNormalization", [x, scale, bias])
-            if let Some(eps) = graph_instance_norm(graph, node, version) =>
+        ("InstanceNormalization" | "GroupNormalization", [x, scale, bias])
+            if let Some(eps) = graph_channel_norm(graph, node, version) =>
         {
             let channels = first[1];
             if logical_shape(graph, output)? != first
@@ -11715,7 +11736,7 @@ MAIN_FUNCTION($0) {{
             {
                 return Err(unsupported(
                     node,
-                    "InstanceNormalization requires matching output and per-channel scale and bias",
+                    "channel normalization requires matching output and per-channel scale and bias",
                 ));
             }
             // The wire format right-aligns logical axes. Keep N and C,
@@ -11726,7 +11747,20 @@ MAIN_FUNCTION($0) {{
             let mask = (0b1111 << (channel_axis + 1)) & 0b1111;
             let scale = builder.reshape(scale, affine)?;
             let bias = builder.reshape(bias, affine)?;
-            let normed = normalize_centered(builder, x, mask, eps, true)?;
+            let normed = if node.op_type == "GroupNormalization" {
+                // Normalize a contiguous row per (batch, group), then
+                // restore logical channels before the per-channel affine.
+                let shapes = [first.clone(), vec![channels], vec![channels]];
+                let matrix = crate::region::Normalization::new(node, version, &shapes)
+                    .and_then(|spec| spec.group_matrix())
+                    .ok_or_else(|| unsupported(node, "invalid grouped normalization geometry"))?;
+                let rows = builder.reshape(x, matrix)?;
+                let normalized =
+                    normalize_centered(builder, &rows, 0b1000, eps, CenteredNorm::Group)?;
+                builder.reshape(&normalized, x.shape())?
+            } else {
+                normalize_centered(builder, x, mask, eps, CenteredNorm::Instance)?
+            };
             let scaled = builder.binary(Binary::Mul, &normed, &scale)?;
             builder.binary(Binary::Add, &scaled, &bias)
         }
@@ -11758,7 +11792,7 @@ MAIN_FUNCTION($0) {{
                     mask |= 1u32 << (4 - kept.len() + slot);
                 }
             }
-            let normed = normalize_centered(builder, x, mask, eps, false)?;
+            let normed = normalize_centered(builder, x, mask, eps, CenteredNorm::Layer)?;
             let scale_shape = logical_shape(graph, node.inputs()[1].unwrap())?;
             let scale_wire = aligned_wire(&scale_shape, &first)
                 .ok_or_else(|| unsupported(node, "LayerNormalization scale exceeds BHWC limits"))?;
@@ -11856,6 +11890,7 @@ MAIN_FUNCTION($0) {{
             }?;
             Ok(result[0].clone())
         }
+        ("Tanh", [x]) if attributes.is_empty() && version >= 6 => builder.unary(Unary::Tanh, x),
         ("Log", [x]) if attributes.is_empty() && version >= 6 => builder.unary(Unary::Log, x),
         ("Exp", [x]) if attributes.is_empty() && version >= 6 => builder.unary(Unary::Exp, x),
         ("Abs", [x]) if attributes.is_empty() && version >= 6 => builder.unary(Unary::Abs, x),
@@ -12051,7 +12086,7 @@ fn admits_float_operator(graph: &Graph, node: &Node, version: u64) -> bool {
                 && node.attributes.is_empty()
                 && matches!(node.inputs(), [Some(_), Some(_)])
         }
-        "Log" | "Exp" => {
+        "Log" | "Exp" | "Tanh" => {
             version >= 6 && node.attributes.is_empty() && matches!(node.inputs(), [Some(_)])
         }
         _ => false,
@@ -12913,6 +12948,20 @@ fn constant_f32_vec(graph: &Graph, node: &Node, slot: usize) -> Result<Vec<f32>>
     ))
 }
 
+fn resize_axes(node: &Node, version: u64, rank: usize) -> Option<Vec<usize>> {
+    match node.attr("axes") {
+        None => Some((0..rank).collect()),
+        Some(attr) if version >= 18 && rank <= 4 => {
+            let axes = attr.as_ints()?;
+            if axes.is_empty() {
+                return None;
+            }
+            nxrt_ir::squeeze::normalize_axes(axes, rank).ok()
+        }
+        _ => None,
+    }
+}
+
 fn is_graph_resize(graph: &Graph, node: &Node) -> bool {
     if !node.is_default_domain()
         || node.op_type != "Resize"
@@ -12957,6 +13006,9 @@ fn is_graph_resize(graph: &Graph, node: &Node) -> bool {
         return false;
     }
     if node.attr("axes").is_some()
+        && !graph.value(*x_id).tensor_shape().is_some_and(|shape| {
+            resize_axes(node, graph.effective_opset(node).unwrap_or(0), shape.len()).is_some()
+        })
         || node
             .attr("keep_aspect_ratio_policy")
             .and_then(|a| a.as_str())
@@ -12999,23 +13051,42 @@ fn emit_graph_resize(
     if in_shape.len() != out_shape.len() || in_shape.contains(&0) || out_shape.contains(&0) {
         return Err(unsupported(node, "Resize rank mismatch or empty shape"));
     }
-    let scales: Vec<f32> = if node.inputs().get(2).copied().flatten().is_some() {
-        let s = constant_f32_vec(graph, node, 2)?;
-        if s.len() != in_shape.len() || s.iter().any(|&v| !v.is_finite() || v <= 0.0) {
+    let axes = resize_axes(
+        node,
+        graph.effective_opset(node).unwrap_or(0),
+        in_shape.len(),
+    )
+    .ok_or_else(|| unsupported(node, "invalid Resize axes"))?;
+    // Controls follow the declared axis order, not sorted wire order.
+    let mut scales = vec![1.0f32; in_shape.len()];
+    if node.inputs().get(2).copied().flatten().is_some() {
+        let raw = constant_f32_vec(graph, node, 2)?;
+        if raw.len() != axes.len() || raw.iter().any(|&v| !v.is_finite() || v <= 0.) {
             return Err(unsupported(node, "Resize invalid scales"));
         }
-        s
+        for (&axis, scale) in axes.iter().zip(raw) {
+            scales[axis] = scale;
+        }
     } else {
         let sizes = constant_i64(graph, node, 3)?;
-        if sizes.len() != in_shape.len() {
+        if sizes.len() != axes.len() {
             return Err(unsupported(node, "Resize invalid sizes"));
         }
-        in_shape
-            .iter()
-            .zip(&sizes)
-            .map(|(&i, &o)| o as f32 / i as f32)
-            .collect()
-    };
+        for (&axis, size) in axes.iter().zip(sizes) {
+            if usize::try_from(size).ok() != Some(out_shape[axis]) {
+                return Err(unsupported(node, "Resize sizes disagree with output"));
+            }
+            scales[axis] = size as f32 / in_shape[axis] as f32;
+        }
+    }
+    if in_shape
+        .iter()
+        .zip(&out_shape)
+        .enumerate()
+        .any(|(i, (a, b))| a != b && !axes.contains(&i))
+    {
+        return Err(unsupported(node, "Resize changed an unselected axis"));
+    }
     let kept = retained_axes(&out_shape);
     if kept.len() > 4 {
         return Err(unsupported(node, "Resize exceeds four non-unit axes"));
@@ -18102,6 +18173,171 @@ fn metal_direct_gemm_preserves_batch_axes() -> anyhow::Result<()> {
                 .sum();
             assert_eq!(*value, reference);
         }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+fn grouped_resize_graph() -> Graph {
+    use nxrt_ir::{Attribute, TensorData, static_shape};
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let [x, y, z] =
+        std::array::from_fn(|_| g.create_value(DataType::Float32, static_shape([2, 4, 1, 3])));
+    let [scale, bias] =
+        std::array::from_fn(|_| g.create_value(DataType::Float32, static_shape([4])));
+    let out = g.create_value(DataType::Float32, static_shape([2, 4, 2, 9]));
+    let sizes = g.create_value(DataType::Int64, static_shape([2]));
+    g.set_initializer(
+        sizes,
+        WeightRef::Inline(
+            TensorData::from_raw(
+                DataType::Int64,
+                vec![2],
+                [9i64, 2].into_iter().flat_map(i64::to_le_bytes).collect(),
+            )
+            .into(),
+        ),
+    );
+    let mut norm = Node::new(
+        NodeId(0),
+        "GroupNormalization",
+        vec![Some(x), Some(scale), Some(bias)],
+        vec![y],
+    );
+    norm.attributes
+        .insert("num_groups".into(), Attribute::Int(2));
+    g.insert_node(norm);
+    g.insert_node(Node::new(NodeId(1), "Tanh", vec![Some(y)], vec![z]));
+    let mut resize = Node::new(
+        NodeId(2),
+        "Resize",
+        vec![Some(z), None, None, Some(sizes)],
+        vec![out],
+    );
+    resize
+        .attributes
+        .insert("axes".into(), Attribute::Ints(vec![-1, 2]));
+    g.insert_node(resize);
+    g.set_inputs(vec![x, scale, bias]);
+    g.set_outputs(vec![out]);
+    g
+}
+
+#[test]
+fn grouped_resize_checks_precision_and_axis_order() {
+    use nxrt_ir::Attribute;
+    let mut g = grouped_resize_graph();
+    assert!(admits_source(&g));
+    let resize = g.value(g.outputs()[0]).producer().unwrap();
+    assert_eq!(resize_axes(g.node(resize), 29, 4), Some(vec![3, 2]));
+    assert_eq!(resize_axes(g.node(resize), 17, 4), None);
+    g.node_mut(resize)
+        .attributes_mut()
+        .insert("axes".into(), Attribute::Ints(vec![2, -2]));
+    assert!(!admits_source(&g));
+    let mut g = grouped_resize_graph();
+    let norm = g
+        .nodes()
+        .values()
+        .find(|n| n.op_type == "GroupNormalization")
+        .unwrap()
+        .id();
+    for (key, value) in [("stash_type", 10), ("num_groups", 3)] {
+        g.node_mut(norm)
+            .attributes_mut()
+            .insert(key.into(), Attribute::Int(value));
+        assert!(!admits_source(&g));
+        g.node_mut(norm).attributes_mut().remove(key);
+    }
+}
+
+#[test]
+#[ignore = "requires the native Drift Metal backend"]
+fn metal_grouped_resize_preserves_batches_and_affine_channels() -> anyhow::Result<()> {
+    let data = (0..24).map(|i| i as f32 - 12.).collect::<Vec<_>>();
+    let gain = [1., -0.5, 2., 0.25];
+    let bias = [0., 1., -1., 0.25];
+    let out = run_static_metal(&grouped_resize_graph(), &[&data, &gain, &bias])?;
+    assert_eq!(out.len(), 144);
+    for (i, &actual) in out.iter().enumerate() {
+        let channel = i / 18 % 4;
+        let col = (i % 9) / 3 + 3 * (channel % 2);
+        let normalized = (col as f32 - 2.5) / (35f32 / 12. + 1e-5).sqrt();
+        let expected = (normalized * gain[channel] + bias[channel]).tanh();
+        assert!(
+            (actual - expected).abs() < 2e-5,
+            "{i}: {actual} vs {expected}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the native Drift Metal backend"]
+fn metal_bfloat_filter_preserves_float_activations() -> anyhow::Result<()> {
+    use nxrt_ep_api::{DevicePtr, DevicePtrMut};
+    use nxrt_ir::{Attribute, DeviceId, static_shape};
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let shape = [1, 32, 8, 8];
+    let filter = [32, 32, 3, 3];
+    let x = g.create_value(DataType::Float32, static_shape(shape));
+    let raw = g.create_value(DataType::BFloat16, static_shape(filter));
+    let w = g.create_value(DataType::Float32, static_shape(filter));
+    let y = g.create_value(DataType::Float32, static_shape(shape));
+    let mut cast = Node::new(NodeId(0), "Cast", vec![Some(raw)], vec![w]);
+    cast.attributes.insert(
+        "to".into(),
+        Attribute::Int(DataType::Float32.to_onnx().into()),
+    );
+    g.insert_node(cast);
+    let mut conv = Node::new(NodeId(1), "Conv", vec![Some(x), Some(w)], vec![y]);
+    conv.attributes
+        .insert("pads".into(), Attribute::Ints(vec![1; 4]));
+    g.insert_node(conv);
+    g.set_inputs(vec![x, raw]);
+    g.set_outputs(vec![y]);
+    assert_eq!(half_conv_weight_casts(&g).get(&w), Some(&raw));
+
+    let path =
+        std::env::var_os(crate::BACKEND_PATH).ok_or_else(|| anyhow::anyhow!("select Metal"))?;
+    let backend = crate::Backend::load(std::path::Path::new(&path))?;
+    let kernel = prepare(backend.primitive_api.clone(), &g)?;
+    // Identity filter. The increment disappears when rounded to BF16.
+    let input = vec![1.0f32 + 1.0 / 512.0; 32 * 64];
+    let mut weights = vec![0u16; 32 * 32 * 9];
+    for c in 0..32 {
+        weights[(c * 32 + c) * 9 + 4] = 0x3f80;
+    }
+    let mut out = vec![0f32; input.len()];
+    kernel.execute(
+        &[
+            TensorView::new(
+                DevicePtr(input.as_ptr().cast()),
+                DataType::Float32,
+                &[1, 32, 8, 8],
+                &[2048, 64, 8, 1],
+                DeviceId::cpu(),
+            ),
+            TensorView::new(
+                DevicePtr(weights.as_ptr().cast()),
+                DataType::BFloat16,
+                &[32, 32, 3, 3],
+                &[288, 9, 3, 1],
+                DeviceId::cpu(),
+            ),
+        ],
+        &mut [TensorMut::new(
+            DevicePtrMut(out.as_mut_ptr().cast()),
+            DataType::Float32,
+            &[1, 32, 8, 8],
+            &[2048, 64, 8, 1],
+            DeviceId::cpu(),
+        )],
+    )?;
+    for (actual, expected) in out.iter().zip(input) {
+        assert_eq!(*actual, expected);
     }
     Ok(())
 }

@@ -1558,6 +1558,10 @@ pub(super) struct Normalization {
 }
 
 impl Normalization {
+    pub(crate) fn group_matrix(&self) -> Option<[i32; 4]> {
+        (self.kind == NormKind::Group && self.grouped_affine.is_none()).then_some(self.matrix)
+    }
+
     pub(crate) fn batch_parameters(&self) -> Option<([i32; 4], f32)> {
         (self.kind == NormKind::Batch).then_some((self.channel_shape, self.epsilon))
     }
