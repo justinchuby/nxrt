@@ -4212,12 +4212,25 @@ fn check_packed_group_normalization(
         for (opset, stash, shape) in [
             (18, None, &[2, 4, 1, 1, 3][..]),
             (21, None, &[2, 4, 1, 1, 3]),
+            (29, Some(1), &[2, 4, 9, 17]),
             (21, Some(10), &[2, 4, 1, 1, 3]),
             (21, Some(16), &[2, 4, 1, 1, 3]),
             (21, None, &[2, 4]),
             (21, None, &[2, 4, 0]),
         ] {
             let count: usize = shape.iter().product();
+            // Multiple SIMD groups, a partial final stripe, and a
+            // per-channel boundary inside each group. Dyadic inputs keep
+            // both moments exact regardless of the reduction tree.
+            let large;
+            let data = if count > data.len() {
+                large = (0..count)
+                    .map(|i| ((i % 9) as f32 - 4.) * 0.25 + (i / 306) as f32)
+                    .collect::<Vec<_>>();
+                &large[..]
+            } else {
+                &data[..]
+            };
             let affine = if opset < 21 { 2 } else { 4 };
             let spatial: usize = shape[2..].iter().product();
             let stat_dtype = stash.unwrap_or(if opset < 21 { input_stash } else { 1 });
@@ -4516,6 +4529,46 @@ fn check_packed_layer_normalization(
                 })
                 .collect::<Vec<_>>()
         };
+        // Exercise the last-axis packed shader with distinct row means,
+        // a non-power-of-two width and each optional affine signature.
+        for bias in [false, true] {
+            let shape = [2, 3, 96];
+            let offset = bias.then_some(&[96usize][..]);
+            let mut session = build(graph(dtype, &shape, &[96], offset, -1, &[]))?;
+            let input = (0..576)
+                .map(|i| (i % 3) as f32 - 1. + (i / 96) as f32)
+                .collect::<Vec<_>>();
+            let scales = (0..96)
+                .map(|i| round(0.75 + i as f32 / 100.))
+                .collect::<Vec<_>>();
+            let shifts = (0..96)
+                .map(|i| round((i % 5) as f32 / 7.))
+                .collect::<Vec<_>>();
+            let x = Tensor::from_raw(dtype, shape.to_vec(), &encode(&input))?;
+            let gamma = Tensor::from_raw(dtype, vec![96], &encode(&scales))?;
+            let beta = Tensor::from_raw(dtype, vec![96], &encode(&shifts))?;
+            let mut feeds = vec![("x", &x), ("scale", &gamma)];
+            if bias {
+                feeds.push(("bias", &beta));
+            }
+            let result = session.run(&feeds)?;
+            let expected = (0..576)
+                .map(|i| {
+                    let normalized = round(((i % 3) as f32 - 1.) * (2.0f32 / 3.).sqrt().recip());
+                    let scaled = round(normalized * scales[i % 96]);
+                    if bias {
+                        round(scaled + shifts[i % 96])
+                    } else {
+                        scaled
+                    }
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                result[0].as_bytes(),
+                encode(&expected),
+                "{dtype:?} bias={bias}"
+            );
+        }
         let data = [0.25, -1.5, 2.5, 0.75, -2., 3., 1., 4., -2., 2., 2.5, -1.].map(round);
         let scale_values = [1.234, 0.859, -0.71].map(round);
         let bias_values = [0.11, -0.3].map(round);

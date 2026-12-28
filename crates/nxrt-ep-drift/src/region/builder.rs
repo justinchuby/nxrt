@@ -710,6 +710,24 @@ impl<'a> Builder<'a> {
         )
     }
 
+    pub(crate) fn named_word_shader_workgroup(
+        &mut self,
+        inputs: &[(&CStr, Value)],
+        output: Shape,
+        grid: [i32; 3],
+        group: [u32; 3],
+        source: &str,
+    ) -> Result<Value> {
+        self.single_shader(
+            inputs,
+            output,
+            ShaderStorage::Int32,
+            Some(grid),
+            group,
+            source,
+        )
+    }
+
     fn single_shader(
         &mut self,
         inputs: &[(&CStr, Value)],
