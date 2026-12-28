@@ -1,0 +1,92 @@
+"""Offline checks for the Diffusers inventory audit."""
+
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+import audit_diffusers_inventory as audit
+
+
+class InventoryTests(unittest.TestCase):
+    def test_inherited_and_explicit_constructors(self):
+        with tempfile.TemporaryDirectory() as name:
+            source = Path(name)
+            models = source / "models"
+            pipelines = source / "pipelines"
+            models.mkdir()
+            pipelines.mkdir()
+            (models / "__init__.py").write_text(
+                "from .unets import UNet, MotionAdapter\n"
+                "from .transformers import Video\n"
+                "from .autoencoders import Codec\n"
+            )
+            (pipelines / "__init__.py").write_text(
+                "if TYPE_CHECKING:\n"
+                "    from .video import Child, Empty, Explicit\n"
+                "    from .deprecated import Old\n"
+            )
+            (pipelines / "video.py").write_text(
+                """
+raise RuntimeError("the audit must never import source")
+class Base(module.DiffusionPipeline):
+    def __init__(self, model: "UNet | Video", /, *, adapter: MotionAdapter): pass
+class Child(Mixin, Base): pass
+class Empty(Base):
+    def __init__(self): pass
+class Explicit(Base):
+    def __init__(self, *, model: Optional[Video], vae: Codec): pass
+class Old(Base): pass
+"""
+            )
+            self.assertEqual(
+                audit.inventory(source),
+                {"UNet": {"Child"}, "Video": {"Child", "Explicit"}},
+            )
+
+    def test_equal_totals_do_not_hide_changed_references(self):
+        expected = {"A": {"pipelines": ["First"]}, "B": {"pipelines": ["Second"]}}
+        actual = {"A": {"Second"}, "C": {"First"}}
+        self.assertEqual(
+            audit.drift(expected, actual),
+            ["- A First", "+ A Second", "- B Second", "+ C First"],
+        )
+
+    def test_log_requires_exact_passing_workflows_and_complete_run(self):
+        classes = {
+            "A": {"workflow": "video::joint"},
+            "B": {"workflow": "video::joint"},
+            "Pending": {"workflow": None},
+        }
+        case = "test tests::workflow::video::joint ... ok\n"
+        log = case + "test result: ok. 1 passed; 0 failed\n"
+        self.assertEqual(audit.check_log(classes, log), [])
+        self.assertTrue(audit.check_log(classes, case))
+        self.assertTrue(audit.check_log(classes, log + "test result: FAILED.\n"))
+        for bad in (
+            log.replace("joint", "joint_extra"),
+            log.replace("... ok", "... ignored"),
+        ):
+            self.assertEqual(len(audit.check_log(classes, bad)), 2)
+
+    def test_pinned_inventory(self):
+        baseline = json.loads(audit.BASELINE.read_text(encoding="utf-8"))
+        self.assertRegex(baseline["revision"], r"^[0-9a-f]{40}$")
+        classes = baseline["classes"]
+        self.assertEqual(len(classes), 75)
+        self.assertEqual(sum(len(r["pipelines"]) for r in classes.values()), 258)
+        for name, record in classes.items():
+            with self.subTest(name=name):
+                refs = record["pipelines"]
+                self.assertTrue(refs)
+                self.assertEqual(refs, sorted(set(refs)))
+                if record["workflow"] is not None:
+                    self.assertRegex(record["workflow"], r"^\w+(?:::\w+)*$")
+        self.assertEqual(
+            {name for name, r in classes.items() if r["workflow"] is None},
+            {"RFD4ProteinaTransformer"},
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

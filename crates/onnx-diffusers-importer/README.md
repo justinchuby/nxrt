@@ -1125,3 +1125,30 @@ match their respective latent input layouts. Clean video frames have
 zero predictions. All sound and action rows are noisy. This profile
 covers a single packed item. Tokenization, scheduling and codecs are
 external.
+
+## Auditing architecture coverage
+
+[Tracking issue #5740](https://github.com/justinchuby/nxrt/issues/5740) records the
+tested profiles. From the repository root, compare a local Diffusers checkout
+with the revision pinned in `scripts/diffusers_inventory.json` and verify
+the registered workflow tests against an importer test run.
+
+```sh
+bazelisk test //:onnx-diffusers-importer-test --test_env=RUST_MIN_STACK=16777216
+python3 scripts/audit_diffusers_inventory.py \
+  --source /path/to/diffusers/src/diffusers \
+  --test-log bazel-testlogs/onnx-diffusers-importer-test/test.log
+```
+
+Either flag can be used alone. The source audit parses Python without importing
+it. It compares class and pipeline pairs from constructor annotations on public,
+non-deprecated DiffusionPipeline subclasses, including inherited constructors
+and optional alternatives. It considers exported transformers and U-Nets and
+excludes the auxiliary components listed in the script. Dynamic registrations,
+custom code and unannotated parameters are outside this inventory.
+
+The log audit checks exact Rust workflow names. One parameterized test may
+cover several classes. A null entry marks an explicit gap and is reported on
+each run. Drift or a missing passing test fails the audit. Review numerical
+assertions and input profiles before updating a registration. Passing the audit
+alone cannot establish coverage of every pipeline, variant or checkpoint.
