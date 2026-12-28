@@ -971,6 +971,58 @@ fn tiered_prefix_waits_for_commit_before_ram_or_ssd_publication() -> anyhow::Res
 }
 
 #[test]
+fn recurrent_radix_eviction_leaves_live_host_tensors_funded() -> anyhow::Result<()> {
+    use nxrt_memory_api::Tier;
+    use nxrt_memory_governor::MemoryGovernor;
+    let directory = tempfile::tempdir()?;
+    let mut engine = compressed_native_engine(directory.path(), true)?;
+    let memory = engine.governor.memory().clone();
+    let id = engine.create_session()?;
+    let tokens = [1, 2, 3, 4, 5, 6, 7];
+    engine.generate_in_session(id, request(tokens.to_vec(), SessionPromptMode::Full))?;
+    let version = engine.native_session_version(id)?;
+    let native = engine.native_session.as_mut().unwrap();
+    let key = native_semantic_prefix_key(native, None, &tokens);
+    let independent = native.snapshot_reservation_bytes()?;
+    // Drain other idle holders before measuring this index in isolation.
+    let pressure = memory.pressure_registry(Tier::Host).unwrap();
+    pressure.reclaim(u64::MAX)?;
+    let before = memory.used(Tier::Host);
+    let entry = NativePrefixSnapshot::capture(native, &memory, &key)?;
+    assert!(entry.snapshot.shares_past_with(native));
+    let key_bytes = std::mem::size_of_val(key.as_slice()) as u64;
+    // This CPU fixture has no per-tensor grant. Sharing removes the copy,
+    // but the cached payload still needs its full retention quota.
+    assert!(independent > 0);
+    assert_eq!(entry.reclaimable_bytes(), key_bytes + independent);
+    let contents = entry.snapshot.host_contents();
+    assert_eq!(
+        memory.used(Tier::Host),
+        before + key_bytes + independent + entry.snapshot.snapshot_header_bytes()
+    );
+    native.restore_affine_host_snapshot(&entry.snapshot, &entry.origin)?;
+    assert_eq!(entry.reclaimable_bytes(), key_bytes);
+    engine
+        .prefix_cache
+        .insert(&memory, &key, std::sync::Arc::new(entry))?;
+    assert_eq!(pressure.reclaim(u64::MAX)?, key_bytes);
+    assert!(engine.prefix_cache.lookup(&key).is_none());
+    assert_eq!(memory.used(Tier::Host), before + independent);
+    assert_eq!(native.snapshot_past()?.host_contents(), contents);
+    let last = native.snapshot_funding().unwrap();
+    engine.generate_native_at_version(
+        version,
+        request(vec![8], SessionPromptMode::Append),
+        None,
+    )?;
+    drop(engine);
+    let retained = memory.used(Tier::Host);
+    drop(last);
+    assert_eq!(memory.used(Tier::Host) + independent, retained);
+    Ok(())
+}
+
+#[test]
 fn recurrent_radix_releases_multiple_idle_cuts_for_a_host_claim_but_keeps_pins()
 -> anyhow::Result<()> {
     use nxrt_memory_api::Tier;
@@ -994,7 +1046,7 @@ fn recurrent_radix_releases_multiple_idle_cuts_for_a_host_claim_but_keeps_pins()
     };
     let pinned = key(&engine, 3);
     let (_, pin) = engine.prefix_cache.lookup(&pinned).unwrap();
-    let bytes = pin.lease.bytes();
+    let bytes = pin.reclaimable_bytes();
     assert!(bytes > 0);
     for third in [8, 9] {
         assert_eq!(

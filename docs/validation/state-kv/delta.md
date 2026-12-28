@@ -169,6 +169,13 @@ FP32 state allows an absolute difference of `f32::EPSILON` across different
 forward shapes. With identical forward shapes, all Host state bytes must
 match a fresh segmented run.
 
+A separate eviction test captures a live CPU prefix and checks that both
+readers use the same tensor map. On a decoder without allocator grants, the
+full payload quota remains necessary. Drain other idle holders first,
+restore the cut and evict the index entry. The pressure callback can count
+only the key. Check the exact Host ledger, the restored state and the next
+append, then drop the last funding owner and verify the payload refund.
+
 The [index test](../../../crates/nxrt-kv/src/prefix_cache.rs) uses 32,768
 IDs and 100 divergent edits on a 512 KiB thread stack. It checks that a
 single unbranched key occupies one edge, evicted branches release their

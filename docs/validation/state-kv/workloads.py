@@ -311,6 +311,7 @@ CASES = {
         "engine::runtime::tests::native_delta::tiered_prefix_respects_group_denial_even_with_a_recurrent_sidecar",
         "engine::runtime::tests::native_delta::tiered_prefix_waits_for_commit_before_ram_or_ssd_publication",
         "native_decode::tests::request_static_scope_reuses_immutable_backing_and_invalidates_conditioned_kv",
+        "engine::runtime::tests::native_delta::recurrent_radix_eviction_leaves_live_host_tensors_funded",
         "engine::runtime::tests::native_delta::recurrent_radix_releases_multiple_idle_cuts_for_a_host_claim_but_keeps_pins",
         "engine::runtime::tests::native_delta::recurrent_radix_replays_only_the_gap_after_the_longest_saved_cut",
         "native_decode::cuda::tests::verify_capture_helper_tests::only_unsubmitted_replay_can_retry",

@@ -666,6 +666,16 @@ impl NativePastSnapshot {
         });
     }
 
+    /// A restored decoder or another snapshot may still hold this quota.
+    /// Imported backing and allocator grants have independent owners.
+    pub(crate) fn exclusive_snapshot_quota(&self) -> u64 {
+        self.snapshot_funding
+            .as_ref()
+            .filter(|owner| Arc::strong_count(&owner.backing) == 1)
+            .and_then(|owner| owner._legacy_snapshot_quota.as_ref())
+            .map_or(0, |lease| lease.bytes())
+    }
+
     pub(crate) fn tensor_state_entries(&self) -> usize {
         self.past.len() + self.cpu_kv.as_ref().map_or(0, |state| state.entries.len())
     }

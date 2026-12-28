@@ -10,7 +10,41 @@ pub(super) struct NativePrefixSnapshot {
     pub(super) snapshot: crate::native_decode::NativePastSnapshot,
     pub(super) loaded_identity: Option<[u8; 32]>,
     pub(super) origin: Arc<()>,
-    pub(super) lease: nxrt_memory_governor::MemoryLease,
+    key_lease: nxrt_memory_governor::MemoryLease,
+}
+
+impl NativePrefixSnapshot {
+    pub(super) fn capture(
+        native: &mut crate::native_decode::NativeDecodeSession,
+        memory: &dyn MemoryGovernor,
+        key: &[TokenId],
+    ) -> anyhow::Result<Self> {
+        // Admit the full key even for shared radix edges. Split the grant so
+        // evicting a restored cut cannot refund a live decoder's payload.
+        let purpose = crate::native_decode::NativeSnapshotPurpose::Retained;
+        let payload = native.snapshot_reservation_for(purpose)?;
+        let bytes = payload
+            .checked_add(u64::try_from(std::mem::size_of_val(key))?)
+            .context("Native prefix key and snapshot exceed the Host byte limit, shorten the semantic prefix")?;
+        let mut key_lease = memory.reserve(
+            Tier::Host,
+            bytes,
+            Holder::RecurrentPrefixSnapshot.role(),
+            Holder::RecurrentPrefixSnapshot.id(),
+        )?;
+        let mut snapshot = native.snapshot_past_with_purpose(purpose)?;
+        snapshot.retain_snapshot_lease(key_lease.split_off(payload)?);
+        Ok(Self {
+            snapshot,
+            loaded_identity: native.state_identity,
+            origin: Arc::clone(native.physical_output_origin()),
+            key_lease,
+        })
+    }
+
+    pub(super) fn reclaimable_bytes(&self) -> u64 {
+        self.key_lease.bytes() + self.snapshot.exclusive_snapshot_quota()
+    }
 }
 
 #[derive(Default)]
@@ -26,7 +60,7 @@ impl PressureResponder for IdlePrefixes {
         let Ok(mut index) = self.0.try_lock() else {
             return Ok(0);
         };
-        Ok(index.reclaim_idle_snapshots(want, |entry: &NativePrefixSnapshot| entry.lease.bytes()))
+        Ok(index.reclaim_idle_snapshots(want, NativePrefixSnapshot::reclaimable_bytes))
     }
 }
 
