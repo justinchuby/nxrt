@@ -1023,7 +1023,11 @@ discovery before compiling it, then runs the artifact through the same
 partition executor and transfer plan. Call `hetero::plan_with_host_region_discovery`
 to select whole Host offers in provider priority order instead of supplying
 them explicitly. Discovery uses the original graph and its weight store,
-without expanding model-local functions. The first compatible offer wins;
+without expanding model-local functions. When the plan retains compiled
+Host offers, pass the same `Arc<WeightStore>` or a clone of that handle to
+execution. Replacing the store or the retained graph requires new offers.
+The executor rejects either change before compiling a region.
+The first compatible offer wins;
 missing boundary ports, overlaps, and cycles leave the affected nodes eligible
 for later offers or leaf providers. If the last Host provider's greedy
 selection leaves gaps, a bounded search tries its alternative whole offers

@@ -420,7 +420,7 @@ impl HeterogeneousPlan {
     fn retain_host_discovery_context(
         &mut self,
         weights: &Arc<WeightStore>,
-        preparation: crate::PreparationOptions,
+        preparation: Option<crate::PreparationOptions>,
     ) -> Result<()> {
         let source = self.legalized_graph.as_ref().ok_or_else(|| {
             SessionError::Internal(
@@ -434,7 +434,7 @@ impl HeterogeneousPlan {
             }
         }
         self.host_offer_weights = Some(Arc::downgrade(weights));
-        self.host_preparation = Some(preparation);
+        self.host_preparation = preparation;
         Ok(())
     }
 }
@@ -945,11 +945,12 @@ pub fn plan(
 /// Discover and select whole Host offers with fixed ports in provider priority order.
 /// Within each provider, prefer the first eligible offer in discovery order.
 /// This API uses the supplied source snapshot without expanding model functions.
-/// Supply its weight store so discovery can inspect external initializers.
+/// Keep the same weight store for execution. Compiled offers may depend on
+/// external initializers inspected during discovery.
 pub fn plan_with_host_region_discovery(
     graph: &Graph,
     providers: &[ProviderPlacement],
-    weights: &WeightStore,
+    weights: &Arc<WeightStore>,
     limits: &OnnxLoadLimits,
 ) -> Result<HeterogeneousPlan> {
     let regions = discover_host_region_cover(
@@ -966,7 +967,14 @@ pub fn plan_with_host_region_discovery(
             "explicit Host discovery requires offers from the configured providers".into(),
         )
     })?;
-    plan_host_cover(graph.clone(), regions, |ep| host_provider(providers, ep))
+    bind_discovered_host_cover(
+        &Arc::new(graph.clone()),
+        regions,
+        providers,
+        weights,
+        None,
+        None,
+    )
 }
 
 pub(crate) enum AutomaticHostCover {
@@ -1015,8 +1023,15 @@ pub(crate) fn plan_automatic_host_split(
     if regions.len() == 1 {
         return Ok(AutomaticHostCover::Whole(regions.into_iter().next()));
     }
-    bind_discovered_host_cover(graph, regions, providers, weights, model_path, preparation)
-        .map(AutomaticHostCover::Split)
+    bind_discovered_host_cover(
+        graph,
+        regions,
+        providers,
+        weights,
+        model_path,
+        Some(preparation),
+    )
+    .map(AutomaticHostCover::Split)
 }
 
 pub(crate) type PrepareHostFallback<'a> =
@@ -1054,7 +1069,7 @@ pub(crate) fn plan_ordered_host_cover(
                 providers,
                 weights,
                 model_path,
-                preparation,
+                Some(preparation),
             )
             .map(Some);
         }
@@ -1078,8 +1093,15 @@ pub(crate) fn plan_ordered_host_cover(
     {
         return Ok(None);
     }
-    bind_discovered_host_cover(graph, regions, providers, weights, model_path, preparation)
-        .map(Some)
+    bind_discovered_host_cover(
+        graph,
+        regions,
+        providers,
+        weights,
+        model_path,
+        Some(preparation),
+    )
+    .map(Some)
 }
 
 pub(super) fn bind_discovered_host_cover(
@@ -1088,13 +1110,20 @@ pub(super) fn bind_discovered_host_cover(
     providers: &[ProviderPlacement],
     weights: &Arc<WeightStore>,
     model_path: Option<&Path>,
-    preparation: crate::PreparationOptions,
+    preparation: Option<crate::PreparationOptions>,
 ) -> Result<HeterogeneousPlan> {
     let mut plan = plan_host_cover(Arc::clone(graph), regions, |ep| {
         host_provider(providers, ep)
     })?;
     plan.host_model_path = model_path.map(Path::to_path_buf);
-    plan.retain_host_discovery_context(weights, preparation)?;
+    if preparation.is_some()
+        || plan
+            .partitions
+            .iter()
+            .any(|region| matches!(region.execution, PartitionExecution::CompiledHost(_)))
+    {
+        plan.retain_host_discovery_context(weights, preparation)?;
+    }
     Ok(plan)
 }
 
@@ -1251,7 +1280,7 @@ pub fn plan_with_selected_host_regions(
         .cloned()
         .collect();
     let source = Arc::new(graph.clone());
-    let mut regions = if fallback_providers.is_empty() {
+    let regions = if fallback_providers.is_empty() {
         regions
     } else {
         let cache = source_view_cache(&source)?;
@@ -1303,15 +1332,7 @@ pub fn plan_with_selected_host_regions(
         )?
         .into_cover(&source, &cache)
     };
-    for region in &mut regions {
-        if let PartitionExecution::CompiledHost(offer) = &mut region.execution {
-            offer.source = Some(Arc::downgrade(&source));
-        }
-    }
-    let mut plan = plan_host_cover(source, regions, |ep| host_provider(providers, ep))?;
-    plan.host_model_path = model_path.map(Path::to_path_buf);
-    plan.host_offer_weights = Some(Arc::downgrade(weights));
-    Ok(plan)
+    bind_discovered_host_cover(&source, regions, providers, weights, model_path, None)
 }
 
 /// A thread-local borrow of a session. Device regions reuse one stream across
@@ -2434,7 +2455,7 @@ impl SessionPlan {
                 }
             }
             plan.host_model_path = build.model_path.map(Path::to_path_buf);
-            plan.retain_host_discovery_context(weights, build.preparation)?;
+            plan.retain_host_discovery_context(weights, Some(build.preparation))?;
             plan.pinned_device_host_owner = Some(host.ep);
             Ok(Some(plan))
         };
@@ -3118,7 +3139,7 @@ impl SessionPlan {
         }
         let mut plan = plan_selected_regions(source, true, partitions)?;
         plan.host_model_path = build.model_path.map(Path::to_path_buf);
-        plan.host_preparation = Some(build.preparation);
+        plan.retain_host_discovery_context(weights, Some(build.preparation))?;
         let kernels = match selection {
             DeviceSelection::Complete(_, kernel) => vec![kernel],
             // SAFETY: the caller certifies repeated Compile on this exact provider.
@@ -3952,7 +3973,8 @@ impl HostRegionOffers {
     ///
     /// `admit_resources` checks memory and residency on a complete plan before
     /// it is priced. It must not compile, mutate providers, or reserve resources
-    /// for an alternative. `false` declines that cover. If the search finds no
+    /// for an alternative. Cloning a candidate does not make it executable.
+    /// `false` declines that cover. If the search finds no
     /// admitted cover, select explicit covers or adjust the policy.
     pub fn search(
         &self,
@@ -7650,6 +7672,13 @@ impl SessionPlan {
                 // unused fallback need not join the caller's resource domain.
                 if let Some(resources) = &execution_resources {
                     resources.validate_provider(provider.as_ref())?;
+                }
+                if let PartitionExecution::CompiledHost(offer) = &part.execution
+                    && (plan.host_offer_weights.is_none() || offer.source.is_none())
+                {
+                    return Err(SessionError::Internal(
+                        "Host candidate has no bound discovery context; execute the selected cover after resource admission".into(),
+                    ));
                 }
                 if part.is_compiled_device() && !device_kernels.contains_key(&part.nodes[0])
                 {

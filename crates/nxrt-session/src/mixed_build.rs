@@ -346,7 +346,7 @@ fn plan_ordered_with_host_compiler_forks(
         &candidates,
         weights,
         selected.model_path.as_deref(),
-        preparation,
+        Some(preparation),
     ) {
         Ok(mut plan) => {
             plan.bind_host_compiler_forks(forks);
@@ -556,7 +556,7 @@ fn build_whole_host_with_offer(
                 providers,
                 weights,
                 selected.model_path.as_deref(),
-                mode.preparation,
+                Some(mode.preparation),
             ) {
                 Ok(plan) => plan,
                 Err(error @ SessionError::HeterogeneousExecutionUnsupported { .. }) => {

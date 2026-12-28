@@ -12663,7 +12663,8 @@ fn selected_host_offers_keep_their_lowered_work_after_topological_ordering() {
     let relu = slot(1, "Relu", Some(50), None);
     // Discover the consumer first, then order the cover for execution.
     let providers = [relu, add.clone()];
-    let plan = plan_with_host_region_discovery(&graph, &providers, &weights(), &Default::default())
+    let original = weights();
+    let plan = plan_with_host_region_discovery(&graph, &providers, &original, &Default::default())
         .unwrap();
     assert_eq!(plan.partitions[0].ep, add.ep);
     assert_eq!(plan.transfers.len(), 1);
@@ -12743,24 +12744,94 @@ fn selected_host_offers_keep_their_lowered_work_after_topological_ordering() {
     let replaced = PlacementPlanner::new(candidates(&unknown)).with_cost_model(model.clone());
     let error = replaced.estimate_lowered_cover(&graph, &plan).unwrap_err();
     assert!(error.to_string().contains("offering provider"));
-    let error = execute(
-        &plan,
-        &graph,
-        &weights(),
-        &unknown,
-        &[],
-        &Default::default(),
-    )
-    .expect_err("reject the replacement before compiling the first partition");
+    let error = execute(&plan, &graph, &original, &unknown, &[], &Default::default())
+        .expect_err("reject the replacement before compiling the first partition");
     assert!(error.to_string().contains("offering provider"));
 
     let plan =
-        plan_with_host_region_discovery(&graph, &unknown, &weights(), &Default::default()).unwrap();
+        plan_with_host_region_discovery(&graph, &unknown, &original, &Default::default()).unwrap();
     let calibrated = PlacementPlanner::new(candidates(&unknown)).with_cost_model(model);
     assert_eq!(
         calibrated.estimate_lowered_cover(&graph, &plan).unwrap(),
         None
     );
+}
+
+#[test]
+fn explicit_host_discovery_rejects_replaced_owners_before_compilation() {
+    let graph = primitive_add_relu_graph();
+    let mut host = AcceleratorEp::new(vec!["Add", "Relu"]);
+    host.device = DeviceId::cpu();
+    host.host_model_paths = Some(ModelPathLog::default());
+    let host = Arc::new(host);
+    let providers = [ProviderPlacement {
+        ep: EpId(0),
+        provider: host.clone(),
+    }];
+    let limits = OnnxLoadLimits::default();
+    let original = weights();
+    let plan = plan_with_host_region_discovery(&graph, &providers, &original, &limits).unwrap();
+
+    let error = execute(&plan, &graph, &weights(), &providers, &[], &limits).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("initializer store from discovery"),
+        "{error}"
+    );
+    let mut replaced = plan.clone();
+    replaced.legalized_graph = Some(Arc::new(graph.clone()));
+    let error = execute(&replaced, &graph, &original, &providers, &[], &limits).unwrap_err();
+    assert!(error.to_string().contains("discovery source"), "{error}");
+    assert!(host.compiled_host_claims.lock().unwrap().is_empty());
+
+    // A plan observed during admission has not yet been selected.
+    let offers = HostRegionOffers::query(
+        &graph,
+        original.clone(),
+        None,
+        vec![crate::placement::EpCandidate::new(
+            providers[0].ep,
+            host.clone(),
+            EpHardwareProfile::from_device_profile(DeviceProfile::new(host.name())),
+        )],
+        &limits,
+    )
+    .unwrap();
+    let mut observed = None;
+    let _selected = offers
+        .search(
+            PlacementCostModel::new(),
+            PlacementControl::default(),
+            |candidate| {
+                observed = Some(candidate.clone());
+                Ok(true)
+            },
+        )
+        .unwrap();
+    let error = execute(
+        &observed.unwrap(),
+        &graph,
+        &original,
+        &providers,
+        &[],
+        &limits,
+    )
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("no bound discovery context"),
+        "{error}"
+    );
+    assert!(host.compiled_host_claims.lock().unwrap().is_empty());
+
+    let same_store = Arc::clone(&original);
+    drop(original);
+    let error = execute(&plan, &graph, &same_store, &providers, &[], &limits).unwrap_err();
+    assert!(
+        error.to_string().contains("recorded model source path"),
+        "{error}"
+    );
+    assert_eq!(host.compiled_host_claims.lock().unwrap().len(), 1);
 }
 
 #[test]
