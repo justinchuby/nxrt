@@ -274,7 +274,12 @@ impl Flow {
 impl Schedule {
     fn inspect(grid: Grid, steps: usize, packed: Option<usize>) -> Result<Self> {
         let result = match grid {
-            Grid::Flow { shift } => Self::flow(shift.at(packed)?, steps),
+            Grid::Flow { shift } => Self::flow(shift.at(packed)?, steps, None, 1.),
+            Grid::FlowLinspace {
+                shift,
+                training_steps,
+                time_scale,
+            } => Self::flow(shift, steps, Some(training_steps), time_scale),
             grid => {
                 let retry = grid.uses_history();
                 let mut schedule = Self::discrete(&grid, steps);
@@ -302,7 +307,7 @@ impl Schedule {
             | Grid::EulerLinspace { alpha }
             | Grid::EulerTrailing { alpha } => (alpha, 0),
             Grid::Euler { alpha, offset } | Grid::Epsilon { alpha, offset, .. } => (alpha, *offset),
-            Grid::Flow { .. } => unreachable!(),
+            Grid::Flow { .. } | Grid::FlowLinspace { .. } => unreachable!(),
         };
         let stride = alpha.len() / steps;
         let time = |i: usize| match grid {
@@ -377,16 +382,25 @@ impl Schedule {
         }
     }
 
-    fn flow(shift: f64, steps: usize) -> Self {
+    fn flow(shift: f64, steps: usize, training: Option<usize>, time_scale: f32) -> Self {
         // FluxPipeline passes linspace(1, 1 / steps, steps) explicitly and
         // divides scheduler timesteps by 1000 before calling the transformer.
         let sigma = |k: usize| {
-            let u = k as f64 / steps as f64;
+            if k == 0 {
+                return 0.;
+            }
+            let u = match training {
+                Some(n) if steps > 1 => {
+                    let end = shift / (n as f64 - 1. + shift);
+                    end + (1. - end) * (k - 1) as f64 / (steps - 1) as f64
+                }
+                _ => k as f64 / steps as f64,
+            };
             (shift * u / (1. - u + shift * u)) as f32
         };
         let rows = (1..=steps)
             .rev()
-            .map(|k| [sigma(k), 1., 1., sigma(k - 1) - sigma(k)])
+            .map(|k| [sigma(k) * time_scale, 1., 1., sigma(k - 1) - sigma(k)])
             .collect();
         Schedule {
             linear_multistep: false,
@@ -598,6 +612,47 @@ mod request_tests {
             assert_eq!(result.is_ok(), valid, "{n} steps");
             if valid {
                 assert_eq!(result?[1].to_vec_i64(), [n / 2]);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn flow_training_endpoints_match_diffusers() -> Result<()> {
+        let grid = || Grid::FlowLinspace {
+            shift: 3.,
+            training_steps: 1000,
+            time_scale: 1000.,
+        };
+        let graph = grid().build(
+            nxrt_mobius::builder::Limits {
+                max_nodes: 256,
+                max_inline_bytes: 65536,
+            },
+            None,
+        )?;
+        let mut session = InferenceSession::builder()
+            .model_graph(graph, Arc::new(nxrt_loader::WeightStore::new()))
+            .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused()?)
+            .build()?;
+        // Diffusers 0.35.2 FlowMatchEulerDiscreteScheduler.set_timesteps without explicit sigmas.
+        for expected in [
+            vec![1000., 900.3591, 751.1211, 502.98505, 8.928572],
+            vec![1000.],
+            vec![1000., 8.928572],
+        ] {
+            let n = expected.len();
+            let steps = Tensor::from_i64(&[], &[n as i64])?;
+            let output = session.run(&[("steps", &steps)])?;
+            let reference = Schedule::inspect(grid(), n, None)?;
+            let rows = output[0].to_vec_f32();
+            assert_eq!(rows.len(), n * 4);
+            for (i, row) in rows.chunks_exact(4).enumerate() {
+                assert!((row[0] - expected[i]).abs() < 0.0002);
+                assert_eq!(row[1..3], [1., 1.]);
+                let next = expected.get(i + 1).copied().unwrap_or(0.);
+                assert!((row[3] - (next - expected[i]) / 1000.).abs() < 2e-7);
+                assert!((row[3] - reference.rows[i][3]).abs() < 2e-7);
             }
         }
         Ok(())
