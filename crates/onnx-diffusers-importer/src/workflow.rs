@@ -111,15 +111,21 @@ impl Stage {
     }
 }
 
-fn invoke<const N: usize, const M: usize>(
+fn invoke<'a>(
     name: &str,
-    inputs: [(&str, &str); N],
-    outputs: [(&str, &str); M],
+    inputs: impl IntoIterator<Item = (&'a str, &'a str)>,
+    outputs: impl IntoIterator<Item = (&'a str, &'a str)>,
 ) -> WorkflowStep {
     WorkflowStep::Invoke {
         component: name.into(),
-        inputs: inputs.map(|(k, v)| (k.into(), v.into())).into(),
-        outputs: outputs.map(|(k, v)| (k.into(), v.into())).into(),
+        inputs: inputs
+            .into_iter()
+            .map(|(k, v)| (k.into(), v.into()))
+            .collect(),
+        outputs: outputs
+            .into_iter()
+            .map(|(k, v)| (k.into(), v.into()))
+            .collect(),
         state_groups: Default::default(),
     }
 }
@@ -447,7 +453,10 @@ fn assemble(
         &i,
         &o,
         admission,
-        image,
+        TextConditioning {
+            image,
+            zero_omitted: with_assets && guided && i.force_zeros_for_empty_prompt == Some(true),
+        },
         scheduled(request, o.steps)?,
         &mut stages,
     )?;
@@ -684,13 +693,21 @@ fn assemble(
     Ok(model.metadata(metadata)?.finish()?)
 }
 
+struct TextConditioning {
+    image: [usize; 4],
+    zero_omitted: bool,
+}
+
 /// Build the request-local encoders once and return the invocation used in each iteration.
 fn conditioning(
     root: &Path,
     i: &Inventory,
     o: &TokenPipelineOptions,
     admission: Arc<dyn ExternalMappingAdmission>,
-    image: [usize; 4],
+    TextConditioning {
+        image,
+        zero_omitted,
+    }: TextConditioning,
     wf: WorkflowBuilder,
     stages: &mut Vec<Stage>,
 ) -> Result<(WorkflowBuilder, Stage, WorkflowStep)> {
@@ -809,7 +826,7 @@ fn conditioning(
             .step(invoke(
                 "t5",
                 [("input_ids", "input_ids_2"), ("attention_mask", "t5_mask")],
-                [(&output, "context")],
+                [(output.as_str(), "context")],
             ));
         inputs.insert("pooled_projections".into(), "pooled".into());
         if o.guidance_scale.is_some() {
@@ -844,6 +861,36 @@ fn conditioning(
             &[(&a).into(), (&b).into()],
             &[("axis", Attribute::Int(2))],
         )?;
+        let mut join_inputs = vec![("first", "first_rows"), ("second", "second_rows")];
+        let mut join_outputs = vec![("context", "context")];
+        let mut pooled_output = "pooled";
+        let context = if zero_omitted {
+            workflow = workflow.runtime_input(
+                "negative_present",
+                nxrt_metadata::RuntimeInputRole::NegativePromptPresent,
+                contract("bool", &[])?,
+            );
+            let present = join.input("present", DataType::Bool, vec![])?;
+            let width = second.projected_width.context("missing projection width")?;
+            let pooled = join.input("projection", f, vec![rows.into(), width.into()])?;
+            let (masked, projection) =
+                nxrt_mobius::models::diffusion::policy::mask_negative_conditioning(
+                    &mut join.ops(),
+                    &present,
+                    &context,
+                    &pooled,
+                )?;
+            join.output("pooled", &projection)?;
+            pooled_output = "projection_rows";
+            join_inputs.extend([
+                ("projection", pooled_output),
+                ("present", "negative_present"),
+            ]);
+            join_outputs.push(("pooled", "pooled"));
+            masked
+        } else {
+            context
+        };
         join.output("context", &context)?;
         stages.push(Stage {
             name: "clip2",
@@ -871,13 +918,12 @@ fn conditioning(
             .step(invoke(
                 "clip2",
                 [("input_ids", "input_ids_2"), ("attention_mask", "mask")],
-                [("hidden_states", "second_rows"), ("text_embeds", "pooled")],
+                [
+                    ("hidden_states", "second_rows"),
+                    ("text_embeds", pooled_output),
+                ],
             ))
-            .step(invoke(
-                "join_text",
-                [("first", "first_rows"), ("second", "second_rows")],
-                [("context", "context")],
-            ));
+            .step(invoke("join_text", join_inputs, join_outputs));
         inputs.insert("text_embeds".into(), "pooled".into());
         inputs.insert("time_ids".into(), "geometry".into());
     } else {

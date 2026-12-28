@@ -177,7 +177,10 @@ ordering and sequence length. Both towers contribute their penultimate
 hidden states. The second also supplies the projected pooled embedding.
 Original and target sizes both equal the decoded size, with zero crop.
 Pretokenized guided calls require negative rows for both towers.
-Tokenizing an empty string produces embeddings and does not force zeros.
+When the checkpoint declares `force_zeros_for_empty_prompt: true`, omitting
+negative text zeros both negative hidden states and pooled projections.
+Passing `with_negative_prompt("")` explicitly still encodes an empty string.
+With this option, override both token matrices together or neither.
 
 ## Packed flow transformer
 

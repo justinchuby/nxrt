@@ -2335,30 +2335,19 @@ impl WorkflowRuntime {
     )> {
         let workflow = &self.plan.workflow;
         let assets = &self.models().assets;
-        if negative_prompt.is_some() {
-            anyhow::ensure!(
-                matches!(request.prompt, GeneratePrompt::Text(_)),
-                "negative_prompt requires a text prompt"
-            );
-            let mut accepted = false;
-            for name in assets.negative_prompt_inputs() {
-                let Some(input) = workflow.inputs.get(name) else {
-                    continue;
-                };
-                let WorkflowInputSource::Application { name: alias } = &input.source else {
-                    continue;
-                };
-                anyhow::ensure!(
-                    !provided.contains_key(name) && !provided.contains_key(alias),
-                    "negative_prompt conflicts with explicit tokens for '{name}', supply text or complete token rows"
-                );
-                accepted = true;
-            }
-            anyhow::ensure!(
-                accepted,
-                "workflow does not declare negative_prompt rows, select a guided text workflow"
-            );
-        }
+        // Inspect only declared text inputs, before consuming application tensors.
+        let negative_rows = assets.negative_prompt_inputs().filter_map(|name| {
+            let input = workflow.inputs.get(name)?;
+            let WorkflowInputSource::Application { name: alias } = &input.source else {
+                return None;
+            };
+            Some((
+                name,
+                provided.contains_key(name) || provided.contains_key(alias),
+            ))
+        });
+        let negative_present =
+            negative_prompt_presence(&request.prompt, negative_prompt, negative_rows)?;
         if let Some(service) = self.plan.adapter_service.as_ref() {
             let selection = service.selection.workflow_ports().context("workflow input binding requires selection.kind: workflow_ports; do not pass unresolved Native request selection through portable SSA inputs")?;
             let selection_names = [
@@ -2429,7 +2418,26 @@ impl WorkflowRuntime {
             if supplied.is_none() && runtime_managed_seeds.contains(name) {
                 continue;
             }
-            let value = if let Some(value) = supplied {
+            let value = if matches!(
+                input.role,
+                nxrt_metadata::SemanticInputRole::Runtime {
+                    role: nxrt_metadata::RuntimeInputRole::NegativePromptPresent,
+                    ..
+                }
+            ) {
+                anyhow::ensure!(
+                    supplied.is_none(),
+                    "input '{name}' is derived from text or token rows and cannot be supplied directly"
+                );
+                let present = negative_present.context(
+                    "negative prompt presence requires explicit rows for all text inputs or none",
+                )?;
+                Some(Value::from_raw_bytes(
+                    vec![u8::from(present)],
+                    &[],
+                    DataType::Bool,
+                )?)
+            } else if let Some(value) = supplied {
                 Some(value)
             } else {
                 match &input.source {
@@ -2556,6 +2564,42 @@ impl WorkflowRuntime {
         }
         Ok((values, from_literal))
     }
+}
+
+/// Partial token overrides have no single presence value. Workflows without a
+/// shared presence predicate may still bind those inputs independently.
+fn negative_prompt_presence<'a>(
+    prompt: &GeneratePrompt,
+    negative: Option<&str>,
+    rows: impl Iterator<Item = (&'a str, bool)>,
+) -> anyhow::Result<Option<bool>> {
+    anyhow::ensure!(
+        negative.is_none() || matches!(prompt, GeneratePrompt::Text(_)),
+        "negative_prompt requires a text prompt"
+    );
+    let mut matrices = 0;
+    let mut explicit = 0;
+    for (name, supplied) in rows {
+        matrices += 1;
+        if supplied {
+            anyhow::ensure!(
+                negative.is_none(),
+                "negative_prompt conflicts with explicit tokens for '{name}', supply text or complete token rows"
+            );
+            explicit += 1;
+        }
+    }
+    anyhow::ensure!(
+        matrices != 0 || negative.is_none(),
+        "workflow does not declare negative_prompt rows, select a guided text workflow"
+    );
+    Ok(if explicit == 0 {
+        Some(negative.is_some())
+    } else if explicit == matrices {
+        Some(true)
+    } else {
+        None
+    })
 }
 
 fn collect_branch_written_keys(node: &WorkflowNode, written: &mut HashSet<String>) {
