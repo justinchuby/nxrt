@@ -3844,6 +3844,7 @@ mod tests {
                     .unwrap()
             };
             let mut output = vec![stream.allocate(4).unwrap()];
+            let slots = output.as_ptr();
             let allocations = DEVICE_ALLOCS.load(Relaxed);
             let error = invocation
                 .prepare_budgeted_dispatch(
@@ -3860,6 +3861,12 @@ mod tests {
                 .unwrap()
                 .to_string();
             assert!(error.contains("3-byte budget"), "{error}");
+            assert!(output.is_empty());
+            assert_eq!(
+                output.as_ptr(),
+                slots,
+                "the empty table stays with its caller"
+            );
             assert_eq!(DEVICE_ALLOCS.load(Relaxed), allocations);
             // The Host callback runs with all Device owners still live.
             // Even a panic must fence before dropping the output and scratch.

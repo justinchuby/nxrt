@@ -1536,6 +1536,12 @@ the copy path. Caller inputs and initializers retain their original owners.
   retains those allocations for the lifetime of the process.
 - Compiled Device ports use opaque plugin tensors. A Host consumer needs a
   completed readback. Publication can reuse this Host copy.
+  Streamed calls share one binding pass for geometry, uploads and output
+  loans. Retained lanes reuse the empty Host tables for output slots and
+  eager ordered calls. Binding moves exclusive loans into the pending work.
+  Reusing a table never releases a Device allocation before its fence.
+  A dynamic scratch list belongs to its region and contains only the loans
+  actually requested on its last completed invocation.
 - Managed strings stay in Host tensors and never use raw byte transfers.
 - Adjacent Device regions on one EP share a fence while each compiled
   call certifies the exact stream. Eager and fixed submissions stage external

@@ -1416,7 +1416,7 @@ impl<'a> SessionExecutionLane<'a> {
                     .starts
                     .retain(|_, entry| !matches!(entry, FixedSequence::Declined));
                 if let Some(workspace) = &mut self.device.workspace {
-                    workspace.ports.clear();
+                    workspace.bindings.ports.clear();
                 }
             }
             if policy != sequences.policy {
@@ -1440,7 +1440,7 @@ impl<'a> SessionExecutionLane<'a> {
             sequences.policy = policy;
         } else {
             if let Some(workspace) = &mut self.device.workspace {
-                workspace.ports.clear();
+                workspace.bindings.ports.clear();
             }
             self.device.fixed_sequences = Some(FixedSequences::new(policy));
         }
@@ -7015,22 +7015,6 @@ impl DevicePorts {
         let producer = self.producers[slot]?;
         Some((producer.region.checked_sub(first)?, producer.output))
     }
-
-    fn allocate(
-        resolved: &nxrt_ep_api::abi::ResolvedDeviceInvocation<'_>,
-        stream: &nxrt_ep_api::abi::PluginDeviceStream,
-        mut workspace: Option<&mut DeviceWorkspace>,
-    ) -> Result<Vec<PluginDeviceAllocation>> {
-        resolved
-            .output_bytes()
-            .map(
-                |bytes| match workspace.as_deref_mut().and_then(|w| w.ports.take(bytes)) {
-                    Some(port) => Ok(port),
-                    None => stream.allocate(bytes).map_err(Into::into),
-                },
-            )
-            .collect()
-    }
 }
 
 #[derive(Default)]
@@ -7066,7 +7050,15 @@ enum FixedSequencePolicy {
 #[derive(Default)]
 struct DeviceWorkspace {
     region_scratch: HashMap<usize, Vec<PluginDeviceAllocation>>,
+    bindings: DeviceBindings,
+    dispatches: Vec<nxrt_ep_api::abi::PreparedDeviceDispatch>,
+}
+
+#[derive(Default)]
+struct DeviceBindings {
     ports: PluginDevicePorts,
+    // Successful binding drains the allocations. Only capacity survives.
+    output_slots: Vec<PluginDeviceAllocation>,
 }
 
 /// First use of a private upload. Later readers share that allocation.
@@ -7145,7 +7137,7 @@ impl RegionValue {
         match (self, workspace) {
             (Self::Buffer(resident), _) => return resident.release(),
             (Self::Opaque(tensor), Some(workspace)) => {
-                workspace.ports.reclaim(tensor);
+                workspace.bindings.ports.reclaim(tensor);
             }
             _ => {}
         }
@@ -8696,35 +8688,64 @@ impl RegionRouting {
         }
     }
 
-    fn upload_device_inputs(
-        &self,
-        stream: &nxrt_ep_api::abi::PluginDeviceStream,
-        extents: &HashMap<nxrt_ir::SymbolId, usize>,
+    /// Resolve and bind one call for eager, ordered and fixed submissions.
+    /// The binder preserves the distinction between fenced dynamic scratch
+    /// and an ordered call that can refer to an earlier, unpublished output.
+    fn bind_device_call<T>(
+        &mut self,
         index: usize,
-        inputs: RegionInputs<'_>,
-        residents: &mut RegionValues,
-        mut workspace: Option<&mut DeviceWorkspace>,
-    ) -> Result<(nxrt_ep_api::abi::ResolvedDeviceInvocation<'_>, usize)> {
+        run: &mut DeviceRun<'_, '_>,
+        stream: &nxrt_ep_api::abi::PluginDeviceStream,
+        bindings: &mut DeviceBindings,
+        bind: impl FnOnce(
+            &nxrt_ep_api::abi::ResolvedDeviceInvocation<'_>,
+            &DevicePorts,
+            &[RegionInput],
+            &RegionValues,
+            &mut Vec<PluginDeviceAllocation>,
+        ) -> Result<T>,
+    ) -> Result<T> {
         let part = &self.program.steps[index];
         let RegionTarget::Device(call) = &part.runner else {
             unreachable!("selected Device partition runner");
         };
         let resolved = call
             .invocation
-            .resolve_resident(call.invocation.requires_extents().then_some(extents))?;
+            .resolve_resident(call.invocation.requires_extents().then_some(run.extents))?;
         let mut transfers = 0;
         for (slot, input) in part.input_feeds.iter().enumerate() {
             if matches!(input.source, InputSource::Resident) {
                 continue;
             }
-            let bytes = self.device_input_bytes(input, inputs, residents, &mut transfers)?;
-            let mut port = workspace
-                .as_deref_mut()
-                .and_then(|w| w.ports.take(bytes.len()));
+            let bytes =
+                self.device_input_bytes(input, run.inputs, run.residents, &mut transfers)?;
+            let mut port = bindings.ports.take(bytes.len());
             let tensor = resolved.upload_input(stream, slot, bytes, &mut port)?;
-            residents.insert((input.value, part.ep), RegionValue::Opaque(tensor));
+            run.residents
+                .insert((input.value, part.ep), RegionValue::Opaque(tensor));
         }
-        Ok((resolved, transfers))
+        // Keep partial loans local so an allocation or binding failure drops
+        // them immediately. No in-flight storage can return via this table.
+        let mut outputs = std::mem::take(&mut bindings.output_slots);
+        let sizes = resolved.output_bytes();
+        outputs.reserve(sizes.len());
+        for bytes in sizes {
+            outputs.push(match bindings.ports.take(bytes) {
+                Some(port) => port,
+                None => stream.allocate(bytes)?,
+            });
+        }
+        let dispatch = bind(
+            &resolved,
+            &call.ports,
+            &part.input_feeds,
+            run.residents,
+            &mut outputs,
+        )?;
+        debug_assert!(outputs.is_empty());
+        bindings.output_slots = outputs;
+        self.last_transfer_count += transfers;
+        Ok(dispatch)
     }
 
     fn run_device_regions(
@@ -8769,7 +8790,7 @@ impl RegionRouting {
             let ports = lane
                 .workspace
                 .as_mut()
-                .map_or(&mut temporary, |workspace| &mut workspace.ports);
+                .map_or(&mut temporary, |workspace| &mut workspace.bindings.ports);
             let outputs = invocation.run_in(
                 inputs,
                 invocation.requires_extents().then_some(run.extents),
@@ -8817,7 +8838,7 @@ impl RegionRouting {
                 }
             }
         }
-        let mut workspace = lane.workspace.as_deref_mut();
+        let workspace = lane.workspace.as_deref_mut();
         let part = &self.program.steps[index];
         let RegionTarget::Device(call) = &part.runner else {
             unreachable!("selected Device partition runner");
@@ -8836,39 +8857,42 @@ impl RegionRouting {
             return Ok(CompletedBatch::Ordinary(count));
         }
 
-        let (resolved, transfers) = self.upload_device_inputs(
-            stream,
-            run.extents,
-            index,
-            run.inputs,
-            run.residents,
-            workspace.as_deref_mut(),
-        )?;
-        let inputs = part
-            .input_feeds
-            .iter()
-            .map(|input| input.device_tensor(run.residents))
-            .collect::<Result<Vec<_>>>()?;
-        let mut outputs = DevicePorts::allocate(&resolved, stream, workspace.as_deref_mut())?;
-        // Ordered calls above require a separate scratch-free certificate.
-        // Dynamic regions can reuse backing only as each request arrives.
-        let mut cold = Vec::new();
-        let loans = match workspace {
-            Some(cache) => cache.region_scratch.entry(index).or_default(),
-            None => &mut cold,
+        // One lookup for a retained scratch list. A scratch-free call never
+        // populates the table and a one-shot call needs no table at all.
+        let mut cold = DeviceBindings::default();
+        let (bindings, mut scratch) = match workspace {
+            Some(cache) => (&mut cache.bindings, Some(cache.region_scratch.entry(index))),
+            None => (&mut cold, None),
         };
-        let mut dispatch = resolved.prepare_budgeted_dispatch(
+        let mut empty = Vec::new();
+        let loans = match &mut scratch {
+            Some(std::collections::hash_map::Entry::Occupied(entry)) => entry.get_mut(),
+            _ => &mut empty,
+        };
+        let limit = self.program.device_scratch_bytes;
+        let mut dispatch = self.bind_device_call(
+            index,
+            run,
             stream,
-            &inputs,
-            &mut outputs,
-            loans,
-            self.program.device_scratch_bytes,
+            bindings,
+            |resolved, _, feeds, residents, outputs| {
+                let inputs = feeds
+                    .iter()
+                    .map(|input| input.device_tensor(residents))
+                    .collect::<Result<smallvec::SmallVec<_, 4>>>()?;
+                Ok(resolved.prepare_budgeted_dispatch(stream, &inputs, outputs, loans, limit)?)
+            },
         )?;
-        // Only this call can be in flight. Its fence still allows the same
-        // independent Host prefix as an ordered sequence or fixed replay.
-        self.last_transfer_count += transfers;
         let completed = dispatch.run_during(|| run.advance(self, index + 1))?;
-        *loans = completed.scratch;
+        if let Some(entry) = scratch {
+            if completed.scratch.is_empty() {
+                if let std::collections::hash_map::Entry::Occupied(old) = entry {
+                    old.remove();
+                }
+            } else {
+                entry.insert_entry(completed.scratch);
+            }
+        }
         Self::publish_device_outputs(&self.program.steps[index], completed.outputs, run.residents)?;
         Ok(CompletedBatch::Ordinary(1))
     }
@@ -8881,7 +8905,13 @@ impl RegionRouting {
         stream: &nxrt_ep_api::abi::PluginDeviceStream,
         workspace: Option<&mut DeviceWorkspace>,
     ) -> Result<()> {
-        let mut dispatches = self.prepare_device_sequence(first, count, run, stream, workspace)?;
+        let mut cold = DeviceBindings::default();
+        let (bindings, mut table) = match workspace {
+            Some(cache) => (&mut cache.bindings, Some(&mut cache.dispatches)),
+            None => (&mut cold, None),
+        };
+        let mut dispatches = table.as_deref_mut().map(std::mem::take).unwrap_or_default();
+        self.prepare_device_sequence(first, count, run, stream, bindings, &mut dispatches)?;
         let _span = nxrt_tracer::current_context()
             .or_else(nxrt_tracer::global_context)
             .map(|trace| {
@@ -8889,13 +8919,14 @@ impl RegionRouting {
                 span.set_args(nxrt_tracer::Args::new().with("calls", count as u64));
                 span
             });
-        for (offset, completed) in stream
-            .run_certified_dispatches_during(&mut dispatches, || {
-                run.advance(self, first + count);
-            })?
-            .into_iter()
-            .enumerate()
-        {
+        let completed = stream.run_certified_dispatches_during(&mut dispatches, || {
+            run.advance(self, first + count);
+        })?;
+        if let Some(table) = table {
+            dispatches.clear();
+            *table = dispatches;
+        }
+        for (offset, completed) in completed.into_iter().enumerate() {
             Self::publish_device_outputs(
                 &self.program.steps[first + offset],
                 completed.outputs,
@@ -8911,49 +8942,41 @@ impl RegionRouting {
         count: usize,
         run: &mut DeviceRun<'_, '_>,
         stream: &nxrt_ep_api::abi::PluginDeviceStream,
-        mut workspace: Option<&mut DeviceWorkspace>,
-    ) -> Result<Vec<nxrt_ep_api::abi::PreparedDeviceDispatch>> {
+        bindings: &mut DeviceBindings,
+        dispatches: &mut Vec<nxrt_ep_api::abi::PreparedDeviceDispatch>,
+    ) -> Result<()> {
         use nxrt_ep_api::abi::DeviceDispatchInput;
 
-        let parts = &self.program.steps[first..first + count];
-        let mut dispatches = Vec::with_capacity(parts.len());
-        for (offset, part) in parts.iter().enumerate() {
-            let RegionTarget::Device(call) = &part.runner else {
-                unreachable!("admitted Device sequence");
-            };
-            // Every fresh Host source predates this contiguous Device run.
-            // Resolve each call once and prepare all uploads before enqueue.
-            let (resolved, transfers) = self.upload_device_inputs(
+        dispatches.reserve(count);
+        for index in first..first + count {
+            dispatches.push(self.bind_device_call(
+                index,
+                run,
                 stream,
-                run.extents,
-                first + offset,
-                run.inputs,
-                run.residents,
-                workspace.as_deref_mut(),
-            )?;
-            let inputs = part
-                .input_feeds
-                .iter()
-                .enumerate()
-                .map(|(slot, input)| {
-                    if let Some((call, output)) = call.ports.forwarded(slot, first) {
-                        return Ok(DeviceDispatchInput::EarlierOutput { call, output });
-                    }
-                    input
-                        .device_tensor(run.residents)
-                        .map(DeviceDispatchInput::Resident)
-                })
-                .collect::<Result<Vec<_>>>()?;
-            let mut outputs = DevicePorts::allocate(&resolved, stream, workspace.as_deref_mut())?;
-            dispatches.push(resolved.prepare_sequence_dispatch(
-                stream,
-                &inputs,
-                &mut outputs,
-                &mut Vec::new(),
+                bindings,
+                |resolved, ports, feeds, residents, outputs| {
+                    let inputs = feeds
+                        .iter()
+                        .enumerate()
+                        .map(|(slot, input)| {
+                            if let Some((call, output)) = ports.forwarded(slot, first) {
+                                return Ok(DeviceDispatchInput::EarlierOutput { call, output });
+                            }
+                            input
+                                .device_tensor(residents)
+                                .map(DeviceDispatchInput::Resident)
+                        })
+                        .collect::<Result<smallvec::SmallVec<_, 4>>>()?;
+                    Ok(resolved.prepare_sequence_dispatch(
+                        stream,
+                        &inputs,
+                        outputs,
+                        &mut Vec::new(),
+                    )?)
+                },
             )?);
-            self.last_transfer_count += transfers;
         }
-        Ok(dispatches)
+        Ok(())
     }
 
     fn plan_fixed_sequence(
@@ -9034,9 +9057,12 @@ impl RegionRouting {
                     return Ok(0);
                 };
                 let count = plan.calls;
-                let workspace = if automatic { workspace } else { None };
-                let mut dispatches =
-                    self.prepare_device_sequence(first, count, run, stream, workspace)?;
+                let mut cold = DeviceBindings::default();
+                let bindings = workspace
+                    .filter(|_| automatic)
+                    .map_or(&mut cold, |w| &mut w.bindings);
+                let mut dispatches = Vec::new();
+                self.prepare_device_sequence(first, count, run, stream, bindings, &mut dispatches)?;
                 let parts = &self.program.steps[first..first + count];
                 let mut sequence = stream.prepare_fixed_sequence(&mut dispatches)?;
                 // The sequence now owns the uploaded ports. Their Host
