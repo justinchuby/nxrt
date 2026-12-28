@@ -2632,7 +2632,7 @@ fn packed_conv(c: &Conv2d, shapes: &[Vec<usize>]) -> Option<Conv3d> {
     let [_, _, oh, ow] = c.output_bhwc;
     let [sh, sw, dh, dw, pt, pl, _, _] = c.geometry;
     if ic != wic
-        || sw != 1
+        || !(sw == 1 || (sw == 2 && kw <= 3 && ow <= (i32::MAX - 96) / 2))
         || dw != 1
         || !(1..=8).contains(&kw)
         || ic > i32::MAX - 31
@@ -4498,6 +4498,15 @@ mod world_model_spatial_tests {
         }
         node.attributes
             .insert("strides".into(), Attribute::Ints(vec![2]));
+        assert!(supports_packed_conv(&node, 29, &audio, &half));
+        assert!(!supports_packed_conv(
+            &node,
+            29,
+            &[audio[0].clone(), static_shape([4, 8, 5])],
+            &half
+        ));
+        node.attributes
+            .insert("strides".into(), Attribute::Ints(vec![3]));
         assert!(!supports_packed_conv(&node, 29, &audio, &half));
         node.attributes.clear();
         node.attributes.insert("group".into(), Attribute::Int(2));

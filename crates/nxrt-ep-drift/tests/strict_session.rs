@@ -20971,17 +20971,20 @@ fn strict_packed_spatial_convolutions() -> anyhow::Result<()> {
                 })
                 .collect::<Vec<_>>()
         };
-        for height in [1usize, 3] {
-            let shape = |n, c, w| {
+        for (height, stride) in [(1usize, 1usize), (3, 1), (1, 2), (3, 2)] {
+            let input_width = if stride == 1 { 35usize } else { 69 };
+            let width = input_width.div_ceil(stride);
+            let rows = height.div_ceil(stride);
+            let shape = |n, c, h, w| {
                 if height == 1 {
                     vec![n, c, w]
                 } else {
-                    vec![n, c, height, w]
+                    vec![n, c, h, w]
                 }
             };
-            let xs = shape(2, 8, 35);
-            let ws = shape(6, 8, 3);
-            let ys = shape(2, 6, 35);
+            let xs = shape(2, 8, height, input_width);
+            let ws = shape(6, 8, height, 3);
+            let ys = shape(2, 6, rows, width);
             let mut g = Graph::new();
             g.set_opset_import(String::new(), 29);
             let x = g.create_named_value("x", dtype, static_shape(xs.clone()));
@@ -20995,6 +20998,14 @@ fn strict_packed_spatial_convolutions() -> anyhow::Result<()> {
             let mut conv = Node::new(NodeId(0), "Conv", vec![Some(x), Some(w), Some(b)], vec![y]);
             conv.attributes
                 .insert("pads".into(), Attribute::Ints(vec![1; 2 * (xs.len() - 2)]));
+            conv.attributes.insert(
+                "strides".into(),
+                Attribute::Ints(if height == 1 {
+                    vec![stride as i64]
+                } else {
+                    vec![stride as i64; 2]
+                }),
+            );
             g.insert_node(conv);
             let mut session = build(g)?;
             // Dyadic operands keep the reference exact across accumulation orders.
@@ -21013,16 +21024,17 @@ fn strict_packed_spatial_convolutions() -> anyhow::Result<()> {
                 let mut expected = Vec::new();
                 for n in 0..2 {
                     for (oc, &offset) in bias.iter().enumerate() {
-                        for row in 0..height {
-                            for col in 0usize..35 {
+                        for row in 0..rows {
+                            for col in 0usize..width {
                                 let mut sum = offset;
                                 for ic in 0..8 {
                                     for ky in 0..height {
                                         for kx in 0..3 {
-                                            let r = (row + ky).wrapping_sub(height / 2);
-                                            let c = (col + kx).wrapping_sub(1usize);
-                                            if r < height && c < 35 {
-                                                sum += values[((n * 8 + ic) * height + r) * 35 + c]
+                                            let r = (row * stride + ky).wrapping_sub(height / 2);
+                                            let c = (col * stride + kx).wrapping_sub(1usize);
+                                            if r < height && c < input_width {
+                                                sum += values
+                                                    [((n * 8 + ic) * height + r) * input_width + c]
                                                     * weights
                                                         [((oc * 8 + ic) * height + ky) * 3 + kx];
                                             }
@@ -21037,7 +21049,7 @@ fn strict_packed_spatial_convolutions() -> anyhow::Result<()> {
                 assert_eq!(actual[0].shape, ys);
                 anyhow::ensure!(
                     actual[0].as_bytes() == encode(&expected),
-                    "{dtype:?} height={height} sign={sign}"
+                    "{dtype:?} height={height} stride={stride} sign={sign}"
                 );
             }
         }
