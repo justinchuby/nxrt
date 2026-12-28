@@ -127,17 +127,44 @@ impl Inventory {
         inherited: &HashMap<String, u64>,
         provider: &dyn ExecutionProvider,
     ) -> Self {
+        // An independent logical root or a child template has no selected
+        // executor yet. Resolve claims lazily in this graph's own ID space.
+        let mut claims = None;
+        Self::collect(graph, inherited, provider, |id| {
+            let owners = match &claims {
+                Some(owners) => owners,
+                None => claims.insert(nxrt_ep_api::GraphKernelClaims::query(provider, graph)?),
+            };
+            Ok(owners.contains(id))
+        })
+    }
+
+    fn collect(
+        graph: &Graph,
+        inherited: &HashMap<String, u64>,
+        provider: &dyn ExecutionProvider,
+        mut graph_kernel: impl FnMut(NodeId) -> nxrt_ep_api::Result<bool>,
+    ) -> Self {
         let mut states = BTreeMap::new();
         let mut failure = None;
-        let mut claims = None;
+        let mut ownership_failed = false;
         for (id, node) in graph.nodes().iter() {
-            let native_control = is_control_flow_op(&node.op_type, node.domain())
-                && claims
-                    .get_or_insert_with(|| nxrt_ep_api::GraphKernelClaims::query(provider, graph))
-                    .as_ref()
-                    .is_ok_and(|claims| !claims.contains(id));
-            if native_control {
-                continue;
+            if is_control_flow_op(&node.op_type, node.domain()) {
+                if ownership_failed {
+                    continue;
+                }
+                match graph_kernel(id) {
+                    Ok(false) => continue,
+                    Ok(true) => {}
+                    Err(error) => {
+                        // An unknown owner cannot certify portable state.
+                        // Keep collecting independent leaf codecs for ordinary
+                        // execution without retrying this graph's failed query.
+                        failure.get_or_insert((id, error));
+                        ownership_failed = true;
+                        continue;
+                    }
+                }
             }
             // GraphProto bodies inherit their model imports. Per-node local
             // function provenance remains authoritative over that table.
@@ -178,9 +205,11 @@ impl NodeStateScope {
     pub(crate) fn for_executor(
         graph: &Graph,
         provider: &Arc<dyn ExecutionProvider>,
+        graph_kernel: impl Fn(NodeId) -> bool,
     ) -> Option<Arc<Self>> {
         let imports = graph.opset_imports();
-        let inventory = Inventory::query(graph, imports, provider.as_ref());
+        let inventory =
+            Inventory::collect(graph, imports, provider.as_ref(), |id| Ok(graph_kernel(id)));
         if graph.subgraphs().is_empty()
             && inventory.failure.is_none()
             && inventory.states.is_empty()

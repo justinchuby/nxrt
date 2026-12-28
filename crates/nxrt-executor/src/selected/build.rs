@@ -1396,7 +1396,9 @@ impl Executor {
                 scope.ensure_provider(&ep)?;
                 Some(scope)
             }
-            None => NodeStateScope::for_executor(&graph, &ep),
+            None => {
+                NodeStateScope::for_executor(&graph, &ep, |id| selected_contracts[&id].graph_kernel)
+            }
         };
         let node_run_states = node_state_scope
             .as_ref()
