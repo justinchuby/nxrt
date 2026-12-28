@@ -906,9 +906,13 @@ pub(super) fn plan_residency_with(
 pub(super) struct FixedHostGraphPolicy<'a> {
     pub pass_context: Option<&'a nxrt_ir::graph_rewrite::PassContext>,
     pub tensor_only_children: bool,
+    pub shared_weights: Option<Arc<nxrt_ep_api::SharedWeightSessionGuard>>,
 }
 
-fn fixed_host_child_compiler(tensor_only_children: bool) -> ChildCompiler {
+fn fixed_host_child_compiler(
+    tensor_only_children: bool,
+    shared_weights: Option<Arc<nxrt_ep_api::SharedWeightSessionGuard>>,
+) -> ChildCompiler {
     ChildCompiler::new(move |request| {
         let child = Executor::build_fixed_host_graph(
             request.graph,
@@ -919,6 +923,7 @@ fn fixed_host_child_compiler(tensor_only_children: bool) -> ChildCompiler {
             &request.load_limits,
             FixedHostGraphPolicy {
                 tensor_only_children,
+                shared_weights: shared_weights.clone(),
                 ..Default::default()
             },
         )?;
@@ -1106,7 +1111,7 @@ impl Executor {
                 model_path: pass_context
                     .and_then(|context| context.model_path())
                     .map(std::path::Path::to_path_buf),
-                shared_weights: None,
+                shared_weights: policy.shared_weights.clone(),
             },
             SelectedBuildOptions {
                 preallocated_outputs: false,
@@ -1117,7 +1122,10 @@ impl Executor {
                 log_growing_symbols: false,
                 ordered_probe: false,
                 preserve_single_opset: false,
-                child_compiler: fixed_host_child_compiler(policy.tensor_only_children),
+                child_compiler: fixed_host_child_compiler(
+                    policy.tensor_only_children,
+                    policy.shared_weights,
+                ),
                 default_host_provider: None,
             },
             None,

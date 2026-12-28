@@ -653,7 +653,7 @@ pub(super) fn build_host_candidate(
         log_growing_symbols,
         preparation,
         &selected.load_limits,
-        None,
+        selected.shared_weights.clone(),
         fallback,
     ) {
         Ok(execution) => Ok(Some(execution)),
@@ -1140,6 +1140,26 @@ fn certified_device_settings<'a>(
     }))
 }
 
+fn prepare_device_build<'a>(
+    selected: &'a BuildEnvironment,
+    mode: BuildPlacement,
+    provider: &dyn ExecutionProvider,
+    weights: &Arc<WeightStore>,
+) -> Result<DeviceBuild<'a>> {
+    Ok(DeviceBuild {
+        shared_weights: selected.shared_weights.clone(),
+        limits: &selected.load_limits,
+        model_path: selected.model_path.as_deref(),
+        preparation: mode.preparation,
+        log_growing_symbols: mode.log_growing_symbols,
+        resources: crate::executor::bind_execution_resources(
+            provider,
+            weights,
+            selected.execution_resources.as_ref(),
+        )?,
+    })
+}
+
 /// Compile a prepared candidate. An ordered whole-provider probe may not
 /// complete a partial Device claim with Host regions.
 pub(super) fn build_whole_candidate(
@@ -1172,18 +1192,7 @@ pub(super) fn build_whole_candidate(
     };
     let mode = environment.placement_mode;
     let selected = environment.selected;
-    let build = DeviceBuild {
-        shared_weights: selected.shared_weights,
-        limits: &selected.load_limits,
-        model_path: selected.model_path.as_deref(),
-        preparation: mode.preparation,
-        log_growing_symbols: mode.log_growing_symbols,
-        resources: crate::executor::bind_execution_resources(
-            ep.as_ref(),
-            &weights,
-            selected.execution_resources.as_ref(),
-        )?,
-    };
+    let build = prepare_device_build(&selected, mode, ep.as_ref(), &weights)?;
     let cpu = plugin.host_context();
     // The strict plugin has no host-side optimization hook. Keep Native
     // operator validation ahead of the first GetCapability, as in selection.
@@ -1286,7 +1295,7 @@ pub(super) fn try_build_ordered_device_host_cover(
     audit_function_cuts: bool,
     whole_declines: &[std::cell::OnceCell<String>],
 ) -> Result<Option<SessionPlan>> {
-    if !mode.hetero_enabled || mode.require_cuda || selected.shared_weights.is_some() {
+    if !mode.hetero_enabled || mode.require_cuda {
         return Ok(None);
     }
     let Some((fallback_slot, requested)) = slots.split_last() else {
@@ -1341,18 +1350,7 @@ pub(super) fn try_build_ordered_device_host_cover(
         };
         // The plugin delegates its resource domain to this exact Host
         // context. A private compiler fork must preserve that domain.
-        let build = DeviceBuild {
-            shared_weights: None,
-            limits: &selected.load_limits,
-            model_path: selected.model_path.as_deref(),
-            preparation: mode.preparation,
-            log_growing_symbols: mode.log_growing_symbols,
-            resources: crate::executor::bind_execution_resources(
-                slot.provider.as_ref(),
-                weights,
-                selected.execution_resources.as_ref(),
-            )?,
-        };
+        let build = prepare_device_build(selected, mode, slot.provider.as_ref(), weights)?;
         nxrt_loader::validate_native_operators(graph)?;
         // Only a recorded decline from this governed registration can skip
         // whole admission. Smaller cuts still need exact confirmation.

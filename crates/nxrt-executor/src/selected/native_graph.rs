@@ -17,6 +17,10 @@ pub struct NativeGraphCompiler {
     load_limits: nxrt_loader::OnnxLoadLimits,
     weights: Arc<WeightStore>,
     prepared_root_resources: Option<Arc<ExecutionResources>>,
+    root_weights: Option<(
+        nxrt_ep_api::EpArtifactNamespace,
+        Arc<nxrt_ep_api::SharedWeightSessionGuard>,
+    )>,
 }
 
 struct NativeRootHostProgram(Executor);
@@ -104,12 +108,21 @@ impl NativeGraphCompiler {
             weights,
             load_limits,
             prepared_root_resources: None,
+            root_weights: None,
         }
     }
 
-    /// Pin the caller's already bound resource envelope for root compilation.
-    pub fn with_prepared_root_resources(mut self, resources: Arc<ExecutionResources>) -> Self {
-        self.prepared_root_resources = Some(resources);
+    /// Pin the session's prepared envelope for a whole Host program. A
+    /// shared root must prepare constants in the selected owner's namespace.
+    pub fn with_prepared_root_resources(
+        mut self,
+        resources: Option<Arc<ExecutionResources>>,
+        owner: &dyn ExecutionProvider,
+        shared_weights: Option<&Arc<nxrt_ep_api::SharedWeightSessionGuard>>,
+    ) -> Self {
+        self.prepared_root_resources = resources;
+        self.root_weights =
+            shared_weights.map(|guard| (owner.shared_weight_namespace(), guard.clone()));
         self
     }
 
@@ -575,6 +588,15 @@ impl GraphKernelCompiler for NativeGraphCompiler {
                 "root Host compilation requires one complete unscoped graph with its original ordered ports".into(),
             ).into());
         }
+        // A placement credit belongs to the selected provider's exact
+        // artifact namespace. A wrapper delegating to another namespace
+        // must retain ordinary preparation on the originally selected EP.
+        if let Some((namespace, _)) = &self.root_weights
+            && *namespace != leaf_provider.shared_weight_namespace()
+        {
+            tracing::trace!(%namespace, provider = leaf_provider.name(), "declining Host root with a different weight namespace");
+            return Ok(None);
+        }
         if let Err(reason) = Self::validate_root_host_program(request.graph, leaf_provider.as_ref())
         {
             tracing::trace!(provider = leaf_provider.name(), %reason, "declining root Host program");
@@ -593,6 +615,7 @@ impl GraphKernelCompiler for NativeGraphCompiler {
             &self.load_limits,
             FixedHostGraphPolicy {
                 pass_context: Some(pass_context),
+                shared_weights: self.root_weights.as_ref().map(|(_, guard)| guard.clone()),
                 ..Default::default()
             },
         )?;
@@ -1395,6 +1418,7 @@ impl NativeGraphCompiler {
             FixedHostGraphPolicy {
                 pass_context,
                 tensor_only_children: output.allows_private_bodies(),
+                shared_weights: None,
             },
         )
         .map_err(|error| EpError::KernelFailed(format!("compile {context}: {error}")))?;

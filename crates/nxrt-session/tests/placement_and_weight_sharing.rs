@@ -57,6 +57,8 @@ type PrepareHook = Box<dyn FnOnce() -> EpResult<()> + Send>;
 /// and exercises `attach_shared_weight_group` + `prepare_shared_static_constants`
 /// to prove zero-duplicate cross-session weight compilation and refcounted drop.
 struct WeightSharingCpuEp {
+    root_leaf: std::sync::OnceLock<std::sync::Weak<dyn ExecutionProvider>>,
+    roots: AtomicUsize,
     before_prepare: std::sync::Mutex<Option<PrepareHook>>,
     inner: CpuExecutionProvider,
     attach_calls: Arc<AtomicUsize>,
@@ -73,6 +75,8 @@ impl WeightSharingCpuEp {
         let mut inner = CpuExecutionProvider::new().unwrap();
         inner.initialize(&EpConfig::default()).unwrap();
         Arc::new(Self {
+            root_leaf: Default::default(),
+            roots: AtomicUsize::new(0),
             before_prepare: Default::default(),
             inner,
             attach_calls,
@@ -83,6 +87,50 @@ impl WeightSharingCpuEp {
 }
 
 impl ExecutionProvider for WeightSharingCpuEp {
+    fn synchronous_host_workspace(&self) -> Option<&dyn nxrt_ep_api::SynchronousHostWorkspace> {
+        self.inner.synchronous_host_workspace()
+    }
+
+    fn try_compile_host_root(
+        &self,
+        graph: &Graph,
+        compiler: &dyn nxrt_ep_api::GraphKernelCompiler,
+        context: &nxrt_ir::graph_rewrite::PassContext,
+        execution_resources: Option<&Arc<nxrt_ep_api::resources::ExecutionResources>>,
+    ) -> nxrt_ep_api::HostRootBuildResult {
+        let Some(leaf) = self.root_leaf.get() else {
+            return Ok(None);
+        };
+        let leaf = leaf.upgrade().unwrap();
+        let offers = compiler.claim_host_regions(
+            graph,
+            leaf.as_ref(),
+            &[],
+            nxrt_ep_api::TensorBodyOutputStorage::KernelOwned,
+            nxrt_ep_api::GraphKernelScope::Unscoped,
+            nxrt_ep_api::HostRegionSearch::CompleteGraph,
+        )?;
+        let [claim] = offers.as_slice() else {
+            return Ok(None);
+        };
+        let program = compiler.compile_root_host_program(
+            nxrt_ep_api::TensorBodyRequest {
+                graph,
+                nodes: &claim.node_ids,
+                inputs: graph.inputs(),
+                outputs: graph.outputs(),
+                initializer_resolver: context.initializer_resolver(),
+                execution_resources,
+                scope: nxrt_ep_api::GraphKernelScope::Unscoped,
+                output_storage: nxrt_ep_api::TensorBodyOutputStorage::KernelOwned,
+            },
+            leaf,
+            context,
+        )?;
+        self.roots
+            .fetch_add(usize::from(program.is_some()), Ordering::SeqCst);
+        Ok(program)
+    }
     fn name(&self) -> &str {
         "weight_sharing_cpu_ep"
     }
@@ -536,6 +584,63 @@ fn placement_planner_handles_sparse_gather_kv_policy_phase_overrides_and_governo
     assert!(plan_static_kv.partitions.iter().any(
         |p| p.regime == RooflineRegime::ComputeBound || p.regime == RooflineRegime::MemoryBound
     ));
+}
+
+#[test]
+fn shared_host_roots_use_the_admitted_weight_namespace() {
+    let builds = Arc::new(AtomicUsize::new(0));
+    let drops = Arc::new(AtomicUsize::new(0));
+    let group = SharedWeightGroup::new("shared-root");
+    let build = |ep: Arc<WeightSharingCpuEp>, rows| {
+        SessionBuilder::new()
+            .model_graph(
+                make_linear_graph(rows, &[1.; 16], None),
+                Arc::new(WeightStore::new()),
+            )
+            .execution_provider(ep)
+            .weight_sharing_group(&group)
+            .placement_control(PlacementControl::new().require_exclusive(EpId(0)))
+            .build()
+            .unwrap()
+    };
+
+    let ep = WeightSharingCpuEp::new(Arc::default(), builds.clone(), drops.clone());
+    let leaf: Arc<dyn ExecutionProvider> = ep.clone();
+    ep.root_leaf.set(Arc::downgrade(&leaf)).unwrap();
+    let mut prefill = build(ep.clone(), 8);
+    let mut decode = build(ep.clone(), 1);
+    assert_eq!(ep.roots.load(Ordering::SeqCst), 2);
+    assert_eq!(builds.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        decode.placement_plan().unwrap().ep_summaries[0].shared_weight_bytes_saved,
+        64
+    );
+
+    // Another wrapper can use the same packed artifact, but its proposed
+    // root delegates to an unrelated CPU namespace. Keep the original EP.
+    let wrapper = WeightSharingCpuEp::new(Arc::default(), builds.clone(), drops.clone());
+    let other: Arc<dyn ExecutionProvider> =
+        Arc::new(CpuExecutionProvider::initialized_with_resources(Default::default()).unwrap());
+    wrapper.root_leaf.set(Arc::downgrade(&other)).unwrap();
+    let mut ordinary = build(wrapper.clone(), 1);
+    assert_eq!(wrapper.roots.load(Ordering::SeqCst), 0);
+    let x = Tensor::from_f32(&[1, 1, 4], &[1., 2., 3., 4.]).unwrap();
+    let rows = Tensor::from_f32(&[1, 8, 4], &[1.; 32]).unwrap();
+    assert_eq!(
+        prefill.run(&[("x", &rows)]).unwrap()[0].to_vec_f32(),
+        [4.; 32]
+    );
+    drop(prefill);
+    assert_eq!(decode.run(&[("x", &x)]).unwrap()[0].to_vec_f32(), [10.; 4]);
+    drop(decode);
+    assert_eq!(drops.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        ordinary.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
+        [10.; 4]
+    );
+    drop(ordinary);
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+    assert_eq!(group.stats().active_sessions, 0);
 }
 
 #[test]

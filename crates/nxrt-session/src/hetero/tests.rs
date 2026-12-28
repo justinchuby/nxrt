@@ -10092,9 +10092,14 @@ fn linked_cpu_keeps_tensor_sequences_and_optionals_private() {
             &weights,
             &cpu,
             crate::PreparationOptions::default(),
-            &OnnxLoadLimits::default(),
-            None,
-            None,
+            &crate::executor::BuildEnvironment {
+                load_limits: OnnxLoadLimits::default(),
+                fallback_ep: None,
+                execution_resources: None,
+                shared_weights: None,
+                node_state_scope: None,
+                model_path: None,
+            },
         )
         .unwrap()
         .is_none()
@@ -27726,6 +27731,171 @@ fn exact_device_host_cover_keeps_private_symbolic_tensors_inside_their_region() 
     }
     assert_eq!(stats(), before);
     assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
+}
+
+#[test]
+fn shared_closed_host_cover_preserves_backing_without_assuming_artifact_credit() {
+    struct Packed;
+    impl nxrt_ep_api::SharedEpWeightArtifact for Packed {
+        fn byte_size(&self) -> usize {
+            16
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+    let group = crate::SharedWeightGroup::new("closed-host");
+    let weights = weights();
+    let cpu = linked_compile_only_cpu(&weights, Default::default());
+    let graph = primitive_add_relu_graph();
+    let (&bias, weight) = graph.initializers().iter().next().unwrap();
+    let id = nxrt_ep_api::WeightId::from_digest(weights.content_digest(weight).unwrap());
+    let sibling = group.attach_session("packed");
+    sibling
+        .get_or_compile_ep_weight::<_, nxrt_ep_api::EpError>(
+            &cpu.shared_weight_namespace(),
+            id,
+            || Ok(Arc::new(Packed)),
+        )
+        .unwrap();
+
+    let build = |control| {
+        crate::InferenceSession::builder()
+            .model_graph(primitive_add_relu_graph(), weights.clone())
+            .weight_sharing_group(&group)
+            .execution_provider(cpu.clone())
+            .placement_control(control)
+            .build()
+    };
+    let control = PlacementControl::new().require_exclusive(EpId(0));
+    let before = crate::placement::SCORED_SOURCE_LEAF_PROBES.get();
+    let first =
+        build(control.clone()).expect("a closed Host region can use canonical initializers");
+    let mut second = build(control.clone()).unwrap();
+    assert_eq!(crate::placement::SCORED_SOURCE_LEAF_PROBES.get(), before);
+    assert!(first.heterogeneous_plan().unwrap().is_compiled_host_cover());
+    let backing = |s: &crate::InferenceSession| {
+        let WeightRef::Inline(t) = &s.graph().initializers()[&bias] else {
+            panic!("missing inline bias")
+        };
+        t.clone()
+    };
+    assert!(Arc::ptr_eq(&backing(&first), &backing(&second)));
+    let report = &second.placement_plan().unwrap().ep_summaries[0];
+    assert_eq!(report.assigned_weight_bytes, 16);
+    assert_eq!(report.shared_weight_bytes_saved, 0);
+    let budget = report.assigned_weight_bytes + report.assigned_activation_bytes;
+    let rejected = build(control.clone().max_device_bytes(EpId(0), budget - 1))
+        .err()
+        .expect("a sibling pack cannot fund the closed compiler");
+    assert!(
+        rejected.to_string().contains("exceeds its budget"),
+        "{rejected}"
+    );
+    drop(build(control.max_device_bytes(EpId(0), budget)).unwrap());
+    drop((first, sibling));
+    assert_eq!(group.stats().active_sessions, 1);
+    assert_eq!(group.stats().ep_weight_artifacts, 0);
+    let x = Tensor::from_f32(&[4], &[2.; 4]).unwrap();
+    assert_eq!(
+        second.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
+        [3., 0., 12., 0.]
+    );
+    drop(second);
+    assert_eq!(group.stats().active_sessions, 0);
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn shared_closed_device_covers_keep_the_group_across_hard_pins_and_ordered_recovery() {
+    let group = crate::SharedWeightGroup::new("closed-device");
+    for (pinned, profile) in [
+        (true, "negating"),
+        (false, "ordered"),
+        (false, "fail-compile"),
+    ] {
+        let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+            "shared-device-cover",
+            "plugin_ordered_regions.c",
+        );
+        let (fixture, ledger, stats) = deferred_region_provider(path, profile);
+        let weights = weights();
+        let cpu: Arc<dyn ExecutionProvider> = if pinned {
+            linked_compile_only_cpu(&weights, Default::default())
+        } else {
+            cpu_slot(1).provider
+        };
+        let device = Arc::new(
+            crate::PluginExecutionProvider::new(fixture.spec().clone(), cpu.clone())
+                .unwrap()
+                .with_mixed_device_placement(0)
+                .unwrap(),
+        );
+        let (mut graph, head) = deferred_device_graph();
+        if pinned {
+            graph.node_mut(head).set_domain("");
+            graph.node_mut(head).set_op_type("Neg");
+        }
+        let intermediate = graph.outputs()[0];
+        let b = graph.create_named_value("bias", DataType::Float32, static_shape([1]));
+        graph.set_initializer(b, inline_f32(&[1], &[4.]));
+        let out = graph.create_named_value("out", DataType::Float32, static_shape([1]));
+        let tail = graph.insert_node(Node::new(
+            NodeId(0),
+            "Add",
+            vec![Some(intermediate), Some(b)],
+            vec![out],
+        ));
+        graph.set_outputs(vec![out]);
+        let mut builder = crate::InferenceSession::builder()
+            .weight_sharing_group(&group)
+            .model_graph(graph, weights)
+            .execution_providers(crate::ExecutionProviderOrder::new(cpu).then(device));
+        if pinned {
+            builder = builder.placement_control(
+                PlacementControl::new()
+                    .pin_region(crate::RegionSelector::Nodes([head].into()), EpId(1))
+                    .pin_region(crate::RegionSelector::Nodes([tail].into()), EpId(0)),
+            );
+        }
+        let result = builder.build();
+        if !crate::session_build::hetero_placement_env_enabled(true) {
+            assert!(result.is_err());
+            assert_eq!(stats()[3], 0);
+        } else if profile == "fail-compile" {
+            let error = result
+                .err()
+                .expect("accepted Device Compile must be terminal");
+            assert!(
+                error
+                    .to_string()
+                    .contains("injected Deferred Compile failure"),
+                "{error}"
+            );
+        } else {
+            let mut session = result.unwrap();
+            let plan = session.heterogeneous_plan().unwrap();
+            let [first, last] = plan.partitions.as_slice() else {
+                panic!("expected two regions")
+            };
+            assert!(first.is_compiled_device());
+            assert!(matches!(
+                last.execution,
+                PartitionExecution::CompiledHost(_)
+            ));
+            assert_eq!((first.ep, last.ep), (EpId(1), EpId(0)));
+            assert_eq!(group.stats().active_sessions, 1);
+            assert_eq!(group.stats().unique_weights, 1);
+            let x = Tensor::from_f32(&[1], &[3.]).unwrap();
+            assert_eq!(
+                session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
+                [if pinned { 1. } else { 8. }]
+            );
+        }
+        assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
+        assert_eq!(group.stats().active_sessions, 0);
+        assert_eq!(group.stats().unique_weights, 0);
+    }
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]

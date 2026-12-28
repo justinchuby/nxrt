@@ -101,9 +101,7 @@ pub(super) fn try_compile_host_root(
     weights: &Arc<WeightStore>,
     provider: &Arc<dyn ExecutionProvider>,
     preparation: crate::PreparationOptions,
-    limits: &nxrt_loader::OnnxLoadLimits,
-    model_path: Option<&std::path::Path>,
-    execution_resources: Option<&Arc<nxrt_ep_api::resources::ExecutionResources>>,
+    selected: &BuildEnvironment,
 ) -> Result<Option<SessionPlan>> {
     let device = provider.device_id();
     if !device.is_host_accessible()
@@ -114,16 +112,19 @@ pub(super) fn try_compile_host_root(
     {
         return Ok(None);
     }
-    let resources =
-        crate::executor::bind_execution_resources(provider.as_ref(), weights, execution_resources)?;
-    let compiler = nxrt_executor::NativeGraphCompiler::new(weights.clone(), *limits);
-    let compiler = if let Some(resources) = &resources {
-        compiler.with_prepared_root_resources(resources.clone())
-    } else {
-        compiler
-    };
+    let resources = crate::executor::bind_execution_resources(
+        provider.as_ref(),
+        weights,
+        selected.execution_resources.as_ref(),
+    )?;
+    let compiler = nxrt_executor::NativeGraphCompiler::new(weights.clone(), selected.load_limits)
+        .with_prepared_root_resources(
+            resources.clone(),
+            provider.as_ref(),
+            selected.shared_weights.as_ref(),
+        );
     let mut context = preparation.pass_context(weights);
-    if let Some(path) = model_path {
+    if let Some(path) = selected.model_path.as_deref() {
         context = context.with_model_path(path);
     }
     let program = provider
@@ -473,15 +474,7 @@ fn build_ordered_with_policy(
         if !try_host_root || require_cuda || preserve_single_opset {
             return Ok(None);
         }
-        try_compile_host_root(
-            graph,
-            weights,
-            provider,
-            preparation,
-            limits,
-            selected.model_path.as_deref(),
-            selected.execution_resources.as_ref(),
-        )
+        try_compile_host_root(graph, weights, provider, preparation, selected)
     };
     // A requested program may still need the configured fallback for child
     // execution. The terminal fallback itself has no further fallback.
@@ -504,11 +497,7 @@ fn build_ordered_with_policy(
             })
             .collect();
         if plan.has_compiled_device_regions() {
-            if require_cuda
-                || preserve_single_opset
-                || selected.execution_resources.is_some()
-                || selected.shared_weights.is_some()
-            {
+            if require_cuda || preserve_single_opset || selected.execution_resources.is_some() {
                 return Err(SessionError::Internal(
                     "pinned Device/Host cover has incompatible session policies; replan with the requested resources, export and CUDA controls".into(),
                 ));
@@ -518,7 +507,7 @@ fn build_ordered_with_policy(
                 &weights,
                 &slots,
                 &DeviceBuild {
-                    shared_weights: None,
+                    shared_weights: selected.shared_weights.clone(),
                     limits,
                     model_path: selected.model_path.as_deref(),
                     preparation,
