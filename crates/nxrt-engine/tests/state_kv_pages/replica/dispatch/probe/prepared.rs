@@ -22,26 +22,66 @@ const CHILD: &str = "NXRT_TEST_METAL_GRAPH_PACKAGE";
 const PREFIX: usize = 19;
 const FORKS: usize = 4;
 
+const EXPECTED_PIPELINES: &str = "NXRT_TEST_METAL_CHILD_DIGEST";
+const CONTROL: &str = "NXRT_TEST_METAL_CHILD_CONTROL";
+const FOREIGN_DEVICE: &str = "unmatched";
+const CACHE: &str = "NXRT_DRIFT_METAL_PIPELINE_CACHE_DIR";
+
 fn child(path: &Path) -> anyhow::Result<()> {
-    let (graph, weights) = nxrt_model_io::open_package_graph(
-        path,
-        None,
-        &SelectionRequest::named("portable"),
-        &Default::default(),
-        None,
+    use nxrt_engine::StagePreparation;
+    use nxrt_session::{ExecutionProviderOrder, SessionResources};
+    // Derive the target locally and pin the same archive for graph and cache.
+    let (mut target, stage) = local_target(path)?;
+    let directory = PathBuf::from(env::var_os(CACHE).context(CACHE)?);
+    let staged = directory.join(&target.profile.device);
+    if env::var_os(CONTROL).is_some() {
+        target.profile.device = FOREIGN_DEVICE.into();
+    }
+    let expected = env::var(EXPECTED_PIPELINES).ok();
+    let expect_install = expected.is_some();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let matching = StagePreparation::immutable_file(
+        target.profile.clone(),
+        MAX_PIPELINES,
+        staged,
+        move |actual, input| {
+            let trusted = expected
+                .as_ref()
+                .context("unexpected Metal archive delivery on a miss")?;
+            ensure!(
+                actual == &target && digest(input)? == *trusted,
+                "host rejected prepared artifact for {actual:?}"
+            );
+            tx.send(())?;
+            Ok(())
+        },
     )?;
+    let mut other = matching.profile.clone();
+    other.options.push_str("-unavailable");
+    let miss = StagePreparation::embedded(other, MAX_PIPELINES, |_, _| {
+        anyhow::bail!("delivered an incompatible archive")
+    });
+    let resolve = StagePreparation::ordered_candidates(vec![miss, matching], stage.artifacts)?;
     let start = Instant::now();
-    let session = InferenceSession::builder()
-        .execution_provider(metal()?)
-        .model_graph(graph, weights)
+    let session = SessionResources::from(ExecutionProviderOrder::new(metal()?))
+        .ep_context_candidates(resolve)
+        .builder()
+        .model_graph(stage.graph, stage.weights)
         .build()?;
+    assert_eq!(rx.try_iter().count(), usize::from(expect_install));
     let result = run_dense(&Work::new(PREFIX), true, FORKS, session, start)?;
     assert_eq!(result.elapsed.len(), FORKS);
     println!("verified {FORKS} Metal forks");
     Ok(())
 }
 
-fn launch(path: &Path, cache: &Path) -> anyhow::Result<(usize, usize, usize)> {
+enum Replay<'a> {
+    Source,
+    Control,
+    Archive(&'a str),
+}
+
+fn launch(path: &Path, cache: &Path, replay: Replay<'_>) -> anyhow::Result<(usize, usize, usize)> {
     let mut cmd = Command::new(env::current_exe()?);
     for (k, _) in env::vars_os() {
         if k.to_string_lossy().starts_with("NXRT_") {
@@ -54,6 +94,15 @@ fn launch(path: &Path, cache: &Path) -> anyhow::Result<(usize, usize, usize)> {
     // Language feature probing must see the same policy as the receiver.
     if let Some(value) = env::var_os("NXRT_DRIFT_METAL_DISABLE_TENSOR") {
         cmd.env("NXRT_DRIFT_METAL_DISABLE_TENSOR", value);
+    }
+    match replay {
+        Replay::Archive(expected) => {
+            cmd.env(EXPECTED_PIPELINES, expected);
+        }
+        Replay::Control => {
+            cmd.env(CONTROL, "1");
+        }
+        Replay::Source => {}
     }
     let output = cmd
         .args([
@@ -68,7 +117,7 @@ fn launch(path: &Path, cache: &Path) -> anyhow::Result<(usize, usize, usize)> {
         .env("NXRT_DRIFT_COMPILE_PARTITION", "1")
         .env("NXRT_DRIFT_METAL_TIMING", "1")
         .env("NXRT_DRIFT_METAL_TRANSFER_TIMING", "1")
-        .env("NXRT_DRIFT_METAL_PIPELINE_CACHE_DIR", cache)
+        .env(CACHE, cache)
         .output()?;
     let log = format!(
         "{}\n{}",
@@ -313,6 +362,7 @@ fn verify_miss(
     artifacts: &nxrt_model_io::GraphArtifacts,
     cache: &Path,
     target: &PreparedTarget,
+    replay: Replay<'_>,
 ) -> anyhow::Result<(usize, usize, usize)> {
     let selection = artifacts.stage_prepared(
         target,
@@ -328,7 +378,7 @@ fn verify_miss(
         matches!(selection, PreparedSelection::Incompatible),
         "expected an indexed incompatible profile, check the distributed package"
     );
-    let initial = launch(path, cache)?;
+    let initial = launch(path, cache, replay)?;
     ensure!(
         initial.0 == 0 && initial.2 > 0,
         "expected source compilation on a miss, got {initial:?}"
@@ -342,53 +392,20 @@ fn verify_miss(
 
 fn verify_hit(
     path: &Path,
-    stage: LocalStage,
     replay: PathBuf,
     target: &PreparedTarget,
     expected: &str,
     cold_misses: Option<usize>,
 ) -> anyhow::Result<()> {
     fs::DirBuilder::new().mode(0o700).create(&replay)?;
-    let trusted = expected.to_owned();
-    let local = target.clone();
+    // The first session starts with an empty cache. A fresh process must
+    // authenticate the package again even when the destination exists.
     let staged = replay.join(&target.profile.device);
-    let matching = nxrt_engine::StagePreparation::immutable_file(
-        target.profile.clone(),
-        MAX_PIPELINES,
-        staged.clone(),
-        move |actual, input| {
-            ensure!(
-                actual == &local && digest(input)? == trusted,
-                "host rejected prepared artifact for {actual:?}"
-            );
-            Ok(())
-        },
-    )?;
-    let mut other = target.profile.clone();
-    other.options.push_str("-unavailable");
-    let miss = nxrt_engine::StagePreparation::embedded(other, MAX_PIPELINES, |_, _| {
-        anyhow::bail!("delivered an incompatible archive")
-    });
-    let resolve =
-        nxrt_engine::StagePreparation::ordered_candidates(vec![miss, matching], stage.artifacts)?;
-    // Two independent preparations use the same local archive. The second
-    // verifies the winner before any model can compile against the cache.
-    for _ in 0..2 {
-        let mut candidates =
-            resolve(&stage.graph, &stage.weights).map_err(anyhow::Error::from_boxed)?;
-        let resolved = candidates
-            .next()
-            .context("missing exact Metal candidate")?
-            .map_err(anyhow::Error::from_boxed)?;
-        ensure!(
-            resolved.is_none(),
-            "pipeline archives must preserve source planning"
-        );
-    }
+    let counters = launch(path, &replay, Replay::Archive(expected))?;
     let admitted = File::open(&staged).context("expected an exact Metal pipeline hit")?;
     let limit = admitted.metadata()?.len();
     assert_eq!(digest(admitted)?, expected);
-    let counters = launch(path, &replay)?;
+    assert_eq!(launch(path, &replay, Replay::Archive(expected))?, counters);
     ensure!(
         counters.0 == 1 && counters.1 > 0 && counters.2 == 0,
         "expected one loaded archive, pipeline hits and zero misses, got {counters:?}"
@@ -449,10 +466,10 @@ fn metal_pipeline_distribution() -> anyhow::Result<()> {
     let initial = if let Some(input) = incoming {
         match input.expect {
             Expect::Hit(expected) => {
-                return verify_hit(base, stage, replay, &target, &expected, None);
+                return verify_hit(base, replay, &target, &expected, None);
             }
             Expect::Miss => {
-                let fallback = verify_miss(base, &stage.artifacts, &cold, &target)?;
+                let fallback = verify_miss(base, &stage.artifacts, &cold, &target, Replay::Source)?;
                 if export.is_none() {
                     return Ok(());
                 }
@@ -460,7 +477,7 @@ fn metal_pipeline_distribution() -> anyhow::Result<()> {
             }
         }
     } else {
-        launch(base, &cold)?
+        launch(base, &cold, Replay::Source)?
     };
     let (loaded, _, misses) = initial;
     ensure!(loaded == 0 && misses > 0, "expected cold Metal compilation");
@@ -508,7 +525,7 @@ fn metal_pipeline_distribution() -> anyhow::Result<()> {
     );
     let wrong = PreparedTarget {
         profile: onnx_model_package::PreparedProfile {
-            device: "unmatched".into(),
+            device: FOREIGN_DEVICE.into(),
             ..target.profile.clone()
         },
         ..target.clone()
@@ -518,18 +535,12 @@ fn metal_pipeline_distribution() -> anyhow::Result<()> {
             warmed.path(),
             &stage.artifacts,
             &dir.path().join("control"),
-            &wrong
+            &wrong,
+            Replay::Control
         )?,
         initial
     );
-    verify_hit(
-        warmed.path(),
-        stage,
-        replay,
-        &target,
-        &expected,
-        Some(misses),
-    )?;
+    verify_hit(warmed.path(), replay, &target, &expected, Some(misses))?;
     if let Some(path) = export {
         let package = digest(warmed.reopen()?)?;
         warmed.persist_noclobber(&path).with_context(|| {
