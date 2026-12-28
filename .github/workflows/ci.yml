@@ -309,6 +309,8 @@ jobs:
           python -m unittest discover -s scripts -p test_ace_music_generation.py
       - name: Check tiny TTS fixture vocabularies
         run: python -m unittest discover -s scripts -p test_tiny_tts_tokenizer.py
+      - name: Check offline Diffusers inventory audit
+        run: python -m unittest discover -s scripts -p test_audit_diffusers_inventory.py
       - name: Check ONNX export precision
         run: python -m unittest discover -s scripts -p test_export_precision.py
       - name: Check formatting

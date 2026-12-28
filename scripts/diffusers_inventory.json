@@ -1,0 +1,638 @@
+{
+  "revision": "0fe91f0368fa636e43701120873fd4270a2e0915",
+  "classes": {
+    "AceStepTransformer1DModel": {
+      "pipelines": [
+        "AceStepPipeline"
+      ],
+      "workflow": "audio::ace::native_ace_step_handles_aligned_and_padded_audio"
+    },
+    "AllegroTransformer3DModel": {
+      "pipelines": [
+        "AllegroPipeline"
+      ],
+      "workflow": "patch::native_allegro_rotates_rectangular_clips_and_masks_padding"
+    },
+    "AnyFlowFARTransformer3DModel": {
+      "pipelines": [
+        "AnyFlowFARPipeline"
+      ],
+      "workflow": "video::anyflow_dual_timesteps_and_compressed_chunk_visibility"
+    },
+    "AnyFlowTransformer3DModel": {
+      "pipelines": [
+        "AnyFlowPipeline"
+      ],
+      "workflow": "video::anyflow_dual_timesteps_and_compressed_chunk_visibility"
+    },
+    "AudioLDM2UNet2DConditionModel": {
+      "pipelines": [
+        "AudioLDM2Pipeline"
+      ],
+      "workflow": "conditioned_unet::independent_audio_contexts"
+    },
+    "AuraFlowTransformer2DModel": {
+      "pipelines": [
+        "AuraFlowPipeline"
+      ],
+      "workflow": "aura::native_auraflow_registers_and_patch_orientation"
+    },
+    "BriaFibo2Transformer2DModel": {
+      "pipelines": [
+        "BriaFibo2Pipeline"
+      ],
+      "workflow": "fibo2::native_fibo2_resampling_and_editing"
+    },
+    "BriaFiboTransformer2DModel": {
+      "pipelines": [
+        "BriaFiboEditPipeline",
+        "BriaFiboPipeline"
+      ],
+      "workflow": "native_packed_predictions_match_diffusers"
+    },
+    "BriaTransformer2DModel": {
+      "pipelines": [
+        "BriaPipeline"
+      ],
+      "workflow": "native_packed_predictions_match_diffusers"
+    },
+    "ChromaTransformer2DModel": {
+      "pipelines": [
+        "ChromaImg2ImgPipeline",
+        "ChromaInpaintPipeline",
+        "ChromaPipeline"
+      ],
+      "workflow": "chroma::native_chroma_distilled_modulation"
+    },
+    "ChronoEditTransformer3DModel": {
+      "pipelines": [
+        "ChronoEditPipeline"
+      ],
+      "workflow": "video::native_image_attention_and_edit_positions"
+    },
+    "CogVideoXTransformer3DModel": {
+      "pipelines": [
+        "CogVideoXFunControlPipeline",
+        "CogVideoXImageToVideoPipeline",
+        "CogVideoXPipeline",
+        "CogVideoXVideoToVideoPipeline"
+      ],
+      "workflow": "joint::joint_clips_match_spatial_temporal_and_separate_text_projections"
+    },
+    "CogView3PlusTransformer2DModel": {
+      "pipelines": [
+        "CogView3PlusPipeline"
+      ],
+      "workflow": "view::cogview_matches_joint_prediction_with_distinct_crop_and_target_sizes"
+    },
+    "CogView4Transformer2DModel": {
+      "pipelines": [
+        "CogView4ControlPipeline",
+        "CogView4Pipeline"
+      ],
+      "workflow": "view::cogview_matches_joint_prediction_with_distinct_crop_and_target_sizes"
+    },
+    "ConsisIDTransformer3DModel": {
+      "pipelines": [
+        "ConsisIDPipeline"
+      ],
+      "workflow": "joint::joint_clips_match_spatial_temporal_and_separate_text_projections"
+    },
+    "Cosmos3OmniTransformer": {
+      "pipelines": [
+        "Cosmos3OmniPipeline"
+      ],
+      "workflow": "cosmos3::causal_text_and_joint_generation"
+    },
+    "CosmosTransformer3DModel": {
+      "pipelines": [
+        "Cosmos2TextToImagePipeline",
+        "Cosmos2VideoToWorldPipeline",
+        "Cosmos2_5_PredictBasePipeline",
+        "Cosmos2_5_TransferPipeline",
+        "CosmosTextToWorldPipeline",
+        "CosmosVideoToWorldPipeline"
+      ],
+      "workflow": "cosmos::temporal_patch_order_frame_modulation_and_padding"
+    },
+    "DiTTransformer2DModel": {
+      "pipelines": [
+        "DiTPipeline"
+      ],
+      "workflow": "patch::native_patch_transformers_match_diffusers"
+    },
+    "DreamLiteUNetModel": {
+      "pipelines": [
+        "DreamLiteMobilePipeline",
+        "DreamLitePipeline"
+      ],
+      "workflow": "conditioned_unet::lite::compact_grouped_attention"
+    },
+    "EasyAnimateTransformer3DModel": {
+      "pipelines": [
+        "EasyAnimateControlPipeline",
+        "EasyAnimateInpaintPipeline",
+        "EasyAnimatePipeline"
+      ],
+      "workflow": "joint::joint_clips_match_spatial_temporal_and_separate_text_projections"
+    },
+    "ErnieImageTransformer2DModel": {
+      "pipelines": [
+        "ErnieImagePipeline"
+      ],
+      "workflow": "ernie::ernie_length_dependent_positions_and_masked_padding"
+    },
+    "Flux2Transformer2DModel": {
+      "pipelines": [
+        "Flux2KleinInpaintPipeline",
+        "Flux2KleinKVPipeline",
+        "Flux2KleinPipeline",
+        "Flux2Pipeline"
+      ],
+      "workflow": "flux2::native_flux2_shared_modulation_and_packed_gate"
+    },
+    "FluxTransformer2DModel": {
+      "pipelines": [
+        "FluxControlImg2ImgPipeline",
+        "FluxControlInpaintPipeline",
+        "FluxControlNetImg2ImgPipeline",
+        "FluxControlNetInpaintPipeline",
+        "FluxControlNetPipeline",
+        "FluxControlPipeline",
+        "FluxFillPipeline",
+        "FluxImg2ImgPipeline",
+        "FluxInpaintPipeline",
+        "FluxKontextInpaintPipeline",
+        "FluxKontextPipeline",
+        "FluxPipeline",
+        "VisualClozeGenerationPipeline",
+        "VisualClozePipeline"
+      ],
+      "workflow": "native_flow_pipeline_matches_two_step_diffusers"
+    },
+    "GlmImageTransformer2DModel": {
+      "pipelines": [
+        "GlmImagePipeline"
+      ],
+      "workflow": "view::glm_image_drops_prior_rows_before_biased_projection"
+    },
+    "HeliosTransformer3DModel": {
+      "pipelines": [
+        "HeliosPipeline",
+        "HeliosPyramidPipeline"
+      ],
+      "workflow": "video::helios_multiscale_history_and_key_amplification"
+    },
+    "HiDreamImageTransformer2DModel": {
+      "pipelines": [
+        "HiDreamImagePipeline"
+      ],
+      "workflow": "hidream::layered_captions_and_sparse_routing"
+    },
+    "HunyuanDiT2DModel": {
+      "pipelines": [
+        "HunyuanDiTControlNetPipeline",
+        "HunyuanDiTPAGPipeline",
+        "HunyuanDiTPipeline"
+      ],
+      "workflow": "hunyuan_dit::dual_caption_long_skip_and_optional_style"
+    },
+    "HunyuanImageTransformer2DModel": {
+      "pipelines": [
+        "HunyuanImagePipeline",
+        "HunyuanImageRefinerPipeline"
+      ],
+      "workflow": "joint_video::hunyuan_image_spatial_and_volumetric_predictions"
+    },
+    "HunyuanVideo15Transformer3DModel": {
+      "pipelines": [
+        "HunyuanVideo15ImageToVideoPipeline",
+        "HunyuanVideo15Pipeline"
+      ],
+      "workflow": "joint_video::hunyuan_joint_video_image_mask_and_packed_history"
+    },
+    "HunyuanVideoFramepackTransformer3DModel": {
+      "pipelines": [
+        "HunyuanVideoFramepackPipeline"
+      ],
+      "workflow": "joint_video::hunyuan_joint_video_image_mask_and_packed_history"
+    },
+    "HunyuanVideoTransformer3DModel": {
+      "pipelines": [
+        "HunyuanSkyreelsImageToVideoPipeline",
+        "HunyuanVideoImageToVideoPipeline",
+        "HunyuanVideoPipeline"
+      ],
+      "workflow": "joint_video::hunyuan_joint_video_image_mask_and_packed_history"
+    },
+    "Ideogram46Transformer2DModel": {
+      "pipelines": [
+        "Ideogram46Pipeline"
+      ],
+      "workflow": "ideogram::compact_ideogram_generation_and_edit"
+    },
+    "Ideogram4Transformer2DModel": {
+      "pipelines": [
+        "Ideogram4Pipeline"
+      ],
+      "workflow": "ideogram::compact_ideogram_generation_and_edit"
+    },
+    "JoyImageEditPlusTransformer3DModel": {
+      "pipelines": [
+        "JoyImageEditPlusPipeline"
+      ],
+      "workflow": "joy::joy_dense_target_order_and_batched_reference_grids_match_diffusers"
+    },
+    "JoyImageEditTransformer3DModel": {
+      "pipelines": [
+        "JoyImageEditPipeline"
+      ],
+      "workflow": "joy::joy_dense_target_order_and_batched_reference_grids_match_diffusers"
+    },
+    "Kandinsky3UNet": {
+      "pipelines": [
+        "Kandinsky3Img2ImgPipeline",
+        "Kandinsky3Pipeline"
+      ],
+      "workflow": "conditioned_unet::kandinsky3::pooled_condition_and_paired_sampling"
+    },
+    "Kandinsky5Transformer3DModel": {
+      "pipelines": [
+        "Kandinsky5I2IPipeline",
+        "Kandinsky5I2VPipeline",
+        "Kandinsky5T2IPipeline",
+        "Kandinsky5T2VPipeline"
+      ],
+      "workflow": "kandinsky::video::video_with_and_without_visual_conditioning"
+    },
+    "Kandinsky6SRTransformer3DModel": {
+      "pipelines": [
+        "Kandinsky6SRPipeline"
+      ],
+      "workflow": "kandinsky::sr::nabla_selects_distinct_tiles_per_head_and_combines_the_window"
+    },
+    "Kandinsky6Transformer3DModel": {
+      "pipelines": [
+        "Kandinsky6TI2VAPipeline"
+      ],
+      "workflow": "kandinsky::kandinsky_bidirectional_predictions_match_diffusers"
+    },
+    "Krea2Transformer2DModel": {
+      "pipelines": [
+        "Krea2Pipeline"
+      ],
+      "workflow": "krea::layered_fusion_gqa_and_masked_keys"
+    },
+    "LTX2VideoTransformer3DModel": {
+      "pipelines": [
+        "LTX2ConditionPipeline",
+        "LTX2DFRPipeline",
+        "LTX2DFRTemporalRefinePipeline",
+        "LTX2HDRPipeline",
+        "LTX2ImageToVideoPipeline",
+        "LTX2InContextPipeline",
+        "LTX2Pipeline"
+      ],
+      "workflow": "ltx::ltx2_exchanges_both_modalities_before_updating_either"
+    },
+    "LTXVideoTransformer3DModel": {
+      "pipelines": [
+        "LTXConditionPipeline",
+        "LTXI2VLongMultiPromptPipeline",
+        "LTXImageToVideoPipeline",
+        "LTXPipeline"
+      ],
+      "workflow": "ltx::packed_video_matches_ltx_and_sana_refiner"
+    },
+    "LatteTransformer3DModel": {
+      "pipelines": [
+        "LattePipeline"
+      ],
+      "workflow": "patch::native_latte_mixes_frames_within_each_clip"
+    },
+    "LongCatAudioDiTTransformer": {
+      "pipelines": [
+        "LongCatAudioDiTPipeline"
+      ],
+      "workflow": "audio::longcat::native_longcat_audio_masks_both_streams"
+    },
+    "LongCatImageTransformer2DModel": {
+      "pipelines": [
+        "LongCatImageEditPipeline",
+        "LongCatImagePipeline"
+      ],
+      "workflow": "native_packed_predictions_match_diffusers"
+    },
+    "Lumina2Transformer2DModel": {
+      "pipelines": [
+        "Lumina2Pipeline"
+      ],
+      "workflow": "lumina::native_lumina2_grouped_caption_offsets"
+    },
+    "LuminaNextDiT2DModel": {
+      "pipelines": [
+        "LuminaPipeline"
+      ],
+      "workflow": "lumina::native_lumina_next_mixed_heads_and_rotary_schedules"
+    },
+    "MochiTransformer3DModel": {
+      "pipelines": [
+        "MochiPipeline"
+      ],
+      "workflow": "mochi::learned_per_head_phases_and_masked_caption_packing"
+    },
+    "MotifVideoTransformer3DModel": {
+      "pipelines": [
+        "MotifVideoImage2VideoPipeline",
+        "MotifVideoPipeline"
+      ],
+      "workflow": "joint_video::motif_video_text_attention_and_decoder"
+    },
+    "NucleusMoEImageTransformer2DModel": {
+      "pipelines": [
+        "NucleusMoEImagePipeline"
+      ],
+      "workflow": "nucleus::expert_choice_across_batches_and_attention_groups"
+    },
+    "OmniGenTransformer2DModel": {
+      "pipelines": [
+        "OmniGenPipeline"
+      ],
+      "workflow": "omnigen::interleaved_omnigen_reference_spans"
+    },
+    "OvisImageTransformer2DModel": {
+      "pipelines": [
+        "OvisImagePipeline"
+      ],
+      "workflow": "native_packed_predictions_match_diffusers"
+    },
+    "PRXTransformer2DModel": {
+      "pipelines": [
+        "PRXPipeline",
+        "PRXPixelPipeline"
+      ],
+      "workflow": "prx::prx_prefix_visibility_and_resolution"
+    },
+    "PixArtTransformer2DModel": {
+      "pipelines": [
+        "PixArtAlphaPipeline",
+        "PixArtSigmaPAGPipeline",
+        "PixArtSigmaPipeline"
+      ],
+      "workflow": "patch::native_patch_transformers_match_diffusers"
+    },
+    "PriorTransformer": {
+      "pipelines": [
+        "KandinskyCombinedPipeline",
+        "KandinskyImg2ImgCombinedPipeline",
+        "KandinskyInpaintCombinedPipeline",
+        "KandinskyPriorPipeline",
+        "KandinskyV22CombinedPipeline",
+        "KandinskyV22Img2ImgCombinedPipeline",
+        "KandinskyV22InpaintCombinedPipeline",
+        "KandinskyV22PriorEmb2EmbPipeline",
+        "KandinskyV22PriorPipeline",
+        "StableUnCLIPPipeline"
+      ],
+      "workflow": "prior::embedding_prior_visibility_and_normalization"
+    },
+    "QwenImage21Transformer2DModel": {
+      "pipelines": [
+        "QwenImage21Pipeline"
+      ],
+      "workflow": "qwen::native_centered_image_streams"
+    },
+    "QwenImageTransformer2DModel": {
+      "pipelines": [
+        "QwenImageControlNetInpaintPipeline",
+        "QwenImageControlNetPipeline",
+        "QwenImageEditInpaintPipeline",
+        "QwenImageEditPipeline",
+        "QwenImageEditPlusPipeline",
+        "QwenImageImg2ImgPipeline",
+        "QwenImageInpaintPipeline",
+        "QwenImageLayeredPipeline",
+        "QwenImagePipeline"
+      ],
+      "workflow": "qwen::native_centered_image_streams"
+    },
+    "RFD4ProteinaTransformer": {
+      "pipelines": [
+        "RFD4ProteinaPipeline"
+      ],
+      "workflow": null
+    },
+    "SD3Transformer2DModel": {
+      "pipelines": [
+        "StableDiffusion3ControlNetInpaintingPipeline",
+        "StableDiffusion3ControlNetPipeline",
+        "StableDiffusion3Img2ImgPipeline",
+        "StableDiffusion3InpaintPipeline",
+        "StableDiffusion3PAGImg2ImgPipeline",
+        "StableDiffusion3PAGPipeline",
+        "StableDiffusion3Pipeline"
+      ],
+      "workflow": "sd3::native_sd3_rectangular_positions_and_dual_attention"
+    },
+    "SanaTransformer2DModel": {
+      "pipelines": [
+        "SanaControlNetPipeline",
+        "SanaPAGPipeline",
+        "SanaPipeline",
+        "SanaSprintImg2ImgPipeline",
+        "SanaSprintPipeline"
+      ],
+      "workflow": "sana::sana_matches_guided_and_plain_predictions"
+    },
+    "SanaVideoTransformer3DModel": {
+      "pipelines": [
+        "SanaImageToVideoPipeline",
+        "SanaVideoPipeline"
+      ],
+      "workflow": "sana::sana_video_matches_rotated_predictions"
+    },
+    "SanaWMLTX2RefinerTransformer3DModel": {
+      "pipelines": [
+        "SanaWMLTX2Refiner"
+      ],
+      "workflow": "ltx::packed_video_matches_ltx_and_sana_refiner"
+    },
+    "SanaWMTransformer3DModel": {
+      "pipelines": [
+        "SanaWMPipeline"
+      ],
+      "workflow": "world::world_video_mixes_bidirectional_delta_and_softmax"
+    },
+    "SkyReelsV2Transformer3DModel": {
+      "pipelines": [
+        "SkyReelsV2DiffusionForcingImageToVideoPipeline",
+        "SkyReelsV2DiffusionForcingPipeline",
+        "SkyReelsV2DiffusionForcingVideoToVideoPipeline",
+        "SkyReelsV2ImageToVideoPipeline",
+        "SkyReelsV2Pipeline"
+      ],
+      "workflow": "video::native_video_patch_order_and_frame_visibility"
+    },
+    "StableAudio3DiTModel": {
+      "pipelines": [
+        "StableAudio3AudioToAudioPipeline",
+        "StableAudio3InpaintPipeline",
+        "StableAudio3Pipeline"
+      ],
+      "workflow": "audio::stable_audio_three_modes_share_original_weights"
+    },
+    "StableAudioDiTModel": {
+      "pipelines": [
+        "StableAudioPipeline"
+      ],
+      "workflow": "audio::stable_audio_reuses_one_package_for_two_lengths"
+    },
+    "StableCascadeUNet": {
+      "pipelines": [
+        "StableCascadeCombinedPipeline",
+        "StableCascadeDecoderPipeline",
+        "StableCascadePriorPipeline"
+      ],
+      "workflow": "conditioned_unet::cascade::prior_and_decoder_with_shared_repeats"
+    },
+    "UNet2DConditionModel": {
+      "pipelines": [
+        "AnimateDiffControlNetPipeline",
+        "AnimateDiffPAGPipeline",
+        "AnimateDiffPipeline",
+        "AnimateDiffSDXLPipeline",
+        "AnimateDiffSparseControlNetPipeline",
+        "AnimateDiffVideoToVideoControlNetPipeline",
+        "AnimateDiffVideoToVideoPipeline",
+        "BlipDiffusionControlNetPipeline",
+        "IFImg2ImgPipeline",
+        "IFImg2ImgSuperResolutionPipeline",
+        "IFInpaintingPipeline",
+        "IFInpaintingSuperResolutionPipeline",
+        "IFPipeline",
+        "IFSuperResolutionPipeline",
+        "KandinskyCombinedPipeline",
+        "KandinskyImg2ImgCombinedPipeline",
+        "KandinskyImg2ImgPipeline",
+        "KandinskyInpaintCombinedPipeline",
+        "KandinskyInpaintPipeline",
+        "KandinskyPipeline",
+        "KandinskyV22CombinedPipeline",
+        "KandinskyV22ControlnetImg2ImgPipeline",
+        "KandinskyV22ControlnetPipeline",
+        "KandinskyV22Img2ImgCombinedPipeline",
+        "KandinskyV22Img2ImgPipeline",
+        "KandinskyV22InpaintCombinedPipeline",
+        "KandinskyV22InpaintPipeline",
+        "KandinskyV22Pipeline",
+        "KolorsImg2ImgPipeline",
+        "KolorsPAGPipeline",
+        "KolorsPipeline",
+        "LDMTextToImagePipeline",
+        "LEditsPPPipelineStableDiffusion",
+        "LEditsPPPipelineStableDiffusionXL",
+        "LatentConsistencyModelImg2ImgPipeline",
+        "LatentConsistencyModelPipeline",
+        "MarigoldDepthPipeline",
+        "MarigoldIntrinsicsPipeline",
+        "MarigoldNormalsPipeline",
+        "StableDiffusionAdapterPipeline",
+        "StableDiffusionControlNetImg2ImgPipeline",
+        "StableDiffusionControlNetInpaintPipeline",
+        "StableDiffusionControlNetPAGInpaintPipeline",
+        "StableDiffusionControlNetPAGPipeline",
+        "StableDiffusionControlNetPipeline",
+        "StableDiffusionDepth2ImgPipeline",
+        "StableDiffusionImageVariationPipeline",
+        "StableDiffusionImg2ImgPipeline",
+        "StableDiffusionInpaintPipeline",
+        "StableDiffusionInstructPix2PixPipeline",
+        "StableDiffusionLatentUpscalePipeline",
+        "StableDiffusionPAGImg2ImgPipeline",
+        "StableDiffusionPAGInpaintPipeline",
+        "StableDiffusionPAGPipeline",
+        "StableDiffusionPipeline",
+        "StableDiffusionUpscalePipeline",
+        "StableDiffusionXLAdapterPipeline",
+        "StableDiffusionXLControlNetImg2ImgPipeline",
+        "StableDiffusionXLControlNetInpaintPipeline",
+        "StableDiffusionXLControlNetPAGImg2ImgPipeline",
+        "StableDiffusionXLControlNetPAGPipeline",
+        "StableDiffusionXLControlNetPipeline",
+        "StableDiffusionXLControlNetUnionImg2ImgPipeline",
+        "StableDiffusionXLControlNetUnionInpaintPipeline",
+        "StableDiffusionXLControlNetUnionPipeline",
+        "StableDiffusionXLImg2ImgPipeline",
+        "StableDiffusionXLInpaintPipeline",
+        "StableDiffusionXLInstructPix2PixPipeline",
+        "StableDiffusionXLPAGImg2ImgPipeline",
+        "StableDiffusionXLPAGInpaintPipeline",
+        "StableDiffusionXLPAGPipeline",
+        "StableDiffusionXLPipeline",
+        "StableUnCLIPImg2ImgPipeline",
+        "StableUnCLIPPipeline"
+      ],
+      "workflow": "native_token_pipeline"
+    },
+    "UNet2DModel": {
+      "pipelines": [
+        "ConsistencyModelPipeline",
+        "DDIMPipeline",
+        "DDPMPipeline",
+        "LDMSuperResolutionPipeline",
+        "LDMTextToImagePipeline"
+      ],
+      "workflow": "native_pixel_ddim_matches_three_steps"
+    },
+    "UNetMotionModel": {
+      "pipelines": [
+        "AnimateDiffControlNetPipeline",
+        "AnimateDiffPAGPipeline",
+        "AnimateDiffPipeline",
+        "AnimateDiffSDXLPipeline",
+        "AnimateDiffSparseControlNetPipeline",
+        "AnimateDiffVideoToVideoControlNetPipeline",
+        "AnimateDiffVideoToVideoPipeline"
+      ],
+      "workflow": "conditioned_unet::motion_prediction"
+    },
+    "UNetSpatioTemporalConditionModel": {
+      "pipelines": [
+        "StableVideoDiffusionPipeline"
+      ],
+      "workflow": "conditioned_unet::spatio_temporal_prediction"
+    },
+    "WanAnimateTransformer3DModel": {
+      "pipelines": [
+        "WanAnimatePipeline"
+      ],
+      "workflow": "video::animate::pose_and_face_video"
+    },
+    "WanTransformer3DModel": {
+      "pipelines": [
+        "LucyEditPipeline",
+        "WanImageToVideoPipeline",
+        "WanPipeline",
+        "WanVideoToVideoPipeline"
+      ],
+      "workflow": "video::native_video_patch_order_and_frame_visibility"
+    },
+    "WanVACETransformer3DModel": {
+      "pipelines": [
+        "WanVACEPipeline"
+      ],
+      "workflow": "video::native_sparse_video_control_matches_reference_and_zero_scale_wan"
+    },
+    "ZImageTransformer2DModel": {
+      "pipelines": [
+        "ZImageControlNetInpaintPipeline",
+        "ZImageControlNetPipeline",
+        "ZImageImg2ImgPipeline",
+        "ZImageInpaintPipeline",
+        "ZImageOmniPipeline",
+        "ZImagePipeline"
+      ],
+      "workflow": "zimage::native_z_image_visible_alignment_tokens"
+    }
+  }
+}
