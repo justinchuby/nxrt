@@ -13040,7 +13040,42 @@ fn is_graph_resize(graph: &Graph, node: &Node) -> bool {
         .attr("mode")
         .and_then(|a| a.as_str())
         .unwrap_or("nearest");
-    if mode != "nearest" {
+    if mode == "linear" {
+        let Some(dims) = graph.value(*x_id).tensor_shape() else {
+            return false;
+        };
+        if !(1..=4).contains(&dims.len()) {
+            return false;
+        }
+        let Some(axes) = resize_axes(node, graph.effective_opset(node).unwrap_or(0), dims.len())
+        else {
+            return false;
+        };
+        // A full-rank control vector can include the unchanged batch and channel axes.
+        let leading = dims.len().saturating_sub(2);
+        let spatial = if node.inputs().get(2).copied().flatten().is_some() {
+            constant_f32_vec(graph, node, 2).is_ok_and(|scales| {
+                scales.len() == axes.len()
+                    && axes
+                        .iter()
+                        .zip(scales)
+                        .all(|(&axis, s)| axis >= leading || s == 1.)
+            })
+        } else {
+            constant_i64(graph, node, 3).is_ok_and(|sizes| {
+                sizes.len() == axes.len()
+                    && axes.iter().zip(sizes).all(|(&axis, n)| {
+                        axis >= leading
+                            || dims[axis]
+                                .as_static()
+                                .is_some_and(|dim| usize::try_from(n).ok() == Some(dim))
+                    })
+            })
+        };
+        if !spatial {
+            return false;
+        }
+    } else if mode != "nearest" {
         return false;
     }
     let coord_mode = node
@@ -13091,6 +13126,62 @@ fn is_graph_resize(graph: &Graph, node: &Node) -> bool {
         return false;
     }
     true
+}
+
+// Interpolate the two trailing logical dimensions. Both wire formats accumulate
+// in FP32. Packed outputs round once, after all contributing taps are summed.
+fn linear_resize_lane(dtype: DataType, row: &str, col: &str, [_, ih, iw, ic]: [i32; 4]) -> String {
+    use crate::region::word_cast_shader::{
+        PACK_BF16, PACK_F16, UNPACK_BF16, UNPACK_F16, half_bits,
+    };
+    let (read, write) = if dtype == DataType::Float32 {
+        (
+            "float sample_value = args.src.Read(r, oy, c / 4, ob)[c % 4];".to_owned(),
+            "res[lane] = value;".to_owned(),
+        )
+    } else {
+        let (unpack, pack) = if dtype == DataType::Float16 {
+            (UNPACK_F16, PACK_F16)
+        } else {
+            (UNPACK_BF16, PACK_BF16)
+        };
+        (
+            format!(
+                "int src = ((ob * {ih} + oy) * {iw} + r) * {ic} + c;
+            uint bits = {}; {unpack}
+            float sample_value = as_type<float>(widened);",
+                half_bits("src", "src")
+            ),
+            format!(
+                "uint bits = as_type<uint>(value);
+            uint exponent = (bits >> 23u) & 255u;
+            uint fraction = bits & 0x7fffffu;
+            {pack}
+            result[lane / 2] |= as_type<int>(narrowed << ((lane & 1) * 16));"
+            ),
+        )
+    };
+    format!(
+        r#"
+    float row = clamp(float({row}), 0.0f, float({iw} - 1));
+    float col = clamp(float({col}), 0.0f, float({ic} - 1));
+    float fy = row - float(int(row));
+    float fx = col - float(int(col));
+    float value = 0.0f;
+    for (int dy = 0; dy < 2; ++dy) {{
+      int r = int(row) + dy;
+      float wy = dy == 0 ? 1.0f - fy : fy;
+      if (wy == 0.0f || r >= {iw}) continue;
+      for (int dx = 0; dx < 2; ++dx) {{
+        int c = int(col) + dx;
+        float wx = dx == 0 ? 1.0f - fx : fx;
+        if (wx == 0.0f || c >= {ic}) continue;
+        {read}
+        value += (wy * wx) * sample_value;
+      }}
+    }}
+    {write}"#
+    )
 }
 
 fn emit_graph_resize(
@@ -13162,6 +13253,13 @@ fn emit_graph_resize(
         .attr("nearest_mode")
         .and_then(|a| a.as_str())
         .unwrap_or("round_prefer_floor");
+    let linear = node.attr("mode").and_then(|a| a.as_str()) == Some("linear");
+    if linear && (in_wire[..2] != out_wire[..2] || wire_scales[..2] != [1., 1.]) {
+        return Err(unsupported(
+            node,
+            "linear Resize requires unchanged leading dimensions",
+        ));
+    }
     let map_expr = |out_var: &str, in_dim: i32, out_dim: i32, scale: f32| -> String {
         if in_dim == out_dim && scale == 1.0 {
             return out_var.to_string();
@@ -13189,6 +13287,9 @@ fn emit_graph_resize(
             }
             _ => unreachable!("validated coord_mode"),
         };
+        if linear {
+            return raw;
+        }
         let rounded = match nearest_mode {
             "floor" => format!("int(floor({raw}))"),
             "ceil" => format!("int(ceil({raw}))"),
@@ -13216,6 +13317,16 @@ fn emit_graph_resize(
         }
         let target = tensor(graph, output)?;
         let grid = crate::region::builder::word_grid(target.shape()[3] as usize);
+        let lane_body = if linear {
+            linear_resize_lane(graph.value(x_id).dtype(), &mx, &mc, in_wire)
+        } else {
+            format!(
+                r#"    int src = ((({mb}) * {ih} + ({my})) * {iw} + ({mx})) * {ic} + ({mc});
+    int word = args.src.Read(0, 0, src / 8)[(src / 2) % 4];
+    uint bits = (as_type<uint>(word) >> ((src & 1) * 16)) & 65535u;
+    result[lane / 2] |= as_type<int>(bits << ((lane & 1) * 16));"#
+            )
+        };
         let body = format!(
             r#"
   int4 result = int4(0);
@@ -13226,10 +13337,7 @@ fn emit_graph_resize(
     int ox = (index / {oc}) % {ow};
     int oy = (index / {oc} / {ow}) % {oh};
     int ob = index / {oc} / {ow} / {oh};
-    int src = ((({mb}) * {ih} + ({my})) * {iw} + ({mx})) * {ic} + ({mc});
-    int word = args.src.Read(0, 0, src / 8)[(src / 2) % 4];
-    uint bits = (as_type<uint>(word) >> ((src & 1) * 16)) & 65535u;
-    result[lane / 2] |= as_type<int>(bits << ((lane & 1) * 16));
+    {lane_body}
   }}
   args.output.Write(result, 0, 0, slice);
 }}
@@ -13255,6 +13363,17 @@ fn emit_graph_resize(
         builder.reshape(x, in_wire)?
     };
     let slices = (oc as usize).div_ceil(4) as u32;
+    let lane_body = if linear {
+        linear_resize_lane(DataType::Float32, &mx, &mc, in_wire)
+    } else {
+        format!(
+            r#"  int ib = {mb};
+  int iy = {my};
+  int ix = {mx};
+    int ic_i = {mc};
+    res[lane] = args.src.Read(ix, iy, ic_i / 4, ib)[ic_i % 4];"#
+        )
+    };
     let shader = format!(
         r#"
 MAIN_FUNCTION($0) {{
@@ -13264,15 +13383,11 @@ MAIN_FUNCTION($0) {{
   int ob = ob_oy / {oh};
   int oy = ob_oy % {oh};
   if (os >= args.output.Slices() || ox >= {ow} || ob >= {ob}) return;
-  int ib = {mb};
-  int iy = {my};
-  int ix = {mx};
   float4 res = ucl::Init<float4>(0.0f);
   for (int lane = 0; lane < 4; ++lane) {{
     int oc = os * 4 + lane;
     if (oc >= {oc}) break;
-    int ic_i = {mc};
-    res[lane] = args.src.Read(ix, iy, ic_i / 4, ib)[ic_i % 4];
+    {lane_body}
   }}
   args.output.Write(res, ox, oy, os, ob);
 }}
@@ -18459,6 +18574,102 @@ fn grouped_resize_graph() -> Graph {
     g.set_inputs(vec![x, scale, bias]);
     g.set_outputs(vec![out]);
     g
+}
+
+fn bilinear_graph(dtype: DataType, coord: &str) -> Graph {
+    use nxrt_ir::{Attribute, TensorData, static_shape};
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let x = g.create_value(dtype, static_shape([2, 2, 2, 3]));
+    let y = g.create_value(dtype, static_shape([2, 2, 3, 5]));
+    let sizes = g.create_value(DataType::Int64, static_shape([2]));
+    g.set_initializer(
+        sizes,
+        WeightRef::Inline(
+            TensorData::from_raw(
+                DataType::Int64,
+                vec![2],
+                [5i64, 3].into_iter().flat_map(i64::to_le_bytes).collect(),
+            )
+            .into(),
+        ),
+    );
+    let mut node = Node::new(
+        NodeId(0),
+        "Resize",
+        vec![Some(x), None, None, Some(sizes)],
+        vec![y],
+    );
+    node.attributes
+        .insert("axes".into(), Attribute::Ints(vec![-1, 2]));
+    for (key, val) in [
+        ("mode", "linear"),
+        ("coordinate_transformation_mode", coord),
+    ] {
+        node.attributes
+            .insert(key.into(), Attribute::String(val.into()));
+    }
+    g.insert_node(node);
+    g.add_input(x);
+    g.add_output(y);
+    g
+}
+
+#[test]
+fn linear_resize_graph_requires_supported_sampling() {
+    for dtype in [DataType::Float32, DataType::Float16, DataType::BFloat16] {
+        let mut g = bilinear_graph(dtype, "align_corners");
+        let mut leading = bilinear_graph(dtype, "align_corners");
+        leading
+            .node_mut(NodeId(0))
+            .attributes_mut()
+            .insert("axes".into(), nxrt_ir::Attribute::Ints(vec![1, 2]));
+        assert!(!admits_source(&leading));
+        assert!(admits_source(&g));
+        g.node_mut(NodeId(0))
+            .attributes_mut()
+            .insert("antialias".into(), nxrt_ir::Attribute::Int(1));
+        assert!(!admits_source(&g));
+        assert!(!admits_source(&bilinear_graph(dtype, "tf_crop_and_resize")));
+    }
+}
+
+#[test]
+#[ignore = "requires the native Drift Metal backend"]
+fn metal_linear_resize_graph_interpolates_both_axes() -> anyhow::Result<()> {
+    let input = (0..24).map(|i| i as f32).collect::<Vec<_>>();
+    let expected = (0..60)
+        .map(|i| ((i / 15) * 6) as f32 + (i / 5 % 3) as f32 * 1.5 + (i % 5) as f32 * 0.5)
+        .collect::<Vec<_>>();
+    for dtype in [DataType::Float32, DataType::Float16, DataType::BFloat16] {
+        let g = bilinear_graph(dtype, "align_corners");
+        if dtype == DataType::Float32 {
+            assert_eq!(run_static_metal(&g, &[&input])?, expected);
+        } else {
+            let pack = |values: &[f32]| {
+                values
+                    .iter()
+                    .map(|&x| {
+                        if dtype == DataType::Float16 {
+                            half::f16::from_f32(x).to_bits()
+                        } else {
+                            half::bf16::from_f32(x).to_bits()
+                        }
+                    })
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(
+                run_typed_metal(&g, &[&pack(&input)], dtype, 0xdead)?,
+                pack(&expected)
+            );
+        }
+    }
+    let out = run_static_metal(&bilinear_graph(DataType::Float32, "half_pixel"), &[&input])?;
+    for (i, &v) in out.iter().enumerate() {
+        let col = ((i % 5) as f32 * 0.6 - 0.2).clamp(0., 2.);
+        assert!((v - (i / 15 * 6) as f32 - (i / 5 % 3) as f32 * 1.5 - col).abs() < 4e-6);
+    }
+    Ok(())
 }
 
 #[test]
