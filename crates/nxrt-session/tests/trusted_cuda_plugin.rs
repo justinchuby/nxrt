@@ -3585,8 +3585,9 @@ fn selected_mixed_cuda_lane_retires_and_recaptures_one_sequence()
                 assert!(lane.run(&[]).is_err());
             }
             2 => {
-                assert!(lane.retire_fixed_sequence_capture(first)?);
-                assert!(lane.retire_fixed_sequence_capture(second)?);
+                assert!(lane.reset_device_graph()?);
+                assert_eq!(lane.captured_device_sequence_count(), 0);
+                assert!(!lane.reset_device_graph()?);
             }
             _ => {}
         }

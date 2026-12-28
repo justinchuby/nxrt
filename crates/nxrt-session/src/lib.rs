@@ -4171,7 +4171,8 @@ mod device_binding_tests {
         );
         assert_eq!(read_bound_f32(&mut bindings[1]), 23.0);
         assert_eq!(session.device_allocation_counts().unwrap(), before);
-        assert!(session.reset_device_graph().unwrap());
+        assert!(session.execution_lane().reset_device_graph().unwrap());
+        assert!(!session.reset_device_graph().unwrap());
 
         input_write(&mut bindings[0], 31);
         assert!(matches!(

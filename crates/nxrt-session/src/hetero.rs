@@ -1441,6 +1441,25 @@ impl<'a> SessionExecutionLane<'a> {
         })
     }
 
+    /// Retire all installed graphs for this execution context. A direct
+    /// plan resets the session graph. A routed plan retires only this lane's
+    /// recordings, keeping its fixed bindings, policy and pending attempts.
+    /// Returns true if at least one graph was retired. An error may leave
+    /// some recordings retired and must be propagated before further use.
+    pub fn reset_device_graph(&mut self) -> Result<bool> {
+        // Check outstanding transfers, validation and quarantine even if
+        // this lane has no live recordings. Direct plans finish here.
+        let mut retired = self.plan.reset_device_graph()?;
+        if let Some(sequences) = &mut self.device.fixed_sequences {
+            for entry in sequences.starts.values_mut() {
+                if let FixedSequence::Prepared { sequence, .. } = entry {
+                    retired |= sequence.retire_capture()?;
+                }
+            }
+        }
+        Ok(retired)
+    }
+
     /// Retire the captured executable that starts at this zero-based plan
     /// region. Preserve its bindings for ordinary certified dispatch and
     /// leave other sequences unchanged. Returns `false` if the Device region
