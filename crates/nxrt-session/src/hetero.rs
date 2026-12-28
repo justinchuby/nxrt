@@ -3065,11 +3065,10 @@ impl SessionPlan {
                 else {
                     return Ok(None);
                 };
-                // The builder registered the original candidates. Join the
-                // private compiler to that same group before asking for offers.
-                if let Some(guard) = &build.shared_weights {
-                    compiler.attach_shared_weight_group(guard.group())?;
-                }
+                crate::session_build::attach_host_compiler(
+                    &compiler,
+                    build.shared_weights.as_deref(),
+                )?;
                 providers[0].provider = compiler;
             }
         }
@@ -3360,15 +3359,16 @@ pub(crate) struct HostAssignmentBasis {
     pub uses_fused_pins: bool,
 }
 
-#[derive(Clone, Copy)]
-pub(crate) enum HostPinReservations {
-    FixedOwnership,
-    IncludePartial,
-}
-
 pub(crate) enum HostOfferConstraints<'a> {
-    Resolve(PlacementControl),
+    /// First discovery can install a compiler on the selected provider's context.
+    Resolve {
+        control: PlacementControl,
+        shared_weights: Option<&'a nxrt_ep_api::SharedWeightSessionGuard>,
+    },
+    /// The placement planner supplied the eligible compilers.
     Resolved(&'a crate::placement::CoverConstraints<'a>),
+    /// Reuse the original issuers and reserve even the partial pins.
+    RetryPartialPins(&'a crate::placement::CoverConstraints<'a>),
 }
 
 pub(crate) struct HostCoverSearchPolicy<'a> {
@@ -3462,7 +3462,7 @@ impl SelectedHostCover {
     /// Use `InferenceSession::run` or `run_host_inputs`. Persistent bindings and
     /// capture remain unavailable on this path.
     pub fn into_session(self) -> Result<crate::InferenceSession> {
-        self.build_session(None)
+        self.build_session(None, None)
     }
 
     /// Compile the selected cover using an already prepared resource envelope.
@@ -3474,12 +3474,13 @@ impl SelectedHostCover {
         self,
         resources: Arc<nxrt_ep_api::resources::ExecutionResources>,
     ) -> Result<crate::InferenceSession> {
-        self.build_session(Some(resources))
+        self.build_session(Some(resources), None)
     }
 
-    fn build_session(
+    pub(super) fn build_session(
         self,
         resources: Option<Arc<nxrt_ep_api::resources::ExecutionResources>>,
+        shared_weights: Option<Arc<nxrt_ep_api::SharedWeightSessionGuard>>,
     ) -> Result<crate::InferenceSession> {
         let source = self.plan.legalized_graph.as_ref().cloned().ok_or_else(|| {
             SessionError::Internal(
@@ -3487,15 +3488,17 @@ impl SelectedHostCover {
                     .into(),
             )
         })?;
-        let execution = crate::session_build::build_selected_host_cover(
+        let execution = crate::session_build::build_selected_cover(
             self.plan,
             &source,
             &self.weights,
             &self.providers,
             &self.limits,
             resources,
+            shared_weights.clone(),
         )?;
         let mut session = crate::InferenceSession::from_region_plan(execution);
+        session.shared_weights = shared_weights;
         session.lowered_cover_cost = Some(self.cost);
         Ok(session)
     }
@@ -3573,9 +3576,11 @@ impl HostRegionOffers {
             model_path,
             candidates,
             limits,
-            HostOfferConstraints::Resolve(control),
+            HostOfferConstraints::Resolve {
+                control,
+                shared_weights: None,
+            },
             preparation,
-            HostPinReservations::FixedOwnership,
             |_, _| true,
         )?;
         offers.populate_required_work()?;
@@ -3594,7 +3599,6 @@ impl HostRegionOffers {
         limits: &OnnxLoadLimits,
         constraints: HostOfferConstraints<'_>,
         preparation: crate::PreparationOptions,
-        pin_reservations: HostPinReservations,
         admits_members: impl Fn(EpId, &[NodeId]) -> bool,
     ) -> Result<Self> {
         validate_host_offer_path(model_path)?;
@@ -3615,16 +3619,19 @@ impl HostRegionOffers {
         let admission_nodes = whole_graph_nodes.as_deref().unwrap_or_default();
         let planner;
         let resolved;
-        let constraints = match constraints {
-            HostOfferConstraints::Resolve(control) => {
+        let (constraints, shared_weights, retry) = match constraints {
+            HostOfferConstraints::Resolve {
+                control,
+                shared_weights,
+            } => {
                 planner = PlacementPlanner::new(candidates.clone()).with_control(control);
                 resolved = planner.host_cover_constraints(&source)?;
-                &resolved
+                (&resolved, shared_weights, false)
             }
-            HostOfferConstraints::Resolved(constraints) => constraints,
+            HostOfferConstraints::Resolved(constraints) => (constraints, None, false),
+            HostOfferConstraints::RetryPartialPins(constraints) => (constraints, None, true),
         };
-        let reserve_pins = constraints.pins_cover_source(source.num_nodes())
-            || matches!(pin_reservations, HostPinReservations::IncludePartial);
+        let reserve_pins = retry || constraints.pins_cover_source(source.num_nodes());
         let cache = source_view_cache(&source)?;
         let view = nxrt_ir::GraphView::new(&source, &cache);
         let ports = OrtGraphView::new(&view);
@@ -3653,6 +3660,7 @@ impl HostRegionOffers {
                 provider.provider = fork;
             }
             require_host_region_compiler(&provider)?;
+            crate::session_build::attach_host_compiler(&provider.provider, shared_weights)?;
             let mut claims = SourceRegionClaim::query(
                 provider.provider.as_ref(),
                 &source,
@@ -3840,9 +3848,8 @@ impl HostRegionOffers {
             self.model_path.as_deref(),
             self.candidates.clone(),
             &self.limits,
-            HostOfferConstraints::Resolved(constraints),
+            HostOfferConstraints::RetryPartialPins(constraints),
             self.preparation,
-            HostPinReservations::IncludePartial,
             admits_members,
         )
     }
@@ -7717,6 +7724,7 @@ impl RegionRouting {
 }
 
 impl SessionPlan {
+    #[cfg(test)]
     pub(crate) fn build(
         plan: HeterogeneousPlan,
         graph: &Graph,
@@ -9676,18 +9684,14 @@ pub fn execute(
     inputs: &[(&str, &Tensor)],
     limits: &OnnxLoadLimits,
 ) -> Result<Vec<Tensor>> {
-    let owner = match providers.first() {
-        Some(slot) => Arc::clone(&slot.provider),
-        None => crate::session_build::auto_detect_cpu_ep()?,
-    };
-    SessionPlan::build(
+    crate::session_build::build_selected_cover(
         plan.clone(),
         graph,
         weights,
         providers,
-        &owner,
-        None,
         limits,
+        None,
+        None,
     )?
     .run(inputs)
 }

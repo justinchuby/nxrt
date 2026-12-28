@@ -1419,6 +1419,8 @@ impl SessionBuilder {
     /// compiled offers, instead of assigning individual nodes. Uses any hard
     /// `placement_control` and `placement_cost_model` supplied to this builder.
     /// Selected offers retain their priced work through compilation.
+    /// With a weight sharing group, eligible compilers join before discovery.
+    /// Candidate covers share the session's immutable initializer backing.
     /// `admit_resources` checks memory and residency for complete alternatives
     /// before requesting missing lowered-work estimates or pricing. It must
     /// not compile, mutate providers, or reserve resources for a trial cover.
@@ -1763,10 +1765,6 @@ impl SessionBuilder {
                     "include any CPU compiler in the explicit provider order instead of configuring a separate fallback",
                 ),
                 (
-                    self.weight_sharing_group.is_some(),
-                    "omit the shared-weight group for a compiled Host cover",
-                ),
-                (
                     self.sibling_storage.is_some(),
                     "omit sibling storage for a compiled Host cover",
                 ),
@@ -1892,35 +1890,19 @@ impl SessionBuilder {
             && self.ep_context_cache_dir.is_none()
             && admitted.is_none();
 
-        if let Some(admit_resources) = self.compiled_host_placement.take() {
-            let mut session = self.build_compiled_host_cover(
-                graph,
-                weights,
-                model_path.as_deref(),
-                providers,
-                admit_resources,
-                preparation,
-            )?;
-            session.model_metadata = model_metadata;
-            session.ep_context_config = ep_context_config;
-            warmup_configured_session(&mut session, &self.warmup_shapes)?;
-            return Ok((session, parameter_inputs));
-        }
-
         // Required interchange lowering precedes source-coordinate placement.
         lower_ingress(&mut graph, &weights, !ep_context_config.enable)?;
 
         let mut providers = providers;
         let shared_weight_guard: Option<std::sync::Arc<SharedWeightSessionGuard>> =
             if let Some(group) = &self.weight_sharing_group {
-                providers
-                    .primary
-                    .attach_shared_weight_group(group)
-                    .map_err(SessionError::Ep)?;
-                for extra in &providers.additional {
-                    extra
-                        .attach_shared_weight_group(group)
-                        .map_err(SessionError::Ep)?;
+                // Explicit Host cover discovery filters out excluded and
+                // incompatible providers before attaching its actual issuers.
+                if self.compiled_host_placement.is_none() {
+                    for provider in std::iter::once(&providers.primary).chain(&providers.additional)
+                    {
+                        provider.attach_shared_weight_group(group)?;
+                    }
                 }
                 let label = self
                     .weight_sharing_profile_name
@@ -1982,6 +1964,21 @@ impl SessionBuilder {
             } else {
                 None
             };
+
+        if let Some(admit_resources) = self.compiled_host_placement.take() {
+            let mut session = self.build_compiled_host_cover(
+                graph,
+                weights,
+                model_path.as_deref(),
+                providers,
+                admit_resources,
+                shared_weight_guard,
+            )?;
+            session.model_metadata = model_metadata;
+            session.ep_context_config = ep_context_config;
+            warmup_configured_session(&mut session, &self.warmup_shapes)?;
+            return Ok((session, parameter_inputs));
+        }
 
         // Do not store transient residency pins on the public plan. Keep
         // them through provider preparation, including every early error.
@@ -2198,9 +2195,8 @@ impl SessionBuilder {
         model_path: Option<&Path>,
         providers: ExecutionProviderOrder,
         admit_resources: HostCoverAdmission,
-        preparation: PreparationOptions,
+        shared_weights: Option<std::sync::Arc<SharedWeightSessionGuard>>,
     ) -> Result<InferenceSession> {
-        lower_ingress(&mut graph, &weights, true)?;
         executor::prepare_execution(&mut graph)?;
         graph.normalize_domains();
         nxrt_loader::validate_model_for_native_execution(&graph)?;
@@ -2244,9 +2240,11 @@ impl SessionBuilder {
             model_path,
             candidates,
             &self.load_limits,
-            hetero::HostOfferConstraints::Resolve(control.clone()),
-            preparation,
-            hetero::HostPinReservations::FixedOwnership,
+            hetero::HostOfferConstraints::Resolve {
+                control: control.clone(),
+                shared_weights: shared_weights.as_deref(),
+            },
+            PreparationOptions::Fixed,
             |_, _| true,
         )
         .map_err(&with_resource_context)?;
@@ -2254,10 +2252,7 @@ impl SessionBuilder {
         let selected = offers
             .search_with_policy(model, control, allow_split, true, admit_resources)
             .map_err(with_resource_context)?;
-        match resources {
-            Some(resources) => selected.into_session_with_resources(resources),
-            None => selected.into_session(),
-        }
+        selected.build_session(resources, shared_weights)
     }
 }
 

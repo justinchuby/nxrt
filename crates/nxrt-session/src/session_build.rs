@@ -76,13 +76,26 @@ pub(crate) fn auto_detect_cpu_ep() -> Result<Arc<dyn ExecutionProvider>> {
     Ok(new_cpu_provider()?)
 }
 
-pub(crate) fn build_selected_host_cover(
+/// A private fork or deferred fallback may not be one of the providers
+/// registered at session creation. Bind the actual issuer before discovery.
+pub(super) fn attach_host_compiler(
+    compiler: &Arc<dyn ExecutionProvider>,
+    shared_weights: Option<&nxrt_ep_api::SharedWeightSessionGuard>,
+) -> Result<()> {
+    if let Some(guard) = shared_weights {
+        compiler.attach_shared_weight_group(guard.group())?;
+    }
+    Ok(())
+}
+
+pub(crate) fn build_selected_cover(
     plan: crate::hetero::HeterogeneousPlan,
     graph: &Graph,
     weights: &Arc<WeightStore>,
     providers: &[crate::hetero::ProviderPlacement],
     limits: &nxrt_loader::OnnxLoadLimits,
     resources: Option<Arc<nxrt_ep_api::resources::ExecutionResources>>,
+    shared_weights: Option<Arc<nxrt_ep_api::SharedWeightSessionGuard>>,
 ) -> Result<SessionPlan> {
     // Discovery retains only the chosen Host compilers in candidate order.
     // A forwarding-only graph has no regions to supply an allocation owner.
@@ -93,7 +106,19 @@ pub(crate) fn build_selected_host_cover(
             placement_summary: "a scoped Host cover needs a selected allocation provider; select a nonempty cover or build the forwarding-only graph without execution resources".into(),
         }),
     };
-    SessionPlan::build(plan, graph, weights, providers, &owner, resources, limits)
+    SessionPlan::build_with_logging(
+        plan,
+        graph,
+        weights,
+        providers,
+        &owner,
+        resources,
+        false,
+        crate::PreparationOptions::Fixed,
+        limits,
+        shared_weights,
+        None,
+    )
 }
 
 pub(super) fn try_compile_host_root(
@@ -746,7 +771,7 @@ fn build_ordered_with_policy(
                 provider,
             })
             .collect::<Vec<_>>();
-        let compiled_host_eligible = !preserve_single_opset && selected.shared_weights.is_none();
+        let compiled_host_eligible = !preserve_single_opset;
         let portable_host_audit = std::cell::OnceCell::new();
         let try_host_cover = |slots, allow_requested_fork| {
             mixed::try_build_ordered_host_cover(

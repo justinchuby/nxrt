@@ -45,8 +45,8 @@ use crate::error::{Result, SessionError};
 use crate::executor::executor_owns_node;
 use crate::hetero::{
     DeviceBuild, DeviceCoverVisit, DeviceHostTrialOrder, HeterogeneousPlan, HostCompilerFork,
-    HostCoverSearchPolicy, HostOfferConstraints, HostPinReservations, HostRegionOffers,
-    MixedHostWorkCache, ProviderPlacement, plan_assigned,
+    HostCoverSearchPolicy, HostOfferConstraints, HostRegionOffers, MixedHostWorkCache,
+    ProviderPlacement, plan_assigned,
 };
 use crate::plugin_provider::{MAX_OPTIONAL_DEVICE_REGION_PROBES, resident_device_plugin};
 use crate::session_plan::SessionPlan;
@@ -2390,7 +2390,6 @@ impl PlacementPlanner {
             limits,
             HostOfferConstraints::Resolved(&constraints),
             context.preparation,
-            HostPinReservations::FixedOwnership,
             admits_members,
         );
         let mut offers = match result {

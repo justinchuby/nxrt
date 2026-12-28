@@ -232,8 +232,7 @@ graphs cannot split. If ordinary ordered whole probes decline, a provider can
 still offer one exact Host region owning the complete control-flow graph
 and its private bodies, with fixed addressable ports. This stays eligible
 with mixed placement disabled. It leaves the existing CUDA and configured
-fallbacks, caller resource scopes, shared weights, and single-opset exports
-unchanged. Only a capability decline advances provider selection; other
+fallbacks, caller resource scopes, and single-opset exports unchanged. Only a capability decline advances provider selection; other
 provider build errors and runtime errors are not retried on another provider.
 An exclusive Host
 candidate with incomplete coverage is a decline, not a compilation failure.
@@ -967,6 +966,14 @@ when every allowed provider requires closed regions and has a compiler.
 A closed offer does not identify which packed leaf artifacts it will use.
 Count its full initializer footprint even when a sibling has packed the
 same bytes. The sessions can still retain the same Host backing.
+
+The same session guard covers sole, ordered and caller-admitted Host
+regions. With `compiled_host_placement`, the builder filters exclusions
+and resource-domain mismatches before attaching the eligible compiler
+instances. Retrying around partial pins reuses those instances. A deferred
+fallback joins the group only when discovery reaches it. A failed attachment
+stops discovery before any selected region compiles. Vetoing all candidates
+releases the session's initializer references.
 
 When a candidate can prepare standalone kernels, the planner preserves
 leaf scoring and pins credited artifacts through preparation. A complete

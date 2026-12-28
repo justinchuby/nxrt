@@ -174,7 +174,13 @@ pub(super) fn try_build_ordered_host_cover(
     if !ordinary_discovery {
         return Ok(None);
     }
-    let compile_fallback = || compiled_host_fallback(cpu, weights, limits);
+    let compile_fallback = || {
+        let compiler = compiled_host_fallback(cpu, weights, limits)?;
+        if let Some(compiler) = &compiler {
+            attach_host_compiler(compiler, selected.shared_weights.as_deref())?;
+        }
+        Ok(compiler)
+    };
     let plan = match crate::hetero::plan_ordered_host_cover(
         graph,
         &mut providers,
@@ -279,6 +285,9 @@ fn plan_ordered_with_host_compiler_forks(
             return Ok(None);
         }
         if slot.provider.host_region_compiler().is_some() {
+            if index == requested.len() {
+                attach_host_compiler(&slot.provider, selected.shared_weights.as_deref())?;
+            }
             return Ok(Some(slot));
         }
         let Some(compiler) =
@@ -287,6 +296,7 @@ fn plan_ordered_with_host_compiler_forks(
             return Ok(None);
         };
         crate::placement::validate_unrestricted_host_compiler(slot.ep, &slot.provider, &compiler)?;
+        attach_host_compiler(&compiler, selected.shared_weights.as_deref())?;
         Ok(Some(prepared[index].get_or_init(|| ProviderPlacement {
             ep: slot.ep,
             provider: compiler,
@@ -485,10 +495,7 @@ enum HomogeneousHostSearch<'a> {
 }
 
 fn allows_host_region_selection(mode: BuildPlacement, selected: &BuildEnvironment) -> bool {
-    !mode.require_cuda
-        && !mode.preserve_single_opset
-        && selected.node_state_scope.is_none()
-        && selected.shared_weights.is_none()
+    !mode.require_cuda && !mode.preserve_single_opset && selected.node_state_scope.is_none()
 }
 
 pub(super) enum HostPreparation<'a> {
@@ -1412,9 +1419,7 @@ fn automatic_host_fallback(
 ) -> Option<AutomaticHostFallback> {
     let selected = &environment.selected;
     if !environment.placement_mode.hetero_enabled
-        || environment.placement_mode.preserve_single_opset
-        || selected.node_state_scope.is_some()
-        || selected.shared_weights.is_some()
+        || !allows_host_region_selection(environment.placement_mode, selected)
     {
         return None;
     }
@@ -1567,9 +1572,10 @@ fn try_build(
             )
         };
         let prepare = || {
-            Ok(Some(
-                compiled_host_fallback(&cpu, weights, limits)?.unwrap_or_else(|| Arc::clone(&cpu)),
-            ))
+            let compiler =
+                compiled_host_fallback(&cpu, weights, limits)?.unwrap_or_else(|| Arc::clone(&cpu));
+            attach_host_compiler(&compiler, environment.selected.shared_weights.as_deref())?;
+            Ok(Some(compiler))
         };
         let result = discover(&mut providers, Some(&prepare));
         let result = if !Arc::ptr_eq(&providers[1].provider, &cpu)
@@ -1580,6 +1586,7 @@ fn try_build(
             ) {
             // Some eligible legacy splits need CPU leaf behavior (for example
             // scoped random state). Retry only discovery; never retry Compile.
+            attach_host_compiler(&cpu, environment.selected.shared_weights.as_deref())?;
             providers[1].provider = Arc::clone(&cpu);
             discover(&mut providers, None)
         } else {
