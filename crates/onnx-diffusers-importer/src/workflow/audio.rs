@@ -1,6 +1,8 @@
 //! Waveform and latent audio sampling workflows.
 use super::*;
+mod text;
 use nxrt_mobius::models::diffusion::policy::{geometry::WaveGeometry, ipndm};
+pub(super) use text::import_text_audio;
 
 impl DanceDiffusion {
     /// One configured clip per invocation. Supply a UINT64 seed or FP32 normal noise [1,channels,samples].
@@ -159,7 +161,7 @@ pub fn import_oobleck_decoder(
         ports.inputs["latent"].clone(),
     );
     let (wf, model) = register_stages(wf, stage, [])?;
-    finish_decoder(wf, model, decoder.channels, decoder.sample_rate)
+    finish_decoder(wf, model, decoder.channels, decoder.sample_rate, None)
 }
 
 fn finish_decoder(
@@ -167,13 +169,32 @@ fn finish_decoder(
     model: ModelAssembly<WeightStore>,
     channels: usize,
     rate: usize,
+    assets: Option<text::Assets>,
 ) -> Result<ModelArtifact<WeightStore>> {
     let mut output = contract("float32", &[1, channels, 1])?;
     output.shape[2] = TensorDimension::Symbol("samples".into());
-    let wf = waveform_output(wf, output, rate, channels)?
-        .step(invoke("vae", [("latent", "latent")], [("audio", "pcm")]))
-        .emit("audio", "pcm", WorkflowEmitMode::Replace);
-    let metadata = MetadataBuilder::new().workflow(wf.build()?).build()?;
+    let wf = waveform_output(wf, output, rate, channels)?.step(invoke(
+        "vae",
+        [("latent", "latent")],
+        [("audio", "decoded")],
+    ));
+    let wf = if assets.is_some() {
+        wf.step(invoke(
+            "crop",
+            [("wave", "decoded"), ("start", "start"), ("end", "end")],
+            [("audio", "pcm")],
+        ))
+        .emit("audio", "pcm", WorkflowEmitMode::Replace)
+    } else {
+        wf.emit("audio", "decoded", WorkflowEmitMode::Replace)
+    };
+    let builder = MetadataBuilder::new().workflow(wf.build()?);
+    let (model, builder) = if let Some(assets) = assets {
+        assets.attach(model, builder)?
+    } else {
+        (model, builder)
+    };
+    let metadata = builder.build()?;
     Ok(model.metadata(metadata)?.finish()?)
 }
 use nxrt_mobius::models::diffusion::policy::edm;
@@ -235,6 +256,18 @@ pub fn import_conditioned_stable_audio(
     limits: GraphLimits,
     admission: Arc<dyn ExternalMappingAdmission>,
 ) -> Result<ModelArtifact<WeightStore>> {
+    sample(root, count, config, weights, limits, admission, None)
+}
+
+fn sample(
+    root: &Path,
+    count: usize,
+    config: Limits,
+    weights: WeightLimits,
+    limits: GraphLimits,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    tower: Option<text::TextTower>,
+) -> Result<ModelArtifact<WeightStore>> {
     ensure!(
         (1..=edm::MAX_STEPS).contains(&count),
         "invalid EDM step count {count}"
@@ -247,8 +280,13 @@ pub fn import_conditioned_stable_audio(
         limits,
         admission.clone(),
     )?;
-    let decoder =
-        crate::audio::oobleck::decode(&root.join("vae"), config, weights, limits, admission)?;
+    let decoder = crate::audio::oobleck::decode(
+        &root.join("vae"),
+        config,
+        weights,
+        limits,
+        admission.clone(),
+    )?;
     let [_, channels, frames] = shape;
     ensure!(
         channels == decoder.latent_channels,
@@ -260,18 +298,27 @@ pub fn import_conditioned_stable_audio(
         ports.outputs["noise_pred"].shape[1] == ports.inputs["sample"].shape[1],
         "EDM requires matching input and output channels"
     );
-    let (mut wf, draw) = noise::choice(limits, &shape)?;
-    for name in ["encoder_hidden_states", "global_hidden_states"] {
-        let mut input = ports.inputs[name].clone();
-        input.shape[0] = TensorDimension::Fixed(2);
-        wf = wf.application_input(name, name, input);
-    }
+    let guidance = tower.as_ref().map_or(7., |t| t.guidance);
+    ensure!(guidance.is_finite(), "invalid audio guidance");
+    let (prefix, assets, wf) = if let Some(t) = tower {
+        let (stages, assets, wf) = t.prepare(&decoder, frames, weights, limits, admission)?;
+        (stages, Some(assets), wf)
+    } else {
+        let mut wf = WorkflowBuilder::new();
+        for name in ["encoder_hidden_states", "global_hidden_states"] {
+            let mut input = ports.inputs[name].clone();
+            input.shape[0] = TensorDimension::Fixed(2);
+            wf = wf.application_input(name, name, input);
+        }
+        (vec![], None, wf)
+    };
+    let (mut wf, draw) = noise::choice(wf, limits, &shape)?;
     wf = step_control(wf, count)?
         .application_input_with_default(
             "guidance_scale",
             "guidance_scale",
             contract("float32", &[])?,
-            LiteralValue::Scalar(ScalarValue::Float(7.)),
+            LiteralValue::Scalar(ScalarValue::Float(guidance.into())),
         )
         .step(invoke(
             "sampling_grid",
@@ -304,7 +351,12 @@ pub fn import_conditioned_stable_audio(
         Stage::policy("update", edm::update(shape, limits)?),
         Stage::learned("vae", decoder.component)?,
     ];
-    let (wf, model) = register_stages(wf, transformer, stages)?;
+    let (wf, model) = register_stages(wf, transformer, prefix.into_iter().chain(stages))?;
+    let scale = if assets.is_some() {
+        "effective_guidance"
+    } else {
+        "guidance_scale"
+    };
     let body = vec![
         invoke(
             "coordinate",
@@ -327,7 +379,7 @@ pub fn import_conditioned_stable_audio(
         ),
         invoke(
             "guidance",
-            [("prediction", "pair"), ("guidance_scale", "guidance_scale")],
+            [("prediction", "pair"), ("guidance_scale", scale)],
             [("estimate", "prediction")],
         ),
         invoke(
@@ -342,5 +394,5 @@ pub fn import_conditioned_stable_audio(
         ),
     ];
     let wf = wf.step(sampling_loop(body, carried)?);
-    finish_decoder(wf, model, decoder.channels, decoder.sample_rate)
+    finish_decoder(wf, model, decoder.channels, decoder.sample_rate, assets)
 }

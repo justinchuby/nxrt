@@ -1,11 +1,14 @@
 use super::*;
 
 fn snapshot() -> TempDir {
+    with_global(6)
+}
+fn with_global(global: usize) -> TempDir {
     let root = tempdir().unwrap();
     write(
         root.path(),
         "transformer/config.json",
-        json!({"_class_name":"StableAudioDiTModel","sample_size":8,"in_channels":4,"out_channels":4,"num_layers":2,"attention_head_dim":8,"num_attention_heads":2,"num_key_value_attention_heads":1,"cross_attention_dim":12,"time_proj_dim":8,"global_states_input_dim":6,"cross_attention_input_dim":10}),
+        json!({"_class_name":"StableAudioDiTModel","sample_size":8,"in_channels":4,"out_channels":4,"num_layers":2,"attention_head_dim":8,"num_attention_heads":2,"num_key_value_attention_heads":1,"cross_attention_dim":12,"time_proj_dim":8,"global_states_input_dim":global,"cross_attention_input_dim":10}),
     );
     named_weights(
         &root
@@ -23,7 +26,7 @@ fn snapshot() -> TempDir {
             pair("time_proj", &[4], false);
             for (name, input, d, bias) in [
                 ("timestep_proj", 8, 16, true),
-                ("global_proj", 6, 16, false),
+                ("global_proj", global, 16, false),
                 ("cross_attention_proj", 10, 12, false),
             ] {
                 pair(&format!("{name}.0"), &[d, input], bias);
@@ -532,5 +535,101 @@ fn oobleck_decodes_dynamic_stereo_and_exports_wav() -> Result<()> {
         write(&dir, "config.json", cfg);
         assert!(build().is_err());
     }
+    Ok(())
+}
+
+#[test]
+fn stable_audio_text_and_window_share_the_sampler() -> Result<()> {
+    let root = with_global(20);
+    let path = root.path();
+    let flow = flow_text_snapshot()?;
+    for dir in ["tokenizer", "text_encoder"] {
+        fs::rename(flow.path().join(format!("{dir}_2")), path.join(dir))?;
+    }
+    write(
+        path,
+        "model_index.json",
+        json!({"_class_name":"StableAudioPipeline","text_encoder":["transformers","T5EncoderModel"],"tokenizer":["transformers","T5TokenizerFast"],"transformer":["diffusers","StableAudioDiTModel"],"scheduler":["diffusers","EDMDPMSolverMultistepScheduler"],"vae":["diffusers","AutoencoderOobleck"],"projection_model":["stable_audio","StableAudioProjectionModel"]}),
+    );
+    write(
+        path,
+        "scheduler/scheduler_config.json",
+        json!({"_class_name":"EDMDPMSolverMultistepScheduler","sigma_min":0.3,"sigma_max":500.0,"sigma_schedule":"exponential","sigma_data":1.0,"prediction_type":"v_prediction"}),
+    );
+    write(
+        path,
+        "projection_model/config.json",
+        json!({"_class_name":"StableAudioProjectionModel","text_encoder_dim":32,"conditioning_dim":10,"min_value":0,"max_value":0.003}),
+    );
+    named_weights(
+        &path.join("projection_model/diffusion_pytorch_model.safetensors"),
+        "F32",
+        distinct_weights,
+        |t| {
+            t("text_projection.weight", &[10, 32]);
+            t("text_projection.bias", &[10]);
+            for name in ["start", "end"] {
+                let n = format!("{name}_number_conditioner.time_positional_embedding");
+                t(&format!("{n}.0.weights"), &[128]);
+                t(&format!("{n}.1.weight"), &[10, 257]);
+                t(&format!("{n}.1.bias"), &[10]);
+            }
+        },
+    );
+    oobleck(&path.join("vae"), "F32", true, 4);
+    let mut opts = media_options(NoiseInput::Supplied, 1, 3);
+    opts.latent_height = None;
+    opts.latent_width = None;
+    let model = import_diffusers(path, Arc::new(Admission), opts)?;
+    let mut engine = package(path, model)?;
+    let request = |text: &str| -> Result<_> {
+        Ok(
+            PipelineGenerateRequest::new(GenerateRequest::new(GeneratePrompt::Text(text.into())))
+                .with_input("noise", Tensor::from_slice_f32(&values(32), &[1, 4, 8])?),
+        )
+    };
+    let window = |a, b| -> Result<_> {
+        Ok(request("ab")?
+            .with_input("start_sample", Tensor::from_slice_i64(&[a], &[])?)
+            .with_input("audio_samples", Tensor::from_slice_i64(&[b - a], &[])?))
+    };
+    let mut render = |req| -> Result<_> {
+        let outputs = engine.run_pipeline_outputs(req)?;
+        let wave = outputs.aggregate("audio").unwrap();
+        let pcm = wave.to_vec_f32()?;
+        assert!(pcm.iter().all(|x| x.is_finite()));
+        let wav =
+            engine.encode_audio_output(&outputs, "audio", nxrt_engine::AudioOutputFormat::Wav)?;
+        assert_eq!(wav.bytes.len(), 44 + pcm.len() * 2);
+        Ok(pcm)
+    };
+    let full = render(request("ab")?)?;
+    assert_eq!(full.len(), 92);
+    assert_ne!(full, render(request("ba")?)?);
+    assert_ne!(full, render(request("ab")?.with_negative_prompt("b"))?);
+    let short = render(window(3, 30)?)?;
+    assert_eq!(short.len(), 54);
+    // Diffusers 0.35.2 StableAudioPipeline, identical deterministic weights,
+    // T5 Unigram prompt "ab", three steps and guidance 7.
+    for (pcm, expected) in [
+        (&full, [0.05435847, 0.03763361, -0.05911881, -0.11640997]),
+        (&short, [0.09748919, 0.09707739, -0.16752832, -0.16741005]),
+    ] {
+        let n = pcm.len() / 2;
+        for (i, x) in [0, n - 1, n, 2 * n - 1].into_iter().zip(expected) {
+            assert!((pcm[i] - x).abs() < 2e-6, "{i}: {} vs {x}", pcm[i]);
+        }
+    }
+    assert_ne!(short[..27], full[3..30]);
+    for (a, b) in [(-1, 1), (1, 1), (4, 3), (0, 49)] {
+        assert!(render(window(a, b)?).is_err());
+    }
+    assert_eq!(full, render(request("ab")?)?);
+    let gain = |v| -> Result<_> {
+        Ok(request("ab")?.with_input("guidance_scale", Tensor::from_slice_f32(&[v], &[])?))
+    };
+    assert_eq!(render(gain(0.)?)?, render(gain(1.)?)?);
+    assert_eq!(render(window(45, 46)?)?.len(), 2);
+    assert!(render(window(0, 47)?).is_err());
     Ok(())
 }

@@ -369,3 +369,82 @@ impl WaveGeometry {
         g.finish()
     }
 }
+
+/// Validate a half-open clip window before encoding text or running the solver.
+pub fn audio_window(
+    limits: Limits,
+    length: usize,
+    samples: usize,
+    decoded: usize,
+) -> Result<Graph> {
+    if decoded == 0 || decoded > samples || samples > i64::MAX as usize {
+        return Err(invalid("invalid audio length"));
+    }
+    let mut g = GraphBuilder::new(limits);
+    let ids = g.input("input_ids", DataType::Int64, vec![2.into(), length.into()])?;
+    let start = g.input("start_sample", DataType::Int64, vec![])?;
+    let count = g.input("audio_samples", DataType::Int64, vec![])?;
+    let supplied = g.input("samples_present", DataType::Bool, vec![])?;
+    let scale = g.input("guidance_scale", F, vec![])?;
+    let mut op = g.ops();
+    let start = bounded_extent(&mut op, &start, 0, decoded - 1)?;
+    // Compare against available space before adding untrusted offsets.
+    let count = bounded_extent(&mut op, &count, 1, decoded)?;
+    let available = op.onnx("Sub", &[Input::I64(decoded as i64), (&start).into()], &[])?;
+    let fits = op.onnx("LessOrEqual", &[(&count).into(), (&available).into()], &[])?;
+    let omitted = op.onnx("Not", &[(&supplied).into()], &[])?;
+    let valid = op.onnx("Or", &[(&omitted).into(), (&fits).into()], &[])?;
+    let guard = valid_index(&mut op, &valid)?;
+    let count = op.onnx("Min", &[(&count).into(), (&available).into()], &[])?;
+    let end = op.add(&start, &count)?;
+    let end = op.onnx(
+        "Where",
+        &[
+            (&supplied).into(),
+            (&end).into(),
+            Input::I64(samples as i64),
+        ],
+        &[],
+    )?;
+    let end = op.add(&end, &guard)?;
+    // Diffusers disables classifier-free guidance for scales <= 1.
+    let effective = op.onnx("Max", &[(&scale).into(), Input::F32(1.)], &[])?;
+    let visible = op.onnx("Greater", &[(&ids).into(), Input::I64(0)], &[])?;
+    let mask = op.cast(&visible, DataType::Int64)?;
+    for (i, tokens, attention) in [(0, "neg_ids", "neg_mask"), (1, "pos_ids", "pos_mask")] {
+        let indices = [i];
+        let tok = op.onnx("Gather", &[(&ids).into(), Input::Ints(&indices)], &[])?;
+        let attn = op.onnx("Gather", &[(&mask).into(), Input::Ints(&indices)], &[])?;
+        g.output(tokens, &tok)?;
+        g.output(attention, &attn)?;
+        op = g.ops();
+    }
+    g.output("mask", &mask)?;
+    g.output("scale", &effective)?;
+    g.output("start", &start)?;
+    g.output("end", &end)?;
+    g.finish()
+}
+
+pub fn crop_audio(limits: Limits, channels: usize) -> Result<Graph> {
+    let mut g = GraphBuilder::new(limits);
+    let n = g.symbol("full_samples")?;
+    let wave = g.input("wave", F, vec![1.into(), channels.into(), n])?;
+    let start = g.input("start", DataType::Int64, vec![])?;
+    let end = g.input("end", DataType::Int64, vec![])?;
+    let mut op = g.ops();
+    let start = op.reshape_to(&start, &[1])?;
+    let end = op.reshape_to(&end, &[1])?;
+    let crop = op.onnx(
+        "Slice",
+        &[
+            (&wave).into(),
+            (&start).into(),
+            (&end).into(),
+            Input::Ints(&[2]),
+        ],
+        &[],
+    )?;
+    g.output("audio", &crop)?;
+    g.finish()
+}

@@ -52,7 +52,7 @@ pub struct TokenPipelineOptions {
     pub latent_width: Option<usize>,
     /// Default for the scalar steps input. The grid derives the evaluation count.
     pub steps: usize,
-    /// FLUX padded length. A default for dynamic text packages and a cap for dynamic token inputs.
+    /// Stable Audio or FLUX padded length. A default for dynamic text packages and a cap for dynamic token inputs.
     pub t5_tokens: Option<std::num::NonZeroUsize>,
     /// Default guidance scale. Dynamic SD text packages default to 1 (positive only).
     /// Fixed profiles use Some to enable guidance or supply distilled flow guidance.
@@ -249,6 +249,9 @@ pub fn import_with_audio_limit(
         max_audio_samples.is_none() || class == "DanceDiffusionPipeline",
         "an audio sample limit requires DanceDiffusionPipeline"
     );
+    if class == "StableAudioPipeline" {
+        return audio::import_text_audio(root, options, admission);
+    }
     if !matches!(class, "DanceDiffusionPipeline" | "DDIMPipeline") {
         return assemble(root, admission, options, true, None);
     }

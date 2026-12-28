@@ -4,7 +4,11 @@ use super::*;
 use nxrt_metadata::WorkflowBranchOutput;
 use nxrt_mobius::state::RngDistribution;
 
-pub(super) fn choice(limits: GraphLimits, shape: &[usize]) -> Result<(WorkflowBuilder, Stage)> {
+pub(super) fn choice(
+    wf: WorkflowBuilder,
+    limits: GraphLimits,
+    shape: &[usize],
+) -> Result<(WorkflowBuilder, Stage)> {
     let mut graph = GraphBuilder::new(limits);
     let seed = graph.input("seed", DataType::Uint64, vec![])?;
     let mut op = graph.ops();
@@ -12,14 +16,14 @@ pub(super) fn choice(limits: GraphLimits, shape: &[usize]) -> Result<(WorkflowBu
     let (samples, _) = op.philox_draw(&root, shape, RngDistribution::Normal)?;
     graph.output("samples", &samples)?;
     select(
-        WorkflowBuilder::new(),
+        wf,
         contract("float32", shape)?,
         graph.finish()?,
         vec![("seed", "seed")],
     )
 }
 
-fn extent_default(
+pub(super) fn extent_default(
     wf: WorkflowBuilder,
     name: &str,
     predicate: String,
@@ -252,7 +256,7 @@ pub(super) fn latents(
     let [b, c, h, w] = latent;
     match mode {
         NoiseInput::Supplied | NoiseInput::Edit { .. } | NoiseInput::ImageEdit { .. } => {
-            choice(limits, &latent)
+            choice(WorkflowBuilder::new(), limits, &latent)
         }
         NoiseInput::FrameWalk | NoiseInput::AnchoredFrameWalk => {
             let endpoint = [1, c, h, w];

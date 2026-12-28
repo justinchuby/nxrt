@@ -184,3 +184,68 @@ pub mod adaptive;
 pub mod longcat;
 
 pub(super) mod oobleck;
+
+use nxrt_mobius::models::diffusion::audio::conditioning::{AudioConditioning, NumberEmbedding};
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Projection {
+    _class_name: String,
+    _diffusers_version: Option<String>,
+    _name_or_path: Option<String>,
+    text_encoder_dim: usize,
+    conditioning_dim: usize,
+    min_value: f32,
+    max_value: f32,
+}
+
+impl SourceProfile for Projection {
+    fn compute_dtype(&self, _: DataType) -> DataType {
+        DataType::Float32
+    }
+}
+
+pub(super) struct ProjectionInput {
+    pub tokens: usize,
+    pub rate: usize,
+    pub dtype: DataType,
+    pub width: usize,
+}
+
+impl ProjectionInput {
+    pub(super) fn import(
+        self,
+        source: Component,
+        weights: WeightLimits,
+        limits: GraphLimits,
+        admission: Arc<dyn ExternalMappingAdmission>,
+    ) -> Result<ComponentGraph> {
+        let c: Projection = serde_json::from_value(source.config.clone())
+            .context("projection_model/config.json")?;
+        let d = c.conditioning_dim;
+        ensure!(
+            c.text_encoder_dim == self.width && (1..=65536).contains(&d),
+            "incompatible Stable Audio projection dimensions"
+        );
+        let inspected = source.inspect_weights(Role::Denoiser, None, weights)?;
+        let b = Bindings::new(&c, &inspected)?;
+        let timing = |name: &str| -> Result<NumberEmbedding> {
+            let prefix = format!("{name}_number_conditioner.time_positional_embedding");
+            Ok(NumberEmbedding {
+                frequencies: b.parameter(format!("{prefix}.0.weights"), &[128])?,
+                projection: b.linear(&format!("{prefix}.1"), 257, d, true)?,
+            })
+        };
+        let projection = AudioConditioning {
+            text: (self.width != d)
+                .then(|| b.linear("text_projection", self.width, d, true))
+                .transpose()?,
+            start: timing("start")?,
+            end: timing("end")?,
+            min: c.min_value,
+            max: c.max_value,
+        };
+        let graph = projection.build(limits, self.tokens, self.rate, self.dtype)?;
+        b.finish(graph, inspected, admission)
+    }
+}

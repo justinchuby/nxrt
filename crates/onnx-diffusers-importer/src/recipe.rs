@@ -32,13 +32,7 @@ impl Index {
                        library: &str,
                        supported: &[&str]|
          -> Result<()> {
-            let (lib, class) = declaration;
-            ensure!(
-                lib.as_deref() == Some(library)
-                    && class.as_deref().is_some_and(|c| supported.contains(&c)),
-                "model_index.json: {folder} declares {lib:?}/{class:?}; use {library} with one of {supported:?}"
-            );
-            let class = class.context("missing component class")?;
+            let class = declared_class(folder, declaration, library, supported)?;
             let component = Component::read(root.join(folder), role, class, limits)?;
             components.insert(role, component);
             Ok(())
@@ -276,4 +270,19 @@ impl Component {
             config,
         })
     }
+}
+
+pub(super) fn declared_class(
+    folder: &str,
+    declaration: Declaration,
+    library: &str,
+    supported: &[&str],
+) -> Result<String> {
+    let (lib, class) = declaration;
+    ensure!(
+        lib.as_deref() == Some(library) && class.as_deref().is_some_and(|c| supported.contains(&c)),
+        "model_index.json: {folder} declares {lib:?}/{class:?}; use {library} with one of {supported:?}"
+    );
+    let class = class.context("missing component class")?;
+    Ok(class)
 }
