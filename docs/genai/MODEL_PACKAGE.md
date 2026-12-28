@@ -363,6 +363,43 @@ Each program still needs its own initial state or an explicit handoff.
 Open unrelated programs separately when the same slot name has different
 meanings.
 
+#### Binding a managed engine in Rust
+
+The ordinary `into_engine` path selects dense Host history. To share immutable
+weights, choose physical KV storage or admit a prepared component at load,
+use the same pinned `PreparedWorkflowPackage` with `into_engine_with`.
+
+```rust,ignore
+let capacity = package.generation_capacity()?;
+let engine = package.into_engine_with(capacity, authority, |bindings| {
+    bindings.weights = Some(&weight_group);
+    let pool = bindings.paged_kv(geometry, rows_per_page, initial_pages)?;
+    bindings.kv_stores.insert(slot_id, std::sync::Arc::new(pool));
+    bindings.prepared.insert(component_id, preparation);
+    Ok(())
+})?;
+```
+
+All choices are optional. Use the [component policy](#managed-workflow-components)
+for an invoked ONNX component. Bind a store once per logical KV slot.
+Prefill and decode sessions using that slot receive the same owner. Two
+slots backed by one pool still have distinct authorities. All histories
+respect the logical capacity and configured context ceiling.
+
+`paged_kv` takes a host-selected `nxrt_kv::LayerTensorConfig` for one
+FP32 lane and positive sizes in rows and pages. The pool charges its
+initial allocation and any growth to the engine's Host budget. Allow room
+for live branches and private writes. Dropping the engine releases its
+histories. A retained pool still holds its backing grant. Alternatively,
+`bindings.contiguous_kv()` allocates fixed FP32 banks on demand and
+charges a second bank on divergence. An external `KvRowStore` keeps its
+own allocation policy and grants. For example, give it a dedicated
+budget to limit KV independently from other Host users.
+
+These options keep Native CPU placement, the original package source and
+the engine's normal allocation and mapping policies. They require no
+changes to the workflow or CLI defaults.
+
 #### Inspecting, running and serving the root workflow
 
 For managed text generation, point the CLI or server at the self-contained

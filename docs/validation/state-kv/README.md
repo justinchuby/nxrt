@@ -311,6 +311,22 @@ latency belong to separate application experiments.
 |Device fixture|Check feedback bank ownership, replay eviction, recovery, cross-session staging and a local copy decline followed by explicit Host transfer. Check EPContext port order and plugin table compatibility.|
 |Rejected|Implicit draws in a closed loop, incompatible slot extents and incomplete API tables fail admission. A failed device copy or uncertain submission cannot be retried as a decline.|
 
+#### Managed engine resources
+
+The [generation checks](../../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/package/generation.rs)
+bind a shared weight group and one prepared component to the ordinary
+Engine API. Compare the generated IDs and both history tensors with five
+explicit graph calls. Fork at five rows. The contiguous case copies zero
+prefix bytes on first extension and 80 bytes when the second branch
+diverges. The paged case shares the two sealed pages, grows past four
+initial pages and releases its grant when the last pool handle drops.
+
+With a dedicated seven-page budget two independent sessions pin six pages.
+Refuse a private append that needs two more. Verify the cursor, both
+history tensors and page count, reset the peer, then compare the retry
+against uninterrupted dense generation. Reject a zero width, an initial
+pool larger than the Host budget and an unknown slot.
+
 #### Prepared KV graph and runtime fallback
 
 The [package test](../../../crates/nxrt-engine/tests/state_kv_pages/native.rs)

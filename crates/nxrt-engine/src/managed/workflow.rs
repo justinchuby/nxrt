@@ -14,7 +14,8 @@ use nxrt_metadata::{
 };
 use nxrt_session::InferenceSession;
 pub use package::{
-    ManagedEntrypoint, ManagedLoadOptions, ManagedPreparation, PreparedWorkflowPackage,
+    ManagedEngineBindings, ManagedEntrypoint, ManagedLoadOptions, ManagedPreparation,
+    PreparedWorkflowPackage,
 };
 use std::collections::BTreeSet;
 
