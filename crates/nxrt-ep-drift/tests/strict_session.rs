@@ -21435,6 +21435,12 @@ fn strict_packed_spatial_convolutions() -> anyhow::Result<()> {
             ((2, 4, 1, 8, 3), 32, 32, true),
             ((1, 6, 1, 16, 3), 64, 32, true),
             ((2, 3, 1, 64, 3), 32, 64, true),
+            // Share across rows, horizontal tiles and separate batches.
+            ((1, 4, 1, 32, 3), 32, 32, false),
+            ((1, 5, 1, 64, 3), 64, 32, true),
+            ((4, 3, 1, 32, 3), 32, 32, true),
+            // Odd tile count retains the single-tile path.
+            ((1, 5, 1, 32, 3), 32, 32, true),
             ((3, 1, 1, 64, 1), 24, 48, false),
         ]) {
             let kernel_height = height.min(kernel_width);
@@ -21490,13 +21496,14 @@ fn strict_packed_spatial_convolutions() -> anyhow::Result<()> {
                 .take(outputs)
                 .collect::<Vec<_>>();
             let bt = Tensor::from_raw(dtype, vec![outputs], &encode(&bias))?;
+            let feed_count = if with_bias { 3 } else { 2 };
             for sign in [1., -1.] {
                 let weights: Vec<_> = (0..ws.iter().product())
                     .map(|i: usize| sign * ((i % 5) as f32 - 2.) / 8.)
                     .collect();
                 let wt = Tensor::from_raw(dtype, ws.clone(), &encode(&weights))?;
                 let feeds = [("x", &input), ("w", &wt), ("b", &bt)];
-                let actual = session.run(&feeds[..if with_bias { 3 } else { 2 }])?;
+                let actual = session.run(&feeds[..feed_count])?;
                 let mut expected = Vec::new();
                 for n in 0..batch {
                     for (oc, &offset) in bias.iter().enumerate() {
@@ -21539,14 +21546,17 @@ fn strict_packed_spatial_convolutions() -> anyhow::Result<()> {
                 let mut weights = vec![0.; ws.iter().product()];
                 weights[0] = f32::INFINITY;
                 let wt = Tensor::from_raw(dtype, ws, &encode(&weights))?;
-                let actual = session.run(&[("x", &ones), ("w", &wt), ("b", &bt)])?;
+                let feeds = [("x", &ones), ("w", &wt), ("b", &bt)];
+                let actual = session.run(&feeds[..feed_count])?;
                 let expected = (0..ys.iter().product::<usize>())
                     .map(|i| {
                         let channel = (i / (rows * width)) % outputs;
                         if channel == 0 && (i / width) % rows > 0 && i % width > 0 {
                             f32::INFINITY
-                        } else {
+                        } else if with_bias {
                             bias[channel]
+                        } else {
+                            0.
                         }
                     })
                     .collect::<Vec<_>>();
