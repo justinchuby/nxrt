@@ -11,7 +11,8 @@ with tokenizer assets and a choice of seed or explicit noise.
 For SD and SDXL still images without a safety checker, omit either or both
 latent dimensions to use the corresponding UNet `sample_size` defaults
 (square integer or height/width pair). Supply missing axes explicitly in
-latent cells before VAE decoding. Fixed grids always require both axes.
+latent cells before VAE decoding. Dynamic FLUX exports default each omitted axis to 128 latent cells.
+Fixed grids always require both axes.
 The CLI defaults to 20 steps. The output limit is 67,108,864 pixels across the batch. Supply
 `--t5-tokens` only for FLUX. For SD and SDXL, omit `--guidance-scale` for
 positive rows only or use a value above one for negative-first guidance.
@@ -70,7 +71,7 @@ no size is requested. Both towers must agree and explicit sizes must match.
 The limit is 1,048,576 padded tokens per tower across both groups, in
 addition to the pixel budget. One Philox draw spans the full NCHW tensor.
 
-Other profiles retain fixed batch and T5 length. FLUX, checked images, frame sequences,
+Other profiles retain fixed batch and T5 length. Checked images, frame sequences,
 editing and explicit stream profiles still require their exported dimensions.
 
 `--model-format binary|textproto|json` applies to every graph. Use
@@ -224,7 +225,10 @@ Use the original batch for both text inputs and even latent height and width
 for the NCHW noise. When the scheduler declares dynamic shifting, the
 schedule graph derives the packed image length from the spatial axes of
 the selected noise. It applies the checkpoint's shift interpolation at
-request time. The other graphs still require the exported latent dimensions.
+request time. For `NoiseInput::Supplied`, request `height` and `width` in
+pixels, aligned to twice the VAE expansion. Explicit noise determines omitted
+axes. The packing graph computes the rotary tables once per request from
+the actual rectangular patch grid. All steps reuse these tables.
 The workflow packs once before FlowMatch Euler sampling
 and unpacks once before scaling and shifting the decoder input. For SD and
 SDXL, leave `t5_tokens` unset.

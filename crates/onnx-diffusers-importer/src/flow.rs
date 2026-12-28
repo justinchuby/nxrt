@@ -1,7 +1,7 @@
 //! Bind a packed joint flow transformer to an immutable source.
 use super::*;
 use crate::spatial::{Bindings, SourceProfile};
-use nxrt_ir::DataType;
+use nxrt_ir::{DataType, Graph};
 use nxrt_loader::ExternalMappingAdmission;
 use nxrt_mobius::{
     builder::Limits as GraphLimits,
@@ -132,6 +132,21 @@ impl Component {
         budget: GraphLimits,
         admission: Arc<dyn ExternalMappingAdmission>,
     ) -> Result<ComponentGraph> {
+        self.build_flow(kind, geometry, variant, limits, admission, |model| {
+            Ok((model.build(budget)?, ()))
+        })
+        .map(|(graph, ())| graph)
+    }
+
+    pub(super) fn build_flow<T>(
+        &self,
+        kind: PackedImageModel,
+        geometry: FlowGeometry,
+        variant: Option<&str>,
+        limits: WeightLimits,
+        admission: Arc<dyn ExternalMappingAdmission>,
+        build: impl FnOnce(FlowTransformer) -> Result<(Graph, T)>,
+    ) -> Result<(ComponentGraph, T)> {
         let c: Config =
             serde_json::from_value(self.config.clone()).context("transformer/config.json")?;
         ensure!(
@@ -179,8 +194,8 @@ impl Component {
         ensure!(valid, "unsupported flow conditioning");
         let inspected = self.inspect_weights(Role::Denoiser, variant, limits)?;
         let bindings = Bindings::new(&c, &inspected)?;
-        let graph = bindings.model(geometry, width, kind)?.build(budget)?;
-        bindings.finish(graph, inspected, admission)
+        let (graph, extra) = build(bindings.model(geometry, width, kind)?)?;
+        Ok((bindings.finish(graph, inspected, admission)?, extra))
     }
 }
 

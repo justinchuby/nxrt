@@ -42,7 +42,7 @@ pub struct TokenPipelineOptions {
     /// Upper bound across every decoded image in the request.
     pub max_output_pixels: usize,
     pub batch: usize,
-    /// Optional override of the dynamic UNet default, required for fixed grids.
+    /// Optional latent extent for dynamic images. Fixed grids require both axes.
     pub latent_height: Option<usize>,
     /// Same units and default policy as latent_height.
     pub latent_width: Option<usize>,
@@ -268,8 +268,8 @@ fn assemble(
         "unsupported pipeline or required output processing: {:?}",
         i.requirements
     );
-    let dynamic = !flow && motion.is_none() && !checked && matches!(o.noise, NoiseInput::Supplied);
-    let switchable = dynamic && with_assets;
+    let dynamic = motion.is_none() && !checked && matches!(o.noise, NoiseInput::Supplied);
+    let switchable = !flow && dynamic && with_assets;
     if switchable {
         o.guidance_scale.get_or_insert(1.);
     }
@@ -298,6 +298,11 @@ fn assemble(
             dynamic,
             "fixed grids require --latent-height and --latent-width"
         );
+        // The packed transformer has no learned spatial extent. This is an
+        // export policy default in latent cells, independent of VAE expansion.
+        if flow {
+            return Ok(128);
+        }
         let size = &i.components[&Role::Denoiser].config["sample_size"];
         let value = match size.as_array().map(Vec::as_slice) {
             Some(pair @ [_, _]) => &pair[axis],
@@ -346,19 +351,15 @@ fn assemble(
         rows: h / 2,
         columns: w / 2,
     });
-    let (shape, state_shape, initial) = if let Some(grid) = geometry {
+    let (shape, state_shape) = if let Some(grid) = geometry {
         ensure!(
             grid.text_tokens <= 512 && b.saturating_mul(grid.text_tokens) <= 1_048_576,
             "FLUX T5 context exceeds the token budget"
         );
-        let (packed, graph) = spatial.pack(limits)?;
-        (
-            packed,
-            vec![b, grid.rows * grid.columns, c * 4],
-            Some(graph),
-        )
+        let packed = spatial.packed()?;
+        (packed, vec![b, grid.rows * grid.columns, c * 4])
     } else {
-        (spatial, latent.to_vec(), None)
+        (spatial, latent.to_vec())
     };
     if matches!(
         o.noise,
@@ -384,7 +385,8 @@ fn assemble(
     let assets = with_assets.then(|| i.tokenizers(&o)).transpose()?;
     let grid = i.sampling_grid(o.steps)?;
     if let nxrt_mobius::models::diffusion::policy::schedule::Grid::Flow { shift } = &grid {
-        shift.at(geometry.map(|grid| grid.rows * grid.columns))?;
+        shift.at(geometry.map(|grid| grid.rows * grid.columns))
+            .with_context(||format!("invalid flow schedule at latent grid {h} by {w}, check the scheduler shift and set --latent-height and --latent-width within its range"))?;
     }
     let edit = match o.noise {
         NoiseInput::Edit { strength } | NoiseInput::ImageEdit { strength } => {
@@ -398,6 +400,7 @@ fn assemble(
     };
 
     let prep = Stage::policy("prepare", shape.prepare(limits, guided, f)?);
+    let mut initial = None;
     let denoiser = if let Some((dir, compute)) = motion {
         let video = VideoUnet {
             compute,
@@ -411,10 +414,22 @@ fn assemble(
         };
         Stage::learned("unet", video.motion_frames(dir, &o, admission.clone(), &i)?)?
     } else if let Some(grid) = geometry {
-        Stage::learned(
-            "transformer",
-            i.import_flow_transformer(grid, None, o.weight_limits, limits, admission.clone())?,
-        )?
+        let (component, pack) = i.components[&Role::Denoiser].build_flow(
+            PackedImageModel::Flux,
+            grid,
+            None,
+            o.weight_limits,
+            admission.clone(),
+            |model| {
+                if dynamic {
+                    Ok(model.build_spatial(limits, spatial)?)
+                } else {
+                    Ok((model.build(limits)?, spatial.pack(limits)?.1))
+                }
+            },
+        )?;
+        initial = Some(pack);
+        Stage::learned("transformer", component)?
     } else {
         Stage::learned(
             "unet",
@@ -472,6 +487,11 @@ fn assemble(
     };
     let profile = dynamic.then_some(ImageGeometry {
         max_batch,
+        patch: if flow {
+            std::num::NonZeroUsize::new(2).unwrap()
+        } else {
+            std::num::NonZeroUsize::MIN
+        },
         channels: c,
         expansion: factor,
         max_pixels: o.max_output_pixels,
@@ -479,7 +499,11 @@ fn assemble(
             .then_some(if switchable { 1 } else { rows }),
     });
     let cell = state_cell(
-        if dynamic {
+        if dynamic && flow {
+            let mut packed = contract("float32", &state_shape)?;
+            packed.shape[1] = TensorDimension::Symbol("patches".into());
+            packed
+        } else if dynamic {
             spatial_contract(&latent, "latent", switchable)?
         } else {
             contract("float32", &state_shape)?
@@ -713,6 +737,10 @@ fn assemble(
     if let Some(graph) = initial {
         stages.push(Stage::policy("pack", graph));
         stages.push(Stage::policy("unpack", spatial.unpack(limits)?));
+        let mut packed_outputs = vec![("tokens", "initial"), ("grid", "patch_grid")];
+        if dynamic {
+            packed_outputs.extend([("cos", "rotary_cos"), ("sin", "rotary_sin")]);
+        }
         workflow = workflow.step(invoke(
             "pack",
             [(
@@ -723,7 +751,7 @@ fn assemble(
                     "initial_noise"
                 },
             )],
-            [("tokens", "initial"), ("grid", "patch_grid")],
+            packed_outputs,
         ));
     } else if edit.is_none() {
         stages.push(Stage::policy(
@@ -983,6 +1011,10 @@ fn conditioning(
                 [(output.as_str(), "context")],
             ));
         inputs.insert("pooled_projections".into(), "pooled".into());
+        if image.is_none() {
+            inputs.insert("cos".into(), "rotary_cos".into());
+            inputs.insert("sin".into(), "rotary_sin".into());
+        }
         if o.guidance_scale.is_some() {
             stages.push(Stage::policy(
                 "batch_guidance",
