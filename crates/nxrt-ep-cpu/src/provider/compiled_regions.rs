@@ -104,50 +104,11 @@ impl CpuExecutionProvider {
         context: &PassContext,
         execution_resources: Option<&Arc<ExecutionResources>>,
     ) -> nxrt_ep_api::HostRootBuildResult {
-        let leaf = self.fork_for_native_execution()?;
-        let storage = TensorBodyOutputStorage::KernelOwned;
-        let scope = GraphKernelScope::Unscoped;
-        let offers = compiler.claim_host_regions(
+        compiler.compile_complete_host_root(
             graph,
-            leaf.as_ref(),
-            &[],
-            storage,
-            scope,
-            HostRegionSearch::CompleteGraph,
-        )?;
-        let [claim] = offers.as_slice() else {
-            return Ok(None);
-        };
-        if claim.node_ids.len() != graph.num_nodes() {
-            return Ok(None);
-        }
-        let cache = nxrt_ir::GraphViewCache::build(graph).map_err(|error| {
-            EpError::KernelFailed(format!(
-                "cannot verify the whole CPU source offer: {error}; provide a valid source graph"
-            ))
-        })?;
-        let view = nxrt_ir::GraphView::new(graph, &cache);
-        if !SourceRegionView::new(&view).exact_source_ports(claim) {
-            return Err(EpError::KernelFailed(
-                "the whole CPU offer does not match the source graph boundary; supply an exact closed offer"
-                    .into(),
-            ).into());
-        }
-        // The claim covers node dependencies, while the root program also
-        // serves session ports forwarded directly from inputs or initializers.
-        compiler.compile_root_host_program(
-            TensorBodyRequest {
-                initializer_resolver: context.initializer_resolver(),
-                execution_resources,
-                output_storage: storage,
-                scope,
-                graph,
-                nodes: &claim.node_ids,
-                inputs: graph.inputs(),
-                outputs: graph.outputs(),
-            },
-            leaf,
+            self.fork_for_native_execution()?,
             context,
+            execution_resources,
         )
     }
 

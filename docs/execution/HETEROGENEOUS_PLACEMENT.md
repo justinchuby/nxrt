@@ -294,6 +294,21 @@ the fallback tries the whole graph directly: no requested provider can
 contribute a standalone region to a legacy split or retry a resident Device
 cover. The same rule applies to unprepared custom-domain source without live
 function calls.
+The injected Host compiler checks a single complete source claim against
+the original graph before compiling a root program. It keeps the ordered
+session inputs and outputs, including forwarded ports, and the caller's
+resource envelope. The CPU provider supplies a private execution leaf.
+The in-process ANE composite supplies its own registration. It converts
+the private graph to the current standard opset before specialization.
+Its projection cache and counters stay with that composite. The configured
+Host provides storage and kernels for the remaining work. With an explicit
+fallback, a complete root can absorb that role only for a graph without
+children and only for the same CPU registration, selected directly or
+through the composite. A shared device or resource
+domain alone is insufficient. Persistent roots retain their allocation owner
+so verification siblings can fund their headers independently.
+A complete Host claim alone says nothing about which projections ran on the Neural Engine.
+
 Once ordered placement chooses the terminal whole fallback, an eligible
 provider can compile a closed Host root before trying ordinary execution.
 The configured fallback remains the session's allocation provider. Only a

@@ -795,7 +795,7 @@ impl ExecutionProvider for CpuExecutionProvider {
     }
 
     fn try_compile_host_root(
-        &self,
+        self: std::sync::Arc<Self>,
         graph: &nxrt_ir::Graph,
         compiler: &dyn nxrt_ep_api::GraphKernelCompiler,
         context: &nxrt_ir::graph_rewrite::PassContext,

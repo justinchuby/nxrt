@@ -1784,10 +1784,9 @@ impl SessionBuilder {
             }
         }
 
-        let allows_compiled_placement = !ep_context_config.enable
+        let allows_host_root = !ep_context_config.enable
             && !self.runtime_policy.require_cuda
             && !self.runtime_policy.log_growing_symbols
-            && self.sibling_storage.is_none()
             && sources.is_none_or(|sources| sources.is_empty());
         let preparation = if ep_context_config.enable {
             PreparationOptions::Export
@@ -1882,7 +1881,10 @@ impl SessionBuilder {
         } else {
             None
         };
-        let can_plan_controlled_regions = allows_compiled_placement
+        // A persistent root retains its allocation owner. Sibling headers
+        // are funded separately when a sibling is requested.
+        let can_plan_controlled_regions = allows_host_root
+            && self.sibling_storage.is_none()
             && capture.is_none()
             && self.cpu_fallback_provider.is_none()
             && self.execution_resources.is_none()
@@ -2150,7 +2152,7 @@ impl SessionBuilder {
             ep_context_config,
             model_metadata,
             SessionExecutionConfig {
-                try_host_root: allows_compiled_placement,
+                try_host_root: allows_host_root,
                 preparation,
                 load_limits: self.load_limits,
                 runtime_policy: self.runtime_policy,

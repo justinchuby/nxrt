@@ -1757,6 +1757,63 @@ pub enum HostRegionSearch {
     CompleteGraph,
 }
 
+impl dyn GraphKernelCompiler + '_ {
+    /// Ask the selected provider for one complete source claim and compile it
+    /// with the same execution context. A composite can retain its own identity
+    /// while a compile-only facade can supply a private execution leaf.
+    pub fn compile_complete_host_root(
+        &self,
+        graph: &Graph,
+        leaf: Arc<dyn ExecutionProvider>,
+        context: &nxrt_ir::graph_rewrite::PassContext,
+        execution_resources: Option<&Arc<crate::resources::ExecutionResources>>,
+    ) -> HostRootBuildResult {
+        let storage = TensorBodyOutputStorage::KernelOwned;
+        let scope = GraphKernelScope::Unscoped;
+        let offers = self.claim_host_regions(
+            graph,
+            leaf.as_ref(),
+            &[],
+            storage,
+            scope,
+            HostRegionSearch::CompleteGraph,
+        )?;
+        let [claim] = offers.as_slice() else {
+            return Ok(None);
+        };
+        if claim.node_ids.len() != graph.num_nodes() {
+            return Ok(None);
+        }
+        let cache = nxrt_ir::GraphViewCache::build(graph).map_err(|error| {
+            EpError::KernelFailed(format!(
+                "cannot verify the whole Host source offer for {}: {error}. Provide a valid source graph", leaf.name()
+            ))
+        })?;
+        let view = GraphView::new(graph, &cache);
+        if !crate::source_region::SourceRegionView::new(&view).exact_source_ports(claim) {
+            return Err(EpError::KernelFailed(format!(
+                "the whole Host offer for {} does not match the source graph boundary. Supply an exact closed offer", leaf.name()
+            )).into());
+        }
+        // The claim covers node dependencies, while the root program also
+        // serves session ports forwarded directly from inputs or initializers.
+        self.compile_root_host_program(
+            TensorBodyRequest {
+                initializer_resolver: context.initializer_resolver(),
+                execution_resources,
+                output_storage: storage,
+                scope,
+                graph,
+                nodes: &claim.node_ids,
+                inputs: graph.inputs(),
+                outputs: graph.outputs(),
+            },
+            leaf,
+            context,
+        )
+    }
+}
+
 /// Optional whole-graph compiler injected by the host runtime. The provider
 /// supplies an owned leaf execution context; a compiler must never reconstruct
 /// allocators, workspace domains or memory authorities from configuration.
@@ -3735,7 +3792,14 @@ pub trait ExecutionProvider: Send + Sync {
         Ok(None)
     }
 
-    /// Attempt a complete Host root for this candidate alone, without fallback
+    /// The exact Host registration already serving residual work inside
+    /// this provider's complete root. A separately configured fallback may
+    /// only be absorbed when it is this same registration.
+    fn host_root_fallback(&self) -> Option<&Arc<dyn ExecutionProvider>> {
+        None
+    }
+
+    /// Attempt a complete Host root for this candidate alone, without external fallback
     /// or restored EP contexts. The caller may be probing an ordered list;
     /// an accepted program must execute the whole graph on this provider's
     /// context. Prepare a private candidate and retain the source graph's
@@ -3747,8 +3811,10 @@ pub trait ExecutionProvider: Send + Sync {
     /// placement or admission policy. This hook is not used in mixed placement.
     /// When resources are supplied, the root must retain that exact prepared
     /// envelope rather than reconstructing its scopes or allocation owner.
+    /// The owned reference lets a composite lend its exact registration to
+    /// the injected compiler without copying caches or rebuilding a facade.
     fn try_compile_host_root(
-        &self,
+        self: Arc<Self>,
         _graph: &Graph,
         _compiler: &dyn GraphKernelCompiler,
         _context: &nxrt_ir::graph_rewrite::PassContext,

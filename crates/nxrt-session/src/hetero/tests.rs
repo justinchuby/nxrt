@@ -249,7 +249,7 @@ impl ExecutionProvider for AcceleratorEp {
     }
 
     fn try_compile_host_root(
-        &self,
+        self: Arc<Self>,
         graph: &Graph,
         compiler: &dyn nxrt_ep_api::GraphKernelCompiler,
         context: &nxrt_ir::graph_rewrite::PassContext,
@@ -280,7 +280,7 @@ impl ExecutionProvider for AcceleratorEp {
         if let Some(reason) = self.host_root_failure {
             return Err(nxrt_ep_api::EpError::KernelFailed(reason.into()).into());
         }
-        self.inner.try_compile_host_root(
+        self.inner.compile_whole_host_program(
             self.host_root_input_graph.as_deref().unwrap_or(graph),
             compiler,
             context,
@@ -7797,14 +7797,33 @@ fn private_host_root_retains_the_exact_prepared_resource_envelope() {
     assert_eq!(outputs[0].to_vec_f32(), [0., 2., 0., 4.]);
     assert!(outputs[0].managed_allocation_identity().is_some());
 
-    // The inner CPU can fund its arena. The wrapper advertises the same
-    // domain but supplies no proof for the output copies it now owns.
     let funding = cpu
         .resource_domain()
         .unwrap()
         .funding(DeviceKey::HOST)
         .unwrap();
     session.validate_temporary_host_arena(&funding).unwrap();
+
+    // Native decode names its Host twice and funds verification separately.
+    let mut decode = crate::InferenceSession::builder()
+        .model_graph(graph.clone(), weights())
+        .execution_provider(cpu.clone())
+        .cpu_fallback_provider(cpu.clone())
+        .sibling_executor_storage(
+            crate::SiblingStoragePolicy::from_host_provider(cpu.as_ref()).unwrap(),
+        )
+        .execution_resources(resources.clone())
+        .build()
+        .unwrap();
+    assert!(decode.exec.adopted_native_host_program());
+    assert!(decode.enable_verify_sibling().unwrap());
+    decode.validate_temporary_host_arena(&funding).unwrap();
+    let output = decode.run(&[("x", &input)]).unwrap();
+    assert_eq!(output[0].to_vec_f32(), [0., 2., 0., 4.]);
+    assert!(output[0].managed_allocation_identity().is_some());
+
+    // The inner CPU can fund its arena. The wrapper advertises the same
+    // domain but supplies no proof for the output copies it now owns.
     let mut unproven = AcceleratorEp::new(vec!["Relu"]);
     unproven.inner = CpuExecutionProvider::initialized_with_resources(memory.clone()).unwrap();
     unproven.device = DeviceId::cpu();
@@ -8133,14 +8152,19 @@ fn automatic_memory_cpu_compiles_complete_roots_without_changing_defaults() {
             .execution_provider(cpu.clone())
             .build()
             .unwrap();
-        let direct_with_fallback = crate::InferenceSession::from_graph_with_provider(
-            graph.clone(),
-            weights.clone(),
-            Path::new("."),
-            cpu.clone(),
-            Some(cpu.clone()),
-        )
-        .unwrap();
+        let with_fallback = |fallback| {
+            crate::InferenceSession::from_graph_with_provider(
+                graph.clone(),
+                weights.clone(),
+                Path::new("."),
+                cpu.clone(),
+                Some(fallback),
+            )
+            .unwrap()
+        };
+        let same_fallback = with_fallback(cpu.clone());
+        let separate_fallback = with_fallback(crate::session_build::auto_detect_cpu_ep().unwrap());
+        assert!(Arc::ptr_eq(same_fallback.exec.allocation_provider(), &cpu));
         let uninitialized = Arc::new(CpuExecutionProvider::new().unwrap());
         let uninitialized_direct = crate::InferenceSession::from_graph_with_provider(
             graph.clone(),
@@ -8164,14 +8188,11 @@ fn automatic_memory_cpu_compiles_complete_roots_without_changing_defaults() {
                 cpu_builder().model_bytes(bytes.clone()).build().unwrap(),
                 true,
             ),
-            (
-                cpu_builder().model_bytes(bytes.clone()).build().unwrap(),
-                true,
-            ),
             (bound, true),
             (configured, true),
             (configured_from_bytes, true),
-            (direct_with_fallback, false),
+            (same_fallback, true),
+            (separate_fallback, false),
             (uninitialized_direct, false),
             (
                 cpu_builder()

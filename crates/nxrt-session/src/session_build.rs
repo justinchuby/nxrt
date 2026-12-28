@@ -152,7 +152,7 @@ pub(super) fn try_compile_host_root(
     if let Some(path) = selected.model_path.as_deref() {
         context = context.with_model_path(path);
     }
-    let program = provider
+    let program = Arc::clone(provider)
         .try_compile_host_root(graph, &compiler, &context, resources.as_ref())
         .map_err(
             |error| match error.downcast::<nxrt_executor::RuntimeError>() {
@@ -501,11 +501,20 @@ fn build_ordered_with_policy(
         }
         try_compile_host_root(graph, weights, provider, preparation, selected)
     };
-    // A requested program may still need the configured fallback for child
-    // execution. The terminal fallback itself has no further fallback.
+    // A flat, complete root needs no separate fallback if the caller
+    // configured the exact same Host, directly or inside the composite.
+    // Children may still require independent fallback dispatch.
     let probe_requested_host_root = |graph: &Graph, provider: &Arc<dyn ExecutionProvider>| {
-        if selected.fallback_ep.is_some() {
-            return Ok(None);
+        if let Some(configured) = &selected.fallback_ep {
+            if !graph.subgraphs().is_empty()
+                || !Arc::ptr_eq(
+                    provider.host_root_fallback().unwrap_or(provider),
+                    configured,
+                )
+            {
+                return Ok(None);
+            }
+            validate_cpu_fallback(configured.as_ref())?;
         }
         probe_host_root(graph, &weights, provider, &selected)
     };
