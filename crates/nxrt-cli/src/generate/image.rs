@@ -30,6 +30,9 @@ pub(crate) struct ImageArgs {
     /// Finite guidance value for guidance-enabled packages.
     #[arg(long, requires = "output")]
     guidance_scale: Option<f32>,
+    /// Requested padded T5 length for packages exposing a text sequence control.
+    #[arg(long, requires="output", value_parser=clap::value_parser!(i64).range(1..))]
+    t5_tokens: Option<i64>,
     /// Number of images to generate together.
     #[arg(long, requires="output", value_parser=clap::value_parser!(i64).range(1..))]
     batch: Option<i64>,
@@ -90,6 +93,7 @@ impl ImageArgs {
         };
         for (role, key, value, dimension) in [
             (Role::MaxIterations, "steps", self.steps, None),
+            (Role::TextSequenceLength, "t5_tokens", self.t5_tokens, None),
             (Role::BatchSize, "batch", self.batch, batch),
             (Role::Height, "height", self.height, h),
             (Role::Width, "width", self.width, w),
@@ -103,7 +107,8 @@ impl ImageArgs {
             } else {
                 ensure!(
                     matches!(dimension, Some(Dim::Fixed(_))),
-                    "workflow does not accept --{key}"
+                    "workflow does not accept --{}",
+                    key.replace('_', "-")
                 );
             }
         }
@@ -220,6 +225,13 @@ mod tests {
                 Role::BatchSize,
                 LiteralValue::Scalar(ScalarValue::Integer(1)),
             )
+            .application_control(
+                "context_width",
+                "context_width",
+                TensorContract::new("int64", []),
+                Role::TextSequenceLength,
+                LiteralValue::Scalar(ScalarValue::Integer(64)),
+            )
             .application_input("key", "seed", TensorContract::new("uint64", []))
             .build_unexpanded();
         let shape = [1, 3, 128, 192].map(Dim::Fixed);
@@ -234,6 +246,11 @@ mod tests {
         assert_eq!(req.inputs.len(), 2);
         assert_eq!(req.inputs["iterations"].to_vec_i64()?, [2]);
         assert_eq!(req.inputs["key"].as_raw_bytes()?, &u64::MAX.to_le_bytes());
+        args.t5_tokens = Some(32);
+        assert_eq!(
+            args.bind(&workflow, &shape, String::new())?.inputs["context_width"].to_vec_i64()?,
+            [32]
+        );
         args.batch = Some(2);
         assert!(args.bind(&workflow, &shape, String::new()).is_err());
         let mut variable = shape.clone();

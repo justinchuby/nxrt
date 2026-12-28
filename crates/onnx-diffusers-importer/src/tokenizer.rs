@@ -72,6 +72,8 @@ fn clip(root: &Path, cfg: &Value, limits: Limits, vocab_size: u64) -> Result<(Va
     Ok((doc, padding, pad.to_owned()))
 }
 
+pub(super) const T5_EOS: i64 = 1;
+
 fn validate_t5<'a>(doc: &Value, config: &'a Value, vocab: u64) -> Result<&'a str> {
     let table = doc["model"]["vocab"]
         .as_array()
@@ -80,13 +82,13 @@ fn validate_t5<'a>(doc: &Value, config: &'a Value, vocab: u64) -> Result<&'a str
     let eos = token(config, "eos_token")?;
     let processor = &doc["post_processor"];
     ensure!(
-        table.get(1).is_some_and(|v| v[0] == eos)
+        table.get(T5_EOS as usize).is_some_and(|v| v[0] == eos)
             && processor["single"]
                 == json!([
                     {"Sequence":{"id":"A","type_id":0}},
                     {"SpecialToken":{"id":eos,"type_id":0}}
                 ])
-            && processor["special_tokens"][eos]["ids"] == json!([1])
+            && processor["special_tokens"][eos]["ids"] == json!([T5_EOS])
             && processor["special_tokens"][eos]["tokens"] == json!([eos])
             && doc["model"]["type"] == "Unigram"
             && table.len() as u64 <= vocab

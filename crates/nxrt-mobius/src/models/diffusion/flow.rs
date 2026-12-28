@@ -579,14 +579,46 @@ impl<M> DualStream<M> {
     }
 }
 
+// One text boundary is shared by every block in a joint sequence.
+#[derive(Clone, Copy)]
+enum TextBoundary<'a> {
+    Fixed(i64),
+    Runtime(&'a Value),
+}
+impl From<i64> for TextBoundary<'_> {
+    fn from(n: i64) -> Self {
+        Self::Fixed(n)
+    }
+}
+impl TextBoundary<'_> {
+    fn part(self, op: &mut OpBuilder<'_>, x: &Value, prefix: bool) -> Result<Value> {
+        let bound = match self {
+            Self::Fixed(n) => {
+                return if prefix {
+                    slice(op, x, 0, n)
+                } else {
+                    slice(op, x, n, i64::MAX)
+                };
+            }
+            Self::Runtime(v) => Input::Value(v),
+        };
+        let (begin, end) = if prefix {
+            (Input::Ints(&[0]), bound)
+        } else {
+            (bound, Input::Ints(&[i64::MAX]))
+        };
+        op.onnx("Slice", &[x.into(), begin, end, Input::Ints(&[1])], &[])
+    }
+}
+
 impl<M> DualBlock<M> {
-    fn forward(
+    fn forward<'a>(
         &self,
         op: &mut OpBuilder<'_>,
         attention: &JointAttention,
         [text, image]: [Value; 2],
         [t, i]: [[Value; 6]; 2],
-        split: i64,
+        split: impl Into<TextBoundary<'a>>,
         activation: &FlowActivation,
     ) -> Result<[Value; 2]> {
         self.conditioned(
@@ -594,7 +626,7 @@ impl<M> DualBlock<M> {
             attention,
             [text, image],
             [t, i],
-            (split, None),
+            (split.into(), None),
             activation,
         )
     }
@@ -604,7 +636,7 @@ impl<M> DualBlock<M> {
         attention: &JointAttention,
         [text, image]: [Value; 2],
         [t, i]: [[Value; 6]; 2],
-        (split, cross): (i64, Option<caption::CaptionQuery<'_>>),
+        (split, cross): (TextBoundary<'_>, Option<caption::CaptionQuery<'_>>),
         activation: &FlowActivation,
     ) -> Result<[Value; 2]> {
         let a = affine(op, &text, &t[0], &t[1], 1e-6)?;
@@ -615,8 +647,8 @@ impl<M> DualBlock<M> {
             &z,
             Some((&self.text.attention, &a)),
         )?;
-        let left = slice(op, &joined, 0, split)?;
-        let right = slice(op, &joined, split, i64::MAX)?;
+        let left = split.part(op, &joined, true)?;
+        let right = split.part(op, &joined, false)?;
         let text = self.text.finish(op, text, left, t, activation, None)?;
         let image = if let Some(cross) = cross {
             let y = self.image.output.forward(op, right)?;
@@ -753,6 +785,7 @@ impl FlowTransformer {
         }
         let mut pack = GraphBuilder::new(limits);
         let grid = spatial.pack_into(&mut pack)?;
+        let length = pack.input("text_length", DataType::Int64, vec![])?;
         let mut op = pack.ops();
         op.check_inline_budget(
             width
@@ -762,10 +795,10 @@ impl FlowTransformer {
         let rows = op.onnx("Gather", &[(&grid).into(), Input::I64(0)], &[])?;
         let cols = op.onnx("Gather", &[(&grid).into(), Input::I64(1)], &[])?;
         let count = op.mul(&rows, &cols)?;
-        let prefix = i64::try_from(text).map_err(|_| invalid("text length overflow"))?;
+        let prefix = op.onnx("Sub", &[Input::I64(0), (&length).into()], &[])?;
         let index = op.onnx(
             "Range",
-            &[Input::I64(-prefix), (&count).into(), Input::I64(1)],
+            &[(&prefix).into(), (&count).into(), Input::I64(1)],
             &[],
         )?;
         let image = op.onnx("Greater", &[(&index).into(), Input::I64(0)], &[])?;
@@ -839,11 +872,17 @@ impl FlowTransformer {
             ));
         }
         let b = grid.batch;
+        let dynamic = matches!(patches, nxrt_ir::Dim::Symbolic(_));
+        let text_dim = if dynamic {
+            g.symbol("text_tokens")?
+        } else {
+            grid.text.into()
+        };
         let mut input = |name: &str, n: nxrt_ir::Dim, linear: &Linear| {
             g.input(name, F, vec![b.into(), n, linear.input_width().into()])
         };
         let image = input("sample", patches, &self.image)?;
-        let text = input("encoder_hidden_states", grid.text.into(), &self.text)?;
+        let text = input("encoder_hidden_states", text_dim, &self.text)?;
         let (pooled, captions) = match &self.conditioning {
             FlowConditioning::Sigma { .. } => (None, None),
             FlowConditioning::Pooled(layers) => (
@@ -910,7 +949,17 @@ impl FlowTransformer {
             cond = op.add(&cond, &pooled)?;
         }
         let cond = Activation::Silu.forward(op, cond)?;
-        let split = grid.text as i64;
+        let length;
+        let split = if dynamic {
+            length = op.onnx(
+                "Shape",
+                &[(&text).into()],
+                &[("start", Attribute::Int(1)), ("end", Attribute::Int(2))],
+            )?;
+            TextBoundary::Runtime(&length)
+        } else {
+            TextBoundary::Fixed(grid.text as i64)
+        };
         let inject = |op: &mut OpBuilder<'_>, text: Value, index: usize| -> Result<Value> {
             let Some((layers, states)) = &captions else {
                 return Ok(text);
@@ -960,15 +1009,15 @@ impl FlowTransformer {
             let mut x = join(op, &text, &image)?;
             for (index, block) in self.single.iter().enumerate() {
                 if captions.is_some() && index > 0 {
-                    let prefix = slice(op, &x, 0, split)?;
-                    let tail = slice(op, &x, split, i64::MAX)?;
+                    let prefix = split.part(op, &x, true)?;
+                    let tail = split.part(op, &x, false)?;
                     let prefix = inject(op, prefix, self.dual.len() + index)?;
                     x = join(op, &prefix, &tail)?;
                 }
                 let params = modulate(op, &block.modulation, &cond, width)?;
                 x = block.forward(op, &attention, x, params, &self.activation)?;
             }
-            slice(op, &x, split, i64::MAX)?
+            split.part(op, &x, false)?
         };
         // The output modulation stores scale first, unlike the block projections.
         let [scale, shift] = modulate(op, &self.final_modulation, &cond, width)?;

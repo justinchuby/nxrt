@@ -71,7 +71,7 @@ no size is requested. Both towers must agree and explicit sizes must match.
 The limit is 1,048,576 padded tokens per tower across both groups, in
 addition to the pixel budget. One Philox draw spans the full NCHW tensor.
 
-Other profiles retain fixed batch and T5 length. Checked images, frame sequences,
+Other profiles retain fixed batch. Checked images, frame sequences,
 editing and explicit stream profiles still require their exported dimensions.
 
 `--model-format binary|textproto|json` applies to every graph. Use
@@ -217,8 +217,17 @@ patch grid. Rows and columns count 2×2 latent patches. Supply FP32 packed
 one `guidance` value per batch row. This reference graph uses FP32 arithmetic
 with the original weight storage. Its `noise_pred` is the flow velocity.
 
-For a FLUX token workflow, set `t5_tokens` to an explicit nonzero sequence
-length up to 512. Supply padded CLIP and T5 rows as `input_ids` and
+For a dynamic FLUX text package, `t5_tokens` sets the default padded T5
+length. Its optional INT64 scalar input has the `text_sequence_length`
+role. Pass `--t5-tokens` to `nxrt generate` to override that default.
+The maximum is the smallest of 512 and the declared encoder and tokenizer
+limits. The tokenizer prepares a full-width matrix. The workflow preserves
+the final EOS when truncating, builds the unmasked T5 input and uses its
+length for both rotary positions and the split between text and image rows.
+
+For dynamic `import_token_pipeline`, `t5_tokens` is an optional upper bound.
+The width of the supplied T5 matrix determines the request length. Fixed
+profiles require an explicit export length. Supply padded CLIP and T5 rows as `input_ids` and
 `input_ids_2` respectively. The two context lengths are independent. Set
 `guidance_scale` only for checkpoints declaring a guidance embedding.
 Use the original batch for both text inputs and even latent height and width

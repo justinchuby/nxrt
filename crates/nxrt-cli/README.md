@@ -35,7 +35,10 @@ tokenizer assets. For SD and SDXL still images without a safety checker,
 from UNet `sample_size`. Override either axis in latent cells at import or
 use `--height` and `--width` in pixels at generation. Fixed grids require
 both latent dimensions at import. For dynamic SD and SDXL text packages, `--batch` sets the default number of images (1 if omitted). FLUX defaults to 128 latent cells per axis. Its pixel dimensions must
-be multiples of twice the VAE expansion. FLUX batch and `--t5-tokens` remain fixed.
+be multiples of twice the VAE expansion. FLUX batch remains fixed.
+For FLUX text packages, `--t5-tokens` sets the default padded length at
+import and overrides it for one generation. Omit it for the source limit
+capped at 512 tokens. This setting leaves the CLIP length unchanged.
 `--steps` sets the default for the request's scalar `steps` input (20 if omitted).
 For dynamic SD and SDXL text packages, `--guidance-scale` defaults to 1.
 Each request can enable CFG with a value above 1 or disable it with a

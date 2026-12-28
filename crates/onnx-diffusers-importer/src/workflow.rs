@@ -48,7 +48,7 @@ pub struct TokenPipelineOptions {
     pub latent_width: Option<usize>,
     /// Default for the scalar steps input. The grid derives the evaluation count.
     pub steps: usize,
-    /// Required for FLUX only. Includes all padding tokens.
+    /// FLUX padded length. A default for dynamic text packages and a cap for dynamic token inputs.
     pub t5_tokens: Option<std::num::NonZeroUsize>,
     /// Default guidance scale. Dynamic SD text packages default to 1 (positive only).
     /// Fixed profiles use Some to enable guidance or supply distilled flow guidance.
@@ -257,10 +257,6 @@ fn assemble(
         );
     }
     let flow = i.pipeline == Pipeline::FluxPipeline;
-    ensure!(
-        flow == o.t5_tokens.is_some(),
-        "supply an explicit T5 sequence length only for FLUX"
-    );
     let checked = i.components.contains_key(&Role::SafetyChecker);
     ensure!(
         i.add_watermarker != Some(true)
@@ -269,6 +265,36 @@ fn assemble(
         i.requirements
     );
     let dynamic = motion.is_none() && !checked && matches!(o.noise, NoiseInput::Supplied);
+    let text_default = if dynamic && flow {
+        let encoder = &i.components[&Role::SecondTextEncoder].config;
+        let mut capacity = 512;
+        for key in ["n_positions", "max_position_embeddings"] {
+            if let Some(n) = encoder[key].as_u64() {
+                capacity = capacity.min(n);
+            }
+        }
+        if with_assets
+            && let Some(n) =
+                i.components[&Role::SecondTokenizer].config["model_max_length"].as_u64()
+        {
+            capacity = capacity.min(n);
+        }
+        let cap =
+            std::num::NonZeroUsize::new(capacity as usize).context("empty FLUX text context")?;
+        let default = o.t5_tokens.unwrap_or(cap);
+        ensure!(
+            default <= cap,
+            "requested T5 length {default} exceeds the source or workflow limit {cap}"
+        );
+        o.t5_tokens = Some(if with_assets { cap } else { default });
+        with_assets.then_some(default.get())
+    } else {
+        ensure!(
+            flow == o.t5_tokens.is_some(),
+            "provide --t5-tokens for fixed FLUX profiles only, omit it for SD and SDXL"
+        );
+        None
+    };
     let switchable = !flow && dynamic && with_assets;
     if switchable {
         o.guidance_scale.get_or_insert(1.);
@@ -549,9 +575,20 @@ fn assemble(
     };
     let mut body = vec![prepare("prepare")];
     let (request, noise_stage) = if let Some(profile) = profile {
-        noise::spatial(limits, latent, profile)?
+        let wf = flow_text_inputs(
+            WorkflowBuilder::new(),
+            &o,
+            dynamic,
+            text_default,
+            &mut stages,
+        )?;
+        noise::spatial(wf, limits, latent, profile)?
     } else {
-        noise::latents(o.noise, limits, latent)?
+        let (wf, noise) = noise::latents(o.noise, limits, latent)?;
+        (
+            flow_text_inputs(wf, &o, dynamic, text_default, &mut stages)?,
+            noise,
+        )
     };
     stages.push(noise_stage);
     let (conditioned, clip, prediction) = conditioning(
@@ -737,22 +774,20 @@ fn assemble(
     if let Some(graph) = initial {
         stages.push(Stage::policy("pack", graph));
         stages.push(Stage::policy("unpack", spatial.unpack(limits)?));
+        let mut feeds = vec![(
+            "latent",
+            if edit.is_some() {
+                "noised"
+            } else {
+                "initial_noise"
+            },
+        )];
         let mut packed_outputs = vec![("tokens", "initial"), ("grid", "patch_grid")];
         if dynamic {
+            feeds.push(("text_length", "text_length"));
             packed_outputs.extend([("cos", "rotary_cos"), ("sin", "rotary_sin")]);
         }
-        workflow = workflow.step(invoke(
-            "pack",
-            [(
-                "latent",
-                if edit.is_some() {
-                    "noised"
-                } else {
-                    "initial_noise"
-                },
-            )],
-            packed_outputs,
-        ));
+        workflow = workflow.step(invoke("pack", feeds, packed_outputs));
     } else if edit.is_none() {
         stages.push(Stage::policy(
             "initialize",
@@ -846,6 +881,55 @@ fn assemble(
 
 const MAX_TEXT_TOKENS: usize = 1_048_576;
 
+/// Bind and bound the variable-length tower before the seeded latent allocation.
+fn flow_text_inputs(
+    mut workflow: WorkflowBuilder,
+    o: &TokenPipelineOptions,
+    dynamic: bool,
+    text_default: Option<usize>,
+    stages: &mut Vec<Stage>,
+) -> Result<WorkflowBuilder> {
+    let Some(length) = o.t5_tokens.map(|v| v.get()) else {
+        return Ok(workflow);
+    };
+    let mut ids = contract("int64", &[o.batch, length])?;
+    if dynamic && text_default.is_none() {
+        ids.shape[1] = TensorDimension::Symbol("text_tokens".into());
+    }
+    workflow = workflow.application_input("input_ids_2", "input_ids_2", ids);
+    let mut feeds = vec![("input_ids", "input_ids_2")];
+    let mut outputs = vec![
+        ("tokens", "text_tokens"),
+        ("mask", "t5_mask"),
+        ("text_length", "text_length"),
+    ];
+    if let Some(default) = text_default {
+        workflow = workflow.application_control(
+            "t5_tokens",
+            "t5_tokens",
+            contract("int64", &[])?,
+            nxrt_metadata::RuntimeInputRole::TextSequenceLength,
+            LiteralValue::Scalar(ScalarValue::Integer(i64::try_from(default)?)),
+        );
+        feeds.push(("length", "t5_tokens"));
+    }
+    if o.guidance_scale.is_some() {
+        feeds.push(("guidance_scale", "guidance_scale"));
+        outputs.push(("guidance", "embedding_scale"));
+    }
+    // validate_t5 checks the trailing EOS template and ID at export.
+    stages.push(Stage::policy(
+        "flow_text",
+        nxrt_mobius::models::diffusion::policy::flow_text(
+            o.graph_limits,
+            length,
+            text_default.map(|_| crate::tokenizer::T5_EOS),
+            o.guidance_scale.is_some(),
+        )?,
+    ));
+    Ok(workflow.step(invoke("flow_text", feeds, outputs)))
+}
+
 struct TextConditioning {
     switchable: bool,
     rows: usize,
@@ -869,7 +953,6 @@ fn conditioning(
     stages: &mut Vec<Stage>,
 ) -> Result<(WorkflowBuilder, Stage, WorkflowStep)> {
     let xl = i.pipeline == Pipeline::StableDiffusionXLPipeline;
-    let b = o.batch;
     let limits = o.graph_limits;
     let f = DataType::Float32;
     let text_options = || ImportOptions {
@@ -986,17 +1069,10 @@ fn conditioning(
             graph: t5.encoder.graph,
             weights: t5.encoder_weights,
         });
+        if o.guidance_scale.is_some() {
+            inputs.insert("guidance".into(), "embedding_scale".into());
+        }
         workflow = workflow
-            .application_input(
-                "input_ids_2",
-                "input_ids_2",
-                contract("int64", &[b, length])?,
-            )
-            .literal_input(
-                "t5_mask",
-                contract("int64", &[b, length])?,
-                LiteralValue::Elements(vec![ScalarValue::Integer(1); b * length]),
-            )
             .step(invoke(
                 "clip",
                 first_ids,
@@ -1007,28 +1083,13 @@ fn conditioning(
             ))
             .step(invoke(
                 "t5",
-                [("input_ids", "input_ids_2"), ("attention_mask", "t5_mask")],
+                [("input_ids", "text_tokens"), ("attention_mask", "t5_mask")],
                 [(output.as_str(), "context")],
             ));
         inputs.insert("pooled_projections".into(), "pooled".into());
         if image.is_none() {
             inputs.insert("cos".into(), "rotary_cos".into());
             inputs.insert("sin".into(), "rotary_sin".into());
-        }
-        if o.guidance_scale.is_some() {
-            stages.push(Stage::policy(
-                "batch_guidance",
-                nxrt_mobius::models::diffusion::policy::batch_guidance(limits)?,
-            ));
-            workflow = workflow.step(invoke(
-                "batch_guidance",
-                [
-                    ("guidance_scale", "guidance_scale"),
-                    ("input_ids", "input_ids_2"),
-                ],
-                [("guidance", "embedding_scale")],
-            ));
-            inputs.insert("guidance".into(), "embedding_scale".into());
         }
     } else if let Some(second) = second {
         ensure!(

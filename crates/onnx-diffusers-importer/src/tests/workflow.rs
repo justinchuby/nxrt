@@ -2288,3 +2288,115 @@ fn flow_rectangles_share_one_denoiser_and_match_static_phases() -> Result<()> {
     assert_eq!(baseline, render(&mut engine, seeded()?, 4, 8)?);
     Ok(())
 }
+
+#[test]
+fn flow_text_lengths_match_fixed_tokenizers_and_preserve_eos() -> Result<()> {
+    let root = flow_snapshot()?;
+    let path = root.path();
+    write_clip_tokenizers(path)?;
+    write(
+        path,
+        "tokenizer_2/tokenizer_config.json",
+        json!({
+            "tokenizer_class":"T5Tokenizer","model_max_length":8,"pad_token":"<pad>","eos_token":"</s>"
+        }),
+    );
+    write(
+        path,
+        "tokenizer_2/tokenizer.json",
+        json!({
+            "version":"1.0","added_tokens":[],
+            "model":{"type":"Unigram","unk_id":2,"byte_fallback":false,
+            "vocab":[["<pad>",0.0],["</s>",0.0],["<unk>",0.0],["a",-1.0],["b",-1.0]]},
+            "post_processor":{"type":"TemplateProcessing",
+                "single":[{"Sequence":{"id":"A","type_id":0}},{"SpecialToken":{"id":"</s>","type_id":0}}],
+                "pair":[{"Sequence":{"id":"A","type_id":0}},{"Sequence":{"id":"B","type_id":0}}],
+                "special_tokens":{"</s>":{"id":"</s>","ids":[1],"tokens":["</s>"]}}}
+        }),
+    );
+    let build = |noise, n| {
+        let mut options = flow_options();
+        options.noise = noise;
+        options.t5_tokens = std::num::NonZeroUsize::new(n);
+        import_diffusers(path, Arc::new(Admission), options)
+    };
+    let mut engine = package(path, build(NoiseInput::Supplied, 0)?)?;
+    let request =
+        || PipelineGenerateRequest::new(GenerateRequest::new(GeneratePrompt::Text("ababa".into())));
+    let seeded = || -> Result<_> {
+        Ok(request().with_input(
+            "seed",
+            Tensor::from_raw_bytes(
+                42u64.to_le_bytes().to_vec(),
+                &[],
+                nxrt_model_io::DataType::Uint64,
+            )?,
+        ))
+    };
+    let render = |engine: &mut Engine, req| -> Result<_> {
+        let result = engine.run_pipeline_outputs(req)?;
+        Ok(result.aggregate("image").unwrap().to_vec_f32()?)
+    };
+    let baseline = render(&mut engine, seeded()?)?;
+    let sized = |n| -> Result<_> {
+        Ok(seeded()?.with_input("t5_tokens", Tensor::from_slice_i64(&[n], &[])?))
+    };
+    let raw_dir = tempdir()?;
+    let mut options = flow_options();
+    options.t5_tokens = std::num::NonZeroUsize::new(8);
+    let mut raw = package(
+        raw_dir.path(),
+        import_token_pipeline(path, Arc::new(Admission), options)?,
+    )?;
+    let clip = nxrt_model_io::Tokenizer::from_file(path.join("bundle/portable/tokenizer.json"))?
+        .encode_i64("ababa")?;
+    let explicit = |ids: &[i64]| -> Result<_> {
+        Ok(seeded()?
+            .with_input("input_ids", Tensor::from_slice_i64(&clip, &[1, 3])?)
+            .with_input(
+                "input_ids_2",
+                Tensor::from_slice_i64(ids, &[1, ids.len() as i64])?,
+            ))
+    };
+    assert!(raw.run_pipeline_outputs(explicit(&[0; 9])?).is_err());
+    for n in [2, 6, 4, 8] {
+        let actual = render(&mut engine, sized(n)?)?;
+        let dir = tempdir()?;
+        let mut fixed = package(dir.path(), build(NoiseInput::Philox, n as usize)?)?;
+        let ids = nxrt_model_io::Tokenizer::from_file(
+            dir.path().join("bundle/portable/tokenizer_2.json"),
+        )?
+        .encode_i64("ababa")?;
+        assert_eq!(actual, render(&mut raw, explicit(&ids)?)?);
+        let words = PhiloxSeed::new(42)
+            .root()
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        let req = request().with_input(
+            "stream",
+            Tensor::from_raw_bytes(words, &[6], nxrt_model_io::DataType::Uint32)?,
+        );
+        let expected = render(&mut fixed, req)?;
+        assert!(
+            actual
+                .iter()
+                .zip(&expected)
+                .all(|(a, b)| (a - b).abs() < 2e-5),
+            "length {n}"
+        );
+        if n == 8 {
+            assert_eq!(baseline, actual);
+        } else {
+            assert_ne!(baseline, actual);
+        }
+    }
+    for n in [0, -1, 9, i64::MAX] {
+        let before = engine.native_component_run_count().unwrap();
+        assert!(engine.run_pipeline_outputs(sized(n)?).is_err());
+        // Only the length policy can run. No noise draw or learned tower.
+        assert!(engine.native_component_run_count().unwrap() <= before + 1);
+    }
+    assert_eq!(baseline, render(&mut engine, seeded()?)?);
+    Ok(())
+}
