@@ -503,6 +503,11 @@ validator errors, unknown results, a missing verdict, mismatched ports,
 default rejection, denial of a later candidate and strict direct restore. The test runs on macOS and Linux. Physical
 cross-host compatibility still needs independent hardware runs.
 
+The [Native package exchange](../../../scripts/conformance/README.md#native-package-exchange)
+runs this receiver and the mixed-slot restart on independently built hosts.
+The workflow transfers a synthetic checkpoint separately from the immutable
+packages. It requires both exact receiver tests to report their state checks.
+
 The [QNN mock](../../../crates/nxrt-ep-qnn/src/mock.rs) binds both a direct
 wrapper and authorized bytes to one group. Check one binary restore, two
 retrieved graphs, no extra graph compilation and independent fork, cancel

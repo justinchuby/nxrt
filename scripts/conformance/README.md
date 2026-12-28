@@ -62,3 +62,41 @@ To check only the consumers after building the ordinary debug library, run
 `SANITIZER=undefined bash scripts/conformance/foreign.sh`. Use `address` or
 `thread` separately. For Rust instrumentation reproduce the workflow on
 Linux. Existing Miri jobs remain independent.
+
+## Native package exchange
+
+The manual [Native package exchange](../../.github/workflows/package-exchange.yml)
+workflow produces on Linux x86-64 and receives on Linux ARM64 at the same
+revision. Only the four synthetic files below travel through the artifact
+service. The digest travels separately as a job output. Each job checks its
+architecture, builds the runtime and compiles its own test plugin.
+
+|Producer output|Receiver check|
+|---|---|
+|`aot/warmed.nxrtpackage`, `aot/wrapper.sha256`|Restore the whole compiled stage with fresh state. Reject the first target on a second compiler, replan from packaged source, append the new profile and restore both. Check atomic two-slot publication throughout.|
+|`mixed/moved.nxrtpackage`, `mixed/committed`|Open an opaque KV and recurrent workflow on a fresh page pool. Reject corrupt and incompatible checkpoints, restore turn one, verify the next output and both state values, and refuse an undersized destination.|
+
+The compiled-stage fixture uses a portable test payload. This checks
+cross-architecture interchange of the runtime contracts. Vendor binaries
+require separate hardware tests, including the
+[Metal pipeline probe](../../docs/validation/state-kv/README.md#independent-producers-and-receivers).
+
+To reproduce on Linux or macOS, build each checkout independently. Use a
+new directory for the producer. Transfer the directory and pass its printed
+`exchange_sha256` through a trusted channel. Use only synthetic output from
+a trusted test build. The receiver checks a bounded private copy before
+loading either model.
+
+```sh
+# Both hosts, from the repository root
+bazelisk build //:_nxrt-engine-test //:_nxrt-engine-test-state_kv_pages
+
+# Producer
+python3 scripts/conformance/package_exchange.py produce ./target/exchange
+
+# Receiver, after transfer
+python3 scripts/conformance/package_exchange.py receive ./target/exchange --sha256 "$exchange_sha256"
+```
+
+Pass `--cargo` to each Python invocation to use locked Cargo tests instead
+of the Bazel build. No ORT installation is required.

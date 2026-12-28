@@ -1,0 +1,58 @@
+name: Native package exchange
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+
+jobs:
+  produce:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    outputs:
+      digest: ${{ steps.package.outputs.exchange_sha256 }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Capture a synthetic stage and checkpoint a mixed workflow on x86-64
+        id: package
+        shell: bash
+        run: |
+          test "$(uname -m)" = x86_64
+          python3 scripts/conformance/package_exchange.py --cargo produce "$RUNNER_TEMP/exchange" \
+            | tee "$RUNNER_TEMP/producer.log"
+          grep -Ex 'exchange_sha256=[a-f0-9]{64}' "$RUNNER_TEMP/producer.log" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: native-exchange
+          path: ${{ runner.temp }}/exchange/
+          if-no-files-found: error
+          retention-days: 1
+
+  receive:
+    needs: produce
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: native-exchange
+          path: ${{ runner.temp }}/exchange
+      - name: Restore and replan the compiled stage and resume the mixed workflow on ARM64
+        shell: bash
+        env:
+          EXPECTED: ${{ needs.produce.outputs.digest }}
+        run: |
+          test "$(uname -m)" = aarch64
+          python3 scripts/conformance/package_exchange.py --cargo receive "$RUNNER_TEMP/exchange" \
+            --sha256 "$EXPECTED"

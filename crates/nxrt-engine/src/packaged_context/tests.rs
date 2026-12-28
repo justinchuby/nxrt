@@ -247,6 +247,7 @@ fn captured_device_stage_reloads_from_one_archive_in_a_fresh_process() -> Result
             },
         )?;
         run(&both, Preparation::Restore(digest))?;
+        println!("received both compiler profiles and verified independent state");
         return Ok(());
     }
 
@@ -262,12 +263,20 @@ fn captured_device_stage_reloads_from_one_archive_in_a_fresh_process() -> Result
     fs::remove_file(original)?;
     let child = std::process::Command::new(std::env::current_exe()?)
         .args(["--exact", "packaged_context::tests::captured_device_stage_reloads_from_one_archive_in_a_fresh_process"])
-        .env(INPUT, packaged).env(DIGEST, digest).output()?;
+        .env(INPUT, &packaged).env(DIGEST, &digest).output()?;
     assert!(
         child.status.success() && String::from_utf8_lossy(&child.stdout).contains("1 passed"),
         "{}\n{}",
         String::from_utf8_lossy(&child.stdout),
         String::from_utf8_lossy(&child.stderr)
     );
+    // Publish only the locally verified synthetic package. The receiver
+    // builds its own plugin and authenticates the wrapper independently.
+    if let Some(directory) = std::env::var_os("NXRT_TEST_PAIR_EXPORT") {
+        let root = Path::new(&directory);
+        fs::create_dir(root)?;
+        fs::copy(packaged, root.join("warmed.nxrtpackage"))?;
+        fs::write(root.join("wrapper.sha256"), digest)?;
+    }
     Ok(())
 }

@@ -1074,5 +1074,13 @@ fn cold_restart_rebinds_mixed_slots_after_package_relocation() -> anyhow::Result
             && String::from_utf8_lossy(&child.stdout).contains("mixed slots verified"),
         "{child:?}"
     );
+    // The synthetic checkpoint travels separately from the immutable model.
+    if let Some(directory) = std::env::var_os("NXRT_TEST_COLD_RESTART_EXPORT") {
+        let root = std::path::Path::new(&directory);
+        fs::create_dir(root)?;
+        for name in ["moved.nxrtpackage", "committed"] {
+            fs::copy(dest.path().join(name), root.join(name))?;
+        }
+    }
     Ok(())
 }
