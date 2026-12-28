@@ -2485,7 +2485,10 @@ fn native_cancelled_prompt_replacement_restores_exact_kv_contents() -> anyhow::R
     Ok(())
 }
 
-fn compressed_native_engine(directory: &Path, prefix_reusable: bool) -> anyhow::Result<Engine> {
+pub(super) fn compressed_native_engine(
+    directory: &Path,
+    prefix_reusable: bool,
+) -> anyhow::Result<Engine> {
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tiny-deepseek-v4-csa");
     for name in ["inference_metadata.yaml", "model.onnx.textproto"] {
         std::fs::copy(source.join(name), directory.join(name))?;

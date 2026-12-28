@@ -589,6 +589,88 @@ fn middle_edit_recomputes_the_entire_dependent_suffix_at_the_expected_version() 
     Ok(())
 }
 
+fn tiered_store(
+    dir: &std::path::Path,
+) -> anyhow::Result<std::sync::Arc<nxrt_kv::TieredPrefixStore>> {
+    Ok(std::sync::Arc::new(nxrt_kv::TieredPrefixStore::open(
+        nxrt_kv::TieredPrefixConfig {
+            cache_dir: Some(dir.to_path_buf()),
+            block_tokens: 3,
+            ram_max_bytes: 1 << 20,
+            ssd_max_bytes: 1 << 20,
+            ..Default::default()
+        },
+    )?))
+}
+
+#[test]
+fn tiered_prefix_respects_group_denial_even_with_a_recurrent_sidecar() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut engine = compressed_native_engine(dir.path(), false)?;
+    let store = tiered_store(&dir.path().join("cache"))?;
+    engine.tiered_prefix_store = Some(store.clone());
+    assert!(!engine.prefix_reuse_permitted());
+    assert!(
+        engine
+            .native_session
+            .as_mut()
+            .unwrap()
+            .supports_tiered_prefix_blocks()
+    );
+    for _ in 0..2 {
+        let id = engine.create_session()?;
+        let result = engine.generate_in_session(
+            id,
+            request(vec![1, 2, 3, 4, 5, 6, 7], SessionPromptMode::Full),
+        )?;
+        assert_eq!(result.prefix_cache_hit_len, 0);
+        assert_eq!(store.stats(), nxrt_kv::TieredPrefixStats::default());
+    }
+    Ok(())
+}
+
+#[test]
+fn tiered_prefix_waits_for_commit_before_ram_or_ssd_publication() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut engine = compressed_native_engine(dir.path(), true)?;
+    let cache = dir.path().join("cache");
+    let store = tiered_store(&cache)?;
+    engine.tiered_prefix_store = Some(store.clone());
+    let id = engine.create_session()?;
+    let cut = engine.native_session_version(id)?;
+    let prompt = || request(vec![1, 2, 3, 4, 5, 6, 7], SessionPromptMode::Full);
+    let control = crate::GenerationControl::new().with_prompt_progress(|progress| {
+        if progress.processed == 7 {
+            anyhow::bail!("abort after tiered capture");
+        }
+        Ok(())
+    });
+    let err = engine
+        .generate_native_at_version(cut, prompt(), Some(control))
+        .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("abort after tiered capture"),
+        "{err:#}"
+    );
+    assert_eq!(engine.native_session_version(id)?, cut);
+    engine.flush_tiered_prefix_cache();
+    assert_eq!(store.stats().puts, 0);
+    assert_eq!(store.stats().ssd_blocks, 0);
+    let retry = engine.generate_native_at_version(cut, prompt(), None)?;
+    assert_eq!(retry.prefix_cache_hit_len, 0);
+    engine.flush_tiered_prefix_cache();
+    assert_eq!(store.stats().puts, 1);
+    assert_eq!(store.stats().ssd_blocks, 1);
+    let reopened = tiered_store(&cache)?;
+    engine.tiered_prefix_store = Some(reopened.clone());
+    let peer = engine.create_session()?;
+    let restored = engine.generate_in_session(peer, prompt())?;
+    assert_eq!(restored.prefix_cache_hit_len, 6);
+    assert_eq!(restored.token_ids, retry.token_ids);
+    assert_eq!(reopened.stats().ssd_hits, 1);
+    Ok(())
+}
+
 #[test]
 fn recurrent_radix_replays_only_the_gap_after_the_longest_saved_cut() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;

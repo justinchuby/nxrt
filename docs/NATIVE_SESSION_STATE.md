@@ -106,6 +106,13 @@ The snapshot must match the prefix tokens, length, model, physical origin
 and conditioning. This cache skips graphs with hidden kernel progression or
 private proposer state requiring owner retention.
 
+The optional RAM/SSD store also requires every state group to permit prefix
+reuse. A recurrent sidecar supplies missing tensor data only. The store skips
+conditioned execution, including active adapter factors, and proposers that
+require private state. Buffered and streaming requests keep a candidate
+private until successful completion. A suspended response holds its Host
+reservation. Abandoning it releases the candidate without queueing a write.
+
 With no recoverable cut, a supported full replacement reprocesses the
 complete prompt. A cache miss can prepare a new boundary for future turns.
 Only a committed turn publishes it. Explicit `cold_start` bypasses live
