@@ -2185,6 +2185,23 @@ pub trait ExecutionProvider: Send + Sync {
         Ok(())
     }
 
+    /// Optionally lower proven boundary appends on the stabilized private
+    /// Native graph before final coverage and kernel construction. The
+    /// executor supplies its mask and state-flow analysis lazily. Only the
+    /// returned append sites may change. Preserve their identities, source
+    /// ports and logical extents. Kernel and layout admission belong to the
+    /// provider. This grants no storage alias or write authority.
+    ///
+    /// Return true if any site changed. A provider with no such lowering
+    /// pays no graph traversal cost, even if it registers an append kernel.
+    fn lower_capacity_appends(
+        &self,
+        _graph: &mut Graph,
+        _eligible: fn(&Graph) -> HashSet<NodeId>,
+    ) -> bool {
+        false
+    }
+
     /// Validate metadata only for an external address on this provider's native stream.
     /// This does not acquire ownership or establish producer ordering.
     #[doc(hidden)]

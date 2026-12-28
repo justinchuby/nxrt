@@ -5,11 +5,8 @@
 //! own kernel's launch geometry (grid size, per-step self-copy of the whole
 //! valid prefix) every decode step, which is why CUDA-graph replay cannot
 //! reuse a captured `Concat` launch across steps (see
-//! `nxrt-session::executor::geometry`'s S3 capacity-emission
-//! analysis for the full derivation, and `is_kv_cache_growth_concat`'s doc
-//! comment for why the underlying present/past device buffer is *already*
-//! bound at one fixed physical-capacity address regardless of which op reads
-//! it — that part was never the problem).
+//! the executor's mask and boundary analysis). The provider chooses the
+//! capacity kernel only after receiving that proof for the private graph.
 //!
 //! This op instead writes ONLY `current`'s rows into a frozen
 //! `[B, H, capacity, D]` buffer in place, at the destination row given by
@@ -50,12 +47,76 @@ use std::sync::Mutex;
 
 use cudarc::driver::{LaunchConfig, PushKernelArg};
 use nxrt_ep_api::{CaptureSupport, EpError, Kernel, KernelFactory, Result, TensorMut, TensorView};
-use nxrt_ir::{DataType, Node};
+use nxrt_ir::{Attribute, DataType, Graph, Node, NodeId, RUNTIME_DOMAIN};
 
 use crate::error::not_implemented;
 use crate::runtime::{CudaRuntime, cuptr};
 
 const BLOCK: u32 = 256;
+
+/// Lower the executor's proven append sites on this private Native graph.
+/// Only the device kernel consumes the row index during replay. Its physical
+/// contract is [batch, heads, capacity, head_dim], with sequence axis 2.
+pub fn lower(
+    graph: &mut Graph,
+    provider: &dyn nxrt_ep_api::ExecutionProvider,
+    eligible: fn(&Graph) -> std::collections::HashSet<NodeId>,
+) -> bool {
+    const VERSION: u64 = 1;
+    if graph
+        .opset_imports()
+        .get(RUNTIME_DOMAIN)
+        .is_some_and(|&v| v != VERSION)
+    {
+        return false;
+    }
+    let Some(positions) = graph
+        .inputs()
+        .iter()
+        .copied()
+        .find(|&id| graph.value(id).name.as_deref() == Some("position_ids"))
+    else {
+        return false;
+    };
+    let mut sites: Vec<_> = eligible(graph).into_iter().collect();
+    sites.sort_unstable_by_key(|id| id.0);
+    let mut changed = false;
+    for id in sites {
+        let Some(node) = graph.try_node(id) else {
+            continue;
+        };
+        if !node.is_default_domain() || node.op_type != "Concat" {
+            continue;
+        }
+        let ([Some(past), Some(current)], [Some(present)]) = (node.inputs(), node.outputs()) else {
+            continue;
+        };
+        // The mask proof establishes provenance, not which axis grows.
+        if graph.value(*past).shape().len() != 4
+            || !matches!(node.attr("axis").and_then(Attribute::as_int), Some(2 | -2))
+        {
+            continue;
+        }
+        let candidate = Node::new(
+            id,
+            "KvCacheCapacityAppend",
+            vec![Some(*past), Some(*current), Some(positions)],
+            vec![*present],
+        )
+        .with_domain(RUNTIME_DOMAIN);
+        if nxrt_ep_api::capability::node_capability_at_opset(graph, &candidate, VERSION, provider)
+            .is_supported()
+        {
+            graph.replace_node(id, candidate);
+            changed = true;
+        }
+    }
+    if changed {
+        graph.ensure_opset_import(RUNTIME_DOMAIN, VERSION);
+        debug_assert!(graph.validate().is_ok());
+    }
+    changed
+}
 
 /// Bit latched into the shared device capture-error word when a
 /// `position_ids` row falls outside `[0, capacity)`. Capture-error bits are
@@ -114,7 +175,7 @@ fn elem_bytes(dtype: DataType) -> Result<usize> {
 /// [`KvCacheCapacityAppendKernel::execute`] would otherwise only discover at
 /// *run* time (rank, dtype, and — where statically known — the
 /// batch/heads/head_dim cross-shape agreement between `past` and `current`).
-/// `rewrite_kv_capacity_appends` treats `ep.supports_op` as its sole
+/// [`lower`] uses the provider capability query as the final
 /// per-candidate safety gate for a structurally-eligible-but-nonstandard
 /// KV-cache layout (e.g. not `[B, H, S, D]`/`[B, S]`); without this check
 /// such a candidate would be rewritten anyway and then hard-crash the

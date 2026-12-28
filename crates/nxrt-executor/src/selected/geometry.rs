@@ -967,19 +967,9 @@ pub(super) fn is_capacity_form_attention_mask_input(node: &Node, input_index: us
     })
 }
 
-/// Domain of the native-only S3 capacity-write append (see
-/// [`is_boundary_state_append`] and
-/// `kv_capacity_write_eligible_concats`). A CUDA-only load-time rewrite
-/// replaces an eligible growth `Concat` with this op so the KV cache is
-/// updated as an in-place capacity write instead of a growing concatenation,
-/// which is what lets whole-step CUDA-graph capture stay shape-static across
-/// decode steps. Kept as a bare literal (matching how `pkg.nxrt._private::IndexShare`
-/// is already spelled independently in each crate that touches it) rather
-/// than a cross-crate constant, since the rewrite and the kernel that
-/// executes it live in different crates with no shared dependency edge.
+/// The provider's private append uses physical capacity for its first
+/// operand. Binding and capture must agree on this even after lowering.
 pub(super) const KV_CAPACITY_APPEND_DOMAIN: &str = nxrt_ir::RUNTIME_DOMAIN;
-/// Op type of the native-only S3 capacity-write append; see
-/// [`KV_CAPACITY_APPEND_DOMAIN`].
 pub(super) const KV_CAPACITY_APPEND_OP: &str = "KvCacheCapacityAppend";
 
 /// An append that takes its first operand from the graph input boundary and

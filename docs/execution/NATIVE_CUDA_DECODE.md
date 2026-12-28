@@ -35,6 +35,16 @@ its logical length grows. The two lengths serve different purposes: capacity
 sizes the allocation; the logical length tells attention which positions it
 can read.
 
+For decomposed attention, the CUDA provider can request the executor's
+mask and state-flow analysis on its private Native graph. After provider
+passes and function expansion, CUDA checks each proven append for a rank-four
+cache, sequence axis 2 and kernel support. Eligible appends use
+`KvCacheCapacityAppend` to read the destination row from device-resident
+`position_ids`. Final coverage checks see the lowered graph. A declined
+site keeps its ordinary `Concat`. Fixed, folding-only and export builds
+skip this optional rewrite. Storage aliasing and replay still require
+separate binding checks.
+
 Repeated decode work can replay a CUDA Graph when its bindings and kernels meet
 the capture requirements. The runtime prepares kernels and persistent buffers
 before recording. A change to a captured address or an incompatible shape can

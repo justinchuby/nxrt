@@ -247,6 +247,10 @@ fn place_graph(
     if !exclusive {
         crate::legalize_declined_model_functions(graph, ep, limits, executor_owns_node)?;
     }
+    // The graph and its model functions are now stable. Coverage and
+    // factory admission must see the exact graph that will execute.
+    let lowered_appends = !preserve_single_opset
+        && prepare_capacity_appends(graph, ep.as_ref(), &options.pass_context);
     if !probe_fallback {
         check_operator_coverage(
             graph,
@@ -258,8 +262,6 @@ fn place_graph(
         )?;
     }
     let ep_pass_nodes_after = graph.num_nodes();
-    // Capacity rewrites must see the stabilized EP graph and remain subject to coverage checks.
-    rewrite_kv_capacity_appends(graph, ep.as_ref());
     // An assigned region goes straight to real scoped compilation. A
     // speculative factory probe could publish a second set of artifacts.
     // Only a static root eagerly materializes all of its leaf kernels.
@@ -313,6 +315,7 @@ fn place_graph(
                 .with("nodes_after", graph.num_nodes() as u64)
                 .with("ep_pass_nodes_before", ep_pass_nodes_before as u64)
                 .with("ep_pass_nodes_after", ep_pass_nodes_after as u64)
+                .with("lowered_capacity_appends", lowered_appends)
                 .with("assigned_nodes", assigned_nodes as u64)
                 .with("assigned_op_classes", assigned_ops.len() as u64)
                 .with("fallback_declines", fallback_declines as u64),
