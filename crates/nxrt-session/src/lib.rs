@@ -844,7 +844,8 @@ pub struct EmbeddedEpContext {
     pub compatibility: Option<String>,
 }
 
-type ContextResolution =
+/// An authorized wrapper, a planning miss, or a fatal resolution error.
+pub type ContextResolution =
     std::result::Result<Option<EmbeddedEpContext>, Box<dyn std::error::Error + Send + Sync>>;
 type ResolveContext =
     dyn Fn(&nxrt_ir::Graph, &nxrt_loader::WeightStore) -> ContextResolution + Send + Sync;

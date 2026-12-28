@@ -227,15 +227,17 @@ fn local_target(cold: &Path, source: &Path) -> anyhow::Result<PreparedTarget> {
     let target = PreparedTarget {
         graph: stage.graph,
         weights: stage.weights,
-        semantics: "two-reader-fork-v1".into(),
-        provider_abi: identify("NXRT_TEST_PLUGIN_PATH")?,
-        compiler_abi: identify("NXRT_ML_DRIFT_BACKEND_LIBRARY")?,
-        runtime_abi: "drift-v5".into(),
-        device: name.to_str().context("Metal archive filename")?.into(),
-        precision: "fp32".into(),
-        shape: format!("prefix-{PREFIX}-row-1"),
-        capacity: (PREFIX + 1).to_string(),
-        options: "partition-1".into(),
+        profile: onnx_model_package::PreparedProfile {
+            semantics: "two-reader-fork-v1".into(),
+            provider_abi: identify("NXRT_TEST_PLUGIN_PATH")?,
+            compiler_abi: identify("NXRT_ML_DRIFT_BACKEND_LIBRARY")?,
+            runtime_abi: "drift-v5".into(),
+            device: name.to_str().context("Metal archive filename")?.into(),
+            precision: "fp32".into(),
+            shape: format!("prefix-{PREFIX}-row-1"),
+            capacity: (PREFIX + 1).to_string(),
+            options: "partition-1".into(),
+        },
     };
     Ok(target)
 }
@@ -302,7 +304,7 @@ fn verify_hit(
     let limit = admitted.metadata()?.len();
     assert_eq!(digest(admitted)?, expected);
     // Publish only the verified file under a host-selected cache name.
-    let staged = replay.join(&target.device);
+    let staged = replay.join(&target.profile.device);
     drop(temp.persist_noclobber(&staged)?);
     let counters = launch(path, &replay)?;
     assert_eq!(counters, (1, misses, 0));
@@ -351,7 +353,7 @@ fn metal_pipeline_distribution() -> anyhow::Result<()> {
     let target = local_target(&cold, &portable)?;
     println!(
         "Metal receiver device={} plugin={} bridge={}",
-        target.device, target.provider_abi, target.compiler_abi
+        target.profile.device, target.profile.provider_abi, target.profile.compiler_abi
     );
     let base = if let Some(input) = incoming {
         match input.expect {
@@ -375,7 +377,7 @@ fn metal_pipeline_distribution() -> anyhow::Result<()> {
     let warmed = tempfile::Builder::new()
         .suffix(".nxrtpackage")
         .tempfile_in(dir.path())?;
-    let archive = cold.join(&target.device);
+    let archive = cold.join(&target.profile.device);
     let source = File::open(&archive)?;
     let expected = digest(File::open(&archive)?)?;
     PackageArchive::open(File::open(base)?, Default::default())?.repack_with_prepared(
@@ -396,7 +398,10 @@ fn metal_pipeline_distribution() -> anyhow::Result<()> {
         "export exceeds the probe's {MAX_PACKAGE}-byte package limit"
     );
     let wrong = PreparedTarget {
-        device: "unmatched".into(),
+        profile: onnx_model_package::PreparedProfile {
+            device: "unmatched".into(),
+            ..target.profile.clone()
+        },
         ..target.clone()
     };
     verify_miss(warmed.path(), &dir.path().join("control"), &wrong, initial)?;

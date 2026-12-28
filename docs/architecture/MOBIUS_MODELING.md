@@ -738,6 +738,10 @@ to copy the portable weights once. For both directory and ZIP packages,
 binds the source and retains the selected variant for deferred payload reads. The host independently establishes the following identities
 from the admitted graph and live target.
 
+The [packaged EPContext resolver](../genai/MODEL_PACKAGE.md#binding-embedded-epcontext-wrappers)
+combines the host's `PreparedProfile` with the effective stage's graph and
+weight identities. The serialized target is flat.
+
 |PreparedTarget fields|What must agree|
 |---|---|
 |graph, weights, semantics|Content identities for this computation, its exact weight set and its semantic contract|

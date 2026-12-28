@@ -401,15 +401,17 @@ fn prepared_target() -> crate::PreparedTarget {
     crate::PreparedTarget {
         graph: "g1".into(),
         weights: "w1".into(),
-        semantics: "s1".into(),
-        provider_abi: "p1".into(),
-        compiler_abi: "c1".into(),
-        runtime_abi: "r1".into(),
-        device: "d1".into(),
-        precision: "fp32".into(),
-        shape: "row".into(),
-        capacity: "8".into(),
-        options: "opt1".into(),
+        profile: crate::PreparedProfile {
+            semantics: "s1".into(),
+            provider_abi: "p1".into(),
+            compiler_abi: "c1".into(),
+            runtime_abi: "r1".into(),
+            device: "d1".into(),
+            precision: "fp32".into(),
+            shape: "row".into(),
+            capacity: "8".into(),
+            options: "opt1".into(),
+        },
     }
 }
 
@@ -418,7 +420,10 @@ fn prepared_selection_checks_only_the_exact_member_before_approval() {
     use crate::{PreparedSelection, PreparedTarget, SelectionRequest};
     let target = prepared_target();
     let other = PreparedTarget {
-        capacity: "16".into(),
+        profile: crate::PreparedProfile {
+            capacity: "16".into(),
+            ..target.profile.clone()
+        },
         ..target.clone()
     };
     let digest = "e".repeat(64);
@@ -449,7 +454,10 @@ fn prepared_selection_checks_only_the_exact_member_before_approval() {
         .select_graph_index(None, &SelectionRequest::default(), 4096)
         .unwrap();
     let miss = PreparedTarget {
-        device: "d2".into(),
+        profile: crate::PreparedProfile {
+            device: "d2".into(),
+            ..target.profile.clone()
+        },
         ..target.clone()
     };
     let skip = |t| {
@@ -600,7 +608,7 @@ fn repack_preserves_shared_executor_and_verifies_all_source_members() {
     // Adding another profile to the now-inline executor retains the first.
     let mut second = artifact.clone();
     second.file = "z/second.bin".into();
-    second.target.shape = "wide".into();
+    second.target.profile.shape = "wide".into();
     let mut both = open(repack(&mut updated, &second).unwrap()).unwrap();
     assert_eq!(
         select(&mut both, "warm"),
@@ -648,7 +656,7 @@ fn repack_streams_shared_weights_once_for_all_variants_and_targets() {
     ]
     .map(|(variant, file, capacity, bytes)| {
         let mut target = prepared_target();
-        target.capacity = capacity.into();
+        target.profile.capacity = capacity.into();
         (
             variant,
             PreparedArtifact {
@@ -798,7 +806,7 @@ fn repack_shares_one_verified_member_across_exact_profiles() {
     const SIZE: usize = 16385;
     fn profile(device: &str) -> PreparedArtifact {
         let mut target = prepared_target();
-        target.device = device.into();
+        target.profile.device = device.into();
         PreparedArtifact {
             target,
             file: "prepared/shared".into(),

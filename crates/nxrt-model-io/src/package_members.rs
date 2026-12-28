@@ -6,8 +6,8 @@ use nxrt_loader::{
 };
 use onnx_model_package::archive::{Limits, PackageArchive};
 use onnx_model_package::{
-    ArchiveGraphIndex, ModelPackage, PackageError, PreparedSelection, PreparedTarget,
-    SelectedVariantIndex, SelectionRequest,
+    ArchiveGraphIndex, ModelPackage, PackageError, PreparedProfile, PreparedSelection,
+    PreparedTarget, SelectedVariantIndex, SelectionRequest,
 };
 use onnx_std::ir::Graph;
 use std::{
@@ -43,6 +43,15 @@ enum Source {
 }
 
 impl GraphArtifacts {
+    /// Inspect the pinned index without reading any prepared member.
+    pub fn has_prepared_profile(&self, profile: &PreparedProfile) -> Result<bool> {
+        match &self.0 {
+            Source::Directory(index) => index.has_prepared_profile(profile),
+            Source::Archive(index, _) => index.has_prepared_profile(profile),
+        }
+        .map_err(|e| ModelIoError::InvalidArgument(format!("check prepared graph profile: {e}")))
+    }
+
     /// Derive the target independently from the graph, weights and live
     /// configuration. The host must authorize the exact bytes for this target.
     pub fn load_prepared(

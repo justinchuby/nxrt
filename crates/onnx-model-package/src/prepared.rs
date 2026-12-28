@@ -16,6 +16,15 @@ use std::{
 pub struct PreparedTarget {
     pub graph: String,
     pub weights: String,
+    #[serde(flatten)]
+    pub profile: PreparedProfile,
+}
+
+/// The part of a prepared target known before fingerprinting a tensor stage.
+/// Derive this from trusted live configuration, including artifact kind and revision.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PreparedProfile {
     pub semantics: String,
     pub provider_abi: String,
     pub compiler_abi: String,
@@ -29,9 +38,25 @@ pub struct PreparedTarget {
 
 impl PreparedTarget {
     pub(super) fn validate(&self) -> Result<(), PackageError> {
+        for (name, value) in [("graph", &self.graph), ("weights", &self.weights)] {
+            require_identity(name, value)?;
+        }
+        self.profile.validate()
+    }
+}
+
+fn require_identity(name: &str, value: &str) -> Result<(), PackageError> {
+    if value.trim().is_empty() {
+        return Err(PackageError::Invalid(format!(
+            "prepared_v1 target requires an explicit {name} identity"
+        )));
+    }
+    Ok(())
+}
+
+impl PreparedProfile {
+    fn validate(&self) -> Result<(), PackageError> {
         for (name, value) in [
-            ("graph", &self.graph),
-            ("weights", &self.weights),
             ("semantics", &self.semantics),
             ("provider_abi", &self.provider_abi),
             ("compiler_abi", &self.compiler_abi),
@@ -42,11 +67,7 @@ impl PreparedTarget {
             ("capacity", &self.capacity),
             ("options", &self.options),
         ] {
-            if value.trim().is_empty() {
-                return Err(PackageError::Invalid(format!(
-                    "prepared_v1 target requires an explicit {name} identity"
-                )));
-            }
+            require_identity(name, value)?;
         }
         Ok(())
     }
@@ -83,6 +104,18 @@ pub enum PreparedSelection<T = Vec<u8>> {
 }
 
 impl ExecutorInfo {
+    pub(super) fn has_prepared_profile(
+        &self,
+        variant: &str,
+        profile: &PreparedProfile,
+    ) -> Result<bool, PackageError> {
+        profile.validate()?;
+        Ok(self
+            .prepared_artifacts(variant)?
+            .iter()
+            .any(|a| &a.target.profile == profile))
+    }
+
     pub(super) fn prepared_artifacts(
         &self,
         variant: &str,
@@ -201,6 +234,13 @@ impl ExecutorInfo {
 }
 
 impl SelectedVariantIndex {
+    /// Check the selected index without hashing weights or opening payloads.
+    /// A matching profile still requires exact graph and weight identities.
+    pub fn has_prepared_profile(&self, profile: &PreparedProfile) -> Result<bool, PackageError> {
+        self.executor_info
+            .has_prepared_profile(&self.variant_name, profile)
+    }
+
     /// Resolve at most one exact candidate under the package path policy.
     /// The embedding host must approve the bytes *for this target* using its
     /// independent trust policy. A match alone conveys no trust. Selected file

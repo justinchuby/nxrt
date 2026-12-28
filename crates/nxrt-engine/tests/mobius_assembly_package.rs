@@ -345,20 +345,25 @@ fn ordinary_and_guarded_sessions_share_packaged_projection_and_bias() -> anyhow:
     let target = PreparedTarget {
         graph: warm.graph,
         weights: warm.weights,
-        semantics: "full-attention-v1".into(),
-        provider_abi: "cpu-1".into(),
-        compiler_abi: "compiler-1".into(),
-        runtime_abi: "runtime-1".into(),
-        device: "cpu".into(),
-        precision: "fp32".into(),
-        shape: "single".into(),
-        capacity: "8".into(),
-        options: "default".into(),
+        profile: onnx_model_package::PreparedProfile {
+            semantics: "full-attention-v1".into(),
+            provider_abi: "cpu-1".into(),
+            compiler_abi: "compiler-1".into(),
+            runtime_abi: "runtime-1".into(),
+            device: "cpu".into(),
+            precision: "fp32".into(),
+            shape: "single".into(),
+            capacity: "8".into(),
+            options: "default".into(),
+        },
     };
     // Optional plan for another capacity was deliberately not distributed.
     let other = PreparedArtifact {
         target: PreparedTarget {
-            capacity: "16".into(),
+            profile: onnx_model_package::PreparedProfile {
+                capacity: "16".into(),
+                ..target.profile.clone()
+            },
             ..target.clone()
         },
         file: "other.plan".into(),
@@ -423,33 +428,61 @@ fn ordinary_and_guarded_sessions_share_packaged_projection_and_bias() -> anyhow:
         writer
             .add_file(&format!("shared/{WEIGHTS}"), data.len() as u64, &data[..])?
             .finish()?;
-        let (g, weights, artifacts) = nxrt_model_io::open_package_graph_with_artifacts(
-            &path,
-            None,
-            &SelectionRequest::default(),
-            &Default::default(),
-            None,
-        )?;
+        let open = || {
+            nxrt_model_io::open_package_graph_with_artifacts(
+                &path,
+                None,
+                &SelectionRequest::default(),
+                &Default::default(),
+                None,
+            )
+        };
+        let (g, weights, artifacts) = open()?;
+        let mut foreign = target.profile.clone();
+        foreign.device = "other".into();
+        let skip = nxrt_engine::packaged_ep_context(artifacts, foreign, 0, |_, _| {
+            panic!("foreign profile reached authorization")
+        });
+        assert_eq!(weights.cached_digest_count(), 0);
+        assert!(skip(&g, &weights).unwrap().is_none());
+        assert_eq!(weights.cached_digest_count(), 0);
+
+        let providers = nxrt_session::ExecutionProviderOrder::new(Arc::new(
+            nxrt_ep_cpu::CpuExecutionProvider::new()?,
+        ));
+        nxrt_session::SessionResources::from(providers)
+            .ep_context_resolver(skip)
+            .builder()
+            .model_graph(g, weights)
+            .build()?;
+
+        let (g, weights, artifacts) = open()?;
+        let expected = target.clone();
+        let resolve = nxrt_engine::packaged_ep_context(
+            artifacts,
+            target.profile.clone(),
+            4,
+            move |actual, bytes| {
+                assert!(!changed);
+                assert_eq!(actual, &expected);
+                assert_eq!(bytes, b"plan");
+                Ok(nxrt_engine::EpContextApproval::Plugin(
+                    "approved-claim".to_owned(),
+                ))
+            },
+        );
+        let selected = resolve(&g, &weights).unwrap();
+        assert!(weights.cached_digest_count() > 0);
         let live = nxrt_session::compute_stage_fingerprint(&g, &weights)?;
         assert_eq!(live.graph, target.graph);
         assert_eq!(live.weights != target.weights, changed);
-        let request = PreparedTarget {
-            graph: live.graph,
-            weights: live.weights,
-            ..target.clone()
-        };
-        let selected = artifacts.load_prepared(&request, 4, |profile, bytes| {
-            assert!(!changed);
-            profile == &target && bytes == b"plan"
-        })?;
-        assert_eq!(
-            selected,
-            if changed {
-                PreparedSelection::Incompatible
-            } else {
-                PreparedSelection::Admitted(b"plan".to_vec())
-            }
-        );
+        if changed {
+            assert!(selected.is_none());
+        } else {
+            let hit = selected.expect("exact target");
+            assert_eq!(hit.wrapper, b"plan");
+            assert_eq!(hit.compatibility.as_deref(), Some("approved-claim"));
+        }
     }
     let identity = identities(&imported, &owner)?;
     let mut mappings = nxrt_loader::WeightStore::new();
