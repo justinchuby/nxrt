@@ -530,7 +530,8 @@ impl Engine {
             } else {
                 self.prepare_native_session_prompt(
                     target,
-                    identity,
+                    turn.as_mut()
+                        .context("streaming prefix selection requires its admitted turn")?,
                     &prompt,
                     &options,
                     Some(authority.generation_control()),

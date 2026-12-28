@@ -279,6 +279,46 @@ pub(crate) enum NativeTurnBaseline {
 }
 
 impl NativeTurnBaseline {
+    /// A replacement can overwrite mutable bindings as well as change the
+    /// funding of the live map. A cursor rewind alone cannot undo either.
+    fn replacement(engine: &mut Engine, session_id: SessionId) -> anyhow::Result<Self> {
+        let native = engine
+            .native_session
+            .as_mut()
+            .context("Native replacement requires the loaded decoder, reload the model")?;
+        let state = engine
+            .native_sessions
+            .get(&session_id)
+            .context("Native replacement lost its session, reopen it before generating")?;
+        let version = NativeSessionVersion::capture(engine.session_fork_origin, session_id, state);
+        if let Some(boundary) =
+            engine
+                .native_active_cut
+                .get(version, native, engine.native_proposer.as_ref())?
+        {
+            return Ok(Self::Pinned {
+                boundary,
+                live_funding: native.snapshot_funding(),
+            });
+        }
+        let purpose = crate::native_decode::NativeSnapshotPurpose::Retained;
+        let bytes = native.snapshot_reservation_for(purpose)?;
+        let lease = nxrt_memory_governor::MemoryGovernor::reserve(
+            engine.governor.memory(),
+            nxrt_memory_api::Tier::Host,
+            bytes,
+            Holder::DecoderTurnSnapshot.role(),
+            Holder::DecoderTurnSnapshot.id(),
+        )
+        .context("reserve host memory for atomic decoder prompt replacement")?;
+        Ok(Self::Complete {
+            snapshot: native
+                .snapshot_past_with_purpose(purpose)
+                .context("capture complete native state before prompt replacement")?,
+            _lease: lease,
+        })
+    }
+
     fn len(&self) -> Option<usize> {
         match self {
             Self::Empty => None,
@@ -304,6 +344,49 @@ impl NativeDecoderTurnParticipant {
     #[cfg(test)]
     pub(crate) fn output_authority(&self) -> &NativeTurnOutputAuthority {
         &self.output_authority
+    }
+
+    /// A deeper checkpoint is optional. If replacing a live map needs more
+    /// Host capacity than is available, leave the existing append undo intact.
+    pub(in crate::engine) fn admit_prefix_restore(
+        &mut self,
+        engine: &mut Engine,
+    ) -> anyhow::Result<bool> {
+        use nxrt_memory_api::MemoryError;
+        match self.baseline {
+            NativeTurnBaseline::Empty
+            | NativeTurnBaseline::Complete { .. }
+            | NativeTurnBaseline::Pinned { .. } => return Ok(true),
+            NativeTurnBaseline::PreservedPrefix { .. } => {}
+            NativeTurnBaseline::CudaPrefix { .. }
+            | NativeTurnBaseline::Resident { .. }
+            | NativeTurnBaseline::ExactCpu(_) => return Ok(false),
+        }
+        let native = engine
+            .native_session
+            .as_mut()
+            .context("prefix restore requires the admitted decoder, reload the model")?;
+        self.output_authority.ensure_native(native)?;
+        match NativeTurnBaseline::replacement(engine, self.session_id) {
+            Ok(undo) => {
+                self.baseline = undo;
+                Ok(true)
+            }
+            Err(error)
+                if matches!(
+                    error.downcast_ref::<MemoryError>(),
+                    Some(
+                        MemoryError::TierExhausted { .. }
+                            | MemoryError::CapacityUnavailable { .. }
+                            | MemoryError::BackingAllocationRefused { .. }
+                    )
+                ) =>
+            {
+                tracing::debug!(%error, "keep live prefix when replacement undo cannot be funded");
+                Ok(false)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     pub(crate) fn retain_exact_cpu_baseline(
@@ -565,43 +648,7 @@ impl NativeDecoderTurnParticipant {
                 if !native.supports_past_snapshots() {
                     return Err(PackageExecutionError::NativePromptReplacementUnavailable.into());
                 }
-                if let Some(state) = engine.native_sessions.get(&session_id)
-                    && let Some(boundary) = engine.native_active_cut.get(
-                        NativeSessionVersion::capture(
-                            engine.session_fork_origin,
-                            session_id,
-                            state,
-                        ),
-                        native,
-                        engine.native_proposer.as_ref(),
-                    )?
-                {
-                    // A pin may carry its own storage grant. On abort the live
-                    // decoder must return to the funding it had before the edit.
-                    NativeTurnBaseline::Pinned {
-                        boundary,
-                        live_funding: native.snapshot_funding(),
-                    }
-                } else {
-                    // Keep the original map across destructive writes. Mutable
-                    // bindings, kernels and ungoverned payload still need admission.
-                    let purpose = crate::native_decode::NativeSnapshotPurpose::Retained;
-                    let bytes = native.snapshot_reservation_for(purpose)?;
-                    let lease = nxrt_memory_governor::MemoryGovernor::reserve(
-                        engine.governor.memory(),
-                        nxrt_memory_api::Tier::Host,
-                        bytes,
-                        Holder::DecoderTurnSnapshot.role(),
-                        Holder::DecoderTurnSnapshot.id(),
-                    )
-                    .context("reserve host memory for atomic decoder prompt replacement")?;
-                    NativeTurnBaseline::Complete {
-                        snapshot: native
-                            .snapshot_past_with_purpose(purpose)
-                            .context("capture complete native state before prompt replacement")?,
-                        _lease: lease,
-                    }
-                }
+                NativeTurnBaseline::replacement(engine, session_id)?
             } else if preserves_prefix
                 && let Some(checkpoint) = native
                     .capture_cuda_turn_checkpoint()
@@ -628,6 +675,10 @@ impl NativeDecoderTurnParticipant {
         };
         // Complete boundaries already own these bytes. Prefix-only and cold
         // boundaries still need semantic kernel undo independently of KV length.
+        let native = engine
+            .native_session
+            .as_mut()
+            .context("Native undo admission requires the loaded decoder, reload the model")?;
         let has_undo_participants = native.supports_past_snapshots()
             || matches!(&baseline, NativeTurnBaseline::CudaPrefix { .. });
         let node_undo = if has_undo_participants
