@@ -105,6 +105,10 @@ impl FixedBundleCompiler for AneExecutionProvider {
 }
 
 impl FeedbackSnapshot for AneFeedbackState {
+    fn into_movable(self: Box<Self>) -> Option<Box<dyn FeedbackSnapshot + Send>> {
+        Some(self)
+    }
+
     fn read(&self, fields: &mut [TensorMut]) -> Result<()> {
         self.read(fields)
     }
@@ -169,6 +173,10 @@ impl Layout {
 }
 
 impl FixedBundleKernel for AneFeedback {
+    fn into_movable(self: Box<Self>) -> Option<Box<dyn FixedBundleKernel + Send>> {
+        Some(self)
+    }
+
     fn share_snapshot(
         &self,
         source: &dyn FeedbackSnapshot,

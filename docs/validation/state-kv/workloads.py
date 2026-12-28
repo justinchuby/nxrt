@@ -173,6 +173,8 @@ CASES = {
         "driver::tests::admission_tests::portable_native_workflow_recovers_only_the_last_cut_after_owner_failure",
     ],
     "nxrt-engine-test-state_kv_pages": [
+        "invoke::slots::workflow::package::bundle::fixed_reuse_requires_every_root_even_with_the_same_owner",
+        "invoke::slots::workflow::package::bundle::fixed_package_maps_reversed_successors_and_retries_a_failed_readback",
         "invoke::slots::workflow::package::checkpoint_matches_loaded_inputs_graphs_and_weights_across_storage",
         "invoke::impossible_projection_never_exports_the_history",
         "invoke::slots::workflow::package::mixed::resume_waits_for_a_successful_turn_before_transferring_authority",

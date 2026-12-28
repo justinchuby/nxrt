@@ -892,11 +892,18 @@ type CaptureContext = dyn Fn(
     + Send
     + Sync;
 
+struct FixedFeedbackOptions {
+    capacity: nxrt_ep_api::state_region::FeedbackCapacity,
+    limits: state::ResidentTransferLimits,
+    host: HostTensorAllocator,
+}
+
 /// Reusable execution choices for sibling graphs and their tensor stages.
 /// A provider order alone selects independent sessions. Opting into a weight
 /// group shares immutable resources only, never a mutable state binding.
 #[derive(Clone)]
 pub struct SessionResources {
+    fixed_bundles: Option<std::sync::Arc<FixedFeedbackOptions>>,
     providers: ExecutionProviderOrder,
     weights: Option<SharedWeightGroup>,
     resolve_context: Option<std::sync::Arc<ResolveContext>>,
@@ -908,6 +915,7 @@ impl From<ExecutionProviderOrder> for SessionResources {
     fn from(providers: ExecutionProviderOrder) -> Self {
         Self {
             providers,
+            fixed_bundles: None,
             weights: None,
             resolve_context: None,
             capture_context: None,
@@ -917,6 +925,25 @@ impl From<ExecutionProviderOrder> for SessionResources {
 }
 
 impl SessionResources {
+    /// Require whole-program fixed feedback for native bundle-only invocations.
+    /// Every such component needs static feedback, an exact movable EP and a
+    /// Host allocator. Budgets apply per component, including a cold upload
+    /// and all Host outputs. KV and ordinary tensor sessions are unaffected.
+    #[must_use]
+    pub fn fixed_bundle_feedback(
+        mut self,
+        capacity: nxrt_ep_api::state_region::FeedbackCapacity,
+        limits: state::ResidentTransferLimits,
+        host: HostTensorAllocator,
+    ) -> Self {
+        self.fixed_bundles = Some(std::sync::Arc::new(FixedFeedbackOptions {
+            capacity,
+            limits,
+            host,
+        }));
+        self
+    }
+
     /// Use the same group for every tensor session built from this configuration.
     #[must_use]
     pub fn weight_sharing_group(mut self, group: &SharedWeightGroup) -> Self {

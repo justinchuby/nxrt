@@ -563,3 +563,141 @@ fn explicit_stream_cannot_hide_a_second_advancing_generator() -> anyhow::Result<
     assert!(err.to_string().contains("explicit state ports"), "{err:#}");
     Ok(())
 }
+
+fn fixed_pair_graph() -> anyhow::Result<Graph> {
+    let mut g = GraphBuilder::new(Limits {
+        max_nodes: 12,
+        max_inline_bytes: 0,
+    });
+    let spec = BundleSpec {
+        schema: "scalar.v1".into(),
+        fields: vec![BundleField {
+            name: "sum".into(),
+            dtype: DataType::Float32,
+            shape: vec![1.into()],
+        }],
+    };
+    let left = g.bundle_input("prior", spec.clone())?;
+    let right = g.bundle_input("other", spec)?;
+    let x = g.input("x", DataType::Float32, vec![1.into()])?;
+    let mut op = g.ops();
+    let a = left.read(&mut op)?;
+    let b = right.read(&mut op)?;
+    let sum = op.add(&a[0], &x)?;
+    let second = op.add(&b[0], &x)?;
+    let next = left.replace(&mut op, &[("sum", &sum)])?;
+    let sibling = right.replace(&mut op, &[("sum", &second)])?;
+    g.bundle_output("updated", &sibling)?;
+    g.output("score", &sum)?;
+    g.bundle_output("next", &next)?;
+    Ok(g.finish()?)
+}
+
+fn fixed_resources(
+    order: nxrt_session::ExecutionProviderOrder,
+    device_inputs: usize,
+    host: HostTensorAllocator,
+) -> nxrt_session::SessionResources {
+    use nxrt_ep_api::state_region::FeedbackCapacity;
+    use nxrt_session::state::ResidentTransferLimits;
+    nxrt_session::SessionResources::from(order).fixed_bundle_feedback(
+        FeedbackCapacity {
+            banks: 2,
+            lanes: 1,
+            max_buffer_bytes: 24,
+        },
+        ResidentTransferLimits {
+            host_staging: 12,
+            device_inputs,
+        },
+        host,
+    )
+}
+
+#[test]
+fn fixed_reuse_requires_every_root_even_with_the_same_owner() -> anyhow::Result<()> {
+    let counter = crate::negotiation::fixed::Counter::default();
+    let resources = fixed_resources(counter.order()?, 12, HostTensorAllocator::standalone());
+    let owner = BundleOwner::new();
+    let mut call = InvocationSession::new(
+        fixed_pair_graph()?,
+        Arc::new(nxrt_loader::WeightStore::new()),
+        resources,
+        &[("other", owner.clone()), ("prior", owner)],
+    )?;
+    let scalar = |n| Tensor::from_f32(&[1], &[n]);
+    let a = call.initial_fields("prior", vec![("sum", scalar(1.)?)])?;
+    let b = call.initial_fields("other", vec![("sum", scalar(10.)?)])?;
+    let x = scalar(2.)?;
+    let first = call.invoke(&[("x", &x)], &[("other", &b), ("prior", &a)])?;
+    let second = call.invoke(
+        &[("x", &x)],
+        &[("prior", first.state("next")?), ("other", &b)],
+    )?;
+    assert_eq!(second.tensor("score")?.to_vec_f32(), [5.]);
+    assert_eq!(
+        second.state("updated")?.export_fields()?[0].1.to_vec_f32(),
+        [12.]
+    );
+    assert_eq!(counter.seeds.load(Ordering::Relaxed), 2);
+    Ok(())
+}
+
+#[test]
+fn fixed_package_maps_reversed_successors_and_retries_a_failed_readback() -> anyhow::Result<()> {
+    use crate::negotiation::fixed::Counter;
+    let root = tempfile::tempdir()?;
+    let dst = tempfile::tempdir()?;
+    let zip = dst.path().join("pair.nxrtpackage");
+    fs::write(
+        root.path().join("step.onnx"),
+        nxrt_loader::encode_model(&nxrt_loader::Model::new(&fixed_pair_graph()?))?,
+    )?;
+    let mut doc = bundle_document()?;
+    let slots = &mut doc["pipeline"]["workflow"]["slot_groups"]["history"]["binding"]["slots"];
+    slots["aux"] = slots["carry"].clone();
+    slots["aux"]["bindings"]["step"] = json!({"input":"other","successor":"updated"});
+    save(root.path(), &doc)?;
+    pack(root.path(), &zip)?;
+    root.close()?;
+
+    let counter = Counter::default();
+    let open = |order, device_inputs| -> anyhow::Result<_> {
+        let mut opts = options(Arc::new(Mappings::default()))?;
+        opts.resources = fixed_resources(order, device_inputs, opts.allocator.clone());
+        ManagedWorkflow::open_package(&zip, None, opts)
+    };
+    for (order, limit, reason) in [
+        (cpu()?, 12, "no fixed bundle compiler"),
+        (counter.order()?, 11, "12 new Device input bytes"),
+    ] {
+        let err = open(order, limit).err().unwrap();
+        assert!(format!("{err:#}").contains(reason), "{err:#}");
+    }
+    let mut program = open(counter.order()?, 12)?;
+    let seed = |name, n| program.initial_fields(name, vec![("sum", Tensor::from_f32(&[1], &[n])?)]);
+    let mut state = program.start(&[("carry", seed("carry", 1.)?), ("aux", seed("aux", 10.)?)])?;
+    let feeds = || -> anyhow::Result<nxrt_engine::PipelineTensors> {
+        Ok([("x".into(), Value::from_slice_f32(&[2.], &[1])?)]
+            .into_iter()
+            .collect())
+    };
+    for expected in [3., 5.] {
+        let out = program.run_tensors(&mut state, feeds()?)?;
+        assert_eq!(out["total"].to_vec_f32()?, [expected]);
+    }
+    assert_eq!(counter.seeds.load(Ordering::Relaxed), 1);
+    counter.fail.store(true, Ordering::Relaxed);
+    let err = program.run_tensors(&mut state, feeds()?).err().unwrap();
+    assert!(
+        format!("{err:#}").contains("second field transfer failed"),
+        "{err:#}"
+    );
+    assert_eq!(state.export_fields("carry")?[0].1.to_vec_f32(), [5.]);
+    assert_eq!(state.export_fields("aux")?[0].1.to_vec_f32(), [14.]);
+    let out = program.run_tensors(&mut state, feeds()?)?;
+    assert_eq!(out["total"].to_vec_f32()?, [7.]);
+    assert_eq!(state.export_fields("aux")?[0].1.to_vec_f32(), [16.]);
+    assert_eq!(counter.seeds.load(Ordering::Relaxed), 2);
+    Ok(())
+}

@@ -113,6 +113,42 @@ ordinary output order and works even when two bundles share a schema.
 Missing, ambiguous, pass-through or intermediate successors, symbolic
 fields and KV guards require a different plan.
 
+### Fixed feedback in raw and managed calls
+
+For a component that should keep running after the device session goes
+away, request exact Host results on every invocation. A single compiled
+program can still reuse its last completed bank across consecutive calls.
+
+```rust
+let fixed = SessionResources::from(order)
+    .fixed_bundle_feedback(capacity, limits, host.clone());
+// Use these resources for InvocationSession::new or a package component.
+let mut entry = ManagedEntrypoint::default();
+entry.components.insert("step", &fixed);
+let programs = ManagedWorkflow::open_package_group(path, &[entry], options)?;
+```
+
+- The request applies to native graphs with bundle inputs and no KV.
+  Use dense checkpoints, static ports, inline constants and a provider
+  that accepts exact transfer and a movable instance. Incompatible profiles
+  and tensor EPContext policies fail during preparation. Inspect
+  `InvocationSession::fixed_feedback()` for the provider and pool size.
+- `device_inputs` covers all ordinary inputs plus a cold seed.
+  `host_staging` covers all ordinary outputs plus the entire successor.
+  These limits apply per invocation. Bank capacity is separate. Managed
+  workflows use their own Host allocator for results.
+- Only an exact match on **every** immutable input snapshot can reuse the
+  last bank. A fork may share that cut. Restoring a different cut or
+  replacing even one slot requires a fresh upload. The session keeps weak
+  identities and at most one movable bank. Thread-local snapshots always
+  take the upload path.
+- Every step reads all fields back before returning a private candidate.
+  Failure or cancellation leaves the outer writer in control. A sibling
+  session with the same owners can resume from the published Host cut.
+  For device-only chains that defer readback, use the direct interface below.
+
+### Direct fixed programs
+
 Use `FixedBundleProgram::select(&source, providers, capacity, &[])` to request
 resident feedback from in-process Rust providers. The first provider with
 a `fixed_bundle_compiler` triggers a single shared projection. Probe in

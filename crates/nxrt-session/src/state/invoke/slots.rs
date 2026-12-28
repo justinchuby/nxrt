@@ -40,15 +40,9 @@ impl TensorLink<'_> {
         let linked = links
             .iter()
             .map(|link| Ok((link.input, link.resolve(outputs)?.borrow_host()?)));
-        let extra = tensors.iter().map(|(name, input)| {
-            Ok((
-                name,
-                match input {
-                    Input::Tensor(value) => value.borrow_host()?,
-                    Input::Host(value) => *value,
-                },
-            ))
-        });
+        let extra = tensors
+            .iter()
+            .map(|(name, input)| Ok((name, input.host()?)));
         target.with_host_inputs(linked.chain(extra), run)
     }
 }

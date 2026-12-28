@@ -9,8 +9,12 @@ use nxrt_ep_api::{
 use nxrt_ir::{DeviceId, DeviceType, Node, NodeId, Shape, TensorLayout};
 use nxrt_session::state::StateHandle;
 
+#[path = "negotiation/fixed.rs"]
+pub(super) mod fixed;
+
 #[derive(Clone, Debug)]
 enum Fault {
+    Fixed(fixed::Counter),
     Decline,
     Compile,
     AfterAppend,
@@ -33,6 +37,13 @@ struct Mock {
 }
 
 impl ExecutionProvider for Mock {
+    fn fixed_bundle_compiler(&self) -> Option<&dyn nxrt_ep_api::state_region::FixedBundleCompiler> {
+        match &self.fault {
+            Fault::Fixed(compiler) => Some(compiler),
+            _ => None,
+        }
+    }
+
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         Some(self)
     }

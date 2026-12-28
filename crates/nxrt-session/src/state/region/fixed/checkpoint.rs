@@ -258,29 +258,7 @@ impl FixedBundleProgram {
     ) -> Result<R> {
         let origin = self.origin.clone();
         let layout = origin.inputs.layout("input")?;
-        let mut named = HashMap::with_capacity(layout.fields.len());
-        for feed in feeds {
-            let (name, value) = feed?;
-            if named.insert(name, value).is_some() {
-                return Err(rejected(format!(
-                    "duplicate fixed input {name:?}, bind each port once across links and feeds"
-                )));
-            }
-        }
-        let mut views = Vec::with_capacity(layout.fields.len());
-        for (name, field) in &layout.fields {
-            let value = named.remove(name.as_str()).ok_or_else(|| {
-                rejected(format!(
-                    "missing fixed input {name:?}, supply a tensor link or a named Host feed"
-                ))
-            })?;
-            views.push(field.feed(name, value)?);
-        }
-        if let Some(name) = named.keys().next() {
-            return Err(rejected(format!(
-                "unknown fixed tensor input {name:?}, bind only ordinary ports and supply opaque inputs through slots"
-            )));
-        }
+        let views = layout.host_views(feeds)?;
         Ok(run(self, layout.bytes, &views))
     }
 
@@ -926,16 +904,7 @@ impl FixedBundleProgram {
         slots: &StateSlots,
         max_bytes: usize,
     ) -> Result<FixedBundleVersion> {
-        let layout = self.origin.upload_layout(slots, max_bytes)?;
-        let mut inputs = Vec::with_capacity(layout.fields.len());
-        layout.visit_fields(slots, |_, field, tensor| {
-            inputs.push(field.source(tensor)?);
-            Ok(())
-        })?;
-        let value = self
-            .kernel
-            .seed(&inputs)
-            .map_err(|e| self.origin.error("checkpoint upload", e))?;
+        let value = self.origin.upload(&mut *self.kernel, slots, max_bytes)?;
         Ok(self.origin.version(value))
     }
 
@@ -1032,3 +1001,57 @@ mod tests {
         Ok(())
     }
 }
+
+impl NamedPorts {
+    fn host_views<'a, 'b: 'a>(
+        &'a self,
+        feeds: impl Iterator<Item = Result<(&'b str, crate::HostTensorRef<'b>)>>,
+    ) -> Result<Vec<TensorView<'a>>> {
+        let mut named = HashMap::with_capacity(self.fields.len());
+        for feed in feeds {
+            let (name, value) = feed?;
+            if named.insert(name, value).is_some() {
+                return Err(rejected(format!(
+                    "duplicate fixed input {name:?}, bind each port once across links and feeds"
+                )));
+            }
+        }
+        let mut views = Vec::with_capacity(self.fields.len());
+        for (name, field) in &self.fields {
+            let value = named.remove(name.as_str()).ok_or_else(|| {
+                rejected(format!(
+                    "missing fixed input {name:?}, supply a tensor link or a named Host feed"
+                ))
+            })?;
+            views.push(field.feed(name, value)?);
+        }
+        if let Some(name) = named.keys().next() {
+            return Err(rejected(format!(
+                "unknown fixed tensor input {name:?}, bind only ordinary ports and supply opaque inputs through slots"
+            )));
+        }
+        Ok(views)
+    }
+}
+
+impl Origin {
+    fn upload(
+        &self,
+        kernel: &mut dyn FixedBundleKernel,
+        slots: &StateSlots,
+        max_bytes: usize,
+    ) -> Result<Box<dyn FeedbackSnapshot>> {
+        let layout = self.upload_layout(slots, max_bytes)?;
+        let mut inputs = Vec::with_capacity(layout.fields.len());
+        layout.visit_fields(slots, |_, field, tensor| {
+            inputs.push(field.source(tensor)?);
+            Ok(())
+        })?;
+        kernel
+            .seed(&inputs)
+            .map_err(|e| self.error("checkpoint upload", e))
+    }
+}
+
+mod invocation;
+pub(in crate::state) use invocation::FixedInvocation;

@@ -25,6 +25,7 @@ pub use collection::CollectionType;
 mod bundle;
 use bundle::BundleBinding;
 pub use bundle::BundleOwner;
+mod fixed;
 mod rows;
 use rows::Rows;
 mod projection;
@@ -39,6 +40,7 @@ pub use slots::{
 mod replacement;
 pub use replacement::RowReplacement;
 mod value;
+pub(super) use value::SnapshotIdentity;
 pub use value::{
     ExactKvPrefixes, KvBlocks, KvDirect, KvExport, KvImport, KvOwner, KvRowStore, ProjectedKv,
     RowAppend, RowRead, StateValue, StoredKv,
@@ -112,6 +114,7 @@ impl InvocationOutputs {
 }
 
 enum Execution {
+    Fixed(Box<fixed::Fixed>),
     Appends,
     Replacements {
         plan: Arc<KvPlan>,
@@ -157,7 +160,7 @@ impl InvocationSession {
 
     fn kv_plan(&self) -> Option<&KvPlan> {
         match &self.execution {
-            Execution::Appends => None,
+            Execution::Appends | Execution::Fixed(_) => None,
             Execution::Replacements { plan, .. } => Some(plan),
             Execution::Rows { rows, .. } => Some(&rows.plan),
             Execution::Tensor(p) => p.kv_plan.as_deref(),
@@ -174,7 +177,15 @@ impl InvocationSession {
         match &self.execution {
             Execution::Rows { rows, .. } => Some(rows.provider()),
             Execution::Replacements { readers, .. } => readers.as_ref().map(|r| r.rows.provider()),
-            Execution::Tensor(_) | Execution::Appends => None,
+            Execution::Tensor(_) | Execution::Appends | Execution::Fixed(_) => None,
+        }
+    }
+    /// Whole fixed feedback with exact Host results. The storage report
+    /// covers the private provider pool, independent of Host result memory.
+    pub fn fixed_feedback(&self) -> Option<(&str, nxrt_ep_api::state_region::FeedbackStorage)> {
+        match &self.execution {
+            Execution::Fixed(plan) => Some(plan.placement()),
+            _ => None,
         }
     }
     /// Whether full-history tensor execution has been prepared.
@@ -187,7 +198,7 @@ impl InvocationSession {
     /// lowering. Node IDs belong to this graph and can differ from the source.
     pub fn tensor_projection_graph(&self) -> Option<&Graph> {
         match &self.execution {
-            Execution::Appends => None,
+            Execution::Appends | Execution::Fixed(_) => None,
             Execution::Rows { wider, .. } => wider.as_ref()?.graph(),
             Execution::Replacements { readers, .. } => readers.as_ref()?.wider.graph(),
             Execution::Tensor(p) => Some(p.graph()),
@@ -292,6 +303,11 @@ impl InvocationSession {
             if let Some(spec) = binding.bundle_spec() {
                 value.bind_fields(spec, &mut symbols)?;
                 if value.dense().is_none() && !matches!(self.execution, Execution::Appends) {
+                    if matches!(self.execution, Execution::Fixed(_)) {
+                        return Err(rejected(format!(
+                            "fixed feedback input {name:?} is segmented. Supply a dense Host checkpoint or use tensor invocation"
+                        )));
+                    }
                     segmented.push((port.id, value));
                 }
             }
@@ -395,6 +411,13 @@ impl InvocationSession {
             state::BoundKvTransitions::default()
         };
         match &mut self.execution {
+            Execution::Fixed(plan) => plan.invoke(
+                self.state_allocator
+                    .as_ref()
+                    .expect("fixed admission requires Host storage"),
+                tensors,
+                &values,
+            ),
             Execution::Appends => {
                 let allocator = self
                     .state_allocator

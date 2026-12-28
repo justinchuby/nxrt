@@ -654,6 +654,22 @@ enum Snapshot {
 #[derive(Clone)]
 pub struct StateValue(Arc<Snapshot>);
 
+/// Compare across calls without pinning the Host allocation or risking
+/// address reuse after rollback, cancellation or branch replacement.
+pub(in crate::state) struct SnapshotIdentity(std::sync::Weak<Snapshot>);
+
+impl SnapshotIdentity {
+    pub(in crate::state) fn matches(&self, value: &StateValue) -> bool {
+        self.0.as_ptr() == Arc::as_ptr(&value.0)
+    }
+}
+
+impl StateValue {
+    pub(in crate::state) fn identity(&self) -> SnapshotIdentity {
+        SnapshotIdentity(Arc::downgrade(&self.0))
+    }
+}
+
 pub(super) fn check_pair(h: KvHistory, pair: &[Tensor; 2]) -> Result<()> {
     for ((name, t), width) in ["key", "value"]
         .into_iter()

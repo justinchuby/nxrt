@@ -5,6 +5,7 @@ Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separatio
 ## Owns
 - Use loader admission for named binary, TextFormat and ProtoJSON model sources. Keep unnamed buffers binary and execution format-independent.
 - Retain reusable fixed-bundle code and schemas independently of live instances. Reauthorize checkpoint slots and validate capacity on each binding.
+- Keep Host-visible fixed invocations under the outer workflow writer. Reuse at most one movable bank and only for the same complete tuple of immutable snapshots.
 - Select fixed-bundle programs in provider order. Scope snapshots to one compiled program and validate the reported capacity before dispatch. Replicate complete, explicitly bound Host checkpoints matching slot, owner and schema. Keep retention, writer transfer, fallback and publication explicit. Allow moving a completion wait independently of the write ticket when the provider permits it.
 - Import nonempty KV against the intersection of all graph consumers. Return independent Host copies only on explicit export.
 - Keep borrowed Host inputs to guarded, feedback and opaque state calls scoped to synchronous execution. Return owned candidates before publication.
