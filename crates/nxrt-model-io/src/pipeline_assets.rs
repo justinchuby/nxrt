@@ -106,11 +106,26 @@ impl PipelineAssets {
         self.input_artifacts.value(name)
     }
 
+    /// Token matrices whose row layout consumes request-supplied negative text.
+    pub fn negative_prompt_inputs(&self) -> impl Iterator<Item = &str> {
+        self.directory
+            .preprocessing
+            .iter()
+            .flat_map(|p| &p.text)
+            .filter(|(_, binding)| {
+                binding
+                    .rows
+                    .contains(&nxrt_metadata::schema::TextRow::NegativePrompt)
+            })
+            .map(|(name, _)| name.as_str())
+    }
+
     /// Materialize a declared text input using only admitted tokenizer assets.
     pub fn encode_prompt_input(
         &self,
         name: &str,
         text: &str,
+        negative_prompt: Option<&str>,
         contract: &nxrt_metadata::TensorContract,
     ) -> Result<Option<crate::Value>> {
         use nxrt_metadata::schema::{TensorDimension::Fixed, TextRow};
@@ -147,29 +162,35 @@ impl PipelineAssets {
             }
             Ok(tokens)
         };
-        let prompt = encode(text)?;
-        let empty = if binding.rows.contains(&TextRow::Empty) {
-            encode("")?
-        } else {
-            Vec::new()
-        };
-        let count = prompt
-            .len()
+        let count = usize::try_from(*width)
+            .map_err(|_| invalid("token width overflow"))?
             .checked_mul(binding.rows.len())
             .ok_or_else(|| invalid("token count overflow"))?;
         if count > self.onnx_load_limits.inline_tensor_bytes.get() / size_of::<i64>() {
             return Err(invalid("token matrix exceeds inline_tensor_bytes limit"));
         }
-        let mut ids = Vec::new();
-        ids.try_reserve_exact(count)
+        // Retain only the offset of the first encoding of each distinct string.
+        // Every repeated row copies directly from the final tensor storage.
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(count * size_of::<i64>())
             .map_err(|_| invalid("token matrix allocation failed"))?;
+        let mut encoded = std::collections::BTreeMap::<&str, std::ops::Range<usize>>::new();
         for row in &binding.rows {
-            ids.extend_from_slice(match row {
-                TextRow::Empty => &empty,
-                TextRow::Prompt => &prompt,
-            });
+            let source = match row {
+                TextRow::Empty => "",
+                TextRow::NegativePrompt => negative_prompt.unwrap_or_default(),
+                TextRow::Prompt => text,
+            };
+            if let Some(range) = encoded.get(source) {
+                bytes.extend_from_within(range.clone());
+            } else {
+                let start = bytes.len();
+                bytes.extend(encode(source)?.into_iter().flat_map(i64::to_le_bytes));
+                encoded.insert(source, start..bytes.len());
+            }
         }
-        crate::Value::from_slice_i64(&ids, &[*rows, *width]).map(Some)
+        crate::Value::from_raw_bytes(bytes, &[*rows, *width], crate::DataType::Int64).map(Some)
     }
 
     /// Return a component-specific tokenizer, falling back to the shared tokenizer.

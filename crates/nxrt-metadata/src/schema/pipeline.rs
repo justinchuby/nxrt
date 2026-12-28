@@ -73,6 +73,8 @@ pub struct TextTokenization {
 #[serde(rename_all = "snake_case")]
 pub enum TextRow {
     Prompt,
+    /// Encode the request's negative prompt or the empty string when omitted.
+    NegativePrompt,
     /// Encode the empty string, including special tokens and padding.
     Empty,
 }

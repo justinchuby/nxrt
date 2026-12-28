@@ -649,7 +649,7 @@ fn assemble(
                 "tokenizer_2.json" => ("input_ids_2", if flow { "t5" } else { "clip2" }),
                 _ => anyhow::bail!("unknown text tokenizer {name}"),
             };
-            let mut rows = vec![TextRow::Empty; if guided { o.batch } else { 0 }];
+            let mut rows = vec![TextRow::NegativePrompt; if guided { o.batch } else { 0 }];
             rows.extend(std::iter::repeat_n(TextRow::Prompt, o.batch));
             preprocessing.text.insert(
                 input.into(),

@@ -720,7 +720,11 @@ fn noise_choice_replays_seed_and_explicit_latents() -> Result<()> {
         first
     );
     assert_eq!(engine.native_component_run_count(), Some(2 * count - 1));
-    for invalid in [request(), seeded(42)?.with_input("noise", explicit()?)] {
+    for invalid in [
+        request(),
+        seeded(42)?.with_input("noise", explicit()?),
+        seeded(42)?.with_negative_prompt("unused"),
+    ] {
         assert!(engine.run_pipeline_outputs(invalid).is_err());
         assert_eq!(engine.native_component_run_count(), Some(2 * count - 1));
     }
@@ -861,6 +865,60 @@ fn write_clip_tokenizers(path: &Path) -> Result<()> {
             path.join(dir).join("merges.txt"),
             "#version: 0.2\na b</w>\n",
         )?;
+    }
+    Ok(())
+}
+
+#[test]
+fn negative_text_matches_explicit_rows_and_is_request_local() -> Result<()> {
+    for xl in [false, true] {
+        let root = snapshot(xl);
+        write_clip_tokenizers(root.path())?;
+        let mut options = media_options(NoiseInput::Supplied, 2, 2);
+        options.guidance_scale = Some(2.);
+        let model = import_diffusers(root.path(), Arc::new(Admission), options)?;
+        let mut engine = package(root.path(), model)?;
+        let request = || -> Result<_> {
+            Ok(
+                PipelineGenerateRequest::new(GenerateRequest::new(GeneratePrompt::Text(
+                    "ab".into(),
+                )))
+                .with_input("noise", Tensor::from_slice_f32(&data(120), &[2, 4, 3, 5])?),
+            )
+        };
+        let render = |engine: &mut Engine, req| -> Result<_> {
+            engine
+                .run_pipeline_outputs(req)?
+                .aggregate("image")
+                .unwrap()
+                .to_vec_f32()
+                .map_err(Into::into)
+        };
+        let baseline = render(&mut engine, request()?)?;
+        let explicit = || Tensor::from_slice_i64(&[1, 4, 2, 1, 4, 2, 1, 6, 2, 1, 6, 2], &[4, 3]);
+        let mut raw = request()?.with_input("input_ids", explicit()?);
+        if xl {
+            raw = raw.with_input("input_ids_2", explicit()?);
+        }
+        let expected = render(&mut engine, raw)?;
+        assert_ne!(baseline, expected);
+        assert_eq!(
+            render(&mut engine, request()?.with_negative_prompt("b"))?,
+            expected
+        );
+        let before = engine.native_component_run_count();
+        let port = if xl { "input_ids_2" } else { "input_ids" };
+        let conflict = request()?
+            .with_negative_prompt("b")
+            .with_input(port, explicit()?);
+        let error = render(&mut engine, conflict).unwrap_err();
+        assert!(format!("{error:#}").contains("conflicts with explicit tokens"));
+        assert_eq!(before, engine.native_component_run_count());
+        assert_eq!(
+            render(&mut engine, request()?.with_negative_prompt(""))?,
+            baseline
+        );
+        assert_eq!(render(&mut engine, request()?)?, baseline);
     }
     Ok(())
 }

@@ -18,6 +18,9 @@ pub(crate) struct ImageArgs {
     /// Write a single workflow image to a new PNG file.
     #[arg(long, value_name="PNG", conflicts_with_all=["stream","workflow","images","videos","audio","max_new_tokens","max_context","temperature","top_p","top_k","greedy","no_greedy","stop","raw"])]
     pub(super) output: Option<PathBuf>,
+    /// Negative text for workflows with negative prompt rows.
+    #[arg(long, requires = "output")]
+    negative_prompt: Option<String>,
     /// Request-local unsigned 64-bit seed.
     #[arg(long, requires = "output")]
     seed: Option<u64>,
@@ -61,6 +64,9 @@ impl ImageArgs {
     ) -> Result<PipelineGenerateRequest> {
         let mut request =
             PipelineGenerateRequest::new(GenerateRequest::new(GeneratePrompt::Text(prompt)));
+        if let Some(text) = &self.negative_prompt {
+            request = request.with_negative_prompt(text);
+        }
         if let Some(seed) = self.seed {
             let name =
                 control(spec, Role::Seed, "seed")?.context("workflow does not accept --seed")?;

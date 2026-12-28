@@ -672,6 +672,7 @@ impl<'a> WorkflowExecutionPlan<'a> {
         }
         let PipelineGenerateRequest {
             request,
+            negative_prompt,
             generation_control,
             inputs,
             session_id,
@@ -706,8 +707,8 @@ impl<'a> WorkflowExecutionPlan<'a> {
         );
         let serving_controls = super::generation::serving_control_seeds(workflow);
         let (mut values, from_literal) = engine.bind_workflow_inputs(
-            workflow,
             &request,
+            negative_prompt.as_deref(),
             inputs,
             &host_supplied,
             &runtime_managed_seeds,
