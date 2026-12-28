@@ -260,14 +260,7 @@ impl PlacementPlanner {
                     // factor for discrete devices when bias < 1.0 (zero on
                     // UnifiedHost or when weights are already shared/resident).
                     if is_discrete && inc_bytes > 0 && bias < 1.0 {
-                        let budget_scale = effective_budgets
-                            .get(&cand.ep)
-                            .copied()
-                            .flatten()
-                            .unwrap_or(1024 * 1024 * 1024)
-                            .max(1) as f64;
-                        let mem_frac = ((inc_bytes as f64) / budget_scale).min(4.0);
-                        s *= 1.0 + (1.0 - bias as f64) * mem_frac;
+                        s *= 1.0 + memory_pressure(inc_bytes, effective_budgets[&cand.ep], bias);
                     }
 
                     // High-vocab sparse table lookup penalty on discrete devices
