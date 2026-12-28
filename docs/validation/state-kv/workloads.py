@@ -112,9 +112,11 @@ CASES = {
     "nxrt-engine-test-state_kv_pages": [
         "invoke::slots::workflow::package::checkpoint_matches_loaded_inputs_graphs_and_weights_across_storage",
         "invoke::impossible_projection_never_exports_the_history",
+        "invoke::slots::workflow::package::mixed::resume_waits_for_a_successful_turn_before_transferring_authority",
         "invoke::slots::workflow::package::mixed::live_resume_shares_a_cut_and_retries_owner_migration",
         "invoke::slots::workflow::package::mixed::mixed_checkpoint_survives_projection_pressure_and_returns_to_rows",
         "invoke::slots::workflow::package::mixed::cold_restart_rebinds_mixed_slots_after_package_relocation",
+        "invoke::slots::workflow::attempt::resumed_attempt_publishes_only_the_selected_owner_and_rng_cut",
         "invoke::slots::workflow::attempt::checkpoint_restores_tensor_carries_rng_and_both_kv_slots",
         "native::old_version_read_and_read_only_export_preserve_source",
         "native::prepared_kv_and_runtime_lowering_share_history_from_one_archive",

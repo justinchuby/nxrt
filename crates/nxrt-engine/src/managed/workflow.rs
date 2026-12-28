@@ -81,7 +81,7 @@ pub struct WorkflowHandoff<'a> {
     migrations: BTreeMap<&'a str, nxrt_session::state::StateMigration<'a>>,
 }
 
-impl WorkflowHandoff<'_> {
+impl<'a> WorkflowHandoff<'a> {
     /// Logical Host payload for cross-scope carries, resumed outputs and migrated slots.
     /// Excludes staging, descriptors, allocator overhead and store packing.
     pub fn host_copy_bytes(&self) -> u64 {
@@ -97,7 +97,15 @@ impl WorkflowHandoff<'_> {
 
     /// Stage all tensor carries and owner changes before transferring authority.
     /// A failed allocation or copy leaves the original state usable.
-    pub fn install(mut self) -> Result<()> {
+    pub fn install(self) -> Result<()> {
+        let (source, next) = self.stage()?;
+        *source = next;
+        Ok(())
+    }
+
+    // Consume all migration plans exactly once. A staged worker never leaves
+    // this module before installation or publication of a successful turn.
+    fn stage(mut self) -> Result<(&'a mut ManagedWorkflowState, ManagedWorkflowState)> {
         let plan = &self.target.plan;
         let runtime = match self.transfer {
             Transfer::Resume(_) => plan.fork(&self.state.runtime, SESSION)?,
@@ -120,7 +128,7 @@ impl WorkflowHandoff<'_> {
             }
             Arc::new(StateSlots::new(&values)?)
         };
-        *self.state = ManagedWorkflowState {
+        let next = ManagedWorkflowState {
             allocator: self.target.allocator.clone(),
             policy: self.target.graphs.policy.clone(),
             slots,
@@ -128,7 +136,7 @@ impl WorkflowHandoff<'_> {
             parent: None,
             lineage: OnceCell::new(),
         };
-        Ok(())
+        Ok((self.state, next))
     }
 }
 
@@ -509,7 +517,8 @@ impl ManagedWorkflow {
     /// Preserve its turn, output cursors and semantic cells, even for slots
     /// initialized automatically at startup. Share owners or budget the exact
     /// migration. Installation creates a fresh lineage and consumes the old
-    /// execution right. Fork first to keep a second writer.
+    /// execution right. Fork first to keep a second writer. To require a
+    /// successful destination turn, use [WorkflowAttempt::advance_resumed].
     ///
     /// Both programs must permit portable checkpoints. The caller authorizes
     /// the transfer within one deployment and isolation domain. Matching
