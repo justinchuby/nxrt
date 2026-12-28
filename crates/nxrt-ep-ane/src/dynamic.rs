@@ -215,6 +215,7 @@ mod tests {
         g.set_outputs(vec![z]);
         g.insert_node(Node::new(NodeId(0), "Add", vec![Some(x), Some(y)], vec![z]));
         let kernel = Dynamic::new(&g, &Default::default());
+        assert!(crate::has_explicit_state_ports(&kernel));
         let resolve = |a: &[usize], b: &[usize]| {
             kernel.resolve_output_shapes(&[
                 TensorMetadata::new(DataType::Float32, a, true),

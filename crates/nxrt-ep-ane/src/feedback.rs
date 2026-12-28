@@ -373,11 +373,11 @@ impl AneExecutionProvider {
         let mut state_inputs = vec![None; links.len()];
         for feed in &feeds {
             if feed
-                .subtract()
+                .auxiliary()
                 .is_some_and(|j| matches!(inputs[j], Port::State(_)))
             {
                 return Err(error(
-                    "Fourier coordinate differences require two host inputs",
+                    "transformed feeds require auxiliary inputs on the host",
                 ));
             }
             if let Port::State(slot) = inputs[feed.index]
@@ -680,10 +680,12 @@ impl AneFeedback {
                     let v = &inputs[i];
                     feed.validate(!v.is_absent(), v.dtype, v.shape)?;
                     let buf = staging.as_ref().expect("preallocated host feed");
-                    let rhs = feed.subtract().and_then(|j| match self.prepared.inputs[j] {
-                        Port::Host(k) => Some(&inputs[k]),
-                        Port::State(_) => None,
-                    });
+                    let rhs = feed
+                        .auxiliary()
+                        .and_then(|j| match self.prepared.inputs[j] {
+                            Port::Host(k) => Some(&inputs[k]),
+                            Port::State(_) => None,
+                        });
                     feed.write(v, buf, rhs)?;
                     #[cfg(test)]
                     funding_tests::record(|t| t.input += v.byte_size());

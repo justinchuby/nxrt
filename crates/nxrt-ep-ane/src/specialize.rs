@@ -15,7 +15,14 @@ pub(super) enum Transform {
     PrefixRows(mask::PrefixRows, usize),
     Coordinates(fourier::Coordinates),
     Indices(usize),
-    RowSelector { last: bool },
+    Embedding {
+        table: usize,
+        rows: usize,
+        width: usize,
+    },
+    RowSelector {
+        last: bool,
+    },
     Mask(mask::Visibility),
     Offsets(mask::Offsets),
 }
@@ -73,6 +80,8 @@ fn producer<'a>(g: &'a Graph, id: ValueId, op: &str) -> Result<&'a Node> {
 // enter an initializer, a retained graph or a compiled kernel.
 struct Source<'a> {
     graph: &'a Graph,
+    // Original ABI order, including certified initializer slots removed from graph.inputs().
+    ports: &'a [ValueId],
     weights: Option<&'a PartitionWeights<'a>>,
 }
 impl std::ops::Deref for Source<'_> {
@@ -85,6 +94,7 @@ impl<'a> From<&'a Graph> for Source<'a> {
     fn from(graph: &'a Graph) -> Self {
         Self {
             graph,
+            ports: graph.inputs(),
             weights: None,
         }
     }
@@ -495,9 +505,7 @@ impl Compiler<'_> {
                     return Err("GatherND expects one packed ArgMax index per batch".into());
                 }
                 let flat = self.b.reshape(&x, [batch * seq, width])?;
-                let table = self.b.transpose(&flat, [1, 0])?;
-                let selected = self.b.gather(&table, &indices, 1)?;
-                Ok(self.b.transpose(&selected, [1, 0])?)
+                movement::selected_rows(&self.b, &flat, &indices)
             }
             "Less" | "Greater" | "LessOrEqual" | "GreaterOrEqual"
                 if private_comparison(g, n, out) =>
@@ -894,6 +902,15 @@ pub(super) fn plan(g: &Graph) -> nxrt_ep_api::Result<lower::Plan> {
 // Only explicit low-precision projection chains may use FP16 compute.
 // A graph boundary or any other consumer must retain its declared type.
 fn projection_result(g: &Graph, n: &Node, v: ValueId) -> bool {
+    if n.op_type == "Gather" {
+        let [Some(table), Some(_)] = *n.inputs() else {
+            return false;
+        };
+        return g.is_constant_initializer(table)
+            && g.value(table).dtype() == DataType::Float16
+            && g.value(v).dtype() == DataType::Float16
+            && private_fp32_consumers(g, v);
+    }
     let dtype = g.value(v).dtype();
     matches!(dtype, DataType::Float16 | DataType::BFloat16)
         && !g.value(v).is_graph_output()
@@ -987,7 +1004,7 @@ fn promoted_inputs(
     g: &Source,
     order: &[nxrt_ir::NodeId],
     masks: &HashMap<ValueId, (usize, mask::Visibility)>,
-    indices: &HashMap<ValueId, usize>,
+    indices: &HashMap<ValueId, Transform>,
     offsets: &HashMap<ValueId, (usize, mask::Offsets)>,
 ) -> Result<HashSet<ValueId>> {
     // INT64 feeds can be cast once while writing the input surface
@@ -1172,6 +1189,7 @@ pub(super) fn borrowed_plan(
     }
     let mut plan = build_source(&Source {
         graph: &private,
+        ports: g.inputs(),
         weights: Some(weights),
     })
     .map_err(error)?;
@@ -1236,7 +1254,12 @@ fn build_source(g: &Source) -> Result<lower::Plan> {
     let indices = g
         .inputs()
         .iter()
-        .filter_map(|&id| movement::index_rows(g, id).map(|n| (id, n)))
+        .filter_map(|&id| {
+            movement::index_rows(g, id)
+                .map(Transform::Indices)
+                .or_else(|| movement::embedding_feed(g, id))
+                .map(|t| (id, t))
+        })
         .collect::<HashMap<_, _>>();
     let selectors = order
         .iter()
@@ -1367,7 +1390,10 @@ fn build_source(g: &Source) -> Result<lower::Plan> {
         if g.is_initializer(id) && g.uses(id).is_empty() && !g.value(id).is_graph_output() {
             continue;
         }
-        if let Some(&rows) = indices.get(&id) {
+        if let Some(Transform::Embedding { .. }) = indices.get(&id) {
+            continue;
+        }
+        if let Some(&Transform::Indices(rows)) = indices.get(&id) {
             let port = match dims(g, id)?[..] {
                 [] => c.b.placeholder([1], ane::DataType::UInt16)?,
                 [n] => c.b.placeholder([n], ane::DataType::UInt16)?,
@@ -1462,6 +1488,25 @@ fn build_source(g: &Source) -> Result<lower::Plan> {
         }
         let out = n.outputs()[0].unwrap();
         if !live.contains(&out) {
+            continue;
+        }
+        if n.op_type == "Gather"
+            && let Some(t @ Transform::Embedding { .. }) = indices.get(&input(n, 1)?)
+        {
+            let ids = input(n, 1)?;
+            let slot = g
+                .inputs()
+                .iter()
+                .position(|&v| v == ids)
+                .ok_or("missing embedding indices")?;
+            let shape = dims(g, out)?;
+            let port = match shape[..] {
+                [batch, len, width] => c.b.placeholder([batch, len, width], Float32)?,
+                [len, width] => c.b.placeholder([len, width], Float32)?,
+                _ => return Err("expected vector or matrix embedding indices".into()),
+            };
+            inputs.insert(port, (slot, Some(t.clone())));
+            c.values.insert(out, port);
             continue;
         }
         if let Some((slot, rows)) = scatters.get(&out) {
