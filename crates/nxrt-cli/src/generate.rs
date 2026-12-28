@@ -1,3 +1,6 @@
+mod image;
+pub(super) use image::ImageArgs;
+
 use std::io::{self, IsTerminal};
 use std::path::Path;
 
@@ -28,6 +31,9 @@ pub(super) fn generate(
     args.cpu.apply().map_err(anyhow::Error::msg)?;
     let model_dir = resolve_model_dir(&args.model)?;
     let profile = RunProfile::new(model_dir.display().to_string());
+    if let Some(path) = &args.image_generation.output {
+        return image::render(&model_dir, &args, prompt, path, profiling, profile);
+    }
     let output_kind = GenerateOutputKind::Text;
     let input_mode = input_mode(io::stdin().is_terminal(), io::stdout().is_terminal());
     let show_stats = initial_generate_show_stats(input_mode, args.no_stats, output_kind);

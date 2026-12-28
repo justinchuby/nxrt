@@ -85,3 +85,80 @@ fn generate_prompt_selection_errors_name_both_spellings() {
         );
     }
 }
+
+#[test]
+fn image_workflow_uses_declared_output_and_pixel_range() -> anyhow::Result<()> {
+    use nxrt_metadata::{
+        LiteralValue, MetadataBuilder, PixelValueRange, ScalarValue, TensorContract,
+        TensorDimension, WorkflowBuilder, WorkflowOutputRole,
+    };
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let graph = "rgb.onnx.textproto";
+    let tensor = "type { tensor_type { elem_type: 1 shape {
+        dim { dim_value: 1 } dim { dim_value: 3 } dim { dim_value: 1 } dim { dim_value: 2 }
+    } } }";
+    std::fs::write(
+        root.join(graph),
+        format!(
+            r#"
+        ir_version: 11
+        opset_import {{ version: 29 }}
+        graph {{
+            name: "rgb"
+            node {{ input: "x" output: "pixels" op_type: "Identity" }}
+            input {{ name: "x" {tensor} }}
+            output {{ name: "pixels" {tensor} }}
+        }}"#
+        ),
+    )?;
+    let shape = TensorContract::new("float32", [1, 3, 1, 2].map(TensorDimension::Fixed));
+    let mut ports = WorkflowBuilder::new()
+        .literal_input(
+            "x",
+            shape.clone(),
+            LiteralValue::Elements(
+                [1., -1., -1., 1., -1., -1.]
+                    .map(ScalarValue::Float)
+                    .to_vec(),
+            ),
+        )
+        .output("pixels", WorkflowOutputRole::Image, shape)
+        .build_unexpanded();
+    ports.outputs.get_mut("pixels").unwrap().value_range = Some(PixelValueRange::NegativeOneToOne);
+    let workflow =
+        WorkflowBuilder::single_onnx_component("paint", graph, ports.inputs, ports.outputs)
+            .build()?;
+    let metadata = MetadataBuilder::new()
+        .workflow(workflow)
+        .build_and_validate()?;
+    std::fs::write(
+        root.join("inference_metadata.json"),
+        serde_json::to_vec(&metadata)?,
+    )?;
+    let path = root.join("render.png");
+    let args = [
+        "generate",
+        root.to_str().unwrap(),
+        "test",
+        "--device",
+        "cpu",
+        "--width",
+        "2",
+        "--height",
+        "1",
+        "--output",
+        path.to_str().unwrap(),
+    ];
+    let output = run_cli(&args);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let rgb = image::open(&path)?.into_rgb8();
+    assert_eq!(rgb.dimensions(), (2, 1));
+    assert_eq!(rgb.into_raw(), [255, 0, 0, 0, 255, 0]);
+    assert!(!run_cli(&args).status.success());
+    Ok(())
+}

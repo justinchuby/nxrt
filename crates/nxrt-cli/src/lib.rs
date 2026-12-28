@@ -343,6 +343,9 @@ struct AttachmentArgs {
 
 #[derive(Debug, Args)]
 struct GenerateArgs {
+    #[command(flatten)]
+    image_generation: generate::ImageArgs,
+
     /// Maximum raw decoded PCM work and resident PCM bytes per audio attachment.
     #[arg(long, default_value_t = nxrt_preprocess::audio::AudioDecodeLimits::APPLICATION_POLICY.max_decoded_bytes)]
     max_decoded_audio_bytes: std::num::NonZeroUsize,
@@ -1126,6 +1129,38 @@ mod tests {
     #[test]
     fn generate_rejects_model_flag() {
         assert!(Cli::try_parse_from(["nxrt", "generate", "--model", "./m", "hi"]).is_err());
+    }
+
+    #[test]
+    fn generate_image_controls_require_an_output_and_reject_text_flags() {
+        let parse = |extra: &[&str]| {
+            Cli::try_parse_from(
+                ["nxrt", "generate", "./m", "sunset"]
+                    .into_iter()
+                    .chain(extra.iter().copied()),
+            )
+        };
+        assert!(parse(&["--seed", "42"]).is_err());
+        assert!(parse(&["--output", "a.png", "--steps", "0"]).is_err());
+        assert!(parse(&["--output", "a.png", "--stream"]).is_err());
+        assert!(parse(&["--output", "a.png", "--temperature", "0.5"]).is_err());
+        assert!(
+            parse(&[
+                "--output",
+                "a.png",
+                "--width",
+                "192",
+                "--height",
+                "128",
+                "--steps",
+                "2",
+                "--guidance-scale",
+                "4.5",
+                "--seed",
+                "18446744073709551615"
+            ])
+            .is_ok()
+        );
     }
 
     #[test]
