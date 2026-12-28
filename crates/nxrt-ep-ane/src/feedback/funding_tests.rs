@@ -75,15 +75,46 @@ fn reject_device_funding_and_release_partial_host_capacity() {
 fn preflight_counts_the_last_partial_surface_page() {
     let spec = TensorSpec::new("", &[1, 1, 1, 8224], ane::DataType::Float16).unwrap();
     let requested = spec.requested_surface_bytes();
-    let physical = spec.allocate().unwrap().allocation_size();
-    assert!(physical > requested);
-    assert_eq!(physical, spec.surface_page_bytes());
+    let reserved = spec.surface_page_bytes();
+    assert!(requested < reserved);
     let mut budget = Budget {
-        limit: physical - 1,
+        limit: reserved - 1,
         used: 0,
     };
     assert!(budget.charge(&spec, 1).is_err());
-    budget.limit = physical;
+    assert!(budget.allocate(&spec, true).is_err());
+    assert_eq!(budget.used, 0);
+    budget.limit = reserved;
     budget.charge(&spec, 1).unwrap();
-    assert_eq!(budget.used, physical);
+    assert_eq!(budget.used, reserved);
+    for funded in [true, false] {
+        budget.used = 0;
+        let data = budget.allocate(&spec, funded).unwrap();
+        assert!((requested..=reserved).contains(&data.allocation_size()));
+        assert_eq!(budget.used, reserved);
+    }
+}
+
+#[test]
+fn feedback_checks_addressable_bytes_separately_from_page_grants() {
+    let spec = TensorSpec::new("", &[1, 1, 1, 8224], ane::DataType::Float16).unwrap();
+    let requested = spec.requested_surface_bytes();
+    let reserved = spec.surface_page_bytes();
+    let mut budget = Budget {
+        limit: 2 * reserved,
+        used: 0,
+    };
+    for funded in [true, false] {
+        assert!(
+            budget
+                .account_surface(&spec, requested - 1, funded)
+                .is_err()
+        );
+    }
+    assert!(budget.account_surface(&spec, reserved + 1, true).is_err());
+    assert_eq!(budget.used, 0);
+    budget.account_surface(&spec, requested, true).unwrap();
+    assert_eq!(budget.used, reserved);
+    assert!(budget.account_surface(&spec, reserved + 1, false).is_err());
+    assert_eq!(budget.used, reserved);
 }
