@@ -114,8 +114,8 @@ fn constant<'a>(g: &'a Source<'_>, id: ValueId, dtype: DataType) -> Result<Const
 }
 fn ints(g: &Source, id: ValueId) -> Result<Vec<i64>> {
     let w = constant(g, id, DataType::Int64)?;
-    if w.dims.len() > 1 || w.data.len() > 8 * 8 {
-        return Err("expected scalar or short INT64 metadata for rank <=4".into());
+    if w.dims.len() > 1 || w.data.len() > 10 * 8 {
+        return Err("expected scalar or short INT64 metadata for rank <=5".into());
     }
     Ok(w.data
         .chunks_exact(8)
@@ -1145,7 +1145,7 @@ fn build_source(g: &Source) -> Result<lower::Plan> {
                         let op = g.node(consumer);
                         slot == 0
                             && (op.op_type == "Reshape"
-                                || (matches!(op.op_type.as_str(), "Transpose" | "Conv")
+                                || (matches!(op.op_type.as_str(), "Transpose" | "Conv" | "Pad")
                                     && op.output_values().all(|v| !live.contains(&v))))
                     }) =>
             {

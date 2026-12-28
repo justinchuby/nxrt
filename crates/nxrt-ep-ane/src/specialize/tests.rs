@@ -4435,11 +4435,33 @@ fn pad_selected_axes_validate_metadata_and_mask_layout() {
     args[1] = Some(pads);
     mask.replace_node(NodeId(0), n.with_inputs(args));
     let mask = with_pad_axes(mask, &[-1], false);
+    let mut edge = mask.clone();
+    edge.node_mut(NodeId(0))
+        .attributes_mut()
+        .insert("mode".into(), Attribute::String(b"edge".to_vec()));
+    assert!(plan(&edge).is_err());
     let plan = plan(&mask).unwrap();
     assert!(
         plan.inputs
             .values()
             .any(|input| matches!(input, (0, Some(Transform::Mask(_)))))
+    );
+}
+
+#[test]
+#[ignore = "requires Apple Neural Engine"]
+fn native_edge_pad_replicates_selected_axes() {
+    let mut g = sequence_pad(&[2, 3], &[2, 1, 1, 0], &[3, 6]);
+    g.node_mut(NodeId(0))
+        .attributes_mut()
+        .insert("mode".into(), Attribute::String(b"edge".to_vec()));
+    let g = with_pad_axes(g, &[-1, 0], true);
+    let actual = run_native(g, &[&[1., 2., 3., 4., 5., 6.]]);
+    assert_eq!(
+        actual[0],
+        [
+            1., 1., 1., 2., 3., 3., 1., 1., 1., 2., 3., 3., 4., 4., 4., 5., 6., 6.
+        ]
     );
 }
 
@@ -4644,6 +4666,69 @@ fn video_patch_graph(kt: usize, frames_first: bool) -> Graph {
     let out = op(&mut g, "Reshape", &[y, dims], &[2, 3, 24 / kt], &[]);
     g.add_output(out);
     g
+}
+
+fn padded_patch(mode: &str, pads: &[i64]) -> Graph {
+    let mut g = video_patch_graph(2, false);
+    let padded = g.inputs()[0];
+    let src = g.create_value(DataType::Float32, static_shape([2, 3, 2, 3, 3]));
+    g.set_inputs(vec![src]);
+    let sizes = weight(&mut g, DataType::Int64, &[pads.len()], pads);
+    let mut pad = Node::new(NodeId(0), "Pad", vec![Some(src), Some(sizes)], vec![padded]);
+    pad.attributes
+        .insert("mode".into(), Attribute::String(mode.as_bytes().to_vec()));
+    g.insert_node(pad);
+    g
+}
+
+const VIDEO_PADS: [i64; 10] = [0, 0, 1, 1, 1, 0, 0, 1, 0, 2];
+
+#[test]
+fn video_patch_validates_edge_and_constant_padding() {
+    for mode in ["edge", "constant"] {
+        let mut g = padded_patch(mode, &VIDEO_PADS);
+        build(&g).unwrap();
+        let pad = g.nodes().values().find(|n| n.op_type == "Pad").unwrap();
+        g.add_input(pad.inputs()[1].unwrap());
+        assert!(build(&g).is_err());
+    }
+    for index in [0, 1, 2, 3, 4] {
+        let mut pads = VIDEO_PADS;
+        pads[index] += 1;
+        assert!(build(&padded_patch("edge", &pads)).is_err());
+    }
+    assert!(build(&padded_patch("reflect", &VIDEO_PADS)).is_err());
+    let mut cropped = VIDEO_PADS;
+    cropped[4] = -1;
+    cropped[9] = 4;
+    assert!(build(&padded_patch("edge", &cropped)).is_err());
+}
+
+#[test]
+#[ignore = "requires Apple Neural Engine"]
+fn native_video_patch_pads_each_frame_and_clamps_time() {
+    let data: Vec<_> = (0..2 * 3 * 2 * 3 * 3).map(|i| i as f32 + 1.).collect();
+    for mode in ["edge", "constant"] {
+        let mut expanded = Vec::new();
+        for plane in data.chunks_exact(18) {
+            for t in 0usize..4 {
+                for h in 0usize..4 {
+                    for w in 0usize..6 {
+                        let inside = (1..=2).contains(&t) && h > 0 && (1..=3).contains(&w);
+                        expanded.push(if inside || mode == "edge" {
+                            plane[(t.clamp(1, 2) - 1) * 9 + h.saturating_sub(1) * 3 + w.clamp(1, 3)
+                                - 1]
+                        } else {
+                            0.
+                        });
+                    }
+                }
+            }
+        }
+        let expected = run_native(video_patch_graph(2, false), &[&expanded]);
+        let actual = run_native(padded_patch(mode, &VIDEO_PADS), &[&data]);
+        assert_eq!(actual, expected, "{mode}");
+    }
 }
 
 #[test]

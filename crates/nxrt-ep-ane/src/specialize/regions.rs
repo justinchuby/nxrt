@@ -376,6 +376,8 @@ impl Region {
                     && tr.attr("perm").and_then(|a| a.as_ints()) == Some(&[0, 2, 1, 3, 4][..])
                 {
                     input(tr, 0)?
+                } else if let Ok(pad) = prev(x, "Pad") {
+                    input(pad, 0)?
                 } else {
                     x
                 };
