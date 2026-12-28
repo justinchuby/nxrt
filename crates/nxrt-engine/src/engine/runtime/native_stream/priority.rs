@@ -2,6 +2,7 @@
 use super::*;
 
 pub(super) struct PausedNativeResponse {
+    pub(super) version: NativeSessionVersion,
     pub(super) cursor: NativeGenerationCursor,
     pub(super) pending_prefix: Option<PendingNativePrefix>,
     pub(super) budget_cap: Option<GenerationBudgetCap>,
@@ -193,6 +194,14 @@ impl Engine {
         mut response: PausedNativeResponse,
         paused: &mut Option<PausedNativeResponse>,
     ) -> anyhow::Result<Option<GenerateResult>> {
+        // Another owner may have run while this cursor was parked. Prove
+        // the exact published history before admission or any decoder work.
+        if response.version.session_id() != id
+            || self.native_state_at_version(response.version).is_err()
+        {
+            response.authority.cancel();
+            return Err(NativeSessionConflict { session: id }.into());
+        }
         let identity = self.ensure_native_session_dispatchable(id)?;
         let target = NativeSessionTarget::Conversation(id);
         let next = self.next_native_commit_version(id)?;
@@ -232,6 +241,11 @@ impl Engine {
         };
         match continuation {
             NativeQuantumContinuation::Continue(cursor) => {
+                response.version = NativeSessionVersion::capture(
+                    self.session_fork_origin,
+                    id,
+                    &self.native_sessions[&id],
+                );
                 response.cursor = cursor;
                 *paused = Some(response);
                 Ok(None)
@@ -299,6 +313,44 @@ mod tests {
         }
         assert_eq!(store.stats().puts, 1);
         assert_eq!(store.stats().ram_blocks, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn restored_history_invalidates_a_paused_cursor_even_at_identical_tokens() -> anyhow::Result<()>
+    {
+        let root =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-llm");
+        let mut engine = Engine::from_dir(&root, EngineConfig::default())?;
+        let id = engine.create_session()?;
+        let mut request = GenerateRequest::new(GeneratePrompt::TokenIds(vec![2, 4, 3]));
+        request.options.max_new_tokens = 3;
+        request.options.stop_on_eos = false;
+        let mut paused = None;
+        engine.start_priority_response(
+            PrioritizedGenerateRequest {
+                session_id: id,
+                request,
+                priority: Priority::Low,
+            },
+            &mut paused,
+        )?;
+        engine.scheduler.complete(id);
+        let checkpoint = engine.checkpoint_native_session(id)?;
+        engine.restore_native_session_checkpoint(&checkpoint)?;
+        let current = engine.native_session_version(id)?;
+        assert_ne!(checkpoint.version(), current);
+        let before = engine.native_session.as_ref().unwrap().current_len();
+        let err = engine
+            .resume_priority_response(id, paused.take().unwrap(), &mut paused)
+            .unwrap_err();
+        assert!(err.is::<NativeSessionConflict>(), "{err:#}");
+        assert!(paused.is_none());
+        assert_eq!(engine.native_session_version(id)?, current);
+        assert_eq!(
+            engine.native_session.as_ref().unwrap().current_len(),
+            before
+        );
         Ok(())
     }
 
