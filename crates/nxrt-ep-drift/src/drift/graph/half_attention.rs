@@ -103,8 +103,17 @@ MAIN_FUNCTION($0) {{
   device const {elem}* k = reinterpret_cast<device const {elem}*>(args.key.GetHandle()) + ki;
   device const {elem}* v = reinterpret_cast<device const {elem}*>(args.value.GetHandle()) + ki;
   device {elem}* out = reinterpret_cast<device {elem}*>(args.output.GetHandle()) + qi;
-  threadgroup float scores[8][32];
-  threadgroup float factor[8][8];
+  alignas(16) threadgroup float scores[8*32];
+  // Recover the source lane for each matrix element once, without
+  // assuming a particular SIMD matrix layout.
+  scores[lane] = float((lane/8)*4);
+  scores[32+lane] = float((lane/8+4)*4);
+  simdgroup_barrier(mem_flags::mem_threadgroup);
+  simdgroup_float8x8 source;
+  simdgroup_load(source, scores, 8);
+  ushort src0=ushort(source.thread_elements()[0]);
+  ushort src1=ushort(source.thread_elements()[1]);
+  simdgroup_barrier(mem_flags::mem_threadgroup);
   simdgroup_{elem}8x8 query_tile[{blocks}];
   simdgroup_float8x8 acc[{blocks}];
   #pragma unroll
@@ -126,44 +135,52 @@ MAIN_FUNCTION($0) {{
         simdgroup_load(kt,k+(start+j)*{kv_stride}*{width}+d*8,{kv_stride}*{width},ulong2(0),true);
         simdgroup_multiply_accumulate(dot,query_tile[d],kt,dot);
       }}
-      simdgroup_store(dot,&scores[0][j],32);
+      simdgroup_store(dot,scores+j,32);
     }}
     simdgroup_barrier(mem_flags::mem_threadgroup);
-    float p[8];
+    // Each lane owns eight consecutive scores. Vectorize the transfers
+    // but keep the scalar maximum and sum in their original order.
+    threadgroup float4* score4 = reinterpret_cast<threadgroup float4*>(scores + row*32 + col);
+    float4 p[2];
     float next = peak;
     #pragma unroll
-    for (int i=0;i<8;++i) {{
-      p[i] = start + col + i < offset ? -INFINITY : scores[row][col+i]*{scale:e}f;
-      next=max(next,p[i]);
+    for (int i=0;i<2;++i) {{
+      p[i] = score4[i]*{scale:e}f;
+      #pragma unroll
+      for(int j=0;j<4;++j) {{
+        if (start+col+i*4+j<offset) p[i][j]=-INFINITY;
+        next=max(next,p[i][j]);
+      }}
     }}
     next=max(next,simd_shuffle_xor(next,1));
     next=max(next,simd_shuffle_xor(next,2));
     float decay=exp(peak-next);
     float mass=0.0f;
     #pragma unroll
-    for(int i=0;i<8;++i) {{
-      float w=exp(p[i]-next);
-      mass+=w;
-      scores[row][col+i]=w;
+    for(int i=0;i<2;++i) {{
+      float4 w=exp(p[i]-next);
+      #pragma unroll
+      for(int j=0;j<4;++j) mass+=w[j];
+      score4[i]=w;
     }}
     mass+=simd_shuffle_xor(mass,1);
     mass+=simd_shuffle_xor(mass,2);
     norm=fma(norm,decay,mass);
     peak=next;
-    factor[row][(lane&3)*2]=decay;
-    factor[row][(lane&3)*2+1]=decay;
+    // The four lanes for each row now agree. Broadcast the row's
+    // decay directly to the two accumulator elements owned by this lane.
+    float f0 = simd_shuffle(decay,src0);
+    float f1 = simd_shuffle(decay,src1);
     simdgroup_barrier(mem_flags::mem_threadgroup);
-    simdgroup_float8x8 f;
-    simdgroup_load(f,&factor[0][0],8);
     #pragma unroll
     for (int d=0;d<{blocks};++d) {{
-      acc[d].thread_elements()[0]*=f.thread_elements()[0];
-      acc[d].thread_elements()[1]*=f.thread_elements()[1];
+      acc[d].thread_elements()[0]*=f0;
+      acc[d].thread_elements()[1]*=f1;
     }}
     #pragma unroll
     for(int j=0;j<32;j+=8) {{
       simdgroup_float8x8 prob;
-      simdgroup_load(prob,&scores[0][j],32);
+      simdgroup_load(prob,scores+j,32);
       #pragma unroll
       for(int d=0;d<{blocks};++d) {{
         simdgroup_{elem}8x8 val;
@@ -176,16 +193,13 @@ MAIN_FUNCTION($0) {{
     }}
     simdgroup_barrier(mem_flags::mem_threadgroup);
   }}
-  factor[row][(lane&3)*2]=norm;
-  factor[row][(lane&3)*2+1]=norm;
-  simdgroup_barrier(mem_flags::mem_threadgroup);
-  simdgroup_float8x8 denom;
-  simdgroup_load(denom,&factor[0][0],8);
+  float den0 = simd_shuffle(norm,src0);
+  float den1 = simd_shuffle(norm,src1);
   #pragma unroll
   for(int d=0;d<{blocks};++d) {{
     simdgroup_{elem}8x8 result;
-    result.thread_elements()[0]={elem}(acc[d].thread_elements()[0]/denom.thread_elements()[0]);
-    result.thread_elements()[1]={elem}(acc[d].thread_elements()[1]/denom.thread_elements()[1]);
+    result.thread_elements()[0]={elem}(acc[d].thread_elements()[0]/den0);
+    result.thread_elements()[1]={elem}(acc[d].thread_elements()[1]/den1);
     simdgroup_store(result,out+d*8,{q_stride}*{width});
   }}
 }}
@@ -729,6 +743,11 @@ mod tests {
             for (dims, causal, right, sequence_first) in [
                 // The last block overlaps 31 and 19 keys respectively.
                 ([1, 2, 1, 8, 33, 8, 8], false),
+                // Exercise both sides of vector boundaries and multiple query tiles.
+                ([1, 2, 1, 24, 35, 16, 16], false),
+                ([1, 2, 1, 16, 36, 24, 24], false),
+                ([1, 2, 1, 16, 37, 64, 64], false),
+                ([1, 2, 2, 8, 63, 80, 80], false),
                 ([2, 4, 2, 16, 77, 40, 40], false),
                 ([2, 4, 2, 16, 128, 40, 40], false),
                 ([1, 2, 2, 8, 160, 128, 128], false),
