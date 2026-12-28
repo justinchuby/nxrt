@@ -72,6 +72,16 @@ pub fn import_stable_audio(
     budget: GraphLimits,
     admission: Arc<dyn ExternalMappingAdmission>,
 ) -> Result<ComponentGraph> {
+    Ok(stable_audio(dir, config, limits, budget, admission)?.0)
+}
+
+pub(super) fn stable_audio(
+    dir: &Path,
+    config: Limits,
+    limits: WeightLimits,
+    budget: GraphLimits,
+    admission: Arc<dyn ExternalMappingAdmission>,
+) -> Result<(ComponentGraph, [usize; 3])> {
     let source = Component::read(
         dir.into(),
         Role::Denoiser,
@@ -164,7 +174,10 @@ pub fn import_stable_audio(
         blocks,
     }
     .build(budget)?;
-    b.finish(graph, inspected, admission)
+    Ok((
+        b.finish(graph, inspected, admission)?,
+        [1, c.in_channels, c.sample_size],
+    ))
 }
 pub mod ace;
 pub mod adaptive;
