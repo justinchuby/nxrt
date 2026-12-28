@@ -182,6 +182,8 @@ impl StagePreparation {
     /// Bind a pinned index for [session preparation](nxrt_session::SessionResources::ep_context_resolver).
     /// Absent and incompatible targets keep ordinary planning. Read,
     /// authorization, installation and restore failures abort the build.
+    /// A clean plugin mismatch can select the source only with explicit
+    /// [host approval](nxrt_session::SessionResources::replan_incompatible_ep_context).
     pub fn resolver(
         self,
         artifacts: GraphArtifacts,

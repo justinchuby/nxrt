@@ -35,10 +35,7 @@ fn embedded_claim(graph: &Graph) -> Result<Option<&str>> {
 }
 
 /// An authenticated external claim can add a constraint, never replace one.
-pub(super) fn required_claim<'a>(
-    graph: &'a Graph,
-    external: Option<&'a str>,
-) -> Result<Option<&'a str>> {
+fn required_claim<'a>(graph: &'a Graph, external: Option<&'a str>) -> Result<Option<&'a str>> {
     let embedded = embedded_claim(graph)?;
     if embedded.is_some() && external.is_some() && embedded != external {
         return Err(nxrt_loader::LoaderError::EpContext(format!(
@@ -46,6 +43,48 @@ pub(super) fn required_claim<'a>(
         )).into());
     }
     Ok(embedded.or(external))
+}
+
+impl crate::SessionBuilder {
+    /// None is an explicit, host-approved source replan. Every other
+    /// failure must survive intact, including a failed validator call.
+    pub(super) fn admit_embedded_context(
+        &self,
+        source: &Graph,
+        provider: &crate::Provider,
+        wrapper: &[u8],
+        compatibility: Option<&str>,
+        replan: Option<&crate::ReplanContext>,
+    ) -> Result<Option<(Graph, Arc<nxrt_loader::WeightStore>)>> {
+        if crate::epcontext_cache::has_context(source) {
+            return Err(nxrt_loader::LoaderError::EpContext(
+                "embedded restore requires an ordinary source, supply the original tensor graph"
+                    .into(),
+            )
+            .into());
+        }
+        let (mut compiled, owner) =
+            nxrt_loader::load_inline_model_bytes(wrapper, &self.load_limits)?;
+        require_embedded(&compiled)?;
+        if let Some(info) = required_claim(&compiled, compatibility)? {
+            let plugin = provider
+                .as_any()
+                .and_then(|p| p.downcast_ref::<crate::PluginExecutionProvider>());
+            if !crate::epcontext_cache::plugin_supports_target(plugin, info)? {
+                let authorize = replan.ok_or_else(|| nxrt_loader::LoaderError::EpContext(
+                    "embedded context compatibility check failed (unsupported target), select a matching plugin and device or rebuild from source".into()
+                ))?;
+                // A negative target verdict must not hide malformed state,
+                // missing payloads, dangling contexts or a different boundary.
+                let rejected = info.to_owned();
+                self.prepare_signature(&mut compiled, Some(source))?;
+                validate_ep_context_nodes_before_plugin(&compiled, Path::new(""))?;
+                authorize(&rejected).map_err(SessionError::ExecutionPolicy)?;
+                return Ok(None);
+            }
+        }
+        Ok(Some((compiled, owner)))
+    }
 }
 
 /// One pending export per actual tensor stage. Only the builder can deliver it.

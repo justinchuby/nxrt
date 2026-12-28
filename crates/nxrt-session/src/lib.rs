@@ -848,6 +848,8 @@ pub type ContextResolution =
 type ResolveContext =
     dyn Fn(&nxrt_ir::Graph, &nxrt_loader::WeightStore) -> ContextResolution + Send + Sync;
 
+type ReplanContext =
+    dyn Fn(&str) -> std::result::Result<(), Box<dyn std::error::Error + Send + Sync>> + Send + Sync;
 type CaptureContext = dyn Fn(
         StageFingerprint,
         EmbeddedEpContext,
@@ -864,6 +866,7 @@ pub struct SessionResources {
     weights: Option<SharedWeightGroup>,
     resolve_context: Option<std::sync::Arc<ResolveContext>>,
     capture_context: Option<std::sync::Arc<CaptureContext>>,
+    replan_context: Option<std::sync::Arc<ReplanContext>>,
 }
 
 impl From<ExecutionProviderOrder> for SessionResources {
@@ -873,6 +876,7 @@ impl From<ExecutionProviderOrder> for SessionResources {
             weights: None,
             resolve_context: None,
             capture_context: None,
+            replan_context: None,
         }
     }
 }
@@ -909,9 +913,30 @@ impl SessionResources {
         self
     }
 
+    /// Authorize source planning when the primary plugin explicitly reports
+    /// an incompatible target for a resolver-selected, authenticated wrapper.
+    /// The callback receives the exact rejected claim. Return an error to
+    /// veto recompilation. The default is to fail preparation.
+    ///
+    /// A validator failure, unavailable validator, malformed wrapper, host
+    /// denial or compilation error is always fatal. The original provider
+    /// policy applies without a second lookup. Direct wrapper builds stay strict.
+    #[must_use]
+    pub fn replan_incompatible_ep_context(
+        mut self,
+        authorize: impl Fn(&str) -> std::result::Result<(), Box<dyn std::error::Error + Send + Sync>>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        self.replan_context = Some(std::sync::Arc::new(authorize));
+        self
+    }
+
     /// Require a self-contained EPContext from each tensor stage compiled on
-    /// a resolver miss. Requires a whole primary Device plugin. Incompatible
-    /// with overlays, disk caching, file export and compiled Host covers.
+    /// a resolver miss or authorized replan. Requires a whole primary Device
+    /// plugin. Incompatible with overlays, disk caching, file export and
+    /// compiled Host covers.
     ///
     /// Called after successful stage preparation and configured warmup, never
     /// on restore. Errors fail preparation. Stage callbacks can be concurrent.
@@ -938,6 +963,7 @@ impl SessionResources {
         let mut builder = InferenceSession::builder().execution_providers(self.providers.clone());
         builder.resolve_context = self.resolve_context.clone();
         builder.capture_context = self.capture_context.clone();
+        builder.replan_context = self.replan_context.clone();
         match &self.weights {
             Some(group) => builder.weight_sharing_group(group),
             None => builder,
@@ -1076,6 +1102,7 @@ pub struct SessionBuilder {
     ep_context_cache_dir: Option<PathBuf>,
     resolve_context: Option<std::sync::Arc<ResolveContext>>,
     capture_context: Option<std::sync::Arc<CaptureContext>>,
+    replan_context: Option<std::sync::Arc<ReplanContext>>,
     weight_sharing_group: Option<SharedWeightGroup>,
     weight_sharing_profile_name: Option<String>,
     placement_control: Option<PlacementControl>,
@@ -1654,6 +1681,24 @@ impl SessionBuilder {
         builder
     }
 
+    fn prepare_signature(
+        &self,
+        graph: &mut nxrt_ir::Graph,
+        source: Option<&nxrt_ir::Graph>,
+    ) -> Result<()> {
+        // A provider rewrite or dead-code elimination must never silently drop
+        // an experimental state requirement before its admission checks.
+        state::require_portable(graph)?;
+        executor::prepare_execution(graph)?;
+        apply_dimension_overrides(graph, &self.dimension_overrides)?;
+        if let Some(source) = source {
+            epcontext_cache::restore_boundary(source, graph)?;
+        } else {
+            shape_specialization::declare_varying_extents(graph, &self.varying_boundary_extents)?;
+        }
+        Ok(())
+    }
+
     fn build_prepared(
         mut self,
         sources: Option<&[nxrt_ir::parameter_overlay::ParameterSource]>,
@@ -1747,19 +1792,11 @@ impl SessionBuilder {
             model_path,
             metadata: model_metadata,
         } = self.load_model_source(&providers.primary)?;
-        // A provider rewrite or dead-code elimination must never silently drop
-        // an experimental state requirement before its admission checks.
-        state::require_portable(&graph)?;
-        executor::prepare_execution(&mut graph)?;
-        apply_dimension_overrides(&mut graph, &self.dimension_overrides)?;
-        if let ContextBuild::Restore(source) = context {
-            epcontext_cache::restore_boundary(source, &mut graph)?;
-        } else {
-            shape_specialization::declare_varying_extents(
-                &mut graph,
-                &self.varying_boundary_extents,
-            )?;
-        }
+        let restore = match context {
+            ContextBuild::Restore(source) => Some(source),
+            _ => None,
+        };
+        self.prepare_signature(&mut graph, restore)?;
 
         let parameter_inputs = if let Some(sources) = sources.filter(|sources| !sources.is_empty())
         {
@@ -1813,11 +1850,8 @@ impl SessionBuilder {
             },
             None => context,
         };
-        let capture = self
-            .capture_context
-            .take()
-            .filter(|_| matches!(context, ContextBuild::Source));
-        if (matches!(context, ContextBuild::Embedded { .. }) || capture.is_some())
+        let embedded = matches!(context, ContextBuild::Embedded { .. });
+        if (embedded || self.capture_context.is_some())
             && (!parameter_inputs.is_empty()
                 || self.compiled_host_placement.is_some()
                 || ep_context_config.enable
@@ -1827,8 +1861,29 @@ impl SessionBuilder {
                 "embedded restore or capture requires a single source, disable parameter overlays, compiled Host covers, context export and disk caching".into()
             ).into());
         }
-        // Match the resolver's coordinates, before lowering or placement.
-        let capture = if let Some(sink) = capture {
+        // Decide before changing the source graph or attaching shared weights.
+        // A rejected wrapper cannot influence the source plan or its fingerprint.
+        let admitted = if let ContextBuild::Embedded {
+            wrapper,
+            compatibility,
+        } = context
+        {
+            self.admit_embedded_context(
+                &graph,
+                &providers.primary,
+                wrapper,
+                compatibility,
+                self.replan_context
+                    .as_deref()
+                    .filter(|_| selected.is_some()),
+            )?
+        } else {
+            None
+        };
+        drop(selected);
+        let capture = if admitted.is_none()
+            && let Some(sink) = self.capture_context.take()
+        {
             Some(epcontext::StageCapture::new(
                 sink,
                 compute_stage_fingerprint(&graph, &weights)?,
@@ -1842,7 +1897,7 @@ impl SessionBuilder {
             && self.execution_resources.is_none()
             && self.varying_boundary_extents.is_empty()
             && self.ep_context_cache_dir.is_none()
-            && !matches!(context, ContextBuild::Embedded { .. });
+            && admitted.is_none();
 
         if let Some(admit_resources) = self.compiled_host_placement.take() {
             let mut session = self.build_compiled_host_cover(
@@ -1972,26 +2027,16 @@ impl SessionBuilder {
                 .all(|&ep| ep == nxrt_ep_api::EpId(0))
         });
 
-        if let ContextBuild::Embedded {
-            wrapper,
-            compatibility,
-        } = context
-        {
+        if let Some((compiled, owner)) = admitted {
             if !plan_allows_primary_plugin_cache || epcontext_cache::has_context(&graph) {
                 return Err(nxrt_loader::LoaderError::EpContext(
                     "embedded restore requires an ordinary source on the primary provider, supply the original tensor graph and compatible placement".into()
                 ).into());
             }
-            let (compiled, owner) =
-                nxrt_loader::load_inline_model_bytes(wrapper, &self.load_limits)?;
-            epcontext::require_embedded(&compiled)?;
             let primary = providers
                 .primary
                 .as_any()
                 .and_then(|any| any.downcast_ref::<PluginExecutionProvider>());
-            if let Some(info) = epcontext::required_claim(&compiled, compatibility)? {
-                epcontext_cache::require_compatible_plugin(primary, info)?;
-            }
             if let Some(plugin) = primary {
                 providers.primary = std::sync::Arc::new(plugin.without_ep_context_dump()?);
             }
