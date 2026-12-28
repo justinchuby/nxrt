@@ -345,15 +345,8 @@ fn rejection_and_page_exhaustion_do_not_publish_or_leak_candidates() -> anyhow::
     let quant = KvQuantConfig::homogeneous(KvDType::F32, 1);
     let bytes = PageTable::planned_pool_bytes(4, 1, &layers, Some(&quant));
     let governor = LedgerGovernor::new(LeaseLedger::new(0, bytes, 0));
-    let mut cache = PagedKvCache::new_leased(
-        4,
-        KvDType::F32,
-        layers,
-        1,
-        &governor,
-        Tier::Host,
-        HolderId::new(1),
-    )?;
+    let mut cache =
+        PagedKvCache::new_leased(4, quant, layers, 1, &governor, Tier::Host, HolderId::new(1))?;
     let parent = cache.create_sequence();
     cache.append_token_kv(
         parent,

@@ -295,8 +295,9 @@ such as `--jobs=4` go to Bazel. The suite uses Native CPU and local plugin
 fixtures with ORT disabled. No weights, live tools or accelerator are required.
 
 For paged KV, apply `KvQuantConfig::with_policy` before sizing the pool.
-An absent default preserves each source component. An explicit default
-selects the storage codec. Minimum precision rules can only widen it.
+An absent default preserves the source codec and any existing error bound.
+An explicit component default pairs the requested codec with its tolerance.
+Minimum precision rules can only widen the resulting storage type.
 A unit-scale E4M3FN row fits either 16-bit float format. FP16 and BF16
 together require FP32 to preserve both range and mantissa. Per-token
 scales can change the range, so combining a scaled codec with a different
@@ -304,6 +305,22 @@ encoding also selects FP32. Check the resolved per-layer plan with
 `PageTable::quant_config()`. The exact FP32 state reader rejects a narrower
 component before sharing. The migration test checks the recovered values
 and page bytes after a Host-backed cold round trip.
+
+For example, set `KvComponentPolicy::default` on keys to
+`Some((KvDType::Int8, KvErrorBound::new(0.001, 0.0)?))` and leave values
+unchanged. Use `KvErrorBound::EXACT` for zero numerical error. Pass the
+same resolved plan to `PageTable::planned_pool_bytes` and
+`PagedKvCache::new_leased`. A bounded conversion accepts a finite value
+when `|decoded - input| <= absolute + relative * |input|`. This limit
+applies to each submitted FP32 element, without making a claim about
+logits or the cumulative effect of earlier model operations.
+
+An ordinary write checks all converted rows before page allocation,
+copy-on-write or mutation. A sequential writer checks each complete layer
+before writing it. Retry the rejected layer or drop the reservation to
+abandon the token. Count-only appends cannot verify bounded rows. Checks
+recompute the round trip for policy-selected conversions, with no scratch
+tensor. Direct source codecs and unchanged FP32 rows skip this scan.
 
 The [agent traces](delta.md) cover a 32K prompt with 100 tool returns,
 a simulated wait with peer traffic and a middle edit. A separate recurrent

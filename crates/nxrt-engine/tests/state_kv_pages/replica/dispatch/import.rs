@@ -18,7 +18,7 @@ fn leased(layer: LayerTensorConfig, pages: usize) -> anyhow::Result<PagedKvCache
     let governor = LedgerGovernor::new(LeaseLedger::new(0, bytes, 0));
     Ok(PagedKvCache::new_leased(
         PAGE,
-        KvDType::F32,
+        quant,
         layers,
         pages,
         &governor,

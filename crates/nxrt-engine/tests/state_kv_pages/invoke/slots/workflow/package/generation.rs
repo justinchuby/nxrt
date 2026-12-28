@@ -804,7 +804,7 @@ fn generation_pool_pressure_reclaims_private_pages_and_retries_the_same_turn() -
     let ledger = LeaseLedger::new(0, 7 * 2 * 4 * 4, 0);
     let pool = nxrt_engine::native_decode::PagedKvStore::new(nxrt_kv::PagedKvCache::new_leased(
         2,
-        nxrt_kv::KvDType::F32,
+        nxrt_kv::KvQuantConfig::homogeneous(nxrt_kv::KvDType::F32, 1),
         vec![nxrt_kv::LayerTensorConfig::new(1, 2)],
         7,
         &LedgerGovernor::new(ledger.clone()),

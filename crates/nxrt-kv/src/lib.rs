@@ -44,7 +44,7 @@ pub use fp8::{Fp8Format, decode_f32 as decode_fp8, encode_f32 as encode_fp8};
 pub use local_tiered::{DiskTierConfig, LocalTieredConfig, LocalTieredConnector};
 pub use page_table::{
     DevicePageSpan, HostPageStore, HostPageStoreFactory, HostPageStoreView, HostPageStoreViewMut,
-    KvComponentPolicy, KvDType, KvKind, KvPageStore, KvPageStoreFactory, KvQuantAxis,
+    KvComponentPolicy, KvDType, KvErrorBound, KvKind, KvPageStore, KvPageStoreFactory, KvQuantAxis,
     KvQuantConfig, KvQuantPolicy, LayerKvDType, LayerPrecisionRule, LayerTensorConfig, Page,
     PageId, PageMigration, PageStats, PageStoreLayout, PageTable, PageTensorConfig, PageUsage,
     SequenceUsage,
@@ -378,6 +378,17 @@ pub enum KvError {
     InvalidKvLayer { layer: i32, num_layers: usize },
     #[error("Invalid KV quantization config: {0}")]
     InvalidQuantizationConfig(String),
+    #[error(
+        "KV {kind:?} layer {layer} head {head} channel {channel} cannot meet the {dtype:?} round-trip bound {bound:?}. Check for non-finite values, use higher precision or explicitly revise the bound"
+    )]
+    QuantizationBoundExceeded {
+        layer: usize,
+        kind: KvKind,
+        head: usize,
+        channel: usize,
+        dtype: KvDType,
+        bound: KvErrorBound,
+    },
     #[error("Page {0} not found")]
     PageNotFound(PageId),
     /// The KV `page_size` cannot serve as a PagedAttention `block_size`.
