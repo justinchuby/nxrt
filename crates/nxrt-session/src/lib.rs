@@ -197,6 +197,15 @@ mod error {
             source: nxrt_ep_api::EpError,
         },
         #[error(
+            "cannot allocate Host checkpoint field #{index} of a {bytes}-byte fixed state: {source}. Free Host capacity or retain the device version"
+        )]
+        CheckpointAllocation {
+            index: usize,
+            bytes: usize,
+            #[source]
+            source: nxrt_tensor::TensorError,
+        },
+        #[error(
             "resident handoff failed at slot {slot:?}: {source}. Discard this transfer and check both device runtimes"
         )]
         ResidentHandoff {

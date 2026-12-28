@@ -2883,14 +2883,39 @@ fn opaque_fp16_fields_share_one_publication() -> Result<()> {
     let payload = bits.map(f16::from_bits);
     let exact =
         nxrt_session::state::StateHandle::new(next.seed(&[view(&payload), view(&fill(-1.))])?);
-    let checkpoint = exact.pin()?.host_checkpoint(&host, 64)?;
+    // A complete Host cut must fit alongside every live IOSurface.
+    let memory = books.checkpoint_memory()?;
+    let resources =
+        nxrt_ep_cpu::CpuMemoryResources::default().with_buffer_memory(memory.clone())?;
+    let bounded = HostTensorAllocator::new(Arc::new(
+        nxrt_ep_cpu::CpuExecutionProvider::initialized_with_resources(resources)?,
+    ))?;
+    books.limit(total + 63);
+    let err = exact
+        .pin()?
+        .host_checkpoint(&bounded, 64)
+        .err()
+        .expect("second field must fail");
+    assert!(
+        matches!(
+            err,
+            nxrt_session::SessionError::CheckpointAllocation { index: 1, .. }
+        ),
+        "{err}"
+    );
+    books.check(total);
+    books.limit(total + 64);
+    let checkpoint = exact.pin()?.host_checkpoint(&bounded, 64)?;
+    books.check(total + 64);
     let rebound = next.take_over_checkpoint(&exact, &checkpoint, upload)?;
     rebound.pin()?.get().read(&mut [out(&mut a), out(&mut b)])?;
     assert_eq!(a.map(f16::to_bits), bits);
     assert_eq!(b, fill(-1.));
     drop(next);
-    books.check(bank);
+    drop(checkpoint);
+    books.check(bank + 64);
     drop(rebound);
+    memory.trim_idle(u64::MAX)?;
     books.check(0);
     // Keep just the compiled projection. Rebind with a fresh request
     // owner, two staging lanes and a separate bank per private result.

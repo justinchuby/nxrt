@@ -3,7 +3,7 @@
 //! after the last fallible device operation.
 use super::*;
 use crate::{
-    HostTensorAllocator, Tensor,
+    HostTensorAllocator, PendingHostTensor, Tensor,
     state::{BundleOwner, SharedStateInput, StateHandle, VersionPin},
 };
 use nxrt_ep_api::{DevicePtr, DevicePtrMut};
@@ -36,8 +36,8 @@ struct Field {
 // Tie the raw EP view's lifetime to the actual Host allocation as well as
 // the shape. The EP may only access this storage during the call.
 impl Field {
-    fn destination<'a>(&'a self, tensor: &'a mut Tensor) -> Result<TensorMut<'a>> {
-        let device = tensor.device();
+    fn destination<'a>(&'a self, tensor: &'a mut PendingHostTensor) -> Result<TensorMut<'a>> {
+        let device = tensor.tensor().device();
         let ptr = tensor.unique_host_bytes_mut()?.as_mut_ptr();
         Ok(TensorMut::new(
             DevicePtrMut(ptr.cast()),
@@ -75,6 +75,38 @@ pub(super) struct Slots {
     pub(super) bytes: usize,
     slots: Vec<Slot>,
     fields: Vec<Field>,
+}
+
+fn count_field(
+    input: &str,
+    field: &nxrt_ir::state::BundleField,
+    bytes: &mut usize,
+) -> Result<Vec<usize>> {
+    let shape = as_static_shape(&field.shape).ok_or_else(|| rejected(format!(
+        "field {:?} on {input:?} needs static extents for fixed feedback, use a guarded invocation",
+        field.name
+    )))?;
+    *bytes = checked_expected_bytes(field.dtype, &shape)
+        .and_then(|n| bytes.checked_add(n))
+        .ok_or_else(|| {
+            rejected(format!(
+                "fixed state size overflow at {input:?} field {:?}, reduce field extents",
+                field.name
+            ))
+        })?;
+    Ok(shape)
+}
+
+pub(super) fn local_bytes<'a>(
+    schema: impl Iterator<Item = (&'a str, &'a BundleSpec)>,
+) -> Result<usize> {
+    let mut bytes = 0;
+    for (input, spec) in schema {
+        for field in &spec.fields {
+            count_field(input, field, &mut bytes)?;
+        }
+    }
+    Ok(bytes)
 }
 
 impl Slots {
@@ -120,17 +152,7 @@ impl Slots {
                 )));
             };
             for f in &spec.fields {
-                let Some(shape) = as_static_shape(&f.shape) else {
-                    return Err(rejected(format!(
-                        "field {:?} on {input:?} needs static extents for fixed feedback, use a guarded invocation",
-                        f.name
-                    )));
-                };
-                bytes = checked_expected_bytes(f.dtype, &shape)
-                    .and_then(|n| bytes.checked_add(n))
-                    .ok_or_else(|| rejected(format!(
-                        "fixed state size overflow at {input:?} field {:?}, reduce field extents", f.name
-                    )))?;
+                let shape = count_field(input, f, &mut bytes)?;
                 let strides = compute_contiguous_strides(&shape).map_err(|e| {
                     rejected(format!(
                         "cannot lay out fixed field {:?} on {input:?}: {e}",
@@ -190,11 +212,22 @@ impl FixedBundleVersion {
     }
 
     fn read_slots(&self, host: &HostTensorAllocator, layout: &Slots) -> Result<StateSlots> {
+        // Acquire the whole cut before the first provider read. A late
+        // allocation or read failure must release even already-filled fields.
         let mut tensors = layout
             .fields
             .iter()
-            .map(|f| host.zeros(f.dtype, f.shape.clone()))
-            .collect::<std::result::Result<Vec<_>, _>>()?;
+            .enumerate()
+            .map(|(index, f)| {
+                host.zeros(f.dtype, f.shape.clone())
+                    .map(PendingHostTensor::new)
+                    .map_err(|source| SessionError::CheckpointAllocation {
+                        index,
+                        bytes: layout.bytes,
+                        source,
+                    })
+            })
+            .collect::<Result<Vec<_>>>()?;
         let mut outputs = tensors
             .iter_mut()
             .zip(&layout.fields)
@@ -202,7 +235,7 @@ impl FixedBundleVersion {
             .collect::<Result<Vec<_>>>()?;
         self.read(&mut outputs)?;
         drop(outputs);
-        let mut tensors = tensors.into_iter();
+        let mut tensors = tensors.into_iter().map(PendingHostTensor::publish);
         let mut values = Vec::with_capacity(layout.slots.len());
         for slot in &layout.slots {
             let spec = slot.binding.bundle_spec().expect("fixed bundle");
