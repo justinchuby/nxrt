@@ -814,6 +814,128 @@ fn resident_links_validate_names_authority_and_retire_declines() -> Result<()> {
 }
 
 #[test]
+fn named_results_fence_faults_and_retries_under_the_original_writer() -> Result<()> {
+    use std::{cell::Cell, rc::Rc};
+    struct Partial(Rc<Cell<usize>>);
+    impl FeedbackOutputs for Partial {
+        fn read(self: Box<Self>, outputs: &mut [TensorMut]) -> EpResult<()> {
+            self.0.set(self.0.get() + 1);
+            nxrt_ep_api::tensor::host::write_dense_bytes(&mut outputs[0], &[9; 16])?;
+            Err(EpError::KernelFailed("second output unavailable".into()))
+        }
+    }
+
+    let owner = BundleOwner::new();
+    let (_, mut first) = linked_pair(&owner)?;
+    let (_, mut last) = linked_pair(&owner)?;
+    let host = HostTensorAllocator::standalone();
+    let head = StateHandle::new(first.seed(&[view(&[7; 4]), view(&[2; 4])])?);
+    let old = head.pin()?;
+    let links = [
+        TensorLink {
+            output: "right",
+            input: "frame",
+        },
+        TensorLink {
+            output: "left",
+            input: "bias",
+        },
+    ];
+    let mut start = |last: &mut FixedBundleProgram, ticket| {
+        first
+            .plan_step(ticket)?
+            .submit(&host, Default::default(), &[view(&[0; 4]), view(&[1; 4])])?
+            .then_resident(last, &links)
+    };
+    #[derive(Clone, Copy)]
+    enum Fault {
+        Completion,
+        Cancel,
+        Read,
+    }
+    let reads = Rc::new(Cell::new(0));
+    for fault in [Fault::Completion, Fault::Cancel, Fault::Read] {
+        let ticket = head.reserve(old.version())?;
+        let receipt = ticket.receipt();
+        let cancel = ticket.cancellation();
+        let observed = reads.clone();
+        let mut driver = Driver::new(last.storage(), None);
+        driver.completion = Some(Box::new(move || {
+            match fault {
+                Fault::Completion => {
+                    return Err(EpError::KernelFailed("late completion failure".into()));
+                }
+                Fault::Cancel => {
+                    cancel.cancel();
+                }
+                Fault::Read => {}
+            }
+            Ok(CompletedFeedback {
+                state: Box::new(Snapshot(Arc::from([vec![9; 16], vec![8; 16]]))),
+                outputs: Box::new(Partial(observed)),
+            })
+        }));
+        last.kernel = Box::new(driver);
+        let pending = start(&mut last, ticket)?;
+        assert!(receipt.outcome().is_none());
+        let err = pending.finish_named(&host, 32).err().unwrap();
+        match fault {
+            Fault::Completion => {
+                assert!(err.to_string().contains("late completion failure"), "{err}")
+            }
+            Fault::Cancel => assert!(matches!(
+                err,
+                SessionError::StateConflict(StateConflict::Cancelled)
+            )),
+            Fault::Read => assert!(
+                err.to_string().contains("second output unavailable"),
+                "{err}"
+            ),
+        }
+        assert_eq!(reads.get(), usize::from(matches!(fault, Fault::Read)));
+        assert_eq!(receipt.outcome(), Some(&WriteOutcome::Aborted));
+        assert!(std::ptr::eq(head.pin()?.get(), old.get()));
+    }
+
+    // A ready result that loses its ticket cannot attach to the next
+    // reservation, even if the retry starts at exactly the same version.
+    let ticket = head.reserve(old.version())?;
+    let cancel = ticket.cancellation();
+    let stale = start(&mut last, ticket)?.finish_named(&host, 32)?;
+    cancel.cancel();
+    let retry = head.reserve(old.version())?;
+    let receipt = retry.receipt();
+    assert!(stale.publish().is_err());
+    let pending = start(&mut last, retry)?;
+    drop((first, last));
+    let ready = pending
+        .finish_named(&host, 32)?
+        .with_host_standby(&host, 32)?;
+    assert!(receipt.outcome().is_none());
+    let result = ready.publish()?;
+    assert_eq!(result.outputs.len(), 2);
+    for (name, n) in [("right", 7u32), ("left", 2u32)] {
+        assert_eq!(
+            result.outputs[name]
+                .as_tensor()
+                .unwrap()
+                .try_as_host_bytes()?,
+            n.to_ne_bytes().repeat(4)
+        );
+    }
+    assert_eq!(result.state.version().epoch(), 1);
+    assert_eq!(
+        result.state.host_standby().unwrap().version(),
+        result.state.version()
+    );
+    assert_eq!(
+        receipt.outcome(),
+        Some(&WriteOutcome::Published(result.state.version().clone()))
+    );
+    Ok(())
+}
+
+#[test]
 fn bounded_link_stages_only_on_decline_and_keeps_the_original_ticket() -> Result<()> {
     let owner = BundleOwner::new();
     let (_, mut first) = linked_pair(&owner)?;

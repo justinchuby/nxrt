@@ -125,6 +125,20 @@ mod tests {
 
     #[test]
     fn failed_fence_refuses_candidate_and_returns_leases() {
+        use nxrt_ep_api::state_region::FeedbackSubmission;
+        failed_fence(|pending| pending.finish(&mut []).err().unwrap());
+        failed_fence(|pending| Box::new(pending).complete().err().unwrap());
+        failed_fence(|pending| {
+            let drain = Box::new(pending)
+                .try_into_drain()
+                .unwrap_or_else(|_| panic!("expected movable ANE drain"));
+            std::thread::spawn(move || drain.discard().unwrap_err())
+                .join()
+                .unwrap()
+        });
+    }
+
+    fn failed_fence(retire: impl FnOnce(PendingAneFeedback) -> nxrt_ep_api::EpError) {
         use super::super::{Bank, Layout, free};
         // Exercise the real completion channel without an ANE or hardware fault.
         let result = Arc::new(Default::default());
@@ -142,11 +156,13 @@ mod tests {
                 grant: None,
             })
         });
-        let mut lanes = [Arc::new(Lane {
-            inputs: vec![],
-            outputs: vec![],
-            grant: None,
-        })];
+        let mut lanes: [Arc<Lane>; 2] = std::array::from_fn(|_| {
+            Arc::new(Lane {
+                inputs: vec![],
+                outputs: vec![],
+                grant: None,
+            })
+        });
         let pending = PendingAneFeedback {
             request: Fence(Some(request)),
             _base: AneFeedbackState {
@@ -160,20 +176,20 @@ mod tests {
                 bank: banks[1].clone(),
             },
             lane: lanes[0].clone(),
-            _source_lane: None,
+            _source_lane: Some(lanes[1].clone()),
         };
         assert!(!pending.wait_timeout(Duration::ZERO));
         assert!(free(&mut banks).is_none() && free(&mut lanes).is_none());
         result.finish(Err(ane::Error::Synchronization));
         assert!(pending.is_finished());
         assert!(free(&mut banks).is_none() && free(&mut lanes).is_none());
-        let message = pending.finish(&mut []).err().unwrap().to_string();
+        let message = retire(pending).to_string();
         assert!(
             message.contains("completion failed") && message.contains("synchronization"),
             "{message}"
         );
         assert!(banks.iter_mut().all(|b| Arc::get_mut(b).is_some()));
-        assert!(free(&mut lanes).is_some());
+        assert!(lanes.iter_mut().all(|lane| Arc::get_mut(lane).is_some()));
     }
 
     #[test]
