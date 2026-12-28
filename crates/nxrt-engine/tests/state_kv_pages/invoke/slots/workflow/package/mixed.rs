@@ -378,6 +378,15 @@ fn replay_archive(
     let mut state = program.start(&[("carry", seed)])?;
     program.run_tensors(&mut state, feeds([1., 2.])?)?;
     let checkpoint = program.checkpoint(&state)?;
+    let mut refused = Vec::new();
+    assert!(
+        program
+            .write_checkpoint(&checkpoint, [1; 32], &mut refused, Default::default())
+            .unwrap_err()
+            .to_string()
+            .contains("private")
+    );
+    assert!(refused.is_empty());
     let mut first = program.fork_for_promotion(&state)?;
     let mut second_choice = program.fork_for_promotion(&state)?;
     for (s, x) in [(&mut first, [3., 4.]), (&mut second_choice, [-4., 6.])] {
@@ -942,5 +951,128 @@ fn run_position_package(mode: &str) -> anyhow::Result<()> {
         assert_eq!(s.export_bytes("history")?, 32);
     }
     assert_eq!(counts.exported_bytes(), 0);
+    Ok(())
+}
+
+#[test]
+fn cold_restart_rebinds_mixed_slots_after_package_relocation() -> anyhow::Result<()> {
+    const CHILD: &str = "NXRT_TEST_COLD_RESTART_DIRECTORY";
+    let digest = [42; 32];
+    let limits = nxrt_engine::WorkflowStateFileLimits::default();
+    if let Some(dir) = std::env::var_os(CHILD) {
+        let root = std::path::Path::new(&dir);
+        let mut opts = options(Arc::default())?;
+        let store = pool(16)?;
+        opts.owners.insert(
+            "history".into(),
+            KvOwner::with_store(opts.capacity, Arc::new(store.clone())).into(),
+        );
+        let mut p =
+            ManagedWorkflow::open_package(root.join("moved.nxrtpackage").as_path(), None, opts)?;
+        let file = fs::read(root.join("committed"))?;
+        let mut input = file.as_slice();
+        assert!(p.read_checkpoint([43; 32], &mut input, limits).is_err());
+        assert_eq!(input.len(), file.len() - 40);
+        let live = store.live_page_counts()?;
+        let mut wrong_slot = file.clone();
+        let pattern = br#""name":"history""#;
+        let start = wrong_slot
+            .windows(pattern.len())
+            .position(|s| s == pattern)
+            .unwrap();
+        wrong_slot[start + 8] = b'x';
+        let mut input = wrong_slot.as_slice();
+        let error = p.read_checkpoint(digest, &mut input, limits).err().unwrap();
+        assert!(error.to_string().contains("history"), "{error:#}");
+        let payload = u64::from_le_bytes(file[48..56].try_into()?) as usize;
+        assert_eq!(input.len(), payload + 32);
+        let mut corrupt = file.clone();
+        corrupt[file.len() - 33] ^= 1;
+        for bad in [
+            corrupt,
+            file[..file.len() - 1].to_vec(),
+            [file.as_slice(), &[0]].concat(),
+        ] {
+            assert!(
+                p.read_checkpoint(digest, &mut bad.as_slice(), limits)
+                    .is_err()
+            );
+            assert_eq!(store.live_page_counts()?, live);
+        }
+        let mut state = p.read_checkpoint(digest, &mut file.as_slice(), limits)?;
+        assert_eq!(state.turn(), 1);
+        let x = [3., 4.];
+        let output = p.run_tensors(&mut state, feeds(x)?)?;
+        close(&output["result"].to_vec_f32()?, second(x));
+        close(&state.export_fields("carry")?[0].1.to_vec_f32(), second(x));
+        assert_eq!(
+            state.export_kv("history")?[1].to_vec_f32(),
+            [1., 2., 3., 4.]
+        );
+        // A different capacity belongs to the destination. Refuse before
+        // reading a single tensor and keep the independent run intact.
+        let mut two = Vec::new();
+        p.write_checkpoint(&p.checkpoint(&state)?, digest, &mut two, limits)?;
+        let mut small = options(Arc::default())?;
+        small.capacity = 1.try_into()?;
+        let target = ManagedWorkflow::open_package(&root.join("moved.nxrtpackage"), None, small)?;
+        let mut input = two.as_slice();
+        let error = target
+            .read_checkpoint(digest, &mut input, limits)
+            .err()
+            .unwrap();
+        assert!(format!("{error:#}").contains("capacity"), "{error:#}");
+        assert_eq!(
+            input.len(),
+            u64::from_le_bytes(two[48..56].try_into()?) as usize + 32
+        );
+        assert_eq!(state.turn(), 2);
+        println!("mixed slots verified");
+        return Ok(());
+    }
+    let source = tempfile::tempdir()?;
+    let dest = tempfile::tempdir()?;
+    let mut doc = manifest()?;
+    doc["pipeline"]["workflow"]["slot_groups"]["coupled"]["checkpoint"] =
+        json!({"adapter":"pkg.nxrt.state.slots","version":"1"});
+    fs::write(source.path().join("step.onnx"), bytes()?)?;
+    save(source.path(), &doc)?;
+    let path = dest.path().join("feedback.nxrtpackage");
+    pack(source.path(), &path)?;
+    source.close()?;
+    let mut p = ManagedWorkflow::open_package(&path, None, options(Arc::default())?)?;
+    let seed = p.initial_fields("carry", initial()?)?;
+    let mut state = p.start(&[("carry", seed)])?;
+    p.run_tensors(&mut state, feeds([1., 2.])?)?;
+    let cut = p.checkpoint(&state)?;
+    let target = dest.path().join("committed");
+    let n = p.save_checkpoint(&cut, digest, &target, limits)?;
+    let file = fs::read(&target)?;
+    assert_eq!(file.len() as u64, n);
+    assert!(
+        p.save_checkpoint(
+            &cut,
+            digest,
+            &target,
+            nxrt_engine::WorkflowStateFileLimits {
+                max_bytes: n - 1,
+                ..limits
+            }
+        )
+        .is_err()
+    );
+    assert_eq!(fs::read(&target)?, file);
+    drop((cut, state, p));
+    fs::rename(path, dest.path().join("moved.nxrtpackage"))?;
+    let test = "invoke::slots::workflow::package::mixed::cold_restart_rebinds_mixed_slots_after_package_relocation";
+    let child = std::process::Command::new(std::env::current_exe()?)
+        .args(["--exact", test, "--nocapture"])
+        .env(CHILD, dest.path())
+        .output()?;
+    assert!(
+        child.status.success()
+            && String::from_utf8_lossy(&child.stdout).contains("mixed slots verified"),
+        "{child:?}"
+    );
     Ok(())
 }

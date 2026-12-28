@@ -258,6 +258,9 @@ impl ManagedWorkflow {
         }
         let compiled =
             nxrt_metadata::lowering::compile_workflow(w.view()).map_err(anyhow::Error::msg)?;
+        if matches!(driver, Driver::Engine) {
+            BundlePolicy::require_private(&compiled)?;
+        }
         Ok((w, compiled))
     }
 
@@ -546,6 +549,98 @@ impl ManagedWorkflow {
         Ok(WorkflowCheckpoint {
             lineage: state.lineage.get_or_init(|| Arc::new(())).clone(),
             saved,
+        })
+    }
+
+    fn slot_file(
+        &self,
+        artifacts: [u8; 32],
+        limits: crate::WorkflowStateFileLimits,
+    ) -> Result<pipeline::SlotFile<'_>> {
+        self.graphs.policy.require_branch()?;
+        if let Some(group) = &self.graphs.policy.private_group {
+            anyhow::bail!(
+                "{group} is private, declare pkg.nxrt.state.slots@1 on every opaque group and use only workflow-owned tensor carries"
+            );
+        }
+        Ok(pipeline::SlotFile {
+            slots: &self.graphs.slots,
+            allocator: &self.allocator,
+            artifacts,
+            limits,
+        })
+    }
+
+    /// Stream one immutable committed cut. Discard partial output on error.
+    /// Supply the same trusted content digest on both ends, covering the
+    /// entrypoint, graphs, weights and adapters. Never take it from the file.
+    /// The checksum detects damage. Authenticate storage separately.
+    pub fn write_checkpoint(
+        &self,
+        checkpoint: &WorkflowCheckpoint,
+        artifacts: [u8; 32],
+        writer: &mut impl std::io::Write,
+        limits: crate::WorkflowStateFileLimits,
+    ) -> Result<u64> {
+        self.check(&checkpoint.saved)?;
+        checkpoint.saved.runtime.write_slot_file(
+            SESSION,
+            &checkpoint.saved.slots,
+            self.slot_file(artifacts, limits)?,
+            writer,
+        )
+    }
+
+    /// Stage [Self::write_checkpoint] beside the destination and replace it
+    /// atomically after syncing the file. The host owns directory durability.
+    pub fn save_checkpoint(
+        &self,
+        checkpoint: &WorkflowCheckpoint,
+        artifacts: [u8; 32],
+        path: &std::path::Path,
+        limits: crate::WorkflowStateFileLimits,
+    ) -> Result<u64> {
+        let parent = path
+            .parent()
+            .context("choose a checkpoint file in a writable directory")?;
+        let mut stage = tempfile::NamedTempFile::new_in(parent).with_context(|| {
+            format!(
+                "stage checkpoint beside {}, check directory permissions",
+                path.display()
+            )
+        })?;
+        let bytes = self.write_checkpoint(checkpoint, artifacts, &mut stage, limits)?;
+        stage
+            .as_file()
+            .sync_all()
+            .context("sync staged checkpoint, check available disk space")?;
+        stage.persist(path).with_context(|| {
+            format!(
+                "publish checkpoint at {}, check replacement permissions",
+                path.display()
+            )
+        })?;
+        Ok(bytes)
+    }
+
+    /// Start an independent run from a complete authenticated file. Use
+    /// the deployment digest described in [Self::write_checkpoint]. Owners,
+    /// storage and lineage come from this workflow and are never serialized.
+    pub fn read_checkpoint(
+        &self,
+        artifacts: [u8; 32],
+        reader: &mut impl std::io::Read,
+        limits: crate::WorkflowStateFileLimits,
+    ) -> Result<ManagedWorkflowState> {
+        let runtime = self.plan.worker();
+        let slots = runtime.read_slot_file(SESSION, self.slot_file(artifacts, limits)?, reader)?;
+        Ok(ManagedWorkflowState {
+            allocator: self.allocator.clone(),
+            policy: self.graphs.policy.clone(),
+            slots: Arc::new(slots),
+            runtime,
+            parent: None,
+            lineage: OnceCell::new(),
         })
     }
 

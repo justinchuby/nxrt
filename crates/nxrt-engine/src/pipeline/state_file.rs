@@ -5,6 +5,8 @@ use crate::{ProcessorAllocationRole, ProcessorAllocationScope};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
+mod slots;
+pub(crate) use slots::SlotFile;
 
 const MAGIC: &[u8; 8] = b"NXRTWF02";
 const HEADER: u64 = 56;
@@ -150,18 +152,54 @@ struct OutputLayout {
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Manifest {
+struct Manifest<C = Vec<ComponentStateLayout>> {
     logical_tokens: usize,
     cells: Vec<CellLayout>,
     effects: Vec<(String, u64)>,
     outputs: Vec<OutputLayout>,
-    components: Vec<ComponentStateLayout>,
+    components: C,
 }
 fn add(a: u64, b: u64) -> anyhow::Result<u64> {
     a.checked_add(b)
         .context("workflow state file size overflows; use a smaller state")
 }
-impl Manifest {
+trait Inventory {
+    const MARKER: &'static [u8; 8];
+    fn measure(
+        &self,
+        entries: usize,
+        bytes: u64,
+        limits: WorkflowStateFileLimits,
+    ) -> anyhow::Result<(usize, u64)>;
+}
+
+impl Inventory for Vec<ComponentStateLayout> {
+    const MARKER: &'static [u8; 8] = MAGIC;
+    fn measure(
+        &self,
+        entries: usize,
+        mut bytes: u64,
+        _: WorkflowStateFileLimits,
+    ) -> anyhow::Result<(usize, u64)> {
+        let mut entries = entries
+            .checked_add(self.len())
+            .context("workflow component inventory overflows")?;
+        for component in self {
+            entries = entries
+                .checked_add(component.nodes.len())
+                .context("workflow node inventory overflows")?;
+            for node in &component.nodes {
+                entries = entries
+                    .checked_add(node.graphs.len())
+                    .context("workflow lexical path inventory overflows")?;
+                bytes = add(bytes, node.bytes)?;
+            }
+        }
+        Ok((entries, bytes))
+    }
+}
+
+impl<C: Inventory> Manifest<C> {
     fn payload_bytes(&self, limits: WorkflowStateFileLimits) -> anyhow::Result<u64> {
         anyhow::ensure!(
             self.logical_tokens <= limits.max_logical_tokens,
@@ -173,7 +211,6 @@ impl Manifest {
             .len()
             .checked_add(self.effects.len())
             .and_then(|x| x.checked_add(self.outputs.len()))
-            .and_then(|x| x.checked_add(self.components.len()))
             .context("workflow file inventory size overflows")?;
         let mut bytes = 0;
         for tensor in self.cells.iter().filter_map(|c| c.tensor.as_ref()).chain(
@@ -192,17 +229,7 @@ impl Manifest {
                 .checked_add(output.streams.len())
                 .context("workflow stream inventory overflows")?;
         }
-        for component in &self.components {
-            entries = entries
-                .checked_add(component.nodes.len())
-                .context("workflow node inventory overflows")?;
-            for node in &component.nodes {
-                entries = entries
-                    .checked_add(node.graphs.len())
-                    .context("workflow lexical path inventory overflows")?;
-                bytes = add(bytes, node.bytes)?;
-            }
-        }
+        let (entries, bytes) = self.components.measure(entries, bytes, limits)?;
         anyhow::ensure!(
             entries <= limits.max_entries,
             "workflow state has {entries} inventory entries, exceeding limit {}; raise explicit inventory bounds or save a smaller session",
@@ -228,9 +255,14 @@ impl<R: Read> Read for PayloadReader<'_, R> {
         Ok(count)
     }
 }
-struct DecodedFile {
+struct FileContract {
+    identity: [u8; 32],
+    limits: WorkflowStateFileLimits,
+}
+
+struct DecodedFile<C = native_component::NativeComponentSnapshot> {
     maps: CommittedWorkflowSessionState,
-    components: native_component::NativeComponentSnapshot,
+    components: C,
     summary: WorkflowStateFileSummary,
 }
 
@@ -291,7 +323,7 @@ impl WorkflowRuntime {
         Ok(())
     }
 
-    fn validate_file_manifest(&self, file: &Manifest) -> anyhow::Result<()> {
+    fn validate_file_manifest<C>(&self, file: &Manifest<C>) -> anyhow::Result<()> {
         let mut symbols = HashMap::new();
         let dynamic = super::workflow::workflow_dynamic_symbols(&self.plan.workflow);
         let expected = self
@@ -381,22 +413,17 @@ impl WorkflowRuntime {
                 file.logical_tokens
             );
         }
-        self.backend
-            .native_components
-            .as_ref()
-            .context("portable workflow file requires Native components")?
-            .borrow()
-            .validate_portable_layout(&file.components)
-            .map(|_| ())
+        Ok(())
     }
 }
 
 impl WorkflowRuntime {
-    fn file_manifest(
+    fn file_manifest<C>(
         &self,
-        snapshot: &WorkflowSessionSnapshot,
+        maps: &CommittedWorkflowSessionState,
         logical_tokens: usize,
-    ) -> anyhow::Result<Manifest> {
+        components: C,
+    ) -> anyhow::Result<Manifest<C>> {
         let cells = self
             .resolved_state_plan()
             .session_cells()
@@ -404,8 +431,7 @@ impl WorkflowRuntime {
             .map(|(name, _)| {
                 Ok(CellLayout {
                     name: name.to_string(),
-                    tensor: snapshot
-                        .maps
+                    tensor: maps
                         .semantic_state
                         .iter()
                         .find(|(n, _)| n == name)
@@ -422,9 +448,7 @@ impl WorkflowRuntime {
             .map(|name| {
                 (
                     name.clone(),
-                    snapshot
-                        .maps
-                        .effects
+                    maps.effects
                         .iter()
                         .find(|(n, _)| n == name)
                         .map(|(_, v)| *v)
@@ -438,8 +462,7 @@ impl WorkflowRuntime {
             .outputs
             .keys()
             .map(|name| {
-                let mut streams = snapshot
-                    .maps
+                let mut streams = maps
                     .outputs
                     .iter()
                     .filter(|(n, _, _)| n == name)
@@ -465,11 +488,6 @@ impl WorkflowRuntime {
                 })
             })
             .collect::<anyhow::Result<Vec<_>>>()?;
-        let components = snapshot
-            .native_components
-            .as_ref()
-            .context("workflow file capture omitted its complete Native component capsule")?
-            .portable_layout();
         Ok(Manifest {
             logical_tokens,
             cells,
@@ -521,15 +539,6 @@ impl WorkflowRuntime {
                 )?;
             }
         }
-        bytes = add(
-            bytes,
-            self.backend
-                .native_components
-                .as_ref()
-                .context("Native components disappeared")?
-                .borrow()
-                .portable_metadata_bound()?,
-        )?;
         Ok(bytes)
     }
 
@@ -545,22 +554,43 @@ impl WorkflowRuntime {
         let identity = self.portable_identity()?;
         // Admit a finite upper bound before serde/layout/capture metadata is
         // constructed. Payload copies have separate exact scope owners.
-        let metadata_bound = self.metadata_bound(session)?;
+        let set = self
+            .backend
+            .native_components
+            .as_ref()
+            .context("Native components disappeared")?;
+        let metadata_bound = add(
+            self.metadata_bound(session)?,
+            set.borrow().portable_metadata_bound()?,
+        )?;
         let _metadata = scope.reserve_external(metadata_bound.checked_mul(16).context("workflow manifest admission overflows")?, ProcessorAllocationRole::Scratch)
             .context("admit workflow file metadata before capture; reduce the session inventory, release retained state, or increase actual Host/process headroom")?;
-        let snapshot = WorkflowSessionSnapshot {
-            managed: None,
-            maps: self.capture_committed_maps(session, scope)?,
-            native_components: Some(
-                self.backend
-                    .native_components
-                    .as_ref()
-                    .context("Native components disappeared")?
-                    .borrow_mut()
-                    .capture_portable_snapshot(session)?,
-            ),
-        };
-        let manifest = self.file_manifest(&snapshot, logical_tokens)?;
+        let maps = self.capture_committed_maps(session, scope)?;
+        let native = set.borrow_mut().capture_portable_snapshot(session)?;
+        let manifest = self.file_manifest(&maps, logical_tokens, native.portable_layout())?;
+        set.borrow()
+            .validate_portable_layout(&manifest.components)?;
+        self.encode_file(
+            &maps,
+            manifest,
+            FileContract { identity, limits },
+            metadata_bound,
+            writer,
+            |mut sink| native.write_portable_payload(&mut sink),
+        )
+    }
+
+    fn encode_file<C: Inventory + Serialize>(
+        &self,
+        maps: &CommittedWorkflowSessionState,
+        manifest: Manifest<C>,
+        contract: FileContract,
+        metadata_bound: u64,
+        writer: &mut impl Write,
+        append: impl FnOnce(&mut dyn Write) -> anyhow::Result<()>,
+    ) -> anyhow::Result<WorkflowStateFileSummary> {
+        let FileContract { identity, limits } = contract;
+        let logical_tokens = manifest.logical_tokens;
         self.validate_file_manifest(&manifest)?;
         let payload_bytes = manifest.payload_bytes(limits)?;
         let json =
@@ -580,23 +610,25 @@ impl WorkflowRuntime {
             limits.max_bytes
         );
         let mut hash = Sha256::new();
+        let mut remaining = total - CHECKSUM;
         {
             let mut put = |data: &[u8]| -> anyhow::Result<()> {
+                remaining = remaining.checked_sub(u64::try_from(data.len())?)
+                    .context("workflow encoder exceeded its declared length, discard the file and check the adapter")?;
                 writer.write_all(data).context(
                     "write staged workflow state file; discard partial output on I/O failure",
                 )?;
                 hash.update(data);
                 Ok(())
             };
-            put(MAGIC)?;
+            put(C::MARKER)?;
             put(&identity)?;
             put(&(json.len() as u64).to_le_bytes())?;
             put(&payload_bytes.to_le_bytes())?;
             put(&json)?;
             for cell in &manifest.cells {
                 if cell.tensor.is_some() {
-                    put(snapshot
-                        .maps
+                    put(maps
                         .semantic_state
                         .iter()
                         .find(|(n, _)| n == &cell.name)
@@ -608,8 +640,7 @@ impl WorkflowRuntime {
             for output in &manifest.outputs {
                 for stream in &output.streams {
                     if stream.tensor.is_some() {
-                        put(snapshot
-                            .maps
+                        put(maps
                             .outputs
                             .iter()
                             .find(|(n, s, _)| n == &output.name && s.0 == stream.stream)
@@ -630,12 +661,12 @@ impl WorkflowRuntime {
                     Ok(())
                 }
             }
-            snapshot
-                .native_components
-                .as_ref()
-                .context("captured component state disappeared")?
-                .write_portable_payload(&mut Sink(&mut put))?;
+            append(&mut Sink(&mut put))?;
         }
+        anyhow::ensure!(
+            remaining == 0,
+            "workflow encoder omitted {remaining} bytes, discard the file and check the adapter"
+        );
         writer
             .write_all(&hash.finalize())
             .context("write workflow file checksum; discard partial output on I/O failure")?;
@@ -654,24 +685,62 @@ impl WorkflowRuntime {
     ) -> anyhow::Result<DecodedFile> {
         limits.validate()?;
         let identity = self.portable_identity()?;
+        let set = self
+            .backend
+            .native_components
+            .as_ref()
+            .context("Native workflow components disappeared")?;
+        self.decode_file(
+            reader,
+            FileContract { identity, limits },
+            scope,
+            |manifest: &Manifest| {
+                set.borrow()
+                    .validate_portable_layout(&manifest.components)
+                    .map(|_| ())
+            },
+            |layout, mut payload, metadata| {
+                let mut components = set
+                    .borrow_mut()
+                    .read_portable_snapshot(layout, &mut payload)?;
+                components.retain_imported_metadata(metadata.clone());
+                Ok(components)
+            },
+        )
+    }
+
+    fn decode_file<C: Inventory + serde::de::DeserializeOwned, P>(
+        &self,
+        reader: &mut impl Read,
+        contract: FileContract,
+        scope: &ProcessorAllocationScope,
+        validate: impl FnOnce(&Manifest<C>) -> anyhow::Result<()>,
+        read: impl FnOnce(
+            C,
+            &mut dyn Read,
+            &Arc<crate::ProcessorExternalAdmission>,
+        ) -> anyhow::Result<P>,
+    ) -> anyhow::Result<DecodedFile<P>> {
+        let FileContract { identity, limits } = contract;
         let mut header = [0u8; HEADER as usize];
-        reader
-            .read_exact(&mut header[..8])
-            .context("read workflow state format marker; restore an intact NXRTWF02 file")?;
+        reader.read_exact(&mut header[..8]).context(
+            "read workflow state format marker; restore an intact file for this adapter",
+        )?;
         anyhow::ensure!(
-            &header[..8] == MAGIC,
-            "unsupported workflow state format; restore a portable NXRTWF02 file or start a new session and replay its inputs"
+            &header[..8] == C::MARKER,
+            "unsupported workflow state format; restore a {} file or start a new session and replay its inputs",
+            String::from_utf8_lossy(C::MARKER)
         );
-        reader
-            .read_exact(&mut header[8..40])
-            .context("read workflow state package identity; restore an intact NXRTWF02 file")?;
+        reader.read_exact(&mut header[8..40]).context(
+            "read workflow state package identity; restore an intact file for this adapter",
+        )?;
         anyhow::ensure!(
             header[8..40] == identity,
-            "workflow state package identity differs from actual loaded artifacts/metadata/tokenizers/provider; restore the original package before reading payloads"
+            "workflow state package identity differs from the expected deployment or workflow, restore the original package before reading payloads"
         );
-        reader
-            .read_exact(&mut header[40..])
-            .context("read workflow state inventory lengths; restore an intact NXRTWF02 file")?;
+        reader.read_exact(&mut header[40..]).context(
+            "read workflow state inventory lengths; restore an intact file for this adapter",
+        )?;
         let manifest_len = u64::from_le_bytes(header[40..48].try_into()?);
         let payload_len = u64::from_le_bytes(header[48..56].try_into()?);
         let total = add(add(HEADER + CHECKSUM, manifest_len)?, payload_len)?;
@@ -690,7 +759,7 @@ impl WorkflowRuntime {
         reader
             .read_exact(json.as_mut_slice())
             .context("read complete workflow manifest; restore an untruncated file")?;
-        let manifest: Manifest = serde_json::from_slice(json.as_slice()).context(
+        let manifest: Manifest<C> = serde_json::from_slice(json.as_slice()).context(
             "parse strict workflow manifest; unknown/duplicate fields are not supported",
         )?;
         anyhow::ensure!(
@@ -698,6 +767,7 @@ impl WorkflowRuntime {
             "workflow payload length differs from complete manifest inventory; restore an intact file"
         );
         self.validate_file_manifest(&manifest)?;
+        validate(&manifest)?;
         let cell_slots = manifest
             .cells
             .iter()
@@ -781,14 +851,7 @@ impl WorkflowRuntime {
                 ));
             }
         }
-        let mut components = self
-            .backend
-            .native_components
-            .as_ref()
-            .context("Native workflow components disappeared")?
-            .borrow_mut()
-            .read_portable_snapshot(manifest.components, &mut payload)?;
-        components.retain_imported_metadata(std::sync::Arc::clone(&metadata));
+        let components = read(manifest.components, &mut payload, &metadata)?;
         anyhow::ensure!(
             payload.remaining == 0,
             "workflow codec did not consume the complete declared payload; restore the original format"

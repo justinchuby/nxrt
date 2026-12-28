@@ -312,6 +312,15 @@ histories, LSTM state, Philox counter and pending draw. A relocated
 rows and recurrent fields under three placements. A sibling at the same
 turn must lose its publication rights.
 
+The cold restart test saves an authorized cut, drops the program, moves
+the archive and starts a separate process with a paged owner. Check the
+next output and both slot histories. Reject a wrong deployment, slot,
+capacity, damaged payload, truncated file or trailing bytes. A failed
+save must preserve the previous file. A second case checks both KV
+histories, workflow-owned LSTM and RNG carries and refusal of private
+cells. Run the Native workflow file cases alongside them to check the
+shared envelope and output protocol.
+
 ### Execution paths
 
 |Path|What establishes the result|

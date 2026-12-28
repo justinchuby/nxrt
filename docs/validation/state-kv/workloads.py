@@ -100,6 +100,8 @@ CASES = {
         "ordinary_and_guarded_sessions_share_packaged_projection_and_bias",
     ],
     "nxrt-engine-test-state_kv_pages": [
+        "invoke::slots::workflow::package::mixed::cold_restart_rebinds_mixed_slots_after_package_relocation",
+        "invoke::slots::workflow::attempt::checkpoint_restores_tensor_carries_rng_and_both_kv_slots",
         "native::old_version_read_and_read_only_export_preserve_source",
         "native::prepared_kv_and_runtime_lowering_share_history_from_one_archive",
         "batch::agents::eight_agents_share_full_pages_and_split_only_partial_tails",
@@ -149,6 +151,8 @@ CASES = {
         "resident_window_pipeline_matches_serial_render_and_resets",
     ],
     "nxrt-engine-test": [
+        "pipeline::state_file::tests::workflow_file_preserves_real_effect_and_output_protocol_continuations_across_workers",
+        "pipeline::state_file::tests::expanded_output_names_are_admitted_before_any_payload_read",
         "engine::runtime::tests::native_delta::a_hundred_tool_results_match_fresh_kv_after_a_32k_prompt",
         "engine::runtime::tests::native_delta::dormant_export_preserves_the_live_peer_and_resumes_only_the_pending_delta",
         "engine::runtime::tests::native_delta::middle_edit_recomputes_the_entire_dependent_suffix_at_the_expected_version",

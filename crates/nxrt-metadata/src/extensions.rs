@@ -280,6 +280,7 @@ pub const ADAPTERS_GGUF_V1: ExtensionId = ExtensionId::new("onnx-genai.adapters.
 pub const ADAPTERS_HF_PEFT_V1: ExtensionId = ExtensionId::new("onnx-genai.adapters.hf-peft", "1");
 pub const ADAPTERS_SAFETENSORS_V1: ExtensionId =
     ExtensionId::new("onnx-genai.adapters.safetensors", "1");
+pub const SLOT_CHECKPOINT_V1: ExtensionId = ExtensionId::new("pkg.nxrt.state.slots", "1");
 pub const KV_CHECKPOINT_V1: ExtensionId = ExtensionId::new("onnx-genai.kv-checkpoint", "1");
 
 /// Every built-in optional semantic extension, declared once.
@@ -638,6 +639,16 @@ pub const BUILTIN_EXTENSIONS: &[ExtensionDescriptor] = &[
         declaration: "adapters.artifacts.<name>.weights[].loader_capability",
         normative_reference: "§9",
         admission_consumer: "nxrt_metadata::validate_adapter_service",
+        fallback: FallbackClass::SemanticRequired,
+        status: SupportStatus::Implemented,
+    },
+    ExtensionDescriptor {
+        id: SLOT_CHECKPOINT_V1,
+        surface: ExtensionSurface::StateCheckpoint,
+        schema_floor: CORE,
+        declaration: "pipeline.workflow.slot_groups.<name>.checkpoint",
+        normative_reference: "STATE_OPERATORS.md#managed-checkpoint-files",
+        admission_consumer: "nxrt_engine::managed::ManagedWorkflow",
         fallback: FallbackClass::SemanticRequired,
         status: SupportStatus::Implemented,
     },

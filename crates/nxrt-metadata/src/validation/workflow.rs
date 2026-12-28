@@ -580,8 +580,8 @@ pub(super) fn validate_workflow(workflow: &WorkflowSpec, errors: &mut Vec<String
                     &checkpoint.version,
                     path,
                     ExtensionConsumerSupport::Unsupported {
-                        scope: "portable state checkpoint adapters on every backend/profile",
-                        reason: "this runtime has no portable checkpoint adapter implementation",
+                        scope: "portable tensor state checkpoint adapters",
+                        reason: "this runtime has no portable tensor group checkpoint adapter",
                         guidance: "omit checkpoint to keep this state runtime-private; do not use session \
                                    snapshot/fork APIs as a portable checkpoint adapter",
                     },
