@@ -1243,8 +1243,138 @@ fn broadcast(builder: &mut Builder<'_>, op: Binary, left: Value, right: Value) -
     builder.elementwise(op, left, right, left.shape())
 }
 
+// Only lower a single dense result with FP32 statistics. Each parameter
+// vector and row must occupy complete transport words.
+fn packed_affine(kind: &Kind, g: &Descriptor) -> Option<i32> {
+    if g.stash != 0
+        || !matches!(g.storage, 1 | 2)
+        || g.scale_storage != g.storage
+        || g.flags & !1 != 0
+        || g.columns < 32
+        || g.columns % 2 != 0
+        || g.columns > i32::MAX - 256
+        || (g.flags & 1 != 0 && g.bias != g.scale)
+    {
+        return None;
+    }
+    match kind {
+        Kind::Layer if g.scale == [1, 1, 1, g.columns] && g.columns <= 8192 => Some(g.columns),
+        Kind::Group {
+            per_channel: true, ..
+        } if g.input[2] % 2 == 0 && g.scale == [1, 1, g.input[2], 1] => Some(g.input[2]),
+        _ => None,
+    }
+}
+
+// A single workgroup reduces a contiguous row without widening whole
+// activations. The affine steps retain ONNX's intermediate rounding.
+fn packed_layer(
+    mut builder: Builder<'_>,
+    g: &Descriptor,
+    params: i32,
+    group: bool,
+    threads: u32,
+) -> Result<crate::drift::HostExecutable> {
+    let words = [1, 1, 1, g.rows * g.columns / 2];
+    let params = [1, 1, 1, params / 2];
+    let mut ports = vec![
+        (c"source", builder.word_input(words)?),
+        (c"scale", builder.word_input(params)?),
+    ];
+    let ty = if g.storage == 1 { "half" } else { "bfloat" };
+    let bias = if g.flags & 1 != 0 {
+        ports.push((c"bias", builder.word_input(params)?));
+        format!(
+            "y = float({ty}(y)) + float(reinterpret_cast<device const {ty}*>(args.bias.GetHandle())[index]);"
+        )
+    } else {
+        String::new()
+    };
+    let width = g.columns;
+    let epsilon = f32::from_bits(g.epsilon_bits);
+    let (stats, index, normalized) = if group {
+        (
+            format!(
+                r#"
+  float2 moments = float2(0.0f);
+  for (int col=lane; col<{width}; col+={threads}) {{
+    float v = float(x[col]);
+    moments += float2(v, v*v);
+  }}
+  threadgroup float2 sums[8];
+  moments = simd_sum(moments);
+  if ((lane & 31)==0) sums[lane >> 5] = moments;
+  ucl::SyncThreads<WorkGroup, Local>();
+  float2 partial = (lane & 31)<8 ? sums[lane & 31] : float2(0.0f);
+  float2 averages = simd_sum(partial) / float({width});
+  float mean = averages.x;
+  float stddev = sqrt((averages.y - mean*mean) + {epsilon:e}f);
+"#
+            ),
+            format!("((start + col) / {}) % {}", g.input[3], g.input[2]),
+            "(float(x[col])-mean)/stddev",
+        )
+    } else {
+        (
+            format!(
+                r#"  float sum = 0.0f;
+  for (int col=lane; col<{width}; col+=32) sum += float(x[col]);
+  float mean = simd_sum(sum) / float({width});
+  float ss = 0.0f;
+  for (int col=lane; col<{width}; col+=32) {{
+    float v = float(x[col])-mean;
+    ss = fma(v,v,ss);
+  }}
+  float inv = 1.0f / sqrt(simd_sum(ss) / float({width}) + {epsilon:e}f);
+"#
+            ),
+            "col".to_string(),
+            "(float(x[col])-mean)*inv",
+        )
+    };
+    let source = format!(
+        r#"
+MAIN_FUNCTION($0) {{
+  // Keep mean rounding separate from centering and the variance difference.
+  #pragma clang fp reassociate(off)
+  #pragma clang fp contract(off)
+  int lane = ucl::GetLocalId<0>();
+  int start = ucl::GetGroupId<1>() * {width};
+  device const {ty}* x = reinterpret_cast<device const {ty}*>(args.source.GetHandle()) + start;
+  device const {ty}* gamma = reinterpret_cast<device const {ty}*>(args.scale.GetHandle());
+  device {ty}* out = reinterpret_cast<device {ty}*>(args.output.GetHandle()) + start;
+  {stats}
+  for (int col=lane; col<{width}; col+={threads}) {{
+    int index = {index};
+    float y = float({ty}({normalized})) * float(gamma[index]);
+    {bias}
+    out[col] = {ty}(y);
+  }}
+}}
+"#
+    );
+    let out = builder.named_word_shader_workgroup(
+        &ports,
+        words,
+        [threads as i32, g.rows, 1],
+        [threads, 1, 1],
+        &source,
+    )?;
+    builder.finish(&[out])
+}
+
 fn compile(api: &Api, kind: &Kind, g: &Descriptor) -> Result<crate::drift::HostExecutable> {
     let mut builder = Builder::new(api)?;
+    if builder.supports_subgroup()
+        && (g.storage == 1 || builder.supports_tensor_ops())
+        && let Some(params) = packed_affine(kind, g)
+    {
+        let group = matches!(kind, Kind::Group { .. });
+        let threads = if group { 256 } else { 32 };
+        if builder.max_workgroup_x() >= threads && (!group || builder.max_workgroup_bytes() >= 64) {
+            return packed_layer(builder, g, params, group, threads);
+        }
+    }
     let group = matches!(kind, Kind::Group { .. });
     let instance = matches!(kind, Kind::Instance);
     let layer = matches!(kind, Kind::Layer);
@@ -1387,4 +1517,42 @@ fn normalization_metadata_preserves_optional_statistic_slots() {
         );
     }
     assert!(spec.output_shapes(&[2]).is_err());
+}
+
+#[test]
+fn packed_affine_preserves_stash_outputs_and_broadcast_contracts() {
+    let mut g = Descriptor {
+        input: [1, 2, 3, 96],
+        scale: [1, 1, 1, 96],
+        bias: [1, 1, 1, 96],
+        rows: 6,
+        columns: 96,
+        storage: 1,
+        flags: 1,
+        epsilon_bits: 1e-5f32.to_bits(),
+        stash: 0,
+        scale_storage: 1,
+        stat_storage: 0,
+    };
+    assert_eq!(packed_affine(&Kind::Layer, &g), Some(96));
+    for flags in [2, 3, 4, 5, 7] {
+        g.flags = flags;
+        assert_eq!(packed_affine(&Kind::Layer, &g), None);
+    }
+    g.flags = 1;
+    g.bias = [1, 1, 1, 1];
+    assert_eq!(packed_affine(&Kind::Layer, &g), None);
+    g.input = [1, 2, 6, 48];
+    g.scale = [1, 1, 6, 1];
+    g.bias = g.scale;
+    let group = Kind::Group {
+        groups: 3,
+        per_channel: true,
+        stash: Some(0),
+    };
+    assert_eq!(packed_affine(&group, &g), Some(6));
+    for stash in [1, 2] {
+        g.stash = stash;
+        assert_eq!(packed_affine(&group, &g), None);
+    }
 }
