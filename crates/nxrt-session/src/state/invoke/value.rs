@@ -18,7 +18,28 @@ pub enum KvImport {
     Blocks(NonZeroUsize),
 }
 
+/// Pin the negotiated path independently of the destination's offer.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum KvTransfer {
+    Import(KvImport),
+    BorrowRows,
+}
+
 pub trait KvRowStore: Send + Sync {
+    /// Accept exact single-lane rows directly from an independent pin.
+    fn supports_row_import(&self) -> bool {
+        false
+    }
+
+    /// Import only the visible rows. A failed read discards the whole child.
+    fn import_rows(
+        &self,
+        _history: KvHistory,
+        _rows: &dyn KvRowReader,
+    ) -> Result<Box<dyn StoredKv>> {
+        Err(rejected("store offered borrowed KV import without a receiver, implement import_rows or decline row import".into()))
+    }
+
     /// Every imported and derived version supports private fixed-bank
     /// replacements for all validated slot maps within its geometry.
     /// Readers of the candidate must see the exact FP32 replacement,
@@ -295,6 +316,17 @@ pub trait StoredKv: Send + Sync {
         false
     }
 
+    /// Lend exact single-lane rows while an independent destination writes.
+    /// Acquisition must be nonblocking and reads must never acquire a pool
+    /// lock. Shared page pools should offer range export instead.
+    fn supports_row_loan(&self) -> bool {
+        false
+    }
+
+    fn borrow_rows(&self, _history: KvHistory) -> Result<Box<dyn KvRowReader + '_>> {
+        Err(rejected("store offered a KV row loan without a reader, implement borrow_rows or decline the loan".into()))
+    }
+
     /// Check a retained, strictly longer tensor result before exporting the
     /// parent. Reject only a known impossibility. Do not stage data, reserve
     /// memory or assume success authorizes a later import or extension.
@@ -473,16 +505,23 @@ impl KvOwner {
         value.kv().is_ok_and(|kv| self.same_owner(&kv.owner))
     }
 
-    pub(super) fn plan_migration(&self, source: &StateValue) -> Result<(KvImport, usize)> {
+    pub(super) fn plan_migration(&self, source: &StateValue) -> Result<(KvTransfer, usize)> {
         source.check_exact_export()?;
         let kv = source.kv()?;
         let offer = self.check_exact_import(kv.history)?;
         // Dense output owns the export, dense input supplies a borrowed pair.
-        let (Some(_), Backing::Stored { value, .. }) = (&self.0.store, &kv.backing) else {
-            return Ok((KvImport::Pair, 0));
+        let (Some(store), Backing::Stored { value, .. }) = (&self.0.store, &kv.backing) else {
+            return Ok((KvTransfer::Import(KvImport::Pair), 0));
         };
         if offer == KvImport::Direct {
-            return Ok((offer, 0));
+            return Ok((KvTransfer::Import(offer), 0));
+        }
+        if kv.history.batch == 1
+            && kv.history.length != 0
+            && store.supports_row_import()
+            && value.supports_row_loan()
+        {
+            return Ok((KvTransfer::BorrowRows, 0));
         }
         let mut staging = kv.history;
         if let KvImport::Blocks(rows) = offer
@@ -490,9 +529,12 @@ impl KvOwner {
             && value.supports_range_export()
         {
             staging.length = staging.length.min(rows.get());
-            return Ok((offer, kv_export_bytes(staging)?));
+            return Ok((KvTransfer::Import(offer), kv_export_bytes(staging)?));
         }
-        Ok((KvImport::Pair, kv_export_bytes(staging)?))
+        Ok((
+            KvTransfer::Import(KvImport::Pair),
+            kv_export_bytes(staging)?,
+        ))
     }
 
     pub(super) fn check_exact_import(&self, history: KvHistory) -> Result<KvImport> {
@@ -511,46 +553,46 @@ impl KvOwner {
 
     pub(super) fn migrate(
         &self,
-        route: KvImport,
+        route: KvTransfer,
         source: &StateValue,
         allocator: &crate::HostTensorAllocator,
     ) -> Result<StateValue> {
-        // Never widen a checked block transfer to a full pair at installation.
+        // Never widen a checked transfer to more staging at installation.
         if self.plan_migration(source)?.0 != route {
             return Err(rejected(
                 "KV migration capability changed, replan the transfer before staging".into(),
             ));
         }
         let kv = source.kv()?;
-        if let Some(store) = &self.0.store {
-            let staging;
-            let pair = match &kv.backing {
-                Backing::Dense(pair) => pair.as_ref(),
-                Backing::Stored { value, .. } => {
-                    if route == KvImport::Direct {
-                        let child = store.import_direct(KvDirect {
-                            history: kv.history,
-                            value: value.as_ref(),
-                        })?;
-                        return Ok(self.imported(kv.history, child));
-                    }
-                    if let KvImport::Blocks(rows) = route {
-                        let child = store.import_blocks(KvBlocks {
-                            rows,
-                            history: kv.history,
-                            value: value.as_ref(),
-                            allocator,
-                        })?;
-                        return Ok(self.imported(kv.history, child));
-                    }
-                    staging = KvExport::read(value.as_ref(), kv.history, allocator)?;
-                    &staging
+        let h = kv.history;
+        let Some(store) = &self.0.store else {
+            // The export already owns the destination's final dense allocation.
+            return self.create(h, source.export_in(allocator)?);
+        };
+        let child = match &kv.backing {
+            Backing::Dense(pair) => store.import(h, pair)?,
+            Backing::Stored { value, .. } => match route {
+                KvTransfer::BorrowRows => {
+                    let rows = value.borrow_rows(h)?;
+                    store.import_rows(h, rows.as_ref())?
                 }
-            };
-            return Ok(self.imported(kv.history, store.import(kv.history, pair)?));
-        }
-        // The export already owns the destination's final dense allocation.
-        self.create(kv.history, source.export_in(allocator)?)
+                KvTransfer::Import(KvImport::Direct) => store.import_direct(KvDirect {
+                    history: h,
+                    value: value.as_ref(),
+                })?,
+                KvTransfer::Import(KvImport::Blocks(rows)) => store.import_blocks(KvBlocks {
+                    rows,
+                    history: h,
+                    value: value.as_ref(),
+                    allocator,
+                })?,
+                KvTransfer::Import(KvImport::Pair) => {
+                    let pair = KvExport::read(value.as_ref(), h, allocator)?;
+                    store.import(h, &pair)?
+                }
+            },
+        };
+        Ok(self.imported(h, child))
     }
 
     // Sharing physical storage alone cannot prove a direct append trajectory.

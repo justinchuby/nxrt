@@ -291,22 +291,25 @@ impl KvRowStore for ContiguousKvStore {
     }
 }
 
-struct Rows<'a, T> {
+struct Rows<'a, T, const COUNT: bool = true> {
     fields: T,
     pool: &'a Pool,
     history: KvHistory,
     read: Cell<u64>,
 }
 
-impl<T> Drop for Rows<'_, T> {
+impl<T, const COUNT: bool> Drop for Rows<'_, T, COUNT> {
     fn drop(&mut self) {
+        if !COUNT {
+            return;
+        }
         self.pool
             .reads
             .fetch_add(self.read.get(), Ordering::Relaxed);
     }
 }
 
-impl<T: Deref<Target = Fields>> Rows<'_, T> {
+impl<T: Deref<Target = Fields>, const COUNT: bool> Rows<'_, T, COUNT> {
     fn row(
         &self,
         field: usize,
@@ -323,16 +326,18 @@ impl<T: Deref<Target = Fields>> Rows<'_, T> {
             });
         }
         let start = (head * self.pool.capacity.get() + position) * width;
-        self.read.set(
-            self.read
-                .get()
-                .saturating_add((width * size_of::<f32>()) as u64),
-        );
+        if COUNT {
+            self.read.set(
+                self.read
+                    .get()
+                    .saturating_add((width * size_of::<f32>()) as u64),
+            );
+        }
         Ok(&self.fields[field][start..start + width])
     }
 }
 
-impl<T: Deref<Target = Fields>> KvRowReader for Rows<'_, T> {
+impl<T: Deref<Target = Fields>, const COUNT: bool> KvRowReader for Rows<'_, T, COUNT> {
     fn key(&self, head: usize, position: usize) -> nxrt_ep_api::Result<&[f32]> {
         self.row(0, head, position, self.history.key_width)
     }
@@ -375,6 +380,27 @@ impl KvRowWriter for Writer<'_> {
 }
 
 impl Version {
+    // Only provider dispatch counts towards invocation_bytes_read.
+    fn reader<const COUNT: bool>(
+        &self,
+        h: KvHistory,
+    ) -> nxrt_ep_api::Result<Rows<'_, std::sync::RwLockReadGuard<'_, Fields>, COUNT>> {
+        if h != self.h {
+            return Err(EpError::InvalidTensorView {
+                reason: format!(
+                    "contiguous KV read {h:?} differs from pin {:?}, rebind the selected version",
+                    self.h
+                ),
+            });
+        }
+        Ok(Rows {
+            fields: loan(self.bank.data.try_read())?,
+            pool: &self.bank.store.0,
+            history: self.h,
+            read: Cell::new(0),
+        })
+    }
+
     // Check under the bank's write loan. Only an exclusive writer can
     // raise the largest pinned extent. A prefix fork cannot raise it.
     fn has_longer_pin(&self) -> bool {
@@ -466,19 +492,17 @@ impl StoredKv for Version {
         Ok(Some(self.bank.pin(next)))
     }
 
+    fn supports_row_loan(&self) -> bool {
+        true
+    }
+
+    fn borrow_rows(&self, h: KvHistory) -> Result<Box<dyn KvRowReader + '_>> {
+        Ok(Box::new(self.reader::<false>(h)?))
+    }
+
     fn read(&self, request: RowRead<'_>) -> Result<()> {
-        if request.history() != self.h {
-            return Err(invalid(
-                "contiguous KV read geometry differs from its pin, rebind the selected version",
-            ));
-        }
-        let fields = loan(self.bank.data.try_read())?;
-        request.dispatch(&Rows {
-            fields,
-            pool: &self.bank.store.0,
-            history: self.h,
-            read: Cell::new(0),
-        })
+        let rows = self.reader::<true>(request.history())?;
+        request.dispatch(&rows)
     }
 
     fn append(&self, request: RowAppend<'_>) -> Result<Box<dyn StoredKv>> {
@@ -593,11 +617,13 @@ mod tests {
                 read: Cell::new(0),
             },
         };
+        assert!(old.borrow_rows(KvHistory { length: 2, ..h }).is_err());
         let failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let mut writer = open();
             let private = writer.append([&[9.], &[1., 2.]]).unwrap();
             assert_eq!(private.key(0, 1).unwrap(), [9.]);
             assert!(KvExport::read(old.as_ref(), h, &allocator).is_err());
+            assert!(old.borrow_rows(h).is_err());
             panic!("provider failed after append");
         }))
         .unwrap_err();

@@ -146,6 +146,7 @@ CASES = {
         "invoke::projected_contiguous_append_protects_every_pinned_tail",
         "invoke::paired::replacements::migration_rejects_a_withdrawn_block_offer_before_import",
         "invoke::paired::replacements::direct_migration_funds_the_bank_before_export_and_discards_partial_rows",
+        "invoke::paired::replacements::borrowed_import_retires_partial_pages_on_a_bad_head",
         "invoke::paired::replacements::exact_migration_reuses_one_page_across_misaligned_banks",
         "invoke::paired::replacements::unsupported_read_width_falls_back_before_writes_then_resumes_rows",
         "invoke::provenance::packaged_context_identity_and_restore_share_one_mapping",
