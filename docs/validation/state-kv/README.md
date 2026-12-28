@@ -552,17 +552,28 @@ of 131,072 bytes including the old pin. Release both banks and reuse the
 Host checkpoint for CPU execution. Verify CPU output 21 at epoch
 3 and ANE output 30 at epoch 4. Prepare a 64-byte Host standby before
 publishing epoch 4. Cancel a later submission and retain its drain.
+With both banks and the lane busy, stage CPU output 41 from the standby.
+Cancel before publication and verify the ANE writer remains at epoch 4.
 Fork the standby on CPU and check output 41. Refuse upload while the
 drain holds the second bank and the lane, then wait on a worker.
 Check that one bank and one lane become reusable. Upload the
 child into the freed ANE bank and verify (11, 39) while the parent
 remains at epoch 4. Promote to epoch 5 and verify the Host allocation
 is shared. Reject takeover by the child or the stale parent. Resume from
-the promoted standby and check CPU output 54 at epoch 6. The old pin
+the promoted standby and commit CPU output 54 at epoch 6. Move back
+only after the first successful ANE forward. Check fields (15, 67),
+output 69 and a matching Host standby at epoch 7. The old pin
 still reads (5, 12). Submit it through a shared pin and drop both pins.
 The outstanding drain retains the original 32,768-byte bank alongside
 98,304 destination bytes. Waiting on the drain releases the original
 grant and restores both destination banks and the lane.
+
+The CPU/mock matrix races cancellation against a writer change 64 times.
+Check that exactly one handle can advance and that the receipt agrees.
+Run two Host invocations under one fixed reservation and preserve an
+untouched slot. Reject stale or foreign checkpoints, missing slots and
+partial device returns. Cancel during upload and after dispatch, then
+retry against the same version.
 
 The CPU/mock matrix tests two slots in reversed port order. With a
 32-byte payload a 31-byte staging or input limit, a missing lane or

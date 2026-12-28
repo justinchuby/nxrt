@@ -3217,6 +3217,27 @@ fn opaque_fp16_fields_share_one_publication() -> Result<()> {
     // even without the original writer's receipt or another device read.
     let standby = restored.pin()?.host_standby().unwrap();
     assert_eq!(next.availability()?, slots(0, 0));
+    // Even with all device resources busy, Host can stage from standby.
+    // A late cancellation leaves the ANE writer and its checkpoint live.
+    let retry = restored.reserve(standby.version())?;
+    let cancel = retry.cancellation();
+    let trial = invocation.stage_from_fixed(retry, &standby, &[(input, &x)])?;
+    assert_eq!(
+        trial.inspect()?[output]
+            .as_tensor()
+            .unwrap()
+            .try_as_host_bytes()?,
+        bytemuck::cast_slice::<_, u8>(&fill(41.))
+    );
+    cancel.cancel();
+    assert!(matches!(
+        trial.publish_to_host(),
+        Err(nxrt_session::SessionError::StateConflict(
+            StateConflict::Cancelled
+        ))
+    ));
+    assert_eq!(restored.version()?, *standby.version());
+    assert_eq!(next.availability()?, slots(0, 0));
     // Run an independent CPU branch. Its device replica occupies the
     // second bank without replacing either the child or its parent.
     let (branch, point) = standby.fork_for_promotion();
@@ -3246,9 +3267,20 @@ fn opaque_fp16_fields_share_one_publication() -> Result<()> {
     assert!(chosen.state.take_over_fixed(&restored).is_err());
     assert!(standby.take_over_fixed(&restored).is_err());
     drop((replica, winner));
-    let cpu_head = copy.take_over_fixed(&restored)?;
+    let ticket = restored.reserve(copy.version())?;
+    let receipt = ticket.receipt();
+    let staged = invocation.stage_from_fixed(ticket, &copy, &[(input, &x)])?;
+    assert_eq!(restored.version()?, *copy.version());
+    assert!(receipt.outcome().is_none());
+    let (cpu_head, resumed) = staged.publish_to_host()?;
     assert_eq!(restored.version(), Err(StateConflict::Revoked));
-    let resumed = invocation.run(cpu_head.reserve(copy.version())?, &[(input, &x)])?;
+    assert_eq!(cpu_head.version()?, *resumed.state.version());
+    assert_eq!(
+        receipt.outcome(),
+        Some(&nxrt_session::state::WriteOutcome::Published(
+            cpu_head.version()?
+        ))
+    );
     assert_eq!(resumed.state.version().epoch(), 6);
     assert_eq!(
         chosen.outputs[output]
@@ -3264,6 +3296,28 @@ fn opaque_fp16_fields_share_one_publication() -> Result<()> {
             .try_as_host_bytes()?,
         bytemuck::cast_slice::<_, u8>(&fill(54.))
     );
+    // Return to ANE without a visible upload-only step. Keep the epoch-6
+    // Host pin readable and check both fields at the first device commit.
+    let ticket = cpu_head.reserve(resumed.state.version())?;
+    let pending = next.plan_step_from_host(ticket)?.submit(
+        &host,
+        nxrt_session::state::ResidentTransferLimits {
+            host_staging: 0,
+            device_inputs: 64,
+        },
+        &[view(&fill(2.))],
+    )?;
+    let ready = pending
+        .finish(&mut [out(&mut y)])?
+        .with_host_standby(&host, 64)?;
+    assert_eq!(cpu_head.version()?, *resumed.state.version());
+    let (device, pin) = ready.publish_to_fixed()?;
+    assert_eq!(cpu_head.version(), Err(StateConflict::Revoked));
+    assert_eq!(device.version()?.epoch(), 7);
+    assert_eq!(pin.host_standby().unwrap().version(), pin.version());
+    pin.get().read(&mut [out(&mut a), out(&mut b)])?;
+    assert_eq!((a, b, y), (fill(15.), fill(67.), fill(69.)));
+    drop((device, pin));
     // Only the in-flight reader now pins the original instance's bank.
     // Cancellation releases no funding until the drain retires.
     let shared = next.try_share(&old)?.unwrap();

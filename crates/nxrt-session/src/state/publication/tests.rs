@@ -778,3 +778,46 @@ fn promotion_requires_both_ends_of_the_exact_fork() {
     assert_eq!(chosen.try_into_value().ok().as_deref(), Some("selected"));
     assert_eq!(point.parent().epoch(), 0);
 }
+
+#[test]
+fn cancellation_racing_a_typed_move_leaves_exactly_one_writer() {
+    for i in 0..64 {
+        let source = StateHandle::new(i);
+        let old = source.pin().unwrap();
+        let ticket = source.reserve(old.version()).unwrap();
+        let cancel = ticket.cancellation();
+        let receipt = ticket.receipt();
+        let start = Barrier::new(2);
+        let (moved, decision) = std::thread::scope(|s| {
+            let worker = s.spawn(|| {
+                start.wait();
+                cancel.cancel()
+            });
+            start.wait();
+            let result = ticket.publish_into([i, i + 1]);
+            (result, worker.join().unwrap())
+        });
+        assert_eq!(receipt.outcome(), Some(&decision));
+        match decision {
+            WriteOutcome::Aborted => {
+                assert!(matches!(moved, Err(StateConflict::Cancelled)));
+                source
+                    .reserve(old.version())
+                    .unwrap()
+                    .publish(i + 1)
+                    .unwrap();
+            }
+            WriteOutcome::Published(version) => {
+                let (head, pin) = moved.unwrap();
+                assert_eq!(source.version(), Err(StateConflict::Revoked));
+                assert_eq!(pin.version(), &version);
+                assert_eq!(pin.get(), &[i, i + 1]);
+                head.reserve(&version)
+                    .unwrap()
+                    .publish([i + 1, i + 2])
+                    .unwrap();
+            }
+        }
+        assert_eq!(*old.get(), i);
+    }
+}

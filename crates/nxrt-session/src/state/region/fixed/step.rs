@@ -3,7 +3,7 @@
 use super::*;
 use crate::{
     HostTensorAllocator,
-    state::{ResidentTransfer, ResidentTransferLimits, VersionPin, WriteTicket},
+    state::{ResidentTransfer, ResidentTransferLimits, StateHandle, VersionPin, WriteTicket},
 };
 
 enum Input {
@@ -15,9 +15,9 @@ enum Input {
 /// A checked route for one fixed-bundle transition under an existing writer.
 /// Dropping this plan aborts the attempt. Save a cancellation handle before planning.
 #[must_use = "inspect the transfer, then stage or submit a private transition"]
-pub struct FixedBundleStep<'a> {
+pub struct FixedBundleStep<'a, Source = FixedBundleVersion> {
     target: &'a mut FixedBundleProgram,
-    ticket: WriteTicket<FixedBundleVersion>,
+    ticket: WriteTicket<Source>,
     input: Input,
 }
 
@@ -36,6 +36,23 @@ impl FixedBundleProgram {
             target: self,
             ticket,
             input,
+        })
+    }
+
+    /// Upload the entire Host slot group and run privately. The Host
+    /// writer stays authoritative through upload and the first forward.
+    /// Dispatch validates each named field before the provider sees it.
+    pub fn plan_step_from_host(
+        &mut self,
+        ticket: WriteTicket<StateSlots>,
+    ) -> Result<FixedBundleStep<'_, StateSlots>> {
+        ticket.ensure_active()?;
+        self.origin
+            .upload_layout(ticket.base().get(), self.storage.state_bytes)?;
+        Ok(FixedBundleStep {
+            target: self,
+            input: Input::Checkpoint(ticket.base().clone()),
+            ticket,
         })
     }
 
@@ -88,7 +105,7 @@ impl FixedBundleProgram {
     }
 }
 
-impl FixedBundleStep<'_> {
+impl<Source> FixedBundleStep<'_, Source> {
     /// Logical transfer payload only. The pool already owns the destination
     /// banks. A fresh readback must stage the entire cut at once.
     pub fn transfer(&self) -> ResidentTransfer {
@@ -106,7 +123,7 @@ impl FixedBundleStep<'_> {
     }
 
     /// Recover the reservation before dispatch to select an alternative.
-    pub fn into_ticket(self) -> WriteTicket<FixedBundleVersion> {
+    pub fn into_ticket(self) -> WriteTicket<Source> {
         self.ticket
     }
 
@@ -117,7 +134,7 @@ impl FixedBundleStep<'_> {
         limits: ResidentTransferLimits,
         inputs: &[TensorView],
         outputs: &mut [TensorMut],
-    ) -> Result<ReadyFixedBundleStep> {
+    ) -> Result<ReadyFixedBundleStep<Source>> {
         let (ticket, candidate) = self.dispatch(host, limits, |target, base| {
             target.stage(base, inputs, outputs)
         })?;
@@ -131,7 +148,7 @@ impl FixedBundleStep<'_> {
         host: &HostTensorAllocator,
         limits: ResidentTransferLimits,
         inputs: &[TensorView],
-    ) -> Result<PendingFixedBundleStep> {
+    ) -> Result<PendingFixedBundleStep<Source>> {
         let (ticket, pending) =
             self.dispatch(host, limits, |target, base| target.submit(base, inputs))?;
         Ok(PendingFixedBundleStep { ticket, pending })
@@ -142,7 +159,7 @@ impl FixedBundleStep<'_> {
         host: &HostTensorAllocator,
         limits: ResidentTransferLimits,
         run: impl FnOnce(&mut FixedBundleProgram, &FixedBundleVersion) -> Result<T>,
-    ) -> Result<(WriteTicket<FixedBundleVersion>, T)> {
+    ) -> Result<(WriteTicket<Source>, T)> {
         self.ticket.ensure_active()?;
         self.transfer().admit(limits)?;
         // A known shortage should not trigger an expensive readback.
@@ -184,12 +201,12 @@ impl FixedBundleStep<'_> {
 /// On drop, release the ticket before any potentially blocking device wait.
 /// No public operation can reassign the result to a different attempt.
 #[must_use = "finish the step or discard it to abort the write"]
-pub struct PendingFixedBundleStep {
-    ticket: WriteTicket<FixedBundleVersion>,
+pub struct PendingFixedBundleStep<Source = FixedBundleVersion> {
+    ticket: WriteTicket<Source>,
     pending: PendingFixedBundle,
 }
 
-impl PendingFixedBundleStep {
+impl<Source> PendingFixedBundleStep<Source> {
     pub fn wait_timeout(&self, timeout: Duration) -> bool {
         self.pending.wait_timeout(timeout)
     }
@@ -209,7 +226,7 @@ impl PendingFixedBundleStep {
 
     /// Finish into private outputs. Skip output delivery if cancellation
     /// already won. The final publication still checks for racing cancels.
-    pub fn finish(self, outputs: &mut [TensorMut]) -> Result<ReadyFixedBundleStep> {
+    pub fn finish(self, outputs: &mut [TensorMut]) -> Result<ReadyFixedBundleStep<Source>> {
         if let Err(conflict) = self.ticket.ensure_active() {
             self.discard()?;
             return Err(conflict.into());
@@ -240,12 +257,12 @@ impl LocalFixedBundleDrain {
 /// A private successor bound to the attempt that produced it. Never expose
 /// the raw version for a retry to publish under a different reservation.
 #[must_use = "publish this step or drop it to abort the write"]
-pub struct ReadyFixedBundleStep {
-    ticket: WriteTicket<FixedBundleVersion>,
+pub struct ReadyFixedBundleStep<Source = FixedBundleVersion> {
+    ticket: WriteTicket<Source>,
     candidate: FixedBundleVersion,
 }
 
-impl ReadyFixedBundleStep {
+impl<Source> ReadyFixedBundleStep<Source> {
     /// Prepare a complete recovery copy under the same reservation.
     pub fn with_host_standby(self, host: &HostTensorAllocator, limit: usize) -> Result<Self> {
         self.ticket.ensure_active()?;
@@ -255,7 +272,22 @@ impl ReadyFixedBundleStep {
             candidate,
         })
     }
+}
 
+impl ReadyFixedBundleStep<StateSlots> {
+    /// Atomically retire the Host writer and publish the first device
+    /// successor. The uploaded input is never a visible intermediate head.
+    pub fn publish_to_fixed(
+        self,
+    ) -> Result<(
+        StateHandle<FixedBundleVersion>,
+        VersionPin<FixedBundleVersion>,
+    )> {
+        Ok(self.ticket.publish_into(self.candidate)?)
+    }
+}
+
+impl ReadyFixedBundleStep {
     /// The returned pin identifies exactly this commit, even after another write.
     pub fn publish(self) -> Result<VersionPin<FixedBundleVersion>> {
         Ok(self.ticket.publish_pinned(self.candidate)?)
