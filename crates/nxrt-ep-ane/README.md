@@ -291,6 +291,10 @@ also accepts higher-rank activations and either matrix orientation.
 The explicit FP16 compute path can pack immutable FP16 or BF16 projection
 parameters directly from their original bytes. Internal BF16 projections
 use FP16 arithmetic and range, so their rounding can differ from BF16.
+When a computed FP32 activation explicitly narrows to BF16 and widens
+back to FP32, the device rounds the FP16 compute value to the BF16
+significand with ties to even. The result still has FP16 range. This
+requires a private intermediate used only by widening casts.
 It supports last-axis RMSNormalization and depthwise CausalConvWithState
 with optional bias, history, SiLU and a raw input history output.
 

@@ -463,6 +463,7 @@ impl Compiler<'_> {
                 let zero = scalar(b, 0.)?;
                 Ok(b.select(&b.not_equal(&x, &zero)?, &scalar(b, 1.)?, &zero)?)
             }
+            "Cast" if projection::bf16_round_trip(g, n, out) => projection::round_bf16(b, &x),
             "Cast" if casts_to(n, g.value(out).dtype()) => Ok(x),
             "Identity" if n.inputs().len() == 1 && n.attributes.is_empty() => Ok(x),
             "InstanceNormalization" if x.shape() == dims(g, id)? => {
@@ -1093,6 +1094,7 @@ fn build_source(g: &Source) -> Result<lower::Plan> {
                         && !promoted.contains(&v)
                         && !selectors.contains_key(&v)
                         && !projection_result(g, n, v)
+                        && !projection::bf16_round_trip(g, n, v)
                 })
             })
             || (!matches!(

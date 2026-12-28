@@ -272,7 +272,8 @@ impl Region {
                     && gemm.inputs().len() == 2
                     && !g.value(product).is_graph_output()
                     && g.uses(product).len() == 1
-                    && g.is_constant_initializer(bias)
+                    && (g.is_constant_initializer(bias)
+                        || projection::widened_weight(g, bias).is_some())
                     && [product, bias, out]
                         .iter()
                         .all(|&v| g.value(v).dtype() == DataType::Float32)
