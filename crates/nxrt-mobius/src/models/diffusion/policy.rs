@@ -27,6 +27,30 @@ pub enum LatentShape {
     },
 }
 
+// A false predicate indexes past a singleton rather than silently clipping.
+fn valid_index(op: &mut OpBuilder<'_>, valid: &Value) -> Result<Value> {
+    let idx = op.cast(valid, DataType::Int64)?;
+    let bad = op.onnx("Sub", &[Input::I64(1), (&idx).into()], &[])?;
+    op.onnx("Gather", &[Input::Ints(&[0]), (&bad).into()], &[])
+}
+
+// A two-element value is enough to recover orientation after sampling.
+// Both schedule interpolation and patch extraction use the same alignment rule.
+fn patch_grid(op: &mut OpBuilder<'_>, latent: &Value) -> Result<Value> {
+    let hw = op.onnx("Shape", &[latent.into()], &[("start", Attribute::Int(2))])?;
+    let grid = op.onnx("Div", &[(&hw).into(), Input::I64(2)], &[])?;
+    let doubled = op.add(&grid, &grid)?;
+    let aligned = op.onnx("Equal", &[(&doubled).into(), (&hw).into()], &[])?;
+    let positive = op.onnx("Greater", &[(&grid).into(), Input::I64(0)], &[])?;
+    let valid = op.onnx("And", &[(&positive).into(), (&aligned).into()], &[])?;
+    let guard = valid_index(op, &valid)?;
+    op.add(&grid, &guard)
+}
+
+fn concatenate_dims(op: &mut OpBuilder<'_>, inputs: &[Input<'_>]) -> Result<Value> {
+    op.onnx("Concat", inputs, &[("axis", Attribute::Int(0))])
+}
+
 impl LatentShape {
     fn patch_extents(self) -> Result<[i64; 4]> {
         self.extents(false)?;
@@ -81,12 +105,20 @@ impl LatentShape {
         }
         Ok(shape)
     }
-    fn dims(self, duplicate: bool) -> Result<Vec<Dim>> {
-        Ok(self
-            .extents(duplicate)?
-            .into_iter()
-            .map(Into::into)
-            .collect())
+    // Only the feature width belongs to the checkpoint. Reuse the same
+    // symbols across all state inputs of one graph.
+    fn dims(self, g: &mut GraphBuilder, duplicate: bool) -> Result<Vec<Dim>> {
+        self.extents(duplicate)?;
+        let batch = g.symbol("batch")?;
+        Ok(match self {
+            Self::Spatial { channels, .. } => vec![
+                batch,
+                channels.into(),
+                g.symbol("height")?,
+                g.symbol("width")?,
+            ],
+            Self::Packed { width, .. } => vec![batch, g.symbol("sequence")?, width.into()],
+        })
     }
 
     /// Pack each nonoverlapping 2x2 patch in channel, row, column order.
@@ -94,20 +126,27 @@ impl LatentShape {
     pub fn pack(self, limits: Limits) -> Result<(Self, Graph)> {
         let [b, c, h, w] = self.patch_extents()?;
         let mut graph = GraphBuilder::new(limits);
-        let x = graph.input("latent", F, self.dims(false)?)?;
+        let dims = self.dims(&mut graph, false)?;
+        let x = graph.input("latent", F, dims)?;
         let mut op = graph.ops();
-        let split = op.onnx(
-            "Reshape",
-            &[(&x).into(), Input::Ints(&[b, c, h, 2, w, 2])],
-            &[],
+        let grid = patch_grid(&mut op, &x)?;
+        let rows = op.onnx("Gather", &[(&grid).into(), Input::Ints(&[0])], &[])?;
+        let cols = op.onnx("Gather", &[(&grid).into(), Input::Ints(&[1])], &[])?;
+        let dims = concatenate_dims(
+            &mut op,
+            &[
+                Input::Ints(&[0, c]),
+                (&rows).into(),
+                Input::Ints(&[2]),
+                (&cols).into(),
+                Input::Ints(&[2]),
+            ],
         )?;
+        let split = op.reshape(&x, &dims)?;
         let ordered = op.transpose(&split, &[0, 2, 4, 1, 3, 5])?;
-        let y = op.onnx(
-            "Reshape",
-            &[(&ordered).into(), Input::Ints(&[b, h * w, c * 4])],
-            &[],
-        )?;
+        let y = op.reshape_to(&ordered, &[0, -1, c * 4])?;
         graph.output("tokens", &y)?;
+        graph.output("grid", &grid)?;
         Ok((
             Self::Packed {
                 batch: b as usize,
@@ -118,31 +157,31 @@ impl LatentShape {
         ))
     }
 
-    /// Restore this spatial geometry from packed tokens before VAE decoding.
+    /// Restore the NCHW latent using the two patch counts produced by pack.
     pub fn unpack(self, limits: Limits) -> Result<Graph> {
-        let [b, c, h, w] = self.patch_extents()?;
+        let [_, c, _, _] = self.patch_extents()?;
         let mut graph = GraphBuilder::new(limits);
-        let x = graph.input(
-            "tokens",
-            F,
-            vec![
-                (b as usize).into(),
-                ((h * w) as usize).into(),
-                ((c * 4) as usize).into(),
-            ],
-        )?;
+        let dims = vec![
+            graph.symbol("batch")?,
+            graph.symbol("sequence")?,
+            ((c * 4) as usize).into(),
+        ];
+        let x = graph.input("tokens", F, dims)?;
+        let grid = graph.input("grid", DataType::Int64, vec![2.into()])?;
         let mut op = graph.ops();
-        let split = op.onnx(
-            "Reshape",
-            &[(&x).into(), Input::Ints(&[b, h, w, c, 2, 2])],
-            &[],
+        // Zero and -1 have special meanings in Reshape. Reject them explicitly.
+        let positive = op.onnx("Greater", &[(&grid).into(), Input::I64(0)], &[])?;
+        let guard = valid_index(&mut op, &positive)?;
+        let grid = op.add(&grid, &guard)?;
+        let dims = concatenate_dims(
+            &mut op,
+            &[Input::Ints(&[0]), (&grid).into(), Input::Ints(&[c, 2, 2])],
         )?;
+        let split = op.reshape(&x, &dims)?;
         let ordered = op.transpose(&split, &[0, 3, 1, 4, 2, 5])?;
-        let y = op.onnx(
-            "Reshape",
-            &[(&ordered).into(), Input::Ints(&[b, c, h * 2, w * 2])],
-            &[],
-        )?;
+        let hw = op.add(&grid, &grid)?;
+        let dims = concatenate_dims(&mut op, &[Input::Ints(&[0, c]), (&hw).into()])?;
+        let y = op.reshape(&ordered, &dims)?;
         graph.output("latent", &y)?;
         graph.finish()
     }
@@ -150,7 +189,8 @@ impl LatentShape {
     /// Scale and optionally duplicate the batch. A training timestep can be fractional.
     pub fn prepare(self, limits: Limits, guided: bool, dtype: DataType) -> Result<Graph> {
         let mut g = GraphBuilder::new(limits);
-        let state = g.input("state", F, self.dims(false)?)?;
+        let dims = self.dims(&mut g, guided)?;
+        let state = g.input("state", F, dims)?;
         let row = schedule_row(&mut g)?;
         let mut op = g.ops();
         let t = column(&mut op, &row, 0)?;
@@ -166,9 +206,8 @@ impl LatentShape {
         } else {
             sample
         };
-        let rows =
-            i64::try_from(self.extents(guided)?[0]).map_err(|_| invalid("invalid model batch"))?;
-        let time = op.onnx("Expand", &[(&t).into(), Input::Ints(&[rows])], &[])?;
+        let rows = op.onnx("Shape", &[(&x).into()], &[("end", Attribute::Int(1))])?;
+        let time = op.onnx("Expand", &[(&t).into(), (&rows).into()], &[])?;
         g.output("sample", &x)?;
         g.output("timestep", &time)?;
         g.finish()
@@ -177,22 +216,21 @@ impl LatentShape {
     /// Predictions are ordered as all negative rows then all positive rows.
     pub fn guidance(self, limits: Limits, dtype: DataType) -> Result<Graph> {
         let mut g = GraphBuilder::new(limits);
-        let pred = g.input("prediction", check_dtype(dtype)?, self.dims(true)?)?;
+        let dims = self.dims(&mut g, true)?;
+        let pred = g.input("prediction", check_dtype(dtype)?, dims)?;
         let scale = g.input("guidance_scale", F, vec![])?;
         let mut op = g.ops();
         let p = op.cast(&pred, F)?;
-        let parts = op.onnx_multi(
-            "Split",
-            2,
-            &[(&p).into()],
-            &[
-                ("axis", Attribute::Int(0)),
-                ("num_outputs", Attribute::Int(2)),
-            ],
-        )?;
-        let diff = op.sub(&parts[1], &parts[0])?;
+        // Reshape to two equal groups so an odd row count cannot silently
+        // broadcast the shorter half of a Split.
+        let tail = op.onnx("Shape", &[(&p).into()], &[("start", Attribute::Int(1))])?;
+        let shape = concatenate_dims(&mut op, &[Input::Ints(&[2, -1]), (&tail).into()])?;
+        let pairs = op.reshape(&p, &shape)?;
+        let negative = column(&mut op, &pairs, 0)?;
+        let positive = column(&mut op, &pairs, 1)?;
+        let diff = op.sub(&positive, &negative)?;
         let delta = op.mul(&diff, &scale)?;
-        let estimate = op.add(&parts[0], &delta)?;
+        let estimate = op.add(&negative, &delta)?;
         g.output("estimate", &estimate)?;
         g.finish()
     }
@@ -200,7 +238,7 @@ impl LatentShape {
     /// onnx-genai.solver-step@1. For an unguided call use the prediction dtype.
     pub fn solver(self, limits: Limits, estimate_type: DataType) -> Result<Graph> {
         let mut g = GraphBuilder::new(limits);
-        let shape = self.dims(false)?;
+        let shape = self.dims(&mut g, false)?;
         let x = g.input("state", F, shape.clone())?;
         let dx = g.input("estimate", check_dtype(estimate_type)?, shape)?;
         let row = schedule_row(&mut g)?;
@@ -219,7 +257,7 @@ impl LatentShape {
     pub fn linear_multistep(self, limits: Limits) -> Result<Graph> {
         use nxrt_ir::TensorData;
         let mut g = GraphBuilder::new(limits);
-        let dims = self.dims(false)?;
+        let dims = self.dims(&mut g, false)?;
         let step = g.input("step", DataType::Int64, vec![])?;
         let state = g.input("state", F, dims.clone())?;
         let initial = g.input("initial", F, dims.clone())?;
@@ -414,6 +452,66 @@ mod tests {
         assert_eq!(y[0].to_vec_f32(), [2., 4.75, 6.5, 9.25]);
     }
     #[test]
+    fn policy_reuses_spatial_and_packed_sessions_across_requests() {
+        let step = Tensor::from_i64(&[], &[0]).unwrap();
+        let table = Tensor::from_f32(&[1, 4], &[0.75, 0.5, 1., -0.25]).unwrap();
+        let scale = Tensor::from_f32(&[], &[2.]).unwrap();
+        for profile in [
+            LatentShape::Spatial {
+                batch: 1,
+                channels: 2,
+                height: 4,
+                width: 6,
+            },
+            LatentShape::Packed {
+                batch: 1,
+                sequence: 6,
+                width: 8,
+            },
+        ] {
+            let mut prepare = session(profile.prepare(LIMITS, true, F).unwrap());
+            let mut cfg = session(profile.guidance(LIMITS, F).unwrap());
+            let mut solve = session(profile.solver(LIMITS, F).unwrap());
+            for (batch, h, w) in [(1, 4, 6), (3, 6, 2), (2, 4, 4), (1, 4, 6)] {
+                let dims = match profile {
+                    LatentShape::Spatial { .. } => vec![batch, 2, h, w],
+                    LatentShape::Packed { .. } => vec![batch, h * w / 4, 8],
+                };
+                let n = dims.iter().product::<usize>();
+                let state = Tensor::from_f32(&dims, &vec![4.; n]).unwrap();
+                let x = prepare
+                    .run(&[("state", &state), ("step", &step), ("schedule", &table)])
+                    .unwrap();
+                assert_eq!(x[0].to_vec_f32(), vec![2.; 2 * n]);
+                assert_eq!(x[1].to_vec_f32(), vec![0.75; 2 * batch]);
+                let mut predictions = vec![1.; n];
+                predictions.resize(2 * n, 3.);
+                let pred = Tensor::from_f32(&x[0].shape, &predictions).unwrap();
+                let estimate = cfg
+                    .run(&[("prediction", &pred), ("guidance_scale", &scale)])
+                    .unwrap();
+                assert_eq!(estimate[0].shape, dims);
+                let y = solve
+                    .run(&[
+                        ("state", &state),
+                        ("estimate", &estimate[0]),
+                        ("step", &step),
+                        ("schedule", &table),
+                    ])
+                    .unwrap();
+                assert_eq!(y[0].shape, dims);
+                assert_eq!(y[0].to_vec_f32(), vec![2.75; n]);
+                if batch == 3 {
+                    assert!(
+                        cfg.run(&[("prediction", &state), ("guidance_scale", &scale)])
+                            .is_err()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn packed_unguided_flow_keeps_one_batch() {
         let profile = LatentShape::Packed {
             batch: 1,
@@ -509,17 +607,44 @@ mod tests {
         assert_eq!(packed.extents(false).unwrap(), [2, 6, 8]);
         let data = (0..96).map(|x| x as f32).collect::<Vec<_>>();
         let x = Tensor::from_f32(&[2, 2, 4, 6], &data).unwrap();
-        let tokens = session(graph).run(&[("latent", &x)]).unwrap();
+        let mut pack = session(graph);
+        let tokens = pack.run(&[("latent", &x)]).unwrap();
         let expected = [0, 2, 4, 12, 14, 16, 48, 50, 52, 60, 62, 64]
             .into_iter()
             .flat_map(|base| [0, 1, 6, 7, 24, 25, 30, 31].map(|offset| (base + offset) as f32))
             .collect::<Vec<_>>();
         assert_eq!(tokens[0].to_vec_f32(), expected);
-        let out = session(spatial.unpack(LIMITS).unwrap())
-            .run(&[("tokens", &tokens[0])])
+        assert_eq!(tokens[1].to_vec_i64(), [2, 3]);
+        let mut unpack = session(spatial.unpack(LIMITS).unwrap());
+        let out = unpack
+            .run(&[("tokens", &tokens[0]), ("grid", &tokens[1])])
             .unwrap();
         assert_eq!(out[0].shape, [2, 2, 4, 6]);
         assert_eq!(out[0].to_vec_f32(), data);
+        for grid in [[0, 3], [-1, 3], [2, 4]] {
+            let grid = Tensor::from_i64(&[2], &grid).unwrap();
+            assert!(
+                unpack
+                    .run(&[("tokens", &tokens[0]), ("grid", &grid)])
+                    .is_err()
+            );
+        }
+        for dims in [[1, 2, 3, 4], [1, 2, 4, 5]] {
+            let x = Tensor::from_f32(&dims, &vec![0.; dims.iter().product()]).unwrap();
+            assert!(pack.run(&[("latent", &x)]).is_err());
+        }
+        for (b, h, w) in [(1, 6, 4), (3, 2, 8), (1, 4, 4), (2, 4, 6)] {
+            let data = (0..b * 2 * h * w).map(|i| i as f32).collect::<Vec<_>>();
+            let x = Tensor::from_f32(&[b, 2, h, w], &data).unwrap();
+            let tokens = pack.run(&[("latent", &x)]).unwrap();
+            assert_eq!(tokens[0].shape, [b, h * w / 4, 8]);
+            assert_eq!(tokens[1].to_vec_i64(), [(h / 2) as i64, (w / 2) as i64]);
+            let restored = unpack
+                .run(&[("tokens", &tokens[0]), ("grid", &tokens[1])])
+                .unwrap();
+            assert_eq!(restored[0].shape, [b, 2, h, w]);
+            assert_eq!(restored[0].to_vec_f32(), data);
+        }
         for bad in [
             shape(1, 2),
             shape(2, 3),

@@ -604,7 +604,7 @@ fn assemble(
                     "initial_noise"
                 },
             )],
-            [("tokens", "initial")],
+            [("tokens", "initial"), ("grid", "patch_grid")],
         ));
     } else if edit.is_none() {
         stages.push(Stage::policy(
@@ -622,7 +622,7 @@ fn assemble(
     let source = if flow {
         workflow = workflow.step(invoke(
             "unpack",
-            [("tokens", "state")],
+            [("tokens", "state"), ("grid", "patch_grid")],
             [("latent", "spatial")],
         ));
         "spatial"
