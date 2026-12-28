@@ -3,7 +3,6 @@ use super::*;
 
 pub(super) struct PausedNativeResponse {
     pub(super) cursor: NativeGenerationCursor,
-    pub(super) history_scope: crate::ProcessorAllocationScope,
     pub(super) pending_prefix: Option<PendingNativePrefix>,
     pub(super) budget_cap: Option<GenerationBudgetCap>,
     pub(super) authority: StreamingGenerationControl,
@@ -200,6 +199,7 @@ impl Engine {
         let history = self.native_sessions[&id].tokens.clone();
         let quantum = response.authority.begin_quantum()?;
         let mut turn = Some(NativeDecoderTurnParticipant::admit(self, target, &history)?);
+        drop(history);
         let step = (|| {
             // A suspended cursor owns its RNG, processors and pending token.
             // It must resume against the exact KV boundary of that token.
@@ -215,7 +215,6 @@ impl Engine {
                 &mut turn,
                 next,
                 false, // Resumption continues an already committed prompt.
-                &response.history_scope,
             )
         })();
         let (_, _, continuation) = match step {

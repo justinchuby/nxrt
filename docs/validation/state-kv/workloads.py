@@ -326,6 +326,8 @@ CASES = {
         "engine::session_fork::native::tests::native_core_fork_foreign_engine_and_provider_reject_before_publication",
         "engine::session_fork::native::tests::native_fork_requires_permission_and_complete_dependency_coverage",
         "engine::runtime::tests::native_delta::a_hundred_tool_results_match_fresh_kv_after_a_32k_prompt",
+        "engine::runtime::tests::native_delta::streaming_writes_the_32k_history_once_across_committed_tokens",
+        "generation_payload::history::tests::streamed_batch_preserves_pins_and_dropped_candidates",
         "engine::runtime::tests::native_delta::dormant_export_preserves_the_live_peer_and_resumes_only_the_pending_delta",
         "engine::runtime::tests::native_delta::middle_edit_recomputes_the_entire_dependent_suffix_at_the_expected_version",
         "engine::runtime::tests::native_delta::pinned_replacement_reuses_undo_under_pressure_and_refuses_a_stale_pin",

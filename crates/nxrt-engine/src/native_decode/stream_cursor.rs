@@ -471,19 +471,42 @@ impl PendingNativeQuantum {
     pub(crate) fn speculative_stats(&self) -> crate::SpeculativeStats {
         self.cursor.speculative_stats
     }
-    pub(crate) fn generated_tokens(&self) -> &[TokenId] {
+    fn generated_tokens(&self) -> &[TokenId] {
         &self.cursor.state.generated_tokens
     }
-    pub(crate) fn prompt_tokens(&self) -> &[TokenId] {
+    fn prompt_tokens(&self) -> &[TokenId] {
         &self.cursor.backend.prompt_tokens
     }
     #[cfg(test)]
     pub(crate) fn is_terminal(&self) -> bool {
         matches!(self.disposition, PendingDisposition::Terminal { .. })
     }
+    pub(crate) fn stage_history(
+        self,
+        owner: &mut crate::TokenIds,
+    ) -> anyhow::Result<PreparedNativeQuantum> {
+        // advance verified one event per selection, including speculative batches.
+        let previous = self.generated_tokens().len() - self.events.len();
+        let options = &self.cursor.options;
+        let limit = self
+            .prompt_tokens()
+            .len()
+            .saturating_add(options.max_new_tokens)
+            .min(options.max_context.unwrap_or(usize::MAX));
+        let history = crate::generation_payload::history::HistoryPrompt::stream_candidate(
+            owner,
+            self.cursor.chain.allocation_scope(),
+            self.prompt_tokens(),
+            self.generated_tokens(),
+            previous,
+            limit,
+        )?;
+        self.prepare_history(history)
+    }
+
     /// Validate the already admitted complete history while the physical turn
     /// can still roll back. Commit authority is available only on this owner.
-    pub(crate) fn prepare_history(
+    fn prepare_history(
         mut self,
         history: crate::TokenIds,
     ) -> anyhow::Result<PreparedNativeQuantum> {

@@ -177,7 +177,6 @@ impl Engine {
         turn: &mut Option<NativeDecoderTurnParticipant>,
         next_version: super::super::model::NativeSessionCommitVersion,
         breaks_fork: bool,
-        history_scope: &crate::ProcessorAllocationScope,
     ) -> anyhow::Result<(
         crate::CommittedTokenBatch,
         Option<crate::pipeline::CommittedPcmBatch>,
@@ -201,15 +200,11 @@ impl Engine {
                 _ => None,
             },
         )?;
-        // Materialize the complete replacement while physical rollback
-        // remains possible. Previous immutable history stays funded.
-        let history = self.admit_native_token_history(
-            history_scope.clone(),
-            pending.prompt_tokens(),
-            pending.generated_tokens(),
-        )?;
         let speculative_stats = pending.speculative_stats();
-        let prepared_quantum = pending.prepare_history(history)?;
+        let owner = self.native_sessions.get_mut(&id).context(
+            "Native streaming lost its session before history publication, reopen the session",
+        )?;
+        let prepared_quantum = pending.stage_history(&mut owner.tokens)?;
         let commit = quantum.begin_commit()?;
         let physical = turn
             .take()
@@ -441,7 +436,6 @@ impl Engine {
                 .map_err(|_| anyhow::anyhow!("proposer pool lock poisoned"))?
                 .validate_mode(explicit_mode, trunk_supports_mtp, trunk_supports_dflash2)?;
         }
-        let history_scope = chain.allocation_scope().clone();
         let mut next_version = self.next_native_commit_version(id)?;
         let budget_cap =
             self.admit_native_generation(id, prompt.len(), &mut options, Priority::Normal)?;
@@ -539,6 +533,7 @@ impl Engine {
             if let Some(admitted) = admission_callback.as_mut() {
                 admitted();
             }
+            let pending = prompt[resume..].to_vec();
             let mut cursor = NativeGenerationCursor::start(
                 self.native_session
                     .as_mut()
@@ -548,8 +543,8 @@ impl Engine {
                 self.tokenizer
                     .as_deref()
                     .context("Native streaming requires the package tokenizer")?,
-                prompt.clone(),
-                prompt[resume..].to_vec(),
+                prompt,
+                pending,
                 prepared.prefix,
                 options,
                 chain,
@@ -583,7 +578,6 @@ impl Engine {
                     &mut turn,
                     next_version,
                     prepared.breaks_fork,
-                    &history_scope,
                 )?;
                 let speculative_stats = self.last_speculative_stats;
                 if let Some(p) = &plan
@@ -698,7 +692,6 @@ impl Engine {
                         if let Some(slot) = suspension {
                             *slot = Some(PausedNativeResponse {
                                 cursor: next,
-                                history_scope,
                                 pending_prefix: prepared.pending_prefix,
                                 budget_cap,
                                 authority: authority.clone(),
