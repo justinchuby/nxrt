@@ -942,3 +942,38 @@ fn inspected_safetensors_enforce_budget_pin_original_and_refuse_mutation() {
     drop(mapped);
     assert_eq!(policy.active.load(Ordering::SeqCst), 0);
 }
+
+#[test]
+fn disjoint_safetensors_keep_same_named_files_and_release_partial_admission() {
+    use crate::{InspectedSafeTensors, SafeTensorsLayout};
+    let a = Directory::new();
+    let b = Directory::new();
+    let name = "model.safetensors";
+    let write = |dir: &Directory, key: &str, value: u8| {
+        let header = format!(r#"{{"{key}":{{"dtype":"U8","shape":[1],"data_offsets":[0,1]}}}}"#);
+        let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
+        bytes.extend(header.bytes());
+        bytes.push(value);
+        std::fs::write(dir.0.join(name), &bytes).unwrap();
+        bytes.len()
+    };
+    let inspect = |dir: &Directory| {
+        InspectedSafeTensors::inspect(&dir.0, SafeTensorsLayout::Single(name), 1, 128).unwrap()
+    };
+    let first = write(&a, "x", 7);
+    write(&b, "x", 9);
+    let err = inspect(&a).join_disjoint(inspect(&b)).err().unwrap();
+    assert!(err.to_string().contains("duplicate tensor key \"x\""));
+    let second = write(&b, "y", 11);
+    let joined = || inspect(&a).join_disjoint(inspect(&b)).unwrap();
+    let small = policy(first);
+    assert!(joined().admit(small.clone()).is_err());
+    assert_eq!(small.active.load(Ordering::SeqCst), 0);
+    let set = joined();
+    std::fs::rename(b.0.join(name), b.0.join("original")).unwrap();
+    write(&b, "y", 42);
+    let mapped = set.admit(policy(first + second)).unwrap();
+    assert_eq!(mapped.tensor_bytes("x").unwrap(), &[7]);
+    assert_eq!(mapped.tensor_bytes("y").unwrap(), &[11]);
+    assert_eq!(mapped.keyed_files().len(), 2);
+}

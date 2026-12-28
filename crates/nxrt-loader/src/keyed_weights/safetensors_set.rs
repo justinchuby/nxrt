@@ -93,6 +93,28 @@ impl InspectedSafeTensors {
         })
     }
 
+    /// Compose independently inspected checkpoints without reopening either
+    /// source. Member names are local to their roots, tensor keys must be
+    /// disjoint. The caller applies inspection limits per checkpoint.
+    pub fn join_disjoint(mut self, other: Self) -> Result<Self, LoaderError> {
+        let base = self.sources.len();
+        for (key, (index, tensor)) in other.tensors {
+            match self.tensors.entry(key) {
+                std::collections::btree_map::Entry::Vacant(slot) => {
+                    slot.insert((base + index, tensor));
+                }
+                std::collections::btree_map::Entry::Occupied(slot) => {
+                    return Err(invalid(format!(
+                        "duplicate tensor key {:?} across checkpoints, use disjoint tensor names",
+                        slot.key()
+                    )));
+                }
+            }
+        }
+        self.sources.extend(other.sources);
+        Ok(self)
+    }
+
     /// Map the inspected handles, never a replacement at the same path.
     pub fn admit(
         self,
