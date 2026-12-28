@@ -409,6 +409,17 @@ lose replies on both sides of the transfer. Crash after detachment before
 close and resume on a survivor. The managed package loopback parks a
 session during intervening HTTP traffic and then fails its restored owner.
 
+Unload the decoder and run an independent workflow under the same budgets.
+Check that the parked Disk charge survives. Reject a different key,
+an independent server and changed model metadata. Restore the original
+decoder, reject the stale placement even when local IDs collide, compare
+the next turn with fresh input and verify the final Disk release.
+
+The managed package test uses only archived files, changes a workflow
+literal while keeping shapes and routes intact, and rejects the changed
+program. Reload the original, resume from Host and compare the next HTTP
+response against a fresh session whose KV history is empty.
+
 An opt-in trace uses a real 60-second wait. Reproduce with ORT disabled.
 
 ```sh

@@ -498,7 +498,10 @@ To keep the parent and start a child on a peer, Rust hosts can call
 `fork_checkpoint` with a fresh session ID. The child can use the existing
 HTTP routes. The point stays with the parent.
 After a worker fails and exits, call `recover_session` with that point on
-a healthy peer in the same process.
+a healthy peer in the same process. For a planned unload, first use
+`park_checkpoint`. After loading the compatible package under the same
+key and server budgets, use [`resume_checkpoint`](../NATIVE_SESSION_STATE.md#unload-and-reload-between-turns)
+on the new handle. An incompatible workflow leaves the point parked.
 
 Send `X-Session-Id` to reuse a committed history. For plain session chat,
 send the additional content in the last message. The response reports

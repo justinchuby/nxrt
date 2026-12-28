@@ -424,6 +424,27 @@ impl ProcessorExternalAdmission {
     pub fn bytes(&self) -> u64 {
         self.bytes
     }
+    /// Can this Engine account for the retained external payload without
+    /// transferring its grant? The Host and Disk ledgers and process quota must
+    /// still be shared. Device residency belongs to the new execution.
+    pub fn is_funded_by(&self, engine: &crate::Engine) -> bool {
+        self.matches_domain(
+            engine.governor.memory(),
+            &engine.governor.process_memory_manager(),
+        )
+    }
+
+    fn matches_domain(&self, memory: &dyn MemoryGovernor, manager: &ProcessMemoryManager) -> bool {
+        let scope = &self._scope.inner;
+        scope
+            .manager
+            .as_ref()
+            .is_some_and(|source| source.is_same_instance(manager))
+            && [Tier::Host, Tier::Disk]
+                .into_iter()
+                .all(|tier| scope.memory.authority_id(tier) == memory.authority_id(tier))
+    }
+
     /// Hand a preflighted share to its independent backing owner without a
     /// second capacity claim. An oversized split leaves this owner unchanged.
     pub(crate) fn split_off(&mut self, bytes: u64) -> anyhow::Result<Self> {
@@ -666,6 +687,33 @@ impl<T: ProcessorElement> AsRef<[T]> for ProcessorArray<T> {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    #[test]
+    fn external_admission_requires_original_ledgers_and_process() -> anyhow::Result<()> {
+        let manager = ProcessMemoryManager::new()?;
+        let other = ProcessMemoryManager::new()?;
+        let ledger = || {
+            Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+                DeviceKey::HOST,
+                0,
+                16,
+                16,
+            )))
+        };
+        let books = ledger();
+        let scope = ProcessorAllocationScope::external_host(books.clone(), &manager)?;
+        for admission in [
+            scope.reserve_external(8, ProcessorAllocationRole::SemanticState)?,
+            scope.reserve_checkpoint_disk(8)?,
+        ] {
+            assert!(admission.matches_domain(books.as_ref(), &manager.clone()));
+            assert!(!admission.matches_domain(books.as_ref(), &other));
+            assert!(!admission.matches_domain(ledger().as_ref(), &manager));
+        }
+        assert_eq!(manager.process_used(Tier::Host), 0);
+        assert_eq!(manager.process_used(Tier::Disk), 0);
+        Ok(())
+    }
+
     #[test]
     fn standalone_payload_scope_cannot_masquerade_as_managed_session_host_funding() {
         let scope = super::ProcessorAllocationScope::standalone(4096);

@@ -80,7 +80,8 @@ enum LiveMigration {
 /// An opt-in, in-process backup of exactly one registered session revision.
 /// Clones share one payload and follow moves made through this point.
 /// The last handle releases its capacity. No worker or session lease is retained.
-/// Only the originating model instance may transfer or resume its state.
+/// Live transfers require the originating instance. A parked cut can resume
+/// after a compatible reload under the same model key and funding domain.
 /// While parked, dropping the last handle discards the detached cut.
 #[derive(Clone)]
 pub struct SessionRecoveryPoint(Arc<SavedSession>);
@@ -955,15 +956,20 @@ impl EngineDriver {
 
     /// The model whose sessions this engine owns.
     pub fn validate_session_binding(&self, binding: &ModelSessionPlacement) -> anyhow::Result<()> {
+        self.validate_model_key(binding)?;
+        self.workers
+            .validate_placement(binding.placement())
+            .map_err(anyhow::Error::new)
+    }
+
+    fn validate_model_key(&self, binding: &ModelSessionPlacement) -> anyhow::Result<()> {
         anyhow::ensure!(
             binding.model() == &self.model,
             "session belongs to model '{}' and cannot be continued on model '{}'",
             binding.model(),
             self.model
         );
-        self.workers
-            .validate_placement(binding.placement())
-            .map_err(anyhow::Error::new)
+        Ok(())
     }
 
     /// A conversation in *this* engine, as the globally unique key the routing
@@ -1343,7 +1349,9 @@ impl EngineDriver {
             })
     }
 
-    /// Restore a parked cut on any live worker in this model instance.
+    /// Restore a parked cut under its original model key and session registry.
+    /// A new instance must share the funding domain and pass the Engine's
+    /// full state file checks. Its worker count and local IDs may differ.
     /// Publication requires the original name to be free and never evicts.
     /// A refused restore keeps the point parked. After dispatch, publication
     /// may finish even if the caller disconnects.
@@ -1355,7 +1363,7 @@ impl EngineDriver {
         let prepare = || -> anyhow::Result<_> {
             let saved = &point.0;
             let owner = saved.owner()?;
-            self.validate_session_binding(&owner.binding)?;
+            self.validate_model_key(&owner.binding)?;
             anyhow::ensure!(
                 owner.revision.is_none(),
                 "checkpoint is not parked, inspect placement or park the current cut first"

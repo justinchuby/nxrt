@@ -176,6 +176,7 @@ CASES = {
         "tests::eviction_across_models_skips_live_conversations_and_refuses_when_all_are_busy",
         "tests::deleting_a_session_closes_it_on_the_model_that_owns_it",
         "tests::managed_package::loopback_uses_the_same_generation_after_relocation_and_restart",
+        "tests::managed_package::parked_package_rejects_replacement_then_resumes_after_reload",
     ],
     "nxrt-serving-test": [
         "driver::tests::admission_tests::native_promotion_refuses_distinct_workers_with_colliding_ids",
@@ -191,6 +192,7 @@ CASES = {
         "driver::checkpoint::incomplete_host_checkpoint_refunds_capacity_before_retry",
         "driver::tests::admission_tests::portable_host_checkpoint_clones_share_one_grant_until_last_drop",
         "driver::tests::admission_tests::portable_disk_checkpoint_refuses_overcommit_and_survives_owner_exit",
+        "driver::tests::admission_tests::parked_decoder_reloads_only_under_matching_authority_and_content",
         "driver::tests::admission_tests::portable_park_releases_the_only_slot_for_peer_work_and_retries",
         "driver::tests::admission_tests::portable_park_serializes_clones_despite_lost_replies_and_name_reuse",
         "driver::tests::admission_tests::portable_peer_branch_keeps_parent_cut_until_the_parent_advances",
@@ -352,6 +354,7 @@ CASES = {
         "policy::tests::admission_deadlines_order_ties_and_expire_without_capacity",
     ],
     "nxrt-engine-test": [
+        "processor_memory::tests::external_admission_requires_original_ledgers_and_process",
         "batched::tests::batch_admission_expires_waiters_without_touching_live_rows",
         "native_decode::shared_state_pool::tests::peer_claim_reclaims_idle_outputs_without_touching_live_state",
         "native_decode::shared_state_pool::tests::pressure_skips_busy_pools_and_drops_only_requested_spares_outside_the_lock",

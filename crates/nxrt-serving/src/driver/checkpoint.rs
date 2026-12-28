@@ -71,6 +71,14 @@ impl CheckpointPayload {
         Ok(self)
     }
 
+    pub(super) fn check_funding(&self, engine: &nxrt_engine::Engine) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.admission.is_funded_by(engine),
+            "parked checkpoint belongs to another memory authority, reload under the original Host, Disk and process budgets"
+        );
+        Ok(())
+    }
+
     pub(super) fn reader(&self) -> anyhow::Result<Box<dyn Read + '_>> {
         match &self.backing {
             Backing::Host(data) => Ok(Box::new(data.as_slice())),

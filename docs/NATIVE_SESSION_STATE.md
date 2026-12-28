@@ -575,8 +575,8 @@ bound to the previous owner.
 #### Release capacity between calls
 
 When the next input depends on external work, finish the current call and
-stop routing requests for that client ID. Retain the model handle and a
-current point. Use Host for an in-memory cut or opt into Disk at capture.
+stop routing requests for that client ID. Keep a current point until
+resume. Use Host for an in-memory cut or opt into Disk at capture.
 
 ```rust,ignore
 driver.park_checkpoint(&point).await?;
@@ -590,23 +590,50 @@ used for parking and its clones can restore that cut. They share one
 encoded payload, one grant and one right to resume. A second export
 cannot bring the old owner back. No session lease spans the wait.
 
-Resume on the same worker or another live worker of that model instance.
-The original name must be free. An occupied name, a full registry or a
-failed import leaves the point parked. Resume never overwrites or evicts
-another session. Reacquire the live version after resume. Branch permission
-is independent of this transfer.
+Resume on a live worker of a compatible model. The original name must be
+free. An occupied name, a full registry or a failed import leaves the
+point parked. Resume never overwrites or evicts another session.
+Reacquire the live version after resume. Branch permission is independent
+of this transfer.
 
 Keep the point until the new binding is confirmed. Dropping its last
-handle while parked discards the state. The point cannot pin a model
-against unloading or restore into a different model instance. Route
-clients through the host while parked. A request sent directly to the
-server may claim the vacant name for a new conversation.
+handle while parked discards the state. The point does not pin a model
+against unloading. Route clients through the host while parked. A request
+sent directly to the server may claim the vacant name for a new conversation.
 
 If close fails after detachment, `ParkedRetirementFailed` identifies
 the retired placement. Check that worker and resume on a healthy one.
 On disconnect, `point.is_parked()?` reports whether the cut is detached.
 A queued operation can still complete. Check the registry as well and
 retry after any outstanding transfer releases its lease.
+
+#### Unload and reload between turns
+
+If a different model needs the memory, park all sessions you plan to
+keep and close the rest before unloading. Keep the server and its
+session registry alive. Drop the loaded model handles to let the old
+workers exit. Resume through a newly loaded handle.
+
+```rust,ignore
+handle.engine.park_checkpoint(&point).await?;
+drop(handle);
+models.unload("decoder")?;
+// Run another model using the same server budgets.
+let reloaded = models.load("decoder").await?;
+let placement = reloaded.engine.resume_checkpoint(&point, worker).await?;
+```
+
+Only a parked point can cross model instances. The model key, Host and
+Disk ledgers and process memory manager must match. The original encoded
+bytes stay charged once throughout the wait. The new worker restores
+privately under the Engine's normal file identity, content and capacity
+checks. A mismatched model leaves the point parked for retry. Use state
+files for a different server or process.
+
+Publication uses the original session registry and the **new** model
+instance, even if worker numbers and local session IDs repeat. Discard
+old placements and version stamps. Resume restores model state. The host
+still owns compatibility of any external tool protocol or application data.
 
 #### Branch on a peer
 
