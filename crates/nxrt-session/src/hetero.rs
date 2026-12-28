@@ -990,7 +990,7 @@ pub fn plan(
     let cache = source_view_cache(&graph)?;
     let regions = select_priority_regions(&graph, &cache, providers, Vec::new(), None, None)?
         .into_cover(&graph, &cache);
-    plan_placement_regions(graph, legalized, regions)
+    plan_placement_regions(graph, legalized, regions, providers)
 }
 
 /// Discover and select whole Host offers with fixed ports in provider priority order.
@@ -1147,7 +1147,22 @@ pub(crate) fn plan_ordered_host_cover(
         return Ok(None);
     };
     if !regions.iter().any(Partition::is_compiled_host) {
-        return Ok(None);
+        // A standalone split can be authoritative only if this search
+        // considered the same source and every earlier provider's leaves.
+        // A compiler decline does not rule out that provider's kernels.
+        let Some((_, requested)) = providers.split_last() else {
+            return Ok(None);
+        };
+        if compile_fallback.is_none()
+            || !spans_providers(&regions)
+            || nxrt_executor::contains_model_function_calls(graph)
+            || !preserves_standalone_order(requested)
+        {
+            return Ok(None);
+        }
+        validate_execution_subset(graph)?;
+        return plan_placement_regions(Cow::Borrowed(graph.as_ref()), false, regions, providers)
+            .map(Some);
     }
     bind_discovered_host_cover(
         graph,
@@ -1232,12 +1247,27 @@ pub(super) enum HostTerminal {
     Implicit,
 }
 
+// Ordered discovery can skip exclusive slots and uses a compiler's
+// offers instead of asking that provider about individual kernels.
+fn preserves_standalone_order(requested: &[ProviderPlacement]) -> bool {
+    requested.iter().all(|slot| {
+        !slot.provider.requires_exclusive_graph_claim()
+            && slot.provider.host_region_compiler().is_none()
+    })
+}
+
+fn spans_providers(regions: &[Partition]) -> bool {
+    regions
+        .split_first()
+        .is_some_and(|(first, rest)| rest.iter().any(|region| region.ep != first.ep))
+}
+
 impl HostTerminal {
     fn admits(self, retained: &[Partition]) -> bool {
-        let Some((first, rest)) = retained.split_first() else {
-            return false;
-        };
-        matches!(self, Self::Configured) || rest.iter().any(|region| region.ep != first.ep)
+        match self {
+            Self::Configured => !retained.is_empty(),
+            Self::Implicit => spans_providers(retained),
+        }
     }
 }
 
@@ -5623,7 +5653,8 @@ fn select_priority_regions<'a>(
         if last
             && !skip_exclusive
             && completion.is_some_and(|policy| policy.admits(&regions))
-            && regions.iter().any(Partition::is_compiled_host)
+            && (regions.iter().any(Partition::is_compiled_host)
+                || preserves_standalone_order(&providers[..index]))
             && !regions.iter().any(|region| {
                 host_provider(providers, region.ep)
                     .is_some_and(|owner| owner.requires_exclusive_graph_claim())
@@ -5958,21 +5989,14 @@ pub(crate) fn plan_assigned(
     for slot in providers {
         partitions.extend(provider_partitions(&graph, &cache, slot, &owner));
     }
-    let mut plan = plan_selected_regions(graph.as_ref(), partitions)?;
+    let plan = plan_selected_regions(graph.as_ref(), partitions)?;
     // The session keeps a single-provider assignment on its full graph.
-    if plan.partitions.first().is_some_and(|first| {
-        plan.partitions
-            .iter()
-            .any(|partition| partition.ep != first.ep)
-    }) {
+    if spans_providers(&plan.partitions) {
         validate_extracted_graph_claims(&graph, &plan.partitions, |ep| {
             host_provider(providers, ep)
         })?;
     }
-    if legalized {
-        plan.legalized_graph = Some(Arc::new(graph.into_owned()));
-    }
-    Ok(plan)
+    Ok(bind_placement_regions(plan, graph, legalized, providers))
 }
 
 /// Check the exact source edges used to schedule regions and plan transfers.
@@ -6101,12 +6125,22 @@ fn plan_placement_regions(
     source: Cow<'_, Graph>,
     expanded: bool,
     partitions: Vec<Partition>,
+    providers: &[ProviderPlacement],
 ) -> Result<HeterogeneousPlan> {
+    let plan = plan_selected_regions(source.as_ref(), partitions)?;
+    Ok(bind_placement_regions(plan, source, expanded, providers))
+}
+
+fn bind_placement_regions(
+    mut plan: HeterogeneousPlan,
+    source: Cow<'_, Graph>,
+    expanded: bool,
+    providers: &[ProviderPlacement],
+) -> HeterogeneousPlan {
     if expanded {
-        plan_selected_regions(&Arc::new(source.into_owned()), partitions)
-    } else {
-        plan_selected_regions(source.as_ref(), partitions)
+        plan.legalized_graph = Some(Arc::new(source.into_owned()));
     }
+    resolve_host_boundaries(plan, |ep| host_provider(providers, ep))
 }
 
 /// Finalize a cover of regions whose provider and ordered ports have already
@@ -6219,8 +6253,7 @@ fn host_exclusive_conflict<'a>(
     regions: &[Partition],
     provider: impl Fn(EpId) -> Option<&'a Arc<dyn ExecutionProvider>>,
 ) -> Option<String> {
-    let first = regions.first()?.ep;
-    if regions.iter().all(|region| region.ep == first) {
+    if !spans_providers(regions) {
         return None;
     }
     let mut checked = HashSet::new();
@@ -6245,20 +6278,31 @@ fn host_exclusive_conflict_reason(ep: EpId, provider: &dyn ExecutionProvider) ->
 
 fn finalize_host_cover<'a>(
     graph: &Graph,
-    mut plan: HeterogeneousPlan,
+    plan: HeterogeneousPlan,
     provider: impl Fn(EpId) -> Option<&'a Arc<dyn ExecutionProvider>>,
 ) -> Result<HeterogeneousPlan> {
     validate_host_cover_shapes(graph, plan.partitions.iter())?;
     validate_extracted_graph_claims(graph, &plan.partitions, &provider)?;
+    Ok(resolve_host_boundaries(plan, provider))
+}
+
+/// Borrowing is a property of the two allocation contexts, independent
+/// of how their regions were selected. Execution checks the proof again
+/// before building any region against the caller's providers.
+fn resolve_host_boundaries<'a>(
+    mut plan: HeterogeneousPlan,
+    provider: impl Fn(EpId) -> Option<&'a Arc<dyn ExecutionProvider>>,
+) -> HeterogeneousPlan {
     let mut checked = HashMap::new();
     plan.transfers.retain(|transfer| {
+        if transfer.from != transfer.to || !transfer.from.is_host_accessible() {
+            return true;
+        }
         let pair = (transfer.from_ep, transfer.to_ep);
         !*checked.entry(pair).or_insert_with(|| {
-            transfer.from.is_host_accessible()
-                && transfer.from == transfer.to
-                && provider(pair.0)
-                    .zip(provider(pair.1))
-                    .is_some_and(|(from, to)| shares_host_boundary(from, to))
+            provider(pair.0)
+                .zip(provider(pair.1))
+                .is_some_and(|(from, to)| shares_host_boundary(from, to))
         })
     });
     let mut shared: Vec<_> = checked
@@ -6267,7 +6311,7 @@ fn finalize_host_cover<'a>(
         .collect();
     shared.sort_unstable();
     plan.shared_host_boundaries = shared.into_boxed_slice();
-    Ok(plan)
+    plan
 }
 
 fn validate_device_host_cut_shapes<'a>(
@@ -6534,7 +6578,7 @@ pub(super) fn classify_legalized_placement(
     validate_execution_subset(&graph)?;
     let regions = selection.into_cover(&graph, &cache);
     Ok(PlacementDecision::Heterogeneous(Box::new(
-        plan_placement_regions(graph, legalized, regions)?,
+        plan_placement_regions(graph, legalized, regions, providers)?,
     )))
 }
 
@@ -6574,56 +6618,50 @@ pub(crate) fn ordered_legacy_shape_refusal(graph: &Graph) -> Result<Option<Strin
     }
 }
 
-/// Extracted partitions use per-op kernels, not graph-backed claim artifacts.
-/// A selected graph claim makes the extracted plan unusable, but does not
-/// reject an independent cover of closed compiled offers on the same source.
-pub(crate) fn classify_ordered_mixed_placement(
-    graph: &Graph,
-    providers: &[ProviderPlacement],
-    limits: &OnnxLoadLimits,
-) -> Result<OrderedMixedPlacement> {
-    #[cfg(test)]
-    ORDERED_LEGACY_DISCOVERY_CALLS.set(ORDERED_LEGACY_DISCOVERY_CALLS.get() + 1);
-    if let Some(placement_summary) = ordered_legacy_shape_refusal(graph)? {
-        return Ok(OrderedMixedPlacement::NonStaticSource { placement_summary });
-    }
-    finish_ordered_mixed_placement(
-        graph,
-        providers,
-        classify_placement(graph, providers, limits)?,
-    )
+/// Preserve the furthest completed stage on the original ordered cohort.
+/// A retained split still needs the same graph-backed claim checks as a
+/// newly discovered one.
+pub(super) enum OrderedRegionSource<'a> {
+    Original,
+    Legalized(Box<(Cow<'a, Graph>, bool)>),
+    Selected(Box<HeterogeneousPlan>),
 }
 
-pub(crate) fn classify_ordered_legalized_placement(
-    source: &Graph,
-    graph: Cow<'_, Graph>,
-    legalized: bool,
-    providers: &[ProviderPlacement],
-) -> Result<OrderedMixedPlacement> {
-    #[cfg(test)]
-    ORDERED_LEGACY_DISCOVERY_CALLS.set(ORDERED_LEGACY_DISCOVERY_CALLS.get() + 1);
-    finish_ordered_mixed_placement(
-        source,
-        providers,
-        classify_legalized_placement(graph, legalized, providers)?,
-    )
-}
-
-fn finish_ordered_mixed_placement(
-    graph: &Graph,
-    providers: &[ProviderPlacement],
-    decision: PlacementDecision,
-) -> Result<OrderedMixedPlacement> {
-    if let PlacementDecision::Heterogeneous(plan) = &decision
-        && let Some(placement_summary) = extracted_graph_claim_conflict(
-            plan.legalized_graph.as_deref().unwrap_or(graph),
-            &plan.partitions,
-            |ep| host_provider(providers, ep),
-        )?
-    {
-        return Ok(OrderedMixedPlacement::GraphClaimConflict { placement_summary });
+impl OrderedRegionSource<'_> {
+    pub(super) fn classify(
+        self,
+        graph: &Graph,
+        providers: &[ProviderPlacement],
+        limits: &OnnxLoadLimits,
+    ) -> Result<OrderedMixedPlacement> {
+        #[cfg(test)]
+        if !matches!(self, Self::Selected(_)) {
+            ORDERED_LEGACY_DISCOVERY_CALLS.set(ORDERED_LEGACY_DISCOVERY_CALLS.get() + 1);
+        }
+        let decision = match self {
+            Self::Selected(plan) => PlacementDecision::Heterogeneous(plan),
+            Self::Legalized(legalized) => {
+                let (source, changed) = *legalized;
+                classify_legalized_placement(source, changed, providers)?
+            }
+            Self::Original => {
+                if let Some(placement_summary) = ordered_legacy_shape_refusal(graph)? {
+                    return Ok(OrderedMixedPlacement::NonStaticSource { placement_summary });
+                }
+                classify_placement(graph, providers, limits)?
+            }
+        };
+        if let PlacementDecision::Heterogeneous(plan) = &decision
+            && let Some(placement_summary) = extracted_graph_claim_conflict(
+                plan.legalized_graph.as_deref().unwrap_or(graph),
+                &plan.partitions,
+                |ep| host_provider(providers, ep),
+            )?
+        {
+            return Ok(OrderedMixedPlacement::GraphClaimConflict { placement_summary });
+        }
+        Ok(OrderedMixedPlacement::Admitted(decision))
     }
-    Ok(OrderedMixedPlacement::Admitted(decision))
 }
 
 fn validate_extracted_graph_claims<'a>(

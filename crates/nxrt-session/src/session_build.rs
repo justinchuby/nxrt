@@ -425,7 +425,7 @@ fn build_ordered_with_policy(
     explicit_plan: Option<&crate::hetero::HeterogeneousPlan>,
     try_host_root: bool,
 ) -> Result<SessionPlan> {
-    use crate::hetero::{OrderedMixedPlacement, PlacementDecision};
+    use crate::hetero::{OrderedMixedPlacement, OrderedRegionSource, PlacementDecision};
 
     let preparation = if preserve_single_opset {
         crate::PreparationOptions::Export
@@ -753,7 +753,7 @@ fn build_ordered_with_policy(
             .collect::<Vec<_>>();
         let compiled_host_eligible = !preserve_single_opset;
         let portable_host_audit = std::cell::OnceCell::new();
-        let try_host_cover = |slots, allow_requested_fork| {
+        let try_host_cover = |slots, full_order| {
             mixed::try_build_ordered_host_cover(
                 &graph,
                 &weights,
@@ -762,12 +762,19 @@ fn build_ordered_with_policy(
                 preparation,
                 log_growing_symbols,
                 &selected,
-                allow_requested_fork,
+                full_order,
                 &portable_host_audit,
             )
         };
-        if compiled_host_eligible && let Some(exec) = try_host_cover(&slots, true)? {
-            return Ok(exec);
+        let mut region_source = OrderedRegionSource::Original;
+        if compiled_host_eligible {
+            match try_host_cover(&slots, true)? {
+                ControlFlow::Break(exec) => return Ok(exec),
+                ControlFlow::Continue(Some(plan)) => {
+                    region_source = OrderedRegionSource::Selected(plan)
+                }
+                ControlFlow::Continue(None) => {}
+            }
         }
         let try_device_cover = |audit_function_cuts| {
             #[cfg(test)]
@@ -783,7 +790,6 @@ fn build_ordered_with_policy(
             )
         };
         let mut custom_device_declined = false;
-        let mut legalized_leaf_source = None;
         if primary_coverage.is_none()
             && selected.fallback_ep.is_some()
             && portable_host_audit.get() == Some(&true)
@@ -812,7 +818,7 @@ fn build_ordered_with_policy(
                 );
                 return build_terminal_fallback(graph, weights, selected, primary_decline);
             }
-            legalized_leaf_source = Some((source, changed));
+            region_source = OrderedRegionSource::Legalized(Box::new((source, changed)));
         }
         if primary_coverage.is_none()
             && let Some((requested, completion, plain_source)) =
@@ -887,7 +893,7 @@ fn build_ordered_with_policy(
                                 return Err(primary_decline);
                             }
                         }
-                        legalized_leaf_source = Some((source, changed));
+                        region_source = OrderedRegionSource::Legalized(Box::new((source, changed)));
                         custom_device_declined = *has_resident_device;
                     }
                     // A non-tensor or unknown-rank value isn't a symbolic
@@ -971,12 +977,7 @@ fn build_ordered_with_policy(
                 }
             }
         }
-        let discovery = match legalized_leaf_source {
-            Some((source, changed)) => {
-                crate::hetero::classify_ordered_legalized_placement(&graph, source, changed, &slots)
-            }
-            None => crate::hetero::classify_ordered_mixed_placement(&graph, &slots, limits),
-        };
+        let discovery = region_source.classify(&graph, &slots, limits);
         let only_implicit_cpu = no_terminal_whole_fallback
             && matches!(
                 &discovery,
@@ -1009,7 +1010,7 @@ fn build_ordered_with_policy(
                 .filter(|slot| slot.provider.device_id().is_host_accessible())
                 .cloned()
                 .collect();
-            if let Some(exec) = try_host_cover(&hosts, false)? {
+            if let ControlFlow::Break(exec) = try_host_cover(&hosts, false)? {
                 return Ok(exec);
             }
         }
