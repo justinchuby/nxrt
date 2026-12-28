@@ -1513,8 +1513,6 @@ impl PlacementPlanner {
             effective_budgets[&ep].is_some() || has_governed_host_resources(provider)
         };
         let mixed_allocator = crate::session_build::explicit_mixed_cpu_owner(providers);
-        let restricted_allocator = mixed_allocator
-            .is_some_and(|owner| restricted_resources(owner.ep, owner.provider.as_ref()));
         let excluded_modeled_allocator = mixed_allocator.is_some_and(|owner| {
             hard.excluded.contains(&owner.ep)
                 && effective_budgets[&owner.ep].is_some()
@@ -1526,6 +1524,18 @@ impl PlacementPlanner {
                 && !self.has_executor_placement_fallback(&source)
                 && *fixed_budget_geometry
         };
+        // With only closed Host providers, every produced result stays on
+        // its region owner. When publication needs no extra copies, the
+        // first CPU's ceiling is just another candidate budget. It remains
+        // in effective_budgets for both cover search and final reporting.
+        let restricted_allocator = mixed_allocator.is_some_and(|owner| {
+            restricted_resources(owner.ep, owner.provider.as_ref())
+                && (hard.excluded.contains(&owner.ep)
+                    || !providers
+                        .iter()
+                        .all(|slot| supports_fixed_host_budget(slot.provider.as_ref()))
+                    || !crate::hetero::host_regions_publish_all_outputs(&source))
+        });
         let fixed_allocator_budget = mixed_allocator
             .filter(|owner| {
                 restricted_allocator && supports_fixed_host_budget(owner.provider.as_ref())

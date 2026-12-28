@@ -6267,22 +6267,43 @@ fn costed_compile_only_hosts_select_unpriced_fused_offers_by_priority() {
                 && placement_summary.contains("Neg")),
         "{error}"
     );
-    for control in [
-        PlacementControl::new().max_device_bytes(EpId(0), 1 << 20),
-        full_pin.max_device_bytes(EpId(0), 1 << 20),
+    assert_eq!(counts(), before);
+    for (control, expected) in [
+        (
+            PlacementControl::new().max_device_bytes(EpId(0), 32),
+            EpId(0),
+        ),
+        (
+            PlacementControl::new().max_device_bytes(EpId(0), 31),
+            EpId(1),
+        ),
+        (full_pin.max_device_bytes(EpId(0), 0), EpId(1)),
     ] {
-        assert!(matches!(
-            build(order.clone(), control.clone()),
-            Err(SessionError::UnsupportedOp { .. })
-        ));
-        assert!(matches!(
-            builder(order.clone(), control).build(),
-            Err(SessionError::UnsupportedOp { .. })
-        ));
+        for mut selected in [
+            build(order.clone(), control.clone()).unwrap(),
+            builder(order.clone(), control).build().unwrap(),
+        ] {
+            let report = selected.placement_plan().unwrap();
+            assert!(report.heterogeneous.is_compiled_host_cover());
+            assert_eq!(report.heterogeneous.node_placement[&nodes[0]], expected);
+            assert_eq!(report.heterogeneous.node_placement[&nodes[1]], expected);
+            assert_eq!(report.heterogeneous.node_placement[&nodes[2]], EpId(2));
+            assert_eq!(
+                report.ep_summaries[0].assigned_activation_bytes,
+                if expected == EpId(0) { 32 } else { 0 }
+            );
+            assert_eq!(
+                selected.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
+                [0., -2., 0., -4.]
+            );
+        }
     }
-
+    assert_eq!(counts(), [before[0] + 2, before[1] + 4, before[2] + 6]);
+    assert_eq!(
+        crate::placement::SCORED_SOURCE_LEAF_PROBES.get(),
+        leaf_probes
+    );
     let before_budget_decline = counts();
-    assert_eq!(before_budget_decline, before);
     let before_work = work_requests.load(Ordering::SeqCst);
     let error = build(order.clone(), pin.clone().max_device_bytes(EpId(1), 31))
         .err()
@@ -6498,6 +6519,72 @@ fn host_budget_search_recovers_a_fitting_cover_around_partial_pins() {
 }
 
 #[test]
+fn mixed_host_ceiling_requires_region_owned_publication() {
+    let graph = build_chain(&["Neg", "Relu"]);
+    let nodes = graph.topological_order().unwrap();
+    let weights = weights();
+    let audit = Arc::new(RegionAudit::default());
+    let mut first = AcceleratorEp::new(vec![]);
+    first.device = DeviceId::cpu();
+    first.audit = Some(audit.clone());
+    first.compiled_regions_only = true;
+    first.host_model_paths = Some(ModelPathLog::default());
+    first.host_offers = Some(vec![]);
+    let owner: Arc<dyn ExecutionProvider> = Arc::new(first);
+    let order = crate::ExecutionProviderOrder::new(owner.clone())
+        .then(linked_compile_only_cpu(&weights, OnnxLoadLimits::default()))
+        .then(linked_compile_only_cpu(&weights, OnnxLoadLimits::default()));
+    let control = PlacementControl::new()
+        .max_device_bytes(EpId(0), 0)
+        .pin_region(crate::RegionSelector::Nodes([nodes[0]].into()), EpId(1))
+        .pin_region(crate::RegionSelector::Nodes([nodes[1]].into()), EpId(2));
+    let build = |source| {
+        crate::InferenceSession::builder()
+            .model_graph(source, weights.clone())
+            .execution_providers(order.clone())
+            .placement_control(control.clone())
+            .build()
+    };
+
+    let input = graph.inputs()[0];
+    let output = graph.outputs()[0];
+    let mut with_initializer = graph.clone();
+    let bias = with_initializer.create_named_value("bias", DataType::Float32, static_shape([4]));
+    with_initializer.set_initializer(bias, inline_f32(&[4], &[1.; 4]));
+    with_initializer.set_outputs(vec![output, bias]);
+    assert!(!host_regions_publish_all_outputs(&with_initializer));
+    for extra in [input, output] {
+        let mut copy = graph.clone();
+        copy.set_outputs(vec![output, extra]);
+        assert!(!host_regions_publish_all_outputs(&copy));
+        assert!(build(copy).is_err(), "a separate output copy has no budget");
+    }
+
+    let before = crate::placement::SCORED_SOURCE_LEAF_PROBES.get();
+    let session = build(graph);
+    if !crate::session_build::hetero_placement_env_enabled(true) {
+        assert!(
+            session.is_err(),
+            "a ceiling must not enable mixed placement"
+        );
+        return;
+    }
+    let mut session = session.unwrap();
+    assert_eq!(crate::placement::SCORED_SOURCE_LEAF_PROBES.get(), before);
+    let plan = session.placement_plan().unwrap();
+    assert!(plan.heterogeneous.is_compiled_host_cover());
+    assert_eq!(plan.ep_summaries[0].node_count, 0);
+    assert_eq!(plan.ep_summaries[0].budget_bytes, Some(0));
+    assert!(Arc::ptr_eq(session.exec.allocation_provider(), &owner));
+    let input = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
+    assert_eq!(
+        session.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
+        [1., 0., 3., 0.]
+    );
+    assert_eq!(audit.allocations.load(Ordering::Relaxed), 0);
+}
+
+#[test]
 fn host_cover_search_respects_effective_capacity_without_caller_ceilings() {
     let graph = build_chain(&["Neg"]);
     let id = graph.topological_order().unwrap()[0];
@@ -6576,12 +6663,20 @@ fn host_cover_search_respects_effective_capacity_without_caller_ceilings() {
         );
     }
 
+    // An effective ceiling on the first CPU applies to that slot, even
+    // when it is also the default allocator for a possible mixed plan.
+    for (capacity, expected) in [(32, EpId(0)), (31, EpId(1))] {
+        let (first, _) = candidate(0, vec![offer.clone()], Some(capacity));
+        let (second, _) = candidate(1, vec![offer.clone()], None);
+        let selected = plan(vec![first, second]).unwrap();
+        assert!(selected.heterogeneous.is_compiled_host_cover());
+        assert_eq!(selected.heterogeneous.node_placement[&id], expected);
+        assert_eq!(selected.ep_summaries[0].budget_bytes, Some(capacity));
+    }
     let (bounded_allocator, _) = candidate(0, vec![], Some(1 << 20));
     let (preferred, _) = candidate(1, vec![offer], None);
-    assert!(matches!(
-        plan(vec![bounded_allocator, preferred]),
-        Err(SessionError::UnsupportedOp { .. })
-    ));
+    let selected = plan(vec![bounded_allocator, preferred]).unwrap();
+    assert_eq!(selected.heterogeneous.node_placement[&id], EpId(1));
 }
 
 #[test]
