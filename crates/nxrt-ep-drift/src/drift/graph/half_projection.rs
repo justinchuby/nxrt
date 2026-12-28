@@ -20,6 +20,14 @@ pub(super) struct Projection {
     bias: bool,
 }
 
+// Four SIMD groups can reuse each input across twice as many outputs on
+// large products. The FP32 epilogue needs one workgroup tile of scratch.
+fn projection_tile(rows: usize, k: usize, n: usize, bytes: usize) -> Option<usize> {
+    [64_usize, 32].into_iter().find(|&tile| {
+        (tile == 32 || rows.min(k).min(n) >= 128) && tile * tile * size_of::<f32>() <= bytes
+    })
+}
+
 impl Projection {
     pub(super) fn parse(g: &Graph, node: &Node) -> Option<Self> {
         if !cfg!(target_endian = "little")
@@ -138,18 +146,22 @@ impl Projection {
             }
             ports.push((name, value));
         }
-        let tensor_ops = rows >= 4
+        let tile = if rows >= 4
             && k.is_multiple_of(8)
             && n.is_multiple_of(8)
             && builder.supports_tensor_ops()?
             && builder.supports_x_workgroup(128)?
-            && builder.max_workgroup_bytes()? >= 4096;
-        let reduce = !tensor_ops
+        {
+            projection_tile(rows, k, n, builder.max_workgroup_bytes()? as usize)
+        } else {
+            None
+        };
+        let reduce = tile.is_none()
             && self.trans_b
             && subgroup
             && k >= 32
             && builder.supports_x_workgroup(32)?;
-        let (source, grid, group) = self.shader(geo, tensor_ops, reduce);
+        let (source, grid, group) = self.shader(geo, tile, reduce);
         // SAFETY: all handles span ceil(numel/2) words. Each result element
         // has one writer. Only the final lane initializes an odd padding half.
         let result = unsafe {
@@ -167,7 +179,7 @@ impl Projection {
     fn shader(
         &self,
         geo: GemmGeometry,
-        tensor_ops: bool,
+        tile: Option<usize>,
         reduce: bool,
     ) -> (String, [u32; 3], Option<[u32; 3]>) {
         let GemmGeometry {
@@ -195,10 +207,11 @@ MAIN_FUNCTION($0) {{
   device {elem}* y = reinterpret_cast<device {elem}*>(args.output.GetHandle());
 "#
         );
-        if tensor_ops {
+        if let Some(tile) = tile {
+            let area = tile * tile;
             let rhs = if self.trans_b {
                 format!(
-                    "auto rhs = tensor<device {elem}, dextents<int32_t, 2>, tensor_inline>(w + col0 * {k}, dextents<int32_t, 2>({k}, min(32, {n} - col0)));"
+                    "auto rhs = tensor<device {elem}, dextents<int32_t, 2>, tensor_inline>(w + col0 * {k}, dextents<int32_t, 2>({k}, min({tile}, {n} - col0)));"
                 )
             } else {
                 format!(
@@ -208,24 +221,24 @@ MAIN_FUNCTION($0) {{
             let trans = self.trans_b;
             let src = format!(
                 r#"{prefix}
-  int row0 = ucl::GetGroupId<1>() * 32;
-  int col0 = ucl::GetGroupId<2>() * 32;
+  int row0 = ucl::GetGroupId<1>() * {tile};
+  int col0 = ucl::GetGroupId<2>() * {tile};
   auto lhs = tensor<device {elem}, dextents<int32_t, 2>, tensor_inline>(
-      x + row0 * {k}, dextents<int32_t, 2>({k}, min(32, {rows} - row0)));
+      x + row0 * {k}, dextents<int32_t, 2>({k}, min({tile}, {rows} - row0)));
   {rhs}
   mpp::tensor_ops::matmul2d<
-      mpp::tensor_ops::matmul2d_descriptor(32, 32, mpp::tensor_ops::dynamic_length_v<int>, false, {trans}, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply),
+      mpp::tensor_ops::matmul2d_descriptor({tile}, {tile}, mpp::tensor_ops::dynamic_length_v<int>, false, {trans}, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply),
       execution_simdgroups<4>> mm;
   auto acc = mm.get_destination_cooperative_tensor<decltype(lhs), decltype(rhs), float>();
   mm.run(lhs, rhs, acc);
-  threadgroup float tile[1024];
+  threadgroup float tile[{area}];
   auto dst = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(
-      tile, dextents<int32_t, 2>(32, 32));
+      tile, dextents<int32_t, 2>({tile}, {tile}));
   acc.store(dst);
   ucl::SyncThreads<WorkGroup, Local>();
-  for (int i = ucl::GetLocalId<0>(); i < 1024; i += 128) {{
-    int row = row0 + i / 32;
-    int col = col0 + i % 32;
+  for (int i = ucl::GetLocalId<0>(); i < {area}; i += 128) {{
+    int row = row0 + i / {tile};
+    int col = col0 + i % {tile};
     if (row < {rows} && col < {n}) y[row * {n} + col] = {elem}(tile[i]{bias});
   }}
 }}
@@ -233,7 +246,7 @@ MAIN_FUNCTION($0) {{
             );
             return (
                 src,
-                [128, rows.div_ceil(32) as u32, n.div_ceil(32) as u32],
+                [128, rows.div_ceil(tile) as u32, n.div_ceil(tile) as u32],
                 Some([128, 1, 1]),
             );
         }
@@ -316,6 +329,35 @@ mod tests {
     }
 
     #[test]
+    fn projection_tiles_respect_scratch_and_edge_dimensions() {
+        for (rows, k, n, bytes, tile) in [
+            (129, 128, 136, 16384, Some(64)),
+            (128, 128, 128, 16383, Some(32)),
+            (128, 128, 128, 4095, None),
+            (127, 128, 128, 16384, Some(32)),
+            (128, 120, 128, 16384, Some(32)),
+            (128, 128, 120, 16384, Some(32)),
+        ] {
+            assert_eq!(projection_tile(rows, k, n, bytes), tile);
+            let Some(side) = tile else { continue };
+            let geo = GemmGeometry::new(&[rows, k], &[n, k], false, true, true).unwrap();
+            let projection = Projection {
+                dtype: DataType::Float16,
+                trans_b: true,
+                bias: true,
+            };
+            let (src, grid, group) = projection.shader(geo, tile, false);
+            assert_eq!(
+                grid,
+                [128, rows.div_ceil(side) as u32, n.div_ceil(side) as u32]
+            );
+            assert_eq!(group, Some([128, 1, 1]));
+            assert!(src.contains(&format!("matmul2d_descriptor({side}, {side},")));
+            assert!(src.contains(&format!("threadgroup float tile[{}]", side * side)));
+        }
+    }
+
+    #[test]
     fn standalone_half_projection_uses_weight_width_when_slice_width_is_symbolic() {
         use nxrt_ir::{Dim, SymbolId};
         for dtype in [DataType::Float16, DataType::BFloat16] {
@@ -378,6 +420,8 @@ mod tests {
                 (37, 64, 40, true, true),
                 (37, 64, 40, false, false),
                 (8, 32, 24, false, true),
+                (129, 128, 136, true, true),
+                (135, 136, 128, false, false),
             ] {
                 let g = graph(dtype, rows, k, n, trans, bias);
                 assert!(admits_source(&g));
