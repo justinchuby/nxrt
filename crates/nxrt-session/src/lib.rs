@@ -106,12 +106,13 @@ pub mod plugin_interop {
     pub use crate::plugin_provider::{ResidentProgram, StrictDeviceRegionOffer};
     pub use nxrt_ep_api::abi::{
         CompletedDeviceDispatch, ExternalDeviceInvocation, NativePluginSpec, PendingDeviceDispatch,
-        PluginContract, PluginDeviceAllocation, PluginDeviceEnumeration, PluginDeviceFactory,
-        PluginDeviceGeometry, PluginDeviceInput, PluginDeviceOutput, PluginDeviceStream,
-        PluginDeviceTensor, PluginHardwareDevice, PluginOutputDisposition, PluginPlacement,
-        PreparedBudgetedDispatch, PreparedDeviceDispatch, PreparedDeviceInvocation,
-        StagedDeviceRefill, StrictDevicePluginSpec, is_plugin_fused_node, plugin_host_kv_tail_rows,
-        plugin_host_retained_kv_tail_rows, plugin_shape_graph, plugin_supports_host_alias,
+        PluginCalls, PluginContract, PluginDeviceAllocation, PluginDeviceEnumeration,
+        PluginDeviceFactory, PluginDeviceGeometry, PluginDeviceInput, PluginDeviceIo,
+        PluginDeviceOutput, PluginDeviceStream, PluginDeviceTensor, PluginHardwareDevice,
+        PluginOutputDisposition, PluginPlacement, PreparedBudgetedDispatch, PreparedDeviceDispatch,
+        PreparedDeviceInvocation, StagedDeviceRefill, StrictDevicePluginSpec, is_plugin_fused_node,
+        plugin_host_kv_tail_rows, plugin_host_retained_kv_tail_rows, plugin_shape_graph,
+        plugin_supports_host_alias,
     };
     #[cfg(feature = "staged-kv-tail-test-probe")]
     pub use nxrt_ep_api::abi::{

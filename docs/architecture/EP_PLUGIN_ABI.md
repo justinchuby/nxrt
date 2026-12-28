@@ -325,6 +325,32 @@ in use or empty. Growing the workspace retires its old backing before
 requesting more. A failed transfer with ambiguous completion retains its
 allocation in quarantine. Trimming cannot release those bytes.
 
+**Did a planned transfer reach the plugin?** Use the Native Rust host
+adapter to compare admission estimates with the calls that actually ran.
+
+```rust
+use nxrt_session::plugin_interop::PluginDeviceIo;
+
+let (result, io) = PluginDeviceIo::measure(|| pending.finish());
+let ready = result?;
+let waits = (io.flush.calls, io.flush.elapsed);
+```
+
+Place the scope around staging as well to count uploads and readbacks.
+The scope observes all Native Device plugin runtimes on the issuing
+thread. Nested scopes contribute to their parent. Worker threads need
+their own scopes. With measurement off, the bridge skips clocks and
+counter updates. No plugin ABI extension is needed.
+
+- `upload`, `readback` and `local` count `CopyTensors` requests after
+  descriptor checks. Sharing and preflight refusals issue no copies.
+  `bytes` counts the submitted logical extent, including failed calls.
+  It excludes unused staging capacity and provider-internal traffic.
+- `flush` counts explicit stream flush callbacks, including failures.
+  Elapsed time measures Host callback duration. A successful streamed
+  submission may still fail during a later flush. Always check the
+  operation result before using outputs.
+
 Enqueue does not allocate Device backing, stage tensors, or flush the stream
 in the Native bridge; the caller explicitly finishes the submission before
 using any output. An undersized workspace fails rather than falling back to

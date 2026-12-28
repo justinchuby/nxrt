@@ -4,6 +4,8 @@ use nxrt_memory_api::Tier;
 use nxrt_memory_governor::MemoryGovernor;
 
 mod moves;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod recovery_probe;
 mod standby;
 
 const LIMITS: ResidentTransferLimits = ResidentTransferLimits {
