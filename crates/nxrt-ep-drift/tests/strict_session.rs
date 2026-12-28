@@ -21431,6 +21431,10 @@ fn strict_packed_spatial_convolutions() -> anyhow::Result<()> {
         // Complete pointwise tiles can cross rows and span many channels.
         .chain([
             ((2, 4, 1, 24, 1), 64, 96, true),
+            // Padded tensor tiles cover four rows, two rows or a fraction of a row.
+            ((2, 4, 1, 8, 3), 32, 32, true),
+            ((1, 6, 1, 16, 3), 64, 32, true),
+            ((2, 3, 1, 64, 3), 32, 64, true),
             ((3, 1, 1, 64, 1), 24, 48, false),
         ]) {
             let kernel_height = height.min(kernel_width);
