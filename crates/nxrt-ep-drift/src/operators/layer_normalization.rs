@@ -28,6 +28,7 @@ struct Descriptor {
     stash: i32,
     scale_storage: i32,
     stat_storage: i32,
+    swish: Option<u32>,
 }
 
 fn failure(reason: impl std::fmt::Display) -> EpError {
@@ -47,6 +48,7 @@ fn storage(dtype: DataType) -> Option<i32> {
     }
 }
 
+#[derive(Clone)]
 enum Kind {
     Layer,
     Rms {
@@ -68,12 +70,74 @@ struct RmsAttributes {
     epsilon: f32,
 }
 
+#[derive(Clone)]
 pub(super) struct Spec {
+    swish: Option<u32>,
     kind: Kind,
     axis: usize,
     epsilon: f32,
     bias: bool,
     outputs: Vec<bool>,
+}
+
+const GROUP_SWISH: &str = "GroupNormSwish";
+
+pub(super) struct FuseSwish {
+    pub tensor_ops: bool,
+}
+
+impl nxrt_ir::graph_rewrite::OptimizationPass for FuseSwish {
+    fn name(&self) -> &str {
+        "DriftGroupNormSwish"
+    }
+    fn run(
+        &self,
+        g: &mut Graph,
+        ctx: &nxrt_ir::graph_rewrite::PassContext,
+    ) -> nxrt_ir::graph_rewrite::Result<()> {
+        if ctx.requires_serializable_graph() || !g.captured_inputs_by_node().is_empty() {
+            return Ok(());
+        }
+        let groups: Vec<_> = g
+            .nodes()
+            .values()
+            .filter_map(|gate| {
+                let version = g.effective_opset(gate)?;
+                let alpha = crate::elementwise::swish_alpha(gate, version)?;
+                let mid = gate.inputs()[0]?;
+                let norm = g.node(g.value(mid).producer()?);
+                if norm.op_type != "GroupNormalization"
+                    || g.value(mid).is_graph_output()
+                    || g.uses(mid).len() != 1
+                    || [gate, norm]
+                        .iter()
+                        .any(|n| n.has_runtime_artifact() || !n.overload.is_empty())
+                    || !(g.value(mid).dtype() == DataType::Float16
+                        || self.tensor_ops && g.value(mid).dtype() == DataType::BFloat16)
+                {
+                    return None;
+                }
+                crate::elementary_contrib::Spec::claim(gate, g, version)?;
+                let mut spec = Spec::claim_channel(norm, g, g.effective_opset(norm)?)?;
+                spec.swish = Some(alpha.to_bits());
+                let mut fused = Node::new(
+                    gate.id(),
+                    GROUP_SWISH,
+                    norm.inputs().to_vec(),
+                    vec![gate.outputs()[0]?],
+                );
+                fused.set_domain(crate::drift::DRIFT_DOMAIN);
+                fused.version = Some(1);
+                fused.set_required_runtime_artifact(Arc::new(spec));
+                Some((vec![norm.id(), gate.id()], fused))
+            })
+            .collect();
+        if !groups.is_empty() {
+            g.ensure_opset_import(crate::drift::DRIFT_DOMAIN, 1);
+            g.replace_node_groups(groups, &g.outputs().iter().copied().collect());
+        }
+        Ok(())
+    }
 }
 
 impl Spec {
@@ -140,6 +204,7 @@ impl Spec {
             axis,
             epsilon,
             bias: node.inputs().get(2).is_some_and(Option::is_some),
+            swish: None,
             outputs: node.outputs().iter().map(Option::is_some).collect(),
         })
     }
@@ -208,6 +273,7 @@ impl Spec {
             axis,
             epsilon,
             bias: false,
+            swish: None,
             outputs: node.outputs().iter().map(Option::is_some).collect(),
         })
     }
@@ -630,6 +696,26 @@ MAIN_FUNCTION($0) {{
     }
 
     pub(super) fn claim_channel(node: &Node, graph: &Graph, opset: u64) -> Option<Self> {
+        if node.op_type == GROUP_SWISH
+            && node.domain() == crate::drift::DRIFT_DOMAIN
+            && graph.owns_required_runtime_artifact(node)
+        {
+            let [Some(x), Some(scale), Some(bias)] = *node.inputs() else {
+                return None;
+            };
+            let [Some(y)] = *node.outputs() else {
+                return None;
+            };
+            let dtype = graph.value(x).dtype();
+            if !matches!(dtype, DataType::Float16 | DataType::BFloat16)
+                || [scale, bias, y]
+                    .iter()
+                    .any(|&id| graph.value(id).dtype() != dtype)
+            {
+                return None;
+            }
+            return node.runtime_artifact::<Self>().cloned();
+        }
         let spec = Self::channel(node, graph, opset)?;
         let dtype = graph.value(node.inputs()[0]?).dtype();
         channel_storage_supported(&spec.kind, storage(dtype)?).then_some(spec)
@@ -717,6 +803,7 @@ MAIN_FUNCTION($0) {{
             axis: 2,
             epsilon: Self::epsilon(node)?,
             bias: true,
+            swish: None,
             outputs: vec![true],
         })
     }
@@ -938,6 +1025,11 @@ impl Kernel for Normalization {
                 self.spec
                     .failure("X dtype differs from the supported floating-point signature")
             })?;
+        if self.spec.swish.is_some() && (!matches!(storage, 1 | 2) || storage != scale_storage) {
+            return Err(self
+                .spec
+                .failure("fused Swish requires matching FP16 or BF16 storage"));
+        }
         if outputs.len() != self.spec.outputs.len() {
             return Err(self
                 .spec
@@ -1140,6 +1232,7 @@ impl Kernel for Normalization {
             flags: self.spec.flags(),
             epsilon_bits: self.spec.epsilon.to_bits(),
             scale_storage,
+            swish: self.spec.swish,
             stat_storage: if simplified { storage } else { 0 },
             stash: match self.spec.kind {
                 Kind::Group { stash, .. } => stash.unwrap_or(storage),
@@ -1332,6 +1425,12 @@ fn packed_layer(
             "(float(x[col])-mean)*inv",
         )
     };
+    let store = if let Some(bits) = g.swish {
+        let gate = crate::elementary_contrib::swish_body(ty, bits, "");
+        format!("float v = float({ty}(y));{gate}\n    out[col] = {ty}(v);")
+    } else {
+        format!("out[col] = {ty}(y);")
+    };
     let source = format!(
         r#"
 MAIN_FUNCTION($0) {{
@@ -1348,7 +1447,7 @@ MAIN_FUNCTION($0) {{
     int index = {index};
     float y = float({ty}({normalized})) * float(gamma[index]);
     {bias}
-    out[col] = {ty}(y);
+    {store}
   }}
 }}
 "#
@@ -1490,6 +1589,11 @@ fn compile(api: &Api, kind: &Kind, g: &Descriptor) -> Result<crate::drift::HostE
             g.scale_storage
         },
     )?;
+    let y = if let Some(bits) = g.swish {
+        crate::elementary_contrib::packed_swish(&mut builder, y, g.storage, bits)?
+    } else {
+        y
+    };
     let mut outputs = vec![y];
     for (flag, value) in [(2, mean), (4, inverse)] {
         if g.flags & flag != 0 {
@@ -1505,6 +1609,7 @@ fn compile(api: &Api, kind: &Kind, g: &Descriptor) -> Result<crate::drift::HostE
 fn normalization_metadata_preserves_optional_statistic_slots() {
     let spec = Spec {
         axis: 2,
+        swish: None,
         outputs: vec![true, false, true],
         kind: Kind::Layer,
         epsilon: 1e-5,
@@ -1532,6 +1637,7 @@ fn packed_affine_preserves_stash_outputs_and_broadcast_contracts() {
         epsilon_bits: 1e-5f32.to_bits(),
         stash: 0,
         scale_storage: 1,
+        swish: None,
         stat_storage: 0,
     };
     assert_eq!(packed_affine(&Kind::Layer, &g), Some(96));
@@ -1554,5 +1660,62 @@ fn packed_affine_preserves_stash_outputs_and_broadcast_contracts() {
     for stash in [1, 2] {
         g.stash = stash;
         assert_eq!(packed_affine(&group, &g), None);
+    }
+}
+
+#[test]
+fn group_swish_only_replaces_private_supported_edges() {
+    use nxrt_ir::{
+        NodeId,
+        graph_rewrite::{OptimizationPass, PassContext},
+        static_shape,
+    };
+    for dtype in [DataType::Float16, DataType::BFloat16, DataType::Float32] {
+        let mut g = Graph::new();
+        g.set_opset_import("", 29);
+        let x = g.create_value(dtype, static_shape([2, 4, 9, 17]));
+        let gamma = g.create_value(dtype, static_shape([4]));
+        let beta = g.create_value(dtype, static_shape([4]));
+        for v in [x, gamma, beta] {
+            g.add_input(v);
+        }
+        let mid = g.create_value(dtype, static_shape([2, 4, 9, 17]));
+        let y = g.create_value(dtype, static_shape([2, 4, 9, 17]));
+        let mut norm = Node::new(
+            NodeId(0),
+            "GroupNormalization",
+            vec![Some(x), Some(gamma), Some(beta)],
+            vec![mid],
+        );
+        norm.attributes
+            .insert("num_groups".into(), Attribute::Int(2));
+        g.insert_node(norm);
+        g.insert_node(Node::new(NodeId(1), "Swish", vec![Some(mid)], vec![y]));
+        g.add_output(y);
+        for tensor_ops in [false, true] {
+            let pass = FuseSwish { tensor_ops };
+            let mut candidate = g.clone();
+            pass.run(&mut candidate, &PassContext::new()).unwrap();
+            let fused = dtype == DataType::Float16 || tensor_ops && dtype == DataType::BFloat16;
+            assert_eq!(candidate.nodes().len(), if fused { 1 } else { 2 });
+            if fused {
+                let n = candidate.nodes().values().next().unwrap();
+                assert_eq!(n.inputs(), &[Some(x), Some(gamma), Some(beta)]);
+                assert_eq!(
+                    Spec::claim_channel(n, &candidate, 1).unwrap().swish,
+                    Some(1f32.to_bits())
+                );
+            }
+        }
+        let mut visible = g.clone();
+        visible.add_output(mid);
+        let pass = FuseSwish { tensor_ops: true };
+        pass.run(&mut visible, &PassContext::new()).unwrap();
+        assert_eq!(visible.nodes().len(), 2);
+        let z = g.create_value(dtype, static_shape([2, 4, 9, 17]));
+        g.insert_node(Node::new(NodeId(2), "Neg", vec![Some(mid)], vec![z]));
+        g.add_output(z);
+        pass.run(&mut g, &PassContext::new()).unwrap();
+        assert_eq!(g.nodes().len(), 3);
     }
 }

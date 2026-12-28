@@ -467,6 +467,49 @@ fn stage(
     builder.named_shader_grid(inputs, [1, 1, 1, count], Some(grid), &source)
 }
 
+// Both vectorized standalone Swish and scalar epilogues consume an
+// already-rounded v. Preserve each intermediate storage conversion.
+pub(super) fn swish_body(ty: &str, bits: u32, lanes: &str) -> String {
+    format!(
+        r#"
+    float alpha = float({ty}(as_type<float>({bits}u)));
+    float{lanes} z = float{lanes}({ty}{lanes}(alpha * v));
+    float{lanes} e = exp(-abs(z));
+    float{lanes} gate = select(float{lanes}(1.0f), e, z < 0.0f) / (1.0f + e);
+    v *= float{lanes}({ty}{lanes}(gate));"#
+    )
+}
+
+pub(super) fn packed_swish(
+    builder: &mut Builder<'_>,
+    input: Value,
+    storage: i32,
+    bits: u32,
+) -> Result<Value> {
+    let ty = if storage == 1 { "half" } else { "bfloat" };
+    let shape = input.shape();
+    let grid = word_grid(shape[3] as usize);
+    let gate = swish_body(ty, bits, "2");
+    let body = format!(
+        r#"
+  int4 data = args.src.Read(0, 0, slice);
+  for (int i=0; i<4; ++i) {{
+    float2 v = float2(as_type<{ty}2>(data[i]));
+    {gate}
+    data[i] = as_type<int>({ty}2(v));
+  }}
+  args.output.Write(data, 0, 0, slice);
+}}
+"#
+    );
+    builder.named_word_shader(
+        [(c"src", input)],
+        shape,
+        Some(grid),
+        &flat_program(grid, &[&body]),
+    )
+}
+
 fn compile(api: &Api, geometry: &Geometry) -> Result<crate::drift::HostExecutable> {
     let [op, storage, parameter, channels, scale_storage] = geometry.config;
     let mut builder = Builder::new(api)?;
@@ -480,29 +523,8 @@ fn compile(api: &Api, geometry: &Geometry) -> Result<crate::drift::HostExecutabl
         && builder.supports_subgroup()
         && (storage == 1 || (storage == 2 && builder.supports_tensor_ops()))
     {
-        let ty = if storage == 1 { "half" } else { "bfloat" };
-        let words = (count + 1) / 2;
-        let shape = [1, 1, 1, words];
-        let grid = word_grid(words as usize);
-        let input = builder.word_input(shape)?;
-        let bits = parameter as u32;
-        let body = format!(
-            r#"
-  float alpha = float({ty}(as_type<float>({bits}u)));
-  int4 data = args.src.Read(0, 0, slice);
-  for (int i=0; i<4; ++i) {{
-    float2 v = float2(as_type<{ty}2>(data[i]));
-    float2 z = float2({ty}2(alpha * v));
-    float2 e = exp(-abs(z));
-    float2 gate = select(float2(1.0f), e, z < 0.0f) / (1.0f + e);
-    data[i] = as_type<int>({ty}2(v * float2({ty}2(gate))));
-  }}
-  args.output.Write(data, 0, 0, slice);
-}}
-"#
-        );
-        let code = flat_program(grid, &[&body]);
-        let output = builder.named_word_shader([(c"src", input)], shape, Some(grid), &code)?;
+        let input = builder.word_input([1, 1, 1, (count + 1) / 2])?;
+        let output = packed_swish(&mut builder, input, storage, parameter as u32)?;
         return builder.finish(&[output]);
     }
     let x = builder.flat_float_input(count, word_format(storage))?;

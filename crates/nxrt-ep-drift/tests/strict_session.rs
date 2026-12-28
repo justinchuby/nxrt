@@ -4268,6 +4268,32 @@ fn check_packed_group_normalization(
                 encode(&expected),
                 "{dtype:?} opset {opset} stash {stash:?} shape {shape:?}"
             );
+            if opset >= 21 && count != 0 {
+                let mut g = graph(dtype, 29, shape, affine, 2, stash);
+                let mid = g.remove_output(0);
+                let y = g.create_named_value("swish", dtype, static_shape(shape.iter().copied()));
+                let mut gate = Node::new(NodeId(1), "Swish", vec![Some(mid)], vec![y]);
+                let alpha = -1.7033f32;
+                gate.attributes
+                    .insert("alpha".into(), Attribute::Float(alpha));
+                g.insert_node(gate);
+                g.add_output(y);
+                let mut fused = build(g)?;
+                let actual = fused.run(&[("x", &x), ("scale", &scale), ("bias", &bias)])?;
+                let gated = expected
+                    .iter()
+                    .map(|&v| {
+                        let z = rt(v * rt(alpha));
+                        let e = (-z.abs()).exp();
+                        rt(v * rt((if z < 0. { e } else { 1. }) / (1. + e)))
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(
+                    actual[0].as_bytes(),
+                    encode(&gated),
+                    "{dtype:?} fused Swish stash {stash:?} shape {shape:?}"
+                );
+            }
         }
         assert!(build(graph(dtype, 18, &[1, 4, 3], 4, 2, None)).is_err());
         assert!(build(graph(dtype, 21, &[1, 4, 3], 2, 2, None)).is_err());
