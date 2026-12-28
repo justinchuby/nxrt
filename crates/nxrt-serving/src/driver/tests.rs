@@ -997,6 +997,193 @@ mod admission_tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn portable_peer_branch_keeps_parent_cut_until_the_parent_advances() -> anyhow::Result<()>
+    {
+        let decoder = decoder_workers_with_config(
+            2,
+            nxrt_engine::EngineConfig {
+                native_state_files: nxrt_engine::NativeStateFilePolicy::Required,
+                native_max_sessions: 1,
+                ..Default::default()
+            },
+        )?;
+        for driver in [decoder, portable_driver(2)?] {
+            let registry = SessionRegistry::new(2);
+            let target = WorkerId::new(1);
+            let scope = driver
+                .has_native_decode_session
+                .then_some(nxrt_engine::PrefixCacheScope::new([19; 32]));
+            let from = driver.open_session(Some(WorkerId::PRIMARY), scope).await?;
+            let parent = driver.binding(from);
+            registry.insert("parent".into(), parent.clone())?;
+            let mut prompt = vec![1];
+            prompt.extend(session_turn(&driver, &registry, "parent", vec![1]).await?);
+            prompt.push(1);
+            let point = driver
+                .checkpoint_session(registry.clone(), "parent".into(), Default::default())
+                .await?;
+            let branch = |name: &str| driver.fork_checkpoint(&point, target, name.to_owned());
+            assert!(
+                driver
+                    .fork_checkpoint(&point, from.worker, "local".into())
+                    .await
+                    .is_err()
+            );
+            let busy = registry.acquire(parent.clone(), "parent")?;
+            assert!(branch("busy").await.is_err());
+            drop(busy);
+
+            // A duplicate ID refuses after private restore. Nothing leaks,
+            // even with only one physical slot per worker.
+            let err = branch("parent").await.unwrap_err();
+            assert!(
+                matches!(err, SessionMigrationError::Refused(ref e) if e.is::<crate::session::SessionRegistryError>()),
+                "{err:#}"
+            );
+            assert_eq!(driver.worker_statuses()[1].worker.live_sessions, 0);
+            let blocked = block_worker(&driver).await;
+            let result = tokio::time::timeout(Duration::from_secs(5), branch("child")).await;
+            blocked.send(()).unwrap();
+            let child = result??;
+            assert_eq!(child.worker, target);
+            assert_eq!(registry.inspect_placement("parent")?, Some(parent.clone()));
+            assert_eq!(
+                registry.inspect_placement("child")?,
+                Some(driver.binding(child))
+            );
+            assert_eq!(point.0.owner()?.binding, parent);
+            assert_eq!(driver.session_token_count(child).await?, prompt.len() - 1);
+            if let Some(expected) = scope {
+                let saved = driver
+                    .checkpoint_session(registry.clone(), "child".into(), Default::default())
+                    .await?;
+                assert!(
+                    matches!(saved.0.archive, SessionArchive::Native{scope:Some(s),..} if s==expected)
+                );
+            }
+            assert!(branch("full").await.is_err());
+            assert!(registry.inspect_placement("full")?.is_none());
+            assert_eq!(driver.worker_statuses()[1].worker.live_sessions, 1);
+            let next = session_turn(&driver, &registry, "child", prompt.clone()).await?;
+            assert!(point.0.owner()?.revision.is_current());
+            assert_eq!(driver.session_token_count(from).await?, prompt.len() - 1);
+            assert_eq!(
+                session_turn(&driver, &registry, "parent", prompt).await?,
+                next
+            );
+            let err = branch("stale").await.unwrap_err();
+            assert!(err.to_string().contains("stale"), "{err:#}");
+            assert!(registry.inspect_placement("stale")?.is_none());
+            driver.shutdown();
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn portable_peer_branch_cancel_and_damage_leave_recovery_available() -> anyhow::Result<()>
+    {
+        let driver = portable_decoder(3)?;
+        let registry = SessionRegistry::new(2);
+        let from = driver.open_session(Some(WorkerId::new(1)), None).await?;
+        let parent = driver.binding(from);
+        registry.insert("parent".into(), parent.clone())?;
+        session_turn(&driver, &registry, "parent", vec![1]).await?;
+        let save =
+            || driver.checkpoint_session(registry.clone(), "parent".into(), Default::default());
+        let point = save().await?;
+        let mut broken = save().await?;
+        Arc::get_mut(&mut broken.0).unwrap().payload.truncate(2)?;
+        let branch = |point| driver.fork_checkpoint(point, WorkerId::PRIMARY, "child".into());
+        assert!(branch(&broken).await.is_err());
+        assert_eq!(driver.worker_statuses()[0].worker.live_sessions, 0);
+        let blocked = block_worker(&driver).await;
+        tokio::select! {
+            biased;
+            result = branch(&point) => panic!("queued branch unexpectedly completed: {result:?}"),
+            () = std::future::ready(()) => {}
+        }
+        assert!(registry.acquire(parent.clone(), "parent").is_err());
+        blocked.send(()).unwrap();
+        wait_for_prior_commands(&driver).await;
+        assert!(registry.inspect_placement("child")?.is_none());
+        assert_eq!(driver.worker_statuses()[0].worker.live_sessions, 0);
+        let child = branch(&point).await?;
+        fail_owner(&driver, from.worker).await?;
+        let recovered = driver.recover_session(&point, WorkerId::new(2)).await?;
+        assert_eq!(
+            registry.inspect_placement("child")?,
+            Some(driver.binding(child))
+        );
+        assert_eq!(
+            registry.inspect_placement("parent")?,
+            Some(driver.binding(recovered))
+        );
+        assert_eq!(
+            driver.session_token_count(child).await?,
+            driver.session_token_count(recovered).await?
+        );
+        driver.shutdown();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn portable_peer_branch_requires_permission_even_when_migration_is_allowed()
+    -> anyhow::Result<()> {
+        let original = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/tiny-llm");
+        let root = tempfile::tempdir()?;
+        for file in ["model.onnx.textproto", "tokenizer.json"] {
+            std::fs::copy(original.join(file), root.path().join(file))?;
+        }
+        let metadata = "inference_metadata.yaml";
+        let yaml = std::fs::read_to_string(original.join(metadata))?;
+        assert!(yaml.contains("branch_access: allowed"));
+        std::fs::write(
+            root.path().join(metadata),
+            yaml.replace("branch_access: allowed", "branch_access: denied"),
+        )?;
+        let model = root.path().to_owned();
+        let (driver, ()) = EngineDriver::start_workers(
+            move || {
+                let (engine, factory) = native_worker_pool(
+                    model,
+                    nxrt_engine::EngineConfig {
+                        native_device: Some(nxrt_engine::NativeDecodeDevice::Cpu),
+                        native_state_files: nxrt_engine::NativeStateFilePolicy::Required,
+                        ..Default::default()
+                    },
+                )?;
+                Ok((engine, (), Arc::new(factory)))
+            },
+            crate::ParallelWorkerCount::new(2).unwrap(),
+            1,
+            8,
+            Arc::new(Default::default()),
+        )?;
+        let registry = SessionRegistry::new(2);
+        let from = driver.open_session(Some(WorkerId::PRIMARY), None).await?;
+        registry.insert("parent".into(), driver.binding(from))?;
+        session_turn(&driver, &registry, "parent", vec![1]).await?;
+        let point = driver
+            .checkpoint_session(registry.clone(), "parent".into(), Default::default())
+            .await?;
+        for target in [WorkerId::new(1), WorkerId::PRIMARY] {
+            let err = driver
+                .fork_checkpoint(&point, target, "child".into())
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("branch_access"), "{err:#}");
+            assert!(registry.inspect_placement("child")?.is_none());
+            assert_eq!(
+                driver.migrate_checkpoint(&point, target).await?.worker,
+                target
+            );
+        }
+        driver.shutdown();
+        Ok(())
+    }
+
     fn portable_decoder(workers: usize) -> anyhow::Result<EngineDriver> {
         decoder_workers(workers, nxrt_engine::NativeStateFilePolicy::Required)
     }
@@ -1638,7 +1825,8 @@ mod admission_tests {
                 .import_session(
                     &damaged,
                     lease,
-                    driver.workers.reserve_session_on(second.worker)?
+                    driver.workers.reserve_session_on(second.worker)?,
+                    SessionImport::Move,
                 )
                 .await,
             Err(SessionMigrationError::Refused(_))

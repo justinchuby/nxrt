@@ -137,6 +137,20 @@ async fn exercise(
             .engine
             .checkpoint_session(sessions.clone(), name.clone(), Default::default())
             .await?;
+        // A checkpoint can seed an independent branch without moving
+        // the owner whose recovery is exercised below.
+        let owner = sessions.inspect_placement(&name)?.unwrap();
+        let target = crate::worker::WorkerId::new(1 - owner.placement().worker.index());
+        let remote = handle
+            .engine
+            .fork_checkpoint(&point, target, "peer".into())
+            .await?;
+        assert_eq!(remote.worker, target);
+        assert_eq!(sessions.inspect_placement(&name)?, Some(owner));
+        assert_eq!(
+            sessions.inspect_placement("peer")?.unwrap().placement(),
+            remote
+        );
         Some((name, point))
     } else {
         None
@@ -145,7 +159,7 @@ async fn exercise(
     // The negative sum stored in KV keeps this prompt negative (EOS).
     // The same prompt in an independent session selects "reply".
     turn["messages"][0]["content"] = json!("user hello assistant");
-    for session in [id, "a"] {
+    for session in [id, "a"].into_iter().chain(backup.as_ref().map(|_| "peer")) {
         let next: Value =
             serde_json::from_str(&post_turn(&chat, turn.clone(), Some(session)).await?)?;
         assert_eq!(session_tokens(&next), 2);

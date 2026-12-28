@@ -188,11 +188,7 @@ impl Engine {
         })
     }
 
-    pub(super) fn prepare_native_session_fork(
-        &mut self,
-        source: SessionId,
-        position: SessionPosition,
-    ) -> Result<SessionForkPlan, SessionForkError> {
+    pub(super) fn check_native_branch_policy(&self) -> Result<(), SessionForkError> {
         // The Native capsule spans the entire decoder. A dependency outside
         // that inventory cannot be reproduced by cloning its Host backing.
         if let Some(io) = self.metadata.decoder_io() {
@@ -227,6 +223,15 @@ impl Engine {
                 }
             }
         }
+        Ok(())
+    }
+
+    pub(super) fn prepare_native_session_fork(
+        &mut self,
+        source: SessionId,
+        position: SessionPosition,
+    ) -> Result<SessionForkPlan, SessionForkError> {
+        self.check_native_branch_policy()?;
         let checkpoint = self.plan_native_checkpoint(source, position)?;
         let native = self
             .native_session

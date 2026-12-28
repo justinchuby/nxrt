@@ -27,8 +27,6 @@ mod tests;
 mod types;
 mod worker_loop;
 
-#[cfg(feature = "test-support")]
-pub use types::DriverCommand;
 #[cfg(not(feature = "test-support"))]
 pub(crate) use types::DriverCommand;
 pub(crate) use types::OwnerEngineWorkerFactory;
@@ -41,6 +39,8 @@ pub use types::{
     NativeTurnReceipt, PoolBackingReport, SpeculativeControlOp, SubmittedPrefill, WorkerPermit,
     WorkerPolicyResolution, WorkerRuntimeStatus, WorkflowFacts, driver_event_channel,
 };
+#[cfg(feature = "test-support")]
+pub use types::{DriverCommand, SessionImport};
 pub use types::{DriverSpeechStream, SessionMigrationError, SpeechEvent};
 #[allow(unused_imports)]
 #[cfg(feature = "test-support")]
@@ -97,6 +97,8 @@ struct SavedSession {
 struct RecoveryOwner {
     binding: ModelSessionPlacement,
     revision: nxrt_engine::SessionRevision,
+    // Portability alone never grants an independent writer.
+    branch: Result<(), nxrt_engine::SessionForkError>,
 }
 
 impl SavedSession {
@@ -106,20 +108,29 @@ impl SavedSession {
         ))
     }
 
-    fn publish(
+    fn publication_owner(
         &self,
         source: &SessionLeaseGuard,
-        binding: ModelSessionPlacement,
-        revision: nxrt_engine::SessionRevision,
-    ) -> anyhow::Result<()> {
-        let mut owner = self.owner()?;
+    ) -> anyhow::Result<std::sync::MutexGuard<'_, RecoveryOwner>> {
+        self.registry.validate_source(source)?;
+        let owner = self.owner()?;
         anyhow::ensure!(
             source.binding() == &owner.binding && owner.revision.is_current(),
             "session checkpoint is stale, obtain a new point from the current owner"
         );
+        Ok(owner)
+    }
+
+    fn publish_move(&self, source: &SessionLeaseGuard, next: RecoveryOwner) -> anyhow::Result<()> {
+        let mut owner = self.publication_owner(source)?;
         self.registry
-            .publish_migration(&self.client_id, source, binding.clone())?;
-        *owner = RecoveryOwner { binding, revision };
+            .publish_migration(&self.client_id, source, next.binding.clone())?;
+        // A move may restrict the captured rights, never extend them.
+        owner.binding = next.binding;
+        owner.revision = next.revision;
+        if owner.branch.is_ok() {
+            owner.branch = next.branch;
+        }
         Ok(())
     }
 }
@@ -1190,6 +1201,7 @@ impl EngineDriver {
         point: &SessionRecoveryPoint,
         source: SessionLeaseGuard,
         reservation: crate::worker::SessionPlacementReservation,
+        action: SessionImport,
     ) -> Result<(SessionLeaseGuard, SessionPlacement), SessionMigrationError> {
         let destination = self
             .workers
@@ -1198,6 +1210,7 @@ impl EngineDriver {
         let (response, imported) = oneshot::channel();
         destination
             .send(DriverCommand::ImportSession {
+                action,
                 source,
                 point: point.clone(),
                 reservation,
@@ -1214,7 +1227,11 @@ impl EngineDriver {
 
     /// Take the exact owner lease before trusting the revision. A live
     /// transfer holds it through publication just like a fresh export.
-    fn lease_checkpoint(&self, point: &SessionRecoveryPoint) -> anyhow::Result<SessionLeaseGuard> {
+    fn lease_checkpoint(
+        &self,
+        point: &SessionRecoveryPoint,
+        action: &SessionImport,
+    ) -> anyhow::Result<SessionLeaseGuard> {
         let point = &point.0;
         let owner = point.owner()?;
         self.validate_session_binding(&owner.binding)?;
@@ -1225,7 +1242,41 @@ impl EngineDriver {
             owner.revision.is_current(),
             "session checkpoint is stale. Use a point for the last committed revision or rebuild the session"
         );
+        if matches!(action, SessionImport::Fork { .. }) {
+            owner.branch.clone()?;
+        }
         Ok(source)
+    }
+
+    /// Restore a current checkpoint as an independent session on a live peer.
+    /// The parent retains its placement and recovery point. No local child,
+    /// new capture, or promotion edge is created. For a local branch with
+    /// shared backing use [Self::fork_session].
+    ///
+    /// Only a fresh child ID can be published. A disconnect before publication
+    /// discards the child. Inspect the registry after a lost acknowledgement.
+    pub async fn fork_checkpoint(
+        &self,
+        point: &SessionRecoveryPoint,
+        target: WorkerId,
+        child_id: String,
+    ) -> Result<SessionPlacement, SessionMigrationError> {
+        let action = SessionImport::Fork { child_id };
+        let prepare = || -> anyhow::Result<_> {
+            let source = self.lease_checkpoint(point, &action)?;
+            anyhow::ensure!(
+                source.placement().worker != target,
+                "checkpoint fork needs a peer worker, use fork_session for a local child"
+            );
+            self.session_commands(source.placement())
+                .context("recover the failed source before branching from its checkpoint")?;
+            Ok((source, self.workers.reserve_session_on(target)?))
+        };
+        let (source, reservation) = prepare().map_err(SessionMigrationError::Refused)?;
+        let (_, placement) = self
+            .import_session(point, source, reservation, action)
+            .await?;
+        Ok(placement)
     }
 
     /// Resume on a surviving owner after failed thread exit. No replay or
@@ -1239,7 +1290,7 @@ impl EngineDriver {
         target: WorkerId,
     ) -> Result<SessionPlacement, SessionMigrationError> {
         let prepare = || -> anyhow::Result<_> {
-            let source = self.lease_checkpoint(point)?;
+            let source = self.lease_checkpoint(point, &SessionImport::Move)?;
             let from = source.placement().worker;
             anyhow::ensure!(
                 from != target,
@@ -1253,7 +1304,9 @@ impl EngineDriver {
             Ok((source, reservation))
         };
         let (source, reservation) = prepare().map_err(SessionMigrationError::Refused)?;
-        let (_, placement) = self.import_session(point, source, reservation).await?;
+        let (_, placement) = self
+            .import_session(point, source, reservation, SessionImport::Move)
+            .await?;
         Ok(placement)
     }
 
@@ -1310,7 +1363,7 @@ impl EngineDriver {
                 client_id,
                 ..
             } => self.lease_session(registry, client_id),
-            LiveMigration::Checkpoint(point) => self.lease_checkpoint(point).and_then(|source| {
+            LiveMigration::Checkpoint(point) => self.lease_checkpoint(point, &SessionImport::Move).and_then(|source| {
                 // Retirement needs a reachable owner. Only recovery can
                 // bypass this check after confirmed thread exit.
                 self.session_commands(source.placement()).context(
@@ -1343,7 +1396,9 @@ impl EngineDriver {
                     .map_err(SessionMigrationError::Refused)?,
                 LiveMigration::Checkpoint(point) => (source, point),
             };
-            let (source, placement) = driver.import_session(&point, source, reservation).await?;
+            let (source, placement) = driver
+                .import_session(&point, source, reservation, SessionImport::Move)
+                .await?;
             retire(driver, source).await.map_err(|error| {
                 SessionMigrationError::RetirementFailed {
                     destination: placement,

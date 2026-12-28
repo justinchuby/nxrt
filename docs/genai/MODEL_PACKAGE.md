@@ -494,6 +494,9 @@ a spill budget. Save a
 [workflow recovery point](../NATIVE_SESSION_STATE.md#serving-worker-recovery)
 after each committed turn you need to protect. With a current point,
 `migrate_checkpoint` skips the export and keeps the destination protected.
+To keep the parent and start a child on a peer, Rust hosts can call
+`fork_checkpoint` with a fresh session ID. The child can use the existing
+HTTP routes. The point stays with the parent.
 After a worker fails and exits, call `recover_session` with that point on
 a healthy peer in the same process.
 

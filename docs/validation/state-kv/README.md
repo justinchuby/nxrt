@@ -402,6 +402,13 @@ destination. Recover using a clone of the original point and compare the
 next turn with a control. Reject a separate export for the old owner, a
 truncated payload, a busy session and a stale checkpoint.
 
+Fork a checkpoint onto a peer while the source command queue is blocked.
+Use one session slot per worker for the decoder. Keep the parent's
+placement and revision, compare independent continuations and recover the
+parent after failure. Check duplicate IDs, registry capacity, cancellation,
+corrupt data and a denied branch across two successful migrations. The
+managed package loopback also serves the peer child through HTTP.
+
 Fill two workers to their named session limits. Hold a lease while trying
 another open and an anonymous generation. Fail the owner, refuse recovery
 on the full peer, then free a slot and retry the same point. Check the

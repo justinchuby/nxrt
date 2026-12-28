@@ -1933,9 +1933,13 @@ fn branch_denial_on_a_recovery_dependency_refuses_the_whole_session() -> anyhow:
     let mut engine = Engine::from_dir(&root, EngineConfig::default())?;
     let parent = engine.create_session()?;
     engine.run_pipeline_retained(request(QWEN_REDUCED, &parent.to_string(), &[5, 7], 0)?)?;
+    let portable = engine
+        .check_session_branch_policy(parent)
+        .expect_err("a complete checkpoint cannot grant branch access to a denied dependency");
     let err = engine
         .prepare_session_fork(parent, SessionPosition::new(0))
         .expect_err("a disallowed participant cannot be copied into a new session");
+    assert_eq!(portable.to_string(), err.to_string());
     let message = err.to_string();
     assert!(
         message.contains("conv_history") && message.contains("branch_access"),
