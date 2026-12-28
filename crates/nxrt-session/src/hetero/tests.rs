@@ -26594,6 +26594,91 @@ fn ordinary_symbolic_device_binds_current_rows_before_upload() {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
+fn whole_device_and_mixed_sessions_retire_independent_recordings_on_one_provider() {
+    use nxrt_memory_api::Tier;
+    let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+        "independent-cover-recordings",
+        "plugin_ordered_regions.c",
+    );
+    // SAFETY: this test owns the image. Both sessions keep their own
+    // runtime and immutable ComputeInfo on the same registration.
+    let image = unsafe { libloading::Library::new(&path) }.unwrap();
+    let (provider, ledger, stats) = deferred_region_provider(path, "record");
+    let limits = OnnxLoadLimits::default();
+    let weights = weights();
+    let (graph, _) = deferred_device_graph();
+    // SAFETY: the fixture keeps previous handles valid across Compile.
+    let mut full = unsafe {
+        crate::InferenceSession::try_from_device_regions(
+            &graph,
+            &weights,
+            provider.host_context().clone(),
+            provider.clone(),
+            0,
+            &limits,
+        )
+    }
+    .unwrap()
+    .unwrap();
+    let (mixed_graph, [writer, relu]) = deferred_device_host_relu_graph();
+    let host = Arc::new(
+        CpuExecutionProvider::initialized_with_resources(Default::default())
+            .unwrap()
+            .with_host_region_compiler(Arc::new(nxrt_executor::NativeGraphCompiler::new(
+                weights.clone(),
+                limits,
+            ))),
+    );
+    let offer = SourceRegionClaim {
+        node_ids: vec![relu],
+        input_values: mixed_graph.node(relu).input_values().collect(),
+        output_values: mixed_graph.outputs().to_vec(),
+        lowered_work: None,
+    };
+    // SAFETY: this separate runtime supports the same one-writer contract.
+    let mut mixed = unsafe {
+        crate::InferenceSession::from_selected_device_regions(
+            &mixed_graph,
+            &weights,
+            host,
+            vec![offer],
+            provider,
+            Some(&[&[writer]]),
+            0,
+            &limits,
+        )
+    }
+    .unwrap();
+    let mut first = full.execution_lane();
+    let mut second = mixed.execution_lane();
+    let step = |lane: &mut SessionExecutionLane<'_>, value: f32, expected: f32| {
+        let x = Tensor::from_f32(&[1], &[value]).unwrap();
+        assert_eq!(lane.run(&[("x", &x)]).unwrap()[0].to_vec_f32(), [expected]);
+    };
+    first.enable_fixed_sequence_capture().unwrap();
+    second.enable_fixed_sequence_capture().unwrap();
+    step(&mut first, -4., -3.);
+    step(&mut second, -4., 0.);
+    assert_eq!(fixture_recording_stats(&image), [0, 2]);
+    let warm = stats();
+    assert_eq!(ledger.used(Tier::Device), 16);
+    assert!(first.retire_fixed_sequence_capture(0).unwrap());
+    step(&mut second, 9., 10.);
+    step(&mut first, 2., 3.);
+    assert_eq!(fixture_recording_stats(&image), [0, 3]);
+    drop(first);
+    drop(full);
+    assert_eq!(ledger.used(Tier::Device), 8);
+    step(&mut second, 3., 4.);
+    assert_eq!(fixture_recording_stats(&image), [0, 4]);
+    assert_eq!(stats()[0], warm[0]);
+    assert_eq!(stats()[3], warm[3]);
+    drop(second);
+    assert_eq!(ledger.used(Tier::Device), 0);
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
 fn routed_verify_retiring_one_recording_keeps_the_other_lane_replaying() {
     use nxrt_memory_api::Tier;
     let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
@@ -37313,6 +37398,46 @@ fn whole_device_cover_uses_the_same_fenced_lane_without_a_host_compiler() {
         assert_eq!(plan.partitions[0].nodes, [writer]);
         assert!(plan.transfers.is_empty());
         assert_eq!(session.exec.native_regions().count(), 0);
+        // A plan is not an executable. Bind exactly one result per slot,
+        // with the same checks on automatic and explicit covers.
+        let (_, kernel) = session
+            .exec
+            .routing()
+            .unwrap()
+            .whole_device_kernel()
+            .unwrap();
+        let slots = [ProviderPlacement {
+            ep: plan.partitions[0].ep,
+            provider: provider.clone(),
+        }];
+        let before = stats();
+        for (batch, expected) in [
+            (Vec::new(), "no unique compiled kernel at slot 0"),
+            (
+                vec![kernel.clone(), kernel.clone()],
+                "unclaimed kernel at slot 1",
+            ),
+        ] {
+            let error = SessionPlan::build_with_device_regions(
+                plan.clone(),
+                &graph,
+                &weights,
+                &slots,
+                provider.host_context(),
+                None,
+                false,
+                crate::PreparationOptions::Fixed,
+                &limits,
+                None,
+                None,
+                batch,
+                0,
+            )
+            .err()
+            .expect("a mismatched compilation batch must fail before dispatch");
+            assert!(error.to_string().contains(expected), "{error}");
+        }
+        assert_eq!(stats(), before);
         let first = Tensor::from_f32(&[1], &[3.]).unwrap();
         let second = Tensor::from_f32(&[1], &[8.]).unwrap();
         let reference = session.run(&[("x", &first)]).unwrap();
