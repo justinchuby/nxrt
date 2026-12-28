@@ -88,6 +88,7 @@ pub(super) fn prepare(
     let execution_resources =
         bind_execution_resources(ep.as_ref(), &weights, execution_resources.as_ref())?;
 
+    let has_source_bodies = !graph.subgraphs().is_empty();
     let execution_provider_fallback_report = place_graph(
         &mut graph,
         &weights,
@@ -107,17 +108,34 @@ pub(super) fn prepare(
     }
     ensure_provider_supports_initializer_defaults(&graph, ep.as_ref())?;
 
-    let child_context = (!graph.subgraphs().is_empty()).then(|| {
-        Arc::new(ChildBuildContext {
-            compiler: options.child_compiler,
+    let child_context = if graph.subgraphs().is_empty() {
+        None
+    } else {
+        let compiler = if options.preallocated_outputs {
+            if !has_source_bodies || !fixed_host_boundary(&graph, ep.as_ref()) {
+                return Err(RuntimeError::UnsupportedRegionBoundary {
+                    reason: "caller-bound control flow requires an admitted Host body and fixed tensor ports. Preserve the source scopes and their boundary".into(),
+                });
+            }
+            NativeGraphCompiler::validate_tensor_program(
+                &graph,
+                crate::selected::native_graph::TensorProgramPolicy::ControlFlow,
+            )
+            .map_err(|reason| RuntimeError::UnsupportedRegionBoundary { reason })?;
+            fixed_host_child_compiler(true)
+        } else {
+            options.child_compiler
+        };
+        Some(Arc::new(ChildBuildContext {
+            compiler,
             weights: weights.clone(),
             ep: ep.clone(),
             fallback_ep: fallback_ep.clone(),
             execution_resources: execution_resources.clone(),
             load_limits,
             shared_weights: shared_weights.clone(),
-        })
-    });
+        }))
+    };
     Ok(PreparedProviderGraph {
         graph: crate::SelectedGraph::prepared(graph, weights, shared_weights),
         ep,

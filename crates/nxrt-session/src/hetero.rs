@@ -32,10 +32,11 @@
 //! ## Deferred scope
 //!
 //! Mixed plans require tensor-only DAGs with fixed boundary shapes.
-//! Fully compiled Host plans may have private dynamic intermediates.
+//! Compiled Host plans may have private dynamic intermediates. One exact
+//! Host region can also own the graph's entire control-flow tree.
 //! Persistent Host bindings require an exclusive reader or terminal writer.
-//! Control flow, sequences, aliases spanning regions, dynamic boundary shapes
-//! and multi-GPU peer copies fail closed before execution.
+//! Split control flow, sequences, aliases spanning regions, dynamic boundary
+//! shapes and multi-GPU peer copies fail closed before execution.
 
 use nxrt_cost_model::{Cost, PlacementCostModel};
 use nxrt_loader::OnnxLoadLimits;
@@ -6644,6 +6645,14 @@ fn extract_compiled_host_region(
                 provider.name()
             )));
         }
+        if !graph.subgraphs().is_empty()
+            && (source.subgraphs().is_empty() || claim.node_ids.len() != source.num_nodes())
+        {
+            return Err(SessionError::Internal(format!(
+                "provider '{}' returned child bodies outside a whole Host offer. Select all original control-flow owners together",
+                provider.name()
+            )));
+        }
         (graph, Some(leaf))
     } else {
         (
@@ -6659,18 +6668,38 @@ fn extract_compiled_host_region(
             None,
         )
     };
-    let input_feeds: Vec<_> = partition
-        .inputs
-        .iter()
-        .copied()
-        .filter(|value| !source.is_initializer(*value))
-        .map(|value| (value, subgraph_value_name(value)))
-        .collect();
-    graph.set_inputs(input_feeds.iter().map(|(value, _)| *value).collect());
-    // Lowering may eliminate an initializer or introduce an internal value
-    // whose original name collides with a generated boundary name.
-    for (id, mut value) in graph.values_iter_mut() {
-        value.set_name(Some(subgraph_value_name(id)));
+    if leaf.is_none() {
+        graph.set_inputs(
+            partition
+                .inputs
+                .iter()
+                .copied()
+                .filter(|&id| !source.is_initializer(id))
+                .collect(),
+        );
+    }
+    // Children resolve lexical captures by name, including ancestors that
+    // are neither inputs nor outputs of the selected graph. Only flat bodies
+    // may replace names with generated IDs to avoid lowering collisions.
+    if graph.subgraphs().is_empty() {
+        for (id, mut value) in graph.values_iter_mut() {
+            value.set_name(Some(subgraph_value_name(id)));
+        }
+    }
+    let mut input_feeds = Vec::with_capacity(graph.inputs().len());
+    for &id in graph.inputs() {
+        let Some(name) = graph
+            .value(id)
+            .name
+            .as_ref()
+            .filter(|name| !name.is_empty())
+        else {
+            return Err(SessionError::Internal(format!(
+                "Host region input value#{} has no lexical name. Preserve the source names when lowering control flow",
+                id.0
+            )));
+        };
+        input_feeds.push((id, name.clone()));
     }
     Ok(SubgraphExtraction {
         graph,
@@ -7683,19 +7712,21 @@ impl NativeRegionBuild {
                 error => error,
             },
         )?;
+        let compiled = executor.graph();
         if native_body {
-            if !offer.is_some_and(|claim| preserves_host_ports(graph, claim, executor.graph())) {
+            if !offer.is_some_and(|claim| preserves_host_ports(graph, claim, compiled))
+                || extraction
+                    .input_feeds
+                    .iter()
+                    .any(|(id, name)| compiled.value(*id).name.as_deref() != Some(name.as_str()))
+            {
                 return Err(SessionError::Internal(format!(
                     "provider '{}' changed the prepared Host ports during optimization. Preserve their identity, order and geometry",
                     provider.name()
                 )));
             }
             executor.validate_routed_host_program(self.execution_resources.as_ref())?;
-        }
-        // Dense interior outputs use the compiled slot directly. This also
-        // protects positional string publication after private graph rewrites.
-        let compiled = executor.graph();
-        if compiled.outputs().len() != extraction.output_values.len()
+        } else if compiled.outputs().len() != extraction.output_values.len()
             || compiled
                 .outputs()
                 .iter()
@@ -8241,9 +8272,7 @@ impl RegionRouting {
             })?;
             // A shared source has the exact ordered ports validated at
             // selection. Rebuild only its lane-local resources and kernels.
-            if let Some(verify) = original
-                .try_build_verify_context(nxrt_ep_api::TensorBodyOutputStorage::CallerProvided)?
-            {
+            if let Some(verify) = original.try_build_verify_context()? {
                 native.push(verify);
                 continue;
             }
