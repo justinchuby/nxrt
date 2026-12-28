@@ -27685,3 +27685,52 @@ fn strict_projection_after_variable_slice_rebinds_rows() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
+fn strict_fork_join_reuses_scratch_without_crossing_dependencies() -> anyhow::Result<()> {
+    // Every round reads the previous result four times. The independent
+    // masks select complementary columns, so the join restores each row.
+    // Reusing a scratch span before all reads finish corrupts later rounds.
+    const WIDTH: usize = 16;
+    const ROUNDS: usize = 41;
+    let shape = [WIDTH, WIDTH];
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let mut port = |name| g.create_named_value(name, DataType::Float32, static_shape(shape));
+    let x = port("x");
+    let names = ["a", "b", "c", "d"];
+    let weights = names.map(port);
+    g.set_inputs(vec![x, weights[0], weights[1], weights[2], weights[3]]);
+    let mut current = x;
+    for _ in 0..ROUNDS {
+        let mut apply = |op, a, b| {
+            let y = g.create_value(DataType::Float32, static_shape(shape));
+            g.insert_node(Node::new(NodeId(0), op, vec![Some(a), Some(b)], vec![y]));
+            y
+        };
+        let [a, b, c, d] = weights.map(|w| apply("Mul", current, w));
+        let left = apply("Add", a, b);
+        let right = apply("Add", c, d);
+        current = apply("Add", left, right);
+    }
+    g.add_output(current);
+    let mut session = strict_test_builder()?(g)?;
+    for shift in [1, 7, 0, 3, 15, 2] {
+        let mask = |lane| {
+            let mut weights = [0.; WIDTH * WIDTH];
+            for col in (lane..WIDTH * WIDTH).step_by(4) {
+                weights[(col + shift) % (WIDTH * WIDTH)] = 1.;
+            }
+            Tensor::from_f32(&shape, &weights)
+        };
+        let (a, b, c, d) = (mask(0)?, mask(1)?, mask(2)?, mask(3)?);
+        let values: Vec<_> = (0..WIDTH * WIDTH)
+            .map(|i| i as f32 - shift as f32)
+            .collect();
+        let input = Tensor::from_f32(&shape, &values)?;
+        let outputs = session.run(&[("x", &input), ("a", &a), ("b", &b), ("c", &c), ("d", &d)])?;
+        assert_eq!(outputs[0].to_vec_f32(), values, "shift {shift}");
+    }
+    Ok(())
+}
