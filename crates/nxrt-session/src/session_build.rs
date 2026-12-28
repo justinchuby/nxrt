@@ -13,8 +13,8 @@ use nxrt_shape_inference::{InferenceRegistry, MergePolicy};
 #[cfg(test)]
 use crate::executor::NodeStateScope;
 use crate::executor::{
-    BuildEnvironment, ChildBuildRequest, ChildCompiler, Executor, FallbackRequest,
-    SelectedBuildFailure, SelectedBuildOptions, host_strings, prepare_execution,
+    BuildEnvironment, ChildBuildRequest, ChildCompiler, Executor, FallbackAuthorizer,
+    FallbackRequest, SelectedBuildFailure, SelectedBuildOptions, host_strings, prepare_execution,
     validate_cpu_fallback,
 };
 use crate::hetero::{DeviceBuild, ProviderPlacement};
@@ -1201,9 +1201,21 @@ fn build_selected_for_session_with_failure_phase(
     let authorize = |request: FallbackRequest<'_>| {
         mixed::authorize_cuda_fallback(request, placement).map_err(policy_error)
     };
-    let fallback: Option<crate::executor::FallbackAuthorizer<'_>> = match placement.selection {
+    let fallback = match placement.selection {
         Selection::Assigned(_) => None,
-        Selection::Automatic | Selection::Ordered(_) => Some(&authorize),
+        Selection::Ordered(_) => Some(FallbackAuthorizer::Reject(|report| {
+            policy_error(SessionError::OrderedProviderDeclined {
+                reason: report.to_string(),
+            })
+        })),
+        Selection::Automatic if placement.require_cuda => {
+            Some(FallbackAuthorizer::Reject(|report| {
+                policy_error(SessionError::HeterogeneousPlacementRequired {
+                    unsupported_nodes: report.to_string(),
+                })
+            }))
+        }
+        Selection::Automatic => Some(FallbackAuthorizer::Rebind(&authorize)),
     };
     Executor::build_selected_with_failure_phase(graph, weights, ep, environment, options, fallback)
 }

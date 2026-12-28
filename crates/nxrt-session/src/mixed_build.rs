@@ -691,16 +691,6 @@ pub(super) fn authorize_cuda_fallback(
     request: FallbackRequest<'_>,
     placement: BuildPlacement,
 ) -> Result<Arc<dyn ExecutionProvider>> {
-    if matches!(placement.selection, Selection::Ordered(_)) {
-        return Err(SessionError::OrderedProviderDeclined {
-            reason: request.report.to_string(),
-        });
-    }
-    if placement.require_cuda {
-        return Err(SessionError::HeterogeneousPlacementRequired {
-            unsupported_nodes: request.report.to_string(),
-        });
-    }
     let cpu = resolve_cpu_fallback(request.fallback)?;
     let providers = [
         ProviderPlacement {

@@ -1597,6 +1597,7 @@ impl KernelCache {
         ep: &dyn ExecutionProvider,
         graph_tokens: [Option<DeviceGraphToken>; DeviceGraphSlot::COUNT],
         graph_request: Option<crate::SelectedGraphRequest<'_>>,
+        admitted: Option<&mut crate::kernel::AdmittedLeaves>,
     ) -> Result<(&CachedKernel, KernelKey)> {
         let key = KernelKey::new(node_id.0, input_shapes.to_vec(), shape_facts);
         if self.entries.contains_key(&key) {
@@ -1610,7 +1611,7 @@ impl KernelCache {
                 )
             })?;
             let next_readiness = provider_artifacts.checked_next_epoch()?;
-            let prepared = KernelCompilation {
+            let mut prepared = KernelCompilation {
                 node_id,
                 node,
                 input_shapes,
@@ -1663,6 +1664,9 @@ impl KernelCache {
                     .and_then(|owners| owners.kernel.as_ref())
                     .filter(|state| state.constant_inputs == constant_inputs)
                     .map(|state| Arc::clone(&state.state));
+                if let Some(leaves) = admitted {
+                    prepared.adopt_leaf(leaves);
+                }
                 let (kernel, shared) = prepared.compile(
                     self.node_run_states.as_deref(),
                     shared_constant_state,

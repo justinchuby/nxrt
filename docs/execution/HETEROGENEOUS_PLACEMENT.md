@@ -1300,6 +1300,16 @@ generation. Its input layout, constant specialization and output policy
 come from the actual compiled kernel after private preparation.
 Host offers compiled before that transaction still require unscoped artifacts.
 
+For a static CUDA candidate, coverage can create concrete leaf kernels before
+selection finishes. The build transaction hands each kernel to the ordinary
+cache exactly once on a matching executor, artifact generation, node, opset
+and ordered input shapes. Constant preparation, state binding and readiness
+publication still happen in the cache. Child graphs, graph kernels and
+runtime specializations do not consume these leaves. Declining the candidate
+drops the unpublished kernels before provider replacement. An ordered or
+strict probe can only report its decline, so it needs no private fallback
+snapshot of the source graph.
+
 For a region with parent-supplied output buffers, the executor checks
 resolved kernels during construction and skips eager allocation of the
 parent's output buffers. A synchronous Host region can resolve a

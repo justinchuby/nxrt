@@ -3894,7 +3894,8 @@ fn kernel_cache_and_prebinding_require_exact_cold_shape_facts() {
                 ep.as_ref(),
                 [None; DeviceGraphSlot::COUNT],
                 None,
-            )
+            None,
+)
             .unwrap()
             .1
     };

@@ -48,6 +48,7 @@ use super::*;
 
 #[derive(Default)]
 struct RegionAudit {
+    initializer_owners: AtomicUsize,
     compiled: Mutex<Vec<(ExecutorInstanceId, ExecutorArtifactGeneration)>>,
     drained: Mutex<Vec<(ExecutorInstanceId, ExecutorArtifactGeneration)>>,
     allocations: AtomicUsize,
@@ -384,6 +385,13 @@ impl ExecutionProvider for AcceleratorEp {
         _: Option<&Arc<nxrt_ep_api::resources::ExecutionResources>>,
         _: nxrt_ep_api::GraphPreparationScope,
     ) -> nxrt_ir::graph_rewrite::Result<()> {
+        if let Some(audit) = &self.audit
+            && let Some(WeightRef::Inline(tensor)) = graph.initializers().values().next()
+        {
+            audit
+                .initializer_owners
+                .store(Arc::strong_count(tensor), Ordering::Relaxed);
+        }
         if let Some(reason) = self.prepared_host_decline
             && graph.nodes().values().any(Node::has_runtime_artifact)
         {
@@ -24165,6 +24173,62 @@ fn assigned_whole_cuda(graph: Graph, provider: AcceleratorEp) -> Result<crate::I
         .cpu_fallback_provider(cpu_slot(2).provider)
         .placement_control(crate::PlacementControl::new().require_exclusive(EpId(1)))
         .build()
+}
+
+#[test]
+fn whole_candidate_adopts_each_scoped_factory_once() {
+    for (ordered, strict) in [(false, false), (false, true), (true, false)] {
+        let audit = Arc::new(RegionAudit::default());
+        let mut provider = AcceleratorEp::new(vec!["Relu", "Neg"]);
+        provider.device = DeviceId::cuda(0);
+        provider.audit = Some(audit.clone());
+        let mut order = crate::ExecutionProviderOrder::new(Arc::new(provider));
+        if ordered {
+            order = order.then(cpu_slot(1).provider);
+        }
+        let mut graph = build_chain(&["Relu", "Neg"]);
+        let constant = graph.create_named_value("constant", DataType::Float32, static_shape([1]));
+        graph.set_initializer(
+            constant,
+            WeightRef::Inline(Arc::new(TensorData::from_raw(
+                DataType::Float32,
+                vec![1],
+                42f32.to_ne_bytes().to_vec(),
+            ))),
+        );
+        graph.add_output(constant);
+        let mut session = crate::session_build::build_ordered_with_mode(
+            graph,
+            weights(),
+            order,
+            strict,
+            false,
+            Some(cpu_slot(2).provider),
+            None,
+            &OnnxLoadLimits::default(),
+        )
+        .unwrap();
+        assert_eq!(session.device_id(), DeviceId::cuda(0));
+        let scope = audit.compiled.lock().unwrap().clone();
+        // The ordered search retains its source. Only an automatic
+        // candidate that can actually rebind needs a fallback snapshot.
+        assert_eq!(
+            audit.initializer_owners.load(Ordering::Relaxed),
+            if strict { 1 } else { 2 },
+            "ordered={ordered}, strict={strict}"
+        );
+        assert_eq!(scope.len(), 2, "ordered={ordered}, strict={strict}");
+        assert_eq!(scope[0], scope[1]);
+        assert_eq!(scope[0].0, session.instance_id());
+        for values in [[1., -2., 3., -4.], [-5., 4., -3., 2.]] {
+            let x = Tensor::from_f32(&[4], &values).unwrap();
+            let y = session.run(&[("x", &x)]).unwrap();
+            assert_eq!(y[0].to_vec_f32(), values.map(|n| -n.max(0.)));
+        }
+        assert_eq!(*audit.compiled.lock().unwrap(), scope);
+        drop(session);
+        assert_eq!(*audit.drained.lock().unwrap(), [scope[0]]);
+    }
 }
 
 #[test]

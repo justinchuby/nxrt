@@ -492,6 +492,7 @@ pub(super) fn cuda_fallback_report(
     artifact_config: ArtifactScope,
     ordered_probe: bool,
     require_cuda: bool,
+    admitted: Option<&mut crate::kernel::AdmittedLeaves>,
 ) -> Result<Option<ExecutionProviderFallbackReport>> {
     if ep.device_type() != DeviceType::Cuda {
         return Ok(None);
@@ -507,6 +508,7 @@ pub(super) fn cuda_fallback_report(
         &mut issues,
         ordered_probe,
         require_cuda,
+        admitted,
     )?;
     if issues.is_empty() {
         return Ok(None);
@@ -577,6 +579,7 @@ pub(super) fn collect_cuda_coverage_issues(
     issues: &mut Vec<ExecutionProviderDecline>,
     ordered_probe: bool,
     require_cuda: bool,
+    mut admitted: Option<&mut crate::kernel::AdmittedLeaves>,
 ) -> Result<()> {
     let graph_claims = nxrt_ep_api::GraphKernelClaims::query(ep, graph)?;
     for (node_id, node) in graph.nodes().iter() {
@@ -615,7 +618,7 @@ pub(super) fn collect_cuda_coverage_issues(
         else {
             continue;
         };
-        if let Err(error) = ep.get_kernel_for_executor(
+        match ep.get_kernel_for_executor(
             artifact_config.provider(),
             artifact_config.executor(),
             artifact_config.generation(),
@@ -623,29 +626,36 @@ pub(super) fn collect_cuda_coverage_issues(
             &concrete_shapes,
             opset,
         ) {
-            if require_cuda {
-                return Err(RuntimeError::CudaKernelCreationFailed {
+            Ok(kernel) => {
+                if let Some(leaves) = &mut admitted {
+                    leaves.insert(node_id, concrete_shapes, opset, kernel);
+                }
+            }
+            Err(error) => {
+                if require_cuda {
+                    return Err(RuntimeError::CudaKernelCreationFailed {
+                        node: format_node_identity(scope, node_id, node),
+                        op_type: node.op_type.clone(),
+                        opset: opset.into(),
+                        source: error,
+                    });
+                }
+                if ordered_probe && !matches!(error, nxrt_ep_api::EpError::NoEpForOp { .. }) {
+                    return Err(RuntimeError::unsupported_op(
+                        node,
+                        node_id,
+                        opset,
+                        ep.name(),
+                        format!("capability was accepted but kernel creation failed: {error}"),
+                    ));
+                }
+                issues.push(ExecutionProviderDecline {
                     node: format_node_identity(scope, node_id, node),
+                    domain: canonical_domain(node),
                     op_type: node.op_type.clone(),
-                    opset: opset.into(),
-                    source: error,
+                    reason: format!("kernel creation failed: {error}"),
                 });
             }
-            if ordered_probe && !matches!(error, nxrt_ep_api::EpError::NoEpForOp { .. }) {
-                return Err(RuntimeError::unsupported_op(
-                    node,
-                    node_id,
-                    opset,
-                    ep.name(),
-                    format!("capability was accepted but kernel creation failed: {error}"),
-                ));
-            }
-            issues.push(ExecutionProviderDecline {
-                node: format_node_identity(scope, node_id, node),
-                domain: canonical_domain(node),
-                op_type: node.op_type.clone(),
-                reason: format!("kernel creation failed: {error}"),
-            });
         }
     }
 
@@ -663,6 +673,8 @@ pub(super) fn collect_cuda_coverage_issues(
             issues,
             ordered_probe,
             require_cuda,
+            // Child NodeIds are local. Their executors get separate scopes.
+            None,
         )?;
     }
     for value_id in super::host_strings::producerless_string_outputs(graph) {
@@ -1011,13 +1023,19 @@ impl SelectedBuildFailure {
     }
 }
 
+/// A replacement cannot inherit a factory from the declined provider.
+enum ProviderSelection {
+    Original(Option<Box<crate::kernel::AdmittedLeaves>>),
+    Replaced(ExecutionProviderFallbackReport),
+}
+
 /// Executor inputs after provider rewrites, placement and resource validation.
 struct PreparedProviderGraph {
+    selection: ProviderSelection,
     graph: crate::SelectedGraph,
     ep: Arc<dyn ExecutionProvider>,
     fallback_ep: Option<Arc<dyn ExecutionProvider>>,
     execution_resources: Option<Arc<nxrt_ep_api::resources::ExecutionResources>>,
-    execution_provider_fallback_report: Option<ExecutionProviderFallbackReport>,
     load_limits: nxrt_loader::OnnxLoadLimits,
     node_state_scope: Option<Arc<NodeStateScope>>,
     log_growing_symbols: bool,
@@ -1225,11 +1243,11 @@ impl Executor {
         }
         let mut context = Self::build_transaction(self.ep.clone(), preallocated, |ep, _| {
             Ok(PreparedProviderGraph {
+                selection: ProviderSelection::Original(None),
                 graph: self.graph.share_source(),
                 ep,
                 fallback_ep: self.fallback_ep.clone(),
                 execution_resources: self.execution_resources.clone(),
-                execution_provider_fallback_report: None,
                 load_limits: self.load_limits,
                 node_state_scope: None,
                 log_growing_symbols: self.log_growing_symbols,
@@ -1293,6 +1311,7 @@ impl Executor {
         preallocated_outputs: bool,
     ) -> Result<Self> {
         let PreparedProviderGraph {
+            selection,
             graph,
             ep,
             load_limits,
@@ -1301,8 +1320,11 @@ impl Executor {
             child_context,
             fallback_ep,
             execution_resources,
-            execution_provider_fallback_report,
         } = prepared;
+        let (admitted, execution_provider_fallback_report) = match selection {
+            ProviderSelection::Original(leaves) => (leaves, None),
+            ProviderSelection::Replaced(report) => (None, Some(report)),
+        };
         let weights = graph.weights();
         let shared_weights = graph.shared_weights().cloned();
         // Topological order up front: also validates the selected graph is a DAG.
@@ -1596,6 +1618,8 @@ impl Executor {
             armed: true,
         };
         {
+            // Unused factories must drop before the pending executor rolls back.
+            let mut admitted = admitted;
             let exec = &mut *pending_executor.executor;
             // Constant preparation depends only on immutable operand metadata.
             // Providers decide eligibility; unresolved activation shapes do not
@@ -1705,13 +1729,13 @@ impl Executor {
                 }
                 // Validate all already-resolved producers now. Remaining
                 // specializations pass the same cache check before dispatch.
-                exec.compile_ready_kernels(&exec.resolve_soft(&HashMap::new()))?;
+                exec.compile_ready_kernels(&exec.resolve_soft(&HashMap::new()), None)?;
             }
             if !exec.has_symbols {
                 let mut span = trace_span("session.static_materialize", "session");
                 let empty = HashMap::new();
                 let resolved = exec.resolve_all(&empty)?;
-                exec.ensure_provider_artifacts_ready(&resolved)?;
+                exec.ensure_provider_artifacts_ready(&resolved, admitted.as_deref_mut())?;
                 // Input ownership is resolved at run time: an external binding may
                 // lend this value. Eagerly reserving its owned staging here would
                 // duplicate large foreign banks even on their first scoped call.
@@ -2839,8 +2863,9 @@ impl Executor {
     pub(super) fn ensure_provider_artifacts_ready(
         &mut self,
         resolved: &FastMap<ValueId, Vec<usize>>,
+        admitted: Option<&mut crate::kernel::AdmittedLeaves>,
     ) -> Result<()> {
-        self.compile_ready_kernels(resolved)?;
+        self.compile_ready_kernels(resolved, admitted)?;
         self.provider_artifacts
             .finalize_if_needed(&self.graph, &self.finalized_expert_banks)
     }
@@ -2852,7 +2877,11 @@ impl Executor {
     /// returns typed `Pending`, which blocks the plan until a later input
     /// specialization creates a concrete kernel and advances the readiness
     /// epoch.
-    fn compile_ready_kernels(&mut self, resolved: &FastMap<ValueId, Vec<usize>>) -> Result<()> {
+    fn compile_ready_kernels(
+        &mut self,
+        resolved: &FastMap<ValueId, Vec<usize>>,
+        mut admitted: Option<&mut crate::kernel::AdmittedLeaves>,
+    ) -> Result<()> {
         let mut span = trace_span("session.kernel_compile_plan", "session");
         let cache_entries_before = self.cache.stats().entries;
         let mut compiled_nodes = 0_u64;
@@ -2949,6 +2978,7 @@ impl Executor {
                         execution_resources: self.execution_resources.as_ref(),
                         inputs: &self.plan[i].inputs,
                     }),
+                admitted.as_deref_mut(),
             )?;
             // Pre-populate the kernel binding so the first decode step already
             // hits the zero-alloc fast path for static-shape graphs.
@@ -3395,7 +3425,7 @@ impl Executor {
         }
         let empty = HashMap::new();
         let resolved = self.resolve_all(&empty)?;
-        self.ensure_provider_artifacts_ready(&resolved)
+        self.ensure_provider_artifacts_ready(&resolved, None)
     }
 }
 

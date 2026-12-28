@@ -118,7 +118,7 @@ fn recording_never_grows_an_unprepared_workspace_but_accepts_a_fitting_owner() {
         .bind_symbols(&[("input", &input)], &external)
         .unwrap();
     let mut resolved = executor.resolve_all(&symbols).unwrap();
-    executor.ensure_provider_artifacts_ready(&resolved).unwrap();
+    executor.ensure_provider_artifacts_ready(&resolved, None).unwrap();
     executor
         .prepare_run_storage(&external, &resolved, None)
         .unwrap();
