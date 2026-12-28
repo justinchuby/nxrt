@@ -1,4 +1,4 @@
-//! Compile metadata-sized regions on either side of value-dependent views.
+//! Group private projections and metadata-sized regions around runtime views.
 use super::*;
 use std::{collections::HashSet, sync::Arc};
 
@@ -34,11 +34,9 @@ impl OptimizationPass for Fuse {
             .values()
             .any(|n| runtime_parameter(g, n).is_some());
         if !views
-            && (!g
-                .nodes()
-                .values()
-                .any(|n| n.is_default_domain() && n.op_type == "TopK")
-                || admits_source_on_backend(g, || true))
+            && (!g.nodes().values().any(|n| {
+                n.is_default_domain() && (n.op_type == "TopK" || half_projection::is_product(g, n))
+            }) || admits_source_on_backend(g, || true))
         {
             return Ok(());
         }
@@ -69,12 +67,78 @@ impl OptimizationPass for Fuse {
                 groups.push(group);
             }
         }
+        if groups.is_empty() && !views {
+            groups = projection_regions(g, &order, &positions);
+        }
         if !groups.is_empty() {
             g.ensure_opset_import(crate::drift::DRIFT_DOMAIN, 1);
             g.replace_node_groups(groups, &g.outputs().iter().copied().collect());
         }
         Ok(())
     }
+}
+
+// Walk backwards from each result. Taking only private, single-use
+// producers makes the group convex even across residual branches.
+fn projection_regions(
+    g: &Graph,
+    order: &[NodeId],
+    positions: &HashMap<NodeId, usize>,
+) -> Vec<(Vec<NodeId>, Node)> {
+    let mut groups = Vec::new();
+    let mut visited = HashSet::new();
+    let matcher = OnceCell::new();
+    let eligible = |id| {
+        let n = g.node(id);
+        n.is_default_domain()
+            && n.outputs().len() == 1
+            && (half_projection::is_product(g, n)
+                || half_attention::is_half(g, n)
+                || (n.op_type == "Add"
+                    && crate::elementwise::narrow_add_ports(
+                        n,
+                        g,
+                        g.effective_opset(n).unwrap_or(0),
+                    )
+                    .is_some()))
+            && admits_source_node(g, n, &matcher, &|| true)
+    };
+    for &sink in order.iter().rev() {
+        if visited.contains(&sink) || !eligible(sink) {
+            continue;
+        }
+        let mut members = HashSet::from([sink]);
+        let mut stack = vec![sink];
+        while let Some(id) = stack.pop() {
+            for v in g.node(id).input_values() {
+                if !g.value(v).is_graph_output()
+                    && g.uses(v).len() == 1
+                    && let Some(p) = g.value(v).producer()
+                    && !visited.contains(&p)
+                    && eligible(p)
+                    && members.insert(p)
+                {
+                    stack.push(p);
+                }
+            }
+        }
+        // A private producer has no second consumer to join. Visit it
+        // only once even if the extracted graph fails admission.
+        visited.extend(members.iter().copied());
+        if members.len() < 2
+            || !members
+                .iter()
+                .any(|&id| half_projection::is_product(g, g.node(id)))
+        {
+            continue;
+        }
+        let mut nodes = members.iter().copied().collect::<Vec<_>>();
+        nodes.sort_unstable_by_key(|id| positions[id]);
+        if let Some(group) = extract(g, nodes, &members) {
+            groups.push(group);
+        }
+    }
+    groups
 }
 
 fn plan(g: &Graph, order: &[NodeId]) -> Option<(Vec<NodeId>, Node)> {
@@ -412,6 +476,77 @@ mod tests {
             nxrt_ir::TensorData::from_raw(DataType::Int64, dims, value.to_le_bytes().to_vec());
         g.set_initializer(id, WeightRef::Inline(data.into()));
         id
+    }
+
+    #[test]
+    fn private_projections_preserve_visible_and_shared_branches() {
+        for dtype in [DataType::Float16, DataType::BFloat16] {
+            for (mixed, visible, shared) in [
+                (false, false, false),
+                (true, false, false),
+                (true, true, false),
+                (true, false, true),
+            ] {
+                let mut g = Graph::new();
+                g.set_opset_import("", 29);
+                let [x, q, k, v, attn, proj, y, side] =
+                    std::array::from_fn(|_| g.create_value(dtype, static_shape([1, 16, 32])));
+                let [wq, wk, wv, wo] =
+                    std::array::from_fn(|_| g.create_value(dtype, static_shape([32, 32])));
+                let bias = g.create_value(dtype, static_shape([32]));
+                g.set_inputs(vec![x, wq, wk, wv, wo, bias]);
+                for (i, op, inputs, out) in [
+                    (0, "Gemm", vec![x, wq], q),
+                    (1, "Gemm", vec![x, wk], k),
+                    (2, "Gemm", vec![x, wv], v),
+                    (3, "Attention", vec![q, k, v], attn),
+                    (4, "Gemm", vec![attn, wo], proj),
+                    (5, "Add", vec![proj, bias], y),
+                ] {
+                    let mut node = Node::new(
+                        NodeId(i),
+                        op,
+                        inputs.into_iter().map(Some).collect(),
+                        vec![out],
+                    );
+                    if op == "Attention" {
+                        for name in ["q_num_heads", "kv_num_heads"] {
+                            node.attributes
+                                .insert(name.into(), nxrt_ir::Attribute::Int(4));
+                        }
+                    }
+                    g.insert_node(node);
+                }
+                let mut outputs = vec![y];
+                if mixed {
+                    g.insert_node(Node::new(
+                        NodeId(6),
+                        "Swish",
+                        vec![Some(if shared { q } else { x })],
+                        vec![side],
+                    ));
+                    outputs.push(side);
+                }
+                if visible {
+                    outputs.push(q);
+                }
+                g.set_outputs(outputs.clone());
+                Fuse.run(&mut g, &PassContext::new()).unwrap();
+                g.validate().unwrap();
+                assert_eq!(g.outputs(), outputs);
+                let mut regions = g.nodes().values().filter_map(|n| body(&g, n));
+                if !mixed {
+                    assert!(regions.next().is_none());
+                    continue;
+                }
+                let inner = regions.next().unwrap();
+                inner.validate().unwrap();
+                assert!(regions.next().is_none());
+                assert_eq!(inner.outputs(), &[y]);
+                assert_eq!(inner.inputs().contains(&q), visible || shared);
+                assert_eq!(inner.num_nodes(), if visible || shared { 5 } else { 6 });
+            }
+        }
     }
 
     #[test]
