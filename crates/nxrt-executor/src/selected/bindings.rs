@@ -1309,7 +1309,7 @@ impl Executor {
                             segment.captured && (segment.start..segment.end).contains(&pi)
                         })
                     })
-                    .then_some(capture.device_graph_token)
+                    .then_some(capture.device_graph_token())
                     .flatten()
             });
 
@@ -2019,7 +2019,7 @@ impl Executor {
             ));
         }
         self.validate_capture_owners(bindings)?;
-        if self.cap().device_graph_token.is_some() {
+        if self.cap().device_graph.is_some() {
             self.reset_device_graph()?;
         }
         let scope = BindingScope::persistent(self, bindings, PortGeometry::Current)?;
@@ -2034,11 +2034,11 @@ impl Executor {
         );
         drop(scope);
         let captured = self.finish_capture_with_bindings(result, outputs, bindings);
-        if let Some(token) = self.cap().device_graph_token {
+        if let Some(graph) = &self.cap().device_graph {
             for binding in bindings {
                 // SAFETY: this exact recording started against these bindings.
                 // Their drop must retire it, even after unsuccessful capture.
-                unsafe { binding.set_device_graph_token(token) };
+                unsafe { binding.register_device_graph(graph) };
             }
         }
         captured
@@ -2057,7 +2057,7 @@ impl Executor {
         match result? {
             ScopedRunResult::Executed => {
                 let installation = (|| {
-                    let token = self.cap().device_graph_token.ok_or_else(|| {
+                    let token = self.cap().device_graph_token().ok_or_else(|| {
                         RuntimeError::Internal(
                             "device graph capture completed without an installation token".into(),
                         )
@@ -2126,7 +2126,7 @@ impl Executor {
                     .into(),
             ));
         }
-        let token = self.cap().device_graph_token.ok_or_else(|| {
+        let token = self.cap().device_graph_token().ok_or_else(|| {
             RuntimeError::Internal("device graph replay has no installation token".into())
         })?;
         // Eviction can remove the provider installation independently
@@ -2232,17 +2232,14 @@ impl Executor {
     }
 
     pub fn reset_device_graph(&mut self) -> Result<bool> {
-        let token = self.cap().device_graph_token;
         if !self.finish_pending_device_validation()? {
             self.ep.sync()?;
         }
-        let reset = match token {
-            Some(token) => self.ep.reset_owned_device_graph(token)?,
-            None => false,
-        };
-        if token.is_some() {
+        let mut reset = false;
+        if let Some(graph) = &self.cap().device_graph {
+            reset = graph.retire()?;
             let cap = self.cap_mut();
-            cap.device_graph_token = None;
+            cap.device_graph = None;
             cap.device_graph_executable = None;
             cap.provider_artifact_requirement = None;
             cap.device_graph_signature = None;
@@ -2280,7 +2277,7 @@ impl Executor {
         let original_slot = self.graph_slot;
         let mut first_error = None;
         for slot in [DeviceGraphSlot::Primary, DeviceGraphSlot::Verify] {
-            if self.slot_capture[slot.index()].device_graph_token.is_some() {
+            if self.slot_capture[slot.index()].device_graph.is_some() {
                 self.graph_slot = slot;
                 if let Err(error) = self.reset_device_graph()
                     && first_error.is_none()
@@ -2450,7 +2447,7 @@ impl Executor {
                         segment.captured && (segment.start..segment.end).contains(&plan_index)
                     })
                 })
-                .then_some(capture.device_graph_token)
+                .then_some(capture.device_graph_token())
                 .flatten()
         })
     }

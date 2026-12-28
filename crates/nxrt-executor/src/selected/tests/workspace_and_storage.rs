@@ -2420,10 +2420,9 @@ fn completed_workspace_installed_capture_is_never_pressure_idle() {
         .run(&[("input", &completed_workspace_input(2))])
         .unwrap();
     executor.restore_completed_workspaces();
-    executor.slot_capture[0].device_graph_token = Some(DeviceGraphToken::new(
-        executor.graph_owner,
-        DeviceGraphSlot::Primary,
-        1,
+    executor.slot_capture[0].device_graph = Some(DeviceGraphRegistration::new(
+        &executor.ep,
+        DeviceGraphToken::new(executor.graph_owner, DeviceGraphSlot::Primary, 1),
     ));
     executor.release_workspaces().unwrap();
     assert!(executor.workspaces.active_mut().step.is_some());
@@ -2432,7 +2431,7 @@ fn completed_workspace_installed_capture_is_never_pressure_idle() {
         0
     );
     assert_eq!(books.used(Tier::Host), 64);
-    executor.slot_capture[0].device_graph_token = None;
+    executor.slot_capture[0].device_graph = None;
     executor.release_workspaces().unwrap();
     assert_eq!(
         ep.workspace_registry.as_ref().unwrap().reclaim(1).unwrap(),
@@ -2553,10 +2552,9 @@ fn completed_workspace_capture_refuses_prepare_growth_until_all_slots_retire() {
         .unwrap()
         .buffer
         .as_ptr();
-    executor.slot_capture[1].device_graph_token = Some(DeviceGraphToken::new(
-        executor.graph_owner,
-        DeviceGraphSlot::Verify,
-        1,
+    executor.slot_capture[1].device_graph = Some(DeviceGraphRegistration::new(
+        &executor.ep,
+        DeviceGraphToken::new(executor.graph_owner, DeviceGraphSlot::Verify, 1),
     ));
     let bigger = completed_workspace_input(4);
     let error = executor
@@ -2576,7 +2574,7 @@ fn completed_workspace_capture_refuses_prepare_growth_until_all_slots_retire() {
     );
     assert_eq!(ep.workspace_releases.load(Ordering::Relaxed), 0);
     assert_eq!(books.used(Tier::Host), 64);
-    executor.slot_capture[1].device_graph_token = None;
+    executor.slot_capture[1].device_graph = None;
     assert_eq!(
         executor
             .prepare_with_device_bindings(&[("input", &bigger)], &mut [])
@@ -2607,10 +2605,9 @@ fn completed_workspace_capture_refuses_eager_growth_and_alignment_changes() {
         .unwrap()
         .buffer
         .as_ptr();
-    executor.slot_capture[0].device_graph_token = Some(DeviceGraphToken::new(
-        executor.graph_owner,
-        DeviceGraphSlot::Primary,
-        1,
+    executor.slot_capture[0].device_graph = Some(DeviceGraphRegistration::new(
+        &executor.ep,
+        DeviceGraphToken::new(executor.graph_owner, DeviceGraphSlot::Primary, 1),
     ));
     let error = executor
         .run(&[("input", &completed_workspace_input(4))])
@@ -2651,7 +2648,7 @@ fn completed_workspace_capture_refuses_eager_growth_and_alignment_changes() {
     assert!(error.to_string().contains("aligned to"), "{error}");
     assert_eq!(ep.workspace_releases.load(Ordering::Relaxed), 0);
     assert_eq!(books.used(Tier::Host), 64);
-    executor.slot_capture[0].device_graph_token = None;
+    executor.slot_capture[0].device_graph = None;
     executor
         .run(&[("input", &completed_workspace_input(4))])
         .unwrap();

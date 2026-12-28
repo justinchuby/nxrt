@@ -1190,6 +1190,13 @@ The executor and parked Host arenas cannot store the invocation's source
 slices. Reservation uses capacity for growing axes
 and execution refills the current kernel-visible shape.
 
+When multiple capture slots or executors record the same binding, each
+installation registers its own generation with that binding. An explicit
+reset retires only that generation. Dropping a binding retires all remaining
+registrations before releasing its address. An unsuccessful retirement keeps
+the allocation quarantined and permits another participant to retry.
+Registration and retirement take place outside steady replay.
+
 Whole graphs and mixed native regions use the same eager completion boundary.
 An independent region owns validation even inside another executor's kernel.
 Lexical control-flow bodies share the parent's submission. A temporary binding

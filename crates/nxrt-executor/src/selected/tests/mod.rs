@@ -268,6 +268,8 @@ struct DeferredValidationEp {
     host_failure_next: Arc<AtomicBool>,
     graph_reset_failure: Arc<AtomicBool>,
     graph_reset_calls: Arc<AtomicUsize>,
+    retired_graphs: std::sync::Mutex<Vec<DeviceGraphToken>>,
+    binding_releases: AtomicUsize,
     route_boundary_calls: Arc<AtomicUsize>,
     route_boundary_before_sync: Arc<AtomicBool>,
     route_boundary_before_validation: Arc<AtomicBool>,
@@ -339,6 +341,8 @@ impl DeferredValidationEp {
             host_failure_next: Arc::new(AtomicBool::new(false)),
             graph_reset_failure: Arc::new(AtomicBool::new(false)),
             graph_reset_calls: Arc::new(AtomicUsize::new(0)),
+            retired_graphs: std::sync::Mutex::new(Vec::new()),
+            binding_releases: AtomicUsize::new(0),
             route_boundary_calls: Arc::new(AtomicUsize::new(0)),
             route_boundary_before_sync: Arc::new(AtomicBool::new(false)),
             route_boundary_before_validation: Arc::new(AtomicBool::new(false)),
@@ -537,6 +541,7 @@ impl ExecutionProvider for DeferredValidationEp {
     }
 
     fn deallocate(&self, buffer: DeviceBuffer) -> nxrt_ep_api::Result<()> {
+        self.binding_releases.fetch_add(1, Ordering::Relaxed);
         self.cpu.deallocate(buffer)
     }
 
@@ -719,8 +724,9 @@ impl ExecutionProvider for DeferredValidationEp {
 
     fn reset_owned_device_graph(
         &self,
-        _token: nxrt_ep_api::DeviceGraphToken,
+        token: nxrt_ep_api::DeviceGraphToken,
     ) -> nxrt_ep_api::Result<bool> {
+        self.retired_graphs.lock().unwrap().push(token);
         self.graph_reset_calls.fetch_add(1, Ordering::Relaxed);
         if self.graph_reset_failure.load(Ordering::Relaxed) {
             return Err(EpError::KernelFailed(
@@ -1651,7 +1657,7 @@ fn foreign_ports_cannot_begin_validation_or_retire_an_installed_graph() {
     let (_other, _, mut foreign) = deferred_validation_bound_fixture();
     let token =
         nxrt_ep_api::DeviceGraphToken::new(executor.graph_owner, DeviceGraphSlot::Primary, 7);
-    executor.cap_mut().device_graph_token = Some(token);
+    executor.cap_mut().device_graph = Some(DeviceGraphRegistration::new(&executor.ep, token));
     let generation = ep.next_validation_generation.load(Ordering::Relaxed);
     for i in 0..own.len() {
         std::mem::swap(&mut own[i], &mut foreign[i]);
@@ -1672,7 +1678,7 @@ fn foreign_ports_cannot_begin_validation_or_retire_an_installed_graph() {
         );
         check(executor.replay_device_graph(&mut own).err().unwrap());
         std::mem::swap(&mut own[i], &mut foreign[i]);
-        assert_eq!(executor.cap().device_graph_token, Some(token));
+        assert_eq!(executor.cap().device_graph_token(), Some(token));
         assert_eq!(ep.graph_reset_calls.load(Ordering::Relaxed), 0);
         assert_eq!(
             ep.next_validation_generation.load(Ordering::Relaxed),
@@ -1690,11 +1696,106 @@ fn foreign_ports_cannot_begin_validation_or_retire_an_installed_graph() {
 }
 
 #[test]
+fn dropping_shared_ports_retires_every_capture_before_releasing_the_backing() {
+    let (executor, ep, mut bindings) = deferred_validation_bound_fixture();
+    let tokens = [
+        DeviceGraphToken::new(executor.graph_owner, DeviceGraphSlot::Primary, 1),
+        DeviceGraphToken::new(executor.graph_owner, DeviceGraphSlot::Verify, 1),
+        DeviceGraphToken::new(DeviceGraphOwner::new(), DeviceGraphSlot::Primary, 1),
+    ];
+    for token in tokens {
+        let registration = DeviceGraphRegistration::new(&executor.ep, token);
+        for binding in &mut bindings {
+            // SAFETY: the mock registers this generation against both addresses.
+            unsafe { binding.register_device_graph(&registration) };
+        }
+    }
+    let releases = ep.binding_releases.load(Ordering::Relaxed);
+    drop(bindings.pop().unwrap());
+    assert_eq!(*ep.retired_graphs.lock().unwrap(), tokens);
+    assert_eq!(ep.binding_releases.load(Ordering::Relaxed), releases + 1);
+    drop(bindings);
+    assert_eq!(*ep.retired_graphs.lock().unwrap(), tokens);
+    assert_eq!(ep.binding_releases.load(Ordering::Relaxed), releases + 2);
+}
+
+#[test]
+fn concurrent_binding_drops_share_a_single_graph_retirement() {
+    let (executor, ep, mut bindings) = deferred_validation_bound_fixture();
+    let token = DeviceGraphToken::new(executor.graph_owner, DeviceGraphSlot::Primary, 1);
+    let registration = DeviceGraphRegistration::new(&executor.ep, token);
+    for binding in &mut bindings {
+        // SAFETY: both addresses are owned by this mock provider and recorded together.
+        unsafe { binding.register_device_graph(&registration) };
+    }
+    let releases = ep.binding_releases.load(Ordering::Relaxed);
+    let start = std::sync::Barrier::new(bindings.len());
+    std::thread::scope(|scope| {
+        for binding in bindings {
+            let start = &start;
+            scope.spawn(move || {
+                start.wait();
+                drop(binding);
+            });
+        }
+    });
+    assert_eq!(*ep.retired_graphs.lock().unwrap(), [token]);
+    assert_eq!(ep.binding_releases.load(Ordering::Relaxed), releases + 2);
+}
+
+#[test]
+fn failed_binding_retirement_quarantines_storage_and_keeps_tokens_retryable() {
+    let (executor, ep, mut bindings) = deferred_validation_bound_fixture();
+    let tokens = [DeviceGraphSlot::Primary, DeviceGraphSlot::Verify]
+        .map(|slot| DeviceGraphToken::new(executor.graph_owner, slot, 1));
+    for token in tokens {
+        let registration = DeviceGraphRegistration::new(&executor.ep, token);
+        for binding in &mut bindings {
+            // SAFETY: each mock graph uses both of these allocations.
+            unsafe { binding.register_device_graph(&registration) };
+        }
+    }
+    let releases = ep.binding_releases.load(Ordering::Relaxed);
+    ep.graph_reset_failure.store(true, Ordering::Relaxed);
+    drop(bindings.pop().unwrap());
+    assert_eq!(*ep.retired_graphs.lock().unwrap(), tokens);
+    assert_eq!(ep.binding_releases.load(Ordering::Relaxed), releases);
+
+    ep.graph_reset_failure.store(false, Ordering::Relaxed);
+    drop(bindings);
+    assert_eq!(*ep.retired_graphs.lock().unwrap(), tokens.repeat(2));
+    assert_eq!(ep.binding_releases.load(Ordering::Relaxed), releases + 1);
+}
+
+#[test]
+fn resetting_one_registration_does_not_retire_a_sibling_or_replacement() {
+    let (mut executor, ep, mut bindings) = deferred_validation_bound_fixture();
+    let token = |owner, slot, generation| DeviceGraphToken::new(owner, slot, generation);
+    let original = token(executor.graph_owner, DeviceGraphSlot::Primary, 1);
+    let next = token(executor.graph_owner, DeviceGraphSlot::Primary, 2);
+    let verify = token(executor.graph_owner, DeviceGraphSlot::Verify, 1);
+    for generation in [original, verify, next] {
+        let installation = DeviceGraphRegistration::new(&executor.ep, generation);
+        // SAFETY: this mock records both slots against the same input.
+        unsafe { bindings[0].register_device_graph(&installation) };
+        executor.slot_capture[generation.slot().index()].device_graph = Some(installation);
+        if generation == original {
+            assert!(executor.reset_device_graph().unwrap());
+        }
+    }
+    assert_eq!(*ep.retired_graphs.lock().unwrap(), [original]);
+    drop(bindings);
+    assert_eq!(*ep.retired_graphs.lock().unwrap(), [original, verify, next]);
+    executor.reset_all_device_graphs().unwrap();
+    assert_eq!(ep.graph_reset_calls.load(Ordering::Relaxed), 3);
+}
+
+#[test]
 fn failed_graph_reset_preserves_the_exact_local_installation_token() {
     let (mut executor, ep, _bindings) = deferred_validation_bound_fixture();
     let token =
         nxrt_ep_api::DeviceGraphToken::new(executor.graph_owner, DeviceGraphSlot::Primary, 7);
-    executor.cap_mut().device_graph_token = Some(token);
+    executor.cap_mut().device_graph = Some(DeviceGraphRegistration::new(&executor.ep, token));
     ep.graph_reset_failure.store(true, Ordering::Relaxed);
 
     let error = executor.reset_device_graph().unwrap_err();
@@ -1705,14 +1806,14 @@ fn failed_graph_reset_preserves_the_exact_local_installation_token() {
         "unexpected reset error: {error}"
     );
     assert_eq!(
-        executor.cap().device_graph_token,
+        executor.cap().device_graph_token(),
         Some(token),
         "host state must retain the token until provider reset succeeds"
     );
 
     ep.graph_reset_failure.store(false, Ordering::Relaxed);
     assert!(executor.reset_device_graph().unwrap());
-    assert_eq!(executor.cap().device_graph_token, None);
+    assert_eq!(executor.cap().device_graph_token(), None);
     assert_eq!(ep.graph_reset_calls.load(Ordering::Relaxed), 2);
 }
 
