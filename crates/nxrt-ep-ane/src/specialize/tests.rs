@@ -3323,10 +3323,37 @@ fn opaque_fp16_fields_share_one_publication() -> Result<()> {
     // the selected cut must wait for a bank even after logical cancellation.
     let busy = next.replicate(&chosen.state, upload).err().unwrap();
     assert!(busy.to_string().contains("pinned"), "{busy}");
+    // A sibling parent can instead continue on CPU immediately. Neither
+    // the drain nor the original parent's bank has to be released.
+    let sibling = restored.pin()?.fork();
+    let (child, fork) = sibling.pin()?.host_standby().unwrap().fork_for_promotion();
+    let cpu = invocation.run(child.reserve(&child.version()?)?, &[(input, &x)])?;
+    let (on_host, accepted) = sibling
+        .reserve(fork.parent())?
+        .promote_to_host(&fork, &cpu.state)?;
+    assert_eq!(sibling.version(), Err(StateConflict::Revoked));
+    assert!(std::ptr::eq(accepted.get(), cpu.state.get()));
+    assert_eq!(next.availability()?, slots(0, 0));
     assert_eq!(restored.version()?.epoch(), 4);
     std::thread::spawn(move || drain.wait().map_err(Box::new))
         .join()
         .unwrap()?;
+    assert_eq!(next.availability()?, slots(1, 1));
+    {
+        // Only the child's upload fits. Reuse it as the parent's new bank.
+        let (child, fork) = accepted.fork_for_promotion();
+        let bank = next.replicate(&child.pin()?, upload)?;
+        assert_eq!(next.availability()?, slots(0, 1));
+        let (device, committed) = on_host
+            .reserve(fork.parent())?
+            .promote_to_fixed(&fork, &bank)?;
+        assert_eq!(on_host.version(), Err(StateConflict::Revoked));
+        assert_eq!(device.version()?.epoch(), 2);
+        assert!(std::ptr::eq(committed.get(), bank.get()));
+        committed.get().read(&mut [out(&mut a), out(&mut b)])?;
+        assert_eq!((a, b), (fill(11.), fill(39.)));
+        assert_eq!(next.availability()?, slots(0, 1));
+    }
     assert_eq!(next.availability()?, slots(1, 1));
     let replica = next.replicate(&chosen.state, upload)?;
     assert_eq!(next.availability()?, slots(0, 1));

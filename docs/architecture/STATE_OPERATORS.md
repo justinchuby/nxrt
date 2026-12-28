@@ -504,6 +504,28 @@ fresh parent epoch. Use `winner.host_standby()` for recovery. The child's
 original Host pin still belongs to the child. To continue independently
 on the device, call `chosen.fork()` instead of promoting.
 
+When all device banks are occupied, the caller can accept the same CPU
+result immediately and continue on Host. Choose this path before uploading
+the child. Publication changes the parent's placement and advances its
+epoch in one decision.
+
+```rust,ignore
+let (branch, point) = cut.fork_for_promotion();
+let candidate = cpu.run(branch.reserve(&branch.version()?)?, &inputs)?;
+let (host, winner) = head.reserve(point.parent())?
+    .promote_to_host(&point, &candidate.state)?;
+// The old fixed handle is retired. Continue with host and winner.
+```
+
+In the reverse direction, a Host parent can call
+`ticket.promote_to_fixed(&point, &device_child)` to share a completed
+bank and its optional standby. Neither direction copies state or submits
+work. Both require a complete match of slot names, owners and schemas.
+A reset on the child can change those bindings, so ancestry alone is
+insufficient. Keep the child's original pins and writer independent.
+For nested branches accept one direct child at a time, starting at the leaf.
+Cancellation or a failed check leaves the parent in its original placement.
+
 ### Returning model predictions with state
 
 A classifier can accumulate observations in a bundle and return scores,

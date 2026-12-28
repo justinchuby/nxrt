@@ -210,3 +210,129 @@ fn fixed_return_rejects_partial_groups_and_cancellation_before_moving_host() -> 
     assert_eq!(outputs, [[7; 4], [(-2.0f32).to_bits(); 4]]);
     Ok(())
 }
+
+#[test]
+fn promote_across_placements_preserves_direct_edges_and_selected_cuts() -> Result<()> {
+    let owner = BundleOwner::new();
+    let head = initial(&owner)?;
+    let old = head.pin()?;
+    let root = old.host_checkpoint(&HostTensorAllocator::standalone(), 32)?;
+    let (child, outer) = root.fork_for_promotion();
+    let (leaf, inner) = child.pin()?.fork_for_promotion();
+    let mut cpu = invocation(&owner, "a")?;
+    let chosen = cpu.run(leaf.reserve(&leaf.version()?)?, &[])?.state;
+    let bindings = ["a", "b"].map(|input| FixedBundleBinding {
+        input,
+        slot: input,
+        owner: &owner,
+    });
+    let mut plan = bound(&["b", "a"], &bindings)?;
+    let bank = plan.replicate(&chosen, FixedBundleUpload::KeepHost { max_bytes: 32 })?;
+    // A grandchild cannot skip the still live Host parent.
+    assert!(matches!(
+        head.reserve(outer.parent())?
+            .promote_to_host(&outer, &chosen),
+        Err(SessionError::StateConflict(StateConflict::WrongBranch))
+    ));
+    let ticket = child.reserve(inner.parent())?;
+    let receipt = ticket.receipt();
+    let (device, winner) = ticket.promote_to_fixed(&inner, &bank)?;
+    assert_eq!(child.version(), Err(StateConflict::Revoked));
+    assert_eq!(
+        receipt.outcome(),
+        Some(&WriteOutcome::Published(device.version()?))
+    );
+    assert!(std::ptr::eq(winner.get(), bank.get()));
+    let saved = winner.host_standby().unwrap();
+    assert_eq!(saved.version(), winner.version());
+    assert!(std::ptr::eq(saved.get(), chosen.get()));
+    // The winner can keep advancing independently after we select this cut.
+    let advanced = device.reserve(winner.version())?.restore(&winner)?;
+    assert_eq!(advanced.epoch(), 2);
+    let ticket = head.reserve(outer.parent())?;
+    let cancelled = ticket.cancellation();
+    assert_eq!(cancelled.cancel(), WriteOutcome::Aborted);
+    let replacement = head.reserve(outer.parent())?;
+    assert!(matches!(
+        ticket.promote_to_host(&outer, &saved),
+        Err(SessionError::StateConflict(StateConflict::Cancelled))
+    ));
+    assert!(std::ptr::eq(head.pin()?.get(), old.get()));
+    let receipt = replacement.receipt();
+    let (parent, pin) = replacement.promote_to_host(&outer, &saved)?;
+    assert_eq!(head.version(), Err(StateConflict::Revoked));
+    assert_eq!(
+        receipt.outcome(),
+        Some(&WriteOutcome::Published(parent.version()?))
+    );
+    assert_eq!(pin.version().epoch(), 1);
+    assert_ne!(pin.version(), saved.version());
+    assert!(std::ptr::eq(pin.get(), chosen.get()));
+    assert_eq!(
+        cpu.run(parent.reserve(pin.version())?, &[])?
+            .state
+            .version()
+            .epoch(),
+        2
+    );
+    Ok(())
+}
+
+#[test]
+fn promotion_checks_the_complete_group_and_original_parent() -> Result<()> {
+    let owner = BundleOwner::new();
+    let head = initial(&owner)?;
+    let host = HostTensorAllocator::standalone();
+    let root = head.pin()?.host_checkpoint(&host, 32)?;
+    let (child, point) = root.fork_for_promotion();
+    let saved = child.pin()?;
+    let (leaf, inner) = saved.fork_for_promotion();
+    let other = BundleOwner::new();
+    let mut plan = bound(
+        &["a", "b"],
+        &["a", "b"].map(|input| FixedBundleBinding {
+            input,
+            slot: input,
+            owner: &other,
+        }),
+    )?;
+    let foreign = initial(&other)?.pin()?.host_checkpoint(&host, 32)?;
+    let reset = leaf
+        .reserve(&leaf.version()?)?
+        .publish_pinned(foreign.get().clone())?;
+    let invalid = plan.replicate(&reset, FixedBundleUpload::DeviceOnly { max_bytes: 32 })?;
+    let error = child
+        .reserve(inner.parent())?
+        .promote_to_fixed(&inner, &invalid)
+        .err()
+        .unwrap();
+    assert!(
+        error.to_string().contains("foreign TensorBundle owner"),
+        "{error}"
+    );
+    assert_eq!(child.version()?, *saved.version());
+    let partial = StateSlots::new(&[("a", saved.get().get("a")?.clone())])?;
+    // Even a pin published by the correct direct child can be a reset
+    // with an unrelated owner or an incomplete set of fields.
+    for (reset, reason) in [
+        (partial, "entire atomic group"),
+        (foreign.get().clone(), "foreign TensorBundle owner"),
+    ] {
+        let invalid = child.reserve(&child.version()?)?.publish_pinned(reset)?;
+        let error = head
+            .reserve(point.parent())?
+            .promote_to_host(&point, &invalid)
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains(reason), "{error}");
+        assert_eq!(head.version()?, *point.parent());
+    }
+    head.reserve(point.parent())?.restore(&head.pin()?)?;
+    assert!(matches!(
+        head.reserve(&head.version()?)?
+            .promote_to_host(&point, &saved),
+        Err(SessionError::StateConflict(StateConflict::Stale { .. }))
+    ));
+    assert_eq!(head.version()?.epoch(), 1);
+    Ok(())
+}
