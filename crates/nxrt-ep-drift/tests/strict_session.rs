@@ -21029,8 +21029,16 @@ fn strict_packed_spatial_convolutions() -> anyhow::Result<()> {
                 })
                 .collect::<Vec<_>>()
         };
-        for (height, stride) in [(1usize, 1usize), (3, 1), (1, 2), (3, 2)] {
-            let input_width = if stride == 1 { 35usize } else { 69 };
+        for (height, stride, input_width) in [
+            (1usize, 1usize, 35usize),
+            (3, 1, 35),
+            (1, 2, 69),
+            (3, 2, 69),
+            (8, 1, 8),
+            (6, 1, 16),
+            (5, 1, 16),
+        ] {
+            let kernel_height = height.min(3);
             let width = input_width.div_ceil(stride);
             let rows = height.div_ceil(stride);
             let shape = |n, c, h, w| {
@@ -21041,7 +21049,7 @@ fn strict_packed_spatial_convolutions() -> anyhow::Result<()> {
                 }
             };
             let xs = shape(2, 8, height, input_width);
-            let ws = shape(6, 8, height, 3);
+            let ws = shape(6, 8, kernel_height, 3);
             let ys = shape(2, 6, rows, width);
             let mut g = Graph::new();
             g.set_opset_import(String::new(), 29);
@@ -21070,7 +21078,7 @@ fn strict_packed_spatial_convolutions() -> anyhow::Result<()> {
             let values: Vec<_> = (0..xs.iter().product())
                 .map(|i: usize| ((i % 7) as f32 - 3.) / 8.)
                 .collect();
-            let input = Tensor::from_raw(dtype, xs, &encode(&values))?;
+            let input = Tensor::from_raw(dtype, xs.clone(), &encode(&values))?;
             let bias = [0., 1., -1., 0.5, -0.5, 0.25];
             let bt = Tensor::from_raw(dtype, vec![6], &encode(&bias))?;
             for sign in [1., -1.] {
@@ -21086,15 +21094,17 @@ fn strict_packed_spatial_convolutions() -> anyhow::Result<()> {
                             for col in 0usize..width {
                                 let mut sum = offset;
                                 for ic in 0..8 {
-                                    for ky in 0..height {
+                                    for ky in 0..kernel_height {
                                         for kx in 0..3 {
-                                            let r = (row * stride + ky).wrapping_sub(height / 2);
+                                            let r =
+                                                (row * stride + ky).wrapping_sub(kernel_height / 2);
                                             let c = (col * stride + kx).wrapping_sub(1usize);
                                             if r < height && c < input_width {
                                                 sum += values
                                                     [((n * 8 + ic) * height + r) * input_width + c]
-                                                    * weights
-                                                        [((oc * 8 + ic) * height + ky) * 3 + kx];
+                                                    * weights[((oc * 8 + ic) * kernel_height + ky)
+                                                        * 3
+                                                        + kx];
                                             }
                                         }
                                     }
@@ -21108,6 +21118,28 @@ fn strict_packed_spatial_convolutions() -> anyhow::Result<()> {
                 anyhow::ensure!(
                     actual[0].as_bytes() == encode(&expected),
                     "{dtype:?} height={height} stride={stride} sign={sign}"
+                );
+            }
+            if width <= 16 {
+                // A padded tap must be skipped, even with nonfinite weights.
+                let ones = Tensor::from_raw(dtype, xs, &encode(&vec![1.; values.len()]))?;
+                let mut weights = vec![0.; ws.iter().product()];
+                weights[0] = f32::INFINITY;
+                let wt = Tensor::from_raw(dtype, ws, &encode(&weights))?;
+                let actual = session.run(&[("x", &ones), ("w", &wt), ("b", &bt)])?;
+                let expected = (0..ys.iter().product::<usize>())
+                    .map(|i| {
+                        let channel = (i / (rows * width)) % 6;
+                        if channel == 0 && (i / width) % rows > 0 && i % width > 0 {
+                            f32::INFINITY
+                        } else {
+                            bias[channel]
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                anyhow::ensure!(
+                    actual[0].as_bytes() == encode(&expected),
+                    "{dtype:?} padded nonfinite tap at width {width}"
                 );
             }
         }

@@ -318,6 +318,9 @@ struct Conv3dProgram {
 /// Preserve indentation in the source used as a shader cache key.
 macro_rules! conv3d_window {
     ($indent:literal) => {
+        conv3d_window!($indent, "if (iy < 0 || iy >= {ih}) continue;")
+    };
+    ($indent:literal, $skip:literal) => {
         concat!(
             $indent,
             "  for (int fz = 0; fz < {kd}; ++fz) {{\n",
@@ -334,7 +337,9 @@ macro_rules! conv3d_window {
             $indent,
             "      int iy = oy * {sh} + fy * {dh} - {pt};\n",
             $indent,
-            "      if (iy < 0 || iy >= {ih}) continue;\n",
+            "      ",
+            $skip,
+            "\n",
             $indent,
             "      int src_row = z_src_base + iy;\n",
             $indent,
@@ -364,6 +369,34 @@ fn half_mma_requires_half_activations_for_fp16_weights() {
         )
         .code;
         assert_eq!(source.contains("simdgroup_half8x8"), packed);
+    }
+}
+
+#[test]
+fn small_padded_tiles_share_weights_only_across_complete_rows() {
+    for (height, width, expected) in [(8, 8, 2), (6, 16, 3), (5, 16, 5), (8, 12, 8), (8, 32, 8)] {
+        for packed in [true, false] {
+            let shape = [3, height, width];
+            let program = build_conv3d_half_program(
+                true,
+                true,
+                2,
+                32,
+                None,
+                nxrt_ir::DataType::Float16,
+                packed,
+                shape,
+                [1, 3, 3],
+                shape,
+                [1; 3],
+                [1; 3],
+                [0, 1, 1],
+                64,
+            );
+            let (grid, _) = program.workgroup.unwrap();
+            assert_eq!(grid, [128, 6 * if packed { expected } else { height }, 2]);
+            assert_eq!(program.output_shape, [2, 64, 3 * height, width]);
+        }
     }
 }
 
@@ -542,8 +575,24 @@ fn build_conv3d_half_program(
         && ow <= 16
         && oh % 2 == 0
         && (16 + kw - 1) <= 23;
+    // Each of the four SIMD matrix fragments covers eight pixels. On
+    // narrow padded maps, give each fragment its own halo and share the
+    // filter tile across two or four rows. All rows must reach barriers.
+    let tile_rows = if packed_input
+        && supports_tensor_ops
+        && matches!(ow, 8 | 16)
+        && ow == iw
+        && oh == ih
+        && oh % (32 / ow) == 0
+        && [kh, kw] == [3, 3]
+        && [sh, sw, dh, dw, pt, pl] == [1; 6]
+    {
+        32 / ow
+    } else {
+        1
+    };
     let x_tiles = if pair_rows { 1 } else { (ow + 31) / 32 };
-    let y_tiles_per_d = if pair_rows { oh / 2 } else { oh };
+    let y_tiles_per_d = if pair_rows { oh / 2 } else { oh / tile_rows };
     let y_per_batch = od * y_tiles_per_d * x_tiles;
     let y_groups = batch * y_per_batch;
     let z_groups = (oc + 31) / 32;
@@ -590,6 +639,11 @@ fn build_conv3d_half_program(
     // exact masked FP32 scalar accumulation stays finite. Guard with `!isfinite`
     // (not just `isnan`) so finite normal borders incur only one cheap register
     // test while non-finite border lanes recompute the exact masked FP32 sum.
+    let vertical_border = if tile_rows > 1 {
+        format!("oy == 0 || oy == {} || ", oh - 1)
+    } else {
+        String::new()
+    };
     let border_repair = |vec_name: &str, base_col: &str| -> String {
         if no_horizontal_pad {
             String::new()
@@ -598,7 +652,7 @@ fn build_conv3d_half_program(
                 r#"
       for (int ln = 0; ln < 4; ++ln) {{
         int ox = ({base_col}) + ln;
-        if (ox < {ow} && (ox * {sw} < {pl} || ox * {sw} + {kw} - 1 - {pl} >= {iw}) && !isfinite({vec_name}[ln])) {{
+        if (ox < {ow} && ({vertical_border}ox * {sw} < {pl} || ox * {sw} + {kw} - 1 - {pl} >= {iw}) && !isfinite({vec_name}[ln])) {{
           float rsum = b_val;
           for (int fz = 0; fz < {kd}; ++fz) {{
             int iz = od_idx * {sd} + fz * {dd} - {pd};
@@ -624,17 +678,61 @@ fn build_conv3d_half_program(
             )
         }
     };
-    let repair_v0 = border_repair("v0", "ox0 + p0");
-    let repair_v1 = border_repair("v1", "ox0 + p0 + 4");
+    let repair_v0 = border_repair("v0", "s0 * 4");
+    let repair_v1 = border_repair("v1", "s0 * 4 + 4");
 
     let code = if (use_native_half_mma || sw == 2) && !pair_rows {
         // At most three filter planes keep the FP32 fallback under 32 KiB.
         let (tile_in_row_w, load_steps, pitch, tap, [lane0, lane1, lane2, lane3]) =
             staged_columns(sw, kw);
+        let (stage, pitch, step) = if tile_rows > 1 {
+            (
+                format!(
+                    r#"
+        int sl = (sub * 2) % {src_slices};
+        int start = sub * 12;
+        bool valid = ch_valid && iy >= 0 && iy < {ih};
+        float4 left = valid ? args.src.Read(src_row, ic_load, sl, b) : float4(0.0f);
+        float4 right = valid ? args.src.Read(src_row, ic_load, sl+1, b) : float4(0.0f);
+        InRow[ch_local][start] = (valid && sl > 0) ? {cast_in}(args.src.Read(src_row, ic_load, sl-1, b).w) : {zero_sram};
+        InRow[ch_local][start+9] = (valid && sl+2 < {src_slices}) ? {cast_in}(args.src.Read(src_row, ic_load, sl+2, b).x) : {zero_sram};
+        #pragma unroll
+        for(int k=0;k<4;++k) {{
+          InRow[ch_local][start+1+k] = {cast_in}(left[k]);
+          InRow[ch_local][start+5+k] = {cast_in}(right[k]);
+        }}"#
+                ),
+                48,
+                12,
+            )
+        } else {
+            (
+                format!(
+                    r#"
+        #pragma unroll
+        for (int s_step = 0; s_step < {load_steps}; ++s_step) {{
+          int sl = s_first + sub + s_step * 4;
+          float4 v = (ch_valid && sl >= 0 && sl < {src_slices})
+              ? args.src.Read(src_row, ic_load, sl, b)
+              : float4(0.0f);
+          int ix0 = sl * 4;
+          int p0 = ix0 - ix_start;
+          if (p0 >= 0 && p0 < {tile_in_row_w}) InRow[ch_local][{lane0}] = (ix0 >= 0 && ix0 < {iw}) ? {cast_in}(v.x) : {zero_sram};
+          if (p0 + 1 >= 0 && p0 + 1 < {tile_in_row_w}) InRow[ch_local][{lane1}] = (ix0 + 1 >= 0 && ix0 + 1 < {iw}) ? {cast_in}(v.y) : {zero_sram};
+          if (p0 + 2 >= 0 && p0 + 2 < {tile_in_row_w}) InRow[ch_local][{lane2}] = (ix0 + 2 >= 0 && ix0 + 2 < {iw}) ? {cast_in}(v.z) : {zero_sram};
+          if (p0 + 3 >= 0 && p0 + 3 < {tile_in_row_w}) InRow[ch_local][{lane3}] = (ix0 + 3 >= 0 && ix0 + 3 < {iw}) ? {cast_in}(v.w) : {zero_sram};
+        }}
+"#
+                ),
+                pitch,
+                8,
+            )
+        };
+        let [offset1, offset2, offset3] = [step, 2 * step, 3 * step];
         shader_template!(
             y_per_batch, x_tiles, pl, oh, sram_ty, kw, oc, kd, sd, dd, pd, id, ih, kh, sh, dh,
-            pt, ic, src_slices, tile_in_row_w, iw, cast_in, zero_sram, kd_kh, w_load_sram,
-            mma_ty, bias_epilogue, repair_v0, repair_v1, sw,load_steps,pitch,tap,lane0,lane1,lane2,lane3;
+            pt, ic, kd_kh, w_load_sram, zero_sram, mma_ty, bias_epilogue, repair_v0, repair_v1, sw, pitch, tap,
+            stage, offset1, offset2, offset3, tile_rows, ow;
             r#"
 MAIN_FUNCTION($0) {{
   int tid = ucl::GetLocalId<0>();
@@ -643,7 +741,7 @@ MAIN_FUNCTION($0) {{
   int group_y = ucl::GetGroupId<1>();
   int b = group_y / {y_per_batch};
   int local_y = group_y % {y_per_batch};
-  int y = local_y / {x_tiles};
+  int y = (local_y / {x_tiles}) * {tile_rows} + ({tile_rows} > 1 ? ((tid & 3) * 8) / {ow} : 0);
   int x_tile = local_y % {x_tiles};
   int ox0 = x_tile * 32;
   int ix_start = ox0 * {sw} - {pl};
@@ -667,24 +765,12 @@ MAIN_FUNCTION($0) {{
   bool oc_valid = oc_idx < {oc};
 
 "#,
-            conv3d_window!(""),
+            conv3d_window!("", "if ({tile_rows} == 1 && (iy < 0 || iy >= {ih})) continue;"),
             r#"
       for (int ic0 = 0; ic0 < {ic}; ic0 += 32) {{
         int ic_load = ic0 + ch_local;
         bool ch_valid = ic_load < {ic};
-        #pragma unroll
-        for (int s_step = 0; s_step < {load_steps}; ++s_step) {{
-          int sl = s_first + sub + s_step * 4;
-          float4 v = (ch_valid && sl >= 0 && sl < {src_slices})
-              ? args.src.Read(src_row, ic_load, sl, b)
-              : float4(0.0f);
-          int ix0 = sl * 4;
-          int p0 = ix0 - ix_start;
-          if (p0 >= 0 && p0 < {tile_in_row_w}) InRow[ch_local][{lane0}] = (ix0 >= 0 && ix0 < {iw}) ? {cast_in}(v.x) : {zero_sram};
-          if (p0 + 1 >= 0 && p0 + 1 < {tile_in_row_w}) InRow[ch_local][{lane1}] = (ix0 + 1 >= 0 && ix0 + 1 < {iw}) ? {cast_in}(v.y) : {zero_sram};
-          if (p0 + 2 >= 0 && p0 + 2 < {tile_in_row_w}) InRow[ch_local][{lane2}] = (ix0 + 2 >= 0 && ix0 + 2 < {iw}) ? {cast_in}(v.z) : {zero_sram};
-          if (p0 + 3 >= 0 && p0 + 3 < {tile_in_row_w}) InRow[ch_local][{lane3}] = (ix0 + 3 >= 0 && ix0 + 3 < {iw}) ? {cast_in}(v.w) : {zero_sram};
-        }}
+{stage}
         int ic_w = ic0 + lane;
         bool ic_valid = ic_w < {ic};
         #pragma unroll
@@ -711,9 +797,9 @@ MAIN_FUNCTION($0) {{
             {mma_ty} w_mat, x0, x1, x2, x3;
             simdgroup_load(w_mat, &Ws[fx][sg * 8][kk], 36);
             simdgroup_load(x0, &InRow[kk][{tap} + 0], {pitch});
-            simdgroup_load(x1, &InRow[kk][{tap} + 8], {pitch});
-            simdgroup_load(x2, &InRow[kk][{tap} + 16], {pitch});
-            simdgroup_load(x3, &InRow[kk][{tap} + 24], {pitch});
+            simdgroup_load(x1, &InRow[kk][{tap} + {offset1}], {pitch});
+            simdgroup_load(x2, &InRow[kk][{tap} + {offset2}], {pitch});
+            simdgroup_load(x3, &InRow[kk][{tap} + {offset3}], {pitch});
             simdgroup_multiply_accumulate(c0, w_mat, x0, c0);
             simdgroup_multiply_accumulate(c1, w_mat, x1, c1);
             simdgroup_multiply_accumulate(c2, w_mat, x2, c2);
@@ -734,7 +820,7 @@ MAIN_FUNCTION($0) {{
   int out_oc = oc_idx;
   if (oc_valid) {{
     float b_val = {bias_epilogue};
-    int s0 = (ox0 >> 2) + sub * 2;
+    int s0 = (ox0 >> 2) + ({tile_rows} > 1 ? (sub * 2) % (({ow}+3)/4) : sub * 2);
     int p0 = sub * 8;
     if (s0 < args.output.Slices()) {{
       float4 v0 = float4(OutTile[ch_local][p0], OutTile[ch_local][p0 + 1], OutTile[ch_local][p0 + 2], OutTile[ch_local][p0 + 3]) + b_val;{repair_v0}
