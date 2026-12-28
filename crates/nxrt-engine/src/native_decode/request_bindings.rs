@@ -398,10 +398,7 @@ impl NativeDecodeSession {
     // Engine calls this only inside an admitted turn with its old-state
     // checkpoint already captured. Direct Native callers own their own scope.
     pub(crate) fn prepare_request_conditioning(&mut self) -> anyhow::Result<()> {
-        let desired = self
-            .request_bindings
-            .as_ref()
-            .and_then(|bindings| bindings.identity);
+        let desired = self.active_request_conditioning_identity();
         if self.conditioning_identity != desired {
             self.reset().context("reset Native KV before changing request-static conditioning inside the admitted turn")?;
             self.conditioning_identity = desired;

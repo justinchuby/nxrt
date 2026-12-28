@@ -304,6 +304,13 @@ Run [scheduler fairness](fair-prefill.md) separately.
 External tool journaling, compaction policy and end-to-end agent
 latency belong to separate application experiments.
 
+The [LoRA fork test](../../../crates/nxrt-engine/src/engine/prepared_gguf_lora_tests.rs)
+disables a real GGUF adapter on a child and resumes its parent with the
+equivalent default selection. Check zero versus four reused rows, compare
+every log probability and KV tensor with an independent scalar forward,
+and reject promotion after the conditioning change. Check the restore
+decision directly so a later reset cannot hide a redundant KV load.
+
 The [versioned serving tests](../../../crates/nxrt-serving/src/driver/tests.rs)
 use two Native CPU workers with colliding local session IDs. Compare a
 buffered turn followed by a streamed delta against fresh full input. Reject

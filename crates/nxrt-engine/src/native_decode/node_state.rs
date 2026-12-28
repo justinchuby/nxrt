@@ -433,10 +433,9 @@ impl NativeDecodeSession {
         &mut self,
         snapshot: &NativePastSnapshot,
     ) -> anyhow::Result<bool> {
-        let matches = self
-            .request_bindings
-            .as_ref()
-            .is_none_or(|bindings| bindings.identity() == snapshot.conditioning_identity);
+        // A request without bindings asks for unconditioned execution. Only
+        // explicit checkpoint restoration outside a request can defer binding.
+        let matches = self.active_request_conditioning_identity() == snapshot.conditioning_identity;
         if matches {
             self.restore_past_snapshot(snapshot)?;
         } else {

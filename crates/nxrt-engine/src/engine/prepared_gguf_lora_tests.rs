@@ -81,10 +81,18 @@ fn gguf_q_lora_assert_actual(
 ) {
     let scalar = gguf_q_lora_scalar(scale, a, b);
     let actual = engine.generate(request).unwrap();
+    check_lora_turn(engine, &scalar, vec![1, 3, 2], &actual);
+}
+
+fn check_lora_turn(
+    engine: &mut Engine,
+    scalar: &oracle::Fixture,
+    mut ids: Vec<usize>,
+    actual: &crate::GenerateResult,
+) {
     assert_eq!(actual.token_ids.len(), 2);
     let scores = actual.logprobs.as_ref().unwrap();
     assert_eq!(scores.len(), 2);
-    let mut ids = vec![1usize, 3, 2];
     for step in 0..2 {
         let expected = scalar.reference(&ids, 1., 1);
         let row = &expected["logits"][(ids.len() - 1) * 7..ids.len() * 7];
@@ -114,12 +122,82 @@ fn gguf_q_lora_assert_actual(
         assert_eq!(actual.token_ids[step], selected as u32);
         ids.push(selected);
     }
-    // Two generated outputs require prefill3 then one real cached forward at4;
-    // the second selected output has not itself been forwarded into the cache.
-    assert_eq!(engine.native_decode_session_mut().unwrap().current_len(), 4);
-    let expected = scalar.reference(&ids[..4], 1., 1);
+    // The final selected token remains pending in the logical history.
+    ids.pop();
+    assert_eq!(
+        engine.native_decode_session_mut().unwrap().current_len(),
+        ids.len()
+    );
+    let expected = scalar.reference(&ids, 1., 1);
     cache_oracle(engine, &expected);
 }
+
+#[test]
+fn dormant_lora_fork_reuses_only_matching_conditioning() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let base = root.path().join("original.gguf");
+    std::fs::write(
+        &base,
+        oracle::Fixture::new(12, vec![2, 4, 6]).bare_container(),
+    )?;
+    let adapter = root.path().join("adapter.gguf");
+    let (factors, a, b) = gguf_q_lora_factors("blk.0.attn_q.weight", 12);
+    std::fs::write(&adapter, factors)?;
+    let mut engine = Engine::from_dir(&base, gguf_lora_config(&adapter, false))?;
+    let parent = engine.create_session()?;
+    let first = engine.generate_in_session(parent, gguf_lora_request(Some(1.)))?;
+    let version = engine.native_session_version(parent)?;
+    let plan = engine.prepare_session_fork(parent, engine.session_position(parent)?)?;
+    let child = engine.fork_session(plan)?;
+    let mut history = vec![1, 3, 2];
+    history.extend_from_slice(&first.token_ids);
+    history.push(2);
+    let ids = history.iter().map(|&id| id as usize).collect::<Vec<_>>();
+
+    // Explicitly disable the startup adapter. Equal token IDs alone cannot
+    // authorize reuse or preserve the child's right to replace its parent.
+    let mut off = gguf_lora_request(None);
+    off.options.session_prompt_mode = crate::SessionPromptMode::Full;
+    off.prompt = crate::GeneratePrompt::TokenIds(history);
+    let result =
+        engine.generate_native_at_version(engine.native_session_version(child)?, off, None)?;
+    assert_eq!(result.prefix_cache_hit_len, 0);
+    check_lora_turn(
+        &mut engine,
+        &gguf_q_lora_scalar(0., &a, &b),
+        ids.clone(),
+        &result,
+    );
+    assert!(
+        engine
+            .promote_native_session_at_version(version, engine.native_session_version(child)?)
+            .is_err()
+    );
+    assert_eq!(engine.native_session_version(parent)?, version);
+
+    // The inherited default resolves to the same factors as the parent's
+    // explicit selection. Only its pending token and the delta need prefill.
+    let mut inherited = gguf_lora_request(None);
+    inherited.options.adapter_selection = None;
+    inherited.options.session_prompt_mode = crate::SessionPromptMode::Append;
+    inherited.prompt = crate::GeneratePrompt::TokenIds(vec![2]);
+    let resumed = engine.generate_native_at_version(version, inherited, None)?;
+    assert_eq!(resumed.prefix_cache_hit_len, 4);
+    check_lora_turn(&mut engine, &gguf_q_lora_scalar(1., &a, &b), ids, &resumed);
+
+    // Check the physical restore decision too. A later reset would hide an
+    // unnecessary allocation and restore from the output checks above.
+    let decoder = engine.native_decode_session_mut().unwrap();
+    let snapshot = decoder.snapshot_past()?;
+    assert!(snapshot.conditioning_identity().is_some());
+    decoder.reset()?;
+    assert!(!decoder.restore_retained_owner(&snapshot)?);
+    assert_eq!(decoder.current_len(), 0);
+    decoder.restore_past_snapshot(&snapshot)?;
+    assert_eq!(decoder.current_len(), snapshot.len());
+    Ok(())
+}
+
 #[test]
 fn original_f32_gguf_q_lora_uses_real_sources_full_scores_cached_steps_and_retry() {
     let root = tempfile::tempdir().unwrap();
