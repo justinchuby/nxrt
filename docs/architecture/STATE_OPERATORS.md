@@ -618,6 +618,19 @@ counts a single 16-byte payload for two inputs sharing a one-row parent,
 then two 48-byte payloads for their three-row children. Each explicit
 caller export still returns an independent writable copy.
 
+When a tensor result grows a stored FP32 history, the store may reuse
+complete pages. `StoredKv::try_extend` gets a `ProjectedKv` for the exact
+source snapshot. Its `verified_prefix` compares the original Host feed
+and the returned K and V bit for bit across all heads and lanes, using
+each tensor's own stride. Only stores with exact export qualify.
+
+The paged store forks at the last complete page and writes the rest
+from the result, including any previous partial page. A mismatch or a
+declined optimization uses ordinary import. A failed private write rolls
+back without retry. Physical sharing grants no additional recovery cuts.
+This saves page capacity and writes. Tensor execution still materializes
+the history, and verification reads the proposed shared prefix.
+
 The [external weight examples](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/weights.rs)
 load only an ONNX file and its relative weight file. One graph uses
 ordinary tensor inference. Another compares independent calls with

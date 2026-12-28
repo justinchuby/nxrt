@@ -186,7 +186,11 @@ impl Projection {
                     // Do not charge the store for a second copy of its pages.
                     source.clone()
                 } else {
-                    source.kv_owner()?.create(expected[&port.id], pair)?
+                    source.projected_result(
+                        exported.get(&source.snapshot_key()),
+                        expected[&port.id],
+                        pair,
+                    )?
                 };
                 result.states.insert(port.name.clone(), version);
             } else {

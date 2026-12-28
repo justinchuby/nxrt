@@ -39,7 +39,9 @@ pub use slots::{
 mod replacement;
 pub use replacement::RowReplacement;
 mod value;
-pub use value::{ExactKvPrefixes, KvOwner, KvRowStore, RowAppend, RowRead, StateValue, StoredKv};
+pub use value::{
+    ExactKvPrefixes, KvOwner, KvRowStore, ProjectedKv, RowAppend, RowRead, StateValue, StoredKv,
+};
 
 #[derive(Debug, Clone)]
 pub enum StateRequirements {

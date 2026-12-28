@@ -51,6 +51,13 @@ pub trait StoredKv: Send + Sync {
         false
     }
 
+    /// Optionally retain a longer tensor result by sharing a verified prefix
+    /// of this exact snapshot. Decline before writing to use ordinary import.
+    /// Errors discard all private work and never trigger a second attempt.
+    fn try_extend(&self, _projection: ProjectedKv<'_>) -> Result<Option<Box<dyn StoredKv>>> {
+        Ok(None)
+    }
+
     /// Pin the complete current version for synchronous access. A borrow
     /// cannot allocate a successor or expose a writer to the provider.
     fn read(&self, request: RowRead<'_>) -> Result<()>;
@@ -71,6 +78,38 @@ pub trait StoredKv: Send + Sync {
     /// must decline unless it can guarantee that for this version.
     fn exact_prefixes(&self) -> Option<&dyn ExactKvPrefixes> {
         None
+    }
+}
+
+/// The immutable Host feed and a validated, longer FP32 tensor result.
+/// An EP can rewrite the prefix. Only share rows proven bit-identical.
+pub struct ProjectedKv<'a> {
+    prior: &'a [Tensor; 2],
+    history: KvHistory,
+    pair: &'a [Tensor; 2],
+}
+
+impl<'a> ProjectedKv<'a> {
+    /// Borrow the complete result for a suffix import if the first `rows`
+    /// of every batch, head and component match the source exactly.
+    pub fn verified_prefix(
+        self,
+        rows: NonZeroUsize,
+    ) -> Result<Option<(KvHistory, &'a [Tensor; 2])>> {
+        let rows = rows.get();
+        for (old, new) in self.prior.iter().zip(self.pair) {
+            if rows > old.shape[2] || old.shape.contains(&0) {
+                return Ok(None);
+            }
+            let stride = old.shape[3] * size_of::<f32>();
+            let before = old.try_as_host_bytes()?.chunks_exact(old.shape[2] * stride);
+            let after = new.try_as_host_bytes()?.chunks_exact(new.shape[2] * stride);
+            let bytes = rows * stride;
+            if !before.zip(after).all(|(a, b)| a[..bytes] == b[..bytes]) {
+                return Ok(None);
+            }
+        }
+        Ok(Some((self.history, self.pair)))
     }
 }
 
@@ -220,7 +259,7 @@ impl KvOwner {
             }
         };
         if let Some(store) = &self.0.store {
-            return self.import(store.as_ref(), kv.history, pair);
+            return Ok(self.imported(kv.history, store.import(kv.history, pair)?));
         }
         self.create(
             kv.history,
@@ -231,26 +270,26 @@ impl KvOwner {
         )
     }
 
-    fn import(
-        &self,
-        store: &dyn KvRowStore,
-        history: KvHistory,
-        pair: &[Tensor; 2],
-    ) -> Result<StateValue> {
-        Ok(StateValue::from_kv(KvSnapshot {
+    // Sharing physical storage alone cannot prove a direct append trajectory.
+    fn imported(&self, history: KvHistory, value: Box<dyn StoredKv>) -> StateValue {
+        StateValue::from_kv(KvSnapshot {
             owner: self.clone(),
             history,
             backing: Backing::Stored {
-                value: store.import(history, pair)?,
+                value,
                 appended: false,
             },
-        }))
+        })
     }
 
     pub(super) fn create(&self, history: KvHistory, tensors: [Tensor; 2]) -> Result<StateValue> {
         check_pair(history, &tensors)?;
+        self.retain_checked(history, tensors)
+    }
+
+    fn retain_checked(&self, history: KvHistory, tensors: [Tensor; 2]) -> Result<StateValue> {
         if let Some(store) = &self.0.store {
-            return self.import(store.as_ref(), history, &tensors);
+            return Ok(self.imported(history, store.import(history, &tensors)?));
         }
         let [k, v] = tensors;
         let backing = Backing::Dense(Box::new([
@@ -397,9 +436,34 @@ impl StateValue {
             .collect()
     }
 
-    pub(super) fn kv_owner(&self) -> Result<&KvOwner> {
-        Ok(&self.kv()?.owner)
+    pub(super) fn projected_result(
+        &self,
+        prior: Option<&[Tensor; 2]>,
+        history: KvHistory,
+        pair: [Tensor; 2],
+    ) -> Result<Self> {
+        let kv = self.kv()?;
+        check_pair(history, &pair)?;
+        let extended = KvHistory {
+            length: history.length,
+            ..kv.history
+        };
+        if let (Backing::Stored { value, .. }, Some(prior)) = (&kv.backing, prior)
+            && kv.history.length > 0
+            && history.length > kv.history.length
+            && history == extended
+            && value.supports_exact_export()
+            && let Some(next) = value.try_extend(ProjectedKv {
+                prior,
+                history,
+                pair: &pair,
+            })?
+        {
+            return Ok(kv.owner.imported(history, next));
+        }
+        kv.owner.retain_checked(history, pair)
     }
+
     pub fn history(&self) -> Result<KvHistory> {
         Ok(self.kv()?.history)
     }
@@ -593,6 +657,51 @@ impl StateValue {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn projection_checks_every_lane_and_component_bitwise() -> Result<()> {
+        let history = KvHistory {
+            batch: 2,
+            heads: 2,
+            length: 3,
+            key_width: 1,
+            value_width: 2,
+        };
+        let make = |len: usize, changed: Option<usize>| -> Result<_> {
+            let field = |i, width| {
+                let mut data = vec![0f32; 4 * len * width];
+                // The final head in the final batch, with different strides.
+                data[3 * len * width] = f32::from_bits(0x7fc0_0001);
+                if changed == Some(i) {
+                    data[(3 * len + 2) * width - 1] = -0.;
+                }
+                Tensor::from_f32(&[2, 2, len, width], &data)
+            };
+            Ok([field(0, 1)?, field(1, 2)?])
+        };
+        let prior = make(2, None)?;
+        for changed in [None, Some(0), Some(1)] {
+            let pair = make(3, changed)?;
+            let request = || ProjectedKv {
+                prior: &prior,
+                history,
+                pair: &pair,
+            };
+            assert!(request().verified_prefix(NonZeroUsize::MIN)?.is_some());
+            assert_eq!(
+                request()
+                    .verified_prefix(NonZeroUsize::new(2).unwrap())?
+                    .is_some(),
+                changed.is_none()
+            );
+            assert!(
+                request()
+                    .verified_prefix(NonZeroUsize::new(3).unwrap())?
+                    .is_none()
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn kv_export_checks_combined_size_without_touching_storage() {

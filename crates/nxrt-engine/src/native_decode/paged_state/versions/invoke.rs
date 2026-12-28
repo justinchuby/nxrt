@@ -6,7 +6,9 @@ use nxrt_ir::{DataType, state::KvHistory};
 use nxrt_kv::{KvKind, LayerKv, PagedKvCache, SequenceId};
 use nxrt_session::{
     SessionError, Tensor,
-    state::{ExactKvPrefixes, KvRowStore, RowAppend, RowRead, RowReplacement, StoredKv},
+    state::{
+        ExactKvPrefixes, KvRowStore, ProjectedKv, RowAppend, RowRead, RowReplacement, StoredKv,
+    },
 };
 
 type Result<T> = std::result::Result<T, SessionError>;
@@ -96,7 +98,7 @@ impl PagedKvStore {
             sequence: cache.create_sequence(),
             length: 0,
         };
-        append_block(cache, child.sequence, h, [k, v])?;
+        append_block(cache, child.sequence, h, [k, v], 0)?;
         child.length = h.length;
         Ok(child)
     }
@@ -113,8 +115,9 @@ fn append_block(
     sequence: SequenceId,
     h: KvHistory,
     step: [&[f32]; 2],
+    start: usize,
 ) -> anyhow::Result<()> {
-    visit_block(h, step, |row| {
+    visit_block(h, step, start, |row| {
         cache.append_token_kv(sequence, &[row])?;
         Ok(())
     })
@@ -125,15 +128,17 @@ fn append_block(
 fn visit_block(
     h: KvHistory,
     [k, v]: [&[f32]; 2],
+    start: usize,
     mut visit: impl FnMut(LayerKv<'_>) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
-    if h.length == 0 {
+    if start == h.length {
         return Ok(());
     }
     if h.length == 1 || h.heads == 1 {
         for (key, value) in k
             .chunks_exact(h.heads * h.key_width)
             .zip(v.chunks_exact(h.heads * h.value_width))
+            .skip(start)
         {
             visit(LayerKv { key, value })?;
         }
@@ -141,7 +146,7 @@ fn visit_block(
     }
     let mut key = vec![0.; h.heads * h.key_width];
     let mut value = vec![0.; h.heads * h.value_width];
-    for position in 0..h.length {
+    for position in start..h.length {
         for (source, target, width) in [(k, &mut key, h.key_width), (v, &mut value, h.value_width)]
         {
             for (head, row) in target.chunks_exact_mut(width).enumerate() {
@@ -163,7 +168,7 @@ struct BlockWriter<'a> {
 }
 impl KvRowWriter for BlockWriter<'_> {
     fn append(&mut self, step: [&[f32]; 2]) -> nxrt_ep_api::Result<&dyn KvRowReader> {
-        append_block(self.layer.cache, self.layer.sequence, self.block, step).map_err(|e| {
+        append_block(self.layer.cache, self.layer.sequence, self.block, step, 0).map_err(|e| {
             nxrt_ep_api::EpError::Backend {
                 operation: "staging a private KV chunk",
                 source: e.into_boxed_dyn_error(),
@@ -249,6 +254,41 @@ impl StoredKv for PagedHistory {
         ])
     }
 
+    fn try_extend(&self, projection: ProjectedKv<'_>) -> Result<Option<Box<dyn StoredKv>>> {
+        // A partial last page would need a private copy anyway. Rebuild it
+        // from the result and compare only the complete pages we can keep.
+        let size = self
+            .store
+            .read()
+            .map_err(failure)?
+            .cache()
+            .page_table
+            .page_size;
+        let Some(prefix) = std::num::NonZeroUsize::new(self.length - self.length % size) else {
+            return Ok(None);
+        };
+        let Some((h, pair)) = projection.verified_prefix(prefix)? else {
+            return Ok(None);
+        };
+        let (Some(k), Some(v)) = (pair[0].try_as_slice_f32(), pair[1].try_as_slice_f32()) else {
+            return Ok(None);
+        };
+        let mut loan = self.store.write().map_err(failure)?;
+        let cache = loan.cache();
+        check(cache, h).map_err(failure)?;
+        cache
+            .validate_attention_cut(self.sequence, prefix.get(), 0, 0)
+            .map_err(failure)?;
+        let child = Candidate::fork(cache, self.sequence, prefix.get()).map_err(failure)?;
+        let seq = child.sequence();
+        append_block(child.cache, seq, h, [k, v], prefix.get()).map_err(failure)?;
+        Ok(Some(Box::new(PagedHistory {
+            store: self.store.clone(),
+            sequence: child.commit(),
+            length: h.length,
+        })))
+    }
+
     fn replace(&self, request: RowReplacement<'_>) -> Result<Box<dyn StoredKv>> {
         let mut loan = self.store.write().map_err(failure)?;
         let cache = loan.cache();
@@ -266,7 +306,7 @@ impl StoredKv for PagedHistory {
             length: request.row_count(),
             ..h
         };
-        visit_block(block, request.updates(), |row| {
+        visit_block(block, request.updates(), 0, |row| {
             let slot = slots.next().expect("one slot per checked update");
             child.cache.write_token_kv(seq, slot, &[row])?;
             Ok(())
