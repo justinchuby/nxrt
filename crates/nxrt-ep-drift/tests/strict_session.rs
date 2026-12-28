@@ -21206,16 +21206,19 @@ fn strict_packed_spatial_convolutions() -> anyhow::Result<()> {
                 })
                 .collect::<Vec<_>>()
         };
-        for (height, stride, input_width) in [
-            (1usize, 1usize, 35usize),
-            (3, 1, 35),
-            (1, 2, 69),
-            (3, 2, 69),
-            (8, 1, 8),
-            (6, 1, 16),
-            (5, 1, 16),
+        for (height, stride, input_width, kernel_width) in [
+            (1usize, 1usize, 35usize, 3),
+            (3, 1, 35, 3),
+            (1, 2, 69, 3),
+            (3, 2, 69, 3),
+            (8, 2, 64, 3),
+            (3, 1, 36, 3),
+            (8, 1, 8, 3),
+            (6, 1, 16, 3),
+            (5, 1, 16, 3),
+            (8, 1, 16, 1),
         ] {
-            let kernel_height = height.min(3);
+            let kernel_height = height.min(kernel_width);
             let width = input_width.div_ceil(stride);
             let rows = height.div_ceil(stride);
             let shape = |n, c, h, w| {
@@ -21226,7 +21229,7 @@ fn strict_packed_spatial_convolutions() -> anyhow::Result<()> {
                 }
             };
             let xs = shape(2, 8, height, input_width);
-            let ws = shape(6, 8, kernel_height, 3);
+            let ws = shape(6, 8, kernel_height, kernel_width);
             let ys = shape(2, 6, rows, width);
             let mut g = Graph::new();
             g.set_opset_import(String::new(), 29);
@@ -21239,8 +21242,10 @@ fn strict_packed_spatial_convolutions() -> anyhow::Result<()> {
             }
             g.add_output(y);
             let mut conv = Node::new(NodeId(0), "Conv", vec![Some(x), Some(w), Some(b)], vec![y]);
-            conv.attributes
-                .insert("pads".into(), Attribute::Ints(vec![1; 2 * (xs.len() - 2)]));
+            conv.attributes.insert(
+                "pads".into(),
+                Attribute::Ints(vec![(kernel_width / 2) as i64; 2 * (xs.len() - 2)]),
+            );
             conv.attributes.insert(
                 "strides".into(),
                 Attribute::Ints(if height == 1 {
@@ -21272,15 +21277,16 @@ fn strict_packed_spatial_convolutions() -> anyhow::Result<()> {
                                 let mut sum = offset;
                                 for ic in 0..8 {
                                     for ky in 0..kernel_height {
-                                        for kx in 0..3 {
+                                        for kx in 0..kernel_width {
                                             let r =
                                                 (row * stride + ky).wrapping_sub(kernel_height / 2);
-                                            let c = (col * stride + kx).wrapping_sub(1usize);
+                                            let c =
+                                                (col * stride + kx).wrapping_sub(kernel_width / 2);
                                             if r < height && c < input_width {
                                                 sum += values
                                                     [((n * 8 + ic) * height + r) * input_width + c]
                                                     * weights[((oc * 8 + ic) * kernel_height + ky)
-                                                        * 3
+                                                        * kernel_width
                                                         + kx];
                                             }
                                         }
@@ -21297,7 +21303,7 @@ fn strict_packed_spatial_convolutions() -> anyhow::Result<()> {
                     "{dtype:?} height={height} stride={stride} sign={sign}"
                 );
             }
-            if width <= 16 {
+            if width <= 16 && kernel_width == 3 {
                 // A padded tap must be skipped, even with nonfinite weights.
                 let ones = Tensor::from_raw(dtype, xs, &encode(&vec![1.; values.len()]))?;
                 let mut weights = vec![0.; ws.iter().product()];

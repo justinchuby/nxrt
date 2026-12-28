@@ -308,7 +308,8 @@ pub(super) fn convolution(
     builder.named_shader([(c"src", input), (c"weights", weights)], output, &code)
 }
 
-struct Conv3dProgram {
+pub(super) struct Conv3dProgram {
+    pub(super) direct: bool,
     code: String,
     output_shape: [i32; 4],
     workgroup: Option<([i32; 3], [u32; 3])>,
@@ -369,6 +370,33 @@ fn half_mma_requires_half_activations_for_fp16_weights() {
         )
         .code;
         assert_eq!(source.contains("simdgroup_half8x8"), packed);
+    }
+}
+
+#[test]
+fn direct_half_ports_require_complete_input_and_output_vectors() {
+    for dtype in [nxrt_ir::DataType::Float16, nxrt_ir::DataType::BFloat16] {
+        for (iw, ow, direct) in [(64, 32, true), (63, 32, false), (60, 30, false)] {
+            let program = build_conv3d_half_program(
+                true,
+                true,
+                2,
+                8,
+                Some(dtype),
+                dtype,
+                true,
+                [1, 8, iw],
+                [1, 3, 3],
+                [1, 4, ow],
+                [1, 2, 2],
+                [1; 3],
+                [0, 1, 1],
+                6,
+            );
+            assert_eq!(program.direct, direct);
+            assert_eq!(program.code.contains("args.src.Read"), !direct);
+            assert_eq!(program.code.contains("args.output.Write"), !direct);
+        }
     }
 }
 
@@ -453,7 +481,7 @@ fn staged_columns(sw: i32, kw: i32) -> (i32, i32, i32, String, [String; 4]) {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn build_conv3d_half_program(
+pub(super) fn build_conv3d_half_program(
     supports_subgroup: bool,
     supports_tensor_ops: bool,
     batch: i32,
@@ -556,6 +584,7 @@ fn build_conv3d_half_program(
 "#
         );
         return Conv3dProgram {
+            direct: false,
             code,
             output_shape,
             workgroup: None,
@@ -633,6 +662,20 @@ fn build_conv3d_half_program(
                 w_load_fx.as_str(),
             )
         };
+    // Complete vectors in dense NCDHW storage need no BHWC staging.
+    // Keep the staged path for partial vectors.
+    let direct = packed_input && use_native_half_mma && iw % 4 == 0 && ow % 4 == 0;
+    let read = |row: &str, ch: &str, sl: &str| {
+        if direct {
+            let rows = id * ih;
+            format!(
+                "float4(reinterpret_cast<device const {sram_ty}4*>(args.src.GetHandle())[((b * {ic} + {ch}) * {rows} + {row}) * {src_slices} + ({sl})])"
+            )
+        } else {
+            format!("args.src.Read({row}, {ch}, {sl}, b)")
+        }
+    };
+    let repair_read = read("src_row", "ic_w", "ix / 4");
     // Padded-border IEEE-754 repair: zero-clamped `InRow` staging lets the fast
     // MMA loop run unbranched, but a padded border tap can multiply `0.0 * Inf`
     // (-> NaN) or overflow intermediate BF16/pre-bias terms (-> ±Inf) where the
@@ -667,7 +710,7 @@ fn build_conv3d_half_program(
                 for (int fx = 0; fx < {kw}; ++fx) {{
                   int ix = ox * {sw} + fx - {pl};
                   if (ix < 0 || ix >= {iw}) continue;
-                  rsum += args.src.Read(src_row, ic_w, ix / 4, b)[ix % 4] * ({w_load_fx});
+                  rsum += {repair_read}[ix % 4] * ({w_load_fx});
                 }}
               }}
             }}
@@ -681,7 +724,29 @@ fn build_conv3d_half_program(
     let repair_v0 = border_repair("v0", "s0 * 4");
     let repair_v1 = border_repair("v1", "s0 * 4 + 4");
 
+    let limit = if direct {
+        (ow / 4).to_string()
+    } else {
+        "args.output.Slices()".to_owned()
+    };
+    let [store0, store1] = [0, 1].map(|k| {
+        let (row, slice) = if pair_rows {
+            (format!("y{k}_out"), "sub".to_owned())
+        } else {
+            ("y".to_owned(), format!("s0 + {k}"))
+        };
+        if direct {
+            let rows = od * oh;
+            format!(
+                "reinterpret_cast<device {sram_ty}4*>(args.output.GetHandle())[((b * {oc} + out_oc) * {rows} + {row}) * {limit} + {slice}] = {sram_ty}4(v{k});"
+            )
+        } else {
+            format!("args.output.Write(v{k}, {row}, out_oc, {slice}, b);")
+        }
+    });
     let code = if (use_native_half_mma || sw == 2) && !pair_rows {
+        let [prev, center, next, halo] =
+            ["sl-1", "sl", "sl+1", "sl+2"].map(|sl| read("src_row", "ic_load", sl));
         // At most three filter planes keep the FP32 fallback under 32 KiB.
         let (tile_in_row_w, load_steps, pitch, tap, [lane0, lane1, lane2, lane3]) =
             staged_columns(sw, kw);
@@ -692,10 +757,10 @@ fn build_conv3d_half_program(
         int sl = (sub * 2) % {src_slices};
         int start = sub * 12;
         bool valid = ch_valid && iy >= 0 && iy < {ih};
-        float4 left = valid ? args.src.Read(src_row, ic_load, sl, b) : float4(0.0f);
-        float4 right = valid ? args.src.Read(src_row, ic_load, sl+1, b) : float4(0.0f);
-        InRow[ch_local][start] = (valid && sl > 0) ? {cast_in}(args.src.Read(src_row, ic_load, sl-1, b).w) : {zero_sram};
-        InRow[ch_local][start+9] = (valid && sl+2 < {src_slices}) ? {cast_in}(args.src.Read(src_row, ic_load, sl+2, b).x) : {zero_sram};
+        float4 left = valid ? {center} : float4(0.0f);
+        float4 right = valid ? {next} : float4(0.0f);
+        InRow[ch_local][start] = (valid && sl > 0) ? {cast_in}({prev}.w) : {zero_sram};
+        InRow[ch_local][start+9] = (valid && sl+2 < {src_slices}) ? {cast_in}({halo}.x) : {zero_sram};
         #pragma unroll
         for(int k=0;k<4;++k) {{
           InRow[ch_local][start+1+k] = {cast_in}(left[k]);
@@ -713,7 +778,7 @@ fn build_conv3d_half_program(
         for (int s_step = 0; s_step < {load_steps}; ++s_step) {{
           int sl = s_first + sub + s_step * 4;
           float4 v = (ch_valid && sl >= 0 && sl < {src_slices})
-              ? args.src.Read(src_row, ic_load, sl, b)
+              ? {center}
               : float4(0.0f);
           int ix0 = sl * 4;
           int p0 = ix0 - ix_start;
@@ -732,7 +797,7 @@ fn build_conv3d_half_program(
         shader_template!(
             y_per_batch, x_tiles, pl, oh, sram_ty, kw, oc, kd, sd, dd, pd, id, ih, kh, sh, dh,
             pt, ic, kd_kh, w_load_sram, zero_sram, mma_ty, bias_epilogue, repair_v0, repair_v1, sw, pitch, tap,
-            stage, offset1, offset2, offset3, tile_rows, ow;
+            stage, offset1, offset2, offset3, tile_rows, ow, limit, store0, store1;
             r#"
 MAIN_FUNCTION($0) {{
   int tid = ucl::GetLocalId<0>();
@@ -822,19 +887,20 @@ MAIN_FUNCTION($0) {{
     float b_val = {bias_epilogue};
     int s0 = (ox0 >> 2) + ({tile_rows} > 1 ? (sub * 2) % (({ow}+3)/4) : sub * 2);
     int p0 = sub * 8;
-    if (s0 < args.output.Slices()) {{
+    if (s0 < {limit}) {{
       float4 v0 = float4(OutTile[ch_local][p0], OutTile[ch_local][p0 + 1], OutTile[ch_local][p0 + 2], OutTile[ch_local][p0 + 3]) + b_val;{repair_v0}
-      args.output.Write(v0, y, out_oc, s0, b);
+      {store0}
     }}
-    if (s0 + 1 < args.output.Slices()) {{
+    if (s0 + 1 < {limit}) {{
       float4 v1 = float4(OutTile[ch_local][p0 + 4], OutTile[ch_local][p0 + 5], OutTile[ch_local][p0 + 6], OutTile[ch_local][p0 + 7]) + b_val;{repair_v1}
-      args.output.Write(v1, y, out_oc, s0 + 1, b);
+      {store1}
     }}
   }}
 }}
 "#
         )
     } else if pair_rows {
+        let [row0, row1] = ["src_row0", "src_row1"].map(|row| read(row, "ic_load", "sl"));
         format!(
             r#"
 MAIN_FUNCTION($0) {{
@@ -886,10 +952,10 @@ MAIN_FUNCTION($0) {{
           int sl = sub + s_step * 4;
           int p0 = sl * 4;
           float4 v0 = (ch_valid && y0_valid && sl < {src_slices})
-              ? args.src.Read(src_row0, ic_load, sl, b)
+              ? {row0}
               : float4(0.0f);
           float4 v1 = (ch_valid && y1_valid && sl < {src_slices})
-              ? args.src.Read(src_row1, ic_load, sl, b)
+              ? {row1}
               : float4(0.0f);
           if (p0 < {tile_in_row_w}) {{
             bool ok = p0 < {valid_in_row_w} && p0 < {iw};
@@ -968,12 +1034,12 @@ MAIN_FUNCTION($0) {{
     float b_val = {bias_epilogue};
     int y0_out = od_idx * {oh} + oy0;
     int y1_out = y0_out + 1;
-    if (sub < args.output.Slices()) {{
+    if (sub < {limit}) {{
       int p0 = sub * 4;
       float4 v0 = float4(Ws[ch_local][p0], Ws[ch_local][p0 + 1], Ws[ch_local][p0 + 2], Ws[ch_local][p0 + 3]) + b_val;
-      args.output.Write(v0, y0_out, out_oc, sub, b);
+      {store0}
       float4 v1 = float4(Ws[ch_local][16 + p0], Ws[ch_local][16 + p0 + 1], Ws[ch_local][16 + p0 + 2], Ws[ch_local][16 + p0 + 3]) + b_val;
-      args.output.Write(v1, y1_out, out_oc, sub, b);
+      {store1}
     }}
   }}
 }}
@@ -1103,77 +1169,41 @@ MAIN_FUNCTION($0) {{
         )
     };
     Conv3dProgram {
+        direct,
         code,
         output_shape,
         workgroup: Some(([128, y_groups, z_groups], [128, 1, 1])),
     }
 }
 
-/// Fused 3D convolution (+ optional bias) operating directly on contiguous
-/// `[B, C, D, H, W]` tensors viewed as 4D `[B, C, D * H, W]` buffers with zero copy.
-/// Direct zero-copy half-precision (BF16/FP16) 3D convolution reading flat
-/// row-major packed weights from a `[1, 1, 1, numel/2]` I32 port (no FP32
-/// weight copy or C-padding repack). Uses tiled `simdgroup_float8x8` when all
-/// horizontal taps are strictly in-bounds (preserving IEEE-754 `0 * Inf`
-/// semantics on padded borders via a masked scalar fallback).
-#[allow(clippy::too_many_arguments)]
-pub(super) fn convolution_3d_half(
-    builder: &mut Builder<'_>,
-    input: Value,
-    weights: Value,
-    bias: Option<(Value, nxrt_ir::DataType)>,
-    weight_dtype: nxrt_ir::DataType,
-    packed_input: bool,
-    in_dhw: [i32; 3],
-    k_dhw: [i32; 3],
-    out_dhw: [i32; 3],
-    strides: [i32; 3],
-    dilations: [i32; 3],
-    pads: [i32; 3],
-    oc: i32,
-) -> Result<Value> {
-    let [batch, ic, _, _] = input.shape();
-    let program = build_conv3d_half_program(
-        builder.supports_subgroup(),
-        builder.supports_tensor_ops(),
-        batch,
-        ic,
-        bias.map(|(_, dt)| dt),
-        weight_dtype,
-        packed_input,
-        in_dhw,
-        k_dhw,
-        out_dhw,
-        strides,
-        dilations,
-        pads,
-        oc,
-    );
-    match (program.workgroup, bias) {
-        (Some((grid, group)), Some((bias_val, _))) => builder.named_shader_workgroup(
-            [(c"src", input), (c"weights", weights), (c"bias", bias_val)],
-            program.output_shape,
-            grid,
-            group,
-            &program.code,
-        ),
-        (Some((grid, group)), None) => builder.named_shader_workgroup(
-            [(c"src", input), (c"weights", weights)],
-            program.output_shape,
-            grid,
-            group,
-            &program.code,
-        ),
-        (None, Some((bias_val, _))) => builder.named_shader(
-            [(c"src", input), (c"weights", weights), (c"bias", bias_val)],
-            program.output_shape,
-            &program.code,
-        ),
-        (None, None) => builder.named_shader(
-            [(c"src", input), (c"weights", weights)],
-            program.output_shape,
-            &program.code,
-        ),
+impl Conv3dProgram {
+    pub(super) fn emit(
+        &self,
+        builder: &mut Builder<'_>,
+        input: Value,
+        weights: Value,
+        bias: Option<Value>,
+    ) -> Result<Value> {
+        let mut ports = vec![(c"src", input), (c"weights", weights)];
+        if let Some(value) = bias {
+            ports.push((c"bias", value));
+        }
+        match self.workgroup {
+            Some((grid, group)) if self.direct => {
+                let words = self.output_shape.iter().product::<i32>() / 2;
+                builder.named_word_shader_workgroup(
+                    &ports,
+                    [1, 1, 1, words],
+                    grid,
+                    group,
+                    &self.code,
+                )
+            }
+            Some((grid, group)) => {
+                builder.named_shader_workgroup(&ports, self.output_shape, grid, group, &self.code)
+            }
+            None => builder.named_shader(&ports, self.output_shape, &self.code),
+        }
     }
 }
 
@@ -1490,6 +1520,7 @@ MAIN_FUNCTION($0) {{
 "#
         );
         return Conv3dProgram {
+            direct: false,
             code,
             output_shape,
             workgroup: Some(([128, y_groups, z_groups], [128, 1, 1])),
@@ -1561,6 +1592,7 @@ MAIN_FUNCTION($0) {{
         )
     };
     Conv3dProgram {
+        direct: false,
         code,
         output_shape,
         workgroup: None,
