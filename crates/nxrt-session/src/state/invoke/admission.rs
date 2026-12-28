@@ -266,19 +266,16 @@ impl InvocationSession {
                 bindings.insert(port.id, input);
             }
         }
-        let append_allocator = match &admitted {
-            InvocationGraph::Native(graph) if graph.only_bundle_appends() => {
-                let order = &resources.providers;
-                std::iter::once(&order.primary)
-                    .chain(&order.additional)
-                    .find(|p| p.device_id().is_host_accessible())
-                    .map(|p| crate::HostTensorAllocator::new(p.clone()))
-                    .transpose()?
-            }
-            _ => None,
-        };
-        let execution = if let Some(allocator) = append_allocator {
-            Execution::Appends(allocator)
+        let order = &resources.providers;
+        let state_allocator = std::iter::once(&order.primary)
+            .chain(&order.additional)
+            .find(|p| p.device_id().is_host_accessible())
+            .map(|p| crate::HostTensorAllocator::new(p.clone()))
+            .transpose()?;
+        let execution = if state_allocator.is_some()
+            && matches!(&admitted, InvocationGraph::Native(graph) if graph.only_bundle_appends())
+        {
+            Execution::Appends
         } else if let Some(writes) = writes {
             let plan = admitted
                 .source()
@@ -313,6 +310,7 @@ impl InvocationSession {
             by_name,
             outputs: out_ports,
             bindings,
+            state_allocator,
             execution,
         })
     }

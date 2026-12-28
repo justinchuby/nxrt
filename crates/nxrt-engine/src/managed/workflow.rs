@@ -31,6 +31,7 @@ pub struct ManagedWorkflow {
 /// Exclusive ownership makes publication of the tensor and opaque participants
 /// unobservable until the complete turn returns. Drop to release the worker.
 pub struct ManagedWorkflowState {
+    allocator: HostTensorAllocator,
     policy: Arc<BundlePolicy>,
     slots: Arc<StateSlots>,
     runtime: WorkflowRuntime,
@@ -87,6 +88,7 @@ impl WorkflowHandoff<'_> {
             Arc::new(StateSlots::new(&values)?)
         };
         *self.state = ManagedWorkflowState {
+            allocator: self.target.allocator.clone(),
             policy: self.target.graphs.policy.clone(),
             slots,
             runtime,
@@ -113,7 +115,7 @@ impl ManagedWorkflowState {
     /// Export independent Host copies of one committed KV pair. No writable alias
     /// or branch authority escapes from the workflow.
     pub fn export_kv(&self, slot: &str) -> Result<[Tensor; 2]> {
-        Ok(self.slots.get(slot)?.export()?)
+        Ok(self.slots.get(slot)?.export_in(&self.allocator)?)
     }
 
     /// Copy a complete committed fixed bundle in schema order.
@@ -239,12 +241,15 @@ impl ManagedWorkflow {
     fn finish(
         w: nxrt_metadata::WorkflowSpec,
         compiled: nxrt_metadata::lowering::CompiledWorkflow,
-        sessions: BTreeMap<String, InvocationSession>,
+        mut sessions: BTreeMap<String, InvocationSession>,
         tensors: BTreeMap<String, InferenceSession>,
         allocator: HostTensorAllocator,
         scope: crate::ProcessorAllocationScope,
         assets: Option<nxrt_model_io::PipelineAssets>,
     ) -> Result<Self> {
+        for session in sessions.values_mut() {
+            session.set_state_allocator(allocator.clone());
+        }
         let graphs = ManagedComponents::bind_plan(w.view(), &compiled, sessions)?;
         let mut signatures = BTreeMap::new();
         for (id, bound) in &graphs.components {
@@ -389,6 +394,7 @@ impl ManagedWorkflow {
 
     pub fn start(&self, initial: &[(&str, StateValue)]) -> Result<ManagedWorkflowState> {
         Ok(ManagedWorkflowState {
+            allocator: self.allocator.clone(),
             policy: self.graphs.policy.clone(),
             slots: Arc::new(self.graphs.initial_slots(initial, &self.allocator)?),
             runtime: self.plan.worker(),
@@ -499,6 +505,7 @@ impl ManagedWorkflow {
         self.check(source)?;
         source.policy.require_branch()?;
         Ok(ManagedWorkflowState {
+            allocator: source.allocator.clone(),
             policy: source.policy.clone(),
             slots: source.slots.clone(),
             runtime: self.plan.fork(&source.runtime, SESSION)?,
@@ -714,7 +721,7 @@ impl ManagedBackend {
         let slots = self.histories.get(id).with_context(|| {
             format!("no committed history for session {id:?}, run a named turn first")
         })?;
-        Ok(slots.get(slot)?.export()?)
+        Ok(slots.get(slot)?.export_in(&self.program.allocator)?)
     }
 }
 

@@ -1724,6 +1724,12 @@ impl PendingHostTensor {
         }
     }
     #[doc(hidden)]
+    /// Fill a provisional Host allocation without replacing its owner or
+    /// publishing it before the other fields of a result are ready.
+    pub fn unique_host_bytes_mut(&mut self) -> Result<&mut [u8]> {
+        self.tensor_mut().unique_host_bytes_mut()
+    }
+
     pub(crate) fn tensor_mut(&mut self) -> &mut Tensor {
         self.0
             .as_mut()

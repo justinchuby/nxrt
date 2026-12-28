@@ -896,8 +896,16 @@ The calling thread's largest Rust allocation request must stay below one
 old K field (8P bytes). After first use, the sum of requests must also
 stay below that field. Cold initialization can exceed the cumulative
 threshold. Reallocations count their entire new size. Explicit export
-outside the interval must trigger at least two requests of the exact
-successor field size, proving that the observer sees real dense payloads.
+outside the interval must trigger exactly two requests of the successor
+field size and none of the previous field size. The paged store fills the
+final K and V tensors directly.
+
+The [Host allocation test](../../../crates/nxrt-engine/tests/state_kv_pages/invoke.rs)
+`kv_staging_reserves_both_fields_before_read_and_moves_dense_result`
+uses a 32-byte governed allocator and a 32-byte history. With 16 bytes
+already held, explicit export, migration and tensor execution all fail
+before the store reads a row. Releasing those bytes allows migration
+and a tensor retry. The test also checks the pinned parent after retry.
 
 These checks allow score scratch and page indices. Borrow counts do not
 measure bus traffic. The allocator observes neither other threads nor

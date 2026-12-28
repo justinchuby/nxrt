@@ -609,6 +609,28 @@ the actual field extents for a bundle. A KV export contains
 The count excludes padding, field names, allocator overhead and provider
 scratch. It says nothing about device traffic or peak resident memory.
 
+Choose the Host allocator before reading a stored value. `StateValue::export_in`
+uses the supplied authority for both tensors. Plain `export` keeps dense
+fields on their original allocators and uses standalone Host memory for
+an explicit stored-value export. A raw `InvocationSession` stages state
+through the first Host-accessible provider in its execution order.
+Set `session.set_state_allocator(allocator)` to override that choice or
+to provide Host staging for a device-only order. Direct row execution
+needs no Host projection.
+
+Managed workflows bind their Host allocator to every opaque session.
+Forks keep the original export authority. Installing a handoff switches
+future KV exports to the destination allocator even when both workflows
+share the same physical pages.
+
+For a stored value the session allocates both fields before asking
+`StoredKv::export_into` to fill a `KvExport`. A store checks the pinned
+geometry and writes contiguous little-endian FP32 K and V in
+`[batch, heads, length, width]` order. Neither field escapes on error.
+Paged and contiguous stores write directly into these buffers. Migration
+to dense Host storage takes ownership of this same pair. Migration to
+another store uses it as staging for import.
+
 Cloning a value pins its immutable contents. A tensor projection borrows
 dense fields and exports each distinct stored snapshot once per call.
 Two inputs bound to clones can therefore share a read-only projection
