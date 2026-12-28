@@ -54,9 +54,12 @@ context retains its own argument positions. Each invocation
 binds current shapes and storage. A rejected bind clears its positions and
 leaves the other context unchanged.
 
-Before reserving verification headers the session resolves pending validation
-and checks the primary plan for implicit node state, including nested graphs.
-It checks the rebuilt executors again before installing a graph slot or
+Verification, single-trip Scan specialization and fixed append share one
+preparation boundary. Before reserving storage they check the original Host
+arena, settle outstanding transfers and validation, and reject quarantined
+Device calls. Only then do they check the primary plan for implicit node
+state, including nested graphs.
+The session checks rebuilt executors again before installing a graph slot or
 warming boundaries. Direct and routed plans both require a complete, empty
 inventory because a rejected step cannot roll back an implicit cursor.
 The same inventory checks apply to single-trip Scan specialization so a
