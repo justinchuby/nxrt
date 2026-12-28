@@ -83,7 +83,7 @@ pub(crate) mod native_speculative;
 mod packaged_context;
 pub use packaged_context::{EpContextApproval, StagePreparation};
 pub mod pipeline;
-pub use pipeline::{WorkflowStateFileLimits, WorkflowStateFileSummary};
+pub use pipeline::{WorkflowRevision, WorkflowStateFileLimits, WorkflowStateFileSummary};
 pub mod pipeline_cache;
 pub(crate) mod platform_capacity;
 mod prediction_limit;

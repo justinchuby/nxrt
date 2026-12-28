@@ -32,6 +32,19 @@ impl Engine {
             &self.processor_allocation_scope()?,
         )
     }
+    /// Export a portable cut and observe its exact local revision under the
+    /// same exclusive owner. Keep the witness with the staged file. It grants
+    /// no authority to restore or replace a live session.
+    pub fn write_workflow_session_checkpoint(
+        &mut self,
+        session: SessionId,
+        writer: &mut impl Write,
+        limits: WorkflowStateFileLimits,
+    ) -> anyhow::Result<crate::WorkflowRevision> {
+        self.write_workflow_session_state(session, writer, limits)?;
+        self.workflow.watch_session_revision(&session.to_string())
+    }
+
     /// Restore a complete finite file across compatible Engine instances. Every
     /// manifest/payload/checksum/EOF and admission check precedes publication.
     /// Local destination incarnation is minted by the version authority; file

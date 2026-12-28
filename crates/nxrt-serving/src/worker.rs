@@ -965,6 +965,11 @@ impl WorkerHandle {
         }
     }
 
+    /// Failure alone can be visible while the owner is still unwinding.
+    pub(crate) fn failed_and_exited(&self) -> bool {
+        *self.state.exited.borrow() && lock(&self.state.lifecycle).health == WorkerHealth::Failed
+    }
+
     pub fn status(&self) -> WorkerStatusSnapshot {
         self.state.status(self.id)
     }

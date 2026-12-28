@@ -490,7 +490,9 @@ For an idle session on a live owner, a serving host can use
 entry to another worker. Enable [managed workflow files](../NATIVE_SESSION_STATE.md#managed-packages-with-opaque-slots)
 in the deployment and authorize every slot group in the package. Migration
 uses a bounded private file. The source must remain available for export.
-Keep a separate completed checkpoint if recovery after owner loss is required.
+For recovery from a failed worker thread in the same process, save a
+[workflow recovery point](../NATIVE_SESSION_STATE.md#serving-worker-recovery)
+after each committed turn you need to protect.
 
 Send `X-Session-Id` to reuse a committed history. For plain session chat,
 send the additional content in the last message. The response reports
