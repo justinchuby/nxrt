@@ -130,6 +130,13 @@ def test_fspath_exception_is_preserved():
 def test_non_utf8_unix_path_round_trips(tmp_path):
     model = onnx_std.from_text(TINY_MODEL)
     raw_path = os.fsencode(tmp_path) + b"/model-\xff.onnx"
+    try:
+        with open(raw_path, "wb"):
+            pass
+    except OSError as error:
+        if error.errno == errno.EILSEQ:
+            pytest.skip("filesystem rejects non-UTF-8 path bytes")
+        raise
     path = os.fsdecode(raw_path)
 
     onnx_std.save_model(model, path)
@@ -156,3 +163,48 @@ def test_permission_denied_raises_permission_error(tmp_path):
         assert "existing, readable ONNX protobuf model" in message
     finally:
         path.chmod(0o600)
+
+
+def test_protojson_file_only(tmp_path, monkeypatch):
+    model = onnx_std.from_text(TINY_MODEL)
+    path = tmp_path / "model.ONNX.Json"
+    document = onnx_std.to_json(model)
+    path.write_text(document, encoding="utf-8")
+    monkeypatch.chdir(tmp_path.parent)
+    assert onnx_std.to_json(onnx_std.load_model(str(path))) == document
+    with pytest.raises(ValueError):
+        onnx_std.load_model(document.encode())
+    path.write_text(document + " {}", encoding="utf-8")
+    with pytest.raises(ValueError, match="ProtoJSON"):
+        onnx_std.load_model(path)
+
+
+def test_protojson_external_data_relative_to_model(tmp_path, monkeypatch):
+    import json
+
+    document = json.loads(onnx_std.to_json(onnx_std.from_text(TINY_MODEL)))
+    document["graph"]["input"].pop()
+    document["graph"]["initializer"] = [
+        {
+            "name": "Y",
+            "dims": ["1"],
+            "dataType": 1,
+            "dataLocation": "EXTERNAL",
+            "externalData": [
+                {"key": "location", "value": "weights.bin"},
+                {"key": "offset", "value": "4"},
+                {"key": "length", "value": "4"},
+            ],
+        }
+    ]
+    path = tmp_path / "model.onnx.json"
+    path.write_text(json.dumps(document), encoding="utf-8")
+    (tmp_path / "weights.bin").write_bytes(b"head\x00\x00\x00@tail")
+    monkeypatch.chdir(tmp_path.parent)
+    model = onnx_std.load_model(path)
+    actual = json.loads(onnx_std.to_json(model))
+    assert actual["graph"]["initializer"] == document["graph"]["initializer"]
+    document["graph"]["initializer"][0]["externalData"][0]["value"] = "../weights.bin"
+    path.write_text(json.dumps(document), encoding="utf-8")
+    with pytest.raises(ValueError, match="weights.bin"):
+        onnx_std.load_model(path)

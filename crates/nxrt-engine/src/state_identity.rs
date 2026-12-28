@@ -124,27 +124,28 @@ pub(crate) fn hash_model_artifacts(
     })?;
     let converted;
     let mapped;
-    let bytes = if nxrt_loader::is_textproto_path(model_path) {
-        converted = nxrt_loader::read_model_binary(model_path, limits)?;
-        converted.as_slice()
-    } else {
-        let requested = usize::try_from(file.metadata()?.len()).unwrap_or(usize::MAX);
-        if requested > limits.binary_bytes.get() {
-            return Err(nxrt_loader::LoaderError::LoadLimit {
-                limit: "binary_bytes",
-                requested,
-                maximum: limits.binary_bytes.get(),
+    let bytes =
+        if nxrt_loader::ModelFormat::for_path(model_path) != nxrt_loader::ModelFormat::Binary {
+            converted = nxrt_loader::read_model_binary(model_path, limits)?;
+            converted.as_slice()
+        } else {
+            let requested = usize::try_from(file.metadata()?.len()).unwrap_or(usize::MAX);
+            if requested > limits.binary_bytes.get() {
+                return Err(nxrt_loader::LoaderError::LoadLimit {
+                    limit: "binary_bytes",
+                    requested,
+                    maximum: limits.binary_bytes.get(),
+                }
+                .into());
             }
-            .into());
-        }
-        // SAFETY: As for runtime weight mappings, package artifacts are immutable
-        // during loading. This read-only mapping is retained throughout hashing
-        // and selective scanning; no pointer or borrowed payload escapes.
-        mapped = unsafe { memmap2::MmapOptions::new().map(&file) }.with_context(|| {
-            format!("map Native state identity model '{}'", model_path.display())
-        })?;
-        &mapped[..]
-    };
+            // SAFETY: As for runtime weight mappings, package artifacts are immutable
+            // during loading. This read-only mapping is retained throughout hashing
+            // and selective scanning; no pointer or borrowed payload escapes.
+            mapped = unsafe { memmap2::MmapOptions::new().map(&file) }.with_context(|| {
+                format!("map Native state identity model '{}'", model_path.display())
+            })?;
+            &mapped[..]
+        };
     nxrt_loader::proto::admit_model(bytes, limits)
         .context("admit ONNX before Native state identity projection")?;
     let model = ScanModel::decode(bytes)
@@ -661,6 +662,42 @@ mod tests {
                 "missing {name}"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn protojson_identity_tracks_only_declared_external_range() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("model.onnx.json");
+        let weights = root.path().join("weights");
+        std::fs::write(
+            &path,
+            r#"{"graph":{"initializer":[{"name":"weights","dataType":2,"dims":["2"],"dataLocation":"EXTERNAL","externalData":[{"key":"location","value":"weights"},{"key":"offset","value":"1"},{"key":"length","value":"2"}]}]}}"#,
+        )?;
+        let identity = |source: &Path| -> anyhow::Result<_> {
+            let mut hash = Sha256::new();
+            hash_model_artifacts(
+                &mut hash,
+                source,
+                root.path(),
+                &nxrt_ir::Graph::new(),
+                &Default::default(),
+                &Default::default(),
+            )?;
+            Ok(hash.finalize())
+        };
+        std::fs::write(&weights, [0, 1, 2, 3])?;
+        let original = identity(&path)?;
+        let binary = root.path().join("model.onnx");
+        std::fs::write(
+            &binary,
+            nxrt_loader::read_model_binary(&path, &Default::default())?,
+        )?;
+        assert_eq!(identity(&binary)?, original);
+        std::fs::write(&weights, [9, 1, 2, 8])?;
+        assert_eq!(identity(&path)?, original);
+        std::fs::write(&weights, [9, 1, 7, 8])?;
+        assert_ne!(identity(&path)?, original);
         Ok(())
     }
 

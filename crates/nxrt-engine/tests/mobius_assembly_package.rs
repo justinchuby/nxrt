@@ -561,6 +561,17 @@ mod paged;
 #[test]
 fn stateless_classifier_runs_from_memory_directory_and_zip_without_workflow() -> anyhow::Result<()>
 {
+    for name in [
+        "classifier.onnx",
+        "classifier.onnx.textproto",
+        "classifier.onnx.json",
+    ] {
+        run_classifier_package(name)?;
+    }
+    Ok(())
+}
+
+fn run_classifier_package(name: &str) -> anyhow::Result<()> {
     use nxrt_model_io::open_package_graph;
     use nxrt_session::{DevicePreference, InferenceSession, Tensor};
     use onnx_model_package::{SelectionRequest, archive::PackageWriter};
@@ -581,21 +592,37 @@ fn stateless_classifier_runs_from_memory_directory_and_zip_without_workflow() ->
     let locations = [(source.canonicalize()?, WEIGHTS.to_owned())].into();
     let bytes =
         encode_model_with_external_data(&Model::new(&graph).with_weights(&owner), &locations)?;
-    fs::write(variant.join("classifier.onnx"), bytes)?;
+    let binary = variant.join("classifier.onnx");
+    fs::write(&binary, bytes)?;
+    match nxrt_loader::ModelFormat::for_path(std::path::Path::new(name)) {
+        nxrt_loader::ModelFormat::Binary => {}
+        nxrt_loader::ModelFormat::TextProto => {
+            fs::write(
+                variant.join(name),
+                onnx_std::textproto::to_textproto(&onnx_std::load_model(&binary)?)?,
+            )?;
+        }
+        nxrt_loader::ModelFormat::ProtoJson => {
+            fs::write(
+                variant.join(name),
+                onnx_std::json::to_json(&onnx_std::load_model(&binary)?)?,
+            )?;
+        }
+    }
     fs::write(
         dir.path().join("manifest.json"),
         serde_json::to_vec(&serde_json::json!({
             "schema_version": "1.0",
             "components": {"classifier": {"component_name":"classifier","variants":{
                 "other":{"variant_directory":"absent","executor_info":{"nxrt":"missing.json"}},
-                "cpu":{"variant_directory":"cpu","executor_info":{"nxrt":{"model_file":"classifier.onnx"}}}
+                "cpu":{"variant_directory":"cpu","executor_info":{"nxrt":{"model_file":name}}}
             }}}
         }))?,
     )?;
     let archive = dir.path().join("classifier.nxrtpackage");
     let mut writer = PackageWriter::new(fs::File::create(&archive)?);
     for member in [
-        "cpu/classifier.onnx",
+        &format!("cpu/{name}"),
         "cpu/weights.safetensors",
         "manifest.json",
     ] {

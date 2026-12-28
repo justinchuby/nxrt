@@ -3,6 +3,7 @@
 Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
+- Discover ONNX representations via the loader classifier. Respect explicit artifact choices, then decoder names and binary, TextFormat, ProtoJSON precedence.
 
 - Admit selected workflow tensor inputs from bounded package members. Retain immutable source bytes and materialize private values under the declared contract.
 - Discover managed workflow directories and single-file packages before ordinary source import. Keep source classification and bounded entrypoint resolution together.

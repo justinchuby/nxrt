@@ -74,3 +74,16 @@ model = onnx_std.load_model(Path("model.onnx").read_bytes())
 
 Pass a filesystem path, rather than bytes, for models with external tensor
 data so relative external-data paths resolve beside the model.
+
+### Load a ProtoJSON path
+
+```python
+import onnx_std
+
+model = onnx_std.load_model("model.onnx.json")
+```
+
+The case-insensitive compound suffix selects protobuf JSON. Keep external
+weights beside the source at their declared relative paths. For an in-memory
+JSON string use `onnx_std.from_json`. Byte inputs and `save_model` use binary
+protobuf. Use `to_json` to write JSON explicitly.

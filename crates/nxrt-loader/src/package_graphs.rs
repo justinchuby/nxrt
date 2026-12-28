@@ -101,13 +101,9 @@ impl PackageGraphs {
                     return Err(LoaderError::GraphBuild("keyed containers require directory storage, use packaged ONNX external data for member loading".into()));
                 }
                 let relative = self.root.relative(path)?;
-                if relative.extension().is_some_and(|s| s == "textproto") {
-                    return Err(LoaderError::GraphBuild(format!(
-                        "use a binary ONNX graph instead of {} in a package member",
-                        relative.display()
-                    )));
-                }
-                let bytes = source.read(relative, limits.binary_bytes.get() as u64)?;
+                let format = ModelFormat::for_path(relative);
+                let bytes = source.read(relative, format.source_limit(limits).1 as u64)?;
+                let bytes = format.into_binary(bytes, limits)?;
                 (path.to_path_buf(), bytes)
             }
         };

@@ -3,6 +3,7 @@
 Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
+- Classify named ONNX files and package members. Bound TextFormat and optional ProtoJSON input before shared wire admission. Keep untagged byte APIs binary.
 - Keep verified external weight digests with the live mapping. Share one computation per typed span and release the index with its backing.
 - Share admitted external mappings across source and executable graphs under one immutable directory or bounded package member source. Keep initializer names local to each graph.
 - Keep native source structure checks separate from version-dependent operator checks. Pair `validate_native_source` with `validate_native_operators` on the chosen candidate before folding or execution. Use `validate_model_for_native_execution` when no conversion intervenes.

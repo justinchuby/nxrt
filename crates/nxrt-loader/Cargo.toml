@@ -8,6 +8,9 @@ repository.workspace = true
 keywords = ["onnx", "loader", "protobuf", "inference", "runtime"]
 categories = ["science", "parser-implementations"]
 
+[features]
+protojson = ["prost-reflect/serde"]
+
 [dependencies]
 nxrt-memory-api = { workspace = true }
 nxrt-ir = { workspace = true }

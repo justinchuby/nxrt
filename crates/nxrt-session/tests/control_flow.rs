@@ -1782,3 +1782,70 @@ fn scan_rejects_state_shape_change() {
     );
     assert_eq!(session.control_flow_stats().subgraph_runs, 2);
 }
+
+#[test]
+fn native_file_formats_preserve_if_graph_and_weights() {
+    let source = r#"
+        ir_version: 10
+        opset_import { version: 21 }
+        metadata_props { key: "source" value: "three formats" }
+        graph {
+            name: "conditional"
+            input { name: "C" type { tensor_type { elem_type: 9 shape { dim { dim_value: 1 } } } } }
+            input { name: "X" type { tensor_type { elem_type: 1 shape { dim { dim_value: 1 } } } } }
+            output { name: "Y" type { tensor_type { elem_type: 1 shape { dim { dim_value: 1 } } } } }
+            initializer { name: "W" dims: 1 data_type: 1 raw_data: "\000\000\000\100" }
+            node { op_type: "If" input: "C" output: "Y"
+                attribute { name: "then_branch" type: GRAPH g {
+                    name: "yes" node { op_type: "Add" input: "X" input: "W" output: "A" }
+                    output { name: "A" type { tensor_type { elem_type: 1 shape { dim { dim_value: 1 } } } } }
+                } }
+                attribute { name: "else_branch" type: GRAPH g {
+                    name: "no" node { op_type: "Sub" input: "X" input: "W" output: "B" }
+                    output { name: "B" type { tensor_type { elem_type: 1 shape { dim { dim_value: 1 } } } } }
+                } }
+            }
+        }
+    "#;
+    let model = onnx_std::textproto::from_textproto(source).unwrap();
+    let json = onnx_std::json::to_json(&model).unwrap();
+    for field in [r#""21""#, r#""GRAPH""#, "AAAAQA=="] {
+        assert!(json.contains(field), "{json}");
+    }
+    let root = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("native_formats");
+    std::fs::create_dir_all(&root).unwrap();
+    let binary = root.join("model.onnx");
+    onnx_std::save_model(&model, &binary).unwrap();
+    let text = root.join("model.onnx.textproto");
+    let document = root.join("model.ONNX.JsOn");
+    std::fs::write(&text, source).unwrap();
+    std::fs::write(&document, &json).unwrap();
+    assert!(InferenceSession::load_bytes(json.into_bytes()).is_err());
+    let limits = Default::default();
+    let ports = nxrt_loader::read_declared_graph_ports(&binary, &limits).unwrap();
+    for path in [binary, text, document] {
+        let loaded = onnx_std::load_model(&path).unwrap();
+        assert_eq!(loaded.to_proto().unwrap(), model.to_proto().unwrap());
+        assert_eq!(
+            nxrt_loader::read_declared_graph_ports(&path, &limits).unwrap(),
+            ports
+        );
+        assert_eq!(
+            nxrt_loader::read_model_metadata_props(&path).unwrap(),
+            [("source".into(), "three formats".into())]
+        );
+        let mut session = InferenceSession::builder()
+            .model(&path)
+            .device(nxrt_session::DevicePreference::Cpu)
+            .build()
+            .unwrap();
+        for (flag, result) in [(1, 5.), (0, 1.)] {
+            let c = Tensor::from_raw(DataType::Bool, vec![1], &[flag]).unwrap();
+            let x = Tensor::from_f32(&[1], &[3.]).unwrap();
+            assert_eq!(
+                session.run(&[("C", &c), ("X", &x)]).unwrap()[0].to_vec_f32(),
+                [result]
+            );
+        }
+    }
+}

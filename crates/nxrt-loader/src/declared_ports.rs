@@ -36,7 +36,7 @@ pub fn read_declared_graph_ports(
     limits: &OnnxLoadLimits,
 ) -> Result<DeclaredGraphPorts, LoaderError> {
     let path = path.as_ref();
-    if crate::is_textproto_path(path) {
+    if crate::ModelFormat::for_path(path) != crate::ModelFormat::Binary {
         let bytes = crate::read_model_binary(path, limits)?;
         return declared_graph_ports(&bytes, limits);
     }

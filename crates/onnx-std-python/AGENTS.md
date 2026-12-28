@@ -3,6 +3,7 @@
 Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
+- Delegate named model formats to onnx-std and preserve binary-only Python bytes input.
 - Thin PyO3 (`abi3`) Python bindings exposing `onnx-std` model serialization, textual/JSON codecs, and transactional `ai.onnx` and `ai.onnx.ml` opset conversion.
 - Stable-ABI Python wheel contract: uses the `abi3-py310` compatibility floor.
 
