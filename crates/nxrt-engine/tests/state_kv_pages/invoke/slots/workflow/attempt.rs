@@ -501,6 +501,65 @@ fn promote_complete_mixed_turns_one_edge_at_a_time() -> anyhow::Result<()> {
 }
 
 #[test]
+fn nested_replay_replaces_only_draws_at_the_same_turn_and_kv_length() -> anyhow::Result<()> {
+    let store = pool(32)?;
+    let counts = StoreCounts::chunks();
+    let owner = KvOwner::with_store(12.try_into()?, counts.observe(store.clone()));
+    let mut p = program(&owner)?;
+    let mut root = p.start(&[])?;
+    p.run_tensors(&mut root, step_inputs(Some(1.), 0)?)?;
+    let cut = p.checkpoint(&root)?;
+    p.run_tensors(&mut root, step_inputs(None, 1)?)?;
+    let mut sibling = p.fork_for_promotion(&root)?;
+
+    // Replace the last decision without changing the number of turns, KV
+    // rows or LSTM updates. A cursor comparison cannot detect this change.
+    let mut replay = p.fork_for_replay(&root, &cut)?;
+    let mut leaf = p.fork_for_promotion(&replay)?;
+    p.run_tensors(&mut leaf, step_inputs(None, 2)?)?;
+    assert_eq!(root.turn(), leaf.turn());
+    let live = store.live_page_counts()?;
+    let traffic = || (counts.calls(), counts.reads(), counts.replacements());
+    let io = traffic();
+    p.promote(&mut replay, &leaf)?;
+    p.promote(&mut root, &replay)?;
+    assert_eq!(root.turn(), sibling.turn());
+    let error = p.promote(&mut root, &sibling).unwrap_err();
+    assert!(error.to_string().contains("stale"), "{error:#}");
+    assert_eq!(store.live_page_counts()?, live);
+    assert_eq!(traffic(), io);
+    drop((cut, replay, leaf));
+
+    let mut serial = program(&KvOwner::dense(12.try_into()?))?;
+    let mut fresh = serial.start(&[])?;
+    serial.run_tensors(&mut fresh, step_inputs(Some(1.), 0)?)?;
+    serial.run_tensors(&mut fresh, step_inputs(None, 2)?)?;
+    // A zero-draw read exposes the pending block before any draw replaces it.
+    for (delta, draws) in [(None, 0), (Some(3.), 1)] {
+        let actual = p.run_tensors(&mut root, step_inputs(delta, draws)?)?;
+        let expected = serial.run_tensors(&mut fresh, step_inputs(delta, draws)?)?;
+        for name in ["score", "tag", "preview_draw", "average"] {
+            assert_eq!(
+                actual[name].as_raw_bytes()?,
+                expected[name].as_raw_bytes()?,
+                "{name}"
+            );
+        }
+        assert_eq!(root.turn(), fresh.turn());
+    }
+    history(&root, &[1., 4.])?;
+    history(&sibling, &[1.])?;
+    check_output(
+        &p.run_tensors(&mut sibling, step_inputs(None, 0)?)?,
+        &[1.],
+        1,
+    )?;
+    drop((root, sibling));
+    assert_eq!(store.live_page_counts()?, (0, 0));
+    Ok(())
+}
+
+#[test]
 fn promotion_tracks_incarnation_even_at_turn_zero() -> anyhow::Result<()> {
     let owner = KvOwner::dense(12.try_into()?);
     let mut p = program(&owner)?;
