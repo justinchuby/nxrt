@@ -49,7 +49,7 @@ pub(super) struct TransferBatch<'a> {
     pub(super) residents: &'a mut RegionValues,
     owner: &'a Arc<dyn ExecutionProvider>,
     recovery: &'a mut TransferRecovery,
-    pending: SmallVec<(ValueId, EpId), 4>,
+    pending: SmallVec<RegionSlot, 4>,
 }
 
 impl<'a> TransferBatch<'a> {
@@ -71,23 +71,21 @@ impl<'a> TransferBatch<'a> {
     pub(super) fn submit(
         &mut self,
         transfer: Transfer,
+        source_key: RegionSlot,
+        target_key: RegionSlot,
         destination: ResidentValue,
         bytes: usize,
     ) -> Result<()> {
-        let source_key = (transfer.value, transfer.from_ep);
-        let target_key = (transfer.value, transfer.to_ep);
-        if source_key == target_key || self.residents.contains_key(&target_key) {
+        if source_key == target_key || self.residents.get(target_key).is_some() {
             return Err(SessionError::Internal(format!(
                 "duplicate transfer for value #{} to EpId({}). Rebuild the region plan with one copy per destination.",
                 transfer.value.0, transfer.to_ep.0
             )));
         }
         self.residents
-            .insert(target_key, RegionValue::Buffer(destination));
-        let [
-            Some(RegionValue::Buffer(source)),
-            Some(RegionValue::Buffer(target)),
-        ] = self.residents.get_disjoint_mut([&source_key, &target_key])
+            .insert(target_key, RegionValue::Buffer(destination))?;
+        let Some((RegionValue::Buffer(source), RegionValue::Buffer(target))) =
+            self.residents.pair_mut(source_key, target_key)
         else {
             return Err(SessionError::Internal(format!(
                 "transfer of value #{} requires two resident buffers. Check the planned source and destination.",
@@ -145,8 +143,7 @@ impl<'a> TransferBatch<'a> {
             if let Some(inputs) = self.submitted.take() {
                 for input in inputs {
                     if !matches!(input.source, InputSource::External)
-                        && let Some(RegionValue::Buffer(buffer)) =
-                            self.residents.remove(&(input.value, input.owner))
+                        && let Some(RegionValue::Buffer(buffer)) = self.residents.remove(input.slot)
                     {
                         if let Some(owner) = buffer
                             .shared
@@ -163,7 +160,7 @@ impl<'a> TransferBatch<'a> {
                     .extend(self.outputs.drain(..).map(|(_, _, buffer)| buffer));
             }
             for key in self.pending.drain(..) {
-                if let Some(RegionValue::Buffer(buffer)) = self.residents.remove(&key) {
+                if let Some(RegionValue::Buffer(buffer)) = self.residents.remove(key) {
                     batch.buffers.push(buffer);
                 }
             }

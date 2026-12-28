@@ -290,7 +290,7 @@ impl SharedBoundaryPlan {
                 assignments.insert(value, index);
             }
             for &release in &step.release_after {
-                if let RegionRelease::Resident(value, owner) = release
+                if let RegionRelease::Resident(value, owner, _) = release
                     && let Some(&index) = assignments.get(&value)
                     && let Some(geometry @ ((producer, _), _, _)) = key(value)
                     && producer == owner
@@ -464,7 +464,7 @@ mod tests {
 
     #[test]
     fn reuse_follows_last_reader_and_exact_provider_pair_and_geometry() {
-        use super::super::{InputSource, NativeRegionId, RegionInput, plan_releases};
+        use super::super::{InputSource, NativeRegionId, RegionInput, RegionSlot, plan_releases};
         use nxrt_ir::static_shape;
         let mut g = Graph::new();
         let ty = DataType::Float32;
@@ -480,6 +480,7 @@ mod tests {
             input_feeds: reads
                 .iter()
                 .map(|&value| RegionInput {
+                    slot: RegionSlot(value.0 as usize),
                     value,
                     owner: peers[&value].0,
                     source: InputSource::Resident,
@@ -487,6 +488,7 @@ mod tests {
                 })
                 .collect(),
             output_values: writes.to_vec(),
+            output_slots: writes.iter().map(|v| RegionSlot(v.0 as usize)).collect(),
             runner: RegionTarget::Native(NativeRegionId(0)),
             release_after: Vec::new(),
         };

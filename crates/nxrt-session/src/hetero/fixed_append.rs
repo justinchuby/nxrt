@@ -210,7 +210,7 @@ impl Submission<'_, '_> {
         extents: &HashMap<SymbolId, usize>,
         owner: &Arc<dyn ExecutionProvider>,
         mut read: impl FnMut(&RegionInput) -> Result<&'a [u8]>,
-    ) -> Result<(ValueId, nxrt_ep_api::HostOutputBytes)> {
+    ) -> Result<(usize, nxrt_ep_api::HostOutputBytes)> {
         let route = self
             .routes
             .get(self.next)
@@ -231,7 +231,7 @@ impl Submission<'_, '_> {
         }
         let mut outputs = remaining[0].run_in(&payloads, extents, owner, source)?;
         Ok((
-            route.output,
+            route.slot,
             outputs[route.slot].take().ok_or_else(|| {
                 SessionError::Internal(format!(
                     "fixed writer {region} omitted public output {}. Check the compiled writer",
