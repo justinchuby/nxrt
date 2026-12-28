@@ -1414,14 +1414,6 @@ impl<'a> SessionExecutionLane<'a> {
     /// default recording. It does not retire a live capture or override an
     /// explicit `enable_fixed_sequence_capture` request.
     pub fn enable_fixed_sequence_reuse(&mut self) -> Result<()> {
-        if self
-            .device
-            .fixed_sequences
-            .as_ref()
-            .is_some_and(|sequences| sequences.policy == FixedSequencePolicy::Capture)
-        {
-            return Ok(());
-        }
         self.enable_fixed_sequences(FixedSequencePolicy::Reuse)
     }
 
@@ -1445,17 +1437,21 @@ impl<'a> SessionExecutionLane<'a> {
     }
 
     fn enable_fixed_sequences(&mut self, policy: FixedSequencePolicy) -> Result<()> {
-        if self
+        let Some((routes, native)) = self
             .plan
-            .routing()
-            .and_then(|routes| routes.program.first_device)
-            .is_none()
-        {
+            .routed_mut()
+            .filter(|(routes, _)| routes.program.first_device.is_some())
+        else {
             return Err(SessionError::HeterogeneousExecutionUnsupported {
                 placement_summary: "fixed sequences require a region-backed Device session; use try_capture_with_device_bindings to capture a legacy selected Device executor".into(),
             });
-        }
+        };
+        routes.finish_graph_boundary(native)?;
         if let Some(sequences) = &mut self.device.fixed_sequences {
+            if sequences.policy == FixedSequencePolicy::Capture {
+                // Explicit capture already includes reuse.
+                return Ok(());
+            }
             if sequences.policy == FixedSequencePolicy::Automatic {
                 // A prepared automatic batch already covers all Device
                 // calls. Only eligibility declines need a wider search.
@@ -1570,18 +1566,22 @@ impl<'a> SessionExecutionLane<'a> {
     }
 
     fn fixed_sequence_at(&mut self, first_region: usize) -> Result<Option<&mut FixedSequence>> {
-        let valid = self
-            .plan
-            .routing()
-            .and_then(|r| r.program.steps.get(first_region))
-            .is_some_and(|part| matches!(part.runner, RegionTarget::Device(_)));
-        if !valid {
+        let Some((routes, native)) = self.plan.routed_mut().filter(|(routes, _)| {
+            routes
+                .program
+                .steps
+                .get(first_region)
+                .is_some_and(|part| matches!(part.runner, RegionTarget::Device(_)))
+        }) else {
             return Err(SessionError::HeterogeneousExecutionUnsupported {
                 placement_summary: format!(
                     "region #{first_region} is not a Device region in this lane; use a Device region index from the mixed session plan"
                 ),
             });
-        }
+        };
+        // A sibling can lose a fence even when this lane has no live
+        // recording. Check before reporting a no-op or arming a retry.
+        routes.finish_graph_boundary(native)?;
         Ok(self
             .device
             .fixed_sequences
