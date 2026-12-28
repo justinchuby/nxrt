@@ -79,7 +79,7 @@ use crate::session_plan::SessionPlan;
 use crate::tensor::{DeviceIoBinding, Tensor};
 
 mod residents;
-use residents::{RegionSlot, RegionSlots, RegionValues};
+use residents::{BoundaryLayout, BoundaryLayouts, RegionSlot, RegionSlots, RegionValues};
 mod transfers;
 use transfers::{TransferBatch, TransferRecovery};
 mod fixed_append;
@@ -855,7 +855,7 @@ fn validate_host_region_ports(graph: &Graph, ids: impl IntoIterator<Item = Value
     for id in ids {
         let value = graph.value(id);
         let shape = static_region_value_shape(graph, id)?;
-        if resident_storage_layout(value.dtype(), &shape).is_none() {
+        if BoundaryLayout::storage(value.dtype(), &shape).is_none() {
             return Err(SessionError::HeterogeneousExecutionUnsupported {
                 placement_summary: format!(
                     "Host region boundary value {} ({}) has unaddressable {:?} storage at shape \
@@ -6613,32 +6613,17 @@ fn extract_compiled_host_region(
 mod shared;
 use shared::{BoundaryLeases, SharedBacking, SharedBoundaryPlan};
 
+// Physical ownership only. Geometry belongs to the immutable slot plan.
 struct ResidentValue {
-    dtype: DataType,
-    shape: Vec<usize>,
     owner: Arc<dyn ExecutionProvider>,
     buffer: Option<DeviceBuffer>,
     // Retire the borrowed handle before the physical storage and its grant.
     shared: Option<Arc<SharedBacking>>,
 }
 
-fn resident_storage_layout(dtype: DataType, shape: &[usize]) -> Option<std::alloc::Layout> {
-    let elements = shape
-        .iter()
-        .try_fold(1usize, |product, &extent| product.checked_mul(extent))?;
-    let bytes = dtype.checked_storage_bytes(elements)?.max(1);
-    std::alloc::Layout::from_size_align(bytes, TensorLayout::contiguous().alignment).ok()
-}
-
 impl ResidentValue {
-    fn allocate(
-        dtype: DataType,
-        shape: Vec<usize>,
-        owner: Arc<dyn ExecutionProvider>,
-    ) -> Result<Self> {
-        let layout = resident_storage_layout(dtype, &shape).ok_or_else(|| {
-            SessionError::shape_overflow("heterogeneous boundary value".into(), shape.clone())
-        })?;
+    fn allocate(boundary: &BoundaryLayout, owner: Arc<dyn ExecutionProvider>) -> Result<Self> {
+        let layout = boundary.allocation;
         let committed = 0..layout.size();
         let buffer = owner.allocate_committed(
             layout.size(),
@@ -6646,8 +6631,6 @@ impl ResidentValue {
             std::slice::from_ref(&committed),
         )?;
         Ok(Self {
-            dtype,
-            shape,
             owner,
             buffer: Some(buffer),
             shared: None,
@@ -6671,18 +6654,20 @@ impl ResidentValue {
     ///
     /// # Safety
     /// All producers and consumers must have finished, the logical bytes must
-    /// be initialized and no binding may retain the allocation.
-    unsafe fn publish(mut self) -> Result<Tensor> {
+    /// be initialized for this layout and no binding may retain the allocation.
+    unsafe fn publish(mut self, layout: BoundaryLayout) -> Result<Tensor> {
         let buffer = self.buffer();
+        if buffer.len() < layout.bytes {
+            return Err(SessionError::Internal(format!(
+                "cannot publish {} bytes from a {} byte region buffer. Check the compiled output layout",
+                layout.bytes,
+                buffer.len()
+            )));
+        }
         if buffer.device().is_host_accessible()
             && buffer.device() == self.owner.device_id()
             && !buffer.is_borrowed()
-            && self
-                .shape
-                .iter()
-                .try_fold(1usize, |len, dim| len.checked_mul(*dim))
-                .and_then(|len| self.dtype.checked_storage_bytes(len))
-                .is_some_and(|len| len.max(1) == buffer.len())
+            && layout.allocation.size() == buffer.len()
         {
             let owned = self.buffer.take().expect("checked above");
             // SAFETY: allocate_committed supplied this exact, owned, contiguous
@@ -6691,8 +6676,8 @@ impl ResidentValue {
             return Ok(unsafe {
                 Tensor::from_owned_buffer(
                     Arc::clone(&self.owner),
-                    self.dtype,
-                    std::mem::take(&mut self.shape),
+                    layout.dtype,
+                    layout.shape,
                     owned,
                 )
             });
@@ -6700,7 +6685,7 @@ impl ResidentValue {
         // SAFETY: the caller established completion. The resident still owns
         // the source and will retire it after this synchronous copy.
         let tensor = unsafe {
-            Tensor::copy_from_device_buffer(&self.owner, buffer, self.dtype, self.shape.clone())?
+            Tensor::copy_from_device_buffer(&self.owner, buffer, layout.dtype, layout.shape)?
         };
         self.release()?;
         Ok(tensor)
@@ -7457,6 +7442,7 @@ fn plan_releases(outputs: &[OutputSlot], parts: &mut [RegionStep]) {
 /// context supplies its own stream, storage, validation and publication.
 struct RegionProgram {
     resident_count: usize,
+    layouts: BoundaryLayouts,
     #[cfg(test)]
     slots: RegionSlots,
     graph: Arc<Graph>,
@@ -8055,13 +8041,15 @@ impl SessionPlan {
             plan_fixed_spans(&mut steps, &device_ports, &provider_by_ep);
             plan_device_submissions(&plan, &mut steps, &native);
         }
+        let layouts = BoundaryLayouts::plan(&graph, &steps, slots.len())?;
         let program = Arc::new(RegionProgram {
             resident_count: slots.len(),
             #[cfg(test)]
             slots,
             inputs: TensorInputPlan::new(&graph),
             boundary_ports: Default::default(),
-            shared: SharedBoundaryPlan::plan(&graph, &plan, &provider_by_ep, &steps)?,
+            shared: SharedBoundaryPlan::plan(&graph, &plan, &provider_by_ep, &steps, &layouts)?,
+            layouts,
             build,
             outputs,
             first_device: steps
@@ -8336,8 +8324,7 @@ impl RegionRouting {
         source: &mut RegionValue,
         lane: &DeviceLane,
         owner: &Arc<dyn ExecutionProvider>,
-        dtype: DataType,
-        shape: Vec<usize>,
+        layout: &BoundaryLayout,
     ) -> Result<ResidentValue> {
         let mut fresh;
         let bytes = match source {
@@ -8382,29 +8369,29 @@ impl RegionRouting {
             }
             _ => unreachable!("Device readback requires a completed Device result"),
         };
-        if nxrt_ir::checked_expected_bytes(dtype, &shape) != Some(bytes.len()) {
+        if layout.bytes != bytes.len() {
             return Err(SessionError::Internal(format!(
-                "Device readback returned {} bytes for {dtype:?} {shape:?}. Check the compiled output geometry",
-                bytes.len()
+                "Device readback returned {} bytes for {:?} {:?}. Check the compiled output geometry",
+                bytes.len(),
+                layout.dtype,
+                layout.shape
             )));
         }
         if let Some(buffer) = bytes.take_allocation(owner) {
             return Ok(ResidentValue {
-                dtype,
-                shape,
                 owner: owner.clone(),
                 buffer: Some(buffer),
                 shared: None,
             });
         }
         // A different allocation domain must own its own realization.
-        let mut destination = ResidentValue::allocate(dtype, shape, owner.clone())?;
+        let mut destination = ResidentValue::allocate(layout, owner.clone())?;
         owner.copy_from_host(bytes, destination.buffer_mut())?;
         Ok(destination)
     }
 
     fn materialize_on(
-        graph: &Graph,
+        layout: &BoundaryLayout,
         owner: &Arc<dyn ExecutionProvider>,
         transfer: Transfer,
         source_slot: RegionSlot,
@@ -8429,10 +8416,7 @@ impl RegionRouting {
                         value.0,
                     )));
                 }
-                let metadata = graph.value(value);
-                let shape = as_static_shape(metadata.shape()).expect("validated static shape");
-                let destination =
-                    Self::device_readback(source, lane, owner, metadata.dtype(), shape)?;
+                let destination = Self::device_readback(source, lane, owner, layout)?;
                 residents.insert(target_slot, RegionValue::Buffer(destination))?;
                 return Ok(());
             }
@@ -8443,19 +8427,15 @@ impl RegionRouting {
                 )));
             }
         };
-        let mut destination =
-            ResidentValue::allocate(source.dtype, source.shape.clone(), Arc::clone(owner))?;
-        let logical_bytes = source
-            .shape
-            .iter()
-            .try_fold(1usize, |product, &extent| product.checked_mul(extent))
-            .and_then(|elements| source.dtype.checked_storage_bytes(elements))
-            .ok_or_else(|| {
-                SessionError::shape_overflow(
-                    format!("heterogeneous boundary value {}", value.0),
-                    source.shape.clone(),
-                )
-            })?;
+        let logical_bytes = layout.bytes;
+        if source.buffer().len() < logical_bytes {
+            return Err(SessionError::Internal(format!(
+                "transfer of value #{} needs {logical_bytes} source bytes, got {}. Check the compiled output layout",
+                value.0,
+                source.buffer().len()
+            )));
+        }
+        let mut destination = ResidentValue::allocate(layout, Arc::clone(owner))?;
         if logical_bytes == 0 {
             // Zero-element tensors allocate a 1-byte backing placeholder; do
             // not read or transfer that uninitialized dummy byte.
@@ -8521,7 +8501,7 @@ impl RegionRouting {
                     "region {partition_index} cannot materialize value #{} while a Device submission is pending. Fence the producer first.", transfer.value.0
                 )))?;
                 Self::materialize_on(
-                    &self.program.graph,
+                    self.program.layouts.get(input.slot)?,
                     owner,
                     transfer,
                     source_slot,
@@ -8596,22 +8576,17 @@ impl RegionRouting {
             {
                 continue;
             }
-            let shape = as_static_shape(metadata.shape()).expect("validated static shape");
+            let layout = self.program.layouts.get(part.output_slots[slot])?;
             // A warmed boundary belongs to the ordinary plan. Never lend
             // its bytes to a private replay, including on a failing turn.
             let resident = if self.private_arena {
-                let mut fresh =
-                    ResidentValue::allocate(metadata.dtype(), shape, Arc::clone(owner))?;
+                let mut fresh = ResidentValue::allocate(layout, Arc::clone(owner))?;
                 fresh.buffer_mut().require_backing_release();
                 fresh
             } else {
-                self.program.shared.resident(
-                    &mut self.leases,
-                    value,
-                    metadata.dtype(),
-                    shape,
-                    Arc::clone(owner),
-                )?
+                self.program
+                    .shared
+                    .resident(&mut self.leases, value, layout, Arc::clone(owner))?
             };
             batch.outputs.push((slot, value, resident));
         }
@@ -8640,10 +8615,11 @@ impl RegionRouting {
                         value.0, ep.0, resident_ep.0,
                     ))
                 })?;
+            let layout = self.program.layouts.get(*slot)?;
             buffers.push(RegionBuffer::Input {
                 name,
-                dtype: resident.dtype,
-                shape: &resident.shape,
+                dtype: layout.dtype,
+                shape: &layout.shape,
                 buffer: resident.buffer(),
                 retained: resident
                     .shared
@@ -8653,10 +8629,11 @@ impl RegionRouting {
             });
         }
         for (slot, _, resident) in &mut batch.outputs {
+            let layout = self.program.layouts.get(part.output_slots[*slot])?;
             buffers.push(RegionBuffer::Output {
                 slot: *slot,
-                dtype: resident.dtype,
-                shape: &resident.shape,
+                dtype: layout.dtype,
+                shape: &layout.shape,
                 buffer: resident.buffer.as_mut().expect("unpublished region output"),
             });
         }
@@ -8737,10 +8714,7 @@ impl RegionRouting {
                         transfer.from_ep.0,
                     )));
                 };
-                let metadata = self.program.graph.value(*value);
-                let shape = as_static_shape(metadata.shape()).expect("validated static shape");
-                let bytes = nxrt_ir::checked_expected_bytes(metadata.dtype(), &shape)
-                    .expect("validated Device port");
+                let bytes = self.program.layouts.get(*source_slot)?.bytes;
                 let buffer = resident.buffer();
                 if !buffer.device().is_host_accessible() || bytes > buffer.len() {
                     return Err(SessionError::Internal(format!(
@@ -9628,22 +9602,24 @@ impl RegionRouting {
                                     "Device output #{} requires an unbound extent {s:?}. Supply all output dimensions through a prepared resident program", value.0
                                 ))),
                             }).collect::<Result<Vec<_>>>()?;
+                            let layout = BoundaryLayout::new(metadata.dtype(), shape)?;
                             let output = Self::device_readback(
                                 &mut source,
                                 lane,
                                 self.host_output_allocator.provider(),
-                                metadata.dtype(),
-                                shape,
+                                &layout,
                             )?;
                             source.release(lane.workspace.as_deref_mut())?;
                             // SAFETY: readback completed into this private, checked
                             // Host allocation. No plugin or consumer retains it.
-                            unsafe { output.publish()? }
+                            unsafe { output.publish(layout)? }
                         }
                         RegionValue::Strings(tensor) => tensor,
                         // SAFETY: all regions completed and dropped their scoped
                         // bindings. This fresh resident is published just once.
-                        RegionValue::Buffer(resident) => unsafe { resident.publish()? },
+                        RegionValue::Buffer(resident) => unsafe {
+                            resident.publish(self.program.layouts.get(slot)?.clone())?
+                        },
                     }
                 }
             };

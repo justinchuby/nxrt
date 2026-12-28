@@ -1,7 +1,8 @@
 //! Physical backing for private values shared by compiled Host regions.
 use super::{
-    DataType, DeviceBuffer, EpId, ExecutionProvider, Graph, HeterogeneousPlan, RegionRelease,
-    RegionStep, RegionTarget, ResidentValue, Result, SessionError, TensorLayout, ValueId,
+    BoundaryLayout, BoundaryLayouts, DataType, DeviceBuffer, EpId, ExecutionProvider, Graph,
+    HeterogeneousPlan, RegionRelease, RegionStep, RegionTarget, ResidentValue, Result,
+    SessionError, TensorLayout, ValueId,
 };
 use crate::{DeviceIoBinding, PersistentInputBacking, tensor::DeviceBindingSpec};
 use nxrt_ep_api::{
@@ -98,23 +99,17 @@ impl Allocator {
 
 struct Slot {
     allocator: Arc<Allocator>,
-    dtype: DataType,
-    shape: Vec<usize>,
-    bytes: usize,
+    layout: Arc<BoundaryLayout>,
 }
 
 impl Slot {
-    fn new(allocator: &Arc<Allocator>, dtype: DataType, dims: &[nxrt_ir::Dim]) -> Option<Self> {
-        let shape = nxrt_ir::as_static_shape(dims)?;
-        let bytes = nxrt_ir::checked_expected_bytes(dtype, &shape)?;
-        if bytes == 0 || bytes > isize::MAX as usize || !allocator.supports(dtype, bytes) {
+    fn new(allocator: &Arc<Allocator>, layout: &Arc<BoundaryLayout>) -> Option<Self> {
+        if layout.bytes == 0 || !allocator.supports(layout.dtype, layout.bytes) {
             return None;
         }
         Some(Self {
             allocator: allocator.clone(),
-            dtype,
-            shape,
-            bytes,
+            layout: layout.clone(),
         })
     }
 
@@ -136,9 +131,9 @@ impl Slot {
                         input_name: "private region input".into(),
                         bind_input: true,
                         output_name: None,
-                        dtype: self.dtype,
-                        physical_shape: self.shape.clone(),
-                        logical_shape: self.shape.clone(),
+                        dtype: self.layout.dtype,
+                        physical_shape: self.layout.shape.clone(),
+                        logical_shape: self.layout.shape.clone(),
                         expose_logical_input_shape: false,
                         decode_freeze_safe_mask: false,
                         fixed_physical_strides: false,
@@ -148,19 +143,21 @@ impl Slot {
                     *alignment,
                 )?;
                 let owner = binding.retain_input_backing()?;
-                if owner.len() != self.bytes || !owner.base().0.addr().is_multiple_of(*alignment) {
+                if owner.len() != self.layout.bytes
+                    || !owner.base().0.addr().is_multiple_of(*alignment)
+                {
                     return Ok(None);
                 }
                 return Ok(Some(Arc::new(SharedBacking::Managed(owner))));
             }
         };
-        let Some(grant) = funding.try_reserve(class, self.bytes as u64)? else {
+        let Some(grant) = funding.try_reserve(class, self.layout.bytes as u64)? else {
             return Ok(None);
         };
-        let tensor = storage.allocate(self.dtype, &self.shape)?;
+        let tensor = storage.allocate(self.layout.dtype, &self.layout.shape)?;
         let alignment = TensorLayout::contiguous().alignment;
         if !tensor.address().as_ptr().addr().is_multiple_of(alignment)
-            || tensor.byte_len() != self.bytes
+            || tensor.byte_len() != self.layout.bytes
         {
             return Ok(None);
         }
@@ -226,6 +223,7 @@ impl SharedBoundaryPlan {
         plan: &HeterogeneousPlan,
         providers: &HashMap<EpId, Arc<dyn ExecutionProvider>>,
         steps: &[RegionStep],
+        layouts: &BoundaryLayouts,
     ) -> Result<Self> {
         if plan.shared_host_boundaries.is_empty() {
             return Ok(Self::default());
@@ -239,7 +237,7 @@ impl SharedBoundaryPlan {
                 );
             }
         }
-        Ok(Self::schedule(graph, steps, &peers, |pair| {
+        Ok(Self::schedule(layouts, steps, &peers, |pair| {
             allocators[&pair].as_ref()
         }))
     }
@@ -247,7 +245,7 @@ impl SharedBoundaryPlan {
     /// Assign outputs before retiring inputs. A reader and its writer can
     /// never alias in the same call, even for identical storage geometry.
     fn schedule<'a>(
-        graph: &Graph,
+        layouts: &BoundaryLayouts,
         steps: &[RegionStep],
         peers: &BTreeMap<ValueId, (EpId, EpId)>,
         allocator: impl Fn((EpId, EpId)) -> Option<&'a Arc<Allocator>>,
@@ -258,10 +256,10 @@ impl SharedBoundaryPlan {
         let mut slots = Vec::new();
         let mut assignments = BTreeMap::new();
         let mut free = HashMap::new();
-        let key = |value| {
+        let key = |value, slot| {
             let &pair = peers.get(&value)?;
-            let port = graph.value(value);
-            Some((pair, port.dtype(), port.shape()))
+            let layout = layouts.planned(slot)?;
+            Some(((pair, layout.dtype, layout.shape.as_slice()), layout))
         };
         for step in steps {
             // A Device batch may overlap later Host work. Only a completed
@@ -269,8 +267,8 @@ impl SharedBoundaryPlan {
             if !matches!(step.runner, RegionTarget::Native(_)) {
                 continue;
             }
-            for &value in &step.output_values {
-                let Some(geometry @ (pair, dtype, dims)) = key(value) else {
+            for (&value, &slot) in step.output_values.iter().zip(&step.output_slots) {
+                let Some((geometry @ (pair, _, _), layout)) = key(value, slot) else {
                     continue;
                 };
                 let Some(allocator) = allocator(pair) else {
@@ -280,7 +278,7 @@ impl SharedBoundaryPlan {
                 let index = if let Some(index) = available.pop() {
                     index
                 } else {
-                    let Some(slot) = Slot::new(allocator, dtype, dims) else {
+                    let Some(slot) = Slot::new(allocator, layout) else {
                         continue;
                     };
                     let index = slots.len();
@@ -290,9 +288,9 @@ impl SharedBoundaryPlan {
                 assignments.insert(value, index);
             }
             for &release in &step.release_after {
-                if let RegionRelease::Resident(value, owner, _) = release
+                if let RegionRelease::Resident(value, owner, slot) = release
                     && let Some(&index) = assignments.get(&value)
-                    && let Some(geometry @ ((producer, _), _, _)) = key(value)
+                    && let Some((geometry @ ((producer, _), _, _), _)) = key(value, slot)
                     && producer == owner
                 {
                     free.entry(geometry).or_default().push(index);
@@ -337,19 +335,18 @@ impl SharedBoundaryPlan {
         &self,
         leases: &mut BoundaryLeases,
         value: ValueId,
-        dtype: DataType,
-        shape: Vec<usize>,
+        layout: &BoundaryLayout,
         owner: Arc<dyn ExecutionProvider>,
     ) -> Result<ResidentValue> {
         let Ok(position) = self.assignments.binary_search_by_key(&value, |(id, _)| *id) else {
-            return ResidentValue::allocate(dtype, shape, owner);
+            return ResidentValue::allocate(layout, owner);
         };
         let index = self.assignments[position].1;
         let slot = &self.slots[index];
-        if slot.dtype != dtype || slot.shape != shape {
+        if slot.layout.dtype != layout.dtype || slot.layout.shape != layout.shape {
             return Err(SessionError::Internal(format!(
-                "shared boundary #{} expected {:?} {:?}, received {dtype:?} {shape:?}; rebuild the region plan",
-                value.0, slot.dtype, slot.shape
+                "shared boundary #{} expected {:?} {:?}, received {:?} {:?}; rebuild the region plan",
+                value.0, slot.layout.dtype, slot.layout.shape, layout.dtype, layout.shape
             )));
         }
         let backing = if let Some(Some(prepared)) = leases.0.get_mut(index) {
@@ -363,7 +360,7 @@ impl SharedBoundaryPlan {
         } else if let Some(backing) = slot.acquire(ResourceClass::StepWorkspace)? {
             backing
         } else {
-            return ResidentValue::allocate(dtype, shape, owner);
+            return ResidentValue::allocate(layout, owner);
         };
         // SAFETY: the allocator certified a unique aligned Host span of this
         // exact extent. The resident retains its owner through all scoped
@@ -372,14 +369,12 @@ impl SharedBoundaryPlan {
             DeviceBuffer::from_borrowed_mut_parts(
                 backing.address()?,
                 owner.device_id(),
-                slot.bytes,
+                layout.bytes,
                 TensorLayout::contiguous().alignment,
             )
         }
         .expect("shared tensor provides a non-null address");
         Ok(ResidentValue {
-            dtype,
-            shape,
             owner,
             buffer: Some(buffer),
             shared: Some(backing),
@@ -507,9 +502,14 @@ mod tests {
             storage: storage.clone(),
             funding,
         });
-        let plan = SharedBoundaryPlan::schedule(&g, &steps, &peers, |_| Some(&allocator));
+        let layouts = BoundaryLayouts::plan(&g, &steps, g.values().len()).unwrap();
+        let plan = SharedBoundaryPlan::schedule(&layouts, &steps, &peers, |_| Some(&allocator));
         let ids: BTreeMap<_, _> = plan.assignments.iter().copied().collect();
         assert_eq!(plan.slots.len(), 5);
+        assert!(Arc::ptr_eq(
+            &plan.slots[ids[&a]].layout,
+            layouts.planned(RegionSlot(a.0 as usize)).unwrap()
+        ));
         assert_ne!(
             ids[&a], ids[&b],
             "last reader cannot overwrite its own input"
@@ -523,7 +523,12 @@ mod tests {
         let mut leases = BoundaryLeases::default();
         plan.warmup(&mut leases, None).unwrap();
         let acquire = |leases: &mut BoundaryLeases, id| {
-            plan.resident(leases, id, ty, vec![16], owner.clone())
+            plan.resident(
+                leases,
+                id,
+                layouts.get(RegionSlot(id.0 as usize)).unwrap(),
+                owner.clone(),
+            )
         };
         let first = acquire(&mut leases, a).unwrap();
         let address = first.buffer().as_ptr();
@@ -565,9 +570,7 @@ mod tests {
         assert!(allocator.supports(dtype, page));
         let slot = || Slot {
             allocator: allocator.clone(),
-            dtype,
-            shape: vec![page / 4],
-            bytes: page,
+            layout: Arc::new(BoundaryLayout::new(dtype, vec![page / 4]).unwrap()),
         };
         let a = ValueId(1);
         let plan = SharedBoundaryPlan {
@@ -616,14 +619,13 @@ mod tests {
         let storage = Arc::new(Storage::default());
         let value = ValueId(0);
         let dtype = DataType::Float32;
+        let layout = Arc::new(BoundaryLayout::new(dtype, vec![16]).unwrap());
         let slot = Slot {
             allocator: Arc::new(Allocator::External {
                 storage: storage.clone(),
                 funding,
             }),
-            dtype,
-            shape: vec![16],
-            bytes: 64,
+            layout: layout.clone(),
         };
         let plan = SharedBoundaryPlan {
             assignments: Box::new([(value, 0)]),
@@ -637,18 +639,18 @@ mod tests {
         assert_eq!(storage.0.load(Ordering::Relaxed), 1);
         drop(pressure);
         let first = plan
-            .resident(&mut slots, value, dtype, vec![16], owner.clone())
+            .resident(&mut slots, value, &layout, owner.clone())
             .unwrap();
         let address = first.buffer().as_ptr();
         assert!(first.buffer().is_borrowed());
         assert!(
-            plan.resident(&mut slots, value, dtype, vec![16], owner.clone())
+            plan.resident(&mut slots, value, &layout, owner.clone())
                 .is_err()
         );
         // Before a warmup retry the unfunded port can still borrow a
         // step allocation. It must never adopt the primary address.
         let transient = plan
-            .resident(&mut verify, value, dtype, vec![16], owner.clone())
+            .resident(&mut verify, value, &layout, owner.clone())
             .unwrap();
         assert_ne!(transient.buffer().as_ptr(), address);
         assert!(verify.0[0].is_none());
@@ -656,18 +658,21 @@ mod tests {
         first.release().unwrap();
         plan.warmup(&mut slots, Some(&mut verify)).unwrap();
         let other = plan
-            .resident(&mut verify, value, dtype, vec![16], owner.clone())
+            .resident(&mut verify, value, &layout, owner.clone())
             .unwrap();
         assert_ne!(other.buffer().as_ptr(), address);
         other.release().unwrap();
         plan.warmup(&mut slots, Some(&mut verify)).unwrap();
         assert!(
-            plan.resident(&mut slots, value, dtype, vec![17], owner.clone())
-                .is_err()
+            plan.resident(
+                &mut slots,
+                value,
+                &BoundaryLayout::new(dtype, vec![17]).unwrap(),
+                owner.clone()
+            )
+            .is_err()
         );
-        let second = plan
-            .resident(&mut slots, value, dtype, vec![16], owner)
-            .unwrap();
+        let second = plan.resident(&mut slots, value, &layout, owner).unwrap();
         assert_eq!(second.buffer().as_ptr(), address);
         assert_eq!(storage.0.load(Ordering::Relaxed), 3);
         second.release().unwrap();

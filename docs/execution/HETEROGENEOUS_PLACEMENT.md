@@ -1574,6 +1574,15 @@ retains a position table and storage sized to peak live values. Only
 empty storage survives a call, including a failed call. Unfinished
 transfers keep their owners in recovery until completion.
 
+For fixed Native tensor ports, the plan also records one checked shape,
+dtype, logical byte count and allocation layout. Copies share that metadata
+across slots while keeping independent buffers and completion lifetimes.
+A zero-element tensor reserves a one-byte placeholder and transfers zero
+bytes. Shared storage still requires compatible owners, matching geometry
+and a completed prior use. Device-only regions retain their provider layout.
+A terminal Device readback resolves any symbols from the current inputs
+and checks the actual byte span before publishing an owned tensor.
+
 The plan records the last consumer of each realization independently. When a region
 completes, the owner can release a source even if a copy still has readers.
 Graph outputs and their Host mirrors stay live through publication. The

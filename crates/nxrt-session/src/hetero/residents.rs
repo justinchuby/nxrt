@@ -7,6 +7,95 @@ use std::num::NonZeroUsize;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct RegionSlot(pub(super) usize);
 
+/// A contiguous Native boundary has one logical span, even when it has
+/// several physical realizations. An empty value reserves one byte but
+/// transfers none. Opaque Device values keep their provider-owned layout.
+#[derive(Clone)]
+pub(super) struct BoundaryLayout {
+    pub(super) dtype: DataType,
+    pub(super) shape: Vec<usize>,
+    pub(super) bytes: usize,
+    pub(super) allocation: std::alloc::Layout,
+}
+
+impl BoundaryLayout {
+    pub(super) fn storage(dtype: DataType, shape: &[usize]) -> Option<(usize, std::alloc::Layout)> {
+        let bytes = nxrt_ir::checked_expected_bytes(dtype, shape)?;
+        let alignment = TensorLayout::contiguous().alignment;
+        let allocation = std::alloc::Layout::from_size_align(bytes.max(1), alignment).ok()?;
+        Some((bytes, allocation))
+    }
+
+    pub(super) fn new(dtype: DataType, shape: Vec<usize>) -> Result<Self> {
+        let Some((bytes, allocation)) = Self::storage(dtype, &shape) else {
+            return Err(SessionError::shape_overflow(
+                "heterogeneous boundary value".into(),
+                shape,
+            ));
+        };
+        Ok(Self {
+            dtype,
+            shape,
+            bytes,
+            allocation,
+        })
+    }
+}
+
+/// Parallel to the resident slots. Only immutable program metadata crosses
+/// execution contexts. A transfer shares the layout, never the allocation.
+#[derive(Default)]
+pub(super) struct BoundaryLayouts(Box<[Option<Arc<BoundaryLayout>>]>);
+
+impl BoundaryLayouts {
+    pub(super) fn plan(graph: &Graph, steps: &[RegionStep], count: usize) -> Result<Self> {
+        if !steps
+            .iter()
+            .any(|step| matches!(step.runner, RegionTarget::Native(_)))
+        {
+            return Ok(Self::default());
+        }
+        let mut slots = vec![None; count];
+        let layout = |value| {
+            let shape = static_region_value_shape(graph, value)?;
+            BoundaryLayout::new(graph.value(value).dtype(), shape).map(Arc::new)
+        };
+        for step in steps {
+            if !matches!(step.runner, RegionTarget::Native(_)) {
+                continue;
+            }
+            for input in &step.input_feeds {
+                if let InputSource::Materialize(_, source) = input.source {
+                    // A Device producer first needs a Host layout at readback.
+                    if slots[source.0].is_none() {
+                        slots[source.0] = Some(layout(input.value)?);
+                    }
+                    slots[input.slot.0] = slots[source.0].clone();
+                }
+            }
+            for (&value, slot) in step.output_values.iter().zip(&step.output_slots) {
+                if graph.value(value).dtype() != DataType::String {
+                    slots[slot.0] = Some(layout(value)?);
+                }
+            }
+        }
+        Ok(Self(slots.into_boxed_slice()))
+    }
+
+    pub(super) fn planned(&self, slot: RegionSlot) -> Option<&Arc<BoundaryLayout>> {
+        self.0.get(slot.0)?.as_ref()
+    }
+
+    pub(super) fn get(&self, slot: RegionSlot) -> Result<&BoundaryLayout> {
+        self.planned(slot).map(Arc::as_ref).ok_or_else(|| {
+            SessionError::Internal(format!(
+                "no fixed layout for Native boundary slot {}. Rebuild the region plan",
+                slot.0
+            ))
+        })
+    }
+}
+
 struct PlannedSlot {
     slot: RegionSlot,
     realized: bool,
