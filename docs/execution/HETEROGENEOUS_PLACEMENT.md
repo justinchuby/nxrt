@@ -103,10 +103,19 @@ reaches its slot, stops discovery once the cover is complete, and does not
 assign extracted leaf regions in that trial. On sources without live calls,
 a complete installed prefix is reused without a second discovery pass or
 preparing any forks. If the requested providers cannot finish a cover that
-uses a requested fork, an ungoverned Host fallback
-can complete it in its original slot. The implicit CPU only completes covers with work from
-more than one requested provider. The fallback is not queried before the
-requested providers have had their existing recovery opportunity.
+uses a requested fork, an eligible Host fallback can complete it in its
+original slot. The implicit CPU only completes covers with work from more
+than one requested provider.
+
+Ordered and controlled discovery apply the same resource check to Host
+registrations. With prepared execution resources, the registration and its
+private compiler must share the model domain of those resources. A configured
+fallback can complete the plan under that same condition. An unused implicit
+CPU outside the domain cannot take over publication. Without prepared
+resources, the fork trial cannot introduce a governed allocator.
+
+The planner queries the fallback only after the requested providers have
+had their existing recovery opportunity.
 Each requested fork can retry its own overlapping offers to finish the
 remaining work before a lower-priority provider is queried.
 An exclusive provider queried before any work is retained must offer a
@@ -918,8 +927,10 @@ On eligible flat, unprepared source, a hard pin to a compile-only Host
 provider leaves no standalone assignment to preserve. A valid offer may
 keep unpinned work with the pinned node, and a complete unpriced cover can
 win by priority. For statically sized source, modeled ceilings on compile-only
-owners also work alongside unbounded, non-governed Host compilers with a
-standalone path. The allocator and governor restrictions are unchanged.
+owners also work alongside Host compilers with a standalone path and no
+modeled ceiling of their own. These compilers must use the same prepared
+domain or operate without governed resources when no scope was supplied.
+The planner still checks the mixed allocation owner separately.
 An eligible Host registration without an installed compiler can supply a
 private compiler fork for these mandatory covers. The planner prices and
 compiles the same offers using that fork, while the original registration
