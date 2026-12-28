@@ -1,5 +1,6 @@
 //! Single-dispatch standard math on BHWC float vectors and packed half ports.
 use super::*;
+pub(super) mod split;
 use nxrt_ir::standard_math::{Math, gated, unary};
 
 #[derive(Clone, Copy)]
@@ -285,7 +286,7 @@ pub(super) fn emit(
         String::new()
     };
     let body = match op {
-        Operation::Standard(math) => expression(math, carry),
+        Operation::Standard(math) => expression(math, carry, "float(up[idx])"),
         Operation::Exp => "float result = exp(v);".into(),
         Operation::Softplus => format!(
             "float value = v; {} float result = value;",
@@ -329,7 +330,7 @@ MAIN_FUNCTION($0) {{
     Ok(result[0].clone())
 }
 
-fn expression(op: Math, carry: &str) -> String {
+fn expression(op: Math, carry: &str, up: &str) -> String {
     use crate::stable_unary::Operation;
     match op {
         Math::Expm1 => format!("float x = v; {}", Operation::Expm1.scalar()),
@@ -358,7 +359,7 @@ fn expression(op: Math, carry: &str) -> String {
             r#"
       float s = v * as_type<float>({}u);
       float e = exp(-fabs(s));
-      float result = v * ((s >= 0.0f ? 1.0f : e) / (1.0f + e)) * float(up[idx]);
+      float result = v * ((s >= 0.0f ? 1.0f : e) / (1.0f + e)) * {up};
 "#,
             alpha.to_bits()
         ),
@@ -372,7 +373,7 @@ fn expression(op: Math, carry: &str) -> String {
       float gate = copysign(1.0f - p * exp(-z*z), v);"#
             };
             format!(
-                "{gate}\n      float result = (as_type<uint>(v) == 0xff800000u ? 0.0f : 0.5f * v * (1.0f + gate)) * float(up[idx]);"
+                "{gate}\n      float result = (as_type<uint>(v) == 0xff800000u ? 0.0f : 0.5f * v * (1.0f + gate)) * {up};"
             )
         }
     }
@@ -406,6 +407,82 @@ mod tests {
         graph.set_outputs(vec![y]);
         graph.insert_node(node);
         graph
+    }
+
+    // Nine odd-width rows force both half-word alignments and output padding.
+    fn split_gate(g: &Graph, starts: [i64; 2], bias: bool) -> Graph {
+        let mut g = g.clone();
+        let dtype = g.value(g.inputs()[0]).dtype();
+        let x = g.create_value(dtype, static_shape([3, 3, 10]));
+        let parts = g.inputs().to_vec();
+        let src = if bias {
+            let b = g.create_value(dtype, static_shape([10]));
+            let sum = g.create_value(dtype, static_shape([3, 3, 10]));
+            g.set_inputs(vec![x, b]);
+            g.insert_node(Node::new(
+                NodeId(0),
+                "Add",
+                vec![Some(x), Some(b)],
+                vec![sum],
+            ));
+            sum
+        } else {
+            g.set_inputs(vec![x]);
+            x
+        };
+        for (y, start) in parts.into_iter().zip(starts) {
+            let mut args = vec![Some(src)];
+            for value in [start, start + 5, -1] {
+                let id = g.create_value(DataType::Int64, static_shape([1]));
+                g.set_initializer(
+                    id,
+                    WeightRef::Inline(
+                        nxrt_ir::TensorData::from_raw(
+                            DataType::Int64,
+                            vec![1],
+                            value.to_le_bytes().to_vec(),
+                        )
+                        .into(),
+                    ),
+                );
+                args.push(Some(id));
+            }
+            g.insert_node(Node::new(NodeId(0), "Slice", args, vec![y]));
+        }
+        g
+    }
+
+    #[test]
+    fn split_gate_preserves_visible_and_overlapping_slices() {
+        for name in ["SwiGLU", "GeGLU"] {
+            for dtype in [DataType::Float16, DataType::BFloat16] {
+                let base = graph(name, dtype, None);
+                for (starts, bias) in [([0, 5], false), ([5, 0], true)] {
+                    let mut g = split_gate(&base, starts, bias);
+                    let mut skip = Default::default();
+                    assert_eq!(split::find(&g, &mut skip).len(), 1);
+                    assert_eq!(skip.len(), 2 + usize::from(bias));
+                    #[cfg(target_os = "macos")]
+                    crate::drift::tests::assert_single_shader(&g).unwrap();
+                    let sliced = g.node(NodeId(0)).input_values().next().unwrap();
+                    let src = g
+                        .node(g.value(sliced).producer().unwrap())
+                        .input_values()
+                        .next()
+                        .unwrap();
+                    if bias {
+                        g.set_outputs(vec![base.outputs()[0], src]);
+                        skip.clear();
+                        assert_eq!(split::find(&g, &mut skip).len(), 1);
+                        assert_eq!(skip.len(), 2);
+                    }
+                    g.set_outputs(vec![base.outputs()[0], sliced]);
+                    assert!(split::find(&g, &mut Default::default()).is_empty());
+                }
+                let overlap = split_gate(&base, [0, 4], true);
+                assert!(split::find(&overlap, &mut Default::default()).is_empty());
+            }
+        }
     }
 
     fn wrapped_gate(name: &str, dt: DataType) -> Graph {
@@ -643,6 +720,35 @@ mod tests {
                 }
                 let out = run_typed_metal(&g, &inputs, dt, bits(f32::NAN))?;
                 if inputs.len() == 2 {
+                    let raw: Vec<_> = (0..90).map(|i| bits((i as f32 - 41.) / 17.)).collect();
+                    let bias: Vec<_> = (0..10).map(|i| bits((i as f32 - 3.) / 13.)).collect();
+                    for (starts, biased) in [([0, 5], false), ([5, 0], true)] {
+                        let split = split_gate(&g, starts, biased);
+                        let parts = starts.map(|start| {
+                            (0..45)
+                                .map(|i| {
+                                    let c = i % 5 + start as usize;
+                                    let x = raw[i / 5 * 10 + c];
+                                    if biased {
+                                        bits(decode(x) + decode(bias[c]))
+                                    } else {
+                                        x
+                                    }
+                                })
+                                .collect::<Vec<_>>()
+                        });
+                        let expected =
+                            run_typed_metal(&g, &[&parts[0], &parts[1]], dt, bits(f32::NAN))?;
+                        let mut feeds = vec![raw.as_slice()];
+                        if biased {
+                            feeds.push(&bias);
+                        }
+                        assert_eq!(
+                            run_typed_metal(&split, &feeds, dt, bits(f32::NAN))?,
+                            expected,
+                            "{name} {dt:?} {biased}"
+                        );
+                    }
                     let mut wrapped = wrapped_gate(&g.node(NodeId(0)).op_type, dt);
                     *wrapped.node_mut(NodeId(0)).attributes_mut() =
                         g.node(NodeId(0)).attributes.clone();
