@@ -5519,7 +5519,11 @@ fn compile_graph(
             eprintln!("drift-flat-swiglu count={}", flat_pairs.len());
         }
     }
-    let mut split_gates = math29::split::find(graph, &mut skipped_views);
+    let project_gate = device_info.capabilities & u64::from(ffi::NXRT_DRIFT_FFI_TENSOR_OPS) != 0
+        && device_info.max_workgroup_bytes >= 2 * 64 * 64 * 4
+        && device_info.max_threads_per_group >= 128
+        && device_info.max_group_size[0] >= 128;
+    let mut split_gates = math29::split::find(graph, &mut skipped_views, project_gate);
     let mut rotary_views = BTreeSet::new();
     let affine = affine_projection::Plan::find(graph);
     for id in order {

@@ -101,15 +101,17 @@ impl Projection {
         })
     }
 
-    pub(super) fn emit(
-        self,
-        g: &Graph,
-        node: &Node,
-        builder: &mut Builder,
-        inputs: &[Value],
-        output: ValueId,
-        subgroup: bool,
-    ) -> Result<Value> {
+    pub(super) fn transposed_product(g: &Graph, node: &Node) -> Option<GemmGeometry> {
+        let plan = Self::parse(g, node)?;
+        if !plan.trans_b || plan.bias {
+            return None;
+        }
+        let geo = plan.geometry(g, node, node.outputs()[0]?).ok()?;
+        // Preserve the standalone projection tile and reduction order.
+        (projection_tile(geo.rows, geo.k, geo.n, 32768) == Some(64)).then_some(geo)
+    }
+
+    fn geometry(&self, g: &Graph, node: &Node, output: ValueId) -> Result<GemmGeometry> {
         let a = logical_shape(g, node.inputs()[0].unwrap())?;
         let b = logical_shape(g, node.inputs()[1].unwrap())?;
         let geo = GemmGeometry::new(&a, &b, false, self.trans_b, true)
@@ -123,8 +125,7 @@ impl Projection {
             elements,
             ..
         } = geo;
-        if inputs.len() != 2 + usize::from(self.bias)
-            || rows == 0
+        if rows == 0
             || [rows * k, n * k, elements]
                 .into_iter()
                 .any(|size| size > i32::MAX as usize)
@@ -134,6 +135,26 @@ impl Projection {
                 "16-bit matrix ports require nonempty tensors within signed index limits",
             ));
         }
+        Ok(geo)
+    }
+
+    pub(super) fn emit(
+        self,
+        g: &Graph,
+        node: &Node,
+        builder: &mut Builder,
+        inputs: &[Value],
+        output: ValueId,
+        subgroup: bool,
+    ) -> Result<Value> {
+        if inputs.len() != 2 + usize::from(self.bias) {
+            return Err(unsupported(
+                node,
+                "expected the declared projection operands",
+            ));
+        }
+        let geo = self.geometry(g, node, output)?;
+        let GemmGeometry { rows, k, n, .. } = geo;
         let mut ports = Vec::new();
         for ((name, value), count) in
             [c"x", c"weights", c"bias"]
