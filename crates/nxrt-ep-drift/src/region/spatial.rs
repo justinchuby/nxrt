@@ -449,22 +449,25 @@ fn pointwise_tiles_require_dense_planes_and_complete_channels() {
 #[test]
 fn tensor_convolution_needs_complete_spatial_and_channel_tiles() {
     for dtype in [nxrt_ir::DataType::Float16, nxrt_ir::DataType::BFloat16] {
-        for (ic, oc, h, w, enabled, expected) in [
-            (32, 64, 4, 8, true, true),
-            (64, 32, 6, 16, true, true),
-            (32, 32, 5, 64, true, true),
-            (16, 32, 4, 32, true, false),
-            (32, 48, 4, 32, true, false),
-            (32, 32, 3, 16, true, false),
-            (32, 32, 4, 36, true, false),
-            (32, 32, 4, 32, false, false),
+        for (batch, ic, oc, h, w, enabled, expected) in [
+            (2, 32, 64, 4, 8, true, true),
+            (1, 32, 64, 3, 32, true, true),
+            (3, 32, 64, 3, 64, true, true),
+            (1, 32, 32, 8, 8, true, true),
+            (2, 64, 32, 6, 16, true, true),
+            (2, 32, 32, 5, 64, true, true),
+            (2, 16, 32, 4, 32, true, false),
+            (2, 32, 48, 4, 32, true, false),
+            (2, 32, 32, 3, 16, true, false),
+            (2, 32, 32, 4, 36, true, false),
+            (2, 32, 32, 4, 32, false, false),
         ] {
             let shape = [1, h, w];
             let program = build_conv3d_half_program(
                 true,
                 true,
                 enabled,
-                2,
+                batch,
                 ic,
                 None,
                 dtype,
@@ -480,9 +483,16 @@ fn tensor_convolution_needs_complete_spatial_and_channel_tiles() {
             assert_eq!(program.code.contains("mpp::tensor_ops::matmul2d"), expected);
             if expected {
                 assert!(program.direct);
+                let tiles = batch * h * w / 32;
+                let pixels = if tiles % 2 == 0 { 64 } else { 32 };
+                assert!(
+                    program
+                        .code
+                        .contains(&format!("matmul2d_descriptor(32, {pixels}, 32,"))
+                );
                 assert_eq!(
                     program.workgroup,
-                    Some(([128, 2 * h * w / 32, oc / 32], [128, 1, 1]))
+                    Some(([128, batch * h * w / pixels, oc / 32], [128, 1, 1]))
                 );
             }
         }
@@ -995,10 +1005,9 @@ MAIN_FUNCTION($0) {{
             format!("args.output.Write(v{k}, {row}, out_oc, {slice}, b);")
         }
     });
-    // Complete 3x3 tiles can feed Metal tensor operations directly. Stage
-    // the three horizontal shifts in local memory, without materializing
-    // im2col or changing the filter layout. The paired-tile capability check
-    // already guarantees room for the 16 KiB of threadgroup storage below.
+    // Keep four SIMD groups and widen the pixel dimension when a second
+    // tile can share all three filter planes. The widest tile needs 12 KiB
+    // of pixels and 6 KiB of filters, within the shared-filter budget.
     if fragment_halos
         && direct
         && share_filter
@@ -1006,53 +1015,64 @@ MAIN_FUNCTION($0) {{
         && oc % 32 == 0
         && [id, od, kd, pd] == [1, 1, 1, 0]
     {
+        let pixels = 32 * tiles_per_group;
+        let slices = 8 * tiles_per_group;
         let code = format!(
             r#"
 MAIN_FUNCTION($0) {{
   int tid = ucl::GetLocalId<0>();
   int ch = tid / 4;
   int sub = tid % 4;
-  int group_y = ucl::GetGroupId<1>();
-  int b = group_y / {y_per_batch};
-  int local_y = group_y % {y_per_batch};
-  int y = (local_y / {x_tiles}) * {tile_rows} + (sub * 8) / {ow};
-  int ox0 = (local_y % {x_tiles}) * 32;
-  int s0 = ox0 / 4 + (sub * 2) % {src_slices};
   int oc0 = ucl::GetGroupId<2>() * 32;
   int out_oc = oc0 + ch;
   int od_idx = 0;
-  int oy = y;
+  int batch_id[{tiles_per_group}], row[{tiles_per_group}], slice[{tiles_per_group}];
+  #pragma unroll
+  for (int tile = 0; tile < {tiles_per_group}; ++tile) {{
+    int group_y = ucl::GetGroupId<1>() * {spatial_parts} + tile % {spatial_parts}
+                + (tile / {spatial_parts}) * ({y_groups} / {batch_parts});
+    int local_y = group_y % {y_per_batch};
+    batch_id[tile] = group_y / {y_per_batch};
+    row[tile] = (local_y / {x_tiles}) * {tile_rows} + (sub * 8) / {ow};
+    slice[tile] = (local_y % {x_tiles}) * 8 + (sub * 2) % {src_slices};
+  }}
   device const ushort* w_ptr = reinterpret_cast<device const ushort*>(args.weights.GetHandle());
   device const {sram_ty}4* x_ptr = reinterpret_cast<device const {sram_ty}4*>(args.src.GetHandle());
-  threadgroup {sram_ty}4 X[3][32][8];
+  alignas(16) threadgroup {sram_ty}4 X[3][32][{slices}];
   threadgroup {sram_ty} W[3][32][32];
-  threadgroup float4 C[32][8];
+
   using Matrix = tensor<threadgroup {sram_ty}, dextents<int32_t, 2>, tensor_inline>;
-  auto shape = dextents<int32_t, 2>(32, 32);
+  auto shape = dextents<int32_t, 2>({pixels}, 32);
   mpp::tensor_ops::matmul2d<
-      mpp::tensor_ops::matmul2d_descriptor(32, 32, 32, false, false, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
+      mpp::tensor_ops::matmul2d_descriptor(32, {pixels}, 32, false, false, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
       execution_simdgroups<4>> mm;
   auto acc = mm.get_destination_cooperative_tensor<Matrix, Matrix, float>();
   for (int i = 0; i < acc.get_capacity(); ++i) {{
     if (acc.is_valid_element(i)) acc[i] = 0.0f;
   }}
   for (int fy = 0; fy < 3; ++fy) {{
-    int iy = y + fy - 1;
-    bool valid = iy >= 0 && iy < {ih};
-    // Only skip a row when the entire workgroup agrees about its validity.
-    if ({tile_rows} == 1 && !valid) continue;
+    // Only skip a tap when every thread and tile has the same row.
+    int first_y = row[0] + fy - 1;
+    if ({distinct_rows} == 0 && (first_y < 0 || first_y >= {ih})) continue;
     for (int ic0 = 0; ic0 < {ic}; ic0 += 32) {{
-      int base = ((b * {ic} + ic0 + ch) * {ih} + iy) * {src_slices} + s0;
-      {sram_ty}4 a = valid ? x_ptr[base] : {sram_ty}4(0);
-      {sram_ty}4 z = valid ? x_ptr[base + 1] : {sram_ty}4(0);
-      {sram_ty} left = valid && s0 > 0 ? x_ptr[base - 1].w : {zero_sram};
-      {sram_ty} right = valid && s0 + 2 < {src_slices} ? x_ptr[base + 2].x : {zero_sram};
-      X[0][ch][2 * sub] = {sram_ty}4(left, a.xyz);
-      X[0][ch][2 * sub + 1] = {sram_ty}4(a.w, z.xyz);
-      X[1][ch][2 * sub] = a;
-      X[1][ch][2 * sub + 1] = z;
-      X[2][ch][2 * sub] = {sram_ty}4(a.yzw, z.x);
-      X[2][ch][2 * sub + 1] = {sram_ty}4(z.yzw, right);
+      #pragma unroll
+      for (int tile = 0; tile < {tiles_per_group}; ++tile) {{
+        int b = batch_id[tile], s0 = slice[tile];
+        int col = 8 * tile + 2 * sub;
+        int iy = row[tile] + fy - 1;
+        bool valid = iy >= 0 && iy < {ih};
+        int base = ((b * {ic} + ic0 + ch) * {ih} + iy) * {src_slices} + s0;
+        {sram_ty}4 a = valid ? x_ptr[base] : {sram_ty}4(0);
+        {sram_ty}4 z = valid ? x_ptr[base + 1] : {sram_ty}4(0);
+        {sram_ty} left = valid && s0 > 0 ? x_ptr[base - 1].w : {zero_sram};
+        {sram_ty} right = valid && s0 + 2 < {src_slices} ? x_ptr[base + 2].x : {zero_sram};
+        X[0][ch][col] = {sram_ty}4(left, a.xyz);
+        X[0][ch][col + 1] = {sram_ty}4(a.w, z.xyz);
+        X[1][ch][col] = a;
+        X[1][ch][col + 1] = z;
+        X[2][ch][col] = {sram_ty}4(a.yzw, z.x);
+        X[2][ch][col + 1] = {sram_ty}4(z.yzw, right);
+      }}
       int lane = tid % 32;
       #pragma unroll
       for (int i = 0; i < 8; ++i) {{
@@ -1064,22 +1084,30 @@ MAIN_FUNCTION($0) {{
       ucl::SyncThreads<WorkGroup, Local>();
       #pragma unroll
       for (int fx = 0; fx < 3; ++fx) {{
-        auto weights = Matrix(&W[fx][0][0], shape);
+        auto weights = Matrix(&W[fx][0][0], dextents<int32_t, 2>(32, 32));
         auto pixels = Matrix(reinterpret_cast<threadgroup {sram_ty}*>(&X[fx][0][0]), shape);
         mm.run(weights, pixels, acc);
       }}
       ucl::SyncThreads<WorkGroup, Local>();
     }}
   }}
+  // The final workgroup barrier retired all pixel reads. The FP32
+  // output occupies two of the three aligned half-precision planes.
+  threadgroup float4* C = reinterpret_cast<threadgroup float4*>(&X[0][0][0]);
   auto dst = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(
-      reinterpret_cast<threadgroup float*>(&C[0][0]), shape);
+      reinterpret_cast<threadgroup float*>(C), shape);
   acc.store(dst);
   ucl::SyncThreads<WorkGroup, Local>();
   float b_val = {bias_epilogue};
-  float4 v0 = C[ch][2 * sub] + b_val;{repair_v0}
-  float4 v1 = C[ch][2 * sub + 1] + b_val;{repair_v1}
-  {store0}
-  {store1}
+  #pragma unroll
+  for (int tile = 0; tile < {tiles_per_group}; ++tile) {{
+    int b = batch_id[tile], s0 = slice[tile], y = row[tile], oy = y;
+    int index = ch * {slices} + 8 * tile + 2 * sub;
+    float4 v0 = C[index] + b_val;{repair_v0}
+    float4 v1 = C[index + 1] + b_val;{repair_v1}
+    {store0}
+    {store1}
+  }}
 }}
 "#
         );
@@ -1087,7 +1115,7 @@ MAIN_FUNCTION($0) {{
             direct,
             code,
             output_shape,
-            workgroup: Some(([128, y_groups, z_groups], [128, 1, 1])),
+            workgroup: Some(([128, y_groups / tiles_per_group, z_groups], [128, 1, 1])),
         };
     }
     let code = if (use_native_half_mma || sw == 2) && !pair_rows {
