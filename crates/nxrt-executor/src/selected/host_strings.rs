@@ -167,6 +167,7 @@ impl Executor {
                 self.ep.as_ref(),
                 [None; DeviceGraphSlot::COUNT],
                 None,
+                None,
             )?;
             self.kernel_bindings[pi] = Some(key);
             kernel

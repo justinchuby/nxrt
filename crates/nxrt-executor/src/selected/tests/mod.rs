@@ -1078,6 +1078,7 @@ fn readiness_exhaustion_rejects_before_kernel_publication_and_stays_exhausted() 
             ep.as_ref(),
             [None; DeviceGraphSlot::COUNT],
             None,
+            None,
         ) {
             Ok(_) => panic!("readiness exhaustion must fail closed"),
             Err(error) => error,

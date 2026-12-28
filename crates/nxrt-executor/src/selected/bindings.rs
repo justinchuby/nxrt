@@ -1332,6 +1332,7 @@ impl Executor {
                         execution_resources: self.execution_resources.as_ref(),
                         inputs: &self.plan[pi].inputs,
                     }),
+                None,
             )?;
             self.kernel_bindings[pi] = Some(key);
         }

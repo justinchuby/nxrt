@@ -341,7 +341,7 @@ impl Executor {
         // publish its executor-scoped producers, then require an honest
         // provider terminal outcome. Pending or failed finalization returns
         // before buffers are bound and before eager, capture, or replay work.
-        self.ensure_provider_artifacts_ready(&resolved)?;
+        self.ensure_provider_artifacts_ready(&resolved, None)?;
         // Compilation/finalization can retire a previously witnessed instance.
         // Refresh only after those mutations, before dispatch can consume a floor.
         if mode == RunMode::Eager

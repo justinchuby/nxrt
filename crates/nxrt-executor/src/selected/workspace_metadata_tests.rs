@@ -1077,6 +1077,7 @@ impl RebindFixture {
             self.provider.as_ref(),
             self.tokens,
             request,
+            None,
         )?;
         Ok((
             cached.kernel() as *const dyn Kernel as *const () as usize,

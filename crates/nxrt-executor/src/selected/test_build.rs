@@ -133,21 +133,22 @@ fn build_selected(
             default_host_provider: Some(auto_detect_cpu_ep),
             child_compiler: child_policy(require_cuda, log_growing_symbols),
         },
-        Some(&|request| {
-            if require_cuda {
-                return Err(RuntimeError::Composition(Box::new(
+        Some(if require_cuda {
+            FallbackAuthorizer::Reject(|report| {
+                RuntimeError::Composition(Box::new(
                     nxrt_session::SessionError::HeterogeneousPlacementRequired {
-                        unsupported_nodes: request.report.to_string(),
+                        unsupported_nodes: report.to_string(),
                     },
-                )));
-            }
-            match request.fallback {
+                ))
+            })
+        } else {
+            FallbackAuthorizer::Rebind(&|request| match request.fallback {
                 Some(ep) => {
                     validate_cpu_fallback(ep.as_ref())?;
                     Ok(Arc::clone(ep))
                 }
                 None => auto_detect_cpu_ep(),
-            }
+            })
         }),
     )
 }

@@ -1059,6 +1059,7 @@ impl Executor {
                         execution_resources: ctx.execution_resources,
                         inputs,
                     }),
+                    None,
                 )?;
                 kernel_bindings[pi] = Some(key);
                 compiled

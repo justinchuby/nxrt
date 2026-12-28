@@ -1,17 +1,18 @@
 use super::*;
 use nxrt_ep_api::resources::ExecutionResources;
 
-/// A placement candidate may consult its caller before switching providers.
+/// Only a candidate that can switch providers needs a pristine source copy.
 /// An assigned region has no authorizer and cannot reopen placement.
-pub type FallbackAuthorizer<'a> =
-    &'a dyn Fn(FallbackRequest<'_>) -> Result<Arc<dyn ExecutionProvider>>;
+pub enum FallbackAuthorizer<'a> {
+    Reject(fn(&ExecutionProviderFallbackReport) -> RuntimeError),
+    Rebind(&'a dyn Fn(FallbackRequest<'_>) -> Result<Arc<dyn ExecutionProvider>>),
+}
 
 pub struct FallbackRequest<'a> {
     pub before_provider_passes: &'a Graph,
     pub requested: &'a Arc<dyn ExecutionProvider>,
     pub fallback: Option<&'a Arc<dyn ExecutionProvider>>,
     pub limits: &'a nxrt_loader::OnnxLoadLimits,
-    pub report: &'a ExecutionProviderFallbackReport,
 }
 
 fn candidate_preparation_error(
@@ -89,7 +90,7 @@ pub(super) fn prepare(
         bind_execution_resources(ep.as_ref(), &weights, execution_resources.as_ref())?;
 
     let has_source_bodies = !graph.subgraphs().is_empty();
-    let execution_provider_fallback_report = place_graph(
+    let selection = place_graph(
         &mut graph,
         &weights,
         &mut ep,
@@ -137,11 +138,11 @@ pub(super) fn prepare(
         }))
     };
     Ok(PreparedProviderGraph {
+        selection,
         graph: crate::SelectedGraph::prepared(graph, weights, shared_weights),
         ep,
         fallback_ep,
         execution_resources,
-        execution_provider_fallback_report,
         load_limits,
         node_state_scope,
         log_growing_symbols: options.log_growing_symbols,
@@ -181,7 +182,7 @@ fn place_graph(
     execution_resources: Option<&Arc<ExecutionResources>>,
     inherits_node_state: bool,
     authorize_fallback: Option<FallbackAuthorizer<'_>>,
-) -> Result<Option<ExecutionProviderFallbackReport>> {
+) -> Result<ProviderSelection> {
     let &SelectedBuildOptions {
         require_cuda,
         ordered_probe,
@@ -197,7 +198,9 @@ fn place_graph(
     // Save the source before any provider-owned work, including weight
     // derivation. A fallback must see the same graph as the first provider.
     let probe_fallback = authorize_fallback.is_some() && ep.device_type() == DeviceType::Cuda;
-    let graph_before_ep_passes = probe_fallback.then(|| graph.clone());
+    let graph_before_ep_passes = (probe_fallback
+        && matches!(authorize_fallback, Some(FallbackAuthorizer::Rebind(_))))
+    .then(|| graph.clone());
     optimize_candidate(
         graph,
         ep.as_ref(),
@@ -272,6 +275,19 @@ fn place_graph(
     rewrite_kv_capacity_appends(graph, ep.as_ref());
     // An assigned region goes straight to real scoped compilation. A
     // speculative factory probe could publish a second set of artifacts.
+    // Only a static root eagerly materializes all of its leaf kernels.
+    // Capture factories after the last rewrite and keep them build-local.
+    let mut admitted = (probe_fallback
+        && graph.values().iter().all(|(_, value)| {
+            value
+                .tensor_shape()
+                .is_some_and(|shape| nxrt_ir::is_fully_static(shape))
+        }))
+    .then(|| {
+        Box::new(crate::kernel::AdmittedLeaves::new(
+            artifact_transaction.scope(),
+        ))
+    });
     let mut execution_provider_fallback_report = if probe_fallback {
         cuda_fallback_report(
             graph,
@@ -279,6 +295,7 @@ fn place_graph(
             artifact_transaction.scope(),
             ordered_probe,
             require_cuda,
+            admitted.as_deref_mut(),
         )?
     } else {
         None
@@ -289,6 +306,12 @@ fn place_graph(
     if let (Some(authorize_fallback), Some(report)) =
         (authorize_fallback, &mut execution_provider_fallback_report)
     {
+        // A decline cannot transfer a kernel or its generation to the replacement.
+        drop(admitted.take());
+        let authorize_fallback = match authorize_fallback {
+            FallbackAuthorizer::Reject(decline) => return Err(decline(report)),
+            FallbackAuthorizer::Rebind(authorize) => authorize,
+        };
         let graph_before_ep_passes = graph_before_ep_passes.ok_or_else(|| {
             RuntimeError::Ep(EpError::KernelFailed(
                 "fallback requested without a source graph".into(),
@@ -299,7 +322,6 @@ fn place_graph(
             requested: ep,
             fallback: fallback_ep,
             limits,
-            report,
         })?;
         artifact_transaction.rebind(Arc::clone(&cpu))?;
         *graph = graph_before_ep_passes;
@@ -351,5 +373,8 @@ fn place_graph(
         );
     }
     drop(placement_span);
-    Ok(execution_provider_fallback_report)
+    Ok(match execution_provider_fallback_report {
+        Some(report) => ProviderSelection::Replaced(report),
+        None => ProviderSelection::Original(admitted),
+    })
 }

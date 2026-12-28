@@ -287,13 +287,68 @@ impl<'a> KernelCompilation<'a> {
         Ok(PreparedKernelCompilation {
             spec: self,
             artifacts,
+            admitted: None,
             graph_context,
             graph_constants,
         })
     }
 }
 
+/// Unpublished leaf factories from one finalized root graph. This owner
+/// never enters a live executor, a child graph or another artifact scope.
+pub(crate) struct AdmittedLeaves {
+    scope: ArtifactScope,
+    leaves: crate::FastMap<NodeId, AdmittedLeaf>,
+}
+
+struct AdmittedLeaf {
+    shapes: Vec<Vec<usize>>,
+    opset: u64,
+    kernel: Box<dyn Kernel>,
+}
+
+impl AdmittedLeaves {
+    pub(crate) fn new(scope: ArtifactScope) -> Self {
+        Self {
+            scope,
+            leaves: Default::default(),
+        }
+    }
+
+    pub(crate) fn insert(
+        &mut self,
+        id: NodeId,
+        shapes: Vec<Vec<usize>>,
+        opset: u64,
+        kernel: Box<dyn Kernel>,
+    ) {
+        self.leaves.insert(
+            id,
+            AdmittedLeaf {
+                shapes,
+                opset,
+                kernel,
+            },
+        );
+    }
+
+    fn take(
+        &mut self,
+        scope: ArtifactScope,
+        id: NodeId,
+        shapes: &[Vec<usize>],
+        opset: u64,
+    ) -> Option<Box<dyn Kernel>> {
+        if scope != self.scope {
+            return None;
+        }
+        let leaf = self.leaves.remove(&id)?;
+        (leaf.opset == opset && leaf.shapes == shapes).then_some(leaf.kernel)
+    }
+}
+
 pub struct PreparedKernelCompilation<'a> {
+    admitted: Option<Box<dyn Kernel>>,
     spec: KernelCompilation<'a>,
     artifacts: &'a CompiledProviderArtifacts,
     graph_context: Option<GraphRebindContext>,
@@ -301,6 +356,17 @@ pub struct PreparedKernelCompilation<'a> {
 }
 
 impl PreparedKernelCompilation<'_> {
+    pub(crate) fn adopt_leaf(&mut self, leaves: &mut AdmittedLeaves) {
+        if !self.is_graph_kernel() {
+            self.admitted = leaves.take(
+                self.artifacts.scope(),
+                self.spec.node_id,
+                self.spec.input_shapes,
+                self.spec.opset,
+            );
+        }
+    }
+
     pub fn is_graph_kernel(&self) -> bool {
         self.graph_context.is_some()
     }
@@ -318,6 +384,7 @@ impl PreparedKernelCompilation<'_> {
         let Self {
             spec,
             artifacts,
+            admitted,
             graph_context,
             graph_constants,
         } = self;
@@ -348,8 +415,9 @@ impl PreparedKernelCompilation<'_> {
         {
             return Err(unsupported_op(node, node_id, opset, ep.name(), reason));
         }
-        let compiled = match graph_request {
-            Some(request) => {
+        let compiled = match (graph_request, admitted) {
+            (None, Some(kernel)) => Ok(kernel),
+            (Some(request), _) => {
                 let resolver =
                     crate::WeightStoreInitializerResolver(request.source.weights().as_ref());
                 let scope = artifacts.scope();
@@ -370,7 +438,7 @@ impl PreparedKernelCompilation<'_> {
                     opset,
                 )
             }
-            None => ep.get_kernel_for_executor(
+            (None, None) => ep.get_kernel_for_executor(
                 artifacts.scope().provider(),
                 artifacts.scope().executor(),
                 artifacts.scope().generation(),
@@ -481,6 +549,41 @@ fn unsupported_op(
 mod tests {
     use super::*;
     use crate::ArtifactBuildTransaction;
+
+    #[test]
+    fn admitted_leaf_is_single_use_and_requires_the_original_geometry_and_generation() {
+        use nxrt_ep_api::ExecutionProvider;
+        let provider = Arc::new(
+            nxrt_ep_cpu::CpuExecutionProvider::initialized_with_resources(Default::default())
+                .unwrap(),
+        );
+        let mut transaction = ArtifactBuildTransaction::begin(provider.clone()).unwrap();
+        let scope = transaction.scope();
+        let other = ArtifactBuildTransaction::begin(provider.clone()).unwrap();
+        let node = Node::new(NodeId(3), "Relu", vec![], vec![]);
+        let shapes = vec![vec![1, 4]];
+        let mut leaves = AdmittedLeaves::new(scope);
+        let add = |leaves: &mut AdmittedLeaves| {
+            let kernel = provider.get_kernel(&node, &shapes, 17).unwrap();
+            leaves.insert(node.id(), shapes.clone(), 17, kernel);
+        };
+        add(&mut leaves);
+        assert!(leaves.take(other.scope(), node.id(), &shapes, 17).is_none());
+        assert!(leaves.take(scope, NodeId(4), &shapes, 17).is_none());
+        assert!(leaves.take(scope, node.id(), &shapes, 17).is_some());
+        assert!(leaves.take(scope, node.id(), &shapes, 17).is_none());
+        add(&mut leaves);
+        assert!(leaves.take(scope, node.id(), &[vec![4, 1]], 17).is_none());
+        add(&mut leaves);
+        assert!(leaves.take(scope, node.id(), &shapes, 18).is_none());
+        add(&mut leaves);
+        transaction.rebind(provider.clone()).unwrap();
+        assert!(
+            leaves
+                .take(transaction.scope(), node.id(), &shapes, 17)
+                .is_none()
+        );
+    }
 
     #[test]
     fn graph_rebind_requires_the_same_owned_source_node_and_generation() {

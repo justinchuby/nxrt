@@ -1860,7 +1860,8 @@ fn executor_pin_fixed_capacity_kv_admits_gqa() {
                 exec.ep.as_ref(),
                 [None; DeviceGraphSlot::COUNT],
                 None,
-            )
+            None,
+)
             .unwrap();
         exec.kernel_bindings[pi] = Some(key.clone());
         key

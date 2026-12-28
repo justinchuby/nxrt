@@ -3875,6 +3875,7 @@ fn coverage_collector_surfaces_ep_decline_reason() {
         &mut issues,
         false,
         false,
+        None,
     )
     .unwrap();
 
@@ -3940,7 +3941,7 @@ fn cuda_coverage_report_groups_all_distinct_failure_classes_deterministically() 
     let transaction = ArtifactBuildTransaction::begin(ep.clone()).unwrap();
     let artifact_config = transaction.scope();
     let report = || {
-        cuda_fallback_report(&graph, ep.as_ref(), artifact_config, false, false)
+        cuda_fallback_report(&graph, ep.as_ref(), artifact_config, false, false, None)
             .unwrap()
             .expect("CUDA declines must produce a fallback report")
             .to_string()
