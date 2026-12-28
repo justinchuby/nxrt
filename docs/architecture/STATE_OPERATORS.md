@@ -280,6 +280,37 @@ before publishing. For the same guard on local steps use `plan_step` on
 the original program. Direct program methods leave publication and
 matching results to reservations entirely to the caller.
 
+### Recovering without moving the writer first
+
+A device can lose access to a bank even when its layout still looks
+shareable. If recovery depends on an independent copy, select it explicitly
+instead of probing the old bank. Save the copy while the version is healthy.
+
+```rust,ignore
+let saved = current.host_checkpoint(&host, bytes)?;
+// Later, after a device failure or an explicit change of placement.
+let ticket = head.reserve(saved.version())?;
+let step = target.plan_step_from_checkpoint(ticket, &saved)?;
+let limits = ResidentTransferLimits { host_staging: 0, device_inputs: bytes };
+let ready = step.stage(&host, limits, &inputs, &mut private_outputs)?;
+let committed = ready.publish()?;
+```
+
+This path checks the named slots and reads only the Host checkpoint.
+It needs an input and an output bank. If the target already has a copy
+prepared by `replicate`, use `target.plan_step_from_replica(ticket, &copy)`.
+A local copy needs only a free output bank and no transfer allowance.
+For another device the normal route selection applies to the *selected*
+copy, including its own standby or a budgeted readback. Inspect
+`step.transfer()` before dispatch. A shared bank can fail with its producer.
+The caller must select a copy that survived the failure.
+
+Both paths require the same lineage and epoch as the reservation. A fork
+with equal data or a historical checkpoint cannot repair a newer version.
+No failed attempt installs an intermediate input or silently tries another
+source. To move the writer without running a step, use the idle takeover
+operations below.
+
 ### Cancelling a fixed bundle without blocking the caller
 
 Cancelling revokes the right to publish immediately. A device may still be

@@ -2829,7 +2829,25 @@ fn fixed_banks_cross_compiled_transitions_under_one_authority() -> Result<()> {
         .err()
         .unwrap();
     assert!(busy.to_string().contains("2 free banks"), "{busy}");
+    // The independent copy already occupies the input bank. Only the
+    // successor needs space. No upload or Host staging is admitted.
+    let ticket = head.reserve(old.version())?;
+    let cancel = ticket.cancellation();
+    let recover = isolated.plan_step_from_replica(ticket, &copied)?;
+    assert_eq!(recover.transfer(), ResidentTransfer::Shared { bytes: 64 });
+    let pending = recover.submit(&allocator, Default::default(), &[view(&fill(2.))])?;
     drop(copied);
+    let ready = pending.finish(&mut [out(&mut y)])?;
+    assert_eq!(y, expected_y);
+    cancel.cancel();
+    assert!(matches!(
+        ready.publish(),
+        Err(nxrt_session::SessionError::StateConflict(
+            StateConflict::Cancelled
+        ))
+    ));
+    assert!(std::ptr::eq(head.pin()?.get(), old.get()));
+    assert_eq!(isolated.availability()?, free);
     // Retry after capacity returns. Discarding the completed destination
     // step must leave the old program and writer usable.
     let private = isolated.plan_step(head.reserve(old.version())?)?.stage(
@@ -2842,6 +2860,33 @@ fn fixed_banks_cross_compiled_transitions_under_one_authority() -> Result<()> {
     assert!(std::ptr::eq(head.pin()?.get(), old.get()));
     drop((private, isolated));
     other.check(0);
+    // A caller that distrusts the old bank can bypass an otherwise
+    // compatible sharing path. Commit one independent fork from Host.
+    let branch = old.fork();
+    let initial = branch.pin()?;
+    let saved = initial.host_checkpoint(&allocator, 64)?;
+    let recover = mul.plan_step_from_checkpoint(branch.reserve(initial.version())?, &saved)?;
+    assert_eq!(
+        recover.transfer(),
+        ResidentTransfer::Checkpoint { upload_bytes: 64 }
+    );
+    let candidate = recover.stage(
+        &allocator,
+        ResidentTransferLimits {
+            host_staging: 0,
+            device_inputs: 64,
+        },
+        &[view(&fill(2.))],
+        &mut [out(&mut y)],
+    )?;
+    assert!(std::ptr::eq(branch.pin()?.get(), initial.get()));
+    let commit = candidate.publish()?;
+    let (mut a, mut b) = (fill(0.), fill(0.));
+    commit.get().read(&mut [out(&mut a), out(&mut b)])?;
+    assert_eq!((a, b, y), (expected_a, expected_b, expected_y));
+    assert_eq!(commit.version().epoch(), 1);
+    assert!(std::ptr::eq(head.pin()?.get(), old.get()));
+    drop((commit, saved, initial, branch));
     // The target has room for one successor but no additional input.
     let neighbor = mul.seed(&[view(&fill(0.)), view(&fill(1.))])?;
     assert_eq!(mul.availability()?.unwrap().free_banks, 1);

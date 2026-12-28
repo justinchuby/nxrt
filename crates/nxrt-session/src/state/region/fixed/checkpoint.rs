@@ -324,6 +324,18 @@ impl VersionPin<StateSlots> {
 }
 
 impl FixedBundleProgram {
+    // Compare only logical bindings. Recovery from a checkpoint must
+    // never ask a provider to open or share the original snapshot.
+    pub(super) fn matches_slot_order(&self, base: &FixedBundleVersion) -> Result<bool> {
+        let (Some(from), Some(to)) = (&base.origin.slots, &self.origin.slots) else {
+            return Err(rejected(
+                "local fixed bundle cannot cross programs. Bind named slots on both programs"
+                    .into(),
+            ));
+        };
+        to.matches_order(from)
+    }
+
     /// Pin the same completed bank for use on this program without an
     /// upload. Both programs must authorize the same ordered logical slots.
     /// A different physical order or EP decline returns None. Use a Host checkpoint
@@ -336,13 +348,7 @@ impl FixedBundleProgram {
         if Arc::ptr_eq(&base.origin, &self.origin) {
             return Ok(Some(source.clone()));
         }
-        let (Some(from), Some(to)) = (&base.origin.slots, &self.origin.slots) else {
-            return Err(rejected(
-                "local fixed bundle cannot cross programs. Bind named slots on both programs"
-                    .into(),
-            ));
-        };
-        if !to.matches_order(from)? || self.device() != base.origin.device {
+        if !self.matches_slot_order(base)? || self.device() != base.origin.device {
             return Ok(None);
         }
         Ok(self.kernel.share_snapshot(&*base.value).map(|shared| {
