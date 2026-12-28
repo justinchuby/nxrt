@@ -18,6 +18,30 @@ pub(super) struct Payload {
 }
 
 impl ResidentState {
+    // Resolve once per plan. Contention and ordinary in-flight work do not
+    // prove a lost fence. Transfer admission still checks the chosen runtime.
+    pub(super) fn preferred_standby(
+        &self,
+        target: Option<&ResidentFeedbackSession>,
+    ) -> Option<&Arc<Self>> {
+        let Some(Recovery::Device(saved)) = &self.recovery else {
+            return None;
+        };
+        if let Some(target) = target {
+            if HandoffInput::Device(self).shares_with(target) {
+                return None;
+            }
+            if HandoffInput::Device(saved).shares_with(target) {
+                return Some(saved);
+            }
+        }
+        matches!(self.layout.stream.is_quarantined(), Ok(true)).then_some(saved)
+    }
+
+    fn checkpoint_source(&self) -> &Self {
+        self.preferred_standby(None).map_or(self, Arc::as_ref)
+    }
+
     /// Retained Host payload for a complete checkpoint, excluding allocator overhead.
     /// This query uses only the binding metadata and makes no Device calls.
     pub fn checkpoint_bytes(&self) -> Result<usize> {
@@ -69,7 +93,8 @@ impl ResidentPin {
     }
 
     /// Check the byte limit and reserve every final Host tensor before
-    /// reading any state. The resulting pin retains neither
+    /// reading any state. A Device standby supplies the snapshot if the
+    /// primary is already quarantined. The resulting pin retains neither
     /// the source allocations nor the Device plan.
     pub fn host_checkpoint(
         &self,
@@ -77,7 +102,7 @@ impl ResidentPin {
         host_limit: usize,
     ) -> Result<VersionPin<TensorState>> {
         self.get().admit_checkpoint(host_limit)?;
-        Ok(self.verified_replica(self.get().download(host)?))
+        Ok(self.verified_replica(self.get().checkpoint_source().download(host)?))
     }
 
     /// Start capturing the current head one slot at a time. A new commit,
@@ -91,10 +116,12 @@ impl ResidentPin {
     ) -> Result<PendingHostCheckpoint<'a>> {
         head.check_replica_source(self)?;
         self.get().admit_checkpoint(host_limit)?;
+        let source = self.get().checkpoint_source();
         Ok(PendingHostCheckpoint {
             head,
             expected: self,
-            readback: self.get().readback(host),
+            source,
+            readback: source.readback(host),
         })
     }
 }
@@ -105,13 +132,14 @@ impl ResidentPin {
 pub struct PendingHostCheckpoint<'a> {
     head: &'a ResidentHandle,
     expected: &'a ResidentPin,
+    source: &'a ResidentState,
     readback: Readback<'a>,
 }
 
 impl PendingHostCheckpoint<'_> {
     /// Next slot in schema order and its Host payload size in bytes.
     pub fn next_slot(&self) -> (&str, usize) {
-        self.readback.next_slot(self.expected.get())
+        self.readback.next_slot(self.source)
     }
 
     /// Complete one synchronous read directly into its final Host tensor.
@@ -120,9 +148,10 @@ impl PendingHostCheckpoint<'_> {
         let Self {
             head,
             expected,
+            source,
             readback,
         } = self;
-        let next = readback.advance(expected.get(), || {
+        let next = readback.advance(source, || {
             head.check_replica_source(expected)?;
             Ok(())
         })?;
@@ -130,10 +159,11 @@ impl PendingHostCheckpoint<'_> {
             ControlFlow::Continue(readback) => ControlFlow::Continue(Self {
                 head,
                 expected,
+                source,
                 readback,
             }),
             ControlFlow::Break(slots) => {
-                ControlFlow::Break(expected.verified_replica(expected.get().finish_readback(slots)))
+                ControlFlow::Break(expected.verified_replica(source.finish_readback(slots)))
             }
         })
     }
@@ -427,10 +457,9 @@ pub(super) enum HandoffInput<'a> {
 }
 
 impl<'a> HandoffInput<'a> {
-    /// Recovery belongs to this immutable value. Only an alias on the
-    /// destination runtime or a completed Host copy saves a bridge.
     /// A changed prefix needs new backing even on the same runtime.
-    pub(super) fn preferred(
+    /// This per-slot choice must depend only on immutable inputs.
+    pub(super) fn primary_or_host(
         state: &'a ResidentState,
         target: &ResidentFeedbackSession,
         growing: bool,
@@ -441,9 +470,6 @@ impl<'a> HandoffInput<'a> {
         }
         match &state.recovery {
             Some(Recovery::Host(saved)) => Self::Host(saved),
-            Some(Recovery::Device(saved)) if Self::Device(saved).shares_with(target) => {
-                Self::Device(saved)
-            }
             _ => primary,
         }
     }
@@ -559,11 +585,16 @@ impl ResidentFeedbackSession {
     /// Match slots by their shared schema, independently of the two graphs'
     /// port orders. Equal labels or a common device ordinal grant no access.
     /// Prefer shared primary or standby inputs, then a retained Host
-    /// checkpoint, before requesting a readback. Explicit sources override
+    /// checkpoint. A quarantined primary can bridge from its Device
+    /// standby even to a third runtime. Explicit sources override
     /// this choice. No provider call is retried on a different route.
     pub fn plan_handoff<'a>(&'a self, source: &'a ResidentPin) -> Result<ResidentHandoff<'a>> {
         let mut route = self.direct_handoff(source)?;
-        route.input = HandoffInput::preferred(source.get(), self, false);
+        let state = source.get();
+        route.input = match state.preferred_standby(Some(self)) {
+            Some(saved) => HandoffInput::Device(saved),
+            None => HandoffInput::primary_or_host(state, self, false),
+        };
         Ok(route)
     }
 

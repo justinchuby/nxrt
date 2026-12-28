@@ -2860,7 +2860,15 @@ applicable route before reserving any storage.
 | Primary already on the destination runtime | Share the primary buffers |
 | Committed Device standby on the destination runtime | Share standby buffers and retire its standby role on installation |
 | Committed Host checkpoint | Upload directly from retained storage |
-| Other cases, including a standby on an unrelated runtime | Bridge from the primary with explicit transfer limits |
+| Quarantined primary and a committed Device standby on a third runtime | Bridge from the standby with explicit transfer limits |
+| Other cases | Bridge from the primary with explicit transfer limits |
+
+A busy primary or a contended health check does not trigger failover. A
+plan fixes its source before costing, including across pauses. If a
+sibling loses a fence before the next read, discard the failed plan and
+plan again. The new plan can use the standby. Both source and destination
+still need to pass the usual access checks. A failed destination needs
+replacement even when the input is available elsewhere.
 
 Explicit `with_replica` and `with_checkpoint` select the exact supplied
 copy, with the same lineage, epoch, spec and concrete shapes. For example,
@@ -2990,7 +2998,10 @@ runtime. When this failure must be recoverable, keep a
 [`VersionPin<TensorState>`](../../crates/nxrt-session/src/state/feedback/resident/handoff.rs)
 at a healthy commit boundary. If this version came from Host, keep its
 original pin. Otherwise download a complete copy before losing the device.
-Neither case pins the Device allocations.
+If the primary is already quarantined, `host_checkpoint` and
+`prefetch_checkpoint` can read a Device standby committed with this pin.
+The live prefetch still checks the original head between reads. A completed
+Host checkpoint retains no Device allocations.
 For a replacement with a larger capacity, [grow directly from that
 checkpoint](#recover-directly-on-a-larger-profile) instead of installing
 an equal-shape replica first.
@@ -3605,6 +3616,11 @@ the ticket's base supplies the growing prefixes without a Device read.
 Unchanged slots can still share the primary's backing on the target
 runtime. Otherwise they upload directly from the same checkpoint. A
 Device standby on the destination runtime can also supply the inputs.
+After primary quarantine a new plan can read the standby directly for
+growth on a third runtime. The caller need not first install the standby
+as primary or materialize a complete Host checkpoint. Only the first
+successful step on the larger profile advances the version.
+
 Every slot comes from the same immutable value. The planner never consults
 another branch or searches for a similarly shaped checkpoint.
 

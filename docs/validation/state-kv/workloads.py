@@ -76,6 +76,8 @@ CASES = {
         "state::feedback::resident::tests::growth::standby::failed_checkpoint_upload_never_retries_from_primary",
         "state::feedback::resident::tests::growth::standby::synchronous_device_copies_reserve_every_input_before_io",
         "state::feedback::resident::tests::growth::standby::lost_publish_result_keeps_host_checkpoint_through_primary_failure",
+        "state::feedback::resident::tests::growth::standby::quarantine_unlocks_standby_for_new_handoffs_and_snapshots",
+        "state::feedback::resident::tests::growth::standby::growth_replans_from_standby_only_after_discarding_partial_transfer",
         "state::feedback::resident::tests::growth::standby::lost_publish_result_keeps_standby_through_primary_failure",
         "state::feedback::resident::tests::growth::standby::retained_checkpoint_follows_the_pin_across_forks_promotion_and_relocation",
         "state::feedback::resident::tests::growth::standby::replica_takeover_preserves_the_committed_host_standby",

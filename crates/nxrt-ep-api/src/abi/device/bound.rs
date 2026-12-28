@@ -418,8 +418,12 @@ impl DispatchScratch {
 pub(super) struct DispatchReservation<'a>(Option<&'a DeviceBoundary>);
 
 impl DeviceBoundary {
+    fn is_quarantined(&self) -> Result<bool> {
+        Ok(*self.try_transaction()? == DeviceTransaction::Quarantined)
+    }
+
     pub(in crate::abi) fn ensure_not_quarantined(&self) -> Result<()> {
-        if *self.try_transaction()? == DeviceTransaction::Quarantined {
+        if self.is_quarantined()? {
             return Err(kernel_error(
                 "Device runtime is Quarantined after an unproven fence. Discard the candidate and restore a checkpoint on a healthy runtime",
             ));
@@ -806,6 +810,14 @@ impl PluginDeviceStream {
     pub fn ensure_idle(&self) -> Result<()> {
         let boundary = self.stream.runtime.device.as_ref().expect("Device stream");
         DispatchReservation::acquire(boundary, DeviceTransaction::PreparingDispatch).map(drop)
+    }
+
+    /// Observe a lost fence without submitting work or reserving the stream.
+    /// A busy runtime need not be quarantined. A concurrent state transition
+    /// can prevent inspection. Always revalidate access at submission.
+    pub fn is_quarantined(&self) -> Result<bool> {
+        let boundary = self.stream.runtime.device.as_ref().expect("Device stream");
+        boundary.is_quarantined()
     }
 
     /// Check an already fenced result before handing it to its owner.
