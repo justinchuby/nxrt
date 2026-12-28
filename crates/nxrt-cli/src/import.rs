@@ -64,7 +64,7 @@ struct DiffusionArgs {
     /// Default inference steps for the scalar steps request input (default 20).
     #[arg(long)]
     steps: Option<std::num::NonZeroUsize>,
-    /// Fixed batch size in this export profile (default 1).
+    /// Default image batch size (1). Fixed for profiles without a batch input.
     #[arg(long)]
     batch: Option<std::num::NonZeroUsize>,
     /// Enable guidance and set the default for the request input guidance_scale.

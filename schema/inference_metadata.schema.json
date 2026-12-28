@@ -4621,6 +4621,7 @@
             "max_output_tokens",
             "seed",
             "guidance_scale",
+            "batch_size",
             "width",
             "height",
             "denoising_strength",

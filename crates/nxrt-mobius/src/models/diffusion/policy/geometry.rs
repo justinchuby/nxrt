@@ -4,7 +4,8 @@ use crate::state::RngDistribution;
 
 #[derive(Clone, Copy)]
 pub struct ImageGeometry {
-    pub batch: usize,
+    /// A fixed token layout has no batch control.
+    pub max_batch: Option<usize>,
     pub channels: usize,
     pub expansion: usize,
     pub max_pixels: usize,
@@ -12,46 +13,55 @@ pub struct ImageGeometry {
 }
 
 impl ImageGeometry {
-    fn bounds(self) -> Result<(i64, i64, i64, i64)> {
-        let [b, c, f] = [self.batch, self.channels, self.expansion];
-        let Some(area) = b
-            .checked_mul(f)
-            .and_then(|n| n.checked_mul(f))
-            .filter(|&n| n > 0)
-        else {
-            return Err(invalid("invalid image expansion or batch"));
-        };
-        let elements = b
-            .checked_mul(c)
-            .filter(|&n| n > 0)
-            .ok_or_else(|| invalid("invalid latent channels"))?;
+    // Check each divisor before use. Bounding the product through division
+    // avoids overflow even for INT64_MAX requests and zero-sized noise.
+    fn checked(
+        self,
+        op: &mut OpBuilder<'_>,
+        b: &Value,
+        h: &Value,
+        w: &Value,
+    ) -> Result<(Value, Value, Value)> {
+        let area = self
+            .expansion
+            .checked_mul(self.expansion)
+            .filter(|&n| n > 0 && self.channels > 0)
+            .ok_or_else(|| invalid("invalid image expansion or channel count"))?;
         let limit = (self.max_pixels.min(isize::MAX as usize / 12) / area)
-            .min(isize::MAX as usize / 4 / elements);
+            .min(isize::MAX as usize / 4 / self.channels);
         if limit == 0 {
             return Err(invalid("pixel budget cannot fit a latent cell"));
         }
-        Ok((b as i64, c as i64, f as i64, limit as i64))
-    }
-
-    // Validate each axis before any product. Divide the budget by a
-    // nonzero height so even INT64_MAX requests fail without wrapping.
-    fn checked(self, op: &mut OpBuilder<'_>, h: &Value, w: &Value) -> Result<(Value, Value)> {
-        let (_, _, _, limit) = self.bounds()?;
+        let cap = self.max_batch.unwrap_or(limit).min(limit);
+        let valid = op.onnx("Greater", &[b.into(), Input::I64(0)], &[])?;
+        let small = op.onnx("LessOrEqual", &[b.into(), Input::I64(cap as i64)], &[])?;
+        let valid = op.onnx("And", &[(&valid).into(), (&small).into()], &[])?;
+        let safe_b = op.onnx("Where", &[(&valid).into(), b.into(), Input::I64(1)], &[])?;
+        let per_image = op.onnx("Div", &[Input::I64(limit as i64), (&safe_b).into()], &[])?;
         let positive = op.onnx("Greater", &[h.into(), Input::I64(0)], &[])?;
         let safe_h = op.onnx("Where", &[(&positive).into(), h.into(), Input::I64(1)], &[])?;
-        let bound = op.onnx("Div", &[Input::I64(limit), (&safe_h).into()], &[])?;
+        let bound = op.onnx("Div", &[(&per_image).into(), (&safe_h).into()], &[])?;
         let pos_w = op.onnx("Greater", &[w.into(), Input::I64(0)], &[])?;
         let within = op.onnx("LessOrEqual", &[w.into(), (&bound).into()], &[])?;
-        let valid = op.onnx("And", &[(&positive).into(), (&pos_w).into()], &[])?;
+        let valid = op.onnx("And", &[(&valid).into(), (&positive).into()], &[])?;
+        let valid = op.onnx("And", &[(&valid).into(), (&pos_w).into()], &[])?;
         let valid = op.onnx("And", &[(&valid).into(), (&within).into()], &[])?;
         let guard = valid_index(op, &valid)?;
-        Ok((op.add(h, &guard)?, op.add(w, &guard)?))
+        Ok((op.add(b, &guard)?, op.add(h, &guard)?, op.add(w, &guard)?))
     }
 
     /// Build one draw with no full-size template tensor.
     pub fn draw(self, limits: Limits) -> Result<Graph> {
-        let (b, c, f, _) = self.bounds()?;
+        let (c, f) = (self.channels as i64, self.expansion as i64);
         let mut g = GraphBuilder::new(limits);
+        let batch = g.input("batch", DataType::Int64, vec![])?;
+        let batch = if self.max_batch.is_some() {
+            let supplied = g.input("batch_present", DataType::Bool, vec![])?;
+            let (ids, second) = prompt_rows(&mut g, self.time_id_rows.is_some())?;
+            prompt_batch(&mut g.ops(), &ids, second.as_ref(), &batch, Some(&supplied))?.0
+        } else {
+            batch
+        };
         let seed = g.input("seed", DataType::Uint64, vec![])?;
         let height = g.input("height", DataType::Int64, vec![])?;
         let width = g.input("width", DataType::Int64, vec![])?;
@@ -65,12 +75,17 @@ impl ImageGeometry {
         };
         let h = axis(&height)?;
         let w = axis(&width)?;
-        let (h, w) = self.checked(&mut op, &h, &w)?;
+        let (b, h, w) = self.checked(&mut op, &batch, &h, &w)?;
         let area = op.mul(&h, &w)?;
-        let size = op.onnx("Mul", &[(&area).into(), Input::I64(b * c)], &[])?;
+        let cells = op.mul(&b, &area)?;
+        let size = op.onnx("Mul", &[(&cells).into(), Input::I64(c)], &[])?;
+        let b = op.reshape_to(&b, &[1])?;
         let h = op.reshape_to(&h, &[1])?;
         let w = op.reshape_to(&w, &[1])?;
-        let shape = concatenate_dims(&mut op, &[Input::Ints(&[b, c]), (&h).into(), (&w).into()])?;
+        let shape = concatenate_dims(
+            &mut op,
+            &[(&b).into(), Input::Ints(&[c]), (&h).into(), (&w).into()],
+        )?;
         let root = op.philox_root(&seed)?;
         let (noise, _) = op.philox_draw_sized(&root, &shape, &size, RngDistribution::Normal)?;
         g.output("samples", &noise)?;
@@ -83,16 +98,17 @@ impl ImageGeometry {
         latent: &Value,
         steps: &Value,
     ) -> Result<(Value, Option<Value>)> {
-        let (_, _, f, _) = self.bounds()?;
+        let f = self.expansion as i64;
         let shape = g.ops().shape(latent)?;
+        let b = column(&mut g.ops(), &shape, 0)?;
         let h = column(&mut g.ops(), &shape, 2)?;
         let w = column(&mut g.ops(), &shape, 3)?;
-        let (h, w) = self.checked(&mut g.ops(), &h, &w)?;
-        let mut axis = |name: &str, side: &Value| -> Result<Value> {
+        let (b, h, w) = self.checked(&mut g.ops(), &b, &h, &w)?;
+        let mut axis = |name: &str, side: &Value, factor: i64| -> Result<Value> {
             let pixels = g.input(name, DataType::Int64, vec![])?;
             let supplied = g.input(&format!("{name}_present"), DataType::Bool, vec![])?;
             let mut op = g.ops();
-            let actual = op.onnx("Mul", &[side.into(), Input::I64(f)], &[])?;
+            let actual = op.onnx("Mul", &[side.into(), Input::I64(factor)], &[])?;
             let requested = op.onnx(
                 "Where",
                 &[(&supplied).into(), (&pixels).into(), (&actual).into()],
@@ -102,8 +118,12 @@ impl ImageGeometry {
             let guard = valid_index(&mut op, &equal)?;
             op.add(&actual, &guard)
         };
-        let height = axis("height", &h)?;
-        let width = axis("width", &w)?;
+        let height = axis("height", &h, f)?;
+        let width = axis("width", &w, f)?;
+        if self.max_batch.is_some() {
+            let actual = axis("batch", &b, 1)?;
+            g.output("actual_batch", &actual)?;
+        }
         let mut op = g.ops();
         let valid = op.onnx("Greater", &[(&height).into(), Input::I64(0)], &[])?;
         let ok = op.onnx("Greater", &[(&width).into(), Input::I64(0)], &[])?;

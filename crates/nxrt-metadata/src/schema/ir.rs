@@ -982,6 +982,7 @@ pub enum RuntimeInputRole {
     EosTokenLengths,
     Seed,
     GuidanceScale,
+    BatchSize,
     Width,
     Height,
     DenoisingStrength,

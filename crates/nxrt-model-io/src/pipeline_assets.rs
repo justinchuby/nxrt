@@ -128,7 +128,7 @@ impl PipelineAssets {
         negative_prompt: Option<&str>,
         contract: &nxrt_metadata::TensorContract,
     ) -> Result<Option<crate::Value>> {
-        use nxrt_metadata::schema::{TensorDimension::Fixed, TextRow};
+        use nxrt_metadata::schema::TextRow;
         let Some(binding) = self
             .directory
             .preprocessing
@@ -144,25 +144,20 @@ impl PipelineAssets {
             .tokenizers
             .get(&binding.component)
             .ok_or_else(|| invalid("missing declared component tokenizer"))?;
-        let [Fixed(rows), Fixed(width)] = contract.shape.as_slice() else {
-            return Err(invalid("expected a fixed token matrix"));
-        };
-        if contract.dtype != "int64"
-            || usize::try_from(*rows).ok() != Some(binding.rows.len())
-            || *width <= 0
-        {
-            return Err(invalid("expected a matching INT64 token matrix"));
-        }
+        let shape = binding
+            .encoded_shape(contract)
+            .ok_or_else(|| invalid("expected a matching INT64 token matrix"))?;
+        let width = shape[1];
         let encode = |s: &str| -> Result<_> {
             let tokens = tokenizer.encode_i64(s)?;
-            if usize::try_from(*width).ok() != Some(tokens.len()) {
+            if usize::try_from(width).ok() != Some(tokens.len()) {
                 return Err(invalid(
                     "encoded row length differs from the workflow contract, check tokenizer padding and truncation",
                 ));
             }
             Ok(tokens)
         };
-        let count = usize::try_from(*width)
+        let count = usize::try_from(width)
             .map_err(|_| invalid("token width overflow"))?
             .checked_mul(binding.rows.len())
             .ok_or_else(|| invalid("token count overflow"))?;
@@ -190,7 +185,7 @@ impl PipelineAssets {
                 encoded.insert(source, start..bytes.len());
             }
         }
-        crate::Value::from_raw_bytes(bytes, &[*rows, *width], crate::DataType::Int64).map(Some)
+        crate::Value::from_raw_bytes(bytes, &shape, crate::DataType::Int64).map(Some)
     }
 
     /// Return a component-specific tokenizer, falling back to the shared tokenizer.

@@ -34,7 +34,7 @@ tokenizer assets. For SD and SDXL still images without a safety checker,
 `nxrt import ./pipeline --package-dir exported` reads default latent dimensions
 from UNet `sample_size`. Override either axis in latent cells at import or
 use `--height` and `--width` in pixels at generation. Fixed grids require
-both latent dimensions at import. Batch and FLUX `--t5-tokens` remain fixed.
+both latent dimensions at import. For dynamic SD and SDXL text packages, `--batch` sets the default number of images (1 if omitted). FLUX batch and `--t5-tokens` remain fixed.
 `--steps` sets the default for the request's scalar `steps` input (20 if omitted).
 For dynamic SD and SDXL text packages, `--guidance-scale` defaults to 1.
 Each request can enable CFG with a value above 1 or disable it with a
@@ -76,10 +76,12 @@ Export a local SDXL text pipeline without a safety checker once and reuse it for
 ```sh
 nxrt import ./pipeline --package-dir exported
 nxrt generate ./exported "A mountain at sunset" --seed 42 --output sunset.png
-nxrt generate ./exported "A mountain at sunset" --width 1024 --height 768 --steps 30 --guidance-scale 7.5 --negative-prompt "fog" --seed 42 --output sunset-30.png
+nxrt generate ./exported "A mountain at sunset" --width 1024 --height 768 --steps 30 --guidance-scale 7.5 --negative-prompt "fog" --seed 42 --batch 2 --output sunsets
 ```
 
 `--output` selects the root image workflow and writes one PNG to a new file.
+For multiple images, the path must be a new directory. Each image is
+written in batch order as `0000.png`, `0001.png` and so on.
 The package supplies the tokenizer bindings, sampling defaults and pixel
 range. Supply a UINT64 seed for these exports. The programmatic API also
 accepts explicit noise. Width and height use pixels. Fixed profiles require their exported dimensions. An unsupported override fails. This path accepts text input
