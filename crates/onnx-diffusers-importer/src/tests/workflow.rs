@@ -529,8 +529,7 @@ fn open_engine(path: &Path) -> Result<Engine> {
     )
 }
 
-#[test]
-fn native_flow_pipeline_matches_two_step_diffusers() -> Result<()> {
+fn flow_snapshot() -> Result<TempDir> {
     let root = flow::checkpoint(true);
     let path = root.path();
     let decoder = vae::decoder_fixture(Pipeline::FluxPipeline, 4);
@@ -591,28 +590,33 @@ fn native_flow_pipeline_matches_two_step_diffusers() -> Result<()> {
             );
         },
     );
-    let build = || {
-        import_token_pipeline(
-            path,
-            Arc::new(Admission),
-            TokenPipelineOptions {
-                noise: NoiseInput::Supplied,
-                config_limits: Limits::default(),
-                weight_limits: WeightLimits::default(),
-                graph_limits: nxrt_mobius::builder::Limits {
-                    max_nodes: 2048,
-                    max_inline_bytes: 65536,
-                },
-                max_output_pixels: 32,
-                batch: 1,
-                latent_height: Some(2),
-                latent_width: Some(4),
-                steps: 2,
-                guidance_scale: Some(3.5),
-                t5_tokens: std::num::NonZeroUsize::new(4),
-            },
-        )
-    };
+    Ok(root)
+}
+
+fn flow_options() -> TokenPipelineOptions {
+    TokenPipelineOptions {
+        noise: NoiseInput::Supplied,
+        config_limits: Limits::default(),
+        weight_limits: WeightLimits::default(),
+        graph_limits: nxrt_mobius::builder::Limits {
+            max_nodes: 2048,
+            max_inline_bytes: 65536,
+        },
+        max_output_pixels: 32,
+        batch: 1,
+        latent_height: Some(2),
+        latent_width: Some(4),
+        steps: 2,
+        guidance_scale: Some(3.5),
+        t5_tokens: std::num::NonZeroUsize::new(4),
+    }
+}
+
+#[test]
+fn native_flow_pipeline_matches_two_step_diffusers() -> Result<()> {
+    let root = flow_snapshot()?;
+    let path = root.path();
+    let build = || import_token_pipeline(path, Arc::new(Admission), flow_options());
     let fixed = package(path, build()?)?;
     // Two packed tokens at this resolution give mu=0 and hence the
     // same sigmas as the independent shift=1 reference below.
@@ -2153,5 +2157,134 @@ fn image_batch_reuses_one_engine_across_request_sizes() -> Result<()> {
         assert!(engine.run_pipeline_outputs(bad).is_err());
         assert_eq!(baseline, render(&mut engine, seeded()?, 1)?);
     }
+    Ok(())
+}
+
+#[test]
+fn flow_rectangles_share_one_denoiser_and_match_static_phases() -> Result<()> {
+    let root = flow_snapshot()?;
+    let path = root.path();
+    let defaults = || {
+        let mut defaults = flow_options();
+        defaults.latent_height = None;
+        defaults.latent_width = None;
+        defaults.max_output_pixels = 256 * 256;
+        defaults
+    };
+    let artifact = import_token_pipeline(path, Arc::new(Admission), defaults())?;
+    let inputs = &artifact
+        .metadata()
+        .unwrap()
+        .pipeline
+        .as_ref()
+        .unwrap()
+        .workflow
+        .inputs;
+    for axis in ["default_height", "default_width"] {
+        assert_eq!(
+            inputs[axis].default,
+            Some(nxrt_metadata::LiteralValue::Scalar(
+                nxrt_metadata::ScalarValue::Integer(256)
+            ))
+        );
+    }
+    write(
+        path,
+        "scheduler/scheduler_config.json",
+        json!({
+            "_class_name":"FlowMatchEulerDiscreteScheduler","num_train_timesteps":1000,
+            "shift":3.0,"use_dynamic_shifting":true,"base_image_seq_len":2,
+            "max_image_seq_len":16,"base_shift":0.0,"max_shift":1.15
+        }),
+    );
+    // The tiny test schedule cannot extrapolate to 4096 patches in FP32.
+    let rejected = import_token_pipeline(path, Arc::new(Admission), defaults())
+        .err()
+        .unwrap();
+    assert!(format!("{rejected:#}").contains("FP32 flow shift"));
+    let build = |noise, h, w| {
+        let mut opts = flow_options();
+        opts.noise = noise;
+        opts.max_output_pixels = 128;
+        opts.latent_height = Some(h);
+        opts.latent_width = Some(w);
+        import_token_pipeline(path, Arc::new(Admission), opts)
+    };
+    let mut engine = package(path, build(NoiseInput::Supplied, 2, 4)?)?;
+    let request = || -> Result<_> {
+        Ok(
+            PipelineGenerateRequest::new(GenerateRequest::new(GeneratePrompt::TokenIds(vec![])))
+                .with_input("input_ids", Tensor::from_slice_i64(&[1, 7, 2], &[1, 3])?)
+                .with_input(
+                    "input_ids_2",
+                    Tensor::from_slice_i64(&[1, 8, 2, 0], &[1, 4])?,
+                ),
+        )
+    };
+    let seeded = || -> Result<_> {
+        Ok(request()?.with_input(
+            "seed",
+            Tensor::from_raw_bytes(
+                42u64.to_le_bytes().to_vec(),
+                &[],
+                nxrt_model_io::DataType::Uint64,
+            )?,
+        ))
+    };
+    let scalar = |n| Tensor::from_slice_i64(&[n], &[]);
+    let render = |engine: &mut Engine, req, h, w| -> Result<_> {
+        let result = engine.run_pipeline_outputs(req)?;
+        let image = result.aggregate("image").unwrap();
+        assert_eq!(image.shape(), [1, 3, h, w]);
+        Ok(image.to_vec_f32()?)
+    };
+    let baseline = render(&mut engine, seeded()?, 4, 8)?;
+    for (h, w) in [(8, 4), (8, 12), (12, 8), (8, 16)] {
+        let req = seeded()?
+            .with_input("height", scalar(h)?)
+            .with_input("width", scalar(w)?);
+        let actual = render(&mut engine, req, h, w)?;
+        let dir = tempdir()?;
+        let mut reference = package(
+            dir.path(),
+            build(NoiseInput::Philox, h as usize / 2, w as usize / 2)?,
+        )?;
+        let words = PhiloxSeed::new(42)
+            .root()
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        let req = request()?.with_input(
+            "stream",
+            Tensor::from_raw_bytes(words, &[6], nxrt_model_io::DataType::Uint32)?,
+        );
+        let expected = render(&mut reference, req, h, w)?;
+        for (i, (a, b)) in actual.iter().zip(expected).enumerate() {
+            assert!((a - b).abs() < 2e-5, "{h}x{w} pixel {i}: {a} vs {b}");
+        }
+    }
+    let noise = || Tensor::from_slice_f32(&data(96), &[1, 4, 6, 4]);
+    render(&mut engine, request()?.with_input("noise", noise()?), 12, 8)?;
+    assert!(
+        engine
+            .run_pipeline_outputs(
+                request()?
+                    .with_input("noise", noise()?)
+                    .with_input("width", scalar(4)?)
+            )
+            .is_err()
+    );
+    for (h, w) in [(6, 8), (8, 6), (16, 16), (4, i64::MAX)] {
+        assert!(
+            engine
+                .run_pipeline_outputs(
+                    seeded()?
+                        .with_input("height", scalar(h)?)
+                        .with_input("width", scalar(w)?)
+                )
+                .is_err()
+        );
+    }
+    assert_eq!(baseline, render(&mut engine, seeded()?, 4, 8)?);
     Ok(())
 }

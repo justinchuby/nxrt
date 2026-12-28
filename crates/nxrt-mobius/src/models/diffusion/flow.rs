@@ -704,6 +704,130 @@ impl FlowTransformer {
         let grid = self.grid;
         let attention =
             grid.positioned_attention(&mut g.ops(), F, self.rotary_base, self.positions)?;
+        self.build_graph(g, attention, (grid.rows * grid.columns).into())
+    }
+
+    /// Compute the stationary-text rotary tables in the request's packing graph.
+    /// Only the denoiser consumes the learned parameters. All steps share the tables.
+    pub fn build_spatial(
+        &self,
+        limits: Limits,
+        spatial: super::policy::LatentShape,
+    ) -> Result<(Graph, Graph)> {
+        let JointGrid {
+            batch,
+            text,
+            heads,
+            axes,
+            ..
+        } = self.grid;
+        let super::policy::LatentShape::Packed {
+            batch: samples,
+            width: channels,
+            ..
+        } = spatial.packed()?
+        else {
+            return Err(invalid("expected packed patches"));
+        };
+        if samples != batch || channels != self.image.input_width() {
+            return Err(invalid(
+                "packed latent batch or channel count does not match the transformer",
+            ));
+        }
+        let width = axes
+            .iter()
+            .try_fold(0usize, |a, &b| a.checked_add(b))
+            .ok_or_else(|| invalid("rotary width overflow"))?;
+        if !matches!(self.positions, JointPositions::StationaryText)
+            || [batch, text, heads].contains(&0)
+            || !self.rotary_base.is_finite()
+            || self.rotary_base <= 1.
+            || axes.iter().any(|d| *d == 0 || !d.is_multiple_of(2))
+            || width
+                .checked_mul(heads)
+                .is_none_or(|d| d != self.image.output_width())
+        {
+            return Err(invalid(
+                "expected stationary text and even rotary axes matching the hidden width",
+            ));
+        }
+        let mut pack = GraphBuilder::new(limits);
+        let grid = spatial.pack_into(&mut pack)?;
+        let mut op = pack.ops();
+        op.check_inline_budget(
+            width
+                .checked_mul(6)
+                .ok_or_else(|| invalid("rotary budget overflow"))?,
+        )?;
+        let rows = op.onnx("Gather", &[(&grid).into(), Input::I64(0)], &[])?;
+        let cols = op.onnx("Gather", &[(&grid).into(), Input::I64(1)], &[])?;
+        let count = op.mul(&rows, &cols)?;
+        let prefix = i64::try_from(text).map_err(|_| invalid("text length overflow"))?;
+        let index = op.onnx(
+            "Range",
+            &[Input::I64(-prefix), (&count).into(), Input::I64(1)],
+            &[],
+        )?;
+        let image = op.onnx("Greater", &[(&index).into(), Input::I64(0)], &[])?;
+        let patch = op.onnx(
+            "Where",
+            &[(&image).into(), (&index).into(), Input::I64(0)],
+            &[],
+        )?;
+        let y = op.onnx("Div", &[(&patch).into(), (&cols).into()], &[])?;
+        let x = op.onnx("Mod", &[(&patch).into(), (&cols).into()], &[])?;
+        let zero = op.onnx("Mul", &[(&patch).into(), Input::I64(0)], &[])?;
+        let coords = [zero, y, x]
+            .iter()
+            .map(|v| op.reshape_to(v, &[1, -1, 1]))
+            .collect::<Result<Vec<_>>>()?;
+        let positions = op.onnx(
+            "Concat",
+            &coords.iter().map(Input::from).collect::<Vec<_>>(),
+            &[("axis", Attribute::Int(2))],
+        )?;
+        let mut channels = Vec::with_capacity(width / 2);
+        let mut frequencies = Vec::with_capacity(width / 2);
+        for (axis, d) in axes.into_iter().enumerate() {
+            for idx in (0..d).step_by(2) {
+                channels.push(axis as i64);
+                frequencies.push(self.rotary_base.powf(-(idx as f64) / d as f64) as f32);
+            }
+        }
+        let phases = indexed_phases(&mut op, &positions, &channels, frequencies.into_iter())?;
+        let mut g = GraphBuilder::new(limits);
+        let sequence = g.symbol("joint_tokens")?;
+        let mut bind = |name: &str, phase: &Value| -> Result<Value> {
+            let value = if batch == 1 {
+                phase.clone()
+            } else {
+                pack.ops().onnx(
+                    "Expand",
+                    &[phase.into(), Input::Ints(&[batch as i64, 1, 1])],
+                    &[],
+                )?
+            };
+            pack.output(name, &value)?;
+            g.input(name, F, vec![batch.into(), sequence, (width / 2).into()])
+        };
+        let phases = [bind("cos", &phases[0])?, bind("sin", &phases[1])?];
+        let attention = JointAttention {
+            phases: Some(phases),
+            mask: None,
+            heads,
+            width: width as i64,
+        };
+        let patches = g.symbol("patches")?;
+        Ok((self.build_graph(g, attention, patches)?, pack.finish()?))
+    }
+
+    fn build_graph(
+        &self,
+        mut g: GraphBuilder,
+        attention: JointAttention,
+        patches: nxrt_ir::Dim,
+    ) -> Result<Graph> {
+        let grid = self.grid;
         let width = attention.heads * attention.width as usize;
         if self.dual.is_empty()
             || self.image.output_width() != width
@@ -715,15 +839,11 @@ impl FlowTransformer {
             ));
         }
         let b = grid.batch;
-        let mut input = |name: &str, n: usize, linear: &Linear| {
-            g.input(
-                name,
-                F,
-                vec![b.into(), n.into(), linear.input_width().into()],
-            )
+        let mut input = |name: &str, n: nxrt_ir::Dim, linear: &Linear| {
+            g.input(name, F, vec![b.into(), n, linear.input_width().into()])
         };
-        let image = input("sample", grid.rows * grid.columns, &self.image)?;
-        let text = input("encoder_hidden_states", grid.text, &self.text)?;
+        let image = input("sample", patches, &self.image)?;
+        let text = input("encoder_hidden_states", grid.text.into(), &self.text)?;
         let (pooled, captions) = match &self.conditioning {
             FlowConditioning::Sigma { .. } => (None, None),
             FlowConditioning::Pooled(layers) => (

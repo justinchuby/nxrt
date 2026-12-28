@@ -7,6 +7,7 @@ pub struct ImageGeometry {
     /// A fixed token layout has no batch control.
     pub max_batch: Option<usize>,
     pub channels: usize,
+    pub patch: std::num::NonZeroUsize,
     pub expansion: usize,
     pub max_pixels: usize,
     pub time_id_rows: Option<usize>,
@@ -46,6 +47,16 @@ impl ImageGeometry {
         let valid = op.onnx("And", &[(&valid).into(), (&positive).into()], &[])?;
         let valid = op.onnx("And", &[(&valid).into(), (&pos_w).into()], &[])?;
         let valid = op.onnx("And", &[(&valid).into(), (&within).into()], &[])?;
+        let mut valid = valid;
+        if self.patch.get() > 1 {
+            let patch =
+                i64::try_from(self.patch.get()).map_err(|_| invalid("patch extent overflow"))?;
+            for side in [h, w] {
+                let rem = op.onnx("Mod", &[side.into(), Input::I64(patch)], &[])?;
+                let aligned = op.onnx("Equal", &[(&rem).into(), Input::I64(0)], &[])?;
+                valid = op.onnx("And", &[(&valid).into(), (&aligned).into()], &[])?;
+            }
+        }
         let guard = valid_index(op, &valid)?;
         Ok((op.add(b, &guard)?, op.add(h, &guard)?, op.add(w, &guard)?))
     }

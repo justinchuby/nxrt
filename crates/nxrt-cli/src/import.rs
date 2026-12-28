@@ -55,10 +55,10 @@ pub struct ImportArgs {
 #[derive(Debug, clap::Args, Default, PartialEq)]
 #[command(next_help_heading = "Diffusers pipeline")]
 struct DiffusionArgs {
-    /// Height of the latent grid, before VAE decoding. Dynamic grids default to UNet sample_size.
+    /// Height of the latent grid, before VAE decoding. Dynamic defaults use UNet sample_size or 128 for FLUX.
     #[arg(long)]
     latent_height: Option<std::num::NonZeroUsize>,
-    /// Width of the latent grid, before VAE decoding. Dynamic grids default to UNet sample_size.
+    /// Width of the latent grid, before VAE decoding. Dynamic defaults use UNet sample_size or 128 for FLUX.
     #[arg(long)]
     latent_width: Option<std::num::NonZeroUsize>,
     /// Default inference steps for the scalar steps request input (default 20).

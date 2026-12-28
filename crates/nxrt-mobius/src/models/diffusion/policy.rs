@@ -125,9 +125,23 @@ impl LatentShape {
     /// Pack each nonoverlapping 2x2 patch in channel, row, column order.
     /// The sequence visits patch rows from top to bottom and columns left to right.
     pub fn pack(self, limits: Limits) -> Result<(Self, Graph)> {
-        let [b, c, h, w] = self.patch_extents()?;
         let mut graph = GraphBuilder::new(limits);
-        let dims = self.dims(&mut graph, false)?;
+        self.pack_into(&mut graph)?;
+        Ok((self.packed()?, graph.finish()?))
+    }
+
+    pub fn packed(self) -> Result<Self> {
+        let [b, c, h, w] = self.patch_extents()?;
+        Ok(Self::Packed {
+            batch: b as usize,
+            sequence: (h * w) as usize,
+            width: (c * 4) as usize,
+        })
+    }
+
+    pub(super) fn pack_into(self, graph: &mut GraphBuilder) -> Result<Value> {
+        let [_, c, _, _] = self.patch_extents()?;
+        let dims = self.dims(graph, false)?;
         let x = graph.input("latent", F, dims)?;
         let mut op = graph.ops();
         let grid = patch_grid(&mut op, &x)?;
@@ -148,14 +162,7 @@ impl LatentShape {
         let y = op.reshape_to(&ordered, &[0, -1, c * 4])?;
         graph.output("tokens", &y)?;
         graph.output("grid", &grid)?;
-        Ok((
-            Self::Packed {
-                batch: b as usize,
-                sequence: (h * w) as usize,
-                width: (c * 4) as usize,
-            },
-            graph.finish()?,
-        ))
+        Ok(grid)
     }
 
     /// Restore the NCHW latent using the two patch counts produced by pack.
