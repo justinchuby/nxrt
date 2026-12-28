@@ -59,6 +59,35 @@ impl KvRowStore for PagedKvStore {
         true
     }
 
+    fn supports_row_import(&self) -> bool {
+        true
+    }
+
+    fn import_rows(&self, h: KvHistory, rows: &dyn KvRowReader) -> Result<Box<dyn StoredKv>> {
+        let mut loan = self.write().map_err(failure)?;
+        let cache = loan.cache();
+        check(cache, h).map_err(failure)?;
+        let mut child = self.create_history(cache);
+        RowScratch::default()
+            .gather(
+                h,
+                0,
+                |head, position| {
+                    Ok(LayerKv {
+                        key: rows.key(head, position)?,
+                        value: rows.value(head, position)?,
+                    })
+                },
+                |row| {
+                    cache.append_token_kv(child.sequence, &[row])?;
+                    Ok(())
+                },
+            )
+            .map_err(failure)?;
+        child.length = h.length;
+        Ok(Box::new(child))
+    }
+
     fn import_blocks(&self, source: KvBlocks<'_>) -> Result<Box<dyn StoredKv>> {
         let mut child = {
             let mut loan = self.write().map_err(failure)?;
@@ -179,17 +208,53 @@ impl RowScratch {
             }
             return Ok(());
         }
+        self.gather(
+            h,
+            start,
+            |head, position| {
+                let i = head * h.length + position;
+                Ok(LayerKv {
+                    key: &k[i * h.key_width..(i + 1) * h.key_width],
+                    value: &v[i * h.value_width..(i + 1) * h.value_width],
+                })
+            },
+            visit,
+        )
+    }
+
+    fn gather<'a>(
+        &mut self,
+        h: KvHistory,
+        start: usize,
+        mut read: impl FnMut(usize, usize) -> nxrt_ep_api::Result<LayerKv<'a>>,
+        mut visit: impl FnMut(LayerKv<'_>) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        if h.heads == 1 {
+            for position in start..h.length {
+                visit(read(0, position)?)?;
+            }
+            return Ok(());
+        }
         self.key.resize(h.heads * h.key_width, 0.);
         self.value.resize(h.heads * h.value_width, 0.);
         for position in start..h.length {
-            for (source, target, width) in [
-                (k, &mut self.key, h.key_width),
-                (v, &mut self.value, h.value_width),
-            ] {
-                for (head, row) in target.chunks_exact_mut(width).enumerate() {
-                    let offset = (head * h.length + position) * width;
-                    row.copy_from_slice(&source[offset..offset + width]);
-                }
+            for (head, (key, value)) in self
+                .key
+                .chunks_exact_mut(h.key_width)
+                .zip(self.value.chunks_exact_mut(h.value_width))
+                .enumerate()
+            {
+                let row = read(head, position)?;
+                anyhow::ensure!(
+                    row.key.len() == key.len() && row.value.len() == value.len(),
+                    "KV row {position} head {head} has widths {}/{}, supply {}/{} for this pool",
+                    row.key.len(),
+                    row.value.len(),
+                    h.key_width,
+                    h.value_width
+                );
+                key.copy_from_slice(row.key);
+                value.copy_from_slice(row.value);
             }
             visit(LayerKv {
                 key: &self.key,

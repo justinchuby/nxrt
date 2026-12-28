@@ -2051,6 +2051,7 @@ offer and the pinned source's capabilities.
 | Destination offer | Source requirement | Temporary Host tensor payload |
 | --- | --- | --- |
 | `KvImport::Direct` | Exact full export | None |
+| `supports_row_import()` | Independent exact row loan, one nonempty lane | None |
 | `KvImport::Blocks(rows)` | Exact range export of a nonempty history | One block capped by the live length |
 | `KvImport::Pair` or unavailable ranges for a block offer | Exact full export | Full live K and V |
 
@@ -2062,9 +2063,17 @@ stride without exposing the three spare rows. A failed export discards
 the entire private bank. This saves staging while still copying every live
 element. Sharing an owner can avoid that copy too.
 
-A paged receiver requests one page at a time. The session reuses both Host
-fields through the short final block. Release the source loan before each
-destination write loan so two owners can use the same pool. Direct receivers
+For the reverse move a paged receiver can copy through a scoped
+`KvRowReader`. The source must explicitly support an independent loan.
+Acquire it without waiting and read only the pinned prefix without taking
+pool locks. A busy bank fails before import. One head lends its slices
+directly. Multiple heads reuse one private gather row. The reader drops
+after import and contributes no provider invocation bytes.
+
+Without such a loan a paged receiver requests one page at a time.
+The session reuses both Host fields through the short final block.
+Release the source loan before each destination write loan so two owners
+can use the same pool. Direct receivers
 must likewise hold no shared store lock during export. A changed route
 requires a new plan. Never retry an uncertain transfer.
 

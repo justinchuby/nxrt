@@ -57,7 +57,7 @@ pub struct StateMigration<'a> {
 enum MigrationTarget<'a> {
     Kv {
         owner: &'a KvOwner,
-        route: KvImport,
+        route: value::KvTransfer,
         staging: usize,
     },
     Bundle(&'a BundleBinding),

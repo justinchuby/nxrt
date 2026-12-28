@@ -454,7 +454,7 @@ also compares canonical checkpoint bytes after resume, including output
 cursors. Change the loaded seed, external weights or graph independently.
 Each must fail before admitting the transfer.
 
-#### Direct import into a contiguous KV bank
+#### Transfers between paged and contiguous KV banks
 
 The [migration tests](../../../crates/nxrt-engine/tests/state_kv_pages/invoke/paired/replacements.rs)
 move 192 B of live FP32 K/V from pages into a 264 B contiguous bank
@@ -464,12 +464,22 @@ signed zero and NaN payloads bitwise. A 263 B destination grant prevents
 the first export. A failure after writing one head refunds the whole bank
 and leaves the paged source readable for retry.
 
+Reverse the transfer from an eleven-row bank into three-row pages.
+The same 1 B grant suffices for Host tensor staging. The store reuses a
+24 B private gather row across both heads. A paged source still needs
+72 B of staging for this geometry. Check that 71 B fails, that two owners
+can use one pool, and that a short second head or pool exhaustion retires
+all pages of a partial import.
+
 The [package test](../../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/package/mixed.rs)
 switches storage after three committed turns. The logical move still costs
 72 B including the recurrent carry and output. KV staging costs 0 B.
 Discard the first destination forward, check that its 256 B bank is
 released, then retry and publish. Compare turn four, both histories,
 both recurrent fields and the output with uninterrupted dense execution.
+Return to the original pool at 88 B with 0 B of KV tensor staging.
+Discarding must refund all pages and keep the bank. Publishing must
+release the bank and match the dense reference at turn five.
 These are logical payloads and allocator grants, excluding process overhead.
 
 The [tensor fallback test](../../../crates/nxrt-engine/tests/state_kv_pages/invoke.rs)
@@ -496,6 +506,9 @@ bank. With verified suffix writes, discard and retry both fit the original
 256 B bank budget. Two Metal dispatches each reported 72 B of Host inputs
 and 88 B of direct outputs. These execution tensors are separate from the
 migration staging and bank budgets. KV storage remains on Host.
+The return to CPU previously needed another 32 B of temporary Host
+tensors. The same M5 Ultra test now completes both directions with
+0 B of temporary KV tensors and checks turn five against the CPU oracle.
 
 #### Publish a provider change with its first turn
 
