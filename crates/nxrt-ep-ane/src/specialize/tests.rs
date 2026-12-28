@@ -8246,3 +8246,94 @@ fn native_scalar_feeds_normalize_large_coordinates_and_select_rows() {
         assert_eq!(out[0], if flag == 0 { [0., 0., 3., 4.] } else { x });
     }
 }
+
+fn projected_scores(batch: usize, bias: bool, heads: bool) -> Graph {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let shape = [batch, 5, 8];
+    let x = g.create_value(DataType::Float32, static_shape(shape));
+    g.add_input(x);
+    let mut data = [0f32; 64];
+    for i in 0..8 {
+        data[i * 8 + 7 - i] = 1.;
+    }
+    let w = weight(&mut g, DataType::Float32, &[8, 8], &data);
+    let y = op(
+        &mut g,
+        "Gemm",
+        &[x, w],
+        &shape,
+        &[("transB", Attribute::Int(1))],
+    );
+    let y = if bias {
+        let b = weight(&mut g, DataType::Float32, &[8], &[0.5f32; 8]);
+        op(&mut g, "Add", &[y, b], &shape, &[])
+    } else {
+        y
+    };
+    if !heads {
+        g.add_output(y);
+        return g;
+    }
+    let dims = weight(&mut g, DataType::Int64, &[4], &[batch as i64, 5, 2, 4]);
+    let y = op(&mut g, "Reshape", &[y, dims], &[batch, 5, 2, 4], &[]);
+    let q = op(
+        &mut g,
+        "Transpose",
+        &[y],
+        &[batch, 2, 5, 4],
+        &[("perm", Attribute::Ints(vec![0, 2, 1, 3]))],
+    );
+    let k = op(
+        &mut g,
+        "Transpose",
+        &[q],
+        &[batch, 2, 4, 5],
+        &[("perm", Attribute::Ints(vec![0, 1, 3, 2]))],
+    );
+    let scores = op(&mut g, "MatMul", &[q, k], &[batch, 2, 5, 5], &[]);
+    g.add_output(scores);
+    g
+}
+
+#[test]
+fn only_batched_head_splits_need_explicit_projection_layout() {
+    for bias in [false, true] {
+        for (batch, heads) in [(1, true), (2, false), (2, true)] {
+            let p = build(&projected_scores(batch, bias, heads)).unwrap();
+            let mil = p
+                .graph
+                .program(&p.outputs, &[Float32])
+                .unwrap()
+                .mil()
+                .unwrap();
+            assert_eq!(
+                mil.text.contains("conv("),
+                batch > 1 && heads,
+                "{}",
+                mil.text
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires Apple Neural Engine"]
+fn native_batched_head_scores_preserve_each_prompt() {
+    let x = (0..80)
+        .map(|i| ((i * 7) % 19) as f32 / 8.)
+        .collect::<Vec<_>>();
+    for bias in [false, true] {
+        let y = run_native(projected_scores(2, bias, true), &[&x]);
+        for (i, &actual) in y[0].iter().enumerate() {
+            let at = |s: usize, c: usize| {
+                x[(i / 50 * 5 + s) * 8 + 7 - (i / 25 % 2 * 4 + c)] + if bias { 0.5 } else { 0. }
+            };
+            let expected = (0..4).map(|c| at(i / 5 % 5, c) * at(i % 5, c)).sum::<f32>();
+            assert!(
+                (actual - expected).abs() < 0.02,
+                "score {i}: {actual} != {expected}"
+            );
+        }
+    }
+}

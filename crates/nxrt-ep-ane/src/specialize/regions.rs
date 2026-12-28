@@ -880,7 +880,7 @@ impl Compiler<'_> {
             Region::BiasedProjection { product, bias, .. } => {
                 let mut gemm = producer(g, product, "Gemm")?.clone();
                 gemm.push_input(Some(bias));
-                projection::gemm(g, b, &gemm, &x)
+                projection::gemm(g, b, &gemm, &x, out)
             }
             Region::OverlapAdd(_) => vision::overlap_add(g, b, producer(g, out, "Slice")?, &x),
             Region::WidthUpsample(_) => {
