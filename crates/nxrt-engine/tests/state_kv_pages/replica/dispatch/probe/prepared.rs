@@ -370,11 +370,16 @@ fn verify_hit(
         anyhow::bail!("delivered an incompatible archive")
     });
     let resolve =
-        nxrt_engine::StagePreparation::ordered_resolver(vec![miss, matching], stage.artifacts)?;
+        nxrt_engine::StagePreparation::ordered_candidates(vec![miss, matching], stage.artifacts)?;
     // Two independent preparations use the same local archive. The second
     // verifies the winner before any model can compile against the cache.
     for _ in 0..2 {
-        let resolved = resolve(&stage.graph, &stage.weights).map_err(anyhow::Error::from_boxed)?;
+        let mut candidates =
+            resolve(&stage.graph, &stage.weights).map_err(anyhow::Error::from_boxed)?;
+        let resolved = candidates
+            .next()
+            .context("missing exact Metal candidate")?
+            .map_err(anyhow::Error::from_boxed)?;
         ensure!(
             resolved.is_none(),
             "pipeline archives must preserve source planning"

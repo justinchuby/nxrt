@@ -46,9 +46,61 @@ fn required_claim<'a>(graph: &'a Graph, external: Option<&'a str>) -> Result<Opt
 }
 
 impl crate::SessionBuilder {
-    /// None is an explicit, host-approved source replan. Every other
-    /// failure must survive intact, including a failed validator call.
-    pub(super) fn admit_embedded_context(
+    /// The host supplies independently trusted candidates. No provider can
+    /// see a partial restore or a source graph changed by a rejected target.
+    pub(super) fn resolve_stage_context(
+        &mut self,
+        source: &Graph,
+        weights: &nxrt_loader::WeightStore,
+        provider: &crate::Provider,
+        context: crate::ContextBuild<'_>,
+        allow_embedded: bool,
+    ) -> Result<Option<(Graph, Arc<nxrt_loader::WeightStore>)>> {
+        let check_source = || -> Result<()> {
+            if !allow_embedded {
+                return Err(nxrt_loader::LoaderError::EpContext(
+                    "embedded restore or capture requires a single source, disable parameter overlays, compiled Host covers, context export and disk caching".into()
+                ).into());
+            }
+            Ok(())
+        };
+        if self.capture_context.is_some() {
+            check_source()?;
+        }
+        if let crate::ContextBuild::Embedded {
+            wrapper,
+            compatibility,
+        } = context
+        {
+            check_source()?;
+            return self.admit_embedded_context(source, provider, wrapper, compatibility, None);
+        }
+        let Some(resolve) = self.resolve_context.take() else {
+            return Ok(None);
+        };
+        let candidates = resolve(source, weights).map_err(SessionError::ExecutionPolicy)?;
+        for candidate in candidates {
+            let Some(artifact) = candidate.map_err(SessionError::ExecutionPolicy)? else {
+                // The host chose source planning (e.g. installed a file cache).
+                return Ok(None);
+            };
+            check_source()?;
+            if let Some(admitted) = self.admit_embedded_context(
+                source,
+                provider,
+                &artifact.wrapper,
+                artifact.compatibility.as_deref(),
+                self.replan_context.as_deref(),
+            )? {
+                return Ok(Some(admitted));
+            }
+        }
+        Ok(None)
+    }
+
+    /// None permits the next candidate or source planning after host approval.
+    /// Every other failure must survive intact, including a failed validator call.
+    fn admit_embedded_context(
         &self,
         source: &Graph,
         provider: &crate::Provider,
