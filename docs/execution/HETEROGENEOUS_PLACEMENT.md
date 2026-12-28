@@ -1568,7 +1568,8 @@ the copy path. Caller inputs and initializers retain their original owners.
   automatic reuse on that lane.
   The `built_in_cuda_batches_only_liveness_safe_device_sequences` fixture
   checks default recording and replay on real CUDA, and verifies that a plan
-  split into multiple Device batches stays eager.
+  split into multiple Device batches stays eager by default. It also checks
+  that explicit capture can combine three calls with two distinct inputs.
   `built_in_cuda_verify_retirement_keeps_primary_replaying` checks that
   sibling lanes record independently on the same mixed program. Retiring
   and dropping the verify lane leaves the primary replaying, and outputs
@@ -1586,16 +1587,19 @@ the copy path. Caller inputs and initializers retain their original owners.
   ordered sequence.
   A single compiled call can represent the entire graph. It must pass the
   same stream, scratch and lifetime checks as a longer sequence.
-  The first region can upload external inputs or completed Host results
-  into its private ports. The lane refills those ports from the current
-  invocation before dispatch or replay. The Host source keeps its original
-  last use, including publication when it is also a graph output. Calls can
-  forward outputs of earlier calls in the same sequence. No Device reader of
+  Each region in an explicit sequence can introduce an external input
+  or a completed Host result. The lane records the first reader's call
+  and input slot, then refills that allocation once per invocation before
+  dispatch or replay. Later readers reuse the same allocation. The Host
+  source keeps its original last use, including publication when it is
+  also a graph output. Calls can forward outputs of earlier calls in the
+  same sequence. No Device reader of
   these bindings may be outside the sequence. Fixed sequences may cross the eager
   release of refillable private ingress or a private output produced and
   consumed entirely in the sequence. These allocations remain charged to
-  the governed Device allocator. Other releases and uploads still end the
-  sequence. One-shot eager submissions release idle loans at completion.
+  the governed Device allocator. Other releases, an input that needs an
+  outside Device producer, or an intervening Host region end the sequence.
+  One-shot eager submissions release idle loans at completion.
   If the extra retained backing does not fit, the lane reports the allocation
   failure and disables the fixed sequence at that start. A later invocation can try the
   ordinary submission without those retained bindings.

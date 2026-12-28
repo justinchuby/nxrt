@@ -124,6 +124,7 @@ struct ResidentStream {
     float increment;
     struct PairCall *recording;
     struct DeferredCall *deferred;
+    size_t deferred_remaining;
     bool recorded, fail_flush;
 };
 
@@ -154,7 +155,7 @@ static OrtStatus *stream_flush(OrtSyncStreamImpl *stream) {
         return NULL;
     }
     *pending += (mode == 18 || mode == 21) ? current->increment : 1;
-    if (mode == 18 || mode == 21) current->pending = NULL;
+    if (mode == 18 || mode == 20 || mode == 21) current->pending = NULL;
     return NULL;
 }
 static bool stream_aware(const OrtEpFactory *factory) { return mode == 1 || mode == 4 || mode == 5 || mode == 7 || mode == 8 || mode == 9 || mode == 10 || mode == 11 || mode == 18 || mode == 19 || mode == 20 || mode == 21 || mode == 22; }
@@ -471,11 +472,16 @@ static OrtStatus *compute(OrtNodeComputeInfo *info, void *state, OrtKernelContex
         if (!stream) return api->CreateStatus(ORT_FAIL, "missing ordered stream");
         struct ResidentStream *queue = stream;
         if (queue->deferred) {
-            *queue->deferred = (struct DeferredCall){x, y, queue};
+            if (!queue->deferred_remaining || bytes != sizeof(float))
+                return api->CreateStatus(ORT_FAIL, "expected a recorded scalar Deferred call");
+            *queue->deferred++ = (struct DeferredCall){x, y, queue};
+            --queue->deferred_remaining;
             return NULL;
         }
+        // Ordered calls see the prior result. The final write stays pending until Flush.
+        if (queue->pending) *queue->pending += 1;
         memcpy(y, x, bytes);
-        queue->pending = y; // The increment only happens during Flush.
+        queue->pending = y;
         if (dynamic_scratch && *(const float *)x != 0) {
             const OrtMemoryInfo *memory;
             void *scratch = NULL;

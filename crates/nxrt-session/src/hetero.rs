@@ -1379,7 +1379,9 @@ impl<'a> SessionExecutionLane<'a> {
     }
 
     /// Allow capture of eligible ordered sequences with private ingress and
-    /// intermediates whose Device readers are all in the sequence. The plugin must
+    /// intermediates whose Device readers are all in the sequence. Fresh
+    /// inputs to later calls can stay bound across runs, which can retain
+    /// more Device storage than eager execution. The plugin must
     /// separately admit ordered dispatch and capture. If it declines capture,
     /// keep the bindings for ordinary dispatch. Existing prepared sequences
     /// that have not tried recording keep their bindings and get an initial
@@ -7049,13 +7051,25 @@ struct DeviceWorkspace {
     ports: PluginDevicePorts,
 }
 
+/// First use of a private upload. Later readers share that allocation.
+/// Both indices are relative to the fixed sequence, independent of Host addresses.
+struct FixedRefill {
+    call: usize,
+    slot: usize,
+}
+
+struct FixedSequencePlan {
+    calls: usize,
+    refills: Box<[FixedRefill]>,
+}
+
 enum FixedSequence {
     Declined,
     Failed,
     ReleasedAfterAttempt,
     Prepared {
         sequence: nxrt_ep_api::abi::FixedDeviceSequence,
-        calls: usize,
+        plan: FixedSequencePlan,
         recording: FixedRecording,
     },
 }
@@ -7133,9 +7147,11 @@ fn can_share_fence(
         .iter()
         .map(|release| release.key())
         .any(|key| key.1 == ep && !retain_binding(key))
-        && next
-            .iter()
-            .all(|input| input.owner == ep && matches!(input.source, InputSource::Resident))
+        && next.iter().all(|input| {
+            input.owner == ep
+                && (matches!(input.source, InputSource::Resident)
+                    || (input.can_refill_from_host() && retain_binding((input.value, ep))))
+        })
 }
 
 /// Output order and backing selection are fixed by the finalized cover.
@@ -8850,24 +8866,32 @@ impl RegionRouting {
         Ok(dispatches)
     }
 
-    fn fixed_sequence_len(
+    fn plan_fixed_sequence(
         &self,
         first: usize,
         stream: &nxrt_ep_api::abi::PluginDeviceStream,
-    ) -> usize {
+        automatic: bool,
+    ) -> Option<FixedSequencePlan> {
         let front = &self.program.steps[first];
-        let RegionTarget::Device(_) = &front.runner else {
-            return 0;
+        let RegionTarget::Device(front_call) = &front.runner else {
+            return None;
         };
-        let ingress = &front.input_feeds;
-        if !ingress.iter().all(RegionInput::can_refill_from_host) {
-            return 0;
+        // Automatic reuse must cover exactly one eager batch with no other
+        // Device calls. Only explicit reuse may retain a larger live set.
+        if (automatic
+            && self.program.steps[first + front_call.max_calls..]
+                .iter()
+                .any(|part| matches!(part.runner, RegionTarget::Device(_))))
+            || !front
+                .input_feeds
+                .iter()
+                .all(RegionInput::can_refill_from_host)
+        {
+            return None;
         }
-        let ingress_keys: HashSet<_> = ingress
-            .iter()
-            .map(|input| (input.value, input.owner))
-            .collect();
-        let mut live_ingress = ingress_keys.clone();
+        let mut refills = Vec::new();
+        let mut ingress_keys = HashSet::new();
+        let mut live_ingress = HashSet::new();
 
         // Device readers must stay in this sequence. A planned Host mirror
         // can consume a fenced result even when the edge is internal.
@@ -8907,28 +8931,40 @@ impl RegionRouting {
                 }
             }
         }
-        let mut count = 0;
+        let mut eligible = None;
         let mut required_end = first;
         for (offset, part) in self.program.steps[first..].iter().enumerate() {
             let RegionTarget::Device(call) = &part.runner else {
                 break;
             };
-            if part.ep != front.ep
-                || (offset != 0
-                    && !can_share_fence(
-                        front.ep,
-                        &self.program.steps[first + offset - 1].release_after,
-                        &part.input_feeds,
-                        |key| {
-                            ingress_keys.contains(&key)
-                                || output_lifetimes
-                                    .get(&key.0)
-                                    .is_some_and(|&(producer, end)| {
-                                        producer < first + offset && end.is_some()
-                                    })
-                        },
-                    ))
-                || !call.invocation.supports_ordered_dispatch_on(stream)
+            if part.ep != front.ep || !call.invocation.supports_ordered_dispatch_on(stream) {
+                break;
+            }
+            // A contiguous Device run cannot produce a new Host value.
+            // All fresh Host sources are ready before its first call. Each
+            // upload must reach its last Device reader inside the chosen cut.
+            for (slot, input) in part.input_feeds.iter().enumerate() {
+                if input.can_refill_from_host() {
+                    refills.push(FixedRefill { call: offset, slot });
+                    let key = (input.value, input.owner);
+                    ingress_keys.insert(key);
+                    live_ingress.insert(key);
+                }
+            }
+            if (offset != 0
+                && !can_share_fence(
+                    front.ep,
+                    &self.program.steps[first + offset - 1].release_after,
+                    &part.input_feeds,
+                    |key| {
+                        ingress_keys.contains(&key)
+                            || output_lifetimes
+                                .get(&key.0)
+                                .is_some_and(|&(producer, end)| {
+                                    producer < first + offset && end.is_some()
+                                })
+                    },
+                ))
                 || !part.input_feeds.iter().enumerate().all(|(slot, input)| {
                     call.ports
                         .forwarded(slot, first)
@@ -8952,10 +8988,20 @@ impl RegionRouting {
                 live_ingress.remove(&release.key());
             }
             if required_end <= first + offset + 1 && live_ingress.is_empty() {
-                count = offset + 1;
+                eligible = Some((offset + 1, refills.len()));
             }
         }
-        count
+        let (calls, end) = eligible?;
+        if automatic && calls != front_call.max_calls {
+            return None;
+        }
+        // A later candidate can fail after we scanned its ingress. Never
+        // stage that suffix or include it in a replay of the valid prefix.
+        refills.truncate(end);
+        Some(FixedSequencePlan {
+            calls,
+            refills: refills.into_boxed_slice(),
+        })
     }
 
     fn try_run_fixed_sequence(
@@ -8971,33 +9017,31 @@ impl RegionRouting {
             Some(FixedSequence::Declined | FixedSequence::Failed) => return Ok(0),
             entry @ (None | Some(FixedSequence::ReleasedAfterAttempt)) => {
                 let already_attempted = entry.is_some();
-                let count = if automatic {
-                    self.automatic_fixed_sequence_len(first, stream)
-                } else {
-                    self.fixed_sequence_len(first, stream)
-                };
-                if count == 0 {
+                let Some(plan) = self.plan_fixed_sequence(first, stream, automatic) else {
                     sequences.starts.insert(first, FixedSequence::Declined);
                     return Ok(0);
-                }
-                // Automatic reuse takes the same port loans as one ordinary
-                // eager submission. Explicit reuse may retain a larger cut.
+                };
+                let count = plan.calls;
                 let mut workspace = if automatic { workspace } else { None };
-                let (_, transfers) = self.upload_device_inputs(
-                    stream,
-                    run.extents,
-                    first,
-                    run.inputs,
-                    run.residents,
-                    workspace.as_deref_mut(),
-                )?;
-                self.last_transfer_count += transfers;
+                let parts = &self.program.steps[first..first + count];
+                for group in plan.refills.chunk_by(|a, b| a.call == b.call) {
+                    let (_, transfers) = self.upload_device_inputs(
+                        stream,
+                        run.extents,
+                        first + group[0].call,
+                        run.inputs,
+                        run.residents,
+                        workspace.as_deref_mut(),
+                    )?;
+                    self.last_transfer_count += transfers;
+                }
                 let mut dispatches =
                     self.prepare_device_sequence(first, count, run.residents, stream, workspace)?;
                 let mut sequence = stream.prepare_fixed_sequence(&mut dispatches)?;
                 // The sequence now owns the uploaded ports. Their Host
                 // sources keep their normal last uses, including publication.
-                for input in &self.program.steps[first].input_feeds {
+                for refill in &plan.refills {
+                    let input = &parts[refill.call].input_feeds[refill.slot];
                     run.residents.remove(&(input.value, input.owner));
                 }
                 let attempt = (sequences.policy == FixedSequencePolicy::Capture
@@ -9010,7 +9054,7 @@ impl RegionRouting {
                     first,
                     FixedSequence::Prepared {
                         sequence,
-                        calls: count,
+                        plan,
                         recording: match (sequences.policy, already_attempted) {
                             (FixedSequencePolicy::Automatic, false) => {
                                 FixedRecording::Pending(RecordingAttempt::Initial)
@@ -9026,20 +9070,26 @@ impl RegionRouting {
             }
             Some(FixedSequence::Prepared {
                 sequence,
-                calls,
+                plan,
                 recording,
             }) => {
                 let mut transfers = 0;
-                for (slot, input) in self.program.steps[first].input_feeds.iter().enumerate() {
+                for refill in &plan.refills {
+                    let input = &self.program.steps[first + refill.call].input_feeds[refill.slot];
                     let bytes =
                         self.device_input_bytes(input, run.inputs, run.residents, &mut transfers)?;
-                    sequence.refill_input(0, slot, bytes)?;
+                    sequence.refill_input(refill.call, refill.slot, bytes)?;
                 }
                 self.last_transfer_count += transfers;
-                Self::dispatch_fixed_sequence(sequence, *calls, recording.take_attempt(), || {
-                    run.advance(self, first + *calls);
-                })?;
-                *calls
+                Self::dispatch_fixed_sequence(
+                    sequence,
+                    plan.calls,
+                    recording.take_attempt(),
+                    || {
+                        run.advance(self, first + plan.calls);
+                    },
+                )?;
+                plan.calls
             }
         };
         for (call, part) in self.program.steps[first..first + count].iter().enumerate() {
@@ -9057,25 +9107,6 @@ impl RegionRouting {
             }
         }
         Ok(count)
-    }
-
-    fn automatic_fixed_sequence_len(
-        &self,
-        first: usize,
-        stream: &nxrt_ep_api::abi::PluginDeviceStream,
-    ) -> usize {
-        let RegionTarget::Device(call) = &self.program.steps[first].runner else {
-            return 0;
-        };
-        if self.program.steps[first + call.max_calls..]
-            .iter()
-            .any(|part| matches!(part.runner, RegionTarget::Device(_)))
-        {
-            return 0;
-        }
-        let count = self.fixed_sequence_len(first, stream);
-        // A shorter or longer cut would change the eager liveness plan.
-        if count == call.max_calls { count } else { 0 }
     }
 
     fn dispatch_fixed_sequence(
