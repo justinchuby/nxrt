@@ -26886,10 +26886,14 @@ fn half_conv3d_reduction_and_swish_metal() -> anyhow::Result<()> {
         }
     }
 
-    // 2. BF16 & FP16 HalfConv3d (pl=0, sw=1, dw=1, ow=64 -> x_tiles=2, kw=3 -> native half/bf16 simdgroup MMA).
-    for dtype in [DataType::BFloat16, DataType::Float16] {
-        let (oc, ic, kd, kh, kw) = (64usize, 64usize, 3usize, 3usize, 3usize);
-        let (id, ih, iw) = (3usize, 4usize, 66usize);
+    // FP32 activations and narrow filters. Exercise both sides of the
+    // tile boundary, the outer halo and partial channel blocks.
+    for (dtype, pad, ic, oc) in [DataType::BFloat16, DataType::Float16]
+        .into_iter()
+        .flat_map(|dt| [(dt, 0usize, 64usize, 64usize), (dt, 1, 35, 33)])
+    {
+        let (kd, kh, kw) = (3usize, 3usize, 3usize);
+        let (id, ih, iw) = (3usize, 4usize, 66 - 2 * pad);
         let (od, oh, ow) = (1usize, 2usize, 64usize);
         let x_vals: Vec<f32> = (0..(ic * id * ih * iw))
             .map(|i| (((i * 29 + 7) % 61) as f32 - 30.0) * 0.05)
@@ -26937,8 +26941,10 @@ fn half_conv3d_reduction_and_swish_metal() -> anyhow::Result<()> {
             vec![Some(x), Some(w_f32), Some(bias)],
             vec![y],
         );
-        conv.attributes
-            .insert("pads".into(), Attribute::Ints(vec![0, 0, 0, 0, 0, 0]));
+        conv.attributes.insert(
+            "pads".into(),
+            Attribute::Ints(vec![0, 0, pad as i64, 0, 0, pad as i64]),
+        );
         g.insert_node(conv);
         let mut session = InferenceSession::builder()
             .model_graph(g, Arc::new(Default::default()))
@@ -26956,8 +26962,13 @@ fn half_conv3d_reduction_and_swish_metal() -> anyhow::Result<()> {
                             for fd in 0..kd {
                                 for fh in 0..kh {
                                     for fw in 0..kw {
-                                        let xv = x_vals
-                                            [((c * id + d + fd) * ih + h + fh) * iw + w_i + fw];
+                                        let Some(ix) =
+                                            (w_i + fw).checked_sub(pad).filter(|&ix| ix < iw)
+                                        else {
+                                            continue;
+                                        };
+                                        let xv =
+                                            x_vals[((c * id + d + fd) * ih + h + fh) * iw + ix];
                                         let wv = roundtrip(
                                             dtype,
                                             w_raw[(((o * ic + c) * kd + fd) * kh + fh) * kw + fw],
@@ -26968,6 +26979,7 @@ fn half_conv3d_reduction_and_swish_metal() -> anyhow::Result<()> {
                             }
                         }
                         let got_v = got[((o * od + d) * oh + h) * ow + w_i];
+                        assert!(got_v.is_finite());
                         max_err = max_err.max((got_v - acc).abs());
                     }
                 }
