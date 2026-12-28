@@ -31,6 +31,7 @@ use nxrt_cost_model::{
     NodeWorkloadAnalysis, PhaseKind, PlacementCostModel, RooflineRegime, WorkloadClass,
     analyze_graph, tensor_storage_bytes,
 };
+mod preferences;
 mod singletons;
 use nxrt_ep_api::{EpId, ExecutionProvider, SharedWeightGroup, WeightId};
 use nxrt_executor::legalize_for_placement;
@@ -38,6 +39,7 @@ use nxrt_ir::{DeviceId, Graph, NodeId, ValueId, WeightRef};
 use nxrt_loader::{OnnxLoadLimits, WeightStore};
 use nxrt_memory_api::Tier;
 use nxrt_memory_governor::MemoryGovernor;
+use preferences::{CoverPreferences, PreferenceRank};
 
 use crate::error::{Result, SessionError};
 use crate::executor::executor_owns_node;
@@ -379,6 +381,8 @@ pub enum PlacementRationale {
     HardwareCapabilityMatch { detail: String },
     /// Selected by explicit KV placement preference (`HostDynamic` / `DeviceStatic`).
     KvPlacementPolicy { preference: KvPlacementPreference },
+    /// Caller preference for a smaller modeled Device footprint or lower pressure.
+    DeviceMemoryPreference { device_bytes: u64, bias: f32 },
     /// Selected due to an active phase override.
     PhaseOverride {
         phase: ExecutionPhase,
@@ -438,6 +442,12 @@ impl fmt::Display for PlacementRationale {
             }
             Self::KvPlacementPolicy { preference } => {
                 write!(f, "KV placement policy ({preference:?})")
+            }
+            Self::DeviceMemoryPreference { device_bytes, bias } => {
+                write!(
+                    f,
+                    "Device memory preference ({device_bytes} modeled bytes, latency bias {bias})"
+                )
             }
             Self::PhaseOverride { phase, detail } => {
                 write!(f, "phase override {phase:?} ({detail})")
@@ -758,6 +768,7 @@ struct RegionCoverSelection {
     // Pricing may choose a different grouping without changing a pinned owner.
     by_cost: bool,
     by_homogeneous_pin: bool,
+    preference: Option<PlacementRationale>,
 }
 
 enum PlacementEvidence<'a> {
@@ -770,6 +781,7 @@ enum PlacementEvidence<'a> {
 
 #[derive(Default)]
 struct ProviderUsage {
+    device: Option<DeviceId>,
     footprint: ModeledFootprint,
     partitions: usize,
     nodes: usize,
@@ -782,6 +794,13 @@ fn initializer_storage_bytes(weight: &WeightRef) -> u64 {
         .iter()
         .fold(1u64, |acc, &dim| acc.saturating_mul(dim as u64));
     tensor_storage_bytes(weight.dtype(), elems)
+}
+
+// Scale the latency penalty by the modeled fraction of the available
+// budget, using the same reference capacity for unbounded candidates.
+fn memory_pressure(bytes: u64, budget: Option<u64>, bias: f32) -> f64 {
+    let scale = budget.unwrap_or(1024 * 1024 * 1024).max(1) as f64;
+    (1.0 - f64::from(bias)) * ((bytes as f64) / scale).min(4.0)
 }
 
 #[derive(Default)]
@@ -1593,8 +1612,7 @@ impl PlacementPlanner {
             })
             && *fixed_budget_geometry;
         let fits_pins = |host, device| pinned_owners.iter().all(|&ep| ep == host || ep == device);
-        if !needs_owner_scoring
-            && (!caller_byte_ceilings || budgeted_device_cover)
+        if (!caller_byte_ceilings || budgeted_device_cover)
             && (can_compete || allow_homogeneous_comparison)
             && !source.nodes().is_empty()
         {
@@ -1814,6 +1832,14 @@ impl PlacementPlanner {
                     .filter(|_| can_compete)
                     .map(|device| (None, device, DeviceHostTrialOrder::HostFirst));
                 let compare = self.cost_model.is_some() && !unassigned.is_empty();
+                let preferences = CoverPreferences::new(
+                    &self.control,
+                    &source,
+                    &unassigned,
+                    source_analyses,
+                    compare,
+                    || *fixed_budget_geometry,
+                );
                 // Preserve priority over all existing Host-first covers, not
                 // just the current Device's alternatives.
                 let recover_priority = can_compete && !unassigned.is_empty() && !compare;
@@ -1821,8 +1847,8 @@ impl PlacementPlanner {
                     .filter(|_| recover_priority)
                     .map(|device| (None, device, DeviceHostTrialOrder::DeviceFirstOnly));
                 let proposals = whole.chain(splits).chain(recovery);
-                let mut best: Option<(HeterogeneousPlan, LoweredCoverCost)> = None;
-                let mut selected_by_cost = false;
+                let mut best: Option<(HeterogeneousPlan, LoweredCoverCost, PreferenceRank)> = None;
+                let mut priority = None;
                 let mut host_work = MixedHostWorkCache::default();
                 let mut certified_devices = BTreeSet::new();
                 let mut priority_split_probes = HashMap::new();
@@ -1863,26 +1889,29 @@ impl PlacementPlanner {
                         budget_decline.get_or_insert(rejection);
                         continue;
                     }
-                    // Priority search needs proof only for Device proposals
-                    // it reaches. A whole Host cover never calls the Device.
+                    // Certify only Device proposals the priority search
+                    // reaches. A preferred Host winner needs no Device query.
                     if defer_device_certification
                         && remainder != Some(host.ep)
                         && certified_devices.insert(device.ep)
                         && !certify_governed_cover_devices(std::iter::once(device))?
                     {
-                        // This slot still precedes every untried alternative.
-                        // Keep compatibility placement rather than skipping it.
+                        // A soft preference can extend the search beyond the
+                        // priority winner. A clean decline cannot invalidate it.
+                        if best.is_some() {
+                            break;
+                        }
                         return Ok(None);
                     }
                     let mut admitted = false;
-                    // Even a launch-free Device region needs one calibrated
-                    // dispatch to beat an already priced complete cover.
+                    // A preference may decide between unpriced alternatives.
+                    // For latency alone, even a launch-free Device region
+                    // needs a calibrated dispatch to beat a priced cover.
                     let order = if compare
                         && remainder.is_none()
-                        && (!best
-                            .as_ref()
-                            .is_some_and(|(_, winner)| winner.comparable_time().is_some())
-                            || self.can_price_device_dispatch(device)?)
+                        && (!best.as_ref().is_some_and(|(_, winner, rank)| {
+                            winner.comparable_time().is_some() && !preferences.can_improve(rank)
+                        }) || self.can_price_device_dispatch(device)?)
                     {
                         DeviceHostTrialOrder::HostThenDevice
                     } else {
@@ -1936,19 +1965,24 @@ impl PlacementPlanner {
                                 plan.collect_mixed_host_work(&source, &mut host_work)?;
                                 cost = self.lowered_cover_cost(&source, &plan)?;
                             }
-                            if best
-                                .as_ref()
-                                .is_none_or(|(_, winner)| compare && cost.is_cheaper_than(winner))
-                            {
-                                selected_by_cost = best.is_some();
-                                best = Some((plan, cost));
+                            let rank = preferences.rank(
+                                &plan,
+                                host.ep,
+                                compare.then_some(&cost),
+                                source_analyses,
+                                effective_budgets,
+                            );
+                            priority.get_or_insert(rank);
+                            if best.as_ref().is_none_or(|(_, _, prior)| {
+                                preferences.replacement(&rank, prior).is_some()
+                            }) {
+                                best = Some((plan, cost, rank));
                             }
                             Ok(
-                                if compare
-                                    && best.as_ref().is_some_and(|(_, winner)| {
-                                        winner.comparable_time().is_some()
-                                    })
-                                {
+                                if best.as_ref().is_some_and(|(_, winner, rank)| {
+                                    preferences.can_improve(rank)
+                                        || (compare && winner.comparable_time().is_some())
+                                }) {
                                     DeviceCoverVisit::AcceptAndContinue
                                 } else {
                                     DeviceCoverVisit::AcceptAndStop
@@ -1967,15 +2001,12 @@ impl PlacementPlanner {
                         break;
                     }
                 }
-                if let Some((plan, cost)) = best {
+                if let (Some((plan, cost, rank)), Some(first)) = (best, priority) {
                     return Ok(Some(PricedRegionCover {
                         plan,
                         cost,
                         analyses: source_analyses.clone(),
-                        selection: RegionCoverSelection {
-                            by_cost: selected_by_cost,
-                            by_homogeneous_pin: false,
-                        },
+                        selection: preferences.selection(&rank, &first),
                     }));
                 }
                 if let Some(decline) = budget_decline {
@@ -2011,7 +2042,19 @@ impl PlacementPlanner {
                     && compile_only_host_compiler(candidate.provider.as_ref())
             });
         let ownership_pinned = already_pinned || pinned_exclusive || pinned_homogeneous_host;
-        if needs_owner_scoring && !ownership_pinned {
+        // Competing closed compilers with only unified Host storage have
+        // identical KV locality and no Device footprint to trade for time.
+        if needs_owner_scoring
+            && !ownership_pinned
+            && !self
+                .candidates
+                .iter()
+                .filter(|candidate| hard.allows_provider(candidate.ep))
+                .all(|candidate| {
+                    compile_only_host_compiler(candidate.provider.as_ref())
+                        && candidate.hardware_profile.memory_topology == MemoryTopology::UnifiedHost
+                })
+        {
             return Ok(None);
         }
         let mut excluded_exclusive = false;
@@ -2469,6 +2512,7 @@ impl PlacementPlanner {
                     selection: RegionCoverSelection {
                         by_cost: selected_by_cost,
                         by_homogeneous_pin: narrowed_by_pin,
+                        preference: None,
                     },
                 }))
             }
@@ -3130,6 +3174,8 @@ impl PlacementPlanner {
             PlacementRationale::ExclusiveRequirement
         } else if cover_selection.by_homogeneous_pin {
             PlacementRationale::HomogeneousPinRequirement
+        } else if let Some(reason) = cover_selection.preference {
+            reason
         } else if cover_selection.by_cost {
             PlacementRationale::CheaperRegionCover
         } else if let Some((ep, _)) = assigned_device {
@@ -3237,6 +3283,7 @@ impl PlacementPlanner {
                 "placement region #{p_idx} has unregistered EpId({}). Rebuild the provider list", part.ep.0
             )))?;
             let owner = usage.entry(part.ep).or_default();
+            owner.device = Some(part.device);
             owner.partitions += 1;
             owner.nodes += part.nodes.len();
 
@@ -3466,10 +3513,7 @@ impl PlacementPlanner {
                 Ok(EpResourceSummary {
                     ep: cand.ep,
                     ep_name: cand.provider.name().to_string(),
-                    device: assigned_device
-                        .filter(|(ep, _)| *ep == cand.ep)
-                        .and_then(|(_, device)| device)
-                        .unwrap_or_else(|| cand.provider.device_id()),
+                    device: owner.device.unwrap_or_else(|| cand.provider.device_id()),
                     budget_bytes,
                     assigned_weight_bytes: net_weights,
                     assigned_activation_bytes: footprint.peak_activation_bytes,

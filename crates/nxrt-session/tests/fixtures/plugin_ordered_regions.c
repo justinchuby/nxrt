@@ -149,6 +149,7 @@ static OrtStatus *governed(const void *memory, const char *name,
     bool priced_relu = name && !strcmp(name, "priced-relu");
     bool synchronous_relu = name && !strcmp(name, "synchronous-relu");
     deferred_relu = priced_relu || synchronous_relu;
+    single_token_attention = name && !strcmp(name, "single-token-attention");
     reports_device_work = priced_negating || priced_relu;
     require_scope = name && !strcmp(name, "scoped");
     allow_record = require_scope || (name && !strcmp(name, "record"));
@@ -157,7 +158,7 @@ static OrtStatus *governed(const void *memory, const char *name,
         (name && (!strcmp(name, "synchronous") || !strcmp(name, "synchronous-failure")));
     bool stream_change = name && !strcmp(name, "stream-change");
     CHECK(nxrt_ep_create_governed_factory_v1(
-        memory, queues || dynamic_scratch || deferred_negates || deferred_relu || allow_record || fail_deferred_compile || synchronous_deferred || stream_change
+        memory, queues || dynamic_scratch || deferred_negates || deferred_relu || single_token_attention || allow_record || fail_deferred_compile || synchronous_deferred || stream_change
             ? "ordered" : name, base, out));
     if (disable_streams || (stream_change && factory_calls == 2)) (*out)->IsStreamAware = NULL;
     if (queues) (*out)->CreateSyncStreamForDevice = create_queue;
@@ -189,6 +190,7 @@ static OrtStatus *configured(const void *memory, const char *name,
     CHECK(CreateEpFactories(name, base, NULL, out, 1, &factories));
     mode = 20;
     deferred_negates = false;
+    single_token_attention = false;
     no_free_device_memory = name && !strcmp(name, "no-free-memory");
     fail_deferred_compile = name && !strcmp(name, "fail-compile");
     duplicate_deferred_claim = name && !strcmp(name, "duplicate-claim");

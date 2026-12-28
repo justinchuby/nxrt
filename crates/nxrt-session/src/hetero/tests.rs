@@ -4877,6 +4877,31 @@ fn only_active_phase_ownership_controls_fix_source_preparation() {
 }
 
 #[test]
+fn unified_host_placement_keeps_closed_offers_when_preferences_cannot_distinguish_owners() {
+    let graph = build_chain(&["Neg", "Relu"]);
+    let weights = weights();
+    let limits = OnnxLoadLimits::default();
+    let candidates = [EpId(0), EpId(1)]
+        .map(|ep| EpCandidate::from_provider(ep, linked_compile_only_cpu(&weights, limits)));
+    let control = PlacementControl::new()
+        .latency_vs_memory_bias(0.0)
+        .kv_placement(crate::KvPlacementPreference::DeviceStatic);
+    let before = crate::placement::SCORED_SOURCE_LEAF_PROBES.get();
+    let plan = PlacementPlanner::new(candidates.to_vec())
+        .with_control(control)
+        .plan(&graph, Some(&weights), &limits)
+        .unwrap();
+    assert!(plan.heterogeneous.is_compiled_host_cover());
+    assert!(
+        plan.heterogeneous
+            .node_placement
+            .values()
+            .all(|ep| *ep == EpId(0))
+    );
+    assert_eq!(crate::placement::SCORED_SOURCE_LEAF_PROBES.get(), before);
+}
+
+#[test]
 fn host_offer_preferences_require_fixed_owners_or_neutral_phase() {
     let graph = build_chain(&["Neg", "Relu"]);
     let weights = weights();
@@ -31370,6 +31395,156 @@ fn priority_device_recovery_waits_for_later_host_first_offers() {
         assert_eq!(release_ledger.used(nxrt_memory_api::Tier::Device), 0);
         assert_eq!(neg_ledger.used(nxrt_memory_api::Tier::Device), 0);
     }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn closed_device_preferences_rank_attention_covers_without_singleton_probes() {
+    use crate::KvPlacementPreference::{Auto, DeviceStatic, HostDynamic};
+    let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+        "attention-cover-policy",
+        "plugin_ordered_regions.c",
+    );
+    let (fixture, ledger, stats) = deferred_region_provider(path, "single-token-attention");
+    let weights = weights();
+    let cpu = linked_compile_only_cpu(&weights, OnnxLoadLimits::default());
+    let device = Arc::new(
+        crate::PluginExecutionProvider::new(fixture.spec().clone(), cpu.clone())
+            .unwrap()
+            .with_mixed_device_placement(0)
+            .unwrap(),
+    );
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 23);
+    let [q, k, v, y] = ["q", "k", "v", "y"]
+        .map(|name| graph.create_named_value(name, DataType::Float32, static_shape([1, 1, 1, 1])));
+    graph.set_inputs(vec![q, k, v]);
+    let attn = graph.insert_node(Node::new(
+        NodeId(0),
+        "Attention",
+        vec![Some(q), Some(k), Some(v)],
+        vec![y],
+    ));
+    graph.set_outputs(vec![y]);
+    let before = crate::placement::SCORED_SOURCE_LEAF_PROBES.get();
+    let device_policy = PlacementControl::new().kv_placement(DeviceStatic);
+    let host_policy = PlacementControl::new().kv_placement(HostDynamic);
+    let phase = |kv| {
+        device_policy
+            .clone()
+            .phase_override(
+                crate::PhaseKind::Decode,
+                crate::PhasePlacementOverride {
+                    kv_placement: Some(kv),
+                    ..Default::default()
+                },
+            )
+            .phase(crate::ExecutionPhase::Decode { batch_size: 1 })
+    };
+    for (device_first, control, on_device) in [
+        (false, device_policy.clone(), true),
+        (true, host_policy, false),
+        (true, phase(HostDynamic), false),
+        (false, phase(Auto), false),
+        (
+            false,
+            device_policy.clone().max_device_bytes(EpId(1), 1),
+            false,
+        ),
+        (
+            false,
+            device_policy
+                .clone()
+                .pin_region(crate::RegionSelector::Nodes([attn].into()), EpId(0)),
+            false,
+        ),
+        (
+            true,
+            PlacementControl::new().latency_vs_memory_bias(0.0),
+            false,
+        ),
+    ] {
+        let order = if device_first {
+            crate::ExecutionProviderOrder::new(device.clone()).then(cpu.clone())
+        } else {
+            crate::ExecutionProviderOrder::new(cpu.clone()).then(device.clone())
+        };
+        let start = stats()[3];
+        let mut session = crate::InferenceSession::builder()
+            .model_graph(graph.clone(), weights.clone())
+            .execution_providers(order)
+            .placement_control(control.clone())
+            .build()
+            .unwrap_or_else(|err| panic!("{control:?}: {err}"));
+        let plan = session.placement_plan().unwrap();
+        let ep = EpId(u32::from(device_first != on_device));
+        assert_eq!(plan.heterogeneous.node_placement[&attn], ep, "{control:?}");
+        assert_eq!(plan.heterogeneous.has_compiled_device_regions(), on_device);
+        assert_eq!(stats()[3] - start, usize::from(on_device));
+        assert!(!plan.selected_by_region_cost);
+        let actual = if on_device {
+            DeviceId::new(DeviceType::Custom(42), 7)
+        } else {
+            DeviceId::cpu()
+        };
+        assert_eq!(plan.ep_summaries[ep.0 as usize].device, actual);
+        assert_eq!(plan.partitions[0].device, actual);
+        if control.latency_vs_memory_bias == 0.0 {
+            assert!(matches!(
+                plan.partitions[0].rationale,
+                crate::PlacementRationale::DeviceMemoryPreference {
+                    device_bytes: 0,
+                    ..
+                }
+            ));
+        }
+        assert!(plan.heterogeneous.transfers.is_empty());
+        let tensor = |value| Tensor::from_f32(&[1, 1, 1, 1], &[value]).unwrap();
+        let (q, k) = (tensor(0.25), tensor(-0.5));
+        for value in [7.0, -3.0] {
+            let v = tensor(value);
+            let outputs = session.run(&[("q", &q), ("k", &k), ("v", &v)]).unwrap();
+            assert_eq!(outputs[0].to_vec_f32(), [value]);
+        }
+    }
+    let output = graph.create_named_value("z", DataType::Float32, static_shape([1, 1, 1, 1]));
+    let tail = graph.insert_node(Node::new(NodeId(0), "Relu", vec![Some(y)], vec![output]));
+    graph.set_outputs(vec![output]);
+    let mixed = crate::session_build::hetero_placement_env_enabled(true);
+    let policy = device_policy.pin_region(crate::RegionSelector::Nodes([tail].into()), EpId(0));
+    let mut session = crate::InferenceSession::builder()
+        .model_graph(graph, weights.clone())
+        .execution_providers(crate::ExecutionProviderOrder::new(cpu).then(device))
+        .placement_control(policy)
+        .build()
+        .unwrap();
+    let plan = session.placement_plan().unwrap();
+    let owners = &plan.heterogeneous.node_placement;
+    assert_eq!(owners[&tail], EpId(0));
+    assert_eq!(owners[&attn], if mixed { EpId(1) } else { EpId(0) });
+    assert_eq!(plan.heterogeneous.transfers.len(), usize::from(mixed));
+    if mixed {
+        assert!(matches!(
+            plan.partitions[0].rationale,
+            crate::PlacementRationale::KvPlacementPolicy {
+                preference: DeviceStatic
+            }
+        ));
+        assert!(matches!(
+            plan.partitions[1].rationale,
+            crate::PlacementRationale::PinnedByCaller { .. }
+        ));
+    }
+    let tensor = |value| Tensor::from_f32(&[1, 1, 1, 1], &[value]).unwrap();
+    let (q, k) = (tensor(0.25), tensor(-0.5));
+    for value in [7.0f32, -3.0] {
+        let v = tensor(value);
+        let outputs = session.run(&[("q", &q), ("k", &k), ("v", &v)]).unwrap();
+        assert_eq!(outputs[0].to_vec_f32(), [value.max(0.0)]);
+    }
+    drop(session);
+    assert_eq!(crate::placement::SCORED_SOURCE_LEAF_PROBES.get(), before);
+    assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]

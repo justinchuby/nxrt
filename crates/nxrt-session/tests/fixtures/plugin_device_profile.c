@@ -51,6 +51,7 @@ void fixture_decline_raw_only_node(uint8_t malformed) {
     malformed_raw_only_node = malformed != 0;
 }
 static bool deferred_relu;
+static bool single_token_attention;
 static bool reports_device_work;
 static bool fail_priced_split;
 static size_t priced_split_claims;
@@ -151,7 +152,7 @@ static OrtStatus *stream_flush(OrtSyncStreamImpl *stream) {
         current->pending = NULL;
         return NULL;
     }
-    if (mode == 20 && packed_projection) {
+    if (mode == 20 && (packed_projection || single_token_attention)) {
         current->pending = NULL;
         return NULL;
     }
@@ -313,6 +314,7 @@ static OrtStatus *capability(OrtEp *ep, const OrtGraph *graph, OrtEpGraphSupport
                     support, &nodes[i], 1, &owns_weights);
             }
             const char *supported = mode == 19 ? "TestAppend" :
+                mode == 20 && single_token_attention ? "Attention" :
                 mode == 20 ? (deferred_relu ? "Relu" : deferred_negates ? "Neg" : "Deferred") : "Add";
             if (!strcmp(op, supported)) {
                 if (offer_all_profile_nodes) {
@@ -443,9 +445,20 @@ static OrtStatus *compute(OrtNodeComputeInfo *info, void *state, OrtKernelContex
         OrtValue *output;
         size_t bytes;
         CHECK(api->KernelContext_GetGPUComputeStream(context, &stream));
-        CHECK(api->KernelContext_GetInput(context, 0, &input));
+        CHECK(api->KernelContext_GetInput(context, single_token_attention ? 2 : 0, &input));
         CHECK(api->GetTensorSizeInBytes(input, &bytes));
         CHECK(api->GetTensorData(input, &x));
+        if (single_token_attention) {
+            // One unmasked key gives softmax weight one, so the result is V.
+            const int64_t dims[] = {1, 1, 1, 1};
+            if (!stream || bytes != sizeof(float))
+                return api->CreateStatus(ORT_FAIL, "expected a scalar value and an ordered stream");
+            CHECK(api->KernelContext_GetOutput(context, 0, dims, 4, &output));
+            CHECK(api->GetTensorMutableData(output, &y));
+            memcpy(y, x, bytes);
+            ((struct ResidentStream *)stream)->pending = y;
+            return NULL;
+        }
         if (packed_projection) {
             const int64_t output_shape[] = {1, 1};
             if (bytes != 32 * sizeof(float) || !stream)

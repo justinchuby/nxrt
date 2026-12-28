@@ -784,6 +784,20 @@ Latency and KV preferences rank competing owners. They leave fixed Host,
 Device and mixed assignments eligible for region compilation. The active
 phase can reset either preference to its default. Pins and exclusions for
 that phase protect source coordinates just like base controls.
+
+For a governed Device and its Host compiler the planner applies preferences
+to complete, admitted covers. It first minimizes the number of freely placed
+attention nodes on the nonpreferred side. A hard pin or a required static
+cut takes precedence. The resource summary reports the selected execution
+device even when the plugin binds Host tensors at its public boundary.
+The default bias keeps calibrated latency ordering. With fixed geometry,
+zero latency bias minimizes modeled Device bytes. Other explicit biases
+use the same budget-relative pressure adjustment as singleton scoring
+when complete prices exist. Without a cost model a bias below 0.5 favors
+the smaller footprint. Unknown and lower-bound durations cannot win on
+latency. The report keeps raw time estimates separate from policy choices.
+Closed compilers sharing only unified Host memory retain normal cover
+selection when neither preference can distinguish their owners.
 For flat source without live model-local calls or
 prepared runtime artifacts, a compile-only Host cohort can retry a failed
 search around partial pins, including for custom-domain operators. If the
