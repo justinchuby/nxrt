@@ -514,13 +514,7 @@ mod tests {
         };
         let bank = Arc::new(store.allocate(h).unwrap());
         let old = bank.pin(h);
-        let export = || {
-            KvExport::read(
-                old.as_ref(),
-                h,
-                &nxrt_session::HostTensorAllocator::standalone(),
-            )
-        };
+        let allocator = nxrt_session::HostTensorAllocator::standalone();
         let open = || Writer {
             count: 1,
             rows: Rows {
@@ -534,7 +528,7 @@ mod tests {
             let mut writer = open();
             let private = writer.append([&[9.], &[1., 2.]]).unwrap();
             assert_eq!(private.key(0, 1).unwrap(), [9.]);
-            assert!(export().is_err());
+            assert!(KvExport::read(old.as_ref(), h, &allocator).is_err());
             panic!("provider failed after append");
         }))
         .unwrap_err();
@@ -552,6 +546,9 @@ mod tests {
         assert_eq!(updated.value(0, 1).unwrap(), [5., 6.]);
         assert!(retry.append([&[9.], &[1., 2.]]).is_err());
         drop(retry);
-        assert_eq!(export().unwrap()[0].to_vec_f32(), [0.]);
+        assert_eq!(
+            KvExport::read(old.as_ref(), h, &allocator).unwrap()[0].to_vec_f32(),
+            [0.]
+        );
     }
 }

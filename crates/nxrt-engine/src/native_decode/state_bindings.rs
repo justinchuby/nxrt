@@ -1097,6 +1097,22 @@ impl NativeStateBinding {
             }
     }
 
+    /// Only a fixed zero image with exclusive ownership and both append
+    /// widths can be restored by retaining a cursor instead of the payload.
+    pub(super) fn can_checkpoint_rows(&self, owner: &Arc<past_state::NativePastTensor>) -> bool {
+        self.single_slot_alias
+            && self.multi_slot_alias.is_some()
+            && owner.dtype == self.dtype
+            && owner.dtype.byte_size() != 0
+            && owner.shape == self.seed_shape
+            && matches!(owner.shape.as_slice(), &[1, _, _, _])
+            && owner.layout.is_contiguous(&owner.shape)
+            && Arc::strong_count(owner) == 1
+            && Arc::weak_count(owner) == 0
+            && owner.require_host_cache_completion().is_ok()
+            && self.is_zero_seed()
+    }
+
     pub(super) fn is_zero_seed(&self) -> bool {
         match &self.seed {
             SeedBytes::Scalar(pattern) => pattern.iter().all(|&byte| byte == 0),
@@ -1382,13 +1398,11 @@ impl NativeDecodeSession {
         next.finish()
     }
 
-    pub(super) fn try_reset_shared_past_in_place(&mut self) -> anyhow::Result<bool> {
-        if !self.has_plugin_fused
-            || self.shared_state_allocator.is_none()
-            || !self.past.has_exclusive_entries()
-        {
-            return Ok(false);
-        }
+    pub(super) fn try_reset_fixed_past_in_place(&mut self) -> anyhow::Result<bool> {
+        // Keep the original backing across requests only when the entire map
+        // can be reset together. A shared snapshot forces independent seeds.
+        let plugin_storage = self.uses_shared_outputs();
+        let mut retained = false;
         let replacement_count = self.state_bindings.replacements().count();
         if replacement_count == 0 || self.past.len() != replacement_count {
             return Ok(false);
@@ -1407,13 +1421,29 @@ impl NativeDecodeSession {
             else {
                 return Ok(false);
             };
+            if binding.single_slot_alias && !plugin_storage {
+                if tensor.retained_host_owner().is_none() {
+                    return Ok(false);
+                }
+                retained = true;
+            }
             if tensor.dtype != binding.dtype()
                 || tensor.shape != binding.seed_shape()
                 || !tensor.layout.is_contiguous(&tensor.shape)
-                || tensor.unique_host_bytes_mut().is_err()
             {
                 return Ok(false);
             }
+            let Ok(bytes) = tensor.unique_host_bytes_mut() else {
+                return Ok(false);
+            };
+            if let SeedBytes::Elements(seed) = &binding.seed
+                && seed.try_as_host_bytes()?.len() != bytes.len()
+            {
+                return Ok(false);
+            }
+        }
+        if !plugin_storage && !retained {
+            return Ok(false);
         }
         let dirty_rows = self.kv_dirty_rows;
         for (name, owner) in entries.iter_mut() {
@@ -1421,28 +1451,18 @@ impl NativeDecodeSession {
             let tensor = Arc::get_mut(owner)
                 .and_then(past_state::NativePastTensor::ready_mut)
                 .expect("validated exclusive state tensor");
-            let shape = tensor.shape.clone();
-            let elem_bytes = tensor.dtype.byte_size();
-            let bytes = tensor
-                .unique_host_bytes_mut()
-                .expect("validated writable state tensor");
             if binding.single_slot_alias
                 && binding.is_zero_seed()
-                && let &[1, heads, capacity, width] = shape.as_slice()
+                && let Some(clear) = cpu::prepare_fixed_kv_clear(tensor, 0, dirty_rows)
             {
-                let clear_rows = dirty_rows.min(capacity);
-                if clear_rows > 0 {
-                    let row_bytes = width * elem_bytes;
-                    let head_bytes = capacity * row_bytes;
-                    let span_bytes = clear_rows * row_bytes;
-                    for head in 0..heads {
-                        let start = head * head_bytes;
-                        bytes[start..start + span_bytes].fill(0);
-                    }
-                }
-            } else {
-                binding.write_seed(bytes)?;
+                clear();
+                continue;
             }
+            binding.write_seed(
+                tensor
+                    .unique_host_bytes_mut()
+                    .expect("validated writable state tensor"),
+            )?;
         }
         Ok(true)
     }
@@ -1533,7 +1553,14 @@ pub(super) mod fixed_slot_tests {
     fn fixed_mlx_scatter_uses_the_actual_region_and_exact_row_count() -> anyhow::Result<()> {
         use nxrt_session::plugin_interop::{NativePluginSpec, PluginPlacement};
         let path = std::env::var_os("NXRT_MLX_PLUGIN_PATH").context("set NXRT_MLX_PLUGIN_PATH")?;
-        for mixed in [false, true] {
+        for (mixed, registered) in [
+            (false, false),
+            (true, false),
+            #[cfg(target_os = "macos")]
+            (false, true),
+            #[cfg(target_os = "macos")]
+            (true, true),
+        ] {
             for rows in [1, 2] {
                 let (mut graph, past, _) = scatter_rows(rows);
                 let dims = [1, 1, rows, 1];
@@ -1573,12 +1600,21 @@ pub(super) mod fixed_slot_tests {
                 assert_eq!(session.heterogeneous_placement_report().is_some(), mixed);
                 let proof = fixed_multi_slot_partition(&session, "past", "present", "positions")
                     .with_context(|| {
-                        format!("expected exact compiled scatter for mixed={mixed}, rows={rows}")
+                        format!("expected exact compiled scatter for mixed={mixed}, registered={registered}, rows={rows}")
                     })?;
                 let permits = |n| proof.permits(&session, "past", "present", "positions", n);
                 assert!(permits(rows as u32));
                 assert!(!permits(3 - rows as u32));
                 let mut state = Tensor::from_f32(&[1, 1, 4, 1], &[9.; 4])?;
+                #[cfg(target_os = "macos")]
+                if registered {
+                    let cpu = nxrt_ep_cpu::CpuExecutionProvider::initialized_with_resources(
+                        retained_fixture_resources()?,
+                    )?;
+                    state = nxrt_session::HostTensorAllocator::new(Arc::new(cpu))?
+                        .prepare_retained_host_cache(state, cpu::retained_cache_alignment()?)?;
+                    assert!(state.retained_host_owner().is_some());
+                }
                 let address = state.as_bytes().as_ptr();
                 let (name, update) = if mixed {
                     (
@@ -1589,7 +1625,7 @@ pub(super) mod fixed_slot_tests {
                     ("updates", Tensor::from_f32(&dims, &vec![1.; rows])?)
                 };
                 let mut expected = [9.; 4];
-                for start in [4, 0, 4 - rows] {
+                for start in [4, 0, 4 - rows, 0] {
                     let ids = (start..start + rows).map(|n| n as i64).collect::<Vec<_>>();
                     let positions = Tensor::from_i64(&[1, rows], &ids)?;
                     let loan = nxrt_session::ExternalTensorBinding::alias_host(
@@ -1614,6 +1650,13 @@ pub(super) mod fixed_slot_tests {
                     }
                     assert_eq!(state.as_bytes().as_ptr(), address);
                     assert_eq!(state.to_vec_f32(), expected);
+                    if start == 4 - rows {
+                        let clear = cpu::prepare_fixed_kv_clear(&mut state, 0, rows)
+                            .context("reclaim completed rows before resubmission")?;
+                        clear();
+                        expected[..rows].fill(0.);
+                        assert_eq!(state.to_vec_f32(), expected);
+                    }
                 }
             }
         }
@@ -1996,11 +2039,58 @@ pub(super) mod fixed_slot_tests {
         drop(retained);
 
         decoder.decode(&[2, 3], 0)?;
+        let addresses = |decoder: &NativeDecodeSession| {
+            ["past", "counter"].map(|name| decoder.past[name].as_bytes().as_ptr())
+        };
+        assert!(decoder.past["past"].retained_host_owner().is_some());
+        let before = addresses(&decoder);
+        let committed = decoder.past["past"].as_bytes().to_vec();
+        let seed = std::mem::replace(
+            &mut decoder
+                .state_bindings
+                .ports
+                .get_mut("counter")
+                .unwrap()
+                .seed,
+            SeedBytes::Elements(Tensor::from_i64(&[2], &[10, 11])?),
+        );
+        assert!(!decoder.try_reset_fixed_past_in_place()?);
+        assert_eq!(decoder.past["past"].as_bytes(), committed);
+        decoder
+            .state_bindings
+            .ports
+            .get_mut("counter")
+            .unwrap()
+            .seed = seed;
         decoder.reset()?;
+        assert_eq!(addresses(&decoder), before);
+        assert_eq!(decoder.past["counter"].as_bytes(), &10i64.to_le_bytes());
         let reset = &decoder.past["past"];
         assert_eq!(decoder.current_len(), 0);
         assert_eq!(reset.try_as_host_bytes()?, original.try_as_host_bytes()?);
         assert!((reset.try_as_host_bytes()?.as_ptr() as usize).is_multiple_of(alignment));
+
+        decoder.decode(&[2, 3], 0)?;
+        let snapshot = Arc::clone(&decoder.past["counter"]);
+        let previous = snapshot.as_bytes().to_vec();
+        let before = addresses(&decoder);
+        assert_ne!(previous, 10i64.to_le_bytes());
+        decoder.reset()?;
+        assert_eq!(snapshot.as_bytes(), previous);
+        assert_ne!(addresses(&decoder)[0], before[0]);
+        assert_eq!(decoder.past["counter"].as_bytes(), &10i64.to_le_bytes());
+        assert_eq!(decoder.past["past"].as_bytes(), original.as_bytes());
+
+        decoder.decode(&[2, 3], 0)?;
+        let counter = decoder.past["counter"].as_bytes().to_vec();
+        decoder.past["past"]
+            .retained_host_owner()
+            .unwrap()
+            .invalidate_completion();
+        assert!(!decoder.try_reset_fixed_past_in_place()?);
+        assert!(decoder.past["past"].try_as_host_bytes().is_err());
+        assert_eq!(decoder.past["counter"].as_bytes(), counter);
+        assert_eq!(decoder.current_len(), 2);
         Ok(())
     }
 

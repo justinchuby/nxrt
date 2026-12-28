@@ -1890,17 +1890,10 @@ impl NativeDecodeSession {
                 format!("state '{name}' is not materialized yet; snapshot it after a step")
             })?;
             let is_fixed_zero_kv = can_in_place_kv
-                && self.state_bindings.get(name).is_some_and(|binding| {
-                    binding.single_slot_alias
-                        && binding.multi_slot_alias.is_some()
-                        && binding.is_zero_seed()
-                        && tensor.dtype == binding.dtype()
-                        && tensor.shape == binding.seed_shape()
-                        && matches!(tensor.shape.as_slice(), &[1, _, _, _])
-                        && tensor.layout.is_contiguous(&tensor.shape)
-                        && Arc::strong_count(tensor) == 1
-                        && Arc::weak_count(tensor) == 0
-                });
+                && self
+                    .state_bindings
+                    .get(name)
+                    .is_some_and(|binding| binding.can_checkpoint_rows(tensor));
             if is_fixed_zero_kv {
                 in_place_kv.push((name.clone(), Arc::as_ptr(tensor) as usize));
             } else {
@@ -2162,14 +2155,15 @@ impl NativeDecodeSession {
         in_place_kv: &[(String, usize)],
         keep_len: usize,
         dirty_rows: usize,
+        cpu_kv: Option<&mut DecodeCpuKvState>,
     ) -> anyhow::Result<()> {
         for (name, expected_ptr) in in_place_kv {
             let owner = entries.get_mut(name).with_context(|| {
-                format!("Native Host in-place verify rollback missing fixed KV '{name}'")
+                format!("Native Host in-place rollback missing fixed KV '{name}'")
             })?;
             anyhow::ensure!(
                 Arc::as_ptr(owner) as usize == *expected_ptr,
-                "Native Host in-place KV '{name}' backing changed during verify"
+                "Native Host in-place KV '{name}' backing changed before rollback"
             );
             let tensor = Arc::get_mut(owner)
                 .and_then(past_state::NativePastTensor::ready_mut)
@@ -2177,32 +2171,22 @@ impl NativeDecodeSession {
                     format!("Native Host in-place KV '{name}' is not exclusively writable")
                 })?;
             anyhow::ensure!(
-                matches!(tensor.shape.as_slice(), &[1, _, _, _])
-                    && tensor.layout.is_contiguous(&tensor.shape)
-                    && tensor.unique_host_bytes_mut().is_ok(),
+                cpu::prepare_fixed_kv_clear(tensor, keep_len, dirty_rows).is_some(),
                 "Native Host in-place KV '{name}' lost contiguous writable storage"
             );
+        }
+        // Commit the optional CPU cursor only after validating every owner
+        // and before the infallible writes to the replacement map.
+        if let Some(cpu) = cpu_kv {
+            cpu.set_logical_len(keep_len)?;
         }
         for (name, _) in in_place_kv {
             let tensor = Arc::get_mut(entries.get_mut(name).expect("validated"))
                 .and_then(past_state::NativePastTensor::ready_mut)
                 .expect("validated");
-            let &[1, heads, capacity, width] = tensor.shape.as_slice() else {
-                unreachable!("validated 4D fixed KV shape");
-            };
-            let elem_bytes = tensor.dtype.byte_size();
-            let clear_end = dirty_rows.min(capacity);
-            if clear_end > keep_len {
-                let bytes = tensor.unique_host_bytes_mut().expect("validated");
-                let row_bytes = width * elem_bytes;
-                let head_bytes = capacity * row_bytes;
-                let start_offset = keep_len * row_bytes;
-                let span_bytes = (clear_end - keep_len) * row_bytes;
-                for head in 0..heads {
-                    let base = head * head_bytes + start_offset;
-                    bytes[base..base + span_bytes].fill(0);
-                }
-            }
+            let clear = cpu::prepare_fixed_kv_clear(tensor, keep_len, dirty_rows)
+                .expect("validated fixed KV");
+            clear();
         }
         Ok(())
     }
@@ -2226,12 +2210,14 @@ impl NativeDecodeSession {
             .past
             .exclusive_entries()
             .context("Native Host in-place verify rollback requires exclusive past entries")?;
-        Self::zero_in_place_kv_tail(entries, &snapshot.in_place_kv, target_len, dirty_rows)?;
-        for (name, saved) in host {
+        for name in host.keys() {
             anyhow::ensure!(
                 entries.contains_key(name),
                 "Native Host in-place verify rollback missing state '{name}'"
             );
+        }
+        Self::zero_in_place_kv_tail(entries, &snapshot.in_place_kv, target_len, dirty_rows, None)?;
+        for (name, saved) in host {
             entries.insert(name.clone(), Arc::clone(saved));
         }
         self.current_len = target_len;
@@ -2392,6 +2378,7 @@ impl NativeDecodeSession {
                 &snapshot.in_place_kv,
                 base_len + accepted,
                 dirty_rows,
+                None,
             )?;
         }
         // Copy sliced GDN recurrent planes directly into existing UMA buffers.
@@ -2493,17 +2480,10 @@ impl NativeDecodeSession {
                 .past
                 .iter()
                 .filter_map(|(name, owner)| {
-                    let is_fixed_zero = self.state_bindings.get(name).is_some_and(|binding| {
-                        binding.single_slot_alias
-                            && binding.multi_slot_alias.is_some()
-                            && binding.is_zero_seed()
-                            && owner.dtype == binding.dtype()
-                            && owner.shape == binding.seed_shape()
-                            && matches!(owner.shape.as_slice(), &[1, _, _, _])
-                            && owner.layout.is_contiguous(&owner.shape)
-                            && Arc::strong_count(owner) == 1
-                            && Arc::weak_count(owner) == 0
-                    });
+                    let is_fixed_zero = self
+                        .state_bindings
+                        .get(name)
+                        .is_some_and(|binding| binding.can_checkpoint_rows(owner));
                     is_fixed_zero.then(|| (name.clone(), Arc::as_ptr(owner) as usize))
                 })
                 .collect();
@@ -2513,7 +2493,7 @@ impl NativeDecodeSession {
                     .past
                     .exclusive_entries()
                     .context("in-place fixed KV rewind requires exclusive past entries")?;
-                Self::zero_in_place_kv_tail(entries, &in_place_kv, target_len, dirty_rows)?;
+                Self::zero_in_place_kv_tail(entries, &in_place_kv, target_len, dirty_rows, None)?;
                 self.current_len = target_len;
                 self.kv_dirty_rows = target_len;
                 return Ok(());
@@ -4854,17 +4834,10 @@ impl NativeDecodeSession {
             let mut saved_entries = HashMap::new();
             let mut in_place_kv = Vec::new();
             for (name, owner) in &self.past {
-                let is_fixed_zero_kv = self.state_bindings.get(name).is_some_and(|binding| {
-                    binding.single_slot_alias
-                        && binding.multi_slot_alias.is_some()
-                        && binding.is_zero_seed()
-                        && owner.dtype == binding.dtype()
-                        && owner.shape == binding.seed_shape()
-                        && matches!(owner.shape.as_slice(), &[1, _, _, _])
-                        && owner.layout.is_contiguous(&owner.shape)
-                        && Arc::strong_count(owner) == 1
-                        && Arc::weak_count(owner) == 0
-                });
+                let is_fixed_zero_kv = self
+                    .state_bindings
+                    .get(name)
+                    .is_some_and(|binding| binding.can_checkpoint_rows(owner));
                 if is_fixed_zero_kv {
                     in_place_kv.push((name.clone(), Arc::as_ptr(owner) as usize));
                 } else {
@@ -4937,56 +4910,19 @@ impl NativeDecodeSession {
                 let entries = self.past.exclusive_entries().context(
                     "Native Host in-place append rollback requires exclusive past entries",
                 )?;
-                for (name, expected_ptr) in &in_place_kv {
-                    let owner = entries.get_mut(name).with_context(|| {
-                        format!("Native Host in-place rollback missing fixed KV '{name}'")
-                    })?;
-                    anyhow::ensure!(
-                        Arc::as_ptr(owner) as usize == *expected_ptr,
-                        "Native Host in-place KV '{name}' backing changed during append turn"
-                    );
-                    let tensor = Arc::get_mut(owner)
-                        .and_then(past_state::NativePastTensor::ready_mut)
-                        .with_context(|| {
-                            format!("Native Host in-place KV '{name}' is not exclusively writable")
-                        })?;
-                    anyhow::ensure!(
-                        matches!(tensor.shape.as_slice(), &[1, _, _, _])
-                            && tensor.layout.is_contiguous(&tensor.shape)
-                            && tensor.unique_host_bytes_mut().is_ok(),
-                        "Native Host in-place KV '{name}' lost contiguous writable storage"
-                    );
-                }
                 for name in saved_entries.keys() {
                     anyhow::ensure!(
                         entries.contains_key(name),
                         "Native Host in-place rollback missing saved state '{name}'"
                     );
                 }
-                if let Some(cpu) = &mut self.cpu_kv {
-                    cpu.set_logical_len(checkpoint.len)?;
-                }
-                for (name, _) in in_place_kv {
-                    let tensor = Arc::get_mut(entries.get_mut(&name).expect("validated"))
-                        .and_then(past_state::NativePastTensor::ready_mut)
-                        .expect("validated");
-                    let &[1, heads, capacity, width] = tensor.shape.as_slice() else {
-                        unreachable!("validated 4D fixed KV shape");
-                    };
-                    let elem_bytes = tensor.dtype.byte_size();
-                    let clear_end = dirty_rows.min(capacity);
-                    if clear_end > checkpoint.len {
-                        let bytes = tensor.unique_host_bytes_mut().expect("validated");
-                        let row_bytes = width * elem_bytes;
-                        let head_bytes = capacity * row_bytes;
-                        let start_offset = checkpoint.len * row_bytes;
-                        let span_bytes = (clear_end - checkpoint.len) * row_bytes;
-                        for head in 0..heads {
-                            let base = head * head_bytes + start_offset;
-                            bytes[base..base + span_bytes].fill(0);
-                        }
-                    }
-                }
+                Self::zero_in_place_kv_tail(
+                    entries,
+                    &in_place_kv,
+                    checkpoint.len,
+                    dirty_rows,
+                    self.cpu_kv.as_mut(),
+                )?;
                 for (name, saved) in saved_entries {
                     entries.insert(name, saved);
                 }

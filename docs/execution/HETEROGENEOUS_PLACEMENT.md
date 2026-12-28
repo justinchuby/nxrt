@@ -1343,6 +1343,14 @@ answer for the exact axis and row count. A static two-row approval grants
 nothing for a one-row step. Keep independent buffers if the position input
 comes through another region or the compiled writer cannot be identified.
 
+At request reset the Native decoder can keep the same fixed Host KV and
+recurrent addresses when shared outputs or registered KV owners are available.
+It checks the entire replacement map for exclusive ownership, completion,
+writability and exact seed geometry before the first write. A live snapshot
+forces independent storage. Reset restores nonzero seeds in full. Zero-seeded
+fixed KV uses the same checked per-head byte ranges as append undo and
+checkpoint rollback. An unknown dirty extent clears through capacity.
+
 For speculative verification, `allocate_retained_kv_tail` reserves just the
 draft rows on a certified Host writer. `run_host_inputs_with_retained_kv_tails`
 uses the same writer lookup as allocation and checks all pairs before
