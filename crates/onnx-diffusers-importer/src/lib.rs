@@ -215,6 +215,7 @@ pub use audio::import_stable_audio;
 pub use audio::longcat::import_longcat_audio;
 
 mod video;
+pub use flow::cosmos::Cosmos;
 pub use flow::ernie::import_ernie_image;
 pub use flow::hidream::{HiDreamGeometry, import_hidream};
 pub use flow::hunyuan_dit::import_hunyuan_dit;

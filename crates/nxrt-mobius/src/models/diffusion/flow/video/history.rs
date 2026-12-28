@@ -95,7 +95,7 @@ impl FrameHistory {
         grid.phase_attention(
             op,
             F,
-            theta,
+            [theta; N],
             seq,
             |token| {
                 let mut points = [[0.; 4]; 3];

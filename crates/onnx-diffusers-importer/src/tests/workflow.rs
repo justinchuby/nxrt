@@ -1276,6 +1276,7 @@ mod chroma;
 mod fibo2;
 mod flux2;
 
+mod cosmos;
 mod ernie;
 mod hidream;
 mod hunyuan_dit;
