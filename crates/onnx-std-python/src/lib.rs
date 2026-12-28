@@ -66,7 +66,7 @@ fn load_model(path_or_bytes: &Bound<'_, PyAny>) -> PyResult<Model> {
         })
 }
 
-/// Save an ONNX model as binary protobuf.
+/// Save a model as binary (.onnx), TextFormat (.onnx.textproto) or ProtoJSON (.onnx.json).
 #[pyfunction]
 #[pyo3(signature = (model, path))]
 fn save_model(model: PyRef<'_, Model>, path: &Bound<'_, PyAny>) -> PyResult<()> {

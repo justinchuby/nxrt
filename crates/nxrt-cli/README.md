@@ -11,10 +11,33 @@ MLX plugin. The launcher locates the plugin without importing it.
 nxrt serve ./model                # OpenAI-compatible HTTP server
 nxrt serve --models-dir ./models   # ... or serve every model under a directory
 nxrt generate ./model "Hello"      # one-shot generation
+nxrt import model.pt2 -o model.onnx.json
+nxrt import model.gguf -o decoder.onnx
+nxrt import ./pipeline --package-dir image-pipeline --latent-height 64 --latent-width 64 --steps 20 --guidance-scale 7.5
+nxrt import ./checkpoint -o ./checkpoint/decoder.onnx
+nxrt import ./checkpoint --package-dir exported --model-format textproto
 nxrt show ./model                  # resolved files + metadata
 nxrt list ./models                 # list models
 nxrt version                       # version + execution providers
 ```
+
+`import` writes a graph in binary (`.onnx`), TextFormat (`.onnx.textproto`)
+or ProtoJSON (`.onnx.json`). Use a new directory with `--package-dir` for
+a manifest and matching workflow. Package formats are `binary` (default),
+`textproto` and `json`. A local Transformers decoder graph references its
+immutable SafeTensors by relative path. The package copies each shard into an
+independent file and reads EOS IDs from `config.json`. Tokenizer
+assets are separate. A GGUF decoder can be a single file or any member of a
+complete numbered split set. Its workflow uses embedded tokenizer facts.
+A Diffusers directory with `model_index.json` exports multiple graphs and
+tokenizer assets. Specify a package, latent grid dimensions and step count.
+Batch, geometry, steps and FLUX `--t5-tokens` are fixed at export.
+For guided pipelines, `--guidance-scale` sets the default for the scalar
+`guidance_scale` input on each pipeline request. See the [pipeline contract](../onnx-diffusers-importer/README.md).
+Use `--exclude-weights` with Transformers, Diffusers or GGUF to keep only external
+initializer names, types and shapes alongside inline graph constants. Supply
+the original containers via Native `keyed_weight_file` when loading the graph.
+On macOS the default copy can use an APFS clone. Use `nxrt import --help` for PT2-specific options.
 
 `generate` and `show` accept a model directory, a config file inside it or
 a standalone `.nxpkg` or `.nxrtpackage` archive. For example, a package can

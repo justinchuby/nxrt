@@ -8,8 +8,7 @@ use crate::{Error, Model, Result};
 
 /// Serialize a model using protobuf's canonical JSON mapping.
 pub fn to_json(model: &Model) -> Result<String> {
-    let dynamic = crate::proto_serde::to_dynamic(&model.to_proto()?)?;
-    serde_json::to_string_pretty(&dynamic).map_err(json_error)
+    nxrt_loader::proto::to_json(&model.to_proto()?).map_err(json_error)
 }
 
 /// Parse a canonical ONNX protobuf JSON document.

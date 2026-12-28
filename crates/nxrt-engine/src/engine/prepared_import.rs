@@ -1236,7 +1236,6 @@ impl PreparedImport {
         control: &ModelLoadControl,
     ) -> anyhow::Result<Self> {
         let path = selection.anchor();
-        use nxrt_metadata::TokenizerArtifactFormat;
         use onnx_gguf_importer as gguf;
         use sha2::{Digest, Sha256};
         ensure!(
@@ -1461,15 +1460,7 @@ impl PreparedImport {
             Ok(())
         };
         checkpoint(ModelLoadPhase::ResolveModel)?;
-        let format = if index.metadata.contains_key("tokenizer.huggingface.json") {
-            TokenizerArtifactFormat::GgufHuggingFaceJson
-        } else {
-            TokenizerArtifactFormat::GgufVocabulary
-        };
-        let asset = nxrt_model_io::TokenizerAsset {
-            path: source.source().path().to_path_buf(),
-            format,
-        };
+        let asset = super::gguf_sources::tokenizer_asset(&group);
         let tokenizer_product = asset.load_from_gguf_source(source)?;
         let windowed_delimiters = windowed_peak_kv_bytes
             .map(|_| {

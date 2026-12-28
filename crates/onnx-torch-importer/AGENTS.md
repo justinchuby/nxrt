@@ -3,6 +3,7 @@
 Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
+- Bind exported workflow metadata to the destination filename and delegate serialization to nxrt-loader.
 - Pure-Rust (`#![forbid(unsafe_code)]`) PyTorch `.pt2` archive importer lowering ExportedProgram graphs into opset-29 `nxrt-ir::Graph`, keyed weights, and optional metadata.
 - Source arguments, compute casts and diagnostics for `aten.linear.default`; delegate dense projection geometry and emission to Mobius.
 - Source defaults, casts, unit scale and Float64 decomposition for `aten.rms_norm.default`; delegate the standard RMS node and its geometry to Mobius.

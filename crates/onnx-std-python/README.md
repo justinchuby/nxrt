@@ -85,5 +85,12 @@ model = onnx_std.load_model("model.onnx.json")
 
 The case-insensitive compound suffix selects protobuf JSON. Keep external
 weights beside the source at their declared relative paths. For an in-memory
-JSON string use `onnx_std.from_json`. Byte inputs and `save_model` use binary
-protobuf. Use `to_json` to write JSON explicitly.
+JSON string use `onnx_std.from_json`. Byte inputs use binary protobuf. `save_model` selects the
+representation from the destination just like `load_model`. Save next to the
+original to keep relative external weight references valid.
+
+```python
+onnx_std.save_model(model, "copy.onnx")
+onnx_std.save_model(model, "copy.onnx.textproto")
+onnx_std.save_model(model, "copy.onnx.json")
+```

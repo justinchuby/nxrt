@@ -86,11 +86,12 @@ fn write_stateful_archive(path: &Path) {
 }
 
 fn run_cli(dir: &Path, args: &[&str]) -> String {
-    let output = Command::new(env!("CARGO_BIN_EXE_onnx-torch-importer"))
-        .current_dir(dir)
-        .args(args)
-        .output()
-        .unwrap();
+    let output =
+        Command::new(std::path::absolute(env!("CARGO_BIN_EXE_onnx-torch-importer")).unwrap())
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .unwrap();
     assert!(
         output.status.success(),
         "{args:?} failed: {}",
@@ -173,4 +174,89 @@ fn run_rejects_malformed_dimension_overrides() {
         String::from_utf8_lossy(&output.stderr)
             .contains("invalid --dim 's0'; expected NAME=VALUE (e.g. s0=4)")
     );
+}
+
+#[test]
+fn unified_import_writes_readable_files_and_packages() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write_stateful_archive(&root.join("model.pt2"));
+    let import = |args: &[&str]| {
+        Command::new(std::path::absolute(env!("CARGO_BIN_EXE_nxrt")).unwrap())
+            .current_dir(root)
+            .args(["import", "model.pt2"])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    for (format, suffix) in [
+        ("binary", "onnx"),
+        ("textproto", "onnx.textproto"),
+        ("json", "onnx.json"),
+    ] {
+        let file = format!("decoder.{suffix}");
+        let result = import(&["-o", &file, "--metadata-out", "sidecar.json"]);
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let mut args = vec!["--package-dir", format];
+        if format != "binary" {
+            args.extend(["--model-format", format]);
+        }
+        let result = import(&args);
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let package = root.join(format);
+        let manifest: Value =
+            serde_json::from_slice(&std::fs::read(package.join("manifest.json")).unwrap()).unwrap();
+        let executor =
+            &manifest["components"]["model"]["variants"]["portable"]["executor_info"]["nxrt"];
+        let name = format!("model.{suffix}");
+        assert_eq!(executor["model_file"], name);
+        assert_eq!(executor["inference_metadata"], "inference_metadata.json");
+        nxrt_model_io::open_package_graph(
+            &package,
+            None,
+            &Default::default(),
+            &Default::default(),
+            None,
+        )
+        .unwrap();
+        let variant = package.join("portable");
+        for (graph, sidecar) in [
+            (root.join(&file), root.join("sidecar.json")),
+            (variant.join(&name), variant.join("inference_metadata.json")),
+        ] {
+            let mut session = nxrt_session::InferenceSession::load(&graph).unwrap();
+            let json = std::fs::read_to_string(sidecar).unwrap();
+            assert!(json.contains(graph.file_name().unwrap().to_str().unwrap()));
+            assert!(
+                session
+                    .model_metadata()
+                    .metadata_props
+                    .iter()
+                    .any(|(k, v)| k == "nxrt.inference_metadata" && v == &json)
+            );
+            let x = nxrt_session::Tensor::from_f32(&[1], &[2.0]).unwrap();
+            let outputs = session.run(&[("x", &x)]).unwrap();
+            assert_eq!(outputs[0].to_vec_f32(), [14.0]);
+        }
+        assert!(!import(&args).status.success());
+    }
+    for args in [
+        &["-o", "config.json"][..],
+        &["-o", "x.onnx", "--model-format", "json"],
+        &["--package-dir", "bad", "--model-format", "bad"],
+        &["-o", "x.onnx", "--package-dir", "bad"],
+        &["--exclude-weights", "--package-dir", "bad"],
+    ] {
+        assert!(!import(args).status.success(), "{args:?}");
+    }
+    assert!(!root.join("config.json").exists());
+    assert!(!root.join("bad").exists());
 }

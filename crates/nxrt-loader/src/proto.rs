@@ -76,6 +76,25 @@ pub fn model_descriptor() -> prost_reflect::MessageDescriptor {
     .expect("ONNX ModelProto descriptor")
 }
 
+/// Reflect an ONNX message using the vendored schema.
+pub fn to_dynamic(proto: &ModelProto) -> Result<prost_reflect::DynamicMessage, LoaderError> {
+    prost_reflect::DynamicMessage::decode(model_descriptor(), proto.encode_to_vec().as_slice())
+        .map_err(|err| LoaderError::ProtobufParse(err.to_string()))
+}
+
+/// Render standard protobuf TextFormat, preserving external-data descriptors.
+pub fn to_textproto(proto: &ModelProto) -> Result<String, LoaderError> {
+    let options = prost_reflect::text_format::FormatOptions::new().pretty(true);
+    Ok(to_dynamic(proto)?.to_text_format_with_options(&options))
+}
+
+/// Render standard protobuf JSON using the same mapping as the reader.
+#[cfg(feature = "protojson")]
+pub fn to_json(proto: &ModelProto) -> Result<String, LoaderError> {
+    serde_json::to_string_pretty(&to_dynamic(proto)?)
+        .map_err(|err| LoaderError::ProtoJson(err.to_string()))
+}
+
 /// Parse a single ProtoJSON document with the standard descriptor mapping.
 /// File readers also apply source and model admission around this codec.
 #[cfg(feature = "protojson")]

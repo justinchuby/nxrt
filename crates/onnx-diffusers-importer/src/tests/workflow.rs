@@ -5,8 +5,8 @@ use nxrt_engine::{
     Engine, EngineConfig, EngineDecodeBackend, GeneratePrompt, GenerateRequest, NativeDecodeDevice,
     PipelineGenerateRequest,
 };
-use nxrt_loader::{Model, encoder::encode_model_with_external_data};
 use nxrt_model_io::Value as Tensor;
+use nxrt_model_io::{ModelFormat, WeightExport, WorkflowPackage};
 use std::sync::Arc;
 
 fn data(n: usize) -> Vec<f32> {
@@ -424,51 +424,10 @@ fn package_with_trace(
     model: nxrt_mobius::assembly::ModelArtifact<nxrt_loader::WeightStore>,
     estimate: Option<&str>,
 ) -> Result<Engine> {
-    let primary = ["clip", "transformer", "unet"]
-        .into_iter()
-        .find(|name| model.component(name).is_some())
-        .unwrap();
-    let variant = path.join("portable");
-    fs::create_dir(&variant)?;
-    let mut locations = BTreeMap::new();
-    for (name, file) in [
-        ("clip", "text_encoder/model.safetensors"),
-        (
-            "transformer",
-            "transformer/diffusion_pytorch_model.safetensors",
-        ),
-        (
-            "unet",
-            if path.join("motion").is_dir() {
-                "motion/diffusion_pytorch_model.safetensors"
-            } else {
-                "unet/diffusion_pytorch_model.safetensors"
-            },
-        ),
-        ("vae", "vae/diffusion_pytorch_model.safetensors"),
-        ("checker", "safety_checker/model.safetensors"),
-        ("clip2", "text_encoder_2/model.safetensors"),
-        ("t5", "text_encoder_2/model.safetensors"),
-    ] {
-        if model.component(name).is_none() {
-            continue;
-        }
-        let source = path.join(file).canonicalize()?;
-        let target = format!("{name}.safetensors");
-        fs::hard_link(&source, variant.join(&target))?;
-        locations.insert(source, target);
-    }
-    for (name, component) in model.components() {
-        let graph = Model::new(component.component().graph()).with_weights(component.weights());
-        fs::write(
-            variant.join(format!("{name}.onnx")),
-            encode_model_with_external_data(&graph, &locations)?,
-        )?;
-    }
-    let mut metadata = model.metadata().unwrap().clone();
+    let mut package = WorkflowPackage::from_assembly(&model)?;
     if let Some(estimate) = estimate {
         use nxrt_metadata::{WorkflowEmitMode, WorkflowStep};
-        let workflow = &mut metadata.pipeline.as_mut().unwrap().workflow;
+        let workflow = &mut package.metadata.pipeline.as_mut().unwrap().workflow;
         let steps = workflow
             .steps
             .iter_mut()
@@ -494,19 +453,12 @@ fn package_with_trace(
             });
         }
     }
-    fs::write(
-        variant.join("assembly.json"),
-        serde_json::to_vec(&metadata)?,
+    package.write(
+        &path.join("bundle"),
+        ModelFormat::Binary,
+        WeightExport::External,
     )?;
-    for (name, bytes) in model.assets() {
-        fs::write(variant.join(name), &bytes[..])?;
-    }
-    write(
-        path,
-        "manifest.json",
-        json!({"schema_version":"1.0","components":{"model":{"component_name":"model","variants":{"portable":{"variant_directory":"portable","executor_info":{"nxrt":{"model_file":format!("{primary}.onnx"),"inference_metadata":"assembly.json"}}}}}}}),
-    );
-    open_engine(path)
+    open_engine(&path.join("bundle"))
 }
 
 fn open_engine(path: &Path) -> Result<Engine> {
@@ -618,7 +570,7 @@ fn native_flow_pipeline_matches_two_step_diffusers() -> Result<()> {
         0.4050991, 0.3986859, 0.4142228, 0.4220225, 0.412488, 0.4004297, 0.3770786, 0.3494349,
         0.3900799, 0.4032789, 0.4034608, 0.4093326, 0.4073046, 0.407195, 0.4136515, 0.4277472,
     ];
-    for invocation in 1..=2 {
+    for invocation in 1..=3 {
         let request = PipelineGenerateRequest::new(GenerateRequest {
             prompt: GeneratePrompt::TokenIds(Vec::new()),
             options: Default::default(),
@@ -629,10 +581,26 @@ fn native_flow_pipeline_matches_two_step_diffusers() -> Result<()> {
             Tensor::from_slice_i64(&[1, 8, 2, 0], &[1, 4])?,
         )
         .with_input("noise", Tensor::from_slice_f32(&data(32), &[1, 4, 2, 4])?);
+        let request = if invocation == 2 {
+            request.with_input("guidance_scale", Tensor::from_slice_f32(&[1.25], &[])?)
+        } else {
+            request
+        };
         let outputs = engine.run_pipeline_outputs(request)?;
         let image = outputs.aggregate("image").unwrap();
         assert_eq!(image.shape(), [1, 3, 4, 8]);
-        assert_eq!(engine.native_component_run_count(), Some(13 * invocation));
+        assert_eq!(engine.native_component_run_count(), Some(14 * invocation));
+        if invocation == 2 {
+            let actual = image.to_vec_f32()?;
+            assert!(actual.iter().all(|x| x.is_finite()));
+            assert!(
+                actual
+                    .iter()
+                    .zip(expected)
+                    .any(|(a, b)| (a - b).abs() > 2e-5)
+            );
+            continue;
+        }
         for (j, (a, b)) in image.to_vec_f32()?.into_iter().zip(expected).enumerate() {
             assert!((a - b).abs() < 2e-5, "flow pixel {j}: {a} vs {b}");
         }
@@ -716,7 +684,7 @@ fn seeded_noise_is_request_local_and_replays_after_bad_input() -> Result<()> {
     let path = root.path();
     std::thread::scope(|scope| -> Result<()> {
         let worker = scope.spawn(|| -> Result<Vec<f32>> {
-            let mut peer = open_engine(path)?;
+            let mut peer = open_engine(&path.join("bundle"))?;
             run(&mut peer, request(other, true)?)
         });
         assert_eq!(first, run(&mut engine, request(42, true)?)?);
@@ -797,36 +765,88 @@ fn packaged_text_assets_prepare_independent_clip_rows() -> Result<()> {
             "{errors:?}"
         );
     }
-    let mut engine = package(path, model)?;
-    let mut request = PipelineGenerateRequest::new(GenerateRequest {
-        prompt: GeneratePrompt::TokenIds(Vec::new()),
-        options: Default::default(),
-    })
-    .with_input("noise", Tensor::from_slice_f32(&data(60), &[1, 4, 3, 5])?);
-    for (file, name, pad) in [
-        ("tokenizer.json", "input_ids", 2),
-        ("tokenizer_2.json", "input_ids_2", 0),
-    ] {
-        let tokenizer = Tokenizer::from_file(path.join("portable").join(file))?;
-        let mut batch = tokenizer.encode_i64("")?;
-        assert_eq!(batch, [1, 2, pad]);
-        let tokens = tokenizer.encode_i64("  AB   a ")?;
-        assert_eq!(tokens, [1, 6, 2]);
-        batch.extend(tokens);
-        request = request.with_input(name, Tensor::from_slice_i64(&batch, &[2, 3])?);
+    for format in [ModelFormat::TextProto, ModelFormat::ProtoJson] {
+        let bundle = path.join(format.extension());
+        WorkflowPackage::from_assembly(&model)?.write(&bundle, format, WeightExport::External)?;
+        drop(open_engine(&bundle)?);
+        let variant = bundle.join("portable");
+        assert_eq!(
+            fs::read_dir(&variant)?.count(),
+            model.components().count() + model.assets().len() + 4 + 1
+        );
+        for (id, _) in model.components() {
+            nxrt_loader::load_model_ir_with_weights(
+                variant.join(format!("{id}.{}", format.extension())),
+                &Default::default(),
+            )?;
+        }
+        let manifest: Value = serde_json::from_slice(&fs::read(bundle.join("manifest.json"))?)?;
+        assert_eq!(
+            manifest["components"]["model"]["variants"]["portable"]["executor_info"]["nxrt"]["model_file"],
+            format!("clip.{}", format.extension())
+        );
     }
-    let outputs = engine.run_pipeline_outputs(request)?;
-    let reference = outputs.aggregate("image").unwrap();
-    assert_eq!(reference.shape(), [1, 3, 6, 10]);
+    let keys = path.join("keys");
+    WorkflowPackage::from_assembly(&model)?.write(
+        &keys,
+        ModelFormat::Binary,
+        WeightExport::ByName,
+    )?;
+    let variant = keys.join("portable");
+    assert_eq!(
+        fs::read_dir(&variant)?.count(),
+        model.components().count() + model.assets().len() + 1
+    );
+    for (id, source) in [
+        ("clip", "text_encoder/model.safetensors"),
+        ("clip2", "text_encoder_2/model.safetensors"),
+        ("unet", "unet/diffusion_pytorch_model.safetensors"),
+        ("vae", "vae/diffusion_pytorch_model.safetensors"),
+    ] {
+        nxrt_loader::load_model_with_keyed_weights(
+            variant.join(format!("{id}.onnx")),
+            &[nxrt_loader::KeyedWeightFile::safetensors(path.join(source))],
+            &Default::default(),
+        )?;
+    }
+    let mut engine = package(path, model)?;
+    let mut render = |scale: Option<f32>| -> Result<Vec<f32>> {
+        let mut request = PipelineGenerateRequest::new(GenerateRequest {
+            prompt: GeneratePrompt::TokenIds(Vec::new()),
+            options: Default::default(),
+        })
+        .with_input("noise", Tensor::from_slice_f32(&data(60), &[1, 4, 3, 5])?);
+        for (file, name, pad) in [
+            ("tokenizer.json", "input_ids", 2),
+            ("tokenizer_2.json", "input_ids_2", 0),
+        ] {
+            let tokenizer = Tokenizer::from_file(path.join("bundle/portable").join(file))?;
+            let mut batch = tokenizer.encode_i64("")?;
+            assert_eq!(batch, [1, 2, pad]);
+            let tokens = tokenizer.encode_i64("  AB   a ")?;
+            assert_eq!(tokens, [1, 6, 2]);
+            batch.extend(tokens);
+            request = request.with_input(name, Tensor::from_slice_i64(&batch, &[2, 3])?);
+        }
+        if let Some(value) = scale {
+            request = request.with_input("guidance_scale", Tensor::from_slice_f32(&[value], &[])?);
+        }
+        let outputs = engine.run_pipeline_outputs(request)?;
+        assert_eq!(outputs.aggregate("image").unwrap().shape(), [1, 3, 6, 10]);
+        Ok(outputs.aggregate("image").unwrap().to_vec_f32()?)
+    };
+    let baseline = render(None)?;
+    assert_eq!(baseline, render(Some(2.0))?);
+    let changed = render(Some(6.0))?;
+    assert!(changed.iter().all(|x| x.is_finite()));
+    assert_ne!(baseline, changed);
+    assert_eq!(baseline, render(None)?);
     let text = PipelineGenerateRequest::new(GenerateRequest::new(GeneratePrompt::Text(
         "  AB   a ".into(),
     )))
     .with_input("noise", Tensor::from_slice_f32(&data(60), &[1, 4, 3, 5])?);
     let actual = engine.run_pipeline_outputs(text)?;
-    assert_eq!(
-        actual.aggregate("image").unwrap().to_vec_f32()?,
-        reference.to_vec_f32()?
-    );
+    assert_eq!(actual.aggregate("image").unwrap().to_vec_f32()?, baseline);
     fs::write(
         path.join("tokenizer/merges.txt"),
         "#version: 0.2\na missing\n",

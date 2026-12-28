@@ -1260,7 +1260,7 @@ fn ordinary_external_reference(
 ) -> Result<WeightRef, LoaderError> {
     let location = fields.get("location").filter(|location| !location.is_empty()).ok_or_else(|| {
         LoaderError::GraphBuild(format!(
-            "external initializer {:?} missing 'location'; supply a model-relative external_data location", init.name
+            "external initializer {:?} missing 'location'; supply a matching keyed GGUF or SafeTensors file for name-based binding, or a model-relative external_data location", init.name
         ))
     })?;
     let offset = external_number(init, fields, "offset")?.unwrap_or(0);

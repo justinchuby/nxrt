@@ -62,6 +62,82 @@ for its consumers. Textual input defaults to 64 MiB and a nesting depth of
 64 under `OnnxLoadLimits`. Decoded protobuf, inline weights, node and item
 limits still apply. For larger models use binary ONNX with external data.
 
+## Importing a model
+
+Import a PyTorch Export archive, a local Transformers decoder,
+a standalone GGUF decoder or a Diffusers pipeline. A file destination selects its encoding. A new package directory defaults to binary.
+
+```sh
+nxrt import ./checkpoint -o ./checkpoint/decoder.onnx.json
+nxrt import ./checkpoint --package-dir decoder-package --model-format textproto
+nxrt import model.gguf -o decoder.onnx
+nxrt import ./pipeline --package-dir image-pipeline --latent-height 64 --latent-width 64 --steps 20 --guidance-scale 7.5
+nxrt import model.gguf --package-dir graph-only --exclude-weights
+nxrt import model.gguf --package-dir gguf-package --model-format json
+nxrt import model.pt2 -o decoder.onnx
+nxrt import model.pt2 -o decoder.onnx.textproto
+nxrt import model.pt2 -o decoder.onnx.json --metadata-out inference_metadata.json
+nxrt import model.pt2 --package-dir exported --model-format json
+```
+
+For [Transformers decoders](crates/onnx-transformers-importer/README.md), save
+a new graph beside the checkpoint to reference the original SafeTensors.
+For [GGUF decoders](crates/onnx-gguf-importer/README.md), pass a `.gguf` file
+or any canonically numbered member of a complete split set. Save a loose graph
+beside the source. Packed weights retain their original byte ranges. The writer
+includes ONNX function bodies for supported GGUF operators. Other operators
+still require runtime support.
+
+For [Diffusers](crates/onnx-diffusers-importer/README.md), pass the directory
+containing `model_index.json`. Multi-graph pipelines require `--package-dir`,
+`--latent-height`, `--latent-width` and `--steps`. Use `--batch` (default 1)
+and `--guidance-scale` as needed. FLUX also requires `--t5-tokens`.
+For guided profiles, `--guidance-scale` sets an overridable FP32 scalar
+workflow input named `guidance_scale`. Batch, geometry, steps and FLUX
+token length are fixed for this export profile.
+The package includes tokenizer assets. Supply a text prompt or padded token IDs
+and FP32 noise at execution. With `--exclude-weights`, bind the original SafeTensors
+shards separately for each graph, since component tensor names can overlap.
+
+Directory packages own independent copies of the weight files. On macOS,
+the writer tries a copy-on-write clone on supported APFS volumes and falls
+back to a regular copy when cloning is unavailable. No hard links or symlinks
+are needed.
+
+Use `--exclude-weights` for a loose graph or package that will receive its
+GGUF or SafeTensors files at load time. External initializers retain their
+names, types and shapes without paths, offsets or payloads. Graph constants
+stay inline. This option does not apply to PT2. A package exported this way
+cannot run on its own. Bind the graph explicitly in Native.
+
+```rust,ignore
+let session = nxrt_session::InferenceSession::builder()
+    .model("graph-only/portable/model.onnx")
+    .keyed_weight_file(nxrt_loader::KeyedWeightFile::gguf("model.gguf"))
+    .build()?;
+```
+
+For SafeTensors, supply each shard via `KeyedWeightFile::safetensors`. For
+split GGUF, supply all entries from `AdmittedGgufGroup::keyed_files()` to
+retain the validated group encoding. Keep the files immutable while mapped.
+
+Package and metadata export use `eos_token_id` in `config.json` for Transformers
+and the embedded tokenizer facts for GGUF.
+A loose graph without workflow metadata needs no tokenizer facts. Decoder exports omit tokenizer files and chat templates. Imports admit up to 1 TiB
+of aggregate mapped checkpoint files per job.
+
+Choose `binary`, `textproto` or `json` with `--model-format` for a package.
+The manifest selects the entry graph in `portable/`. The workflow in
+`portable/inference_metadata.json` references each graph in the chosen format. Use an unused
+directory. For a loose file keep the optional metadata sidecar beside the graph.
+The standalone `onnx-torch-importer convert` command accepts the same options.
+
+Rust `nxrt_loader::write_model` and Rust/Python `onnx_std.save_model` use the
+same filename rules as loading. To retain mapped SafeTensors ranges during
+graph export, use `ModelFormat::encode_with_external_data` with the original
+backing paths and their package-relative locations. The caller supplies those
+files at the declared locations. PT2 conversion embeds its own initializers.
+
 ## Quick start
 
 ### Install

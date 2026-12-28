@@ -590,25 +590,11 @@ fn run_classifier_package(name: &str) -> anyhow::Result<()> {
         &limits,
     )?;
     let locations = [(source.canonicalize()?, WEIGHTS.to_owned())].into();
-    let bytes =
-        encode_model_with_external_data(&Model::new(&graph).with_weights(&owner), &locations)?;
-    let binary = variant.join("classifier.onnx");
-    fs::write(&binary, bytes)?;
-    match nxrt_loader::ModelFormat::for_path(std::path::Path::new(name)) {
-        nxrt_loader::ModelFormat::Binary => {}
-        nxrt_loader::ModelFormat::TextProto => {
-            fs::write(
-                variant.join(name),
-                onnx_std::textproto::to_textproto(&onnx_std::load_model(&binary)?)?,
-            )?;
-        }
-        nxrt_loader::ModelFormat::ProtoJson => {
-            fs::write(
-                variant.join(name),
-                onnx_std::json::to_json(&onnx_std::load_model(&binary)?)?,
-            )?;
-        }
-    }
+    let format = nxrt_loader::ModelFormat::for_path(Path::new(name));
+    fs::write(
+        variant.join(name),
+        format.encode_with_external_data(&Model::new(&graph).with_weights(&owner), &locations)?,
+    )?;
     fs::write(
         dir.path().join("manifest.json"),
         serde_json::to_vec(&serde_json::json!({

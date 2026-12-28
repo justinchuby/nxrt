@@ -279,6 +279,74 @@ pub fn encode_model_with_external_data(
     model: &Model,
     locations: &std::collections::BTreeMap<PathBuf, String>,
 ) -> Result<Vec<u8>, LoaderError> {
+    crate::ModelFormat::Binary.encode_with_external_data(model, locations)
+}
+
+impl crate::ModelFormat {
+    /// Canonical compound extension, without the leading dot.
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Binary => "onnx",
+            Self::TextProto => "onnx.textproto",
+            Self::ProtoJson => "onnx.json",
+        }
+    }
+
+    /// Serialize a complete source proto or a projected graph for a named artifact.
+    pub fn encode(self, proto: &ModelProto) -> Result<Vec<u8>, LoaderError> {
+        match self {
+            Self::Binary => Ok(proto.encode_to_vec()),
+            Self::TextProto => Ok(crate::proto::to_textproto(proto)?.into_bytes()),
+            #[cfg(feature = "protojson")]
+            Self::ProtoJson => Ok(crate::proto::to_json(proto)?.into_bytes()),
+            #[cfg(not(feature = "protojson"))]
+            Self::ProtoJson => Err(LoaderError::ProtoJsonDisabled),
+        }
+    }
+
+    /// Like [`encode_model_with_external_data`], in the selected representation.
+    pub fn encode_with_external_data(
+        self,
+        model: &Model,
+        locations: &std::collections::BTreeMap<PathBuf, String>,
+    ) -> Result<Vec<u8>, LoaderError> {
+        self.encode_projected(model, external_proto(model, locations)?)
+    }
+
+    /// Encode root external initializers by ONNX name alone. Supply the
+    /// corresponding containers to [`crate::load_model_with_keyed_weights`].
+    /// Inline graph constants remain inline.
+    pub fn encode_with_weight_keys(self, model: &Model<'_>) -> Result<Vec<u8>, LoaderError> {
+        let store = model.weights.ok_or_else(|| {
+            LoaderError::GraphBuild(
+                "export by name requires bound GGUF or SafeTensors weights".into(),
+            )
+        })?;
+        let proto = project_model(model, Initializers::ByName(model.graph, store))?;
+        self.encode_projected(model, proto)
+    }
+
+    fn encode_projected(
+        self,
+        model: &Model<'_>,
+        mut proto: ModelProto,
+    ) -> Result<Vec<u8>, LoaderError> {
+        if model
+            .graph
+            .nodes()
+            .values()
+            .any(|node| node.domain() == nxrt_ir::ai_ggml::DOMAIN)
+        {
+            add_gguf_functions(model, &mut proto)?;
+        }
+        self.encode(&proto)
+    }
+}
+
+fn external_proto(
+    model: &Model,
+    locations: &std::collections::BTreeMap<PathBuf, String>,
+) -> Result<ModelProto, LoaderError> {
     let mut destinations = HashMap::new();
     for location in locations.values() {
         // The shared base makes any leading `.` interior, where PathBuf ignores it.
@@ -298,16 +366,19 @@ pub fn encode_model_with_external_data(
     let weights = model.weights.ok_or_else(|| LoaderError::GraphBuild(
         "external-data export requires an admitted WeightStore; attach the original backing owner to the model".into()
     ))?;
-    let proto = project_model(model, Initializers::ExternalData { weights, locations })?;
-    Ok(proto.encode_to_vec())
+    project_model(model, Initializers::ExternalData { weights, locations })
 }
 
 /// Serialize a graph with portable GGUF model-local functions for supported
 /// wire operators. Other operators retain their original wire representation.
 pub fn encode_gguf_model(model: &Model) -> Result<Vec<u8>, LoaderError> {
-    use nxrt_ir::{ai_ggml, dequantize_packed::Format, gguf_functions};
-
     let mut proto = encode_model_proto(model)?;
+    add_gguf_functions(model, &mut proto)?;
+    Ok(proto.encode_to_vec())
+}
+
+fn add_gguf_functions(model: &Model, proto: &mut ModelProto) -> Result<(), LoaderError> {
+    use nxrt_ir::{ai_ggml, dequantize_packed::Format, gguf_functions};
     let mut existing = proto
         .functions
         .iter()
@@ -319,7 +390,7 @@ pub fn encode_gguf_model(model: &Model) -> Result<Vec<u8>, LoaderError> {
         })
         .collect::<std::collections::HashMap<_, _>>();
     let Some(graph) = proto.graph.as_mut() else {
-        return Ok(proto.encode_to_vec());
+        return Ok(());
     };
     let ranks: HashMap<_, _> = graph
         .input
@@ -596,7 +667,7 @@ pub fn encode_gguf_model(model: &Model) -> Result<Vec<u8>, LoaderError> {
         }
         proto.ir_version = proto.ir_version.max(10);
     }
-    Ok(proto.encode_to_vec())
+    Ok(())
 }
 
 /// Materialize existing standard lowerings as call-local functions. The body
@@ -731,10 +802,10 @@ fn portable_gguf_revision(node: &Node, from: u64, to: u64) -> bool {
     from >= baseline && to <= 29
 }
 
-/// Encode `model` and write the serialized bytes to `path`.
+/// Write using the same path-based representation as [`crate::read_model_binary`].
 pub fn write_model(model: &Model, path: impl AsRef<Path>) -> Result<(), LoaderError> {
-    let bytes = encode_model(model)?;
     let path = path.as_ref();
+    let bytes = crate::ModelFormat::for_path(path).encode(&encode_model_proto(model)?)?;
     std::fs::write(path, bytes).map_err(|source| LoaderError::Io {
         path: path.to_path_buf(),
         source,
@@ -764,6 +835,7 @@ enum Initializers<'a> {
         weights: &'a WeightStore,
         locations: &'a std::collections::BTreeMap<PathBuf, String>,
     },
+    ByName(&'a Graph, &'a WeightStore),
     KeyedIdentity,
 }
 
@@ -907,7 +979,34 @@ fn encode_graph_proto<'a>(
     for vid in &init_ids {
         let weight = &graph.initializers()[vid];
         let iname = names.get(*vid).to_string();
-        let mut encoded = encode_weight(iname, weight, weights)?;
+        let mut encoded = match (weights, weight) {
+            (Initializers::ByName(root, store), WeightRef::External { dtype, dims, .. }) => {
+                if !std::ptr::eq(graph, root) || graph.value(*vid).name.as_deref() != Some(&iname) {
+                    return Err(LoaderError::GraphBuild(format!(
+                        "export by name requires a named top-level initializer for {iname:?}, use ordinary external data"
+                    )));
+                }
+                let original = store.named_initializer(&iname).ok_or_else(|| {
+                    LoaderError::GraphBuild(format!(
+                        "export by name has no original initializer named {iname:?}, use the bound checkpoint graph"
+                    ))
+                })?;
+                if original.weight().dims() != dims {
+                    return Err(LoaderError::GraphBuild(format!(
+                        "initializer {iname:?} was reshaped after binding, export the original checkpoint graph"
+                    )));
+                }
+                store.validate_shared_backing(original.weight(), store, weight)?;
+                TensorProto {
+                    name: iname,
+                    data_type: dtype.to_onnx(),
+                    dims: dims.iter().map(|&d| d as i64).collect(),
+                    data_location: onnx::tensor_proto::DataLocation::External as i32,
+                    ..Default::default()
+                }
+            }
+            _ => encode_weight(iname, weight, weights)?,
+        };
         encoded.metadata_props = graph.value(*vid).initializer_metadata_props.clone();
         initializer.push(encoded);
     }

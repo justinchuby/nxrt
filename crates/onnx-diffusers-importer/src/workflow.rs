@@ -47,7 +47,7 @@ pub struct TokenPipelineOptions {
     pub steps: usize,
     /// Required for FLUX only. Includes all padding tokens.
     pub t5_tokens: Option<std::num::NonZeroUsize>,
-    /// CFG for SD or the embedding value for a guidance-distilled flow transformer.
+    /// Enable CFG for SD or supply distilled flow guidance. The value is a request default.
     pub guidance_scale: Option<f32>,
 }
 
@@ -450,16 +450,14 @@ fn assemble(
             ),
         );
     body.push(prediction);
-    let estimate = if let Some(scale) = o.guidance_scale.filter(|_| guided) {
-        workflow = workflow.literal_input(
-            "scale",
-            contract("float32", &[])?,
-            LiteralValue::Scalar(ScalarValue::Float(scale.into())),
-        );
+    let estimate = if guided {
         stages.push(Stage::policy("guidance", shape.guidance(limits, f)?));
         body.push(invoke(
             "guidance",
-            [("prediction", "prediction"), ("guidance_scale", "scale")],
+            [
+                ("prediction", "prediction"),
+                ("guidance_scale", "guidance_scale"),
+            ],
             [("estimate", "guided")],
         ));
         "guided"
@@ -790,6 +788,14 @@ fn conditioning(
             contract("int64", &[rows, seq])?,
             LiteralValue::Elements(vec![ScalarValue::Integer(1); tokens]),
         );
+    if let Some(scale) = o.guidance_scale {
+        workflow = workflow.application_input_with_default(
+            "guidance_scale",
+            "guidance_scale",
+            contract("float32", &[])?,
+            LiteralValue::Scalar(ScalarValue::Float(scale.into())),
+        );
+    }
     let first_ids = [("input_ids", "input_ids"), ("attention_mask", "mask")];
     let mut inputs = BTreeMap::from([
         ("sample".into(), "sample".into()),
@@ -833,12 +839,19 @@ fn conditioning(
                 [(&output, "context")],
             ));
         inputs.insert("pooled_projections".into(), "pooled".into());
-        if let Some(value) = o.guidance_scale {
-            workflow = workflow.literal_input(
-                "embedding_scale",
-                contract("float32", &[b])?,
-                LiteralValue::Elements(vec![ScalarValue::Float(value.into()); b]),
-            );
+        if o.guidance_scale.is_some() {
+            stages.push(Stage::policy(
+                "batch_guidance",
+                nxrt_mobius::models::diffusion::policy::batch_guidance(limits)?,
+            ));
+            workflow = workflow.step(invoke(
+                "batch_guidance",
+                [
+                    ("guidance_scale", "guidance_scale"),
+                    ("input_ids", "input_ids_2"),
+                ],
+                [("guidance", "embedding_scale")],
+            ));
             inputs.insert("guidance".into(), "embedding_scale".into());
         }
     } else if let Some(second) = second {

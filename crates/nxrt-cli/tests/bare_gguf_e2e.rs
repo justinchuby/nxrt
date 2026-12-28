@@ -12,6 +12,31 @@ mod oracle {
         "/../../tests/fixtures/gguf_decoder_bare_source.rs"
     ));
 
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../onnx-gguf-importer/tests/support/gguf_decoder_q4_source.rs"
+    ));
+    pub fn split(fixture: &Fixture) -> [Vec<u8>; 3] {
+        let split = |number: u16| {
+            vec![
+                ("split.no".into(), 2, number.to_le_bytes().to_vec()),
+                ("split.count".into(), 2, 3u16.to_le_bytes().to_vec()),
+                (
+                    "split.tensors.count".into(),
+                    5,
+                    (fixture.wire.len() as i32).to_le_bytes().to_vec(),
+                ),
+            ]
+        };
+        let mut facts = fixture.bare_facts(128);
+        facts.extend(split(0));
+        let mid = fixture.wire.len() / 2;
+        [
+            wire::container(&facts, &[]),
+            wire::container(&split(1), &fixture.wire[..mid]),
+            wire::container(&split(2), &fixture.wire[mid..]),
+        ]
+    }
     pub fn custom_source(fixture: &Fixture) -> Vec<u8> {
         let tokenizer = serde_json::json!({"version":"1.0","truncation":null,"padding":null,"added_tokens":[{"id":6,"content":"[EOS]","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true}],"normalizer":null,"pre_tokenizer":{"type":"Whitespace"},"post_processor":null,"decoder":null,"model":{"type":"WordLevel","vocab":{"[UNK]":0,"a":1,"b":2,"c":3,"d":4,"e":5,"[EOS]":6,"only":12},"unk_token":"[UNK]"}}).to_string();
         let mut facts = fixture.bare_facts(128);
@@ -133,4 +158,117 @@ fn bare_gguf_generate_without_disk_preserves_source_and_embedded_template() {
         2,
         "no model/metadata copies installed beside original inputs"
     );
+}
+
+#[test]
+fn import_gguf_retains_split_weights_and_decoder_logits() {
+    use nxrt_session::{InferenceSession, Tensor};
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let mut fixture = oracle::Fixture::new(32, vec![8, 8]);
+    fixture.pack_q4_0_weights();
+    let parts = oracle::split(&fixture);
+    let member = |i| root.join(format!("model-{i:05}-of-00003.gguf"));
+    let convert = |source: &Path, args: &[&str]| {
+        Command::new(std::path::absolute(env!("CARGO_BIN_EXE_nxrt")).unwrap())
+            .current_dir(root)
+            .arg("import")
+            .arg(source)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let run = |args: &[&str]| convert(&member(2), args);
+    std::fs::write(member(2), &parts[1]).unwrap();
+    assert!(!run(&["-o", "missing.onnx"]).status.success());
+    assert!(!root.join("missing.onnx").exists());
+    for (i, part) in parts.iter().enumerate() {
+        std::fs::write(member(i + 1), part).unwrap();
+    }
+    let expected = fixture.reference(&[1, 3], 1.0, 1);
+    let check = |mut session: InferenceSession| {
+        let ids = Tensor::from_i64(&[1, 2], &[1, 3]).unwrap();
+        let pos = Tensor::from_i64(&[1, 2], &[0, 1]).unwrap();
+        let empty = Tensor::from_f32(&[1, 1, 0, 8], &[]).unwrap();
+        let names = session
+            .outputs()
+            .iter()
+            .map(|port| port.name.clone())
+            .collect::<Vec<_>>();
+        let outputs = session
+            .run(&[
+                ("input_ids", &ids),
+                ("position_ids", &pos),
+                ("past_key_values.0.key", &empty),
+                ("past_key_values.0.value", &empty),
+                ("past_key_values.1.key", &empty),
+                ("past_key_values.1.value", &empty),
+            ])
+            .unwrap();
+        let logits = outputs[names.iter().position(|n| n == "logits").unwrap()].to_vec_f32();
+        assert_eq!(logits.len(), expected["logits"].len());
+        for (a, b) in logits.iter().zip(&expected["logits"]) {
+            assert!((a - b).abs() < 1e-4, "{a} vs {b}");
+        }
+    };
+    let single = root.join("single.GGUF");
+    std::fs::write(&single, fixture.bare_container()).unwrap();
+    visible(convert(
+        &single,
+        &["-o", "single.onnx", "--metadata-out", "sidecar.json"],
+    ));
+    assert!(
+        std::fs::read_to_string(root.join("sidecar.json"))
+            .unwrap()
+            .contains("single.onnx")
+    );
+    check(InferenceSession::load(root.join("single.onnx")).unwrap());
+    visible(convert(
+        &single,
+        &[
+            "--exclude-weights",
+            "--package-dir",
+            "keys",
+            "--model-format",
+            "json",
+        ],
+    ));
+    let variant = root.join("keys/portable");
+    assert_eq!(std::fs::read_dir(&variant).unwrap().count(), 2);
+    let keyed = variant.join("model.onnx.json");
+    assert!(InferenceSession::load(&keyed).is_err());
+    check(
+        InferenceSession::builder()
+            .model(&keyed)
+            .keyed_weight_file(nxrt_loader::KeyedWeightFile::gguf(&single))
+            .build()
+            .unwrap(),
+    );
+    for (format, suffix) in [
+        ("binary", "onnx"),
+        ("textproto", "onnx.textproto"),
+        ("json", "onnx.json"),
+    ] {
+        let file = format!("decoder.{suffix}");
+        visible(run(&["-o", &file]));
+        check(InferenceSession::load(root.join(file)).unwrap());
+        visible(run(&["--package-dir", format, "--model-format", format]));
+        let package = root.join(format);
+        let (_, owner) = nxrt_model_io::open_package_graph(
+            &package,
+            None,
+            &Default::default(),
+            &Default::default(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            owner.mapped_external_bytes(),
+            (parts[1].len() + parts[2].len()) as u64
+        );
+        check(
+            InferenceSession::load(package.join("portable").join(format!("model.{suffix}")))
+                .unwrap(),
+        );
+    }
 }

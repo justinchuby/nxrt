@@ -165,10 +165,40 @@ impl ImportedProgram {
             .with_weights(&self.weights)
     }
 
-    /// Serialize the imported graph and weights to an `.onnx` file on disk.
+    /// Write a named ONNX artifact and bind its embedded workflow to this file.
     pub fn write_onnx(&self, path: impl AsRef<Path>) -> Result<()> {
-        let model = self.to_onnx_model();
-        write_model(&model, path.as_ref()).map_err(|err| ImportError::Encode(format!("{err}")))
+        let path = path.as_ref();
+        let mut model = self.to_onnx_model();
+        if let Some(mut metadata) = self.inference_metadata.clone() {
+            let name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .ok_or_else(|| {
+                    ImportError::Encode(format!(
+                        "use a UTF-8 artifact name for workflow metadata: {}",
+                        path.display()
+                    ))
+                })?;
+            let component = metadata
+                .pipeline
+                .as_mut()
+                .and_then(|p| p.workflow.components.values_mut().next());
+            let Some(nxrt_metadata::ComponentImplementation::Onnx { artifact }) =
+                component.map(|c| &mut c.implementation)
+            else {
+                return Err(ImportError::Encode(
+                    "expected the imported ONNX workflow component".into(),
+                ));
+            };
+            if artifact != name {
+                name.clone_into(artifact);
+                let json = serde_json::to_string_pretty(&metadata)
+                    .map_err(|e| ImportError::MetadataSynthesis(e.to_string()))?;
+                model.metadata.metadata_props = vec![("nxrt.inference_metadata".into(), json)];
+            }
+        }
+        write_model(&model, path)
+            .map_err(|err| ImportError::Encode(format!("write {}: {err}", path.display())))
     }
 
     /// Access the initial default tensors attached as ONNX IR >= 4 overridable initializers
