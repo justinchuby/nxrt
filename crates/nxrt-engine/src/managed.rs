@@ -328,6 +328,17 @@ impl ManagedTrajectory {
 }
 
 impl ManagedComponents {
+    /// Return the private pools relinquished by component, excluding
+    /// unsupported and already parked sessions. No state is exported.
+    pub fn park_fixed_feedback(
+        &mut self,
+    ) -> BTreeMap<String, nxrt_ep_api::state_region::FeedbackStorage> {
+        self.components
+            .iter_mut()
+            .filter_map(|(name, call)| call.park_fixed_feedback().map(|pool| (name.clone(), pool)))
+            .collect()
+    }
+
     /// Sessions must be exactly the components referenced by the slots.
     /// Graphs prove type, lineage and constraints. A shared name alone
     /// cannot authorize cross-session sharing.

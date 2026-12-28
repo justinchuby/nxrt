@@ -41,6 +41,18 @@ impl<'a> SlotFrame<'a> {
         let Some(program) = target.fixed_writer() else {
             return self.flush();
         };
+        // Wake only the selected receiver. Probing peers never allocates.
+        let (target, program) = if program.is_parked() {
+            let target = self.components.get_mut(name).expect("resolved component");
+            let Execution::Fixed(plan) = &mut target.session.execution else {
+                unreachable!("fixed writer")
+            };
+            plan.program.activate()?;
+            let target = &self.components[name];
+            (target, target.fixed_writer().expect("fixed writer"))
+        } else {
+            (target, program)
+        };
         if let Some((prior, step)) = self.pending.as_mut() {
             if !program.try_share(
                 step,

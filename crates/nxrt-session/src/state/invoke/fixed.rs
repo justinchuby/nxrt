@@ -84,7 +84,7 @@ impl Fixed {
             })
             .collect();
         Ok(Self {
-            program: FixedInvocation::new(plan, options.limits)?,
+            program: FixedInvocation::new(plan, options.capacity, options.limits)?,
             links,
         })
     }

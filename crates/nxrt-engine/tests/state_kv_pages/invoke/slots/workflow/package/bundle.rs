@@ -738,6 +738,37 @@ fn run_fixed_package(switched: bool) -> anyhow::Result<()> {
     );
     assert_eq!(counter.reads.load(Ordering::Relaxed), 4);
     assert_eq!(counter.stages.load(Ordering::Relaxed), 8);
+
+    let pools = program.park_fixed_feedback();
+    let count = if switched { 2 } else { 1 };
+    assert_eq!(pools.len(), count);
+    assert_eq!(pools["step"].bank_bytes, 16);
+    assert!(program.park_fixed_feedback().is_empty());
+    // Fail the last binding. A partial private chain never reaches
+    // workflow publication, and retry only provisions missing pools.
+    counter.refuse_bind.store(count, Ordering::Relaxed);
+    let turn = state.turn();
+    let err = program.run_tensors(&mut state, feeds()?).err().unwrap();
+    assert!(
+        format!("{err:#}").contains("pool funding refused"),
+        "{err:#}"
+    );
+    assert_eq!(state.turn(), turn);
+    assert_eq!(state.export_fields("carry")?[0].1.to_vec_f32(), [36.]);
+    assert_eq!(state.export_fields("aux")?[0].1.to_vec_f32(), [45.]);
+    assert_eq!(
+        counter.stages.load(Ordering::Relaxed),
+        8 + usize::from(switched)
+    );
+    assert_eq!(counter.reads.load(Ordering::Relaxed), 4);
+    let out = program.run_tensors(&mut state, feeds()?)?;
+    assert_eq!(
+        out["total"].to_vec_f32()?,
+        [if switched { 85. } else { 76. }]
+    );
+    assert_eq!(state.turn(), turn + 1);
+    assert_eq!(counter.rebinds.load(Ordering::Relaxed), count + 1);
+    assert_eq!(counter.reads.load(Ordering::Relaxed), 5);
     Ok(())
 }
 
@@ -997,5 +1028,56 @@ fn fixed_frame_resumes_only_exact_peer_snapshots_across_turns() -> anyhow::Resul
     assert_eq!(other.seeds.load(Relaxed), 1);
     assert_eq!(declined.get("b")?.export_fields()?[0].1.to_vec_f32(), [14.]);
     assert_eq!(cut.get("b")?.export_fields()?[0].1.to_vec_f32(), [12.]);
+    Ok(())
+}
+
+#[test]
+fn parked_fixed_invocation_rechecks_capacity_and_keeps_a_retryable_factory() -> anyhow::Result<()> {
+    use crate::negotiation::fixed::Counter;
+    use std::sync::atomic::Ordering::Relaxed;
+    let pool = Counter::default();
+    let owner = BundleOwner::new();
+    let mut call = InvocationSession::new(
+        fixed_pair_graph()?,
+        Arc::new(nxrt_loader::WeightStore::new()),
+        fixed_resources(pool.order()?, 12, HostTensorAllocator::standalone()),
+        &[("prior", owner.clone()), ("other", owner)],
+    )?;
+    let a = call.initial_fields("prior", vec![("sum", Tensor::from_f32(&[1], &[1.])?)])?;
+    let b = call.initial_fields("other", vec![("sum", Tensor::from_f32(&[1], &[10.])?)])?;
+    let x = Tensor::from_f32(&[1], &[2.])?;
+    let feeds = [("x", &x)];
+    let first = call.invoke(&feeds, &[("prior", &a), ("other", &b)])?;
+    let roots = [
+        ("prior", first.state("next")?),
+        ("other", first.state("updated")?),
+    ];
+    pool.no_factory.store(true, Relaxed);
+    assert!(call.park_fixed_feedback().is_none());
+    let second = call.invoke(&feeds, &roots)?;
+    assert_eq!(pool.seeds.load(Relaxed), 1);
+    assert_eq!(pool.rebinds.load(Relaxed), 0);
+    pool.no_factory.store(false, Relaxed);
+    let released = call.park_fixed_feedback().unwrap();
+    assert_eq!((released.bank_bytes, released.staging_bytes), (16, 8));
+    let next = [
+        ("prior", second.state("next")?),
+        ("other", second.state("updated")?),
+    ];
+    pool.oversize.store(true, Relaxed);
+    let err = call.invoke(&feeds, &next).err().unwrap();
+    assert!(err.to_string().contains("buffer limit"), "{err}");
+    assert_eq!(pool.seeds.load(Relaxed), 1);
+    assert_eq!(pool.stages.load(Relaxed), 2);
+    assert!(call.park_fixed_feedback().is_none());
+    pool.oversize.store(false, Relaxed);
+    let third = call.invoke(&feeds, &next)?;
+    assert_eq!(third.tensor("score")?.to_vec_f32(), [7.]);
+    assert_eq!(
+        third.state("updated")?.export_fields()?[0].1.to_vec_f32(),
+        [16.]
+    );
+    assert_eq!(pool.seeds.load(Relaxed), 2);
+    assert_eq!(pool.rebinds.load(Relaxed), 2);
     Ok(())
 }

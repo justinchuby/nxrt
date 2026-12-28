@@ -472,6 +472,15 @@ impl ManagedWorkflow {
         })
     }
 
+    /// Relinquish eligible fixed pools at an idle boundary. Compiled
+    /// programs, placement and all workflow states stay intact. Only a
+    /// component selected by a later turn reacquires its pool.
+    pub fn park_fixed_feedback(
+        &mut self,
+    ) -> BTreeMap<String, nxrt_ep_api::state_region::FeedbackStorage> {
+        self.graphs.park_fixed_feedback()
+    }
+
     /// Import a caller-provided history under the shared requirements of
     /// all graphs using this slot. No execution or publication occurs.
     pub fn initial_kv(&self, slot: &str, pair: [Tensor; 2]) -> Result<StateValue> {

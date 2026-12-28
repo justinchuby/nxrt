@@ -1001,6 +1001,15 @@ Neither uploads state. Mul reads back 64 bytes on finish and dropping
 the Add frame reads none. After ANE teardown the CPU sibling resumes the earlier cut with score 69. These are
 logical payload counts from a functional test.
 
+The same hardware check parks both feedback instances while retaining
+the Host cut and compiled factories. On M5 Ultra the process manager and
+funding ledger both move from 196,608 B to zero for feedback allocations.
+At 98,303 B, reacquiring Add fails without any payload transfers or leaked
+grants. At 98,304 B only Add resumes. It uploads the 64-byte checkpoint
+and returns 1163. Restoring the full budget lets Mul borrow the new bank
+and return 1159 without another upload. Teardown returns both counters
+to zero. These counts exclude compiled code and driver memory.
+
 The portable package check `fixed_package_maps_reversed_successors_and_retries_a_failed_readback`
 loads a relocated archive with two same-schema slots and a mock compiler.
 Each turn feeds the first score into a second invocation with a single
@@ -1015,7 +1024,11 @@ published tuple once. Frame tests cover partial overlap, EP decline via
 Host, foreign owners before provider access and receiver budget failure
 before dispatch. `fixed_frame_resumes_only_exact_peer_snapshots_across_turns`
 also abandons a peer, retries from a cloned slot map and combines two
-different cuts to force an upload.
+different cuts to force an upload. Parking the package and denying the
+last component's rebind leaves both slots and the turn unchanged. Retry
+provisions only missing pools. The raw invocation test
+`parked_fixed_invocation_rechecks_capacity_and_keeps_a_retryable_factory`
+also checks an unsupported factory and an oversized replacement pool.
 
 On Apple M5 Ultra, `fixed_banks_cross_compiled_transitions_under_one_authority`
 also completes an asynchronous forward with only one free bank and

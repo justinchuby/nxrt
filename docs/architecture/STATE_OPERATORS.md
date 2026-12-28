@@ -190,6 +190,39 @@ let candidate = frame.finish()?;
 // Publish the candidate and selected outputs together under the outer writer.
 ```
 
+### Relinquish idle fixed buffers
+
+A long wait between turns should not force a host to choose between
+keeping every feedback buffer resident and unloading the model. At an
+idle boundary the caller can explicitly relinquish the pools.
+
+```rust
+let released = workflow.park_fixed_feedback();
+for (component, pool) in released {
+    record_pool(component, pool.bank_bytes, pool.staging_bytes);
+}
+// A later turn supplies the same committed state.
+let outputs = workflow.run_tensors(&mut state, inputs)?;
+```
+
+`InvocationSession` and `BoundInvocation` return the released pool, if
+any. `ManagedComponents` and `ManagedWorkflow` report released pools by
+component. Exclusive access excludes an active frame. Components without
+a reusable EP factory keep their execution instance. Calling again on a
+parked component releases nothing.
+
+Parking drops the execution instance and its replica together. It keeps
+the compiled factory, bindings, placement and caller-owned Host snapshots.
+The report covers relinquished banks and staging. Consult the governor
+for completed reclamation and account separately for compiled programs,
+driver allocations and Host results.
+
+Only an invoked component rebinds. The original capacity, state size and
+movability checks apply again before dispatch. A failed bind leaves the
+factory available for retry. Earlier components may have reacquired their
+pools, but the turn publishes nothing. Retry from the same committed cut
+after restoring capacity. The usual peer sharing rules apply on resume.
+
 ### Direct fixed programs
 
 Use `FixedBundleProgram::select(&source, providers, capacity, &[])` to request
