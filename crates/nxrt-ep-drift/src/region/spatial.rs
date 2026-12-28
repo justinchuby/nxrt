@@ -359,7 +359,7 @@ fn narrow_mma_requires_matching_activation_precision() {
             let source = build_conv3d_half_program(
                 true,
                 true,
-                FilterSharing::Disabled,
+                false,
                 1,
                 32,
                 None,
@@ -386,7 +386,7 @@ fn direct_half_ports_require_complete_input_and_output_vectors() {
             let program = build_conv3d_half_program(
                 true,
                 true,
-                FilterSharing::Disabled,
+                false,
                 2,
                 8,
                 Some(dtype),
@@ -420,7 +420,7 @@ fn pointwise_tiles_require_dense_planes_and_complete_channels() {
             let p = build_conv3d_half_program(
                 true,
                 true,
-                FilterSharing::Wide,
+                true,
                 2,
                 ic,
                 Some(dtype),
@@ -467,7 +467,7 @@ fn tensor_convolution_needs_complete_spatial_and_channel_tiles() {
             (2, 32, 32, 4, 32, false, false),
         ] {
             let shape = [1, h, w];
-            for bytes in [28671, 28672] {
+            for bytes in [22272, 32768] {
                 let program = build_conv3d_half_program(
                     true,
                     true,
@@ -491,27 +491,21 @@ fn tensor_convolution_needs_complete_spatial_and_channel_tiles() {
                     let tiles = batch * h * w / 32;
                     let pixels = if tiles % 2 == 0 { 64 } else { 32 };
                     let groups = batch * h * w / pixels;
-                    let channels = if oc % 64 == 0 && bytes == 28672 && groups >= 8 {
-                        64
-                    } else {
-                        32
-                    };
+                    let channels = if oc % 64 == 0 && groups >= 8 { 64 } else { 32 };
                     assert!(
                         program
                             .code
-                            .contains(&format!("matmul2d_descriptor({channels}, {pixels}, 96,"))
+                            .contains(&format!("matmul2d_descriptor({channels}, {pixels}, 144,"))
                     );
-                    assert!(program.code.contains("W[r][fx][lane]"));
+                    assert!(program.code.contains("bank.slice(ic0 * 9, oc0)"));
+                    assert!(!program.code.contains("W[r][fx][lane]"));
                     assert!(
                         program
                             .code
-                            .contains(&format!("dextents<int32_t, 2>(96, {channels})"))
+                            .contains(&format!("dextents<int32_t, 2>({pixels}, 144)"))
                     );
-                    assert!(
-                        program
-                            .code
-                            .contains(&format!("dextents<int32_t, 2>({pixels}, 96)"))
-                    );
+                    assert!(program.code.contains("oy == 0 ||"));
+                    assert!(channels * pixels * 4 <= 16 * 9 * pixels * 2);
                     assert_eq!(
                         program.workgroup,
                         Some(([128, groups, oc / channels], [128, 1, 1]))
@@ -524,11 +518,9 @@ fn tensor_convolution_needs_complete_spatial_and_channel_tiles() {
 
 #[test]
 fn shared_filter_tiles_fit_the_device_and_stay_in_one_plane() {
-    assert_eq!(filter_sharing(false, 32768), FilterSharing::Disabled);
-    assert_eq!(filter_sharing(true, 22271), FilterSharing::Disabled);
-    assert_eq!(filter_sharing(true, 22272), FilterSharing::Paired);
-    assert_eq!(filter_sharing(true, 28671), FilterSharing::Paired);
-    assert_eq!(filter_sharing(true, 28672), FilterSharing::Wide);
+    assert!(!filter_sharing(false, 32768));
+    assert!(!filter_sharing(true, 22271));
+    assert!(filter_sharing(true, 22272));
     for (batch, height, width, paired) in [
         (2, 5, 32, true),
         (1, 6, 32, true),
@@ -581,7 +573,7 @@ fn small_padded_tiles_share_weights_only_across_complete_rows() {
             let program = build_conv3d_half_program(
                 true,
                 true,
-                FilterSharing::Disabled,
+                false,
                 2,
                 32,
                 None,
@@ -622,7 +614,7 @@ fn conv3d_window_distinguishes_depth_and_height() {
     let source = build_conv3d_half_program(
         false,
         false,
-        FilterSharing::Disabled,
+        false,
         1,
         1,
         None,
@@ -670,34 +662,20 @@ fn staged_columns(sw: i32, kw: i32) -> (i32, i32, i32, String, [String; 4]) {
     )
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum FilterSharing {
-    Disabled,
-    Paired,
-    Wide,
-}
-
-pub(super) fn filter_sharing(has_256_threads: bool, local_bytes: u32) -> FilterSharing {
+pub(super) fn filter_sharing(has_256_threads: bool, local_bytes: u32) -> bool {
     // The fallback stages two 128-thread tiles and three shared filter planes.
     const TWO_TILES: u32 = 2 * (32 * 48 * 2 + 32 * 36 * 4);
     const FILTER: u32 = 3 * 32 * 36 * 2;
-    // The wide product overlays a 64x64 FP32 result on the pixel storage
-    // and stages 64 rows of 96 half weights alongside it.
-    const WIDE: u32 = 64 * 64 * 4 + 64 * 96 * 2;
-    if !has_256_threads || local_bytes < TWO_TILES + FILTER {
-        FilterSharing::Disabled
-    } else if local_bytes < WIDE {
-        FilterSharing::Paired
-    } else {
-        FilterSharing::Wide
-    }
+    // The direct kernel needs only 16 * 9 * 64 half elements. Its FP32
+    // output reuses this slab after the final reduction barrier.
+    has_256_threads && local_bytes >= TWO_TILES + FILTER
 }
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_conv3d_half_program(
     supports_subgroup: bool,
     supports_tensor_ops: bool,
-    sharing: FilterSharing,
+    sharing: bool,
     batch: i32,
     ic: i32,
     bias_dtype: Option<nxrt_ir::DataType>,
@@ -973,7 +951,7 @@ MAIN_FUNCTION($0) {{
     // Pair identical coordinates across batches first. A spatial pair
     // must fit in one depth plane so both halves skip the same z taps.
     // Different rows mask padding instead of diverging around barriers.
-    let pair_tiles = sharing != FilterSharing::Disabled && fragment_halos;
+    let pair_tiles = sharing && fragment_halos;
     let batch_parts = if pair_tiles && batch % 2 == 0 { 2 } else { 1 };
     let spatial_parts = if pair_tiles && batch_parts == 1 && (x_tiles * y_tiles_per_d) % 2 == 0 {
         2
@@ -983,7 +961,10 @@ MAIN_FUNCTION($0) {{
     let tiles_per_group = batch_parts * spatial_parts;
     let weight_rows = 8 / tiles_per_group;
     let distinct_rows = i32::from(tile_rows > 1 || (spatial_parts > 1 && x_tiles % 2 != 0));
-    let vertical_border = if distinct_rows != 0 {
+    let direct_filter =
+        pair_tiles && direct && ic % 32 == 0 && oc % 32 == 0 && [id, od, kd, pd] == [1, 1, 1, 0];
+    // A direct dot includes all nine taps even for the first and last row.
+    let vertical_border = if distinct_rows != 0 || direct_filter {
         format!("oy == 0 || oy == {} || ", oh - 1)
     } else {
         String::new()
@@ -1045,20 +1026,19 @@ MAIN_FUNCTION($0) {{
             format!("args.output.Write(v{k}, {row}, out_oc, {slice}, b);")
         }
     });
-    // Reuse each staged pixel across a second block of output channels
-    // when it fits. Both blocks keep the same reduction order.
-    if pair_tiles && direct && ic % 32 == 0 && oc % 32 == 0 && [id, od, kd, pd] == [1, 1, 1, 0] {
+    // Read 16 adjacent OIHW channels as one contiguous reduction of
+    // 144 elements. Only the activation tile needs local staging.
+    if direct_filter {
         // Halving the channel grid underfills the GPU on small feature maps.
         // Keep at least eight independent pixel groups per wide channel tile.
         let pixel_groups = y_groups / tiles_per_group;
-        let blocks = if sharing == FilterSharing::Wide && oc % 64 == 0 && pixel_groups >= 8 {
+        let blocks = if oc % 64 == 0 && pixel_groups >= 8 {
             2
         } else {
             1
         };
         let channels = 32 * blocks;
-        let planes = 3.max(2 * blocks);
-        let loads = channels / 4;
+
         let pixels = 32 * tiles_per_group;
         let slices = 8 * tiles_per_group;
         let code = format!(
@@ -1081,60 +1061,49 @@ MAIN_FUNCTION($0) {{
   }}
   device const ushort* w_ptr = reinterpret_cast<device const ushort*>(args.weights.GetHandle());
   device const {sram_ty}4* x_ptr = reinterpret_cast<device const {sram_ty}4*>(args.src.GetHandle());
-  alignas(16) threadgroup {sram_ty}4 X[{planes}][32][{slices}];
-  // Flatten (horizontal tap, input channel) into the shared reduction
-  // dimension of both tiles. Keep the original tap order and footprint.
-  threadgroup {sram_ty} W[{channels}][3][32];
-
+  alignas(16) threadgroup {sram_ty}4 X[16][9][{slices}];
+  using Bank = tensor<device {sram_ty}, dextents<int32_t, 2>, tensor_inline>;
+  auto bank = Bank(reinterpret_cast<device {sram_ty}*>(args.weights.GetHandle()), dextents<int32_t, 2>({ic}*9, {oc}));
   using Matrix = tensor<threadgroup {sram_ty}, dextents<int32_t, 2>, tensor_inline>;
   auto shape = dextents<int32_t, 2>({pixels}, {channels});
   mpp::tensor_ops::matmul2d<
-      mpp::tensor_ops::matmul2d_descriptor({channels}, {pixels}, 96, false, false, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
+      mpp::tensor_ops::matmul2d_descriptor({channels}, {pixels}, 144, false, false, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
       execution_simdgroups<4>> mm;
-  auto acc = mm.get_destination_cooperative_tensor<Matrix, Matrix, float>();
+  auto acc = mm.get_destination_cooperative_tensor<Bank, Matrix, float>();
   for (int i = 0; i < acc.get_capacity(); ++i) {{
     if (acc.is_valid_element(i)) acc[i] = 0.0f;
   }}
-  for (int fy = 0; fy < 3; ++fy) {{
-    // Only skip a tap when every thread and tile has the same row.
-    int first_y = row[0] + fy - 1;
-    if ({distinct_rows} == 0 && (first_y < 0 || first_y >= {ih})) continue;
-    for (int ic0 = 0; ic0 < {ic}; ic0 += 32) {{
+  for (int ic0 = 0; ic0 < {ic}; ic0 += 16) {{
+    // Each half of the workgroup covers 16 channels by 32 pixels.
+    int channel = ch % 16;
+    for (int tile = ch / 16; tile < {tiles_per_group}; tile += 2) {{
       #pragma unroll
-      for (int tile = 0; tile < {tiles_per_group}; ++tile) {{
+      for (int fy = 0; fy < 3; ++fy) {{
         int b = batch_id[tile], s0 = slice[tile];
         int col = 8 * tile + 2 * sub;
         int iy = row[tile] + fy - 1;
         bool valid = iy >= 0 && iy < {ih};
-        int base = ((b * {ic} + ic0 + ch) * {ih} + iy) * {src_slices} + s0;
+        int base = ((b * {ic} + ic0 + channel) * {ih} + iy) * {src_slices} + s0;
         {sram_ty}4 a = valid ? x_ptr[base] : {sram_ty}4(0);
         {sram_ty}4 z = valid ? x_ptr[base + 1] : {sram_ty}4(0);
         {sram_ty} left = valid && s0 > 0 ? x_ptr[base - 1].w : {zero_sram};
         {sram_ty} right = valid && s0 + 2 < {src_slices} ? x_ptr[base + 2].x : {zero_sram};
-        X[0][ch][col] = {sram_ty}4(left, a.xyz);
-        X[0][ch][col + 1] = {sram_ty}4(a.w, z.xyz);
-        X[1][ch][col] = a;
-        X[1][ch][col + 1] = z;
-        X[2][ch][col] = {sram_ty}4(a.yzw, z.x);
-        X[2][ch][col + 1] = {sram_ty}4(z.yzw, right);
+        X[channel][3*fy][col] = {sram_ty}4(left, a.xyz);
+        X[channel][3*fy][col + 1] = {sram_ty}4(a.w, z.xyz);
+        X[channel][3*fy+1][col] = a;
+        X[channel][3*fy+1][col + 1] = z;
+        X[channel][3*fy+2][col] = {sram_ty}4(a.yzw, z.x);
+        X[channel][3*fy+2][col + 1] = {sram_ty}4(z.yzw, right);
       }}
-      int lane = tid % 32;
-      #pragma unroll
-      for (int i = 0; i < {loads}; ++i) {{
-        int r = tid / 32 + i * 4;
-        int w_base = ((oc0 + r) * {ic} + ic0 + lane) * 9 + fy * 3;
-        #pragma unroll
-        for (int fx = 0; fx < 3; ++fx) W[r][fx][lane] = {w_load_sram};
-      }}
-      ucl::SyncThreads<WorkGroup, Local>();
-      auto weights = Matrix(&W[0][0][0], dextents<int32_t, 2>(96, {channels}));
-      auto pixels = Matrix(reinterpret_cast<threadgroup {sram_ty}*>(&X[0][0][0]), dextents<int32_t, 2>({pixels}, 96));
-      mm.run(weights, pixels, acc);
-      ucl::SyncThreads<WorkGroup, Local>();
     }}
+    ucl::SyncThreads<WorkGroup, Local>();
+    auto weights = bank.slice(ic0 * 9, oc0);
+    auto pixels = Matrix(reinterpret_cast<threadgroup {sram_ty}*>(&X[0][0][0]), dextents<int32_t, 2>({pixels}, 144));
+    mm.run(weights, pixels, acc);
+    ucl::SyncThreads<WorkGroup, Local>();
   }}
   // The final workgroup barrier retired all pixel reads. The FP32
-  // result occupies two aligned half planes per output channel block.
+  // result uses at most 128 of the 144 half rows per pixel.
   threadgroup float4* C = reinterpret_cast<threadgroup float4*>(&X[0][0][0]);
   auto dst = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(
       reinterpret_cast<threadgroup float*>(C), shape);
@@ -1657,7 +1626,7 @@ pub(crate) fn emit_graph_conv3d_half(
     let program = build_conv3d_half_program(
         supports_subgroup,
         supports_tensor_ops,
-        FilterSharing::Disabled,
+        false,
         batch,
         ic,
         bias.map(|(_, dt)| dt),
@@ -1687,7 +1656,7 @@ impl super::Conv3d {
         &self,
         subgroup: bool,
         tensor_ops: bool,
-        sharing: FilterSharing,
+        sharing: bool,
         bias_dtype: Option<nxrt_ir::DataType>,
         dtype: nxrt_ir::DataType,
         packed: bool,
