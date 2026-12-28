@@ -608,7 +608,7 @@ impl nxrt_ep_api::HostRegionCompiler for AcceleratorEp {
         claim: &SourceRegionClaim,
         context: &nxrt_ir::graph_rewrite::PassContext,
         resources: Option<&Arc<nxrt_ep_api::resources::ExecutionResources>>,
-    ) -> EpResult<Node> {
+    ) -> EpResult<nxrt_ep_api::PreparedHostRegion> {
         if let Some(addresses) = &self.host_source_addresses {
             addresses
                 .lock()
@@ -648,7 +648,7 @@ impl nxrt_ep_api::HostRegionCompiler for AcceleratorEp {
                 node.set_domain("");
             }
             node.set_runtime_artifact(Arc::new(()));
-            return Ok(node);
+            return Ok(nxrt_ep_api::PreparedHostRegion::Artifact(Box::new(node)));
         }
         Err(nxrt_ep_api::EpError::KernelFailed(
             "recorded model source path".into(),
@@ -2674,7 +2674,7 @@ fn linked_compile_only_cpu_executes_a_privately_upgraded_source_region() {
         .unwrap()
         .pop()
         .unwrap();
-    let artifact = cpu
+    let prepared = cpu
         .host_region_compiler()
         .unwrap()
         .compile_selected_host_region(
@@ -2684,10 +2684,102 @@ fn linked_compile_only_cpu_executes_a_privately_upgraded_source_region() {
             None,
         )
         .unwrap();
+    let nxrt_ep_api::PreparedHostRegion::Native { graph: body, leaf } = prepared else {
+        panic!("the linked compiler must return its privately lowered graph");
+    };
+    assert_eq!(body.inputs(), &[input]);
+    assert_eq!(body.outputs(), &[result]);
+    assert_eq!(body.opset_import(""), Some(nxrt_ir::TARGET_ONNX_OPSET));
+    assert_eq!(
+        leaf.shared_weight_namespace(),
+        cpu.shared_weight_namespace()
+    );
+}
+
+#[test]
+fn selected_host_rejects_a_foreign_native_leaf_without_recompilation() {
+    let graph = build_chain(&["Neg"]);
+    let weights = weights();
+    let limits = OnnxLoadLimits::default();
+    let mut wrapper = AcceleratorEp::new(vec!["Neg"]);
+    wrapper.device = DeviceId::cpu();
+    wrapper.host_model_paths = Some(ModelPathLog::default());
+    wrapper.inner =
+        wrapper
+            .inner
+            .with_host_region_compiler(Arc::new(nxrt_executor::NativeGraphCompiler::new(
+                weights.clone(),
+                limits,
+            )));
+    assert_ne!(
+        wrapper.shared_weight_namespace(),
+        wrapper.inner.shared_weight_namespace()
+    );
+    let provider = Arc::new(wrapper);
+    let providers = [ProviderPlacement {
+        ep: EpId(0),
+        provider: provider.clone(),
+    }];
+    let plan = plan_with_host_region_discovery(&graph, &providers, &weights, &limits).unwrap();
+    let region = &plan.partitions[0];
+    let PartitionExecution::CompiledHost(offer) = &region.execution else {
+        panic!("fixture must offer a compiled Host region");
+    };
+    let Err(error) = extract_compiled_host_region(
+        &graph,
+        region,
+        &offer.claim,
+        provider.as_ref(),
+        &crate::PreparationOptions::Fixed.pass_context(&weights),
+        None,
+    ) else {
+        panic!("a foreign execution leaf must not be admitted");
+    };
+    assert!(error.to_string().contains("weight namespace"), "{error}");
+    assert_eq!(provider.compiled_host_claims.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn selected_host_artifact_keeps_its_owner_and_ordered_ports() {
+    let weights = weights();
+    let limits = OnnxLoadLimits::default();
+    let graph = primitive_add_relu_graph();
+    let compiled = Arc::new(AtomicUsize::new(0));
+    let cpu = Arc::new(
+        CpuExecutionProvider::initialized_with_resources(Default::default())
+            .unwrap()
+            .with_host_region_compiler(Arc::new(SubsetCompiler {
+                native: nxrt_executor::NativeGraphCompiler::new(weights.clone(), limits),
+                op: "Add",
+                requires_retained: false,
+                compiled: compiled.clone(),
+                fail_compile: Default::default(),
+                work_requests: None,
+            })),
+    );
+    let resolver = nxrt_executor::WeightStoreInitializerResolver(weights.as_ref());
+    let claim = SourceRegionClaim::query(cpu.as_ref(), &graph, &resolver, None)
+        .unwrap()
+        .pop()
+        .unwrap();
+    let prepared = cpu
+        .host_region_compiler()
+        .unwrap()
+        .compile_selected_host_region(
+            &graph,
+            &claim,
+            &crate::PreparationOptions::Fixed.pass_context(&weights),
+            None,
+        )
+        .unwrap();
+    assert_eq!(compiled.load(Ordering::SeqCst), 1);
+    let nxrt_ep_api::PreparedHostRegion::Artifact(artifact) = prepared else {
+        panic!("the subset compiler only supplies artifacts");
+    };
     assert!(cpu.get_kernel(&artifact, &[], 1).is_err());
     let mut carrier = graph.clone();
     let retained = carrier.outputs().iter().copied().collect();
-    let ids = carrier.replace_node_groups(vec![(claim.node_ids.clone(), artifact)], &retained);
+    let ids = carrier.replace_node_groups(vec![(claim.node_ids.clone(), *artifact)], &retained);
     let mut artifact = carrier.node(ids[0]).clone();
     let other = linked_compile_only_cpu(&weights, limits);
     let Err(error) = other.get_kernel(&artifact, &[], 1) else {
@@ -9150,8 +9242,13 @@ fn host_ingress_cannot_skip_a_symbol_shared_with_a_region_result() {
     ));
 }
 
-#[test]
-fn ordered_host_cover_can_keep_private_control_flow_after_whole_probes_decline() {
+// The simulated accelerator owns a separate weight namespace. It may
+// delegate artifact execution to its CPU context, never return the CPU
+// leaf as if it belonged to the accelerator registration.
+fn caller_bound_compiler(
+    weights: &Arc<WeightStore>,
+    limits: OnnxLoadLimits,
+) -> Arc<dyn nxrt_ep_api::GraphKernelCompiler> {
     use nxrt_ep_api::{
         GraphKernelCompiler, GraphKernelRequest, GraphKernelScope, HostRegionSearch,
         TensorBodyOutputStorage, TensorBodyRequest,
@@ -9200,6 +9297,13 @@ fn ordered_host_cover_can_keep_private_control_flow_after_whole_probes_decline()
         }
     }
 
+    Arc::new(CallerBoundCompiler(
+        nxrt_executor::NativeGraphCompiler::new(weights.clone(), limits),
+    ))
+}
+
+#[test]
+fn ordered_host_cover_can_keep_private_control_flow_after_whole_probes_decline() {
     let graph = fixed_private_if_graph();
     let cache = source_view_cache(&graph).unwrap();
     let view = nxrt_ir::GraphView::new(&graph, &cache);
@@ -9212,9 +9316,7 @@ fn ordered_host_cover_can_keep_private_control_flow_after_whole_probes_decline()
     let cpu = Arc::new(
         CpuExecutionProvider::initialized_with_resources(Default::default())
             .unwrap()
-            .with_host_region_compiler(Arc::new(CallerBoundCompiler(
-                nxrt_executor::NativeGraphCompiler::new(weights.clone(), limits),
-            ))),
+            .with_host_region_compiler(caller_bound_compiler(&weights, limits)),
     );
     let input = Tensor::from_f32(&[4], &[1., -2., 3., -4.]).unwrap();
     let check_branches = |session: &mut SessionPlan| {
@@ -12924,9 +13026,9 @@ fn host_cover_search_keeps_invalid_symbolic_cuts_out_of_the_trial_budget() {
         fixture.host_model_paths = Some(ModelPathLog::default());
         fixture.host_offers = Some(offers);
         fixture.return_host_artifact = true;
-        fixture.inner = fixture.inner.with_host_region_compiler(Arc::new(
-            nxrt_executor::NativeGraphCompiler::new(weights.clone(), limits),
-        ));
+        fixture.inner = fixture
+            .inner
+            .with_host_region_compiler(caller_bound_compiler(&weights, limits));
         EpCandidate::from_provider(ep, Arc::new(fixture))
     };
     let bad = candidate(EpId(0), bad_offers);
@@ -19430,10 +19532,7 @@ fn explicit_cpu_completion_preserves_the_prepared_host_scope() {
     let linked = |memory| {
         CpuExecutionProvider::initialized_with_resources(memory)
             .unwrap()
-            .with_host_region_compiler(Arc::new(nxrt_executor::NativeGraphCompiler::new(
-                weights.clone(),
-                limits,
-            )))
+            .with_host_region_compiler(caller_bound_compiler(&weights, limits))
     };
     let mut primary = AcceleratorEp::new(vec!["Neg"]);
     primary.inner = linked(shared.clone());
@@ -20688,9 +20787,9 @@ fn ordered_host_cover_keeps_a_complete_installed_prefix_without_rediscovery() {
                 |node| indices.contains(&node),
             )]);
             provider.return_host_artifact = true;
-            provider.inner = provider.inner.with_host_region_compiler(Arc::new(
-                nxrt_executor::NativeGraphCompiler::new(weights.clone(), limits),
-            ));
+            provider.inner = provider
+                .inner
+                .with_host_region_compiler(caller_bound_compiler(&weights, limits));
             Arc::new(provider)
         };
         let members = [neg, relu];
@@ -21089,9 +21188,9 @@ fn ordered_host_cover_keeps_exclusive_offers_only_as_a_complete_cover() {
         fixture.return_host_artifact = true;
         fixture.compiled_regions_only = true;
         fixture.legacy_optimizer_decline = Some("fixture only compiles issued Host offers");
-        fixture.inner = fixture.inner.with_host_region_compiler(Arc::new(
-            nxrt_executor::NativeGraphCompiler::new(weights.clone(), limits),
-        ));
+        fixture.inner = fixture
+            .inner
+            .with_host_region_compiler(caller_bound_compiler(&weights, limits));
         Arc::new(fixture)
     };
     let x = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
@@ -21253,9 +21352,9 @@ fn ordered_host_cover_recovers_the_earlier_fork_before_querying_completion() {
         provider.host_model_paths = Some(ModelPathLog::default());
         provider.host_offers = Some(offers);
         provider.return_host_artifact = true;
-        provider.inner = provider.inner.with_host_region_compiler(Arc::new(
-            nxrt_executor::NativeGraphCompiler::new(weights.clone(), limits),
-        ));
+        provider.inner = provider
+            .inner
+            .with_host_region_compiler(caller_bound_compiler(&weights, limits));
         provider
     };
     let head = Arc::new(configured(vec![offer(&members[..2]), offer(&members[..1])]));
@@ -27926,10 +28025,7 @@ fn ordered_governed_cover_can_keep_symbols_private_when_legacy_cannot_split() {
     host.device = DeviceId::cpu();
     host.inner = CpuExecutionProvider::initialized_with_resources(Default::default())
         .unwrap()
-        .with_host_region_compiler(Arc::new(nxrt_executor::NativeGraphCompiler::new(
-            weights.clone(),
-            limits,
-        )));
+        .with_host_region_compiler(caller_bound_compiler(&weights, limits));
     host.legacy_optimizer_decline = Some("fixture Host compiler needs a retained Device region");
     host.host_model_paths = Some(ModelPathLog::default());
     host.host_retained_offers = Some(vec![SourceRegionClaim {
@@ -30945,10 +31041,7 @@ fn automatic_device_recovery_can_discover_a_fused_uncovered_remainder() {
     host.return_host_artifact = true;
     host.inner = CpuExecutionProvider::initialized_with_resources(Default::default())
         .unwrap()
-        .with_host_region_compiler(Arc::new(nxrt_executor::NativeGraphCompiler::new(
-            weights.clone(),
-            limits,
-        )));
+        .with_host_region_compiler(caller_bound_compiler(&weights, limits));
     let host: Arc<dyn ExecutionProvider> = Arc::new(host);
     let device = Arc::new(
         crate::PluginExecutionProvider::new(fixture.spec().clone(), host.clone()).unwrap(),
@@ -35566,10 +35659,7 @@ fn ordered_host_cover_recovers_across_a_declined_strict_device_slot() {
         completion.device = DeviceId::cpu();
         completion.inner = CpuExecutionProvider::initialized_with_resources(Default::default())
             .unwrap()
-            .with_host_region_compiler(Arc::new(nxrt_executor::NativeGraphCompiler::new(
-                weights.clone(),
-                limits,
-            )));
+            .with_host_region_compiler(caller_bound_compiler(&weights, limits));
         completion.host_model_paths = Some(ModelPathLog::default());
         completion.host_retained_offers = Some(vec![offer(vec![second])]);
         completion.host_offers = Some(vec![offer(vec![second, third])]);
@@ -35857,10 +35947,7 @@ fn ordered_symbolic_terminal_cover_recovers_after_device_decline() {
         let mut fallback = AcceleratorEp::new(Vec::new());
         fallback.inner = CpuExecutionProvider::initialized_with_resources(Default::default())
             .unwrap()
-            .with_host_region_compiler(Arc::new(nxrt_executor::NativeGraphCompiler::new(
-                weights.clone(),
-                limits,
-            )));
+            .with_host_region_compiler(caller_bound_compiler(&weights, limits));
         fallback.device = DeviceId::cpu();
         fallback.compiled_regions_only = true;
         fallback.return_host_artifact = true;

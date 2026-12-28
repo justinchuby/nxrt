@@ -3,7 +3,7 @@
 use super::{CpuExecutionContext, CpuExecutionProvider};
 use nxrt_ep_api::{
     EpError, ExecutionProvider, GraphKernelScope, GraphPreparationScope, HostRegionCompiler,
-    HostRegionSearch, Kernel, KernelSizedOutput, Result, SourceRegionClaim,
+    HostRegionSearch, Kernel, KernelSizedOutput, PreparedHostRegion, Result, SourceRegionClaim,
     TensorBodyOutputStorage, TensorBodyRequest, TensorMut, TensorView,
     resources::{ExecutionResources, KernelExecutionContext},
     source_region::SourceRegionView,
@@ -339,21 +339,28 @@ impl CpuExecutionProvider {
         let replacements = selected
             .into_iter()
             .map(|(offer, storage)| {
-                let (node, retained) = self
-                    .compile_host_body(
-                        graph,
-                        &offer,
-                        execution_resources,
-                        storage,
+                let (node, retained) = Self::host_body_request(
+                    graph,
+                    &offer,
+                    execution_resources,
+                    storage,
+                    context,
+                    scope,
+                )
+                .and_then(|request| {
+                    self.compile_host_artifact(
+                        request,
                         context,
-                        Some(scope),
+                        self.compiler_leaf()?,
+                        Self::private_initializer_candidates(graph, &offer),
                     )
-                    .map_err(|error| {
-                        failure(
-                            format!("compiling selected Host nodes {:?}", offer.node_ids),
-                            error,
-                        )
-                    })?;
+                })
+                .map_err(|error| {
+                    failure(
+                        format!("compiling selected Host nodes {:?}", offer.node_ids),
+                        error,
+                    )
+                })?;
                 retained_initializers.extend(retained);
                 Ok((offer.node_ids, node))
             })
@@ -410,25 +417,48 @@ impl CpuExecutionProvider {
         Ok(())
     }
 
-    fn compile_host_body(
-        &self,
-        graph: &Graph,
-        claim: &SourceRegionClaim,
-        execution_resources: Option<&Arc<ExecutionResources>>,
+    fn host_body_request<'a>(
+        graph: &'a Graph,
+        claim: &'a SourceRegionClaim,
+        execution_resources: Option<&'a Arc<ExecutionResources>>,
         output_storage: TensorBodyOutputStorage,
-        context: &PassContext,
-        selection: Option<GraphKernelScope>,
-    ) -> Result<(Node, Vec<ValueId>)> {
-        let compiler = self.region_compiler()?;
-        let leaf = self.compiler_leaf()?;
+        context: &'a PassContext,
+        scope: GraphKernelScope,
+    ) -> Result<TensorBodyRequest<'a>> {
         let initializers = context.initializer_resolver().ok_or_else(|| {
             EpError::KernelFailed(
                 "selected CPU Host region requires an initializer resolver; supply its original model weights".into(),
             )
         })?;
-        let scope = selection.unwrap_or(GraphKernelScope::Unscoped);
         Self::validate_source_claim(graph, claim)?;
-        let has_random = claim.node_ids.iter().copied().any(|id| {
+        Ok(TensorBodyRequest {
+            initializer_resolver: Some(initializers),
+            execution_resources,
+            output_storage,
+            scope,
+            graph,
+            nodes: &claim.node_ids,
+            inputs: &claim.input_values,
+            outputs: &claim.output_values,
+        })
+    }
+
+    fn compile_host_artifact(
+        &self,
+        request: TensorBodyRequest<'_>,
+        context: &PassContext,
+        leaf: Arc<dyn ExecutionProvider>,
+        candidates: Vec<ValueId>,
+    ) -> Result<(Node, Vec<ValueId>)> {
+        let compiler = self.region_compiler()?;
+        let TensorBodyRequest {
+            graph,
+            output_storage,
+            scope,
+            execution_resources,
+            ..
+        } = request;
+        let has_random = request.nodes.iter().copied().any(|id| {
             let node = graph.node(id);
             nxrt_ep_api::random::is_native_only(&node.op_type, node.domain())
         });
@@ -440,21 +470,6 @@ impl CpuExecutionProvider {
                 "stateful CPU regions require a selected executor scope and kernel-owned outputs; select an ordinary Native session for unscoped execution".into(),
             ));
         }
-        let request = TensorBodyRequest {
-            initializer_resolver: Some(initializers),
-            execution_resources,
-            output_storage,
-            scope,
-            graph,
-            nodes: &claim.node_ids,
-            inputs: &claim.input_values,
-            outputs: &claim.output_values,
-        };
-        let candidates = if selection.is_some() {
-            Self::private_initializer_candidates(graph, claim)
-        } else {
-            Vec::new()
-        };
         let retained = if candidates.is_empty() {
             Vec::new()
         } else {
@@ -478,8 +493,8 @@ impl CpuExecutionProvider {
                 retained_initializer_names.push(name);
             }
         }
-        let runtime_inputs: Vec<_> = claim
-            .input_values
+        let runtime_inputs: Vec<_> = request
+            .inputs
             .iter()
             .copied()
             .filter(|id| !retained_set.contains(id))
@@ -507,7 +522,7 @@ impl CpuExecutionProvider {
             NodeId(0),
             COMPILED_REGION,
             runtime_inputs.iter().copied().map(Some).collect(),
-            claim.output_values.clone(),
+            request.outputs.to_vec(),
         );
         node.set_domain(RUNTIME_DOMAIN);
         node.version = Some(1);
@@ -515,7 +530,7 @@ impl CpuExecutionProvider {
         node.set_required_runtime_artifact(Arc::new(CompiledRegion {
             owner: Arc::downgrade(&self.context),
             inputs: runtime_inputs,
-            outputs: claim.output_values.clone(),
+            outputs: request.outputs.to_vec(),
             retained_initializer_names,
             body: Arc::new(Mutex::new(body)),
             execution_resources: execution_resources.cloned(),
@@ -638,63 +653,49 @@ impl HostRegionCompiler for CpuExecutionProvider {
             .map(Arc::from))
     }
 
-    fn prepare_native_region(
-        &self,
-        graph: &Graph,
-        claim: &SourceRegionClaim,
-        context: &PassContext,
-        execution_resources: Option<&Arc<ExecutionResources>>,
-    ) -> Result<Option<nxrt_ep_api::PreparedHostRegion>> {
-        if context.requires_serializable_graph() || context.initializer_resolver().is_none() {
-            return Ok(None);
-        }
-        Self::validate_source_claim(graph, claim)?;
-        let compiler = self.region_compiler()?;
-        let leaf = self.compiler_leaf()?;
-        // The parent owns only runtime bindings. Close immutable inputs
-        // over their original backing inside the selected body.
-        let inputs = claim
-            .input_values
-            .iter()
-            .copied()
-            .filter(|&id| !graph.is_constant_initializer(id))
-            .collect::<Vec<_>>();
-        let request = TensorBodyRequest {
-            initializer_resolver: context.initializer_resolver(),
-            execution_resources,
-            output_storage: TensorBodyOutputStorage::CallerProvided,
-            scope: GraphKernelScope::Unscoped,
-            graph,
-            nodes: &claim.node_ids,
-            inputs: &inputs,
-            outputs: &claim.output_values,
-        };
-        Ok(compiler
-            .prepare_routed_host_region(request, leaf.as_ref())?
-            .map(|graph| nxrt_ep_api::PreparedHostRegion { graph, leaf }))
-    }
-
     fn compile_selected_host_region(
         &self,
         graph: &Graph,
         claim: &SourceRegionClaim,
         context: &PassContext,
         execution_resources: Option<&Arc<ExecutionResources>>,
-    ) -> Result<Node> {
+    ) -> Result<PreparedHostRegion> {
         if context.requires_serializable_graph() {
             return Err(EpError::KernelFailed(
                 "compiled CPU Host regions own in-process artifacts; export the portable source graph instead".into(),
             ));
         }
-        self.compile_host_body(
+        let request = Self::host_body_request(
             graph,
             claim,
             execution_resources,
             TensorBodyOutputStorage::CallerProvided,
             context,
-            None,
-        )
-        .map(|(node, _)| node)
+            GraphKernelScope::Unscoped,
+        )?;
+        let leaf = self.compiler_leaf()?;
+        // The Native body closes over immutable weights. A compiler that
+        // only supplies artifacts needs the original ordered input list.
+        let inputs = request
+            .inputs
+            .iter()
+            .copied()
+            .filter(|&id| !graph.is_constant_initializer(id))
+            .collect::<Vec<_>>();
+        if let Some(graph) = self.region_compiler()?.prepare_routed_host_region(
+            TensorBodyRequest {
+                inputs: &inputs,
+                ..request
+            },
+            leaf.as_ref(),
+        )? {
+            return Ok(PreparedHostRegion::Native {
+                graph: Box::new(graph),
+                leaf,
+            });
+        }
+        self.compile_host_artifact(request, context, leaf, Vec::new())
+            .map(|(node, _)| PreparedHostRegion::Artifact(Box::new(node)))
     }
 }
 
