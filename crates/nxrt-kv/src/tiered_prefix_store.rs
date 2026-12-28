@@ -29,6 +29,10 @@ use std::thread::JoinHandle;
 use std::time::UNIX_EPOCH;
 
 use cap_std::fs::{Dir, DirBuilder, OpenOptions};
+use nxrt_memory_api::{MemoryError, MemoryRole, Tier};
+use nxrt_memory_governor::{
+    HolderId, MemoryGovernor, MemoryLease, PressureRegistration, PressureResponder,
+};
 use sha2::{Digest, Sha256};
 
 /// Default block width in tokens for SHA-256 prefix block chaining.
@@ -196,6 +200,8 @@ pub struct TieredPrefixStats {
     pub ram_evictions: u64,
     pub ssd_evictions: u64,
     pub corrupt_rejections: u64,
+    /// Cold reads skipped on Host pressure. The SSD entry remains usable.
+    pub read_admission_misses: u64,
     pub ram_bytes: u64,
     pub ssd_bytes: u64,
     pub ram_blocks: usize,
@@ -203,8 +209,27 @@ pub struct TieredPrefixStats {
     pub restored_tokens: u64,
 }
 
+/// Immutable shared payload. The final reader, writer or hot entry to
+/// release its pin returns the Host grant after dropping both frames.
+#[derive(Clone, Debug)]
+pub struct TieredPrefixPin(Arc<ResidentBlock>);
+
+#[derive(Debug)]
+struct ResidentBlock {
+    block: TieredPrefixBlock,
+    _lease: MemoryLease,
+}
+
+impl std::ops::Deref for TieredPrefixPin {
+    type Target = TieredPrefixBlock;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0.block
+    }
+}
+
 struct RamEntry {
-    block: Arc<TieredPrefixBlock>,
+    block: TieredPrefixPin,
     bytes: u64,
     last_access: u64,
 }
@@ -223,35 +248,84 @@ struct StoreState {
     clock: u64,
     ram: HashMap<PrefixBlockHash, RamEntry>,
     ram_bytes: u64,
-    pending: HashMap<PrefixBlockHash, Arc<TieredPrefixBlock>>,
+    pending: HashMap<PrefixBlockHash, TieredPrefixPin>,
     pending_bytes: u64,
     ssd: HashMap<PrefixBlockHash, SsdEntry>,
     ssd_bytes: u64,
     stats: TieredPrefixStats,
 }
 
+struct SharedState(Mutex<StoreState>);
+
+impl SharedState {
+    fn lock(&self) -> std::sync::MutexGuard<'_, StoreState> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+impl PressureResponder for SharedState {
+    fn on_pressure(&self, tier: Tier, want: u64) -> Result<u64, MemoryError> {
+        if tier != Tier::Host || want == 0 {
+            return Ok(0);
+        }
+        let mut retired = Vec::new();
+        let Ok(mut state) = self.0.try_lock() else {
+            return Ok(0);
+        };
+        let mut released = 0u64;
+        while released < want {
+            // No weak pins escape. Only a sole hot-tier owner can free bytes.
+            let Some((&hash, _)) = state
+                .ram
+                .iter()
+                .filter(|(_, entry)| Arc::strong_count(&entry.block.0) == 1)
+                .min_by_key(|(_, entry)| entry.last_access)
+            else {
+                break;
+            };
+            let victim = state.evict_ram(hash);
+            released = released.saturating_add(victim.bytes);
+            retired.push(victim);
+        }
+        drop(state);
+        drop(retired);
+        Ok(released)
+    }
+}
+
 impl StoreState {
+    fn evict_ram(&mut self, hash: PrefixBlockHash) -> RamEntry {
+        let victim = self.ram.remove(&hash).expect("selected RAM entry");
+        self.ram_bytes -= victim.bytes;
+        self.stats.ram_evictions += 1;
+        victim
+    }
+
     fn tick(&mut self) -> u64 {
         self.clock = self.clock.saturating_add(1);
         self.clock
     }
 
-    fn insert_ram(&mut self, hash: PrefixBlockHash, block: Arc<TieredPrefixBlock>, limit: u64) {
+    fn insert_ram(
+        &mut self,
+        hash: PrefixBlockHash,
+        block: TieredPrefixPin,
+        limit: u64,
+        retired: &mut Vec<RamEntry>,
+    ) {
         let bytes = block.total_bytes();
         if limit == 0 || bytes > limit {
             return;
         }
         if let Some(prev) = self.ram.remove(&hash) {
             self.ram_bytes = self.ram_bytes.saturating_sub(prev.bytes);
+            retired.push(prev);
         }
         while self.ram_bytes.saturating_add(bytes) > limit {
             let Some((&victim, _)) = self.ram.iter().min_by_key(|(_, e)| e.last_access) else {
                 break;
             };
-            if let Some(evicted) = self.ram.remove(&victim) {
-                self.ram_bytes = self.ram_bytes.saturating_sub(evicted.bytes);
-                self.stats.ram_evictions += 1;
-            }
+            retired.push(self.evict_ram(victim));
         }
         let stamp = self.tick();
         self.ram.insert(
@@ -287,7 +361,7 @@ impl StoreState {
 enum WriterMessage {
     Write {
         hash: PrefixBlockHash,
-        block: Arc<TieredPrefixBlock>,
+        block: TieredPrefixPin,
     },
     Prefetch {
         kv_rel: PathBuf,
@@ -299,11 +373,14 @@ enum WriterMessage {
 /// Thread-safe two-tier RAM + SSD content-addressed prefix block store.
 pub struct TieredPrefixStore {
     config: TieredPrefixConfig,
+    memory: Arc<dyn MemoryGovernor + Send + Sync>,
+    holder: HolderId,
+    _registration: Option<PressureRegistration>,
     /// Capability-confined root directory handle; every SSD read, write, scan,
     /// prefetch, and unlink operates on relative paths inside this handle so
     /// symlinks or path traversal can never escape `cache_dir`.
     ssd_root: Option<Arc<Dir>>,
-    state: Arc<Mutex<StoreState>>,
+    state: Arc<SharedState>,
     writer_tx: Option<SyncSender<WriterMessage>>,
     writer_handle: Option<JoinHandle<()>>,
 }
@@ -423,7 +500,13 @@ impl TieredPrefixStore {
     /// `ssd_max_bytes > 0`, opens a capability-confined directory handle and
     /// scans existing `.nxkv` / `_recurrent_sidecars` files so warm prefixes
     /// survive process restarts.
-    pub fn open(config: TieredPrefixConfig) -> std::io::Result<Self> {
+    /// The Host governor covers both frames once across RAM, pending writes
+    /// and readers. The configured RAM limit bounds hot retention separately.
+    pub fn open(
+        config: TieredPrefixConfig,
+        memory: Arc<dyn MemoryGovernor + Send + Sync>,
+        holder: HolderId,
+    ) -> std::io::Result<Self> {
         let block_tokens = config.block_tokens.max(1);
         let config = TieredPrefixConfig {
             block_tokens,
@@ -453,7 +536,22 @@ impl TieredPrefixStore {
             None
         };
 
-        let state = Arc::new(Mutex::new(initial));
+        let state = Arc::new(SharedState(Mutex::new(initial)));
+        let registration = if config.ram_max_bytes != 0
+            && let Some(registry) = memory.pressure_registry(Tier::Host)
+        {
+            registry
+                .validate(memory.authority_id(Tier::Host), Tier::Host)
+                .map_err(std::io::Error::other)?;
+            let responder: Arc<dyn PressureResponder> = state.clone();
+            Some(
+                registry
+                    .register(&responder)
+                    .map_err(std::io::Error::other)?,
+            )
+        } else {
+            None
+        };
         let (writer_tx, writer_handle) = if let Some(root) = ssd_root.as_ref().map(Arc::clone) {
             let (tx, rx) = mpsc::sync_channel::<WriterMessage>(WRITER_QUEUE_CAPACITY);
             let state_bg = Arc::clone(&state);
@@ -468,6 +566,9 @@ impl TieredPrefixStore {
 
         Ok(Self {
             config,
+            memory,
+            holder,
+            _registration: registration,
             ssd_root,
             state,
             writer_tx,
@@ -480,7 +581,7 @@ impl TieredPrefixStore {
     }
 
     pub fn stats(&self) -> TieredPrefixStats {
-        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = self.state.lock();
         TieredPrefixStats {
             ram_bytes: guard.ram_bytes,
             ssd_bytes: guard.ssd_bytes,
@@ -493,19 +594,43 @@ impl TieredPrefixStore {
     /// Record restored prefix tokens in telemetry after the caller installs a
     /// hit into live decoder state.
     pub fn record_restored_tokens(&self, tokens: usize) {
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.state.lock();
         guard.stats.restored_tokens = guard.stats.restored_tokens.saturating_add(tokens as u64);
     }
 
     /// Insert a prefix block into the RAM hot tier immediately and enqueue an
     /// asynchronous atomic flush to the SSD cold tier when configured.
-    pub fn put(&self, hash: PrefixBlockHash, block: TieredPrefixBlock) {
-        let block = Arc::new(block);
+    /// Transfer the exact grant used to stage the block without reacquiring it.
+    pub fn put(
+        &self,
+        hash: PrefixBlockHash,
+        block: TieredPrefixBlock,
+        lease: MemoryLease,
+    ) -> std::io::Result<()> {
         let bytes = block.total_bytes();
+        if lease.authority_id() != Some(self.memory.authority_id(Tier::Host))
+            || lease.tier() != Tier::Host
+            || lease.bytes() != bytes
+            || lease.role() != MemoryRole::KvCache
+            || lease.holder() != self.holder
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "cannot publish prefix {hash:?} with a mismatched grant, reserve {bytes} Host KV bytes for {} from the store authority",
+                    self.holder
+                ),
+            ));
+        }
+        let block = TieredPrefixPin(Arc::new(ResidentBlock {
+            block,
+            _lease: lease,
+        }));
+        let mut retired = Vec::new();
         let should_enqueue = {
-            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = self.state.lock();
             guard.stats.puts += 1;
-            guard.insert_ram(hash, Arc::clone(&block), self.config.ram_max_bytes);
+            guard.insert_ram(hash, block.clone(), self.config.ram_max_bytes, &mut retired);
             if self.writer_tx.is_some()
                 && bytes <= self.config.ssd_max_bytes
                 && !guard.ssd.contains_key(&hash)
@@ -513,7 +638,7 @@ impl TieredPrefixStore {
             {
                 if guard.pending_bytes.saturating_add(bytes) <= self.config.max_pending_write_bytes
                 {
-                    guard.pending.insert(hash, Arc::clone(&block));
+                    guard.pending.insert(hash, block.clone());
                     guard.pending_bytes = guard.pending_bytes.saturating_add(bytes);
                     true
                 } else {
@@ -529,7 +654,7 @@ impl TieredPrefixStore {
             match tx.try_send(WriterMessage::Write { hash, block }) {
                 Ok(()) => {}
                 Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {
-                    let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut guard = self.state.lock();
                     if let Some(removed) = guard.pending.remove(&hash) {
                         guard.pending_bytes =
                             guard.pending_bytes.saturating_sub(removed.total_bytes());
@@ -538,6 +663,7 @@ impl TieredPrefixStore {
                 }
             }
         }
+        Ok(())
     }
 
     /// Look up `hash` across `RAM -> pending writes -> SSD`.
@@ -549,16 +675,17 @@ impl TieredPrefixStore {
         &self,
         hash: PrefixBlockHash,
         require_sidecar_sig: Option<&str>,
-    ) -> Option<(Arc<TieredPrefixBlock>, TieredPrefixHitTier)> {
+    ) -> Option<(TieredPrefixPin, TieredPrefixHitTier)> {
+        let mut retired = Vec::new();
         let ssd_candidate = {
-            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = self.state.lock();
             guard.stats.lookups += 1;
             if let Some(entry) = guard.ram.get(&hash) {
                 let sig_ok = require_sidecar_sig.is_none_or(|sig| {
                     entry.block.recurrent_sidecar.is_some() && entry.block.sidecar_sig == sig
                 });
                 if sig_ok {
-                    let block = Arc::clone(&entry.block);
+                    let block = entry.block.clone();
                     let stamp = guard.tick();
                     if let Some(e) = guard.ram.get_mut(&hash) {
                         e.last_access = stamp;
@@ -572,9 +699,9 @@ impl TieredPrefixStore {
                     block.recurrent_sidecar.is_some() && block.sidecar_sig == sig
                 });
                 if sig_ok {
-                    let block = Arc::clone(block);
+                    let block = block.clone();
                     guard.stats.pending_hits += 1;
-                    guard.insert_ram(hash, Arc::clone(&block), self.config.ram_max_bytes);
+                    guard.insert_ram(hash, block.clone(), self.config.ram_max_bytes, &mut retired);
                     return Some((block, TieredPrefixHitTier::PendingWrite));
                 }
             }
@@ -603,7 +730,7 @@ impl TieredPrefixStore {
                         .sidecar_rel
                         .as_ref()
                         .is_some_and(|p| !is_regular_file_confined(root, p));
-                    let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut guard = self.state.lock();
                     guard.stats.misses += 1;
                     if own_sidecar_missing && let Some(removed) = guard.ssd.remove(&hash) {
                         guard.ssd_bytes = guard.ssd_bytes.saturating_sub(removed.bytes);
@@ -623,13 +750,23 @@ impl TieredPrefixStore {
             sidecar_rel.as_deref(),
             require_sidecar_sig,
             max_read,
+            |bytes| {
+                self.memory
+                    .reserve(Tier::Host, bytes, MemoryRole::KvCache, self.holder)
+            },
         ) {
             Ok(block) => {
-                let block = Arc::new(block);
-                let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut guard = self.state.lock();
                 guard.stats.ssd_hits += 1;
-                guard.insert_ram(hash, Arc::clone(&block), self.config.ram_max_bytes);
+                guard.insert_ram(hash, block.clone(), self.config.ram_max_bytes, &mut retired);
                 Some((block, TieredPrefixHitTier::Ssd))
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::OutOfMemory => {
+                tracing::debug!(hash = %hash.to_hex(), error = %err, "Host pressure skipped cold prefix, trying a shorter cut");
+                let mut guard = self.state.lock();
+                guard.stats.read_admission_misses += 1;
+                guard.stats.misses += 1;
+                None
             }
             Err(err) => {
                 tracing::warn!(
@@ -637,7 +774,7 @@ impl TieredPrefixStore {
                     error = %err,
                     "rejecting corrupt, symlinked, or incomplete SSD prefix block"
                 );
-                let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut guard = self.state.lock();
                 guard.stats.corrupt_rejections += 1;
                 guard.stats.misses += 1;
                 if let Some(removed) = guard.ssd.remove(&hash) {
@@ -659,7 +796,7 @@ impl TieredPrefixStore {
         chain: &[(usize, PrefixBlockHash)],
         min_tokens: usize,
         require_sidecar_sig: Option<&str>,
-    ) -> Option<(usize, Arc<TieredPrefixBlock>, TieredPrefixHitTier)> {
+    ) -> Option<(usize, TieredPrefixPin, TieredPrefixHitTier)> {
         for &(token_len, hash) in chain.iter().rev() {
             if token_len <= min_tokens {
                 break;
@@ -680,7 +817,7 @@ impl TieredPrefixStore {
             return;
         };
         let candidate = {
-            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let guard = self.state.lock();
             if guard.ram.contains_key(&hash) || guard.pending.contains_key(&hash) {
                 return;
             }
@@ -885,21 +1022,24 @@ fn write_framed_atomic(
     result
 }
 
-struct DecodedFrame {
+/// Parse both headers on the very handles used for payload reads. This
+/// gives an exact combined reservation without trusting stale index sizes.
+struct OpenFrame {
+    file: cap_std::fs::File,
     token_len: usize,
-    payload: Vec<u8>,
+    payload_len: usize,
     digest: [u8; 32],
     paired_digest: Option<[u8; 32]>,
+    magic: &'static [u8; 8],
 }
 
-fn read_framed_bounded(
+fn open_frame(
     root: &Dir,
     rel_path: &Path,
-    expected_hash: PrefixBlockHash,
-    expected_magic: &[u8; 8],
+    expected_magic: &'static [u8; 8],
     has_paired_digest: bool,
     max_payload_bytes: u64,
-) -> std::io::Result<DecodedFrame> {
+) -> std::io::Result<OpenFrame> {
     let (mut file, meta) = open_regular_file_confined(root, rel_path)?;
     let file_len = meta.len();
     let header_len = if has_paired_digest {
@@ -947,43 +1087,59 @@ fn read_framed_bounded(
     })?;
     let expected_digest: [u8; 32] = header[24..56].try_into().unwrap();
     let paired_digest = has_paired_digest.then(|| header[56..88].try_into().unwrap());
-    let mut payload = Vec::new();
-    payload.try_reserve_exact(payload_len).map_err(|e| {
-        std::io::Error::new(
-            std::io::ErrorKind::OutOfMemory,
-            format!("prefix block reserve failed: {e}"),
-        )
-    })?;
-    payload.resize(payload_len, 0u8);
-    file.read_exact(&mut payload)?;
-    // Reject concurrent growth / trailing bytes beyond the declared frame.
-    let mut extra = [0u8; 1];
-    if file.read(&mut extra)? != 0 {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "unexpected trailing bytes in prefix block file",
-        ));
-    }
-    let actual_digest = compute_frame_digest(
-        expected_magic,
-        expected_hash,
-        token_len_u64,
-        payload_len_u64,
-        paired_digest.as_ref(),
-        &payload,
-    );
-    if actual_digest != expected_digest {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "prefix block SHA-256 checksum mismatch",
-        ));
-    }
-    Ok(DecodedFrame {
+    Ok(OpenFrame {
+        file,
         token_len,
-        payload,
-        digest: actual_digest,
+        payload_len,
+        digest: expected_digest,
         paired_digest,
+        magic: expected_magic,
     })
+}
+
+impl OpenFrame {
+    fn read(self, expected_hash: PrefixBlockHash) -> std::io::Result<Vec<u8>> {
+        let Self {
+            mut file,
+            token_len,
+            payload_len,
+            digest: expected_digest,
+            paired_digest,
+            magic: expected_magic,
+        } = self;
+        let mut payload = Vec::new();
+        payload.try_reserve_exact(payload_len).map_err(|e| {
+            std::io::Error::new(
+                std::io::ErrorKind::OutOfMemory,
+                format!("prefix block reserve failed: {e}"),
+            )
+        })?;
+        payload.resize(payload_len, 0u8);
+        file.read_exact(&mut payload)?;
+        // Reject concurrent growth / trailing bytes beyond the declared frame.
+        let mut extra = [0u8; 1];
+        if file.read(&mut extra)? != 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "unexpected trailing bytes in prefix block file",
+            ));
+        }
+        let actual_digest = compute_frame_digest(
+            expected_magic,
+            expected_hash,
+            token_len as u64,
+            payload_len as u64,
+            paired_digest.as_ref(),
+            &payload,
+        );
+        if actual_digest != expected_digest {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "prefix block SHA-256 checksum mismatch",
+            ));
+        }
+        Ok(payload)
+    }
 }
 
 fn read_ssd_block(
@@ -993,29 +1149,15 @@ fn read_ssd_block(
     sidecar_rel: Option<&Path>,
     sidecar_sig: Option<&str>,
     max_payload_bytes: u64,
-) -> std::io::Result<TieredPrefixBlock> {
-    let kv_frame = read_framed_bounded(
-        root,
-        kv_rel,
-        expected_hash,
-        BLOCK_MAGIC,
-        true,
-        max_payload_bytes,
-    )?;
+    reserve: impl FnOnce(u64) -> Result<MemoryLease, MemoryError>,
+) -> std::io::Result<TieredPrefixPin> {
+    let kv_frame = open_frame(root, kv_rel, BLOCK_MAGIC, true, max_payload_bytes)?;
     let token_len = kv_frame.token_len;
-    let kv_bytes = kv_frame.payload;
     let expected_sc_digest = kv_frame.paired_digest.unwrap_or([0u8; 32]);
     let has_expected_sc = expected_sc_digest != [0u8; 32];
-    let recurrent_sidecar = match (sidecar_rel, has_expected_sc) {
+    let sidecar = match (sidecar_rel, has_expected_sc) {
         (Some(sc_rel), true) => {
-            let sc_frame = read_framed_bounded(
-                root,
-                sc_rel,
-                expected_hash,
-                SIDECAR_MAGIC,
-                false,
-                max_payload_bytes,
-            )?;
+            let sc_frame = open_frame(root, sc_rel, SIDECAR_MAGIC, false, max_payload_bytes)?;
             if sc_frame.token_len != token_len {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
@@ -1031,7 +1173,7 @@ fn read_ssd_block(
                     "recurrent sidecar digest does not match primary KV generation commitment",
                 ));
             }
-            Some(sc_frame.payload)
+            Some(sc_frame)
         }
         (None, false) => None,
         (Some(_), false) => {
@@ -1047,18 +1189,26 @@ fn read_ssd_block(
             ));
         }
     };
-    Ok(TieredPrefixBlock {
+    let bytes =
+        kv_frame.payload_len as u64 + sidecar.as_ref().map_or(0, |frame| frame.payload_len as u64);
+    let lease = reserve(bytes)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::OutOfMemory, error))?;
+    let block = TieredPrefixBlock {
         token_len,
-        kv_bytes,
-        recurrent_sidecar,
+        kv_bytes: kv_frame.read(expected_hash)?,
+        recurrent_sidecar: sidecar.map(|frame| frame.read(expected_hash)).transpose()?,
         sidecar_sig: sidecar_sig.unwrap_or_default().to_owned(),
-    })
+    };
+    Ok(TieredPrefixPin(Arc::new(ResidentBlock {
+        block,
+        _lease: lease,
+    })))
 }
 
 fn writer_loop(
     root: Arc<Dir>,
     ssd_limit: u64,
-    state: Arc<Mutex<StoreState>>,
+    state: Arc<SharedState>,
     rx: mpsc::Receiver<WriterMessage>,
 ) {
     let max_prefetch_bytes = ssd_limit.min(MAX_SINGLE_FRAME_BYTES);
@@ -1097,7 +1247,7 @@ fn writer_loop(
                     .map(|(kv_bytes, _)| (sc_rel, kv_bytes.saturating_add(sc_bytes)))
                 });
                 let evicted_rels = {
-                    let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut guard = state.lock();
                     if let Some(pending) = guard.pending.remove(&hash) {
                         guard.pending_bytes =
                             guard.pending_bytes.saturating_sub(pending.total_bytes());
@@ -1311,6 +1461,23 @@ fn scan_existing_ssd_dir(root: &Dir, state: &mut StoreState) {
 mod tests {
     use super::*;
 
+    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor};
+
+    const HOLDER: HolderId = HolderId::new(1);
+
+    fn open_store(config: TieredPrefixConfig) -> std::io::Result<TieredPrefixStore> {
+        let memory = LedgerGovernor::new(LeaseLedger::new(0, 8 << 20, 0));
+        TieredPrefixStore::open(config, Arc::new(memory), HOLDER)
+    }
+
+    fn put(store: &TieredPrefixStore, hash: PrefixBlockHash, block: TieredPrefixBlock) {
+        let lease = store
+            .memory
+            .reserve(Tier::Host, block.total_bytes(), MemoryRole::KvCache, HOLDER)
+            .unwrap();
+        store.put(hash, block, lease).unwrap();
+    }
+
     fn temp_dir(label: &str) -> PathBuf {
         let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
@@ -1320,6 +1487,116 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    fn hybrid(tokens: usize) -> TieredPrefixBlock {
+        TieredPrefixBlock {
+            token_len: tokens,
+            kv_bytes: vec![1; tokens * 16],
+            recurrent_sidecar: Some(vec![2; 16]),
+            sidecar_sig: "hybrid".into(),
+        }
+    }
+
+    #[test]
+    fn host_pressure_falls_back_to_a_shorter_cut_without_losing_the_deeper_pair() {
+        let dir = temp_dir("read-pressure");
+        let config = TieredPrefixConfig {
+            cache_dir: Some(dir.clone()),
+            ..Default::default()
+        };
+        let chain = compute_prefix_block_chain(b"test", &[1, 2, 3], 1);
+        let deep = chain[1].1;
+        {
+            let store = open_store(config.clone()).unwrap();
+            for &(tokens, hash) in &chain {
+                put(&store, hash, hybrid(tokens));
+            }
+            store.flush();
+        }
+
+        let ledger = LeaseLedger::new(0, 48, 0);
+        let memory = Arc::new(LedgerGovernor::new(ledger.clone()));
+        let store = TieredPrefixStore::open(config, memory.clone(), HOLDER).unwrap();
+        let peer = memory
+            .reserve(Tier::Host, 1, MemoryRole::KvCache, HolderId::new(2))
+            .unwrap();
+        let (tokens, short, tier) = store
+            .find_longest_prefix(&chain, 0, Some("hybrid"))
+            .unwrap();
+        assert_eq!((tokens, tier), (1, TieredPrefixHitTier::Ssd));
+        assert_eq!(ledger.used(Tier::Host), 33);
+        assert_eq!(store.stats().read_admission_misses, 1);
+        assert_eq!(store.stats().corrupt_rejections, 0);
+        assert_eq!(store.stats().ssd_blocks, 2);
+        drop(peer);
+        // A reader holds the short cut. The cache cannot claim to free it.
+        assert!(store.get(deep, Some("hybrid")).is_none());
+        assert_eq!(*short, hybrid(1));
+        assert_eq!(store.stats().ram_evictions, 0);
+        drop(short);
+        // The same reservation now reclaims the idle cut and fits exactly.
+        let (tokens, pin, tier) = store
+            .find_longest_prefix(&chain, 0, Some("hybrid"))
+            .unwrap();
+        assert_eq!((tokens, tier), (2, TieredPrefixHitTier::Ssd));
+        assert_eq!(store.stats().ram_evictions, 1);
+        let (peer, hit) = store.get(deep, Some("hybrid")).unwrap();
+        assert_eq!(hit, TieredPrefixHitTier::Ram);
+        assert_eq!(ledger.used(Tier::Host), 48);
+        drop((store, pin));
+        assert_eq!(*peer, hybrid(2));
+        assert_eq!(ledger.used(Tier::Host), 48);
+        drop(peer);
+        assert_eq!(ledger.used(Tier::Host), 0);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn pending_write_and_reader_share_the_original_grant_until_the_final_drop() {
+        let mut store = open_store(TieredPrefixConfig::default()).unwrap();
+        let memory = store.memory.clone();
+        // Hold the actual writer message instead of racing a background thread.
+        let (tx, rx) = mpsc::sync_channel(1);
+        store.writer_tx = Some(tx);
+        let key = PrefixBlockHash([1; 32]);
+        put(&store, key, hybrid(2));
+        let (reader, _) = store.get(key, Some("hybrid")).unwrap();
+        assert_eq!(memory.used(Tier::Host), 48);
+        drop(reader);
+        let pressure = memory.pressure_registry(Tier::Host).unwrap();
+        assert_eq!(pressure.reclaim(48).unwrap(), 0);
+        // Queue saturation must drop only the second pending pin.
+        put(&store, PrefixBlockHash([2; 32]), hybrid(1));
+        assert_eq!(store.stats().ssd_writes_dropped, 1);
+        assert_eq!(pressure.reclaim(80).unwrap(), 32);
+        assert_eq!(store.stats().ram_bytes, 48);
+        drop(store);
+        assert_eq!(memory.used(Tier::Host), 48);
+        drop(rx.recv().unwrap());
+        assert_eq!(memory.used(Tier::Host), 0);
+    }
+
+    #[test]
+    fn publication_rejects_foreign_or_partial_host_grants_before_insertion() {
+        let store = open_store(TieredPrefixConfig::default()).unwrap();
+        let other = open_store(TieredPrefixConfig::default()).unwrap();
+        for (authority, bytes, holder) in [
+            (&other.memory, 48, HOLDER),
+            (&store.memory, 47, HOLDER),
+            (&store.memory, 48, HolderId::new(2)),
+        ] {
+            let grant = authority
+                .reserve(Tier::Host, bytes, MemoryRole::KvCache, holder)
+                .unwrap();
+            let error = store
+                .put(PrefixBlockHash([3; 32]), hybrid(2), grant)
+                .unwrap_err();
+            assert!(error.to_string().contains("48 Host KV bytes"), "{error}");
+            assert_eq!(authority.used(Tier::Host), 0);
+        }
+        assert_eq!(store.stats().puts, 0);
+        assert_eq!(store.stats().ram_bytes, 0);
     }
 
     #[test]
@@ -1352,7 +1629,7 @@ mod tests {
 
         {
             // Tiny RAM limit so block 1 evicts block 0 from RAM while SSD keeps both.
-            let store = TieredPrefixStore::open(TieredPrefixConfig {
+            let store = open_store(TieredPrefixConfig {
                 cache_dir: Some(dir.clone()),
                 ram_max_bytes: 64,
                 ssd_max_bytes: 1024 * 1024,
@@ -1361,7 +1638,8 @@ mod tests {
             })
             .unwrap();
 
-            store.put(
+            put(
+                &store,
                 h0,
                 TieredPrefixBlock {
                     token_len: tok0,
@@ -1370,7 +1648,8 @@ mod tests {
                     sidecar_sig: "gdn_v1".to_owned(),
                 },
             );
-            store.put(
+            put(
+                &store,
                 h1,
                 TieredPrefixBlock {
                     token_len: tok1,
@@ -1397,7 +1676,7 @@ mod tests {
         // Reopen on the same directory (simulating server restart): cold index
         // recovers both blocks and `find_longest_prefix` returns the deepest (512).
         {
-            let reopened = TieredPrefixStore::open(TieredPrefixConfig {
+            let reopened = open_store(TieredPrefixConfig {
                 cache_dir: Some(dir.clone()),
                 ram_max_bytes: 1024 * 1024,
                 ssd_max_bytes: 1024 * 1024,
@@ -1422,7 +1701,7 @@ mod tests {
         let dir = temp_dir("corrupt");
         let chain = compute_prefix_block_chain(b"ns", &(0..300).collect::<Vec<_>>(), 256);
         let (tok0, h0) = chain[0];
-        let store = TieredPrefixStore::open(TieredPrefixConfig {
+        let store = open_store(TieredPrefixConfig {
             cache_dir: Some(dir.clone()),
             ram_max_bytes: 0, // force SSD reads
             ssd_max_bytes: 1024 * 1024,
@@ -1430,7 +1709,8 @@ mod tests {
             max_pending_write_bytes: 1024 * 1024,
         })
         .unwrap();
-        store.put(
+        put(
+            &store,
             h0,
             TieredPrefixBlock {
                 token_len: tok0,
@@ -1462,7 +1742,7 @@ mod tests {
         let (_, h0) = chain[0];
         let (_, h1) = chain[1];
         // Each block on disk is (88 + 100) + (56 + 40) = 284 bytes; cap at 350 so only 1 fits.
-        let store = TieredPrefixStore::open(TieredPrefixConfig {
+        let store = open_store(TieredPrefixConfig {
             cache_dir: Some(dir.clone()),
             ram_max_bytes: 0,
             ssd_max_bytes: 350,
@@ -1470,7 +1750,8 @@ mod tests {
             max_pending_write_bytes: 1024 * 1024,
         })
         .unwrap();
-        store.put(
+        put(
+            &store,
             h0,
             TieredPrefixBlock {
                 token_len: 256,
@@ -1480,7 +1761,8 @@ mod tests {
             },
         );
         store.flush();
-        store.put(
+        put(
+            &store,
             h1,
             TieredPrefixBlock {
                 token_len: 512,
@@ -1506,7 +1788,7 @@ mod tests {
         let dir = temp_dir("gen_and_len");
         let chain = compute_prefix_block_chain(b"ns", &(0..300).collect::<Vec<_>>(), 256);
         let (_, h0) = chain[0];
-        let store = TieredPrefixStore::open(TieredPrefixConfig {
+        let store = open_store(TieredPrefixConfig {
             cache_dir: Some(dir.clone()),
             ram_max_bytes: 0,
             ssd_max_bytes: 1024 * 1024,
@@ -1514,7 +1796,8 @@ mod tests {
             max_pending_write_bytes: 1024 * 1024,
         })
         .unwrap();
-        store.put(
+        put(
+            &store,
             h0,
             TieredPrefixBlock {
                 token_len: 256,
@@ -1534,7 +1817,8 @@ mod tests {
 
         // Now write a valid block, then forge a 10 TiB payload_len in its header:
         // must fail cleanly before allocation instead of OOMing.
-        store.put(
+        put(
+            &store,
             h0,
             TieredPrefixBlock {
                 token_len: 256,
@@ -1562,7 +1846,7 @@ mod tests {
         let chain = compute_prefix_block_chain(b"ns", &(0..600).collect::<Vec<_>>(), 256);
         let (_, h0) = chain[0];
         let (_, h1) = chain[1];
-        let store = TieredPrefixStore::open(TieredPrefixConfig {
+        let store = open_store(TieredPrefixConfig {
             cache_dir: Some(dir.clone()),
             ram_max_bytes: 0,
             ssd_max_bytes: 1024 * 1024,
@@ -1570,7 +1854,8 @@ mod tests {
             max_pending_write_bytes: 1024 * 1024,
         })
         .unwrap();
-        store.put(
+        put(
+            &store,
             h0,
             TieredPrefixBlock {
                 token_len: 256,
@@ -1579,7 +1864,8 @@ mod tests {
                 sidecar_sig: String::new(),
             },
         );
-        store.put(
+        put(
+            &store,
             h1,
             TieredPrefixBlock {
                 token_len: 512,
@@ -1624,7 +1910,7 @@ mod tests {
         // 1. Symlinked cache root itself must be refused.
         let symlink_root = outside.join("cache_link");
         symlink(&dir, &symlink_root).unwrap();
-        let err = TieredPrefixStore::open(TieredPrefixConfig {
+        let err = open_store(TieredPrefixConfig {
             cache_dir: Some(symlink_root),
             ram_max_bytes: 0,
             ssd_max_bytes: 1024 * 1024,
@@ -1638,7 +1924,7 @@ mod tests {
         // 2. Write a legitimate block and assert owner-only 0o600 permissions.
         let chain = compute_prefix_block_chain(b"ns", &(0..300).collect::<Vec<_>>(), 256);
         let (_, h0) = chain[0];
-        let store = TieredPrefixStore::open(TieredPrefixConfig {
+        let store = open_store(TieredPrefixConfig {
             cache_dir: Some(dir.clone()),
             ram_max_bytes: 0,
             ssd_max_bytes: 1024 * 1024,
@@ -1646,7 +1932,8 @@ mod tests {
             max_pending_write_bytes: 1024 * 1024,
         })
         .unwrap();
-        store.put(
+        put(
+            &store,
             h0,
             TieredPrefixBlock {
                 token_len: 256,
@@ -1688,7 +1975,7 @@ mod tests {
         symlink(&fake_shard_dir, dir.join("ee")).unwrap();
 
         drop(store);
-        let reopened = TieredPrefixStore::open(TieredPrefixConfig {
+        let reopened = open_store(TieredPrefixConfig {
             cache_dir: Some(dir.clone()),
             ram_max_bytes: 0,
             ssd_max_bytes: 1024 * 1024,
@@ -1705,7 +1992,7 @@ mod tests {
         // 5. Group/world-writable cache directory must be refused with PermissionDenied.
         let unsafe_dir = temp_dir("world_writable");
         fs::set_permissions(&unsafe_dir, fs::Permissions::from_mode(0o777)).unwrap();
-        let err = TieredPrefixStore::open(TieredPrefixConfig {
+        let err = open_store(TieredPrefixConfig {
             cache_dir: Some(unsafe_dir.clone()),
             ram_max_bytes: 0,
             ssd_max_bytes: 1024 * 1024,

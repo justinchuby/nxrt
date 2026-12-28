@@ -2544,7 +2544,7 @@ fn tiered_batch_compressed_state_respects_group_reuse_authority() -> anyhow::Res
     for reusable in [false, true] {
         let directory = tempfile::tempdir()?;
         let mut engine = compressed_native_engine_with_batch(directory.path(), reusable, Some(2))?;
-        let store = std::sync::Arc::new(nxrt_kv::TieredPrefixStore::open(
+        let store = std::sync::Arc::new(engine.governor.open_tiered_prefix_store(
             nxrt_kv::TieredPrefixConfig {
                 block_tokens: 3,
                 cache_dir: Some(directory.path().join("cache")),

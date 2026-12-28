@@ -1067,18 +1067,21 @@ fn middle_edit_recomputes_the_entire_dependent_suffix_at_the_expected_version() 
 }
 
 fn tiered_store(
+    engine: &Engine,
     dir: &std::path::Path,
 ) -> anyhow::Result<std::sync::Arc<nxrt_kv::TieredPrefixStore>> {
-    Ok(std::sync::Arc::new(nxrt_kv::TieredPrefixStore::open(
-        nxrt_kv::TieredPrefixConfig {
-            cache_dir: Some(dir.to_path_buf()),
-            block_tokens: 3,
-            // Keep three independent hybrid checkpoints (~642 KiB each).
-            ram_max_bytes: 4 << 20,
-            ssd_max_bytes: 4 << 20,
-            ..Default::default()
-        },
-    )?))
+    Ok(std::sync::Arc::new(
+        engine
+            .governor
+            .open_tiered_prefix_store(nxrt_kv::TieredPrefixConfig {
+                cache_dir: Some(dir.to_path_buf()),
+                block_tokens: 3,
+                // Keep three independent hybrid checkpoints (~642 KiB each).
+                ram_max_bytes: 4 << 20,
+                ssd_max_bytes: 4 << 20,
+                ..Default::default()
+            })?,
+    ))
 }
 
 #[test]
@@ -1127,7 +1130,7 @@ fn prefix_scope_partitions_ram_and_reopened_ssd_blocks() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let mut engine = compressed_native_engine(dir.path(), true)?;
     let cache = dir.path().join("cache");
-    engine.tiered_prefix_store = Some(tiered_store(&cache)?);
+    engine.tiered_prefix_store = Some(tiered_store(&engine, &cache)?);
     let a = crate::PrefixCacheScope::new([0; 32]);
     let b = crate::PrefixCacheScope::new([1; 32]);
     let prompt = || request(vec![1, 2, 3, 4, 5, 6, 7], SessionPromptMode::Full);
@@ -1143,7 +1146,7 @@ fn prefix_scope_partitions_ram_and_reopened_ssd_blocks() -> anyhow::Result<()> {
         0
     );
     engine.flush_tiered_prefix_cache();
-    let reopened = tiered_store(&cache)?;
+    let reopened = tiered_store(&engine, &cache)?;
     engine.tiered_prefix_store = Some(reopened.clone());
     assert_eq!(reopened.stats().ssd_blocks, 2, "{:?}", reopened.stats());
     for (scope, expected) in [(b, 0), (a, 6), (b, 6)] {
@@ -1190,7 +1193,7 @@ fn verify_fork_prefix_origin(tiered: bool) -> anyhow::Result<()> {
     // Pre-populate equal and edited histories outside this fork family.
     let cache = dir.path().join("cache");
     if tiered {
-        engine.tiered_prefix_store = Some(tiered_store(&cache)?);
+        engine.tiered_prefix_store = Some(tiered_store(&engine, &cache)?);
     }
     let full = |pending| {
         let mut req = request(vec![1, 2, 3, pending, 5, 6, 7], SessionPromptMode::Full);
@@ -1205,7 +1208,7 @@ fn verify_fork_prefix_origin(tiered: bool) -> anyhow::Result<()> {
     }
     if tiered {
         engine.flush_tiered_prefix_cache();
-        engine.tiered_prefix_store = Some(tiered_store(&cache)?);
+        engine.tiered_prefix_store = Some(tiered_store(&engine, &cache)?);
     }
     // The fork can export its own longer boundary for unrelated readers.
     let extended = || {
@@ -1264,7 +1267,7 @@ fn verify_fork_prefix_origin(tiered: bool) -> anyhow::Result<()> {
 fn tiered_prefix_respects_group_denial_even_with_a_recurrent_sidecar() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let mut engine = compressed_native_engine(dir.path(), false)?;
-    let store = tiered_store(&dir.path().join("cache"))?;
+    let store = tiered_store(&engine, &dir.path().join("cache"))?;
     engine.tiered_prefix_store = Some(store.clone());
     assert!(!engine.prefix_reuse_permitted());
     assert!(
@@ -1368,13 +1371,13 @@ fn tiered_import_cancel_restores_live_prefix_then_retries_from_ram() -> anyhow::
     let dir = tempfile::tempdir()?;
     let mut engine = compressed_native_engine(dir.path(), true)?;
     let cache = dir.path().join("cache");
-    engine.tiered_prefix_store = Some(tiered_store(&cache)?);
+    engine.tiered_prefix_store = Some(tiered_store(&engine, &cache)?);
     let full = || request(vec![1, 2, 3, 4, 5, 6, 7], SessionPromptMode::Full);
     let peer = engine.create_session()?;
     let expected = engine.generate_in_session(peer, full())?;
     engine.close_session(peer)?;
     engine.flush_tiered_prefix_cache();
-    let store = tiered_store(&cache)?;
+    let store = tiered_store(&engine, &cache)?;
     engine.tiered_prefix_store = Some(store.clone());
 
     let live = engine.create_session()?;
@@ -1417,7 +1420,7 @@ fn tiered_prefix_waits_for_commit_before_ram_or_ssd_publication() -> anyhow::Res
     let dir = tempfile::tempdir()?;
     let mut engine = compressed_native_engine(dir.path(), true)?;
     let cache = dir.path().join("cache");
-    let store = tiered_store(&cache)?;
+    let store = tiered_store(&engine, &cache)?;
     engine.tiered_prefix_store = Some(store.clone());
     let id = engine.create_session()?;
     let cut = engine.native_session_version(id)?;
@@ -1444,7 +1447,18 @@ fn tiered_prefix_waits_for_commit_before_ram_or_ssd_publication() -> anyhow::Res
     engine.flush_tiered_prefix_cache();
     assert_eq!(store.stats().puts, 1);
     assert_eq!(store.stats().ssd_blocks, 1);
-    let reopened = tiered_store(&cache)?;
+    // Committing must carry the provisional Host grant into the store.
+    use nxrt_memory_api::Tier;
+    use nxrt_memory_governor::MemoryGovernor;
+    let memory = engine.governor.memory();
+    let held = store.stats().ram_bytes;
+    assert!(held > 0);
+    let before = memory.used(Tier::Host);
+    let registry = memory.pressure_registry(Tier::Host).unwrap();
+    registry.reclaim(u64::MAX)?;
+    assert_eq!(store.stats().ram_bytes, 0);
+    assert!(memory.used(Tier::Host) + held <= before);
+    let reopened = tiered_store(&engine, &cache)?;
     engine.tiered_prefix_store = Some(reopened.clone());
     let peer = engine.create_session()?;
     let restored = engine.generate_in_session(peer, prompt())?;

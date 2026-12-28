@@ -290,6 +290,10 @@ CASES = {
         "resident_window_pipeline_matches_serial_render_and_resets",
     ],
     "nxrt-kv-test": [
+        "tiered_prefix_store::tests::host_pressure_falls_back_to_a_shorter_cut_without_losing_the_deeper_pair",
+        "tiered_prefix_store::tests::pending_write_and_reader_share_the_original_grant_until_the_final_drop",
+        "tiered_prefix_store::tests::publication_rejects_foreign_or_partial_host_grants_before_insertion",
+        "tiered_prefix_store::tests::corrupt_header_length_and_mismatched_sidecar_generation_are_rejected",
         "page_table::migration_tests::incomplete_copy_cannot_replace_a_live_page_or_publish_a_branch",
         "page_table::migration_tests::opaque_upload_rejects_wrong_components_even_with_equal_bytes",
         "page_table::migration_tests::restore_then_reuse_respects_hot_capacity_and_retries_in_place",

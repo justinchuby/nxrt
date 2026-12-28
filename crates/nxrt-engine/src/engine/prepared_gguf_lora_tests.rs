@@ -248,12 +248,14 @@ fn original_f32_gguf_q_lora_uses_real_sources_full_scores_cached_steps_and_retry
         "runtime service must retain the real external factor path rather than invent a package-relative adapter file"
     );
     let store = std::sync::Arc::new(
-        nxrt_kv::TieredPrefixStore::open(nxrt_kv::TieredPrefixConfig {
-            block_tokens: 2,
-            ram_max_bytes: 1 << 20,
-            ..Default::default()
-        })
-        .unwrap(),
+        engine
+            .governor
+            .open_tiered_prefix_store(nxrt_kv::TieredPrefixConfig {
+                block_tokens: 2,
+                ram_max_bytes: 1 << 20,
+                ..Default::default()
+            })
+            .unwrap(),
     );
     engine.tiered_prefix_store = Some(store.clone());
     for scale in [0., 1., -1., 0.5, 0.] {

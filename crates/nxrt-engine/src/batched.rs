@@ -5174,13 +5174,15 @@ mod tests {
                 ..Default::default()
             },
         )?;
-        engine.tiered_prefix_store = Some(std::sync::Arc::new(nxrt_kv::TieredPrefixStore::open(
-            nxrt_kv::TieredPrefixConfig {
-                cache_dir: Some(cache.to_owned()),
-                block_tokens: 3,
-                ..Default::default()
-            },
-        )?));
+        engine.tiered_prefix_store = Some(std::sync::Arc::new(
+            engine
+                .governor
+                .open_tiered_prefix_store(nxrt_kv::TieredPrefixConfig {
+                    cache_dir: Some(cache.to_owned()),
+                    block_tokens: 3,
+                    ..Default::default()
+                })?,
+        ));
         Ok(engine)
     }
 

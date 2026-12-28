@@ -20,8 +20,8 @@ pub(crate) struct StagedPrefixBlock {
     store: std::sync::Arc<nxrt_kv::TieredPrefixStore>,
     hash: nxrt_kv::PrefixBlockHash,
     block: nxrt_kv::TieredPrefixBlock,
-    // The store's RAM and pending-write budgets take over at publication.
-    _lease: nxrt_memory_governor::MemoryLease,
+    // The same lease follows the payload through publication and the final pin.
+    lease: nxrt_memory_governor::MemoryLease,
 }
 
 impl StagedPrefixBlock {
@@ -41,7 +41,7 @@ impl StagedPrefixBlock {
                     store,
                     hash,
                     block,
-                    _lease: lease,
+                    lease,
                 });
         match staged {
             Ok(entry) => Some(entry),
@@ -59,7 +59,9 @@ impl StagedPrefixBlock {
             has_recurrent_sidecar = self.block.recurrent_sidecar.is_some(),
             "publishing committed tiered RAM+SSD prefix checkpoint"
         );
-        self.store.put(self.hash, self.block);
+        if let Err(error) = self.store.put(self.hash, self.block, self.lease) {
+            tracing::warn!(%error, "skipping tiered cache publication after committing the turn");
+        }
     }
 }
 
