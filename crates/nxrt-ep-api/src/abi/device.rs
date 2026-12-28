@@ -482,7 +482,11 @@ impl InvocationStream {
 
     fn flush(&self, index: usize) -> Result<()> {
         let flush = unsafe { (*self.raw).Flush }.expect("validated stream");
+        let started = io::start();
         let status = unsafe { flush(self.raw) };
+        if let Some(started) = started {
+            io::record(started, 0, !status.is_null(), |io| &mut io.flush);
+        }
         check_compute_status(&self.runtime.path, index, status)
             .map_err(|e| kernel_error(format!("OrtSyncStreamImpl.Flush: {e}")))
     }
@@ -502,6 +506,8 @@ pub(super) struct DeviceBuffer {
 }
 
 mod bound;
+mod io;
+pub use io::{PluginCalls, PluginDeviceIo};
 mod replay;
 pub use bound::{
     CompletedDeviceDispatch, DeviceDispatchInput, FixedDeviceFeedback, FixedDeviceSequence,
@@ -1269,7 +1275,20 @@ impl Transfer {
         let streams = stream_handle
             .as_mut()
             .map_or(ptr::null_mut(), ptr::from_mut);
+        let started = io::start();
         let status = unsafe { copy(self.raw, &mut source, &mut destination, streams, 1) };
+        if let Some(started) = started {
+            io::record(started, src.byte_len(), !status.is_null(), |io| {
+                let host = memory_info::host_cpu_memory_info();
+                if src.memory_info() == host {
+                    &mut io.upload
+                } else if dst.memory_info() == host {
+                    &mut io.readback
+                } else {
+                    &mut io.local
+                }
+            });
+        }
         check_compute_status(&self.runtime.path, index, status)
             .map_err(|e| kernel_error(format!("{action}: {e}")))
     }
@@ -4449,7 +4468,10 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!(SYNCHRONOUS_COPIES.load(Relaxed), before.0);
-            let expanded = read().unwrap();
+            let (expanded, counters) = PluginDeviceIo::measure(|| read().unwrap());
+            assert_eq!(counters.readback.bytes, 4);
+            assert_eq!(counters.readback.calls, 1);
+            assert_eq!(counters.flush.calls, 0);
             assert_eq!(&expanded[..4], &seed);
             assert_eq!(&expanded[4..], &[0; 12]);
             drop(expanded);
@@ -6844,7 +6866,10 @@ mod tests {
                     ptr::null_mut()
                 }
             });
-            let result = finish_compute(&context, 0, submitted);
+            let (result, counters) =
+                PluginDeviceIo::measure(|| finish_compute(&context, 0, submitted));
+            assert_eq!(counters.flush.calls, 1);
+            assert_eq!(counters.flush.failures, u64::from(fail));
             if fail {
                 let mut quarantined = DeviceTransaction::Idle;
                 let Err(SubmissionFailure::Quarantine(error)) = result else {
