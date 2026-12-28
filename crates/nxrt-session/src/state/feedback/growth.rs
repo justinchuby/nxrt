@@ -1,4 +1,4 @@
-//! Transfer an explicitly declared live prefix into a larger Host tensor.
+//! Transfer an explicitly declared live prefix into a resized Host tensor.
 //! Only the caller knows which rows are live and which padding is disposable.
 use super::{
     FeedbackSession, Program, Result, StagedFeedback, StateInputs, Tensor, TensorState, rejected,
@@ -31,7 +31,7 @@ pub(super) enum PrefixSource<'a> {
 }
 
 impl<'a> HostPrefixCopy<'a> {
-    /// Preserve [0, live) on the growing axis, independently for every outer
+    /// Preserve [0, live) on the resized axis, independently for every outer
     /// coordinate. All remaining elements come from the destination seed.
     pub fn plan(
         slot: &str,
@@ -42,7 +42,7 @@ impl<'a> HostPrefixCopy<'a> {
     ) -> Result<Self> {
         let bytes = source.try_as_host_bytes().map_err(|e| {
             rejected(format!(
-                "Host growth source for {slot:?} needs completed contiguous storage, {e}"
+                "Host resize source for {slot:?} needs completed contiguous storage, {e}"
             ))
         })?;
         let fill = PrefixFill::plan(
@@ -98,7 +98,7 @@ impl<'a> PrefixFill<'a> {
             || !old
                 .get(axis)
                 .zip(new.get(axis))
-                .is_some_and(|(&a, &b)| live <= a && a < b)
+                .is_some_and(|(&a, &b)| a != b && live <= a.min(b))
             || old
                 .iter()
                 .zip(new)
@@ -106,13 +106,13 @@ impl<'a> PrefixFill<'a> {
                 .any(|(i, (a, b))| i != axis && a != b)
         {
             return Err(rejected(format!(
-                "cannot grow state {slot:?} from {dtype:?} {old:?} to {:?} {new:?} at axis {axis} with {live} live rows. Increase only that axis, keep the same byte-addressable type and supply a valid prefix",
+                "cannot resize state {slot:?} from {dtype:?} {old:?} to {:?} {new:?} at axis {axis} with {live} live rows. Change only that axis, keep the same byte-addressable type and fit the live prefix in both profiles",
                 seed.dtype
             )));
         }
         let overflow = || {
             rejected(format!(
-                "growth geometry for {slot:?} exceeds addressable bytes, reduce the requested profile"
+                "resize geometry for {slot:?} exceeds addressable bytes, reduce the requested profile"
             ))
         };
         let extent = |dims: &[usize]| {
@@ -138,7 +138,7 @@ impl<'a> PrefixFill<'a> {
                 .ok_or_else(overflow)?;
             if actual != expected {
                 return Err(rejected(format!(
-                    "growth {side} for {slot:?} needs {expected} bytes, supply backing matching the declared shape"
+                    "resize {side} for {slot:?} needs {expected} bytes, supply backing matching the declared shape"
                 )));
             }
         }
@@ -171,6 +171,12 @@ impl<'a> PrefixFill<'a> {
         self.outer * self.target_stride
     }
 
+    /// A strided prefix can span more bytes than a smaller destination.
+    /// Repack it in the same allocation after the transfer completes.
+    pub(super) fn workspace_bytes(&self) -> usize {
+        self.destination_bytes().max(self.readback_bytes())
+    }
+
     pub(super) fn write(
         &self,
         source: PrefixSource<'_>,
@@ -178,24 +184,31 @@ impl<'a> PrefixFill<'a> {
         target: &mut [u8],
     ) -> std::io::Result<()> {
         let valid = match source {
-            PrefixSource::Borrowed(bytes) => bytes.len() == self.outer * self.source_stride,
-            PrefixSource::Staged(len) => len == self.readback_bytes(),
+            PrefixSource::Borrowed(bytes) => {
+                bytes.len() == self.outer * self.source_stride
+                    && target.len() == self.destination_bytes()
+            }
+            PrefixSource::Staged(len) => {
+                len == self.readback_bytes() && target.len() == self.workspace_bytes()
+            }
         };
-        if !valid
-            || seed.len() != self.destination_bytes()
-            || target.len() != self.destination_bytes()
-        {
+        if !valid || seed.len() != self.destination_bytes() {
             return Err(std::io::Error::other(
-                "prefix backing changed after preflight, rebuild the growth plan",
+                "prefix backing changed after preflight, rebuild the resize plan",
             ));
         }
         if self.live_stride == 0 {
             target.copy_from_slice(seed);
             return Ok(());
         }
-        // Growth moves every span right or leaves it in place. Work from
-        // the end so neither a move nor its padding destroys a later source.
-        for i in (0..self.outer).rev() {
+        // Move towards lower addresses front to back, and towards higher
+        // addresses back to front. Padding must not overwrite an unread row.
+        for step in 0..self.outer {
+            let i = if self.target_stride < self.source_stride {
+                step
+            } else {
+                self.outer - 1 - step
+            };
             let src = i * self.source_stride;
             let dst = i * self.target_stride;
             let live = src..src + self.live_stride;
@@ -216,7 +229,7 @@ impl<'a> PrefixFill<'a> {
 /// The initializer supplies the destination shape and every inactive element.
 /// Use only for prefix storage. A wrapped ring needs explicit reordering first.
 #[derive(Clone, Copy)]
-pub struct PrefixGrowth<'a> {
+pub struct PrefixResize<'a> {
     pub slot: &'a str,
     pub axis: usize,
     pub live: usize,
@@ -226,10 +239,12 @@ pub struct PrefixGrowth<'a> {
 /// Payload counts for one migration, excluding the graph's own outputs,
 /// workspace and the already existing initializers.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct GrowthCost {
+pub struct ResizeCost {
     /// Contiguous Device traffic, including any gaps between live rows.
-    /// It lands in the destination, so it does not add to the allocation.
     pub readback_bytes: usize,
+    /// Extra space beyond final inputs for strided Device reads. Each
+    /// allocation stays live through the first Host forward.
+    pub readback_overhead_bytes: usize,
     /// Source payload retained in the new allocation, excluding padding.
     pub copied_bytes: usize,
     pub initialized_bytes: usize,
@@ -238,7 +253,7 @@ pub struct GrowthCost {
 
 /// Prepared, private transition. The target reads unchanged slots directly
 /// from the old immutable bundle. Dropping the plan has no side effects.
-pub struct FeedbackGrowth<'a> {
+pub struct FeedbackResize<'a> {
     session: &'a mut FeedbackSession,
     base: &'a TensorState,
     profile: InputProfile<'a>,
@@ -246,7 +261,7 @@ pub struct FeedbackGrowth<'a> {
 
 pub(super) struct InputProfile<'a> {
     pub(super) changes: Vec<Option<PrefixFill<'a>>>,
-    pub(super) cost: GrowthCost,
+    pub(super) cost: ResizeCost,
 }
 
 // Planning needs only validated geometry. The selected source determines
@@ -272,19 +287,19 @@ impl FeedbackSession {
     /// Check every slot against this executor before allocating any state.
     /// An AtMost extent permits a shape, but only an explicit prefix declaration
     /// permits replacing padding. The scheduler chooses the destination.
-    pub fn plan_growth<'a>(
+    pub fn plan_resize<'a>(
         &'a mut self,
         base: &'a TensorState,
-        prefixes: &[PrefixGrowth<'a>],
-    ) -> Result<FeedbackGrowth<'a>> {
+        prefixes: &[PrefixResize<'a>],
+    ) -> Result<FeedbackResize<'a>> {
         if prefixes.is_empty() {
             return Err(rejected(
-                "no growing slots supplied, use ordinary feedback staging for matching profiles"
+                "no resized slots supplied, use ordinary feedback staging for matching profiles"
                     .into(),
             ));
         }
         let profile = self.plan_profile(base, prefixes)?;
-        Ok(FeedbackGrowth {
+        Ok(FeedbackResize {
             session: self,
             base,
             profile,
@@ -295,7 +310,7 @@ impl FeedbackSession {
     pub(super) fn plan_profile<'a, S: ProfileSource>(
         &self,
         base: &S,
-        prefixes: &[PrefixGrowth<'a>],
+        prefixes: &[PrefixResize<'a>],
     ) -> Result<InputProfile<'a>> {
         if !Arc::ptr_eq(&self.spec.0, &base.spec().0) {
             return Err(rejected(
@@ -310,7 +325,7 @@ impl FeedbackSession {
             let i = self.spec.index(prefix.slot)?;
             if changes[i].is_some() {
                 return Err(rejected(format!(
-                    "duplicate growth for {:?}, specify each changing slot once",
+                    "duplicate resize for {:?}, specify each changing slot once",
                     prefix.slot
                 )));
             }
@@ -334,10 +349,10 @@ impl FeedbackSession {
                 prefix.live,
             )?);
         }
-        let mut cost = GrowthCost::default();
+        let mut cost = ResizeCost::default();
         let add = |sum: &mut usize, n| -> Result<()> {
             *sum = sum.checked_add(n).ok_or_else(|| {
-                rejected("feedback growth byte count overflows, reduce the target profile".into())
+                rejected("feedback resize byte count overflows, reduce the target profile".into())
             })?;
             Ok(())
         };
@@ -354,6 +369,10 @@ impl FeedbackSession {
                 )?;
                 if S::DEVICE {
                     add(&mut cost.readback_bytes, fill.readback_bytes())?;
+                    add(
+                        &mut cost.readback_overhead_bytes,
+                        fill.workspace_bytes() - fill.destination_bytes(),
+                    )?;
                 }
             } else {
                 let bytes = base.geometry(i).1;
@@ -369,8 +388,8 @@ impl FeedbackSession {
     }
 }
 
-impl FeedbackGrowth<'_> {
-    pub fn cost(&self) -> GrowthCost {
+impl FeedbackResize<'_> {
+    pub fn cost(&self) -> ResizeCost {
         self.profile.cost
     }
 
@@ -395,8 +414,9 @@ impl InputProfile<'_> {
         self.cost
             .copied_bytes
             .checked_add(self.cost.initialized_bytes)
+            .and_then(|bytes| bytes.checked_add(self.cost.readback_overhead_bytes))
             .ok_or_else(|| {
-                rejected("growth payload overflow, reduce the destination profile".into())
+                rejected("resize payload overflow, reduce the destination profile".into())
             })
     }
 

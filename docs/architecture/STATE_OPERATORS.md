@@ -2678,7 +2678,7 @@ captured address or assume an asynchronous provider has fenced. The
 [real Session matrix](../validation/state-kv/scratch.md) checks these Host
 lifetimes, overlap, funding failure and retry.
 
-### Grow a Host prefix during a sibling step
+### Resize a Host prefix during a sibling step
 
 Consider a stereo recorder whose next graph has space for five frames.
 Two frames are live in the three-frame graph. A flat copy would put the
@@ -2707,10 +2707,10 @@ The spec alone cannot prove that unused rows are disposable.
 ```rust
 let ticket = head.reserve(&expected)?;
 let changes = [
-    PrefixGrowth { slot: "audio", axis: 1, live: 2, initializer: &audio_seed },
-    PrefixGrowth { slot: "squares", axis: 1, live: 2, initializer: &power_seed },
+    PrefixResize { slot: "audio", axis: 1, live: 2, initializer: &audio_seed },
+    PrefixResize { slot: "squares", axis: 1, live: 2, initializer: &power_seed },
 ];
-let plan = larger.plan_growth(ticket.base().get(), &changes)?;
+let plan = larger.plan_resize(ticket.base().get(), &changes)?;
 let cost = plan.cost();
 let staged = plan.stage(&[("frame", &frame)], destination_byte_limit)?;
 let committed = ticket.publish_pinned(staged.state)?;
@@ -2719,7 +2719,7 @@ let committed = ticket.publish_pinned(staged.state)?;
 The [planner](../../crates/nxrt-session/src/state/feedback/growth.rs)
 checks every destination input before copying. The limit covers the sum
 of copied and initialized bytes. Seeds, borrowed slots, graph workspace
-and outputs have their own lifetimes. The enlarged inputs are private.
+and outputs have their own lifetimes. The resized inputs are private.
 The committed version advances once, with the first successful graph
 step. Drop the ticket on failure or include the staged outputs in a
 larger transaction. Old snapshots and forks keep the original shape.
@@ -2730,7 +2730,9 @@ It compares every successor against a recording that started at the larger
 capacity, including after cancellation, retry and source Session drop.
 
 This operation requires contiguous, byte-addressable Host elements and
-one growing axis per changed slot. A wrapped ring needs explicit reordering.
+one changed axis per slot. The live prefix must fit both capacities.
+Shrinking discards only padding. Omit unchanged slots from the list.
+A wrapped ring needs explicit reordering.
 A guarded KV import takes its full physical extent as history and rejects
 padding. A profile requiring missing auxiliary state needs reconstruction
 or replay. The [fixed Host decoder](../genai/MOBIUS_WORKFLOW_PRODUCER.md)
@@ -3478,7 +3480,7 @@ Host n+2 ◄── publish once ◄── accept Host forward ◄── checkpoi
 
 ```rust
 let ticket = host_head.reserve(&expected)?;
-// Supply &[] for an exact fit or a PrefixGrowth for each widened slot.
+// Supply &[] for an exact fit or a PrefixResize for each resized slot.
 let upload = target.plan_transition_from_host(ticket, &device_changes)?;
 let cost = upload.cost();
 let inputs = upload.stage(limits)?;
@@ -3500,12 +3502,12 @@ Both programs bind the same tensor spec and weight scope. The writer
 authorizes a commit. The selected pin supplies the bytes. For a Device
 replica of either writer, use `plan_transition_from_replica(ticket, &replica, &[])`.
 Stage with default limits to require shared storage. A different runtime
-or a larger profile needs an explicit transfer budget.
+or a resized profile needs an explicit transfer budget.
 
 Capacity can change on either move. For example, a Host profile accepts
 width 1, the Device requires width 2, and the recovery graph requires
 width 4. Declare the live prefix and initialization tensor at each boundary.
-The Device upload fills widened slots directly in the reusable workspace.
+The Device upload fills resized slots directly in the reusable workspace.
 Unchanged Host slots upload from the pin. Use `prefetch(limits)` instead of
 `stage(limits)` to pause between slots. The checkpoint budget covers the
 **new** epoch. A short grant or a lost fence aborts the move. The original
@@ -3528,14 +3530,15 @@ Choose the source when planning the first Host forward.
   branch or a stale epoch fails before any transfer.
 
 Check shared symbolic dimensions against the resulting shapes before
-allocating. Budget `copied_bytes + initialized_bytes` for new Host inputs.
-Unchanged slots borrow Host backing or require a full Device read. For
-Device inputs, reserve every final buffer before the first transfer. Read
-through the last live element, expand rows backwards in place and fill
-padding from the initializer. A zero live prefix skips that transfer.
-`readback_bytes` counts the contiguous spans, including gaps between rows.
-Those bytes land in the final buffers, so the budget excludes a second
-snapshot. Graph outputs and provider workspace have separate costs.
+allocating. Budget `copied_bytes + initialized_bytes + readback_overhead_bytes`
+for new Host inputs. Unchanged slots borrow Host backing or require a full
+Device read. Reserve all input buffers before the first read. Each allocation
+covers the larger of its destination and the span through its last live
+element. Empty prefixes skip readback. `readback_bytes` counts the spans,
+including gaps. Only the excess over each destination adds to the budget.
+Repack in place and keep the full charge through the first Host forward.
+The graph sees the destination shape. Outputs and provider workspace have
+separate costs.
 No intermediate session or extra committed epoch is needed.
 
 The decision sees all graph outputs in order. Abort returns `None`.
@@ -3738,7 +3741,7 @@ Cancellation prevents publication even when the forward finished. A
 compatible replica can supply the entire input without a new allocation
 for its payload. An exact Host checkpoint needs only the upload budget.
 
-To change capacity in the same transaction, supply the same `PrefixGrowth`
+To change capacity in the same transaction, supply the same `PrefixResize`
 declarations as Host feedback. Both graphs need one authorized spec with a
 bounded extent for each changing axis. An undeclared shape change fails
 before transfer. Each graph keeps its own static input and output contract.
@@ -3747,7 +3750,7 @@ before transfer. Each graph keeps its own static input and output contract.
 source head n ── reserve ────────────────┐
      │                                   │
      ├─ unchanged slot → share or bridge │
-     └─ changed slot   → grow privately  │
+     └─ changed slot  → resize privately │
                              ↓           │
                      destination inputs  │
                              ↓           │
@@ -3796,15 +3799,15 @@ destination fence stops the next readback. Cancellation cannot interrupt
 a submitted copy. It prevents the next advance and publication. Drop the
 cursor promptly to release the staged bytes and provisional Device inputs.
 
-- Stage one slot at a time. Read a changed slot into the start of its
-  destination-sized Host buffer. Stop at the last live element. A single
-  contiguous copy includes gaps between rows and skips the final padding.
-  After completion, move live spans from last to first and fill each
-  suffix from the destination seed. Upload the same
-  allocation with the new shape. Skip readback for an empty live prefix.
-  An unchanged slot follows the same rules as an equal-shape handoff.
+- Stage one slot at a time. A contiguous Device read ends at the last
+  live element and includes gaps between rows. Skip empty prefixes.
+  Repack in the same allocation, moving rows backwards for growth and
+  forwards for shrinkage. Fill each suffix from the destination seed.
+  Upload only the destination bytes. Unchanged slots follow the same
+  rules as an equal-shape handoff.
 - Check both budgets before transfers. The Host limit covers the largest
-  single upload payload. The Device limit covers the sum of new input payloads.
+  read span or staged upload. Direct pinned uploads and shared slots need
+  no staging. The Device limit covers the sum of new input payloads.
   Existing seeds, outputs, scratch and provider-private memory are separate.
 - Cancellation after submission still requires draining the destination
   stream. The original writer can be replaced without publishing its late
@@ -3821,14 +3824,25 @@ move row 1   A  ·  B  0  B  b  c  d
 move row 0   A  x  y  z  B  b  c  d   → upload
 ```
 
+In the reverse direction, the live B lies beyond the smaller input.
+With FP32, read 20 B and upload 16 B. The single workspace needs 20 B.
+
+```text
+read back    A  ·  ·  ·  B
+move row 0   A  x  ·  ·  B
+move row 1   A  x  B  y  | B   → upload only the first four elements
+```
+
 Uppercase values are live. Lowercase values come from the new seed.
 For N outer rows with stride S bytes and L live bytes per row, one
 readback needs `(N − 1) × S + L` bytes when N and L are positive.
 For a single row the transfer costs exactly L bytes. The Device token
 stays at offset zero and the entire allocation survives through completion.
-The plugin API's `upload_input_with` accepts an optional issuing stream,
-resident tensor and prefix length in bytes. Pass `None` for an entirely
-zeroed buffer. The fill runs outside both transactions. A fill error
+
+For `upload_input_with`, choose `DeviceInputSeed::Readback` when the
+prefix fits, `Repack` to transform the whole span before exposing the
+input range, or `Zeroed` to skip readback. The callbacks run outside
+both transactions. A fill error
 skips upload. An ambiguous copy quarantines the allocation with the
 runtime responsible for that copy. To defer upload, use `stage_input`
 and edit the initialized range through `StagedDeviceInput::bytes_mut`.

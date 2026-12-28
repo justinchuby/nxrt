@@ -1,4 +1,4 @@
-//! One transfer at a time for a replica, a candidate backup or a larger profile.
+//! One transfer at a time for a replica, a candidate backup or a resized profile.
 //! The owning operation supplies its own authority check and publication policy.
 use super::super::growth::{PrefixFill, PrefixSource};
 use super::handoff::HandoffInput;
@@ -25,7 +25,7 @@ impl HandoffInput<'_> {
                 cost.readback_bytes = fill.readback_bytes();
             }
             cost.upload_bytes = fill.destination_bytes();
-            cost.peak_staging_bytes = cost.upload_bytes;
+            cost.peak_staging_bytes = cost.upload_bytes.max(cost.readback_bytes);
         } else {
             match self {
                 Self::Host(pin) => cost.upload_bytes = pin.values[i].as_bytes().len(),
@@ -141,26 +141,26 @@ impl<'a> Transfers<'a> {
 
     // Eager operations retain every input. A yielding cursor instead
     // allocates on upload so it holds no future slots while paused.
-    pub(super) fn reserve_all(
+    pub(super) fn reserve_all<'s>(
         &mut self,
-        source: HandoffInput<'_>,
+        source_for: impl Fn(bool) -> HandoffInput<'s>,
         changes: &[Option<PrefixFill<'_>>],
         check: impl Fn() -> Result<()>,
     ) -> Result<()> {
         if changes.is_empty()
-            && let HandoffInput::Device(state) = source
+            && let input @ HandoffInput::Device(state) = source_for(false)
         {
-            if source.shares_with(self.target) {
+            if input.shares_with(self.target) {
                 return Ok(());
             }
-            // Growth already checks its source at admission. A bridge
+            // Resize already checks its source at admission. A bridge
             // should not reserve a full destination for an unreadable pin.
             state.layout.stream.ensure_idle()?;
         }
         self.reserved = self.target.reserve_inputs(
             |i| {
                 let fill = changes.get(i).and_then(Option::as_ref);
-                source.slot_cost(self.target, i, fill)
+                source_for(fill.is_some()).slot_cost(self.target, i, fill)
             },
             check,
         )?;
@@ -210,7 +210,22 @@ impl<'a> Transfers<'a> {
             let HandoffInput::Device(state) = source else {
                 unreachable!("only Device slots need readback")
             };
-            let initial = DeviceInputSeed::Readback(&state.layout.stream, &state.values[i], bytes);
+            let mut repack;
+            let initial = if let Some(fill) = fill {
+                let seed = fill.seed().try_as_host_bytes()?;
+                repack = |data: &mut [u8]| {
+                    fill.write(PrefixSource::Staged(bytes), seed, data)
+                        .map_err(|e| nxrt_ep_api::EpError::KernelFailed(e.to_string()))
+                };
+                DeviceInputSeed::Repack {
+                    stream: &state.layout.stream,
+                    tensor: &state.values[i],
+                    bytes,
+                    repack: &mut repack,
+                }
+            } else {
+                DeviceInputSeed::Readback(&state.layout.stream, &state.values[i], bytes)
+            };
             self.staged = Some(
                 target
                     .plan
@@ -221,20 +236,19 @@ impl<'a> Transfers<'a> {
             return Ok(ControlFlow::Continue(self));
         }
         let mut loan = self.reserved.device.get_mut(i).and_then(Option::take);
-        let transfer = if let Some(fill) = fill {
+        let transfer = if let Some(staged) = self.staged.take() {
+            self.reserved.upload(staged, target.stream(), &mut loan)
+        } else if let Some(fill) = fill {
             target.stream().ensure_not_quarantined().map_err(failure)?;
-            let mut prepared = match self.staged.take() {
-                Some(staged) => staged,
-                None => target
-                    .plan
-                    .stage_input(
-                        input,
-                        None,
-                        DeviceInputSeed::Zeroed,
-                        self.reserved.workspace.take(),
-                    )
-                    .map_err(failure)?,
-            };
+            let mut prepared = target
+                .plan
+                .stage_input(
+                    input,
+                    None,
+                    DeviceInputSeed::Zeroed,
+                    self.reserved.workspace.take(),
+                )
+                .map_err(failure)?;
             let data = match source {
                 HandoffInput::Host(pin) => {
                     PrefixSource::Borrowed(pin.values[i].try_as_host_bytes()?)
@@ -245,8 +259,6 @@ impl<'a> Transfers<'a> {
                 .map_err(|e| failure(nxrt_ep_api::EpError::KernelFailed(e.to_string())))?;
             check()?;
             self.reserved.upload(prepared, target.stream(), &mut loan)
-        } else if let Some(staged) = self.staged.take() {
-            self.reserved.upload(staged, target.stream(), &mut loan)
         } else {
             // A zero staging limit permits only sharing or direct pinned upload.
             match source {

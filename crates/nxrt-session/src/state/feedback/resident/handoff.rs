@@ -256,12 +256,14 @@ impl ReadyResidentStep {
         let Some(mut pending) = self.prefetch_standby(standby, limits, decide)? else {
             return Ok(None);
         };
-        pending
-            .copies
-            .reserve_all(HandoffInput::Device(&pending.ready.state), &[], || {
+        pending.copies.reserve_all(
+            |_| HandoffInput::Device(&pending.ready.state),
+            &[],
+            || {
                 pending.ready.ticket.ensure_active()?;
                 Ok(())
-            })?;
+            },
+        )?;
         loop {
             match pending.advance()? {
                 ControlFlow::Continue(next) => pending = next,
@@ -470,10 +472,10 @@ impl<'a> HandoffInput<'a> {
     pub(super) fn primary_or_host(
         state: &'a ResidentState,
         target: &ResidentFeedbackSession,
-        growing: bool,
+        resizing: bool,
     ) -> Self {
         let primary = Self::Device(state);
-        if !growing && primary.shares_with(target) {
+        if !resizing && primary.shares_with(target) {
             return primary;
         }
         match &state.recovery {
@@ -751,7 +753,7 @@ impl<'a, T, G> ResidentHandoff<'a, T, G> {
         check()?;
         self.transfer().admit(limits)?;
         let mut copies = Transfers::new(self.target);
-        copies.reserve_all(self.input, &[], &check)?;
+        copies.reserve_all(|_| self.input, &[], &check)?;
         loop {
             match copies.advance(self.input, None, &check)? {
                 ControlFlow::Continue(next) => copies = next,
