@@ -1146,6 +1146,14 @@ boundary, even if they report the same device ID.
 
 ### Assigned Native regions
 
+The placement report reads ownership directly from the selected regions.
+Hard pins, exclusions and hardware limits still apply. Each provider's
+budget counts an initializer once across its regions and uses the largest
+modeled activation footprint. A fixed owner cannot spill individual nodes.
+Only independent singleton offers enter the compatibility scorer for
+co-placement and budget spills. Both paths report the final partition and
+transfer schedule.
+
 Whole-provider candidates and assigned Native regions enter the same selected
 executor build transaction. Only a candidate with a fallback authorizer can
 probe a replacement provider. An assigned region compiles against its own

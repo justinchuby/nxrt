@@ -3475,6 +3475,15 @@ fn exclusive_host_budget_checks_closed_offers_before_compilation() {
         .find(|usage| usage.ep == ep)
         .unwrap();
     assert_eq!(usage.assigned_weight_bytes, 16);
+    assert_eq!(usage.assigned_activation_bytes, 32);
+    assert_eq!(usage.node_count, 2);
+    assert_eq!(usage.partition_count, 2);
+    assert_eq!(usage.spilled_partition_count, 0);
+    assert!(report.partitions.iter().all(|region| {
+        region.weight_bytes == 16
+            && region.activation_bytes == 32
+            && region.rationale == crate::PlacementRationale::ExclusiveRequirement
+    }));
     assert_eq!(usage.budget_bytes, Some(48));
     assert_eq!(*chosen.compiled_host_claims.lock().unwrap(), offers);
     assert_eq!(crate::placement::SCORED_SOURCE_LEAF_PROBES.get(), before);
@@ -14920,7 +14929,11 @@ fn partition_assembly_keeps_assignments_without_leaf_admission() {
         (nodes[2], EpId(1)),
     ]);
 
-    let plan = plan_assigned(graph, false, &providers, placement).unwrap();
+    let plan = plan_assigned(graph, false, &providers, |node| {
+        placement.get(&node).copied()
+    })
+    .unwrap();
+    assert_eq!(plan.node_placement, placement);
     assert_eq!(plan.partitions.len(), 2);
     assert_eq!(plan.partitions[0].nodes, nodes[..2]);
     assert_eq!(plan.partitions[0].outputs, [boundary]);
@@ -26617,8 +26630,7 @@ fn assigned_device_region_owns_slot_zero_and_cannot_advance() {
             },
             cpu_slot(1),
         ];
-        let placement = graph.nodes().keys().map(|id| (id, EpId(0))).collect();
-        let plan = plan_assigned(graph.clone(), false, &slots, placement).unwrap();
+        let plan = plan_assigned(graph.clone(), false, &slots, |_| Some(EpId(0))).unwrap();
         let order =
             crate::ExecutionProviderOrder::new(device.clone()).then(slots[1].provider.clone());
         crate::session_build::build_ordered(
@@ -26781,10 +26793,11 @@ fn fixed_governed_device_assignment_checks_modeled_ceiling_before_compile() {
         assert_eq!(plan.node_placement.get(&node), Some(&ep));
         assert!(plan.partitions.iter().all(Partition::is_compiled_device));
         assert!(plan.transfers.is_empty());
-        assert_eq!(
-            session.placement_plan().unwrap().ep_summaries[1].budget_bytes,
-            Some(8)
-        );
+        let summary = &session.placement_plan().unwrap().ep_summaries[1];
+        assert_eq!(summary.budget_bytes, Some(8));
+        assert_eq!(summary.assigned_activation_bytes, 8);
+        assert_eq!(summary.node_count, 1);
+        assert_eq!(summary.spilled_partition_count, 0);
         assert_eq!(session.run(&[("x", &input)]).unwrap()[0].to_vec_f32(), [3.]);
         drop(session);
         assert_eq!(stats()[3], compiled_before + 1);
