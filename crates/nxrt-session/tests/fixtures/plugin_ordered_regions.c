@@ -92,21 +92,23 @@ static OrtStatus *record_deferred(OrtEpFactory *factory, uintptr_t handle,
                                   const OrtNodeComputeInfo *const *infos, size_t count,
                                   void *context, NxrtRecordBoundDeviceCallsV1 record, void **out) {
     *out = NULL;
-    if (count != 1 || !ordered(infos[0], handle))
-        return NULL;
+    if (!count || count == SIZE_MAX) return NULL;
+    for (size_t i = 0; i < count; ++i)
+        if (!ordered(infos[i], handle)) return NULL;
     if (!allow_record) {
         ++declined_recordings;
         return NULL;
     }
     struct ResidentStream *stream = (struct ResidentStream *)handle;
-    struct DeferredCall *call = calloc(1, sizeof(*call));
+    struct DeferredCall *call = calloc(count + 1, sizeof(*call));
     if (!call) return api->CreateStatus(ORT_FAIL, "fixture record allocation failed");
     stream->deferred = call;
+    stream->deferred_remaining = count;
     uint8_t ok = record(context);
     stream->deferred = NULL;
-    if (!ok || call->stream != stream) {
+    if (!ok || stream->deferred_remaining) {
         free(call);
-        return api->CreateStatus(ORT_FAIL, "expected one recorded Deferred call");
+        return api->CreateStatus(ORT_FAIL, "expected all recorded Deferred calls");
     }
     stream->recorded = true;
     *out = call;
@@ -116,9 +118,12 @@ static OrtStatus *record_deferred(OrtEpFactory *factory, uintptr_t handle,
 static OrtStatus *replay_deferred(const void *executable) {
     const struct DeferredCall *call = executable;
     ++graph_replays;
-    *call->y = *call->x;
-    call->stream->pending = call->y;
-    call->stream->fail_flush = *call->x == -2;
+    for (; call->stream; ++call) {
+        if (call->stream->pending) *call->stream->pending += 1;
+        *call->y = *call->x;
+        call->stream->pending = call->y;
+        if (*call->x == -2) call->stream->fail_flush = true;
+    }
     return NULL;
 }
 

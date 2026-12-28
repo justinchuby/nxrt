@@ -15650,6 +15650,18 @@ fn ordered_dispatch_needs_resident_inputs_and_no_early_device_release() {
     ));
     input.source = InputSource::External;
     assert!(!check(&input, &[]));
+    assert!(can_share_fence(
+        device,
+        &[],
+        std::slice::from_ref(&input),
+        |key| key == (input.value, device)
+    ));
+    assert!(!can_share_fence(
+        device,
+        &[],
+        std::slice::from_ref(&input),
+        |key| key == private.key()
+    ));
     input.source = InputSource::Resident;
     input.owner = EpId(0);
     assert!(!check(&input, &[]));
@@ -25900,6 +25912,18 @@ fn routed_verify_retiring_one_recording_keeps_the_other_lane_replaying() {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+fn fixture_recording_stats(image: &libloading::Library) -> [usize; 2] {
+    let mut counts = [0; 2];
+    // SAFETY: the fixture writes exactly two size_t counts without retaining the slice.
+    unsafe {
+        image
+            .get::<unsafe extern "C" fn(*mut usize)>(b"fixture_recording_stats\0")
+            .unwrap()(counts.as_mut_ptr());
+    }
+    counts
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn declined_verify_recording_keeps_primary_replay_and_allows_explicit_retry() {
     use nxrt_memory_api::Tier;
@@ -25916,16 +25940,7 @@ fn declined_verify_recording_keeps_primary_replay_and_allows_explicit_retry() {
             .get::<unsafe extern "C" fn(u8)>(b"fixture_allow_recording\0")
             .unwrap()(u8::from(allowed));
     };
-    let recording_stats = || {
-        let mut counts = [0; 2];
-        // SAFETY: the fixture writes exactly two size_t counts without retaining the slice.
-        unsafe {
-            image
-                .get::<unsafe extern "C" fn(*mut usize)>(b"fixture_recording_stats\0")
-                .unwrap()(counts.as_mut_ptr());
-        }
-        counts
-    };
+    let recording_stats = || fixture_recording_stats(&image);
 
     let (trace, events) = nxrt_tracer::TraceContext::in_memory();
     trace.set_enabled(true);
@@ -35901,7 +35916,10 @@ fn whole_device_cover_uses_the_same_fenced_lane_without_a_host_compiler() {
             assert_byte_identical(&lane.run(&[("x", &first)]).unwrap(), &reference);
             assert!(matches!(
                 lane.device.fixed_sequences.as_ref().unwrap().starts.get(&0),
-                Some(FixedSequence::Prepared { calls: 1, .. })
+                Some(FixedSequence::Prepared {
+                    plan: FixedSequencePlan { calls: 1, .. },
+                    ..
+                })
             ));
             assert_eq!(
                 lane.captured_device_sequence_count(),
@@ -35937,7 +35955,10 @@ fn whole_device_cover_uses_the_same_fenced_lane_without_a_host_compiler() {
         assert_eq!(snapshot[0].device_ptr().addr(), address(0));
         assert!(matches!(
             lane.device.fixed_sequences.as_ref().unwrap().starts.get(&0),
-            Some(FixedSequence::Prepared { calls: 1, .. })
+            Some(FixedSequence::Prepared {
+                plan: FixedSequencePlan { calls: 1, .. },
+                ..
+            })
         ));
         assert_eq!(lane.captured_device_sequence_count(), 1);
         let outputs = lane
@@ -36494,6 +36515,108 @@ fn pinned_synchronous_device_covers_report_required_resident_inputs() {
         "reject the fixed cover before Device Compile"
     );
     assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn fixed_sequence_refills_late_ingress_and_forwards_private_outputs() {
+    use nxrt_memory_api::Tier;
+
+    let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+        "fixed-late-ingress",
+        "plugin_ordered_regions.c",
+    );
+    // SAFETY: the fixture owns this setting for its lifetime and offers
+    // each scalar Deferred call independently.
+    let image = unsafe { libloading::Library::new(&path).unwrap() };
+    unsafe {
+        image
+            .get::<unsafe extern "C" fn()>(b"fixture_offer_all_profile_nodes\0")
+            .unwrap()();
+    }
+    let (provider, ledger, stats) = deferred_region_provider(path, "record");
+    let (mut graph, first) = deferred_device_graph();
+    let y = graph.outputs()[0];
+    let [b, z, out] = ["b", "z", "out"]
+        .map(|name| graph.create_named_value(name, DataType::Float32, static_shape([1])));
+    graph.add_input(b);
+    graph.set_outputs(vec![y, out]);
+    let mut append = |input, output| {
+        let mut node = Node::new(NodeId(0), "Deferred", vec![Some(input)], vec![output]);
+        node.set_domain("fixture");
+        graph.insert_node(node)
+    };
+    let second = append(b, z);
+    let third = append(z, out);
+    // SAFETY: each immutable fixture ComputeInfo runs one ordered increment.
+    let mut session = unsafe {
+        crate::InferenceSession::from_selected_device_regions(
+            &graph,
+            &weights(),
+            provider.host_context().clone(),
+            vec![],
+            provider,
+            Some(&[&[first], &[second], &[third]]),
+            0,
+            &OnnxLoadLimits::default(),
+        )
+    }
+    .unwrap();
+    let mut lane = session.execution_lane();
+    lane.enable_fixed_sequence_capture().unwrap();
+    let baseline = stats();
+    let mut snapshot = None;
+    for (round, (x, b)) in [(4., 8.), (11., 3.), (6., 13.)].into_iter().enumerate() {
+        let a = Tensor::from_f32(&[1], &[x]).unwrap();
+        let late = Tensor::from_f32(&[1], &[b]).unwrap();
+        let outputs = lane.run(&[("x", &a), ("b", &late)]).unwrap();
+        assert_eq!(outputs[0].to_vec_f32(), [x + 1.]);
+        assert_eq!(outputs[1].to_vec_f32(), [b + 2.]);
+        assert_eq!(lane.captured_device_sequence_count(), 1);
+        assert!(matches!(
+            lane.fixed_sequence_at(0).unwrap(),
+            Some(FixedSequence::Prepared {
+                plan: FixedSequencePlan { calls: 3, .. },
+                ..
+            })
+        ));
+        let after = stats();
+        assert_eq!(after[0] - baseline[0], 5);
+        assert_eq!(after[1] - baseline[1], 8 * (round + 1));
+        assert_eq!(after[2] - baseline[2], 8 * (round + 1));
+        assert_eq!(ledger.used(Tier::Device), 20);
+        assert_eq!(fixture_recording_stats(&image), [0, round + 1]);
+        snapshot.get_or_insert(outputs);
+    }
+    drop(lane);
+    assert_eq!(ledger.used(Tier::Device), 0);
+    assert_eq!(snapshot.unwrap()[1].to_vec_f32(), [10.]);
+
+    // The larger live set is opt-in. Automatic reuse cannot lengthen an
+    // eager submission or allocate an extra private set of ingress ports.
+    let mut lane = session.execution_lane();
+    let a = Tensor::from_f32(&[1], &[4.]).unwrap();
+    let late = Tensor::from_f32(&[1], &[8.]).unwrap();
+    let inputs = [("x", &a), ("b", &late)];
+    for _ in 0..2 {
+        assert_eq!(lane.run(&inputs).unwrap()[1].to_vec_f32(), [10.]);
+        assert_eq!(lane.captured_device_sequence_count(), 0);
+    }
+    lane.enable_fixed_sequence_reuse().unwrap();
+    let failure = Tensor::from_f32(&[1], &[-1.]).unwrap();
+    let error = lane.run(&[("x", &a), ("b", &failure)]).unwrap_err();
+    assert!(
+        error.to_string().contains("failed after enqueue"),
+        "{error}"
+    );
+    assert_eq!(ledger.used(Tier::Device), 0);
+    assert!(matches!(
+        lane.fixed_sequence_at(0).unwrap(),
+        Some(FixedSequence::Failed)
+    ));
+    assert_eq!(lane.run(&inputs).unwrap()[1].to_vec_f32(), [10.]);
+    drop(lane);
+    assert_eq!(ledger.used(Tier::Device), 0);
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]

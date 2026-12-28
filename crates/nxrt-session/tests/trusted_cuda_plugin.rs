@@ -2120,6 +2120,26 @@ fn built_in_cuda_batches_only_liveness_safe_device_sequences()
             assert_eq!(&events[observed..], expected, "{report}, run={run}");
             observed = events.len();
         }
+        if !shared_input {
+            // A later upload breaks eager batching, but explicit capture can
+            // own both uploads and reuse x for the third call.
+            lane.enable_fixed_sequence_capture()?;
+            for (x, other, phase) in [
+                ([2., -3.], [-4., 1.], ("record", 3, Some(true))),
+                ([-4., 3.], [5., -2.], ("replay", 3, None)),
+            ] {
+                let span = trace.span("test.fixed_cuda_late_ingress", "test");
+                let a = Tensor::from_f32(&[2], &x)?;
+                let b = Tensor::from_f32(&[2], &other)?;
+                let outputs = lane.run(&[("other", &b), ("wide", &wide), ("x", &a)])?;
+                assert_mixed_cuda_batch_outputs(&outputs, x, other, [2., 3.]);
+                assert_eq!(lane.captured_device_sequence_count(), 1);
+                drop(span);
+                let events = dispatches();
+                assert_eq!(&events[observed..], &[phase]);
+                observed = events.len();
+            }
+        }
     }
     Ok(())
 }
