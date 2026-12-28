@@ -356,6 +356,32 @@ pub(super) fn reverse_axis(g: &Source, n: &Node) -> Result<Option<usize>> {
 // Bound the complete flattened row domain for both kinds of selection.
 pub(super) const MAX_GATHER_ROWS: usize = 2048;
 
+// Wide transposed tables can fail ANE L2 legalization when multiple rows
+// are selected. Split features only, preserving the complete row domain.
+pub(super) fn selected_rows(b: &Builder, flat: &Tensor, indices: &Tensor) -> Result<Tensor> {
+    let [rows, width] = flat.shape()[..] else {
+        return Err("expected a matrix for row selection".into());
+    };
+    let select = |part: &Tensor| {
+        let table = b.transpose(part, [1, 0])?;
+        let y = b.gather(&table, indices, 1)?;
+        b.transpose(&y, [1, 0])
+    };
+    const TILE: usize = 256;
+    if indices.shape() == [1] || width <= TILE {
+        return Ok(select(flat)?);
+    }
+    if width.div_ceil(TILE) > 64 {
+        return Err("row selection exceeds 64 feature tiles".into());
+    }
+    let mut parts = Vec::new();
+    for start in (0..width).step_by(TILE) {
+        let part = b.slice(flat, [0, start], [rows, (width - start).min(TILE)])?;
+        parts.push(select(&part)?);
+    }
+    Ok(b.concat(&parts.iter().collect::<Vec<_>>(), 1, false)?)
+}
+
 // Resolve a row selector on the original integer feed. The result is
 // already rebased for a flat gather and must never escape to other users.
 pub(super) fn row_selector(g: &Graph, n: &Node) -> Option<(usize, usize, bool)> {
@@ -406,6 +432,48 @@ fn embedding_source(g: &Graph, table: ValueId) -> Option<ValueId> {
     let n = producer(g, table, "Reshape").ok()?;
     let raw = input(n, 0).ok()?;
     (g.is_constant_initializer(raw) && g.value(raw).dtype() == DataType::Float32).then_some(raw)
+}
+
+// Gather exact signed indices directly from an immutable half table into the feed.
+pub(super) fn embedding_feed(g: &Source, id: ValueId) -> Option<Transform> {
+    if g.value(id).dtype() != DataType::Int64
+        || g.value(id).is_graph_output()
+        || !(1..=2).contains(&dims(g, id).ok()?.len())
+    {
+        return None;
+    }
+    let mut feed = None;
+    for (node, slot) in g.uses(id) {
+        let n = g.node(node);
+        if slot == 0 && n.op_type == "ArgMax" && row_selector(g, n).is_some() {
+            continue;
+        }
+        if feed.is_some()
+            || slot != 1
+            || n.op_type != "Gather"
+            || n.inputs().len() != 2
+            || n.attributes.keys().any(|k| k != "axis")
+            || axis(n, 2).ok()? != 0
+        {
+            return None;
+        }
+        let data = input(n, 0).ok()?;
+        g.weights?.get(&data)?;
+        let [rows, width] = constant(g, data, DataType::Float16).ok()?.dims[..] else {
+            return None;
+        };
+        let mut expected = dims(g, id).ok()?;
+        expected.push(width);
+        let [Some(y)] = *n.outputs() else {
+            return None;
+        };
+        if g.value(y).dtype() != DataType::Float16 || dims(g, y).ok()? != expected {
+            return None;
+        }
+        let table = g.ports.iter().position(|&v| v == data)?;
+        feed = Some(Transform::Embedding { table, rows, width });
+    }
+    feed
 }
 
 // A UInt16 surface can be shared only when all reads normalize negative
@@ -564,8 +632,25 @@ pub(super) fn gather(g: &Source, b: &Builder, n: &Node, target: &[usize]) -> Res
         .checked_mul(stride)
         .filter(|&n| n > 0)
         .ok_or("invalid Gather extent")?;
-    let values = floats(g, data)?;
     let indices = fixed_indices(g, id, bound)?.collect::<Result<Vec<_>>>()?;
+    if g.value(data).dtype() == DataType::Float16 {
+        let values = constant(g, data, DataType::Float16)?
+            .data
+            .as_chunks::<2>()
+            .0;
+        return embed(
+            b,
+            target,
+            values.chunks_exact(group).flat_map(|row| {
+                indices.iter().flat_map(move |&i| {
+                    row[i * stride..(i + 1) * stride]
+                        .iter()
+                        .map(|&v| f16::from_le_bytes(v).to_f32())
+                })
+            }),
+        );
+    }
+    let values = floats(g, data)?;
     embed(
         b,
         target,

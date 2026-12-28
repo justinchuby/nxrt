@@ -16,6 +16,11 @@ mod specialize;
 
 nxrt_ep_plugin::export_ep_factories!(|| Box::<AneExecutionProvider>::default());
 
+fn has_explicit_state_ports(kernel: &dyn Kernel) -> bool {
+    let kernel = kernel.as_any();
+    kernel.is::<Partition>() || kernel.is::<dynamic::Dynamic>()
+}
+
 /// Report the actual compiled kernels' state inventory. ANE programs keep
 /// staging surfaces but expose model state through explicit graph ports.
 ///
@@ -36,14 +41,16 @@ pub unsafe extern "C" fn nxrt_get_semantic_state_api(
         capacity: usize,
     ) -> i32 {
         // SAFETY: the ABI supplies live compute info from this image and
-        // writable output slots. Only the known partition type is certified.
+        // writable output slots. Dynamic caches hold compiled partitions,
+        // immutable constants and scratch surfaces. Neither kernel retains
+        // semantic state between invocations.
         unsafe {
             query_plan(info, kind, error, capacity, |plan| {
                 if !plan.entries.is_empty()
                     && plan
                         .entries
                         .iter()
-                        .all(|e| e.kernel.as_ref().as_any().is::<Partition>())
+                        .all(|e| has_explicit_state_ports(e.kernel.as_ref()))
                 {
                     Ok(())
                 } else {
@@ -434,6 +441,31 @@ fn checked_indices(bytes: &[u8], rows: usize) -> Result<&[[u8; 8]]> {
     Ok(lanes)
 }
 
+// Keep signed row indices exact, including beyond the ANE Gather limit.
+// The full table stays in its original mapping. Only selected rows are widened.
+fn copy_embedding_rows(
+    indices: &[u8],
+    table: &[u8],
+    [rows, width]: [usize; 2],
+    dst: &mut [f32],
+) -> Result<()> {
+    let ids = checked_indices(indices, rows)?;
+    if width == 0
+        || ids.len().checked_mul(width) != Some(dst.len())
+        || nxrt_ir::checked_expected_bytes(DataType::Float16, &[rows, width]) != Some(table.len())
+    {
+        return Err(error("embedding table or surface has the wrong size"));
+    }
+    let values = table.as_chunks::<2>().0;
+    for (row, &index) in dst.chunks_exact_mut(width).zip(ids) {
+        let start = i64::from_ne_bytes(index).rem_euclid(rows as i64) as usize * width;
+        for (x, &lane) in row.iter_mut().zip(&values[start..start + width]) {
+            *x = half::f16::from_ne_bytes(lane).to_f32();
+        }
+    }
+    Ok(())
+}
+
 // Map compact surfaces directly. Only padded layouts require a staging row bank.
 fn write_features(
     buf: &ane::TensorData,
@@ -458,9 +490,10 @@ impl FeedSpec {
         Ok(())
     }
 
-    fn subtract(&self) -> Option<usize> {
+    fn auxiliary(&self) -> Option<usize> {
         match &self.transform {
             Some(specialize::Transform::Fourier(f)) => f.subtract,
+            Some(specialize::Transform::Embedding { table, .. }) => Some(*table),
             _ => None,
         }
     }
@@ -516,6 +549,21 @@ impl FeedSpec {
                 indices.push((b * seq + best) as u16);
             }
             return buf.write_u16_from(&indices, |&v| v).map_err(error);
+        }
+        if let Some(specialize::Transform::Embedding { rows, width, .. }) = self.transform {
+            let table = rhs.ok_or_else(|| error("missing embedding table"))?;
+            if table.dtype != DataType::Float16
+                || table.shape != [rows, width]
+                || !table.is_contiguous()
+            {
+                return Err(error(
+                    "expected a dense FP16 embedding matrix matching the compiled dimensions",
+                ));
+            }
+            let data = host::dense_bytes(table)?;
+            return write_features(buf, |dst| {
+                copy_embedding_rows(bytes, data.as_ref(), [rows, width], dst)
+            });
         }
         if let Some(specialize::Transform::Indices(rows)) = self.transform {
             if self.dtype != DataType::Int64 {
@@ -649,9 +697,17 @@ impl Kernel for Partition {
         for feed in &self.feeds {
             let v = &inputs[feed.binding.index];
             feed.binding.validate(v.present, v.dtype, v.shape)?;
-            if let Some(i) = feed.binding.subtract() {
+            if let Some(i) = feed.binding.auxiliary() {
                 let r = &inputs[i];
-                feed.binding.validate(r.present, r.dtype, r.shape)?;
+                if let Some(specialize::Transform::Embedding { rows, width, .. }) =
+                    feed.binding.transform
+                {
+                    if !r.present || r.dtype != DataType::Float16 || r.shape != [rows, width] {
+                        return Err(error("invalid embedding table"));
+                    }
+                } else {
+                    feed.binding.validate(r.present, r.dtype, r.shape)?;
+                }
             }
         }
         Ok(Some(self.output_shapes.clone()))
@@ -664,7 +720,7 @@ impl Kernel for Partition {
                 .copied()
                 .unwrap_or(false)
                 .then(std::cell::Cell::default)
-                .filter(|_| feed.binding.subtract().is_none());
+                .filter(|_| feed.binding.auxiliary().is_none());
         }
     }
 
@@ -720,7 +776,7 @@ impl Partition {
             // Share the first lane's staged surface only within this wave.
             // The next invocation can reuse the host address for different data.
             if let Some((views, first)) = shared
-                && feed.binding.subtract().is_none()
+                && feed.binding.auxiliary().is_none()
                 && v.device.is_host_accessible()
                 && v.device == views[i].device
                 && v.data.0 == views[i].data.0
@@ -742,7 +798,7 @@ impl Partition {
                 continue;
             }
             feed.binding
-                .write(v, buf, feed.binding.subtract().map(|j| &inputs[j]))?;
+                .write(v, buf, feed.binding.auxiliary().map(|j| &inputs[j]))?;
             if let Some(loaded) = &feed.resident {
                 loaded.set(true);
             }

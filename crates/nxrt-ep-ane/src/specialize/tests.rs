@@ -2912,6 +2912,7 @@ fn borrowed_filters_keep_their_callback_lifetime_and_original_slots() {
         let weights = HashMap::from([(w, bytes)]);
         let source = Source {
             graph: &g,
+            ports: g.inputs(),
             weights: Some(&weights),
         };
         // A caller-overridable graph input remains a runtime input until
@@ -5878,9 +5879,123 @@ fn native_mixed_ports_preserve_f16_output() {
     }
 }
 
-fn selected_embedding(last: bool) -> Graph {
+fn widened_embedding(
+    g: &mut Graph,
+    table: ValueId,
+    ids: ValueId,
+    shape: &[usize],
+) -> (ValueId, ValueId) {
+    let f = DataType::Float16;
+    let selected = g.create_value(f, static_shape(shape.iter().copied()));
+    g.insert_node(Node::new(
+        NodeId(0),
+        "Gather",
+        vec![Some(table), Some(ids)],
+        vec![selected],
+    ));
+    let wide = op(
+        g,
+        "Cast",
+        &[selected],
+        shape,
+        &[("to", Attribute::Int(DataType::Float32.to_onnx().into()))],
+    );
+
+    (selected, wide)
+}
+
+#[test]
+fn constant_half_positions_support_negative_indices_before_widening() {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let x = g.create_value(DataType::Float32, static_shape([2, 4]));
+    g.add_input(x);
+    let table = weight(
+        &mut g,
+        DataType::Float16,
+        &[3, 4],
+        &[f16::ONE.to_bits(); 12],
+    );
+    let ids = weight(&mut g, DataType::Int64, &[2], &[-1i64, 0]);
+    let (_, wide) = widened_embedding(&mut g, table, ids, &[2, 4]);
+    let y = op(&mut g, "Add", &[x, wide], &[2, 4], &[]);
+    g.add_output(y);
+    plan(&g).unwrap();
+}
+
+#[test]
+fn borrowed_embedding_preserves_slots_and_requires_a_private_widening() {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let f = DataType::Float16;
+    let table = g.create_value(f, static_shape([4099, 8]));
+    g.set_initializer(
+        table,
+        WeightRef::Unresolved {
+            dtype: f,
+            dims: vec![4099, 8],
+        },
+    );
+    let ids = g.create_value(DataType::Int64, static_shape([2, 2]));
+    g.set_inputs(vec![table, ids]);
+    let shape = [2, 2, 8];
+    let (selected, wide) = widened_embedding(&mut g, table, ids, &shape);
+    let y = op(&mut g, "Add", &[wide, wide], &shape, &[]);
+    g.add_output(y);
+    let bytes = vec![0u8; 4099 * 8 * 2];
+    let weights = HashMap::from([(table, bytes.as_slice())]);
+    let p = borrowed_plan(&g, &weights).unwrap();
+    assert!(p.inputs.values().any(|(slot, t)| *slot == 1
+        && matches!(
+            t,
+            Some(Transform::Embedding {
+                table: 0,
+                rows: 4099,
+                width: 8
+            })
+        )));
+    assert!(borrowed_plan(&g, &HashMap::from([(table, &bytes[1..])])).is_err());
+    assert!(plan(&g).is_err());
+    g.add_output(selected);
+    assert!(borrowed_plan(&g, &weights).is_err());
+}
+
+#[test]
+fn staged_embedding_checks_all_indices_before_writing_and_keeps_large_ids_exact() {
+    let values = (0..4099 * 8)
+        .map(|i| f16::from_f32((i % 251) as f32).to_bits())
+        .collect::<Vec<_>>();
+    let bytes = bytemuck::cast_slice(&values);
+    let mut dst = [0f32; 32];
+    for invalid in [4099i64, -4100, i64::MIN] {
+        assert!(
+            crate::copy_embedding_rows(
+                bytemuck::cast_slice(&[2049, 2050, -1, invalid]),
+                bytes,
+                [4099, 8],
+                &mut dst
+            )
+            .is_err()
+        );
+        assert_eq!(dst, [0.; 32]);
+    }
+    crate::copy_embedding_rows(
+        bytemuck::cast_slice(&[2049i64, 2050, -1, -4099]),
+        bytes,
+        [4099, 8],
+        &mut dst,
+    )
+    .unwrap();
+    for (out, row) in dst.chunks_exact(8).zip([2049, 2050, 4098, 0]) {
+        for (i, &x) in out.iter().enumerate() {
+            assert_eq!(x, ((row * 8 + i) % 251) as f32);
+        }
+    }
+}
+
+fn selected_embedding(last: bool, width: usize) -> Graph {
     let mut g = embedding_graph(&[2, 4], 16);
-    let data = g.create_value(DataType::Float32, static_shape([2, 4, 8]));
+    let data = g.create_value(DataType::Float32, static_shape([2, 4, width]));
     let ids = g.inputs()[0];
     g.set_inputs(vec![data, ids]);
     let index = g.create_value(DataType::Int64, static_shape([2, 1]));
@@ -5893,7 +6008,7 @@ fn selected_embedding(last: bool) -> Graph {
         &mut g,
         "GatherND",
         &[data, index],
-        &[2, 8],
+        &[2, width],
         &[("batch_dims", Attribute::Int(1))],
     );
     g.add_output(selected);
@@ -5902,7 +6017,7 @@ fn selected_embedding(last: bool) -> Graph {
 
 #[test]
 fn embedding_row_selection_is_private_and_batch_aligned() {
-    let mut g = selected_embedding(false);
+    let mut g = selected_embedding(false, 259);
     let p = plan(&g).unwrap();
     assert!(
         p.inputs.values().any(
@@ -5923,21 +6038,23 @@ fn embedding_row_selection_is_private_and_batch_aligned() {
 #[test]
 #[ignore = "requires Apple Neural Engine"]
 fn native_embedding_row_selection_compares_signed_ids_before_normalizing() {
-    let data = (0..64).map(|i| i as f32).collect::<Vec<_>>();
-    let ids = [-1i64, 3, 3, 1, 1, -1, 2, 2];
-    for (last, rows) in [(false, [1, 6]), (true, [2, 7])] {
-        let y = run_native_inputs(
-            selected_embedding(last),
-            &[&data],
-            Some(bytemuck::cast_slice(&ids)),
-        );
-        assert_eq!(y[0][0], 120.);
-        assert_eq!(
-            y[1],
-            rows.into_iter()
-                .flat_map(|r| data[r * 8..r * 8 + 8].iter().copied())
-                .collect::<Vec<_>>()
-        );
+    for width in [8, 259] {
+        let data = (0..8 * width).map(|i| (i % 251) as f32).collect::<Vec<_>>();
+        let ids = [-1i64, 3, 3, 1, 1, -1, 2, 2];
+        for (last, rows) in [(false, [1, 6]), (true, [2, 7])] {
+            let y = run_native_inputs(
+                selected_embedding(last, width),
+                &[&data],
+                Some(bytemuck::cast_slice(&ids)),
+            );
+            assert_eq!(y[0][0], 120.);
+            assert_eq!(
+                y[1],
+                rows.into_iter()
+                    .flat_map(|r| data[r * width..r * width + width].iter().copied())
+                    .collect::<Vec<_>>()
+            );
+        }
     }
 }
 

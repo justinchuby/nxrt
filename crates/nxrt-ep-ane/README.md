@@ -361,6 +361,14 @@ so nearby scores may tie or change order. Axis-zero Gather reads a
 vector or matrix, and additive ScatterND selects and sums all updates
 per row, including duplicates. The dense selection is limited to
 1,048,576 elements (rows × updates × channels).
+
+For a borrowed immutable FP16 embedding matrix with a private FP32 widening,
+the host validates signed INT64 vector or matrix indices and stages only the
+selected rows into the input surface. This avoids rounding large token IDs
+and keeps the full table in the checkpoint. Constant position lookups fold
+at specialization. Batched ArgMax followed by GatherND still uses the
+bounded native row domain, tiling wide features without splitting that domain.
+
 Gemm can read an immutable reshaped matrix directly from the checkpoint,
 including an exact FP16 or BF16 widening before the view.
 
