@@ -1497,8 +1497,14 @@ impl<'a> SessionExecutionLane<'a> {
 
     /// Return to ordinary eager dispatch, retiring this lane's fixed
     /// bindings and any captured executables.
-    pub fn disable_fixed_sequences(&mut self) {
-        self.device.fixed_sequences = None;
+    /// Keep the bindings and policy on error. A direct session graph
+    /// belongs to the session and is unaffected by this lane-only request.
+    pub fn disable_fixed_sequences(&mut self) -> Result<()> {
+        if let owner @ RecordingOwner::Lane(_) = self.plan.recording_owner()? {
+            owner.reset(Some(&mut self.device))?;
+            self.device.fixed_sequences = None;
+        }
+        Ok(())
     }
 
     fn enable_fixed_sequences(&mut self, policy: FixedSequencePolicy) -> Result<()> {
@@ -1571,17 +1577,7 @@ impl<'a> SessionExecutionLane<'a> {
     /// Returns true if at least one graph was retired. An error may leave
     /// some recordings retired and must be propagated before further use.
     pub fn reset_device_graph(&mut self) -> Result<bool> {
-        // Check outstanding transfers, validation and quarantine even if
-        // this lane has no live recordings. Direct plans finish here.
-        let mut retired = self.plan.reset_device_graph()?;
-        if let Some(sequences) = &mut self.device.fixed_sequences {
-            for entry in sequences.starts.values_mut() {
-                if let FixedSequence::Prepared { sequence, .. } = entry {
-                    retired |= sequence.retire_capture()?;
-                }
-            }
-        }
-        Ok(retired)
+        self.plan.recording_owner()?.reset(Some(&mut self.device))
     }
 
     /// Retire the captured executable that starts at this zero-based plan
@@ -1589,12 +1585,8 @@ impl<'a> SessionExecutionLane<'a> {
     /// leave other sequences unchanged. Returns `false` if the Device region
     /// does not start a live capture. To record it again, request recapture.
     pub fn retire_fixed_sequence_capture(&mut self, first_region: usize) -> Result<bool> {
-        let Some(FixedSequence::Prepared { sequence, .. }) =
-            self.fixed_sequence_at(first_region)?
-        else {
-            return Ok(false);
-        };
-        Ok(sequence.retire_capture()?)
+        self.fixed_sequence_at(first_region)?
+            .map_or(Ok(false), FixedSequence::retire_capture)
     }
 
     /// Request one warm-and-record attempt the next time this prepared
@@ -7874,6 +7866,18 @@ pub(crate) struct DeviceLane {
     stream: Option<nxrt_ep_api::abi::PluginDeviceStream>,
 }
 
+impl DeviceLane {
+    pub(super) fn retire_captures(&mut self) -> Result<bool> {
+        let mut retired = false;
+        if let Some(sequences) = &mut self.fixed_sequences {
+            for entry in sequences.starts.values_mut() {
+                retired |= entry.retire_capture()?;
+            }
+        }
+        Ok(retired)
+    }
+}
+
 struct FixedSequences {
     starts: HashMap<usize, FixedSequence>,
     policy: FixedSequencePolicy,
@@ -7930,6 +7934,15 @@ enum FixedSequence {
         plan: FixedSequencePlan,
         recording: FixedRecording,
     },
+}
+
+impl FixedSequence {
+    fn retire_capture(&mut self) -> Result<bool> {
+        match self {
+            Self::Prepared { sequence, .. } => Ok(sequence.retire_capture()?),
+            Self::Declined | Self::Failed | Self::ReleasedAfterAttempt => Ok(false),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
