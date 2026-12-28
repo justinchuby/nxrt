@@ -1394,6 +1394,97 @@ fn video_walk_preserves_endpoints_and_matches_independent_frame_renders() -> Res
 }
 
 #[test]
+fn waveform_length_aligns_before_sampling_and_crops_each_channel() -> Result<()> {
+    let root = dance::snapshot();
+    let build = |limit| {
+        let mut options = media_options(NoiseInput::Supplied, 1, 3);
+        options.latent_height = None;
+        options.latent_width = None;
+        import_with_audio_limit(root.path(), Arc::new(Admission), options, Some(limit))
+    };
+    assert!(build(28).is_err());
+    assert!(build(39).is_err());
+    let mut engine = package(root.path(), build(40)?)?;
+    let mut render = |length: Option<i64>, noise: Option<usize>| -> Result<Vec<f32>> {
+        let mut request =
+            PipelineGenerateRequest::new(GenerateRequest::new(GeneratePrompt::TokenIds(vec![])));
+        request = if let Some(n) = noise {
+            request.with_input(
+                "noise",
+                Tensor::from_slice_f32(&dance::signal(n * 2), &[1, 2, n as i64])?,
+            )
+        } else {
+            request.with_input(
+                "seed",
+                Tensor::from_raw_bytes(
+                    42u64.to_le_bytes().to_vec(),
+                    &[],
+                    nxrt_model_io::DataType::Uint64,
+                )?,
+            )
+        };
+        if let Some(n) = length {
+            request = request.with_input("audio_samples", Tensor::from_slice_i64(&[n], &[])?);
+        }
+        let out = engine.run_pipeline_outputs(request)?;
+        let audio = out.aggregate("audio").unwrap();
+        let n = length.unwrap_or(noise.unwrap_or(32) as i64);
+        assert_eq!(audio.shape(), [1, 2, n]);
+        let wav = engine.encode_audio_output(&out, "audio", nxrt_engine::AudioOutputFormat::Wav)?;
+        assert_eq!(wav.bytes.len(), 44 + n as usize * 4);
+        Ok(audio.to_vec_f32()?)
+    };
+    let default = render(None, None)?;
+    let padded = render(Some(16), None)?;
+    let cropped = render(Some(13), None)?;
+    for (channel, full) in cropped.chunks_exact(13).zip(padded.chunks_exact(16)) {
+        assert_eq!(channel, &full[..13]);
+    }
+    for n in [i64::MIN, 0, 11, 41, i64::MAX] {
+        assert!(render(Some(n), None).is_err());
+    }
+    for n in [12, 15, 20] {
+        assert!(render(Some(13), Some(n)).is_err());
+    }
+    assert!(render(None, Some(15)).is_err());
+    // Diffusers 0.35.2 UNet1DModel and IPNDMScheduler, three steps,
+    // dance::signal for all parameters and both channels of the aligned input.
+    let short: [f32; 32] = [
+        -0.2390078, -0.2085539, -0.2191951, -0.2097239, -0.1994758, -0.1852195, -0.1721345,
+        -0.1624259, -0.1564078, -0.1487819, -0.1394735, -0.1308798, -0.113875, -0.1058363,
+        -0.0767768, -0.07598, 0.4190587, 0.4223787, 0.4179077, 0.2023658, 0.2153711, 0.228924,
+        0.2409084, 0.2545267, 0.2698944, 0.2849042, 0.2994269, 0.3144284, 0.3256029, 0.3206243,
+        0.2746761, 0.2281305,
+    ];
+    let long: [f32; 80] = [
+        -0.2419683, -0.212308, -0.2209273, -0.2104043, -0.1984684, -0.1839219, -0.170477,
+        -0.1586666, -0.1490151, -0.1390378, -0.1285387, -0.1172227, -0.1050843, -0.0930099,
+        -0.0813275, -0.0709235, -0.0609198, -0.0503781, -0.0385294, -0.2726403, -0.2577916,
+        -0.2434749, -0.2301245, -0.2173921, -0.2048759, -0.1921287, -0.1791939, -0.1660792,
+        -0.1527927, -0.1397073, -0.1268796, -0.115567, -0.1053247, -0.0943147, -0.0831484,
+        -0.0740387, -0.0586897, -0.0506016, -0.2680619, -0.2649231, 0.2570312, 0.2580413,
+        0.2513225, 0.2616758, 0.2748644, 0.2901717, 0.3048274, 0.3203237, 0.3365302, 0.3514853,
+        0.3653891, 0.3784533, 0.3907356, 0.4031581, 0.4162621, 0.429022, 0.4417509, 0.2269477,
+        0.2382486, 0.2613566, 0.2703533, 0.2797446, 0.2903708, 0.3007976, 0.3111854, 0.3216153,
+        0.3320605, 0.3425918, 0.3531823, 0.3634176, 0.3732297, 0.3833737, 0.3939994, 0.4060438,
+        0.4176778, 0.4303787, 0.2143921, 0.2086762, 0.1769439, 0.1314564,
+    ];
+    for (n, expected) in [(16, short.as_slice()), (40, long.as_slice())] {
+        let full = render(None, Some(n))?;
+        for (&a, &b) in full.iter().zip(expected) {
+            assert!((a - b).abs() < 2e-5, "{n} samples: {a} vs {b}");
+        }
+        let clipped = render(Some(n as i64 - 3), Some(n))?;
+        for (channel, aligned) in clipped.chunks_exact(n - 3).zip(full.chunks_exact(n)) {
+            assert_eq!(channel, &aligned[..n - 3]);
+        }
+    }
+    assert_eq!(render(Some(12), None)?.len(), 24);
+    assert_eq!(render(None, None)?, default);
+    Ok(())
+}
+
+#[test]
 fn native_audio_rebuilds_ipndm_grid_and_resets_history() -> Result<()> {
     let root = dance::snapshot();
     let d = inspect_dance_diffusion(root.path(), Limits::default())?;

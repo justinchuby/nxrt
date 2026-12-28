@@ -228,12 +228,26 @@ pub fn import_diffusers(
     admission: Arc<dyn ExternalMappingAdmission>,
     options: TokenPipelineOptions,
 ) -> Result<ModelArtifact<WeightStore>> {
+    import_with_audio_limit(root, admission, options, None)
+}
+
+/// Optionally raise the waveform sample budget beyond the checkpoint default.
+pub fn import_with_audio_limit(
+    root: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: TokenPipelineOptions,
+    max_audio_samples: Option<usize>,
+) -> Result<ModelArtifact<WeightStore>> {
     #[derive(Deserialize)]
     struct Header {
         _class_name: String,
     }
     let header: Header = read_json(&root.join("model_index.json"), options.config_limits)?;
     let class = header._class_name.as_str();
+    ensure!(
+        max_audio_samples.is_none() || class == "DanceDiffusionPipeline",
+        "an audio sample limit requires DanceDiffusionPipeline"
+    );
     if !matches!(class, "DanceDiffusionPipeline" | "DDIMPipeline") {
         return assemble(root, admission, options, true, None);
     }
@@ -243,15 +257,17 @@ pub fn import_diffusers(
             && options.latent_width.is_none()
             && options.t5_tokens.is_none()
             && options.guidance_scale.is_none(),
-        "{class} accepts only a seed or noise at checkpoint geometry without text or guidance"
+        "{class} accepts only a seed or noise without image latent dimensions, text or guidance"
     );
     if class == "DanceDiffusionPipeline" {
         ensure!(
             options.batch == 1,
             "Dance Diffusion generates one clip per request"
         );
-        return inspect_dance_diffusion(root, options.config_limits)?.import_pipeline(
+        let model = inspect_dance_diffusion(root, options.config_limits)?;
+        return model.import_with_sample_limit(
             options.steps,
+            max_audio_samples.unwrap_or(model.sample_size()),
             options.weight_limits,
             options.graph_limits,
             admission,

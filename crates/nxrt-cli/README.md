@@ -114,11 +114,17 @@ The fixed frame count is part of the exported clip. The output is a new
 directory of ordered PNGs starting at `0000.png`. Choose the frame rate
 and container when assembling the clip.
 
-Dance Diffusion produces one fixed-length clip at the checkpoint sample
-rate. The CLI uses the declared buffered PCM16 WAV contract. DDIM uses
-the checkpoint image geometry. Both unconditional profiles accept `--steps` at generation. The export
-count is the default. Changing it recomputes the full sampling grid and
-keeps the clip length or image dimensions unchanged.
+Dance Diffusion produces one buffered PCM16 WAV at the checkpoint sample
+rate. Use `--audio-seconds` (rounded down to whole samples) or
+`--audio-samples` (per channel) to change the clip length. The default and
+upper bound are the checkpoint sample size. Use `--max-audio-samples` at
+import to raise the bound. See [waveform alignment](../onnx-diffusers-importer/README.md#dance-diffusion-music-and-sound)
+for the minimum and alignment constraints. Earlier fixed-length packages
+require re-export to accept these controls.
+
+DDIM uses the checkpoint image geometry. Both unconditional profiles accept
+`--steps` at generation. The export count is the default. Changing it
+recomputes the full sampling grid independently of output dimensions.
 
 ### Text prompts
 

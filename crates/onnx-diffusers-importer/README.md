@@ -7,7 +7,7 @@ nxrt import ./pipeline --package-dir image-pipeline --latent-height 64 --latent-
 ```
 
 The CLI routes unconditional `DDIMPipeline` and `DanceDiffusionPipeline`
-snapshots through `import_diffusers` with checkpoint geometry, no text
+snapshots through `import_diffusers` with checkpoint defaults, no text
 controls and `NoiseInput::Supplied`. Use `--motion-dir` and `--frames` to
 select `import_animatediff` with checkpoint precision. See the
 [CLI examples](../nxrt-cli/README.md#video-frames-and-audio).
@@ -340,9 +340,21 @@ count. Use `engine.encode_audio_output(&outputs, "audio", AudioOutputFormat::Wav
 to obtain a buffered PCM16 WAV from the emitted waveform.
 The `steps` scalar overrides the exported default for one request (1 to
 10,000). The ONNX sampling grid computes all IPNDM coordinates before the
-loop. The model generates an unconditional clip at the checkpoint
-length. There is no text encoder. Use original FP32 SafeTensors weights.
-PyTorch pickle files, custom betas and variable-length cropping are unsupported.
+loop. This unconditional profile uses original FP32 SafeTensors weights.
+There is no text encoder. Pickle and custom betas are unsupported.
+
+Supply the optional INT64 scalar application input `audio_samples` in
+samples per channel. For N downsampling stages let A = 2^N. The request
+must be at least 3A and is rounded up to a multiple of A for noise and all
+denoising steps. The final graph crops each channel to the exact requested
+length. Explicit noise must already have this aligned length. Without an
+override the engine uses the supplied noise length or, for seeded requests,
+the checkpoint sample size.
+
+The default upper bound is the checkpoint sample size. To raise it at
+export, use `--max-audio-samples` or `DanceDiffusion::import_with_sample_limit`
+with an aligned limit. Longer clips increase attention memory use. The limit
+bounds samples, not the peak memory of the execution provider.
 
 ## Stable Cascade prediction
 

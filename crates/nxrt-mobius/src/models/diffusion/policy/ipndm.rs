@@ -1,5 +1,6 @@
 //! Analytic IPNDM coefficients and multistep waveform updates.
 use super::*;
+use geometry::WaveGeometry;
 use std::f32::consts::FRAC_PI_2;
 
 const WIDTH: usize = 5;
@@ -7,10 +8,21 @@ pub const MAX_STEPS: usize = 10_000;
 
 /// Build the entire request grid once, including the terminal clean endpoint.
 pub fn grid(limits: Limits) -> Result<Graph> {
+    grid_with_geometry(limits, None)
+}
+
+pub fn grid_with_geometry(limits: Limits, geometry: Option<WaveGeometry>) -> Result<Graph> {
     let mut g = GraphBuilder::new(limits);
     let requested = g.input("steps", DataType::Int64, vec![])?;
+    let requested = if let Some(profile) = geometry {
+        let (steps, samples) = profile.check(&mut g, &requested)?;
+        g.output("output_samples", &samples)?;
+        steps
+    } else {
+        requested
+    };
     let mut op = g.ops();
-    let steps = schedule::bounded_steps(&mut op, &requested, 1, MAX_STEPS)?;
+    let steps = bounded_extent(&mut op, &requested, 1, MAX_STEPS)?;
     let indices = op.onnx(
         "Range",
         &[Input::I64(0), (&steps).into(), Input::I64(1)],
@@ -57,10 +69,22 @@ pub fn coordinate(limits: Limits) -> Result<Graph> {
 
 /// Extrapolate the transformed estimate and advance the caller-owned waveform.
 pub fn update(shape: [usize; 3], limits: Limits) -> Result<Graph> {
+    let g = GraphBuilder::new(limits);
+    let dims = shape.into_iter().map(Into::into).collect();
+    build_update(g, dims)
+}
+
+/// Use the same update with a runtime sample count.
+pub fn waveform_update(channels: usize, limits: Limits) -> Result<Graph> {
     let mut g = GraphBuilder::new(limits);
+    let n = g.symbol("padded_samples")?;
+    build_update(g, vec![1.into(), channels.into(), n])
+}
+
+fn build_update(mut g: GraphBuilder, dims: Vec<Dim>) -> Result<Graph> {
     let step = g.input("step", DataType::Int64, vec![])?;
     let row = g.input("row", F, vec![WIDTH.into()])?;
-    let mut input = |name| g.input(name, F, shape.into_iter().map(Into::into).collect());
+    let mut input = |name| g.input(name, F, dims.clone());
     let x = input("wave")?;
     let y = input("prediction")?;
     let prior = [input("previous")?, input("older")?, input("oldest")?];

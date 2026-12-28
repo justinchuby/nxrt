@@ -55,6 +55,9 @@ pub struct ImportArgs {
 #[derive(Debug, clap::Args, Default, PartialEq)]
 #[command(next_help_heading = "Diffusers pipeline")]
 struct DiffusionArgs {
+    /// Raise the audio sample limit per channel, including the denoiser alignment.
+    #[arg(long, conflicts_with = "motion_dir")]
+    max_audio_samples: Option<std::num::NonZeroUsize>,
     /// Complete AnimateDiff UNetMotionModel directory for a Stable Diffusion base.
     #[arg(long, requires="frames", conflicts_with_all=["t5_tokens","batch"])]
     motion_dir: Option<PathBuf>,
@@ -323,7 +326,7 @@ impl DiffusionArgs {
         format: ModelFormat,
         mode: WeightExport,
     ) -> anyhow::Result<()> {
-        use onnx_diffusers_importer::{NoiseInput, TokenPipelineOptions, import_diffusers};
+        use onnx_diffusers_importer::{NoiseInput, TokenPipelineOptions, import_with_audio_limit};
         let options = TokenPipelineOptions {
             noise: NoiseInput::Supplied,
             config_limits: Default::default(),
@@ -353,7 +356,12 @@ impl DiffusionArgs {
                 options,
             )?
         } else {
-            import_diffusers(source, mapping_budget(), options)?
+            import_with_audio_limit(
+                source,
+                mapping_budget(),
+                options,
+                self.max_audio_samples.map(Into::into),
+            )?
         };
         nxrt_model_io::WorkflowPackage::from_assembly(&model)?.write(dir, format, mode)
     }

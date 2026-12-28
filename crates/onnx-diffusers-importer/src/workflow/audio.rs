@@ -1,6 +1,6 @@
 //! Improved pseudo-numerical diffusion for unconditional waveform models.
 use super::*;
-use nxrt_mobius::{builder::Input, models::diffusion::policy::ipndm};
+use nxrt_mobius::models::diffusion::policy::{geometry::WaveGeometry, ipndm};
 
 impl DanceDiffusion {
     /// One configured clip per invocation. Supply a UINT64 seed or FP32 normal noise [1,channels,samples].
@@ -11,25 +11,55 @@ impl DanceDiffusion {
         limits: GraphLimits,
         admission: Arc<dyn ExternalMappingAdmission>,
     ) -> Result<ModelArtifact<WeightStore>> {
+        self.import_with_sample_limit(count, self.sample_size(), weights, limits, admission)
+    }
+
+    /// The limit bounds generated samples per channel, including the aligned tail.
+    pub fn import_with_sample_limit(
+        &self,
+        count: usize,
+        max_samples: usize,
+        weights: WeightLimits,
+        limits: GraphLimits,
+        admission: Arc<dyn ExternalMappingAdmission>,
+    ) -> Result<ModelArtifact<WeightStore>> {
+        ensure!(
+            max_samples >= self.sample_size() && max_samples.is_multiple_of(self.alignment()),
+            "audio limit must cover the checkpoint default {} and be a multiple of {}",
+            self.sample_size(),
+            self.alignment()
+        );
+        let profile = WaveGeometry::new(self.channels(), self.alignment(), max_samples)?;
         ensure!(
             (1..=ipndm::MAX_STEPS).contains(&count),
             "IPNDM requires 1 to {} steps, got {count}",
             ipndm::MAX_STEPS
         );
-        let shape = [1, self.channels(), self.sample_size()];
-        let wave = contract("float32", &shape)?;
-        let (wf, draw) = noise::choice(limits, &shape)?;
+        let mut wave = contract("float32", &[1, self.channels(), self.sample_size()])?;
+        wave.shape[2] = TensorDimension::Symbol("padded_samples".into());
+        let mut output = wave.clone();
+        output.shape[2] = TensorDimension::Symbol("output_samples".into());
+        let (wf, draw) = noise::waveform(limits, wave.clone(), profile, self.sample_size())?;
         let mut wf = step_control(wf, count)?
             .step(invoke(
                 "sampling_grid",
-                [("steps", "steps")],
-                [("rows", "schedule"), ("evaluations", "count")],
+                [
+                    ("steps", "steps"),
+                    ("wave", "initial_noise"),
+                    ("samples_present", "samples_present"),
+                    ("audio_samples", "requested_audio_samples"),
+                ],
+                [
+                    ("rows", "schedule"),
+                    ("evaluations", "count"),
+                    ("output_samples", "clip_length"),
+                ],
             ))
             .media_output(
                 "audio",
                 WorkflowOutputRole::Audio,
                 nxrt_metadata::OutputStage::PreAdapter,
-                wave.clone(),
+                output,
                 nxrt_metadata::schema::MediaOutputContract {
                     container: nxrt_metadata::schema::MediaContainer::Wav,
                     encoding: nxrt_metadata::schema::MediaEncoding::PcmS16Le,
@@ -54,26 +84,17 @@ impl DanceDiffusion {
                 next: next.into(),
             });
         }
-        let mut g = GraphBuilder::new(limits);
-        let raw = g.input(
-            "raw",
-            DataType::Float32,
-            shape.into_iter().map(Into::into).collect(),
-        )?;
-        let audio = g.ops().onnx(
-            "Clip",
-            &[(&raw).into(), Input::F32(-1.), Input::F32(1.)],
-            &[],
-        )?;
-        g.output("audio", &audio)?;
         let stages = [
             draw,
-            Stage::policy("sampling_grid", ipndm::grid(limits)?),
+            Stage::policy(
+                "sampling_grid",
+                ipndm::grid_with_geometry(limits, Some(profile))?,
+            ),
             Stage::policy("coordinate", ipndm::coordinate(limits)?),
-            Stage::policy("update", ipndm::update(shape, limits)?),
-            Stage::policy("clip_audio", g.finish()?),
+            Stage::policy("update", ipndm::waveform_update(self.channels(), limits)?),
+            Stage::policy("clip_audio", profile.finish(limits)?),
         ];
-        let unet = Stage::learned("unet", self.import_unet(weights, limits, admission)?)?;
+        let unet = Stage::learned("unet", self.build_unet(weights, limits, admission, true)?)?;
         let (mut wf, model) = register_stages(wf, unet, stages)?;
         let steps = vec![
             invoke(
@@ -102,7 +123,11 @@ impl DanceDiffusion {
         ];
         wf = wf
             .step(sampling_loop(steps, carried)?)
-            .step(invoke("clip_audio", [("raw", "wave")], [("audio", "pcm")]))
+            .step(invoke(
+                "clip_audio",
+                [("raw", "wave"), ("audio_samples", "clip_length")],
+                [("audio", "pcm")],
+            ))
             .emit("audio", "pcm", WorkflowEmitMode::Replace);
         let metadata = MetadataBuilder::new().workflow(wf.build()?).build()?;
         Ok(model.metadata(metadata)?.finish()?)

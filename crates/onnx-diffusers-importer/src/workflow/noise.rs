@@ -19,6 +19,62 @@ pub(super) fn choice(limits: GraphLimits, shape: &[usize]) -> Result<(WorkflowBu
     )
 }
 
+fn extent_default(
+    wf: WorkflowBuilder,
+    name: &str,
+    predicate: String,
+    extent: usize,
+) -> Result<WorkflowBuilder> {
+    let default = format!("default_{name}");
+    Ok(wf
+        .literal_input(
+            &default,
+            contract("int64", &[])?,
+            LiteralValue::Scalar(ScalarValue::Integer(i64::try_from(extent)?)),
+        )
+        .step(WorkflowStep::Branch {
+            predicate,
+            cases: ["true", "false"]
+                .map(|key| (key.into(), WorkflowStep::Sequence { steps: vec![] }))
+                .into(),
+            default: None,
+            outputs: BTreeMap::from([(
+                format!("requested_{name}"),
+                WorkflowBranchOutput {
+                    cases: BTreeMap::from([
+                        ("true".into(), name.into()),
+                        ("false".into(), default),
+                    ]),
+                    default: None,
+                },
+            )]),
+        }))
+}
+
+pub(super) fn waveform(
+    limits: GraphLimits,
+    wave: TensorContract,
+    profile: nxrt_mobius::models::diffusion::policy::geometry::WaveGeometry,
+    default: usize,
+) -> Result<(WorkflowBuilder, Stage)> {
+    let wf = WorkflowBuilder::new().optional_application_input(
+        "audio_samples",
+        "audio_samples",
+        contract("int64", &[])?,
+        "samples_present",
+    );
+    let wf = extent_default(wf, "audio_samples", "samples_present".into(), default)?;
+    select(
+        wf,
+        wave,
+        profile.draw(limits)?,
+        vec![
+            ("seed", "seed"),
+            ("audio_samples", "requested_audio_samples"),
+        ],
+    )
+}
+
 pub(super) fn spatial(
     mut wf: WorkflowBuilder,
     limits: GraphLimits,
@@ -52,37 +108,14 @@ pub(super) fn spatial(
     }
     for (name, role, extent) in axes {
         let predicate = format!("{name}_present");
-        let default = format!("default_{name}");
-        wf = wf
-            .optional_application_control(
-                name,
-                name,
-                contract("int64", &[])?,
-                role,
-                predicate.clone(),
-            )
-            .literal_input(
-                &default,
-                contract("int64", &[])?,
-                LiteralValue::Scalar(ScalarValue::Integer(i64::try_from(extent)?)),
-            )
-            .step(WorkflowStep::Branch {
-                predicate,
-                cases: ["true", "false"]
-                    .map(|key| (key.into(), WorkflowStep::Sequence { steps: vec![] }))
-                    .into(),
-                default: None,
-                outputs: BTreeMap::from([(
-                    format!("requested_{name}"),
-                    WorkflowBranchOutput {
-                        cases: BTreeMap::from([
-                            ("true".into(), name.into()),
-                            ("false".into(), default),
-                        ]),
-                        default: None,
-                    },
-                )]),
-            });
+        wf = wf.optional_application_control(
+            name,
+            name,
+            contract("int64", &[])?,
+            role,
+            predicate.clone(),
+        );
+        wf = extent_default(wf, name, predicate, extent)?;
     }
     let mut feeds = vec![
         ("seed", "seed"),

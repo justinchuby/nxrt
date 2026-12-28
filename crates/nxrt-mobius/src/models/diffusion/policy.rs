@@ -29,6 +29,27 @@ pub enum LatentShape {
     },
 }
 
+// Bound extents before constructing a Range or rounding an allocation size. Reject invalid requests
+// with an out-of-domain Gather instead of silently clamping the step count.
+fn bounded_extent(
+    op: &mut OpBuilder<'_>,
+    requested: &Value,
+    min: usize,
+    max: usize,
+) -> Result<Value> {
+    let low = op.onnx("Less", &[requested.into(), Input::I64(min as i64)], &[])?;
+    let high = op.onnx("Greater", &[requested.into(), Input::I64(max as i64)], &[])?;
+    let bad = op.onnx("Or", &[(&low).into(), (&high).into()], &[])?;
+    let idx = op.cast(&bad, DataType::Int64)?;
+    let guard = op.onnx("Gather", &[Input::Ints(&[0]), (&idx).into()], &[])?;
+    let safe = op.onnx(
+        "Where",
+        &[(&bad).into(), Input::I64(1), requested.into()],
+        &[],
+    )?;
+    op.add(&safe, &guard)
+}
+
 // A false predicate indexes past a singleton rather than silently clipping.
 fn valid_index(op: &mut OpBuilder<'_>, valid: &Value) -> Result<Value> {
     let idx = op.cast(valid, DataType::Int64)?;

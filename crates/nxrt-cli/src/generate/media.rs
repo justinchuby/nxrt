@@ -24,6 +24,12 @@ pub(crate) struct MediaArgs {
     /// Request-local unsigned 64-bit seed.
     #[arg(long, requires = "output")]
     seed: Option<u64>,
+    /// Number of output samples per audio channel.
+    #[arg(long, requires="output",value_parser=clap::value_parser!(i64).range(1..))]
+    audio_samples: Option<i64>,
+    /// Duration in seconds, rounded down to whole samples at the package rate.
+    #[arg(long, requires = "output", conflicts_with = "audio_samples")]
+    audio_seconds: Option<f64>,
     /// Sampling steps. Defaults to the package setting.
     #[arg(long, requires="output", value_parser=clap::value_parser!(i64).range(1..))]
     steps: Option<i64>,
@@ -44,11 +50,16 @@ pub(crate) struct MediaArgs {
     height: Option<i64>,
 }
 
-fn control<'a>(spec: &'a WorkflowSpec, role: Role, alias: &str) -> Result<Option<&'a str>> {
+fn control<'a>(
+    spec: &'a WorkflowSpec,
+    role: impl Into<Option<Role>>,
+    alias: &str,
+) -> Result<Option<&'a str>> {
+    let role = role.into();
     let mut matches = spec.inputs.iter().filter(|(_, input)| match &input.role {
         SemanticInputRole::Runtime {
             role: candidate, ..
-        } => role == *candidate,
+        } => role.as_ref() == Some(candidate),
         SemanticInputRole::Opaque => {
             matches!(&input.source, WorkflowInputSource::Application {name} if name == alias)
         }
@@ -62,6 +73,19 @@ fn control<'a>(spec: &'a WorkflowSpec, role: Role, alias: &str) -> Result<Option
 }
 
 impl MediaArgs {
+    fn samples(&self, rate: Option<u32>) -> Result<Option<i64>> {
+        let Some(seconds) = self.audio_seconds else {
+            return Ok(self.audio_samples);
+        };
+        let rate = rate.context("--audio-seconds requires a declared audio sample rate")?;
+        let n = (seconds * f64::from(rate)).floor();
+        ensure!(
+            n >= 1. && n < i64::MAX as f64,
+            "--audio-seconds must yield a positive INT64 sample count"
+        );
+        Ok(Some(n as i64))
+    }
+
     fn bind(
         &self,
         spec: &WorkflowSpec,
@@ -207,7 +231,16 @@ pub(super) fn render(
         options.negative_prompt.is_none() || assets.negative_prompt_inputs().next().is_some(),
         "workflow does not accept --negative-prompt"
     );
-    let request = options.bind(spec, &port.contract.shape, prompt)?;
+    let mut request = options.bind(spec, &port.contract.shape, prompt)?;
+    if let Some(n) = options.samples(port.media.as_ref().and_then(|m| m.sample_rate_hz))? {
+        ensure!(
+            port.role == WorkflowOutputRole::Audio,
+            "audio length requires an audio output"
+        );
+        let name = control(spec, None, "audio_samples")?
+            .context("workflow does not accept an audio length")?;
+        request = request.with_input(name, Value::from_slice_i64(&[n], &[])?);
+    }
     let start = Instant::now();
     let outputs = engine.run_pipeline_outputs(request)?;
     profile.phase("workflow", start.elapsed());
@@ -259,6 +292,22 @@ fn write_images(
 mod tests {
     use super::*;
     use nxrt_metadata::{LiteralValue, ScalarValue, TensorContract, WorkflowBuilder};
+
+    #[test]
+    fn duration_uses_declared_rate_and_rejects_unrepresentable_samples() -> Result<()> {
+        let mut args = MediaArgs {
+            audio_seconds: Some(0.12501),
+            ..Default::default()
+        };
+        assert_eq!(args.samples(Some(16000))?, Some(2000));
+        assert_eq!(args.samples(Some(48000))?, Some(6000));
+        assert!(args.samples(None).is_err());
+        for seconds in [0., -1., 1e-8, f64::NAN, f64::INFINITY, f64::MAX] {
+            args.audio_seconds = Some(seconds);
+            assert!(args.samples(Some(16000)).is_err());
+        }
+        Ok(())
+    }
 
     #[test]
     fn media_role_and_prompt_are_independent_of_output_names() -> Result<()> {

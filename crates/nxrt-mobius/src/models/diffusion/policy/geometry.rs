@@ -1,4 +1,4 @@
-//! Bounded pixel requests for spatial latent diffusion.
+//! Bounded spatial and waveform requests for diffusion models.
 use super::*;
 use crate::state::RngDistribution;
 
@@ -185,5 +185,108 @@ impl ImageGeometry {
             &[],
         )?;
         Ok((checked, Some(ids)))
+    }
+}
+
+/// An audio request is measured in samples per channel. The denoiser
+/// operates on a whole number of downsampling blocks.
+#[derive(Clone, Copy)]
+pub struct WaveGeometry {
+    channels: usize,
+    alignment: usize,
+    maximum: usize,
+}
+
+impl WaveGeometry {
+    pub fn new(channels: usize, alignment: usize, maximum: usize) -> Result<Self> {
+        if channels == 0
+            || !alignment.is_power_of_two()
+            || !maximum.is_multiple_of(alignment)
+            || maximum / alignment < 3
+            || maximum > i32::MAX as usize
+            || maximum
+                .checked_mul(channels)
+                .is_none_or(|n| n > isize::MAX as usize / 4)
+        {
+            return Err(invalid(
+                "invalid waveform channel count, alignment or sample budget",
+            ));
+        }
+        Ok(Self {
+            channels,
+            alignment,
+            maximum,
+        })
+    }
+
+    fn padded(self, op: &mut OpBuilder<'_>, samples: &Value) -> Result<Value> {
+        // Validate before adding the round-up bias, even for INT64_MAX.
+        let safe = bounded_extent(op, samples, 3 * self.alignment, self.maximum)?;
+        let block = self.alignment as i64;
+        let biased = op.onnx("Add", &[(&safe).into(), Input::I64(block - 1)], &[])?;
+        let blocks = op.onnx("Div", &[(&biased).into(), Input::I64(block)], &[])?;
+        op.onnx("Mul", &[(&blocks).into(), Input::I64(block)], &[])
+    }
+
+    pub fn draw(self, limits: Limits) -> Result<Graph> {
+        let mut g = GraphBuilder::new(limits);
+        let seed = g.input("seed", DataType::Uint64, vec![])?;
+        let samples = g.input("audio_samples", DataType::Int64, vec![])?;
+        let mut op = g.ops();
+        let n = self.padded(&mut op, &samples)?;
+        let c = self.channels as i64;
+        let size = op.onnx("Mul", &[(&n).into(), Input::I64(c)], &[])?;
+        let n = op.reshape_to(&n, &[1])?;
+        let shape = concatenate_dims(&mut op, &[Input::Ints(&[1, c]), (&n).into()])?;
+        let root = op.philox_root(&seed)?;
+        let (noise, _) = op.philox_draw_sized(&root, &shape, &size, RngDistribution::Normal)?;
+        g.output("samples", &noise)?;
+        g.finish()
+    }
+
+    pub(super) fn check(self, g: &mut GraphBuilder, steps: &Value) -> Result<(Value, Value)> {
+        let n = g.symbol("padded_samples")?;
+        let wave = g.input("wave", F, vec![1.into(), self.channels.into(), n])?;
+        let samples = g.input("audio_samples", DataType::Int64, vec![])?;
+        let present = g.input("samples_present", DataType::Bool, vec![])?;
+        let mut op = g.ops();
+        let shape = op.shape(&wave)?;
+        let actual = column(&mut op, &shape, 2)?;
+        let requested = op.onnx(
+            "Where",
+            &[(&present).into(), (&samples).into(), (&actual).into()],
+            &[],
+        )?;
+        let padded = self.padded(&mut op, &requested)?;
+        let valid = op.onnx("Equal", &[(&padded).into(), (&actual).into()], &[])?;
+        let guard = valid_index(&mut op, &valid)?;
+        Ok((op.add(steps, &guard)?, requested))
+    }
+
+    /// Crop only after denoising. The sampling grid validated the length.
+    pub fn finish(self, limits: Limits) -> Result<Graph> {
+        let mut g = GraphBuilder::new(limits);
+        let n = g.symbol("padded_samples")?;
+        let raw = g.input("raw", F, vec![1.into(), self.channels.into(), n])?;
+        let samples = g.input("audio_samples", DataType::Int64, vec![])?;
+        let mut op = g.ops();
+        let end = op.reshape_to(&samples, &[1])?;
+        let prefix = op.onnx(
+            "Slice",
+            &[
+                (&raw).into(),
+                Input::Ints(&[0]),
+                (&end).into(),
+                Input::Ints(&[2]),
+            ],
+            &[],
+        )?;
+        let audio = op.onnx(
+            "Clip",
+            &[(&prefix).into(), Input::F32(-1.), Input::F32(1.)],
+            &[],
+        )?;
+        g.output("audio", &audio)?;
+        g.finish()
     }
 }
