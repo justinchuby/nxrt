@@ -14702,3 +14702,52 @@ fn metal_attention_simd_row_softmax_matches_scalar_rows() -> anyhow::Result<()> 
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "requires a built Drift v5 Metal backend"]
+fn metal_dense_prefill_keeps_adjacent_rows_independent() -> anyhow::Result<()> {
+    use nxrt_ir::{DataType, Node, NodeId, static_shape};
+
+    let device = metal_device()?;
+    // A partial final workgroup, with both paired and single-row dispatches.
+    for queries in [1026, 1027] {
+        let keys = 1024;
+        let dim = 512;
+        let mut graph = ir();
+        graph.set_opset_import(String::new(), 29);
+        let [q, k, v, y] = [queries, keys, keys, queries]
+            .map(|n| graph.create_value(DataType::Float32, static_shape([1, 1, n, dim])));
+        for id in [q, k, v] {
+            graph.add_input(id);
+        }
+        graph.add_output(y);
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "Attention",
+            vec![Some(q), Some(k), Some(v)],
+            vec![y],
+        ));
+        let executable = crate::drift::graph::compile(&device, &graph)?;
+        // Alternating logits +/-1, values +/-1. The weighted mean is +/-tanh(1).
+        let signs = |n: usize, scale: f32| {
+            (0..n * dim)
+                .map(|i| if i / dim % 2 == 0 { scale } else { -scale })
+                .collect::<Vec<_>>()
+        };
+        let query = shared(&device, &signs(queries, 1.0 / (dim as f32).sqrt()))?;
+        let key = shared(&device, &signs(keys, 1.0))?;
+        let value = shared(&device, &signs(keys, 1.0))?;
+        let mut out = device.allocate(queries * dim * 4, true)?;
+        device.execute(&[Dispatch {
+            executable: &executable,
+            inputs: &[
+                query.span(0..queries * dim * 4)?,
+                key.span(0..keys * dim * 4)?,
+                value.span(0..keys * dim * 4)?,
+            ],
+            outputs: &[out.span(0..queries * dim * 4)?],
+        }])?;
+        assert!(max_abs_difference(out.host_bytes()?, &signs(queries, 1f32.tanh())) < 1e-4);
+    }
+    Ok(())
+}
