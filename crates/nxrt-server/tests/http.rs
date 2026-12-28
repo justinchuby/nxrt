@@ -2977,7 +2977,7 @@ async fn native_core_fork_http_capacity_never_evicts_source_or_existing_sessions
                     body["error"]["message"]
                         .as_str()
                         .unwrap()
-                        .contains("forks never evict existing conversations"),
+                        .contains("Forks and resumes never evict existing conversations"),
                     "{body}"
                 );
                 assert!(body.get("id").is_none());

@@ -572,6 +572,44 @@ failure. Drop stale handles promptly to free space for the next cut.
 Other checkpoints, including independent exports of the same turn, stay
 bound to the previous owner.
 
+#### Release capacity between calls
+
+When the next input depends on external work, finish the current call and
+stop routing requests for that client ID. Retain the model handle and a
+current point. Use Host for an in-memory cut or opt into Disk at capture.
+
+```rust,ignore
+driver.park_checkpoint(&point).await?;
+// The registry and worker can now serve another conversation.
+let placement = driver.resume_checkpoint(&point, worker).await?;
+```
+
+Parking transfers the committed cut to the point. It gives up the name,
+closes the engine session and releases its worker slot. Only the point
+used for parking and its clones can restore that cut. They share one
+encoded payload, one grant and one right to resume. A second export
+cannot bring the old owner back. No session lease spans the wait.
+
+Resume on the same worker or another live worker of that model instance.
+The original name must be free. An occupied name, a full registry or a
+failed import leaves the point parked. Resume never overwrites or evicts
+another session. Reacquire the live version after resume. Branch permission
+is independent of this transfer.
+
+Keep the point until the new binding is confirmed. Dropping its last
+handle while parked discards the state. The point cannot pin a model
+against unloading or restore into a different model instance. Route
+clients through the host while parked. A request sent directly to the
+server may claim the vacant name for a new conversation.
+
+If close fails after detachment, `ParkedRetirementFailed` identifies
+the retired placement. Check that worker and resume on a healthy one.
+On disconnect, `point.is_parked()?` reports whether the cut is detached.
+A queued operation can still complete. Check the registry as well and
+retry after any outstanding transfer releases its lease.
+
+#### Branch on a peer
+
 A Rust host can also use the point to start an independent child on a
 different worker. This is useful when the source has no spare session slot.
 The peer reads the existing checkpoint and restores private state. No new
@@ -604,6 +642,8 @@ Choose the operation by source status and whether a current point exists.
 
 | Source | Operation | Protection after publication |
 |---|---|---|
+| Live, with a point | `park_checkpoint` releases the session slot. | Retain the point and model handle. |
+| Parked | `resume_checkpoint` binds a fresh placement under the original name. | The same point follows the resume. |
 | Live, with a point | `fork_checkpoint` restores a new child on a peer. | The point stays with the parent. |
 | Live, with a point | `migrate_checkpoint` imports that point under its original limits. | The same point follows the move. |
 | Live, without a point | `migrate_session` exports and imports under one lease. | Save a new point on the destination if needed. |

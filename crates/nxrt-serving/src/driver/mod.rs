@@ -80,7 +80,8 @@ enum LiveMigration {
 /// An opt-in, in-process backup of exactly one registered session revision.
 /// Clones share one payload and follow moves made through this point.
 /// The last handle releases its capacity. No worker or session lease is retained.
-/// Only the originating model instance may use it for migration or recovery.
+/// Only the originating model instance may transfer or resume its state.
+/// While parked, dropping the last handle discards the detached cut.
 #[derive(Clone)]
 pub struct SessionRecoveryPoint(Arc<SavedSession>);
 
@@ -96,9 +97,27 @@ struct SavedSession {
 
 struct RecoveryOwner {
     binding: ModelSessionPlacement,
-    revision: nxrt_engine::SessionRevision,
+    // None means this point alone owns the detached cut. Its last binding
+    // remains the model-instance identity and exclusive transfer lease key.
+    revision: Option<nxrt_engine::SessionRevision>,
     // Portability alone never grants an independent writer.
     branch: Result<(), nxrt_engine::SessionForkError>,
+}
+
+impl SessionRecoveryPoint {
+    /// True after detachment until successful resume, shared by all clones.
+    /// A false result does not prove that a live revision is still current.
+    pub fn is_parked(&self) -> anyhow::Result<bool> {
+        Ok(self.0.owner()?.revision.is_none())
+    }
+}
+
+impl RecoveryOwner {
+    fn is_current(&self) -> bool {
+        self.revision
+            .as_ref()
+            .is_some_and(|revision| revision.is_current())
+    }
 }
 
 impl SavedSession {
@@ -115,21 +134,47 @@ impl SavedSession {
         self.registry.validate_source(source)?;
         let owner = self.owner()?;
         anyhow::ensure!(
-            source.binding() == &owner.binding && owner.revision.is_current(),
+            source.binding() == &owner.binding && (owner.revision.is_none() || owner.is_current()),
             "session checkpoint is stale, obtain a new point from the current owner"
         );
         Ok(owner)
     }
 
-    fn publish_move(&self, source: &SessionLeaseGuard, next: RecoveryOwner) -> anyhow::Result<()> {
+    fn live_owner(
+        &self,
+        source: &SessionLeaseGuard,
+    ) -> anyhow::Result<std::sync::MutexGuard<'_, RecoveryOwner>> {
+        let owner = self.publication_owner(source)?;
+        anyhow::ensure!(owner.revision.is_some(), "resume the parked session first");
+        Ok(owner)
+    }
+
+    fn park(&self, source: &SessionLeaseGuard) -> anyhow::Result<()> {
+        let mut owner = self.live_owner(source)?;
+        self.registry.detach(&self.client_id, source)?;
+        owner.revision = None;
+        Ok(())
+    }
+
+    fn publish_move(
+        &self,
+        source: &SessionLeaseGuard,
+        binding: ModelSessionPlacement,
+        revision: nxrt_engine::SessionRevision,
+        branch: Result<(), nxrt_engine::SessionForkError>,
+    ) -> anyhow::Result<()> {
         let mut owner = self.publication_owner(source)?;
-        self.registry
-            .publish_migration(&self.client_id, source, next.binding.clone())?;
+        if owner.revision.is_none() {
+            self.registry.prepare_binding(self.client_id.clone())?(binding.clone());
+        } else {
+            self.registry
+                .publish_migration(&self.client_id, source, binding.clone())?;
+        }
         // A move may restrict the captured rights, never extend them.
-        owner.binding = next.binding;
-        owner.revision = next.revision;
+        owner.binding = binding;
+        owner.revision = Some(revision);
         if owner.branch.is_ok() {
-            owner.branch = next.branch;
+            owner.branch = branch;
         }
         Ok(())
     }
@@ -995,7 +1040,7 @@ impl EngineDriver {
     ) -> anyhow::Result<()> {
         self.validate_session_binding(source.binding())?;
         registry.validate_source(&source)?;
-        registry.check_fork(&child_id)?;
+        registry.check_binding(&child_id)?;
         let worker = source.placement().worker;
         let reservation = self.workers.reserve_session_on(worker)?;
         let (response, rx) = oneshot::channel();
@@ -1236,18 +1281,97 @@ impl EngineDriver {
         let point = &point.0;
         let owner = point.owner()?;
         self.validate_session_binding(&owner.binding)?;
+        anyhow::ensure!(
+            owner.revision.is_some(),
+            "session is parked, call resume_checkpoint before using the live session"
+        );
         let source = point
             .registry
             .acquire(owner.binding.clone(), &point.client_id)?;
         anyhow::ensure!(
-            owner.revision.is_current(),
+            owner.is_current(),
             "session checkpoint is stale. Use a point for the last committed revision or rebuild the session"
         );
         if let SessionImport::Fork { child_id } = action {
             owner.branch.clone()?;
-            point.registry.check_fork(child_id)?;
+            point.registry.check_binding(child_id)?;
         }
         Ok(source)
+    }
+
+    /// Detach the current cut and close its live session. Keep a point handle
+    /// until resume. Neither a worker slot nor the client ID is reserved while
+    /// parked. Quiesce routing for this ID before giving it up.
+    ///
+    /// After detachment, even a lost close acknowledgement leaves the point
+    /// parked. Inspect [SessionRecoveryPoint::is_parked] after a disconnect.
+    pub async fn park_checkpoint(
+        &self,
+        point: &SessionRecoveryPoint,
+    ) -> Result<(), SessionMigrationError> {
+        let prepare = async {
+            let source = self.lease_checkpoint(point, &SessionImport::Move)?;
+            let placement = source.placement();
+            let accounting = self
+                .workers
+                .worker(placement.worker)?
+                .session_close_accounting();
+            let permit = self
+                .session_commands(placement)?
+                .reserve_owned()
+                .await
+                .context("source stopped before parking, recover on a surviving worker")?;
+            let (response, closed) = oneshot::channel();
+            // No suspension or fallible work between detachment and dispatch.
+            // Close retains the lease until the old owner has finished.
+            point.0.park(&source)?;
+            permit.send(DriverCommand::CloseSession {
+                lease: source,
+                accounting,
+                response,
+            });
+            Ok((placement, closed))
+        };
+        let (source_placement, closed) = prepare.await.map_err(SessionMigrationError::Refused)?;
+        closed
+            .await
+            .context("source worker stopped before confirming close")
+            .and_then(|result| result)
+            .map_err(|error| SessionMigrationError::ParkedRetirementFailed {
+                source_placement,
+                error,
+            })
+    }
+
+    /// Restore a parked cut on any live worker in this model instance.
+    /// Publication requires the original name to be free and never evicts.
+    /// A refused restore keeps the point parked. After dispatch, publication
+    /// may finish even if the caller disconnects.
+    pub async fn resume_checkpoint(
+        &self,
+        point: &SessionRecoveryPoint,
+        target: WorkerId,
+    ) -> Result<SessionPlacement, SessionMigrationError> {
+        let prepare = || -> anyhow::Result<_> {
+            let saved = &point.0;
+            let owner = saved.owner()?;
+            self.validate_session_binding(&owner.binding)?;
+            anyhow::ensure!(
+                owner.revision.is_none(),
+                "checkpoint is not parked, inspect placement or park the current cut first"
+            );
+            // Only one clone may read a Disk cursor or publish this cut.
+            let source = saved
+                .registry
+                .acquire_unpublished(owner.binding.clone(), &saved.client_id)?;
+            saved.registry.check_binding(&saved.client_id)?;
+            Ok((source, self.workers.reserve_session_on(target)?))
+        };
+        let (source, reservation) = prepare().map_err(SessionMigrationError::Refused)?;
+        let (_, placement) = self
+            .import_session(point, source, reservation, SessionImport::Move)
+            .await?;
+        Ok(placement)
     }
 
     /// Restore a current checkpoint as an independent session on a live peer.

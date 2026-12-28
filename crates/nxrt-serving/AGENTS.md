@@ -10,6 +10,7 @@ Follow the repository [rules](../../RULES.md), especially the layer boundaries i
 - Transport-independent model discovery, cache publication, lazy loading, warmup, eviction and shutdown.
 - Engine owner threads, worker selection, admission and backfill, session placement and leases, cancellation, streaming and execution snapshots.
 - Publish session forks on the worker holding the source lease. For a checkpoint fork, pass that lease to the peer through private restore and publication. Keep registry decisions synchronous and release unpublished children before reporting refusal.
+- Detach an idle session only under its live lease. A parked checkpoint owns the cut without reserving a name or worker. Resume through non-evicting publication.
 - Publish recovery on the destination worker. Only the restored point follows placement, even if its caller disconnects.
 - Shared generation defaults, request preparation, tool constraints, multimodal contracts and realtime state transitions.
 

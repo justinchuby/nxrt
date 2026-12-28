@@ -994,7 +994,7 @@ pub(super) fn handle_driver_command(
 
                 // Keep the final cancellation check and publication together.
                 // A late disconnect cannot roll back a visible binding.
-                let refusal = match registry.prepare_fork(child_id) {
+                let refusal = match registry.prepare_binding(child_id) {
                     Ok(publish) if !response.is_closed() => {
                         committed.persist();
                         publish(binding);
@@ -1091,7 +1091,7 @@ pub(super) fn handle_driver_command(
                     archive,
                     owner: Mutex::new(RecoveryOwner {
                         binding: source.binding().clone(),
-                        revision,
+                        revision: Some(revision),
                         branch: engine.check_session_branch_policy(id),
                     }),
                 }));
@@ -1149,21 +1149,14 @@ pub(super) fn handle_driver_command(
                                     engine.observe_workflow_session_revision(session)?
                                 }
                             };
-                            point.0.publish_move(
-                                &source,
-                                RecoveryOwner {
-                                    binding,
-                                    revision,
-                                    branch,
-                                },
-                            )
+                            point.0.publish_move(&source, binding, revision, branch)
                         }
                         SessionImport::Fork { child_id } => {
                             // The parent lease spans import and publication. Do
                             // not move the point or retire the parent.
-                            let owner = point.0.publication_owner(&source)?;
+                            let owner = point.0.live_owner(&source)?;
                             owner.branch.clone()?;
-                            let publish = point.0.registry.prepare_fork(child_id)?;
+                            let publish = point.0.registry.prepare_binding(child_id)?;
                             anyhow::ensure!(
                                 !response.is_closed(),
                                 "checkpoint fork cancelled before publication"

@@ -94,8 +94,8 @@ pub enum SessionRegistryError {
     /// any turn in flight ends — which is why it is reported as a resource
     /// limit the caller may retry, not as a permanent rejection.
     AtCapacity { bound: usize },
-    /// Fork publication preserves all existing conversations, even idle ones.
-    ForkAtCapacity { bound: usize },
+    /// Publication without eviction preserves all existing conversations, even idle ones.
+    NoVacancy { bound: usize },
     /// The client id is already bound. Callers that mint their own id mint a
     /// fresh one; callers that take an id from a client use
     /// the atomic claim path, which resolves the collision instead.
@@ -110,9 +110,9 @@ impl fmt::Display for SessionRegistryError {
                 formatter,
                 "all {bound} sessions are at capacity with a turn in flight; retry once one ends"
             ),
-            Self::ForkAtCapacity { bound } => write!(
+            Self::NoVacancy { bound } => write!(
                 formatter,
-                "fork would exceed the server session limit {bound}; close an unused session or raise --max-sessions; forks never evict existing conversations"
+                "server session limit {bound} reached. Close an unused session or raise --max-sessions. Forks and resumes never evict existing conversations"
             ),
             Self::AlreadyBound => formatter.write_str("session id is already bound"),
         }
@@ -290,7 +290,8 @@ impl SessionRegistry {
         Ok(())
     }
 
-    /// Lease a newly opened placement before it is published or discarded.
+    /// Serialize an unregistered placement during opening, disposal or
+    /// restoration of a parked point. The lease alone cannot publish it.
     pub(crate) fn acquire_unpublished(
         &self,
         binding: ModelSessionPlacement,
@@ -323,24 +324,24 @@ impl SessionRegistry {
         Ok(evicted)
     }
 
-    /// Reject a known conflict before allocating a child. This snapshot
-    /// reserves nothing, so publication must still call prepare_fork.
-    pub(crate) fn check_fork(&self, client_id: &str) -> Result<(), SessionRegistryError> {
-        self.fork_slot(client_id).map(drop)
+    /// Reject a known conflict before allocating a session. This snapshot
+    /// reserves nothing, so publication must still call prepare_binding.
+    pub(crate) fn check_binding(&self, client_id: &str) -> Result<(), SessionRegistryError> {
+        self.vacant_slot(client_id).map(drop)
     }
 
     /// Reserve a publication decision without evicting any conversation.
     /// The closure holds the registry lock. Only check cancellation and
     /// publish here. Drop it before running any cleanup or sending a reply.
-    pub(crate) fn prepare_fork(
+    pub(crate) fn prepare_binding(
         &self,
         client_id: String,
     ) -> Result<impl FnOnce(ModelSessionPlacement) + '_, SessionRegistryError> {
-        let mut inner = self.fork_slot(&client_id)?;
+        let mut inner = self.vacant_slot(&client_id)?;
         Ok(move |binding| inner.bind(client_id, binding))
     }
 
-    fn fork_slot(
+    fn vacant_slot(
         &self,
         client_id: &str,
     ) -> Result<std::sync::MutexGuard<'_, SessionRegistryInner>, SessionRegistryError> {
@@ -349,11 +350,20 @@ impl SessionRegistry {
             return Err(SessionRegistryError::AlreadyBound);
         }
         if inner.sessions.len() >= self.max_sessions {
-            return Err(SessionRegistryError::ForkAtCapacity {
+            return Err(SessionRegistryError::NoVacancy {
                 bound: self.max_sessions,
             });
         }
         Ok(inner)
+    }
+
+    /// Detach only the exact placement protected by this transfer lease.
+    pub(crate) fn detach(&self, client_id: &str, source: &SessionLeaseGuard) -> anyhow::Result<()> {
+        self.validate_source(source)?;
+        let mut inner = self.lock()?;
+        inner.transfer_entry(client_id, source)?;
+        inner.unbind(client_id);
+        Ok(())
     }
 
     pub(crate) fn publish_migration(
@@ -364,9 +374,7 @@ impl SessionRegistry {
     ) -> anyhow::Result<()> {
         self.validate_source(source)?;
         let mut inner = self.lock()?;
-        let entry = inner.sessions.get_mut(client_id).filter(|entry| &entry.binding == source.binding())
-            .ok_or_else(|| anyhow::anyhow!("session binding changed before migration publication; leave the source in place and refresh its placement"))?;
-        entry.binding = destination;
+        inner.transfer_entry(client_id, source)?.binding = destination;
         Ok(())
     }
 
@@ -503,6 +511,21 @@ impl SessionRegistry {
 }
 
 impl SessionRegistryInner {
+    fn transfer_entry(
+        &mut self,
+        client_id: &str,
+        source: &SessionLeaseGuard,
+    ) -> anyhow::Result<&mut SessionEntry> {
+        self.sessions
+            .get_mut(client_id)
+            .filter(|entry| &entry.binding == source.binding())
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "session binding changed before transfer publication, refresh its placement"
+                )
+            })
+    }
+
     /// Record an access and report the binding, or `None` if unbound.
     fn touch(&mut self, client_id: &str) -> Option<ModelSessionPlacement> {
         if !self.sessions.contains_key(client_id) {
@@ -1210,7 +1233,7 @@ mod tests {
             let registry = SessionRegistry::with_local_gauge(2, &counter);
             registry.insert("source".into(), binding(1)).unwrap();
             let worker = registry.clone();
-            worker.prepare_fork("child".into()).unwrap()(binding(2));
+            worker.prepare_binding("child".into()).unwrap()(binding(2));
             drop(registry);
             assert_eq!(live(&counter), 2);
             drop(worker);
@@ -1521,15 +1544,15 @@ mod tests {
         registry.insert("source".into(), source.clone()).unwrap();
         registry.insert("other".into(), other.clone()).unwrap();
         assert!(matches!(
-            registry.prepare_fork("child".into()),
-            Err(SessionRegistryError::ForkAtCapacity { bound: 2 })
+            registry.prepare_binding("child".into()),
+            Err(SessionRegistryError::NoVacancy { bound: 2 })
         ));
         assert_eq!(registry.get("source").unwrap(), Some(source));
         assert_eq!(registry.get("other").unwrap(), Some(other));
         assert_eq!(registry.len(), 2);
         assert_eq!(counter.load(std::sync::atomic::Ordering::SeqCst), 2);
         drop(registry.take_for_close("other").unwrap());
-        registry.prepare_fork("child".into()).unwrap()(binding(3));
+        registry.prepare_binding("child".into()).unwrap()(binding(3));
         assert_eq!(registry.len(), 2);
         assert_eq!(counter.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
@@ -1549,7 +1572,7 @@ mod tests {
                 tasks.push(scope.spawn(move || {
                     barrier.wait();
                     registry
-                        .prepare_fork(format!("child-{id}"))
+                        .prepare_binding(format!("child-{id}"))
                         .map(|publish| publish(binding(id)))
                 }));
             }
@@ -1563,7 +1586,7 @@ mod tests {
         assert_eq!(
             outcomes
                 .iter()
-                .filter(|r| matches!(r, Err(SessionRegistryError::ForkAtCapacity { bound: 2 })))
+                .filter(|r| matches!(r, Err(SessionRegistryError::NoVacancy { bound: 2 })))
                 .count(),
             1
         );

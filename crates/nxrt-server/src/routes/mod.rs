@@ -912,7 +912,7 @@ fn map_model_load_error(id: &str, error: anyhow::Error) -> ApiError {
 /// capacity" one answer rather than two.
 pub(crate) fn session_registry_failure(error: SessionRegistryError) -> ApiError {
     match error {
-        SessionRegistryError::AtCapacity { .. } | SessionRegistryError::ForkAtCapacity { .. } => {
+        SessionRegistryError::AtCapacity { .. } | SessionRegistryError::NoVacancy { .. } => {
             ApiError::too_many_requests(error.to_string())
         }
         SessionRegistryError::Poisoned | SessionRegistryError::AlreadyBound => {

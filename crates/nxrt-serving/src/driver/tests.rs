@@ -998,6 +998,281 @@ mod admission_tests {
     }
 
     #[tokio::test]
+    #[ignore = "explicit 60-second idle trace"]
+    async fn portable_park_during_tool_wait() -> anyhow::Result<()> {
+        let mut config = nxrt_engine::EngineConfig {
+            native_max_sessions: 1,
+            native_state_files: nxrt_engine::NativeStateFilePolicy::Required,
+            ..Default::default()
+        };
+        config.limits.disk_spill_limit = Some(ResourceLimit::Bytes(1024 * 1024));
+        let driver = decoder_workers_with_config(2, config)?;
+        let registry = SessionRegistry::new(2);
+        let target = WorkerId::new(1);
+        let register = |id: &str, worker| {
+            driver.register_session(&registry, id.to_owned(), Some(worker), None)
+        };
+        let mut prompt = vec![1];
+        for (id, worker) in [("resident", WorkerId::PRIMARY), ("offload", target)] {
+            assert!(register(id, worker).await?.evicted.is_none());
+            let tokens = session_turn(&driver, &registry, id, vec![1]).await?;
+            if id == "resident" {
+                prompt.extend(tokens);
+            } else {
+                assert_eq!(tokens, prompt[1..]);
+            }
+        }
+        prompt.push(1);
+        let point = driver
+            .checkpoint_session(
+                registry.clone(),
+                "offload".into(),
+                SessionTransferLimits {
+                    storage: SessionTransferStorage::Disk,
+                    ..Default::default()
+                },
+            )
+            .await?;
+        driver.park_checkpoint(&point).await?;
+        let start = tokio::time::Instant::now();
+        assert_eq!(driver.worker_statuses()[1].worker.live_sessions, 0);
+        assert!(register("other", target).await?.evicted.is_none());
+        let other = session_turn(&driver, &registry, "other", vec![1]).await?;
+        assert_eq!(other, prompt[1..prompt.len() - 1]);
+        driver
+            .close_session(registry.take_for_close("other")?)
+            .await?;
+        let wait = Duration::from_secs(60);
+        assert!(start.elapsed() < wait);
+        tokio::time::sleep_until(start + wait).await;
+        assert_eq!(registry.leases().held(), 0);
+        assert_eq!(driver.worker_statuses()[0].worker.live_sessions, 1);
+        assert_eq!(driver.worker_statuses()[1].worker.live_sessions, 0);
+        let disk = driver.resource_snapshot().await?.disk_spill.unwrap().used;
+        assert_eq!(disk, point.retained_bytes());
+        let restored = driver.resume_checkpoint(&point, target).await?;
+        assert_eq!(
+            driver.session_token_count(restored).await?,
+            prompt.len() - 1
+        );
+        let (resident, resumed) = tokio::join!(
+            session_turn(&driver, &registry, "resident", prompt.clone()),
+            session_turn(&driver, &registry, "offload", prompt),
+        );
+        let tokens = resumed?;
+        assert_eq!(resident?, tokens);
+        eprintln!(
+            "60s wait, resident slots 1, parked slots 0, checkpoint {disk} B, next IDs {tokens:?}"
+        );
+        driver.shutdown();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn portable_park_releases_the_only_slot_for_peer_work_and_retries() -> anyhow::Result<()>
+    {
+        let mut config = nxrt_engine::EngineConfig {
+            native_max_sessions: 1,
+            native_state_files: nxrt_engine::NativeStateFilePolicy::Required,
+            ..Default::default()
+        };
+        config.limits.disk_spill_limit = Some(ResourceLimit::Bytes(1024 * 1024));
+        for (driver, storage) in [
+            (
+                decoder_workers_with_config(1, config)?,
+                SessionTransferStorage::Disk,
+            ),
+            (portable_driver(1)?, SessionTransferStorage::Host),
+        ] {
+            let registry = SessionRegistry::new(1);
+            let target = WorkerId::PRIMARY;
+            let register = |name: &str| {
+                driver.register_session(&registry, name.to_owned(), Some(target), None)
+            };
+            let parent = register("idle").await?.binding;
+            let mut prompt = vec![1];
+            prompt.extend(session_turn(&driver, &registry, "idle", vec![1]).await?);
+            prompt.push(1);
+            let save = || {
+                driver.checkpoint_session(
+                    registry.clone(),
+                    "idle".into(),
+                    SessionTransferLimits {
+                        storage,
+                        ..Default::default()
+                    },
+                )
+            };
+            let point = save().await?;
+            let other = save().await?;
+            let bytes = point.retained_bytes();
+            let copy = point.clone();
+            let busy = registry.acquire(parent.clone(), "idle")?;
+            assert!(driver.park_checkpoint(&point).await.is_err());
+            drop(busy);
+            assert!(!point.is_parked()?);
+            assert!(driver.resume_checkpoint(&point, target).await.is_err());
+            driver.park_checkpoint(&point).await?;
+            assert!(copy.is_parked()?);
+            assert!(registry.is_empty());
+            assert_eq!(registry.leases().held(), 0);
+            assert_eq!(driver.worker_statuses()[0].worker.live_sessions, 0);
+            assert!(driver.resume_checkpoint(&other, target).await.is_err());
+            assert!(driver.park_checkpoint(&other).await.is_err());
+            assert!(driver.migrate_checkpoint(&copy, target).await.is_err());
+            drop(other);
+            drop(point);
+            assert_eq!(copy.retained_bytes(), bytes);
+            if storage == SessionTransferStorage::Disk {
+                assert_eq!(
+                    driver.resource_snapshot().await?.disk_spill.unwrap().used,
+                    bytes
+                );
+            }
+
+            let peer = register("peer").await?.binding;
+            let first = session_turn(&driver, &registry, "peer", vec![1]).await?;
+            assert_eq!(first, prompt[1..prompt.len() - 1]);
+            let expected = session_turn(&driver, &registry, "peer", prompt.clone()).await?;
+            let err = driver.resume_checkpoint(&copy, target).await.unwrap_err();
+            assert!(matches!(err, SessionMigrationError::Refused(ref e)
+                if matches!(e.downcast_ref(), Some(crate::session::SessionRegistryError::NoVacancy { bound: 1 }))));
+            assert_eq!(registry.inspect_placement("peer")?, Some(peer));
+            assert!(copy.is_parked()?);
+            driver
+                .close_session(registry.take_for_close("peer")?)
+                .await?;
+
+            let restored = driver.resume_checkpoint(&copy, target).await?;
+            assert_ne!(parent.placement(), restored);
+            assert!(!copy.is_parked()?);
+            assert_eq!(
+                driver.session_token_count(restored).await?,
+                prompt.len() - 1
+            );
+            assert_eq!(
+                session_turn(&driver, &registry, "idle", prompt).await?,
+                expected
+            );
+            assert!(
+                driver
+                    .park_checkpoint(&copy)
+                    .await
+                    .unwrap_err()
+                    .to_string()
+                    .contains("stale")
+            );
+            assert_eq!(
+                registry.inspect_placement("idle")?,
+                Some(driver.binding(restored))
+            );
+            drop(copy);
+            if storage == SessionTransferStorage::Disk {
+                assert_eq!(
+                    driver.resource_snapshot().await?.disk_spill.unwrap().used,
+                    0
+                );
+            }
+            driver.shutdown();
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn portable_park_serializes_clones_despite_lost_replies_and_name_reuse()
+    -> anyhow::Result<()> {
+        let driver = portable_decoder(2)?;
+        let registry = SessionRegistry::new(2);
+        let primary = WorkerId::PRIMARY;
+        let peer = WorkerId::new(1);
+        let register =
+            |worker| driver.register_session(&registry, "idle".into(), Some(worker), None);
+        let parent = register(primary).await?.binding;
+        session_turn(&driver, &registry, "idle", vec![1]).await?;
+        let point = driver
+            .checkpoint_session(registry.clone(), "idle".into(), Default::default())
+            .await?;
+        let copy = point.clone();
+        let blocked = block_worker(&driver).await;
+        tokio::select! {
+            biased;
+            result = driver.park_checkpoint(&point) => panic!("blocked close finished: {result:?}"),
+            () = std::future::ready(()) => {}
+        }
+        assert!(copy.is_parked()?);
+        assert!(registry.is_empty());
+        assert!(registry.leases().is_held(&parent));
+        assert!(driver.resume_checkpoint(&copy, peer).await.is_err());
+        blocked.send(()).unwrap();
+        wait_for_prior_commands(&driver).await;
+        assert_eq!(driver.worker_statuses()[0].worker.live_sessions, 0);
+
+        let blocked = block_worker(&driver).await;
+        let mut queued = std::pin::pin!(driver.resume_checkpoint(&point, primary));
+        tokio::select! {
+            biased;
+            result = &mut queued => panic!("blocked import finished: {result:?}"),
+            () = std::future::ready(()) => {}
+        }
+        assert!(driver.resume_checkpoint(&copy, peer).await.is_err());
+        let winner = register(peer).await?.binding;
+        blocked.send(()).unwrap();
+        assert!(matches!(
+            queued.await,
+            Err(SessionMigrationError::Refused(_))
+        ));
+        assert!(copy.is_parked()?);
+        assert_eq!(driver.worker_statuses()[0].worker.live_sessions, 0);
+        assert!(driver.resume_checkpoint(&point, primary).await.is_err());
+        assert_eq!(registry.inspect_placement("idle")?, Some(winner));
+        driver
+            .close_session(registry.take_for_close("idle")?)
+            .await?;
+
+        let blocked = block_worker(&driver).await;
+        tokio::select! {
+            biased;
+            result = driver.resume_checkpoint(&copy, primary) => panic!("blocked import finished: {result:?}"),
+            () = std::future::ready(()) => {}
+        }
+        blocked.send(()).unwrap();
+        wait_for_prior_commands(&driver).await;
+        assert!(!point.is_parked()?);
+        assert_eq!(registry.len(), 1);
+        assert_eq!(registry.leases().held(), 0);
+        assert!(driver.resume_checkpoint(&copy, peer).await.is_err());
+        // Crash between detachment and close. A lost close acknowledgement
+        // must identify the parked cut, never invite a second detachment.
+        let blocked = block_worker(&driver).await;
+        driver
+            .workers
+            .sender_for(primary)?
+            .send(DriverCommand::Panic)
+            .await
+            .unwrap();
+        let mut parking = std::pin::pin!(driver.park_checkpoint(&point));
+        tokio::select! {
+            biased;
+            result = &mut parking => panic!("blocked close finished: {result:?}"),
+            () = std::future::ready(()) => {}
+        }
+        assert!(copy.is_parked()?);
+        blocked.send(()).unwrap();
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(5), parking).await?,
+            Err(SessionMigrationError::ParkedRetirementFailed { .. })
+        ));
+        let restored = driver.resume_checkpoint(&copy, peer).await?;
+        assert_eq!(
+            registry.inspect_placement("idle")?,
+            Some(driver.binding(restored))
+        );
+        assert_eq!(driver.session_token_count(restored).await?, 3);
+        driver.shutdown();
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn portable_peer_branch_keeps_parent_cut_until_the_parent_advances() -> anyhow::Result<()>
     {
         let decoder = decoder_workers_with_config(
@@ -1065,7 +1340,7 @@ mod admission_tests {
             assert!(registry.inspect_placement("full")?.is_none());
             assert_eq!(driver.worker_statuses()[1].worker.live_sessions, 1);
             let next = session_turn(&driver, &registry, "child", prompt.clone()).await?;
-            assert!(point.0.owner()?.revision.is_current());
+            assert!(point.0.owner()?.is_current());
             assert_eq!(driver.session_token_count(from).await?, prompt.len() - 1);
             assert_eq!(
                 session_turn(&driver, &registry, "parent", prompt).await?,
@@ -1131,7 +1406,7 @@ mod admission_tests {
                 ("child", Some(SessionRegistryError::AlreadyBound))
                     | (
                         "overflow",
-                        Some(SessionRegistryError::ForkAtCapacity { bound: 2 })
+                        Some(SessionRegistryError::NoVacancy { bound: 2 })
                     )
             ));
             assert!(!registry.leases().is_held(&parent.binding));
@@ -1233,6 +1508,8 @@ mod admission_tests {
         let point = driver
             .checkpoint_session(registry.clone(), "parent".into(), Default::default())
             .await?;
+        driver.park_checkpoint(&point).await?;
+        driver.resume_checkpoint(&point, WorkerId::PRIMARY).await?;
         for target in [WorkerId::new(1), WorkerId::PRIMARY] {
             let err = driver
                 .fork_checkpoint(&point, target, "child".into())
@@ -1411,7 +1688,7 @@ mod admission_tests {
                 "lost cleanup before queue admission"
             );
         }
-        assert!(point.0.owner()?.revision.is_current());
+        assert!(point.0.owner()?.is_current());
         assert_eq!(driver.worker_statuses()[0].worker.live_sessions, 2);
         drop(permits);
         drop(commands);
@@ -1422,7 +1699,7 @@ mod admission_tests {
         })
         .await
         .context("pending closes did not reach the owner")?;
-        assert!(!point.0.owner()?.revision.is_current());
+        assert!(!point.0.owner()?.is_current());
         assert_eq!(driver.worker_statuses()[0].worker.live_sessions, 0);
         for old in [first, second] {
             assert!(driver.session_token_count(old).await.is_err());
@@ -1640,7 +1917,7 @@ mod admission_tests {
             .await?;
         finish(anonymous).await?;
         assert_eq!(driver.native_session_version(&lease).await?, before);
-        assert!(point.0.owner()?.revision.is_current());
+        assert!(point.0.owner()?.is_current());
         assert_eq!(driver.worker_statuses()[0].worker.live_sessions, 1);
         drop(lease);
         let refusal = driver.migrate_checkpoint(&point, target).await.unwrap_err();
@@ -1649,7 +1926,7 @@ mod admission_tests {
         );
         let lease = registry.acquire(driver.binding(source), "source")?;
         assert_eq!(driver.native_session_version(&lease).await?, before);
-        assert!(point.0.owner()?.revision.is_current());
+        assert!(point.0.owner()?.is_current());
         drop(lease);
         fail_owner(&driver, source.worker).await?;
         let refusal = driver.recover_session(&point, target).await.unwrap_err();
@@ -1738,7 +2015,7 @@ mod admission_tests {
             DriverFailureKind::SessionConflict
         );
         assert!(rejected.committed_version().is_none());
-        assert!(saved.0.owner()?.revision.is_current());
+        assert!(saved.0.owner()?.is_current());
         let (turn, receipt) = submit(current).await?;
         let result = finish(turn).await?;
         assert_eq!(result.prefix_cache_hit_len, 1);
@@ -1748,7 +2025,7 @@ mod admission_tests {
             receipt.committed_version(),
             Some(driver.native_session_version(&lease()).await?)
         );
-        assert!(!saved.0.owner()?.revision.is_current());
+        assert!(!saved.0.owner()?.is_current());
         driver.shutdown();
         Ok(())
     }
@@ -4042,7 +4319,7 @@ mod native_fork_publication_tests {
             result = &mut pending => panic!("unexpected publication: {result:?}"),
             _ = tokio::task::yield_now() => {}
         }
-        let gate = state.sessions.prepare_fork("gate".into())?;
+        let gate = state.sessions.prepare_binding("gate".into())?;
         release.send(()).unwrap();
         tokio::time::timeout(Duration::from_secs(10), async {
             while live() != 2 {
