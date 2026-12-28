@@ -153,6 +153,7 @@ enum Route {
     Fresh,
     Full,
     Delta,
+    Stream,
 }
 
 fn cpu_engine(dir: &Path) -> anyhow::Result<Engine> {
@@ -188,6 +189,7 @@ fn trace(dir: &Path, route: Route) -> anyhow::Result<()> {
     let mut evaluated = 0;
     let mut reused = 0;
     crate::generation_payload::history::HISTORY_WRITES.set(0);
+    crate::generation_payload::history::STREAM_HISTORY_CHECKS.set(0);
     for turn in 0..TURNS {
         let delta: Vec<TokenId> = (0..WIDTH).map(|i| ((turn >> i) & 1) as TokenId).collect();
         let prior = history.len() - 1;
@@ -199,6 +201,17 @@ fn trace(dir: &Path, route: Route) -> anyhow::Result<()> {
                 }
                 input_bytes += std::mem::size_of_val(history.as_slice());
                 engine.generate_in_session(id, request(history.clone(), SessionPromptMode::Full))?
+            }
+            Route::Stream => {
+                input_bytes += std::mem::size_of_val(delta.as_slice());
+                engine.generate_committed_stream_with_tool_policy_callbacks(
+                    Some(id),
+                    request(delta, SessionPromptMode::Append),
+                    ToolCallPolicy::Disabled,
+                    crate::pipeline::StreamingGenerationControl::new(),
+                    None,
+                    None,
+                )?
             }
             Route::Delta => {
                 input_bytes += std::mem::size_of_val(delta.as_slice());
@@ -243,7 +256,7 @@ fn trace(dir: &Path, route: Route) -> anyhow::Result<()> {
         base = next;
     }
     let all = TURNS * INITIAL + (WIDTH + 1) * TURNS * (TURNS + 1) / 2;
-    let input = if matches!(route, Route::Delta) {
+    let input = if matches!(route, Route::Delta | Route::Stream) {
         TURNS * WIDTH
     } else {
         all
@@ -263,8 +276,13 @@ fn trace(dir: &Path, route: Route) -> anyhow::Result<()> {
         "{route:?}: input={input_bytes} B, evaluated={evaluated}, reused={reused}, history writes={} B",
         writes * size_of::<TokenId>()
     );
+    if matches!(route, Route::Stream) {
+        let checks = crate::generation_payload::history::STREAM_HISTORY_CHECKS.get();
+        eprintln!("Streaming history checks: {checks} IDs");
+        assert_eq!(checks, INITIAL + 1 + TURNS * (WIDTH + 1));
+    }
     match route {
-        Route::Delta => assert_eq!(writes, INITIAL + 1 + TURNS * (WIDTH + 1)),
+        Route::Delta | Route::Stream => assert_eq!(writes, INITIAL + 1 + TURNS * (WIDTH + 1)),
         Route::Fresh | Route::Full => assert_eq!(writes, all + TURNS),
     }
     Ok(())
@@ -381,7 +399,7 @@ fn portable_decoder_cut_preserves_scope_and_refuses_destination_eviction() -> an
 #[test]
 fn a_hundred_tool_results_match_fresh_kv_after_a_32k_prompt() -> anyhow::Result<()> {
     let dir = long_fixture(content_dependent_kv_fixture)?;
-    for route in [Route::Fresh, Route::Full, Route::Delta] {
+    for route in [Route::Fresh, Route::Full, Route::Delta, Route::Stream] {
         trace(dir.path(), route)?;
     }
     Ok(())
@@ -545,6 +563,74 @@ fn eight_forks_share_one_32k_active_cut_until_the_last_owner_drops() -> anyhow::
     engine.generate_native_at_version(base, request(vec![0], SessionPromptMode::Append), None)?;
     prompt.extend([0, 0]);
     assert_causal_state(&engine, source, &prompt, 0);
+    Ok(())
+}
+
+#[test]
+fn streamed_delta_aborts_before_commit_and_detaches_from_pinned_history() -> anyhow::Result<()> {
+    use crate::pipeline::{GenerationBoundary, GenerationControl, StreamingGenerationControl};
+    let dir = long_fixture(causal_graph)?;
+    let mut engine = cpu_engine(dir.path())?;
+    let id = engine.create_session()?;
+    engine.generate_in_session(id, request(vec![0, 0, 0], SessionPromptMode::Full))?;
+    let append = |engine: &mut Engine, ids: Vec<TokenId>, steps, control| {
+        let mut turn = request(ids, SessionPromptMode::Append);
+        turn.options.max_new_tokens = steps;
+        engine.generate_committed_stream_with_tool_policy_callbacks(
+            Some(id),
+            turn,
+            ToolCallPolicy::Disabled,
+            control,
+            None,
+            None,
+        )
+    };
+    append(&mut engine, vec![0], 1, StreamingGenerationControl::new())?;
+    let address = engine.native_sessions[&id].tokens.as_ptr();
+    let base = engine.native_session_version(id)?;
+    let abort = GenerationControl::new()
+        .with_checkpoint(|boundary| {
+            if boundary == GenerationBoundary::BeforeSemanticCommit {
+                anyhow::bail!("reject staged first batch");
+            }
+            Ok(())
+        })
+        .into_streaming()?;
+    let error = append(&mut engine, vec![1], 1, abort).unwrap_err();
+    assert!(
+        format!("{error:#}").contains("reject staged first batch"),
+        "{error:#}"
+    );
+    assert_eq!(engine.native_session_version(id)?, base);
+    assert_causal_state(&engine, id, &[0; 5], 0);
+    append(&mut engine, vec![0], 1, StreamingGenerationControl::new())?;
+    assert_eq!(engine.native_sessions[&id].tokens.as_ptr(), address);
+    assert_causal_state(&engine, id, &[0; 7], 0);
+
+    let saved = engine.checkpoint_native_session(id)?;
+    let plan = engine.prepare_session_fork(id, saved.position())?;
+    let sibling = engine.fork_session(plan)?;
+    let result = append(
+        &mut engine,
+        vec![1, 1],
+        3,
+        StreamingGenerationControl::new(),
+    )?;
+    assert_eq!(result.token_ids.as_slice(), [1; 3]);
+    assert_causal_state(&engine, id, &[0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1], 1);
+    assert!(
+        !engine.native_sessions[&id]
+            .tokens
+            .shares_backing(&saved.tokens)
+    );
+    assert!(
+        engine.native_sessions[&sibling]
+            .tokens
+            .shares_backing(&saved.tokens)
+    );
+    assert_eq!(saved.tokens.as_slice(), [0; 8]);
+    engine.restore_native_session_checkpoint(&saved)?;
+    assert_causal_state(&engine, id, &[0; 7], 0);
     Ok(())
 }
 

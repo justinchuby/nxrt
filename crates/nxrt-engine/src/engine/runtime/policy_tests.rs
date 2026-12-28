@@ -851,18 +851,32 @@ mod session_prompt_boundary_tests {
     use super::*;
     use crate::SessionPromptMode;
 
+    fn staged_tokens(
+        previous: &[TokenId],
+        supplied: Vec<TokenId>,
+        mode: SessionPromptMode,
+    ) -> anyhow::Result<Vec<TokenId>> {
+        let scope = crate::ProcessorAllocationScope::standalone(1024);
+        let mut owner = crate::TokenIds::copy_from(
+            scope.clone(),
+            previous,
+            crate::ProcessorAllocationRole::History,
+        )?;
+        Ok(stage_stream_prompt(&mut owner, supplied, mode, &scope, None)?.to_vec())
+    }
+
     #[test]
     fn append_never_guesses_from_a_matching_prefix() -> anyhow::Result<()> {
         assert_eq!(
-            normalize_session_prompt(&[1, 2], vec![1, 2, 3], SessionPromptMode::Append)?,
+            staged_tokens(&[1, 2], vec![1, 2, 3], SessionPromptMode::Append)?,
             [1, 2, 1, 2, 3]
         );
         assert_eq!(
-            normalize_session_prompt(&[1, 2], vec![3], SessionPromptMode::Append)?,
+            staged_tokens(&[1, 2], vec![3], SessionPromptMode::Append)?,
             [1, 2, 3]
         );
         assert_eq!(
-            normalize_session_prompt(&[1, 2], vec![], SessionPromptMode::Append)?,
+            staged_tokens(&[1, 2], vec![], SessionPromptMode::Append)?,
             [1, 2]
         );
         Ok(())
@@ -871,11 +885,11 @@ mod session_prompt_boundary_tests {
     #[test]
     fn full_is_authoritative_even_for_a_divergent_shorter_prompt() -> anyhow::Result<()> {
         assert_eq!(
-            normalize_session_prompt(&[1, 2, 3], vec![4], SessionPromptMode::Full)?,
+            staged_tokens(&[1, 2, 3], vec![4], SessionPromptMode::Full)?,
             [4]
         );
         assert_eq!(
-            normalize_session_prompt(&[1, 2], vec![1, 2], SessionPromptMode::Full)?,
+            staged_tokens(&[1, 2], vec![1, 2], SessionPromptMode::Full)?,
             [1, 2]
         );
         assert_eq!(

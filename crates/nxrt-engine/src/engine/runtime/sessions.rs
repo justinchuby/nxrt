@@ -620,21 +620,18 @@ pub(super) fn session_prompt_len(
     }
 }
 
-pub(super) fn normalize_session_prompt(
-    previous: &[TokenId],
+pub(super) fn stage_stream_prompt(
+    previous: &mut crate::TokenIds,
     supplied: Vec<TokenId>,
-    mode: crate::SessionPromptMode,
-) -> anyhow::Result<Vec<TokenId>> {
+    mode: SessionPromptMode,
+    scope: &crate::ProcessorAllocationScope,
+    limit: Option<usize>,
+) -> anyhow::Result<crate::native_decode::StreamPrompt> {
+    use crate::native_decode::StreamPrompt;
     if mode == SessionPromptMode::Full || previous.is_empty() {
-        return Ok(supplied);
+        return Ok(StreamPrompt::Full(supplied));
     }
-    let size = session_prompt_len(previous.len(), supplied.len(), mode)?;
-    let mut full = Vec::new();
-    full.try_reserve(size)
-        .context("cannot allocate appended session prompt; shorten the session or prompt")?;
-    #[cfg(test)]
-    crate::generation_payload::history::record_writes(size);
-    full.extend_from_slice(previous);
-    full.extend(supplied);
-    Ok(full)
+    Ok(StreamPrompt::Append(
+        crate::generation_payload::history::HistoryPrompt::stage(previous, scope, supplied, limit)?,
+    ))
 }

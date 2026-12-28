@@ -10,6 +10,7 @@ use crate::config::{FinishReason, GenerateOptions, GenerateResult, GenerateToken
 use crate::decode_loop::{
     DecodeLoopBackend, DecodeLoopState, PreparedPrompt, finish_result, reached_context_limit,
 };
+use crate::generation_payload::history::HistoryPrompt;
 use crate::logits::{ProcessorChain, TokenId};
 use crate::pipeline::generation::{
     DECODE_CORE_CONTRACTS, GenerationNodeHost, GenerationRequest, validate_generation_workflow,
@@ -24,7 +25,28 @@ use crate::pipeline::{
 use anyhow::Context as _;
 use nxrt_model_io::Tokenizer;
 
+/// A parked cursor borrows its immutable prompt from the publication it
+/// just made. Release that view before trying to grow the owner's tail.
+pub(crate) enum StreamPrompt {
+    Full(Vec<TokenId>),
+    Append(HistoryPrompt<'static>),
+    Published(crate::TokenIds),
+}
+
+impl std::ops::Deref for StreamPrompt {
+    type Target = [TokenId];
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Full(ids) => ids,
+            Self::Append(staged) => staged.tokens(),
+            Self::Published(ids) => ids,
+        }
+    }
+}
+
 pub(crate) struct NativeGenerationCursor {
+    prompt: StreamPrompt,
     workflow: Option<WorkflowGenerationCursor>,
     backend: NativeLoopState,
     state: DecodeLoopState,
@@ -66,7 +88,7 @@ impl NativeGenerationCursor {
         runtime: &WorkflowRuntime,
         publication_destination: &WorkflowRuntime,
         tokenizer: &Tokenizer,
-        prompt_tokens: Vec<TokenId>,
+        prompt_tokens: StreamPrompt,
         pending_tokens: Vec<TokenId>,
         prefix: PreparedPrompt,
         options: GenerateOptions,
@@ -115,17 +137,12 @@ impl NativeGenerationCursor {
         );
         state.clock.prepare_prompt(prefix);
         let mut backend_state = NativeLoopState {
-            prompt_tokens,
             pending_tokens,
             // A one-token commit cannot retain speculative physical lookahead.
             // Reuse the Native adapter's ordinary M=1 path, not another backend.
             device_loop_k: 0,
             lookahead: std::collections::VecDeque::new(),
         };
-        let request = PipelineGenerateRequest::new(crate::GenerateRequest {
-            prompt: crate::GeneratePrompt::TokenIds(backend_state.prompt_tokens.clone()),
-            options: options.clone(),
-        });
         let mut speculative_stats = crate::SpeculativeStats::default();
         let workflow = if let Some(execution) = speculation.take() {
             anyhow::ensure!(
@@ -138,7 +155,7 @@ impl NativeGenerationCursor {
             let (workflow, next_state, pending) = driver.start_stream_cursor(
                 runtime,
                 publication_destination,
-                &backend_state.prompt_tokens,
+                &prompt_tokens,
                 &options,
                 &chain,
                 tokenizer,
@@ -152,7 +169,12 @@ impl NativeGenerationCursor {
             speculation = Some(driver.into_execution());
             workflow
         } else {
+            let request = PipelineGenerateRequest::new(crate::GenerateRequest {
+                prompt: crate::GeneratePrompt::TokenIds(prompt_tokens.to_vec()),
+                options: options.clone(),
+            });
             let mut backend = NativeLoopAdapter {
+                prompt_tokens: &prompt_tokens,
                 session: native,
                 state: &mut backend_state,
                 resident: None,
@@ -199,6 +221,7 @@ impl NativeGenerationCursor {
         Ok(Self {
             workflow: Some(workflow),
             backend: backend_state,
+            prompt: prompt_tokens,
             state,
             options,
             chain,
@@ -317,7 +340,7 @@ impl NativeGenerationCursor {
                     self.workflow.as_mut().context(
                         "Native speculative workflow was finalized before its next quantum",
                     )?,
-                    &self.backend.prompt_tokens,
+                    &self.prompt,
                     &self.options,
                     &self.chain,
                     tokenizer,
@@ -333,6 +356,7 @@ impl NativeGenerationCursor {
                 reason = finish;
             } else {
                 let mut backend = NativeLoopAdapter {
+                    prompt_tokens: &self.prompt,
                     session: native,
                     state: &mut self.backend,
                     resident,
@@ -475,80 +499,102 @@ impl PendingNativeQuantum {
         &self.cursor.state.generated_tokens
     }
     fn prompt_tokens(&self) -> &[TokenId] {
-        &self.cursor.backend.prompt_tokens
+        &self.cursor.prompt
     }
     #[cfg(test)]
     pub(crate) fn is_terminal(&self) -> bool {
         matches!(self.disposition, PendingDisposition::Terminal { .. })
     }
     pub(crate) fn stage_history(
-        self,
+        mut self,
         owner: &mut crate::TokenIds,
     ) -> anyhow::Result<PreparedNativeQuantum> {
-        // advance verified one event per selection, including speculative batches.
-        let previous = self.generated_tokens().len() - self.events.len();
+        let scope = self.cursor.chain.allocation_scope();
+        let generated = &self.cursor.state.generated_tokens;
         let options = &self.cursor.options;
         let limit = self
             .prompt_tokens()
             .len()
             .saturating_add(options.max_new_tokens)
             .min(options.max_context.unwrap_or(usize::MAX));
-        let history = crate::generation_payload::history::HistoryPrompt::stream_candidate(
-            owner,
-            self.cursor.chain.allocation_scope(),
-            self.prompt_tokens(),
-            self.generated_tokens(),
-            previous,
-            limit,
-        )?;
-        self.prepare_history(history, (previous > 0).then_some(owner))
+        let prompt = std::mem::replace(&mut self.cursor.prompt, StreamPrompt::Full(Vec::new()));
+        match prompt {
+            StreamPrompt::Full(ids) => {
+                let history = HistoryPrompt::copy(scope, &[&ids, generated], Some(limit))?;
+                self.cursor.prompt = StreamPrompt::Full(ids);
+                self.prepare_history(history, None, &[])
+            }
+            StreamPrompt::Append(staged) => {
+                let (history, supplied) = staged.finish_with_input(owner, scope, generated)?;
+                self.cursor.prompt = StreamPrompt::Published(owner.clone());
+                self.prepare_history(history, Some(owner), &supplied)
+            }
+            StreamPrompt::Published(view) => {
+                // advance checked one event per selection, including verified batches.
+                let previous = generated.len() - self.events.len();
+                let len = view.len();
+                anyhow::ensure!(
+                    view.as_ptr() == owner.as_ptr()
+                        && owner.len().checked_sub(len) == Some(previous),
+                    "Native streaming lost its published prompt, resume from the current session"
+                );
+                drop(view);
+                let history =
+                    HistoryPrompt::continue_stream(owner, scope, &generated[previous..], limit)?;
+                let mut base = owner.clone();
+                base.truncate(len);
+                self.cursor.prompt = StreamPrompt::Published(base);
+                self.prepare_history(history, Some(owner), &[])
+            }
+        }
     }
 
-    /// Validate the already admitted complete history while the physical turn
-    /// can still roll back. Commit authority is available only on this owner.
+    /// Check the candidate against the cursor and the independent request
+    /// delta before committing. Only the identical live span can skip reads.
     fn prepare_history(
         mut self,
         history: crate::TokenIds,
         published: Option<&crate::TokenIds>,
+        delta: &[TokenId],
     ) -> anyhow::Result<PreparedNativeQuantum> {
         let prompt = self.prompt_tokens();
         let generated = self.generated_tokens();
-        let expected = prompt
+        let prompt_len = prompt
             .len()
+            .checked_add(delta.len())
+            .context("Native streaming prompt length overflow, shorten the request")?;
+        let expected = prompt_len
             .checked_add(generated.len())
             .context("Native staged history length overflow; reduce the prompt or output limit")?;
-        // The Engine owns the conversation exclusively between commits.
-        // A parked cursor must prove its published version before resuming.
-        // Only an actual extension of that live span inherits its validation.
         let matches = |actual: &[TokenId], selected: &[TokenId]| {
             #[cfg(test)]
             crate::generation_payload::history::STREAM_HISTORY_CHECKS
                 .with(|counter| counter.set(counter.get() + actual.len()));
             actual == selected
         };
+        let previous = generated.len() - self.events.len();
+        let inherited = published.is_some_and(|base| {
+            base.as_ptr() == history.as_ptr() && base.len() == prompt.len() + previous
+        });
         let valid = history.len() == expected
-            && match published {
-                Some(base)
-                    if base.as_ptr() == history.as_ptr()
-                        && base.len() == expected - self.events.len() =>
-                {
-                    matches(
-                        &history[base.len()..],
-                        &generated[generated.len() - self.events.len()..],
-                    )
-                }
-                _ => {
-                    matches(&history[..prompt.len()], prompt)
-                        && matches(&history[prompt.len()..], generated)
-                }
+            && (inherited || matches(&history[..prompt.len()], prompt))
+            && matches(&history[prompt.len()..prompt_len], delta)
+            && {
+                let skip = if inherited { previous } else { 0 };
+                matches(&history[prompt_len + skip..], &generated[skip..])
             };
         anyhow::ensure!(
             valid,
             "Native staged history does not match its quantum: retained {} tokens, expected {} prompt plus {} generated tokens; prepare the exact admitted history before committing physical state",
             history.len(),
-            prompt.len(),
+            prompt_len,
             generated.len()
         );
+        if matches!(self.disposition, PendingDisposition::Continue) {
+            let mut view = history.clone();
+            view.truncate(prompt_len);
+            self.cursor.prompt = StreamPrompt::Published(view);
+        }
         let map = match self.cursor.speculation.take() {
             Some(execution) => {
                 let (execution, checkpoint) = execution.seal_ngram(history.clone())?;
@@ -751,7 +797,7 @@ mod tests {
             pending.generated_tokens(),
             crate::ProcessorAllocationRole::History,
         )?;
-        pending.prepare_history(history, None)
+        pending.prepare_history(history, None, &[])
     }
 
     fn fresh_cursor(
@@ -769,7 +815,7 @@ mod tests {
             &engine.workflow,
             &engine.workflow,
             &tokenizer,
-            prompt.clone(),
+            StreamPrompt::Full(prompt.clone()),
             prompt,
             PreparedPrompt::Reused { tokens: 0 },
             options,
@@ -881,7 +927,7 @@ mod tests {
             &runtime,
             &engine.workflow,
             &tokenizer,
-            prompt.to_vec(),
+            StreamPrompt::Full(prompt.to_vec()),
             prompt.to_vec(),
             PreparedPrompt::Reused { tokens: 0 },
             options.clone(),
@@ -1057,28 +1103,21 @@ mod tests {
             let NativeQuantumContinuation::Continue(cursor) = continuation else {
                 anyhow::bail!("two-token fixture ended before the second commit");
             };
-            let (native, _quantum, pending) = step(&mut engine, cursor)?;
-            let mut prompt = pending.prompt_tokens().to_vec();
-            let mut generated = pending.generated_tokens().to_vec();
-            // A pin forces a separate full copy. Otherwise inject the bad
-            // selection into the exclusive tail of the actual published view.
-            let _pin = detached.then(|| owner.clone());
-            if detached {
-                prompt[0] ^= 1;
+            let (native, _quantum, mut pending) = step(&mut engine, cursor)?;
+            let prompt = pending.prompt_tokens().to_vec();
+            pending.cursor.prompt = StreamPrompt::Full(prompt.clone());
+            let scope = pending.cursor.chain.allocation_scope();
+            let candidate = if detached {
+                let mut corrupt = prompt.clone();
+                corrupt[0] ^= 1;
+                HistoryPrompt::copy(scope, &[&corrupt, pending.generated_tokens()], None)?
             } else {
-                *generated.last_mut().unwrap() ^= 1;
-            }
-            let candidate = crate::generation_payload::history::HistoryPrompt::stream_candidate(
-                &mut owner,
-                pending.cursor.chain.allocation_scope(),
-                &prompt,
-                &generated,
-                1,
-                prompt.len() + 2,
-            )?;
+                let bad = pending.generated_tokens().last().unwrap() ^ 1;
+                HistoryPrompt::continue_stream(&mut owner, scope, &[bad], prompt.len() + 2)?
+            };
             assert_eq!(owner.shares_backing(&candidate), !detached);
             let err = pending
-                .prepare_history(candidate, Some(&owner))
+                .prepare_history(candidate, Some(&owner), &[])
                 .err()
                 .expect("corrupt history reached physical commit");
             assert!(
@@ -1135,7 +1174,7 @@ mod tests {
                 &[],
                 crate::ProcessorAllocationRole::History,
             )?;
-            let error = pending.prepare_history(history, None).err().expect(
+            let error = pending.prepare_history(history, None, &[]).err().expect(
                 "wrong length, prompt or generated suffix must not acquire commit authority",
             );
             assert!(
@@ -1912,7 +1951,7 @@ mod tests {
             &engine.workflow,
             &engine.workflow,
             &tokenizer,
-            vec![0],
+            StreamPrompt::Full(vec![0]),
             vec![0],
             PreparedPrompt::Reused { tokens: 0 },
             options,
