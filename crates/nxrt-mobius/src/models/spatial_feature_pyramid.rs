@@ -44,13 +44,20 @@ impl PyramidConvolution {
         transposed: bool,
         pads: i64,
     ) -> Result<Value> {
+        self.strided(op, x, transposed, pads, if transposed { 2 } else { 1 })
+    }
+
+    pub(crate) fn strided(
+        &self,
+        op: &mut OpBuilder<'_>,
+        x: &Value,
+        transposed: bool,
+        pads: i64,
+        stride: i64,
+    ) -> Result<Value> {
         let weight = read_parameter(op, &self.weight, DataType::Float32)?;
         let bias = read_parameter(op, &self.bias, DataType::Float32)?;
-        let (name, stride) = if transposed {
-            ("ConvTranspose", 2)
-        } else {
-            ("Conv", 1)
-        };
+        let name = if transposed { "ConvTranspose" } else { "Conv" };
         op.onnx(
             name,
             &[x.into(), (&weight).into(), (&bias).into()],

@@ -197,6 +197,21 @@ starts fresh. The model generates an unconditional clip at the checkpoint
 length. There is no text encoder. Use original FP32 SafeTensors weights.
 PyTorch pickle files, custom betas and variable-length cropping are unsupported.
 
+## Kandinsky 3 prediction
+
+Call `Kandinsky3 { batch, height, width, tokens }.import(...)` with a local
+`Kandinsky3UNet` directory and use `into_transformer()` for a standalone
+workflow. Supply FP32 `sample` [B,C,H,W], `timestep` [B],
+`encoder_hidden_states` [B,tokens,encoder_hid_dim] and
+`encoder_attention_mask` [B,tokens] with 1 for valid tokens.
+Read `noise_pred` with the latent sample shape. The graph projects and
+pools the supplied text states before conditioning the residual blocks.
+
+Use four resolutions, a uniform depth of 2–16 layers per block and latent
+height and width divisible by eight. The profile accepts F16, BF16 or F32
+weights with FP32 computation. Text encoding, sampling and decoding are
+separate stages.
+
 ## DreamLite prediction
 
 Use `DreamLite { batch, height, width, tokens }.import(...)` on a
