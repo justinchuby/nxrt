@@ -20,7 +20,7 @@ pub(super) fn is_slice(node: &Node, opset: u64) -> bool {
 // Only known extents constrain admission. The concrete vector lengths
 // are checked again for each plan, including forwarded views.
 fn compatible_bounds(node: &Node, rank: usize, shapes: &[Shape]) -> bool {
-    if !(1..=4).contains(&rank) || shapes.len() != node.inputs().len() {
+    if rank == 0 || shapes.len() != node.inputs().len() {
         return false;
     }
     let mut known = None;
@@ -127,9 +127,9 @@ impl SliceKernel {
             ));
         };
         let input_shape = source.shape;
-        if !(1..=4).contains(&input_shape.len()) {
+        if input_shape.is_empty() {
             return Err(EpError::KernelFailed(format!(
-                "ML Drift Slice requires rank 1–4 data, got {input_shape:?}"
+                "ML Drift Slice requires nonscalar data, got {input_shape:?}"
             )));
         }
         let count = bound_count(starts.shape, input_shape.len())?;
@@ -252,8 +252,14 @@ impl Kernel for SliceKernel {
         }) {
             *cache = Some(CompiledSlice {
                 graph: DeviceGraph {
-                    handle: if source.dtype == DataType::Int64 {
-                        compile_int64(&self.backend, input_shape, &output_shape, &plan)?
+                    handle: if source.dtype == DataType::Int64 || input_shape.len() > 4 {
+                        compile_words(
+                            &self.backend,
+                            input_shape,
+                            &output_shape,
+                            &plan,
+                            source.dtype.byte_size() / 4,
+                        )?
                     } else {
                         compile_float(&self.backend, input_shape, &plan)?
                     },
@@ -319,22 +325,23 @@ fn compile_float(
     builder::slice(&backend.builder_api, input_dims, starts, steps, counts)
 }
 
-fn compile_int64(
+fn compile_words(
     backend: &Backend,
     input: &[usize],
     output: &[usize],
     plan: &[SliceAxisPlan],
+    width: usize,
 ) -> Result<crate::drift::HostExecutable> {
     use std::fmt::Write;
 
     let invalid = || {
         EpError::KernelFailed(format!(
-            "ML Drift INT64 Slice cannot bind {input:?} → {output:?}: word geometry exceeds the device range"
+            "ML Drift Slice cannot bind {input:?} → {output:?}: word geometry exceeds the device range"
         ))
     };
     let words = |shape| {
         nxrt_ir::checked_numel(shape)
-            .and_then(|n| n.checked_mul(2))
+            .and_then(|n| n.checked_mul(width))
             .filter(|&n| n <= (i32::MAX - 3) as usize && n != 0)
             .ok_or_else(invalid)
     };
@@ -348,10 +355,10 @@ MAIN_FUNCTION($0) {{
   int slice = (ucl::GetGlobalId<2>() * {gy} + ucl::GetGlobalId<1>()) * {gx} + ucl::GetGlobalId<0>();
   if (slice >= args.output.Slices()) return;
   int4 result = ucl::Init<int4>(0);
-  for (int lane = 0; lane < 4; lane += 2) {{
+  for (int lane = 0; lane < 4; lane += {width}) {{
     int word = slice * 4 + lane;
     if (word >= args.output.Channels()) break;
-    int coord = word / 2;
+    int coord = word / {width};
     int source = 0;
 "#
     );
@@ -366,17 +373,17 @@ MAIN_FUNCTION($0) {{
         )
         .unwrap();
     }
-    shader.push_str(
+    shader.push_str(if width == 2 {
         r#"
     int src = source * 2;
     int4 packed_word = args.source.Read(0, 0, src / 4);
     result[lane] = packed_word[src % 4];
-    result[lane + 1] = packed_word[src % 4 + 1];
-  }
-  args.output.Write(result, 0, 0, slice);
-}
-"#,
-    );
+    result[lane + 1] = packed_word[src % 4 + 1];"#
+    } else {
+        r#"
+    result[lane] = args.source.Read(0, 0, source / 4)[source % 4];"#
+    });
+    shader.push_str("\n  }\n  args.output.Write(result, 0, 0, slice);\n}\n");
     builder::word_shader_grid(
         &backend.builder_api,
         [(c"source", [1, 1, 1, input_words as i32])],
@@ -412,6 +419,11 @@ mod tests {
             types[0] = dtype;
             assert!(supports(&node, &shapes, &types));
         }
+        shapes[0] = vec![sym, one, one, one, one, one];
+        assert!(supports(&node, &shapes, &types));
+        shapes[0] = vec![];
+        assert!(!supports(&node, &shapes, &types));
+        shapes[0] = vec![sym, one];
         types[0] = DataType::String;
         assert!(!supports(&node, &shapes, &types));
         types[0] = DataType::Float32;
