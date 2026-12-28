@@ -518,4 +518,5 @@ pub mod prior;
 pub mod prx;
 
 pub mod cosmos;
+pub mod cosmos3;
 pub mod mochi;

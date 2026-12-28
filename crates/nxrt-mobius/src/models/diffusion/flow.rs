@@ -1037,3 +1037,4 @@ fn scaled(op: &mut OpBuilder<'_>, x: &Value, s: &Value) -> Result<Value> {
 pub mod learned_video;
 
 pub mod adaptive_video;
+pub mod pathways;

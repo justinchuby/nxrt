@@ -1002,3 +1002,32 @@ per-frame mode, which requires temporal patch size one.
 Read NCTHW `noise_pred`. This text-conditioned profile supports
 optional learned axis positions. Image-context attention, ControlNet
 residuals, scheduling and codecs are outside this profile.
+
+### Cosmos 3 Omni
+
+Use `Cosmos3::import` and `into_transformer()` with a flat Diffusers
+checkpoint. Each prediction packs one causal text prefix, one latent
+video and optional sound and action sequences, in that order. The
+action domain is selected at import. Supply these tensors.
+
+| Input | Type | Layout |
+| --- | --- | --- |
+| `input_ids` | INT64 | [text_tokens] |
+| `position_ids` | INT64 | [3, total_tokens] in temporal, height and width order |
+| `vision_tokens` | FP32 | [1, channels, frames, height, width] |
+| `sound_tokens` | FP32 | [sound_dim, sound_tokens] when enabled |
+| `action_tokens` | FP32 | [action_tokens, action_dim] when enabled |
+| `timesteps` | FP32 | One value per noisy vision patch, then each sound and action token |
+
+Set `condition_frames` to the zero-based clean frame indices or an empty
+vector. Include all frames in the coordinates. The graph pads spatial
+edges to whole patches, so each frame uses ceil(height / patch_size)
+× ceil(width / patch_size) positions. The caller supplies the upstream
+coordinates including modality offsets and frame-rate scaling. The
+graph applies the configured timestep scale internally.
+
+The outputs `noise_pred`, `audio_noise_pred` and `action_noise_pred`
+match their respective latent input layouts. Clean video frames have
+zero predictions. All sound and action rows are noisy. This profile
+covers a single packed item. Tokenization, scheduling and codecs are
+external.
