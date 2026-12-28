@@ -288,9 +288,9 @@ pub fn import_with_audio_limit(
     )
 }
 
-/// Assemble one clip from a Stable Diffusion base directory and either a
+/// Assemble one clip from an SD or SDXL base directory and either a
 /// MotionAdapter or a complete UNetMotionModel checkpoint. The batch axis is the ordered frame axis.
-/// The base UNet weights are not required. Both noise and RGB use TCHW.
+/// Only the adapter layout needs base UNet weights. Both noise and RGB use TCHW.
 pub fn import_animatediff(
     root: &Path,
     motion: &Path,
@@ -323,10 +323,12 @@ fn assemble(
     let i = inspect_diffusers(root, o.config_limits)?;
     if motion.is_some() {
         ensure!(
-            i.pipeline == Pipeline::StableDiffusionPipeline
-                && matches!(o.noise, NoiseInput::Supplied | NoiseInput::Philox)
+            matches!(
+                i.pipeline,
+                Pipeline::StableDiffusionPipeline | Pipeline::StableDiffusionXLPipeline
+            ) && matches!(o.noise, NoiseInput::Supplied | NoiseInput::Philox)
                 && (2..=4096).contains(&o.batch),
-            "AnimateDiff requires a Stable Diffusion base and supplied or Philox noise for 2 to 4096 frames"
+            "AnimateDiff requires an SD or SDXL base and supplied or Philox noise for 2 to 4096 frames"
         );
     }
     let flow = i.pipeline == Pipeline::FluxPipeline;
@@ -493,7 +495,7 @@ fn assemble(
     }
 
     let prepare_graph = |cfg| {
-        if dynamic && motion.is_some() {
+        if motion.is_some() && (dynamic || i.pipeline == Pipeline::StableDiffusionXLPipeline) {
             shape.prepare_clip(limits, cfg, f)
         } else {
             shape.prepare(limits, cfg, f)

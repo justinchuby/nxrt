@@ -41,17 +41,18 @@ fn block(t: &mut TensorWriter<'_>, b: &str, motion: bool, context: usize) {
     linear(t, &format!("{b}.ff.net.2"), 128, 32);
 }
 enum Profile {
-    Pipeline,
+    Pipeline(bool),
     Motion,
     Video,
     Audio,
 }
 fn weights(t: &mut TensorWriter<'_>, affine: bool, profile: Profile) {
     let svd = matches!(profile, Profile::Video);
-    let pipeline = matches!(profile, Profile::Pipeline);
+    let pipeline = matches!(profile, Profile::Pipeline(_));
+    let xl = matches!(profile, Profile::Pipeline(true));
     let channels = if pipeline { 4 } else { 2 };
-    if svd {
-        linear(t, "add_embedding.linear_1", 24, 128);
+    if svd || xl {
+        linear(t, "add_embedding.linear_1", if xl { 40 } else { 24 }, 128);
         linear(t, "add_embedding.linear_2", 128, 128);
     }
     pair(t, "conv_in", &[32, if svd { 4 } else { channels }, 3, 3]);
@@ -126,7 +127,13 @@ fn weights(t: &mut TensorWriter<'_>, affine: bool, profile: Profile) {
                     &format!("{n}.attentions.{k}"),
                     false,
                     affine,
-                    if pipeline { 8 } else { 6 },
+                    if xl {
+                        24
+                    } else if pipeline {
+                        8
+                    } else {
+                        6
+                    },
                 );
             }
             if svd && cross {
@@ -231,26 +238,99 @@ fn motion_config(affine: bool) -> Value {
 
 #[test]
 fn motion_text_to_rgb() -> Result<()> {
-    render_clip(None)?;
-    render_clip(Some(2.))
+    render_clip(None, false)?;
+    render_clip(Some(2.), false)
 }
 
-fn render_clip(guidance: Option<f32>) -> Result<()> {
-    let root = snapshot(false);
+#[test]
+fn motion_xl_text_to_rgb() -> Result<()> {
+    render_clip(None, true)?;
+    render_clip(Some(2.), true)
+}
+
+// Diffusers 0.35.2 UNetMotionModel, two guidance groups with distinct
+// projected text, three frames each. Sample the first three predictions
+// of every frame after flattening [group, frame] in negative-first order.
+fn check_xl_motion_prediction(path: &Path, dir: &Path) -> Result<()> {
+    let base = inspect_diffusers(path, Limits::default())?;
+    let video = VideoUnet {
+        compute: VideoCompute::Checkpoint,
+        batch: 2,
+        frames: 3,
+        height: 2,
+        width: 4,
+        tokens: 3,
+    };
+    let (model, _) = video.motion_frames(
+        dir,
+        &media_options(NoiseInput::Supplied, 3, 2),
+        Arc::new(Admission),
+        &base,
+        true,
+    )?;
+    let tmp = tempdir()?;
+    let mut engine = package(tmp.path(), model.into_transformer()?)?;
+    let mut pooled = Vec::new();
+    for group in values(32).chunks_exact(16) {
+        pooled.extend(group.repeat(3));
+    }
+    let request =
+        PipelineGenerateRequest::new(GenerateRequest::new(GeneratePrompt::TokenIds(vec![])))
+            .with_input(
+                "sample",
+                Tensor::from_slice_f32(&values(192), &[6, 4, 2, 4])?,
+            )
+            .with_input("timestep", Tensor::from_slice_f32(&[12.; 3], &[3])?)
+            .with_input(
+                "encoder_hidden_states",
+                Tensor::from_slice_f32(&values(432), &[6, 3, 24])?,
+            )
+            .with_input("text_embeds", Tensor::from_slice_f32(&pooled, &[6, 16])?)
+            .with_input(
+                "time_ids",
+                Tensor::from_slice_f32(&[4., 8., 0., 0., 4., 8.].repeat(6), &[6, 6])?,
+            );
+    let outputs = engine.run_pipeline_outputs(request)?;
+    let y = outputs.aggregate("noise_pred").unwrap();
+    assert_eq!(y.shape(), [6, 4, 2, 4]);
+    let expected = [
+        [0.03337429, -0.11492449, -0.33221224],
+        [-0.07713666, -0.10513919, -0.28435627],
+        [-0.00175481, -0.11075292, -0.32228184],
+        [0.04323189, -0.09011669, -0.34315175],
+        [-0.04543864, -0.09439365, -0.2969312],
+        [-0.03226333, -0.1338199, -0.2888966],
+    ];
+    for (row, reference) in y.to_vec_f32()?.chunks_exact(32).zip(expected) {
+        for (&a, b) in row.iter().zip(reference) {
+            assert!((a - b).abs() < 2e-5, "{a} vs {b}");
+        }
+    }
+    Ok(())
+}
+
+fn render_clip(guidance: Option<f32>, xl: bool) -> Result<()> {
+    let root = snapshot(xl);
     let path = root.path();
     write_clip_tokenizers(path)?;
-    if guidance.is_some() {
+    let checked = guidance.is_some() && !xl;
+    if checked {
         checker::install(path, 1., 1.)?;
     }
     let dir = path.join("motion");
     let mut config = motion_config(false);
     config["in_channels"] = json!(4);
     config["out_channels"] = json!(4);
-    config["cross_attention_dim"] = json!(8);
+    config["cross_attention_dim"] = json!(if xl { 24 } else { 8 });
+    if xl {
+        config["addition_embed_type"] = json!("text_time");
+        config["addition_time_embed_dim"] = json!(4);
+        config["projection_class_embeddings_input_dim"] = json!(40);
+    }
     write(&dir, "config.json", config);
     let file = "diffusion_pytorch_model.safetensors";
     named_weights(&dir.join(file), "F32", distinct_weights, |t| {
-        weights(t, false, Profile::Pipeline)
+        weights(t, false, Profile::Pipeline(xl))
     });
     let adapter = path.join("adapter");
     let split = guidance.is_some();
@@ -260,6 +340,8 @@ fn render_clip(guidance: Option<f32>) -> Result<()> {
         base_config["block_out_channels"] = json!([32, 32]);
         base_config["attention_head_dim"] = json!(4);
         base_config["norm_num_groups"] = json!(32);
+        base_config["use_linear_projection"] = json!(false);
+        base_config["transformer_layers_per_block"] = json!(1);
         write(&base, "config.json", base_config);
         write(
             &adapter,
@@ -279,7 +361,7 @@ fn render_clip(guidance: Option<f32>) -> Result<()> {
                         }
                     },
                     false,
-                    Profile::Pipeline,
+                    Profile::Pipeline(xl),
                 )
             });
         }
@@ -325,6 +407,15 @@ fn render_clip(guidance: Option<f32>) -> Result<()> {
         }
         write(&adapter, "config.json", config);
     }
+    if xl && !split {
+        check_xl_motion_prediction(path, &dir)?;
+        let original: Value = read_json(&dir.join("config.json"), Limits::default())?;
+        let mut invalid = original.clone();
+        invalid["projection_class_embeddings_input_dim"] = json!(39);
+        write(&dir, "config.json", invalid);
+        assert!(build(3).is_err());
+        write(&dir, "config.json", original);
+    }
     let model = build(3)?;
     let output = &model
         .metadata()
@@ -345,7 +436,11 @@ fn render_clip(guidance: Option<f32>) -> Result<()> {
         isolation::bind_weights(
             path,
             &bundle,
-            Pipeline::StableDiffusionPipeline,
+            if xl {
+                Pipeline::StableDiffusionXLPipeline
+            } else {
+                Pipeline::StableDiffusionPipeline
+            },
             ModelFormat::Binary,
         )?;
         open_engine(&bundle)?
@@ -388,7 +483,7 @@ fn render_clip(guidance: Option<f32>) -> Result<()> {
         assert_eq!(calls["latent_row"], frames as u64);
         assert_eq!(calls["vae"], frames as u64);
         assert_eq!(calls["pixels"], frames as u64);
-        if guidance.is_some() {
+        if checked {
             assert_eq!(calls["checker"], frames as u64);
             assert_eq!(
                 outputs.aggregate("flagged").unwrap().to_vec_bool()?,

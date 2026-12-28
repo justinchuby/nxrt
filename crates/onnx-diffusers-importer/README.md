@@ -467,9 +467,12 @@ in FP32 before casting to the activation type. Lower precision can change
 the prediction and the sampled trajectory.
 
 Use `import_animatediff(base, motion, compute, admission, options)` to build
-a text-to-video workflow. The Stable Diffusion base directory provides
-the tokenizer, CLIP, scheduler, VAE, optional checker and original UNet
-configuration. For a Diffusers `MotionAdapter`, the importer reads spatial
+a text-to-video workflow. The SD or SDXL base directory provides the
+tokenizers, CLIP towers, scheduler, VAE and original UNet configuration.
+SD also supports its optional checker. SDXL combines both text towers
+and conditions each frame on the second tower's pooled projection and
+six size and crop coordinates. The motion UNet must match the base
+context width and SDXL `text_time` projection dimensions. For a Diffusers `MotionAdapter`, the importer reads spatial
 weights from the base UNet and temporal weights from the adapter. Both
 checkpoints must use the same storage dtype, block widths, layer counts and
 normalization groups. Adapters that replace the input convolution are
@@ -480,15 +483,15 @@ Set `options.batch` to the default frame count (2 through the smaller of 4096 an
 the checkpoint capacity). Use supplied TCHW noise or a Philox stream.
 With `NoiseInput::Supplied`, the workflow binds the frame
 count through the `batch` input (CLI `--frames`). Explicit noise can supply
-the count. Width, height, steps and guidance follow the SD request contract.
+the count. Width, height, steps and guidance follow the base pipeline request contract.
 The motion position capacity and the whole-clip pixel and token budgets
 apply to each request. Explicit stream profiles use fixed grids.
-Pass raw prompt text or explicit token rows in the same order as SD.
+Pass raw prompt text or explicit token rows in the same order as the base pipeline.
 The output key `image` carries a video of shape [frames,3,height,width]
 in [0,1]. Choose the playback rate and container in the application.
 
 Use `VideoUnet { batch, frames, height, width, tokens, compute }.import_motion(...)`
-on a combined `UNetMotionModel` component directory. Call `into_transformer()`
+on a combined `UNetMotionModel` component directory without extra text-time conditioning. Call `into_transformer()`
 to package the prediction as a standalone workflow. Supply FP32 `sample`
 [B,C,F,H,W], `timestep` [B] and per-frame `encoder_hidden_states`
 [B*F,tokens,cross_attention_dim] in clip-major order. Read `noise_pred`

@@ -18,7 +18,7 @@ pub(super) struct SpatioTemporal {
 enum Source<'a> {
     Image(&'a Inventory),
     Pixel,
-    Video(VideoUnet),
+    Video(VideoUnet, Option<&'a Inventory>),
     Audio,
     Lite,
 }
@@ -185,7 +185,10 @@ impl Config {
         Self::read(c, Source::Pixel)
     }
     pub(super) fn video(c: &Value, geometry: VideoUnet) -> Result<Self> {
-        Self::read(c, Source::Video(geometry))
+        Self::read(c, Source::Video(geometry, None))
+    }
+    pub(super) fn motion(c: &Value, geometry: VideoUnet, base: &Inventory) -> Result<Self> {
+        Self::read(c, Source::Video(geometry, Some(base)))
     }
     pub(super) fn audio(c: &Value) -> Result<Self> {
         Self::read(c, Source::Audio)
@@ -196,12 +199,12 @@ impl Config {
     fn read(c: &Value, source: Source<'_>) -> Result<Self> {
         let pixel = matches!(source, Source::Pixel);
         let dual = matches!(source, Source::Audio);
-        let video = if let Source::Video(g) = source {
+        let video = if let Source::Video(g, _) = source {
             Some(g)
         } else {
             None
         };
-        let inventory = if let Source::Image(i) = source {
+        let inventory = if let Source::Image(i) | Source::Video(_, Some(i)) = source {
             Some(i)
         } else {
             None
