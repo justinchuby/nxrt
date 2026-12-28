@@ -71,6 +71,15 @@ struct Layout {
 pub struct ResidentState {
     layout: Rc<Layout>,
     values: Vec<PluginDeviceTensor>,
+    recovery: Option<Recovery>,
+}
+
+// Store only the immutable backing. Fork, promotion and restore assign
+// their own versions. A standby is a fresh transfer with no backup chain.
+#[derive(Clone)]
+enum Recovery {
+    Host(Arc<TensorState>),
+    Device(Arc<ResidentState>),
 }
 
 /// Device pins keep their publication checks across clones and forks.
@@ -383,6 +392,7 @@ impl ResidentFeedbackSession {
         Ok(ResidentState {
             layout: self.layout.clone(),
             values,
+            recovery: None,
         })
     }
 
@@ -677,7 +687,11 @@ impl ReadyResidentStep {
             .collect();
         Ok(ReadyResidentStep {
             ticket,
-            state: ResidentState { layout, values },
+            state: ResidentState {
+                layout,
+                values,
+                recovery: None,
+            },
             outputs,
             scratch: completed.scratch,
         })
