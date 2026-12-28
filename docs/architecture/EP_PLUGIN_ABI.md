@@ -766,10 +766,16 @@ For a synchronous Host graph kernel, `KernelContext_GetOutput` can allocate
 a fresh output through the selected provider as soon as the plugin supplies
 concrete dimensions. The plugin still borrows the pointer only for the
 duration of Compute. Acquiring the same slot twice requires identical
-dimensions. The executor validates all payloads before moving unique,
-same-provider allocations into its buffer table. Failure releases pending
-allocations through their original provider. Existing destinations, bound
-outputs, and empty tensors keep their ordinary publication paths.
+dimensions. The executor validates all payloads before moving unique
+allocations into its buffer table. Native graph kernels can transfer an
+exact, initialized Host tensor through the same path. By default only the
+original provider can take the allocation. CPU compiler forks also qualify
+when both providers certify the same live allocation context and device.
+Matching device IDs or raw allocators alone do not authorize a transfer.
+Guarded, padded, shared and release-required tensors retain their owners
+and use ordinary publication. Failure releases pending allocations through
+their original provider. Existing destinations, bound outputs, and empty
+tensors keep their ordinary publication paths.
 
 The executor phase counter `kernel_sized.moved_host_bytes` reports the
 payload bytes moved by ownership transfer. It excludes staging or layout

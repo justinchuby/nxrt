@@ -2709,7 +2709,7 @@ impl Tensor {
     }
 
     /// Retain the validated Host bytes as an owned kernel output, without copying.
-    pub fn into_host_output_bytes(self) -> Result<nxrt_ep_api::HostOutputBytes> {
+    pub fn into_host_output_bytes(mut self) -> Result<nxrt_ep_api::HostOutputBytes> {
         if self.dtype == DataType::Undefined {
             return Err(TensorError::Internal(
                 "kernel output bytes require a known element type; resolve the runtime output dtype before publication".into(),
@@ -2720,7 +2720,24 @@ impl Tensor {
                 "a retained Host cache can be quarantined after publication; return an independently owned Host tensor as the kernel output".into(),
             ));
         }
-        self.try_as_host_bytes()?;
+        let len = self.try_as_host_bytes()?.len();
+        if len != 0
+            && self.import_guard.is_none()
+            && let Some(buffer) = self.storage.raw()
+            && buffer.len() == len
+            && buffer.device() == self.allocator.device_id()
+            && !buffer.is_borrowed()
+            && !buffer.requires_backing_release()
+            && buffer.alignment() >= TensorLayout::contiguous().alignment
+        {
+            let buffer = self.storage.take_raw().expect("checked Host backing");
+            // SAFETY: the checked logical span initializes this entire owned,
+            // aligned Host buffer. No import guard or cache loan is attached.
+            // Taking the buffer disarms Tensor::drop before transferring it.
+            return Ok(unsafe {
+                nxrt_ep_api::HostOutputBytes::from_owned_buffer(self.allocator.clone(), buffer)
+            });
+        }
         struct HostOutputTensor(Tensor);
         impl AsRef<[u8]> for HostOutputTensor {
             fn as_ref(&self) -> &[u8] {
@@ -3207,6 +3224,45 @@ mod persistent_backing_tests;
 #[cfg(test)]
 mod checked_host_byte_tests {
     use super::*;
+
+    #[test]
+    fn host_output_moves_only_exact_ordinary_owned_storage() {
+        let ep = host_allocator();
+        let tensor =
+            || Tensor::from_raw_in(ep.clone(), DataType::Uint8, vec![4], &[1, 2, 3, 4]).unwrap();
+        let owned = tensor();
+        let original = owned.try_as_host_bytes().unwrap().as_ptr();
+        let mut output = owned.into_host_output_bytes().unwrap();
+        let buffer = output.take_allocation(&ep).unwrap();
+        assert_eq!(buffer.as_ptr().cast::<u8>(), original);
+        ep.deallocate(buffer).unwrap();
+
+        let mut padded = tensor();
+        padded.shape[0] = 2;
+        let mut release = tensor();
+        release.require_backing_release();
+        let mut backing = Box::new([1u8, 2, 3, 4]);
+        // SAFETY: the guard owns all four initialized bytes until the last
+        // retained output drops. Moving the Box preserves the pointer.
+        let borrowed = unsafe {
+            DeviceBuffer::from_borrowed_parts(backing.as_mut_ptr().cast(), DeviceId::cpu(), 4, 1)
+        };
+        let guarded = Tensor::from_borrowed_parts_with_guard(
+            ep.clone(),
+            DataType::Uint8,
+            vec![4],
+            TensorLayout::contiguous(),
+            borrowed,
+            backing,
+        );
+        let empty = Tensor::from_raw_in(ep.clone(), DataType::Uint8, vec![0], &[]).unwrap();
+        for value in [padded, release, guarded, empty] {
+            let len = value.shape[0];
+            let mut bytes = value.into_host_output_bytes().unwrap();
+            assert!(bytes.take_allocation(&ep).is_none());
+            assert_eq!(bytes.as_ref(), &[1, 2, 3, 4][..len]);
+        }
+    }
 
     #[test]
     fn checked_host_output_cannot_grow_into_allocation_padding() {

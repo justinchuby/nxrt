@@ -2250,6 +2250,12 @@ pub trait ExecutionProvider: Send + Sync {
     ) {
     }
 
+    /// Optional proof of an interchangeable Host output allocation context.
+    /// By default only the original provider instance can take ownership.
+    fn host_output_domain(self: Arc<Self>) -> Option<crate::HostOutputDomain> {
+        None
+    }
+
     /// Return this only when ordinary Host allocations retain the reported
     /// authority and process-manager owners through their physical release.
     fn host_payload_funding(&self) -> Option<HostPayloadFunding> {
