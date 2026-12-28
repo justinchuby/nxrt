@@ -27172,6 +27172,65 @@ fn declined_verify_recording_keeps_primary_replay_and_allows_explicit_retry() {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
+fn routed_verify_lost_fence_blocks_sibling_recording_changes() {
+    use nxrt_memory_api::Tier;
+    let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+        "verify-lost-fence",
+        "plugin_ordered_regions.c",
+    );
+    let (mut session, ledger, stats) = deferred_region_session(path, "record", true);
+    let (mut primary, mut verify) = session.execution_lanes_with_verify().unwrap();
+    let a = Tensor::from_f32(&[1], &[4.]).unwrap();
+    let idx = Tensor::from_i64(&[1], &[0]).unwrap();
+    let step = |lane: &mut SessionExecutionLane<'_>, value: f32| {
+        let x = Tensor::from_f32(&[1], &[value]).unwrap();
+        lane.run(&[("x", &x), ("a", &a), ("idx", &idx)])
+    };
+    for lane in [&mut primary, &mut verify] {
+        lane.enable_fixed_sequence_capture().unwrap();
+        step(lane, 1.).unwrap();
+        assert_eq!(lane.captured_device_sequence_count(), 1);
+    }
+    assert!(primary.retire_fixed_sequence_capture(0).unwrap());
+    let error = step(&mut verify, -2.).unwrap_err();
+    assert!(
+        error.to_string().contains("fixture replay fence failed"),
+        "{error}"
+    );
+    let stopped = stats();
+    let charged = ledger.used(Tier::Device);
+    assert!(charged > 0);
+    for error in [
+        primary.request_fixed_sequence_recapture(0).unwrap_err(),
+        primary.retire_fixed_sequence_capture(0).unwrap_err(),
+        primary.reset_device_graph().unwrap_err(),
+        primary.enable_fixed_sequence_capture().unwrap_err(),
+        primary.enable_fixed_sequence_reuse().unwrap_err(),
+    ] {
+        assert!(
+            error.to_string().to_lowercase().contains("quarantin"),
+            "{error}"
+        );
+    }
+    assert!(matches!(
+        primary
+            .device
+            .fixed_sequences
+            .as_ref()
+            .unwrap()
+            .starts
+            .get(&0),
+        Some(FixedSequence::Prepared {
+            recording: FixedRecording::Attempted,
+            ..
+        })
+    ));
+    assert_eq!(stats(), stopped);
+    assert_eq!(ledger.used(Tier::Device), charged);
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
 fn routed_verify_shares_device_program_and_isolates_execution_resources() {
     use nxrt_memory_api::Tier;
     let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(

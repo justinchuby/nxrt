@@ -51,6 +51,11 @@ It resets the session graph for direct plans. For routed plans it checks the
 same completion boundary and releases only that lane's executables. Fixed
 addresses, pending recording requests and sibling lanes survive the reset.
 To retire one region recording, call `retire_fixed_sequence_capture` on its lane.
+Enabling fixed reuse or capture, retiring a region and requesting recapture
+check the same completion boundary before changing lane state. If a sibling
+loses a fence on a shared runtime these calls return an error, even for an
+already retired region. Dropping the lane or disabling fixed sequences
+remains possible. Neither action clears runtime quarantine.
 
 ### Interleaved verification
 
