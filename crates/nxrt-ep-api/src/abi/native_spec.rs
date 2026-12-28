@@ -43,7 +43,7 @@ pub enum PluginDeviceGeometry {
 /// The caller can stage static ports or bind resident tensors. Fallback
 /// policy alone never authorizes access to a device allocation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum DeviceIo {
+enum DeviceIo {
     Staged,
     Resident(PluginDeviceGeometry),
 }
@@ -65,11 +65,7 @@ impl PluginContract {
         }
     }
 
-    pub(super) fn device(
-        placement: PluginPlacement,
-        factory: PluginDeviceFactory,
-        io: DeviceIo,
-    ) -> Self {
+    fn device(placement: PluginPlacement, factory: PluginDeviceFactory, io: DeviceIo) -> Self {
         Self {
             placement,
             device: Some((factory, io)),
@@ -229,7 +225,7 @@ impl NativePluginSpec {
                 reason: "plugin registration name contains an interior NUL byte; provide a valid registration name".into(),
             })?;
         // Standard ORT session config contract: when CPU fallback is disabled
-        // (`Exclusive` / `StrictDevice`), inform plugin EPs via
+        // (`Exclusive`), inform plugin EPs via
         // `session.disable_cpu_ep_fallback = "1"` so they do not intentionally
         // leave graph-boundary Q/DQ or cast nodes for a CPU fallback EP.
         let options = if !contract.allows_cpu_fallback()
@@ -352,10 +348,24 @@ impl StrictDevicePluginSpec {
     /// # Safety
     /// The image at `library` and its dependencies must be trusted for the
     /// lifetime of this spec and its clones. The selected registration, device
-    /// and options must meet [`PluginLibrary::with_device_execution`]'s
-    /// initializer, stream, completion and lifetime guarantees. For symbolic
-    /// geometry the plugin must additionally validate concrete output shapes
-    /// before writing (see [`super::PluginExecutionPlan::compile_with_explicit_device_extents`]).
+    /// and options must uphold the following guarantees.
+    ///
+    /// * When claiming with `drop_constant_initializers`, copy or upload any
+    ///   required initializer data into plugin storage during Compile.
+    /// * A stream-aware plugin must submit invocation work to the supplied
+    ///   stream or order it before that stream's `Flush` completes. An
+    ///   `ORT_INVALID_ARGUMENT` Compute error is recoverable only after this
+    ///   stream's `Flush` proves every use of invocation buffers has ended.
+    /// * For every pair accepted by `CanCopy`, a successful `CopyTensors` with
+    ///   null streams must finish accessing both endpoints before returning.
+    ///   This includes same-device copies between distinct resident allocations.
+    /// * A single-output plugin without a stream must order synchronous
+    ///   readback after its producer on the calling thread. Multiple outputs
+    ///   require a stream completion proof. No detached work may outlive the
+    ///   readback and retain boundary allocations or Compute state. Readback
+    ///   alone supplies no general Device fence.
+    /// * Symbolic geometry requires checking concrete output shapes before
+    ///   writing (see [`super::PluginExecutionPlan::compile_with_explicit_device_extents`]).
     pub unsafe fn new(
         library: PathBuf,
         registration: Option<String>,
@@ -520,6 +530,76 @@ mod tests {
         assert_eq!(
             resident.resident_binding(),
             Some((&factory, PluginDeviceGeometry::Symbolic))
+        );
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "requires the OS dynamic loader")]
+    fn loaded_image_only_gets_device_authority_from_the_matching_spec() {
+        let path = PathBuf::from("fixture");
+        let factory = PluginDeviceFactory::Standard(PluginDeviceEnumeration::Plugin);
+        // SAFETY: no callbacks are invoked through this test image.
+        let spec = unsafe {
+            StrictDevicePluginSpec::new(
+                path.clone(),
+                None,
+                "fixture",
+                DeviceType::Mlx,
+                Default::default(),
+                factory,
+                PluginDeviceGeometry::Static,
+            )
+        }
+        .unwrap();
+        let host = NativePluginSpec::host(
+            path.clone(),
+            None,
+            "fixture",
+            "metal",
+            Default::default(),
+            PluginPlacement::Exclusive,
+        )
+        .unwrap();
+        let library = PluginLibrary {
+            path,
+            image: super::super::code::NativeCodeImage::current_process(),
+            session_options: host.options().clone(),
+            contract: host.contract().clone(),
+        };
+        let mut foreign = spec.spec().clone();
+        foreign.library = PathBuf::from("other");
+        let error = library
+            .clone()
+            .with_native_spec(&foreign)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(
+            error.contains("other") && error.contains("exact opened plugin"),
+            "{error}"
+        );
+
+        let device = library.clone().with_native_spec(spec.spec()).unwrap();
+        assert_eq!(
+            library
+                .session_options
+                .get("session.disable_cpu_ep_fallback"),
+            Some("1")
+        );
+        assert_eq!(
+            device
+                .session_options
+                .get("session.disable_cpu_ep_fallback"),
+            Some("1")
+        );
+        assert!(library.contract.host_accessible());
+        assert!(device.contract.resident_binding().is_some());
+        assert!(
+            device
+                .with_native_spec(&host)
+                .unwrap()
+                .contract
+                .host_accessible()
         );
     }
 
