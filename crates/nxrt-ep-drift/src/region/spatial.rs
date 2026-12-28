@@ -408,6 +408,45 @@ fn direct_half_ports_require_complete_input_and_output_vectors() {
 }
 
 #[test]
+fn pointwise_tiles_require_dense_planes_and_complete_channels() {
+    for dtype in [nxrt_ir::DataType::Float16, nxrt_ir::DataType::BFloat16] {
+        for (ic, oc, h, w, fast) in [
+            (64, 96, 4, 24, true),
+            (24, 48, 1, 32, true),
+            (12, 48, 1, 32, false),
+            (24, 40, 1, 32, false),
+            (24, 48, 1, 36, false),
+        ] {
+            let p = build_conv3d_half_program(
+                true,
+                true,
+                true,
+                2,
+                ic,
+                Some(dtype),
+                dtype,
+                true,
+                [1, h, w],
+                [1; 3],
+                [1, h, w],
+                [1; 3],
+                [1; 3],
+                [0; 3],
+                oc,
+            );
+            assert_eq!(p.code.contains("simdgroup_load(bias_tile"), fast);
+            if fast {
+                assert!(!p.code.contains("threadgroup "));
+                assert_eq!(
+                    p.workgroup,
+                    Some(([32, 2 * (h * w / 32), oc / 16], [32, 1, 1]))
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn shared_filter_tiles_fit_the_device_and_stay_in_one_plane() {
     assert!(!can_share_filter(false, 32768));
     assert!(!can_share_filter(true, 22271));
@@ -746,6 +785,81 @@ pub(super) fn build_conv3d_half_program(
     // Complete vectors in dense NCDHW storage need no BHWC staging.
     // Keep the staged path for partial vectors.
     let direct = packed_input && use_native_half_mma && iw % 4 == 0 && ow % 4 == 0;
+    // In a dense pointwise convolution the entire spatial plane is one
+    // matrix dimension. One SIMD group accumulates 16 channels by 32
+    // pixels directly from the original buffers, without a packing pass.
+    if direct
+        && k_dhw == [1; 3]
+        && pads == [0; 3]
+        && strides == [1; 3]
+        && in_dhw == out_dhw
+        && let Some(area) = od.checked_mul(oh).and_then(|n| n.checked_mul(ow))
+        && area % 32 == 0
+        && ic % 8 == 0
+        && oc % 16 == 0
+        && bias_dtype.is_none_or(|dtype| dtype == weight_dtype)
+    {
+        let (load_bias, add_bias) = if bias_dtype.is_some() {
+            (
+                format!(
+                    r#"
+    // Repeat the eight biases across pixels by transposing identical rows.
+    {mma_ty} bias_tile;
+    simdgroup_load(bias_tile, reinterpret_cast<device const {sram_ty}*>(args.bias.GetHandle()) + o + r*8,
+                   0, ulong2(0), true);"#
+                ),
+                " + float(bias_tile.thread_elements()[l])",
+            )
+        } else {
+            (String::new(), "")
+        };
+        let code = format!(
+            r#"
+MAIN_FUNCTION($0) {{
+  int gid = ucl::GetGroupId<1>();
+  int b = gid / ({area}/32);
+  int p = (gid % ({area}/32)) * 32;
+  int o = ucl::GetGroupId<2>() * 16;
+  device const {sram_ty}* xp = reinterpret_cast<device const {sram_ty}*>(args.src.GetHandle()) + b*{ic}*{area} + p;
+  device const {sram_ty}* wp = reinterpret_cast<device const {sram_ty}*>(args.weights.GetHandle()) + o*{ic};
+  device {sram_ty}* yp = reinterpret_cast<device {sram_ty}*>(args.output.GetHandle()) + (b*{oc}+o)*{area} + p;
+  simdgroup_float8x8 acc[2][4];
+  #pragma unroll
+  for (int i = 0; i < 8; ++i) acc[i/4][i%4] = simdgroup_float8x8(0.0f);
+  for (int c = 0; c < {ic}; c += 8) {{
+    {mma_ty} wt[2];
+    #pragma unroll
+    for (int r = 0; r < 2; ++r) simdgroup_load(wt[r], wp + r*8*{ic} + c, {ic});
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {{
+      {mma_ty} xt;
+      simdgroup_load(xt, xp + c*{area} + j*8, {area});
+      #pragma unroll
+      for (int r = 0; r < 2; ++r) simdgroup_multiply_accumulate(acc[r][j], wt[r], xt, acc[r][j]);
+    }}
+  }}
+  #pragma unroll
+  for (int r = 0; r < 2; ++r) {{{load_bias}
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {{
+      {mma_ty} y;
+      #pragma unroll
+      for (int l = 0; l < 2; ++l) {{
+        y.thread_elements()[l] = {sram_ty}(acc[r][j].thread_elements()[l]{add_bias});
+      }}
+      simdgroup_store(y, yp + r*8*{area} + j*8, {area});
+    }}
+  }}
+}}
+"#
+        );
+        return Conv3dProgram {
+            direct,
+            code,
+            output_shape,
+            workgroup: Some(([32, batch * (area / 32), oc / 16], [32, 1, 1])),
+        };
+    }
     let read = |row: &str, ch: &str, sl: &str| {
         if direct {
             let rows = id * ih;
