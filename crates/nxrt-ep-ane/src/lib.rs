@@ -480,6 +480,9 @@ impl FeedSpec {
                 })
                 .map_err(error);
         }
+        if let Some(specialize::Transform::PrefixRows(rows, level)) = &self.transform {
+            return rows.write(*level, bytes, buf);
+        }
         if let Some(specialize::Transform::Coordinates(bank)) = &self.transform {
             return write_features(buf, |dst| bank.write(bytes, dst));
         }

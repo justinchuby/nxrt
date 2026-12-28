@@ -326,6 +326,16 @@ also use rank-four surfaces through elementwise arithmetic and MatMul.
 Transpose must preserve that batch axis. Split and Concat can address
 the remaining axes using positive or negative logical indices.
 
+The compiler can pack rows using additive ScatterND when destinations
+come from an exclusive Boolean prefix sum plus fixed batch offsets.
+Separate UInt16 surfaces select neighboring rows for each doubling step
+and the final segment ends. Only the indices are prepared on the host.
+Repeated destinations sum on ANE, with a zero sentinel for empty rows.
+The flattened row count including the sentinel is limited to 2048 and
+the update width to 16384. Other scatter patterns are unsupported.
+Gemm can read an immutable reshaped matrix directly from the checkpoint,
+including an exact FP16 or BF16 widening before the view.
+
 Expand, Tile and scalar INT64 Gather require immutable
 metadata. Expand can prepend broadcast dimensions. One-sided Clip accepts
 finite bounds that survive FP16 conversion. The compiler recognizes

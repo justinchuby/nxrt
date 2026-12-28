@@ -319,7 +319,7 @@ pub(super) fn reverse_axis(g: &Source, n: &Node) -> Result<Option<usize>> {
 
 // Native Gather can round index 2049 to 2050 even with UInt16 inputs.
 // Bound the complete flattened row domain for both kinds of selection.
-const MAX_GATHER_ROWS: usize = 2048;
+pub(super) const MAX_GATHER_ROWS: usize = 2048;
 
 // Resolve a row selector on the original integer feed. The result is
 // already rebased for a flat gather and must never escape to other users.

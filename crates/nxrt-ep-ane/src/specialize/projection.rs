@@ -200,6 +200,10 @@ pub(super) fn gemm(g: &Source, b: &Builder, n: &Node, x: &Tensor) -> Result<Tens
     }
     let shape = dims(g, weight)?;
     let geometry = nxrt_ir::gemm::GemmGeometry::new(x.shape(), &shape, trans_a, trans_b, nd)?;
+    // Preserve the logical matrix for geometry and pack the original checkpoint.
+    let weight = filter_source(g, weight)
+        .filter(|&v| g.value(v).dtype() == dtype)
+        .ok_or("invalid Gemm filter view")?;
     let result = n
         .outputs()
         .first()
