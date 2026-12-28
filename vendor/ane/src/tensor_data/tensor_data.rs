@@ -107,20 +107,37 @@ impl TensorData {
         data: &[T],
         convert: impl Fn(&T) -> f32,
     ) -> Result<(), TensorDataError> {
-        self.expect_data_type(DataType::Float32)?;
+        self.write_converted(data, convert)
+    }
+
+    /// Convert one element per UInt16 index directly into its surface lane.
+    pub fn write_u16_from<T>(
+        &self,
+        data: &[T],
+        convert: impl Fn(&T) -> u16,
+    ) -> Result<(), TensorDataError> {
+        self.write_converted(data, convert)
+    }
+
+    fn write_converted<T, U: TensorElement>(
+        &self,
+        data: &[T],
+        convert: impl Fn(&T) -> U,
+    ) -> Result<(), TensorDataError> {
+        self.expect_data_type(U::DATA_TYPE)?;
         self.expect_length(data.len())?;
         let lock = SurfaceLock::new(&self.surface, true)?;
         let base = lock.base_address();
         self.spec.for_each_run(|dense, surface, len| {
-            let start = dense / size_of::<f32>();
-            let count = len / size_of::<f32>();
+            let start = dense / size_of::<U>();
+            let count = len / size_of::<U>();
             for (i, item) in data[start..start + count].iter().enumerate() {
                 let value = convert(item);
                 // SAFETY: from_layout checked the extent and the exclusive
                 // lease covers this run. Each store stays within len bytes.
                 unsafe {
-                    base.add(surface + i * size_of::<f32>())
-                        .cast::<f32>()
+                    base.add(surface + i * size_of::<U>())
+                        .cast::<U>()
                         .write_unaligned(value)
                 };
             }

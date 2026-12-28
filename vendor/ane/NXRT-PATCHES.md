@@ -38,3 +38,7 @@ the upstream Cargo manifests, and test nxrt-ep-ane on Apple Silicon.
 
 Expose TensorData::write_f32_from to convert dense input lanes directly
 into the logical runs of padded FP32 surfaces under a single write lease.
+
+Preserve `TensorData::write_u16_from` alongside `write_f32_from`. Both use
+the same surface lease and stride traversal. The ANE provider validates
+INT64 Gather indices before converting directly into UInt16 surface lanes.

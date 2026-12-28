@@ -4735,3 +4735,86 @@ fn native_spatial_resize_aligns_corners() {
         ]
     );
 }
+
+fn embedding_graph(shape: &[usize], rows: usize) -> Graph {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let ids = g.create_value(DataType::Int64, static_shape(shape.iter().copied()));
+    g.add_input(ids);
+    let table = weight(
+        &mut g,
+        DataType::Float32,
+        &[rows, 8],
+        &(0..rows * 8).map(|i| (i % 251) as f32).collect::<Vec<_>>(),
+    );
+    let mut target = shape.to_vec();
+    target.push(8);
+    let y = op(&mut g, "Gather", &[table, ids], &target, &[]);
+    g.add_output(y);
+    g
+}
+
+#[test]
+#[ignore = "requires Apple Neural Engine"]
+fn native_embedding_indices_preserve_row_order() {
+    for shape in [&[4][..], &[2, 2]] {
+        let y = run_native_inputs(
+            embedding_graph(shape, 2048),
+            &[],
+            Some(bytemuck::cast_slice(&[1025i64, -1, 1025, -2048])),
+        );
+        let expected = [1025, 2047, 1025, 0]
+            .into_iter()
+            .flat_map(|row| (0..8).map(move |j| ((row * 8 + j) % 251) as f32))
+            .collect::<Vec<_>>();
+        assert_eq!(y[0], expected);
+    }
+}
+
+#[test]
+fn embedding_indices_require_one_shared_row_domain() {
+    let mut g = embedding_graph(&[2, 2], 16);
+    let ids = g.inputs()[0];
+    let p = plan(&g).unwrap();
+    assert!(
+        p.inputs
+            .values()
+            .any(|(_, t)| matches!(t, Some(Transform::Indices(16))))
+    );
+    let other = weight(&mut g, DataType::Float32, &[8, 2], &[0f32; 16]);
+    let y = op(&mut g, "Gather", &[other, ids], &[2, 2, 2], &[]);
+    g.add_output(y);
+    assert!(plan(&g).is_err());
+    assert!(plan(&embedding_graph(&[1], 2049)).is_err());
+}
+
+#[test]
+fn embedding_indices_reject_out_of_range_before_narrowing() {
+    for index in [i64::MIN, -17, 16, 65536, i64::MAX] {
+        let lanes = [0i64, index];
+        assert!(crate::checked_indices(bytemuck::cast_slice(&lanes), 16).is_err());
+    }
+    assert!(crate::checked_indices(&[0; 7], 16).is_err());
+    assert!(crate::checked_indices(bytemuck::cast_slice(&[-16i64, 15]), 16).is_ok());
+}
+
+#[test]
+#[ignore = "requires Apple Neural Engine"]
+fn native_embedding_indices_cover_every_admitted_row() {
+    let ids = (0i64..2048).rev().collect::<Vec<_>>();
+    let output = run_native_inputs(
+        embedding_graph(&[2048], 2048),
+        &[],
+        Some(bytemuck::cast_slice(&ids)),
+    );
+    assert_eq!(output[0].len(), 2048 * 8);
+    for (i, row) in ids.into_iter().enumerate() {
+        for j in 0..8 {
+            assert_eq!(
+                output[0][i * 8 + j],
+                ((row as usize * 8 + j) % 251) as f32,
+                "row {row} lane {j}"
+            );
+        }
+    }
+}
