@@ -11,6 +11,7 @@ mod mask;
 #[derive(Clone)]
 pub(super) enum Transform {
     Fourier(Fourier),
+    Coordinates(fourier::Coordinates),
     Indices(usize),
     RowSelector { last: bool },
     Mask(mask::Visibility),
@@ -1182,6 +1183,7 @@ fn build_source(g: &Source) -> Result<lower::Plan> {
         inputs.insert(t, (slot, None));
         c.values.insert(id, t);
     }
+    let coordinates = fourier::Coordinates::bind(g, &order, &live, &c.b, &mut inputs)?;
     // Only an overlap-add result can introduce an NCW time tile. Never
     // infer this layout from a rank mismatch in an unrelated graph.
     let mut tiled = HashMap::new();
@@ -1265,6 +1267,8 @@ fn build_source(g: &Source) -> Result<lower::Plan> {
         // The native builder prunes the replaced path from the requested outputs.
         let t = if let Some(table) = fourier::fixed(g, &c.b, n, out) {
             table?
+        } else if let Some(&view) = coordinates.get(&out) {
+            view
         } else if let Some((slot, fourier)) = Fourier::detect(g, n, out) {
             let port = c.b.placeholder([shape[0], shape[1]], Float32)?;
             inputs.insert(port, (slot, Some(Transform::Fourier(fourier))));

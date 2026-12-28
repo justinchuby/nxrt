@@ -3,6 +3,9 @@
 use super::*;
 use std::sync::Arc;
 
+// Bound FP32 feature synthesis and surface size per coordinate feed.
+const MAX_FEATURES: usize = 16_384;
+
 #[derive(Clone)]
 pub(crate) struct Fourier {
     frequencies: Arc<[f32]>,
@@ -45,7 +48,7 @@ impl Fourier {
         // Bound work on the host to a small untiled coordinate bank.
         if rows == 0
             || width == 0
-            || rows.checked_mul(width)? > 16384
+            || rows.checked_mul(width)? > MAX_FEATURES
             || nxrt_ir::try_resolve_axis(n.attr("axis")?.as_int()?, 2) != Some(1)
         {
             return None;
@@ -231,4 +234,229 @@ pub(super) fn fixed(g: &Source, b: &Builder, n: &Node, out: ValueId) -> Option<R
             .iter()
             .flat_map(|&p| freq.iter().map(move |&f| trig(p * f))),
     ))
+}
+
+// Coordinate banks interleave axes inside each frequency. Narrowing a
+// normalized coordinate or its frequency can shift the phase by radians.
+#[derive(Clone)]
+struct CoordinateBank {
+    source_axes: usize,
+    shape: [usize; 3],
+    divisors: Arc<[f32]>,
+    frequencies: Arc<[f32]>,
+    multiplier: f32,
+    offset: f32,
+}
+
+impl CoordinateBank {
+    // Build candidate views only. Ordinary lowering must validate the
+    // complete path before substituting a feature output.
+    fn detect(g: &Source, n: &Node, out: ValueId) -> Option<(usize, Self)> {
+        let shape: [usize; 3] = dims(g, out).ok()?.try_into().ok()?;
+        let [batch, tokens, width] = shape;
+        if g.value(out).is_graph_output() || nxrt_ir::checked_numel(&shape)? > MAX_FEATURES / 2 {
+            return None;
+        }
+        let mut phase = input(n, 0).ok()?;
+        let mut padding = 0;
+        if let Ok(pad) = producer(g, phase, "Pad") {
+            let [Some(x), Some(pads)] = *pad.inputs() else {
+                return None;
+            };
+            let [0, 0, left, 0, 0, 0] = ints(g, pads).ok()?[..] else {
+                return None;
+            };
+            if !pad.attributes.is_empty() {
+                return None;
+            }
+            padding = usize::try_from(left).ok()?;
+            phase = x;
+        }
+        let expanded = input(producer(g, phase, "Reshape").ok()?, 0).ok()?;
+        let (axis_values, bank) = product(g, expanded)?;
+        let frequencies = floats(g, bank).ok()?;
+        let unsqueeze = producer(g, axis_values, "Unsqueeze").ok()?;
+        let sub = producer(g, input(unsqueeze, 0).ok()?, "Sub").ok()?;
+        let offset = scalar_float(g, input(sub, 1).ok()?).ok()?;
+        let (transposed, factor) = product(g, input(sub, 0).ok()?)?;
+        let multiplier = scalar_float(g, factor).ok()?;
+        let transpose = producer(g, transposed, "Transpose").ok()?;
+        if transpose.attr("perm")?.as_ints()? != [0, 2, 1] {
+            return None;
+        }
+        let div = producer(g, input(transpose, 0).ok()?, "Div").ok()?;
+        let mut coords = input(div, 0).ok()?;
+        let base = input(div, 1).ok()?;
+        let divisors = floats(g, base).ok()?;
+        let axes = divisors.len();
+        let count = frequencies.len();
+        if axes.checked_mul(count)?.checked_add(padding)? != width
+            || dims(g, coords).ok()? != [batch, axes, tokens]
+            || dims(g, base).ok()? != [1, axes, 1]
+            || dims(g, axis_values).ok()? != [batch, tokens, 1, axes]
+            || dims(g, bank).ok()? != [count, 1]
+            || dims(g, expanded).ok()? != [batch, tokens, count, axes]
+            || divisors.iter().any(|&x| x == 0. || !x.is_finite())
+            || !multiplier.is_finite()
+            || !offset.is_finite()
+            || !frequencies.iter().all(|x| x.is_finite())
+        {
+            return None;
+        }
+        // A shared coordinate feed may also supply only its leading axes.
+        if let Ok(slice) = producer(g, coords, "Slice") {
+            let [Some(src), Some(start), Some(end), Some(axis)] = *slice.inputs() else {
+                return None;
+            };
+            if ints(g, start).ok()? != [0]
+                || ints(g, end).ok()? != [axes as i64]
+                || ints(g, axis).ok()? != [1]
+            {
+                return None;
+            }
+            coords = src;
+        }
+        let [b, source_axes, t] = dims(g, coords).ok()?[..] else {
+            return None;
+        };
+        if (b, t) != (batch, tokens)
+            || source_axes < axes
+            || g.value(coords).dtype() != DataType::Float32
+        {
+            return None;
+        }
+        let slot = g.inputs().iter().position(|&v| v == coords)?;
+        Some((
+            slot,
+            Self {
+                source_axes,
+                shape,
+                divisors: divisors.into(),
+                frequencies: frequencies.into(),
+                multiplier,
+                offset,
+            },
+        ))
+    }
+
+    fn len(&self) -> usize {
+        self.shape.iter().product()
+    }
+
+    fn write(&self, bytes: &[u8], dst: &mut [f32]) -> nxrt_ep_api::Result<()> {
+        let [batch, tokens, width] = self.shape;
+        let (values, rest) = bytes.as_chunks::<4>();
+        if !rest.is_empty()
+            || values.len() != batch * self.source_axes * tokens
+            || dst.len() != 2 * self.len()
+        {
+            return Err(error("coordinate bank surface size mismatch"));
+        }
+        let axes = self.divisors.len();
+        let padding = width - axes * self.frequencies.len();
+        let (sin, cos) = dst.split_at_mut(self.len());
+        for (i, (s, c)) in sin
+            .chunks_exact_mut(width)
+            .zip(cos.chunks_exact_mut(width))
+            .enumerate()
+        {
+            s[..padding].fill(0.);
+            c[..padding].fill(1.);
+            let start = i / tokens * self.source_axes * tokens + i % tokens;
+            for (axis, divisor) in self.divisors.iter().enumerate() {
+                let x = f32::from_ne_bytes(values[start + axis * tokens]);
+                let value = x / divisor * self.multiplier - self.offset;
+                for (j, f) in self.frequencies.iter().enumerate() {
+                    let lane = padding + j * axes + axis;
+                    (s[lane], c[lane]) = (value * f).sin_cos();
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct Coordinates(Vec<CoordinateBank>);
+
+impl Coordinates {
+    // Share one dense surface across all paired rotations on a feed.
+    pub(super) fn bind(
+        g: &Source,
+        order: &[nxrt_ir::NodeId],
+        live: &HashSet<ValueId>,
+        b: &Builder,
+        inputs: &mut HashMap<Tensor, (usize, Option<Transform>)>,
+    ) -> Result<HashMap<ValueId, Tensor>> {
+        let mut groups = std::collections::BTreeMap::new();
+        for &id in order {
+            let n = g.node(id);
+            if n.op_type != "Cos" {
+                continue;
+            }
+            let [Some(cos)] = *n.outputs() else {
+                continue;
+            };
+            if !live.contains(&cos) {
+                continue;
+            }
+            let phase = input(n, 0)?;
+            let uses = g.uses(phase);
+            if uses.len() != 2 {
+                continue;
+            }
+            let Some(sin) = uses.iter().find_map(|&(user, _)| {
+                let other = g.node(user);
+                let [Some(out)] = *other.outputs() else {
+                    return None;
+                };
+                (other.op_type == "Sin").then_some(out)
+            }) else {
+                continue;
+            };
+            if !live.contains(&sin) || g.value(sin).is_graph_output() {
+                continue;
+            }
+            if let Some((slot, bank)) = CoordinateBank::detect(g, n, cos) {
+                groups
+                    .entry(slot)
+                    .or_insert_with(Vec::new)
+                    .push(([sin, cos], bank));
+            }
+        }
+        let mut views = HashMap::new();
+        for (slot, group) in groups {
+            let len: usize = group.iter().map(|(_, bank)| 2 * bank.len()).sum();
+            if len > MAX_FEATURES {
+                continue;
+            }
+            let port = b.placeholder([len], Float32)?;
+            let mut offset = 0;
+            let mut banks = Vec::with_capacity(group.len());
+            for (pair, bank) in group {
+                for out in pair {
+                    let slice = b.slice(&port, [offset], [bank.len()])?;
+                    views.insert(out, b.reshape(&slice, bank.shape)?);
+                    offset += bank.len();
+                }
+                banks.push(bank);
+            }
+            inputs.insert(port, (slot, Some(Transform::Coordinates(Self(banks)))));
+        }
+        Ok(views)
+    }
+
+    pub(crate) fn write(&self, bytes: &[u8], mut dst: &mut [f32]) -> nxrt_ep_api::Result<()> {
+        for bank in &self.0 {
+            let (row, rest) = dst
+                .split_at_mut_checked(2 * bank.len())
+                .ok_or_else(|| error("short coordinate surface"))?;
+            bank.write(bytes, row)?;
+            dst = rest;
+        }
+        if !dst.is_empty() {
+            return Err(error("long coordinate surface"));
+        }
+        Ok(())
+    }
 }

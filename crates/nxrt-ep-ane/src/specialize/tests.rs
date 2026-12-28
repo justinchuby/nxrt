@@ -6177,3 +6177,111 @@ fn native_shared_patch_filter_preserves_both_planes() {
         }
     }
 }
+
+fn coordinate_bank(start: i64, pad: bool) -> Graph {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let src = g.create_value(DataType::Float32, static_shape([2, 3, 3]));
+    g.add_input(src);
+    let first = weight(&mut g, DataType::Int64, &[1], &[start]);
+    let end = weight(&mut g, DataType::Int64, &[1], &[start + 2]);
+    let axis = weight(&mut g, DataType::Int64, &[1], &[1i64]);
+    let x = op(&mut g, "Slice", &[src, first, end, axis], &[2, 2, 3], &[]);
+    let base = weight(&mut g, DataType::Float32, &[1, 2, 1], &[12f32, 20.]);
+    let x = op(&mut g, "Div", &[x, base], &[2, 2, 3], &[]);
+    let x = op(
+        &mut g,
+        "Transpose",
+        &[x],
+        &[2, 3, 2],
+        &[("perm", Attribute::Ints(vec![0, 2, 1]))],
+    );
+    let two = weight(&mut g, DataType::Float32, &[], &[2f32]);
+    let one = weight(&mut g, DataType::Float32, &[], &[1f32]);
+    let x = op(&mut g, "Mul", &[x, two], &[2, 3, 2], &[]);
+    let x = op(&mut g, "Sub", &[x, one], &[2, 3, 2], &[]);
+    let axis = weight(&mut g, DataType::Int64, &[1], &[2i64]);
+    let x = op(&mut g, "Unsqueeze", &[x, axis], &[2, 3, 1, 2], &[]);
+    let freq = weight(&mut g, DataType::Float32, &[2, 1], &[1.57f32, 15707.963]);
+    let x = op(&mut g, "Mul", &[x, freq], &[2, 3, 2, 2], &[]);
+    let shape = weight(&mut g, DataType::Int64, &[3], &[2i64, 3, 4]);
+    let x = op(&mut g, "Reshape", &[x, shape], &[2, 3, 4], &[]);
+    let width = if pad { 5 } else { 4 };
+    let x = if pad {
+        let pads = weight(&mut g, DataType::Int64, &[6], &[0i64, 0, 1, 0, 0, 0]);
+        op(&mut g, "Pad", &[x, pads], &[2, 3, width], &[])
+    } else {
+        x
+    };
+    for kind in ["Sin", "Cos"] {
+        let y = op(&mut g, kind, &[x], &[2, 3, width], &[]);
+        let z = op(&mut g, "Neg", &[y], &[2, 3, width], &[]);
+        g.add_output(z);
+    }
+    g
+}
+
+#[test]
+fn coordinate_bank_requires_leading_axes_and_immutable_divisors() {
+    for pad in [true, false] {
+        let mut g = coordinate_bank(0, pad);
+        let plan = build(&g).unwrap();
+        let banks = plan
+            .inputs
+            .iter()
+            .filter_map(|(port, (_, transform))| match transform {
+                Some(Transform::Coordinates(bank)) => Some((port, bank)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(banks.len(), 1);
+        for (port, bank) in banks {
+            assert_eq!(port.shape(), [if pad { 60 } else { 48 }]);
+            assert!(bank.write(&[], &mut [0.; 24]).is_err());
+        }
+        let divisor = g
+            .nodes()
+            .values()
+            .find(|n| n.op_type == "Div")
+            .unwrap()
+            .inputs()[1]
+            .unwrap();
+        g.add_input(divisor);
+        for graph in [g, coordinate_bank(1, pad)] {
+            if let Ok(plan) = build(&graph) {
+                assert!(
+                    !plan
+                        .inputs
+                        .values()
+                        .any(|(_, t)| matches!(t, Some(Transform::Coordinates(_))))
+                );
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires Apple Neural Engine"]
+fn native_coordinate_bank_preserves_axis_order_and_large_phases() {
+    let input: Vec<f32> = (0..18).map(|i| 0.1 + i as f32 * 0.031).collect();
+    for pad in [false, true] {
+        let out = run_native(coordinate_bank(0, pad), &[&input]);
+        let mut phases = Vec::new();
+        for batch in input.chunks_exact(9) {
+            for token in 0..3 {
+                if pad {
+                    phases.push(0.);
+                }
+                for f in [1.57f32, 15707.963] {
+                    phases.push((batch[token] / 12. * 2. - 1.) * f);
+                    phases.push((batch[token + 3] / 20. * 2. - 1.) * f);
+                }
+            }
+        }
+        assert_eq!(out[0].len(), phases.len());
+        for (i, p) in phases.iter().enumerate() {
+            assert!((out[0][i] + p.sin()).abs() < 0.001);
+            assert!((out[1][i] + p.cos()).abs() < 0.001);
+        }
+    }
+}
