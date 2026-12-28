@@ -1173,6 +1173,26 @@ impl PreparedDeviceInvocation {
         self.run_to(inputs, extents, owner, ports)
     }
 
+    /// Run a synchronous Device call with preplanned Host destinations.
+    /// Only private outputs can borrow idle ports. Public outputs get fresh
+    /// storage and no download escapes before the entire call completes.
+    pub fn run_with_host_ports<'a>(
+        &self,
+        inputs: Vec<super::PluginDeviceInput<'_>>,
+        extents: Option<&HashMap<nxrt_ir::SymbolId, usize>>,
+        public: &Arc<dyn crate::ExecutionProvider>,
+        ports: &mut super::PluginDevicePorts,
+        private: impl Fn(usize) -> Option<&'a Arc<dyn crate::ExecutionProvider>>,
+    ) -> Result<Vec<super::PluginHostReadback>> {
+        if self.kernel.supports_device_stream() {
+            return Err(super::device::kernel_error(
+                "inline Host ports require a synchronous kernel. Use a Device stream instead",
+            ));
+        }
+        let partition = self.geometry().invocation_partition(extents)?;
+        ports.submit_inline(&self.kernel.shared, &partition, inputs, public, private)
+    }
+
     fn run_to<T: super::device::ReadbackTarget>(
         &self,
         inputs: Vec<super::PluginDeviceInput<'_>>,

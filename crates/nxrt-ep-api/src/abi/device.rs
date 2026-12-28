@@ -2664,14 +2664,11 @@ pub(super) fn execute_prepared_device<T: ReadbackTarget>(
         .collect())
 }
 
-fn submit_device_inputs(
-    shared: &Arc<PluginKernelShared>,
+fn validate_device_inputs(
     contract: &Partition,
-    inputs: Vec<PluginDeviceInput<'_>>,
-    completion: SubmissionCompletion,
-    ports: &mut PluginDevicePorts,
-    before_readback: impl FnOnce(&mut [HostOrtValue]) -> Result<()>,
-) -> Result<Vec<HostOrtValue>> {
+    inputs: &[PluginDeviceInput<'_>],
+    inline: bool,
+) -> Result<()> {
     if inputs.len() != contract.inputs.len() {
         return Err(kernel_error(format!(
             "expected {} resident invocation inputs, got {}",
@@ -2679,13 +2676,7 @@ fn submit_device_inputs(
             inputs.len()
         )));
     }
-    let inline = !shared
-        .runtime
-        .device
-        .as_ref()
-        .expect("Device boundary")
-        .stream_aware;
-    for (index, (spec, input)) in contract.inputs.iter().zip(&inputs).enumerate() {
+    for (index, (spec, input)) in contract.inputs.iter().zip(inputs).enumerate() {
         match input {
             PluginDeviceInput::Host(bytes) if bytes.len() != spec.len => {
                 return Err(kernel_error(format!(
@@ -2700,12 +2691,37 @@ fn submit_device_inputs(
             _ => {}
         }
     }
+    Ok(())
+}
+
+fn submit_device_inputs(
+    shared: &Arc<PluginKernelShared>,
+    contract: &Partition,
+    inputs: Vec<PluginDeviceInput<'_>>,
+    completion: SubmissionCompletion,
+    ports: &mut PluginDevicePorts,
+    before_readback: impl FnOnce(&mut [HostOrtValue]) -> Result<()>,
+) -> Result<Vec<HostOrtValue>> {
+    let inline = !shared
+        .runtime
+        .device
+        .as_ref()
+        .expect("Device boundary")
+        .stream_aware;
     if inline {
         let SubmissionCompletion::Blocking(readbacks) = completion else {
             return Err(requires_stream());
         };
-        return bound::run_inline(shared, contract, inputs, readbacks, ports, before_readback);
+        return bound::run_inline(
+            shared,
+            contract,
+            inputs,
+            |_| Ok(readbacks),
+            ports,
+            before_readback,
+        );
     }
+    validate_device_inputs(contract, &inputs, false)?;
     let inputs = contract
         .inputs
         .iter()
