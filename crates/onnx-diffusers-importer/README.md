@@ -31,6 +31,8 @@ the actual number of denoiser evaluations.
 let request = request.with_input("seed", nxrt_model_io::Value::from_raw_bytes(
     42u64.to_le_bytes().to_vec(), &[], nxrt_model_io::DataType::Uint64,
 )?);
+// Guided SD and SDXL also accept negative text.
+let request = request.with_negative_prompt("fog");
 let request = request.with_input("steps", nxrt_model_io::Value::from_slice_i64(&[30], &[])?);
 let request = request.with_input(
     "guidance_scale",
@@ -127,8 +129,11 @@ to its tower and packaged tokenizer in `preprocessing.text`. Pass
 `GeneratePrompt::Text` to `run_pipeline_outputs` along with the noise input
 described below. Each tower applies its own padding and truncation.
 The workflow repeats one prompt across the batch. With guidance, the
-first half contains tokenized empty strings. Supply explicit token tensors
-to override those rows for custom negatives or different prompts per image.
+first half contains the negative prompt, defaulting to the empty string.
+Use `with_negative_prompt` or `nxrt generate --negative-prompt` to supply
+it. Each tower encodes the same text with its own tokenizer. For different
+prompts per image, supply complete token matrices and omit negative text.
+Combining explicit matrices with a negative prompt fails before execution.
 Use `import_token_pipeline` for packages without tokenizer assets.
 
 ## Token-conditioned reference workflow
@@ -171,8 +176,8 @@ For SDXL, supply a second padded batch in `input_ids_2` with the same row
 ordering and sequence length. Both towers contribute their penultimate
 hidden states. The second also supplies the projected pooled embedding.
 Original and target sizes both equal the decoded size, with zero crop.
-Guided calls require explicit negative tokens for both towers. Omitting a
-negative prompt to request zero embeddings is outside this interface.
+Pretokenized guided calls require negative rows for both towers.
+Tokenizing an empty string produces embeddings and does not force zeros.
 
 ## Packed flow transformer
 

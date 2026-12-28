@@ -2323,8 +2323,8 @@ impl WorkflowRuntime {
 
     pub(super) fn bind_workflow_inputs(
         &self,
-        workflow: &WorkflowSpec,
         request: &GenerateRequest,
+        negative_prompt: Option<&str>,
         mut provided: PipelineTensors,
         host_supplied: &std::collections::HashSet<String>,
         runtime_managed_seeds: &std::collections::HashSet<String>,
@@ -2333,6 +2333,32 @@ impl WorkflowRuntime {
         PipelineTensors,
         std::collections::BTreeMap<String, nxrt_metadata::LiteralValue>,
     )> {
+        let workflow = &self.plan.workflow;
+        let assets = &self.models().assets;
+        if negative_prompt.is_some() {
+            anyhow::ensure!(
+                matches!(request.prompt, GeneratePrompt::Text(_)),
+                "negative_prompt requires a text prompt"
+            );
+            let mut accepted = false;
+            for name in assets.negative_prompt_inputs() {
+                let Some(input) = workflow.inputs.get(name) else {
+                    continue;
+                };
+                let WorkflowInputSource::Application { name: alias } = &input.source else {
+                    continue;
+                };
+                anyhow::ensure!(
+                    !provided.contains_key(name) && !provided.contains_key(alias),
+                    "negative_prompt conflicts with explicit tokens for '{name}', supply text or complete token rows"
+                );
+                accepted = true;
+            }
+            anyhow::ensure!(
+                accepted,
+                "workflow does not declare negative_prompt rows, select a guided text workflow"
+            );
+        }
         if let Some(service) = self.plan.adapter_service.as_ref() {
             let selection = service.selection.workflow_ports().context("workflow input binding requires selection.kind: workflow_ports; do not pass unresolved Native request selection through portable SSA inputs")?;
             let selection_names = [
@@ -2437,9 +2463,10 @@ impl WorkflowRuntime {
                     }
                     WorkflowInputSource::Application { .. }
                         if let GeneratePrompt::Text(text) = &request.prompt
-                            && let Some(tokens) = self.models().assets.encode_prompt_input(
+                            && let Some(tokens) = assets.encode_prompt_input(
                                 name,
                                 text,
+                                negative_prompt,
                                 &input.contract,
                             )? =>
                     {

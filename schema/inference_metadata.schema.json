@@ -6671,6 +6671,11 @@
           "type": "string"
         },
         {
+          "const": "negative_prompt",
+          "description": "Encode the request's negative prompt or the empty string when omitted.",
+          "type": "string"
+        },
+        {
           "const": "empty",
           "description": "Encode the empty string, including special tokens and padding.",
           "type": "string"

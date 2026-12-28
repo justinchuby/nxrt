@@ -575,6 +575,8 @@ pub(crate) use session_snapshot::WorkflowSessionSnapshot;
 /// A request for the universal workflow interpreter.
 pub struct PipelineGenerateRequest {
     pub request: GenerateRequest,
+    /// Optional text for metadata-declared negative prompt rows.
+    pub negative_prompt: Option<String>,
     /// Transport-neutral policy for interpreting generated tool-call output.
     pub tool_call_policy: crate::ToolCallPolicy,
     /// Application tensors keyed by a declared package input or application source name.
@@ -592,12 +594,19 @@ impl PipelineGenerateRequest {
     pub fn new(request: GenerateRequest) -> Self {
         Self {
             request,
+            negative_prompt: None,
             tool_call_policy: crate::ToolCallPolicy::Disabled,
             inputs: HashMap::new(),
             session_id: None,
             component_overrides: HashMap::new(),
             generation_control: None,
         }
+    }
+
+    /// Supply the negative text for every component tokenizer declaring those rows.
+    pub fn with_negative_prompt(mut self, text: impl Into<String>) -> Self {
+        self.negative_prompt = Some(text.into());
+        self
     }
 
     pub fn with_input(mut self, name: impl Into<String>, value: Value) -> Self {
