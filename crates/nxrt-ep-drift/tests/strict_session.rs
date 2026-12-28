@@ -21405,7 +21405,7 @@ fn strict_packed_spatial_convolutions() -> anyhow::Result<()> {
                 })
                 .collect::<Vec<_>>()
         };
-        for (height, stride, input_width, kernel_width) in [
+        for (batch, height, stride, input_width, kernel_width) in [
             (1usize, 1usize, 35usize, 3),
             (3, 1, 35, 3),
             (1, 2, 69, 3),
@@ -21418,7 +21418,15 @@ fn strict_packed_spatial_convolutions() -> anyhow::Result<()> {
             (6, 1, 16, 3),
             (5, 1, 16, 3),
             (8, 1, 16, 1),
-        ] {
+        ]
+        .into_iter()
+        .map(|(h, s, w, k)| (2, h, s, w, k))
+        .chain([
+            (1, 6, 1, 32, 3),
+            (1, 5, 1, 64, 3),
+            (3, 8, 1, 8, 3),
+            (1, 5, 1, 32, 3),
+        ]) {
             let kernel_height = height.min(kernel_width);
             let width = input_width.div_ceil(stride);
             let rows = height.div_ceil(stride);
@@ -21429,9 +21437,9 @@ fn strict_packed_spatial_convolutions() -> anyhow::Result<()> {
                     vec![n, c, h, w]
                 }
             };
-            let xs = shape(2, 8, height, input_width);
+            let xs = shape(batch, 8, height, input_width);
             let ws = shape(6, 8, kernel_height, kernel_width);
-            let ys = shape(2, 6, rows, width);
+            let ys = shape(batch, 6, rows, width);
             let mut g = Graph::new();
             g.set_opset_import(String::new(), 29);
             let x = g.create_named_value("x", dtype, static_shape(xs.clone()));
@@ -21471,7 +21479,7 @@ fn strict_packed_spatial_convolutions() -> anyhow::Result<()> {
                 let wt = Tensor::from_raw(dtype, ws.clone(), &encode(&weights))?;
                 let actual = session.run(&[("x", &input), ("w", &wt), ("b", &bt)])?;
                 let mut expected = Vec::new();
-                for n in 0..2 {
+                for n in 0..batch {
                     for (oc, &offset) in bias.iter().enumerate() {
                         for row in 0..rows {
                             for col in 0usize..width {
@@ -21504,7 +21512,7 @@ fn strict_packed_spatial_convolutions() -> anyhow::Result<()> {
                     "{dtype:?} height={height} stride={stride} sign={sign}"
                 );
             }
-            if width <= 16 && kernel_width == 3 {
+            if stride == 1 && height >= 3 && kernel_width == 3 && width % 8 == 0 {
                 // A padded tap must be skipped, even with nonfinite weights.
                 let ones = Tensor::from_raw(dtype, xs, &encode(&vec![1.; values.len()]))?;
                 let mut weights = vec![0.; ws.iter().product()];

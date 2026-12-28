@@ -359,6 +359,7 @@ fn narrow_mma_requires_matching_activation_precision() {
             let source = build_conv3d_half_program(
                 true,
                 true,
+                false,
                 1,
                 32,
                 None,
@@ -385,6 +386,7 @@ fn direct_half_ports_require_complete_input_and_output_vectors() {
             let program = build_conv3d_half_program(
                 true,
                 true,
+                false,
                 2,
                 8,
                 Some(dtype),
@@ -406,6 +408,48 @@ fn direct_half_ports_require_complete_input_and_output_vectors() {
 }
 
 #[test]
+fn shared_filter_tiles_fit_the_device_and_stay_in_one_plane() {
+    assert!(!can_share_filter(false, 32768));
+    assert!(!can_share_filter(true, 22271));
+    assert!(can_share_filter(true, 22272));
+    for (batch, height, width, paired) in [
+        (2, 5, 32, true),
+        (1, 6, 32, true),
+        (1, 5, 64, true),
+        (3, 8, 8, true),
+        (1, 5, 32, false),
+        (2, 4, 36, false),
+    ] {
+        for enabled in [false, true] {
+            let shape = [2, height, width];
+            let program = build_conv3d_half_program(
+                true,
+                true,
+                enabled,
+                batch,
+                32,
+                None,
+                nxrt_ir::DataType::Float16,
+                true,
+                shape,
+                [1, 3, 3],
+                shape,
+                [1; 3],
+                [1; 3],
+                [0, 1, 1],
+                32,
+            );
+            let (grid, group) = program.workgroup.unwrap();
+            let parts = if paired && enabled { 2 } else { 1 };
+            let rows = if width == 8 { 4 } else { 1 };
+            let tiles = batch * 2 * (height / rows) * ((width + 31) / 32);
+            assert_eq!(grid, [128 * parts, tiles / parts, 1]);
+            assert_eq!(group, [(128 * parts) as u32, 1, 1]);
+        }
+    }
+}
+
+#[test]
 fn small_padded_tiles_share_weights_only_across_complete_rows() {
     for (height, width, expected) in [
         (8, 8, 2),
@@ -420,6 +464,7 @@ fn small_padded_tiles_share_weights_only_across_complete_rows() {
             let program = build_conv3d_half_program(
                 true,
                 true,
+                false,
                 2,
                 32,
                 None,
@@ -458,6 +503,7 @@ fn small_padded_tiles_share_weights_only_across_complete_rows() {
 #[test]
 fn conv3d_window_distinguishes_depth_and_height() {
     let source = build_conv3d_half_program(
+        false,
         false,
         false,
         1,
@@ -507,10 +553,19 @@ fn staged_columns(sw: i32, kw: i32) -> (i32, i32, i32, String, [String; 4]) {
     )
 }
 
+// Two 128-thread tiles stage their own half inputs and float outputs,
+// and cooperatively populate three shared half filter planes.
+pub(super) fn can_share_filter(has_256_threads: bool, local_bytes: u32) -> bool {
+    const TWO_TILES: u32 = 2 * (32 * 48 * 2 + 32 * 36 * 4);
+    const FILTER: u32 = 3 * 32 * 36 * 2;
+    has_256_threads && local_bytes >= TWO_TILES + FILTER
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_conv3d_half_program(
     supports_subgroup: bool,
     supports_tensor_ops: bool,
+    share_filter: bool,
     batch: i32,
     ic: i32,
     bias_dtype: Option<nxrt_ir::DataType>,
@@ -708,7 +763,20 @@ pub(super) fn build_conv3d_half_program(
     // exact masked FP32 scalar accumulation stays finite. Guard with `!isfinite`
     // (not just `isnan`) so finite normal borders incur only one cheap register
     // test while non-finite border lanes recompute the exact masked FP32 sum.
-    let vertical_border = if tile_rows > 1 {
+    // Pair identical coordinates across batches first. A spatial pair
+    // must fit in one depth plane so both halves skip the same z taps.
+    // Different rows mask padding instead of diverging around barriers.
+    let pair_tiles = share_filter && fragment_halos;
+    let batch_parts = if pair_tiles && batch % 2 == 0 { 2 } else { 1 };
+    let spatial_parts = if pair_tiles && batch_parts == 1 && (x_tiles * y_tiles_per_d) % 2 == 0 {
+        2
+    } else {
+        1
+    };
+    let tiles_per_group = batch_parts * spatial_parts;
+    let weight_rows = 8 / tiles_per_group;
+    let distinct_rows = i32::from(tile_rows > 1 || (spatial_parts > 1 && x_tiles % 2 != 0));
+    let vertical_border = if distinct_rows != 0 {
         format!("oy == 0 || oy == {} || ", oh - 1)
     } else {
         String::new()
@@ -785,12 +853,12 @@ pub(super) fn build_conv3d_half_program(
         bool valid = ch_valid && iy >= 0 && iy < {ih};
         float4 left = valid ? {center} : float4(0.0f);
         float4 right = valid ? {next} : float4(0.0f);
-        InRow[ch_local][start] = (valid && sl > 0) ? {cast_in}({prev}.w) : {zero_sram};
-        InRow[ch_local][start+9] = (valid && sl+2 < {src_slices}) ? {cast_in}({halo}.x) : {zero_sram};
+        InRow[part][ch_local][start] = (valid && sl > 0) ? {cast_in}({prev}.w) : {zero_sram};
+        InRow[part][ch_local][start+9] = (valid && sl+2 < {src_slices}) ? {cast_in}({halo}.x) : {zero_sram};
         #pragma unroll
         for(int k=0;k<4;++k) {{
-          InRow[ch_local][start+1+k] = {cast_in}(left[k]);
-          InRow[ch_local][start+5+k] = {cast_in}(right[k]);
+          InRow[part][ch_local][start+1+k] = {cast_in}(left[k]);
+          InRow[part][ch_local][start+5+k] = {cast_in}(right[k]);
         }}"#
                 ),
                 48,
@@ -808,10 +876,10 @@ pub(super) fn build_conv3d_half_program(
               : float4(0.0f);
           int ix0 = sl * 4;
           int p0 = ix0 - ix_start;
-          if (p0 >= 0 && p0 < {tile_in_row_w}) InRow[ch_local][{lane0}] = (ix0 >= 0 && ix0 < {iw}) ? {cast_in}(v.x) : {zero_sram};
-          if (p0 + 1 >= 0 && p0 + 1 < {tile_in_row_w}) InRow[ch_local][{lane1}] = (ix0 + 1 >= 0 && ix0 + 1 < {iw}) ? {cast_in}(v.y) : {zero_sram};
-          if (p0 + 2 >= 0 && p0 + 2 < {tile_in_row_w}) InRow[ch_local][{lane2}] = (ix0 + 2 >= 0 && ix0 + 2 < {iw}) ? {cast_in}(v.z) : {zero_sram};
-          if (p0 + 3 >= 0 && p0 + 3 < {tile_in_row_w}) InRow[ch_local][{lane3}] = (ix0 + 3 >= 0 && ix0 + 3 < {iw}) ? {cast_in}(v.w) : {zero_sram};
+          if (p0 >= 0 && p0 < {tile_in_row_w}) InRow[part][ch_local][{lane0}] = (ix0 >= 0 && ix0 < {iw}) ? {cast_in}(v.x) : {zero_sram};
+          if (p0 + 1 >= 0 && p0 + 1 < {tile_in_row_w}) InRow[part][ch_local][{lane1}] = (ix0 + 1 >= 0 && ix0 + 1 < {iw}) ? {cast_in}(v.y) : {zero_sram};
+          if (p0 + 2 >= 0 && p0 + 2 < {tile_in_row_w}) InRow[part][ch_local][{lane2}] = (ix0 + 2 >= 0 && ix0 + 2 < {iw}) ? {cast_in}(v.z) : {zero_sram};
+          if (p0 + 3 >= 0 && p0 + 3 < {tile_in_row_w}) InRow[part][ch_local][{lane3}] = (ix0 + 3 >= 0 && ix0 + 3 < {iw}) ? {cast_in}(v.w) : {zero_sram};
         }}
 "#
                 ),
@@ -823,14 +891,15 @@ pub(super) fn build_conv3d_half_program(
         shader_template!(
             y_per_batch, x_tiles, pl, oh, sram_ty, kw, oc, kd, sd, dd, pd, id, ih, kh, sh, dh,
             pt, ic, kd_kh, w_load_sram, zero_sram, mma_ty, bias_epilogue, repair_v0, repair_v1, sw, pitch, tap,
-            stage, offset1, offset2, offset3, tile_rows, ow, limit, store0, store1;
+            tiles_per_group, spatial_parts, batch_parts, weight_rows, distinct_rows, stage, offset1, offset2, offset3, tile_rows, ow, limit, store0, store1;
             r#"
 MAIN_FUNCTION($0) {{
-  int tid = ucl::GetLocalId<0>();
+  int part = ucl::GetLocalId<0>() / 128;
+  int tid = ucl::GetLocalId<0>() % 128;
   int sg = tid >> 5;
   int lane = tid & 31;
-  int group_y = ucl::GetGroupId<1>();
-  int b = group_y / {y_per_batch};
+  int group_y = ucl::GetGroupId<1>() * {spatial_parts} + part % {spatial_parts};
+  int b = (group_y / {y_per_batch}) * {batch_parts} + part / {spatial_parts};
   int local_y = group_y % {y_per_batch};
   int y = (local_y / {x_tiles}) * {tile_rows} + ({tile_rows} > 1 ? ((tid & 3) * 8) / {ow} : 0);
   int x_tile = local_y % {x_tiles};
@@ -846,9 +915,9 @@ MAIN_FUNCTION($0) {{
   simdgroup_float8x8 c1 = simdgroup_float8x8(0.0f);
   simdgroup_float8x8 c2 = simdgroup_float8x8(0.0f);
   simdgroup_float8x8 c3 = simdgroup_float8x8(0.0f);
-  threadgroup {sram_ty} InRow[32][{pitch}];
+  threadgroup {sram_ty} InRow[{tiles_per_group}][32][{pitch}];
   threadgroup {sram_ty} Ws[{kw}][32][36];
-  threadgroup float OutTile[32][36];
+  threadgroup float OutTile[{tiles_per_group}][32][36];
 
   int ch_local = tid >> 2;
   int sub = tid & 3;
@@ -856,7 +925,7 @@ MAIN_FUNCTION($0) {{
   bool oc_valid = oc_idx < {oc};
 
 "#,
-            conv3d_window!("", "if ({tile_rows} == 1 && (iy < 0 || iy >= {ih})) continue;"),
+            conv3d_window!("", "if ({distinct_rows} == 0 && (iy < 0 || iy >= {ih})) continue;"),
             r#"
       for (int ic0 = 0; ic0 < {ic}; ic0 += 32) {{
         int ic_load = ic0 + ch_local;
@@ -865,18 +934,19 @@ MAIN_FUNCTION($0) {{
         int ic_w = ic0 + lane;
         bool ic_valid = ic_w < {ic};
         #pragma unroll
-        for (int r = 0; r < 8; ++r) {{
-          int oc_r = oc0 + sg * 8 + r;
+        for (int r = 0; r < {weight_rows}; ++r) {{
+          int wi = sg * 8 + part * {weight_rows} + r;
+          int oc_r = oc0 + wi;
           if (oc_r < {oc} && ic_valid) {{
             int w_base = ((oc_r * {ic} + ic_w) * {kd_kh} + w_row) * {kw};
             #pragma unroll
             for (int fx = 0; fx < {kw}; ++fx) {{
-              Ws[fx][sg * 8 + r][lane] = {w_load_sram};
+              Ws[fx][wi][lane] = {w_load_sram};
             }}
           }} else {{
             #pragma unroll
             for (int fx = 0; fx < {kw}; ++fx) {{
-              Ws[fx][sg * 8 + r][lane] = {zero_sram};
+              Ws[fx][wi][lane] = {zero_sram};
             }}
           }}
         }}
@@ -887,10 +957,10 @@ MAIN_FUNCTION($0) {{
           for (int kk = 0; kk < 32; kk += 8) {{
             {mma_ty} w_mat, x0, x1, x2, x3;
             simdgroup_load(w_mat, &Ws[fx][sg * 8][kk], 36);
-            simdgroup_load(x0, &InRow[kk][{tap} + 0], {pitch});
-            simdgroup_load(x1, &InRow[kk][{tap} + {offset1}], {pitch});
-            simdgroup_load(x2, &InRow[kk][{tap} + {offset2}], {pitch});
-            simdgroup_load(x3, &InRow[kk][{tap} + {offset3}], {pitch});
+            simdgroup_load(x0, &InRow[part][kk][{tap} + 0], {pitch});
+            simdgroup_load(x1, &InRow[part][kk][{tap} + {offset1}], {pitch});
+            simdgroup_load(x2, &InRow[part][kk][{tap} + {offset2}], {pitch});
+            simdgroup_load(x3, &InRow[part][kk][{tap} + {offset3}], {pitch});
             simdgroup_multiply_accumulate(c0, w_mat, x0, c0);
             simdgroup_multiply_accumulate(c1, w_mat, x1, c1);
             simdgroup_multiply_accumulate(c2, w_mat, x2, c2);
@@ -902,10 +972,10 @@ MAIN_FUNCTION($0) {{
     }}
   }}
 
-  simdgroup_store(c0, &OutTile[sg * 8][0], 36);
-  simdgroup_store(c1, &OutTile[sg * 8][8], 36);
-  simdgroup_store(c2, &OutTile[sg * 8][16], 36);
-  simdgroup_store(c3, &OutTile[sg * 8][24], 36);
+  simdgroup_store(c0, &OutTile[part][sg * 8][0], 36);
+  simdgroup_store(c1, &OutTile[part][sg * 8][8], 36);
+  simdgroup_store(c2, &OutTile[part][sg * 8][16], 36);
+  simdgroup_store(c3, &OutTile[part][sg * 8][24], 36);
   ucl::SyncThreads<WorkGroup, Local>();
 
   int out_oc = oc_idx;
@@ -914,11 +984,11 @@ MAIN_FUNCTION($0) {{
     int s0 = (ox0 >> 2) + ({tile_rows} > 1 ? (sub * 2) % (({ow}+3)/4) : sub * 2);
     int p0 = sub * 8;
     if (s0 < {limit}) {{
-      float4 v0 = float4(OutTile[ch_local][p0], OutTile[ch_local][p0 + 1], OutTile[ch_local][p0 + 2], OutTile[ch_local][p0 + 3]) + b_val;{repair_v0}
+      float4 v0 = float4(OutTile[part][ch_local][p0], OutTile[part][ch_local][p0 + 1], OutTile[part][ch_local][p0 + 2], OutTile[part][ch_local][p0 + 3]) + b_val;{repair_v0}
       {store0}
     }}
     if (s0 + 1 < {limit}) {{
-      float4 v1 = float4(OutTile[ch_local][p0 + 4], OutTile[ch_local][p0 + 5], OutTile[ch_local][p0 + 6], OutTile[ch_local][p0 + 7]) + b_val;{repair_v1}
+      float4 v1 = float4(OutTile[part][ch_local][p0 + 4], OutTile[part][ch_local][p0 + 5], OutTile[part][ch_local][p0 + 6], OutTile[part][ch_local][p0 + 7]) + b_val;{repair_v1}
       {store1}
     }}
   }}
@@ -1198,7 +1268,10 @@ MAIN_FUNCTION($0) {{
         direct,
         code,
         output_shape,
-        workgroup: Some(([128, y_groups, z_groups], [128, 1, 1])),
+        workgroup: Some((
+            [128 * tiles_per_group, y_groups / tiles_per_group, z_groups],
+            [128 * tiles_per_group as u32, 1, 1],
+        )),
     }
 }
 
@@ -1258,6 +1331,7 @@ pub(crate) fn emit_graph_conv3d_half(
     let program = build_conv3d_half_program(
         supports_subgroup,
         supports_tensor_ops,
+        false,
         batch,
         ic,
         bias.map(|(_, dt)| dt),
@@ -1287,6 +1361,7 @@ impl super::Conv3d {
         &self,
         subgroup: bool,
         tensor_ops: bool,
+        share_filter: bool,
         bias_dtype: Option<nxrt_ir::DataType>,
         dtype: nxrt_ir::DataType,
         packed: bool,
@@ -1294,6 +1369,7 @@ impl super::Conv3d {
         build_conv3d_half_program(
             subgroup,
             tensor_ops,
+            share_filter,
             self.batch,
             self.ic,
             bias_dtype,
@@ -1340,6 +1416,10 @@ pub(crate) fn emit_packed_conv(
     let program = c.half_program(
         subgroup,
         builder.supports_tensor_ops()?,
+        can_share_filter(
+            builder.supports_x_workgroup(256)?,
+            builder.max_workgroup_bytes()?,
+        ),
         c.has_bias.then_some(dtype),
         dtype,
         true,
