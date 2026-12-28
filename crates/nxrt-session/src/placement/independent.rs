@@ -698,39 +698,6 @@ impl PlacementPlanner {
             );
         }
 
-        // Pass 1b: co-locate private helper nodes inside recognized declarative
-        // IR regions (e.g. `DequantizeLinear -> [Transpose] -> MatMul`) onto
-        // their anchor node's EP whenever eligible, so EPs receive the intact
-        // standard pattern for local fusion (e.g. AffineMatMul / QNN QDQ).
-        for &nid in topo_order {
-            let Some(anchor) = analyses[&nid].coplacement_anchor else {
-                continue;
-            };
-            if decisions[&nid].pinned {
-                continue;
-            }
-            let Some(anchor_ep) = decisions.get(&anchor).map(|d| d.selected.ep) else {
-                continue;
-            };
-            if decisions[&nid].selected.ep == anchor_ep {
-                continue;
-            }
-            if let Some(&target) = decisions[&nid]
-                .ranked_alternatives
-                .iter()
-                .find(|alt| alt.ep == anchor_ep)
-            {
-                let dec = decisions.get_mut(&nid).unwrap();
-                dec.selected = target;
-                dec.rationale = PlacementRationale::HardwareCapabilityMatch {
-                    detail: format!(
-                        "co-located with recognized pattern anchor node#{} for intact EP fusion",
-                        anchor.0
-                    ),
-                };
-            }
-        }
-
         // Pass 2: enforce per-EP resource budgets with deterministic
         // value-density spilling (lowest benefit-per-byte spills first).
         let compute_ep_footprint = |ep: EpId,

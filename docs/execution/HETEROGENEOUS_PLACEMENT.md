@@ -1378,9 +1378,13 @@ The placement report reads ownership directly from the selected regions.
 Hard pins, exclusions and hardware limits still apply. Each provider's
 budget counts an initializer once across its regions and uses the largest
 modeled activation footprint. A fixed owner cannot spill individual nodes.
-Only independent singleton offers enter the compatibility scorer for
-co-placement and budget spills. Both paths report the final partition and
-transfer schedule.
+Only independent singleton offers can move individually to fit a budget.
+The planner prices their direct operands. For example, an FP16 MatMul
+consuming the output of an INT4 dequantization needs FP16 inputs. The
+dequantization accounts for its own packed weights and scales. A provider
+can claim the entire projection and price its private fused kernel. Without
+such a claim, pinning MatMul leaves the other operators independently
+eligible. The final report records the resulting cuts and transfers.
 
 Whole-provider candidates and assigned Native regions enter the same selected
 executor build transaction. Each transaction prepares exactly one provider.
