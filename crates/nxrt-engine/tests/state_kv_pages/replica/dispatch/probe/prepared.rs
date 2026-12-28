@@ -265,7 +265,13 @@ fn local_cache_name() -> anyhow::Result<String> {
     cache_name(&bytes[..required])
 }
 
-fn local_target(source: &Path) -> anyhow::Result<(PreparedTarget, nxrt_model_io::GraphArtifacts)> {
+struct LocalStage {
+    graph: nxrt_ir::Graph,
+    weights: Arc<nxrt_loader::WeightStore>,
+    artifacts: nxrt_model_io::GraphArtifacts,
+}
+
+fn local_target(source: &Path) -> anyhow::Result<(PreparedTarget, LocalStage)> {
     let identify = |key| -> anyhow::Result<String> {
         Ok(digest(File::open(env::var_os(key).context(key)?)?)?)
     };
@@ -292,7 +298,14 @@ fn local_target(source: &Path) -> anyhow::Result<(PreparedTarget, nxrt_model_io:
             options: "partition-1".into(),
         },
     };
-    Ok((target, artifacts))
+    Ok((
+        target,
+        LocalStage {
+            graph,
+            weights,
+            artifacts,
+        },
+    ))
 }
 
 fn verify_miss(
@@ -329,28 +342,42 @@ fn verify_miss(
 
 fn verify_hit(
     path: &Path,
-    artifacts: &nxrt_model_io::GraphArtifacts,
+    stage: LocalStage,
     replay: PathBuf,
     target: &PreparedTarget,
     expected: &str,
     cold_misses: Option<usize>,
 ) -> anyhow::Result<()> {
     fs::DirBuilder::new().mode(0o700).create(&replay)?;
-    let temp = tempfile::NamedTempFile::new_in(&replay)?;
-    let PreparedSelection::Admitted(admitted) = artifacts.stage_prepared(
-        target,
+    let trusted = expected.to_owned();
+    let local = target.clone();
+    let staged = replay.join(&target.profile.device);
+    let destination = staged.clone();
+    let resolve = nxrt_engine::StagePreparation::file(
+        target.profile.clone(),
         MAX_PIPELINES,
-        || temp.reopen(),
-        |t, input| Ok(t == target && digest(input)? == expected),
-    )?
-    else {
-        anyhow::bail!("expected an exact Metal pipeline hit for {target:?}, got a miss")
-    };
+        replay.clone(),
+        move |actual, input| {
+            ensure!(
+                actual == &local && digest(input)? == trusted,
+                "host rejected prepared artifact for {actual:?}"
+            );
+            Ok(())
+        },
+        move |_, file| {
+            file.persist_noclobber(&destination)?;
+            Ok(())
+        },
+    )
+    .resolver(stage.artifacts);
+    let resolved = resolve(&stage.graph, &stage.weights).map_err(anyhow::Error::from_boxed)?;
+    ensure!(
+        resolved.is_none(),
+        "pipeline archives must preserve source planning"
+    );
+    let admitted = File::open(&staged).context("expected an exact Metal pipeline hit")?;
     let limit = admitted.metadata()?.len();
     assert_eq!(digest(admitted)?, expected);
-    // Publish only the verified file under a host-selected cache name.
-    let staged = replay.join(&target.profile.device);
-    drop(temp.persist_noclobber(&staged)?);
     let counters = launch(path, &replay)?;
     ensure!(
         counters.0 == 1 && counters.1 > 0 && counters.2 == 0,
@@ -402,7 +429,7 @@ fn metal_pipeline_distribution() -> anyhow::Result<()> {
         write_source(&portable, &graph)?;
         &portable
     };
-    let (target, artifacts) = local_target(base)?;
+    let (target, stage) = local_target(base)?;
     println!(
         "Metal receiver device={} plugin={} bridge={}",
         target.profile.device, target.profile.provider_abi, target.profile.compiler_abi
@@ -412,10 +439,10 @@ fn metal_pipeline_distribution() -> anyhow::Result<()> {
     let initial = if let Some(input) = incoming {
         match input.expect {
             Expect::Hit(expected) => {
-                return verify_hit(base, &artifacts, replay, &target, &expected, None);
+                return verify_hit(base, stage, replay, &target, &expected, None);
             }
             Expect::Miss => {
-                let fallback = verify_miss(base, &artifacts, &cold, &target)?;
+                let fallback = verify_miss(base, &stage.artifacts, &cold, &target)?;
                 if export.is_none() {
                     return Ok(());
                 }
@@ -464,7 +491,7 @@ fn metal_pipeline_distribution() -> anyhow::Result<()> {
         warmed.as_file().metadata()?.len() <= MAX_PACKAGE,
         "export exceeds the probe's {MAX_PACKAGE}-byte package limit"
     );
-    let (reloaded, artifacts) = local_target(warmed.path())?;
+    let (reloaded, stage) = local_target(warmed.path())?;
     ensure!(
         target == reloaded,
         "local target changed during repack, retry with stable binaries and model"
@@ -479,7 +506,7 @@ fn metal_pipeline_distribution() -> anyhow::Result<()> {
     assert_eq!(
         verify_miss(
             warmed.path(),
-            &artifacts,
+            &stage.artifacts,
             &dir.path().join("control"),
             &wrong
         )?,
@@ -487,7 +514,7 @@ fn metal_pipeline_distribution() -> anyhow::Result<()> {
     );
     verify_hit(
         warmed.path(),
-        &artifacts,
+        stage,
         replay,
         &target,
         &expected,

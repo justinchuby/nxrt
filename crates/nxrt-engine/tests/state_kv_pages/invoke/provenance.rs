@@ -243,8 +243,7 @@ fn projected_context_reads_the_pinned_package_only_after_row_decline() -> anyhow
         let attempts = Arc::new(AtomicUsize::new(0));
         let seen = attempts.clone();
         let (expected_target, authorized) = (target.clone(), wrapper.clone());
-        let resolve = nxrt_engine::packaged_ep_context(
-            artifacts,
+        let resolve = nxrt_engine::StagePreparation::embedded(
             target.profile.clone(),
             authorized.len() as u64,
             move |actual, bytes| {
@@ -253,7 +252,8 @@ fn projected_context_reads_the_pinned_package_only_after_row_decline() -> anyhow
                 anyhow::ensure!(seen.fetch_add(1, SeqCst) != 0, "signature denied");
                 Ok(nxrt_engine::EpContextApproval::Native)
             },
-        );
+        )
+        .resolver(artifacts);
         let stage = expected.clone();
         let resources = SessionResources::from(negotiation::replay_concat()?).ep_context_resolver(
             move |graph, weights| {

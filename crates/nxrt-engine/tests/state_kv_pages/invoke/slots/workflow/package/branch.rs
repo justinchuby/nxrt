@@ -261,7 +261,7 @@ fn round_trip(providers: ExecutionProviderOrder) -> anyhow::Result<()> {
 #[test]
 fn managed_package_context_matches_the_invoked_graph_and_restores_opaque_updates()
 -> anyhow::Result<()> {
-    use nxrt_engine::{EpContextApproval, managed::ManagedEpContext};
+    use nxrt_engine::{EpContextApproval, managed::ManagedPreparation};
     use onnx_model_package::SelectionRequest;
     let temp = tempfile::tempdir()?;
     let root = temp.path().join("source");
@@ -296,19 +296,21 @@ fn managed_package_context_matches_the_invoked_graph_and_restores_opaque_updates
         let seen = calls.clone();
         let expected = target.clone();
         let bytes = wrapper.clone();
-        let policy = ManagedEpContext {
+        let policy = ManagedPreparation {
             selection: SelectionRequest::named("wrong"),
-            profile: target.profile.clone(),
-            byte_limit: wrapper.len() as u64,
-            authorize: Arc::new(move |actual, payload| {
-                assert_eq!(actual, &expected);
-                assert_eq!(payload, bytes);
-                anyhow::ensure!(
-                    seen.fetch_add(1, Ordering::Relaxed) > 0,
-                    "blocked by test host"
-                );
-                Ok(EpContextApproval::Native)
-            }),
+            stage: nxrt_engine::StagePreparation::embedded(
+                target.profile.clone(),
+                wrapper.len() as u64,
+                move |actual, payload| {
+                    assert_eq!(actual, &expected);
+                    assert_eq!(payload, bytes);
+                    anyhow::ensure!(
+                        seen.fetch_add(1, Ordering::Relaxed) > 0,
+                        "blocked by test host"
+                    );
+                    Ok(EpContextApproval::Native)
+                },
+            ),
         };
         let chosen = nxrt_session::SessionResources::from(negotiation::replay_concat()?);
         let conflicting = chosen

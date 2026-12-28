@@ -4,23 +4,17 @@ use nxrt_loader::{OnnxLoadLimits, PackageGraphs};
 use nxrt_memory_api::source_mapping::ExternalMappingAdmission;
 use nxrt_model_io::{PackageSource, PipelineAssets};
 use nxrt_session::{ExecutionProviderOrder, SessionResources, state::StateOwner};
-use onnx_model_package::{PreparedProfile, PreparedTarget, SelectionRequest};
+use onnx_model_package::SelectionRequest;
 use std::path::Path;
 
-type AuthorizeContext =
-    dyn Fn(&PreparedTarget, &[u8]) -> Result<crate::EpContextApproval> + Send + Sync;
-
-/// Host policy for one invoked ONNX component. Select a manifest variant
-/// for the same graph and authenticate its exact target and wrapper bytes.
-/// See [`crate::packaged_ep_context`] for the authorization contract.
-pub struct ManagedEpContext {
+/// Select the manifest variant for the invoked graph and supply a
+/// host-controlled policy for its tensor stages.
+pub struct ManagedPreparation {
     pub selection: SelectionRequest,
-    pub profile: PreparedProfile,
-    pub byte_limit: u64,
-    pub authorize: Arc<AuthorizeContext>,
+    pub stage: crate::StagePreparation,
 }
 
-impl ManagedEpContext {
+impl ManagedPreparation {
     fn bind(
         &self,
         source: &mut PackageSource,
@@ -33,13 +27,7 @@ impl ManagedEpContext {
             "two context resolvers, choose either a package policy or a session resolver"
         );
         let artifacts = source.component_artifacts(assets, id, &self.selection)?;
-        let authorize = self.authorize.clone();
-        let resolve = crate::packaged_ep_context(
-            artifacts,
-            self.profile.clone(),
-            self.byte_limit,
-            move |target, bytes| authorize(target, bytes),
-        );
+        let resolve = self.stage.clone().resolver(artifacts);
         Ok(resources.clone().ep_context_resolver(resolve))
     }
 }
@@ -56,7 +44,7 @@ pub struct ManagedEntrypoint<'a> {
     pub components: BTreeMap<&'a str, &'a SessionResources>,
     /// Opt individual components into this package's manifest. The effective
     /// resources for each selected component must have no other resolver.
-    pub prepared: BTreeMap<&'a str, ManagedEpContext>,
+    pub prepared: BTreeMap<&'a str, ManagedPreparation>,
 }
 
 impl<'a> ManagedEntrypoint<'a> {

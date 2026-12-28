@@ -20,8 +20,9 @@ use std::{
 };
 pub(crate) use workflow::{ManagedBackend, ManagedFork};
 pub use workflow::{
-    ManagedEntrypoint, ManagedEpContext, ManagedLoadOptions, ManagedWorkflow, ManagedWorkflowState,
-    PreparedWorkflowPackage, ProvisionalTensor, WorkflowAttempt, WorkflowHandoff,
+    ManagedEntrypoint, ManagedLoadOptions, ManagedPreparation, ManagedWorkflow,
+    ManagedWorkflowState, PreparedWorkflowPackage, ProvisionalTensor, WorkflowAttempt,
+    WorkflowHandoff,
 };
 
 struct BundlePolicy {

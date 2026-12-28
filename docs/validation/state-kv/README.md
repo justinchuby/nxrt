@@ -329,6 +329,13 @@ an oversized member leaves the file empty, and approval can read the same
 archive again. Reject a nonempty destination, a negative host verdict, a
 verifier error and a ZIP with a corrupted last byte.
 
+The managed workflow check `managed_files_authorize_before_install_and_retry_from_source`
+runs both layouts through `StagePreparation::file`. A foreign profile works
+without a cache directory. An exact match requires a private directory,
+full stream verification and successful installation. Check cleanup on
+denial, partial verification and install failure, then retry and verify the
+two-step KV history. The installer runs once for that successful build.
+
 #### Compiled feedback reuse
 
 When a cached wrapper includes a compatibility sidecar, a Device plugin
@@ -635,7 +642,7 @@ bazel-bin/_nxrt-engine-test-state_kv_pages --ignored --exact \
 Run three processes with independent cache directories. Start cold from
 a portable graph, then stream the Metal archive from its file into a new
 `.nxrtpackage`. Request a deliberately mismatched device identity and
-run the same package from source. Finally stream the matched archive into a
+run the same package from source. Finally use `StagePreparation::file` to stream the matched archive into a
 private temporary file, verify its SHA-256 against the local cold run and
 publish that file under the host's cache filename without overwriting.
 Each child rebuilds the graph and runs four FP32 forks from a shared

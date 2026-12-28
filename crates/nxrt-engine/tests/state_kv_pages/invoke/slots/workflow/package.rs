@@ -943,7 +943,7 @@ fn zip_cannot_fall_back_to_adjacent_files() -> anyhow::Result<()> {
     Ok(())
 }
 
-fn sum_artifact(root: &Path) -> anyhow::Result<onnx_model_package::PreparedTarget> {
+fn sum_artifact(root: &Path, format: &str) -> anyhow::Result<onnx_model_package::PreparedTarget> {
     use nxrt_loader::{PackageGraphs, PackageRoot};
     use onnx_model_package::{PreparedProfile, PreparedTarget};
     let root = root.canonicalize()?;
@@ -962,7 +962,7 @@ fn sum_artifact(root: &Path) -> anyhow::Result<onnx_model_package::PreparedTarge
             precision: "fp32".into(),
             shape: "two".into(),
             capacity: "fixed".into(),
-            options: "embedded-v1".into(),
+            options: format.into(),
         },
     };
     fs::write(root.join("sum.plan"), b"plan")?;
@@ -980,37 +980,142 @@ fn sum_artifact(root: &Path) -> anyhow::Result<onnx_model_package::PreparedTarge
 }
 
 #[test]
-fn managed_tensor_context_respects_bounds_and_releases_rejected_mappings() -> anyhow::Result<()> {
-    use nxrt_engine::managed::ManagedEpContext;
+fn managed_files_authorize_before_install_and_retry_from_source() -> anyhow::Result<()> {
+    use nxrt_engine::{StagePreparation, managed::ManagedPreparation};
+    use std::io::Read;
     let temp = tempfile::tempdir()?;
     let root = temp.path().join("source");
     with_consumer(&root)?;
-    let target = sum_artifact(&root)?;
+    let target = sum_artifact(&root, "cache-v1")?;
+    let zip = temp.path().join("stages.nxrtpackage");
+    pack(&root, &zip)?;
+    for path in [&root, &zip] {
+        let grants = Arc::new(Mappings::default());
+        let cache = tempfile::tempdir()?;
+        let directory = cache.path().join("private");
+        let destination = directory.join("host.plan");
+        let staged = destination.clone();
+        let attempts = Arc::new(AtomicUsize::default());
+        let installs = Arc::new(AtomicUsize::default());
+        let (seen, installed) = (attempts.clone(), installs.clone());
+        let expected = target.clone();
+        let mut stage = StagePreparation::file(
+            target.profile.clone(),
+            4,
+            directory.clone(),
+            move |actual, reader| {
+                assert_eq!(actual, &expected);
+                match seen.fetch_add(1, Ordering::Relaxed) {
+                    0 => anyhow::bail!("untrusted cache"),
+                    1 => reader.read_exact(&mut [0; 2])?,
+                    _ => {
+                        let mut bytes = Vec::new();
+                        reader.read_to_end(&mut bytes)?;
+                        assert_eq!(bytes, b"plan");
+                    }
+                }
+                Ok(())
+            },
+            move |_, mut file| {
+                let mut bytes = Vec::new();
+                file.read_to_end(&mut bytes)?;
+                assert_eq!(bytes, b"plan", "installer requires a rewound handle");
+                anyhow::ensure!(
+                    installed.fetch_add(1, Ordering::Relaxed) != 0,
+                    "cache offline"
+                );
+                file.persist_noclobber(&staged)?;
+                Ok(())
+            },
+        );
+        let load = |stage: &StagePreparation| {
+            let mut entry = ManagedEntrypoint::default();
+            entry.prepared.insert(
+                "sum",
+                ManagedPreparation {
+                    selection: onnx_model_package::SelectionRequest::named("cpu"),
+                    stage: stage.clone(),
+                },
+            );
+            ManagedWorkflow::open_package_group(path, &[entry], options(grants.clone())?)
+        };
+        // A profile miss never requires a writable cache directory.
+        stage.profile.device = "foreign".into();
+        drop(load(&stage)?);
+        assert_eq!(attempts.load(Ordering::Relaxed), 0);
+        stage.profile = target.profile.clone();
+        let err = load(&stage).err().expect("missing private directory");
+        assert!(format!("{err:#}").contains("private directory"), "{err:#}");
+        fs::create_dir(&directory)?;
+        for (cause, count) in [
+            ("untrusted cache", 0),
+            ("incomplete verification", 0),
+            ("cache offline", 1),
+        ] {
+            let err = load(&stage)
+                .err()
+                .expect("cannot bypass a failed cache hit");
+            assert!(format!("{err:#}").contains(cause), "{err:#}");
+            assert_eq!(installs.load(Ordering::Relaxed), count);
+            assert_eq!(fs::read_dir(&directory)?.count(), 0);
+            assert_eq!(Arc::strong_count(&grants.1), 1);
+        }
+        let mut program = load(&stage)?.pop().unwrap();
+        assert_eq!(fs::read(&destination)?, b"plan");
+        assert_eq!(fs::read_dir(&directory)?.count(), 1);
+        let mut state = program.start(&[])?;
+        program.run_tensors(&mut state, inputs(1.)?)?;
+        program.run_tensors(&mut state, inputs(2.)?)?;
+        assert_eq!(
+            state.export_kv("left")?[1].to_vec_f32(),
+            [5., 7., 6.5, 9., 9., 12., 11.5, 15.]
+        );
+        assert_eq!(attempts.load(Ordering::Relaxed), 4);
+        assert_eq!(installs.load(Ordering::Relaxed), 2);
+    }
+    Ok(())
+}
+
+#[test]
+fn managed_tensor_context_respects_bounds_and_releases_rejected_mappings() -> anyhow::Result<()> {
+    use nxrt_engine::managed::ManagedPreparation;
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("source");
+    with_consumer(&root)?;
+    let target = sum_artifact(&root, "embedded-v1")?;
     let zip = temp.path().join("stages.nxrtpackage");
     pack(&root, &zip)?;
     let grants = Arc::new(Mappings::default());
     let mut entries = stages();
-    let mut policy = ManagedEpContext {
+    let mut policy = ManagedPreparation {
         selection: onnx_model_package::SelectionRequest::named("cpu"),
-        profile: target.profile.clone(),
-        byte_limit: 3,
-        authorize: Arc::new(move |actual, bytes| {
-            assert_eq!(actual, &target);
-            assert_eq!(bytes, b"plan");
-            anyhow::bail!("sum authorization refused")
-        }),
+        stage: nxrt_engine::StagePreparation::embedded(
+            target.profile.clone(),
+            3,
+            move |actual, bytes| {
+                assert_eq!(actual, &target);
+                assert_eq!(bytes, b"plan");
+                anyhow::bail!("sum authorization refused")
+            },
+        ),
     };
     let load = |entries: &[ManagedEntrypoint<'_>]| {
         ManagedWorkflow::open_package_group(&zip, entries, options(grants.clone())?)
     };
     // A deployment miss keeps ordinary planning and shared mappings.
-    policy.profile.device = "elsewhere".into();
+    policy.stage.profile.device = "elsewhere".into();
     entries[0].prepared.insert("sum", policy);
     let programs = load(&entries)?;
     assert_eq!(programs.len(), 2);
     assert_eq!(grants.0.load(Ordering::Relaxed), 1);
     drop(programs);
-    entries[0].prepared.get_mut("sum").unwrap().profile.device = "cpu".into();
+    entries[0]
+        .prepared
+        .get_mut("sum")
+        .unwrap()
+        .stage
+        .profile
+        .device = "cpu".into();
     let err = load(&entries).err().expect("oversize");
     let msg = format!("{err:#}");
     assert!(
@@ -1018,7 +1123,7 @@ fn managed_tensor_context_respects_bounds_and_releases_rejected_mappings() -> an
         "{msg}"
     );
     assert_eq!(Arc::strong_count(&grants.1), 1);
-    entries[0].prepared.get_mut("sum").unwrap().byte_limit = 4;
+    entries[0].prepared.get_mut("sum").unwrap().stage.byte_limit = 4;
     let err = load(&entries).err().expect("denied");
     let msg = format!("{err:#}");
     assert!(
@@ -1039,7 +1144,7 @@ fn zip_selection_pins_payload_identity_across_replacement() -> anyhow::Result<()
     let temp = tempfile::tempdir()?;
     let root = temp.path().join("source");
     write_package(&root)?;
-    let target = sum_artifact(&root)?;
+    let target = sum_artifact(&root, "embedded-v1")?;
     let path = temp.path().join("model.nxpkg");
     pack(&root, &path)?;
     let limits = Default::default();

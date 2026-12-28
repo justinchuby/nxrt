@@ -440,9 +440,10 @@ fn ordinary_and_guarded_sessions_share_packaged_projection_and_bias() -> anyhow:
         let (g, weights, artifacts) = open()?;
         let mut foreign = target.profile.clone();
         foreign.device = "other".into();
-        let skip = nxrt_engine::packaged_ep_context(artifacts, foreign, 0, |_, _| {
+        let skip = nxrt_engine::StagePreparation::embedded(foreign, 0, |_, _| {
             panic!("foreign profile reached authorization")
-        });
+        })
+        .resolver(artifacts);
         assert_eq!(weights.cached_digest_count(), 0);
         assert!(skip(&g, &weights).unwrap().is_none());
         assert_eq!(weights.cached_digest_count(), 0);
@@ -458,8 +459,7 @@ fn ordinary_and_guarded_sessions_share_packaged_projection_and_bias() -> anyhow:
 
         let (g, weights, artifacts) = open()?;
         let expected = target.clone();
-        let resolve = nxrt_engine::packaged_ep_context(
-            artifacts,
+        let resolve = nxrt_engine::StagePreparation::embedded(
             target.profile.clone(),
             4,
             move |actual, bytes| {
@@ -470,7 +470,8 @@ fn ordinary_and_guarded_sessions_share_packaged_projection_and_bias() -> anyhow:
                     "approved-claim".to_owned(),
                 ))
             },
-        );
+        )
+        .resolver(artifacts);
         // Another tensor stage can share this profile and the complete
         // external mapping. A graph miss must leave its weights cold.
         let mut sibling = g.clone();
