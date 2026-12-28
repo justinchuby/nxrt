@@ -416,6 +416,38 @@ Each successful path advances the original lineage once. Only a change of
 writer type retires the old handle. A later step cannot publish a failed
 attempt's private bank under a replacement reservation.
 
+### Preserve ordinary outputs when a fixed step fails
+
+A completed device write can still lose its publication ticket. For the
+last fixed forward, choose how ordinary outputs become visible.
+
+* Use `stage` or `submit` and `finish` with private scratch when the caller
+  already owns disposable buffers. Discard all writes on error or veto.
+* Use `stage_preserving` or `submit_preserving` for dense Host output handles
+  whose previous values must survive failure. Supply the entire output slice
+  in ordinary port order. Each existing tensor specifies its dtype and shape.
+
+```rust,ignore
+let step = program.plan_step(head.reserve(expected)?)?;
+let pending = step.submit_preserving(&host, limits, &inputs, &mut outputs)?;
+let ready = pending.finish()?;
+let pin = ready.with_host_standby(&host, checkpoint_limit)?.publish()?;
+// outputs now belongs to exactly the version in pin.
+```
+
+The step exclusively borrows the handles. It reserves private output
+tensors before transfer or launch. Include their logical bytes in
+`limits.host_staging` alongside the peak input bridge. For a 32-byte
+bridge and two 16-byte outputs, allow 64 bytes. When sharing the input
+bank, allow 32 bytes. A retained state checkpoint has its own limit.
+
+Only a successful `publish` or `publish_to_fixed` swaps in the complete set
+of handles. No result payload is copied at commit. Existing aliases still
+refer to the old storage. This updates replaceable handles, so callers
+requiring a stable address must use private scratch. Partial provider
+writes, cancellation after completion, failed standby preparation and
+abandoned steps leave every old destination unchanged.
+
 ### Cancelling a fixed bundle without blocking the caller
 
 Cancelling revokes the right to publish immediately. A device may still be

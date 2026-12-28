@@ -984,6 +984,13 @@ bazel-bin/_nxrt-ep-ane-test-transformer --ignored --exact --test-threads=1 --noc
   feedback::async_feedback_isolates_cancelled_and_replacement_writers
 ```
 
+On Apple M5 Ultra, `fixed_banks_cross_compiled_transitions_under_one_authority`
+also completes an asynchronous forward with only one free bank and
+32 bytes of protected Host output. Cancellation before publication keeps
+the previous FP16 output and both original fields. The synchronous retry
+publishes fields 5 and 35 with output 37, matching an independent program.
+The free bank returns after the branch drops.
+
 On Apple M5 Ultra, build `26B131`, the following are allocation sizes
 reported by IOSurface. Bank bytes include all versions. Staging covers
 ordinary I/O. Neither column counts the compiled model or driver storage.
@@ -1498,6 +1505,7 @@ completed invocation from the caller's decision to publish it.
 |Lost response|Recover the committed result from an in-memory receipt after another commit and teardown. This provides no process-crash durability.|
 |Delayed tool result|Reject the old version even after slot reuse.|
 |Cancel after sampling|Accept two of four candidates. Retry and compare with uninterrupted generation.|
+|Fixed output preservation|Refuse 63 B for 32 B of output plus a 32 B input bridge before readback. Refuse insufficient backing for the second output. Inject failure after writing one output, cancel after completion, discard a pending submission and fail a standby. Check old handles and bytes, then retry both fixed and Host writer publication.|
 |Sibling failure or veto|Retain the published output and state together. A lost transfer quarantines both endpoints.|
 |Owned Device startup|Fill the entire 20 B Host grant with a 4 B slot and a 16 B slot. Verify the plugin reads the original address, transfers 20 B and starts at epoch zero with exact values. After trimming idle memory, expect 0 B on success and only the second 16 B slot retained after losing its upload fence. A failed upload from a shared checkpoint instead retains its whole 20 B pin.|
 |Device allocation refusal|Let the payload limit pass, then reject the second Device input during startup, checkpoint upload, cross-runtime handoff, standby publication and growth. Expect zero bytes transferred in either direction, no retained inputs, the original version and a successful retry.|

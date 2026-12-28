@@ -162,7 +162,8 @@ impl<Source> FixedBundleStep<'_, Source> {
         self.ticket
     }
 
-    /// Keep ordinary outputs private until the returned step is published.
+    /// The caller owns these private outputs and must discard them if publication
+    /// fails. Use [Self::stage_preserving] to protect existing Host outputs.
     pub fn stage(
         self,
         host: &HostTensorAllocator,
@@ -178,6 +179,7 @@ impl<Source> FixedBundleStep<'_, Source> {
 
     /// Once accepted, the submission retains every input lease through
     /// completion, including if the ticket is cancelled during dispatch.
+    /// Use [Self::submit_preserving] to reserve protected Host outputs up front.
     pub fn submit(
         self,
         host: &HostTensorAllocator,
@@ -346,5 +348,162 @@ impl ReadyFixedBundleStep {
     /// The returned pin identifies exactly this commit, even after another write.
     pub fn publish(self) -> Result<VersionPin<FixedBundleVersion>> {
         Ok(self.ticket.publish_pinned(self.candidate)?)
+    }
+}
+
+/// A final fixed forward with exclusive access to the caller's output
+/// handles. The provider only sees separate, governed Host allocations.
+/// Drop to discard the state and all ordinary outputs together.
+#[must_use = "finish and publish the protected step or drop it to preserve the old outputs"]
+pub struct PreservedFixedBundleStep<'a, Step> {
+    step: Step,
+    outputs: OutputStage<'a>,
+}
+
+struct OutputStage<'a> {
+    destination: &'a mut [crate::Tensor],
+    staged: Vec<(checkpoint::Field, crate::PendingHostTensor)>,
+}
+
+impl<'a> OutputStage<'a> {
+    fn reserve(
+        destination: &'a mut [crate::Tensor],
+        host: &HostTensorAllocator,
+        transfer: ResidentTransfer,
+        limits: ResidentTransferLimits,
+    ) -> Result<Self> {
+        let mut total = 0usize;
+        for (index, output) in destination.iter().enumerate() {
+            let bytes = output
+                .try_as_host_bytes()
+                .map_err(|source| SessionError::FixedOutputStaging { index, source })?;
+            total = total.checked_add(bytes.len()).ok_or_else(|| {
+                rejected("fixed output payload overflow. Reduce the output profile".into())
+            })?;
+        }
+        transfer.admit_with_staging(limits, total)?;
+        let staged = destination
+            .iter()
+            .enumerate()
+            .map(|(index, output)| {
+                let field = checkpoint::Field::output(index, output)?;
+                let tensor = host
+                    .zeros(output.dtype, output.shape.clone())
+                    .map_err(|source| SessionError::FixedOutputStaging { index, source })?;
+                Ok((field, crate::PendingHostTensor::new(tensor)))
+            })
+            .collect::<Result<_>>()?;
+        Ok(Self {
+            destination,
+            staged,
+        })
+    }
+
+    fn views(&mut self) -> Result<Vec<TensorMut<'_>>> {
+        self.staged
+            .iter_mut()
+            .map(|(field, tensor)| field.destination(tensor))
+            .collect()
+    }
+
+    fn publish<T>(self, commit: impl FnOnce() -> Result<T>) -> Result<T> {
+        // Reserve descriptor space before the commit. No copying, allocation,
+        // provider calls or old tensor destructors between handle replacements.
+        let mut replacements = Vec::with_capacity(self.staged.len());
+        let result = commit()?;
+        for (_, tensor) in self.staged {
+            replacements.push(tensor.publish());
+        }
+        self.destination.swap_with_slice(&mut replacements);
+        Ok(result)
+    }
+}
+
+impl<Source> FixedBundleStep<'_, Source> {
+    fn reserve_outputs<'a>(
+        &self,
+        host: &HostTensorAllocator,
+        limits: ResidentTransferLimits,
+        outputs: &'a mut [crate::Tensor],
+    ) -> Result<OutputStage<'a>> {
+        self.ticket.ensure_active()?;
+        OutputStage::reserve(outputs, host, self.transfer(), limits)
+    }
+
+    /// Use existing dense Host tensors as destination descriptors. On
+    /// success replace the handles, preserving all older aliases. Budget
+    /// the full output payload plus transfer staging in limits.host_staging.
+    pub fn stage_preserving<'a>(
+        self,
+        host: &HostTensorAllocator,
+        limits: ResidentTransferLimits,
+        inputs: &[TensorView],
+        outputs: &'a mut [crate::Tensor],
+    ) -> Result<PreservedFixedBundleStep<'a, ReadyFixedBundleStep<Source>>> {
+        let mut outputs = self.reserve_outputs(host, limits, outputs)?;
+        let step = self.stage(host, limits, inputs, &mut outputs.views()?)?;
+        Ok(PreservedFixedBundleStep { step, outputs })
+    }
+
+    /// Reserve all output staging before starting any transfer or submission.
+    /// No caller buffer is passed to the asynchronous provider.
+    pub fn submit_preserving<'a>(
+        self,
+        host: &HostTensorAllocator,
+        limits: ResidentTransferLimits,
+        inputs: &[TensorView],
+        outputs: &'a mut [crate::Tensor],
+    ) -> Result<PreservedFixedBundleStep<'a, PendingFixedBundleStep<Source>>> {
+        let outputs = self.reserve_outputs(host, limits, outputs)?;
+        let step = self.submit(host, limits, inputs)?;
+        Ok(PreservedFixedBundleStep { step, outputs })
+    }
+}
+
+impl<'a, Source> PreservedFixedBundleStep<'a, PendingFixedBundleStep<Source>> {
+    pub fn wait_timeout(&self, timeout: Duration) -> bool {
+        self.step.wait_timeout(timeout)
+    }
+
+    pub fn discard(self) -> Result<()> {
+        self.step.discard()
+    }
+
+    pub fn cancel_into_drain(self) -> std::result::Result<FixedBundleDrain, LocalFixedBundleDrain> {
+        self.step.cancel_into_drain()
+    }
+
+    pub fn finish(mut self) -> Result<PreservedFixedBundleStep<'a, ReadyFixedBundleStep<Source>>> {
+        let step = self.step.finish(&mut self.outputs.views()?)?;
+        Ok(PreservedFixedBundleStep {
+            step,
+            outputs: self.outputs,
+        })
+    }
+}
+
+impl<Source> PreservedFixedBundleStep<'_, ReadyFixedBundleStep<Source>> {
+    pub fn with_host_standby(self, host: &HostTensorAllocator, limit: usize) -> Result<Self> {
+        Ok(Self {
+            step: self.step.with_host_standby(host, limit)?,
+            outputs: self.outputs,
+        })
+    }
+}
+
+impl PreservedFixedBundleStep<'_, ReadyFixedBundleStep> {
+    pub fn publish(self) -> Result<VersionPin<FixedBundleVersion>> {
+        self.outputs.publish(|| self.step.publish())
+    }
+}
+
+impl PreservedFixedBundleStep<'_, ReadyFixedBundleStep<StateSlots>> {
+    pub fn publish_to_fixed(
+        self,
+    ) -> Result<(
+        StateHandle<FixedBundleVersion>,
+        VersionPin<FixedBundleVersion>,
+    )> {
+        self.outputs.publish(|| self.step.publish_to_fixed())
     }
 }

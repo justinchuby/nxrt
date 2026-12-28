@@ -49,6 +49,8 @@ CASES = {
         "state::region::fixed::tests::host::failed_host_attempt_never_retires_the_fixed_head",
         "state::region::fixed::tests::host::promote_across_placements_preserves_direct_edges_and_selected_cuts",
         "state::region::fixed::tests::host::promotion_checks_the_complete_group_and_original_parent",
+        "state::region::fixed::tests::transition::protected_outputs_share_the_budget_and_commit_with_the_ticket",
+        "state::region::fixed::tests::transition::protected_outputs_discard_partial_provider_writes_and_move_the_host_writer",
         "state::region::fixed::tests::transition::admit_complete_bridge_before_read_and_reorder_by_name",
         "state::region::fixed::tests::transition::reuse_committed_checkpoint_without_read_or_host_staging",
         "state::region::fixed::tests::transition::cancellation_during_read_or_upload_stops_before_forward",

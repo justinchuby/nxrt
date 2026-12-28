@@ -54,13 +54,25 @@ impl ResidentTransfer {
     }
 
     pub(super) fn admit(self, limits: ResidentTransferLimits) -> Result<()> {
-        match self {
-            Self::Shared { .. } => Ok(()),
+        self.admit_with_staging(limits, 0)
+    }
+
+    pub(super) fn admit_with_staging(
+        self,
+        limits: ResidentTransferLimits,
+        retained: usize,
+    ) -> Result<()> {
+        let (operation, peak, device) = match self {
+            Self::Shared { .. } => ("shared handoff", 0, 0),
             Self::ViaHost {
                 peak_staging_bytes,
                 bytes_per_direction,
-            } => limits.check("handoff", peak_staging_bytes, bytes_per_direction),
-            Self::Checkpoint { upload_bytes } => limits.check("checkpoint upload", 0, upload_bytes),
-        }
+            } => ("handoff", peak_staging_bytes, bytes_per_direction),
+            Self::Checkpoint { upload_bytes } => ("checkpoint upload", 0, upload_bytes),
+        };
+        let peak = peak.checked_add(retained).ok_or_else(|| rejected(
+            "combined handoff and output staging size overflow. Reduce the output or state profile".into()
+        ))?;
+        limits.check(operation, peak, device)
     }
 }

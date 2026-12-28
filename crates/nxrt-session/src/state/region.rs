@@ -5,7 +5,7 @@ use super::{Result, SessionError, rejected};
 pub use fixed::{
     FixedBundleBinding, FixedBundleDrain, FixedBundleProgram, FixedBundleStep, FixedBundleUpload,
     FixedBundleVersion, LocalFixedBundleDrain, PendingFixedBundle, PendingFixedBundleStep,
-    PreparedFixedBundle, ReadyFixedBundleStep,
+    PreparedFixedBundle, PreservedFixedBundleStep, ReadyFixedBundleStep,
 };
 use nxrt_ep_api::{
     ExecutionProvider,

@@ -208,6 +208,14 @@ mod error {
             source: nxrt_tensor::TensorError,
         },
         #[error(
+            "cannot stage fixed output #{index}: {source}. Provide a dense Host tensor and enough Host capacity for private outputs"
+        )]
+        FixedOutputStaging {
+            index: usize,
+            #[source]
+            source: nxrt_tensor::TensorError,
+        },
+        #[error(
             "resident Device standby unavailable: {source}. Retry after completion or explicitly replace or remove the standby before publication"
         )]
         ResidentStandby {

@@ -16,7 +16,8 @@ use nxrt_ep_api::{
 use nxrt_ir::state::{BundleSpec, NativeStateGraph};
 use std::time::Duration;
 pub use step::{
-    FixedBundleStep, LocalFixedBundleDrain, PendingFixedBundleStep, ReadyFixedBundleStep,
+    FixedBundleStep, LocalFixedBundleDrain, PendingFixedBundleStep, PreservedFixedBundleStep,
+    ReadyFixedBundleStep,
 };
 
 const PROFILE: &str = "fixed-bundle-feedback";
