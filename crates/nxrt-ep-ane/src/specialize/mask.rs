@@ -3,6 +3,12 @@ use super::*;
 
 #[derive(Clone)]
 pub(crate) enum Visibility {
+    Prefix {
+        rows: usize,
+        width: usize,
+        columns: usize,
+        lengths: std::sync::Arc<[usize]>,
+    },
     SameGroup {
         batch: usize,
         len: usize,
@@ -121,12 +127,98 @@ impl Visibility {
         Some((*out, (slot, Self::Below { index, threshold })))
     }
 
-    pub(super) fn detect(g: &Source, n: &Node) -> Option<(ValueId, (usize, Self))> {
+    // Less([0..columns], Gather(limits, Cast(ReduceSum(feed)))).
+    // The two integer results must be private to this comparison. Preserve
+    // the original FP32 feed for the sum and compare integer limits exactly.
+    fn prefix(
+        g: &Source,
+        n: &Node,
+        captured: &mut HashSet<ValueId>,
+    ) -> Option<(ValueId, (usize, Self))> {
+        let ([Some(ids), Some(limit)], [Some(out)]) = (n.inputs(), n.outputs()) else {
+            return None;
+        };
+        let gather = producer(g, *limit, "Gather").ok()?;
+        let [Some(table), Some(index)] = gather.inputs() else {
+            return None;
+        };
+        let cast = producer(g, *index, "Cast").ok()?;
+        let total = input(cast, 0).ok()?;
+        let sum = producer(g, total, "ReduceSum").ok()?;
+        let [Some(src), Some(axis)] = sum.inputs() else {
+            return None;
+        };
+        let [rows, width] = dims(g, *src).ok()?[..] else {
+            return None;
+        };
+        let [columns] = dims(g, *ids).ok()?[..] else {
+            return None;
+        };
+        let slot = g.inputs().iter().position(|v| v == src)?;
+        if !n.attributes.is_empty()
+            || !casts_to(cast, DataType::Int64)
+            || !gather.attributes.keys().all(|k| k == "axis")
+            || movement::axis(gather, 1).ok()? != 0
+            || !sum.attributes.is_empty()
+            || dims(g, *axis).ok()? != [1]
+            || !matches!(ints(g, *axis).ok()?.as_slice(), [1] | [-1])
+            || g.value(*src).dtype() != DataType::Float32
+            || g.value(total).dtype() != DataType::Float32
+            || g.value(*out).dtype() != DataType::Bool
+            || dims(g, *out).ok()? != [rows, columns]
+            || dims(g, total).ok()? != [rows, 1]
+            || [*limit, *index].into_iter().any(|v| {
+                g.value(v).dtype() != DataType::Int64
+                    || g.value(v).is_graph_output()
+                    || g.uses(v).len() != 1
+                    || dims(g, v).ok().as_deref() != Some(&[rows, 1])
+            })
+        {
+            return None;
+        }
+        let ids = constant(g, *ids, DataType::Int64).ok()?;
+        if !ids
+            .data
+            .chunks_exact(8)
+            .enumerate()
+            .all(|(i, b)| b == (i as i64).to_le_bytes())
+        {
+            return None;
+        }
+        let limits = constant(g, *table, DataType::Int64).ok()?;
+        if limits.dims != [width + 1] {
+            return None;
+        }
+        let lengths = limits
+            .data
+            .chunks_exact(8)
+            .map(|v| i64::from_le_bytes(v.try_into().unwrap()).clamp(0, columns as i64) as usize)
+            .collect();
+        captured.extend([*limit, *index]);
+        Some((
+            *out,
+            (
+                slot,
+                Self::Prefix {
+                    rows,
+                    width,
+                    columns,
+                    lengths,
+                },
+            ),
+        ))
+    }
+
+    pub(super) fn detect(
+        g: &Source,
+        n: &Node,
+        captured: &mut HashSet<ValueId>,
+    ) -> Option<(ValueId, (usize, Self))> {
         if n.op_type == "Equal" {
             return Self::same_group(g, n);
         }
         if n.op_type == "Less" {
-            return Self::below(g, n);
+            return Self::below(g, n).or_else(|| Self::prefix(g, n, captured));
         }
         if n.op_type != "Cast" || !casts_to(n, DataType::Bool) {
             return None;
@@ -184,6 +276,7 @@ impl Visibility {
                 let distance = b.absolute(&b.subtraction(&row, &column)?)?;
                 return Ok((port, b.relu(&b.subtraction(&scalar(b, 1.)?, &distance)?)?));
             }
+            Self::Prefix { rows, columns, .. } => b.placeholder([rows, columns], Float32)?,
             Self::Below { .. } => b.placeholder([1], Float32)?,
             Self::Nonzero { shape, .. } => b.placeholder(shape, Float32)?,
         };
@@ -206,6 +299,27 @@ impl Visibility {
                         let next = codes.len() as f32 - 2048.;
                         *out = *codes.entry(*label).or_insert(next);
                     }
+                }
+                return Ok(());
+            }
+            Self::Prefix {
+                rows,
+                width,
+                columns,
+                ref lengths,
+            } => {
+                let (data, tail) = bytes.as_chunks::<4>();
+                if !tail.is_empty() || data.len() != rows * width || dst.len() != rows * columns {
+                    return Err(error("prefix mask surface size mismatch"));
+                }
+                for (src, row) in data.chunks_exact(width).zip(dst.chunks_exact_mut(columns)) {
+                    let sum = src.iter().map(|&x| f32::from_ne_bytes(x)).sum::<f32>();
+                    let index = nxrt_ir::try_resolve_axis(sum as i64, lengths.len())
+                        .filter(|_| sum.is_finite())
+                        .ok_or_else(|| error("mask sum outside Gather table"))?;
+                    let (visible, hidden) = row.split_at_mut(lengths[index]);
+                    visible.fill(1.);
+                    hidden.fill(0.);
                 }
                 return Ok(());
             }

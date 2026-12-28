@@ -1289,6 +1289,17 @@ fn fourier_scales(
     delta: bool,
     post: Option<bool>,
 ) -> Graph {
+    fourier_coordinates(runtime_weight, scaled, rows, delta, post, &[])
+}
+
+fn fourier_coordinates(
+    runtime_weight: bool,
+    scaled: Option<bool>,
+    rows: usize,
+    delta: bool,
+    post: Option<bool>,
+    suffix: &[f32],
+) -> Graph {
     let mut g = Graph::new();
     g.set_opset_import("", 29);
     let x = g.create_value(DataType::Float32, static_shape([rows]));
@@ -1306,6 +1317,19 @@ fn fourier_scales(
         op(&mut g, "Mul", &args, &[rows], &[])
     } else {
         x
+    };
+    let rows = rows + suffix.len();
+    let x = if suffix.is_empty() {
+        x
+    } else {
+        let fixed = weight(&mut g, DataType::Float32, &[suffix.len()], suffix);
+        op(
+            &mut g,
+            "Concat",
+            &[x, fixed],
+            &[rows],
+            &[("axis", Attribute::Int(0))],
+        )
     };
     let axes = weight(&mut g, DataType::Int64, &[1], &[1i64]);
     let row = op(&mut g, "Unsqueeze", &[x, axes], &[rows, 1], &[]);
@@ -5881,4 +5905,149 @@ fn native_integer_gather_keeps_duplicates() {
     let x = [4i64, 8, 16, -1, -2, -3];
     let y = run_native_inputs(integer_gather(), &[], Some(bytemuck::cast_slice(&x)));
     assert_eq!(y[0], [16., 4., 8., 8., -3., -1., -2., -2.]);
+}
+
+#[test]
+fn fourier_suffix_requires_fixed_coordinates() {
+    let mut g = fourier_coordinates(false, Some(false), 2, false, None, &[0.375]);
+    let count = |g: &Graph| {
+        build(g)
+            .unwrap()
+            .inputs
+            .values()
+            .filter(|(_, t)| matches!(t, Some(Transform::Fourier(_))))
+            .count()
+    };
+    assert_eq!(count(&g), 2);
+    let fixed = g
+        .nodes()
+        .values()
+        .find(|n| n.op_type == "Concat" && n.attr("axis").unwrap().as_int() == Some(0))
+        .unwrap()
+        .inputs()[1]
+        .unwrap();
+    g.add_input(fixed);
+    assert_eq!(count(&g), 0);
+}
+
+#[test]
+#[ignore = "requires Apple Neural Engine"]
+fn native_fourier_suffix_bypasses_live_scale() {
+    let g = fourier_coordinates(false, Some(true), 2, false, None, &[0.375]);
+    let outputs = run_native(g, &[&[0.431, 0.731]]);
+    for (j, x) in [0.431f32 * 1000., 0.731 * 1000., 0.375]
+        .into_iter()
+        .enumerate()
+    {
+        for (i, w) in [0.94537, 0.5002, -0.24433].into_iter().enumerate() {
+            let (s, c) = (x * w).sin_cos();
+            let k = j * 6 + i;
+            for (row, a, b) in [(&outputs[0], s, c), (&outputs[1], c, s)] {
+                assert!((row[k] + a).abs() < 0.001 && (row[k + 3] + b).abs() < 0.001);
+            }
+        }
+    }
+}
+
+fn prefix_visibility(columns: [i64; 3], fill: f32) -> Graph {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let x = g.create_value(DataType::Float32, static_shape([2, 3]));
+    g.add_input(x);
+    let axis = weight(&mut g, DataType::Int64, &[1], &[-1i64]);
+    let sum = op(&mut g, "ReduceSum", &[x, axis], &[2, 1], &[]);
+    let idx = op(
+        &mut g,
+        "Cast",
+        &[sum],
+        &[2, 1],
+        &[("to", Attribute::Int(7))],
+    );
+    g.value_mut(idx).set_dtype(DataType::Int64);
+    let table = weight(&mut g, DataType::Int64, &[4], &[i64::MIN, 1, 2, i64::MAX]);
+    let count = op(&mut g, "Gather", &[table, idx], &[2, 1], &[]);
+    g.value_mut(count).set_dtype(DataType::Int64);
+    let ids = weight(&mut g, DataType::Int64, &[3], &columns);
+    let mask = op(&mut g, "Less", &[ids, count], &[2, 3], &[]);
+    let one = weight(&mut g, DataType::Float32, &[], &[fill]);
+    let shape = weight(&mut g, DataType::Int64, &[2], &[2i64, 2]);
+    let tail = op(&mut g, "Expand", &[one, shape], &[2, 2], &[]);
+    let extra = op(
+        &mut g,
+        "Cast",
+        &[tail],
+        &[2, 2],
+        &[("to", Attribute::Int(9))],
+    );
+    let combined = op(
+        &mut g,
+        "Concat",
+        &[mask, extra],
+        &[2, 5],
+        &[("axis", Attribute::Int(1))],
+    );
+    for v in [mask, extra, combined] {
+        g.value_mut(v).set_dtype(DataType::Bool);
+    }
+    let y = op(
+        &mut g,
+        "Cast",
+        &[combined],
+        &[2, 5],
+        &[("to", Attribute::Int(1))],
+    );
+    g.add_output(y);
+    g
+}
+
+#[test]
+fn prefix_visibility_requires_private_indices_and_binary_segments() {
+    let mut g = prefix_visibility([0, 1, 2], 1.);
+    let plan = build(&g).unwrap();
+    let mask = plan
+        .inputs
+        .values()
+        .find_map(|(_, t)| match t {
+            Some(Transform::Mask(m)) => Some(m),
+            _ => None,
+        })
+        .unwrap();
+    let mut dst = [-1.; 6];
+    mask.write(bytemuck::cast_slice(&[0f32, 0., 0., -1., 0., 0.]), &mut dst)
+        .unwrap();
+    assert_eq!(dst, [0., 0., 0., 1., 1., 1.]);
+    for invalid in [4f32, -5., f32::NAN] {
+        assert!(
+            mask.write(bytemuck::cast_slice(&[invalid; 6]), &mut dst)
+                .is_err()
+        );
+    }
+    let index = g
+        .nodes()
+        .values()
+        .find(|n| n.op_type == "Gather")
+        .unwrap()
+        .inputs()[1]
+        .unwrap();
+    let leak = op(
+        &mut g,
+        "Cast",
+        &[index],
+        &[2, 1],
+        &[("to", Attribute::Int(1))],
+    );
+    g.add_output(leak);
+    assert!(build(&g).is_err());
+    assert!(build(&prefix_visibility([0, 2, 1], 1.)).is_err());
+    assert!(build(&prefix_visibility([0, 1, 2], 0.5)).is_err());
+}
+
+#[test]
+#[ignore = "requires Apple Neural Engine"]
+fn native_prefix_visibility_sums_before_narrowing() {
+    let out = run_native(
+        prefix_visibility([0, 1, 2], 1.),
+        &[&[1., 0.9999, 0., 1., 1., 1.]],
+    );
+    assert_eq!(out[0], [1., 0., 0., 1., 1., 1., 1., 1., 1., 1.]);
 }

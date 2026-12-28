@@ -804,7 +804,7 @@ fn casts_to(n: &Node, dtype: DataType) -> bool {
         && n.attr("to").and_then(|a| a.as_int()) == Some(dtype.to_onnx().into())
 }
 fn promoted_inputs(
-    g: &Graph,
+    g: &Source,
     order: &[nxrt_ir::NodeId],
     masks: &HashMap<ValueId, (usize, mask::Visibility)>,
     indices: &HashMap<ValueId, usize>,
@@ -830,6 +830,19 @@ fn promoted_inputs(
     }
     for &node in order {
         let n = g.node(node);
+        // An expanded binary scalar is already a canonical mask segment.
+        if n.op_type == "Cast"
+            && casts_to(n, DataType::Bool)
+            && let Some(x) = n.inputs()[0]
+            && g.value(x).dtype() == DataType::Float32
+            && let Ok(expand) = producer(g, x, "Expand")
+            && let Ok(value) = input(expand, 0).and_then(|v| scalar_float(g, v))
+            && matches!(value, 0.0 | 1.0)
+            && let [Some(out)] = n.outputs()
+            && g.value(*out).dtype() == DataType::Bool
+        {
+            promoted.insert(*out);
+        }
         for (slot, value) in n.inputs().iter().enumerate() {
             let Some(value) = value.filter(|v| promoted.contains(v)) else {
                 continue;
@@ -853,6 +866,13 @@ fn promoted_inputs(
                 match (slot, n.op_type.as_str(), g.value(out).dtype()) {
                     (0, "Unsqueeze", DataType::Bool)
                         if n.inputs().len() == 2 && n.attributes.is_empty() =>
+                    {
+                        promoted.insert(out);
+                    }
+                    (_, "Concat", DataType::Bool)
+                        if n.input_values().all(|v| {
+                            promoted.contains(&v) && g.value(v).dtype() == DataType::Bool
+                        }) =>
                     {
                         promoted.insert(out);
                     }
@@ -986,9 +1006,10 @@ fn build_source(g: &Source) -> Result<lower::Plan> {
     }
     let half_output = mixed_ports(g);
     let order = g.topological_order()?;
+    let mut captured = HashSet::new();
     let masks = order
         .iter()
-        .filter_map(|&id| mask::Visibility::detect(g, g.node(id)))
+        .filter_map(|&id| mask::Visibility::detect(g, g.node(id), &mut captured))
         .collect::<HashMap<_, _>>();
     let indices = g
         .inputs()
@@ -1022,6 +1043,7 @@ fn build_source(g: &Source) -> Result<lower::Plan> {
                 o.is_none_or(|v| {
                     g.value(v).dtype() != DataType::Float32
                         && !(half_output && g.value(v).dtype() == DataType::Float16)
+                        && !captured.contains(&v)
                         && !promoted.contains(&v)
                         && !selectors.contains_key(&v)
                         && !projection_result(g, n, v)
