@@ -7299,7 +7299,7 @@ fn test_selected_node_contracts(
     graph: &Graph,
     provider: &dyn ExecutionProvider,
 ) -> HashMap<NodeId, super::build::SelectedNodeContract> {
-    super::build::resolve_selected_node_contracts(graph, provider).unwrap()
+    super::build::resolve_selected_node_contracts(graph, provider, None).unwrap()
 }
 
 type NativeDeliveryQuery = (String, String, u64, usize);

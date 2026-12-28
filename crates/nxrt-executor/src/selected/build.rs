@@ -177,6 +177,21 @@ fn needs_source_diagnostics(graph: &Graph) -> bool {
         || graph.subgraphs().values().any(needs_source_diagnostics)
 }
 
+type WorkspaceDecisions = SmallVec<(NodeId, nxrt_ep_api::WorkspacePlanning), 4>;
+
+/// Decisions for the final graph only. The workspace entries follow the
+/// immutable node iteration order. A missing entry leaves planning to the
+/// regular graph-kernel, control-flow or dynamic-shape logic.
+pub(super) struct CoverageEvidence {
+    claims: nxrt_ep_api::GraphKernelClaims,
+    workspace: WorkspaceDecisions,
+}
+
+struct RootProbes {
+    leaves: Option<Box<crate::kernel::AdmittedLeaves>>,
+    workspace: WorkspaceDecisions,
+}
+
 impl Coverage {
     pub(super) fn factories(artifact_config: ArtifactScope, require_cuda: bool) -> Self {
         Self::Factories {
@@ -191,9 +206,9 @@ impl Coverage {
         graph: &Graph,
         ep: &dyn ExecutionProvider,
         ordered_probe: bool,
-    ) -> Result<Option<Box<crate::kernel::AdmittedLeaves>>> {
+    ) -> Result<(CoverageEvidence, Option<Box<crate::kernel::AdmittedLeaves>>)> {
         // Only a static root eagerly materializes every leaf in this scope.
-        let mut admitted = if let Self::Factories {
+        let leaves = if let Self::Factories {
             artifact_config, ..
         } = &self
             && graph.values().iter().all(|(_, value)| {
@@ -207,13 +222,18 @@ impl Coverage {
         } else {
             None
         };
-        self.visit(
+        let mut probes = RootProbes {
+            leaves,
+            workspace: WorkspaceDecisions::new(),
+        };
+        let prepared = !matches!(self, Self::SourceDeclarations);
+        let claims = self.visit(
             graph,
             graph,
             ep,
             ordered_probe,
             "graph",
-            admitted.as_deref_mut(),
+            prepared.then_some(&mut probes),
         )?;
         if let Self::Factories { issues, .. } = self
             && !issues.is_empty()
@@ -224,7 +244,13 @@ impl Coverage {
                 declines: issues,
             })));
         }
-        Ok(admitted)
+        Ok((
+            CoverageEvidence {
+                claims,
+                workspace: probes.workspace,
+            },
+            probes.leaves,
+        ))
     }
 
     /// Ordered and factory probes must decide symbolic shapes and unclaimed
@@ -236,8 +262,8 @@ impl Coverage {
         ep: &dyn ExecutionProvider,
         ordered_probe: bool,
         scope: &str,
-        mut admitted: Option<&mut crate::kernel::AdmittedLeaves>,
-    ) -> Result<()> {
+        mut root: Option<&mut RootProbes>,
+    ) -> Result<nxrt_ep_api::GraphKernelClaims> {
         let factories = matches!(self, Self::Factories { .. });
         let device_only = !ep.device_id().is_host_accessible();
         let graph_claims = nxrt_ep_api::GraphKernelClaims::query(ep, graph)?;
@@ -322,21 +348,29 @@ impl Coverage {
             }) {
                 continue;
             }
-            if let KernelMatch::Unsupported { reason } =
-                ep.supports_op(node, opset, &shapes, &input_dtypes, &layouts)
-            {
-                if let Self::Factories { issues, .. } = self {
-                    issues.push(decline(reason.into_owned()));
-                    continue;
-                }
-                let error = RuntimeError::unsupported_op(node, node_id, opset, ep.name(), reason);
-                return Err(if ordered_probe {
-                    RuntimeError::OrderedProviderDeclined {
-                        reason: format!("{scope}: {error}"),
+            match ep.supports_op(node, opset, &shapes, &input_dtypes, &layouts) {
+                KernelMatch::Supported {
+                    workspace_planning, ..
+                } => {
+                    if let Some(root) = &mut root {
+                        root.workspace.push((node_id, workspace_planning));
                     }
-                } else {
-                    error
-                });
+                }
+                KernelMatch::Unsupported { reason } => {
+                    if let Self::Factories { issues, .. } = self {
+                        issues.push(decline(reason.into_owned()));
+                        continue;
+                    }
+                    let error =
+                        RuntimeError::unsupported_op(node, node_id, opset, ep.name(), reason);
+                    return Err(if ordered_probe {
+                        RuntimeError::OrderedProviderDeclined {
+                            reason: format!("{scope}: {error}"),
+                        }
+                    } else {
+                        error
+                    });
+                }
             }
             let Self::Factories {
                 artifact_config,
@@ -362,7 +396,7 @@ impl Coverage {
                 opset,
             ) {
                 Ok(kernel) => {
-                    if let Some(leaves) = &mut admitted {
+                    if let Some(leaves) = root.as_mut().and_then(|r| r.leaves.as_deref_mut()) {
                         leaves.insert(node_id, concrete_shapes, opset, kernel);
                     }
                 }
@@ -434,7 +468,7 @@ impl Coverage {
                 });
             }
         }
-        Ok(())
+        Ok(graph_claims)
     }
 }
 
@@ -543,14 +577,25 @@ pub(super) use crate::format_node_identity;
 /// are resolved together, then consumed without further provider queries.
 pub(super) struct SelectedNodeContract {
     graph_kernel: bool,
+    workspace: Option<nxrt_ep_api::WorkspacePlanning>,
     weight_delivery: nxrt_ep_api::NodeWeightDelivery,
 }
 
 pub(super) fn resolve_selected_node_contracts(
     graph: &Graph,
     ep: &dyn ExecutionProvider,
+    evidence: Option<CoverageEvidence>,
 ) -> nxrt_ep_api::Result<HashMap<NodeId, SelectedNodeContract>> {
-    let claims = nxrt_ep_api::GraphKernelClaims::query(ep, graph)?;
+    // A verification lane shares source but starts a fresh transaction,
+    // without inheriting the original executor's private admission evidence.
+    let (claims, workspace) = match evidence {
+        Some(evidence) => (evidence.claims, evidence.workspace),
+        None => (
+            nxrt_ep_api::GraphKernelClaims::query(ep, graph)?,
+            WorkspaceDecisions::new(),
+        ),
+    };
+    let mut workspace = workspace.into_iter().peekable();
     graph
         .nodes()
         .iter()
@@ -561,6 +606,9 @@ pub(super) fn resolve_selected_node_contracts(
                 id,
                 SelectedNodeContract {
                     graph_kernel: claims.contains(id),
+                    workspace: workspace
+                        .next_if(|(node, _)| *node == id)
+                        .map(|(_, planning)| planning),
                     weight_delivery,
                 },
             ))
@@ -867,6 +915,7 @@ enum ProviderSelection {
 
 /// Executor inputs after provider rewrites, placement and resource validation.
 struct PreparedProviderGraph {
+    evidence: Option<CoverageEvidence>,
     selection: ProviderSelection,
     graph: crate::SelectedGraph,
     ep: Arc<dyn ExecutionProvider>,
@@ -1072,6 +1121,7 @@ impl Executor {
         let mut context = Self::build_transaction(self.ep.clone(), preallocated, |ep, _| {
             Ok(PreparedProviderGraph {
                 selection: ProviderSelection::Original(None),
+                evidence: None,
                 graph: self.graph.share_source(),
                 ep,
                 fallback_ep: self.fallback_ep.clone(),
@@ -1137,6 +1187,7 @@ impl Executor {
     ) -> Result<Self> {
         let PreparedProviderGraph {
             selection,
+            evidence,
             graph,
             ep,
             load_limits,
@@ -1155,7 +1206,7 @@ impl Executor {
         // Topological order up front: also validates the selected graph is a DAG.
         let order = graph.topological_order()?;
         // Resolve once after whole-graph claim/fusion; all cold plans share it.
-        let selected_contracts = resolve_selected_node_contracts(&graph, ep.as_ref())?;
+        let selected_contracts = resolve_selected_node_contracts(&graph, ep.as_ref(), evidence)?;
         let (weight_handles, expert_region_candidates) = {
             let mut span = trace_span("session.lazy_weight_handles", "session");
             let (handles, candidates) = build_lazy_weight_handles_and_candidates(
@@ -1925,7 +1976,8 @@ impl Executor {
             // Claim, compilation and execution must describe the same source
             // positions, including omitted trailing optional inputs. Only graph
             // kernels append captures to that unchanged positional prefix.
-            let graph_kernel = contracts[&nid].graph_kernel;
+            let contract = &contracts[&nid];
+            let graph_kernel = contract.graph_kernel;
             let inputs = if graph_kernel {
                 node.inputs_with_captures(captures_by_node.get(&nid).into_iter().flatten().copied())
             } else {
@@ -1991,13 +2043,15 @@ impl Executor {
                 node_id: nid,
                 managed_strings: super::host_strings::uses_managed_strings(graph, node),
                 graph_kernel,
-                workspace_planning: super::bindings::workspace_planning_for_node(
-                    ep,
-                    graph,
-                    node,
-                    graph_kernel,
-                    graph,
-                ),
+                workspace_planning: contract.workspace.unwrap_or_else(|| {
+                    super::bindings::workspace_planning_for_node(
+                        ep,
+                        graph,
+                        node,
+                        graph_kernel,
+                        graph,
+                    )
+                }),
                 inputs,
                 outputs,
                 input_dtypes,

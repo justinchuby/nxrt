@@ -6,6 +6,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 struct PatternGraphEp {
     cpu: CpuExecutionProvider,
     claims: AtomicUsize,
+    claim_queries: AtomicUsize,
+    leaf_alignments: std::sync::Mutex<Vec<usize>>,
+    reject_contiguous: bool,
+    probe: bool,
     compiles: AtomicUsize,
     executions: Arc<AtomicUsize>,
     malformed: bool,
@@ -21,6 +25,10 @@ impl PatternGraphEp {
         Self {
             cpu,
             claims: AtomicUsize::new(0),
+            claim_queries: AtomicUsize::new(0),
+            leaf_alignments: std::sync::Mutex::default(),
+            reject_contiguous: false,
+            probe: false,
             compiles: AtomicUsize::new(0),
             executions: Arc::new(AtomicUsize::new(0)),
             malformed,
@@ -184,6 +192,10 @@ impl ExecutionProvider for PatternGraphEp {
         Ok(())
     }
 
+    fn requires_candidate_kernel_probe(&self) -> bool {
+        self.probe
+    }
+
     fn supports_op(
         &self,
         op: &Node,
@@ -192,6 +204,12 @@ impl ExecutionProvider for PatternGraphEp {
         input_dtypes: &[DataType],
         layouts: &[TensorLayout],
     ) -> KernelMatch {
+        if let [layout] = layouts {
+            self.leaf_alignments.lock().unwrap().push(layout.alignment);
+            if self.reject_contiguous && layout == &TensorLayout::contiguous() {
+                return KernelMatch::unsupported("fixture rejects the concrete contiguous binding");
+            }
+        }
         self.cpu
             .supports_op(op, opset, shapes, input_dtypes, layouts)
     }
@@ -207,6 +225,7 @@ impl ExecutionProvider for PatternGraphEp {
 
     fn claim_graph(&self, graph: &Graph) -> nxrt_ep_api::Result<Vec<NodeId>> {
         use nxrt_ir::pattern::{MatchBudgetScope, MatchOptions, MatchSession};
+        self.claim_queries.fetch_add(1, Ordering::Relaxed);
         if self.data_dependent_rows {
             return Ok(graph.nodes().keys().collect());
         }
@@ -425,6 +444,64 @@ fn if_graph() -> Graph {
         graph.set_subgraph(owner, name, body);
     }
     graph
+}
+
+#[test]
+fn final_coverage_drives_kernel_ownership_and_workspace_without_a_second_probe() {
+    for (probe, reject) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut provider = PatternGraphEp::new(false);
+        provider.probe = probe;
+        provider.reject_contiguous = reject;
+        let ep = Arc::new(provider);
+        let mut graph = Graph::new();
+        graph.set_opset_import("", 29);
+        let [x, y] = ["x", "y"]
+            .map(|name| graph.create_named_value(name, DataType::Float32, static_shape([2])));
+        // Distinguish the authored layout from the contiguous layout the
+        // kernel cache must independently validate before first publication.
+        let concrete = TensorLayout::contiguous().alignment;
+        let authored = concrete * 2;
+        graph.value_mut(x).layout_mut().alignment = authored;
+        graph.add_input(x);
+        graph.add_output(y);
+        graph.insert_node(Node::new(NodeId(0), "Neg", vec![Some(x)], vec![y]));
+        let result = crate::session_build::build(
+            graph,
+            Arc::new(WeightStore::new()),
+            ep.clone(),
+            None,
+            None,
+            &Default::default(),
+        );
+        let check = || {
+            assert_eq!(ep.claim_queries.load(Ordering::Relaxed), 1, "probe={probe}");
+            assert_eq!(
+                *ep.leaf_alignments.lock().unwrap(),
+                [authored, concrete],
+                "probe={probe}"
+            );
+        };
+        check();
+        if reject {
+            let error = result
+                .err()
+                .expect("even an admitted leaf must pass the concrete gate");
+            assert!(
+                error
+                    .to_string()
+                    .contains("fixture rejects the concrete contiguous binding"),
+                "{error}"
+            );
+            continue;
+        }
+        let mut executor = result.unwrap();
+        let x = Tensor::from_f32(&[2], &[2., -3.]).unwrap();
+        assert_eq!(
+            executor.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
+            [-2., 3.]
+        );
+        check();
+    }
 }
 
 #[test]

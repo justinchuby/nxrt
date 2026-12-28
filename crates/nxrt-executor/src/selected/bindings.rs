@@ -211,33 +211,7 @@ pub(super) fn workspace_planning_for_node(
     {
         return WorkspacePlanning::None;
     }
-    let shapes = node
-        .inputs()
-        .iter()
-        .map(|input| {
-            input
-                .map(|v| graph.value(v).shape().to_vec())
-                .unwrap_or_default()
-        })
-        .collect::<Vec<_>>();
-    let dtypes = node
-        .inputs()
-        .iter()
-        .map(|input| {
-            input
-                .map(|v| graph.value(v).dtype())
-                .unwrap_or(DataType::Undefined)
-        })
-        .collect::<Vec<_>>();
-    let layouts = node
-        .inputs()
-        .iter()
-        .map(|input| {
-            input
-                .map(|v| graph.value(v).layout.clone())
-                .unwrap_or_else(TensorLayout::contiguous)
-        })
-        .collect::<Vec<_>>();
+    let (shapes, dtypes, layouts) = nxrt_ep_api::capability::node_capability_inputs(graph, node);
     match ep.supports_op(
         node,
         graph

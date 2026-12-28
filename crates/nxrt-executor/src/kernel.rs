@@ -402,18 +402,19 @@ impl PreparedKernelCompilation<'_> {
         } = spec;
         let constant_values = graph_constants.as_deref().unwrap_or(constant_values);
         let ep = artifacts.execution_provider();
-        // Verify the EP claims this op at these concrete shapes/layouts
-        // before compiling — same gate the static path used at build.
-        let shape_dims: Vec<Shape> = input_shapes
-            .iter()
-            .map(|s| s.iter().map(|&d| Dim::Static(d)).collect())
-            .collect();
-        let layouts = vec![TensorLayout::contiguous(); input_shapes.len()];
-        if graph_request.is_none()
-            && let KernelMatch::Unsupported { reason } =
+        // A leaf still needs a concrete layout check, even with a preflight
+        // kernel. A graph kernel owns its internal layouts and rebind proof.
+        if graph_request.is_none() {
+            let shape_dims: Vec<Shape> = input_shapes
+                .iter()
+                .map(|s| s.iter().map(|&d| Dim::Static(d)).collect())
+                .collect();
+            let layouts = vec![TensorLayout::contiguous(); input_shapes.len()];
+            if let KernelMatch::Unsupported { reason } =
                 ep.supports_op(node, opset, &shape_dims, input_dtypes, &layouts)
-        {
-            return Err(unsupported_op(node, node_id, opset, ep.name(), reason));
+            {
+                return Err(unsupported_op(node, node_id, opset, ep.name(), reason));
+            }
         }
         let compiled = match (graph_request, admitted) {
             (None, Some(kernel)) => Ok(kernel),
