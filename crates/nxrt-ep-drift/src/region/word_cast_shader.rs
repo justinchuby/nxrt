@@ -39,6 +39,7 @@ pub(crate) fn packed(width: i32, format: WordFormat, unpack: bool) -> ([i32; 3],
 pub(crate) fn packed_add(
     shape: &crate::BroadcastShape,
     format: WordFormat,
+    metal: bool,
 ) -> crate::Result<([i32; 3], String)> {
     let (unpack, pack) = match format {
         WordFormat::Float16 => (UNPACK_F16, PACK_F16),
@@ -51,8 +52,8 @@ pub(crate) fn packed_add(
     };
     let count = shape.output_bhwc.iter().product::<i32>();
     let grid = super::builder::word_grid((count as usize).div_ceil(2));
-    let load = |name: &str, dims: [i32; 4]| {
-        let offset = if dims == shape.output_bhwc {
+    let offset = |dims: [i32; 4]| {
+        if dims == shape.output_bhwc {
             "index".to_owned()
         } else {
             let mut stride = 1;
@@ -68,7 +69,32 @@ pub(crate) fn packed_add(
                 output_stride *= output;
             }
             expr
-        };
+        }
+    };
+    // Both operands must span the full innermost block. Outer-axis
+    // broadcasting then preserves alignment for every eight-half slice.
+    if metal && format == WordFormat::Float16 && shape.left[3] % 8 == 0 && shape.right[3] % 8 == 0 {
+        let body = format!(
+            r#"
+  int index = slice * 8;
+  int4 lhs = args.left.Read(0, 0, ({}) / 8);
+  int4 rhs = args.right.Read(0, 0, ({}) / 8);
+  int4 result;
+  for (int i = 0; i < 4; ++i) {{
+    float2 a = float2(as_type<half2>(lhs[i]));
+    float2 b = float2(as_type<half2>(rhs[i]));
+    result[i] = as_type<int>(half2(a + b));
+  }}
+  args.output.Write(result, 0, 0, slice);
+}}
+"#,
+            offset(shape.left),
+            offset(shape.right)
+        );
+        return Ok((grid, crate::packed_codecs::flat_program(grid, &[&body])));
+    }
+    let load = |name: &str, dims: [i32; 4]| {
+        let offset = offset(dims);
         format!(
             r#"
       float {name}_value;

@@ -477,7 +477,8 @@ impl NarrowAdd {
         let words = |dims: [i32; 4]| [1, 1, 1, (dims.iter().product::<i32>() + 1) / 2];
         let left = builder.word_input(words(geometry.left))?;
         let right = builder.word_input(words(geometry.right))?;
-        let (grid, code) = region::word_cast_shader::packed_add(&geometry, format)?;
+        let (grid, code) =
+            region::word_cast_shader::packed_add(&geometry, format, builder.supports_subgroup())?;
         let result = builder.named_word_shader(
             [(c"left", left), (c"right", right)],
             words(geometry.output_bhwc),
