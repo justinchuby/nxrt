@@ -325,6 +325,9 @@ pub fn fold_static_partition(graph: &mut Graph, provider: &str) -> Result<()> {
         ))
     })?;
     *graph = inferred.graph().clone();
+    if nxrt_loader::validate_native_operators(graph).is_ok() {
+        nxrt_optimizer::ConstantFolding::fold_static_indices(graph);
+    }
     fold_and_fuse(graph, &ctx)?;
     if !graph
         .inputs()
