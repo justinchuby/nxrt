@@ -524,7 +524,6 @@ fn open_engine(path: &Path) -> Result<Engine> {
         EngineConfig {
             decode_backend: EngineDecodeBackend::Native,
             native_device: Some(NativeDecodeDevice::Cpu),
-            package_variant: Some("portable".into()),
             ..Default::default()
         },
     )

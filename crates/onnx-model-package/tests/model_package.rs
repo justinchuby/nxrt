@@ -653,3 +653,40 @@ fn confines_root_manifest_before_parsing() {
         "{error}"
     );
 }
+
+#[test]
+fn portable_fallback_requires_explicit_opt_in_and_preserves_constraints() {
+    use onnx_model_package::{ComponentReference, Manifest};
+    let mut index: Manifest = serde_json::from_slice(
+        &std::fs::read(fixture("valid-package").join("manifest.json")).unwrap(),
+    )
+    .unwrap();
+    let ComponentReference::Inline(component) = index.components.get_mut("model").unwrap() else {
+        panic!("fixture inline component")
+    };
+    let other = SelectionRequest::for_execution_provider("OtherExecutionProvider");
+    let cuda = SelectionRequest::for_execution_provider("CUDAExecutionProvider");
+    let candidate = component.variants.get_mut("cpu-fp16").unwrap();
+    candidate.ep = None;
+    candidate.device = None;
+    candidate.compatibility_string = None;
+    assert!(component.select_variant(&other).is_err());
+    component
+        .variants
+        .get_mut("cpu-fp16")
+        .unwrap()
+        .additional_metadata
+        .insert("provider_independent".into(), true.into());
+    assert_eq!(component.select_variant(&other).unwrap().0, "cpu-fp16");
+    assert_ne!(component.select_variant(&cuda).unwrap().0, "cpu-fp16");
+    assert!(
+        component
+            .select_variant(&SelectionRequest {
+                precision: Some("unsupported".into()),
+                ..other.clone()
+            })
+            .is_err()
+    );
+    component.variants.get_mut("cpu-fp16").unwrap().device = Some("pinned".into());
+    assert!(component.select_variant(&other).is_err());
+}
