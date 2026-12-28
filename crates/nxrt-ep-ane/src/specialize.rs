@@ -840,6 +840,9 @@ fn promoted_inputs(
             {
                 continue;
             }
+            if masks.contains_key(&out) {
+                continue;
+            }
             // Keep visibility separate from floating-point additive bias.
             // View changes and conjunctions preserve canonical zero/one values.
             if g.value(value).dtype() == DataType::Bool {
@@ -869,6 +872,12 @@ fn promoted_inputs(
                 continue;
             }
             match (slot, n.op_type.as_str(), g.value(out).dtype()) {
+                (0, "Gather", DataType::Int64)
+                    if n.inputs().len() == 2
+                        && n.inputs()[1].is_some_and(|idx| g.is_constant_initializer(idx)) =>
+                {
+                    promoted.insert(out);
+                }
                 (0, "ArgMax", DataType::Int64) if movement::row_selector(g, n).is_some() => {}
                 (0, "Cast", DataType::Bool) if casts_to(n, DataType::Bool) => {
                     promoted.insert(out);
@@ -1188,12 +1197,9 @@ fn build_source(g: &Source) -> Result<lower::Plan> {
             continue;
         }
         if let Some((slot, mask)) = masks.get(&out) {
-            let port = match mask {
-                mask::Visibility::Below { .. } => c.b.placeholder([1], Float32)?,
-                mask::Visibility::Nonzero { shape, .. } => c.b.placeholder(*shape, Float32)?,
-            };
+            let (port, visibility) = mask.bind(&c.b)?;
             inputs.insert(port, (*slot, Some(Transform::Mask(mask.clone()))));
-            c.values.insert(out, port);
+            c.values.insert(out, visibility);
             continue;
         }
         let packed = time_layout(g, n, regions.get(&out), &tiled)

@@ -3,6 +3,10 @@ use super::*;
 
 #[derive(Clone)]
 pub(crate) enum Visibility {
+    SameGroup {
+        batch: usize,
+        len: usize,
+    },
     Below {
         index: usize,
         threshold: f32,
@@ -16,6 +20,65 @@ pub(crate) enum Visibility {
 }
 
 impl Visibility {
+    pub(crate) fn dtype(&self) -> DataType {
+        match self {
+            Self::SameGroup { .. } => DataType::Int64,
+            _ => DataType::Float32,
+        }
+    }
+
+    // Equal(ids[:, :, None], ids[:, None, :]). Compare original labels
+    // before conversion, including values outside the exact range of FP32.
+    fn same_group(g: &Source, n: &Node) -> Option<(ValueId, (usize, Self))> {
+        let ([Some(a), Some(b)], [Some(out)]) = (n.inputs(), n.outputs()) else {
+            return None;
+        };
+        let view = |v: ValueId| {
+            let u = g.node(g.value(v).producer()?);
+            let [Some(src), Some(axis)] = *u.inputs() else {
+                return None;
+            };
+            if u.op_type != "Unsqueeze"
+                || !u.attributes.is_empty()
+                || g.value(v).dtype() != DataType::Int64
+                || dims(g, axis).ok()? != [1]
+            {
+                return None;
+            }
+            let axis = nxrt_ir::try_resolve_axis(*ints(g, axis).ok()?.first()?, 3)?;
+            Some((src, axis))
+        };
+        let (x, i) = view(*a)?;
+        let (y, j) = view(*b)?;
+        let [batch, len] = dims(g, x).ok()?[..] else {
+            return None;
+        };
+        if !n.attributes.is_empty()
+            || x != y
+            || !matches!((i, j), (1, 2) | (2, 1))
+            || g.value(x).dtype() != DataType::Int64
+            || g.value(*out).dtype() != DataType::Bool
+            || batch == 0
+            || len == 0
+            || len > 4096
+            || dims(g, *out).ok()? != [batch, len, len]
+        {
+            return None;
+        }
+        for (v, axis) in [(*a, i), (*b, j)] {
+            let shape = if axis == 1 {
+                [batch, 1, len]
+            } else {
+                [batch, len, 1]
+            };
+            if dims(g, v).ok()? != shape {
+                return None;
+            }
+        }
+        let slot = g.inputs().iter().position(|&v| v == x)?;
+        Some((*out, (slot, Self::SameGroup { batch, len })))
+    }
+
     // Compare the original FP32 value when filling the surface. Adjacent
     // timesteps may narrow to the same half and select different branches.
     fn below(g: &Source, n: &Node) -> Option<(ValueId, (usize, Self))> {
@@ -59,6 +122,9 @@ impl Visibility {
     }
 
     pub(super) fn detect(g: &Source, n: &Node) -> Option<(ValueId, (usize, Self))> {
+        if n.op_type == "Equal" {
+            return Self::same_group(g, n);
+        }
         if n.op_type == "Less" {
             return Self::below(g, n);
         }
@@ -107,8 +173,42 @@ impl Visibility {
         ))
     }
 
+    pub(super) fn bind(&self, b: &Builder) -> Result<(Tensor, Tensor)> {
+        let port = match *self {
+            Self::SameGroup { batch, len } => {
+                // Only upload one label per token. Distinct codes differ by
+                // at least one, even after rounding the difference to FP16.
+                let port = b.placeholder([batch, len], Float32)?;
+                let row = b.reshape(&port, [batch, 1, len])?;
+                let column = b.reshape(&port, [batch, len, 1])?;
+                let distance = b.absolute(&b.subtraction(&row, &column)?)?;
+                return Ok((port, b.relu(&b.subtraction(&scalar(b, 1.)?, &distance)?)?));
+            }
+            Self::Below { .. } => b.placeholder([1], Float32)?,
+            Self::Nonzero { shape, .. } => b.placeholder(shape, Float32)?,
+        };
+        Ok((port, port))
+    }
+
     pub(crate) fn write(&self, bytes: &[u8], dst: &mut [f32]) -> nxrt_ep_api::Result<()> {
         let ([rows, total], width, left, fill) = match *self {
+            Self::SameGroup { batch, len } => {
+                let (ids, tail) = bytes.as_chunks::<8>();
+                if !tail.is_empty() || ids.len() != batch * len || dst.len() != ids.len() {
+                    return Err(error("invalid pairwise label mask binding"));
+                }
+                // Assign each distinct INT64 label an exactly representable
+                // code in [-2048,2047]. Equality is local to a batch row.
+                let mut codes = HashMap::with_capacity(len.min(16));
+                for (labels, row) in ids.chunks_exact(len).zip(dst.chunks_exact_mut(len)) {
+                    codes.clear();
+                    for (label, out) in labels.iter().zip(row) {
+                        let next = codes.len() as f32 - 2048.;
+                        *out = *codes.entry(*label).or_insert(next);
+                    }
+                }
+                return Ok(());
+            }
             Self::Below { index, threshold } => {
                 let (data, tail) = bytes.as_chunks::<4>();
                 let (Some(&v), [out]) = (data.get(index), dst) else {

@@ -5593,3 +5593,121 @@ fn native_causal_visibility_preserves_integer_order() {
         [0., 1., 1., 0., 0., 1., 0., 0., 0.]
     );
 }
+fn group_visibility(len: usize, reverse: bool) -> Graph {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let ids = g.create_value(DataType::Int64, static_shape([2, len]));
+    g.add_input(ids);
+    let mut pair = [(1i64, [2, 1, len]), (-1, [2, len, 1])].map(|(axis, shape)| {
+        let axes = weight(&mut g, DataType::Int64, &[1], &[axis]);
+        let v = op(&mut g, "Unsqueeze", &[ids, axes], &shape, &[]);
+        g.value_mut(v).set_dtype(DataType::Int64);
+        v
+    });
+    if reverse {
+        pair.reverse();
+    }
+    let pred = op(&mut g, "Equal", &pair, &[2, len, len], &[]);
+    g.value_mut(pred).set_dtype(DataType::Bool);
+    let out = op(
+        &mut g,
+        "Cast",
+        &[pred],
+        &[2, len, len],
+        &[("to", Attribute::Int(1))],
+    );
+    g.add_output(out);
+    g
+}
+
+#[test]
+fn group_visibility_uses_one_exact_code_per_token() {
+    let g = group_visibility(4096, false);
+    let plan = build(&g).unwrap();
+    let mask = plan
+        .inputs
+        .iter()
+        .find_map(|(port, (_, t))| match t {
+            Some(Transform::Mask(m)) => {
+                assert_eq!(port.shape(), [2, 4096]);
+                Some(m)
+            }
+            _ => None,
+        })
+        .unwrap();
+    let ids: Vec<i64> = (0..4096)
+        .map(|n| i64::MAX - n)
+        .chain(std::iter::repeat_n(i64::MIN, 4096))
+        .collect();
+    let mut dst = vec![0f32; 8192];
+    let bytes = bytemuck::cast_slice(&ids);
+    assert!(mask.write(&bytes[1..], &mut dst).is_err());
+    mask.write(bytes, &mut dst).unwrap();
+    let codes: HashSet<_> = dst[..4096]
+        .iter()
+        .map(|&x| f16::from_f32(x).to_bits())
+        .collect();
+    assert_eq!(codes.len(), 4096);
+    assert!(dst[4096..].iter().all(|&x| x == dst[4096]));
+    assert!(build(&group_visibility(4097, false)).is_err());
+    let mut g = group_visibility(3, false);
+    let other = g.create_value(DataType::Int64, static_shape([2, 3]));
+    g.add_input(other);
+    let u = g.uses(g.inputs()[0])[0].0;
+    g.replace_input(u, 0, Some(other));
+    assert!(build(&g).is_err());
+}
+
+#[test]
+#[ignore = "requires Apple Neural Engine"]
+fn native_group_visibility_compares_full_width_labels() {
+    let ids = [i64::MAX, i64::MAX - 1, i64::MAX, i64::MIN, 0, 0];
+    for reverse in [false, true] {
+        let y = run_native_inputs(
+            group_visibility(3, reverse),
+            &[],
+            Some(bytemuck::cast_slice(&ids)),
+        );
+        assert_eq!(
+            y[0],
+            [
+                1., 0., 1., 0., 1., 0., 1., 0., 1., 1., 0., 0., 0., 1., 1., 0., 1., 1.
+            ]
+        );
+    }
+}
+
+fn integer_gather() -> Graph {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let x = g.create_value(DataType::Int64, static_shape([2, 3]));
+    g.add_input(x);
+    let indices = weight(&mut g, DataType::Int64, &[4], &[-1i64, 0, 1, 1]);
+    let y = op(
+        &mut g,
+        "Gather",
+        &[x, indices],
+        &[2, 4],
+        &[("axis", Attribute::Int(-1))],
+    );
+    g.value_mut(y).set_dtype(DataType::Int64);
+    let z = op(&mut g, "Cast", &[y], &[2, 4], &[("to", Attribute::Int(1))]);
+    g.add_output(z);
+    g
+}
+#[test]
+fn integer_gather_promotes_only_fixed_selections() {
+    let mut g = integer_gather();
+    build(&g).unwrap();
+    let gather = g.node(g.uses(g.inputs()[0])[0].0);
+    let idx = gather.inputs()[1].unwrap();
+    g.add_input(idx);
+    assert!(build(&g).is_err());
+}
+#[test]
+#[ignore = "requires Apple Neural Engine"]
+fn native_integer_gather_keeps_duplicates() {
+    let x = [4i64, 8, 16, -1, -2, -3];
+    let y = run_native_inputs(integer_gather(), &[], Some(bytemuck::cast_slice(&x)));
+    assert_eq!(y[0], [16., 4., 8., 8., -3., -1., -2., -2.]);
+}
