@@ -1276,6 +1276,7 @@ mod chroma;
 mod fibo2;
 mod flux2;
 
+mod conditioned_unet;
 mod cosmos;
 mod cosmos3;
 mod ernie;
@@ -1296,7 +1297,6 @@ mod prior;
 mod prx;
 mod refiners;
 mod sana;
-mod video_unet;
 mod view;
 mod world;
 mod zimage;

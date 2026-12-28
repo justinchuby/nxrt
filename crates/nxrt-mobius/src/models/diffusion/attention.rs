@@ -8,6 +8,18 @@ use crate::{
 };
 use std::num::NonZeroUsize;
 
+/// External key/value rows with optional additive attention bias.
+#[derive(Clone, Copy)]
+pub struct EncoderContext<'a> {
+    pub states: &'a Value,
+    pub bias: Option<&'a Value>,
+}
+impl<'a> From<&'a Value> for EncoderContext<'a> {
+    fn from(states: &'a Value) -> Self {
+        Self { states, bias: None }
+    }
+}
+
 /// A context-conditioned block over raster rows. The first half of the
 /// feed-forward projection contains values, the second half contains gates.
 pub struct ContextBlock {
@@ -25,7 +37,7 @@ impl Module for ContextBlock {
     type Inputs = (Value, Value);
     type Outputs = Value;
     fn forward(&self, op: &mut OpBuilder<'_>, (rows, context): Self::Inputs) -> Result<Value> {
-        self.attend(op, rows, Some(context), None, None)
+        self.attend(op, rows, Some((&context).into()), None, None)
     }
 }
 
@@ -37,7 +49,7 @@ impl ContextBlock {
         context: &Value,
         batch: i64,
     ) -> Result<Value> {
-        self.attend(op, rows, Some(context.clone()), None, Some(batch))
+        self.attend(op, rows, Some(context.into()), None, Some(batch))
     }
     // Temporal blocks use a second self-attention and add the same position
     // table after both norms. Spatial blocks use external keys and values.
@@ -45,7 +57,7 @@ impl ContextBlock {
         &self,
         op: &mut OpBuilder<'_>,
         rows: Value,
-        context: Option<Value>,
+        context: Option<EncoderContext<'_>>,
         positions: Option<&Value>,
         clips: Option<i64>,
     ) -> Result<Value> {
@@ -108,7 +120,7 @@ impl ContextBlock {
         };
         let rows = op.add(&rows, &attended)?;
         let norm = normalize(op, 1, &rows)?;
-        let context = context.unwrap_or_else(|| norm.clone());
+        let EncoderContext { states, bias } = context.unwrap_or_else(|| (&norm).into());
         // Fold spatial sites or frames into the query axis. Each clip's
         // context K/V is projected just once for the entire block.
         let attended = if let Some(b) = clips {
@@ -116,11 +128,11 @@ impl ContextBlock {
             let q = op.reshape_to(&norm, &[b, -1, width as i64])?;
             let y = self
                 .context
-                .forward(op, [&q, &context, &context], heads, None)?;
+                .forward(op, [&q, states, states], heads, bias)?;
             op.reshape(&y, &shape)?
         } else {
             self.context
-                .forward(op, [&norm, &context, &context], heads, None)?
+                .forward(op, [&norm, states, states], heads, bias)?
         };
         let rows = op.add(&rows, &attended)?;
         let norm = self.norms[2].forward(op, rows.clone())?;
@@ -156,6 +168,16 @@ impl SpatialTransformer {
         channels: usize,
         text: &Value,
     ) -> Result<Value> {
+        self.conditioned(op, ctx, x, channels, Some(text.into()))
+    }
+    pub(super) fn conditioned(
+        &self,
+        op: &mut OpBuilder<'_>,
+        ctx: &SpatialContext<'_>,
+        x: &Value,
+        channels: usize,
+        context: Option<EncoderContext<'_>>,
+    ) -> Result<Value> {
         if self.layers.is_empty() {
             return Err(invalid(
                 "a spatial transformer requires at least one context block",
@@ -184,10 +206,13 @@ impl SpatialTransformer {
             rows = pair[0].forward(op, rows)?;
         }
         if let Some(time) = &self.temporal {
-            rows = time.forward(op, &self.layers, rows, text)?;
+            let Some(EncoderContext { states, bias: None }) = context else {
+                return Err(invalid("temporal attention requires unmasked clip context"));
+            };
+            rows = time.forward(op, &self.layers, rows, states)?;
         } else {
             for layer in &self.layers {
-                rows = layer.forward(op, (rows, text.clone()))?;
+                rows = layer.attend(op, rows, context, None, None)?;
             }
         }
         if let RasterProjection::Affine(pair) = &self.projections {

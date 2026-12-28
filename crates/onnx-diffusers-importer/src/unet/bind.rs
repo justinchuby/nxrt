@@ -27,7 +27,7 @@ impl Bindings<'_, Config> {
         })
     }
 
-    fn transformer(&self, n: &str, j: usize) -> Result<SpatialTransformer> {
+    fn transformer(&self, n: &str, j: usize, context: usize) -> Result<SpatialTransformer> {
         let c = self.config.widths[j];
         let a = format!("{n}.proj_in");
         let b = format!("{n}.proj_out");
@@ -80,16 +80,34 @@ impl Bindings<'_, Config> {
                         &format!("{n}.transformer_blocks.{k}"),
                         c,
                         self.config.heads[j],
-                        self.config.cross.context("missing cross attention width")?,
+                        context,
                     )
                 })
                 .collect::<Result<_>>()?,
         })
     }
 
-    fn attention(&self, n: &str, j: usize) -> Result<UnetAttention> {
-        if self.config.cross.is_some() {
-            return Ok(UnetAttention::Context(Box::new(self.transformer(n, j)?)));
+    fn attention(&self, base: &str, j: usize, layer: usize) -> Result<UnetAttention> {
+        if let Some(audio) = &self.config.audio {
+            let routes = &audio.stages[j];
+            let layers = routes
+                .iter()
+                .enumerate()
+                .map(|(slot, &source)| {
+                    let path = format!("{base}.{}", layer * routes.len() + slot);
+                    let width = source.map_or(self.config.widths[j], |i| audio.widths[i]);
+                    Ok((source, self.transformer(&path, j, width)?))
+                })
+                .collect::<Result<_>>()?;
+            return Ok(UnetAttention::Context(layers));
+        }
+        let path = format!("{base}.{layer}");
+        let n = &path;
+        if let Some(width) = self.config.cross {
+            return Ok(UnetAttention::Context(vec![(
+                Some(0),
+                self.transformer(n, j, width)?,
+            )]));
         }
         let (norm, attention) = self.raster_attention(n, self.config.widths[j], self.config.eps)?;
         Ok(UnetAttention::Raster {
@@ -199,7 +217,7 @@ impl Bindings<'_, Config> {
                         residual,
                         temporal,
                         attention: attend
-                            .then(|| self.attention(&format!("{name}.attentions.{k}"), j))
+                            .then(|| self.attention(&format!("{name}.attentions"), j, k))
                             .transpose()?,
                     });
                     width = out;
@@ -253,7 +271,7 @@ impl Bindings<'_, Config> {
                     temporal: first_time,
                     attention: c
                         .mid_attention
-                        .then(|| self.attention("mid_block.attentions.0", j))
+                        .then(|| self.attention("mid_block.attentions", j, 0))
                         .transpose()?,
                 },
                 ConditionedLayer {

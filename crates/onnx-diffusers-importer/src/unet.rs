@@ -8,6 +8,8 @@ use nxrt_mobius::{
     nn::Activation,
 };
 use std::sync::Arc;
+mod audio;
+pub use audio::AudioUnet;
 mod bind;
 mod config;
 use crate::spatial::{Bindings, SpatialProfile};
@@ -16,7 +18,7 @@ use config::Config;
 pub type UnetGraph = ComponentGraph;
 impl crate::spatial::SourceProfile for Config {
     fn compute_dtype(&self, stored: DataType) -> DataType {
-        if self.motion.is_some() || self.temporal.is_some() {
+        if self.audio.is_some() || self.motion.is_some() || self.temporal.is_some() {
             DataType::Float32
         } else {
             stored
@@ -151,6 +153,17 @@ pub(super) fn pixel(
     bindings.finish(bindings.graph(budget)?, inspected, admission)
 }
 
+fn check_geometry(dims: &[usize]) -> Result<()> {
+    ensure!(
+        dims.iter()
+            .copied()
+            .try_fold(1usize, usize::checked_mul)
+            .is_some_and(|n| n > 0 && i64::try_from(n).is_ok()),
+        "invalid U-Net dimensions {dims:?}"
+    );
+    Ok(())
+}
+
 /// Fixed clip geometry. The motion model accepts per-frame encoder states.
 #[derive(Clone, Copy)]
 pub struct VideoUnet {
@@ -206,23 +219,14 @@ impl VideoUnet {
             tokens,
         } = self;
         let cross = c.cross.context("missing context width")?;
-        for dims in [
-            [
-                batch,
-                frames,
-                height,
-                width,
-                c.channels.max(c.output_channels),
-            ],
-            [batch, frames, tokens, cross, 1],
-        ] {
-            ensure!(
-                dims.into_iter()
-                    .try_fold(1usize, usize::checked_mul)
-                    .is_some_and(|n| n > 0 && i64::try_from(n).is_ok()),
-                "invalid video dimensions"
-            );
-        }
+        check_geometry(&[
+            batch,
+            frames,
+            height,
+            width,
+            c.channels.max(c.output_channels),
+        ])?;
+        check_geometry(&[batch, frames, tokens, cross])?;
         let inspected = source.inspect_weights(Role::Denoiser, None, limits)?;
         let bindings = Bindings::new(&c, &inspected)?;
         let dtype = bindings.dtype;

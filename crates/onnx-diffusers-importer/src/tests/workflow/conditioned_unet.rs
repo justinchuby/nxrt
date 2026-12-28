@@ -7,7 +7,7 @@ fn pair(t: &mut TensorWriter<'_>, n: &str, shape: &[usize]) {
     t(&format!("{n}.weight"), shape);
     t(&format!("{n}.bias"), &shape[..1]);
 }
-fn attention(t: &mut TensorWriter<'_>, n: &str, motion: bool, affine: bool) {
+fn attention(t: &mut TensorWriter<'_>, n: &str, motion: bool, affine: bool, context: usize) {
     pair(t, &format!("{n}.norm"), &[32]);
     for k in ["proj_in", "proj_out"] {
         pair(
@@ -20,9 +20,9 @@ fn attention(t: &mut TensorWriter<'_>, n: &str, motion: bool, affine: bool) {
             },
         );
     }
-    block(t, &format!("{n}.transformer_blocks.0"), motion);
+    block(t, &format!("{n}.transformer_blocks.0"), motion, context);
 }
-fn block(t: &mut TensorWriter<'_>, b: &str, motion: bool) {
+fn block(t: &mut TensorWriter<'_>, b: &str, motion: bool, context: usize) {
     if motion {
         t(&format!("{b}.pos_embed.pe"), &[1, 5, 32]);
     }
@@ -32,7 +32,7 @@ fn block(t: &mut TensorWriter<'_>, b: &str, motion: bool) {
     for j in 1..=2 {
         let a = format!("{b}.attn{j}");
         for k in ["q", "k", "v"] {
-            let d = if !motion && j == 2 && k != "q" { 6 } else { 32 };
+            let d = if j == 2 && k != "q" { context } else { 32 };
             t(&format!("{a}.to_{k}.weight"), &[32, d]);
         }
         linear(t, &format!("{a}.to_out.0"), 32, 32);
@@ -40,7 +40,13 @@ fn block(t: &mut TensorWriter<'_>, b: &str, motion: bool) {
     linear(t, &format!("{b}.ff.net.0.proj"), 32, 256);
     linear(t, &format!("{b}.ff.net.2"), 128, 32);
 }
-fn weights(t: &mut TensorWriter<'_>, affine: bool, svd: bool) {
+enum Profile {
+    Motion,
+    Video,
+    Audio,
+}
+fn weights(t: &mut TensorWriter<'_>, affine: bool, profile: Profile) {
+    let svd = matches!(profile, Profile::Video);
     if svd {
         linear(t, "add_embedding.linear_1", 24, 128);
         linear(t, "add_embedding.linear_2", 128, 128);
@@ -91,8 +97,28 @@ fn weights(t: &mut TensorWriter<'_>, affine: bool, svd: bool) {
             if n == "mid_block" && k == 1 {
                 continue;
             }
+            if matches!(profile, Profile::Audio) {
+                if cross {
+                    // Independent of the importer, write the upstream flattened order.
+                    let widths: &[usize] = match (affine, n == "mid_block") {
+                        (false, false) | (true, true) => &[32, 6, 8],
+                        (false, true) => &[32, 6, 32, 8],
+                        (true, false) => &[6, 6, 32, 8],
+                    };
+                    for (slot, &width) in widths.iter().enumerate() {
+                        attention(
+                            t,
+                            &format!("{n}.attentions.{}", k * widths.len() + slot),
+                            false,
+                            affine,
+                            width,
+                        );
+                    }
+                }
+                continue;
+            }
             if cross {
-                attention(t, &format!("{n}.attentions.{k}"), false, affine);
+                attention(t, &format!("{n}.attentions.{k}"), false, affine, 6);
             }
             if svd && cross {
                 let a = format!("{n}.attentions.{k}");
@@ -103,10 +129,10 @@ fn weights(t: &mut TensorWriter<'_>, affine: bool, svd: bool) {
                 pair(t, &format!("{b}.norm_in"), &[32]);
                 linear(t, &format!("{b}.ff_in.net.0.proj"), 32, 256);
                 linear(t, &format!("{b}.ff_in.net.2"), 128, 32);
-                block(t, &b, false);
+                block(t, &b, false, 6);
             }
             if !svd && (n != "mid_block" || !affine) {
-                attention(t, &format!("{n}.motion_modules.{k}"), true, affine);
+                attention(t, &format!("{n}.motion_modules.{k}"), true, affine, 32);
             }
         }
     }
@@ -187,7 +213,7 @@ fn motion_prediction() -> Result<()> {
             &dir.join("diffusion_pytorch_model.safetensors"),
             ["F16", "BF16"][case],
             distinct_weights,
-            |t| weights(t, affine, false),
+            |t| weights(t, affine, Profile::Motion),
         );
         let build = |frames| {
             VideoUnet {
@@ -297,7 +323,7 @@ fn spatio_temporal_prediction() -> Result<()> {
             &dir.join("diffusion_pytorch_model.safetensors"),
             ["F16", "BF16"][case],
             distinct_weights,
-            |t| weights(t, true, true),
+            |t| weights(t, true, Profile::Video),
         );
         let build = || {
             VideoUnet {
@@ -366,6 +392,146 @@ fn spatio_temporal_prediction() -> Result<()> {
             bad[key] = json!(value);
             write(&dir, "config.json", bad);
             assert!(build().is_err(), "{key}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn independent_audio_contexts() -> Result<()> {
+    let references: [&[f32]; 2] = [
+        // The pipeline normally masks only the second stream.
+        &[
+            0.057697, -0.215413, -0.29848, -0.502843, -0.341719, -0.478445, -0.331491, -0.415445,
+            0.158827, 0.471819, 0.419704, 0.098911, 0.073086, -0.20339, -0.286456, -0.478322,
+        ],
+        &[
+            -0.000709, -0.221817, -0.364051, -0.524658, -0.455526, -0.532747, -0.276928, -0.317347,
+            0.071477, 0.350846, 0.188819, -0.045487, 0.01468, -0.209793, -0.352027, -0.500137,
+            -0.157853, -0.383611, -0.413558, -0.469647, -0.427939, -0.477421, -0.260927, -0.275833,
+            0.142387, 0.315521, 0.012972, -0.094745, -0.142465, -0.371587, -0.401534, -0.445127,
+        ],
+    ];
+    for (case, expected) in references.into_iter().enumerate() {
+        let batch = case + 1;
+        let b = batch as i64;
+        let root = tempdir()?;
+        let dir = root.path().join("transformer");
+        let mut config = json!({
+            "_class_name": "AudioLDM2UNet2DConditionModel",
+            "act_fn": "silu",
+            "attention_head_dim": 2,
+            "block_out_channels": [32, 32],
+            "class_embeddings_concat": false,
+            "conv_in_kernel": 3,
+            "conv_out_kernel": 3,
+            "cross_attention_dim": [[null, 6, 8], [null, 6, null, 8]],
+            "down_block_types": ["CrossAttnDownBlock2D", "DownBlock2D"],
+            "downsample_padding": 1,
+            "flip_sin_to_cos": true,
+            "freq_shift": 0,
+            "in_channels": 2,
+            "layers_per_block": 1,
+            "mid_block_scale_factor": 1,
+            "mid_block_type": "UNetMidBlock2DCrossAttn",
+            "norm_eps": 1e-05,
+            "norm_num_groups": 32,
+            "only_cross_attention": false,
+            "out_channels": 2,
+            "resnet_time_scale_shift": "default",
+            "time_embedding_type": "positional",
+            "transformer_layers_per_block": 1,
+            "up_block_types": ["UpBlock2D", "CrossAttnUpBlock2D"],
+            "upcast_attention": false,
+            "use_linear_projection": false
+        });
+        if case == 1 {
+            config["use_linear_projection"] = json!(true);
+            config["cross_attention_dim"] = json!([[6, 6, null, 8], [null, 6, 8]]);
+        }
+        write(&dir, "config.json", config.clone());
+        named_weights(
+            &dir.join("diffusion_pytorch_model.safetensors"),
+            ["F16", "BF16"][case],
+            distinct_weights,
+            |t| weights(t, case == 1, Profile::Audio),
+        );
+        let build = || {
+            AudioUnet {
+                batch,
+                tokens: [2, 3],
+                height: 2,
+                width: 4,
+            }
+            .import(
+                &dir,
+                Limits::default(),
+                WeightLimits::default(),
+                dance::limits(),
+                Arc::new(Admission),
+            )
+        };
+        let graph = build()?;
+        assert_eq!(
+            graph
+                .graph
+                .nodes()
+                .values()
+                .filter(|n| n.op_type == "Attention")
+                .count(),
+            [26, 30][case]
+        );
+        let mut engine = package(root.path(), graph.into_transformer()?)?;
+        let req = PipelineGenerateRequest::new(GenerateRequest {
+            prompt: GeneratePrompt::TokenIds(vec![]),
+            options: Default::default(),
+        })
+        .with_input(
+            "sample",
+            Tensor::from_slice_f32(&values(16 * batch), &[b, 2, 2, 4])?,
+        )
+        .with_input(
+            "timestep",
+            Tensor::from_slice_f32(&[12., 50.][..batch], &[b])?,
+        )
+        .with_input(
+            "encoder_hidden_states",
+            Tensor::from_slice_f32(&values(12 * batch), &[b, 2, 6])?,
+        )
+        .with_input(
+            "encoder_hidden_states_1",
+            Tensor::from_slice_f32(&values(24 * batch), &[b, 3, 8])?,
+        )
+        .with_input(
+            "encoder_attention_mask",
+            Tensor::from_slice_f32(
+                if case == 0 {
+                    &[1., 1.]
+                } else {
+                    &[1., 0., 0., 1.]
+                },
+                &[b, 2],
+            )?,
+        )
+        .with_input(
+            "encoder_attention_mask_1",
+            Tensor::from_slice_f32(&[1., 0., 1., 1., 1., 0.][..3 * batch], &[b, 3])?,
+        );
+        let output = engine.run_pipeline_outputs(req)?;
+        let y = output.aggregate("noise_pred").unwrap();
+        assert_eq!(y.shape(), &[b, 2, 2, 4]);
+        for (i, (a, e)) in y.to_vec_f32()?.iter().zip(expected).enumerate() {
+            assert!((a - e).abs() < 5e-5, "{case} {i}: {a} vs {e}");
+        }
+        for dims in [
+            json!([[null, 6, 8], [null, 7, 8]]),
+            json!([[null, 6], [null, 6]]),
+            json!([[null, 6, 8, null, null], [null, 6, 8]]),
+            json!([[null, 6, 9], [null, 6, 9]]),
+        ] {
+            config["cross_attention_dim"] = dims;
+            write(&dir, "config.json", config.clone());
+            assert!(build().is_err());
         }
     }
     Ok(())
