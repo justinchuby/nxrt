@@ -384,9 +384,16 @@ fn portable_decoder_cut_preserves_scope_and_refuses_destination_eviction() -> an
     let id = source.create_native_session_in_scope(scope)?;
     let prompt = vec![1, 0, 0];
     source.generate_in_session(id, request(prompt.clone(), SessionPromptMode::Full))?;
-    let mut file = Vec::new();
-    let (revision, policy) =
-        source.write_native_session_checkpoint(id, &mut file, Default::default())?;
+    let mut admitted = 0;
+    let (file, revision, policy) = source.write_native_session_checkpoint(
+        id,
+        |bytes| {
+            admitted = bytes;
+            Ok(Vec::new())
+        },
+        Default::default(),
+    )?;
+    assert_eq!(admitted, file.len() as u64);
     assert!(policy == Some(scope));
     drop(source);
     assert!(revision.is_current());

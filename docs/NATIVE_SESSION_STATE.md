@@ -534,13 +534,29 @@ local LRU policy unless the host opts into explicit close.
 A Rust host can protect either a named Native decoder or a portable workflow.
 Enable state files when loading the model. The source worker selects its
 existing file format and applies the corresponding bounds in
-`nxrt_serving::driver::SessionTransferLimits`. A recovery point holds one
-private temporary file. The host chooses which commits to protect and how
-many points to retain. Ordinary sessions never write these files.
+`nxrt_serving::driver::SessionTransferLimits`. The encoder reports its exact length
+before writing. The driver reserves that much capacity against the source
+worker's shared ledger and process quota. Ordinary sessions pay for no
+recovery points.
+
+By default the driver keeps the encoded checkpoint in Host memory. Set
+`limits.storage = SessionTransferStorage::Disk` to use a private temporary
+file with an explicit `disk_spill_limit`. Either choice can fail before
+publication. No automatic spill or retry occurs. Allow headroom for both
+the retained checkpoint and the destination's private restore. The byte
+limit covers encoded data, excluding filesystem overhead, allocator
+metadata and codec workspace.
+
+The lower-level `Engine::write_native_session_checkpoint` and
+`Engine::write_workflow_session_checkpoint` APIs take a writer factory.
+Use its size argument to admit the backing. Finalize the returned writer
+before publishing the bytes and revision together. The ordinary
+`write_*_session_state` methods still borrow a writer.
 
 ```rust,ignore
 let point = driver.checkpoint_session(registry.clone(), id.clone(), limits).await?;
-// Move an idle session off a busy worker using the existing file.
+let retained = (point.storage(), point.retained_bytes());
+// Move an idle session off a busy worker using the existing checkpoint.
 let moved = driver.migrate_checkpoint(&point, peer).await?;
 // If that peer fails and exits before the next commit, reuse the same point.
 let restored = driver.recover_session(&point, survivor).await?;
@@ -550,7 +566,9 @@ The driver checks the current registry binding, model instance and exclusive
 lease. The peer restores privately, then switches placement and attaches
 the restored session’s revision to the same point before replying. If that
 peer fails before another commit, reuse the point on another healthy worker.
-Clones share the file and follow recovery even if the caller disconnects.
+Clones share one payload and follow recovery even if the caller disconnects.
+The last handle releases the backing and its capacity, even after owner
+failure. Drop stale handles promptly to free space for the next cut.
 Other checkpoints, including independent exports of the same turn, stay
 bound to the previous owner.
 
@@ -558,7 +576,7 @@ Choose the operation by source status and whether a current point exists.
 
 | Source | Operation | Protection after publication |
 |---|---|---|
-| Live, with a point | `migrate_checkpoint` imports that file under its original limits. | The same point follows the move. |
+| Live, with a point | `migrate_checkpoint` imports that point under its original limits. | The same point follows the move. |
 | Live, without a point | `migrate_session` exports and imports under one lease. | Save a new point on the destination if needed. |
 | Failed and exited | `recover_session` requires the latest committed point. | The same point follows recovery. |
 

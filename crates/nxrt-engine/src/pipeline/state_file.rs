@@ -549,14 +549,14 @@ impl WorkflowRuntime {
         Ok(bytes)
     }
 
-    pub(crate) fn write_session_file(
+    pub(crate) fn write_session_file<W: std::io::Write>(
         &self,
         session: &str,
         logical_tokens: usize,
-        writer: &mut impl Write,
+        writer: impl FnOnce(u64) -> anyhow::Result<W>,
         limits: WorkflowStateFileLimits,
         scope: &ProcessorAllocationScope,
-    ) -> anyhow::Result<WorkflowStateFileSummary> {
+    ) -> anyhow::Result<(WorkflowStateFileSummary, W)> {
         limits.validate()?;
         if let Some(backend) = &self.backend.managed {
             let backend = backend
@@ -599,15 +599,15 @@ impl WorkflowRuntime {
         )
     }
 
-    fn encode_file<C: Inventory + Serialize>(
+    fn encode_file<C: Inventory + Serialize, W: Write>(
         &self,
         maps: &CommittedWorkflowSessionState,
         manifest: Manifest<C>,
         contract: FileContract,
         metadata_bound: u64,
-        writer: &mut impl Write,
+        writer: impl FnOnce(u64) -> anyhow::Result<W>,
         append: impl FnOnce(&mut dyn Write) -> anyhow::Result<()>,
-    ) -> anyhow::Result<WorkflowStateFileSummary> {
+    ) -> anyhow::Result<(WorkflowStateFileSummary, W)> {
         let FileContract { identity, limits } = contract;
         let logical_tokens = manifest.logical_tokens;
         self.validate_file_manifest(&manifest)?;
@@ -628,6 +628,7 @@ impl WorkflowRuntime {
             "workflow state file needs {total} bytes, exceeding max_bytes {}; increase the explicit bound or save a smaller session",
             limits.max_bytes
         );
+        let mut writer = writer(total)?;
         let mut hash = Sha256::new();
         let mut remaining = total - CHECKSUM;
         {
@@ -689,11 +690,14 @@ impl WorkflowRuntime {
         writer
             .write_all(&hash.finalize())
             .context("write workflow file checksum; discard partial output on I/O failure")?;
-        Ok(WorkflowStateFileSummary {
-            logical_tokens,
-            materialized_tokens: None,
-            bytes: total,
-        })
+        Ok((
+            WorkflowStateFileSummary {
+                logical_tokens,
+                materialized_tokens: None,
+                bytes: total,
+            },
+            writer,
+        ))
     }
 
     fn decode_session_file(

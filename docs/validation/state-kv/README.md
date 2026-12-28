@@ -385,7 +385,10 @@ queued. The owner must release its lease without advancing or issuing a
 new version.
 
 The same serving suite runs live migration and recovery on both Native
-decoders and interpreted workflows. Truncate a private file, reject a stale
+decoders and interpreted workflows. Check the Host charge for independent
+points and their clones through final release. Reject Disk without explicit
+capacity. Limit Disk to one encoding, refuse a second, release and retry,
+then recover after the source exits. Truncate each backing, reject a stale
 checkpoint, drop the caller after enqueue and fail two workers in sequence.
 Only the restored point follows the session. Compare the next turn with an
 uninterrupted control. For a scoped decoder, move between colliding local
@@ -396,8 +399,8 @@ For both execution paths, block the source thread after checkpointing.
 A live move using that point must publish while a second export would
 still be blocked. Drop the caller, allow the source to retire and fail the
 destination. Recover using a clone of the original point and compare the
-next turn with a control. Reject a separate file for the old owner, a
-truncated file, a busy session and a stale checkpoint.
+next turn with a control. Reject a separate export for the old owner, a
+truncated payload, a busy session and a stale checkpoint.
 
 Fill two workers to their named session limits. Hold a lease while trying
 another open and an anonymous generation. Fail the owner, refuse recovery

@@ -712,19 +712,22 @@ impl Engine {
     /// Stage a named decoder file and observe the exact revision it covers.
     /// The host-assigned prefix scope travels out of band within this process.
     /// Treat the bytes as private until this call succeeds.
-    pub fn write_native_session_checkpoint(
+    /// The writer factory receives the exact encoded length after the size
+    /// checks and before the first byte. Return an error to refuse storage.
+    /// Finalize the returned writer before publishing the checkpoint.
+    pub fn write_native_session_checkpoint<W: std::io::Write>(
         &mut self,
         session: SessionId,
-        writer: &mut impl std::io::Write,
+        writer: impl FnOnce(u64) -> anyhow::Result<W>,
         limits: crate::NativeStateFileLimits,
-    ) -> anyhow::Result<(crate::SessionRevision, Option<crate::PrefixCacheScope>)> {
+    ) -> anyhow::Result<(W, crate::SessionRevision, Option<crate::PrefixCacheScope>)> {
         self.native_session_version(session)?;
-        self.write_native_session_state(session, writer, limits)?;
+        let (_, writer) = self.encode_native_session(session, writer, limits)?;
         let state = self
             .native_sessions
             .get_mut(&session)
             .expect("export retains its owner");
-        Ok((state.observed.observe(), state.prefix_scope))
+        Ok((writer, state.observed.observe(), state.prefix_scope))
     }
 
     /// Write a bounded, checksummed Native state file from the active decoder
@@ -736,8 +739,18 @@ impl Engine {
         &mut self,
         session: SessionId,
         writer: &mut impl std::io::Write,
-        mut limits: crate::native_decode::NativeStateFileLimits,
+        limits: crate::native_decode::NativeStateFileLimits,
     ) -> anyhow::Result<NativeStateFileSummary> {
+        self.encode_native_session(session, |_| Ok(writer), limits)
+            .map(|(summary, _)| summary)
+    }
+
+    fn encode_native_session<W: std::io::Write>(
+        &mut self,
+        session: SessionId,
+        writer: impl FnOnce(u64) -> anyhow::Result<W>,
+        mut limits: crate::native_decode::NativeStateFileLimits,
+    ) -> anyhow::Result<(NativeStateFileSummary, W)> {
         self.require_native_snapshot_backend()?;
         self.require_native_file_participants()?;
         self
@@ -781,12 +794,16 @@ impl Engine {
             capture = self.capture_native_host(session, NativeSnapshotPurpose::Temporary)?;
             (&capture.state, &capture.proposer, &capture.tokens)
         };
-        let bytes = self.write_native_boundary(state, proposer, tokens, writer, limits)?;
-        Ok(NativeStateFileSummary {
-            logical_tokens: tokens.len(),
-            materialized_tokens: state.len(),
-            bytes,
-        })
+        let (bytes, writer) =
+            self.write_native_boundary(state, proposer, tokens, writer, limits)?;
+        Ok((
+            NativeStateFileSummary {
+                logical_tokens: tokens.len(),
+                materialized_tokens: state.len(),
+                bytes,
+            },
+            writer,
+        ))
     }
 
     /// Verify and restore a complete state file from the same model package,

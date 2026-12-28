@@ -60,7 +60,8 @@ impl Engine {
         let proposer = super::native_proposer_state::NativeProposerState::initial(
             self.native_proposer.as_ref(),
         )?;
-        let bytes = self.write_native_boundary(&empty, &proposer, &[], writer, limits)?;
+        let (bytes, _) =
+            self.write_native_boundary(&empty, &proposer, &[], |_| Ok(writer), limits)?;
         Ok(NativeStateFileSummary {
             logical_tokens: 0,
             materialized_tokens: 0,

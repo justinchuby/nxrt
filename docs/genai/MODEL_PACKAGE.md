@@ -489,7 +489,8 @@ For an idle session on a live owner, a serving host can use
 `EngineDriver::migrate_session` to move the session and its routing
 entry to another worker. Enable [managed workflow files](../NATIVE_SESSION_STATE.md#managed-packages-with-opaque-slots)
 in the deployment and authorize every slot group in the package. Migration
-uses a bounded private file. Save a
+uses a bounded Host buffer by default. Explicit Disk storage requires
+a spill budget. Save a
 [workflow recovery point](../NATIVE_SESSION_STATE.md#serving-worker-recovery)
 after each committed turn you need to protect. With a current point,
 `migrate_checkpoint` skips the export and keeps the destination protected.

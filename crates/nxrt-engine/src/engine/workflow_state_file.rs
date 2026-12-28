@@ -21,6 +21,16 @@ impl Engine {
         writer: &mut impl std::io::Write,
         limits: WorkflowStateFileLimits,
     ) -> anyhow::Result<WorkflowStateFileSummary> {
+        self.encode_workflow_session(session, |_| Ok(writer), limits)
+            .map(|(summary, _)| summary)
+    }
+
+    fn encode_workflow_session<W: Write>(
+        &self,
+        session: SessionId,
+        writer: impl FnOnce(u64) -> anyhow::Result<W>,
+        limits: WorkflowStateFileLimits,
+    ) -> anyhow::Result<(WorkflowStateFileSummary, W)> {
         self.workflow_file_identity()?;
         let tokens = *self.workflow_sessions.get(&session).with_context(|| format!(
             "cannot write workflow session {session}: source is absent; create the session first"))?;
@@ -35,14 +45,17 @@ impl Engine {
     /// Export a portable cut and observe its exact local revision under the
     /// same exclusive owner. Keep the witness with the staged file. It grants
     /// no authority to restore or replace a live session.
-    pub fn write_workflow_session_checkpoint(
+    /// The writer factory receives the exact encoded length after the size
+    /// checks and before the first byte. Return an error to refuse storage.
+    /// Finalize the returned writer before publishing the checkpoint.
+    pub fn write_workflow_session_checkpoint<W: std::io::Write>(
         &mut self,
         session: SessionId,
-        writer: &mut impl Write,
+        writer: impl FnOnce(u64) -> anyhow::Result<W>,
         limits: WorkflowStateFileLimits,
-    ) -> anyhow::Result<crate::SessionRevision> {
-        self.write_workflow_session_state(session, writer, limits)?;
-        self.observe_workflow_session_revision(session)
+    ) -> anyhow::Result<(W, crate::SessionRevision)> {
+        let (_, writer) = self.encode_workflow_session(session, writer, limits)?;
+        Ok((writer, self.observe_workflow_session_revision(session)?))
     }
 
     /// Observe the current local incarnation without writing another file.

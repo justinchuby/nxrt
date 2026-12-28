@@ -737,9 +737,9 @@ impl ManagedWorkflow {
                 &checkpoint.saved.slots,
                 0,
                 self.slot_file(pipeline::SlotFileSource::Explicit(artifacts), limits)?,
-                writer,
+                |_| Ok(writer),
             )
-            .map(|summary| summary.bytes)
+            .map(|(summary, _)| summary.bytes)
     }
 
     /// Stage [Self::write_checkpoint] beside the destination and replace it

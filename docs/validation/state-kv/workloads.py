@@ -188,6 +188,9 @@ CASES = {
         "driver::tests::admission_tests::backpressured_close_reports_owner_failure_and_releases_lease",
         "driver::tests::admission_tests::versioned_native_turns_validate_the_leased_owner_before_admission",
         "driver::tests::native_fork_publication_tests::driver_fork_retains_source_lease_until_registry_publication_or_cleanup",
+        "driver::checkpoint::incomplete_host_checkpoint_refunds_capacity_before_retry",
+        "driver::tests::admission_tests::portable_host_checkpoint_clones_share_one_grant_until_last_drop",
+        "driver::tests::admission_tests::portable_disk_checkpoint_refuses_overcommit_and_survives_owner_exit",
         "driver::tests::admission_tests::portable_decoder_moves_between_live_workers",
         "driver::tests::admission_tests::portable_decoder_live_checkpoint_survives_disconnect_and_failover",
         "driver::tests::admission_tests::portable_workflow_live_checkpoint_survives_disconnect_and_failover",
@@ -418,6 +421,9 @@ CASES = {
         "engine::runtime::tests::native_delta::recurrent_radix_replays_only_the_gap_after_the_longest_saved_cut",
         "native_decode::cuda::tests::verify_capture_helper_tests::only_unsubmitted_replay_can_retry",
         "native_decode::paged_state::versions::replica::dispatch::shared_projection_declines_overlap_without_holding_the_page_store",
+    ],
+    "nxrt-memory-governor-test-process_memory_manager": [
+        "external_disk_capacity_uses_the_shared_ledger_without_authorizing_host_allocations",
     ],
     "nxrt-session-test-softmax_workspace": [
         "siblings::active_sibling_blocks_growth_but_release_allows_exact_retry",

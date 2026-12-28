@@ -584,6 +584,8 @@ impl ProcessMemoryManager {
     /// Admit an externally owned payload before its backing is acquired.
     /// The returned owner must outlive that payload. These are conservative
     /// addressable-capacity allowances, not allocator/physical/RSS claims.
+    /// A Host authority can also admit external Disk payloads when its
+    /// governor identifies both tiers with the same physical ledger.
     pub fn reserve_external_capacity(
         &self,
         authority: &RegisteredMemoryAuthority,
@@ -630,7 +632,14 @@ impl ProcessMemoryManager {
                 binding_authority: authority.record.id,
             });
         }
-        if tier != authority.device().tier {
+        // Host and Disk can share one ledger. Only external capacity
+        // needs no allocator, and only the same authority can fund both.
+        let shared_disk = tier == Tier::Disk
+            && authority.device() == DeviceKey::HOST
+            && authority.record.governor.as_ref().is_some_and(|governor| {
+                Some(governor.authority_id(tier)) == authority.memory_authority_id()
+            });
+        if tier != authority.device().tier && !shared_disk {
             return Err(AllocationTransactionError::TierMismatch {
                 expected: authority.device().tier,
                 actual: tier,
@@ -2307,6 +2316,15 @@ impl ScopedMemoryBinding {
         &self,
         request: &AllocationRequest,
     ) -> Result<(), AllocationTransactionError> {
+        // A physical allocation must always match the bound device,
+        // even when its governor also manages capacity on another tier.
+        let expected = self.authority.registered.device().tier;
+        if request.tier != expected {
+            return Err(AllocationTransactionError::TierMismatch {
+                expected,
+                actual: request.tier,
+            });
+        }
         validate_capacity_request(&self.manager, &self.authority, request)
     }
 
@@ -2452,12 +2470,6 @@ fn validate_capacity_request(
             holder: request.holder.record.id,
             holder_authority: request.holder.record.authority,
             binding_authority: authority.id,
-        });
-    }
-    if request.tier != authority.registered.device().tier {
-        return Err(AllocationTransactionError::TierMismatch {
-            expected: authority.registered.device().tier,
-            actual: request.tier,
         });
     }
     if request.alignment == 0 || !request.alignment.is_power_of_two() {
