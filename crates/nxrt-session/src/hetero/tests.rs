@@ -25325,6 +25325,15 @@ fn extracted_partitions_keep_port_order_and_model_metadata() {
 
 #[test]
 fn mixed_external_allocations_require_host_proof_and_rebind_each_run() {
+    check_external_allocations(true);
+}
+
+#[test]
+fn direct_external_allocations_require_host_proof_and_rebind_each_run() {
+    check_external_allocations(false);
+}
+
+fn check_external_allocations(mixed: bool) {
     use crate::{ExternalTensorBinding, InferenceSession, RegionInputs};
     use nxrt_ep_api::ExternalDeviceAllocation;
     use std::{cell::UnsafeCell, ffi::c_void, ptr::NonNull};
@@ -25351,20 +25360,27 @@ fn mixed_external_allocations_require_host_proof_and_rebind_each_run() {
     }
 
     let graph = build_chain(&["Relu", "Neg", "Abs"]);
-    let providers = [accel_slot(0, vec!["Neg"]), cpu_slot(1)];
-    let limits = OnnxLoadLimits::default();
-    let regions = SessionPlan::build(
-        plan(&graph, &providers, &limits).unwrap(),
-        &graph,
-        &weights(),
-        &providers,
-        &providers[1].provider,
-        None,
-        &limits,
-    )
-    .unwrap();
-    let mut session = InferenceSession::from_region_plan(regions);
-    assert_eq!(session.heterogeneous_plan().unwrap().partitions.len(), 3);
+    let mut session = if mixed {
+        let providers = [accel_slot(0, vec!["Neg"]), cpu_slot(1)];
+        let limits = OnnxLoadLimits::default();
+        let regions = SessionPlan::build(
+            plan(&graph, &providers, &limits).unwrap(),
+            &graph,
+            &weights(),
+            &providers,
+            &providers[1].provider,
+            None,
+            &limits,
+        )
+        .unwrap();
+        let session = InferenceSession::from_region_plan(regions);
+        assert_eq!(session.heterogeneous_plan().unwrap().partitions.len(), 3);
+        session
+    } else {
+        let session = InferenceSession::from_graph(graph).unwrap();
+        assert!(session.exec.single().is_some());
+        session
+    };
     let mut run = |bindings: &mut [ExternalTensorBinding<'_>]| {
         // SAFETY: disjoint initialized storage is held until synchronous return.
         unsafe { session.run_with_external_tensor_bindings(RegionInputs::Tensors(&[]), bindings) }
@@ -25387,7 +25403,11 @@ fn mixed_external_allocations_require_host_proof_and_rebind_each_run() {
     .unwrap_err();
     assert!(err.to_string().contains("certified Host access"), "{err}");
     let err = run(&mut [ExternalTensorBinding::output("t0", dtype, &[4], &mut out)]).unwrap_err();
-    assert!(err.to_string().contains("consuming region"), "{err}");
+    if mixed {
+        assert!(err.to_string().contains("consuming region"), "{err}");
+    } else {
+        assert!(err.to_string().contains("t0"), "{err}");
+    }
     assert_eq!(*out.0.get_mut(), [99.; 4]);
     let inputs =
         [[-1., 2., 3., -4.], [7., -8., 9., 1.]].map(|data| Dense(UnsafeCell::new(data), true));
@@ -25400,6 +25420,152 @@ fn mixed_external_allocations_require_host_proof_and_rebind_each_run() {
         assert!(matches!(outputs.as_slice(), [None]));
         assert_eq!(stats, [Default::default(); 2]);
         assert_eq!(*out.0.get_mut(), expected);
+    }
+}
+
+#[test]
+fn direct_external_allocations_keep_private_device_access_checks() {
+    use crate::{ExternalTensorBinding, InferenceSession, RegionInputs};
+    #[repr(align(64))]
+    struct Private(std::cell::UnsafeCell<[f32; 4]>);
+    // SAFETY: the fixture simulates a private device with stable aligned
+    // storage. Only its kernel may dereference these invocation pointers.
+    unsafe impl nxrt_ep_api::ExternalDeviceAllocation for Private {
+        fn address(&self) -> std::ptr::NonNull<std::ffi::c_void> {
+            std::ptr::NonNull::new(self.0.get().cast()).unwrap()
+        }
+        fn byte_len(&self) -> usize {
+            size_of::<[f32; 4]>()
+        }
+    }
+    let mut ep = AcceleratorEp::new(vec!["Neg"]);
+    ep.device = DeviceId::new(DeviceType::Custom(42), 0);
+    let mut session = InferenceSession::builder()
+        .model_graph(build_chain(&["Neg"]), weights())
+        .execution_provider(Arc::new(ep))
+        .build()
+        .unwrap();
+    assert!(
+        !session
+            .exec
+            .single()
+            .unwrap()
+            .device_id()
+            .is_host_accessible()
+    );
+    let input = Private(std::cell::UnsafeCell::new([1., -2., 3., -4.]));
+    let mut out = Private(std::cell::UnsafeCell::new([99.; 4]));
+    // SAFETY: the mock device owns both disjoint buffers until completion.
+    let err = unsafe {
+        session.run_with_external_tensor_bindings(
+            RegionInputs::Tensors(&[]),
+            &mut [
+                ExternalTensorBinding::input("x", DataType::Float32, &[4], &input),
+                ExternalTensorBinding::output("t0", DataType::Float32, &[4], &mut out),
+            ],
+        )
+    }
+    .unwrap_err();
+    // The private port admits the loan, but the mock EP delegates Neg to
+    // a CPU kernel. It must still see a private buffer and refuse to read it.
+    assert!(err.to_string().contains("through a CPU pointer"), "{err}");
+    assert_eq!(*out.0.get_mut(), [99.; 4]);
+}
+
+#[test]
+fn direct_external_loans_share_the_region_completion() {
+    check_external_loan_completion(false);
+}
+
+#[test]
+fn mixed_external_loans_share_the_region_completion() {
+    check_external_loan_completion(true);
+}
+
+fn check_external_loan_completion(mixed: bool) {
+    use crate::{ExternalTensorBinding, InferenceSession, RegionInputs};
+    let graph = build_chain(&["Relu", "Neg", "Abs"]);
+    let mut ep = AcceleratorEp::new(if mixed {
+        vec!["Relu", "Abs"]
+    } else {
+        vec!["Relu", "Neg", "Abs"]
+    });
+    ep.device = DeviceId::cpu();
+    let ep = Arc::new(ep);
+    let mut session = if mixed {
+        let providers = [
+            ProviderPlacement {
+                ep: EpId(0),
+                provider: ep.clone(),
+            },
+            cpu_slot(1),
+        ];
+        let limits = OnnxLoadLimits::default();
+        let regions = SessionPlan::build(
+            plan(&graph, &providers, &limits).unwrap(),
+            &graph,
+            &weights(),
+            &providers,
+            &providers[1].provider,
+            None,
+            &limits,
+        )
+        .unwrap();
+        let session = InferenceSession::from_region_plan(regions);
+        assert_eq!(session.heterogeneous_plan().unwrap().partitions.len(), 3);
+        session
+    } else {
+        let session = InferenceSession::builder()
+            .model_graph(graph, weights())
+            .execution_provider(ep.clone())
+            .build()
+            .unwrap();
+        assert!(session.exec.single().is_some());
+        session
+    };
+    let syncs = || ep.syncs.load(Ordering::Relaxed);
+    let input = Tensor::from_f32(&[4], &[-1., 2., 3., -4.]).unwrap();
+    let feeds = [("x", &input)];
+    let mut output = Tensor::from_f32(&[4], &[99.; 4]).unwrap();
+    let before = syncs();
+    let expected = session.run(&feeds).unwrap();
+    let completions = syncs() - before;
+    assert!(completions >= if mixed { 2 } else { 1 });
+    let mut run = |out: &mut Tensor| {
+        // SAFETY: a separate contiguous output stays exclusive until return.
+        unsafe {
+            session.run_with_external_tensor_bindings(
+                RegionInputs::Tensors(&feeds),
+                &mut [ExternalTensorBinding::output_host("t2", out)],
+            )
+        }
+    };
+    // A routed retry first drains the previous failed region. This is
+    // independent of the number of loans and must never be elided.
+    for (fault, recovery) in [
+        (false, false),
+        (true, false),
+        (false, mixed),
+        (false, false),
+    ] {
+        ep.reject_completion.store(fault, Ordering::Relaxed);
+        let before = syncs();
+        let result = run(&mut output);
+        if fault {
+            let error = result.unwrap_err();
+            assert!(error.to_string().contains("completion"), "{error}");
+            assert!(syncs() > before);
+            continue;
+        }
+        let (outputs, transfers) = result.unwrap();
+        assert!(outputs[0].is_none());
+        assert_eq!(transfers, [Default::default()]);
+        assert_eq!(output.as_bytes(), expected[0].as_bytes());
+        assert_eq!(
+            syncs() - before,
+            completions + usize::from(recovery),
+            "completed loan triggered another provider sync"
+        );
     }
 }
 

@@ -90,13 +90,19 @@ impl<'a> ExternalTensorBinding<'a> {
         matches!(self.access, Access::Write(_) | Access::Host(None, _))
     }
 
-    pub(crate) fn host_ports(&self) -> Option<(Option<&str>, Option<&str>)> {
+    fn permits_host_access(&self) -> bool {
         match &self.access {
-            Access::Read(owner) if owner.is_host_accessible() => Some((Some(self.name), None)),
-            Access::Write(owner) if owner.is_host_accessible() => Some((None, Some(self.name))),
-            Access::Host(Some(output), _) => Some((Some(self.name), Some(output))),
-            Access::Host(None, _) => Some((None, Some(self.name))),
-            _ => None,
+            Access::Read(owner) => owner.is_host_accessible(),
+            Access::Write(owner) => owner.is_host_accessible(),
+            Access::Host(..) => true,
+        }
+    }
+
+    pub(crate) fn ports(&self) -> (Option<&str>, Option<&str>) {
+        match &self.access {
+            Access::Read(_) => (Some(self.name), None),
+            Access::Write(_) | Access::Host(None, _) => (None, Some(self.name)),
+            Access::Host(Some(output), _) => (Some(self.name), Some(output)),
         }
     }
 
@@ -117,6 +123,7 @@ impl<'a> ExternalTensorBinding<'a> {
             // SAFETY: the descriptor above points into this exact allocation.
             unsafe { loan.retain_scoped_input_owner(owner) };
         }
+        loan.require_usable()?;
         Ok(loan)
     }
 
@@ -187,9 +194,11 @@ impl InferenceSession {
     /// Use [`crate::RegionInputs::ScopedHost`] to borrow eligible read-only
     /// inputs alongside writable state on a synchronous Host plan.
     /// The temporary bindings cannot be extracted or retained by the caller.
-    /// Mixed plans accept explicitly Host-accessible allocations and exclusive
-    /// Host tensors. Each input or alias must be confined to one synchronous
-    /// Host region. Every bound output must be terminal across regions.
+    /// Every Host port requires an allocation certifying Host access or an
+    /// exclusive Host tensor. A direct private Device port keeps its own
+    /// allocation contract. In a mixed plan each input or alias must be
+    /// confined to one synchronous Host region. Every bound output must be
+    /// terminal across regions.
     /// With Device submissions use ordinary tensor or Host feeds. Host
     /// bindings never enter a Device submission. A later failure can leave
     /// earlier writes visible, so publish separate next-state buffers only
@@ -214,6 +223,24 @@ impl InferenceSession {
     }
 }
 
+/// Finish one region's invocation loans in caller order. Draining preserves
+/// the routed plan's capacity and keeps unwinding loans on ordinary cleanup.
+///
+/// # Safety
+/// Every use of every descriptor must have completed synchronously.
+pub(crate) unsafe fn retire_external_loans(
+    loans: &mut Vec<crate::DeviceIoBinding>,
+    order: impl ExactSizeIterator<Item = usize>,
+    stats: &mut [DeviceBindingTransferStats],
+) -> Result<()> {
+    assert_eq!(order.len(), loans.len());
+    for (index, loan) in order.zip(loans.drain(..)) {
+        // SAFETY: the caller established completion for the whole region.
+        stats[index] = unsafe { loan.retire_completed_loan() }?;
+    }
+    Ok(())
+}
+
 impl crate::session_plan::SessionPlan {
     /// # Safety
     /// The caller must meet the lifetime and alias contract of
@@ -224,6 +251,23 @@ impl crate::session_plan::SessionPlan {
         external: &mut [ExternalTensorBinding<'_>],
         lane: Option<&mut crate::hetero::DeviceLane>,
     ) -> Result<(DeviceBindingOutputs, Vec<DeviceBindingTransferStats>)> {
+        // Routed loans are confined to Host readers and terminal Host writers.
+        // A direct executor can instead bind private Device storage. Check the
+        // whole set before requesting even the first allocation's address.
+        if self
+            .single()
+            .is_none_or(|exec| exec.device_id().is_host_accessible())
+            && let Some(binding) = external
+                .iter()
+                .find(|binding| !binding.permits_host_access())
+        {
+            return Err(crate::SessionError::UnsupportedModel {
+                reason: format!(
+                    "external port '{}' requires certified Host access. Use a CPU-accessible allocation or supply an ordinary tensor",
+                    binding.name()
+                ),
+            });
+        }
         if let Some((routes, native)) = self.routed_mut() {
             // SAFETY: same synchronous lifetime and caller alias contract.
             return unsafe { routes.run_external_host(native, inputs, external, lane) };
@@ -235,10 +279,9 @@ impl crate::session_plan::SessionPlan {
                 bindings.push(unsafe { binding.loan(exec, None) }?);
             }
             let outputs = exec.run_with_scoped_device_bindings(inputs, &mut bindings)?;
-            let stats = bindings
-                .iter()
-                .map(|binding| binding.transfer_stats())
-                .collect();
+            let mut stats = vec![DeviceBindingTransferStats::default(); bindings.len()];
+            // SAFETY: scoped execution synchronizes even with all outputs bound.
+            unsafe { retire_external_loans(&mut bindings, 0..stats.len(), &mut stats) }?;
             Ok((outputs, stats))
         })
     }

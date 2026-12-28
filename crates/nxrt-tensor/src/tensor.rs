@@ -1002,6 +1002,38 @@ impl DeviceIoBinding {
         self.retained_owner = Some(owner.clone());
     }
 
+    /// Retire a temporary external descriptor at the completed region boundary.
+    /// Keep the ordinary Drop path armed until all receipt checks succeed.
+    ///
+    /// # Safety
+    /// The caller must have synchronized every use of this invocation-only
+    /// loan on its owning provider. A failed run or a deferred validation
+    /// result is insufficient. Never use this for a persistent binding.
+    #[doc(hidden)]
+    pub unsafe fn retire_completed_loan(mut self) -> Result<DeviceBindingTransferStats> {
+        // Inspect the descriptor itself. buffer() may resolve to the original
+        // owning allocation behind a retained alias.
+        if !self.buffer.as_ref().is_some_and(DeviceBuffer::is_borrowed)
+            || !self.captured_graphs.is_empty()
+            || self.validation_registration.is_none()
+        {
+            return Err(TensorError::ExternalBuffer {
+                binding: self.output_name().unwrap_or(self.input_name()).to_owned(),
+                reason: "only an uncaptured invocation loan can retire at region completion. Drop persistent bindings through their owner".into(),
+            });
+        }
+        self.require_usable()?;
+        self.check_and_reset_device_validation()?;
+        // An external descriptor never owns its bytes. Leave any retained
+        // original with its own registration and final release protocol.
+        drop(self.buffer.take());
+        self.validation_registration
+            .take()
+            .expect("checked loan registration")
+            .retire(&self.allocator)?;
+        Ok(self.transfer_stats)
+    }
+
     /// Reject access to an original owner whose last device completion failed.
     #[doc(hidden)]
     pub fn require_usable(&self) -> Result<()> {
@@ -1704,19 +1736,13 @@ impl Drop for DeviceIoBinding {
             }
             if let Some(owner) = self.retained_owner.take() {
                 if !safe_to_release {
-                    owner
-                        .0
-                        .binding_retirement
-                        .as_ref()
-                        .expect("retained binding has retirement state")
-                        .release_allowed
-                        .store(false, Ordering::Release);
+                    owner.invalidate_completion();
                 }
+                // A scoped alias still owns its own validation registration
+                // and must reach the common retirement below.
                 drop(buffer); // non-owning invocation descriptor
                 drop(owner); // final lease releases or quarantines original backing
-                return;
-            }
-            if safe_to_release {
+            } else if safe_to_release {
                 let _ = self.allocator.deallocate(buffer);
             } else {
                 // `DeviceBuffer` has no freeing Drop. Retaining the allocation

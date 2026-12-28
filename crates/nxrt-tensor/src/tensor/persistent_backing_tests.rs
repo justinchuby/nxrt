@@ -298,6 +298,67 @@ fn validation_registration_and_release_failure_keep_both_causes_and_exact_quaran
 }
 
 #[test]
+fn external_loan_retires_its_own_registration_without_releasing_the_retained_owner() {
+    for (finished, fail_sync, fail_unregister) in [
+        (true, false, false),
+        (true, false, true),
+        (false, false, false),
+        (false, true, false),
+    ] {
+        let Fixture {
+            mut binding,
+            observed: original,
+            ..
+        } = fixture();
+        binding.write_bytes(0, &[7; 64]).unwrap();
+        let retained = binding.retain_input_backing().unwrap();
+        let observed = Arc::new(Observations::default());
+        let ep = Arc::new(ObservedCpu {
+            cpu: binding.allocator().clone(),
+            observed: observed.clone(),
+        });
+        // SAFETY: the original allocation and its validation owner outlive
+        // this exclusive Host descriptor, and no async work is submitted.
+        let mut loan = unsafe {
+            DeviceIoBinding::from_external_memory(ep, spec(), binding.device_ptr_mut(), 64)
+        }
+        .unwrap();
+        // SAFETY: the pointer is from this exact retained binding.
+        unsafe { loan.retain_scoped_input_owner(&retained) };
+        observed.fail_sync.store(fail_sync, Ordering::SeqCst);
+        observed
+            .fail_unregister
+            .store(fail_unregister, Ordering::SeqCst);
+        if finished {
+            // SAFETY: no in-flight readers or writers exist for this loan.
+            let result = unsafe { loan.retire_completed_loan() };
+            if fail_unregister {
+                assert!(result.unwrap_err().to_string().contains("unregister"));
+            } else {
+                assert_eq!(result.unwrap(), DeviceBindingTransferStats::default());
+            }
+        } else {
+            drop(loan);
+        }
+        assert_eq!(observed.unregistrations.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            observed.registration_drops.load(Ordering::SeqCst),
+            usize::from(!fail_unregister)
+        );
+        assert_eq!(observed.deallocations.load(Ordering::SeqCst), 0);
+        assert_eq!(retained.completion_is_valid(), !fail_sync);
+        assert_eq!(original.unregistrations.load(Ordering::SeqCst), 0);
+        drop(binding);
+        drop(retained);
+        assert_eq!(original.unregistrations.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            original.deallocations.load(Ordering::SeqCst),
+            usize::from(!fail_sync)
+        );
+    }
+}
+
+#[test]
 fn final_native_lease_releases_original_backing_and_validation_on_another_thread() {
     let Fixture {
         mut binding,
