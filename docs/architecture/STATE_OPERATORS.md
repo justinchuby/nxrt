@@ -2954,7 +2954,7 @@ writer to Device retires the old aliases and returns the new handle.
 
 ```rust
 let pin = cpu_head.pin()?;
-let route = replacement.plan_upload(&pin)?;
+let route = replacement.plan_upload(&pin)?.keep_host();
 let cost = route.transfer(); // Checkpoint, zero extra Host staging
 let mut pending = route.prefetch(&cpu_head, limits)?;
 let active = loop {
@@ -2964,7 +2964,15 @@ let active = loop {
         std::ops::ControlFlow::Break(ready) => break ready.take_over(&cpu_head)?,
     }
 };
+let backup = active.pin()?.host_standby().unwrap();
+assert!(std::ptr::eq(backup.get(), pin.get()));
 ```
+
+Choose `keep_host()` to share the already funded Host payload with the
+Device version. This extends its lifetime and adds no transfer bytes.
+The default upload lets the caller release the Host payload after proven
+completion. Either policy keeps an uncertain upload's source alive until
+safe retirement. The next forward makes its own recovery decision.
 
 Admission covers all slots. Before each upload, check that the pinned
 source still backs the head. Each call retains the source pin through
@@ -2988,7 +2996,8 @@ check zero additional transfer bytes and Device allocations. The replica
 must match the Host lineage and epoch, target spec, concrete shapes and
 healthy runtime. A different runtime requires an explicit upload. Fresh
 wrappers around the shared buffers prevent an old staged installation
-from becoming valid again after a round trip.
+from becoming valid again after a round trip. Takeover preserves the
+replica's standby even if the caller drops both original pins.
 
 Each successful move keeps the lineage and epoch. All clones of the old
 handle become revoked. Pass the returned handle to every future writer.
@@ -3023,9 +3032,19 @@ Device parent n ── download ──► Host pin n
 let saved = parent.pin()?.host_checkpoint(&host, 20)?;
 let (branch, point) = saved.fork_for_promotion();
 let next = cpu.run(branch.reserve(&branch.version()?)?, inputs)?;
-let selected = device.upload_checkpoint(&next.state, limits)?;
+let selected = device.plan_upload(&next.state)?.keep_host().replicate(limits)?;
 let committed = parent.reserve(point.parent())?.promote(&point, &selected)?;
+let backup = committed.host_standby().unwrap();
+assert_eq!(backup.version(), committed.version());
+assert!(std::ptr::eq(backup.get(), next.state.get()));
 ```
+
+The Host child might have advanced again before the choice. Use
+`replicate` to copy the selected historical pin. Use `stage` or
+`prefetch` when transfer must stop if the head changes. After promotion,
+the original Host pin still belongs to the child. Recover the parent
+through its own `host_standby()`, which shares the selected bytes under
+the newly committed parent version.
 
 Only the final promotion writes the parent. The upload checks the bound
 spec, concrete dimensions and destination budget. Reserve
