@@ -386,6 +386,51 @@ fn native_token_pipeline() -> Result<()> {
 }
 
 #[test]
+fn step_defaults_change_only_metadata() -> Result<()> {
+    let root = snapshot(true);
+    let path = root.path();
+    for mode in [NoiseInput::Supplied, NoiseInput::Edit { strength: 0.6 }] {
+        let export = |steps| -> Result<_> {
+            let model =
+                import_token_pipeline(path, Arc::new(Admission), media_options(mode, 1, steps))?;
+            let package = WorkflowPackage::from_assembly(&model)?;
+            let dir = tempdir()?;
+            package.write(
+                &dir.path().join("pkg"),
+                ModelFormat::Binary,
+                WeightExport::ByName,
+            )?;
+            let mut metadata = model.metadata().unwrap().clone();
+            let inputs = &mut metadata.pipeline.as_mut().unwrap().workflow.inputs;
+            let input = inputs.get_mut("steps").unwrap();
+            assert_eq!(
+                input.default.take(),
+                Some(nxrt_metadata::LiteralValue::Scalar(
+                    nxrt_metadata::ScalarValue::Integer(steps as i64)
+                ))
+            );
+            let graphs = model
+                .components()
+                .map(|(name, _)| {
+                    let bytes =
+                        fs::read(dir.path().join("pkg/portable").join(format!("{name}.onnx")))?;
+                    Ok((name.to_owned(), bytes))
+                })
+                .collect::<Result<std::collections::BTreeMap<_, _>>>()?;
+            Ok((serde_json::to_value(metadata)?, graphs))
+        };
+        let (a, first) = export(2)?;
+        let (b, second) = export(7)?;
+        assert_eq!(a, b);
+        assert!(
+            first == second,
+            "a default step count changed the exported graphs"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn over_budget_requests_fail_before_mapping() {
     let root = snapshot(false);
     fs::remove_file(root.path().join("text_encoder/model.safetensors")).unwrap();

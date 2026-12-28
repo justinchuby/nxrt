@@ -14,7 +14,7 @@ pub enum Grid {
         offset: usize,
     },
     Flow {
-        shift: f32,
+        shift: f64,
     },
 }
 
@@ -66,11 +66,15 @@ fn coordinates(
 }
 
 impl Grid {
+    pub fn uses_history(&self) -> bool {
+        matches!(self, Self::Epsilon { retry: true, .. })
+    }
+
     pub fn build(self, limits: Limits, strength: Option<f64>) -> Result<Graph> {
         let mut g = GraphBuilder::new(limits);
         let requested = g.input("steps", DataType::Int64, vec![])?;
         let mut op = g.ops();
-        let retry = matches!(self, Self::Epsilon { retry: true, .. });
+        let retry = self.uses_history();
         let max = match &self {
             Self::Flow { .. } => 10000,
             Self::Euler { alpha, .. } | Self::Epsilon { alpha, .. } => alpha.len().min(10000),
@@ -123,6 +127,7 @@ impl Grid {
         let unit = op.onnx("Expand", &[(&one).into(), (&shape).into()], &[])?;
         let (time, scale, state, estimate, sigma, source, noise) = match self {
             Self::Flow { shift } => {
+                let shift = shift as f32;
                 if !shift.is_finite() || shift <= 0. {
                     return Err(invalid("invalid flow shift"));
                 }
