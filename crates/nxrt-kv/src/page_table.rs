@@ -1330,16 +1330,27 @@ impl PageTable {
         self.migration_factory = factory;
     }
 
-    /// Migrate one page while preserving its logical identity and metadata.
+    fn live_page(&self, id: PageId) -> Result<&Page, KvError> {
+        self.pages
+            .get(&id)
+            .filter(|page| page.ref_count > 0)
+            .ok_or(KvError::PageNotFound(id))
+    }
+
+    /// Migrate one live page without displacing peers. Use promote_to_hot
+    /// when the caller allows an LRU eviction.
     pub fn migrate_page(
         &mut self,
         page_id: PageId,
         target: Device,
     ) -> Result<PageMigration, KvError> {
-        let page = self
-            .pages
-            .get(&page_id)
-            .ok_or(KvError::PageNotFound(page_id))?;
+        let page = self.live_page(page_id)?;
+        if !matches!(page.residency(), Device::Gpu(_)) && self.hot_tier_full_for(target) {
+            return Err(KvError::OutOfMemory {
+                needed: 1,
+                available: 0,
+            });
+        }
         if page.residency() == target {
             return Ok(PageMigration {
                 from: target,
@@ -1347,8 +1358,16 @@ impl PageTable {
                 bytes_copied: 0,
             });
         }
+        self.move_to_available_tier(page_id, target)
+    }
+
+    fn move_to_available_tier(
+        &mut self,
+        page_id: PageId,
+        target: Device,
+    ) -> Result<PageMigration, KvError> {
         let mut grant = None;
-        let prepared = self.prepare_move(page, target, &mut grant)?;
+        let prepared = self.prepare_move(self.live_page(page_id)?, target, &mut grant)?;
         self.absorb_grant(grant)?;
         Ok(self.install_move(page_id, prepared))
     }
@@ -1362,7 +1381,7 @@ impl PageTable {
         let mut grant = None;
         let mut candidates = Vec::new();
         for (id, target) in moves {
-            let page = self.pages.get(&id).ok_or(KvError::PageNotFound(id))?;
+            let page = self.live_page(id)?;
             let prepared = self.prepare_move(page, target, &mut grant)?;
             candidates.push((id, prepared));
         }
@@ -1416,18 +1435,17 @@ impl PageTable {
             .transpose()
     }
 
-    /// Split a shared page. With a compatible free slot, complete the only
-    /// fallible step before taking the slot or changing its generation.
+    /// Split a shared page. A free backing store can still require a hot
+    /// eviction after a restore. Defer that eviction until the copy succeeds.
     pub(crate) fn copy_for_write(
         &mut self,
         source: PageId,
         device: Device,
     ) -> Result<PageId, KvError> {
+        let from = self.live_page(source)?;
+        let mut evict = false;
         if let Some(&target) = self.free_pages.get(&device).and_then(|ids| ids.last()) {
-            let from = self
-                .pages
-                .get(&source)
-                .ok_or(KvError::PageNotFound(source))?;
+            evict = self.hot_tier_full_for(device);
             let to = self
                 .pages
                 .get(&target)
@@ -1438,13 +1456,8 @@ impl PageTable {
                 ));
             }
             if from.store.supports_atomic_copy() && to.store.supports_atomic_copy() {
-                self.copy_page_for_write(source, target)?;
-                let claimed = self
-                    .claim_free_page(device, |_| {})
-                    .expect("exclusive free list");
-                debug_assert_eq!(claimed, target);
-                self.record_allocation(Some(claimed));
-                return Ok(claimed);
+                self.copy_page_for_write(source, target, evict)?;
+                return Ok(self.claim_copied_page(device, target));
             }
         }
         // A potentially partial copy or a displaced eviction victim needs
@@ -1452,16 +1465,33 @@ impl PageTable {
         // again after allocation.
         let (target, mut checkpoint) = self.allocate_for_copy(device)?;
         if let Err(error) = self
-            .copy_page_for_write(source, target)
+            .copy_page_for_write(source, target, evict)
             .and_then(|()| self.absorb_grant(checkpoint.persistent_growth.take()))
         {
             self.rollback_allocation(&mut checkpoint, target)?;
             return Err(error);
         }
+        if checkpoint.reused_page.is_some() {
+            return Ok(self.claim_copied_page(device, target));
+        }
         Ok(target)
     }
 
-    fn copy_page_for_write(&mut self, source: PageId, target: PageId) -> Result<(), KvError> {
+    fn claim_copied_page(&mut self, device: Device, target: PageId) -> PageId {
+        let claimed = self
+            .claim_free_page(device, |_| {})
+            .expect("exclusive free list");
+        debug_assert_eq!(claimed, target);
+        self.record_allocation(Some(claimed));
+        claimed
+    }
+
+    fn copy_page_for_write(
+        &mut self,
+        source: PageId,
+        target: PageId,
+        evict: bool,
+    ) -> Result<(), KvError> {
         if source == target {
             return Err(KvError::MigrationLeaseInvariant(
                 "copy-on-write target aliases its source, rebuild the page pool",
@@ -1475,6 +1505,15 @@ impl PageTable {
             t.note_cow(copied);
         }
         to.filled = from.filled;
+        if evict && let Err(err) = self.evict_lru_hot(Some(target)) {
+            // Atomic copies have no checkpoint. Return the idle page clean.
+            // The fallback path also restores its exact pre-copy snapshot.
+            self.pages
+                .get_mut(&target)
+                .expect("copy destination")
+                .reset_storage();
+            return Err(err);
+        }
         Ok(())
     }
 
@@ -1576,6 +1615,12 @@ impl PageTable {
             persistent_growth,
             snapshot_grant: transient_lease,
         };
+        if let Some(idle) = &checkpoint.reused_page {
+            // Keep the destination idle until copy and eviction succeed.
+            let id = idle.id;
+            self.pages.get_mut(&id).expect("idle page").reset_storage();
+            return Ok((id, checkpoint));
+        }
         let page = self
             .allocate_counted(device, Some(&checkpoint))
             .ok_or_else(|| KvError::OutOfMemory {
@@ -1608,12 +1653,7 @@ impl PageTable {
                 t.replaces(self.pages[&allocated_page].allocated_bytes());
             }
             self.pages.insert(allocated_page, page);
-            // Reuse popped exactly the last slot. Growth and eviction do
-            // not mutate any free list.
-            self.free_pages
-                .entry(checkpoint.device)
-                .or_default()
-                .push(allocated_page);
+            return Ok(());
         } else if let Some(page) = self.pages.remove(&allocated_page)
             && let Some(t) = &self.telemetry.0
         {
@@ -2066,13 +2106,24 @@ impl PageTable {
         Some(id)
     }
 
+    /// An idle slot is storage, not a residency credit. Before the pool
+    /// grows beyond its original size a free slot always implies room.
+    fn hot_tier_full_for(&self, device: Device) -> bool {
+        matches!(device, Device::Gpu(_))
+            && self.pages.len().saturating_sub(self.free_count(device)) >= self.hot_capacity
+            && self.hot_used_count() >= self.hot_capacity
+    }
+
     fn allocate_page(
         &mut self,
         device: Device,
         checkpoint: Option<&PageAllocationCheckpoint>,
     ) -> Option<PageId> {
-        if let Some(page_id) = self.claim_free_page(device, Page::reset_storage) {
-            return Some(page_id);
+        if self.free_count(device) > 0 {
+            if self.hot_tier_full_for(device) {
+                self.evict_lru_hot(None).ok()?;
+            }
+            return self.claim_free_page(device, Page::reset_storage);
         }
         if matches!(device, Device::Gpu(_)) {
             // COW holds its grant until the copy commits. Ordinary growth
@@ -2134,7 +2185,10 @@ impl PageTable {
         let mut transition = None;
         if let Some(page) = self.pages.get_mut(&page_id) {
             let previous = page.ref_count;
-            page.ref_count = page.ref_count.saturating_sub(1);
+            if previous == 0 {
+                return;
+            }
+            page.ref_count -= 1;
             transition = Some((previous, page.ref_count));
             if page.ref_count == 0 {
                 page.reset_storage();
@@ -2154,7 +2208,10 @@ impl PageTable {
         let mut transition = None;
         if let Some(page) = self.pages.get_mut(&page_id) {
             let previous = page.ref_count;
-            page.ref_count = page.ref_count.saturating_add(1);
+            if previous == 0 || previous == u32::MAX {
+                return false;
+            }
+            page.ref_count += 1;
             self.clock += 1;
             page.last_access = self.clock;
             transition = Some((previous, page.ref_count));
@@ -2237,9 +2294,7 @@ impl PageTable {
 
     /// Promote a page to the hot tier, evicting the hot LRU page when needed.
     pub fn promote_to_hot(&mut self, page_id: PageId) -> Result<(), KvError> {
-        let Some(page) = self.pages.get(&page_id) else {
-            return Err(KvError::PageNotFound(page_id));
-        };
+        let page = self.live_page(page_id)?;
         if matches!(page.residency(), Device::Gpu(_)) {
             self.touch(page_id);
             return Ok(());
@@ -2257,7 +2312,7 @@ impl PageTable {
             self.stats.hot_evictions += 1;
             self.publish_counters();
         } else {
-            self.migrate_page(page_id, Device::Gpu(0))?;
+            self.move_to_available_tier(page_id, Device::Gpu(0))?;
         }
         self.touch(page_id);
         Ok(())
@@ -2332,7 +2387,7 @@ impl PageTable {
     /// Protect the whole requested set, including pages that were already hot.
     pub(crate) fn restore_pages_to_hot(&mut self, retained: Vec<PageId>) -> Result<usize, KvError> {
         if let [id] = retained.as_slice() {
-            let page = self.pages.get(id).ok_or(KvError::PageNotFound(*id))?;
+            let page = self.live_page(*id)?;
             let cold = !matches!(page.residency(), Device::Gpu(_));
             self.promote_to_hot(*id)?;
             return Ok(usize::from(cold));
@@ -2355,9 +2410,8 @@ impl PageTable {
     ) -> Result<Option<usize>, KvError> {
         if retained.len() <= self.hot_capacity
             && retained.iter().all(|id| {
-                self.pages
-                    .get(id)
-                    .is_some_and(|page| matches!(page.residency(), Device::Gpu(_)))
+                self.live_page(*id)
+                    .is_ok_and(|page| matches!(page.residency(), Device::Gpu(_)))
             })
         {
             for &id in retained {
@@ -2373,7 +2427,7 @@ impl PageTable {
             if !protected.insert(id) {
                 continue;
             }
-            let page = self.pages.get(&id).ok_or(KvError::PageNotFound(id))?;
+            let page = self.live_page(id)?;
             if !matches!(page.residency(), Device::Gpu(_)) {
                 promotions.push((id, Device::Gpu(0)));
             }
@@ -2855,6 +2909,92 @@ mod migration_tests {
             view.fp8_data.to_vec(),
             view.quant_scales.to_vec(),
         )
+    }
+
+    fn restored_with_idle_slot() -> (PageTable, PageId, PageId) {
+        let (mut table, source) = mixed_table();
+        let idle = table.allocate(Device::Gpu(0)).unwrap();
+        table.free(idle);
+        table.promote_to_hot(source).unwrap();
+        assert_eq!(table.hot_used_count(), 1);
+        assert_eq!(table.free_count(Device::Gpu(0)), 1);
+        (table, source, idle)
+    }
+
+    #[test]
+    fn restore_then_reuse_respects_hot_capacity_and_retries_in_place() {
+        let gpu = Device::Gpu(0);
+        for cow in [false, true] {
+            let (mut table, source, idle) = restored_with_idle_slot();
+            let expected = snapshot(&table.pages[&source]);
+            let empty = snapshot(&table.pages[&idle]);
+            let generation = table.pages[&idle].allocation_generation();
+            let evictions = table.stats.hot_evictions;
+            let allocate = |table: &mut PageTable| {
+                if cow {
+                    table.copy_for_write(source, gpu).ok()
+                } else {
+                    table.allocate(gpu)
+                }
+            };
+            table.set_migration_factory(Arc::new(AllocationFailureFactory));
+            assert_eq!(allocate(&mut table), None);
+            assert_eq!(table.stats.hot_evictions, evictions);
+            assert_eq!(table.pages[&source].residency(), gpu);
+            assert_eq!(table.pages[&idle].allocation_generation(), generation);
+            assert_eq!(table.pages[&idle].filled, 0);
+            assert_eq!(snapshot(&table.pages[&idle]), empty);
+            table.set_migration_factory(Arc::new(HostPageStoreFactory));
+            assert_eq!(allocate(&mut table), Some(idle));
+            assert_eq!(table.hot_used_count(), table.hot_capacity());
+            assert_eq!(table.stats.hot_evictions, evictions + 1);
+            assert_eq!(table.pages[&source].residency(), Device::Cpu);
+            assert_eq!(snapshot(&table.pages[&source]), expected);
+            assert_eq!(
+                snapshot(&table.pages[&idle]),
+                if cow { expected } else { empty }
+            );
+        }
+    }
+
+    #[test]
+    fn failed_partial_copy_into_idle_slot_keeps_restored_source() {
+        let gpu = Device::Gpu(0);
+        let (mut table, source, idle) = restored_with_idle_slot();
+        let original = snapshot(&table.pages[&source]);
+        let slot = table.pages.get_mut(&idle).unwrap();
+        slot.store = CopyFailureFactory.create(gpu, slot.store_layout).unwrap();
+        let clean = snapshot(slot);
+        let generation = slot.allocation_generation();
+        let stats = table.stats();
+        let counts = table.live_page_counts();
+        assert!(matches!(
+            table.copy_for_write(source, gpu),
+            Err(KvError::PageStoreCopyUnsupported { .. })
+        ));
+        assert_eq!(table.stats(), stats);
+        assert_eq!(table.live_page_counts(), counts);
+        assert_eq!(table.pages[&source].residency(), gpu);
+        assert_eq!(snapshot(&table.pages[&source]), original);
+        assert_eq!(table.pages[&idle].allocation_generation(), generation);
+        assert_eq!(snapshot(&table.pages[&idle]), clean);
+        assert_eq!(table.free_pages[&gpu], [idle]);
+    }
+
+    #[test]
+    fn idle_pages_cannot_be_resurrected_or_enqueued_twice() {
+        let gpu = Device::Gpu(0);
+        let (mut table, source, idle) = restored_with_idle_slot();
+        table.free(idle);
+        assert_eq!(table.free_count(gpu), 1);
+        assert!(!table.retain(idle));
+        assert!(table.migrate_page(idle, Device::Cpu).is_err());
+        assert!(table.promote_to_hot(idle).is_err());
+        assert!(table.copy_for_write(idle, gpu).is_err());
+        assert_eq!(table.allocate(gpu), Some(idle));
+        assert!(table.migrate_page(source, gpu).is_err());
+        assert_eq!(table.hot_used_count(), 1);
+        assert_ne!(table.allocate(gpu), Some(idle));
     }
 
     #[test]
