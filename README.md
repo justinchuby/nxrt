@@ -64,13 +64,14 @@ limits still apply. For larger models use binary ONNX with external data.
 
 ## Importing a model
 
-Import a PyTorch Export archive, a local Transformers decoder directory or
-a standalone GGUF decoder. A file destination selects its encoding. A new package directory defaults to binary.
+Import a PyTorch Export archive, a local Transformers decoder,
+a standalone GGUF decoder or a Diffusers pipeline. A file destination selects its encoding. A new package directory defaults to binary.
 
 ```sh
 nxrt import ./checkpoint -o ./checkpoint/decoder.onnx.json
 nxrt import ./checkpoint --package-dir decoder-package --model-format textproto
 nxrt import model.gguf -o decoder.onnx
+nxrt import ./pipeline --package-dir image-pipeline --latent-height 64 --latent-width 64 --steps 20
 nxrt import model.gguf --package-dir graph-only --exclude-weights
 nxrt import model.gguf --package-dir gguf-package --model-format json
 nxrt import model.pt2 -o decoder.onnx
@@ -86,6 +87,14 @@ or any canonically numbered member of a complete split set. Save a loose graph
 beside the source. Packed weights retain their original byte ranges. The writer
 includes ONNX function bodies for supported GGUF operators. Other operators
 still require runtime support.
+
+For [Diffusers](crates/onnx-diffusers-importer/README.md), pass the directory
+containing `model_index.json`. Multi-graph pipelines require `--package-dir`,
+`--latent-height`, `--latent-width` and `--steps`. Use `--batch` (default 1)
+and `--guidance-scale` as needed. FLUX also requires `--t5-tokens`.
+The package includes tokenizer assets. Supply padded token IDs and FP32
+noise at execution. With `--exclude-weights`, bind the original SafeTensors
+shards separately for each graph, since component tensor names can overlap.
 
 Directory packages own independent copies of the weight files. On macOS,
 the writer tries a copy-on-write clone on supported APFS volumes and falls
@@ -111,13 +120,12 @@ retain the validated group encoding. Keep the files immutable while mapped.
 
 Package and metadata export use `eos_token_id` in `config.json` for Transformers
 and the embedded tokenizer facts for GGUF.
-A loose graph without workflow metadata needs no tokenizer facts. The command exports the model,
-without bundling tokenizer files or chat templates. Imports admit up to 1 TiB
+A loose graph without workflow metadata needs no tokenizer facts. Decoder exports omit tokenizer files and chat templates. Imports admit up to 1 TiB
 of aggregate mapped checkpoint files per job.
 
 Choose `binary`, `textproto` or `json` with `--model-format` for a package.
-The manifest selects the graph in `portable/`. The embedded workflow and
-`portable/inference_metadata.json` reference the same filename. Use an unused
+The manifest selects the entry graph in `portable/`. The workflow in
+`portable/inference_metadata.json` references each graph in the chosen format. Use an unused
 directory. For a loose file keep the optional metadata sidecar beside the graph.
 The standalone `onnx-torch-importer convert` command accepts the same options.
 

@@ -13,6 +13,7 @@ nxrt serve --models-dir ./models   # ... or serve every model under a directory
 nxrt generate ./model "Hello"      # one-shot generation
 nxrt import model.pt2 -o model.onnx.json
 nxrt import model.gguf -o decoder.onnx
+nxrt import ./pipeline --package-dir image-pipeline --latent-height 64 --latent-width 64 --steps 20
 nxrt import ./checkpoint -o ./checkpoint/decoder.onnx
 nxrt import ./checkpoint --package-dir exported --model-format textproto
 nxrt show ./model                  # resolved files + metadata
@@ -28,7 +29,10 @@ immutable SafeTensors by relative path. The package copies each shard into an
 independent file and reads EOS IDs from `config.json`. Tokenizer
 assets are separate. A GGUF decoder can be a single file or any member of a
 complete numbered split set. Its workflow uses embedded tokenizer facts.
-Use `--exclude-weights` with Transformers or GGUF to keep only external
+A Diffusers directory with `model_index.json` exports multiple graphs and
+tokenizer assets. Specify a package, latent grid dimensions and step count.
+Use `--t5-tokens` for FLUX. See the [pipeline contract](../onnx-diffusers-importer/README.md).
+Use `--exclude-weights` with Transformers, Diffusers or GGUF to keep only external
 initializer names, types and shapes alongside inline graph constants. Supply
 the original containers via Native `keyed_weight_file` when loading the graph.
 On macOS the default copy can use an APFS clone. Use `nxrt import --help` for PT2-specific options.

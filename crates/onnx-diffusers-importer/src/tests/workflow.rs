@@ -5,8 +5,8 @@ use nxrt_engine::{
     Engine, EngineConfig, EngineDecodeBackend, GeneratePrompt, GenerateRequest, NativeDecodeDevice,
     PipelineGenerateRequest,
 };
-use nxrt_loader::{Model, encoder::encode_model_with_external_data};
 use nxrt_model_io::Value as Tensor;
+use nxrt_model_io::{ModelFormat, WeightExport, WorkflowPackage};
 use std::sync::Arc;
 
 fn data(n: usize) -> Vec<f32> {
@@ -379,44 +379,10 @@ fn package_with_trace(
     model: nxrt_mobius::assembly::ModelArtifact<nxrt_loader::WeightStore>,
     estimate: Option<&str>,
 ) -> Result<Engine> {
-    let primary = ["clip", "transformer", "unet"]
-        .into_iter()
-        .find(|name| model.component(name).is_some())
-        .unwrap();
-    let variant = path.join("portable");
-    fs::create_dir(&variant)?;
-    let mut locations = BTreeMap::new();
-    for (name, file) in [
-        ("clip", "text_encoder/model.safetensors"),
-        (
-            "transformer",
-            "transformer/diffusion_pytorch_model.safetensors",
-        ),
-        ("unet", "unet/diffusion_pytorch_model.safetensors"),
-        ("vae", "vae/diffusion_pytorch_model.safetensors"),
-        ("checker", "safety_checker/model.safetensors"),
-        ("clip2", "text_encoder_2/model.safetensors"),
-        ("t5", "text_encoder_2/model.safetensors"),
-    ] {
-        if model.component(name).is_none() {
-            continue;
-        }
-        let source = path.join(file).canonicalize()?;
-        let target = format!("{name}.safetensors");
-        fs::hard_link(&source, variant.join(&target))?;
-        locations.insert(source, target);
-    }
-    for (name, component) in model.components() {
-        let graph = Model::new(component.component().graph()).with_weights(component.weights());
-        fs::write(
-            variant.join(format!("{name}.onnx")),
-            encode_model_with_external_data(&graph, &locations)?,
-        )?;
-    }
-    let mut metadata = model.metadata().unwrap().clone();
+    let mut package = WorkflowPackage::from_assembly(&model)?;
     if let Some(estimate) = estimate {
         use nxrt_metadata::{WorkflowEmitMode, WorkflowStep};
-        let workflow = &mut metadata.pipeline.as_mut().unwrap().workflow;
+        let workflow = &mut package.metadata.pipeline.as_mut().unwrap().workflow;
         let steps = workflow
             .steps
             .iter_mut()
@@ -440,19 +406,12 @@ fn package_with_trace(
             });
         }
     }
-    fs::write(
-        variant.join("assembly.json"),
-        serde_json::to_vec(&metadata)?,
+    package.write(
+        &path.join("bundle"),
+        ModelFormat::Binary,
+        WeightExport::External,
     )?;
-    for (name, bytes) in model.assets() {
-        fs::write(variant.join(name), &bytes[..])?;
-    }
-    write(
-        path,
-        "manifest.json",
-        json!({"schema_version":"1.0","components":{"model":{"component_name":"model","variants":{"portable":{"variant_directory":"portable","executor_info":{"nxrt":{"model_file":format!("{primary}.onnx"),"inference_metadata":"assembly.json"}}}}}}}),
-    );
-    open_engine(path)
+    open_engine(&path.join("bundle"))
 }
 
 fn open_engine(path: &Path) -> Result<Engine> {
@@ -662,7 +621,7 @@ fn seeded_noise_is_request_local_and_replays_after_bad_input() -> Result<()> {
     let path = root.path();
     std::thread::scope(|scope| -> Result<()> {
         let worker = scope.spawn(|| -> Result<Vec<f32>> {
-            let mut peer = open_engine(path)?;
+            let mut peer = open_engine(&path.join("bundle"))?;
             run(&mut peer, request(other, true)?)
         });
         assert_eq!(first, run(&mut engine, request(42, true)?)?);
@@ -713,6 +672,50 @@ fn packaged_text_assets_prepare_independent_clip_rows() -> Result<()> {
     };
     let model = import_diffusers(path, Arc::new(Admission), options())?;
     assert_eq!(model.assets().len(), 2);
+    for format in [ModelFormat::TextProto, ModelFormat::ProtoJson] {
+        let bundle = path.join(format.extension());
+        WorkflowPackage::from_assembly(&model)?.write(&bundle, format, WeightExport::External)?;
+        drop(open_engine(&bundle)?);
+        let variant = bundle.join("portable");
+        assert_eq!(
+            fs::read_dir(&variant)?.count(),
+            model.components().count() + model.assets().len() + 4 + 1
+        );
+        for (id, _) in model.components() {
+            nxrt_loader::load_model_ir_with_weights(
+                variant.join(format!("{id}.{}", format.extension())),
+                &Default::default(),
+            )?;
+        }
+        let manifest: Value = serde_json::from_slice(&fs::read(bundle.join("manifest.json"))?)?;
+        assert_eq!(
+            manifest["components"]["model"]["variants"]["portable"]["executor_info"]["nxrt"]["model_file"],
+            format!("clip.{}", format.extension())
+        );
+    }
+    let keys = path.join("keys");
+    WorkflowPackage::from_assembly(&model)?.write(
+        &keys,
+        ModelFormat::Binary,
+        WeightExport::ByName,
+    )?;
+    let variant = keys.join("portable");
+    assert_eq!(
+        fs::read_dir(&variant)?.count(),
+        model.components().count() + model.assets().len() + 1
+    );
+    for (id, source) in [
+        ("clip", "text_encoder/model.safetensors"),
+        ("clip2", "text_encoder_2/model.safetensors"),
+        ("unet", "unet/diffusion_pytorch_model.safetensors"),
+        ("vae", "vae/diffusion_pytorch_model.safetensors"),
+    ] {
+        nxrt_loader::load_model_with_keyed_weights(
+            variant.join(format!("{id}.onnx")),
+            &[nxrt_loader::KeyedWeightFile::safetensors(path.join(source))],
+            &Default::default(),
+        )?;
+    }
     let mut engine = package(path, model)?;
     let mut request = PipelineGenerateRequest::new(GenerateRequest {
         prompt: GeneratePrompt::TokenIds(Vec::new()),
@@ -723,7 +726,7 @@ fn packaged_text_assets_prepare_independent_clip_rows() -> Result<()> {
         ("tokenizer.json", "input_ids", 2),
         ("tokenizer_2.json", "input_ids_2", 0),
     ] {
-        let tokenizer = Tokenizer::from_file(path.join("portable").join(file))?;
+        let tokenizer = Tokenizer::from_file(path.join("bundle/portable").join(file))?;
         let mut batch = tokenizer.encode_i64("")?;
         assert_eq!(batch, [1, 2, pad]);
         let tokens = tokenizer.encode_i64("  AB   a ")?;

@@ -1,5 +1,25 @@
 # onnx-diffusers-importer
 
+## Export a local pipeline
+
+```sh
+nxrt import ./pipeline --package-dir image-pipeline --latent-height 64 --latent-width 64 --steps 20
+```
+
+The CLI calls `import_diffusers` for supported SD, SDXL and FLUX snapshots
+with tokenizer assets and explicit noise. Use the latent grid before VAE
+decoding. The output limit is 67,108,864 pixels across the batch. Supply
+`--t5-tokens` only for FLUX. For SD and SDXL, omit `--guidance-scale` for
+positive rows only or use a value above one for negative-first guidance.
+For FLUX supply a finite scale exactly when guidance embeddings are enabled.
+
+`--model-format binary|textproto|json` applies to every graph. Use
+`--exclude-weights` to supply SafeTensors by name per graph when loading.
+The two text encoders may have overlapping names, so bind each to its
+own checkpoint. This package needs the caller's bindings to run.
+
+## Inspect a snapshot
+
 Inspect an immutable local Diffusers snapshot in Rust. The inspection API
 reads configuration files only. It never downloads models, runs Python or
 maps weights. A successful inventory does not prove inference support.
@@ -95,7 +115,7 @@ All components use the unsuffixed checkpoint. The caller supplies pretokenized p
   whole decoded batch. Image geometry and the step count are import options.
 
 The offline Native Engine regression serializes the assembled components,
-references original SafeTensors through hard links, loads a temporary package
+copies each backing file once through the shared package writer, loads a temporary package
 and checks every pixel against a two-step synthetic reference.
 
 With skipped-PRK PNDM, N requested steps require N+1 denoiser evaluations.

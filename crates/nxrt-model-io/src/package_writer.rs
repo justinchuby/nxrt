@@ -1,4 +1,4 @@
-//! Single-graph directory export. The workflow owns the artifact name.
+//! Portable directory export. The workflow owns the artifact name.
 use anyhow::{Context, Result, ensure};
 pub use nxrt_loader::ModelFormat;
 use nxrt_metadata::{ComponentImplementation, InferenceMetadata};
@@ -109,13 +109,119 @@ pub fn write_model_package(
         "export one self-contained graph per package without keyed weight declarations"
     );
     let path = Path::new(artifact);
-    const METADATA: &str = "inference_metadata.json";
     ensure!(
         path.file_name() == Some(path.as_os_str())
             && !artifact.contains(['/', '\\', ':'])
             && ModelFormat::discover(path).is_some(),
         "invalid package graph {artifact:?}, use a bare .onnx, .onnx.textproto or .onnx.json filename"
     );
+    publish(
+        root,
+        artifact,
+        json,
+        [(artifact.as_str(), model)],
+        BTreeMap::new(),
+        mode,
+    )
+}
+
+/// Borrow the graphs and assets of a finished assembly. Keep graph construction
+/// and source-specific configuration out of the filesystem layer.
+pub struct WorkflowPackage<'a> {
+    primary: &'a str,
+    pub metadata: InferenceMetadata,
+    graphs: BTreeMap<&'a str, nxrt_loader::Model<'a>>,
+    assets: BTreeMap<&'a str, &'a [u8]>,
+}
+
+impl<'a> WorkflowPackage<'a> {
+    pub fn from_assembly(
+        model: &'a nxrt_mobius::assembly::ModelArtifact<nxrt_loader::WeightStore>,
+    ) -> Result<Self> {
+        Ok(Self {
+            primary: model.primary_id(),
+            metadata: model
+                .metadata()
+                .context("package export requires assembled workflow metadata")?
+                .clone(),
+            graphs: model
+                .components()
+                .map(|(id, c)| {
+                    (
+                        id,
+                        nxrt_loader::Model::new(c.component().graph()).with_weights(c.weights()),
+                    )
+                })
+                .collect(),
+            assets: model
+                .assets()
+                .iter()
+                .map(|(name, bytes)| (name.as_str(), &bytes[..]))
+                .collect(),
+        })
+    }
+
+    /// Project every component and the manifest to the same representation.
+    pub fn write(mut self, root: &Path, format: ModelFormat, mode: WeightExport) -> Result<()> {
+        let pipeline = self
+            .metadata
+            .pipeline
+            .as_mut()
+            .context("package requires a workflow")?;
+        ensure!(
+            self.metadata.graph_weights.is_empty(),
+            "supply bound graphs without pre-existing graph_weights paths"
+        );
+        let mut names = BTreeMap::new();
+        for (id, component) in pipeline.workflow.components.iter_mut() {
+            match &mut component.implementation {
+                ComponentImplementation::Binding => continue,
+                ComponentImplementation::Onnx { artifact } => {
+                    ensure!(
+                        self.graphs.contains_key(id.as_str()),
+                        "missing graph for workflow component {id:?}"
+                    );
+                    *artifact = format!("{id}.{}", format.extension());
+                    names.insert(id.clone(), artifact.clone());
+                }
+                _ => {
+                    anyhow::bail!("component {id:?} requires an ONNX artifact for portable export")
+                }
+            }
+        }
+        ensure!(
+            names.len() == self.graphs.len(),
+            "provide exactly the ONNX graphs declared by the workflow"
+        );
+        for workflow in pipeline.additional_workflows.values_mut() {
+            workflow.components = pipeline.workflow.components.clone();
+        }
+        let primary = names
+            .get(self.primary)
+            .with_context(|| format!("missing primary ONNX component {:?}", self.primary))?;
+        let json = serde_json::to_string_pretty(&self.metadata)?;
+        publish(
+            root,
+            primary,
+            &json,
+            names
+                .iter()
+                .map(|(id, name)| (name.as_str(), &self.graphs[id.as_str()])),
+            self.assets,
+            mode,
+        )
+    }
+}
+
+fn publish<'a>(
+    root: &Path,
+    artifact: &str,
+    json: &str,
+    graphs: impl IntoIterator<Item = (&'a str, &'a nxrt_loader::Model<'a>)>,
+    assets: BTreeMap<&str, &[u8]>,
+    mode: WeightExport,
+) -> Result<()> {
+    const METADATA: &str = "inference_metadata.json";
     let manifest = serde_json::json!({
         "schema_version":"1.0",
         "components":{"model":{"component_name":"model","variants":{
@@ -124,21 +230,31 @@ pub fn write_model_package(
             }}}
         }}}
     });
-    let mut locations = match mode {
-        WeightExport::External => backings(model),
-        WeightExport::ByName => BTreeMap::new(),
-    };
+    let graphs: Vec<_> = graphs.into_iter().collect();
+    let mut locations = BTreeMap::new();
+    if mode == WeightExport::External {
+        for (_, model) in &graphs {
+            locations.extend(backings(model));
+        }
+    }
     for (i, name) in locations.values_mut().enumerate() {
         *name = format!("weights-{i}.bin");
     }
-    let format = ModelFormat::for_path(path);
-    let bytes = if mode == WeightExport::ByName {
-        format.encode_with_weight_keys(model)?
-    } else if locations.is_empty() {
-        format.encode(&nxrt_loader::encode_model_proto(model)?)?
-    } else {
-        format.encode_with_external_data(model, &locations)?
-    };
+    let mut members = std::collections::BTreeSet::new();
+    for name in graphs
+        .iter()
+        .map(|(n, _)| *n)
+        .chain(assets.keys().copied())
+        .chain(locations.values().map(String::as_str))
+        .chain([METADATA])
+    {
+        ensure!(
+            Path::new(name).file_name() == Some(std::ffi::OsStr::new(name))
+                && !name.contains(['/', '\\', ':'])
+                && members.insert(name.to_ascii_lowercase()),
+            "invalid or duplicate package member {name:?}, use unique bare filenames"
+        );
+    }
     fs::create_dir(root).with_context(|| {
         format!(
             "create new package {}, choose an unused directory under an existing parent",
@@ -147,6 +263,22 @@ pub fn write_model_package(
     })?;
     let dir = root.join("portable");
     fs::create_dir(&dir).with_context(|| format!("create variant {}", dir.display()))?;
+    let write = |name: &str, bytes: &[u8]| -> Result<()> {
+        fs::File::create_new(dir.join(name))?.write_all(bytes)?;
+        Ok(())
+    };
+    for (name, model) in graphs {
+        let format = ModelFormat::for_path(Path::new(name));
+        let bytes = match mode {
+            WeightExport::ByName => format.encode_with_weight_keys(model),
+            WeightExport::External if locations.is_empty() => {
+                format.encode(&nxrt_loader::encode_model_proto(model)?)
+            }
+            WeightExport::External => format.encode_with_external_data(model, &locations),
+        }
+        .with_context(|| format!("encode package graph {name}"))?;
+        write(name, &bytes).with_context(|| format!("write package graph {name}"))?;
+    }
     for (source, name) in &locations {
         // A fresh destination lets std::fs::copy try fclonefileat on macOS.
         // Other filesystems can fall back to an ordinary independent copy.
@@ -165,8 +297,10 @@ pub fn write_model_package(
             destination.display()
         );
     }
-    fs::write(dir.join(path), bytes).with_context(|| format!("write package graph {artifact}"))?;
-    fs::write(dir.join(METADATA), json).context("write portable/inference_metadata.json")?;
+    for (name, bytes) in assets {
+        write(name, bytes).with_context(|| format!("write package asset {name}"))?;
+    }
+    write(METADATA, json.as_bytes()).context("write portable/inference_metadata.json")?;
     fs::write(
         root.join("manifest.json"),
         serde_json::to_vec_pretty(&manifest)?,

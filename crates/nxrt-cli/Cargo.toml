@@ -60,6 +60,8 @@ cuda-13000 = ["nxrt-engine/cuda-13000"]
 [dependencies]
 nxrt-tracer = { workspace = true }
 onnx-torch-importer = { workspace = true }
+onnx-diffusers-importer = { workspace = true }
+nxrt-mobius = { workspace = true }
 onnx-transformers-importer = { workspace = true }
 nxrt-loader = { workspace = true }
 nxrt-memory-api = { workspace = true }

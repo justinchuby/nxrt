@@ -15,6 +15,7 @@ nxrt-ir = { workspace = true }
 half = { workspace = true, features = ["use-intrinsics"] }
 minijinja = { workspace = true, features = ["json", "preserve_order", "fuel", "serde", "unstable_machinery"] }
 minijinja-contrib = { workspace = true, features = ["pycompat"] }
+nxrt-mobius.workspace = true
 nxrt-metadata = { workspace = true }
 nxrt-loader = { workspace = true }
 nxrt-quantization = { workspace = true }

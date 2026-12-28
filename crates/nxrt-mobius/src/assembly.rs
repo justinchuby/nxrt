@@ -43,7 +43,7 @@ impl<W> ModelComponent<W> {
 
 enum Components<W> {
     Single(String, Box<ModelComponent<W>>),
-    Multiple(BTreeMap<String, ModelComponent<W>>),
+    Multiple(String, BTreeMap<String, ModelComponent<W>>),
 }
 
 /// A final graph (or a named set of components), admitted backing and one
@@ -55,17 +55,24 @@ pub struct ModelArtifact<W> {
 }
 
 impl<W> ModelArtifact<W> {
+    /// Component supplied to ModelAssembly::new, independent of registry ordering.
+    pub fn primary_id(&self) -> &str {
+        match &self.components {
+            Components::Single(name, _) | Components::Multiple(name, _) => name,
+        }
+    }
+
     pub fn single(&self) -> Option<&ModelComponent<W>> {
         match &self.components {
             Components::Single(_, component) => Some(component),
-            Components::Multiple(_) => None,
+            Components::Multiple(..) => None,
         }
     }
 
     pub fn component(&self, id: &str) -> Option<&ModelComponent<W>> {
         match &self.components {
             Components::Single(name, component) => (name == id).then_some(component),
-            Components::Multiple(components) => components.get(id),
+            Components::Multiple(_, components) => components.get(id),
         }
     }
 
@@ -74,7 +81,7 @@ impl<W> ModelArtifact<W> {
             Components::Single(name, component) => {
                 (Some((name.as_str(), component.as_ref())), None)
             }
-            Components::Multiple(components) => (None, Some(components.iter())),
+            Components::Multiple(_, components) => (None, Some(components.iter())),
         };
         single.into_iter().chain(
             multiple
@@ -133,12 +140,13 @@ impl<W: InitializerResolver> ModelAssembly<W> {
         let name = name.into();
         let entry = ModelComponent { component, weights };
         self.components = match self.components {
-            Components::Single(first, original) if first != name => {
-                Components::Multiple(BTreeMap::from([(first, *original), (name, entry)]))
-            }
-            Components::Multiple(mut components) if !components.contains_key(&name) => {
+            Components::Single(first, original) if first != name => Components::Multiple(
+                first.clone(),
+                BTreeMap::from([(first, *original), (name, entry)]),
+            ),
+            Components::Multiple(primary, mut components) if !components.contains_key(&name) => {
                 components.insert(name, entry);
-                Components::Multiple(components)
+                Components::Multiple(primary, components)
             }
             _ => return Err(invalid(format_args!("duplicate component {name:?}"))),
         };
@@ -220,7 +228,7 @@ impl<W: InitializerResolver> ModelAssembly<W> {
         };
         let metadata = match &components {
             Components::Single(name, component) => finish(&[(name, component)])?,
-            Components::Multiple(components) => finish(
+            Components::Multiple(_, components) => finish(
                 &components
                     .iter()
                     .map(|(id, c)| (id.as_str(), c))

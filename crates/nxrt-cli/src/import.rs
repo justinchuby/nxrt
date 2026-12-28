@@ -16,7 +16,7 @@ fn model_format(value: &str) -> Result<ModelFormat, String> {
 
 #[derive(Debug, clap::Args)]
 pub struct ImportArgs {
-    /// PT2 archive, .gguf decoder or local Transformers directory with SafeTensors.
+    /// PT2 file, GGUF decoder, Transformers directory or Diffusers pipeline (model_index.json).
     #[arg(value_name = "SOURCE")]
     archive: PathBuf,
     /// Output .onnx, .onnx.textproto or .onnx.json file.
@@ -27,7 +27,7 @@ pub struct ImportArgs {
         conflicts_with = "package_dir"
     )]
     output: Option<PathBuf>,
-    /// Create a new package with manifest, graph and inference metadata.
+    /// Create a new package with manifest, graph(s) and inference metadata.
     #[arg(long, conflicts_with = "metadata_out")]
     package_dir: Option<PathBuf>,
     /// Package graph representation (binary by default, textproto or json).
@@ -48,6 +48,31 @@ pub struct ImportArgs {
     /// Embed workflow metadata even for a loose decoder or stateless model.
     #[arg(long)]
     always_metadata: bool,
+    #[command(flatten)]
+    diffusion: DiffusionArgs,
+}
+
+#[derive(Debug, clap::Args, Default, PartialEq)]
+#[command(next_help_heading = "Diffusers pipeline")]
+struct DiffusionArgs {
+    /// Height of the latent grid, before VAE decoding.
+    #[arg(long)]
+    latent_height: Option<std::num::NonZeroUsize>,
+    /// Width of the latent grid, before VAE decoding.
+    #[arg(long)]
+    latent_width: Option<std::num::NonZeroUsize>,
+    /// Inference steps in the exported scheduler.
+    #[arg(long)]
+    steps: Option<std::num::NonZeroUsize>,
+    /// Number of images (default 1).
+    #[arg(long)]
+    batch: Option<std::num::NonZeroUsize>,
+    /// Classifier-free guidance scale or distilled guidance embedding value.
+    #[arg(long, allow_negative_numbers = true)]
+    guidance_scale: Option<f32>,
+    /// Padded T5 sequence length for FLUX.
+    #[arg(long)]
+    t5_tokens: Option<std::num::NonZeroUsize>,
 }
 
 impl ImportArgs {
@@ -65,11 +90,45 @@ impl ImportArgs {
             package_dir,
             model_format,
             exclude_weights,
+            diffusion,
             metadata_out,
             model,
             no_optimize,
             always_metadata,
         } = self;
+        let mode = if exclude_weights {
+            WeightExport::ByName
+        } else {
+            WeightExport::External
+        };
+        let directory = archive.is_dir();
+        let is_checkpoint = directory || is_gguf(&archive);
+        if is_checkpoint && (model.is_some() || no_optimize) {
+            return Err("--model and --no-optimize apply to PT2 archives only".into());
+        }
+        let is_pipeline = directory
+            && archive
+                .join("model_index.json")
+                .try_exists()
+                .map_err(|e| format!("check model_index.json under {}: {e}", archive.display()))?;
+        if is_pipeline {
+            let dir = package_dir.ok_or("Diffusers pipelines contain multiple graphs, use --package-dir instead of --output")?;
+            diffusion
+                .export(
+                    &archive,
+                    &dir,
+                    model_format.unwrap_or(ModelFormat::Binary),
+                    mode,
+                )
+                .map_err(|e| format!("import Diffusers pipeline {}: {e:#}", archive.display()))?;
+            println!("Wrote ONNX package to {}", dir.display());
+            return Ok(());
+        }
+        if diffusion != DiffusionArgs::default() {
+            return Err(
+                "Diffusers options require a pipeline directory containing model_index.json".into(),
+            );
+        }
         let artifact_name = match &output {
             Some(path) => {
                 if ModelFormat::discover(path).is_none() {
@@ -105,10 +164,7 @@ impl ImportArgs {
                 model_format.unwrap_or(ModelFormat::Binary).extension()
             )),
         };
-        if archive.is_dir() || is_gguf(&archive) {
-            if model.is_some() || no_optimize {
-                return Err("--model and --no-optimize apply to PT2 archives only".into());
-            }
+        if is_checkpoint {
             return checkpoint(
                 &archive,
                 artifact_name
@@ -118,16 +174,12 @@ impl ImportArgs {
                 package_dir,
                 metadata_out,
                 always_metadata,
-                if exclude_weights {
-                    WeightExport::ByName
-                } else {
-                    WeightExport::External
-                },
+                mode,
             )
             .map_err(|error| format!("{error:#}"));
         }
         if exclude_weights {
-            return Err("--exclude-weights requires a GGUF decoder or Transformers directory, PT2 embeds its initializers".into());
+            return Err("--exclude-weights requires GGUF, Transformers or Diffusers, PT2 embeds its initializers".into());
         }
         let opts = ImportOptions {
             model_name: model,
@@ -201,12 +253,8 @@ fn checkpoint(
 ) -> anyhow::Result<()> {
     use anyhow::Context;
     use onnx_transformers_importer::{decoder_export_metadata, import_checkpoint};
-    use std::{
-        io::Write,
-        sync::{Arc, atomic::AtomicU64},
-    };
-    // A coarse one-TiB ceiling on aggregate mapped file extents, not resident memory.
-    let budget = Arc::new(MappingBudget(AtomicU64::new(1 << 40)));
+    use std::io::Write;
+    let budget = mapping_budget();
     let workflow = always || sidecar.is_some() || package.is_some();
     let (graph, weights, metadata) = if source.is_dir() {
         let imported = import_checkpoint(source, budget, Default::default())
@@ -255,4 +303,48 @@ fn checkpoint(
         }
     }
     Ok(())
+}
+
+fn mapping_budget() -> std::sync::Arc<MappingBudget> {
+    std::sync::Arc::new(MappingBudget(std::sync::atomic::AtomicU64::new(1 << 40)))
+}
+
+impl DiffusionArgs {
+    fn export(
+        self,
+        source: &std::path::Path,
+        dir: &std::path::Path,
+        format: ModelFormat,
+        mode: WeightExport,
+    ) -> anyhow::Result<()> {
+        use anyhow::Context;
+        use onnx_diffusers_importer::{NoiseInput, TokenPipelineOptions, import_diffusers};
+        let options = TokenPipelineOptions {
+            noise: NoiseInput::Supplied,
+            config_limits: Default::default(),
+            weight_limits: Default::default(),
+            graph_limits: nxrt_mobius::builder::Limits {
+                max_nodes: 100_000,
+                max_inline_bytes: 64 * 1024 * 1024,
+            },
+            max_output_pixels: 64 * 1024 * 1024,
+            batch: self.batch.map_or(1, Into::into),
+            latent_height: self
+                .latent_height
+                .context("supply --latent-height in latent cells")?
+                .get(),
+            latent_width: self
+                .latent_width
+                .context("supply --latent-width in latent cells")?
+                .get(),
+            steps: self
+                .steps
+                .context("supply --steps for the inference schedule")?
+                .get(),
+            t5_tokens: self.t5_tokens,
+            guidance_scale: self.guidance_scale,
+        };
+        let model = import_diffusers(source, mapping_budget(), options)?;
+        nxrt_model_io::WorkflowPackage::from_assembly(&model)?.write(dir, format, mode)
+    }
 }

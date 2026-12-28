@@ -319,7 +319,7 @@ fn stable_audio_three_modes_share_original_weights() -> Result<()> {
             }
             drop(engine);
             if !local {
-                fs::rename(root.path().join("portable"), root.path().join("generation"))?;
+                fs::rename(root.path().join("bundle"), root.path().join("generation"))?;
             }
         }
     }

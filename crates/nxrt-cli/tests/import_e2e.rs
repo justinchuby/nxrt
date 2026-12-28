@@ -176,3 +176,43 @@ fn decoder_export_reuses_the_original_ranges() {
             .success()
     );
 }
+
+#[test]
+fn diffusion_options_require_a_pipeline_package() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let reject = |args: &[&str], expected: &str| {
+        let result = Command::new(std::path::absolute(env!("CARGO_BIN_EXE_nxrt")).unwrap())
+            .current_dir(root)
+            .args(["import", "."])
+            .args(args)
+            .output()
+            .unwrap();
+        let error = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            !result.status.success() && error.contains(expected),
+            "{error}"
+        );
+        assert!(!root.join("bundle").exists());
+    };
+    reject(
+        &["--package-dir", "bundle", "--steps", "3"],
+        "model_index.json",
+    );
+    fs::write(root.join("model_index.json"), "{}").unwrap();
+    reject(&["-o", "model.onnx"], "--package-dir");
+    reject(&["--package-dir", "bundle"], "--latent-height");
+    reject(
+        &[
+            "--package-dir",
+            "bundle",
+            "--latent-height",
+            "8",
+            "--latent-width",
+            "8",
+            "--steps",
+            "3",
+        ],
+        "Diffusers pipeline",
+    );
+}

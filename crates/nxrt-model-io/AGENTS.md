@@ -4,7 +4,7 @@ Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separatio
 
 ## Owns
 - Publish independent copies of external weight files by default. Omit checkpoint files when the caller requests binding by name.
-- Publish a single-graph portable directory with the manifest and sidecar bound to the embedded workflow artifact.
+- Publish single-graph models and finished Mobius assemblies through one portable package writer. Deduplicate original backing files across components and project the manifest and workflow to the selected graph format.
 - Discover ONNX representations via the loader classifier. Respect explicit artifact choices, then decoder names and binary, TextFormat, ProtoJSON precedence.
 
 - Admit selected workflow tensor inputs from bounded package members. Retain immutable source bytes and materialize private values under the declared contract.
