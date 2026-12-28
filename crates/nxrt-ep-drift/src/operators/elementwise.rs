@@ -29,7 +29,7 @@ pub(super) fn supports(arity: usize, shapes: &[impl AsRef<[Dim]>], dtypes: &[Dat
 
 fn compatible_broadcast(left: &[Dim], right: &[Dim]) -> bool {
     if left.len().max(right.len()) > 4 {
-        return left == right;
+        return left == right || super::static_broadcast_supported(&[left, right]);
     }
     left.iter()
         .rev()
@@ -137,7 +137,7 @@ impl NarrowAddGeometry {
             .map(Self::Dense)
             .ok_or_else(|| {
                 EpError::KernelFailed(format!(
-                    "ML Drift narrow Add cannot broadcast inputs {left:?} and {right:?}; use compatible shapes within GPU indexing limits (rank at most four for unequal shapes)"
+                    "ML Drift narrow Add cannot broadcast inputs {left:?} and {right:?}; use compatible shapes within GPU indexing limits"
                 ))
             })
     }

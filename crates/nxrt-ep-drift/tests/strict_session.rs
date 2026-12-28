@@ -27275,6 +27275,40 @@ fn strict_selection_scans_keep_indices_and_visible_prefixes() -> anyhow::Result<
 
 #[test]
 #[ignore = "requires built Drift plugin and native backend libraries"]
+fn strict_high_rank_broadcast_views() -> anyhow::Result<()> {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let shape = [2, 3, 4, 7, 8];
+    let bias_shape = [1, 3, 1, 1, 8];
+    let x = g.create_named_value("x", DataType::Float32, static_shape(shape));
+    let b = g.create_named_value("b", DataType::Float32, static_shape(bias_shape));
+    let y = g.create_named_value("y", DataType::Float32, static_shape(shape));
+    let mask = g.create_named_value("mask", DataType::Bool, static_shape(shape));
+    g.set_inputs(vec![x, b]);
+    g.set_outputs(vec![y, mask]);
+    for (id, op, out) in [(0, "Add", y), (1, "Less", mask)] {
+        g.insert_node(Node::new(NodeId(id), op, vec![Some(x), Some(b)], vec![out]));
+    }
+    let mut session = strict_test_builder()?(g)?;
+    let values: Vec<_> = (0..shape.iter().product())
+        .map(|i: usize| (i % 29) as f32)
+        .collect();
+    let bias: Vec<_> = (0..24).map(|i| i as f32).collect();
+    let x = Tensor::from_f32(&shape, &values)?;
+    let b = Tensor::from_f32(&bias_shape, &bias)?;
+    let result = session.run(&[("x", &x), ("b", &b)])?;
+    let sums = result[0].to_vec_f32();
+    let flags = result[1].as_bytes();
+    for (i, &v) in values.iter().enumerate() {
+        let offset = bias[(i / (4 * 7 * 8)) % 3 * 8 + i % 8];
+        assert_eq!(sums[i], v + offset);
+        assert_eq!(flags[i], u8::from(v < offset));
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
 fn strict_predicate_rebinds_across_shared_storage_limit() -> anyhow::Result<()> {
     let mut g = Graph::new();
     g.set_opset_import("", 29);
