@@ -249,6 +249,9 @@ pub fn import_with_audio_limit(
         max_audio_samples.is_none() || class == "DanceDiffusionPipeline",
         "an audio sample limit requires DanceDiffusionPipeline"
     );
+    if class == "StableDiffusion3Pipeline" {
+        return image_flow::assemble(root, None, admission, options);
+    }
     if class == "StableAudioPipeline" {
         return audio::import_text_audio(root, options, admission);
     }
@@ -759,7 +762,7 @@ fn assemble(
         } else {
             None
         };
-        guided_prediction(prepare("prepare"), prediction, single, [])
+        guided_prediction(prepare("prepare"), prediction, single, "guidance_scale", [])
     } else {
         (vec![prepare("prepare"), prediction], "prediction")
     };
@@ -909,7 +912,7 @@ fn assemble(
             request = request.step(init);
         }
     }
-    let (mut workflow, mut model) = register_stages(workflow, clip, stages)?;
+    let (mut workflow, model) = register_stages(workflow, clip, stages)?;
     workflow = workflow.step(sampling_loop(body, carried)?);
     let source = if flow {
         workflow = workflow.step(invoke(
@@ -976,18 +979,53 @@ fn assemble(
     }
     let mut shared = workflow.build()?;
     shared.inputs = conditioned.inputs;
-    let mut builder = image_programs(shared, request, text_request)?;
-    if let Some(assets) = assets {
+    let builder = image_programs(shared, request, text_request)?;
+    let assets = assets
+        .map(|files| -> Result<_> {
+            Ok(PromptAssets {
+                files,
+                vocab: usize::try_from(i.components[&Role::TextEncoder].dimension("vocab_size")?)?,
+                copies: if dynamic_rows { 1 } else { prompt_batch },
+                guided,
+                flow,
+            })
+        })
+        .transpose()?;
+    finish_image(model, builder, assets)
+}
+
+struct PromptAssets {
+    files: BTreeMap<&'static str, Vec<u8>>,
+    vocab: usize,
+    copies: usize,
+    guided: bool,
+    flow: bool,
+}
+
+fn finish_image(
+    mut model: ModelAssembly<WeightStore>,
+    mut builder: MetadataBuilder,
+    assets: Option<PromptAssets>,
+) -> Result<ModelArtifact<WeightStore>> {
+    if let Some(PromptAssets {
+        files,
+        vocab,
+        copies,
+        guided,
+        flow,
+    }) = assets
+    {
         use nxrt_metadata::schema::{PreprocessingSpec, TextRow, TextTokenization};
         let mut preprocessing = PreprocessingSpec::default();
         let mut artifacts = Vec::new();
-        for (name, bytes) in assets {
+        for (name, bytes) in files {
             let (input, component) = match name {
                 "tokenizer.json" => ("input_ids", "clip"),
                 "tokenizer_2.json" => ("input_ids_2", if flow { "t5" } else { "clip2" }),
+                "tokenizer_3.json" => ("input_ids_3", "t5"),
                 _ => anyhow::bail!("unknown text tokenizer {name}"),
             };
-            let copies = if dynamic_rows { 1 } else { prompt_batch };
+
             let mut rows = vec![TextRow::NegativePrompt; if guided { copies } else { 0 }];
             rows.extend(std::iter::repeat_n(TextRow::Prompt, copies));
             preprocessing.text.insert(
@@ -1010,9 +1048,7 @@ fn assemble(
                 tokenizer: Some(nxrt_metadata::TokenizerFacts {
                     algorithm: Some("bpe".into()),
                     byte_level: true,
-                    vocab_size: Some(usize::try_from(
-                        i.components[&Role::TextEncoder].dimension("vocab_size")?,
-                    )?),
+                    vocab_size: Some(vocab),
                     artifacts,
                     special_tokens: None,
                 }),
@@ -1586,9 +1622,9 @@ fn solve(base: &str, estimate: &str) -> WorkflowStep {
     )
 }
 
-fn first_order_loop(prediction: WorkflowStep, guided: bool) -> Result<WorkflowStep> {
-    let (mut body, estimate) = if guided {
-        guided_prediction(prepare("prepare"), prediction, None, [])
+fn first_order_loop(prediction: WorkflowStep, scale: Option<&str>) -> Result<WorkflowStep> {
+    let (mut body, estimate) = if let Some(scale) = scale {
+        guided_prediction(prepare("prepare"), prediction, None, scale, [])
     } else {
         (vec![prepare("prepare"), prediction], "prediction")
     };
@@ -1605,14 +1641,12 @@ fn guided_prediction(
     prepare: WorkflowStep,
     prediction: WorkflowStep,
     positive: Option<WorkflowStep>,
+    scale: &str,
     exports: impl IntoIterator<Item = (&'static str, &'static str, &'static str)>,
 ) -> (Vec<WorkflowStep>, &'static str) {
     let combine = invoke(
         "guidance",
-        [
-            ("prediction", "prediction"),
-            ("guidance_scale", "guidance_scale"),
-        ],
+        [("prediction", "prediction"), ("guidance_scale", scale)],
         [("estimate", "guided")],
     );
     let Some(single) = positive else {

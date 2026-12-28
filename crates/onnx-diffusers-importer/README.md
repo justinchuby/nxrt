@@ -12,7 +12,7 @@ controls and `NoiseInput::Supplied`. Use `--motion-dir` and `--frames` to
 select `import_animatediff` with checkpoint precision. See the
 [CLI examples](../nxrt-cli/README.md#video-frames-and-audio).
 
-The CLI calls `import_diffusers` for supported SD, SDXL, FLUX and Stable Audio snapshots
+The CLI calls `import_diffusers` for supported SD, SDXL, SD3, SD3.5, FLUX and Stable Audio snapshots
 with tokenizer assets and a choice of seed or explicit noise.
 For SD and SDXL still images, omit either or both
 latent dimensions to use the corresponding UNet `sample_size` defaults
@@ -20,7 +20,7 @@ latent dimensions to use the corresponding UNet `sample_size` defaults
 latent cells before VAE decoding. Dynamic FLUX exports default each omitted axis to 128 latent cells.
 Fixed grids always require both axes.
 The CLI defaults to 20 steps. The output limit is 67,108,864 pixels across the batch. Supply
-`--t5-tokens` for FLUX or Stable Audio. For SD and SDXL, omit `--guidance-scale` for
+`--t5-tokens` for FLUX, SD3 or SD3.5 with T5, or Stable Audio. For SD and SDXL, omit `--guidance-scale` for
 positive rows only or use a value above one for negative-first guidance.
 For FLUX supply a finite scale exactly when guidance embeddings are enabled.
 
@@ -772,6 +772,29 @@ The layers must increase from zero. Supply ones for the upstream default.
 Control frames may cover a shorter clip in whole temporal patches. The graph
 pads the projected sequence to the sample length. Changing scales between
 requests reuses the same package.
+
+### Text to image with SD3 and SD3.5
+
+```sh
+nxrt import ./sd3 --package-dir sd3-export --steps 28 --guidance-scale 5
+nxrt generate ./sd3-export "A red sailboat" --negative-prompt "fog" --steps 20 --seed 42 --output boat.png
+```
+
+For supported `StableDiffusion3Pipeline` snapshots the package tokenizes
+one prompt with both projected CLIP towers and optional T5. It combines
+the penultimate CLIP states, pooled projections and T5 states once per
+request, then repeats conditioning across images. Set `--t5-tokens` at
+import to choose 2 to 512 tokens (default 256). When both `text_encoder_3`
+and `tokenizer_3` explicitly declare `[null, null]`, omit this option.
+The package appends one CLIP sequence of zeros in place of the T5 states.
+
+The latent grid is fixed at import. Each omitted axis defaults to the
+transformer's `sample_size`. Import with `--guidance-scale` to enable a
+paired batch and per-request guidance. Values at or below 1 select the
+positive prediction while still evaluating both rows. Omit the flag at
+import to encode and denoise only the positive row. This workflow accepts
+a seed or explicit noise and supports runtime `steps`. It has no image
+editing input.
 
 ### Conditioned image generation with SD3, SD3.5 and AuraFlow
 

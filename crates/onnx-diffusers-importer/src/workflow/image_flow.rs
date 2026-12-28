@@ -1,5 +1,6 @@
-//! Precomputed text states to RGB for spatial flow transformers.
+//! Prompts or precomputed text states to RGB for spatial flow transformers.
 use super::*;
+mod text;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -10,18 +11,12 @@ struct Index {
     transformer: Declaration,
     scheduler: Declaration,
     vae: Declaration,
-    #[serde(rename = "text_encoder")]
-    _text: Option<Declaration>,
-    #[serde(rename = "text_encoder_2")]
-    _text2: Option<Declaration>,
-    #[serde(rename = "text_encoder_3")]
-    _text3: Option<Declaration>,
-    #[serde(rename = "tokenizer")]
-    _tokens: Option<Declaration>,
-    #[serde(rename = "tokenizer_2")]
-    _tokens2: Option<Declaration>,
-    #[serde(rename = "tokenizer_3")]
-    _tokens3: Option<Declaration>,
+    text_encoder: Option<Declaration>,
+    text_encoder_2: Option<Declaration>,
+    text_encoder_3: Option<Declaration>,
+    tokenizer: Option<Declaration>,
+    tokenizer_2: Option<Declaration>,
+    tokenizer_3: Option<Declaration>,
     #[serde(rename = "image_encoder")]
     _image: Option<Declaration>,
     #[serde(rename = "feature_extractor")]
@@ -36,12 +31,22 @@ pub fn import_conditioned_image_flow(
     admission: Arc<dyn ExternalMappingAdmission>,
     o: TokenPipelineOptions,
 ) -> Result<ModelArtifact<WeightStore>> {
+    assemble(root, Some(text_tokens), admission, o)
+}
+
+pub(super) fn assemble(
+    root: &Path,
+    text_tokens: Option<usize>,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    mut o: TokenPipelineOptions,
+) -> Result<ModelArtifact<WeightStore>> {
     ensure!(
-        matches!(o.noise, NoiseInput::Supplied) && o.t5_tokens.is_none(),
+        matches!(o.noise, NoiseInput::Supplied) && (text_tokens.is_none() || o.t5_tokens.is_none()),
         "supply a seed or latent noise and explicit text states"
     );
     ensure!(
-        (1..=10000).contains(&o.steps) && (1..=MAX_TEXT_TOKENS).contains(&text_tokens),
+        (1..=10000).contains(&o.steps)
+            && text_tokens.is_none_or(|n| (1..=MAX_TEXT_TOKENS).contains(&n)),
         "invalid flow steps or caption length"
     );
     let cfg = o.config_limits;
@@ -55,12 +60,17 @@ pub fn import_conditioned_image_flow(
         let class = recipe::declared_class(dir, declaration, "diffusers", &[name])?;
         Component::read(root.join(dir), role, class, cfg)
     };
-    let model = read("transformer", Role::Denoiser, index.transformer, class)?;
-    let vae = read("vae", Role::Autoencoder, index.vae, "AutoencoderKL")?;
+    let model = read(
+        "transformer",
+        Role::Denoiser,
+        index.transformer.clone(),
+        class,
+    )?;
+    let vae = read("vae", Role::Autoencoder, index.vae.clone(), "AutoencoderKL")?;
     let scheduler = read(
         "scheduler",
         Role::Scheduler,
-        index.scheduler,
+        index.scheduler.clone(),
         "FlowMatchEulerDiscreteScheduler",
     )?;
     let grid = scheduler.training_flow(!sd3)?;
@@ -72,6 +82,11 @@ pub fn import_conditioned_image_flow(
             dim("out_channels")? == channels,
             "flow output channels must match the latent"
         );
+    }
+    if text_tokens.is_none() {
+        let size = dim("sample_size")?;
+        o.latent_height.get_or_insert(size);
+        o.latent_width.get_or_insert(size);
     }
     let batch = o.batch;
     let height = o.latent_height.context("missing latent height")?;
@@ -92,14 +107,6 @@ pub fn import_conditioned_image_flow(
     let limits = o.graph_limits;
     let f = DataType::Float32;
     let guided = o.guidance_scale.is_some();
-    let geometry = FlowGeometry {
-        batch: batch
-            .checked_mul(if guided { 2 } else { 1 })
-            .context("guidance batch overflow")?,
-        text_tokens,
-        rows: height / patch,
-        columns: width / patch,
-    };
     let (mut wf, draw) = noise::latents(o.noise, limits, latent)?;
     let mut stages = vec![
         draw,
@@ -113,6 +120,21 @@ pub fn import_conditioned_image_flow(
     }
     wf = scheduled(wf, o.steps, &grid, None, None, "sampling_grid")?;
     stages.push(Stage::policy("sampling_grid", grid.build(limits, None)?));
+    let (text_tokens, assets) = if let Some(tokens) = text_tokens {
+        (tokens, None)
+    } else {
+        let text = text::encode(root, &index, &model, &o, admission.clone(), wf, &mut stages)?;
+        wf = text.workflow;
+        (text.tokens, Some(text.assets))
+    };
+    let geometry = FlowGeometry {
+        batch: batch
+            .checked_mul(if guided { 2 } else { 1 })
+            .context("guidance batch overflow")?,
+        text_tokens,
+        rows: height / patch,
+        columns: width / patch,
+    };
     let build = if sd3 {
         crate::flow::sd3::prediction
     } else {
@@ -128,7 +150,9 @@ pub fn import_conditioned_image_flow(
             "pooled_projections" => "pooled_projections",
             _ => bail!("unsupported flow conditioning {name}"),
         };
-        wf = wf.application_input(input, input, port);
+        if assets.is_none() {
+            wf = wf.application_input(input, input, port);
+        }
         feeds.push((input, input));
     }
     let (decoder, _) = crate::vae::Codec {
@@ -163,12 +187,17 @@ pub fn import_conditioned_image_flow(
             state_cell(contract("float32", &latent)?, "initial_noise"),
         )
         .output_raw("image", rgb_output(contract("float32", &image)?, false))
-        .step(first_order_loop(prediction, guided)?)
+        .step(first_order_loop(
+            prediction,
+            guided.then_some(if assets.is_some() {
+                "effective_scale"
+            } else {
+                "guidance_scale"
+            }),
+        )?)
         .step(invoke("normalize", [("x", "state")], [("y", "latent")]))
         .step(invoke("vae", [("latent", "latent")], [("image", "raw")]))
         .step(invoke("pixels", [("x", "raw")], [("y", "rgb")]))
         .emit("image", "rgb", WorkflowEmitMode::Replace);
-    Ok(model
-        .metadata(MetadataBuilder::new().workflow(wf.build()?).build()?)?
-        .finish()?)
+    finish_image(model, MetadataBuilder::new().workflow(wf.build()?), assets)
 }

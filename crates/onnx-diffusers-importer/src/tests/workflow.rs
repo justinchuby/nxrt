@@ -55,57 +55,68 @@ fn snapshot_with_storage(xl: bool, storage: &str) -> TempDir {
         "scheduler/scheduler_config.json",
         json!({"_class_name":scheduler,"num_train_timesteps":1000,"beta_start":0.00085,"beta_end":0.012,"beta_schedule":"scaled_linear","steps_offset":1,"set_alpha_to_one":false,"clip_sample":false,"timestep_spacing":"leading"}),
     );
+    let layers = if xl { 2 } else { 1 };
+    for (folder, width, projected) in [("text_encoder", 8, false), ("text_encoder_2", 16, true)]
+        .into_iter()
+        .take(if xl { 2 } else { 1 })
+    {
+        write_clip_tower(p, folder, width, layers, projected, storage);
+    }
+    root
+}
+
+fn write_clip_tower(
+    p: &Path,
+    folder: &str,
+    width: usize,
+    layers: usize,
+    projected: bool,
+    storage: &str,
+) {
     let dtype = match storage {
         "F32" => "float32",
         "F16" => "float16",
         "BF16" => "bfloat16",
         _ => unreachable!(),
     };
-    let layers = if xl { 2 } else { 1 };
-    for (folder, width, projected) in [("text_encoder", 8, false), ("text_encoder_2", 16, true)]
-        .into_iter()
-        .take(if xl { 2 } else { 1 })
-    {
-        let class = if projected {
-            "CLIPTextModelWithProjection"
-        } else {
-            "CLIPTextModel"
-        };
-        write(
-            p,
-            &format!("{folder}/config.json"),
-            json!({"model_type":"clip_text_model","architectures":[class],"dtype":dtype,"vocab_size":16,"max_position_embeddings":3,"hidden_size":width,"num_attention_heads":2,"intermediate_size":width*2,"num_hidden_layers":layers,"projection_dim":width,"eos_token_id":2,"hidden_act":if projected{"gelu"}else{"quick_gelu"}}),
-        );
-        component_weights(
-            &p.join(folder).join("model.safetensors"),
-            storage,
-            data,
-            |pair| {
-                pair("text_model.embeddings.token_embedding", &[16, width], false);
-                pair(
-                    "text_model.embeddings.position_embedding",
-                    &[3, width],
-                    false,
-                );
-                pair("text_model.final_layer_norm", &[width], true);
-                for j in 0..layers {
-                    let n = format!("text_model.encoder.layers.{j}");
-                    for key in ["layer_norm1", "layer_norm2"] {
-                        pair(&format!("{n}.{key}"), &[width], true);
-                    }
-                    for key in ["q_proj", "k_proj", "v_proj", "out_proj"] {
-                        pair(&format!("{n}.self_attn.{key}"), &[width, width], true);
-                    }
-                    pair(&format!("{n}.mlp.fc1"), &[width * 2, width], true);
-                    pair(&format!("{n}.mlp.fc2"), &[width, width * 2], true);
+    let class = if projected {
+        "CLIPTextModelWithProjection"
+    } else {
+        "CLIPTextModel"
+    };
+    write(
+        p,
+        &format!("{folder}/config.json"),
+        json!({"model_type":"clip_text_model","architectures":[class],"dtype":dtype,"vocab_size":16,"max_position_embeddings":3,"hidden_size":width,"num_attention_heads":2,"intermediate_size":width*2,"num_hidden_layers":layers,"projection_dim":width,"eos_token_id":2,"hidden_act":if projected{"gelu"}else{"quick_gelu"}}),
+    );
+    component_weights(
+        &p.join(folder).join("model.safetensors"),
+        storage,
+        data,
+        |pair| {
+            pair("text_model.embeddings.token_embedding", &[16, width], false);
+            pair(
+                "text_model.embeddings.position_embedding",
+                &[3, width],
+                false,
+            );
+            pair("text_model.final_layer_norm", &[width], true);
+            for j in 0..layers {
+                let n = format!("text_model.encoder.layers.{j}");
+                for key in ["layer_norm1", "layer_norm2"] {
+                    pair(&format!("{n}.{key}"), &[width], true);
                 }
-                if projected {
-                    pair("text_projection", &[width, width], false);
+                for key in ["q_proj", "k_proj", "v_proj", "out_proj"] {
+                    pair(&format!("{n}.self_attn.{key}"), &[width, width], true);
                 }
-            },
-        );
-    }
-    root
+                pair(&format!("{n}.mlp.fc1"), &[width * 2, width], true);
+                pair(&format!("{n}.mlp.fc2"), &[width, width * 2], true);
+            }
+            if projected {
+                pair("text_projection", &[width, width], false);
+            }
+        },
+    );
 }
 
 #[test]

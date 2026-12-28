@@ -181,7 +181,20 @@ pub(super) fn tokenizer_bytes(
         "tokenizer context is shorter than the requested input"
     );
     let (mut doc, pad_id, pad_token) = if t5 {
-        let doc: Value = read_json(&root.join("tokenizer.json"), limits)?;
+        let mut doc: Value = read_json(&root.join("tokenizer.json"), limits)?;
+        // Transformers reconstructs a T5 Unigram backend with a word-boundary
+        // marker even when the serialized backend omits its pre-tokenizer.
+        // Preserve explicit preprocessing and legacy raw tokenizer exports.
+        if config["backend"] == "tokenizers"
+            && doc["pre_tokenizer"].is_null()
+            && doc["normalizer"].is_null()
+            && config["add_prefix_space"] != false
+        {
+            doc["pre_tokenizer"] = json!({"type":"Sequence","pretokenizers":[
+                {"type":"WhitespaceSplit"},
+                {"type":"Metaspace","replacement":"▁","prepend_scheme":"always","split":true}
+            ]});
+        }
         let pad = validate_t5(&doc, config, vocab)?;
         (doc, 0, pad.to_owned())
     } else {
