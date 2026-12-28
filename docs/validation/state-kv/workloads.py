@@ -259,9 +259,13 @@ CASES = {
         "resident_window_pipeline_matches_serial_render_and_resets",
     ],
     "nxrt-kv-test": [
+        "local_tiered::tests::prefix_scope_partitions_physical_pages_for_identical_chunks",
         "prefix_cache::tests::radix_pressure_skips_pinned_and_foreign_snapshots_and_stops_at_budget",
     ],
     "nxrt-engine-test": [
+        "connector_bridge::tests::prefix_scope_only_narrows_connector_isolation",
+        "engine::runtime::tests::native_delta::prefix_scope_partitions_recurrent_cuts_and_survives_fork_and_reset",
+        "engine::runtime::tests::native_delta::prefix_scope_partitions_ram_and_reopened_ssd_blocks",
         "packaged_context::tests::captured_device_stage_reloads_from_one_archive_in_a_fresh_process",
         "pipeline::state_file::tests::workflow_file_preserves_real_effect_and_output_protocol_continuations_across_workers",
         "pipeline::state_file::tests::expanded_output_names_are_admitted_before_any_payload_read",

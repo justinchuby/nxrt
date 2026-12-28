@@ -2744,7 +2744,8 @@ fn prompt_progress_failure_does_not_publish_a_provisional_semantic_snapshot() ->
         assert_eq!(engine.session_token_count(session)?, 0);
         assert_eq!(engine.scheduler.running_count(), 0);
         assert_eq!(engine.native_recurrent_prefix_stats.stores, 0);
-        let key = native_semantic_prefix_key(engine.native_session.as_ref().unwrap(), &prompt[..3]);
+        let key =
+            native_semantic_prefix_key(engine.native_session.as_ref().unwrap(), None, &prompt[..3]);
         assert!(
             engine.prefix_cache.lookup(&key).is_none(),
             "an aborted turn must not publish its provisional semantic prefix"
@@ -2841,7 +2842,8 @@ fn native_semantic_prefix_rejects_foreign_state_at_exact_and_shorter_cuts() -> a
     let expected = source
         .generate_in_session(source_owner, request.clone())?
         .token_ids;
-    let key = native_semantic_prefix_key(source.native_session.as_ref().unwrap(), &prompt[..3]);
+    let key =
+        native_semantic_prefix_key(source.native_session.as_ref().unwrap(), None, &prompt[..3]);
     let (_, foreign) = source.prefix_cache.lookup(&key).unwrap();
     destination
         .prefix_cache

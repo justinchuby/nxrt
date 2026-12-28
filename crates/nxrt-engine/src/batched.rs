@@ -2783,6 +2783,7 @@ impl<'a> BatchedDecodeSession<'a> for NativeSlotBatchedDecodeSession<'a> {
         }
         let (chain, sidecar_sig) = self.session.tiered_prefix_block_chain(
             &self.tiered_prefix_model_hint,
+            None, // Anonymous rows have no named session scope.
             prompt_tokens,
             store.block_tokens(),
         );

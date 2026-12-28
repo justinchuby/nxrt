@@ -310,6 +310,11 @@ A fresh mapping must read the bytes again. The session test verifies that
 changing a single interior byte on a replacement mapping changes the
 EPContext key and leaves the original key intact.
 
+Run identical prompts with two explicit scopes and an ordinary session.
+Check exact restored token counts and cold output parity across fork, reset,
+owner close and SSD reopen. Verify that a shared connector also partitions
+by scope and a private connector still requires the same session.
+
 For recurrent radix pressure, pin the oldest of three checkpoints and
 request more than one idle grant from another thread on the same Host
 authority. Check the ledger, version and both removed keys. Restore from

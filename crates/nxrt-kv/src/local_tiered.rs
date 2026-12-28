@@ -245,6 +245,17 @@ impl LocalTieredConnector {
     /// Deterministic prefix-cache path uniquely encoding a key.
     fn key_path(key: &KvCacheKey) -> Vec<TokenId> {
         let mut path = Vec::new();
+        // An unscoped path begins with 0 or 1. A scoped path has a distinct
+        // tag and fixed-width prefix even for the all-zero identifier.
+        if let Some(scope) = key.scope {
+            path.push(2);
+            path.extend(
+                scope
+                    .as_bytes()
+                    .chunks_exact(4)
+                    .map(|word| u32::from_le_bytes([word[0], word[1], word[2], word[3]])),
+            );
+        }
         match &key.isolation {
             KvCacheIsolation::Session(session) => {
                 path.extend([0, (*session >> 32) as u32, *session as u32]);
@@ -769,6 +780,7 @@ mod tests {
     fn key(model: &str, chunk_index: u32, chunk_hash: u64, num_tokens: u32) -> KvCacheKey {
         KvCacheKey {
             isolation: KvCacheIsolation::Session(1),
+            scope: None,
             model_id: model.to_string(),
             layer_range: 0..1,
             chunk_hash,
@@ -1096,6 +1108,27 @@ mod tests {
         drop(conn);
         assert!(std::fs::read_dir(&parent).unwrap().next().is_none());
         std::fs::remove_dir(parent).unwrap();
+    }
+
+    #[tokio::test]
+    async fn prefix_scope_partitions_physical_pages_for_identical_chunks() {
+        let conn = LocalTieredConnector::new(small_config()).unwrap();
+        let mut pages = Vec::new();
+        for id in [0, 1] {
+            let entry = KvCacheKey {
+                scope: Some(crate::PrefixCacheScope::new([id; 32])),
+                ..key("m", 0, 1, 4)
+            };
+            conn.store(store_entry(entry.clone(), CachePriority::Session))
+                .await
+                .unwrap();
+            let KvCacheLocation::LocalGpu { page_ids } = conn.lookup(&entry).await.unwrap() else {
+                panic!("expected resident pages");
+            };
+            assert_eq!(page_ids.len(), 1);
+            pages.push(page_ids[0]);
+        }
+        assert_ne!(pages[0], pages[1]);
     }
 
     #[tokio::test]
@@ -1508,6 +1541,7 @@ mod tests {
         let conn = LocalTieredConnector::new(cfg).unwrap();
         let k = KvCacheKey {
             isolation: KvCacheIsolation::Session(1),
+            scope: None,
             model_id: "test-model".to_string(),
             layer_range: 0..NUM_LAYERS,
             chunk_hash: 0xDEAD_BEEF,

@@ -739,7 +739,7 @@ impl Engine {
         // existing scheduler admits it once before projection.
         options.max_context = Some(maximum);
         let bound = worker.plan(image.tokens, options, Some(image.input), 0, control)?;
-        let owner = self.create_native_session_state()?;
+        let owner = self.create_native_session_state(None)?;
         let result = self.generate_bound_windowed_image(
             bound,
             NativePipelineCache::MediaDevice(owner),
@@ -882,7 +882,7 @@ impl Engine {
                     }),
                     "paired media generation cannot replace the active named Native device state; close the conversation or use a separate worker for stateless media"
                 );
-                NativePipelineCache::MediaDevice(engine.create_native_session_state()?)
+                NativePipelineCache::MediaDevice(engine.create_native_session_state(None)?)
             };
             let result = engine.generate_native_cold_with_callback_with_bound_adapters(
                 generation,
@@ -1515,7 +1515,10 @@ impl Engine {
         healthy_native_identity(id, state)
     }
 
-    fn create_native_session_state(&mut self) -> anyhow::Result<SessionId> {
+    fn create_native_session_state(
+        &mut self,
+        prefix_scope: Option<crate::PrefixCacheScope>,
+    ) -> anyhow::Result<SessionId> {
         if self.decode_backend != EngineDecodeBackend::Native {
             anyhow::bail!("native session state requires the native decode backend");
         }
@@ -1524,6 +1527,7 @@ impl Engine {
         self.native_sessions.insert(
             id,
             NativeSessionState {
+                prefix_scope,
                 commit_version: super::model::NativeSessionCommitVersion::initial(),
                 retained_execution: None,
                 #[cfg(feature = "native-cuda")]
@@ -1595,7 +1599,7 @@ impl Engine {
         }
         // The private owner is provisional until publication. Evicting here
         // could remove the physical owner before the turn can retain it.
-        let id = self.create_native_session_state()?;
+        let id = self.create_native_session_state(None)?;
         self.native_default_session = Some(id);
         Ok(id)
     }
@@ -1780,7 +1784,10 @@ impl Engine {
                         && native.connector_available()
                     {
                         let fetch = self.connector.fetch_extension(
-                            session,
+                            crate::connector_bridge::ConnectorSession {
+                                id: session,
+                                scope: None,
+                            },
                             tokens,
                             0,
                             tokens.len(),

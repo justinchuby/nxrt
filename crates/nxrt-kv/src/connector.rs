@@ -60,6 +60,28 @@ pub type ConnectorResult<T> = Result<T, ConnectorError>;
 // Key types
 // ---------------------------------------------------------------------------
 
+/// Additional partition for reusable prefixes, assigned by a trusted host.
+/// Use a stable opaque identifier for deliberate reuse across workers or
+/// restarts. This identifier grants no access to a session or its history.
+#[derive(Clone, Copy, Hash, Eq, PartialEq)]
+pub struct PrefixCacheScope([u8; 32]);
+
+impl PrefixCacheScope {
+    pub const fn new(id: [u8; 32]) -> Self {
+        Self(id)
+    }
+
+    pub const fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for PrefixCacheScope {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PrefixCacheScope(..)")
+    }
+}
+
 /// Identifies a cached KV segment by token content hash.
 ///
 /// Uses chunked hashing: tokens are split into fixed-size chunks (see
@@ -83,6 +105,9 @@ pub struct KvCacheKey {
     /// Runtime-selected isolation partition. Equal content is reusable only
     /// inside this explicit session or shared tenancy boundary.
     pub isolation: KvCacheIsolation,
+    /// Must match in addition to connector isolation. Unscoped entries
+    /// match only other unscoped entries.
+    pub scope: Option<PrefixCacheScope>,
     /// Opaque model identity. Different models have incompatible KV; this is
     /// never interpreted or branched on — it only namespaces the key.
     pub model_id: String,
@@ -366,6 +391,7 @@ impl TokenChunk {
     ) -> KvCacheKey {
         KvCacheKey {
             isolation,
+            scope: None,
             model_id: model_id.into(),
             layer_range,
             chunk_hash: self.hash,
@@ -705,6 +731,7 @@ mod tests {
     fn key(model: &str, layers: Range<usize>, hash: u64) -> KvCacheKey {
         KvCacheKey {
             isolation: KvCacheIsolation::Session(1),
+            scope: None,
             model_id: model.to_string(),
             layer_range: layers,
             chunk_hash: hash,

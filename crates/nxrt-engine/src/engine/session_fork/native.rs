@@ -369,12 +369,14 @@ impl Engine {
                 backend: EngineDecodeBackend::Native,
             });
         }
+        let prefix_scope = state.prefix_scope;
         self.native_sessions.try_reserve(1).map_err(|error| SessionForkError::Publication(format!("reserve the Native child entry before publication: {error}; release host memory and retry")))?;
         let child = self.next_native_session_id();
         let last_access = self.touch_native_session();
         self.native_sessions.insert(
             child,
             NativeSessionState {
+                prefix_scope,
                 commit_version: NativeSessionCommitVersion::initial(),
                 retained_execution: Some(prepared.boundary),
                 #[cfg(feature = "native-cuda")]

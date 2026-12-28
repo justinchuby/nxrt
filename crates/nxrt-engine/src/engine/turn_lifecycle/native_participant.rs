@@ -224,13 +224,15 @@ impl NativeSessionTarget {
 
 pub(crate) fn native_semantic_prefix_key(
     native: &crate::native_decode::NativeDecodeSession,
+    scope: Option<crate::PrefixCacheScope>,
     prefix: &[TokenId],
 ) -> Vec<TokenId> {
-    let mut key = Vec::with_capacity(18 + prefix.len());
+    let mut key = Vec::with_capacity(19 + 8 * usize::from(scope.is_some()) + prefix.len());
     // The trie is engine-local. With file identity disabled the loaded
     // artifact is still bound by the snapshot's unforgeable physical origin.
     let conditioning = native.conditioning_identity();
     for identity in [
+        scope.as_ref().map(crate::PrefixCacheScope::as_bytes),
         native.state_identity.as_ref(),
         conditioning.as_ref().map(|identity| identity.bytes()),
     ] {
