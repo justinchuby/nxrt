@@ -198,6 +198,21 @@ require private state. Buffered and streaming requests keep a candidate
 private until successful completion. A suspended response holds its Host
 reservation. Abandoning it releases the candidate without queueing a write.
 
+Publication transfers the provisional Host grant with the two encoded
+frames. A RAM entry, an asynchronous writer and readers can pin the
+same payload. Only the last owner releases its charge. The configured
+RAM and pending-write limits bound cache retention and queue occupancy
+separately. Host pressure can evict idle RAM entries in LRU order.
+A reader or pending write keeps its grant even after removal from RAM.
+
+The engine opens each store on its own Host authority. Direct callers of
+`TieredPrefixStore::open` supply the governor and holder. Pass the exact
+Host `KvCache` lease to `put`. A lookup returns a `TieredPrefixPin`
+which borrows as a block and shares its backing on clone. SSD restoration
+admits the combined KV and sidecar size before allocating either payload.
+A refused read increments `read_admission_misses`, preserves both files
+and allows a shorter matching prefix or ordinary execution.
+
 With no recoverable cut, a supported full replacement reprocesses the
 complete prompt. A cache miss can prepare a new boundary for future turns.
 Only a committed turn publishes it. Explicit `cold_start` bypasses live

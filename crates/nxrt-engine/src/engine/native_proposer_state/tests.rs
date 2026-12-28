@@ -577,7 +577,7 @@ fn native_mtp_complete_file_rejects_proposer_inventory_before_any_target_payload
 fn tiered_prefix_excludes_an_independently_stateful_proposer() -> anyhow::Result<()> {
     let root = session_fixture()?;
     let mut engine = engine(root.path())?;
-    let store = Arc::new(nxrt_kv::TieredPrefixStore::open(
+    let store = Arc::new(engine.governor.open_tiered_prefix_store(
         nxrt_kv::TieredPrefixConfig {
             block_tokens: 3,
             ram_max_bytes: 1 << 20,

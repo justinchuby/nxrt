@@ -210,6 +210,27 @@ RNG, proposer draws, hidden state and retry against an independent run.
 Changing request bindings during a cancelled edit must restore the
 original conditioning identity and map, leaving prepared forks valid.
 
+## Tiered prefix residency under Host pressure
+
+The Native commit test aborts a provisional export, retries and flushes
+a hybrid checkpoint. A Host pressure round must release at least the
+encoded bytes, empty RAM and leave the SSD cut usable by a second session
+with the same output. The store tests isolate three cases.
+
+- A 48-byte Host ledger has one byte in use. The longest cut needs 32
+  KV bytes and 16 recurrent bytes. The next cut needs 16 of each. The
+  shorter one loads. While its reader is live the deeper cut still cannot
+  fit, even after the unrelated byte returns. Releasing that reader lets
+  the same claim reclaim RAM and load both frames. A second pin shares
+  the grant across store teardown.
+- A controlled channel holds a pending writer while RAM and a reader
+  share its block. Filling the channel releases the rejected writer's
+  pin. Pressure can then reclaim only the idle entry.
+- A mismatched authority, holder or byte count fails before insertion.
+
+These checks cover governed payload bytes. File-system page cache,
+allocator overhead and kernel I/O buffers are outside that measurement.
+
 ## Cancelling a tiered restore
 
 A named session can append three rows by restoring a six-row checkpoint.

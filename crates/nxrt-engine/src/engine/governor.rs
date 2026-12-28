@@ -1033,6 +1033,17 @@ impl EngineResourceGovernor {
         )
     }
 
+    pub(crate) fn open_tiered_prefix_store(
+        &self,
+        config: nxrt_kv::TieredPrefixConfig,
+    ) -> std::io::Result<nxrt_kv::TieredPrefixStore> {
+        nxrt_kv::TieredPrefixStore::open(
+            config,
+            Arc::new(self.memory.clone()),
+            Holder::RecurrentPrefixSnapshot.id(),
+        )
+    }
+
     pub(crate) fn memory(&self) -> &EngineMemoryGovernor {
         &self.memory
     }

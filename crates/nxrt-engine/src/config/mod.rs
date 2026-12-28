@@ -1010,11 +1010,10 @@ impl EngineConfig {
 }
 
 impl EngineConfig {
-    /// Open the configured two-tier RAM+SSD prefix block store, if enabled via
-    /// explicit fields or `NXRT_KV_CACHE_DIR` / `NXRT_KV_CACHE_RAM_BYTES`.
-    pub fn open_tiered_prefix_store(
+    /// Resolve the optional cache policy before binding the engine's Host authority.
+    pub(crate) fn tiered_prefix_config(
         &self,
-    ) -> anyhow::Result<Option<std::sync::Arc<nxrt_kv::TieredPrefixStore>>> {
+    ) -> anyhow::Result<Option<nxrt_kv::TieredPrefixConfig>> {
         let cache_dir = self.kv_cache_dir.clone().or_else(|| {
             std::env::var_os("NXRT_KV_CACHE_DIR")
                 .filter(|v| !v.is_empty())
@@ -1068,8 +1067,7 @@ impl EngineConfig {
             block_tokens: block_tokens.unwrap_or(defaults.block_tokens).max(1),
             ..defaults
         };
-        let store = nxrt_kv::TieredPrefixStore::open(cfg)?;
-        Ok(Some(std::sync::Arc::new(store)))
+        Ok(Some(cfg))
     }
 }
 

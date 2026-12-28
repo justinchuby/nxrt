@@ -278,7 +278,7 @@ mod tests {
         let directory = tempfile::tempdir()?;
         let mut engine =
             crate::engine::runtime::tests::compressed_native_engine(directory.path(), true)?;
-        let store = Arc::new(nxrt_kv::TieredPrefixStore::open(
+        let store = Arc::new(engine.governor.open_tiered_prefix_store(
             nxrt_kv::TieredPrefixConfig {
                 block_tokens: 3,
                 ram_max_bytes: 1 << 20,

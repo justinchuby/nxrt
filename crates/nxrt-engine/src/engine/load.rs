@@ -2350,7 +2350,11 @@ impl Engine {
             trunk_supports_dflash2,
             &governor,
         )?;
-        let tiered_prefix_store = config.open_tiered_prefix_store()?;
+        let tiered_prefix_store = config
+            .tiered_prefix_config()?
+            .map(|cfg| governor.open_tiered_prefix_store(cfg).map(Arc::new))
+            .transpose()
+            .context("open tiered prefix cache under the engine Host budget")?;
         let mut tiered_prefix_model_hint = if prepared.is_configured_cuda_gguf() {
             b"nxrt.configured-cuda-gguf.v1".to_vec()
         } else {
