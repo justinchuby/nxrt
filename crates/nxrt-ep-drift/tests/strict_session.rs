@@ -21435,12 +21435,15 @@ fn strict_packed_spatial_convolutions() -> anyhow::Result<()> {
             ((2, 4, 1, 8, 3), 32, 32, true),
             ((1, 6, 1, 16, 3), 64, 32, true),
             ((2, 3, 1, 64, 3), 32, 64, true),
+            // A second wide output tile must use its own bias and filter offsets.
+            ((2, 8, 1, 32, 3), 32, 128, true),
+            ((1, 9, 1, 32, 3), 32, 96, true),
             // Share across rows, horizontal tiles and separate batches.
             ((1, 4, 1, 32, 3), 32, 32, false),
             ((1, 5, 1, 64, 3), 64, 32, true),
             ((4, 3, 1, 32, 3), 32, 32, true),
             // Three input blocks and two output blocks with independent left/right halos.
-            ((1, 5, 1, 32, 3), 96, 64, false),
+            ((1, 9, 1, 32, 3), 96, 64, false),
             // Odd tile count retains the single-tile path.
             ((1, 5, 1, 32, 3), 32, 32, true),
             ((3, 1, 1, 64, 1), 24, 48, false),

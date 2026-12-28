@@ -13,7 +13,7 @@ use crate::{
     },
     state::{PublicationGuard, ResidentTransfer, ResidentTransferLimits, StateHandle},
 };
-use nxrt_ep_api::abi::{DeviceInputSeed, FixedFeedbackRun, ReadbackPrefix};
+use nxrt_ep_api::abi::{FixedFeedbackRun, ReadbackPrefix};
 use std::{ops::ControlFlow, rc::Rc, sync::Arc};
 
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
@@ -425,58 +425,46 @@ impl ResidentFeedbackSession {
         Ok(self.plan.upload_input(input, bytes, None)?)
     }
 
-    /// Upload a seed and bind publication checks for the new lineage.
-    pub fn start(&self, source: &TensorState) -> Result<ResidentHandle> {
+    /// Start a fresh lineage from an owned Host bundle. Each upload retains
+    /// only its source tensor through completion or quarantine. To keep a
+    /// reusable Host version, use [Self::upload_checkpoint] instead.
+    pub fn start(&self, source: TensorState) -> Result<ResidentHandle> {
         Ok(ResidentHandle::with_guard(self.upload_seed(source)?))
     }
 
-    fn upload_pinned_slot(
+    fn upload_slot(
         &self,
-        pin: &Arc<TensorState>,
         index: usize,
+        bytes: nxrt_ep_api::HostOutputBytes,
         loan: &mut Option<PluginDeviceAllocation>,
     ) -> nxrt_ep_api::Result<PluginDeviceTensor> {
         let input = self.layout.slots[index].0.input;
-        self.plan.resolve_resident(None)?.upload_retained_input(
-            self.stream(),
-            input,
-            pin.retained_slot(index),
-            loan,
-        )
+        self.plan
+            .resolve_resident(None)?
+            .upload_retained_input(self.stream(), input, bytes, loan)
     }
 
-    // Only the borrowed startup seed needs a synchronous upload from
-    // caller storage. Handoffs retain a pin through provider completion.
-    fn upload_seed(&self, source: &TensorState) -> Result<ResidentState> {
-        self.host_payload(source)?;
-        let mut inputs = self.reserve_inputs(
-            |i| {
-                let bytes = source.values[i].as_bytes().len();
-                ResidentTransitionCost {
-                    upload_bytes: bytes,
-                    peak_staging_bytes: bytes,
-                    ..Default::default()
-                }
+    fn upload_seed(&self, source: TensorState) -> Result<ResidentState> {
+        self.host_payload(&source)?;
+        let inputs = self.reserve_inputs(
+            |i| ResidentTransitionCost {
+                upload_bytes: source.values[i].as_bytes().len(),
+                ..Default::default()
             },
             || Ok(()),
         )?;
         let mut values = Vec::with_capacity(source.values.len());
-        for (i, ((pair, _), tensor)) in self.layout.slots.iter().zip(&source.values).enumerate() {
-            let failure = |source| crate::SessionError::ResidentHandoff {
-                slot: self.layout.spec.0.slots[i].name.clone(),
-                source,
-            };
-            let seed = DeviceInputSeed::Host(tensor.try_as_host_bytes()?);
-            let staged = self
-                .plan
-                .stage_input(pair.input, None, seed, inputs.workspace.take())
-                .map_err(failure)?;
-            let mut loan = inputs.device[i].take();
-            values.push(
-                inputs
-                    .upload(staged, self.stream(), &mut loan)
-                    .map_err(failure)?,
-            );
+        for (i, (tensor, mut loan)) in source.values.into_iter().zip(inputs.device).enumerate() {
+            // A startup seed has no historical pins. Move one allocation at
+            // a time so a lost fence cannot strand unrelated Host slots.
+            let bytes = tensor.into_host_output_bytes()?;
+            let uploaded = self.upload_slot(i, bytes, &mut loan).map_err(|source| {
+                crate::SessionError::ResidentHandoff {
+                    slot: self.layout.spec.0.slots[i].name.clone(),
+                    source,
+                }
+            })?;
+            values.push(uploaded);
         }
         Ok(ResidentState {
             layout: self.layout.clone(),

@@ -234,7 +234,7 @@ fn initial_bundle(spec: &TensorStateSpec) -> TensorState {
 }
 
 fn start(a: &ResidentFeedbackSession, spec: &TensorStateSpec) -> ResidentHandle {
-    a.start(&initial_bundle(spec)).unwrap()
+    a.start(initial_bundle(spec)).unwrap()
 }
 
 fn check_values(pin: &ResidentPin, x: &[f32], v: f32) {
@@ -969,26 +969,73 @@ fn empty_prefix_skips_readback_and_new_inputs_require_exact_scope() {
     check_values(&pin, &[2., 13., 14., 15., 2., 23., 24., 25.], 4.);
 }
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[test]
+#[ignore = "requires Apple Silicon, NXRT_MLX_PLUGIN_PATH and ONNXRUNTIME_EP_MLX_DEVICE_TENSORS=1"]
+fn mlx_resident_restart_with_no_spare_host_payload() {
+    let (group, spec) = profiles();
+    let (cpu, manager, governor, memory) = crate::host_tensor_tests::fixture(20);
+    let host = HostTensorAllocator::new(cpu.clone()).unwrap();
+    let target = build_plan(mlx_plugin(), &group, &spec, 2, cpu);
+    let original = start(&target, &spec);
+    let seed = original.pin().unwrap().get().download(&host).unwrap();
+    drop(original);
+    assert_eq!(governor.used(Tier::Host), 20);
+    let restarted = target.start(seed).unwrap();
+    memory.trim_idle(u64::MAX).unwrap();
+    assert_eq!(manager.process_used(Tier::Host), 0);
+    assert_eq!(governor.used(Tier::Host), 0);
+
+    let step = target
+        .warmup(reserve(&restarted), &[], &mut outputs(&target), 65536)
+        .unwrap()
+        .publish()
+        .unwrap();
+    assert_eq!(step.state.version().epoch(), 1);
+    check_values(&step.state, &[3., 93., 1., 94.], 4.);
+}
+
+#[test]
+fn startup_lends_owned_slots_and_quarantines_only_the_unfenced_upload() {
+    let (group, spec) = profiles();
+    let (_dir, source) = fixture("startup-source", "growth-source", &group, &spec, 2);
+    let pin = start(&source.plan, &spec).pin().unwrap();
+    for (name, failed) in [("growth-target", false), ("growth-upload-failure", true)] {
+        // The source owns 4 + 16 bytes. No spare credit for even the first slot.
+        let (cpu, manager, governor, memory) = crate::host_tensor_tests::fixture(20);
+        let host = HostTensorAllocator::new(cpu.clone()).unwrap();
+        let label = format!("startup-{name}");
+        let (_dest, dst) = fixture_on(&label, name, &group, &spec, 2, cpu);
+        let seed = pin.get().download(&host).unwrap();
+        let address = seed.get("x").unwrap().as_bytes().as_ptr() as usize;
+        assert_eq!(governor.used(Tier::Host), 20);
+        let result = dst.plan.start(seed);
+        assert_eq!(dst.last_source(), address);
+        assert_eq!(dst.bytes(), 20);
+        if failed {
+            let err = result.err().expect("second upload loses completion");
+            assert!(
+                matches!(&err, SessionError::ResidentHandoff { slot, .. } if slot == "x"),
+                "{err}"
+            );
+            assert!(dst.plan.stream().ensure_idle().is_err());
+        } else {
+            let head = result.unwrap();
+            let saved = head.pin().unwrap();
+            assert_eq!(saved.version().epoch(), 0);
+            check_values(&saved, &[1., 91., -1., 92.], 2.);
+        }
+        drop((dst, host));
+        memory.trim_idle(u64::MAX).unwrap();
+        let retained = if failed { 16 } else { 0 };
+        assert_eq!(governor.used(Tier::Host), retained);
+        assert_eq!(manager.process_used(Tier::Host), retained);
+    }
+}
+
 #[test]
 fn eager_transfers_fund_the_largest_bridge_before_copying_the_first_slot() {
     let (group, spec) = profiles();
-    let (cpu, manager, governor, memory) = crate::host_tensor_tests::fixture(15);
-    let (_seed, seed_target) = fixture_on("short-seed", "growth-source", &group, &spec, 2, cpu);
-    let before = (seed_target.bytes(), seed_target.live_allocations());
-    let error = seed_target
-        .plan
-        .start(&initial_bundle(&spec))
-        .err()
-        .unwrap();
-    assert!(error.to_string().contains("Host staging"), "{error}");
-    assert_eq!(
-        (seed_target.bytes(), seed_target.live_allocations()),
-        before
-    );
-    assert_eq!(governor.used(Tier::Host), 0);
-    assert_eq!(manager.process_used(Tier::Host), 0);
-    assert_eq!(memory.retained_bytes(), 0);
-
     let (_a, a) = fixture("eager-source", "growth-source", &group, &spec, 2);
     let (cpu, manager, governor, memory) = crate::host_tensor_tests::fixture(31);
     let (_b, b) = fixture_on("short-growth", "growth-target", &group, &spec, 4, cpu);

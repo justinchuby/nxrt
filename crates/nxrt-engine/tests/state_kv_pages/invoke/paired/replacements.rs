@@ -229,6 +229,42 @@ fn direct_migration_funds_the_bank_before_export_and_discards_partial_rows() -> 
 }
 
 #[test]
+fn borrowed_import_retires_partial_pages_on_a_bad_head() -> anyhow::Result<()> {
+    use nxrt_ep_api::state_region::KvRowReader;
+    use nxrt_ir::state::KvHistory;
+    use nxrt_session::state::KvRowStore;
+
+    struct Truncated;
+    impl KvRowReader for Truncated {
+        fn key(&self, _: usize, _: usize) -> nxrt_ep_api::Result<&[f32]> {
+            Ok(&[1.])
+        }
+        fn value(&self, head: usize, position: usize) -> nxrt_ep_api::Result<&[f32]> {
+            if (head, position) == (1, 3) {
+                return Ok(&[2.]);
+            }
+            Ok(&[2., 3.])
+        }
+    }
+    let (pool, _) = pages(2)?;
+    let history = KvHistory {
+        batch: 1,
+        heads: 2,
+        length: 4,
+        key_width: 1,
+        value_width: 2,
+    };
+    let err = pool
+        .import_rows(history, &Truncated)
+        .err()
+        .expect("short second head");
+    let err = anyhow::Error::new(err);
+    assert!(format!("{err:#}").contains("row 3 head 1"), "{err:#}");
+    assert_eq!(pool.live_page_counts()?, (0, 0));
+    Ok(())
+}
+
+#[test]
 fn exact_migration_reuses_one_page_across_misaligned_banks() -> anyhow::Result<()> {
     let capacity = 8.try_into()?;
     let geometry = nxrt_kv::LayerTensorConfig::with_widths(2, 1, 2);
@@ -244,7 +280,7 @@ fn exact_migration_reuses_one_page_across_misaligned_banks() -> anyhow::Result<(
     };
     let destination = input(&target)?;
     let source = limited_pool(4, geometry)?;
-    let (linear, _ledger) = contiguous(8, 192);
+    let (linear, _ledger) = contiguous(11, 264);
     let expected = [
         Tensor::from_f32(
             &[1, 2, 8, 1],
@@ -268,26 +304,37 @@ fn exact_migration_reuses_one_page_across_misaligned_banks() -> anyhow::Result<(
     let (short, short_books, _short_memory) = staging_allocator(71)?;
     let (small, small_owner) = pages(1)?;
     let limited = bank(None, small_owner, false)?.shared_state_input("bank")?;
-    for owner in [
-        KvOwner::with_store(capacity, Arc::new(source)),
-        KvOwner::with_store(capacity, Arc::new(linear)),
+    let (tiny, tiny_books, _tiny_memory) = staging_allocator(1)?;
+    for (owner, staging, budget) in [
+        (
+            KvOwner::with_store(capacity, Arc::new(source)),
+            72,
+            &allocator,
+        ),
+        (
+            KvOwner::with_store(capacity, Arc::new(linear.clone())),
+            0,
+            &tiny,
+        ),
     ] {
         let old = bank(None, owner, false)?.initial("bank", expected.clone())?;
-        assert!(
-            destination
-                .plan_migration(&old)?
-                .unwrap()
-                .stage(&short)
-                .is_err()
-        );
-        assert_eq!(short_books.used(Tier::Host), 0);
-        assert_eq!(target.live_page_counts()?, (0, 0));
+        if staging != 0 {
+            assert!(
+                destination
+                    .plan_migration(&old)?
+                    .unwrap()
+                    .stage(&short)
+                    .is_err()
+            );
+            assert_eq!(short_books.used(Tier::Host), 0);
+            assert_eq!(target.live_page_counts()?, (0, 0));
+        }
         // Exhaust the destination after one successful block.
         assert!(
             limited
                 .plan_migration(&old)?
                 .unwrap()
-                .stage(&allocator)
+                .stage(budget)
                 .is_err()
         );
         assert_eq!(small.live_page_counts()?, (0, 0));
@@ -296,11 +343,13 @@ fn exact_migration_reuses_one_page_across_misaligned_banks() -> anyhow::Result<(
 
         let plan = destination.plan_migration(&old)?.unwrap();
         assert_eq!(plan.payload_bytes(), 192);
-        assert_eq!(plan.kv_staging_bytes(), 72);
-        let moved = plan.stage(&allocator)?;
+        assert_eq!(plan.kv_staging_bytes(), staging);
+        let moved = plan.stage(budget)?;
         destination.validate(&moved)?;
         verify(&moved)?;
         assert_eq!(books.used(Tier::Host), 0);
+        assert_eq!(tiny_books.used(Tier::Host), 0);
+        assert_eq!(linear.invocation_bytes_read(), 0);
         // Two owners over one pool must not nest read/write loans or alias.
         let sibling = input(&target)?
             .plan_migration(&moved)?

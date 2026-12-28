@@ -105,6 +105,18 @@ impl KvRowStore for HistoryPages {
         self.pool(history)?.import(history, tensors)
     }
 
+    fn supports_row_import(&self) -> bool {
+        true
+    }
+
+    fn import_rows(
+        &self,
+        h: KvHistory,
+        rows: &dyn nxrt_ep_api::state_region::KvRowReader,
+    ) -> Result<Box<dyn StoredKv>, SessionError> {
+        self.pool(h)?.import_rows(h, rows)
+    }
+
     fn import_blocks(&self, source: KvBlocks<'_>) -> Result<Box<dyn StoredKv>, SessionError> {
         self.pool(source.history())?.import_blocks(source)
     }

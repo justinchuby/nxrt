@@ -2051,6 +2051,7 @@ offer and the pinned source's capabilities.
 | Destination offer | Source requirement | Temporary Host tensor payload |
 | --- | --- | --- |
 | `KvImport::Direct` | Exact full export | None |
+| `supports_row_import()` | Independent exact row loan, one nonempty lane | None |
 | `KvImport::Blocks(rows)` | Exact range export of a nonempty history | One block capped by the live length |
 | `KvImport::Pair` or unavailable ranges for a block offer | Exact full export | Full live K and V |
 
@@ -2062,9 +2063,17 @@ stride without exposing the three spare rows. A failed export discards
 the entire private bank. This saves staging while still copying every live
 element. Sharing an owner can avoid that copy too.
 
-A paged receiver requests one page at a time. The session reuses both Host
-fields through the short final block. Release the source loan before each
-destination write loan so two owners can use the same pool. Direct receivers
+For the reverse move a paged receiver can copy through a scoped
+`KvRowReader`. The source must explicitly support an independent loan.
+Acquire it without waiting and read only the pinned prefix without taking
+pool locks. A busy bank fails before import. One head lends its slices
+directly. Multiple heads reuse one private gather row. The reader drops
+after import and contributes no provider invocation bytes.
+
+Without such a loan a paged receiver requests one page at a time.
+The session reuses both Host fields through the short final block.
+Release the source loan before each destination write loan so two owners
+can use the same pool. Direct receivers
 must likewise hold no shared store lock during export. A changed route
 requires a new plan. Never retry an uncertain transfer.
 
@@ -2768,7 +2777,7 @@ unavailable. A submitted failure is terminal for that attempt.
 ```rust
 let program = session.resident_program()?.require_owner(&provider)?;
 let plan = program.prepare_feedback(&spec, &ports)?;
-let head = plan.start(&host_state)?;
+let head = plan.start(host_state)?;
 let first = plan.warmup(
     head.reserve(&head.version()?)?, &inputs, &mut first_outputs, scratch_limit,
 )?;
@@ -3235,8 +3244,16 @@ clone immediately. If the Device cannot prove completion, quarantine
 retains the destination and the **whole pinned Host bundle** for the
 process lifetime. This keeps every byte accessible to the pending reader
 without granting write access. The caller can retry from its existing pin
-on a fresh runtime. Borrowed seeds passed to `start` still need a staging
-copy because their owners may disappear when the call returns.
+on a fresh runtime.
+
+**A fresh start can release each slot independently.** `start` consumes
+an owned `TensorState` and creates a new lineage. It checks every slot
+and reserves all Device inputs before uploading the first tensor. Each
+upload takes ownership of just that Host tensor and reads directly from
+its storage. A lost fence on the second slot quarantines its backing.
+The first slot is already released and unsubmitted slots drop on error.
+The seed is consumed even on failure. To retain an exact retry point,
+keep a Host pin and call `upload_checkpoint` or `take_over_host`.
 
 **Recovering captured execution.** The logical version survives repair.
 The captured calls still name buffers on the failed runtime. Discard the

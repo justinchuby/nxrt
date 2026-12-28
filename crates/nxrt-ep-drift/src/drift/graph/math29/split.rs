@@ -3,6 +3,14 @@
 use super::*;
 use std::collections::HashSet;
 
+const TILE: usize = 64;
+const AREA: usize = TILE * TILE;
+const ELEMENTS: usize = 2 * AREA;
+
+pub(in super::super) fn projection_fits(bytes: u32) -> bool {
+    ELEMENTS * size_of::<u16>() <= bytes as usize
+}
+
 pub(in super::super) struct Gate {
     input: ValueId,
     bias: Option<ValueId>,
@@ -120,8 +128,8 @@ fn recognize(
     // Only consume a private unscaled product. An intervening Add rounds
     // separately, unlike Gemm with a built-in bias.
     if can_project
-        && width.is_multiple_of(64)
-        && (count / width).is_multiple_of(64)
+        && width.is_multiple_of(TILE)
+        && (count / width).is_multiple_of(TILE)
         && let Some(gemm) = private(gate.input, if gate.bias.is_some() { 1 } else { 2 })
         && let Some(geo) = half_projection::Projection::transposed_product(g, gemm)
         && geo.k.is_multiple_of(8)
@@ -200,33 +208,30 @@ MAIN_FUNCTION($0) {{
   device {elem}* x = reinterpret_cast<device {elem}*>(args.x.GetHandle());
   device {elem}* w = reinterpret_cast<device {elem}*>(args.weights.GetHandle());
   device {elem}* y = reinterpret_cast<device {elem}*>(args.output.GetHandle());
-  int row0 = ucl::GetGroupId<1>() * 64;
-  int col0 = ucl::GetGroupId<2>() * 64;
+  int row0 = ucl::GetGroupId<1>() * {TILE};
+  int col0 = ucl::GetGroupId<2>() * {TILE};
   auto lhs = tensor<device {elem}, dextents<int32_t, 2>, tensor_inline>(
-      x + row0 * {k}, dextents<int32_t, 2>({k}, 64));
+      x + row0 * {k}, dextents<int32_t, 2>({k}, {TILE}));
   mpp::tensor_ops::matmul2d<
-      mpp::tensor_ops::matmul2d_descriptor(64, 64, mpp::tensor_ops::dynamic_length_v<int>, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply),
+      mpp::tensor_ops::matmul2d_descriptor({TILE}, {TILE}, mpp::tensor_ops::dynamic_length_v<int>, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply),
       execution_simdgroups<4>> mm;
-  threadgroup float tile[8192];
+  // With relaxed precision disabled, each destination store rounds the
+  // product to its ONNX type before the separate bias and activation.
+  threadgroup {elem} tile[{ELEMENTS}];
   #pragma unroll
   for (int side = 0; side < 2; ++side) {{
     auto rhs = tensor<device {elem}, dextents<int32_t, 2>, tensor_inline>(
-        w + (col0 + (side == 0 ? {offset} : {other})) * {k}, dextents<int32_t, 2>({k}, 64));
-    auto acc = mm.get_destination_cooperative_tensor<decltype(lhs), decltype(rhs), float>();
-    mm.run(lhs, rhs, acc);
-    auto dst = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(
-        tile + side * 4096, dextents<int32_t, 2>(64, 64));
-    acc.store(dst);
+        w + (col0 + (side == 0 ? {offset} : {other})) * {k}, dextents<int32_t, 2>({k}, {TILE}));
+    auto dst = tensor<threadgroup {elem}, dextents<int32_t, 2>, tensor_inline>(
+        tile + side * {AREA}, dextents<int32_t, 2>({TILE}, {TILE}));
+    mm.run(lhs, rhs, dst);
   }}
   ucl::SyncThreads<WorkGroup, Local>();
-  for (int i = ucl::GetLocalId<0>(); i < 4096; i += 128) {{
-    int row = row0 + i / 64;
-    int col = col0 + i % 64;
-    // Keep both ONNX projection stores observable to Metal fast math.
-    volatile {elem} rounded_v = {elem}(tile[i]);
-    volatile {elem} rounded_u = {elem}(tile[i+4096]);
-    float v = float(rounded_v);
-    float u = float(rounded_u);
+  for (int i = ucl::GetLocalId<0>(); i < {AREA}; i += 128) {{
+    int row = row0 + i / {TILE};
+    int col = col0 + i % {TILE};
+    float v = float(tile[i]);
+    float u = float(tile[i+{AREA}]);
     {add}
     {body}
     y[row * {width} + col] = {elem}(result);
@@ -235,14 +240,14 @@ MAIN_FUNCTION($0) {{
 "#,
                 other = width - offset
             );
-            // SAFETY: complete 64x64 tiles on both halves, validated Gemm
+            // SAFETY: complete tiles on both halves, validated Gemm
             // dimensions and packed lengths. Each output has one writer.
             let result = unsafe {
                 builder.shader(
                     &source,
                     &ports,
                     &[(c"output", target)],
-                    Some([128, (rows / 64) as u32, (width / 64) as u32]),
+                    Some([128, (rows / TILE) as u32, (width / TILE) as u32]),
                     Some([128, 1, 1]),
                 )
             }?;

@@ -458,7 +458,7 @@ mod tests {
     fn projected_gate(
         name: &str,
         dt: DataType,
-        rows: usize,
+        [rows, k, width]: [usize; 3],
         biased: bool,
         reverse: bool,
     ) -> (Graph, Graph, Graph) {
@@ -470,13 +470,18 @@ mod tests {
             .copied()
             .collect::<Vec<_>>()
         {
-            base.value_mut(id).set_shape(static_shape([1, rows, 64]));
+            base.value_mut(id).set_shape(static_shape([1, rows, width]));
         }
-        let gate = split_gate(&base, if reverse { [64, 0] } else { [0, 64] }, biased);
+        let offset = width as i64;
+        let gate = split_gate(
+            &base,
+            if reverse { [offset, 0] } else { [0, offset] },
+            biased,
+        );
         let mut combined = gate.clone();
         let y = combined.inputs()[0];
-        let x = combined.create_value(dt, static_shape([1, rows, 128]));
-        let w = combined.create_value(dt, static_shape([128, 128]));
+        let x = combined.create_value(dt, static_shape([1, rows, k]));
+        let w = combined.create_value(dt, static_shape([2 * width, k]));
         let mut product = Node::new(NodeId(0), "Gemm", vec![Some(x), Some(w)], vec![y]);
         product
             .attributes
@@ -501,13 +506,15 @@ mod tests {
                 skip.len()
             };
             let base = 2 + usize::from(biased);
-            let (mut g, projection, _) = projected_gate(name, DataType::Float16, 128, biased, true);
+            let (mut g, projection, _) =
+                projected_gate(name, DataType::Float16, [128, 128, 64], biased, true);
             g.validate().unwrap();
-            assert_eq!(skipped(&g, true), base + 1);
-            assert_eq!(skipped(&g, false), base);
+            assert_eq!(skipped(&g, split::projection_fits(16384)), base + 1);
+            assert_eq!(skipped(&g, split::projection_fits(16383)), base);
             g.add_output(projection.outputs()[0]);
             assert_eq!(skipped(&g, true), base);
-            let (tail, _, _) = projected_gate(name, DataType::Float16, 129, biased, false);
+            let (tail, _, _) =
+                projected_gate(name, DataType::Float16, [129, 128, 64], biased, false);
             assert_eq!(skipped(&tail, true), base);
         }
     }
@@ -528,11 +535,17 @@ mod tests {
                     })
                     .collect::<Vec<_>>()
             };
-            let x = data(128 * 128, 43);
-            let w = data(128 * 128, 71);
-            let b = data(128, 37);
-            for (name, biased, reverse) in [("GeGLU", true, true), ("SwiGLU", false, false)] {
-                let (g, projection, gate) = projected_gate(name, dt, 128, biased, reverse);
+            for (name, biased, reverse, dims) in [
+                ("GeGLU", true, true, [128, 128, 64]),
+                ("SwiGLU", false, false, [128, 128, 64]),
+                ("GeGLU", false, false, [64, 136, 128]),
+                ("SwiGLU", true, true, [64, 136, 128]),
+            ] {
+                let [rows, k, width] = dims;
+                let x = data(rows * k, 43);
+                let w = data(2 * width * k, 71);
+                let b = data(2 * width, 37);
+                let (g, projection, gate) = projected_gate(name, dt, dims, biased, reverse);
                 let projected = run_typed_metal(&projection, &[&x, &w], dt, 0)?;
                 let mut args = vec![x.as_slice(), w.as_slice()];
                 let mut stages = vec![projected.as_slice()];

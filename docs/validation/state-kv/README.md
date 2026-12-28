@@ -454,7 +454,7 @@ also compares canonical checkpoint bytes after resume, including output
 cursors. Change the loaded seed, external weights or graph independently.
 Each must fail before admitting the transfer.
 
-#### Direct import into a contiguous KV bank
+#### Transfers between paged and contiguous KV banks
 
 The [migration tests](../../../crates/nxrt-engine/tests/state_kv_pages/invoke/paired/replacements.rs)
 move 192 B of live FP32 K/V from pages into a 264 B contiguous bank
@@ -464,12 +464,22 @@ signed zero and NaN payloads bitwise. A 263 B destination grant prevents
 the first export. A failure after writing one head refunds the whole bank
 and leaves the paged source readable for retry.
 
+Reverse the transfer from an eleven-row bank into three-row pages.
+The same 1 B grant suffices for Host tensor staging. The store reuses a
+24 B private gather row across both heads. A paged source still needs
+72 B of staging for this geometry. Check that 71 B fails, that two owners
+can use one pool, and that a short second head or pool exhaustion retires
+all pages of a partial import.
+
 The [package test](../../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/package/mixed.rs)
 switches storage after three committed turns. The logical move still costs
 72 B including the recurrent carry and output. KV staging costs 0 B.
 Discard the first destination forward, check that its 256 B bank is
 released, then retry and publish. Compare turn four, both histories,
 both recurrent fields and the output with uninterrupted dense execution.
+Return to the original pool at 88 B with 0 B of KV tensor staging.
+Discarding must refund all pages and keep the bank. Publishing must
+release the bank and match the dense reference at turn five.
 These are logical payloads and allocator grants, excluding process overhead.
 
 The [tensor fallback test](../../../crates/nxrt-engine/tests/state_kv_pages/invoke.rs)
@@ -496,6 +506,9 @@ bank. With verified suffix writes, discard and retry both fit the original
 256 B bank budget. Two Metal dispatches each reported 72 B of Host inputs
 and 88 B of direct outputs. These execution tensors are separate from the
 migration staging and bank budgets. KV storage remains on Host.
+The return to CPU previously needed another 32 B of temporary Host
+tensors. The same M5 Ultra test now completes both directions with
+0 B of temporary KV tensors and checks turn five against the CPU oracle.
 
 #### Publish a provider change with its first turn
 
@@ -637,6 +650,10 @@ disabled. Check both pinned versions and zero remaining staging charges.
 The same test also recovers directly from both uploaded and computed
 MLX arrays without a Host checkpoint. The CPU session funds its own
 36 B inputs. The C fixture supplies the lost fence and transfer byte counter.
+
+Restart from a downloaded two-slot state with all 20 B of the shared Host
+grant in use. Trim idle memory after upload and verify the first committed
+Metal step reads the original values without the Host allocations.
 
 Also run eight recurrent forwards without intermediate Host readback.
 At each commit, a fork prevents reclamation of the previous input pair.
@@ -1326,6 +1343,7 @@ completed invocation from the caller's decision to publish it.
 |Delayed tool result|Reject the old version even after slot reuse.|
 |Cancel after sampling|Accept two of four candidates. Retry and compare with uninterrupted generation.|
 |Sibling failure or veto|Retain the published output and state together. A lost transfer quarantines both endpoints.|
+|Owned Device startup|Fill the entire 20 B Host grant with a 4 B slot and a 16 B slot. Verify the plugin reads the original address, transfers 20 B and starts at epoch zero with exact values. After trimming idle memory, expect 0 B on success and only the second 16 B slot retained after losing its upload fence. A failed upload from a shared checkpoint instead retains its whole 20 B pin.|
 |Device allocation refusal|Let the payload limit pass, then reject the second Device input during startup, checkpoint upload, cross-runtime handoff, standby publication and growth. Expect zero bytes transferred in either direction, no retained inputs, the original version and a successful retry.|
 |Host checkpoint before commit|Read a 4-byte slot then a 16-byte slot. Stop before either read or after both. Check no later transfer, no retained provisional storage and an intact replacement writer. Refuse the second allocation under a 19-byte grant with zero Device reads for synchronous capture and publication. Check that a lost fence prevents a previously reserved read and that only the uncertain transfer retains funding. After growth, lose the Device fence before publication and retry on the original runtime.|
 |Capture from a committed Host backup|Charge an independent 20-byte destination, refuse a 19-byte grant, cancel between slots and reject a same-epoch rebind. Lose the primary fence between copies. Complete scheduled and historical snapshots with zero Device transfer and compare both fields byte for byte.|

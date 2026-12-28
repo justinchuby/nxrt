@@ -1174,8 +1174,34 @@ fn resume_contiguous(providers: ExecutionProviderOrder) -> anyhow::Result<()> {
     assert_eq!(pages.live_page_counts()?, (0, 0));
     assert!(source.fork(&state).is_err());
     drop(dest.fork(&state)?);
-    drop(state);
+
+    // Return to the original page pool. Four live rows still cost 64 bytes
+    // to copy, even when no intermediate Host tensor is needed.
+    assert!(source.plan_resume(&mut state, 87).is_err());
+    let plan = source.plan_resume(&mut state, 88)?;
+    assert_eq!((plan.host_copy_bytes(), plan.kv_staging_bytes()), (88, 0));
+    drop(plan);
+    let last = [-2., 5.];
+    let pending = dest
+        .attempt(&mut state, one, GenerationControl::new())?
+        .advance_resumed(&mut source, feeds(last)?, 88)?;
+    drop(pending);
+    assert_eq!(pages.live_page_counts()?, (0, 0));
+    assert_eq!(ledger.used(Tier::Host), 256);
+    compare_mixed_cut(&state, &reference, 4)?;
+    let outputs = dest
+        .attempt(&mut state, one, GenerationControl::new())?
+        .advance_resumed(&mut source, feeds(last)?, 88)?
+        .publish(one)?;
     assert_eq!(ledger.used(Tier::Host), 0);
+    let expected = oracle.run_tensors(&mut reference, feeds(last)?)?;
+    close(
+        &outputs[0]["result"].to_vec_f32()?,
+        expected["result"].to_vec_f32()?.try_into().unwrap(),
+    );
+    compare_mixed_cut(&state, &reference, 5)?;
+    drop(state);
+    assert_eq!(pages.live_page_counts()?, (0, 0));
     Ok(())
 }
 

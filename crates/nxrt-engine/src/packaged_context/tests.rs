@@ -185,7 +185,7 @@ fn run(path: &Path, step: Preparation) -> Result<Option<(PreparedTarget, Vec<u8>
         ("x", Tensor::from_f32(&[1], &[x])?),
         ("v", Tensor::from_f32(&[1], &[2.])?),
     ])?;
-    let head = plan.start(&seed)?;
+    let head = plan.start(seed)?;
     let mut loans = vec![plan.stream().allocate(4)?, plan.stream().allocate(4)?];
     let ready = plan.warmup(head.reserve(&head.version()?)?, &[], &mut loans, 65536)?;
     assert_eq!(head.version()?.epoch(), 0);

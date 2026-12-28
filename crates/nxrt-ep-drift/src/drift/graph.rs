@@ -5520,7 +5520,7 @@ fn compile_graph(
         }
     }
     let project_gate = device_info.capabilities & u64::from(ffi::NXRT_DRIFT_FFI_TENSOR_OPS) != 0
-        && device_info.max_workgroup_bytes >= 2 * 64 * 64 * 4
+        && math29::split::projection_fits(device_info.max_workgroup_bytes)
         && device_info.max_threads_per_group >= 128
         && device_info.max_group_size[0] >= 128;
     let mut split_gates = math29::split::find(graph, &mut skipped_views, project_gate);
